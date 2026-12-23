@@ -224,3 +224,46 @@ def test_backend_route_reads_exact_integer_scope_and_requires_desktop_session(sw
             "/api/v2/integer/catalog/switch-port-inventory", params=params | {"requested_launch_id": "0"},
             headers={DESKTOP_SESSION_HEADER: token},
         ).status_code == 409
+
+
+def test_switch_port_current_hides_obsolete_generation_but_keeps_immutable_history(switch_site):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_switch_ports import install_persistent_switch_ports_route
+
+    site, device_id, address_id, source_id, old_generation = switch_site
+    first = dict(task_id=91, session_id=92, device_id=device_id, address_id=address_id,
+                 source_id=source_id, generation_id=old_generation, observed_at_ns=100,
+                 evidence="a"*64, ports=({"interface_name": "GE1/0/1", "link_status": "UP"},))
+    publish_switch_port_snapshot(site, **first)
+    app = FastAPI()
+    token, launch = "a"*32, "b"*32
+    app.add_middleware(DesktopSessionMiddleware, token=token)
+    install_persistent_switch_ports_route(app, site, launch)
+    params = {"site_id": str(site.site_id), "requested_launch_id": launch,
+              "device_id": str(device_id), "address_id": str(address_id)}
+    with TestClient(app) as client:
+        def current():
+            response = client.get("/api/v2/integer/catalog/switch-port-inventory", params=params,
+                                  headers={DESKTOP_SESSION_HEADER: token})
+            assert response.status_code == 200
+            return response.json()
+
+        assert current()["status"] == "observed"
+        writer = foundation.IntegerSite(site.directory.parent, site.site_id)
+        new_generation = writer.enroll_source_generation(source_id)
+        writer.bind_source_device(SourceDeviceKey(source_id, new_generation, 180), device_id)
+        before = {path.name: path.read_bytes() for path in site.directory.glob("*.sqlite3")}
+        stale = current()
+        assert stale["status"] == "absent" and stale["items"] == []
+        assert stale["observed_at_ns"] is stale["evidence"] is None
+        old = read_switch_port_facts(site, task_id=first["task_id"])
+        assert old["generation_id"] == old_generation and old["items"][0]["link_status"] == "UP"
+        assert before == {path.name: path.read_bytes() for path in site.directory.glob("*.sqlite3")}
+        publish_switch_port_snapshot(site, **(first | {
+            "task_id": 93, "session_id": 94, "generation_id": new_generation, "observed_at_ns": 101,
+            "evidence": "b"*64, "ports": ({"interface_name": "GE1/0/1", "link_status": "DOWN"},),
+        }))
+        assert current()["items"][0]["link_status"] == "DOWN"
+        assert read_switch_port_facts(site, task_id=first["task_id"]) == old

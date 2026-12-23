@@ -52,6 +52,15 @@ def _ports_json(ports: object) -> str:
     return json.dumps(_canonical_ports(ports), ensure_ascii=True, sort_keys=True, separators=(",", ":"))
 
 
+def _has_current_source_binding(static: sqlite3.Connection, device_id: int, source_id: int, generation_id: int) -> bool:
+    return static.execute(
+        """SELECT 1 FROM source_device_bindings AS b JOIN sources USING(source_id)
+           WHERE b.device_id=? AND b.source_id=? AND b.generation_id=?
+             AND b.generation_id=(SELECT max(generation_id) FROM source_generations WHERE source_id=b.source_id)
+           LIMIT 1""", (device_id, source_id, generation_id),
+    ).fetchone() is not None
+
+
 def _target_is_current(site, device_id: int, address_id: int, source_id: int, generation_id: int) -> None:
     with closing(site._open("static")) as static:
         row = static.execute(
@@ -61,13 +70,7 @@ def _target_is_current(site, device_id: int, address_id: int, source_id: int, ge
         ).fetchone()
         if row is None:
             raise LookupError("switch port target is not enrolled")
-        binding = static.execute(
-            """SELECT 1 FROM source_device_bindings AS b JOIN sources USING(source_id)
-               WHERE b.device_id=? AND b.source_id=? AND b.generation_id=?
-                 AND b.generation_id=(SELECT max(generation_id) FROM source_generations WHERE source_id=b.source_id)
-               LIMIT 1""", (device_id, source_id, generation_id),
-        ).fetchone()
-        if binding is None:
+        if not _has_current_source_binding(static, device_id, source_id, generation_id):
             raise PermissionError("switch port source generation is not current")
 
 
@@ -170,25 +173,35 @@ def read_switch_port_current(site, *, device_id: int, address_id: int) -> dict[s
         raise ValueError("switch port read lease ended")
     device_id, address_id = _positive(device_id, "device_id"), _positive(address_id, "address_id")
     with closing(site._open("static")) as static:
+        static.execute("PRAGMA trusted_schema=OFF")
+        static.execute("PRAGMA query_only=ON")
+        static.execute("BEGIN")
         if static.execute(
             """SELECT 1 FROM devices AS d JOIN management_addresses AS a USING(device_id)
                WHERE d.device_id=? AND d.kind='switch' AND d.retired=0 AND a.address_id=?""",
             (device_id, address_id),
         ).fetchone() is None:
             raise LookupError("switch port target is not enrolled")
-    with closing(site._open("dynamic")) as dynamic:
-        _qualify(dynamic, site.site_id, "switch_port_current", _CURRENT_COLUMNS, "dynamic")
-        row = dynamic.execute(
-            "SELECT observed_at_ns,evidence,ports_json FROM switch_port_current WHERE device_id=? AND address_id=?",
-            (device_id, address_id),
-        ).fetchone()
-    if row is None:
-        return {"status": "absent", "observed_at_ns": None, "evidence": None, "items": []}
-    if _HEX64.fullmatch(str(row[1])) is None:
+        with closing(site._open("dynamic")) as dynamic:
+            _qualify(dynamic, site.site_id, "switch_port_current", _CURRENT_COLUMNS, "dynamic")
+            row = dynamic.execute(
+                """SELECT source_id,generation_id,observed_at_ns,evidence,ports_json FROM switch_port_current
+                   WHERE device_id=? AND address_id=?""",
+                (device_id, address_id),
+            ).fetchone()
+        if row is None or not _has_current_source_binding(
+            static, device_id, _positive(row[0], "source_id"), _positive(row[1], "generation_id"),
+        ):
+            # Previous-generation snapshots remain immutable History evidence,
+            # not current device facts after re-enrollment.
+            return {"status": "absent", "observed_at_ns": None, "evidence": None, "items": []}
+    if not site.active():
+        raise ValueError("switch port read lease ended")
+    if type(row[3]) is not str or _HEX64.fullmatch(row[3]) is None:
         raise ValueError("stored switch port evidence digest is invalid")
     return {
-        "status": "observed", "observed_at_ns": str(_positive(row[0], "observed_at_ns")),
-        "evidence": row[1], "items": list(_read_ports(row[2])),
+        "status": "observed", "observed_at_ns": str(_positive(row[2], "observed_at_ns")),
+        "evidence": row[3], "items": list(_read_ports(row[4])),
     }
 
 
