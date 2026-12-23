@@ -1016,7 +1016,9 @@ it('submits multiple AC resource targets once and stops the owned batch through 
   const ac1 = { device_id: '9007199254740994', name: 'AC-1', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.1', backup_address: null }
   const ac2 = { device_id: '9007199254740995', name: 'AC-2', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.2', backup_address: '192.0.2.9' }
   const detail = (ac: typeof ac1) => ({ ...wired, device: ac, controller_id: null, controller_name: null,
-    addresses: { items: [{ address_id: ac.device_id === ac1.device_id ? '11' : '12', role: 'PRIMARY', address: ac.primary_address }], has_more: false, next_cursor: null },
+    addresses: { items: ac.device_id === ac1.device_id
+      ? [{ address_id: '11', role: 'PRIMARY', address: ac.primary_address }]
+      : [{ address_id: '12', role: 'PRIMARY', address: ac.primary_address }, { address_id: '99', role: 'BACKUP', address: ac.backup_address! }], has_more: false, next_cursor: null },
     ports: { items: [], has_more: false, next_cursor: null }, fit_aps: { items: [], has_more: false, next_cursor: null } })
   const idle = { ...wired, batch_id: null, status: 'idle', items: [] }
   const running = { ...wired, batch_id: 'b'.repeat(32), status: 'running', items: [
@@ -1042,13 +1044,16 @@ it('submits multiple AC resource targets once and stops the owned batch through 
     expect(selectors).toHaveLength(2)
     await selectors[0]!.setValue(true)
     await selectors[1]!.setValue(true)
+    await flushPromises()
     expect(wrapper.text()).toContain('已选 2 个 AC')
+    expect(wrapper.get(`[data-testid="native-ac-batch-address-${ac2.device_id}"]`).element.value).toBe('12')
+    await wrapper.get(`[data-testid="native-ac-batch-address-${ac2.device_id}"]`).setValue('99')
     const nativeRequestCallsBeforeBatch = mocks.requestNativeCollection.mock.calls.length
     await wrapper.get('[data-testid="native-ac-resource-batch-start"]').trigger('click')
     await flushPromises()
     expect(mocks.startAcResourceBatch).toHaveBeenCalledExactlyOnceWith([
       { ac_id: ac1.device_id, address_id: '11', role: 'PRIMARY', address: ac1.primary_address },
-      { ac_id: ac2.device_id, address_id: '12', role: 'PRIMARY', address: ac2.primary_address },
+      { ac_id: ac2.device_id, address_id: '99', role: 'BACKUP', address: ac2.backup_address },
     ])
     expect(mocks.requestNativeCollection).toHaveBeenCalledTimes(nativeRequestCallsBeforeBatch)
     expect(wrapper.get('[data-testid="native-ac-resource-batch-results"]').text()).toContain('AC-1')
