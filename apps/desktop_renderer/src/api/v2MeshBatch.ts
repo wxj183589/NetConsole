@@ -7,7 +7,7 @@ export type V2MeshBatchItemResult = V2MeshBatchResult['items'][number]
 function assertMeshBatchResult(value: V2MeshBatchResult, request: V2MeshBatchRequest): V2MeshBatchResult {
   const targets = new Map(request.targets.map(target => [`${target.device_id}:${target.address_id}`, target]))
   const seen = new Set<string>()
-  if (!value || !['completed', 'partial', 'failed', 'unconfirmed'].includes(value.status)
+  if (!value || !['completed', 'partial', 'failed', 'cancelled', 'unconfirmed'].includes(value.status)
     || !Array.isArray(value.items) || value.items.length > 64
     || value.items.some(item => !item || typeof item.device_id !== 'string' || typeof item.address_id !== 'string'
       || !targets.has(`${item.device_id}:${item.address_id}`)

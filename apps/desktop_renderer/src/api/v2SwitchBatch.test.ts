@@ -66,6 +66,12 @@ it('rejects evidence returned for a target outside the submitted switch scope', 
   await expect(startSwitchBatch(request)).rejects.toThrow('交换机批量采集返回无效结果')
 })
 
+it('preserves an operator cancellation returned by the desktop bridge', async () => {
+  mocks.start.mockResolvedValue({ status: 'cancelled', items: [] })
+
+  await expect(startSwitchBatch(request)).resolves.toMatchObject({ status: 'cancelled', items: [] })
+})
+
 it('does not invent a batch when the Electron bridge is absent', async () => {
   mocks.adapter = {}
   await expect(startSwitchBatch(request)).rejects.toThrow('当前桌面未提供正式交换机批量采集入口')

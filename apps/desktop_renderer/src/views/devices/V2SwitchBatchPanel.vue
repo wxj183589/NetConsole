@@ -16,7 +16,7 @@ const props = defineProps<{
 
 const selectedIds = ref<string[]>([])
 const operation = ref<V2SwitchBatchOperation>('switch-port-inventory')
-const state = ref<'idle' | 'loading' | 'completed' | 'partial' | 'failed' | 'unconfirmed'>('idle')
+const state = ref<'idle' | 'loading' | 'completed' | 'partial' | 'failed' | 'cancelled' | 'unconfirmed'>('idle')
 const message = ref('')
 const result = ref<V2SwitchBatchResult>()
 const historyTarget = ref<V2SwitchBatchItemResult>()
@@ -59,6 +59,8 @@ async function start(): Promise<void> {
       ? `已完成 ${current.items.length} 台交换机采集。`
       : current.status === 'partial'
         ? `已完成部分采集：${current.items.length} 台已返回结果，请到任务中心核对失败目标。`
+      : current.status === 'cancelled'
+        ? '已取消，未提交任何交换机采集目标。'
         : current.status === 'unconfirmed'
           ? '批量采集存在未确认目标，禁止自动重试，请先按目标恢复并核对任务历史。'
           : '批量采集未完成，未自动重试。'

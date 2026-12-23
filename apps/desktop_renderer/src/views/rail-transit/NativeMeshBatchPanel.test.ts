@@ -29,16 +29,46 @@ const ElSelect = defineComponent({
   emits: ['update:modelValue'],
   template: '<div><slot /></div>',
 })
+
 const ElButton = defineComponent({
   props: { disabled: Boolean, loading: Boolean },
   emits: ['click'],
   template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot /></button>',
 })
+
 const ElOption = defineComponent({ props: { label: String }, template: '<span>{{ label }}</span>' })
 const ElTag = defineComponent({ template: '<span><slot /></span>' })
+const ElAlert = defineComponent({ props: { title: String }, template: '<div role="alert">{{ title }}</div>' })
 const HistoryStub = defineComponent({
   props: { siteId: [String, Number], launchId: String, operation: String, deviceId: [String, Number], addressId: [String, Number], addressRole: String },
   template: '<div data-testid="history-stub">{{ siteId }} {{ launchId }} {{ operation }} {{ deviceId }} {{ addressId }} {{ addressRole }}</div>',
+})
+
+it('shows operator cancellation separately from a failed MESH batch', async () => {
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: '41', revision: 'a'.repeat(32), display_name: 'fixture' })
+  mocks.getDetail.mockResolvedValue({
+    site_id: '41', launch_id: 'a'.repeat(32),
+    device: { device_id: '41', name: 'MR-41', kind: 'mr', retired: false },
+    addresses: { items: [{ address_id: '61', role: 'PRIMARY', address: '192.0.2.41' }], has_more: false, next_cursor: null },
+  })
+  mocks.start.mockResolvedValue({ status: 'cancelled', items: [] })
+  const wrapper = shallowMount(NativeMeshBatchPanel, {
+    props: { operation: 'mr-mesh-link', kind: 'mr', runtimeMode: true,
+      devices: [{ device_id: '41', name: 'MR-41', kind: 'mr', org_id: null, retired: false }] },
+    global: { stubs: { ElSelect, ElButton, ElOption, ElAlert, ElTag, V2CollectionHistoryPanel: HistoryStub } },
+  })
+  try {
+    await wrapper.findAllComponents(ElSelect)[0]!.vm.$emit('update:modelValue', ['41'])
+    await flushPromises()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="native-mesh-batch-start"]').attributes('disabled')).toBeUndefined()
+    await wrapper.find('[data-testid="native-mesh-batch-start"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('已取消，未提交任何 MESH 采集目标。')
+    expect(wrapper.text()).not.toContain('批量已返回逐目标结果')
+  } finally { wrapper.unmount() }
 })
 
 afterEach(() => {

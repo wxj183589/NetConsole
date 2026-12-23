@@ -1219,7 +1219,8 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
 ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PRIMARY' ? '主用' : '备用'}`).join('\n')}${targets.length > 20 ? `\n另有 ${targets.length - 20} 台交换机。` : ''}`,
         buttons: ['使用所选地址并采集', '取消'], defaultId: 1, cancelId: 1,
       })
-      if (!isCurrent() || choice.response !== 0) return { status: 'failed', items: [] }
+      if (!isCurrent()) return { status: 'unconfirmed', items: [] }
+      if (choice.response !== 0) return { status: 'cancelled', items: [] }
       return runSwitchBatchInWaves(targets, target => runOrdinaryNativeCollection({
         operation, deviceId: target.device_id, addressId: target.address_id,
       }))
@@ -1271,7 +1272,8 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
 ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PRIMARY' ? '主用' : '备用'}`).join('\n')}${targets.length > 20 ? `\n另有 ${targets.length - 20} 个目标。` : ''}`,
         buttons: ['使用所选地址并采集', '取消'], defaultId: 1, cancelId: 1,
       })
-      if (!isCurrent() || choice.response !== 0) return { status: 'failed', items: [] }
+      if (!isCurrent()) return { status: 'unconfirmed', items: [] }
+      if (choice.response !== 0) return { status: 'cancelled', items: [] }
       return runMeshBatchInWaves(targets, target => runOrdinaryNativeCollection({
         operation, deviceId: target.device_id, addressId: target.address_id,
       }))

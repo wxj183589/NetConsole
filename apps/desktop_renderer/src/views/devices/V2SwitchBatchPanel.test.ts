@@ -112,6 +112,19 @@ it('confirms an unconfirmed target drain without retrying it', async () => {
   expect(wrapper.text()).toContain('失败')
 })
 
+it('shows operator cancellation separately from a failed batch', async () => {
+  mocks.getDetail.mockResolvedValue(detail('11', '21', 'PRIMARY', '192.0.2.11'))
+  mocks.start.mockResolvedValue({ status: 'cancelled', items: [] })
+  const wrapper = mount(Panel, { props, global: { stubs: { V2CollectionHistoryPanel: HistoryStub } } })
+
+  await wrapper.get('select[aria-label="选择交换机"]').setValue(['11'])
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+
+  expect(wrapper.text()).toContain('已取消，未提交任何交换机采集目标。')
+  expect(wrapper.text()).not.toContain('批量采集未完成')
+})
+
 it('keeps the formal entry unavailable when Electron did not advertise switch batch', async () => {
   mocks.config = {}
   const wrapper = mount(Panel, { props })

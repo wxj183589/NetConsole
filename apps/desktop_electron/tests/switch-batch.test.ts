@@ -42,13 +42,27 @@ describe('switch batch Electron admission waves', () => {
     ] })
   })
 
-  it('does not retry or enter the next wave after an unconfirmed target', async () => {
+  it('continues later waves after one failed target and summarizes partial success', async () => {
+    const runTarget = vi.fn(async target => ({
+      status: target.device_id === '11' ? 'failed' as const : 'observed' as const,
+    }))
+
+    const result = await runSwitchBatchInWaves(targets, runTarget)
+
+    expect(runTarget).toHaveBeenCalledTimes(3)
+    expect(runTarget.mock.calls.map(([target]) => target.device_id)).toEqual(['11', '12', '13'])
+    expect(result.status).toBe('partial')
+    expect(result.items.map(item => item.status)).toEqual(['failed', 'observed', 'observed'])
+  })
+
+  it('continues later waves after one unconfirmed target and preserves unconfirmed status', async () => {
     const runTarget = vi.fn(async target => ({ status: target.device_id === '11' ? 'unconfirmed' as const : 'observed' as const }))
 
     const result = await runSwitchBatchInWaves(targets, runTarget)
 
-    expect(runTarget).toHaveBeenCalledTimes(2)
+    expect(runTarget).toHaveBeenCalledTimes(3)
+    expect(runTarget.mock.calls.map(([target]) => target.device_id)).toEqual(['11', '12', '13'])
     expect(result.status).toBe('unconfirmed')
-    expect(result.items.map(item => item.status)).toEqual(['unconfirmed', 'observed'])
+    expect(result.items.map(item => item.status)).toEqual(['unconfirmed', 'observed', 'observed'])
   })
 })

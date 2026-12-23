@@ -53,6 +53,12 @@ it('rejects evidence returned for a target outside the submitted MESH scope', as
   await expect(startMeshBatch(request)).rejects.toThrow('MESH 批量采集返回无效结果')
 })
 
+it('preserves an operator cancellation returned by the desktop bridge', async () => {
+  mocks.start.mockResolvedValue({ status: 'cancelled', items: [] })
+
+  await expect(startMeshBatch(request)).resolves.toMatchObject({ status: 'cancelled', items: [] })
+})
+
 it('does not emulate a batch when the formal bridge is absent', async () => {
   mocks.adapter = {}
   await expect(startMeshBatch(request)).rejects.toThrow('当前桌面未提供正式 MESH 批量采集入口')
