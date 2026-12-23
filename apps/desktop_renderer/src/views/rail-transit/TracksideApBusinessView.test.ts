@@ -1110,6 +1110,9 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await buttons(wrapper, '核对采集目标')[0].trigger('click')
     await flushPromises()
     expect(platformMocks.requestV2NativeCollection).not.toHaveBeenCalled()
+    await button(wrapper, 'First AP').trigger('click')
+    await flushPromises()
+    const opticalReadsBeforeBatch = nativeApi.getFitApOpticalPage.mock.calls.length
     await buttons(wrapper, '采集所选光衰')[0].trigger('click')
     await flushPromises()
     expect(platformMocks.startOpticalBatch).toHaveBeenCalledExactlyOnceWith(targets)
@@ -1120,6 +1123,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
       expect(basket.text()).toContain('First AP · 192.0.2.11：实际事实及原始数据已经核证 · 1 条')
       expect(basket.text()).toContain('Task 11 · Session 21')
       expect(basket.text()).toContain(`Raw ${'a'.repeat(64)}`)
+      expect(nativeApi.getFitApOpticalPage.mock.calls.length).toBeGreaterThan(opticalReadsBeforeBatch)
       expect(basket.text()).not.toContain('启动结果未确认，请刷新当前批次状态。')
       wrapper.unmount()
       return
@@ -1166,6 +1170,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(basket.text()).toContain('Task 11 · Session 21')
     expect(basket.text()).toContain('Facts 1')
     expect(basket.text()).toContain(`Raw ${'a'.repeat(64)}`)
+    expect(nativeApi.getFitApOpticalPage.mock.calls.length).toBeGreaterThan(opticalReadsBeforeBatch)
     const counts = basket.get('[data-testid="native-ap-batch-counts"]').text()
     expect(counts).toContain('已完成读回 1')
     expect(counts).toContain(scenario === 'raw-only' ? '待核对结果 1' : '待核对结果 0')
