@@ -5,6 +5,9 @@ import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
+import scripts.maintenance.task_worktree as task_worktree
 from scripts.maintenance.task_worktree import manage
 
 
@@ -38,6 +41,28 @@ def _args(repo: Path, **overrides: object) -> SimpleNamespace:
         "base": "main",
         "owner": "test",
         "scope": ["src"],
+        "repo_root": repo,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def _commit(directory: Path, filename: str, text: str, message: str) -> str:
+    _write(directory / filename, text)
+    subprocess.run(("git", "-C", str(directory), "add", filename), check=True)
+    subprocess.run(
+        ("git", "-C", str(directory), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+         "commit", "-qm", message),
+        check=True,
+    )
+    return subprocess.check_output(("git", "-C", str(directory), "rev-parse", "HEAD"), text=True).strip()
+
+
+def _retire_args(repo: Path, **overrides: object) -> SimpleNamespace:
+    values: dict[str, object] = {
+        "operation": "retire",
+        "task": "demo-task",
+        "merged_into": "main",
         "repo_root": repo,
     }
     values.update(overrides)
@@ -112,3 +137,131 @@ def test_typed_worktree_rejects_moved_base_and_aliased_category(tmp_path: Path) 
     with pytest.raises(RuntimeError, match="Reparse point"):
         manage(repo, _args(repo, category="build", base=sha))
     assert not (elsewhere / "demo-task").exists()
+
+
+def test_retire_allows_direct_merge_and_records_recovery_bundle(tmp_path: Path) -> None:
+    workspace, repo = _make_repo(tmp_path)
+    manage(repo, _args(repo))
+    tree = workspace / "worktrees" / "demo-task"
+    head = _commit(tree, "feature.txt", "merged\n", "feature")
+    subprocess.run(("git", "-C", str(repo), "merge", "--ff-only", "codex-A/demo-task", "-q"), check=True)
+
+    manage(repo, _retire_args(repo))
+
+    record = workspace / "reports" / "maintenance" / "worktree-demo-task.json"
+    state = json.loads(record.read_text(encoding="utf-8"))
+    assert state["status"] == "RETIRED"
+    assert state["head"] == head
+    assert state["takeover_mode"] == "ancestor"
+    bundle = Path(state["recovery_bundle"])
+    assert bundle.is_file()
+    assert not tree.exists()
+    assert subprocess.run(("git", "-C", str(repo), "show-ref", "--verify", "--quiet", "refs/heads/codex-A/demo-task")).returncode != 0
+
+
+def test_retire_allows_verified_patch_equivalent_takeover(tmp_path: Path) -> None:
+    workspace, repo = _make_repo(tmp_path)
+    manage(repo, _args(repo))
+    tree = workspace / "worktrees" / "demo-task"
+    source = _commit(tree, "feature.txt", "equivalent\n", "source feature")
+    target = _commit(repo, "feature.txt", "equivalent\n", "integrated feature")
+    evidence = workspace / "reports" / "maintenance" / "demo-takeover.json"
+    evidence.parent.mkdir(parents=True, exist_ok=True)
+    _write(evidence, json.dumps({
+        "schema_version": 1,
+        "task": "demo-task",
+        "source_head": source,
+        "target_ref": "main",
+        "target_head": target,
+        "semantic_scope": ["feature.txt formal product entry"],
+        "reviewed_by": "test",
+        "commit_map": [{"source": source, "target": target, "reason": "same verified patch and product scope"}],
+    }))
+
+    manage(repo, _retire_args(repo, takeover_evidence=evidence))
+
+    state = json.loads((evidence.parent / "worktree-demo-task.json").read_text(encoding="utf-8"))
+    assert state["takeover_mode"] == "patch-equivalent"
+    assert not tree.exists()
+
+
+def test_retire_rejects_unintegrated_source_commit(tmp_path: Path) -> None:
+    workspace, repo = _make_repo(tmp_path)
+    manage(repo, _args(repo))
+    tree = workspace / "worktrees" / "demo-task"
+    first = _commit(tree, "first.txt", "first\n", "first")
+    _commit(tree, "second.txt", "second\n", "second")
+    target = _commit(repo, "first.txt", "first\n", "integrated first")
+    evidence = workspace / "reports" / "maintenance" / "demo-takeover.json"
+    evidence.parent.mkdir(parents=True, exist_ok=True)
+    _write(evidence, json.dumps({
+        "schema_version": 1, "task": "demo-task", "source_head": subprocess.check_output(
+            ("git", "-C", str(tree), "rev-parse", "HEAD"), text=True,
+        ).strip(), "target_ref": "main", "target_head": target,
+        "semantic_scope": ["first only"], "commit_map": [{
+            "source": first, "target": target, "reason": "only first commit was integrated",
+        }],
+    }))
+
+    with pytest.raises(RuntimeError, match="every source commit"):
+        manage(repo, _retire_args(repo, takeover_evidence=evidence))
+    assert tree.is_dir()
+
+
+def test_retire_rejects_uncommitted_worktree(tmp_path: Path) -> None:
+    workspace, repo = _make_repo(tmp_path)
+    manage(repo, _args(repo))
+    tree = workspace / "worktrees" / "demo-task"
+    _write(tree / "uncommitted.txt", "keep\n")
+
+    with pytest.raises(RuntimeError, match="modified, ignored, or untracked"):
+        manage(repo, _retire_args(repo))
+    assert tree.is_dir()
+
+
+def test_retire_rejects_locked_worktree(tmp_path: Path) -> None:
+    workspace, repo = _make_repo(tmp_path)
+    manage(repo, _args(repo))
+    tree = workspace / "worktrees" / "demo-task"
+    _commit(tree, "feature.txt", "locked\n", "feature")
+    subprocess.run(("git", "-C", str(repo), "worktree", "lock", "--reason", "active test", str(tree)), check=True)
+
+    with pytest.raises(RuntimeError, match="locked/in use"):
+        manage(repo, _retire_args(repo))
+    assert tree.is_dir()
+
+
+def test_retire_rejects_unrecoverable_archive(tmp_path: Path, monkeypatch) -> None:
+    workspace, repo = _make_repo(tmp_path)
+    manage(repo, _args(repo))
+    tree = workspace / "worktrees" / "demo-task"
+    _commit(tree, "feature.txt", "archive\n", "feature")
+    subprocess.run(("git", "-C", str(repo), "merge", "--ff-only", "codex-A/demo-task", "-q"), check=True)
+    original_git = task_worktree.git
+
+    def fail_verify(directory: Path, *args: str) -> str:
+        if args[:2] == ("bundle", "verify"):
+            raise RuntimeError("simulated bundle verification failure")
+        return original_git(directory, *args)
+
+    monkeypatch.setattr(task_worktree, "git", fail_verify)
+    with pytest.raises(RuntimeError, match="bundle verification failure"):
+        manage(repo, _retire_args(repo))
+    assert tree.is_dir()
+
+
+def test_retire_exits_safely_when_git_worktree_registry_fails(tmp_path: Path, monkeypatch) -> None:
+    workspace, repo = _make_repo(tmp_path)
+    manage(repo, _args(repo))
+    tree = workspace / "worktrees" / "demo-task"
+    original_git = task_worktree.git
+
+    def fail_registry(directory: Path, *args: str) -> str:
+        if args[:3] == ("worktree", "list", "--porcelain"):
+            raise RuntimeError("simulated worktree registry failure")
+        return original_git(directory, *args)
+
+    monkeypatch.setattr(task_worktree, "git", fail_registry)
+    with pytest.raises(RuntimeError, match="Cannot read Git worktree registry safely"):
+        manage(repo, _retire_args(repo))
+    assert tree.is_dir()

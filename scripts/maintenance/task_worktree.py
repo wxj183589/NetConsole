@@ -13,6 +13,7 @@ from pathlib import Path
 from scripts.check_workspace_layout import (
     ROOT,
     WORKTREE_CATEGORIES,
+    _inside,
     _git_worktrees,
     _is_reparse_point,
 )
@@ -24,8 +25,24 @@ def git(directory: Path, *args: str) -> str:
         capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     if result.returncode:
-        raise RuntimeError(result.stderr.strip() or "Git command failed")
+        command = "git -C {} {}".format(directory, " ".join(args))
+        detail = result.stderr.strip() or result.stdout.strip() or "Git command failed"
+        raise RuntimeError(f"{command}: {detail}")
     return result.stdout.strip()
+
+
+def _worktree_records(repo: Path) -> dict[Path, bool]:
+    """Return registered worktree paths and their explicit Git lock state."""
+
+    records: dict[Path, bool] = {}
+    current: Path | None = None
+    for line in git(repo, "worktree", "list", "--porcelain").splitlines():
+        if line.startswith("worktree "):
+            current = Path(os.path.abspath(line.removeprefix("worktree ")))
+            records[current] = False
+        elif current is not None and line.startswith("locked"):
+            records[current] = True
+    return records
 
 
 def checked_out_branches(repo: Path) -> set[str]:
@@ -36,6 +53,100 @@ def checked_out_branches(repo: Path) -> set[str]:
         if line.startswith("branch refs/heads/"):
             branches.add(line.removeprefix("branch refs/heads/"))
     return branches
+
+
+def _patch_id(repo: Path, commit: str) -> str:
+    shown = subprocess.run(
+        ("git", "-C", str(repo), "show", "--format=", "--binary", "--no-ext-diff", commit),
+        check=False, capture_output=True,
+    )
+    if shown.returncode:
+        detail = shown.stderr.decode(errors="replace").strip() or "Git show failed"
+        raise RuntimeError(f"git show {commit}: {detail}")
+    identified = subprocess.run(
+        ("git", "patch-id", "--stable"), input=shown.stdout,
+        check=False, capture_output=True,
+    )
+    if identified.returncode:
+        detail = identified.stderr.decode(errors="replace").strip() or "Git patch-id failed"
+        raise RuntimeError(f"git patch-id {commit}: {detail}")
+    value = identified.stdout.decode(errors="replace").split()
+    if not value:
+        raise RuntimeError(f"git patch-id {commit}: empty patch identity")
+    return value[0]
+
+
+def _takeover_commits(repo: Path, state: dict, head: str) -> list[str]:
+    base = state.get("base")
+    if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base):
+        raise RuntimeError("Task record has no verified full base SHA")
+    ancestor = subprocess.run(
+        ("git", "-C", str(repo), "merge-base", "--is-ancestor", base, head),
+        check=False, capture_output=True,
+    )
+    if ancestor.returncode != 0:
+        detail = ancestor.stderr.decode(errors="replace").strip() or "source branch is not based on the recorded task base"
+        raise RuntimeError(detail)
+    commits = git(repo, "rev-list", "--reverse", "--no-merges", f"{base}..{head}").splitlines()
+    merges = git(repo, "rev-list", "--merges", f"{base}..{head}")
+    if merges:
+        raise RuntimeError("Patch-equivalent takeover refuses merge commits in the source branch")
+    if not commits:
+        raise RuntimeError("No source commits are available for patch-equivalent takeover")
+    return commits
+
+
+def _validate_takeover_evidence(
+    repo: Path, state: dict, head: str, merged_into_ref: str, merged_into_sha: str, evidence_path: Path,
+) -> None:
+    try:
+        evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Cannot read takeover evidence: {exc}") from exc
+    if not isinstance(evidence, dict) or evidence.get("schema_version") != 1:
+        raise RuntimeError("Takeover evidence schema_version must be 1")
+    if evidence.get("task") != state.get("task") or evidence.get("source_head") != head:
+        raise RuntimeError("Takeover evidence does not match the task head")
+    if evidence.get("target_ref") != merged_into_ref or evidence.get("target_head") != merged_into_sha:
+        raise RuntimeError("Takeover evidence does not match the target ref")
+    scope = evidence.get("semantic_scope")
+    if not isinstance(scope, list) or not scope or any(not isinstance(item, str) or not item.strip() for item in scope):
+        raise RuntimeError("Takeover evidence needs a non-empty semantic_scope")
+    mappings = evidence.get("commit_map")
+    if not isinstance(mappings, list) or not mappings:
+        raise RuntimeError("Takeover evidence needs commit_map")
+    source_commits = _takeover_commits(repo, state, head)
+    if {item.get("source") for item in mappings if isinstance(item, dict)} != set(source_commits):
+        raise RuntimeError("Takeover evidence does not cover every source commit")
+    target_commits = set(git(repo, "rev-list", merged_into_sha).splitlines())
+    used_targets: set[str] = set()
+    for item in mappings:
+        if not isinstance(item, dict):
+            raise RuntimeError("Takeover evidence contains an invalid commit mapping")
+        source = item.get("source")
+        target = item.get("target")
+        if not isinstance(source, str) or not isinstance(target, str) or not re.fullmatch(r"[0-9a-f]{40}", source) or not re.fullmatch(r"[0-9a-f]{40}", target):
+            raise RuntimeError("Takeover evidence commit mappings need full SHAs")
+        if target not in target_commits or target in used_targets or _patch_id(repo, source) != _patch_id(repo, target):
+            raise RuntimeError(f"Commit is not safely patch-equivalent: {source} -> {target}")
+        if not isinstance(item.get("reason"), str) or not item["reason"].strip():
+            raise RuntimeError(f"Commit mapping has no semantic reason: {source}")
+        used_targets.add(target)
+
+
+def _create_recovery_bundle(repo: Path, workspace: Path, task: str, branch: str, head: str) -> Path:
+    archive_dir = workspace / "branch-archives" / task
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    _require_plain_components(archive_dir)
+    archive = archive_dir / f"{task}-{head[:12]}.bundle"
+    if not archive.exists():
+        # Bundle the named branch ref. Passing only a raw SHA is treated as an
+        # already-known prerequisite by the Git version on the development PC.
+        git(repo, "bundle", "create", str(archive), branch)
+    if not archive.is_file() or archive.stat().st_size == 0:
+        raise RuntimeError("Recovery bundle was not created")
+    git(repo, "bundle", "verify", str(archive))
+    return archive
 
 
 def _require_plain_components(path: Path) -> None:
@@ -167,20 +278,57 @@ def manage(repo: Path, options: argparse.Namespace) -> None:
         return
 
     state = json.loads(record.read_text(encoding="utf-8"))
-    trees, errors = _git_worktrees(repo)
-    if errors or tree not in trees or state.get("worktree") != str(tree) or state.get("branch") != branch:
+    task_end_confirmation = getattr(options, "task_end_confirmation", None)
+    if task_end_confirmation is not None and task_end_confirmation != state.get("owner"):
+        raise RuntimeError("Task-end confirmation does not match the recorded owner")
+    try:
+        records = _worktree_records(repo)
+    except RuntimeError as exc:
+        raise RuntimeError(f"Cannot read Git worktree registry safely: {exc}") from exc
+    if tree not in records or state.get("worktree") != str(tree) or state.get("branch") != branch:
         raise RuntimeError("Worktree registration does not match the task record")
+    if records[tree]:
+        raise RuntimeError("Worktree is explicitly locked/in use; release it before retirement")
     if git(tree, "symbolic-ref", "--short", "HEAD") != branch:
         raise RuntimeError("Unexpected task branch")
     if git(tree, "status", "--short", "--untracked-files=all", "--ignored"):
         raise RuntimeError("Worktree still contains modified, ignored, or untracked files")
     head = git(tree, "rev-parse", "HEAD")
     merged_into = git(repo, "rev-parse", "--verify", "--end-of-options", f"{options.merged_into}^{{commit}}")
-    git(repo, "merge-base", "--is-ancestor", head, merged_into)
-    git(repo, "merge-base", "--is-ancestor", head, "HEAD")
+    ancestor = subprocess.run(
+        ("git", "-C", str(repo), "merge-base", "--is-ancestor", head, merged_into),
+        check=False, capture_output=True,
+    )
+    if ancestor.returncode not in {0, 1}:
+        detail = ancestor.stderr.decode(errors="replace").strip() or "Git ancestry check failed"
+        raise RuntimeError(f"Cannot verify takeover ancestry: {detail}")
+    takeover_evidence = getattr(options, "takeover_evidence", None)
+    if ancestor.returncode == 1:
+        if not takeover_evidence:
+            raise RuntimeError(
+                "Source head is not an ancestor of the target; provide verified --takeover-evidence"
+            )
+        evidence_path = Path(takeover_evidence).absolute()
+        if not _inside(evidence_path, workspace):
+            raise RuntimeError("Takeover evidence must be inside the NetConsole Workspace")
+        _validate_takeover_evidence(repo, state, head, options.merged_into, merged_into, evidence_path)
+    elif takeover_evidence:
+        raise RuntimeError("Takeover evidence is only valid for a non-ancestor cherry-pick takeover")
+    archive = _create_recovery_bundle(repo, workspace, options.task, branch, head)
     git(repo, "worktree", "remove", str(tree))
-    git(repo, "branch", "-d", branch)
-    state.update(status="RETIRED", head=head, merged_into=merged_into)
+    if ancestor.returncode == 0:
+        git(repo, "branch", "-d", branch)
+    else:
+        # `branch -d` correctly refuses a cherry-picked branch. After the
+        # validated evidence and recovery bundle, delete only the exact ref we
+        # inspected; this is conditional ref deletion, never force deletion.
+        git(repo, "update-ref", "-d", f"refs/heads/{branch}", head)
+    state.update(
+        status="RETIRED", head=head, merged_into=merged_into,
+        takeover_mode="ancestor" if ancestor.returncode == 0 else "patch-equivalent",
+        recovery_bundle=str(archive),
+        restore_command=f"git clone {archive} <repo>; git -C <repo> branch {branch} {head}",
+    )
     record.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -202,15 +350,21 @@ def main() -> int:
     retire = commands.add_parser("retire")
     retire.add_argument("task")
     retire.add_argument("--merged-into", default="main")
+    retire.add_argument(
+        "--takeover-evidence",
+        type=Path,
+        help="Workspace-contained JSON proving patch-equivalent cherry-pick takeover",
+    )
+    retire.add_argument(
+        "--task-end-confirmation",
+        help="Explicit owner confirmation that the task has ended",
+    )
     retire.add_argument("--repo-root", type=Path, default=ROOT)
     args = parser.parse_args()
     try:
         repo = args.repo_root.absolute()
-        if os.name == "nt":
-            if repo != Path(r"D:\study\NetConsole-Workspace\NetConsole"):
-                raise RuntimeError("Use the authorized ROG canonical main checkout")
-            if args.operation != "create":
-                raise RuntimeError("ROG retirement requires separate task-end ownership and process checks")
+        if os.name == "nt" and repo != Path(r"D:\study\NetConsole-Workspace\NetConsole"):
+            raise RuntimeError("Use the authorized ROG canonical main checkout")
         manage(repo, args)
     except (OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
