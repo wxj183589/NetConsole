@@ -1086,6 +1086,51 @@ def test_completed_ac_resource_import_recovers_missing_history_raw_binding(isola
     assert bound.raw_locator == original[15] and restored_receipt == (site.directory / "raw" / original[15]).with_suffix(".receipt").read_bytes()
 
 
+def test_completed_fact_history_recovers_missing_raw_and_task_terminal_state(isolated):
+    from threading import Event
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 515)
+    source = site.register_source("slave")
+    generation = site.enroll_source_generation(source)
+    payload = b"completed-facts-with-missing-raw"
+    resource = _resource(92, "returned AC", "ac", "192.0.2.92")
+    fact = _fact(
+        902, 92, "AC_FIT_AP_RESOURCES", "192.0.2.92", [{"ap": "FIT-AP-92", "online": True}],
+        "raw/902.bin", payload, 30,
+    )
+    package = isolated / "exchange" / "completed-facts-missing-raw.zip"
+    export_machine_return(
+        package, site_id=515, source_id=source, generation_id=generation,
+        base_revision=0, revision=1, resources=[resource], facts=[fact],
+        raw={fact["raw_member"]: payload},
+    )
+    first = import_machine_return(site, package, source_id=source, generation_id=generation)
+    task_id = dict(first.task_bindings)[902]
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    bound, _, _ = read_collection_raw_evidence(view, task_id)
+    raw_path = site.directory / "raw" / bound.raw_locator
+    receipt_path = raw_path.with_suffix(".receipt")
+    raw_path.unlink()
+    receipt_path.unlink()
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("UPDATE tasks SET state='RUNNING' WHERE task_id=?", (task_id,))
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT COUNT(*) FROM fit_ap_resource_facts WHERE task_id=?", (task_id,)).fetchone() == (1,)
+        assert db.execute("SELECT outcome FROM collection_history_index WHERE task_id=?", (task_id,)).fetchone() == ("OBSERVED",)
+
+    duplicate = import_machine_return(site, package, source_id=source, generation_id=generation)
+    assert not duplicate.imported and duplicate.task_bindings == first.task_bindings
+    assert raw_path.read_bytes() == payload and receipt_path.is_file()
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == ("COMPLETED",)
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT COUNT(*) FROM fit_ap_resource_facts WHERE task_id=?", (task_id,)).fetchone() == (1,)
+        assert db.execute("SELECT COUNT(*) FROM collection_history_index WHERE task_id=?", (task_id,)).fetchone() == (1,)
+
+
 from test_v2_persistent_collector_lease import enrolled, quick_ping, facts_trial
 
 

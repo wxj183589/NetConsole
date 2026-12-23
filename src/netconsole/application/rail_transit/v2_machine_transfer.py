@@ -2539,12 +2539,87 @@ def _restore_completed_collection_history(
     )
 
 
+def _restore_completed_collection_raw_pair(host, *, package_id, fact, payload, task, session, target, address_id, source_id, generation_id):
+    """Restore only a missing imported Raw pair from an exact committed History row."""
+    from netconsole.repositories.v2_persistent_collection_tasks import _read_bounded, read_collection_history_task
+
+    item = read_collection_history_task(host, task)
+    locator, expected_receipt = _returned_raw_evidence(package_id, fact, payload)
+    if (
+        item is None
+        or (item.task_id, item.session_id, item.site_id, item.operation, item.source_id, item.generation_id,
+            item.device_id, item.address_id, item.role, item.outcome, item.fact_count, item.raw_locator)
+        != (task, session, host.site_id, fact["operation"], source_id, generation_id, target, address_id,
+            fact["role"], "OBSERVED", len(fact["items"]), locator)
+        or item.raw_receipt_sha256 != sha256(expected_receipt).hexdigest()
+    ):
+        return False
+    raw_root = host.directory.resolve() / "raw"
+    raw_relative = Path(locator)
+    raw_path = raw_root / raw_relative
+    receipt_path = raw_path.with_suffix(".receipt")
+    if (
+        raw_root.resolve() != raw_root or raw_relative.is_absolute() or ".." in raw_relative.parts
+        or not raw_path.is_relative_to(raw_root)
+        or raw_path.resolve() != raw_path or receipt_path.resolve() != receipt_path
+        or raw_path.is_symlink() or receipt_path.is_symlink()
+    ):
+        raise ValueError("completed imported Raw path is redirected")
+    for path, expected, limit in (
+        (raw_path, payload, MAX_RAW_BYTES), (receipt_path, expected_receipt, 4096),
+    ):
+        if path.exists():
+            if not path.is_file() or _read_bounded(path, limit) != expected:
+                raise ValueError("completed imported Raw evidence differs")
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    for path, expected in ((raw_path, payload), (receipt_path, expected_receipt)):
+        if not path.exists():
+            try:
+                with path.open("xb") as stream:
+                    stream.write(expected)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            except FileExistsError:
+                pass
+        if not path.is_file() or _read_bounded(path, len(expected)) != expected:
+            raise ValueError("completed imported Raw readback differs")
+    return True
+
+
+def _restore_completed_collection_task_state(host, status, item):
+    """Advance one exact OBSERVED History task to its terminal Tasks state."""
+    from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission
+
+    if item.outcome != "OBSERVED" or status.operation != item.operation or status.session_id != item.session_id:
+        raise ValueError("completed History and Tasks terminal scope differs")
+    admission = CollectionAdmission(
+        host.site_id, item.task_id, item.session_id, item.operation, item.source_id,
+        item.generation_id, item.device_id, item.address_id, item.role,
+    )
+    if status.state in {"ADMITTED", "RUNNING"}:
+        transition_collection_task(host, admission, expected=status.state, state="COMPLETED")
+    elif status.state == "RAW_ONLY":
+        finish_collection_task(
+            host, admission, outcome="OBSERVED", fact_count=item.fact_count,
+            raw_receipt_sha256=item.raw_receipt_sha256, raw_file_id=item.raw_file_id,
+            receipt_file_id=item.receipt_file_id, raw_locator=item.raw_locator,
+            observed_at_ns=item.observed_at_ns,
+        )
+    else:
+        raise ValueError("completed History and Tasks state cannot be recovered")
+
+
 def _read_completed_collection_raw_evidence(
     host, *, package_id, fact, payload, task, session, target, address_id, source_id, generation_id,
 ):
     try:
         return read_collection_raw_evidence(host, task)
     except LookupError:
+        if _restore_completed_collection_raw_pair(
+            host, package_id=package_id, fact=fact, payload=payload, task=task, session=session,
+            target=target, address_id=address_id, source_id=source_id, generation_id=generation_id,
+        ):
+            return read_collection_raw_evidence(host, task)
         _restore_completed_collection_history(
             host,
             package_id=package_id,
@@ -2559,6 +2634,11 @@ def _read_completed_collection_raw_evidence(
         )
         return read_collection_raw_evidence(host, task)
     except ValueError:
+        if _restore_completed_collection_raw_pair(
+            host, package_id=package_id, fact=fact, payload=payload, task=task, session=session,
+            target=target, address_id=address_id, source_id=source_id, generation_id=generation_id,
+        ):
+            return read_collection_raw_evidence(host, task)
         if not _restore_completed_mesh_raw_receipt(
             host, package_id=package_id, fact=fact, payload=payload, task=task,
         ):
@@ -2730,6 +2810,9 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
         generation_id=generation_id,
     )
     status = read_collection_task(host, task)
+    if status is not None and status.state != "COMPLETED" and item.outcome == "OBSERVED":
+        _restore_completed_collection_task_state(host, status, item)
+        status = read_collection_task(host, task)
     if (
         (item.task_id,item.session_id,item.site_id,item.operation,item.source_id,item.generation_id,item.device_id,
          item.address_id,item.role,item.observed_at_ns,item.outcome,item.fact_count,item.raw_locator)
