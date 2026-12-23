@@ -210,9 +210,9 @@ def manage(repo: Path, options: argparse.Namespace) -> None:
         or Path(git(repo, "rev-parse", "--show-toplevel")) != repo
     ):
         raise RuntimeError("Run from the canonical NetConsole checkout")
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}", options.task):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,79}", options.task):
         raise RuntimeError("Invalid task ID")
-    if options.task in {"con", "prn", "aux", "nul", *(f"{name}{i}" for name in ("com", "lpt") for i in range(1, 10))}:
+    if options.task.casefold() in {"con", "prn", "aux", "nul", *(f"{name}{i}" for name in ("com", "lpt") for i in range(1, 10))}:
         raise RuntimeError("Reserved worktree task ID")
     category = getattr(options, "category", None)
     if category and category not in WORKTREE_CATEGORIES:

@@ -90,6 +90,12 @@ def test_worktree_create_is_not_blocked_by_unrelated_historical_layout_findings(
     assert state["worktree"] == str(tree)
 
 
+def test_worktree_task_id_accepts_existing_mixed_case_name(tmp_path: Path) -> None:
+    workspace, repo = _make_repo(tmp_path)
+    manage(repo, _args(repo, task="external-D-task"))
+    assert (workspace / "worktrees" / "external-D-task").is_dir()
+
+
 def test_worktree_create_reuses_existing_branch_only_at_requested_base(tmp_path: Path) -> None:
     workspace, repo = _make_repo(tmp_path)
     subprocess.run(
