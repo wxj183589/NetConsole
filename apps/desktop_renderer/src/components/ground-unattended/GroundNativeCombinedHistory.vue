@@ -12,7 +12,7 @@ type Kind = HistoryKind | 'SYSLOG'
 type Cursor = HistoryCursor | CopySyslogCursor
 type Target = Omit<HistorySelection, 'kind'>
 type Lane = { rows: HistoryIndexItem[]; logs: MappedSyslogFact[]; next: Cursor | null; loading: boolean; error: boolean; cancelled: boolean; loaded: boolean; page: number; cursors: (Cursor | undefined)[] }
-const props = defineProps<{ target: Target; copied: boolean; mrEligible?: boolean }>()
+const props = defineProps<{ target: Target; copied: boolean; mrEligible?: boolean; acEligible?: boolean }>()
 const emit = defineEmits<{ detail: [row: HistoryIndexItem, selection: HistorySelection]; clearDetail: [] }>()
 const kinds: Kind[] = ['QUICK_PING', 'HEARTBEAT', 'SYSLOG']
 const labels = { QUICK_PING: '快速 Ping', HEARTBEAT: 'Heartbeat', SYSLOG: 'Syslog' }
@@ -70,7 +70,7 @@ async function load(kind: Kind, page = 0, after?: Cursor) {
 function start() { clear(); mrLane.value?.restart(); for (const kind of kinds) void load(kind) }
 watch(() => [props.target.siteId, props.target.launchId, props.target.deviceId, props.target.addressId, props.target.role, props.target.from, props.target.before, props.copied], start, { immediate: true, flush: 'sync' })
 onBeforeUnmount(stop)
-const loading = computed(() => kinds.some(kind => lanes[kind].loading))
+const loading = computed(() => kinds.some(kind => lanes[kind].loading) || !!mrLane.value?.loading)
 const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + String(new Date(stamp).getUTCMilliseconds()).padStart(3,'0')
 function logTime(ns: string) { const n=BigInt(ns); return time(new Date(Number(n/1_000_000n)).toISOString()) + String(n%1_000_000n).padStart(6,'0') }
 </script>
@@ -78,10 +78,10 @@ function logTime(ns: string) { const n=BigInt(ns); return time(new Date(Number(n
   <section class="combined" aria-label="多来源历史回放">
     <h3>同地址多来源接收时间轴</h3>
     <p>当前选择的管理地址角色：{{target.role === 'PRIMARY' ? '主' : '备'}}。各来源独立分页，当前每页最多 32 条；时间轴只显示各来源当前页，不代表完整区间。缺少观测不表示丢包或离线，不推断事件因果。</p>
-    <p>快速 Ping / Heartbeat 为已提交索引，点击查看采样可独立核对原始证据。Syslog 为已保存映射日志，不推断历史角色。{{copied ? '副本依据已验证清单。' : '回传日志按原始源站与本机映射核验。'}} <template v-if="!mrEligible || copied">MR/MESH 独立结构化事件历史暂未接入此视图。</template><template v-else>MR 节点提供原始命令观测；AC、其他来源与结构化切换事件暂未接入。</template></p>
+    <p>快速 Ping / Heartbeat 为已提交索引，点击查看采样可独立核对原始证据。Syslog 为已保存映射日志，不推断历史角色。{{copied ? '副本依据已验证清单。' : '回传日志按原始源站与本机映射核验。'}} <template v-if="(!mrEligible && !acEligible) || copied">MR/MESH 独立结构化事件历史暂未接入此视图。</template><template v-else>当前设备提供原始 Mesh-Link 命令观测；其他来源与结构化切换事件暂未接入。</template></p>
     <el-button v-if="loading" @click="stop">停止多来源查询</el-button><el-button @click="start">重新查询全部来源</el-button>
     <HistoryV2TimeNavigator :full-start="target.from" :full-end="target.before" :viewport="null" :events="markers" :selected-time="focusedTime" markers-only @select-event="selectEvent"/>
-    <GroundNativeMrHistory ref="mrLane" v-if="mrEligible && !copied" :target="target" :focused="focused" @markers="mrMarkers=$event" />
+    <GroundNativeMrHistory ref="mrLane" v-if="(mrEligible || acEligible) && !copied" :ac="acEligible" :target="target" :focused="focused" @markers="mrMarkers=$event" />
     <section v-for="kind in kinds" :key="kind" class="lane">
       <h4>{{labels[kind]}}</h4>
       <p v-if="lanes[kind].loading">正在读取</p>

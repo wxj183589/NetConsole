@@ -814,6 +814,17 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
         assert index.status_code==200 and str(index.json()["items"][0]["task_id"])==task_id
         replay=client.get(f"/api/v2/integer/collection-history/{task_id}/raw",params={"site_id":"8","requested_launch_id":launch},headers=headers)
         assert replay.status_code==200 and replay.content==_RESPONSE.encode()
+        observed=int(index.json()["items"][0]["observed_at_ns"])
+        selected={**params,"role":scope["role"],"from_ns":str(observed-1),"before_ns":str(observed+1)}
+        history=client.get("/api/v2/integer/history-index/ac-mesh",params=selected,headers=headers)
+        assert history.status_code==200,history.text
+        command,=history.json()["items"]
+        assert command["received_ns"]==str(observed) and command["source_id"]==local_source
+        assert command["observations"][0]["peer_name"]=="MR-02"
+        assert command["observations"][0]["reported_link_state"]
+        assert history.json()["operation"]=="AC_MESH_LINK"
+        assert not client.get("/api/v2/integer/history-index/mr-mesh",params=selected,headers=headers).json()["items"]
+
         assert len(host.calls)==1 and events==["1.raw","1.receipt","session-closed"]
         next_scope=owner.prepare(old_slot.target.ac_id,old_slot.target.address_id,"2"*32)
         assert next_scope==scope

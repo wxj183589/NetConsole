@@ -764,21 +764,22 @@ it('cancels a delayed combined history source without displaying its late result
   wrapper.unmount()
 })
 
-it('uses the actual MR node history lane with preserved reported state and exact selected role', async () => {
-  const mr={...device,kind:'mr'}
+it.each(['mr','ac'])('uses the actual %s node history lane with preserved reported state and exact selected role', async (kind) => {
+  const mr={...device,kind}
   mocks.index.mockResolvedValue({items:[],has_more:false,next_cursor:null})
   mocks.devices.mockResolvedValue({...wire,items:[mr],has_more:false,next_cursor:null})
   mocks.detail.mockResolvedValue({...wire,device:mr,addresses:{items:[{address_id:13,address:'10.0.0.3',role:'BACKUP'}],has_more:false,next_cursor:null}})
   mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
   mocks.enrolledSyslog.mockResolvedValue({items:[],has_more:false,next_cursor:null})
-  mocks.mr.mockResolvedValue({items:[{task_id:3,session_id:4,received_ns:'1797811200123456789',source_id:1,generation_id:2,observed_address:'10.0.0.3',observations:[{ordinal:1,peer_name:'peer',peer_mac:'mac',bssid:'bssid',interface:'WLAN-MeshLink1',reported_link_state:'Standby(a)',rssi:30,radio_mode:'a',reported_online_time:'00h 43m 07s'}]}],has_more:false,next_cursor:null})
+  mocks.mr.mockResolvedValue({items:[{task_id:3,session_id:4,received_ns:'1797811200123456789',source_id:1,generation_id:2,observed_address:'10.0.0.3',observations:[kind==='mr'?{ordinal:1,peer_name:'peer',peer_mac:'mac',bssid:'bssid',interface:'WLAN-MeshLink1',reported_link_state:'Standby(a)',rssi:30,radio_mode:'a',reported_online_time:'00h 43m 07s'}:{ordinal:1,peer_name:'peer',peer_mac:'mac',local_ap_name:'AP-7',local_mac:'local-mac',reported_link_state:'Standby(a)',rssi:30,rx_packets:12,tx_packets:20,device_clock:'12:00:00'}]}],has_more:false,next_cursor:null})
   const wrapper=open(); await flushPromises()
   wrapper.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','17'); await flushPromises()
   wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','13')
   wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]); await flushPromises()
   await wrapper.findAll('button').find(item=>item.text()==='多来源时间轴')!.trigger('click'); await flushPromises()
-  expect(mocks.mr).toHaveBeenCalledWith({...binding,deviceId:'17',addressId:'13',role:'BACKUP',from:'2026-12-21T00:00:00.000Z',before:'2026-12-22T00:00:00.000Z'},expect.objectContaining({signal:expect.anything()}))
+  expect(mocks.mr).toHaveBeenCalledWith({...binding,deviceId:'17',addressId:'13',role:'BACKUP',from:'2026-12-21T00:00:00.000Z',before:'2026-12-22T00:00:00.000Z'},expect.objectContaining({signal:expect.anything(),...(kind==='ac'?{operation:'AC_MESH_LINK'}:{})}))
   expect(wrapper.text()).toContain('Standby(a)')
+  if(kind==='ac')expect(wrapper.text()).toContain('AP-7')
   expect(wrapper.text()).toContain('不是连接/断开时间')
   expect(wrapper.text()).toContain('RSSI 30')
   wrapper.unmount()

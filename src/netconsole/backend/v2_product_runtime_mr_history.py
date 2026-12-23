@@ -10,24 +10,32 @@ from netconsole.application.rail_transit.v2_persistent_history_index import _req
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.core.v2_integer_identity import encode_id, require_id, SourceDeviceKey
 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence, read_collection_task
-from netconsole.repositories.v2_persistent_mr_mesh_link import read_native_mr_history_page, read_mr_mesh_observations, IntegerMrMeshTarget, read_exact_mr_mesh_task
+from netconsole.repositories.v2_persistent_mr_mesh_link import read_native_mesh_history_page, read_mr_mesh_observations, IntegerMrMeshTarget, read_exact_mr_mesh_task
+from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, read_exact_ac_mesh_task, read_ac_mesh_observations
+from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import _rows as ac_rows, _MAX_RAW as MAX_AC_MESH_RAW, C08_MESH_V9
+from types import SimpleNamespace
 from netconsole.services.online_mr.v2_native_mesh_projection import parse_native_mr_mesh_rows, MR_MESH_COMMAND, MAX_MR_MESH_RAW
 
 _PATH = "/api/v2/integer/history-index/mr-mesh"
+_AC_PATH = "/api/v2/integer/history-index/ac-mesh"
 _NO_STORE = {"Cache-Control":"no-store"}
 
 
 def _verified_command(site, root, item):
+    ac = item.operation == "AC_MESH_LINK"
+    if item.operation not in {"MR_MESH_LINK","AC_MESH_LINK"}:
+        raise ValueError("invalid Mesh-Link operation")
+    domain_name = "ac_mesh_link" if ac else "mr_mesh_link"
     task = read_collection_task(site, item.task_id)
     if task is None or (task.session_id,task.operation,task.state,task.outcome,task.fact_count,task.completed_at_ns) != (
-        item.session_id,"MR_MESH_LINK","COMPLETED","OBSERVED",item.fact_count,item.observed_at_ns):
+        item.session_id,item.operation,"COMPLETED","OBSERVED",item.fact_count,item.observed_at_ns):
         raise ValueError("MR terminal Tasks mismatch")
-    match = re.fullmatch(r"mr_mesh_link/session-([1-9][0-9]*)/([1-9][0-9]*)\.raw",item.raw_locator or "")
+    match = re.fullmatch(rf"{domain_name}/session-([1-9][0-9]*)/([1-9][0-9]*)\.raw",item.raw_locator or "")
     if match is None or int(match[1]) != item.session_id:
         raise ValueError("invalid native MR raw locator")
     sequence = require_id(int(match[2]))
     with ExitStack() as held:
-        domain = site.directory/"raw"/"mr_mesh_link"
+        domain = site.directory/"raw"/domain_name
         folder = domain/f"session-{item.session_id}"
         _pin_raw_object(root,domain,held,directory=True)
         _pin_raw_object(root,folder,held,directory=True)
@@ -35,7 +43,7 @@ def _verified_command(site, root, item):
         receipt, receipt_id = _pin_raw_object(root,folder/f"{sequence}.receipt",held)
         if (raw_id,receipt_id)!=(item.raw_file_id,item.receipt_file_id):
             raise PermissionError("MR original Raw identities changed")
-        payload=root.api.read_snapshot(raw,root.api.snapshot_length(raw,MAX_MR_MESH_RAW))
+        payload=root.api.read_snapshot(raw,root.api.snapshot_length(raw,MAX_AC_MESH_RAW if ac else MAX_MR_MESH_RAW))
         body=root.api.read_snapshot(receipt,root.api.snapshot_length(receipt,4096))
         indexed, checked_payload, checked_receipt=read_collection_raw_evidence(site,item.task_id)
         if indexed!=item or payload!=checked_payload or body!=checked_receipt:
@@ -45,42 +53,58 @@ def _verified_command(site, root, item):
         if type(target) is not dict or type(target.get("source")) is not dict:
             raise ValueError("MR original receipt target malformed")
         source=target["source"]
-        expected={"kind":"mr-mesh-link-command","schema":1,"target": {
-            "site_id":item.site_id,"device_id":item.device_id,"address_id":item.address_id,"role":item.role,
+        target_field = "ac_id" if ac else "device_id"
+        expected={"kind":"ac-mesh-link-v9" if ac else "mr-mesh-link-command","schema":1,"target": {
+            "site_id":item.site_id,target_field:item.device_id,"address_id":item.address_id,"role":item.role,
             "source":{"source_id":item.source_id,"generation_id":item.generation_id,
                       "local_device_id":require_id(source.get("local_device_id"))}},
             "address":fields.get("address"),"task_id":item.task_id,"session_id":item.session_id,
-            "sequence":sequence,"command":MR_MESH_COMMAND,"received_ns":item.observed_at_ns,
+            "sequence":sequence,"command":C08_MESH_V9 if ac else MR_MESH_COMMAND,"received_ns":item.observed_at_ns,
             "size":len(payload),"raw_sha256":sha256(payload).hexdigest()}
         from ipaddress import ip_address
         if str(ip_address(expected["address"]))!=expected["address"] or body!=json.dumps(expected,sort_keys=True,separators=(",",":")).encode("ascii") or sha256(body).hexdigest()!=item.raw_receipt_sha256:
             raise ValueError("MR original receipt scope differs")
+        target_cls = IntegerAcMeshTarget if ac else IntegerMrMeshTarget
+        target_identity = target_cls(item.site_id, SourceDeviceKey(item.source_id,item.generation_id,source["local_device_id"]),
+                                     item.device_id,item.address_id,item.role)
         with site.transaction_guard():
-            _current_address, exact = read_exact_mr_mesh_task(site, IntegerMrMeshTarget(
-                item.site_id, SourceDeviceKey(item.source_id,item.generation_id,source["local_device_id"]),
-                item.device_id,item.address_id,item.role),item.task_id,item.session_id)
+            _current_address, exact = (read_exact_ac_mesh_task if ac else read_exact_mr_mesh_task)(
+                site,target_identity,item.task_id,item.session_id)
             if exact != task:
-                raise ValueError("MR exact admission changed")
-        rows=tuple((item.session_id,sequence,ordinal,item.device_id,item.address_id,item.source_id,item.generation_id,
-                    item.observed_at_ns,*record,item.raw_receipt_sha256)
-                   for ordinal,record in enumerate(parse_native_mr_mesh_rows(payload),1))
+                raise ValueError("Mesh-Link exact admission changed")
+        if ac:
+            projection = SimpleNamespace(slot=SimpleNamespace(session_id=item.session_id,sequence=sequence,target=target_identity),
+                                         receipt_sha256=item.raw_receipt_sha256)
+            rows=ac_rows(projection,payload,item.observed_at_ns)
+        else:
+            rows=tuple((item.session_id,sequence,ordinal,item.device_id,item.address_id,item.source_id,item.generation_id,
+                        item.observed_at_ns,*record,item.raw_receipt_sha256)
+                       for ordinal,record in enumerate(parse_native_mr_mesh_rows(payload),1))
         if len(rows)!=item.fact_count or not 1<=len(rows)<=256:
-            raise ValueError("MR original observation count differs")
+            raise ValueError("Mesh-Link original observation count differs")
         with site.transaction_guard():
-            read_mr_mesh_observations(site,rows)
+            (read_ac_mesh_observations if ac else read_mr_mesh_observations)(site,rows)
+        observations=([{"ordinal":row[2],"device_clock":row[8],"local_ap_name":row[9],"peer_name":row[10],
+                         "peer_mac":row[11],"local_mac":row[12],"reported_link_state":row[13],
+                         "rssi":row[14],"rx_packets":encode_id(row[15]) if row[15] else 0,
+                         "tx_packets":encode_id(row[16]) if row[16] else 0} for row in rows] if ac else
+                      [{"ordinal":row[2],"peer_name":row[8],"peer_mac":row[9],"bssid":row[10],
+                        "interface":row[11],"reported_link_state":row[12],"rssi":row[13],
+                        "radio_mode":row[14],"reported_online_time":row[15]} for row in rows])
         return {"task_id":encode_id(item.task_id),"session_id":encode_id(item.session_id),
                 "received_ns":str(item.observed_at_ns),"source_id":encode_id(item.source_id),
                 "generation_id":encode_id(item.generation_id),"observed_address":expected["address"],
-                "observations":[{"ordinal":row[2],"peer_name":row[8],"peer_mac":row[9],
-                    "bssid":row[10],"interface":row[11],"reported_link_state":row[12],"rssi":row[13],
-                    "radio_mode":row[14],"reported_online_time":row[15]} for row in rows]}
+                "observations":observations}
+
 
 
 def install_runtime_mr_history(app, runtime, *, lease_active):
     @app.get(_PATH)
+    @app.get(_AC_PATH)
     def history(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,address_id:str,
                 role:str,from_ns:str,before_ns:str,after_ns:str|None=None,after_task_id:str|None=None,
                 limit:int=Query(4,ge=1,le=8)):
+        operation = "AC_MESH_LINK" if request.url.path == _AC_PATH else "MR_MESH_LINK"
         response.headers.update(_NO_STORE)
         if getattr(request.state,"desktop_session_authenticated",False) is not True:
             raise HTTPException(401,"desktop session required",headers=_NO_STORE)
@@ -105,7 +129,7 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
         try:
             with runtime.hold_site() as (site,root,_held), runtime.hold_local_source(site) as identity:
                 _require_enrolled_history_target(site,device,address,role)
-                page,more=read_native_mr_history_page(site,device_id=device,address_id=address,role=role,
+                page,more=read_native_mesh_history_page(site,operation=operation,device_id=device,address_id=address,role=role,
                     source_id=identity.source_id,generation_id=identity.generation_id,start=start,before=end,after=after,limit=limit)
                 items=[_verified_command(site,root,item) for item in page]
         except PermissionError:
@@ -116,5 +140,5 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
             raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
         return {"site_id":encode_id(runtime.enrollment.site_id),"launch_id":runtime.launch_id,"device_id":encode_id(device),
                 "address_id":encode_id(address),"role":role,"from_ns":from_ns,"before_ns":before_ns,
-                "evidence":"NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED","items":items,"has_more":more,
+                "operation":operation,"evidence":"NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED","items":items,"has_more":more,
                 "next_cursor":None if not more else {"received_ns":items[-1]["received_ns"],"task_id":items[-1]["task_id"]}}

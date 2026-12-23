@@ -135,14 +135,14 @@ def read_mr_mesh_observations(site, expected):
     return rows
 
 
-def read_native_mr_history_page(site, *, device_id, address_id, role, source_id, generation_id,
+def read_native_mesh_history_page(site, *, operation, device_id, address_id, role, source_id, generation_id,
                                 start, before, after=None, limit=8):
     """Bounded terminal native command index, ordered by actual Raw receipt."""
     from netconsole.repositories.v2_persistent_collection_tasks import CollectionHistoryItem, _verify_collection_schema
-    if not site.active() or not 1 <= limit <= 8 or not 0 < start < before:
-        raise ValueError("invalid MR history range")
-    scope = (site.site_id, device_id, address_id, role, source_id, generation_id, start, before)
-    where = ("site_id=? AND operation='MR_MESH_LINK' AND device_id=? AND address_id=? AND role=? "
+    if operation not in {"MR_MESH_LINK","AC_MESH_LINK"} or not site.active() or not 1 <= limit <= 8 or not 0 < start < before:
+        raise ValueError("invalid native Mesh-Link history range")
+    scope = (site.site_id, operation, device_id, address_id, role, source_id, generation_id, start, before)
+    where = ("site_id=? AND operation=? AND device_id=? AND address_id=? AND role=? "
              "AND source_id=? AND generation_id=? AND observed_at_ns>=? AND observed_at_ns<? "
              "AND outcome='OBSERVED'")
     with site.transaction_guard(), closing(site._open("history")) as db:
@@ -156,7 +156,7 @@ def read_native_mr_history_page(site, *, device_id, address_id, role, source_id,
         if after is not None:
             if db.execute("SELECT task_id FROM collection_history_index WHERE " + where +
                           " AND (observed_at_ns,task_id)=(?,?) LIMIT 2", (*scope,*after)).fetchall() != [(after[1],)]:
-                raise ValueError("MR history cursor outside selected range")
+                raise ValueError("Mesh-Link history cursor outside selected range")
             where += " AND (observed_at_ns,task_id)>(?,?)"
             scope += after
         rows = db.execute(
@@ -165,5 +165,5 @@ def read_native_mr_history_page(site, *, device_id, address_id, role, source_id,
             "FROM collection_history_index WHERE " + where + " ORDER BY observed_at_ns,task_id LIMIT ?", (*scope,limit+1),
         ).fetchall()
     if not site.active():
-        raise PermissionError("MR history lease ended")
+        raise PermissionError("Mesh-Link history lease ended")
     return tuple(CollectionHistoryItem(*row) for row in rows[:limit]), len(rows)>limit
