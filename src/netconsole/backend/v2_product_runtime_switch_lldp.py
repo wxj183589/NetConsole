@@ -1,7 +1,8 @@
 """Ordinary switch LLDP requests reuse the existing native Raw-first owner."""
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
 from dataclasses import dataclass
 from sqlite3 import DatabaseError
+from threading import Lock
 
 from netconsole.application.rail_transit.v2_persistent_switch_lldp import ApprovedSwitchLldpSlot
 from netconsole.application.rail_transit.v2_integer_trackside_switch import IntegerTracksideSwitchRequest, _read_current_switch_address
@@ -12,7 +13,7 @@ from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task,
 )
-from netconsole.repositories.v2_persistent_switch_lldp import _qualify, read_switch_lldp_current
+from netconsole.repositories.v2_persistent_switch_lldp import _qualify, read_switch_lldp_current, _lldp_transaction_guard
 from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target, preview_runtime_target
 
 
@@ -34,6 +35,8 @@ class RuntimeSwitchLldpOwner(ProductSwitchLldpOwner):
     def __init__(self, runtime, binding, *, budget, sample):
         self._runtime_admission, self._runtime_binding = runtime, binding
         self._cancelled_unstarted = False
+        self._runtime_capture_lock = Lock()
+        self._parked_guard = None
         super().__init__(runtime._selection, runtime._receipt, runtime.launch_id,
                          credential_provider=PendingSwitchLldpCredential(runtime.launch_id, binding.slot),
                          budget=budget, sample=sample)
@@ -69,7 +72,7 @@ class RuntimeSwitchLldpOwner(ProductSwitchLldpOwner):
         request = grant.slot.request
         if grant != self._runtime_binding:
             raise PermissionError("runtime LLDP binding changed")
-        with closing(site._open("static")) as db:
+        with site.transaction_guard(), closing(site._open("static")) as db:
             if _read_current_switch_address(db, request) != (grant.slot.approved_address,):
                 raise PermissionError("runtime LLDP selected target changed")
         current = read_collection_task(site, grant.admission.task_id)
@@ -83,22 +86,67 @@ class RuntimeSwitchLldpOwner(ProductSwitchLldpOwner):
         if grant != self._runtime_binding or evidence is not None:
             raise PermissionError("runtime LLDP durable dispatch changed")
 
+    def run(self, *, dispatch_id=None):
+        # Keep the same native physical guard from preflight until actual
+        # SSH close, Raw, Current and terminal History are all known. A
+        # failed close cannot hand this site's ownership to stopped copy.
+        if not self._runtime_capture_lock.acquire(blocking=False):
+            raise RuntimeError("runtime LLDP capture already active")
+        held = ExitStack()
+        try:
+            if self._parked_guard is not None:
+                raise RuntimeError("runtime LLDP native drain unconfirmed")
+            held.enter_context(self._runtime_admission.hold_site())
+            try:
+                return super().run(dispatch_id=dispatch_id)
+            finally:
+                if self._close_unconfirmed:
+                    self._parked_guard = held
+                    held = None
+        finally:
+            try:
+                if held is not None:
+                    held.close()
+            finally:
+                self._runtime_capture_lock.release()
+
+    @property
+    def shutdown_drained(self):
+        return self._parked_guard is None and super().shutdown_drained
+
+    def _cancel_unstarted_locked(self):
+        if not self._used and not self._cancelled_unstarted:
+            try:
+                with self._runtime_admission.hold_site() as (site, _, __):
+                    item = self._runtime_binding.admission
+                    status = read_collection_task(site, item.task_id)
+                    if status is not None and status.state == "ADMITTED":
+                        finish_collection_task(site, item, outcome="CANCELLED", error_code="owner_stopped_before_dispatch")
+                        self._cancelled_unstarted = True
+            except (OSError, RuntimeError, ValueError, DatabaseError):
+                self._close_unconfirmed = True
+                raise
+
     def request_shutdown(self):
         super().request_shutdown()
         if not self._lock.acquire(blocking=False):
             return
         try:
-            if not self._used and not self._cancelled_unstarted:
-                try:
-                    with self._runtime_admission.hold_site() as (site, _, __):
-                        item = self._runtime_binding.admission
-                        status = read_collection_task(site, item.task_id)
-                        if status is not None and status.state == "ADMITTED":
-                            finish_collection_task(site, item, outcome="CANCELLED", error_code="owner_stopped_before_dispatch")
-                            self._cancelled_unstarted = True
-                except (OSError, RuntimeError, ValueError, DatabaseError):
-                    self._close_unconfirmed = True
-                    raise
+            self._cancel_unstarted_locked()
+        finally:
+            self._lock.release()
+
+    def cancel_unstarted_after_rejection(self):
+        # A duplicate HTTP for an already running private ticket must NOT
+        # stop the actual first owner, even if its scheduler submit rejected.
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if self._used or self._parked_guard is not None:
+                return False
+            super().request_shutdown()
+            self._cancel_unstarted_locked()
+            return self._cancelled_unstarted
         finally:
             self._lock.release()
 
@@ -129,7 +177,7 @@ class RuntimeSwitchLldpOwner(ProductSwitchLldpOwner):
 
 
 def qualify_runtime_switch_lldp(site):
-    with closing(site._open("dynamic")) as db:
+    with _lldp_transaction_guard(site), closing(site._open("dynamic")) as db:
         _qualify(db, site.site_id)
 
 
@@ -175,6 +223,11 @@ class ProductRuntimeSwitchLldpCoordinator(ProductRuntimeFiniteCoordinator):
             with runtime.hold_site() as (site, _, __):
                 finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
             raise
+
+    def cancel_rejected(self, device_id, address_id, dispatch_id):
+        with self._lock:
+            selected = self._get(dispatch_id, device_id, address_id).owner
+        return selected.cancel_unstarted_after_rejection()
 
     def read_current(self, *, device_id, address_id, limit, cursor):
         with self._lock:

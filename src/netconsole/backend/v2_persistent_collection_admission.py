@@ -86,9 +86,16 @@ def catalog_collection_job_id(operation: str, site_id: int, device_id: int) -> s
     return f"{operation}:{site_id}:{device_id}"
 
 
+class CatalogCollectionNotStarted(HTTPException):
+    """Exact finite ticket never reached its native owner."""
+    def __init__(self, detail: str, *, admission: str | None = None):
+        self.admission = admission
+        super().__init__(503, detail, headers=_NO_STORE)
+
+
 def run_catalog_collection(
     scheduler: CollectionScheduler, *, operation: str, site_id: int, device_id: int,
-    lease_active: Callable[[], bool], run: Callable[[], dict],
+    lease_active: Callable[[], bool], run: Callable[[], dict], runtime_shared_owner: bool = False,
 ) -> dict:
     """Dispatch only after route and Host scope validation; join started work.
 
@@ -102,25 +109,27 @@ def run_catalog_collection(
 
     def dispatch(stop: Event) -> dict:
         if stop.is_set() or monotonic() >= deadline or not lease_active():
-            raise HTTPException(503, "collection admission expired or stopped before start", headers=_NO_STORE)
+            raise CatalogCollectionNotStarted("collection admission expired or stopped before start")
         return run()
 
     admission, future = scheduler.submit(
         job_id, f"{site_id}:{device_id}", dispatch, estimated_raw_bytes=_RAW_LIMIT,
-        exclusive=operation != "QUICK_PING",
+        exclusive=operation != "QUICK_PING" and not (runtime_shared_owner and operation == "SWITCH_LLDP"),
     )
     if admission != ScheduleAdmission.ACCEPTED or future is None:
-        raise HTTPException(503, f"collection admission unavailable: {admission}", headers=_NO_STORE)
+        raise CatalogCollectionNotStarted(f"collection admission unavailable: {admission}", admission=admission)
     try:
         try:
             return future.result(timeout=max(0.0, deadline - monotonic()))
         except TimeoutError:
             if scheduler.cancel_pending(job_id, future):
-                raise HTTPException(503, "collection queue start deadline exceeded", headers=_NO_STORE) from None
+                raise CatalogCollectionNotStarted("collection queue start deadline exceeded") from None
             # It has started or already reached terminal state. A caller
             # deadline cannot be used as proof of a drained owner or lost Raw.
             return future.result()
     except CollectionPrelaunchResourceBlocked as blocked:
-        raise HTTPException(503, f"collection not started: {blocked.admission} ({','.join(blocked.reasons)})", headers=_NO_STORE) from None
+        raise CatalogCollectionNotStarted(f"collection not started: {blocked.admission} ({','.join(blocked.reasons)})") from None
     except CancelledError:
-        raise HTTPException(503, "collection admission stopped before start", headers=_NO_STORE) from None
+        if not future.cancelled():
+            raise
+        raise CatalogCollectionNotStarted("collection admission stopped before start") from None

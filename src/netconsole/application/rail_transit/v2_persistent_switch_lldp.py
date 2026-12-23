@@ -102,7 +102,7 @@ def _held_switch_capture_scope(approval: ApprovedSwitchLldpSlot):
         pin_persistent_windows_root(enrollment.root) as root,
         ExitStack() as held,
     ):
-        with closing(site._open("static")) as static:
+        with site.transaction_guard(), closing(site._open("static")) as static:
             binding = _read_current_switch_address(static, approval.request)
         if binding != (approval.approved_address,) or (
             root.volume_id, root.file_id
@@ -129,9 +129,10 @@ def _pin_switch_dynamic(root, site, approval, held):
     root.acl.check(handle, protected=False)
     if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != approval.dynamic_file_id:
         raise ValueError("Switch LLDP native Dynamic differs from approval")
-    _no_live_journals(dynamic)
-    length = root.api.snapshot_length(handle, 1 << 50)
-    _rollback_header(next(root.api.snapshot_chunks(handle, length), b""))
+    with site.transaction_guard():
+        _no_live_journals(dynamic)
+        length = root.api.snapshot_length(handle, 1 << 50)
+        _rollback_header(next(root.api.snapshot_chunks(handle, length), b""))
 
 
 def capture_native_switch_lldp(
@@ -209,7 +210,7 @@ def publish_native_switch_lldp(approval: ApprovedSwitchLldpProjection) -> int:
         pin_persistent_windows_root(enrollment.root) as root,
         ExitStack() as held,
     ):
-        with closing(site._open("static")) as static:
+        with site.transaction_guard(), closing(site._open("static")) as static:
             binding = _read_current_switch_address(static, request)
         if binding != (approval.approved_address,) or (
             root.volume_id, root.file_id

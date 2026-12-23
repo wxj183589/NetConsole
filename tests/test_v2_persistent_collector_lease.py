@@ -1631,6 +1631,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
     spawned = []
     block_capture,child_entered,child_stopped,unconfirmed_exit=Event(),Event(),Event(),Event()
     parallel_entered = Event()
+    overlap_qp, overlap_entered, overlap_release = Event(), Event(), Event()
     from threading import Lock
     active_targets, target_lock = set(), Lock()
 
@@ -1641,6 +1642,9 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         def records(self):
             for i in range(3):
                 yield (json.dumps({"resp": {"host": self.target, "seq": i, "size": 72, "rtt": .1}}) + "\n").encode(), _RAW_TIME, 100
+                if overlap_qp.is_set() and i == 0:
+                    overlap_entered.set()
+                    assert overlap_release.wait(4)
                 if block_capture.is_set():
                     child_entered.set()
                     with target_lock:
@@ -2030,13 +2034,105 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             assert db.execute("SELECT task_id,state FROM tasks ORDER BY task_id").fetchall()==[
                 *[(i,"COMPLETED") for i in range(1,6)],(6,"DISPATCH_CLAIMED"),(7,"DISPATCH_CLAIMED"),(8,"COMPLETED"),(9,"COMPLETED"),(10,"COMPLETED"),(11,"DISPATCH_CLAIMED"),(12,"DISPATCH_CLAIMED")]
         assert len(spawned)==12 and spawned.count("127.0.0.2")==3
+        # Different ordinary finite owners share the actual enrolled
+        # two-slot scheduler, one native physical site guard and short DB
+        # gate. Device identity still excludes same-device Quick Ping.
+        from io import StringIO
+        from netconsole.application.rail_transit import v2_persistent_switch_lldp as lldp_raw
+        from netconsole.backend import v2_product_switch_lldp_approval as lldp_owner
+        from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
+        from netconsole.backend.v2_product_runtime_mesh import runtime_finite_private_command
+        from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+        from test_v2_persistent_switch_lldp import _HEADER, _ROW, _END
+        for module in (lldp_raw, lldp_owner):
+            monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+        monkeypatch.setattr(runtime,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+        monkeypatch.setattr(lldp_raw,"runtime_mode",lambda:desktop.RuntimeMode.DESKTOP)
+        raw_writer=lldp_raw._publish_approved_empty_pair
+        monkeypatch.setattr(lldp_raw,"_publish_approved_empty_pair",
+            lambda *a,**kw: raw_writer(*a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
+        lldp_entered=Event()
+        payload=_HEADER+_ROW+_END
+        class LldpHost:
+            host="127.0.0.2"
+            def send_command_timing(self,command,**kwargs):
+                assert guard in exclusive and "lldp" in command.lower()
+                lldp_entered.set()
+                assert overlap_release.wait(4)
+                return payload.decode()
+        @contextmanager
+        def host_session(slot,*,credential_provider,**kwargs):
+            assert credential_provider(slot).slot == slot
+            yield LldpHost()
+        monkeypatch.setattr(lldp_owner,"open_native_switch_ssh_session",host_session)
+        budget=ResourceBudget()
+        lldp=ProductRuntimeSwitchLldpCoordinator(reopened,"SWITCH_LLDP",budget=budget,
+            sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+        channel=StringIO(); private_id="f"*32
+        def private(message):
+            assert runtime_finite_private_command(message,coordinators={"SWITCH_LLDP":lldp},
+                site_id=enrollment.site_id,launch_id=reopened.launch_id,running=lambda:True,output=channel)
+            return json.loads(channel.getvalue().splitlines()[-1])
+        selection=private({"command":"prepare-runtime-collection","operation":"switch-lldp","request_id":private_id,
+            "site_id":str(enrollment.site_id),"launch_id":reopened.launch_id,"device_id":"33","address_id":"23"})
+        assert selection["status"]=="prepared"
+        assert private({"command":"provide-switch-lldp-credential","request_id":private_id,"scope":selection["scope"],
+            "port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+        assert "synthetic" not in channel.getvalue()
+        with catalog.open_v2_persistent_catalog(enrollment,session_token=token,launch_id=reopened.launch_id,
+                runtime_admission=reopened,live_static_enrollment=reopened.live_static_enrollment,
+                runtime_finite_owners={"SWITCH_LLDP":lldp}) as app, TestClient(app) as client:
+            lldp_path="/api/v2/integer/catalog/switch-lldp"
+            lldp_query={"site_id":params["site_id"],"requested_launch_id":reopened.launch_id,
+                "device_id":"33","address_id":"23"}
+            qp_query={**params,"launch_id":reopened.launch_id}
+            lldp_headers={**headers,"x-netconsole-switch-request":private_id}
+            lldp_http=[]; qp_http=[]
+            lldp_thread=Thread(target=lambda:lldp_http.append(client.post(lldp_path+"/collect",params=lldp_query,headers=lldp_headers)))
+            qp_thread=Thread(target=lambda:qp_http.append(client.post(base+"/start",params=qp_query,headers=headers,json=chosen)))
+            overlap_qp.set(); lldp_thread.start()
+            try:
+                assert lldp_entered.wait(3)
+                # Another HTTP with this exact private token is rejected,
+                # but must not cancel its already-running first owner.
+                duplicate=client.post(lldp_path+"/collect",params=lldp_query,headers=lldp_headers)
+                assert duplicate.status_code==503 and "ALREADY_ACTIVE" in duplicate.text
+                same=client.post(base+"/start",params=qp_query,headers=headers,json=other)
+                assert same.status_code==503 and "ALREADY_ACTIVE" in same.text
+                qp_thread.start()
+                assert overlap_entered.wait(3) and exclusive=={guard}
+                assert not reopened.collector_guard_drained
+                with pytest.raises(PermissionError):
+                    with reopened.hold_site(exclusive=True):
+                        pass
+            finally:
+                overlap_release.set()
+                lldp_thread.join(4)
+                if qp_thread.ident is not None: qp_thread.join(4)
+                overlap_qp.clear()
+            assert not lldp_thread.is_alive() and not qp_thread.is_alive()
+            assert lldp_http[0].status_code==200,lldp_http[0].text
+            result=lldp_http[0].json()
+            assert result["status"]=="observed" and result["count"]==1
+            assert qp_http[0].status_code==200 and qp_http[0].json()["facts"]==3
+            proof=lldp.read_collection_evidence(int(result["task_id"]))
+            assert proof.payload==payload and proof.task.state=="COMPLETED"
+            assert client.get(lldp_path,params=lldp_query,headers=headers).json()["items"][0]["neighbor_sysname"]=="NEIGHBOR"
+            raw_query={"site_id":params["site_id"],"requested_launch_id":reopened.launch_id}
+            returned=client.get(f"/api/v2/integer/collection-history/{result['task_id']}/raw",params=raw_query,headers=headers)
+            assert returned.status_code==200 and returned.content==payload
+            # Resource-aware sibling run proves exact two independent owners
+            # can drain without releasing another owner's physical guard.
+            assert reopened.collector_guard_drained and not exclusive
+            stopped=client.post("/api/v2/integer/unattended/stop",params=qp_query,headers=headers)
+            assert stopped.status_code==200 and stopped.json()["state"]=="DRAINED"
     with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
         db.execute("INSERT INTO source_generations VALUES (?,2)", (local_source,))
     db.close()
     assert reopened.local_source_state() == "BLOCKED"
     with pytest.raises(PermissionError):
         reopened.allocate_target(11,22)
-    assert len(spawned) == (12 if mode == "fresh" else 3) and not exclusive
+    assert len(spawned) == (13 if mode == "fresh" else 3) and not exclusive
 
 
 def test_enrolled_quick_ping_completion_reopens_original_native_proof(facts_trial):
