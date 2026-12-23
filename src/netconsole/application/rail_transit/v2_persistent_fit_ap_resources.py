@@ -12,7 +12,7 @@ from typing import Protocol
 
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
-from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample, decide_pressure
+from netconsole.core.v2_collection_resources import ResourceBudget, decide_pressure
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.services.h3c_ac_collect_service import (
     FIT_AP_RESOURCE_COMMANDS, parse_ac_resource_outputs,
