@@ -5,6 +5,8 @@ import { expect,it,vi } from 'vitest'
 import GroundNativeMultiAddressHistory from './GroundNativeMultiAddressHistory.vue'
 import type { HistorySelection } from '../../api/v2IntegerHistoryIndex'
 const request=vi.hoisted(()=>vi.fn())
+const logs=vi.hoisted(()=>vi.fn())
+vi.mock('../../api/v2CopySyslogHistory',async original=>({...await original<typeof import('../../api/v2CopySyslogHistory')>(),getEnrolledSyslogHistory:logs}))
 vi.mock('../../api/v2IntegerHistoryIndex',async original=>({...await original<typeof import('../../api/v2IntegerHistoryIndex')>(),getIntegerHistoryIndex:request}))
 const button=defineComponent({props:{disabled:Boolean},emits:['click'],setup(props,{slots,emit}){return()=>h('button',{disabled:props.disabled,onClick:()=>emit('click')},slots.default?.())}})
 const binding={siteId:'19',launchId:'a'.repeat(32),kind:'HEARTBEAT' as const,deviceId:'17',from:'2026-12-21T00:00:00.000Z',before:'2026-12-22T00:00:00.000Z'}
@@ -42,5 +44,30 @@ it('retains all equal-time observations across bounded lane pages and does not a
   expect(wrapper.findAll('li')).toHaveLength(2)
   expect(wrapper.findAll('li').every(r=>r.text().includes('10.0.0.4'))).toBe(true)
   expect(next().attributes('disabled')).toBeDefined()
+  wrapper.unmount()
+})
+
+it('interleaves verified nanosecond Syslog with probe milliseconds and never labels logs with a historical address role',async()=>{
+  const base={session_id:6,run_id:null,sequence:0,task_id:8,capture_launch_id:binding.launchId,source_id:4,generation_id:5,device_id:17,address_id:13,role:'BACKUP'}
+  const stamp='2026-12-21T00:00:00.123Z'
+  request.mockResolvedValue({items:[{...base,received_utc:stamp,received_at:stamp}],has_more:false,next_cursor:null})
+  const ns=BigInt(Date.parse(stamp))*1_000_000n
+  const raw={device_id:17,address_id:13,session_id:9,raw_stream_id:3,run_id:1,segment_id:1,transport:'TCP',source_ip:'10.0.0.3',origin:'MACHINE_RETURN',mapping_state:'MAPPED',
+    source_port:514,parse_state:'PARSED',format:'RFC5424',priority:1,reported_time_text:'设备钟',device_time_with_offset:null,message:'实际切换'}
+  logs.mockResolvedValue({items:[{...raw,sequence:1,received_ns:String(ns-1n)},{...raw,sequence:2,received_ns:String(ns+1n)}],has_more:false,next_cursor:null})
+  const probe={...targets[0]!,kind:'QUICK_PING' as const},log={...targets[0]!,kind:'SYSLOG' as const}
+  const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets:[probe,log]},global:{stubs:{ElButton:button,HistoryV2TimeNavigator:true,V2SyslogRadioEventCell:true}}})
+  await flushPromises()
+  const rows=wrapper.findAll('li')
+  expect(rows.map(row=>row.text())).toEqual([expect.stringContaining('实际切换'),expect.stringContaining('快速 Ping'),expect.stringContaining('实际切换')])
+  expect(rows[0]!.text()).toContain('其他电脑回传')
+  expect(rows[0]!.text()).not.toContain('备用管理地址')
+  expect(rows[0]!.text()).toContain('.122999999')
+  expect(rows[2]!.text()).toContain('.123000001')
+  expect(logs).toHaveBeenCalledWith(expect.not.objectContaining({role:expect.anything()}),expect.objectContaining({limit:32}))
+  await rows[1]!.findAll('button')[0]!.trigger('click')
+  expect(wrapper.emitted('detail')?.[0]?.[1]).toMatchObject({kind:'QUICK_PING',addressId:'13',role:'BACKUP'})
+  await rows[1]!.findAll('button')[1]!.trigger('click')
+  expect(wrapper.emitted('nearby')?.[0]?.[1]).toMatchObject({kind:'QUICK_PING',addressId:'13',role:'BACKUP'})
   wrapper.unmount()
 })

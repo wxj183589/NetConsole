@@ -13,7 +13,7 @@ type Target = ProbeTarget | LogTarget
 type Row = {kind:'PROBE';target:ProbeTarget;item:HistoryIndexItem}|{kind:'LOG';target:LogTarget;item:MappedSyslogFact}
 type Lane = {target:Target; buffer:Row[]; after?:HistoryCursor|CopySyslogCursor; exhausted:boolean}
 const props = defineProps<{targets:Target[]}>()
-const emit = defineEmits<{detail:[row:HistoryIndexItem,selection:HistorySelection];clearDetail:[]}>()
+const emit = defineEmits<{detail:[row:HistoryIndexItem,selection:HistorySelection];nearby:[row:HistoryIndexItem,selection:HistorySelection];clearDetail:[]}>()
 const rows=ref<Row[]>([])
 let lanes:Lane[]=[]
 let controller:AbortController|undefined
@@ -96,11 +96,12 @@ function logTime(ns:string){
   const value=BigInt(ns)
   return time(new Date(Number(value/1_000_000n)).toISOString())+String(value%1_000_000n).padStart(6,'0')
 }
-function show(row:Row){
+function show(row:Row,nearby=false){
   if(row.kind!=='PROBE')return
   focused.value=rowKey(row)
   const {name:_name,address:_address,...selection}=row.target
-  emit('detail',row.item,selection)
+  if(nearby)emit('nearby',row.item,selection)
+  else emit('detail',row.item,selection)
 }
 </script>
 <template>
@@ -118,6 +119,7 @@ function show(row:Row){
         <template v-if="row.kind==='PROBE'">
           {{time(row.item.received_utc)}} · {{row.target.kind==='QUICK_PING'?'快速 Ping':'Heartbeat'}} · {{row.target.name}} · 当前目录 {{row.target.address}} · {{row.item.role==='PRIMARY'?'主管理地址':'备用管理地址'}} · 来源 {{row.item.source_id}} / 代次 {{row.item.generation_id}}
           <el-button link @click="show(row)">查看采样证据</el-button>
+          <el-button link @click="show(row,true)">附近5秒日志</el-button>
         </template>
         <template v-else>
           {{logTime(row.item.received_ns)}} · Syslog · {{row.target.name}} · 实际来源 {{row.item.source_ip}} · {{row.item.transport}} · {{row.item.origin==='MACHINE_RETURN'?'其他电脑回传':row.item.origin==='NATIVE_CAPTURE'?'本机采集':'来源性质未标记'}} · {{row.item.message??'未解析'}}

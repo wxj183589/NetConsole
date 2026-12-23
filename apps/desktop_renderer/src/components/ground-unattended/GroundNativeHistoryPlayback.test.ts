@@ -870,7 +870,7 @@ it('merges two independently queried addresses by actual received time and prese
   expect(mocks.index).toHaveBeenCalledTimes(2)
   const axis=wrapper.get('[aria-label="多地址接收时间轴"]')
   expect(axis.findAll('li').map(r=>r.text())).toEqual([expect.stringContaining('10.0.0.4'),expect.stringContaining('10.0.0.3')])
-  await axis.findAll('li')[1]!.get('button').trigger('click');await flushPromises()
+  await axis.findAll('li')[1]!.findAll('button')[0]!.trigger('click');await flushPromises()
   expect(mocks.facts).toHaveBeenCalledWith('19',binding.launchId,'6','8',expect.objectContaining({priorLaunchId:row.capture_launch_id}))
   siteContextState.value='switching';await flushPromises()
   expect(wrapper.find('[aria-label="多地址接收时间轴"]').exists()).toBe(false)

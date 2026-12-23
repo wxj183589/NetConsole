@@ -452,8 +452,8 @@ async function readNearbyLogPage(index: number, after?: CopySyslogCursor) {
   } catch { if (nearbyLogRequest === controller && current(requested, controller)) nearbyLogError.value = '附近 Syslog 日志没有独立读取批准或当前不可读；不能据此判断有无日志。' }
   finally { if (nearbyLogRequest === controller) nearbyLogLoading.value = false }
 }
-function showNearbyLogs(row: HistoryIndexItem) {
-  const requested = queryScope.value
+function showNearbyLogs(row: HistoryIndexItem, exactSelection?: HistorySelection) {
+  const requested = exactSelection ?? queryScope.value
   if (!requested || requested.kind === 'SYSLOG') return
   clearNearbyLogs()
   try {
@@ -654,7 +654,7 @@ async function copyCurrentPage() {
   finally { copying.value = false }
 }
 watch(kind, value => { if (value !== 'SYSLOG') unassociatedMode.value = false; else multiTargets.value=[] }, {flush:'sync'})
-watch(multiQueryTargets,()=>{multiQueryOpen.value=false;clearFacts()}, {flush:'sync'})
+watch(multiQueryTargets,()=>{multiQueryOpen.value=false;clearFacts();clearNearbyLogs()}, {flush:'sync'})
 watch(multiTargets,()=>{exportGeneration+=1;exportNotice.value=''}, {flush:'sync'})
 function toggleUnassociatedMode() {
   if (!pagedSyslog.value || !scope.value || kind.value !== 'SYSLOG') return
@@ -714,7 +714,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-button v-if="multiTargets.length" :disabled="!multiExportSelection || catalogLoading || exporting" :loading="exporting" @click="exportMultiHistory">导出所选多地址 Raw/Facts</el-button>
       <p v-if="multiTargets.length">先停止采集再导出。全部范围统一核验证据；不会将已显示页或部分成功记录冒充完整导出。无事实记录不代表丢包；工程归属不代表历史位置。</p>
     </section>
-    <GroundNativeMultiAddressHistory v-if="multiQueryOpen && multiQueryTargets.length" :targets="multiQueryTargets" @detail="readHistoryFact" @clear-detail="clearFacts" />
+    <GroundNativeMultiAddressHistory v-if="multiQueryOpen && multiQueryTargets.length" :targets="multiQueryTargets" @detail="readHistoryFact" @nearby="showNearbyLogs" @clear-detail="clearFacts();clearNearbyLogs()" />
     <GroundNativeCombinedHistory v-if="combined && combinedTarget && pagedSyslog" :target="combinedTarget" :copied="stoppedCopy" :mr-eligible="selectedDevice?.kind === 'mr'" :ac-eligible="selectedDevice?.kind === 'ac'" @detail="readHistoryFact" @clear-detail="clearFacts" />
     <GroundCopyUnassociatedSyslog v-if="unassociatedMode && pagedSyslog && scope" :scope="scope" :range="range" :enrolled="enrolledHistory" />
     <label v-if="exportSelection?.operation === 'SYSLOG'" class="playback-boundary">
