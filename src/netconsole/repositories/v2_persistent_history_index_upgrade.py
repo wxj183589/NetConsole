@@ -8,7 +8,7 @@ import sqlite3
 
 from netconsole.core.v2_history_index_scope import history_epoch_millis
 from netconsole.repositories.v2_integer_foundation import (
-    _AC_MESH_LINK_DDL, _MR_MESH_LINK_DDL, _HISTORY_RECEIVED_MS, _SCHEMA_VERSION, _COLLECTION_HISTORY_RAW_LOCATOR_DDL, _QUICK_PING_COMPLETION_EVIDENCE_DDL, _SYSLOG_HISTORY_RANGE_DDL, _SYSLOG_SITE_RANGE_DDL,
+    _AC_MESH_LINK_DDL, _MR_MESH_LINK_DDL, _CONFIG_SNAPSHOT_FACTS_DDL, _HISTORY_RECEIVED_MS, _SCHEMA_VERSION, _COLLECTION_HISTORY_RAW_LOCATOR_DDL, _QUICK_PING_COMPLETION_EVIDENCE_DDL, _SYSLOG_HISTORY_RANGE_DDL, _SYSLOG_SITE_RANGE_DDL,
     _verify_formal_heartbeat_schema, _verify_formal_quick_ping_schema, _verify_formal_syslog_schema, _verify_collection_schema,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
@@ -28,6 +28,7 @@ _ORDER = {
     "syslog_facts": "session_id,raw_stream_id,sequence",
     "fit_ap_resource_facts": "task_id,session_id,observation_id",
     "switch_port_facts": "task_id,session_id,fact_id",
+    "config_snapshot_facts": "task_id,config_type",
     "collection_history_index": "operation,device_id,address_id,observed_at_ns,task_id",
     "ac_mesh_link_observations": "session_id,sequence,ordinal",
     "mr_mesh_link_observations": "session_id,sequence,ordinal",
@@ -92,7 +93,8 @@ def _optional_mesh_schema(db):
     present = set()
     for table, ddl in (("ac_mesh_link_observations", _AC_MESH_LINK_DDL),
                        ("mr_mesh_link_observations", _MR_MESH_LINK_DDL),
-                       ("quick_ping_completion_evidence", _QUICK_PING_COMPLETION_EVIDENCE_DDL)):
+                       ("quick_ping_completion_evidence", _QUICK_PING_COMPLETION_EVIDENCE_DDL),
+                       ("config_snapshot_facts", _CONFIG_SNAPSHOT_FACTS_DDL)):
         row = db.execute("SELECT type,tbl_name,sql FROM sqlite_schema WHERE name=?", (table,)).fetchone()
         if row is not None:
             if row[:2] != ("table", table) or " ".join((row[2] or "").split()) != " ".join(ddl.split()):

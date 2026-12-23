@@ -365,7 +365,7 @@ def provision_finite_raw(root, site, held, *, operation_directory, session_id):
     from netconsole.core.v2_integer_identity import require_id
 
     if operation_directory not in {"mr_mesh_link", "ac_mesh_link", "switch_lldp", "switch_port_inventory",
-                                   "fit_ap_optical", "ac_fit_ap_resources"}:
+                                   "fit_ap_optical", "ac_fit_ap_resources", "config_snapshot"}:
         raise ValueError("unsupported finite Raw operation")
     require_id(session_id)
     raw = site.directory / "raw"

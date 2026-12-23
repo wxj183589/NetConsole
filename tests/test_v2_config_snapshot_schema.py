@@ -1,0 +1,73 @@
+from pathlib import Path
+from threading import Event
+import shutil
+import sqlite3
+
+import pytest
+
+from netconsole.repositories import v2_integer_foundation as f
+from netconsole.repositories.v2_config_snapshot_schema import upgrade_stopped_config_schema, require_config_snapshot_schema
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task, finish_collection_task
+
+
+@pytest.fixture
+def prior(tmp_path):
+    site = tmp_path / "1"
+    site.mkdir()
+    for domain, ddl in (("tasks", f._PRE_CONFIG_ADMISSION_DDL), ("history", f._PRE_CONFIG_HISTORY_DDL)):
+        with sqlite3.connect(site / (domain + ".sqlite3")) as db:
+            db.execute("CREATE TABLE site_meta(site_id INTEGER, domain TEXT, version INTEGER) STRICT")
+            db.execute("INSERT INTO site_meta VALUES(1,?,?)", (domain, f._SCHEMA_VERSION))
+            if domain == "tasks":
+                db.executescript("CREATE TABLE tasks(task_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(task_id > 0), parent_task_id INTEGER REFERENCES tasks(task_id),state TEXT NOT NULL) STRICT;" + f._COLLECTION_SESSIONS_DDL + ";")
+            db.execute(ddl)
+            if domain == "history":
+                db.execute(f._COLLECTION_HISTORY_LOOKUP_DDL)
+                db.execute(f._COLLECTION_HISTORY_RAW_LOCATOR_DDL)
+    view = _ReadOnlySite(site, 1, Event())
+    a = admit_collection_task(view, operation="HEARTBEAT", session_id=None, source_id=1, generation_id=1,
+                              device_id=1, address_id=1, role="PRIMARY", admitted_at_ns=20)
+    finish_collection_task(view, a, outcome="FAILED", error_code="synthetic", observed_at_ns=21)
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    for p in site.iterdir(): shutil.copyfile(p, backup / p.name)
+    return view, backup, a
+
+
+def test_stopped_upgrade_preserves_existing_rows_and_allows_actual_new_operation(prior):
+    view, backup, old = prior
+    with pytest.raises(ValueError, match="stopped schema upgrade"):
+        require_config_snapshot_schema(view)
+    upgrade_stopped_config_schema(view, backup_root=backup, recheck_stopped=lambda: True)
+    require_config_snapshot_schema(view)
+    for domain, table in (("tasks", "collection_admissions"), ("history", "collection_history_index")):
+        with sqlite3.connect(view.directory / (domain + ".sqlite3")) as db, sqlite3.connect(backup / (domain + ".sqlite3")) as olddb:
+            assert db.execute(f"SELECT * FROM {table}").fetchall() == olddb.execute(f"SELECT * FROM {table}").fetchall()
+    a = admit_collection_task(view, operation="CONFIG_SNAPSHOT", session_id=None, source_id=1, generation_id=1,
+                              device_id=1, address_id=1, role="PRIMARY", admitted_at_ns=30)
+    assert a.task_id > old.task_id and a.session_id > old.session_id
+    finish_collection_task(view,a,outcome="FAILED",error_code="synthetic",observed_at_ns=31)
+    with sqlite3.connect(view.directory / "history.sqlite3") as db:
+        assert db.execute("SELECT operation FROM collection_history_index ORDER BY task_id").fetchall() == [("HEARTBEAT",), ("CONFIG_SNAPSHOT",)]
+
+
+def test_stopped_upgrade_rolls_back_both_files_if_reservation_lost(prior):
+    view, backup, _ = prior
+    checks = iter((True, False))
+    with pytest.raises(PermissionError):
+        upgrade_stopped_config_schema(view, backup_root=backup, recheck_stopped=lambda: next(checks))
+    for path in view.directory.iterdir():
+        assert path.read_bytes() == (backup / path.name).read_bytes()
+
+
+def test_stopped_upgrade_refuses_unknown_index_and_preserves_prior_data(prior):
+    view, backup, _ = prior
+    path = view.directory / "history.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE INDEX foreign_extra ON collection_history_index(device_id)")
+    shutil.copyfile(path, backup / path.name)
+    with pytest.raises(ValueError, match="dependency"):
+        upgrade_stopped_config_schema(view, backup_root=backup, recheck_stopped=lambda: True)
+    for path in view.directory.iterdir():
+        assert path.read_bytes() == (backup / path.name).read_bytes()

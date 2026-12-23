@@ -128,6 +128,17 @@ def _mutate(path: Path, site_id: int, domain: str, statements: tuple[tuple[str, 
         db.execute("BEGIN IMMEDIATE")
         try:
             for name, ddl in statements:
+                # This historical development maintenance is not a CONFIG_SNAPSHOT
+                # upgrade or downgrade authority. An already-expanded exact
+                # contract must remain untouched.
+                newer = {
+                    "collection_admissions": foundation._COLLECTION_ADMISSION_DDL,
+                    "collection_history_index": foundation._COLLECTION_HISTORY_INDEX_DDL,
+                }.get(name)
+                existing = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (name,)).fetchone()
+                if newer and existing and _norm(existing[0]) == _norm(newer):
+                    _verify_table(db, name, newer)
+                    continue
                 if _upgrade_collection_table(db, name, ddl):
                     created.append(f"{name}:upgraded")
                 elif not _verify_table(db, name, ddl):
@@ -188,16 +199,17 @@ def migrate(root: Path, site_ids: tuple[int, ...], backup_root: Path) -> list[tu
         created.extend(_mutate(
             site / "tasks.sqlite3", site_id, "tasks",
             (("sessions", foundation._COLLECTION_SESSIONS_DDL),
-             ("collection_admissions", foundation._COLLECTION_ADMISSION_DDL),),
+             ("collection_admissions", foundation._PRE_CONFIG_ADMISSION_DDL),),
         ))
         created.extend(_mutate(
             site / "history.sqlite3", site_id, "history",
-            (("collection_history_index", foundation._COLLECTION_HISTORY_INDEX_DDL),
+            (("collection_history_index", foundation._PRE_CONFIG_HISTORY_DDL),
              ("fit_ap_resource_facts", foundation._FIT_AP_RESOURCE_FACTS_DDL),
              ("switch_port_facts", foundation._SWITCH_PORT_FACTS_DDL),
              ("ac_mesh_link_observations", foundation._AC_MESH_LINK_DDL),
              ("mr_mesh_link_observations", foundation._MR_MESH_LINK_DDL)),
-            (("collection_history_target_time", "collection_history_index", foundation._COLLECTION_HISTORY_LOOKUP_DDL),),
+            (("collection_history_target_time", "collection_history_index", foundation._COLLECTION_HISTORY_LOOKUP_DDL),
+             ("collection_history_raw_locator", "collection_history_index", foundation._COLLECTION_HISTORY_RAW_LOCATOR_DDL)),
         ))
         results.append((site_id, tuple(created)))
     return results

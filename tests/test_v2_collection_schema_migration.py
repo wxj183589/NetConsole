@@ -5,7 +5,7 @@ from scripts.maintenance.ensure_v2_collection_schema import _mutate
 
 
 def _legacy_collection_admissions() -> str:
-    ddl = foundation._COLLECTION_ADMISSION_DDL.replace(
+    ddl = foundation._PRE_CONFIG_ADMISSION_DDL.replace(
         "('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT','SYSLOG')",
         "('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT')",
     )
@@ -23,7 +23,7 @@ def _legacy_collection_admissions() -> str:
 
 
 def _nullable_legacy_collection_admissions() -> str:
-    return foundation._COLLECTION_ADMISSION_DDL.replace(
+    return foundation._PRE_CONFIG_ADMISSION_DDL.replace(
         "('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT','SYSLOG','AC_FIT_AP_RESOURCES','SWITCH_PORT_INVENTORY')",
         "('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT','SYSLOG')",
     )
@@ -55,7 +55,7 @@ def test_tasks_schema_upgrade_rebuilds_sessions_and_preserves_foreign_keys(tmp_p
     created = _mutate(
         path, 7, "tasks",
         (("sessions", foundation._COLLECTION_SESSIONS_DDL),
-         ("collection_admissions", foundation._COLLECTION_ADMISSION_DDL)),
+         ("collection_admissions", foundation._PRE_CONFIG_ADMISSION_DDL)),
     )
 
     with sqlite3.connect(path) as db:
@@ -84,7 +84,7 @@ def test_tasks_schema_upgrade_accepts_nullable_syslog_legacy_contract(tmp_path):
         )
 
     assert _mutate(
-        path, 7, "tasks", (("collection_admissions", foundation._COLLECTION_ADMISSION_DDL),),
+        path, 7, "tasks", (("collection_admissions", foundation._PRE_CONFIG_ADMISSION_DDL),),
     ) == ["collection_admissions:upgraded"]
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT operation,source_id FROM collection_admissions").fetchall() == [("SYSLOG", None)]

@@ -93,7 +93,7 @@ _FORMAL_QUICK_PING_SCHEMA = {
 
 # One shared admission/index for product collectors. Business operations bind
 # to the same Tasks and History rows; they do not get separate task engines.
-_COLLECTION_ADMISSION_DDL = """CREATE TABLE collection_admissions (
+_PRE_CONFIG_ADMISSION_DDL = """CREATE TABLE collection_admissions (
     task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id),
     session_id INTEGER NOT NULL UNIQUE REFERENCES sessions(session_id),
     operation TEXT NOT NULL CHECK(operation IN ('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT','SYSLOG','AC_FIT_AP_RESOURCES','SWITCH_PORT_INVENTORY')),
@@ -116,7 +116,7 @@ _COLLECTION_ADMISSION_DDL = """CREATE TABLE collection_admissions (
        OR (operation<>'SYSLOG' AND source_id IS NOT NULL AND generation_id IS NOT NULL AND device_id IS NOT NULL AND address_id IS NOT NULL AND role IS NOT NULL))
 ) STRICT"""
 
-_COLLECTION_HISTORY_INDEX_DDL = """CREATE TABLE collection_history_index (
+_PRE_CONFIG_HISTORY_DDL = """CREATE TABLE collection_history_index (
     task_id INTEGER PRIMARY KEY CHECK(task_id > 0),
     session_id INTEGER NOT NULL UNIQUE CHECK(session_id > 0),
     site_id INTEGER NOT NULL CHECK(site_id > 0),
@@ -136,6 +136,32 @@ _COLLECTION_HISTORY_INDEX_DDL = """CREATE TABLE collection_history_index (
     CHECK((operation='SYSLOG' AND source_id IS NULL AND generation_id IS NULL AND device_id IS NULL AND address_id IS NULL AND role IS NULL)
        OR (operation<>'SYSLOG' AND source_id IS NOT NULL AND generation_id IS NOT NULL AND device_id IS NOT NULL AND address_id IS NOT NULL AND role IS NOT NULL))
 ) STRICT"""
+# This is an explicit additive V2 schema evolution, not V1 compatibility.
+# Old exact V2 stores can keep serving their existing operations pending a
+# separately backed-up stopped maintenance upgrade.
+_COLLECTION_ADMISSION_DDL = _PRE_CONFIG_ADMISSION_DDL.replace(
+    "'SWITCH_PORT_INVENTORY'))", "'SWITCH_PORT_INVENTORY','CONFIG_SNAPSHOT'))",
+)
+_COLLECTION_HISTORY_INDEX_DDL = _PRE_CONFIG_HISTORY_DDL.replace(
+    "'SWITCH_PORT_INVENTORY'))", "'SWITCH_PORT_INVENTORY','CONFIG_SNAPSHOT'))",
+)
+_CONFIG_SNAPSHOT_FACTS_DDL = """CREATE TABLE config_snapshot_facts (
+    task_id INTEGER NOT NULL CHECK(task_id > 0),
+    session_id INTEGER NOT NULL CHECK(session_id > 0),
+    site_id INTEGER NOT NULL CHECK(site_id > 0),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    device_id INTEGER NOT NULL CHECK(device_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
+    observed_at_ns INTEGER NOT NULL CHECK(observed_at_ns > 0),
+    config_type TEXT NOT NULL CHECK(config_type IN ('running','saved')),
+    raw_sha256 TEXT NOT NULL CHECK(length(raw_sha256) = 64),
+    body_sha256 TEXT NOT NULL CHECK(length(body_sha256) = 64),
+    body_bytes INTEGER NOT NULL CHECK(body_bytes > 0),
+    body_lines INTEGER NOT NULL CHECK(body_lines > 0),
+    PRIMARY KEY(task_id,config_type)
+) STRICT, WITHOUT ROWID"""
 _COLLECTION_HISTORY_LOOKUP_DDL = (
     "CREATE INDEX collection_history_target_time ON collection_history_index("
     "operation,device_id,address_id,observed_at_ns,task_id)"
@@ -169,17 +195,24 @@ def _verify_exact_table(
         raise ValueError(f"{label} schema cannot contain triggers")
 
 
+def _collection_contract(connection, schema, table, previous, current):
+    row = connection.execute(
+        f"SELECT sql FROM {schema}.sqlite_schema WHERE type='table' AND name=?", (table,),
+    ).fetchone()
+    return previous if row and " ".join(row[0].split()) == " ".join(previous.split()) else current
+
+
 def _verify_collection_schema(connection: sqlite3.Connection, domain: str, *, schema: str = "main") -> None:
     if schema not in {"main", "history_db"}:
         raise ValueError("unsupported SQLite schema name")
     if domain == "tasks":
         _verify_exact_table(
-            connection, "collection_admissions", _COLLECTION_ADMISSION_DDL,
+            connection, "collection_admissions", _collection_contract(connection, schema, "collection_admissions", _PRE_CONFIG_ADMISSION_DDL, _COLLECTION_ADMISSION_DDL),
             "Tasks collection admission", schema=schema,
         )
     elif domain == "history":
         _verify_exact_table(
-            connection, "collection_history_index", _COLLECTION_HISTORY_INDEX_DDL,
+            connection, "collection_history_index", _collection_contract(connection, schema, "collection_history_index", _PRE_CONFIG_HISTORY_DDL, _COLLECTION_HISTORY_INDEX_DDL),
             "History collection index", schema=schema,
         )
         row = connection.execute(
@@ -573,7 +606,7 @@ _STORES = {
             PRIMARY KEY(session_id, receipt_sequence),
             UNIQUE(session_id, probe_sequence)
         ) STRICT;
-        """ + _COLLECTION_HISTORY_INDEX_DDL + ";" + _COLLECTION_HISTORY_LOOKUP_DDL + ";" + _COLLECTION_HISTORY_RAW_LOCATOR_DDL + """
+        """ + _COLLECTION_HISTORY_INDEX_DDL + ";" + _COLLECTION_HISTORY_LOOKUP_DDL + ";" + _COLLECTION_HISTORY_RAW_LOCATOR_DDL + ";" + _CONFIG_SNAPSHOT_FACTS_DDL + """
     """,
 }
 # Provisioned by the isolated TEST initializer only, never the persistent
@@ -634,6 +667,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "quick_ping_facts": "SELECT 1 FROM quick_ping_facts LIMIT 1",
         "heartbeat_facts": "SELECT 1 FROM heartbeat_facts LIMIT 1",
         "collection_history_index": "SELECT 1 FROM collection_history_index LIMIT 1",
+        "config_snapshot_facts": "SELECT 1 FROM config_snapshot_facts LIMIT 1",
         "syslog_facts": "SELECT 1 FROM syslog_facts LIMIT 1",
         "fit_ap_resource_facts": "SELECT 1 FROM fit_ap_resource_facts LIMIT 1",
         "switch_port_facts": "SELECT 1 FROM switch_port_facts LIMIT 1",
