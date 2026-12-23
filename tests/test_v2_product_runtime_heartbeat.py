@@ -1047,3 +1047,34 @@ def test_direct_heartbeat_queued_stop_does_not_publish_false_admission(monkeypat
     with sqlite3.connect(leaf/"tasks.sqlite3") as db:
         assert db.execute("SELECT count(*) FROM collection_admissions").fetchone()==(0,)
     assert owned.collector_guard_drained
+
+
+def test_runtime_heartbeat_high_water_streams_all_names_without_changing_recovery_authority(tmp_path):
+    import re
+    from netconsole.backend.v2_product_runtime_heartbeat import _scan_runtime_heartbeat_high_water
+    from netconsole.core.v2_integer_identity import require_id
+    raw=tmp_path/"raw";control=tmp_path/"control"
+    raw.mkdir();control.mkdir()
+    for name in ("run-1","run-9","run-304","run-000900","other-1000"):
+        (raw/name).mkdir()
+    for name in ("heartbeat-runtime-site-8-run-123-allocated.proof","heartbeat-runtime-site-8-run-400-allocated.proof",
+                 "heartbeat-runtime-site-8-run-999-slot-1.proof","heartbeat-runtime-site-9-run-999-allocated.proof",
+                 "heartbeat-runtime-site-8-run-0001000-allocated.proof"):
+        (control/name).touch()
+    raw_pattern=re.compile(r"run-([1-9][0-9]*)")
+    control_pattern=re.compile(r"heartbeat-runtime-site-8-run-([1-9][0-9]*)-allocated\.proof")
+    def previous(folder,pattern,high):
+        for entry in folder.iterdir():
+            match=pattern.fullmatch(entry.name)
+            if match:high=max(high,require_id(int(match[1])))
+        return high
+    for high in (1,500):
+        expected=previous(control,control_pattern,previous(raw,raw_pattern,high))
+        actual=_scan_runtime_heartbeat_high_water(control,control_pattern,_scan_runtime_heartbeat_high_water(raw,raw_pattern,high))
+        assert actual==expected==max(400,high)
+    # A matching corrupt/overflow marker is not silently skipped.
+    (control/"heartbeat-runtime-site-8-run-9223372036854775808-allocated.proof").touch()
+    with pytest.raises(ValueError):
+        previous(control,control_pattern,0)
+    with pytest.raises(ValueError):
+        _scan_runtime_heartbeat_high_water(control,control_pattern,0)
