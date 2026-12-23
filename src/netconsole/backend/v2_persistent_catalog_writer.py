@@ -12,6 +12,7 @@ import re
 from threading import RLock
 
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
+from netconsole.application.rail_transit.v2_static_catalog_upgrade import _static_snapshot
 from netconsole.core.v2_integer_identity import decode_id, require_id
 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite, _SCHEMA_VERSION
 from netconsole.repositories.v2_persistent_catalog import (
@@ -700,18 +701,6 @@ def _parse_grant(raw: bytes, receipt: ApprovedCatalogReceipt) -> dict[str, objec
     ):
         raise PermissionError("persistent Catalog writer grant changed during update")
     return value
-
-
-def _static_snapshot(site: PersistentIntegerSite) -> bytes:
-    with closing(site._open("static")) as db:
-        names = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-    return site.export_static_snapshot(
-        include_rail={"rail_segments", "fit_ap_segments"} <= names,
-        include_site_profile={"site_profile", "vehicles"} <= names,
-        include_collection_config="syslog_settings" in names,
-        include_device_metadata="device_metadata" in names,
-        include_organization_retirement="organization_retirements" in names,
-    )
 
 
 __all__ = ["PersistentCatalogWriteBlocked", "PersistentCatalogWriteOwner", "PersistentCatalogWriteSession"]

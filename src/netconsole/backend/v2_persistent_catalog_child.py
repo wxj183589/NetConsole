@@ -34,6 +34,7 @@ from netconsole.application.rail_transit.v2_static_catalog_publish import (
 from netconsole.application.rail_transit.v2_trackside_ap_export import publish_trackside_ap_workbook
 from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
 from netconsole.backend.v2_product_closed_site_copy import copy_closed_product_site, preview_stopped_product_copy
+from netconsole.backend.v2_product_site_create import hold_other_site_labels, import_new_product_site
 from netconsole.backend.v2_persistent_copy_catalog import serve_stopped_copy_from_parent
 from netconsole.backend.v2_product_copy_reader import copy_origin_binding, copy_reader_binding, hold_approved_product_copy_reader
 from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
@@ -194,7 +195,8 @@ class _SelectedStaticActions:
             else:
                 if previous is None or previous[0]!=message["preview_id"] or previous[2]!=self.runtime.static_receipt:
                     raise PermissionError("confirmed upgrade preview missing or stale")
-                apply_selected_upgrade(previous[1],operator=self.operator,runtime=self.runtime,capture=self.capture)
+                apply_selected_upgrade(previous[1],operator=self.operator,runtime=self.runtime,capture=self.capture,
+                    site_label_guard=lambda name:hold_other_site_labels(self.runtime,name))
                 result="imported"
                 # A site display-name upgrade used the same native writer
                 # and sibling proof as direct rename; notify only after commit.
@@ -241,7 +243,8 @@ class _SelectedStaticActions:
             if command == "import-selected-static":
                 if saved is None or message["preview_id"] != saved[0] or saved[2] != self.receipt:
                     raise PermissionError("Static import confirmation is missing or stale")
-                apply_selected_static(saved[1], operator=self.operator, primary=self.receipt, runtime=self.runtime)
+                apply_selected_static(saved[1], operator=self.operator, primary=self.receipt, runtime=self.runtime,
+                    import_product_site=import_new_product_site)
                 result = "imported"
             else:
                 path = _path(message["path"])
@@ -794,6 +797,7 @@ def _runtime_collection_transfer_command(message, *, runtime, destination, site_
                 or runtime.enrollment.site_id != site_id):
             raise PermissionError("runtime collection transfer scope declined")
         if export:
+            from netconsole.backend.v2_product_runtime_syslog_history import _runtime_run_evidence, read_enrolled_syslog_segment
             with runtime.hold_site(exclusive=True) as (site, root, held), runtime.hold_local_source(site) as identity:
                 candidate = PersistentIntegerSite(runtime.enrollment.root,site.site_id)
                 # The elected local machine source is protected independently
@@ -801,7 +805,8 @@ def _runtime_collection_transfer_command(message, *, runtime, destination, site_
                 @contextmanager
                 def capture(previous):
                     if operation=="SYSLOG":
-                        yield capture_machine_return_syslog(runtime,site,root,source_id=identity.source_id,generation_id=identity.generation_id,exported_task_ids=previous)
+                        yield capture_machine_return_syslog(runtime,site,root,source_id=identity.source_id,generation_id=identity.generation_id,
+                            exported_task_ids=previous,runtime_run_evidence=_runtime_run_evidence,read_segment=read_enrolled_syslog_segment)
                     elif operation=="QUICK_PING":
                         yield capture_machine_return_quick_ping(site,root,source_id=identity.source_id,generation_id=identity.generation_id,exported_task_ids=previous)
                     else:

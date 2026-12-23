@@ -216,9 +216,20 @@ def _verify_rows(db,records):
             raise ValueError("Static upgrade exact transactional resource readback differs")
 
 
+def _static_snapshot(site):
+    with closing(site._open("static")) as db:
+        names={row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    return site.export_static_snapshot(
+        include_rail={"rail_segments","fit_ap_segments"} <= names,
+        include_site_profile={"site_profile","vehicles"} <= names,
+        include_collection_config="syslog_settings" in names,
+        include_device_metadata="device_metadata" in names,
+        include_organization_retirement="organization_retirements" in names,
+    )
+
+
 def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=None):
     """Caller owns ordinary native stopped writer; update only new Static rows."""
-    from netconsole.backend.v2_persistent_catalog_writer import _static_snapshot
     site_id=require_id(site.site_id)
     base_digest,target_digest,target=read_static_upgrade(raw,site_id=site_id)
     base=_static_snapshot(site)

@@ -1073,12 +1073,14 @@ def _verified_return_syslog(fact,payload,*,site_id,source_id,generation_id,inclu
     return tuple(rows),raw,receipt,packet
 
 
-def capture_machine_return_syslog(runtime,site,root,*,source_id,generation_id,exported_task_ids):
+def capture_machine_return_syslog(runtime,site,root,*,source_id,generation_id,exported_task_ids,
+                                  runtime_run_evidence,read_segment):
     """Use original retained native seals, no current-IP-only historical reconstruction."""
     import base64
     from netconsole.storage.v2_catalog_operator_receipt import _protected_profile
-    from netconsole.backend.v2_product_runtime_syslog_history import _runtime_run_evidence,read_enrolled_syslog_segment
     from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+    if not callable(runtime_run_evidence) or not callable(read_segment):
+        raise PermissionError("Syslog return evidence reader is not installed")
     seen=_return_task_ids(exported_task_ids); facts=[]; raw={}; selected=set(); budget=0
     location=runtime._selection.location
     with _protected_profile(location.directory) as control:
@@ -1127,9 +1129,9 @@ def capture_machine_return_syslog(runtime,site,root,*,source_id,generation_id,ex
                 # Skip independently recorded other generation; never claim its observations as this source.
                 if (allocation.get("source_id"),allocation.get("generation_id"))!=(str(source_id),str(generation_id)):
                     continue
-                evidence,closed=_runtime_run_evidence(runtime,control,proofs,site,run,session,stream)
+                evidence,closed=runtime_run_evidence(runtime,control,proofs,site,run,session,stream)
                 retained=evidence.read(number)
-                bound,full,payload,receipt=read_enrolled_syslog_segment(runtime,site,root,evidence,closed,run,session,stream,number)
+                bound,full,payload,receipt=read_segment(runtime,site,root,evidence,closed,run,session,stream,number)
                 if (bound.task_id,bound.session_id)!=(task,terminal_session):
                     raise PermissionError("Syslog return terminal identity differs")
                 slot=retained.slot

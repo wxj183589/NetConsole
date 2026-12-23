@@ -93,7 +93,7 @@ def preview_selected_static(path: Path, *, operator: Path, primary) -> SelectedS
         return selected
 
 
-def apply_selected_static(selected: SelectedStaticImport, *, operator: Path, primary, runtime=None):
+def apply_selected_static(selected: SelectedStaticImport, *, operator: Path, primary, runtime=None, import_product_site=None):
     """Reopen the same native file identity, reverify digest, create new site only."""
     if type(selected) is not SelectedStaticImport or primary.primary_site_id is not None:
         raise PermissionError("only an enrolled primary may add a distinct site")
@@ -101,10 +101,11 @@ def apply_selected_static(selected: SelectedStaticImport, *, operator: Path, pri
         if confirmed != selected or sha256(raw).hexdigest() != selected.preview.snapshot_sha256:
             raise ValueError("Static selected snapshot changed after review")
         if runtime is not None:
-            from netconsole.backend.v2_product_site_create import import_new_product_site
+            if not callable(import_product_site):
+                raise PermissionError("selected Static product owner is not installed")
             if runtime.static_receipt != primary or runtime._selection.location.directory.parent != operator:
                 raise PermissionError("selected Static import runtime enrollment changed")
-            return import_new_product_site(runtime,raw=raw,site_id=selected.preview.site_id)
+            return import_product_site(runtime,raw=raw,site_id=selected.preview.site_id)
         plan = IntegerPersistentAddSitePin(
             IntegerPersistentBootstrapPin(primary.root_volume_id, primary.root_file_id,
                                           encode_id(primary.site_id), primary.static_snapshot_sha256),
@@ -189,17 +190,16 @@ def preview_selected_upgrade(path,*,operator,runtime,capture):
         return preview
 
 
-def apply_selected_upgrade(preview,*,operator,runtime,capture):
+def apply_selected_upgrade(preview,*,operator,runtime,capture,site_label_guard=None):
     from netconsole.application.rail_transit.v2_static_catalog_upgrade import apply_static_upgrade
     if type(preview) is not SelectedStaticUpgrade:
         raise PermissionError("exact confirmed Static upgrade preview required")
     with _read_selected_upgrade(preview.path,operator=operator,runtime=runtime,capture=capture) as (confirmed,raw):
         if confirmed!=preview:
             raise PermissionError("selected upgrade file or base changed after confirmation")
-        from netconsole.backend.v2_product_site_create import hold_other_site_labels
         with runtime.metadata_writer().open(runtime=runtime) as session:
             return session.mutate(lambda site:apply_static_upgrade(site,raw,expected_base=preview.base_snapshot_sha256,
-                site_label_guard=lambda name:hold_other_site_labels(runtime,name)),managed_transfer=True)
+                site_label_guard=site_label_guard),managed_transfer=True)
 
 
 def export_selected_upgrade(base_path,path,*,operator,runtime,capture):

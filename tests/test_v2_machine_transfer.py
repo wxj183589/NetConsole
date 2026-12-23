@@ -1089,9 +1089,11 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
         assert client.post(url+"/stop",params=params,headers=headers).status_code==200
     with sender.hold_site(exclusive=True) as (site,root,held):
         facts,raws,ids=transfer.capture_machine_return_syslog(sender,site,root,source_id=target.source_id,
-                   generation_id=target.generation_id,exported_task_ids=[])
+                   generation_id=target.generation_id,exported_task_ids=[],runtime_run_evidence=replay._runtime_run_evidence,
+                   read_segment=replay.read_enrolled_syslog_segment)
         assert transfer.capture_machine_return_syslog(sender,site,root,source_id=target.source_id,
-                   generation_id=target.generation_id,exported_task_ids=ids)==([],{},set())
+                   generation_id=target.generation_id,exported_task_ids=ids,runtime_run_evidence=replay._runtime_run_evidence,
+                   read_segment=replay.read_enrolled_syslog_segment)==([],{},set())
     assert len(facts)==len(raws)==2
     assert {row["mapping_state"] for fact in facts for row in fact["items"]}=={"MAPPED","UNMAPPED"}
     root=tmp_path/"host";root.mkdir()
