@@ -44,6 +44,15 @@ it('rejects an observed MESH result without Facts evidence', async () => {
   await expect(startMeshBatch(request)).rejects.toThrow('MESH 批量采集返回无效结果')
 })
 
+it('rejects evidence returned for a target outside the submitted MESH scope', async () => {
+  mocks.start.mockResolvedValue({ status: 'completed', items: [{
+    ...request.targets[0], device_id: '99', status: 'observed', task_id: '51', session_id: '61',
+    fact_count: 1, raw_receipt_sha256: 'a'.repeat(64),
+  }] })
+
+  await expect(startMeshBatch(request)).rejects.toThrow('MESH 批量采集返回无效结果')
+})
+
 it('does not emulate a batch when the formal bridge is absent', async () => {
   mocks.adapter = {}
   await expect(startMeshBatch(request)).rejects.toThrow('当前桌面未提供正式 MESH 批量采集入口')
