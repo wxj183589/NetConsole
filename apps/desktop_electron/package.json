@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "dev:codex": "node scripts/dev.mjs --codex",
+    "dev:v2-product": "pnpm run build:main && pnpm run build:renderer:v2-product && electron . --v2-product",
     "smoke:dev": "node scripts/dev.mjs --smoke",
     "smoke:task-center": "node scripts/dev.mjs --smoke --task-center",
     "smoke:task-window": "pnpm run smoke:task-center",
