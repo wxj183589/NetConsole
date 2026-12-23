@@ -97,3 +97,66 @@ it('merges independent local and peer Mesh commands by original receive nanoseco
   expect(mesh).toHaveBeenCalledWith(expect.objectContaining({deviceId:'17',addressId:'13',role:'BACKUP'}),expect.objectContaining({operation:'MR_MESH_LINK',peer:true}))
   wrapper.unmount()
 })
+
+it('plays the actual receive-time cursor only to the verified page frontier, waits, pauses and re-queries a new window',async()=>{
+  vi.useFakeTimers({toFake:['setInterval','clearInterval','performance']})
+  const start=Date.parse(binding.from)
+  const from=(n:number)=>new Date(start+n).toISOString()
+  const makeRows=(first:number,length:number,time:number)=>Array.from({length},(_,i)=>({run_id:1,session_id:null,sequence:first+i,task_id:null,capture_launch_id:null,
+    source_id:4,generation_id:5,device_id:17,address_id:13,role:'BACKUP',received_at:from(time),received_utc:from(time)}))
+  let release!:(v:unknown)=>void
+  const nextPage=new Promise(resolve=>{release=resolve})
+  request.mockImplementation(async (_selection:HistorySelection,options:{after?:unknown})=>options.after?nextPage:
+    {items:makeRows(1,32,100),has_more:true,next_cursor:{received_utc:from(100),collection_id:1,sequence:32}})
+  const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets:[{...targets[0]!,before:from(1000)}]},global:{stubs:{ElButton:button,ElSlider:true,ElSelect:true,ElOption:true}}})
+  try{
+    await flushPromises()
+    const click=(label:string)=>wrapper.findAll('button').find(b=>b.text()===label)!.trigger('click')
+    const clock=()=>wrapper.get('[data-testid="native-replay-clock"]').text()
+    expect(clock()).toContain('.000')
+    await click('播放回放');await vi.advanceTimersByTimeAsync(100);await flushPromises()
+    expect(request).toHaveBeenCalledWith(expect.objectContaining({addressId:'13'}),expect.objectContaining({after:{received_utc:from(100),collection_id:1,sequence:32}}))
+    expect(clock()).toContain('.100')
+    expect(clock()).toContain('游标等待')
+    await vi.advanceTimersByTimeAsync(1000);await flushPromises()
+    expect(clock()).toContain('.100')
+    release({items:makeRows(33,1,500),has_more:false,next_cursor:null});await flushPromises()
+    await vi.advanceTimersByTimeAsync(100);await flushPromises()
+    expect(clock()).toContain('.200')
+    await click('暂停回放')
+    await vi.advanceTimersByTimeAsync(500);await flushPromises()
+    expect(clock()).toContain('.200')
+    expect(clock()).toContain('已暂停')
+    const navigator=wrapper.findComponent({name:'HistoryV2TimeNavigator'})
+    navigator.vm.$emit('update:playback-speed',2)
+    await click('播放回放');await vi.advanceTimersByTimeAsync(100);await flushPromises()
+    expect(clock()).toContain('.400')
+    await click('暂停回放')
+    navigator.vm.$emit('update:viewport',{start_time:from(300),end_time:from(900)});await flushPromises()
+    expect(request).toHaveBeenLastCalledWith(expect.objectContaining({from:from(300),before:from(900),deviceId:'17',addressId:'13'}),expect.objectContaining({after:undefined}))
+    await wrapper.get('input[aria-label="回放时间游标"]').setValue('200');await flushPromises()
+    expect(request).toHaveBeenLastCalledWith(expect.objectContaining({from:from(500),before:from(900)}),expect.objectContaining({after:undefined}))
+    await click('回到起点');await flushPromises()
+    expect(request).toHaveBeenLastCalledWith(expect.objectContaining({from:from(300),before:from(900)}),expect.objectContaining({after:undefined}))
+  }finally{wrapper.unmount();vi.useRealTimers()}
+})
+
+it('stops a playing cursor on failed continuation and retains the previously verified page',async()=>{
+  vi.useFakeTimers({toFake:['setInterval','clearInterval','performance']})
+  const start=Date.parse(binding.from),when=new Date(start+100).toISOString()
+  const items=Array.from({length:32},(_,i)=>({run_id:1,session_id:null,sequence:i+1,task_id:null,capture_launch_id:null,
+    source_id:4,generation_id:5,device_id:17,address_id:13,role:'BACKUP',received_at:when,received_utc:when}))
+  request.mockImplementation(async (_selection,options)=>{if(options.after)throw Error('Raw proof unavailable');return {items,has_more:true,next_cursor:{received_utc:when,collection_id:1,sequence:32}}})
+  const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets:[{...targets[0]!,before:new Date(start+5000).toISOString()}]},global:{stubs:{ElButton:button,ElSlider:true,ElSelect:true,ElOption:true}}})
+  try{
+    await flushPromises()
+    await wrapper.findAll('button').find(b=>b.text()==='播放回放')!.trigger('click')
+    await vi.advanceTimersByTimeAsync(100);await flushPromises()
+    expect(wrapper.text()).toContain('未跳过任何地址')
+    expect(wrapper.findAll('li')).toHaveLength(32)
+    expect(wrapper.text()).toContain('第 1 页')
+    await vi.advanceTimersByTimeAsync(1000);await flushPromises()
+    expect(wrapper.get('[data-testid="native-replay-clock"]').text()).toContain('.100')
+    expect(wrapper.get('[data-testid="native-replay-clock"]').text()).toContain('已暂停')
+  }finally{wrapper.unmount();vi.useRealTimers()}
+})
