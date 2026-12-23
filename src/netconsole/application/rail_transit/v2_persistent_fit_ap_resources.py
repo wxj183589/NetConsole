@@ -65,7 +65,7 @@ class AcResourceCaptureProjection:
 def _raw_payload(outputs: dict[str, str]) -> bytes:
     try:
         encoded = json.dumps(
-            {command: outputs[command] for command in FIT_AP_RESOURCE_COMMANDS},
+            {command: outputs[command] for command in FIT_AP_RESOURCE_COMMANDS if command in outputs},
             ensure_ascii=False, sort_keys=True, separators=(",", ":"),
         ).encode("utf-8")
     except (KeyError, TypeError, ValueError):
@@ -104,7 +104,7 @@ def _resource_rows(outputs: dict[str, str], ac_id: int, observed_at_ns: int) -> 
 
 def capture_native_ac_fit_ap_resources(
     capture: IntegerAcResourceCapture, *, session: H3cAcResourceSession,
-    budget: ResourceBudget, sample, stop: Event,
+    budget: ResourceBudget, sample, stop: Event, persist_raw=None,
 ) -> AcResourceCaptureProjection:
     """Collect the full AC resource command set without opening or closing Host I/O."""
     if (
@@ -118,19 +118,36 @@ def capture_native_ac_fit_ap_resources(
         raise ValueError("AC resource capture requires typed resource evidence and stop signal")
     if stop.is_set() or not decide_pressure(sample(), budget).may_start_capture:
         raise InterruptedError("AC resource capture is cancelled or held by resource budget")
+    if persist_raw is not None and not callable(persist_raw):
+        raise ValueError("AC resource Raw persistence callback invalid")
     outputs: dict[str, str] = {}
-    for command in FIT_AP_RESOURCE_COMMANDS:
-        if stop.is_set():
-            raise InterruptedError("AC resource capture cancelled")
-        output = session.send_command_timing(
-            command, read_timeout=30, last_read=2, strip_prompt=False, strip_command=False,
-        )
-        if type(output) is not str or not 1 <= len(output.encode("utf-8")) <= _MAX_RAW_BYTES:
-            raise ValueError("AC resource response is not bounded decoded text")
-        outputs[command] = output
-    observed_at_ns = require_id(time_ns())
-    payload = _raw_payload(outputs)
-    rows = _resource_rows(outputs, capture.ac_id, observed_at_ns)
+    payload = b""
+    observed_at_ns = 0
+    try:
+        for command in FIT_AP_RESOURCE_COMMANDS:
+            if stop.is_set():
+                raise InterruptedError("AC resource capture cancelled")
+            output = session.send_command_timing(
+                command, read_timeout=30, last_read=2, strip_prompt=False, strip_command=False,
+            )
+            if type(output) is not str or not 1 <= len(output.encode("utf-8")) <= _MAX_RAW_BYTES:
+                raise ValueError("AC resource response is not bounded decoded text")
+            # Check the cumulative original envelope before accepting the next
+            # response; retain any already accepted complete command bytes.
+            candidate = {**outputs, command: output}
+            bounded = _raw_payload(candidate)
+            outputs = candidate
+            payload = bounded
+            observed_at_ns = require_id(time_ns())
+    except BaseException:
+        if payload and persist_raw is not None:
+            persist_raw(payload, observed_at_ns)
+        raise
+    # Original bytes and exact receipt are committed before any parser or
+    # post-capture cancellation decision, even for a rejected device command.
+    if persist_raw is not None:
+        persist_raw(payload, observed_at_ns)
     if stop.is_set():
         raise InterruptedError("AC resource capture cancelled after read")
+    rows = _resource_rows(outputs, capture.ac_id, observed_at_ns)
     return AcResourceCaptureProjection(capture, observed_at_ns, payload, sha256(payload).hexdigest(), rows)

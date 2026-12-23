@@ -56,3 +56,36 @@ def test_native_ac_resource_capture_rejects_scope_before_io(monkeypatch, bad_hos
             session=Session(), budget=ResourceBudget(), sample=lambda: ResourceSample(ResourceBudget().disk_soft_bytes + 1),
             stop=Event(),
         )
+
+
+def test_ac_resource_rejection_and_partial_stop_persist_returned_originals_before_analysis(monkeypatch):
+    import json
+    monkeypatch.setattr(capture,"runtime_mode",lambda:RuntimeMode.DESKTOP)
+    stop=Event(); writes=[]
+    class Session:
+        host="192.0.2.10"
+        calls=[]
+        def send_command_timing(self,command,**kwargs):
+            self.calls.append(command)
+            if len(self.calls)==1: stop.set()
+            return "% Unrecognized command"
+    session=Session()
+    config=capture.IntegerAcResourceCapture(8,2,3,4,5,"PRIMARY",session.host)
+    budget=ResourceBudget()
+    with pytest.raises(InterruptedError):
+        capture.capture_native_ac_fit_ap_resources(config,session=session,budget=budget,
+            sample=lambda:ResourceSample(budget.disk_soft_bytes+1),stop=stop,
+            persist_raw=lambda payload,stamp:writes.append((payload,stamp)))
+    assert len(writes)==1 and json.loads(writes[0][0])=={capture.FIT_AP_RESOURCE_COMMANDS[0]:"% Unrecognized command"}
+    stop.clear();writes.clear()
+    class Complete(Session):
+        calls=[]
+        def send_command_timing(self,command,**kwargs):
+            self.calls.append(command)
+            return "% Unrecognized command"
+    session=Complete()
+    with pytest.raises(ValueError,match="command rejection"):
+        capture.capture_native_ac_fit_ap_resources(config,session=session,budget=budget,
+            sample=lambda:ResourceSample(budget.disk_soft_bytes+1),stop=stop,
+            persist_raw=lambda payload,stamp:writes.append((payload,stamp)))
+    assert len(writes)==1 and set(json.loads(writes[0][0]))==set(capture.FIT_AP_RESOURCE_COMMANDS)

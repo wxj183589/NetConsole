@@ -79,6 +79,19 @@ class ApprovedAcResourceProjection(ApprovedAcResourceSlot):
             raise ValueError("AC resource capture projection is invalid")
 
 
+@dataclass(frozen=True, slots=True)
+class AcResourceRawWitness:
+    observed_at_ns: int
+    receipt_sha256: str
+
+
+class AcResourceRawOnly(RuntimeError):
+    """Confirmed original bytes exist; no complete normal projection is claimed."""
+    def __init__(self, witness: AcResourceRawWitness):
+        super().__init__("AC resource Raw retained; analysis or complete command capture unconfirmed")
+        self.witness = witness
+
+
 def _pin_ac_resource_folder(root, site, slot, held):
     layer = site.directory / "raw"
     domain = layer / "ac_fit_ap_resources"
@@ -138,19 +151,31 @@ def capture_approved_ac_resources(
             receipt_file_id=slot.receipt_file_id, payload=None, receipt=None,
             payload_limit=_RAW_LIMIT, receipt_limit=_RECEIPT_LIMIT,
         )
-        projection = capture_native_ac_fit_ap_resources(
-            slot.capture, session=session, budget=budget, sample=sample, stop=stop,
-        )
-        receipt = _receipt(slot.capture, slot.session_id, projection.raw_payload, projection.observed_at_ns)
-        _publish_approved_empty_pair(
-            root, folder, sequence=1, raw_file_id=slot.raw_file_id,
-            receipt_file_id=slot.receipt_file_id, payload=projection.raw_payload, receipt=receipt,
-            payload_limit=_RAW_LIMIT, receipt_limit=_RECEIPT_LIMIT,
-        )
+        witness = None
+        def persist(payload, stamp):
+            nonlocal witness
+            receipt = _receipt(slot.capture, slot.session_id, payload, stamp)
+            _publish_approved_empty_pair(
+                root, folder, sequence=1, raw_file_id=slot.raw_file_id,
+                receipt_file_id=slot.receipt_file_id, payload=payload, receipt=receipt,
+                payload_limit=_RAW_LIMIT, receipt_limit=_RECEIPT_LIMIT,
+            )
+            witness = AcResourceRawWitness(stamp, sha256(receipt).hexdigest())
+
+        try:
+            projection = capture_native_ac_fit_ap_resources(
+                slot.capture, session=session, budget=budget, sample=sample, stop=stop, persist_raw=persist,
+            )
+        except BaseException as exc:
+            if witness is not None:
+                raise AcResourceRawOnly(witness) from exc
+            raise
+        if witness is None or witness.observed_at_ns != projection.observed_at_ns:
+            raise ValueError("AC resource Raw receipt was not confirmed")
         return ApprovedAcResourceProjection(
             slot.reservation, slot.capture, slot.session_id, slot.dynamic_file_id,
             slot.raw_directory_id, slot.raw_file_id, slot.receipt_file_id, slot.static_file_id,
-            projection.observed_at_ns, projection.raw_sha256, sha256(receipt).hexdigest(),
+            projection.observed_at_ns, projection.raw_sha256, witness.receipt_sha256,
             projection.raw_payload, projection.resources,
         )
 
