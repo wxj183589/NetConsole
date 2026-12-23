@@ -1085,6 +1085,57 @@ it('submits multiple AC resource targets once and stops the owned batch through 
   }
 })
 
+it('re-reads the owned batch after an unconfirmed start before allowing stop recovery', async () => {
+  const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+  const wired = { site_id: scope.siteId, launch_id: scope.launchId }
+  const ac1 = { device_id: '9007199254740994', name: 'AC-1', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.1', backup_address: null }
+  const ac2 = { device_id: '9007199254740995', name: 'AC-2', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.2', backup_address: null }
+  const detail = (ac: typeof ac1, addressId: string) => ({ ...wired, device: ac, controller_id: null, controller_name: null,
+    addresses: { items: [{ address_id: addressId, role: 'PRIMARY' as const, address: ac.primary_address }], has_more: false, next_cursor: null },
+    ports: { items: [], has_more: false, next_cursor: null }, fit_aps: { items: [], has_more: false, next_cursor: null } })
+  const batchId = 'b'.repeat(32)
+  const idle = { ...wired, batch_id: null, status: 'idle' as const, items: [] }
+  const running = { ...wired, batch_id: batchId, status: 'running' as const, items: [
+    { ac_id: ac1.device_id, address_id: '11', role: 'PRIMARY' as const, address: ac1.primary_address, name: ac1.name, state: 'observed' as const, reason: null, task_id: '51', session_id: '61', fact_count: 1, raw_receipt_sha256: 'c'.repeat(64) },
+    { ac_id: ac2.device_id, address_id: '12', role: 'PRIMARY' as const, address: ac2.primary_address, name: ac2.name, state: 'raw_only' as const, reason: null, task_id: '52', session_id: '62', fact_count: null, raw_receipt_sha256: 'd'.repeat(64) },
+  ] }
+  const cancelled = { ...running, status: 'cancelled' as const, items: running.items.map(item => ({ ...item, state: 'cancelled' as const })) }
+  mocks.nativeBinding = scope
+  mocks.acResourceBatchSupported = true
+  mocks.runtimeCollectionOperations = ['ac-fit-ap-resources']
+  mocks.listInventory.mockReset().mockResolvedValue({ ...wired, items: [ac1, ac2], next_cursor: null, has_more: false })
+  mocks.listNativeOrgs.mockReset().mockResolvedValue({ ...wired, items: [], next_cursor: null, has_more: false })
+  mocks.getInventoryDetail.mockReset().mockImplementation(async (_site: string, id: string) => id === ac1.device_id ? detail(ac1, '11') : detail(ac2, '12'))
+  mocks.getAcResourceBatch.mockReset().mockResolvedValueOnce(idle).mockResolvedValueOnce(running).mockResolvedValueOnce(cancelled)
+  mocks.startAcResourceBatch.mockReset().mockResolvedValue({ status: 'unconfirmed' })
+  mocks.stopAcResourceBatch.mockReset().mockResolvedValue(cancelled)
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId, display_name: '批量局点' })
+  const wrapper = mountView()
+  try {
+    await flushPromises()
+    const selectors = wrapper.findAll('input[type="checkbox"]')
+    await selectors[0]!.setValue(true)
+    await selectors[1]!.setValue(true)
+    await flushPromises()
+    await wrapper.get('[data-testid="native-ac-resource-batch-start"]').trigger('click')
+    await flushPromises()
+    expect(mocks.getAcResourceBatch).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('状态：采集中')
+    expect(wrapper.get('[data-testid="native-ac-resource-batch-stop"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="native-ac-resource-batch-stop"]').trigger('click')
+    await flushPromises()
+    expect(mocks.stopAcResourceBatch).toHaveBeenCalledExactlyOnceWith(scope, batchId, expect.any(AbortSignal))
+    expect(mocks.getAcResourceBatch).toHaveBeenCalledTimes(3)
+    expect(wrapper.text()).toContain('状态：已停止')
+  } finally {
+    wrapper.unmount()
+    setSiteContextMode('legacy')
+    clearSiteContext()
+    mocks.nativeBinding = undefined
+  }
+})
+
 it('mounts the actual WirelessWorkbench route in V2 without legacy feature loading or controller polling', async () => {
   resetRendererFeaturesForTest()
   setSiteContextMode('v2-product')
