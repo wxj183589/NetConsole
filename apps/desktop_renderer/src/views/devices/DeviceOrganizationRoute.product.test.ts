@@ -85,6 +85,7 @@ async function open() {
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/network/devices', name: 'device-management', component: DeviceRoute },
     { path: '/rail-transit/infrastructure', name: 'rail-transit-infrastructure', component: OrganizationRoute },
+    { path: '/rail-transit/trackside-ap-business', name: 'rail-trackside-ap-business', component: OrganizationRoute },
   ] })
   await router.push('/network/devices'); await router.isReady()
   const wrapper = mount({ template: '<RouterView />' }, { global: { plugins: [router],
@@ -203,6 +204,7 @@ it('uses real mature table, tree, confirmation and site pages with same-IP addre
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/network/devices', name: 'device-management', component: DeviceRoute },
     { path: '/rail-transit/infrastructure', name: 'rail-transit-infrastructure', component: OrganizationRoute },
+    { path: '/rail-transit/trackside-ap-business', name: 'rail-trackside-ap-business', component: OrganizationRoute },
     { path: '/storage-management', name: 'site-storage', component: SiteStorageView },
   ] })
   await router.push('/network/devices'); await router.isReady()

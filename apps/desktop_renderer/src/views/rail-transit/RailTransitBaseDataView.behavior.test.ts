@@ -74,6 +74,7 @@ vi.mock('../../api/tracksideApBusiness', () => ({
 
 vi.mock('../../platform/runtime', () => ({
   downloadBackendResource: mocks.download,
+  getRuntimeConfig: vi.fn(() => ({ hostType: 'browser', apiBaseUrl: '', apiToken: '' })),
 }))
 
 vi.mock('element-plus', async (importOriginal) => {
