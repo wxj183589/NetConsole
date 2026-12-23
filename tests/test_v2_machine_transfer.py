@@ -3197,7 +3197,7 @@ def test_machine_transfer_rejects_stale_resource_revision_without_static_or_ledg
         first_package, site_id=501, source_id=source, generation_id=generation,
         base_revision=0, revision=1, resources=[initial], facts=[], raw={},
     )
-    import_machine_return(site, first_package, source_id=source, generation_id=generation)
+    first = import_machine_return(site, first_package, source_id=source, generation_id=generation)
     mapped = dict(first.device_bindings)[10]
     before_ledger = (site.directory / "raw" / "machine-transfer" / "import-ledger.json").read_bytes()
     stale = {**initial, "name": "stale update", "expected_revision": 0}
@@ -3372,7 +3372,7 @@ def test_machine_transfer_rejects_non_contiguous_or_duplicate_ledger_revision_be
         first_package, site_id=501, source_id=source, generation_id=generation,
         base_revision=0, revision=1, resources=[resource], facts=[], raw={},
     )
-    first = import_machine_return(site, first_package, source_id=source, generation_id=generation)
+    import_machine_return(site, first_package, source_id=source, generation_id=generation)
     ledger_path = site.directory / "raw" / "machine-transfer" / "import-ledger.json"
     ledger = json.loads(ledger_path.read_bytes())
     entry = ledger["packages"][0]
