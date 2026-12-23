@@ -196,7 +196,6 @@ class ProductHeartbeatBatch:
             remaining=list(rows)
             inflight={}
             wake=Event()
-            rejected=False
             while remaining or inflight:
                 wake.clear()
                 for device_id,(row,job_id,future,deadline) in tuple(inflight.items()):
@@ -207,14 +206,12 @@ class ProductHeartbeatBatch:
                         except TimeoutError:
                             if self._scheduler.cancel_pending(job_id,future):
                                 self._update(row,state="NOT_STARTED",reason="QUEUE_START_DEADLINE")
-                                rejected=True;continue
+                                continue
                             future.result()
                     except (CollectionPrelaunchResourceBlocked,CancelledError):
                         self._update(row,state="NOT_STARTED",reason="RESOURCE_OR_STOP_BEFORE_DISPATCH")
-                        rejected=True
                     except Exception:
                         self._update(row,state="UNCONFIRMED",reason="DISPATCH_FAILED")
-                        rejected=True
                     finally:
                         with self._lock:
                             self._pending.pop(job_id,None)
@@ -226,7 +223,7 @@ class ProductHeartbeatBatch:
                                 if next_target.device_id==device_id:
                                     remaining.remove(item)
                                     self._update(next_row,state="NOT_STARTED",reason="NATIVE_EXIT_UNCONFIRMED")
-                while (remaining and not rejected and not self._stop.is_set()
+                while (remaining and not self._stop.is_set()
                        and self._lease_active()
                        and len(inflight)+self._scheduler.budget_snapshot()["parked_native_slots"]<self._scheduler.max_active):
                     item=next((item for item in remaining if item[1].device_id not in inflight),None)
@@ -241,10 +238,10 @@ class ProductHeartbeatBatch:
                             estimated_raw_bytes=_RAW_LIMIT,exclusive=False,owner_token=row)
                     except (OSError,RuntimeError,TypeError,ValueError):
                         self._update(row,state="NOT_STARTED",reason="ADMISSION_REJECTED")
-                        rejected=True;break
+                        continue
                     if admission!=ScheduleAdmission.ACCEPTED or future is None:
                         self._update(row,state="NOT_STARTED",reason=str(admission))
-                        rejected=True;break
+                        continue
                     with self._lock:
                         self._pending[job_id]=future
                     if self._stop.is_set():
