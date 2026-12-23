@@ -60,6 +60,7 @@ const emptyDiffSummary: ConfigDiffSummary = { added: 0, removed: 0, modified: 0 
 const devicePage = ref<ConfigDevicePage>(emptyPage)
 const tasks = ref<ConfigTaskStatus[]>([])
 const selectedDevices = ref<ConfigDevice[]>([])
+const devicePanelCollapsed = ref(false)
 const selectedDevice = ref<ConfigDevice | null>(null)
 const selectedSnapshots = ref<ConfigSnapshot[]>([])
 type SnapshotChoice = { device: ConfigDevice; snapshot: ConfigSnapshot }
@@ -699,7 +700,8 @@ function formatBytes(value: number | null): string {
 
     <div class="main-grid">
       <div class="content-card device-card">
-        <div class="card-heading"><div><h2>设备选择</h2><p>共 {{ devicePage.total }} 台 H3C 设备</p></div><div class="heading-actions"><el-button type="primary" :disabled="!selectedDevices.length || hasActiveTasks || !isFeatureEnabled('capability.config_collection.fetch')" @click="collectSelected">采集 running / saved</el-button><el-button :disabled="!selectedDevices.length || hasActiveTasks || !isFeatureEnabled('capability.config_collection.save_force')" @click="saveSelected">保存配置</el-button><el-button :disabled="selectedDevices.length !== 2 || hasActiveTasks || !isFeatureEnabled('capability.config_collection.diff')" @click="compareDevices">比较两台设备</el-button></div></div>
+        <div class="card-heading"><div><h2>设备选择</h2><p>共 {{ devicePage.total }} 台 H3C 设备</p></div><div class="heading-actions"><el-button type="primary" :disabled="!selectedDevices.length || hasActiveTasks || !isFeatureEnabled('capability.config_collection.fetch')" @click="collectSelected">采集 running / saved</el-button><el-button :disabled="!selectedDevices.length || hasActiveTasks || !isFeatureEnabled('capability.config_collection.save_force')" @click="saveSelected">保存配置</el-button><el-button :disabled="selectedDevices.length !== 2 || hasActiveTasks || !isFeatureEnabled('capability.config_collection.diff')" @click="compareDevices">比较两台设备</el-button><el-button link :aria-expanded="!devicePanelCollapsed" aria-controls="config-device-selection" @click="devicePanelCollapsed = !devicePanelCollapsed">{{ devicePanelCollapsed ? '展开设备选择' : '收起设备选择' }}</el-button></div></div>
+        <div id="config-device-selection" v-show="!devicePanelCollapsed" class="device-selection-body">
         <NcDataTable
           v-loading="loading"
           :data="devicePage.items"
@@ -716,6 +718,7 @@ function formatBytes(value: number | null): string {
         <div class="pagination-row">
           <span>第 {{ devicePage.page }} / {{ devicePage.total_pages }} 页</span>
            <el-pagination :current-page="devicePage.page" :page-size="devicePage.page_size" :total="devicePage.total" layout="prev, next" @current-change="changePage" />
+        </div>
         </div>
       </div>
 
@@ -787,7 +790,9 @@ function formatBytes(value: number | null): string {
 .main-grid { display: grid; min-width: 0; min-height: 0; flex: 1; grid-template-columns: minmax(420px, 0.85fr) minmax(560px, 1.15fr); gap: 16px; }
 .main-grid { flex-basis: clamp(520px, 58vh, 760px); }
 .device-card, .snapshot-card { display: flex; min-width: 0; min-height: 0; flex-direction: column; }
-.device-card > .nc-data-table, .snapshot-card > .nc-data-table { min-height: 0; flex: 1; }
+.device-selection-body { display: flex; min-height: 0; flex: 1; flex-direction: column; }
+.device-selection-body > .nc-data-table { min-height: 0; flex: 1; }
+.snapshot-card > .nc-data-table { min-height: 0; flex: 1; }
 .card-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 15px 17px; border-bottom: 1px solid var(--nc-divider); }
 .card-heading h2 { margin: 0; color: var(--nc-text-primary); font-size: 18px; }
 .card-heading p { margin: 5px 0 0; color: var(--nc-text-secondary); font-size: 12px; }
