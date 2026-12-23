@@ -13,9 +13,13 @@ const mocks = vi.hoisted(() => ({
   hostType: 'electron',
   nativeBinding: undefined as undefined | { siteId: string; launchId: string },
   runtimeCollectionOperations: [] as string[],
+  acResourceBatchSupported: false,
   nativeCollectionScopes: [] as Array<{ operation: 'fit-ap' | 'switch-lldp' | 'ac-fit-ap-resources'; deviceId: string; addressId: string }>,
   requestNativeCollection: vi.fn(),
   recoverNativeCollection: vi.fn(),
+  startAcResourceBatch: vi.fn(),
+  getAcResourceBatch: vi.fn(),
+  stopAcResourceBatch: vi.fn(),
   listInventory: vi.fn(),
   getInventoryDetail: vi.fn(),
   getNativeOptical: vi.fn(),
@@ -42,9 +46,9 @@ vi.mock('vue-router', () => ({
 }))
 vi.mock('../../platform/runtime', () => ({
   downloadBackendResource:mocks.download,
-  getRuntimeConfig: () => ({ hostType: mocks.hostType, integerPersistentReadOnly: mocks.nativeBinding, v2NativeCollectionScopes: mocks.nativeCollectionScopes, v2RuntimeCollectionOperations: mocks.runtimeCollectionOperations }),
+  getRuntimeConfig: () => ({ hostType: mocks.hostType, integerPersistentReadOnly: mocks.nativeBinding, v2AcResourceBatch: mocks.acResourceBatchSupported || undefined, v2NativeCollectionScopes: mocks.nativeCollectionScopes, v2RuntimeCollectionOperations: mocks.runtimeCollectionOperations }),
   onPlatformRuntimeStatusChanged: () => () => undefined,
-  getPlatformAdapter: () => ({ openExternalUrl: mocks.openExternalUrl, writeClipboardText: mocks.nativeClipboard, recoverV2NativeCollection:mocks.recoverNativeCollection }),
+  getPlatformAdapter: () => ({ openExternalUrl: mocks.openExternalUrl, writeClipboardText: mocks.nativeClipboard, recoverV2NativeCollection:mocks.recoverNativeCollection, startV2AcResourceBatch:mocks.startAcResourceBatch }),
 }))
 vi.mock('../../platform/v2NativeCollection', async importOriginal => ({
   ...await importOriginal<typeof import('../../platform/v2NativeCollection')>(),
@@ -56,6 +60,7 @@ vi.mock('../../api/v2FitApResources', () => ({ getFitApResourceCurrent: mocks.ge
 vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: mocks.getNativeSwitchAssociation }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: mocks.getNativeLldpPage }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: mocks.listInventory, getIntegerInventoryDetail: mocks.getInventoryDetail }))
+vi.mock('../../api/v2AcResourceBatch', () => ({ getAcResourceBatch: mocks.getAcResourceBatch, stopAcResourceBatch: mocks.stopAcResourceBatch }))
 vi.mock('../../api/acManagement', async importOriginal => ({ ...await importOriginal<typeof import('../../api/acManagement')>(), listAcControllers: mocks.legacyControllerList, getAcDeployments: mocks.legacyDeployments }))
 vi.mock('../../api/acWebParity', () => ({
   createAcActionPlan: mocks.createActionPlan,
@@ -439,9 +444,13 @@ describe('AC Management optical detail behavior', () => {
     mocks.openExternalUrl.mockReset()
     mocks.hostType = 'electron'
     mocks.nativeBinding = undefined
+    mocks.acResourceBatchSupported = false
     mocks.nativeCollectionScopes = []
     mocks.runtimeCollectionOperations = []
     mocks.requestNativeCollection.mockReset()
+    mocks.startAcResourceBatch.mockReset()
+    mocks.getAcResourceBatch.mockReset()
+    mocks.stopAcResourceBatch.mockReset()
     mocks.getNativeAcResourceCurrent.mockReset().mockResolvedValue({
       site_id: '9007199254740993', launch_id: 'a'.repeat(32), ac_id: '9007199254740994', address_id: '1',
       status: 'absent', source_id: null, generation_id: null, observed_at_ns: null, evidence: null, items: [], total_count: 0, next_cursor: null,
@@ -992,6 +1001,60 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(wrapper.text()).toContain('Different site AC')
     expect(wrapper.text()).not.toContain('TEST AC')
     expect(mocks.store?.startPolling).not.toHaveBeenCalled()
+  } finally {
+    wrapper.unmount()
+    setSiteContextMode('legacy')
+    clearSiteContext()
+    mocks.nativeBinding = undefined
+  }
+})
+
+it('submits multiple AC resource targets once and stops the owned batch through status API', async () => {
+  const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+  const wired = { site_id: scope.siteId, launch_id: scope.launchId }
+  const ac1 = { device_id: '9007199254740994', name: 'AC-1', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.1', backup_address: null }
+  const ac2 = { device_id: '9007199254740995', name: 'AC-2', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.2', backup_address: '192.0.2.9' }
+  const detail = (ac: typeof ac1) => ({ ...wired, device: ac, controller_id: null, controller_name: null,
+    addresses: { items: [{ address_id: ac.device_id === ac1.device_id ? '11' : '12', role: 'PRIMARY', address: ac.primary_address }], has_more: false, next_cursor: null },
+    ports: { items: [], has_more: false, next_cursor: null }, fit_aps: { items: [], has_more: false, next_cursor: null } })
+  const idle = { ...wired, batch_id: null, status: 'idle', items: [] }
+  const running = { ...wired, batch_id: 'b'.repeat(32), status: 'running', items: [
+    { ac_id: ac1.device_id, address_id: '11', role: 'PRIMARY', address: ac1.primary_address, name: ac1.name, state: 'running', reason: null, task_id: null, session_id: null, fact_count: null, raw_receipt_sha256: null },
+    { ac_id: ac2.device_id, address_id: '12', role: 'PRIMARY', address: ac2.primary_address, name: ac2.name, state: 'queued', reason: null, task_id: null, session_id: null, fact_count: null, raw_receipt_sha256: null },
+  ] }
+  const cancelled = { ...running, status: 'cancelled', items: running.items.map(item => ({ ...item, state: 'cancelled' })) }
+  mocks.nativeBinding = scope
+  mocks.acResourceBatchSupported = true
+  mocks.runtimeCollectionOperations = ['ac-fit-ap-resources']
+  mocks.listInventory.mockReset().mockResolvedValue({ ...wired, items: [ac1, ac2], next_cursor: null, has_more: false })
+  mocks.listNativeOrgs.mockReset().mockResolvedValue({ ...wired, items: [], next_cursor: null, has_more: false })
+  mocks.getInventoryDetail.mockReset().mockImplementation(async (_site: string, id: string) => id === ac1.device_id ? detail(ac1) : detail(ac2))
+  mocks.getAcResourceBatch.mockReset().mockResolvedValueOnce(idle).mockResolvedValueOnce(running).mockResolvedValue(cancelled)
+  mocks.startAcResourceBatch.mockReset().mockResolvedValue({ status: 'accepted', batchId: 'b'.repeat(32) })
+  mocks.stopAcResourceBatch.mockReset().mockResolvedValue(cancelled)
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId, display_name: '批量局点' })
+  const wrapper = mountView()
+  try {
+    await flushPromises()
+    const selectors = wrapper.findAll('input[type="checkbox"]')
+    expect(selectors).toHaveLength(2)
+    await selectors[0]!.setValue(true)
+    await selectors[1]!.setValue(true)
+    expect(wrapper.text()).toContain('已选 2 个 AC')
+    const nativeRequestCallsBeforeBatch = mocks.requestNativeCollection.mock.calls.length
+    await wrapper.get('[data-testid="native-ac-resource-batch-start"]').trigger('click')
+    await flushPromises()
+    expect(mocks.startAcResourceBatch).toHaveBeenCalledExactlyOnceWith([
+      { ac_id: ac1.device_id, address_id: '11', role: 'PRIMARY', address: ac1.primary_address },
+      { ac_id: ac2.device_id, address_id: '12', role: 'PRIMARY', address: ac2.primary_address },
+    ])
+    expect(mocks.requestNativeCollection).toHaveBeenCalledTimes(nativeRequestCallsBeforeBatch)
+    expect(wrapper.get('[data-testid="native-ac-resource-batch-results"]').text()).toContain('AC-1')
+    await wrapper.get('[data-testid="native-ac-resource-batch-stop"]').trigger('click')
+    await flushPromises()
+    expect(mocks.stopAcResourceBatch).toHaveBeenCalledExactlyOnceWith(scope, 'b'.repeat(32), expect.any(AbortSignal))
+    expect(wrapper.get('[data-testid="native-ac-resource-batch-results"]').text()).toContain('已取消')
   } finally {
     wrapper.unmount()
     setSiteContextMode('legacy')
