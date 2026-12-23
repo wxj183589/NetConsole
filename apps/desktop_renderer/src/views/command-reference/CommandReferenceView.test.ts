@@ -16,6 +16,9 @@ const mocks = vi.hoisted(() => ({
   start: vi.fn(),
   get: vi.fn(),
   cancel: vi.fn(),
+  listTemplates: vi.fn(),
+  saveTemplate: vi.fn(),
+  deleteTemplate: vi.fn(),
   download: vi.fn(),
   openTaskWindow: vi.fn(),
   routerPush: vi.fn(),
@@ -30,6 +33,9 @@ vi.mock('../../api/commandReference', async (importOriginal) => ({
   startCommandReferenceExport: mocks.start,
   getCommandReferenceExport: mocks.get,
   cancelCommandReferenceExport: mocks.cancel,
+  listUserCommandTemplates: mocks.listTemplates,
+  saveUserCommandTemplate: mocks.saveTemplate,
+  deleteUserCommandTemplate: mocks.deleteTemplate,
 }))
 vi.mock('../../platform/runtime', () => ({
   downloadBackendResource: mocks.download,
@@ -153,6 +159,9 @@ beforeEach(() => {
   mocks.start.mockReset().mockResolvedValue(exportTask())
   mocks.get.mockReset().mockResolvedValue(exportTask())
   mocks.cancel.mockReset().mockResolvedValue({ id: taskId, status: 'STOPPING', message: '已请求停止任务' })
+  mocks.listTemplates.mockReset().mockResolvedValue([])
+  mocks.saveTemplate.mockReset().mockImplementation(async (template) => template)
+  mocks.deleteTemplate.mockReset().mockResolvedValue(undefined)
   mocks.download.mockReset().mockResolvedValue({ status: 'saved' })
   mocks.openTaskWindow.mockReset().mockResolvedValue({ success: true })
   mocks.routerPush.mockReset().mockResolvedValue(undefined)
@@ -399,6 +408,21 @@ describe('Command Reference mounted behavior', () => {
       apiPath: '/api/command-reference/artifacts/artifact-1/download',
       suggestedName: 'NetConsole_软件使用命令清单.md',
     })
+  })
+
+  it('saves a user template through the formal API and reloads the reference list', async () => {
+    const wrapper = await renderView()
+    await button(wrapper, '新增模板').trigger('click')
+    const textboxes = wrapper.findAll('input')
+    expect(textboxes.length).toBeGreaterThan(3)
+    await wrapper.findAll('textarea')[0].setValue('display version')
+    const saveButton = wrapper.findAll('button').find((item) => item.text() === '保存模板')
+    expect(saveButton).toBeDefined()
+    await saveButton!.trigger('click')
+    await flushPromises()
+    expect(mocks.saveTemplate).toHaveBeenCalledWith(expect.objectContaining({ command_template: 'display version', protocol: 'SSH' }))
+    expect(mocks.listTemplates).toHaveBeenCalledTimes(2)
+    expect(mocks.list).toHaveBeenCalledTimes(2)
   })
 
   it('renders translated empty and error states from mounted behavior', async () => {
