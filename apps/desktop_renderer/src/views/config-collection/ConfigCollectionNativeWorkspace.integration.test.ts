@@ -18,7 +18,7 @@ it('selects a registered device backup address, runs ordinary native collection 
   const scope={site_id:m.site,launch_id:m.launch,device_id:'9007199254740994',address_id:'12'}
   const device={device_id:scope.device_id,name:'Synthetic switch',kind:'switch',org_id:null,retired:false,primary_address:'192.0.2.1',backup_address:'192.0.2.2'}
   const empty={items:[],next_cursor:null,has_more:false}
-  let captured=false, batchStarted=false
+  let captured=false, batchStarted=false, batchStopped=false
   const batchId="b".repeat(32)
   m.batch.mockImplementation(async()=>{batchStarted=true;return {status:"accepted",batchId}})
   m.request.mockImplementation(async()=>{captured=true;return {status:'observed'}})
@@ -27,7 +27,13 @@ it('selects a registered device backup address, runs ordinary native collection 
     if(path.includes('/catalog/devices?'))return {...scope,items:[device],next_cursor:null,has_more:false}
     if(path.includes('/catalog/devices/'+device.device_id))return {...scope,device,addresses:{...empty,items:[{address_id:11,role:'PRIMARY',address:'192.0.2.1'},{address_id:12,role:'BACKUP',address:'192.0.2.2'}]},ports:empty,fit_aps:empty}
     if(path.includes('/config-snapshot/batch-targets?'))return {...scope,items:[{device_id:device.device_id,name:device.name,role:'PRIMARY',address_id:'11',address:'192.0.2.1',eligible:true,reason:null}]}
-    if(path.includes('/config-snapshot/batch?'))return {...scope,batch_id:batchStarted?batchId:null,status:batchStarted?'completed':'idle',items:batchStarted?[{device_id:device.device_id,address_id:'12',role:'BACKUP',address:'192.0.2.2',state:'observed',reason:null,task_id:'17',session_id:'18',fact_count:2,raw_receipt_sha256:'c'.repeat(64)}]:[]}
+    if(path.includes('/config-snapshot/batch/stop?')){
+      expect(path).toContain(`batch_id=${batchId}`)
+      expect(m.api.mock.calls.at(-1)?.[1]).toMatchObject({method:'POST'})
+      batchStopped=true
+      return {...scope,batch_id:batchId,status:'cancelled',items:[{device_id:device.device_id,address_id:'12',role:'BACKUP',address:'192.0.2.2',state:'cancelled',reason:null,task_id:'17',session_id:'18',fact_count:null,raw_receipt_sha256:null}]}
+    }
+    if(path.includes('/config-snapshot/batch?'))return {...scope,batch_id:batchStarted?batchId:null,status:batchStarted?(batchStopped?'cancelled':'running'):'idle',items:batchStarted?[{device_id:device.device_id,address_id:'12',role:'BACKUP',address:'192.0.2.2',state:batchStopped?'cancelled':'running',reason:null,task_id:'17',session_id:'18',fact_count:batchStopped?null:2,raw_receipt_sha256:batchStopped?null:'c'.repeat(64)}]:[]}
     if(path.includes('/config-snapshot?'))return {...scope,address_id:new URL(path,'http://localhost').searchParams.get('address_id'),items:captured?[{task_id:'13',session_id:'14',observed_at_ns:'1000000000000',outcome:'OBSERVED',fact_count:2},{task_id:'15',session_id:'16',observed_at_ns:'2000000000000',outcome:'OBSERVED',fact_count:2}]:[]}
     if(path.includes('/config-snapshot/compare?')){
       const query=new URL(path,'http://localhost').searchParams
@@ -95,12 +101,15 @@ it('selects a registered device backup address, runs ordinary native collection 
       {device_id:device.device_id,address_id:'11',role:'PRIMARY',address:'192.0.2.1'},
     ])
     const batchText=wrapper.get('[data-testid="config-batch"]').text()
-    expect(batchText).toContain('运行与保存配置已保存')
+    expect(batchText).toContain('采集中')
     expect(batchText).toContain('Task 17')
     expect(batchText).toContain('Session 18')
     expect(batchText).toContain('Facts 2')
     expect(batchText).toContain(`Raw receipt ${'c'.repeat(64)}`)
-
+    await wrapper.findAll('button').find(b=>b.text()==='停止批次')!.trigger('click')
+    await flushPromises()
+    expect(batchStopped).toBe(true)
+    expect(wrapper.get('[data-testid="config-batch"]').text()).toContain('已取消')
 
   }finally{wrapper.unmount()}
 })
