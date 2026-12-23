@@ -14,6 +14,7 @@ import V2QuickPingHistorySummary from './V2QuickPingHistorySummary.vue'
 import { validateQuickPingHistoryFacts } from './v2QuickPingHistoryChart'
 import V2SwitchLldpPanel from './V2SwitchLldpPanel.vue'
 import V2SwitchBatchPanel from './V2SwitchBatchPanel.vue'
+import type { V2SwitchBatchResult } from '../../api/v2SwitchBatch'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
 import type { IntegerSyslogHistoryScope } from '../../api/v2IntegerSyslog'
@@ -64,6 +65,7 @@ const detail = ref<IntegerCatalogDeviceDetail>()
 const selectedDevice = ref('')
 const detailError = ref('')
 const detailLoading = ref(false)
+const switchBatchRefreshToken = ref(0)
 const editorOpen = ref(false)
 const editorDeviceId = ref('')
 const editorName = ref('')
@@ -284,6 +286,12 @@ async function loadDetail(deviceId: string, page?: 'addresses' | 'ports'): Promi
   } finally {
     if (current()) detailLoading.value = false
   }
+}
+
+function refreshSwitchCurrentAfterBatch(result: V2SwitchBatchResult): void {
+  if (!selectedDevice.value || !result.items.some(item => String(item.device_id) === selectedDevice.value
+    && (item.status === 'observed' || item.status === 'raw_only'))) return
+  switchBatchRefreshToken.value += 1
 }
 
 function resetEditor(): void {
@@ -809,7 +817,7 @@ onBeforeUnmount(() => {
       <span v-if="activeSearch">当前查询：{{ activeSearch.value }}</span>
       <span v-if="searchError" role="alert">{{ searchError }}</span>
     </form>
-    <V2SwitchBatchPanel v-if="productSurface" :site-id="expectedSiteId" :launch-id="expectedLaunchId" :rows="rows" />
+    <V2SwitchBatchPanel v-if="productSurface" :site-id="expectedSiteId" :launch-id="expectedLaunchId" :rows="rows" @finished="refreshSwitchCurrentAfterBatch" />
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
     <div v-else v-loading="loading && loaded" class="table-host">
       <el-skeleton v-if="loading && !loaded" :rows="6" animated />
@@ -858,7 +866,7 @@ onBeforeUnmount(() => {
         <V2SwitchLldpPanel
           v-if="productSurface && detail.device.kind === 'switch' && !detail.device.retired"
           :site-id="detail.site_id" :launch-id="detail.launch_id" :device-id="detail.device.device_id"
-          :addresses="detail.addresses.items" />
+          :addresses="detail.addresses.items" :refresh-token="switchBatchRefreshToken" />
         <h3>端口</h3>
         <p v-if="!detail.ports.items.length">无端口记录</p>
         <ul v-else>

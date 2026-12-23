@@ -44,6 +44,21 @@ it('queries the formal History index and replays the linked Raw evidence', async
   wrapper.unmount()
 })
 
+it('automatically reads formal Tasks / History when the batch page requests a refresh', async () => {
+  mocks.getV2CollectionHistory.mockResolvedValueOnce({
+    site_id: props.siteId, launch_id: props.launchId, operation: props.operation,
+    device_id: props.deviceId, address_id: props.addressId, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [],
+  })
+  const wrapper = mount(Panel, { props: { ...props, autoLoad: true } })
+  await flushPromises()
+  expect(mocks.getV2CollectionHistory).toHaveBeenCalledWith({
+    siteId: props.siteId, launchId: props.launchId, operation: props.operation,
+    deviceId: props.deviceId, addressId: props.addressId,
+  }, { limit: 20 })
+  expect(wrapper.text()).toContain('暂无已索引的历史任务')
+  wrapper.unmount()
+})
+
 it('accepts AC Mesh-Link as the formal History and Raw replay operation', async () => {
   const meshProps = { ...props, operation: 'AC_MESH_LINK' as const }
   mocks.getV2CollectionHistory.mockResolvedValueOnce({

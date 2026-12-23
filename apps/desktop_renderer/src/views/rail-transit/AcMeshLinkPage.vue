@@ -97,7 +97,7 @@ onBeforeUnmount(() => { generation++; request?.abort(); apRequest?.abort() })
       <el-button :disabled="!native.target.value || native.busy.value" @click="native.loadObservations">读取已确认观测</el-button>
     </div>
   </div>
-  <NativeMeshBatchPanel operation="ac-mesh-link" kind="ac" :devices="native.controllers.value" :runtime-mode="native.runtimeMode.value" :disabled="native.busy.value || nativeStartBlocked" />
+  <NativeMeshBatchPanel operation="ac-mesh-link" kind="ac" :devices="native.controllers.value" :runtime-mode="native.runtimeMode.value" :disabled="native.busy.value || nativeStartBlocked" @finished="native.refreshAfterBatch" />
   <el-alert v-if="native.catalogError.value" :title="native.catalogError.value" type="error" :closable="false" />
   <el-alert v-if="!native.target.value && !native.loading.value" :title="native.runtimeMode.value ? '请选择 AC 与独立管理地址' : '当前局点没有独立批准的 AC Mesh-Link 目标'" type="info" :closable="false" />
   <el-alert v-if="native.error.value" :title="native.error.value" type="error" :closable="false" />

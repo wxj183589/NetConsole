@@ -13,6 +13,7 @@ const props = defineProps<{
   launchId: string
   rows: readonly SwitchRow[]
 }>()
+const emit = defineEmits<{ (event: 'finished', result: V2SwitchBatchResult): void }>()
 
 const selectedIds = ref<string[]>([])
 const operation = ref<V2SwitchBatchOperation>('switch-port-inventory')
@@ -55,6 +56,8 @@ async function start(): Promise<void> {
     const current = await startSwitchBatch({ operation: operation.value, targets })
     result.value = current
     state.value = current.status
+    historyTarget.value = current.items.find(item => item.status === 'observed' || item.status === 'raw_only')
+    emit('finished', current)
     message.value = current.status === 'completed'
       ? `已完成 ${current.items.length} 台交换机采集。`
       : current.status === 'partial'
@@ -142,7 +145,7 @@ function openHistory(item: V2SwitchBatchItemResult): void {
         :key="`${operation}-${historyTarget.device_id}-${historyTarget.address_id}`"
         :site-id="props.siteId" :launch-id="props.launchId"
         :operation="operation === 'switch-lldp' ? 'SWITCH_LLDP' : 'SWITCH_PORT_INVENTORY'"
-        :device-id="historyTarget.device_id" :address-id="historyTarget.address_id" :address-role="historyTarget.role" />
+        :device-id="historyTarget.device_id" :address-id="historyTarget.address_id" :address-role="historyTarget.role" auto-load />
     </section>
   </section>
 </template>

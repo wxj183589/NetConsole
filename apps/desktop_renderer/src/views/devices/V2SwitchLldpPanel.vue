@@ -8,6 +8,7 @@ import {
 import type { SwitchPortInventoryItem, SwitchPortInventoryPage } from '../../api/v2SwitchPortInventoryScope'
 import { collectSwitchLldp, getSwitchLldpCollectionStatus, getSwitchLldpPage } from '../../api/v2SwitchLldp'
 import type { SwitchLldpCollectionResult, SwitchLldpPage, SwitchLldpScope } from '../../api/v2SwitchLldpScope'
+import type { V2SwitchBatchResult } from '../../api/v2SwitchBatch'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
 import { getRuntimeConfig, getPlatformAdapter } from '../../platform/runtime'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
@@ -17,6 +18,7 @@ const props = defineProps<{
   launchId: string
   deviceId: IntegerWireId
   addresses: { address_id: IntegerWireId; role: string; address: string }[]
+  refreshToken?: number
 }>()
 
 const addressId = ref('')
@@ -57,6 +59,7 @@ const portRecoveryMessage = ref('')
 let portRecoveryGeneration = 0
 
 const portHistoryRevision = ref(0)
+const historyRevision = ref(0)
 let request: AbortController | undefined
 let collectionRequest: AbortController | undefined
 let portRequest: AbortController | undefined
@@ -285,6 +288,12 @@ watch(() => props.addresses, () => {
     addressId.value = ''
     reset()
   }
+}, { flush: 'sync' })
+
+watch(() => props.refreshToken, (token, previous) => {
+  if (token === undefined || token === previous || token === 0 || !addressId.value) return
+  historyRevision.value += 1
+  void Promise.all([load(), readPortInventory()])
 }, { flush: 'sync' })
 
 async function load(cursor?: string) {
@@ -555,12 +564,13 @@ onUnmounted(reset)
     </section>
     <V2CollectionHistoryPanel
       v-if="addressId"
+      :key="`switch-lldp-${addressId}-${historyRevision}`"
       :site-id="props.siteId" :launch-id="props.launchId" operation="SWITCH_LLDP"
-      :device-id="props.deviceId" :address-id="addressId" />
+      :device-id="props.deviceId" :address-id="addressId" :auto-load="historyRevision > 0" />
     <V2CollectionHistoryPanel
       v-if="addressId"
-      :key="`switch-port-inventory-${addressId}-${portHistoryRevision}`"
+      :key="`switch-port-inventory-${addressId}-${portHistoryRevision}-${historyRevision}`"
       :site-id="props.siteId" :launch-id="props.launchId" operation="SWITCH_PORT_INVENTORY"
-      :device-id="props.deviceId" :address-id="addressId" />
+      :device-id="props.deviceId" :address-id="addressId" :auto-load="historyRevision > 0 || portHistoryRevision > 0" />
   </section>
 </template>
