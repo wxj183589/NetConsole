@@ -71,11 +71,14 @@ class ApprovedSwitchLldpProjection(ApprovedSwitchLldpSlot):
     """The exact approved native Raw receipt returned after verified capture."""
 
     receipt_sha256: str
+    observed_at_ns: int | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         ApprovedSwitchLldpSlot.__post_init__(self)
         if type(self.receipt_sha256) is not str or re.fullmatch("[0-9a-f]{64}", self.receipt_sha256) is None:
             raise ValueError("Switch LLDP projection requires an exact receipt digest")
+        if self.observed_at_ns is not None:
+            require_id(self.observed_at_ns)
 
 
 def _pin_switch_lldp_folder(root, site, approval, held):
@@ -167,14 +170,16 @@ def capture_native_switch_lldp(
         payload = output.encode("utf-8", errors="strict")
         if len(payload) > _RAW_LIMIT:
             raise ValueError("Switch LLDP response exceeds its byte limit")
+        observed_at_ns = time_ns()
         receipt = _switch_lldp_receipt(
-            approval.request, approval.approved_address, approval.session_id, payload, time_ns(),
+            approval.request, approval.approved_address, approval.session_id, payload, observed_at_ns,
         )
         persist(payload, receipt)
         return ApprovedSwitchLldpProjection(
             approval.reservation, approval.request, approval.approved_address, approval.session_id,
             approval.dynamic_file_id, approval.raw_directory_id, approval.raw_file_id,
             approval.receipt_file_id, sha256(receipt).hexdigest(), static_file_id=approval.static_file_id,
+            observed_at_ns=observed_at_ns,
         )
 
 
@@ -222,7 +227,7 @@ def publish_native_switch_lldp(approval: ApprovedSwitchLldpProjection) -> int:
             raise ValueError("Switch LLDP native Raw receipt is empty or unapproved")
         metadata = json.loads(receipt)
         stamp = require_id(metadata.get("observed_at_ns") if type(metadata) is dict else None)
-        if receipt != _switch_lldp_receipt(request, approval.approved_address, approval.session_id, payload, stamp):
+        if (approval.observed_at_ns is not None and stamp != approval.observed_at_ns) or receipt != _switch_lldp_receipt(request, approval.approved_address, approval.session_id, payload, stamp):
             raise ValueError("Switch LLDP Raw bytes, timestamp or integer scope do not match receipt")
         try:
             rows = _verified_lldp_list_reply(payload.decode("utf-8"))

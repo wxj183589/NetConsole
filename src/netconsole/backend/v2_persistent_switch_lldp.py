@@ -25,9 +25,9 @@ def _id(value: str) -> int:
 
 def install_persistent_switch_lldp_route(
     app: FastAPI, site, launch_id: str, *, owner: ProductSwitchLldpOwner | None = None,
-    scheduler: CollectionScheduler | None = None,
+    scheduler: CollectionScheduler | None = None, runtime_owner=None,
 ) -> None:
-    if owner is not None and type(scheduler) is not CollectionScheduler:
+    if (owner is not None or runtime_owner is not None) and type(scheduler) is not CollectionScheduler:
         raise ValueError("Host collection owner requires the shared Catalog scheduler")
     if owner is not None and (
         type(owner) is not ProductSwitchLldpOwner or owner.request.site_id != site.site_id
@@ -35,6 +35,13 @@ def install_persistent_switch_lldp_route(
         or owner.live_static_enrollment.catalog.root / str(site.site_id) != site.directory
     ):
         raise ValueError("switch LLDP owner differs from authenticated Catalog scope")
+
+    if runtime_owner is not None:
+        from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
+        if (type(runtime_owner) is not ProductRuntimeSwitchLldpCoordinator
+                or not runtime_owner.matches(runtime_owner.live_static_enrollment.catalog, launch_id)
+                or runtime_owner.live_static_enrollment.catalog.root / str(site.site_id) != site.directory):
+            raise ValueError("runtime LLDP owner differs from authenticated Catalog scope")
 
     @app.get("/api/v2/integer/catalog/switch-lldp")
     def switch_lldp(
@@ -49,7 +56,9 @@ def install_persistent_switch_lldp_route(
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         try:
-            if owner is not None and "dynamic" not in site.domains:
+            if runtime_owner is not None and "dynamic" not in site.domains:
+                page = runtime_owner.read_current(device_id=switch, address_id=address, limit=limit, cursor=cursor)
+            elif owner is not None and "dynamic" not in site.domains:
                 page = owner.read_current(device_id=switch, address_id=address, limit=limit, cursor=cursor)
             else:
                 page = read_switch_lldp_current(site, device_id=switch, address_id=address, limit=limit, cursor=cursor)
@@ -111,18 +120,19 @@ def install_persistent_switch_lldp_route(
         ):
             raise HTTPException(400, "switch LLDP accepts only exact scope, no payload", headers=_NO_STORE)
         switch, address = _id(device_id), _id(address_id)
-        if owner is None or (switch, address) != (owner.request.device_id, owner.request.address_id):
+        dispatch_id = request.headers.get("x-netconsole-switch-request")
+        use_runtime = runtime_owner is not None and runtime_owner.has_request(dispatch_id)
+        if not use_runtime and (owner is None or (switch, address) != (owner.request.device_id, owner.request.address_id)):
             raise HTTPException(403, "operator switch LLDP approval required", headers=_NO_STORE)
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
-        dispatch_id = request.headers.get("x-netconsole-switch-request")
         try:
             return {
                 "site_id": encode_id(site.site_id), "launch_id": launch_id, "device_id": encode_id(switch),
                 "address_id": encode_id(address), **run_catalog_collection(
                     scheduler, operation="SWITCH_LLDP", site_id=site.site_id,
                     device_id=switch, lease_active=site.active,
-                    run=lambda: owner.run(dispatch_id=dispatch_id),
+                    run=(lambda: runtime_owner.run(switch, address, dispatch_id=dispatch_id)) if use_runtime else (lambda: owner.run(dispatch_id=dispatch_id)),
                 ),
             }
         except PermissionError:

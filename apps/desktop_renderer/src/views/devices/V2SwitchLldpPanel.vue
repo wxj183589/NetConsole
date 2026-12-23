@@ -9,6 +9,8 @@ import type { SwitchPortInventoryItem, SwitchPortInventoryPage } from '../../api
 import { collectSwitchLldp, getSwitchLldpCollectionStatus, getSwitchLldpPage } from '../../api/v2SwitchLldp'
 import type { SwitchLldpCollectionResult, SwitchLldpPage, SwitchLldpScope } from '../../api/v2SwitchLldpScope'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
+import { getRuntimeConfig } from '../../platform/runtime'
+import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 
 const props = defineProps<{
   siteId: IntegerWireId
@@ -23,7 +25,7 @@ const state = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const collectionAvailable = ref(false)
 const availabilityState = ref<'idle' | 'checking' | 'ready' | 'unavailable'>('idle')
 const collecting = ref(false)
-const collectionResult = ref<SwitchLldpCollectionResult>()
+const collectionResult = ref<SwitchLldpCollectionResult | { status: 'observed' | 'raw_only'; count: null; reason?: undefined }>()
 const collectionUnconfirmed = ref(false)
 const portPage = ref<SwitchPortInventoryPage>()
 const lastPortPage = ref<SwitchPortInventoryPage>()
@@ -49,6 +51,10 @@ let portCollectionGeneration = 0
 
 function currentScope(): SwitchLldpScope {
   return { siteId: props.siteId, launchId: props.launchId, deviceId: props.deviceId, addressId: addressId.value }
+}
+
+function ordinaryLldpEnabled() {
+  return getRuntimeConfig().v2RuntimeCollectionOperations?.includes('switch-lldp') === true
 }
 
 function hasAddress() {
@@ -211,17 +217,22 @@ async function load(cursor?: string) {
   const scope = currentScope()
   // Read-only availability is independent from Dynamic current lookup; a
   // missing/invalid status response cannot grant a collection action.
-  void getSwitchLldpCollectionStatus(scope, current.signal).then(result => {
-    if (request === current && !current.signal.aborted && !collecting.value) {
-      collectionAvailable.value = result.collection_available === true
-      availabilityState.value = 'ready'
-    }
-  }).catch(() => {
-    if (request === current && !current.signal.aborted) {
-      collectionAvailable.value = false
-      availabilityState.value = 'unavailable'
-    }
-  })
+  if (ordinaryLldpEnabled()) {
+    collectionAvailable.value = canRequestV2NativeCollection('switch-lldp', String(scope.deviceId), String(scope.addressId))
+    availabilityState.value = 'ready'
+  } else {
+    void getSwitchLldpCollectionStatus(scope, current.signal).then(result => {
+      if (request === current && !current.signal.aborted && !collecting.value) {
+        collectionAvailable.value = result.collection_available === true
+        availabilityState.value = 'ready'
+      }
+    }).catch(() => {
+      if (request === current && !current.signal.aborted) {
+        collectionAvailable.value = false
+        availabilityState.value = 'unavailable'
+      }
+    })
+  }
   try {
     const result = await getSwitchLldpPage(scope, { cursor, signal: current.signal })
     if (request !== current || current.signal.aborted) return
@@ -247,9 +258,24 @@ async function collect() {
   collectionResult.value = undefined
   collectionUnconfirmed.value = false
   try {
-    const result = await collectSwitchLldp(scope, current.signal)
-    if (collectionRequest !== current || current.signal.aborted) return
-    collectionResult.value = result
+    if (ordinaryLldpEnabled()) {
+      // Never fall back to a fixed direct POST when the native owner exists;
+      // the private parent must prepare the exact selected management address.
+      if (!canRequestV2NativeCollection('switch-lldp', String(scope.deviceId), String(scope.addressId))) throw new Error('当前采集范围无效')
+      const result = await requestV2NativeCollection({
+        operation: 'switch-lldp', deviceId: String(scope.deviceId), addressId: String(scope.addressId),
+      })
+      if (collectionRequest !== current || current.signal.aborted) return
+      if (result.status === 'observed' || result.status === 'raw_only') {
+        collectionResult.value = { status: result.status, count: null }
+      } else {
+        collectionUnconfirmed.value = true
+      }
+    } else {
+      const result = await collectSwitchLldp(scope, current.signal)
+      if (collectionRequest !== current || current.signal.aborted) return
+      collectionResult.value = result
+    }
     collecting.value = false
     await load()
   } catch {
@@ -291,7 +317,7 @@ onUnmounted(reset)
       <button v-if="collectionAvailable && !collecting" type="button" @click="collect">采集一次 LLDP</button>
       <p v-if="collecting" role="status">正在执行已批准的 LLDP 采集并保存原始数据…</p>
       <p v-else-if="collectionResult?.status === 'observed'" role="status">
-        本次采集已发布：{{ collectionResult.count }} 个邻居。
+        本次采集已发布<span v-if="collectionResult.count !== null">：{{ collectionResult.count }} 个邻居</span>。
       </p>
       <p v-else-if="collectionResult?.status === 'raw_only'" role="alert">
         原始数据已保存，但未更新当前 LLDP 观测。

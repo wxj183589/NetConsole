@@ -118,7 +118,7 @@ class ProductSwitchLldpOwner:
             credential_provider is not None and not callable(credential_provider)
         ) or type(budget) is not ResourceBudget or not callable(sample):
             raise ValueError("switch LLDP requires one independently authorized Host session and budget")
-        with _hold_native_grant(selection, receipt, launch_id) as grant:
+        with self._hold_grant(selection, receipt, launch_id) as grant:
             self._grant = grant
         if session is not None and (
             getattr(session, "host", None) != grant.slot.approved_address or not callable(getattr(session, "send_command_timing", None))
@@ -191,8 +191,8 @@ class ProductSwitchLldpOwner:
             if self._used or self._stop.is_set() or type(self._credential_provider) is PendingSwitchLldpCredential:
                 return False
             with (
-                _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant,
-                _protected_profile(self._grant.location.directory) as evidence,
+                self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant,
+                self._hold_evidence(self._grant) as evidence,
                 ExitStack() as held,
             ):
                 if grant != self._grant or (evidence.volume_id, evidence.file_id) != (
@@ -225,6 +225,27 @@ class ProductSwitchLldpOwner:
             if identity != reopened or profile.api.read_snapshot(handle, profile.api.snapshot_length(handle, len(body))) != body:
                 raise ValueError("switch LLDP consumption proof unconfirmed")
 
+    def _hold_grant(self, selection, receipt, launch):
+        return _hold_native_grant(selection, receipt, launch)
+
+    @contextmanager
+    def _hold_evidence(self, grant):
+        with _protected_profile(grant.location.directory) as evidence:
+            if (evidence.volume_id, evidence.file_id) != (grant.location.volume_id, grant.location.file_id):
+                raise PermissionError("switch LLDP independent approval changed")
+            yield evidence
+
+    def _admit_task(self, site, grant):
+        request = grant.slot.request
+        return admit_collection_task(
+            site, operation="SWITCH_LLDP", session_id=grant.slot.session_id,
+            source_id=request.source_id, generation_id=request.generation_id,
+            device_id=request.device_id, address_id=request.address_id, role=request.role,
+        )
+
+    def _expected_index_ids(self):
+        return None
+
     def _capture(self, session):
         return capture_native_switch_lldp(
             self._grant.slot, session=session, budget=self._budget, sample=self._sample, stop=self._stop,
@@ -239,11 +260,11 @@ class ProductSwitchLldpOwner:
             )):
                 raise PermissionError("switch LLDP owner already used or stopping")
             with (
-                _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant,
-                _protected_profile(self._grant.location.directory) as evidence,
+                self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant,
+                self._hold_evidence(self._grant) as evidence,
                 ExitStack() as index_hold,
             ):
-                if grant != self._grant or (evidence.volume_id, evidence.file_id) != (grant.location.volume_id, grant.location.file_id):
+                if grant != self._grant:
                     raise PermissionError("switch LLDP independent approval changed")
                 request = grant.slot.request
                 with _reserve_persistent_v2_collector(
@@ -258,15 +279,15 @@ class ProductSwitchLldpOwner:
                     index_ids = pin_collection_indexes(
                         index_root, task_site, index_hold, forbidden_ids=grant.data_ids,
                     )
-                    admission = admit_collection_task(
-                        task_site, operation="SWITCH_LLDP", session_id=grant.slot.session_id,
-                        source_id=request.source_id, generation_id=request.generation_id,
-                        device_id=request.device_id, address_id=request.address_id, role=request.role,
-                    )
+                    expected = self._expected_index_ids()
+                    if expected is not None and index_ids != expected:
+                        raise PermissionError("switch LLDP Tasks/History differ from runtime scope")
+                    admission = self._admit_task(task_site, grant)
                     self._last_task_id = admission.task_id
+                    self._used = True
+                    self._close_unconfirmed = True
                     transition_collection_task(task_site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
                     transition_collection_task(task_site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
-                self._used = True
                 try:
                     self._claim(grant, evidence)
                     if self._session is not None:
@@ -311,13 +332,14 @@ class ProductSwitchLldpOwner:
                             raw_receipt_sha256=witness.receipt_sha256, raw_file_id=grant.slot.raw_file_id,
                             receipt_file_id=grant.slot.receipt_file_id,
                             raw_locator=f"switch_lldp/session-{grant.slot.session_id}/1.raw",
-                            observed_at_ns=time_ns(),
+                            observed_at_ns=witness.observed_at_ns,
                         )
                     self._readback = ExactFiniteCollectionReadback(
                         admission, index_ids, outcome, result["count"], witness.receipt_sha256,
                         grant.slot.raw_directory_id, grant.slot.raw_file_id, grant.slot.receipt_file_id,
                         f"switch_lldp/session-{grant.slot.session_id}/1.raw",
                     )
+                    self._close_unconfirmed = False
                     return {**result, **({"reason": reason} if reason else {})}
                 except HostFitApSshCloseUnconfirmed:
                     with _reserve_persistent_v2_collector(
@@ -336,6 +358,7 @@ class ProductSwitchLldpOwner:
                             task_site, admission, outcome="FAILED", error_code=type(exc).__name__,
                             observed_at_ns=time_ns(),
                         )
+                    self._close_unconfirmed = False
                     raise
         finally:
             self._lock.release()
@@ -351,7 +374,7 @@ class ProductSwitchLldpOwner:
                 or self._stop.is_set() or self._close_unconfirmed
             ):
                 raise PermissionError("finite collection readback requires exact current owner result")
-            with _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant:
+            with self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant:
                 if grant != self._grant:
                     raise PermissionError("finite collection readback grant changed")
                 enrollment = grant.slot.reservation.enrollment
@@ -366,9 +389,14 @@ class ProductSwitchLldpOwner:
                         enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
                     ):
                         raise PermissionError("finite collection readback root differs from approval")
-                    return read_exact_finite_collection(
+                    evidence = read_exact_finite_collection(
                         root, site, held, proof=proof, forbidden_ids=grant.data_ids,
                     )
+                    if proof.outcome == "OBSERVED":
+                        from netconsole.application.rail_transit.v2_integer_trackside_switch import _verified_lldp_list_reply
+                        if len(_verified_lldp_list_reply(evidence.payload.decode("utf-8"))) != proof.count:
+                            raise ValueError("LLDP observed neighbor count differs from retained Raw")
+                    return evidence
         finally:
             self._lock.release()
 

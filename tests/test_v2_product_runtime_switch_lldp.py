@@ -1,0 +1,113 @@
+"""Ordinary selected switch+address, actual SQLite/Raw, private Host request."""
+from contextlib import contextmanager
+from io import StringIO
+import json
+from threading import Event
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+
+from netconsole.application.rail_transit import v2_persistent_switch_lldp as raw
+from netconsole.backend import v2_product_switch_lldp_approval as fixed
+from netconsole.backend import v2_product_runtime_admission as admission
+from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
+from netconsole.backend.v2_persistent_switch_lldp import install_persistent_switch_lldp_route
+from netconsole.backend.v2_product_runtime_mesh import runtime_finite_private_command
+from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
+from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
+from test_v2_product_runtime_optical import ordinary  # noqa: F401
+from test_v2_persistent_switch_lldp import _HEADER, _ROW, _END
+
+
+def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary, monkeypatch):
+    f = ordinary
+    site = f.site
+    device = site.register_device("Ordinary switch", kind="switch")
+    primary = site.register_management_address(device, "PRIMARY", "192.0.2.81")
+    backup = site.register_management_address(device, "BACKUP", "192.0.2.82")
+    monkeypatch.setattr(raw,"pin_persistent_windows_root",admission.pin_persistent_windows_root)
+    monkeypatch.setattr(raw,"_reserve_persistent_v2_collector",admission._reserve_persistent_v2_collector)
+    monkeypatch.setattr(fixed,"pin_persistent_windows_root",admission.pin_persistent_windows_root)
+    monkeypatch.setattr(fixed,"_reserve_persistent_v2_collector",admission._reserve_persistent_v2_collector)
+    monkeypatch.setattr(raw,"runtime_mode",lambda:RuntimeMode.DESKTOP)
+    original = raw._publish_approved_empty_pair
+    monkeypatch.setattr(raw,"_publish_approved_empty_pair",lambda *a,**kw: original(*a,**kw,write_and_flush=lambda p,b:p.write_bytes(b)))
+    @contextmanager
+    def external(*args):
+        pytest.fail("ordinary LLDP may not open external grant")
+        yield
+    monkeypatch.setattr(fixed,"_hold_native_grant",external)
+    payload = _HEADER+_ROW+_END
+    calls = []
+    class Host:
+        host = "192.0.2.82"
+        def send_command_timing(self, command, **kw):
+            calls.append(command)
+            return payload.decode()
+    host = Host()
+    @contextmanager
+    def session(slot, *, credential_provider, **kw):
+        assert credential_provider(slot).slot == slot
+        assert slot.approved_address == host.host
+        yield host
+        calls.append("closed")
+    monkeypatch.setattr(fixed,"open_native_switch_ssh_session",session)
+    budget = ResourceBudget()
+    owner = ProductRuntimeSwitchLldpCoordinator(f.runtime,"SWITCH_LLDP",budget=budget,
+        sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+    output=StringIO()
+    def private(message):
+        assert runtime_finite_private_command(message,coordinators={"SWITCH_LLDP":owner},site_id=site.site_id,
+            launch_id=f.launch,running=lambda:True,output=output)
+        return json.loads(output.getvalue().splitlines()[-1])
+    def prepare(token,target=backup):
+        return private({"command":"prepare-runtime-collection","operation":"switch-lldp","request_id":token,
+            "site_id":str(site.site_id),"launch_id":f.launch,"device_id":str(device),"address_id":str(target)})
+    assert prepare("a"*32,f.other_address)["status"]=="failed"
+    assert prepare("b"*32)["status"]=="prepared"
+    scope=json.loads(output.getvalue().splitlines()[-1])["scope"]
+    assert scope["role"]=="BACKUP" and scope["address"]==host.host
+    assert private({"command":"provide-switch-lldp-credential","request_id":"b"*32,
+        "scope":scope,"port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+    assert not calls and "synthetic" not in output.getvalue()
+    with open_catalog_collection_scheduler() as scheduler:
+        app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token="b"*32)
+        view=_ReadOnlySite(site.directory,site.site_id,Event(),domains=("static",))
+        install_persistent_switch_lldp_route(app,view,f.launch,scheduler=scheduler,runtime_owner=owner)
+        path="/api/v2/integer/catalog/switch-lldp"
+        params={"site_id":str(site.site_id),"requested_launch_id":f.launch,"device_id":str(device),"address_id":str(backup)}
+        headers={DESKTOP_SESSION_HEADER:"b"*32}
+        with TestClient(app) as client:
+            assert client.post(path+"/collect",params=params,headers=headers).status_code==403
+            assert client.post(path+"/collect",params=params|{"address_id":str(primary)},
+                headers=headers|{"x-netconsole-switch-request":"b"*32}).status_code==403
+            assert not calls
+            result=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-switch-request":"b"*32})
+            assert result.status_code==200,result.text
+            assert result.json()["status"]=="observed" and result.json()["count"]==1
+            proof=owner.read_collection_evidence(int(result.json()["task_id"]))
+            assert proof.payload==payload and proof.task.state=="COMPLETED"
+            current=client.get(path,params=params,headers=headers).json()
+            assert current["items"][0]["neighbor_sysname"]=="NEIGHBOR"
+            assert int(current["observed_at_ns"])==proof.item.observed_at_ns
+            assert client.get(path,params=params|{"address_id":str(primary)},headers=headers).json()["status"]=="absent"
+            assert owner.task_snapshot()["tasks"][0]["operation"]=="SWITCH_LLDP"
+            payload=b"% Unrecognized command"
+            next_scope=prepare("c"*32)["scope"]
+            assert private({"command":"provide-switch-lldp-credential","request_id":"c"*32,
+                "scope":next_scope,"port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+            failed=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-switch-request":"c"*32})
+            assert failed.status_code==200 and failed.json()["status"]=="raw_only"
+            evidence=owner.read_collection_evidence(int(failed.json()["task_id"]))
+            assert evidence.payload==payload and evidence.task.state=="RAW_ONLY"
+            assert client.get(path,params=params,headers=headers).json()["items"][0]["neighbor_sysname"]=="NEIGHBOR"
+    assert prepare("d"*32,primary)["scope"]["role"]=="PRIMARY"
+    assert private({"command":"cancel-runtime-collection","operation":"switch-lldp","request_id":"d"*32,
+        "site_id":str(site.site_id),"launch_id":f.launch})["status"]=="cancelled"
+    assert owner.task_snapshot()["tasks"][0]["state"]=="CANCELLED"
+    owner.request_shutdown();assert owner.shutdown_drained

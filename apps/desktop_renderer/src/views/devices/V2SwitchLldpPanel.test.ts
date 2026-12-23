@@ -5,10 +5,17 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { SwitchLldpPage } from '../../api/v2SwitchLldpScope'
 
 const mocks = vi.hoisted(() => ({
+  runtimeOperations: [] as string[], canNative: vi.fn(), requestNative: vi.fn(),
   getSwitchLldpPage: vi.fn(), getSwitchLldpCollectionStatus: vi.fn(), collectSwitchLldp: vi.fn(),
   getSwitchPortInventory: vi.fn(), canRequestSwitchPortInventory: vi.fn(), requestSwitchPortInventoryCollection: vi.fn(),
 }))
 vi.mock('../../api/v2SwitchLldp', () => mocks)
+vi.mock('../../platform/runtime', () => ({
+  getRuntimeConfig: () => ({ hostType: 'electron', v2RuntimeCollectionOperations: mocks.runtimeOperations }),
+}))
+vi.mock('../../platform/v2NativeCollection', () => ({
+  canRequestV2NativeCollection: mocks.canNative, requestV2NativeCollection: mocks.requestNative,
+}))
 vi.mock('../../api/v2SwitchPortInventory', () => ({
   getSwitchPortInventory: mocks.getSwitchPortInventory,
   canRequestSwitchPortInventory: mocks.canRequestSwitchPortInventory,
@@ -29,8 +36,9 @@ const observed: SwitchLldpPage = { ...absent, status: 'observed', observed_at_ns
 const availability = (collection_available: boolean) => ({
   site_id: props.siteId, launch_id: props.launchId, device_id: 9, address_id: 12, collection_available,
 })
-beforeEach(() => mocks.getSwitchLldpCollectionStatus.mockResolvedValue(availability(false)))
+beforeEach(() => { mocks.getSwitchLldpCollectionStatus.mockResolvedValue(availability(false)) })
 afterEach(() => {
+  mocks.runtimeOperations = []; mocks.canNative.mockReset(); mocks.requestNative.mockReset()
   mocks.getSwitchLldpPage.mockReset()
   mocks.getSwitchLldpCollectionStatus.mockReset()
   mocks.collectSwitchLldp.mockReset()
@@ -265,5 +273,24 @@ it('does not expose a switch-port collection action outside the approved scope',
   expect(wrapper.findAll('button').some(button => button.text() === '采集一次交换机端口')).toBe(false)
   expect(wrapper.text()).toContain('不在已批准的 V2 原生采集范围内')
   expect(mocks.requestSwitchPortInventoryCollection).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('uses ordinary private Host collection for selected backup and never fixed POST/status', async () => {
+  mocks.runtimeOperations = ['switch-lldp']
+  mocks.canNative.mockReturnValue(true)
+  mocks.requestNative.mockResolvedValue({ status: 'observed' })
+  const backup = { ...absent, address_id: 13 }
+  mocks.getSwitchLldpPage.mockResolvedValueOnce(backup).mockResolvedValueOnce({ ...backup, status: 'observed', observed_at_ns: '100' })
+  const wrapper = mount(Panel, { props: { ...props, addresses: [...props.addresses, { address_id: 13, role: 'BACKUP', address: '192.0.2.13' }] } })
+  await wrapper.get('select').setValue('13')
+  await flushPromises()
+  expect(mocks.getSwitchLldpCollectionStatus).not.toHaveBeenCalled()
+  await wrapper.findAll('button').find(button => button.text() === '采集一次 LLDP')!.trigger('click')
+  await flushPromises()
+  expect(mocks.requestNative).toHaveBeenCalledExactlyOnceWith({ operation: 'switch-lldp', deviceId: '9', addressId: '13' })
+  expect(mocks.collectSwitchLldp).not.toHaveBeenCalled()
+  expect(wrapper.text()).toContain('本次采集已发布')
+  expect(mocks.getSwitchLldpPage).toHaveBeenCalledTimes(2)
   wrapper.unmount()
 })
