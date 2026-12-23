@@ -3197,7 +3197,7 @@ def test_machine_transfer_rejects_stale_resource_revision_without_static_or_ledg
         first_package, site_id=501, source_id=source, generation_id=generation,
         base_revision=0, revision=1, resources=[initial], facts=[], raw={},
     )
-    first = import_machine_return(site, first_package, source_id=source, generation_id=generation)
+    import_machine_return(site, first_package, source_id=source, generation_id=generation)
     mapped = dict(first.device_bindings)[10]
     before_ledger = (site.directory / "raw" / "machine-transfer" / "import-ledger.json").read_bytes()
     stale = {**initial, "name": "stale update", "expected_revision": 0}
@@ -3359,6 +3359,37 @@ def test_machine_transfer_rejects_malformed_ledger_before_next_revision_writes(i
     assert resumed.imported and dict(resumed.device_bindings) == dict(first.device_bindings)
     duplicate = import_machine_return(site, next_package, source_id=source, generation_id=generation)
     assert not duplicate.imported and duplicate.device_bindings == resumed.device_bindings
+
+
+def test_machine_transfer_rejects_non_contiguous_or_duplicate_ledger_revision_before_writes(isolated):
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 501)
+    source = site.register_source("peer")
+    generation = site.enroll_source_generation(source)
+    resource = _resource(10, "returned switch", "switch", "192.0.2.10")
+    first_package = isolated / "revision-one.zip"
+    export_machine_return(
+        first_package, site_id=501, source_id=source, generation_id=generation,
+        base_revision=0, revision=1, resources=[resource], facts=[], raw={},
+    )
+    first = import_machine_return(site, first_package, source_id=source, generation_id=generation)
+    ledger_path = site.directory / "raw" / "machine-transfer" / "import-ledger.json"
+    ledger = json.loads(ledger_path.read_bytes())
+    entry = ledger["packages"][0]
+    ledger["packages"].append({**entry, "package_id": "f" * 64})
+    ledger_path.write_bytes(json.dumps(ledger, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode())
+
+    next_package = isolated / "revision-two.zip"
+    export_machine_return(
+        next_package, site_id=501, source_id=source, generation_id=generation,
+        base_revision=1, revision=2,
+        resources=[{**resource, "expected_revision": 1, "name": "renamed switch"}], facts=[], raw={},
+    )
+    before_static = (site.directory / "static.sqlite3").read_bytes()
+    with pytest.raises(ValueError, match="ledger.*revision"):
+        import_machine_return(site, next_package, source_id=source, generation_id=generation)
+    assert (site.directory / "static.sqlite3").read_bytes() == before_static
+    assert not (site.directory / "raw" / "machine-transfer" / "import-pending.json").exists()
 
 
 def test_catalog_child_import_reads_back_static_increment_before_four_store_publish(isolated):
