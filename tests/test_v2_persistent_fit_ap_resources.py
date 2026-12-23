@@ -2,6 +2,7 @@
 
 from contextlib import closing, contextmanager
 from hashlib import sha256
+import sqlite3
 from threading import Event
 from types import SimpleNamespace
 
@@ -20,6 +21,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 from netconsole.repositories.v2_persistent_fit_ap_resources import (
     publish_fit_ap_resource_snapshot, read_fit_ap_resource_current,
 )
+from netconsole.repositories import v2_persistent_fit_ap_resources as resource_repository
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 
 
@@ -87,6 +89,50 @@ def test_resource_snapshot_rejects_stale_and_conflicting_task(enrolled_fit_ap):
             generation_id=approval.request.target.generation_id, observed_at_ns=201,
             evidence=sha256(b"second").hexdigest(), resources=[{"ap_name": "AP-02"}],
         )
+
+
+def test_resource_snapshot_rolls_back_dynamic_when_history_fact_write_fails(enrolled_fit_ap, monkeypatch):
+    site, approval, *_ = enrolled_fit_ap
+    ac_address = site.register_management_address(approval.request.ac_id, "PRIMARY", "192.0.2.13")
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    evidence = sha256(b"atomic-failure").hexdigest()
+    original_connect = resource_repository.sqlite3.connect
+
+    class FailingHistoryWrite:
+        def __init__(self, connection):
+            self._connection = connection
+
+        def execute(self, sql, *args):
+            if "INSERT INTO fit_ap_resource_facts" in sql:
+                raise sqlite3.OperationalError("synthetic History write failure")
+            return self._connection.execute(sql, *args)
+
+        @property
+        def in_transaction(self):
+            return self._connection.in_transaction
+
+        def __getattr__(self, name):
+            return getattr(self._connection, name)
+
+    monkeypatch.setattr(
+        resource_repository.sqlite3,
+        "connect",
+        lambda *args, **kwargs: FailingHistoryWrite(original_connect(*args, **kwargs)),
+    )
+    with pytest.raises(sqlite3.OperationalError, match="synthetic History write failure"):
+        publish_fit_ap_resource_snapshot(
+            view, task_id=901, session_id=902, ac_id=approval.request.ac_id, address_id=ac_address,
+            source_id=approval.request.target.source_id, generation_id=approval.request.target.generation_id,
+            observed_at_ns=201, evidence=evidence, resources=[{"ap_name": "AP-atomic"}],
+        )
+
+    with closing(site._open("dynamic")) as db:
+        assert db.execute(
+            "SELECT 1 FROM fit_ap_resource_current WHERE ac_id=? AND address_id=?",
+            (approval.request.ac_id, ac_address),
+        ).fetchone() is None
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT 1 FROM fit_ap_resource_facts WHERE task_id=?", (901,)).fetchone() is None
 
 
 def test_ac_resource_current_requires_authenticated_desktop_session(enrolled_fit_ap):

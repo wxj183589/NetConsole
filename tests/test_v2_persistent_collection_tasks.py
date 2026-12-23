@@ -65,6 +65,26 @@ def test_collection_session_cannot_be_reused(collection_site):
         admit_collection_task(view, **kwargs)
 
 
+@pytest.mark.parametrize("claimed_state", ["ADMITTED", "DISPATCH_CLAIMED"])
+def test_collection_failure_before_running_reaches_terminal_history(collection_site, claimed_state):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+    )
+    if claimed_state == "DISPATCH_CLAIMED":
+        transition_collection_task(view, admission, expected="ADMITTED", state=claimed_state)
+
+    finish_collection_task(view, admission, outcome="FAILED", error_code="pre-run-failure", observed_at_ns=21)
+
+    with closing(sqlite3.connect(collection_site.directory / "tasks.sqlite3")) as tasks:
+        assert tasks.execute(
+            "SELECT state,outcome FROM tasks JOIN collection_admissions USING(task_id) WHERE task_id=?",
+            (admission.task_id,),
+        ).fetchone() == ("FAILED", "FAILED")
+    assert read_collection_history(view, operation="SWITCH_LLDP", device_id=4, address_id=5)[0].outcome == "FAILED"
+
+
 def test_terminal_commit_is_atomic_when_tasks_database_is_locked(collection_site):
     view = _ReadOnlySite(collection_site.directory, 1, Event())
     admission = admit_collection_task(

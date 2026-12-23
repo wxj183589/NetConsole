@@ -35,13 +35,17 @@ def _evidence(value: str) -> str:
     return value
 
 
-def _qualify(db: sqlite3.Connection, site_id: int, domain: str, table: str, ddl: str) -> None:
-    if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+def _qualify(
+    db: sqlite3.Connection, site_id: int, domain: str, table: str, ddl: str, *, schema: str = "main",
+) -> None:
+    if schema not in {"main", "dynamic_db"}:
+        raise ValueError("FIT-AP resource schema is not supported")
+    if db.execute(f"SELECT site_id,domain,version FROM {schema}.site_meta LIMIT 2").fetchall() != [
         (site_id, domain, _SCHEMA_VERSION),
     ] or db.execute(
-        "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (table,),
+        f"SELECT sql FROM {schema}.sqlite_schema WHERE type='table' AND name=?", (table,),
     ).fetchone() != (ddl,) or db.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=?", (table,),
+        f"SELECT 1 FROM {schema}.sqlite_schema WHERE type='trigger' AND tbl_name=?", (table,),
     ).fetchone():
         raise ValueError(f"FIT-AP resource {domain} schema is not independently provisioned")
 
@@ -77,63 +81,57 @@ def publish_fit_ap_resource_snapshot(
     payload = _resources_json(resources)
     _target(site, ac_id, address_id)
     history_path = site.directory / "history.sqlite3"
+    dynamic_path = site.directory / "dynamic.sqlite3"
     _no_live_journals(history_path)
+    _no_live_journals(dynamic_path)
     history_row = (task_id, session_id, site_id, ac_id, address_id, source_id, generation_id,
                    observed_at_ns, evidence, payload)
-    with closing(sqlite3.connect(history_path.as_uri() + "?mode=ro", uri=True)) as db:
-        db.execute("PRAGMA query_only=ON")
-        _qualify(db, site_id, "history", "fit_ap_resource_facts", _FIT_AP_RESOURCE_FACTS_DDL)
-        prior = db.execute(
-            "SELECT task_id,session_id,site_id,ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json "
-            "FROM fit_ap_resource_facts WHERE task_id=?", (task_id,),
-        ).fetchone()
-    if prior is not None and prior != history_row:
-        if prior[7] >= observed_at_ns:
-            raise ValueError("FIT-AP resource Current is stale or conflicts at the same timestamp")
-        raise ValueError("FIT-AP resource History evidence differs from the existing task")
-
-    dynamic_path = site.directory / "dynamic.sqlite3"
-    _no_live_journals(dynamic_path)
-    with closing(sqlite3.connect(dynamic_path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("PRAGMA synchronous=FULL")
-        if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
-            raise ValueError("FIT-AP resource Dynamic requires DELETE rollback journal mode")
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            _qualify(db, site_id, "dynamic", "fit_ap_resource_current", _FIT_AP_RESOURCE_CURRENT_DDL)
-            prior = db.execute(
-                "SELECT ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json "
-                "FROM fit_ap_resource_current WHERE ac_id=? AND address_id=?", (ac_id, address_id),
-            ).fetchone()
-            row = (ac_id, address_id, source_id, generation_id, observed_at_ns, evidence, payload)
-            if prior is not None and prior != row:
-                if prior[4] >= observed_at_ns or (prior[2] == source_id and prior[3] > generation_id):
-                    raise ValueError("FIT-AP resource Current is stale or conflicts at the same timestamp")
-            db.execute(
-                """INSERT INTO fit_ap_resource_current
-                   (observation_id,ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json)
-                   VALUES (NULL,?,?,?,?,?,?,?)
-                   ON CONFLICT(ac_id,address_id) DO UPDATE SET source_id=excluded.source_id,
-                     generation_id=excluded.generation_id,observed_at_ns=excluded.observed_at_ns,
-                     evidence=excluded.evidence,resources_json=excluded.resources_json""",
-                row,
-            )
-            db.execute("COMMIT")
-        except BaseException:
-            if db.in_transaction:
-                db.execute("ROLLBACK")
-            raise
-
     with closing(sqlite3.connect(history_path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA synchronous=FULL")
         if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
             raise ValueError("FIT-AP resource History requires DELETE rollback journal mode")
-        db.execute("BEGIN IMMEDIATE")
+        db.execute("ATTACH DATABASE ? AS dynamic_db", (dynamic_path.as_uri() + "?mode=rw",))
         try:
             _qualify(db, site_id, "history", "fit_ap_resource_facts", _FIT_AP_RESOURCE_FACTS_DDL)
-            if prior is None:
+            _qualify(
+                db, site_id, "dynamic", "fit_ap_resource_current", _FIT_AP_RESOURCE_CURRENT_DDL,
+                schema="dynamic_db",
+            )
+            if db.execute("PRAGMA dynamic_db.journal_mode").fetchone() != ("delete",):
+                raise ValueError("FIT-AP resource Dynamic requires DELETE rollback journal mode")
+            db.execute("BEGIN IMMEDIATE")
+            prior_fact = db.execute(
+                "SELECT task_id,session_id,site_id,ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json "
+                "FROM fit_ap_resource_facts WHERE task_id=?", (task_id,),
+            ).fetchone()
+            if prior_fact is not None and prior_fact != history_row:
+                if prior_fact[7] >= observed_at_ns:
+                    raise ValueError("FIT-AP resource Current is stale or conflicts at the same timestamp")
+                raise ValueError("FIT-AP resource History evidence differs from the existing task")
+            prior_current = db.execute(
+                "SELECT ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json "
+                "FROM dynamic_db.fit_ap_resource_current WHERE ac_id=? AND address_id=?", (ac_id, address_id),
+            ).fetchone()
+            current_row = (ac_id, address_id, source_id, generation_id, observed_at_ns, evidence, payload)
+            if (
+                prior_current is not None and prior_current != current_row
+                and (prior_current[4] >= observed_at_ns or (
+                    source_id == prior_current[2] and generation_id < prior_current[3]
+                ))
+            ):
+                raise ValueError("FIT-AP resource Current is stale or conflicts at the same timestamp")
+            if prior_current != current_row:
+                db.execute(
+                    """INSERT INTO dynamic_db.fit_ap_resource_current
+                       (observation_id,ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json)
+                       VALUES (NULL,?,?,?,?,?,?,?)
+                       ON CONFLICT(ac_id,address_id) DO UPDATE SET source_id=excluded.source_id,
+                         generation_id=excluded.generation_id,observed_at_ns=excluded.observed_at_ns,
+                         evidence=excluded.evidence,resources_json=excluded.resources_json""",
+                    current_row,
+                )
+            if prior_fact is None:
                 db.execute(
                     """INSERT INTO fit_ap_resource_facts
                        (observation_id,task_id,session_id,site_id,ac_id,address_id,source_id,generation_id,
@@ -145,6 +143,8 @@ def publish_fit_ap_resource_snapshot(
             if db.in_transaction:
                 db.execute("ROLLBACK")
             raise
+        finally:
+            db.execute("DETACH DATABASE dynamic_db")
     return len(resources)
 
 
