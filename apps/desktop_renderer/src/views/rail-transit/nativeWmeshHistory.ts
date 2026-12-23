@@ -1,3 +1,4 @@
+import type { MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import type { IntegerSyslogHistoryFact, IntegerSyslogHistoryPage, IntegerSyslogHistoryScope, IntegerSyslogHistoryScopeDiscovery } from '../../api/v2IntegerSyslog'
 
@@ -43,6 +44,8 @@ export function approvedWmeshScope(binding: NativeWmeshBinding, value: IntegerSy
     rawStreamId: value.raw_stream_id, segmentId: value.segment_id }
 }
 
+export type NativeWmeshRow = IntegerSyslogHistoryFact | MappedSyslogFact
+
 export function selectNativeWmeshHistory(binding: NativeWmeshBinding, expected: IntegerSyslogHistoryScope,
   selection: NativeWmeshSelection, page: IntegerSyslogHistoryPage): IntegerSyslogHistoryFact[] {
   if (!isWireId(page.site_id) || String(page.site_id) !== binding.siteId || page.launch_id !== binding.launchId
@@ -55,6 +58,17 @@ export function selectNativeWmeshHistory(binding: NativeWmeshBinding, expected: 
       || !isWireId(selection.deviceId) || !isWireId(selection.addressId)) {
     throw new Error('Syslog 历史来源、范围或分页证据不一致，未显示结果。')
   }
+  let previous=0n
+  for(const row of page.items){
+    if(!isWireId(row.sequence)||BigInt(row.sequence)<=previous||typeof row.received_ns!=='string'||!/^\d{1,20}$/.test(row.received_ns))
+      throw new Error('Syslog 历史接收序号或时间无效，未显示结果。')
+    previous=BigInt(row.sequence)
+  }
+  return filterNativeWmeshRows(selection,page.items)
+}
+
+/** Already scope/ordered validated enrolled page; filtering cannot manufacture missing events. */
+export function filterNativeWmeshRows<T extends NativeWmeshRow>(selection:NativeWmeshSelection,items:readonly T[],requireCurrentIp=true):T[] {
   const eventType = selection.eventType ?? 'MESH_ACTIVELINK_SWITCH'
   if (!['WMESH_ALL', ...WMESH_TYPES, 'IFNET_PHY_UPDOWN', 'MR_LOG'].includes(eventType)) throw new Error('不支持的 MR 日志或 WMESH 事件类型。')
   const keyword = selection.keyword?.trim().toLowerCase() ?? ''
@@ -67,13 +81,8 @@ export function selectNativeWmeshHistory(binding: NativeWmeshBinding, expected: 
   }
   const from = BigInt(Date.parse(selection.startTime)) * 1_000_000n
   const until = BigInt(Date.parse(selection.endTime)) * 1_000_000n
-  let previous = 0n
-  const selected: IntegerSyslogHistoryFact[] = []
-  for (const row of page.items) {
-    if (!isWireId(row.sequence) || BigInt(row.sequence) <= previous || typeof row.received_ns !== 'string' || !/^[0-9]{1,20}$/.test(row.received_ns)) {
-      throw new Error('Syslog 历史接收序号或时间无效，未显示结果。')
-    }
-    previous = BigInt(row.sequence)
+  const selected: T[] = []
+  for (const row of items) {
     const received = BigInt(row.received_ns)
     const radio = row.radio_event
     const matchesType = eventType === 'MR_LOG' || (eventType === 'WMESH_ALL'
@@ -86,7 +95,7 @@ export function selectNativeWmeshHistory(binding: NativeWmeshBinding, expected: 
     // to an unmapped/ambiguous or different-address fact from its IP alone.
     if (received >= from && received < until && row.mapping_state === 'MAPPED'
         && isWireId(row.device_id) && String(row.device_id) === selection.deviceId
-        && isWireId(row.address_id) && String(row.address_id) === selection.addressId && row.source_ip === selection.address
+        && isWireId(row.address_id) && String(row.address_id) === selection.addressId && (!requireCurrentIp || row.source_ip === selection.address)
         && matchesType && matchesMac
         && (!keyword || (typeof row.message === 'string' && row.message.toLowerCase().includes(keyword)))) selected.push(row)
   }
@@ -113,23 +122,23 @@ export function wmeshReceivedUtc(receivedNs: string): string {
 /** A bounded extract of the already displayed records, not a full history export.
  * Spreadsheet-safe text cells retain commas, quotes and multi-line log messages.
  */
-export function nativeWmeshEvidenceCsv(rows: readonly IntegerSyslogHistoryFact[], selection: NativeWmeshSelection, deviceName: string): string {
+export function nativeWmeshEvidenceCsv(rows: readonly NativeWmeshRow[], selection: NativeWmeshSelection, deviceName: string): string {
   const cell = (value: string | number | boolean | null | undefined): string => {
     let text = String(value ?? '')
     if (typeof value === 'string' && /^[\s\uFEFF]*[=+@-]|^[\t\r\n]/.test(text)) text = "'" + text
     return '"' + text.replace(/"/g, '""') + '"'
   }
-  const header = ['MR 设备', '管理地址角色', '来源 IP', '接收时间 UTC', '设备钟原文', '设备时间（带偏移）', '传输协议', '来源端口',
+  const header = ['MR 设备', '当前目录管理地址角色', '来源 IP', '接收时间 UTC', '设备钟原文', '设备时间（带偏移）', '传输协议', '来源端口',
     '事件类型', '无线事件解析状态', 'Syslog 格式', 'Syslog 解析状态', '切出 Peer', 'Peer', '报告 RSSI', '切出报告 RSSI', '接口', '物理状态', '原因代码',
     '主链路切换原因代码', '切出链路缺失', '切出端 radio MAC（报告）', '切入端 radio MAC（报告）', 'Peer 数量（日志报告）',
-    '链路数量（日志报告）', 'Peer radio mode（报告）', '断开原因（原报告）', '接口类型', '日志内容']
+    '链路数量（日志报告）', 'Peer radio mode（报告）', '断开原因（原报告）', '接口类型', '日志内容', '采集来源']
   const lines = rows.map(row => {
     const radio = row.radio_event
     return [deviceName, selection.role === 'PRIMARY' ? '主用' : '备用', row.source_ip, wmeshReceivedUtc(row.received_ns), row.reported_time_text,
       row.device_time_with_offset, row.transport, row.source_port, radio?.event_type, radio?.state, row.format, row.parse_state, radio?.previous_peer_mac, radio?.peer_mac,
       radio?.reported_rssi, radio?.previous_reported_rssi, radio?.interface_name, radio?.physical_state, radio?.reason_code,
       radio?.switch_reason_code, radio?.old_active_link_missing, radio?.previous_peer_radio_mac, radio?.peer_radio_mac,
-      radio?.reported_peer_quantity, radio?.reported_link_quantity, radio?.reported_peer_radio_mode, radio?.reason_raw, radio?.interface_type, row.message].map(cell).join(',')
+      radio?.reported_peer_quantity, radio?.reported_link_quantity, radio?.reported_peer_radio_mode, radio?.reason_raw, radio?.interface_type, row.message, 'origin' in row ? row.origin : undefined].map(cell).join(',')
   })
   return [header.map(cell).join(','), ...lines].join('\r\n') + '\r\n'
 }

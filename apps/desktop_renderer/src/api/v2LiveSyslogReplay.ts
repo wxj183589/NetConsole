@@ -40,7 +40,7 @@ export async function getLiveSyslogReplay(selection: SyslogReplaySelection, sign
       sequence: row.sequence, run_id: scope.runId, segment_id: scope.segmentId, transport: row.transport as MappedSyslogFact['transport'],
       source_ip: row.source_ip, source_port: row.source_port, parse_state: row.parse_state as MappedSyslogFact['parse_state'],
       format: row.format, priority: row.priority, message: row.message, reported_time_text: row.reported_time_text,
-      device_time_with_offset: row.device_time_with_offset, device_id: row.device_id!, address_id: row.address_id!, mapping_state: 'MAPPED' }
+      device_time_with_offset: row.device_time_with_offset, radio_event: row.radio_event, device_id: row.device_id!, address_id: row.address_id!, mapping_state: 'MAPPED' }
     assertMappedSyslogFact(mapped, selection); items.push(mapped)
   }
   return { items, has_more: false, next_cursor: null, evidence: 'INDEPENDENTLY_VERIFIED_CLOSED_SEGMENT', coverage: 'APPROVED_SEGMENT_MAPPED_ONLY' }

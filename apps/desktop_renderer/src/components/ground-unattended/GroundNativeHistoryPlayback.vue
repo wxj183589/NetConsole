@@ -15,6 +15,7 @@ import { getLiveSyslogReplay, type LiveSyslogReplayPage } from '../../api/v2Live
 import { historyPageClipboard } from './nativeHistoryPageClipboard'
 import QuickPingChart from './QuickPingChart.vue'
 import GroundNativeCombinedHistory from './GroundNativeCombinedHistory.vue'
+import V2SyslogRadioEventCell from '../../views/devices/V2SyslogRadioEventCell.vue'
 import GroundCopyUnassociatedSyslog from './GroundCopyUnassociatedSyslog.vue'
 import { completeQuickPingProbeChart, singleHeartbeatProbeChart, type HeartbeatProbeFact } from './nativeHistoryProbePoints'
 import { MAX_HISTORY_REVIEW_ROWS, reviewHistoryRange, type HistoryReviewResult } from './nativeHistoryRangeReview'
@@ -502,6 +503,7 @@ const syslogColumns: NcTableColumn<MappedSyslogFact>[] = [
   { key: 'device_time_with_offset', label: '设备时间（原偏移）', displayValue: row => row.device_time_with_offset ?? '未确认' },
   { key: 'parse_state', label: '解析状态', displayValue: row => row.parse_state === 'PARSED' ? '已解析' : '未解释' },
   { key: 'message', label: '消息', valueType: 'description', showOverflowTooltip: true, displayValue: row => row.message ?? '未解析消息' },
+  { key:'radio_event',label:'原始报文无线事件' },
 ]
 const pageSyslogColumns: NcTableColumn<MappedSyslogFact>[] = [
   ...syslogColumns,
@@ -662,9 +664,9 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     </section>
     <section v-if="syslogPage" aria-label="Syslog 历史时间轴" class="playback-results">
       <p v-if="syslogPage.evidence === 'MANIFEST_BOUND_COMMITTED_FACTS'" class="playback-boundary">整站副本已验证清单内的已提交 Syslog 事实，仅枚举选定设备与地址的已保存映射；不包含未知映射，不推断历史地址角色或无线事件，未重新验证源站 Raw。</p>
-      <p v-else-if="syslogPage.evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED'" class="playback-boundary">已核对原始日志、回执、停止证明、任务及已提交映射事实。回传记录核对原始源站封段及本机映射，不是本机原生采集。仅查询选定设备、地址和接收时间，不包含未知映射或推断无线事件。</p>
+      <p v-else-if="syslogPage.evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED'" class="playback-boundary">已核对原始日志、回执、停止证明、任务及已提交映射事实。回传记录核对原始源站封段及本机映射，不是本机原生采集。仅查询选定设备、地址和接收时间，不包含未知映射；无线事件仅来自原始报文核证，不推断链路状态或因果。</p>
       <p v-else class="playback-boundary">仅读取当前独立批准的一个已关段 Syslog 段（最多 64 条），并按保存的设备/地址身份、接收时间筛选；不代表整站历史，无匹配不代表没有其他事件。</p>
-      <NcDataTable table-id="ground-native-syslog" route-key="rail.ground-history-playback" :data="visibleSyslogItems" :columns="pageSyslogColumns" :row-key="syslogRowKey" max-height="360" empty-text="当前条件没有匹配的已提交事实" auto-height><template #cell-actions="{row}"><el-button link type="primary" @click.stop="focusObservation(syslogRowKey(row))">定位时间</el-button></template></NcDataTable>
+      <NcDataTable table-id="ground-native-syslog" route-key="rail.ground-history-playback" :data="visibleSyslogItems" :columns="pageSyslogColumns" :row-key="syslogRowKey" max-height="360" empty-text="当前条件没有匹配的已提交事实" auto-height><template #cell-radio_event="{row}"><V2SyslogRadioEventCell :event="row.radio_event" /></template><template #cell-actions="{row}"><el-button link type="primary" @click.stop="focusObservation(syslogRowKey(row))">定位时间</el-button></template></NcDataTable>
       <div class="timeline-controls"><el-button :disabled="loading || copying || !syslogPage.items.length" @click="copyCurrentPage">{{ focusedObservationKey ? '复制当前可见记录' : '复制当前页' }}</el-button><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber - 1, cursors[pageNumber - 1])">上一页</el-button><span>第 {{ pageNumber + 1 }} 页</span><el-button :disabled="loading || !syslogPage.has_more || syslogPage.next_cursor === null" @click="readPage(pageNumber + 1, syslogPage.next_cursor ?? undefined)">下一页</el-button></div>
     </section>
     <section v-if="page || (syslogPage && pagedSyslog) || rangeReview" class="track" aria-label="所选范围核对">

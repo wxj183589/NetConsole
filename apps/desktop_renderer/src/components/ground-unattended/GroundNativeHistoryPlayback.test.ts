@@ -724,7 +724,7 @@ it('queries three independent native history sources over the same selected addr
   const hb = {...row, session_id:null, run_id:10, task_id:null, capture_launch_id:null, sequence:1}
   mocks.index.mockImplementation(async (selection) => selection.kind==='HEARTBEAT' ? {items:[hb],has_more:false,next_cursor:null} :
     {items:[row],has_more:true,next_cursor:{received_utc:row.received_utc,collection_id:8,sequence:0}})
-  mocks.enrolledSyslog.mockResolvedValue({items:[{received_ns:'1797811200123456789',session_id:1,raw_stream_id:2,sequence:1,source_ip:'10.0.0.3',transport:'TCP',origin:'MACHINE_RETURN',message:'现场日志'}],has_more:false,next_cursor:null})
+  mocks.enrolledSyslog.mockResolvedValue({items:[{received_ns:'1797811200123456789',session_id:1,raw_stream_id:2,sequence:1,source_ip:'10.0.0.3',transport:'TCP',origin:'MACHINE_RETURN',message:'现场日志',radio_event:{state:'PARSED',family:'WMESH',event_type:'MESH_LINKUP',peer_mac:'0200-0000-0001',reported_rssi:25}}],has_more:false,next_cursor:null})
   const wrapper=open(); await flushPromises()
   wrapper.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','17'); await flushPromises()
   wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','13')
@@ -733,6 +733,8 @@ it('queries three independent native history sources over the same selected addr
   expect(mocks.index.mock.calls.map(call=>call[0])).toEqual(['QUICK_PING','HEARTBEAT'].map(kind=>({...binding,deviceId:'17',addressId:'13',role:'BACKUP',kind,from:'2026-12-21T00:00:00.000Z',before:'2026-12-22T00:00:00.000Z'})))
   expect(mocks.enrolledSyslog).toHaveBeenCalledWith({...binding,deviceId:'17',addressId:'13',kind:'SYSLOG',from:'2026-12-21T00:00:00.000Z',before:'2026-12-22T00:00:00.000Z'},expect.objectContaining({limit:32}))
   expect(wrapper.text()).toContain('其他电脑回传')
+  expect(wrapper.text()).toContain('Mesh 链路建立')
+  expect(wrapper.text()).toContain('0200-0000-0001')
   expect(wrapper.text()).toContain('MR/MESH 独立结构化事件历史暂未接入')
   await wrapper.findAll('button').find(item=>item.text()==='查看采样证据')!.trigger('click'); await flushPromises()
   expect(mocks.facts).toHaveBeenCalledWith('19',binding.launchId,'6','8',expect.objectContaining({priorLaunchId:row.capture_launch_id}))

@@ -1,4 +1,5 @@
 import { apiRequest } from './client'
+import type { IntegerSyslogRadioEvent } from './v2SyslogRadioEvent'
 import { integerQuickPingIdText, validIntegerId, type IntegerWireId } from './v2IntegerCatalog'
 
 export interface SyslogReplaySelection {
@@ -29,6 +30,7 @@ export interface CopySyslogObservation extends CopySyslogCursor {
   reported_time_text: string | null
   device_time_with_offset: string | null
   origin?: 'NATIVE_CAPTURE' | 'MACHINE_RETURN'
+  radio_event?: IntegerSyslogRadioEvent | null
 }
 export interface MappedSyslogFact extends CopySyslogObservation {
   device_id: IntegerWireId
@@ -79,9 +81,23 @@ export function assertMappedSyslogFact(row: MappedSyslogFact, selection: SyslogR
   if (integerQuickPingIdText(row.device_id) !== selection.deviceId || integerQuickPingIdText(row.address_id) !== selection.addressId
       || row.mapping_state !== 'MAPPED') throw new Error('Syslog 事实无效或映射不匹配')
 }
+function validRadioEvent(event: IntegerSyslogRadioEvent | null | undefined): boolean {
+  if(event===undefined||event===null)return true
+  if(!['PARSED','PARTIAL','MALFORMED','UNSUPPORTED','RAW_ONLY'].includes(event.state)||
+      ![null,'WMESH','IFNET','CFGMAN'].includes(event.family))return false
+  const types={WMESH:['MESH_LINKUP','MESH_LINKDOWN','MESH_ACTIVELINK_SWITCH'],IFNET:['IFNET_PHY_UPDOWN'],CFGMAN:['CFGMAN_CFGCHANGED']}
+  if(event.family===null ? event.event_type!==null||!['UNSUPPORTED','RAW_ONLY'].includes(event.state) :
+       !types[event.family].includes(event.event_type ?? '')||['UNSUPPORTED','RAW_ONLY'].includes(event.state))return false
+  return [event.peer_mac,event.previous_peer_mac,event.interface_name,event.physical_state,event.reason_code,event.peer_radio_mac,event.previous_peer_radio_mac,event.reason_raw,event.interface_type]
+    .every(value=>value==null||typeof value==='string') &&
+    [event.reported_rssi,event.previous_reported_rssi,event.switch_reason_code,event.reported_peer_quantity,event.reported_link_quantity,event.reported_peer_radio_mode]
+    .every(value=>value==null||Number.isSafeInteger(value)) &&
+    (event.old_active_link_missing==null||typeof event.old_active_link_missing==='boolean')
+}
 function assertCopySyslogObservation(row: CopySyslogObservation): void {
   if (!row || !integerQuickPingIdText(row.run_id) || !integerQuickPingIdText(row.segment_id) || (row.transport !== 'TCP' && row.transport !== 'UDP')
       || typeof row.source_ip !== 'string' || !row.source_ip.length || row.source_ip.length > 64 || /\s|[\x00-\x1f]/.test(row.source_ip)
+      || !validRadioEvent(row.radio_event)
       || (row.origin !== undefined && row.origin !== 'NATIVE_CAPTURE' && row.origin !== 'MACHINE_RETURN')
       || !Number.isInteger(row.source_port) || row.source_port < 1 || row.source_port > 65535 || (row.parse_state !== 'PARSED' && row.parse_state !== 'UNINTERPRETED')
       || (row.priority !== null && (!Number.isInteger(row.priority) || row.priority < 0 || row.priority > 191))

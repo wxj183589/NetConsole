@@ -64,3 +64,12 @@ it('verifies enrolled unassociated return provenance without inventing device/ad
   vi.stubGlobal('fetch',vi.fn(async()=>json({...unassociatedPage,evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED',items:[{...returned,device_id:17}]})))
   await expect(getEnrolledUnassociatedSyslogHistory(unassociatedSelection,{limit:1})).rejects.toThrow('Syslog')
 })
+
+it('preserves verified original radio event metadata and rejects inconsistent event identity',async()=>{
+  const classified={...row,origin:'MACHINE_RETURN',radio_event:{state:'PARSED',family:'WMESH',event_type:'MESH_LINKUP',peer_mac:'0200-0000-0001',reported_rssi:25}}
+  const envelope={...page,evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED',items:[classified]}
+  vi.stubGlobal('fetch',vi.fn(async()=>json(envelope)))
+  expect((await getEnrolledSyslogHistory(selection,{limit:1})).items[0]).toEqual(classified)
+  vi.stubGlobal('fetch',vi.fn(async()=>json({...envelope,items:[{...classified,radio_event:{...classified.radio_event,event_type:'IFNET_PHY_UPDOWN'}}]})))
+  await expect(getEnrolledSyslogHistory(selection,{limit:1})).rejects.toThrow('Syslog')
+})

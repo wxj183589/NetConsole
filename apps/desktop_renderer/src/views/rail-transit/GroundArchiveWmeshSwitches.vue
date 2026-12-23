@@ -4,9 +4,10 @@ import { apiRequest } from '../../api/client'
 import { getRuntimeConfig, getPlatformRuntimeStatus, getPlatformAdapter } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, listIntegerCatalogDevices, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerWireId } from '../../api/v2IntegerCatalog'
-import { getIntegerSyslogHistory, getIntegerSyslogHistoryScope, type IntegerSyslogHistoryFact } from '../../api/v2IntegerSyslog'
+import { getIntegerSyslogHistory, getIntegerSyslogHistoryScope } from '../../api/v2IntegerSyslog'
+import { getEnrolledSyslogHistory, type CopySyslogCursor } from '../../api/v2CopySyslogHistory'
 import { getV2CollectionHistory, getV2ImportedMrMeshHistory, getV2CollectionHistoryRawEvidence, type V2CollectionHistoryItem } from '../../api/v2CollectionHistory'
-import { approvedWmeshScope, isWireId, isWmeshLinkQuery, nativeWmeshEvidenceCsv, nativeWmeshMac, selectNativeWmeshHistory, validWmeshWindow, wmeshReceivedTime, wmeshReceivedUtc, type NativeWmeshBinding, type NativeWmeshEventType, type NativeWmeshMacField } from './nativeWmeshHistory'
+import { approvedWmeshScope, isWireId, isWmeshLinkQuery, nativeWmeshEvidenceCsv, nativeWmeshMac, selectNativeWmeshHistory, filterNativeWmeshRows, type NativeWmeshRow, validWmeshWindow, wmeshReceivedTime, wmeshReceivedUtc, type NativeWmeshBinding, type NativeWmeshEventType, type NativeWmeshMacField } from './nativeWmeshHistory'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import V2SyslogRadioEventCell from '../devices/V2SyslogRadioEventCell.vue'
 
@@ -44,7 +45,10 @@ const appliedSearch = ref('')
 const nativeDevice = ref('')
 const nativeAddresses = ref<IntegerCatalogDeviceDetail['addresses']['items']>([])
 const nativeAddress = ref('')
-const nativeRows = ref<IntegerSyslogHistoryFact[] | null>(null)
+const nativeRows = ref<NativeWmeshRow[] | null>(null)
+const enrolledEventPage=ref(false)
+const eventCursor=ref<CopySyslogCursor|null>(null)
+const eventPageNumber=ref(0)
 const nativeMrMeshHistory = ref<V2CollectionHistoryItem[] | null>(null)
 const importedMrMesh = ref(false)
 const importedMrMeshCursor = ref<{observed_at_ns:string;task_id:string}|null>(null)
@@ -78,7 +82,7 @@ const nativeSelection = computed(() => {
     } : null
 })
 function resetNativeHistory() {
-  nativeHistoryRequest?.abort(); nativeRows.value = null; nativeError.value = ''; copyStatus.value = ''; loading.value = false
+  nativeHistoryRequest?.abort(); nativeRows.value = null; enrolledEventPage.value=false;eventCursor.value=null;eventPageNumber.value=0; nativeError.value = ''; copyStatus.value = ''; loading.value = false
   nativeMrMeshHistory.value = null; importedMrMesh.value = false; importedMrMeshCursor.value = null; nativeMrMeshHistoryError.value = ''; nativeMrMeshHistoryLoading.value = false; nativeMrMeshRaw.value = null; nativeMrMeshCollectStatus.value = ''
 }
 function currentBinding(key: NativeWmeshBinding) {
@@ -146,6 +150,23 @@ async function readNativeSwitches() {
     if (!signal.aborted && currentBinding(key)) nativeError.value = cause instanceof Error ? cause.message : 'WMESH 历史不可读。'
   } finally { if (!signal.aborted && currentBinding(key)) loading.value = false }
 }
+async function readEnrolledEvents(next=false) {
+  const key=props.nativeScope, selected=nativeSelection.value, after=next?eventCursor.value:undefined
+  if(!key||!selected||loading.value||!currentBinding(key)||(next&&!after))return
+  if(!next)resetNativeHistory()
+  nativeHistoryRequest?.abort(); const signal=(nativeHistoryRequest=new AbortController()).signal
+  loading.value=true;nativeError.value='';copyStatus.value='';nativeRows.value=null;enrolledEventPage.value=true
+  try{
+    const response=await getEnrolledSyslogHistory({...key,kind:'SYSLOG',deviceId:selected.deviceId,addressId:selected.addressId,
+      from:new Date(selected.startTime).toISOString(),before:new Date(selected.endTime).toISOString()},{after:after ?? undefined,limit:32,signal})
+    if(signal.aborted||!currentBinding(key)||nativeSelection.value!==selected)return
+    nativeRows.value=filterNativeWmeshRows(selected,response.items,false)
+    eventCursor.value=response.next_cursor;eventPageNumber.value=next?eventPageNumber.value+1:1
+  }catch(cause){if(!signal.aborted&&currentBinding(key))nativeError.value=cause instanceof Error?cause.message:'当前局点历史不可读。'}
+  finally{if(!signal.aborted&&currentBinding(key))loading.value=false}
+}
+function stopEventRead(){nativeHistoryRequest?.abort();loading.value=false;nativeError.value='已停止本页查询。'}
+function eventRowKey(row:NativeWmeshRow){return 'session_id' in row?`${row.session_id}:${row.raw_stream_id}:${row.sequence}`:String(row.sequence)}
 function validMrMeshHistory(page: unknown, key: NativeWmeshBinding, selection: NonNullable<typeof nativeSelection.value>, imported = false): V2CollectionHistoryItem[] {
   if (!page || typeof page !== 'object') throw new Error('MR Mesh-Link History 响应无效。')
   const value = page as Record<string, unknown>
@@ -247,7 +268,7 @@ async function readNativeMrMeshRaw(row: V2CollectionHistoryItem) {
     if (currentBinding(key)) nativeMrMeshHistoryError.value = cause instanceof Error ? cause.message : 'MR Mesh-Link Raw 证据不可读。'
   }
 }
-async function copyNativeEvidence(row?: IntegerSyslogHistoryFact) {
+async function copyNativeEvidence(row?: NativeWmeshRow) {
   const key = props.nativeScope; const selection = nativeSelection.value; const rows = nativeRows.value
   if (!key || !selection || !rows?.length || !currentBinding(key) || (row && !rows.includes(row))) return
   const name = nativeDevices.value.find(device => String(device.device_id) === selection.deviceId)?.name
@@ -339,6 +360,7 @@ async function readSwitches() {
         </template>
         <el-input v-model="nativeKeyword" clearable :maxlength="256" aria-label="日志内容搜索" placeholder="日志关键字（可选）" @keydown.enter.prevent="readNativeSwitches" />
         <button type="button" data-testid="native-wmesh-read" :disabled="!nativeSelection || loading || nativeCatalogLoading" @click="readNativeSwitches">读取可视窗口的 {{ eventType === 'MR_LOG' || eventType === 'IFNET_PHY_UPDOWN' ? eventLabels[eventType] : 'WMESH ' + eventLabels[eventType] }}</button>
+        <button type="button" data-testid="native-wmesh-enrolled" :disabled="!nativeSelection || loading || nativeCatalogLoading" @click="readEnrolledEvents()">查询当前局点已提交事件</button>
         <button v-if="nativeMrMeshCanCollect()" type="button" data-testid="native-mr-mesh-collect" :disabled="nativeMrMeshCollecting || nativeCatalogLoading" @click="collectNativeMrMesh">采集所选 MR Mesh-Link</button>
         <button type="button" data-testid="native-mr-mesh-history" :disabled="!nativeSelection || nativeMrMeshHistoryLoading || nativeCatalogLoading" @click="readNativeMrMeshHistory">读取 V2 MR Mesh-Link 历史</button>
         <button type="button" data-testid="imported-mr-mesh-history" :disabled="!nativeSelection || nativeMrMeshHistoryLoading || nativeCatalogLoading" @click="readImportedMrMeshHistory()">读取其他电脑回传 MR 历史（当前时间范围）</button>
@@ -348,16 +370,21 @@ async function readSwitches() {
       <p v-if="nativeScope && !validWmeshWindow(startTime, endTime)">请选择 24 小时以内的有效接收时间窗口。</p>
       <p v-if="loading || nativeCatalogLoading" role="status">正在读取切换证据或设备目录…</p>
       <p v-if="nativeError" role="alert">{{ nativeError }}</p>
+      <el-button v-if="loading && enrolledEventPage" @click="stopEventRead">停止事件查询</el-button>
+      <div v-if="enrolledEventPage && nativeRows" role="status">当前已核证日志页 {{eventPageNumber}}；事件类型、MAC、关键字仅筛选本页，不代表全部时间区间。
+        <el-button :disabled="loading || !eventCursor" @click="readEnrolledEvents(true)">下一批已提交日志</el-button>
+      </div>
       <template v-if="nativeRows && nativeSelection">
         <el-button v-if="nativeRows.length" data-testid="native-wmesh-copy" :disabled="loading" @click="copyNativeEvidence()">复制当前 {{ nativeRows.length }} 条记录（CSV）</el-button>
         <p v-if="copyStatus" role="status">{{ copyStatus }}</p>
         <p v-if="nativeRows.length && eventType === 'WMESH_ALL'">按日志接收时间排序；同一接收时刻只保留采集序号顺序，不推断因果、切换持续时间或在线状态。</p>
-        <p v-if="!nativeRows.length">已验证片段内没有与所选地址及接收窗口匹配的{{ eventLabels[eventType] }}记录，不代表没有事件。</p>
-        <details v-for="row in nativeRows" :key="String(row.sequence)">
-          <summary>接收 {{ wmeshReceivedTime(row.received_ns) }} · {{ nativeDevices.find(device => String(device.device_id) === nativeSelection?.deviceId)?.name || 'MR' }} · {{ nativeSelection.role === 'PRIMARY' ? '主用' : '备用' }}管理地址 {{ row.source_ip }} · {{ row.radio_event?.event_type ? (eventLabels[row.radio_event.event_type as NativeWmeshEventType] || 'MR 日志') : 'MR 日志' }}</summary>
+        <p v-if="!nativeRows.length">{{enrolledEventPage ? '本页已提交日志' : '已验证片段'}}内没有与所选地址及接收窗口匹配的{{ eventLabels[eventType] }}记录，不代表没有事件。</p>
+        <details v-for="row in nativeRows" :key="eventRowKey(row)">
+          <summary>接收 {{ wmeshReceivedTime(row.received_ns) }} · {{ nativeDevices.find(device => String(device.device_id) === nativeSelection?.deviceId)?.name || 'MR' }} · {{ enrolledEventPage ? '当前目录角色 · ' : '' }}{{ nativeSelection.role === 'PRIMARY' ? '主用' : '备用' }}管理地址 {{ row.source_ip }} · {{ row.radio_event?.event_type ? (eventLabels[row.radio_event.event_type as NativeWmeshEventType] || 'MR 日志') : 'MR 日志' }}</summary>
           <V2SyslogRadioEventCell :event="row.radio_event" />
           <p>接收时间（UTC，纳秒精度）：{{ wmeshReceivedUtc(row.received_ns) }}</p>
           <p>设备钟（原样）：{{ row.reported_time_text || '未记载' }}<span v-if="row.device_time_with_offset"> · {{ row.device_time_with_offset }}</span></p>
+          <p v-if="'origin' in row">采集来源：{{row.origin==='MACHINE_RETURN'?'其他电脑回传':row.origin==='NATIVE_CAPTURE'?'本机原生采集':'未标记'}}</p>
           <p>传输：{{ row.transport }} · 来源端口：{{ row.source_port }} · Syslog：{{ row.format || '未识别' }} / {{ row.parse_state }}</p>
           <p>日志内容（History 事实）：<span v-if="row.message !== null && row.message !== undefined">{{ row.message }}</span><span v-else>未能解析出日志文本。</span></p>
           <p>当前许可只读经验证的 History 事实，不提供原始报文字节。</p>

@@ -14,8 +14,9 @@ export function observationPageMarkers(kind: HistoryKind | 'SYSLOG', metadata: r
   if (kind === 'SYSLOG') return logs.map<HistoryV2Event>(row => {
     const ns = syslogHistoryNs(row.received_ns)
     if (ns === null) throw new Error('日志接收时间无效')
-    return { event_id:syslogObservationKey(row),timestamp:new Date(Number(ns/1_000_000n)).toISOString(),event_type:'COMMITTED_MAPPED_SYSLOG',
-      label:`已提交日志 · ${row.transport} · ${row.source_ip}`,severity:'info',source_id:String(row.raw_stream_id),time_semantic:'receive_time' }
+    const radio=row.radio_event, reported=radio && (radio.state==='PARSED'||radio.state==='PARTIAL') && radio.event_type
+    return { event_id:syslogObservationKey(row),timestamp:new Date(Number(ns/1_000_000n)).toISOString(),event_type:reported ? radio.event_type! : 'COMMITTED_MAPPED_SYSLOG',
+      label:`${reported ? '日志报告 '+radio.event_type : '已提交日志'} · ${row.transport} · ${row.source_ip}`,severity:'info',source_id:String(row.raw_stream_id),time_semantic:'receive_time' }
   })
   return metadata.map<HistoryV2Event>(row => ({
     event_id:historyObservationKey(row,kind), timestamp:row.received_utc,event_type:'COMMITTED_OBSERVATION_INDEX',

@@ -5,6 +5,7 @@ import { getCopySyslogHistory, getEnrolledSyslogHistory, type CopySyslogCursor, 
 import { observationPageMarkers, historyObservationKey, syslogObservationKey } from './nativeHistoryPageNavigation'
 import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
 import GroundNativeMrHistory from './GroundNativeMrHistory.vue'
+import V2SyslogRadioEventCell from '../../views/devices/V2SyslogRadioEventCell.vue'
 import type { HistoryV2Event } from '../../types/historyV2'
 import { formatBusinessDateTime } from '../../utils/dateTime'
 
@@ -78,7 +79,7 @@ function logTime(ns: string) { const n=BigInt(ns); return time(new Date(Number(n
   <section class="combined" aria-label="多来源历史回放">
     <h3>同地址多来源接收时间轴</h3>
     <p>当前选择的管理地址角色：{{target.role === 'PRIMARY' ? '主' : '备'}}。各来源独立分页，当前每页最多 32 条；时间轴只显示各来源当前页，不代表完整区间。缺少观测不表示丢包或离线，不推断事件因果。</p>
-    <p>快速 Ping / Heartbeat 为已提交索引，点击查看采样可独立核对原始证据。Syslog 为已保存映射日志，不推断历史角色。{{copied ? '副本依据已验证清单。' : '回传日志按原始源站与本机映射核验。'}} <template v-if="(!mrEligible && !acEligible) || copied">MR/MESH 独立结构化事件历史暂未接入此视图。</template><template v-else>当前设备提供原始 Mesh-Link 命令观测；其他来源与结构化切换事件暂未接入。</template></p>
+    <p>快速 Ping / Heartbeat 为已提交索引，点击查看采样可独立核对原始证据。Syslog 为已保存映射日志，无线事件只依据已核证原始报文，不推断历史角色或连续状态。{{copied ? '副本依据已验证清单。' : '回传日志按原始源站与本机映射核验。'}} <template v-if="(!mrEligible && !acEligible) || copied">MR/MESH 独立结构化事件历史暂未接入此视图。</template><template v-else>当前设备提供原始 Mesh-Link 命令观测；其他来源与结构化切换事件暂未接入。</template></p>
     <el-button v-if="loading" @click="stop">停止多来源查询</el-button><el-button @click="start">重新查询全部来源</el-button>
     <HistoryV2TimeNavigator :full-start="target.from" :full-end="target.before" :viewport="null" :events="markers" :selected-time="focusedTime" markers-only @select-event="selectEvent"/>
     <GroundNativeMrHistory ref="mrLane" v-if="(mrEligible || acEligible) && !copied" :ac="acEligible" :target="target" :focused="focused" @markers="mrMarkers=$event" />
@@ -98,6 +99,8 @@ function logTime(ns: string) { const n=BigInt(ns); return time(new Date(Number(n
       <ul v-else>
         <li v-for="row in lanes.SYSLOG.logs" :key="syslogObservationKey(row)" :class="{focused:focused==='SYSLOG:'+syslogObservationKey(row)}">
           {{logTime(row.received_ns)}} · {{row.source_ip}} · {{row.transport}} · {{row.origin==='MACHINE_RETURN'?'其他电脑回传':row.origin==='NATIVE_CAPTURE'?'本机采集':'来源性质未标记'}} · {{row.message ?? '未解析'}}
+          <V2SyslogRadioEventCell :event="row.radio_event" />
+          <span v-if="row.reported_time_text">设备钟原文：{{row.reported_time_text}}</span>
         </li>
       </ul>
       <el-button :disabled="lanes[kind].loading || lanes[kind].page===0" @click="load(kind,lanes[kind].page-1,lanes[kind].cursors[lanes[kind].page-1])">上一页</el-button>

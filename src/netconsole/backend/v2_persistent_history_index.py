@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import re
 from sqlite3 import DatabaseError
 
@@ -267,9 +267,9 @@ def install_persistent_history_index_route(
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         from netconsole.backend.v2_product_runtime_syslog_history import read_enrolled_syslog_page
         try:
-            rows, more, origins = read_enrolled_syslog_page(
+            rows, more, origins, radio = read_enrolled_syslog_page(
                 runtime_admission, device_id=device, address_id=address, received_from_ns=start,
-                received_before_ns=end, after=after, limit=limit, include_origins=True,
+                received_before_ns=end, after=after, limit=limit, include_origins=True,include_radio_events=True,
             )
         except PermissionError:
             raise HTTPException(403, "exact committed Syslog evidence required", headers=_NO_STORE) from None
@@ -293,7 +293,7 @@ def install_persistent_history_index_route(
                        "transport": row[5], "source_ip": row[6], "source_port": row[7],
                        "parse_state": row[12], "format": row[13], "priority": row[14], "message": row[15],
                        "reported_time_text": row[16], "device_time_with_offset": row[17],
-                       "device_id": encode_id(row[18]), "address_id": encode_id(row[19]), "mapping_state": row[20], "origin":origin} for row,origin in zip(rows,origins,strict=True)],
+                       "device_id": encode_id(row[18]), "address_id": encode_id(row[19]), "mapping_state": row[20], "origin":origin,"radio_event":asdict(event)} for row,origin,event in zip(rows,origins,radio,strict=True)],
             "has_more": more, "next_cursor": cursor_for(rows[-1]) if more else None,
         }
 

@@ -989,7 +989,8 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
             udp.bind(("127.0.0.2",0))
             udp.sendto(b"<34>Dec 22 12:00:00 host unknown",("127.0.0.1",config.port))
         with socket.create_connection(("127.0.0.1",config.port),timeout=2) as tcp:
-            data=b"<34>Dec 22 12:00:00 host mapped"
+            from pathlib import Path
+            data=(Path(__file__).parent/"fixtures"/"ground_unattended"/"h3c_mr_syslog_3cd.txt").read_bytes().splitlines()[4]
             tcp.sendall(str(len(data)).encode()+b" "+data)
         _wait(lambda: len(next(row for row in client.get("/api/v2/integer/unattended/tasks",params=params,headers=headers).json()["other_runs"] if row["owner"]=="syslog")["tasks"])==2)
         assert client.post(url+"/stop",params=params,headers=headers).status_code==200
@@ -1093,7 +1094,7 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
     high=max(row["received_ns"] for fact in facts for row in fact["items"])+1
     rows,more,origins=replay.read_enrolled_syslog_page(reopened,device_id=11,address_id=22,
                           received_from_ns=low,received_before_ns=high,include_origins=True)
-    assert len(rows)==1 and not more and origins==("MACHINE_RETURN",) and rows[0][15]=="mapped"
+    assert len(rows)==1 and not more and origins==("MACHINE_RETURN",) and "active link" in rows[0][15].lower()
     # Mature HTTP replay exposes distinct provenance for mapped and unknown
     # results after reopen, without inventing a host mapping for 127.0.0.2.
     with catalog.open_v2_persistent_catalog(reopened.enrollment,session_token=token,launch_id=reopened.launch_id,
@@ -1103,6 +1104,9 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
         mapped_response=client.get("/api/v2/integer/history-index/syslog-facts",params=window|{"device_id":"11","address_id":"22"},headers=headers)
         assert mapped_response.status_code==200,mapped_response.text
         assert mapped_response.json()["items"][0]["origin"]=="MACHINE_RETURN"
+        radio=mapped_response.json()["items"][0]["radio_event"]
+        assert radio["event_type"]=="MESH_ACTIVELINK_SWITCH" and radio["peer_mac"]=="0200-0000-0002"
+        assert radio["previous_peer_radio_mac"]=="0200-0000-00a1" and radio["reported_rssi"]==56
         path="/api/v2/integer/history-index/syslog-unassociated-facts"
         query=window|{"source_ip":"127.0.0.2","mapping_state":"UNMAPPED"}
         assert client.get(path,params=query).status_code==401

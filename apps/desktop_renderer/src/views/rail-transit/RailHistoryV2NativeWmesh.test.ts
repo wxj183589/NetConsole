@@ -242,3 +242,42 @@ it('reads reconciled peer MR history in the selected visible window and verifies
     expect(wrapper.text()).not.toContain('verified mr mesh raw')
   } finally {wrapper.unmount()}
 })
+
+it('reads ordinary enrolled WMESH histories by exact mapped address and bounded pages without the fixed Host grant', async () => {
+  runtime.binding=binding;setSiteContextMode('v2-product')
+  setActiveSiteContext({site_id:'41',revision:binding.launchId})
+  const token={site_id:41,launch_id:binding.launchId},device={device_id:21,name:'MR-A',kind:'mr',org_id:null,retired:false}
+  const address={address_id:23,role:'BACKUP',address:'192.0.2.2'}
+  const from=String(BigInt(Date.parse('2026-12-22T00:00:00Z'))*1_000_000n), before=String(BigInt(Date.parse('2026-12-22T00:01:00Z'))*1_000_000n)
+  const row={sequence:1,run_id:5,session_id:5,raw_stream_id:5,segment_id:1,device_id:21,address_id:23,received_ns:String(BigInt(from)+1n),
+    mapping_state:'MAPPED',transport:'TCP',source_ip:'192.0.2.9',source_port:514,parse_state:'PARSED',format:'RFC3164',priority:13,message:'switch',reported_time_text:'source clock',device_time_with_offset:null,origin:'MACHINE_RETURN',
+    radio_event:{family:'WMESH',event_type:'MESH_ACTIVELINK_SWITCH',state:'PARSED',peer_mac:'0200-0000-0002',previous_peer_mac:'0200-0000-0001'}}
+  api.mockImplementation(async path=>{
+    if(path.startsWith('/api/v2/integer/catalog/devices?'))return {...token,items:[device],has_more:false,next_cursor:null}
+    if(path.startsWith('/api/v2/integer/catalog/devices/21?'))return {...token,device,controller_id:null,addresses:{items:[address],has_more:false,next_cursor:null},ports:{items:[],has_more:false,next_cursor:null}}
+    expect(path).toMatch(/^\/api\/v2\/integer\/history-index\/syslog-facts\?/)
+    const q=new URL(path,'http://localhost').searchParams
+    expect(q.get('device_id')).toBe('21');expect(q.get('address_id')).toBe('23');expect(q.get('limit')).toBe('32')
+    let items=q.has('after_received_ns')?[{...row,session_id:6,run_id:6,raw_stream_id:6,received_ns:String(BigInt(from)+100n)}]:
+      Array.from({length:32},(_,i)=>({...row,sequence:i+1,received_ns:String(BigInt(from)+BigInt(i+1)),radio_event:i===0?row.radio_event:{state:'UNSUPPORTED',family:null,event_type:null}}))
+    const last=items.at(-1)!
+    return {...token,model:'netconsole-v2-integer',schema_version:1,device_id:21,address_id:23,received_from_ns:from,received_before_ns:before,
+      evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED',coverage:'MAPPED_COMMITTED_FACTS_ONLY',items,has_more:!q.has('after_received_ns'),
+      next_cursor:q.has('after_received_ns')?null:{received_ns:last.received_ns,session_id:last.session_id,raw_stream_id:last.raw_stream_id,sequence:last.sequence}}
+  })
+  const wrapper=shallowMount(GroundArchiveWmeshSwitches,{props:{nativeMode:true,nativeScope:binding,siteId:'41',mrId:'',startTime:'2026-12-22T00:00:00Z',endTime:'2026-12-22T00:01:00Z'}})
+  try{
+    await flushPromises()
+    const vm=wrapper.vm as unknown as {nativeDevice:string;nativeAddress:string;readEnrolledEvents:(next?:boolean)=>Promise<void>}
+    vm.nativeDevice='21';await flushPromises();vm.nativeAddress='23';await flushPromises()
+    await wrapper.get('[data-testid="native-wmesh-enrolled"]').trigger('click');await flushPromises()
+    expect(wrapper.findAll('details')).toHaveLength(1)
+    expect(wrapper.get('details').text()).toContain('其他电脑回传')
+    expect(wrapper.get('details').text()).toContain('192.0.2.9')
+    expect(wrapper.text()).toContain('仅筛选本页')
+    await vm.readEnrolledEvents(true);await flushPromises()
+    expect(wrapper.text()).toContain('日志页 2')
+    expect(wrapper.findAll('details')).toHaveLength(1)
+    expect(api.mock.calls.some(call=>call[0].includes('/syslog/history/scope'))).toBe(false)
+  }finally{wrapper.unmount()}
+})

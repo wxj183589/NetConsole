@@ -142,7 +142,7 @@ def _verify_closed_marker(root, run, held, slot, closed):
         raise ValueError("Syslog run is not the independently approved closed run")
 
 
-def read_held_closed_syslog_rows(site, root, held, approval, *, include_raw=False):
+def read_held_closed_syslog_rows(site, root, held, approval, *, include_raw=False, include_radio_events=False):
     """Cold-read one exact closed segment using the caller's already pinned site."""
     if type(approval) is not TrustedPersistentSyslogHistory or not site.active():
         raise PermissionError("exact closed Syslog read authority required")
@@ -158,6 +158,12 @@ def read_held_closed_syslog_rows(site, root, held, approval, *, include_raw=Fals
     rows = _read_verified_syslog_facts(site, _base_rows(slot, seal, verified))
     if not site.active():
         raise PermissionError("Syslog History lease ended")
+    if include_radio_events:
+        if not include_raw:
+            raise ValueError("radio evidence requires original held Raw")
+        events = tuple(classify_verified_syslog_radio_event(envelope.payload, parsed=row[13]=="PARSED")
+                       for row,(envelope,_proof) in zip(rows,verified,strict=True))
+        return rows,payload,receipt,events
     return (rows, payload, receipt) if include_raw else rows
 
 

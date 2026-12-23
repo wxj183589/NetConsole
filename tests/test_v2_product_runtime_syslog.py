@@ -30,6 +30,12 @@ def _port():
 
 @pytest.mark.parametrize("additive", [False, True])
 def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch, tmp_path, enrolled, additive):
+    from pathlib import Path
+    from netconsole.services.local_network_services.syslog_facts_parser import _payload_fields
+    fixtures=(Path(__file__).parent/"fixtures"/"ground_unattended"/"h3c_mr_syslog_3cd.txt").read_bytes().splitlines()
+    datagrams=(fixtures[1],fixtures[3])
+    streams=(fixtures[2],b"<34>Dec 22 12:00:00 host TCP-1")
+    expected_messages={_payload_fields(payload)["message"] for payload in (*datagrams,*streams)}
     owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, additive=additive)
     primary = owned.enrollment.root / "8"
     primary_before = {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} if additive else {}
@@ -94,9 +100,9 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             assert not state["runtime_admission"]
             assert client.put(url+"/config",params=scope,headers=headers,json={**payload,"expected_revision":saved.json()["saved_listener"]["revision"]}).status_code==409
             with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
-                udp.sendto(f"<34>Dec 22 12:00:00 host UDP-{idx}".encode(),address)
+                udp.sendto(datagrams[idx],address)
             with socket.create_connection(address,timeout=2) as tcp:
-                data=f"<34>Dec 22 12:00:00 host TCP-{idx}".encode()
+                data=streams[idx]
                 tcp.sendall(str(len(data)).encode()+b" "+data)
             def task_run():
                 rows=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()["other_runs"]
@@ -146,8 +152,14 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         assert second.status_code == 200, second.text
         items = first_page["items"] + second.json()["items"]
         assert len(items) == 4 and {item["run_id"] for item in items} == set(run_ids) and not second.json()["has_more"]
-        assert {item["message"] for item in items} == {"UDP-0","TCP-0","UDP-1","TCP-1"}
+        assert {item["message"] for item in items} == expected_messages
         assert len({(item["session_id"],item["raw_stream_id"],item["sequence"]) for item in items}) == 4
+        events={item["radio_event"]["event_type"]:item["radio_event"] for item in items}
+        assert events["MESH_LINKUP"]["reported_rssi"]==25
+        assert events["MESH_LINKDOWN"]["reason_code"]=="WEAK_RSSI_LOCAL"
+        assert events["MESH_ACTIVELINK_SWITCH"]["peer_radio_mac"]=="0200-0000-00a1"
+        assert events[None]["state"]=="UNSUPPORTED"
+        assert all(item["origin"]=="NATIVE_CAPTURE" for item in items)
         raw_path = leaf/"raw"/"syslog"/f"run-{run_ids[0]}-session-{run_ids[0]}-stream-{run_ids[0]}"/"1.raw"
         original = raw_path.read_bytes()
         from datetime import UTC, datetime, timedelta
@@ -165,7 +177,7 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             spool = export.build_enrolled_unattended_history_export(reopened,**selection)
         document = json.loads(b"".join(export.iter_enrolled_export(spool)))
         assert spool.closed and document["summary"] == {"items":4,"facts":4,"complete_committed_range":True}
-        assert {item["facts"][0]["message"] for item in document["items"]} == {"UDP-0","TCP-0","UDP-1","TCP-1"}
+        assert {item["facts"][0]["message"] for item in document["items"]} == expected_messages
         assert all(base64.b64decode(item["raw"]["payload_base64"]).startswith(b"NCSYSLOG\x01") for item in document["items"])
         assert document["interval"]["time_basis"] == "RECEIVED_AT"
         assert "RAW_ONLY_OR_MISSING_NOT_ENUMERATED" in document["coverage"]
