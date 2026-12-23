@@ -926,3 +926,35 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
         assert after==([("OBSERVED",before[0][1]),*before[1:]] if case!="damage" else before)
         assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code==200
     assert {path.name:path.read_bytes() for path in old_run.iterdir()}==original
+
+
+def test_runtime_syslog_high_water_streams_all_reserved_native_names(monkeypatch,tmp_path,enrolled):
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (raw,history,segment):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (raw,evidence):
+        monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    monkeypatch.setattr(evidence,"_protected_profile",protected)
+    # Reserved names are conservative high-water evidence, even for an
+    # interrupted allocation whose contents or Raw scope are incomplete.
+    marker=control/f"syslog-runtime-site-{owned.enrollment.site_id}-run-9000-allocated.proof"
+    marker.write_bytes(b"interrupted fixture allocation")
+    parent=leaf/"raw"/"syslog"
+    parent.mkdir(exist_ok=True)
+    incomplete=parent/"run-6000-session-9500-stream-8000"
+    incomplete.mkdir()
+    (parent/"run-99999-session-1-stream-1-unrelated").mkdir()
+    token="a"*32;headers={"x-netconsole-session":token}
+    endpoint="/api/v2/integer/syslog";scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    config=SyslogListenerConfig("127.0.0.1",_port(),False,True)
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
+            runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
+        rev=client.get(endpoint+"/config",params=scope,headers=headers).json()["saved_listener"]["revision"]
+        assert client.put(endpoint+"/config",params=scope,headers=headers,json={**config.as_settings(),"expected_revision":rev}).status_code==200
+        started=client.post(endpoint+"/reopen",params=scope,headers=headers)
+        assert started.status_code==200,started.text
+        assert (parent/"run-9501-session-9501-stream-9501").is_dir()
+        assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code==200
+    assert marker.read_bytes()==b"interrupted fixture allocation" and incomplete.is_dir()
