@@ -829,7 +829,7 @@ def open_v2_persistent_catalog(
             quick_ping_history, quick_ping_prior_history, heartbeat_history_reader, syslog_history_reader,
         ))
 
-        runtime_metadata = runtime_admission if write_session is None and runtime_admission is not None and enrollment.primary_site_id is None else None
+        runtime_metadata = runtime_admission if write_session is None and runtime_admission is not None else None
 
         def metadata_ready():
             if runtime_metadata is None or not site.active():

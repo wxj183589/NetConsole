@@ -635,3 +635,32 @@ def test_enrolled_backup_enrollment_http_retains_old_address_id_and_history(admi
                 (1,admitted.device,"PRIMARY","192.0.2.1"),(2,admitted.device,"BACKUP","192.0.2.2")]
     assert history.read_bytes()==before
     assert owner.static_receipt!=previous
+
+
+def test_additive_writer_anchor_holds_primary_and_roster_without_locking_selected_site(admitted, monkeypatch):
+    secondary, marker, roster, _ = _registered_secondary(admitted,monkeypatch)
+    operator=admitted.control.parent
+    secondary_control=operator/"catalog-control-9"
+    selection=controls.ApprovedCatalogSelection(
+        controls.TrustedCatalogReceiptLocation(secondary_control,secondary.root_volume_id,"6"*32),9,True)
+    (operator/"catalog-selection.json").write_bytes(b"isolated primary selection")
+    monkeypatch.setattr(controls,"read_fixed_catalog_selection",lambda *_:admitted.selection)
+    monkeypatch.setattr(writer,"_protected_profile",primary_anchor._protected_profile)
+    proof=primary_anchor.verify_primary_anchor_successor(admitted.selection,admitted.owner.static_receipt,secondary)
+    enrollment=primary_anchor.enrollment_for_receipt(secondary,verified_primary_anchor=proof)
+    before={p:p.read_bytes() for p in [admitted.marker,admitted.receipt_path,roster,marker,
+                                        secondary_control/"catalog-enrollment.json"]}
+    with writer.hold_additive_writer_anchor(selection,secondary,enrollment) as verify:
+        verify()
+        assert "read" in admitted.locks[admitted.marker]
+        assert "read" in admitted.locks[admitted.receipt_path]
+        assert "read" not in admitted.locks.get(marker,[])
+        assert "read" not in admitted.locks.get(secondary_control/"catalog-enrollment.json",[])
+        unknown=admitted.root/"10"
+        unknown.mkdir()
+        try:
+            with pytest.raises(PermissionError,match="anchor|namespace"):
+                verify()
+        finally: unknown.rmdir()
+        verify()
+    assert all(path.read_bytes()==raw for path,raw in before.items())

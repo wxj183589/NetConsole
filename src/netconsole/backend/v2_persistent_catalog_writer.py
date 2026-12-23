@@ -14,7 +14,9 @@ from threading import RLock
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
 from netconsole.core.v2_integer_identity import decode_id, require_id
 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite, _SCHEMA_VERSION
-from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment, _no_live_journals, _rollback_header
+from netconsole.repositories.v2_persistent_catalog import (
+    TrustedV2CatalogEnrollment, _ADDITIVE_MARKER, _ready_marker, _no_live_journals, _rollback_header,
+)
 from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogReceipt, ApprovedCatalogSelection, _parse, _protected_profile,
 )
@@ -41,6 +43,80 @@ def _require_no_additive_successor(root: Path, site_id: int) -> None:
             raise PermissionError("ordinary primary metadata edit cannot invalidate additive site anchors")
 
 
+@contextmanager
+def hold_additive_writer_anchor(selection, receipt, enrollment):
+    """Pin exact independently selected primary and roster; never pin the selected
+    secondary marker/receipt against its own exclusive writer.
+    """
+    from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+    from netconsole.backend.v2_product_primary_anchor import (
+        primary_dependent_ids, verify_primary_anchor_successor,
+    )
+    from netconsole.storage.v2_catalog_operator_receipt import (
+        read_fixed_catalog_selection, read_fixed_catalog_roster, read_approved_catalog_receipt,
+    )
+    if not selection.additive or receipt.primary_site_id is None or enrollment.primary_site_id != receipt.primary_site_id:
+        raise PermissionError("additive writer requires exact registered secondary")
+    operator = selection.location.directory.parent
+    with _protected_profile(operator) as authority, ExitStack() as held:
+        selection_path, roster_path = operator / "catalog-selection.json", operator / "catalog-site-roster.json"
+        selection_handle, selection_id = _pin_raw_object(authority, selection_path, held)
+        roster_handle, roster_id = _pin_raw_object(authority, roster_path, held)
+        def read(control,handle):
+            return control.api.read_snapshot(handle,control.api.snapshot_length(handle,_MAX_MARKER))
+        selection_raw, roster_raw = read(authority,selection_handle),read(authority,roster_handle)
+        primary = read_fixed_catalog_selection(operator)
+        if primary.additive or primary.site_id != receipt.primary_site_id:
+            raise PermissionError("additive writer requires independently selected original primary")
+        roster = read_fixed_catalog_roster(operator,primary.site_id)
+        if roster.get(selection.site_id) != selection.location or frozenset(roster) != primary_dependent_ids(receipt.root,primary.site_id):
+            raise PermissionError("additive writer roster or namespace changed")
+        primary_control = held.enter_context(_protected_profile(primary.location.directory))
+        if (primary_control.volume_id,primary_control.file_id) != (primary.location.volume_id,primary.location.file_id):
+            raise PermissionError("additive writer primary CONTROL identity changed")
+        primary_path = primary.location.directory / _RECEIPT
+        primary_handle, primary_receipt_id = _pin_raw_object(primary_control,primary_path,held)
+        primary_raw=read(primary_control,primary_handle)
+        primary_receipt=read_approved_catalog_receipt(primary.location,expected_site_id=primary.site_id,
+                                                    expected_site_schema=receipt.site_schema)
+        proof=verify_primary_anchor_successor(primary,primary_receipt,receipt)
+        if proof.current_marker_sha256 != (enrollment.approved_primary_current_marker_sha256 or enrollment.approved_primary_marker_sha256):
+            raise PermissionError("additive writer runtime primary anchor differs")
+        root=held.enter_context(pin_persistent_windows_root(receipt.root))
+        if (root.volume_id,root.file_id)!=(receipt.root_volume_id,receipt.root_file_id):
+            raise PermissionError("additive writer DATA root changed")
+        marker, marker_id = _pin_raw_object(root,receipt.root / _MARKER,held)
+        marker_raw=read(root,marker)
+        _ready_marker(enrollment,marker_raw,root.volume_id,root.file_id,primary=True)
+        objects={(authority.volume_id,authority.file_id),(authority.volume_id,selection_id),
+                 (authority.volume_id,roster_id),(primary_control.volume_id,primary_control.file_id),
+                 (primary_control.volume_id,primary_receipt_id),(root.volume_id,root.file_id),
+                 (root.volume_id,marker_id)}
+        if len(objects)!=7 or (selection.location.volume_id,selection.location.file_id) in objects:
+            raise PermissionError("additive writer native anchor aliases another object")
+        def verify():
+            if (read_fixed_catalog_selection(operator)!=primary
+                    or read_fixed_catalog_roster(operator,primary.site_id)!=roster
+                    or frozenset(roster)!=primary_dependent_ids(receipt.root,primary.site_id)
+                    or read_approved_catalog_receipt(primary.location,expected_site_id=primary.site_id,
+                                                    expected_site_schema=receipt.site_schema)!=primary_receipt
+                    or verify_primary_anchor_successor(primary,primary_receipt,receipt)!=proof):
+                raise PermissionError("additive writer primary anchor changed")
+            with ExitStack() as checked:
+                for control,path,expected_id,expected_bytes in (
+                    (authority,selection_path,selection_id,selection_raw),
+                    (authority,roster_path,roster_id,roster_raw),
+                    (primary_control,primary_path,primary_receipt_id,primary_raw),
+                    (root,receipt.root / _MARKER,marker_id,marker_raw),
+                ):
+                    reopened,file_id=_pin_raw_object(control,path,checked)
+                    if file_id!=expected_id or read(control,reopened)!=expected_bytes:
+                        raise PermissionError("additive writer primary anchor native identity changed")
+        verify()
+        yield verify
+        verify()
+
+
 class PersistentCatalogWriteBlocked(RuntimeError):
     """The native writer entered a stopped state after an uncertain commit."""
 
@@ -59,9 +135,10 @@ class PersistentCatalogWriteOwner:
             type(self.enrollment) is not TrustedV2CatalogEnrollment
             or type(self.selection) is not ApprovedCatalogSelection
             or type(self.receipt) is not ApprovedCatalogReceipt
-            or self.selection.additive
+            or self.selection.additive != (self.receipt.primary_site_id is not None)
             or self.selection.site_id != self.receipt.site_id
-            or self.receipt.primary_site_id is not None
+            or self.enrollment.primary_site_id != self.receipt.primary_site_id
+            or self.enrollment.approved_primary_marker_sha256 != self.receipt.primary_ready_marker_sha256
             or self.enrollment.site_id != self.receipt.site_id
             or self.enrollment.root != self.receipt.root
             or self.enrollment.approved_root_volume_id != self.receipt.root_volume_id
@@ -72,7 +149,7 @@ class PersistentCatalogWriteOwner:
             or not isinstance(self.launch_id, str)
             or _HEX32.fullmatch(self.launch_id) is None
         ):
-            raise ValueError("persistent Catalog writer requires the exact approved primary scope")
+            raise ValueError("persistent Catalog writer requires the exact approved selected scope")
 
     def matches(self, enrollment: TrustedV2CatalogEnrollment, launch_id: str) -> bool:
         return enrollment == self.enrollment and launch_id == self.launch_id
@@ -86,13 +163,18 @@ class PersistentCatalogWriteOwner:
             if (type(runtime) is not ProductRuntimeAdmission or not runtime.matches(self.enrollment, self.launch_id)
                     or runtime.static_receipt != self.receipt):
                 raise PermissionError("ordinary metadata writer requires the exact enrolled runtime owner")
+        if self.selection.additive and runtime is None:
+            raise PermissionError("additive writer requires actual enrolled runtime")
         from netconsole.backend.v2_product_primary_anchor import hold_primary_dependents
         with (
             runtime.hold_static_mutation() if runtime is not None else nullcontext()
         ), pin_persistent_windows_root(self.enrollment.root) as root, ExitStack() as held, ExitStack() as dependencies:
+            additive_verify = dependencies.enter_context(
+                hold_additive_writer_anchor(self.selection,self.receipt,self.enrollment)
+            ) if self.selection.additive else None
             dependent_ids = dependencies.enter_context(
                 hold_primary_dependents(self.selection, self.receipt)
-            ) if runtime is not None else None
+            ) if runtime is not None and not self.selection.additive else None
             if (root.volume_id, root.file_id) != (
                 self.enrollment.approved_root_volume_id, self.enrollment.approved_root_file_id,
             ):
@@ -112,7 +194,7 @@ class PersistentCatalogWriteOwner:
                     )
                     receipt_raw = api.read_snapshot(receipt_handle, api.snapshot_length(receipt_handle, _MAX_MARKER))
                     current = _parse(
-                        receipt_raw, self.selection.location, self.selection.site_id, _SCHEMA_VERSION,
+                        receipt_raw, self.selection.location, self.selection.site_id, _SCHEMA_VERSION, additive=self.selection.additive,
                     )
                     grant_identity = None
                     if runtime is None:
@@ -123,7 +205,8 @@ class PersistentCatalogWriteOwner:
                         _parse_grant(grant_raw, current)
                 if current != self.receipt:
                     raise PermissionError("persistent Catalog writer approval is stale")
-                marker = root.canonical_root / _MARKER
+                directory = root.canonical_root / str(self.receipt.site_id)
+                marker = directory / _ADDITIVE_MARKER if self.selection.additive else root.canonical_root / _MARKER
                 with ExitStack() as checked:
                     marker_handle, marker_id = api.open_checked(
                         marker, checked, directory=False, read_control=True, snapshot_reader=True,
@@ -166,7 +249,7 @@ class PersistentCatalogWriteOwner:
                     marker_value=marker_value, receipt=self.receipt,
                     receipt_id=receipt_identity.file_id,
                     grant_id=None if grant_identity is None else grant_identity.file_id,
-                    dependent_ids=dependent_ids,
+                    dependent_ids=dependent_ids, additive_verify=additive_verify,
                 )
                 yield session
                 if runtime is not None and session.receipt != self.receipt:
@@ -211,6 +294,7 @@ class PersistentCatalogWriteSession:
     receipt_id: object
     grant_id: object | None
     dependent_ids: frozenset[int] | None = None
+    additive_verify: Callable[[], None] | None = None
     _lock: RLock = field(default_factory=RLock, repr=False)
     _failed: bool = field(default=False, init=False, repr=False)
 
@@ -369,6 +453,7 @@ class PersistentCatalogWriteSession:
         updated_receipt = ApprovedCatalogReceipt(
             self.receipt.root, self.receipt.root_volume_id, self.receipt.root_file_id,
             self.receipt.site_id, self.receipt.site_schema, digest, ready_digest,
+            self.receipt.primary_site_id, self.receipt.primary_ready_marker_sha256,
         )
         if grant_handle is not None and _parse_grant(self._read_grant(grant_handle), updated_receipt)["ready_marker_sha256"] != ready_digest:
             raise OSError("persistent Catalog write grant publication could not be verified")
@@ -379,6 +464,9 @@ class PersistentCatalogWriteSession:
     def _verify_dependent_namespace(self) -> None:
         # Called only while the primary READY marker is held as native
         # raw_writer; legitimate additive publication must pin it read-only.
+        if self.additive_verify is not None:
+            self.additive_verify()
+            return
         if self.dependent_ids is None:
             _require_no_additive_successor(self.site.root, self.site.site_id)
             return
@@ -397,7 +485,7 @@ class PersistentCatalogWriteSession:
             marker_raw, self.enrollment, self.root.volume_id, self.root.file_id,
             expected_snapshot=self.receipt.static_snapshot_sha256,
         )
-        current = _parse(receipt_raw, self.selection.location, self.selection.site_id, _SCHEMA_VERSION)
+        current = _parse(receipt_raw, self.selection.location, self.selection.site_id, _SCHEMA_VERSION, additive=self.selection.additive)
         if current != self.receipt:
             raise PermissionError("persistent Catalog writer receipt changed during update")
         if self.grant_id is not None:
@@ -452,6 +540,12 @@ def _parse_marker(
         value = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PermissionError("persistent Catalog marker is invalid") from exc
+    if enrollment.primary_site_id is not None:
+        from dataclasses import replace
+        _ready_marker(replace(enrollment, approved_ready_marker_sha256=hashlib.sha256(raw).hexdigest(),
+                            approved_snapshot_sha256=enrollment.approved_snapshot_sha256 if expected_snapshot is None else expected_snapshot),
+                      raw,volume,root_id)
+        return value
     if (
         type(value) is not dict or value.get("kind") != "netconsole-v2-persistent"
         or value.get("schema") != 1 or value.get("profile") != "integer-v2"
