@@ -325,7 +325,8 @@ input.on('line', line => {
       if (req.url.startsWith('/api/v2/integer/catalog/switch-port-inventory/collect?')) {
         const query = new URL(req.url, 'http://127.0.0.1').searchParams
         if (!switchPortAccepted || switchPortCollected || req.method !== 'POST' || req.headers['x-netconsole-session'] !== first.session_token
-            || req.headers['x-netconsole-switch-request'] !== switchPortDispatch
+            || req.headers['x-netconsole-switch-port-request'] !== switchPortDispatch
+            || req.headers['x-netconsole-switch-request'] !== undefined
             || query.get('site_id') !== siteId || query.get('requested_launch_id') !== effective
             || query.get('device_id') !== '7' || query.get('address_id') !== '6' || query.size !== 4) {
           res.writeHead(403).end(); return
@@ -604,7 +605,8 @@ test('switch port inventory wire uses its independent endpoint, header and Tasks
   assert.deepEqual(Object.fromEntries(collect.searchParams), {
     site_id:'8', requested_launch_id:scope.launch_id, device_id:'7', address_id:'6',
   })
-  assert.equal(calls[0].init.headers['X-NetConsole-Switch-Request'], 'c'.repeat(32))
+  assert.equal(calls[0].init.headers['X-NetConsole-Switch-Port-Request'], 'c'.repeat(32))
+  assert.equal(calls[0].init.headers['X-NetConsole-Switch-Request'], undefined)
   const indexed = new URL(calls[2].url)
   assert.equal(indexed.searchParams.get('operation'), 'SWITCH_PORT_INVENTORY')
   assert.equal(indexed.searchParams.get('device_id'), '7')

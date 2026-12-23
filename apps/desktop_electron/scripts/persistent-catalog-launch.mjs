@@ -221,7 +221,8 @@ export async function collectApprovedFitApOptical(baseUrl, token, scope, dispatc
   const isAcResource = operation === 'ac-fit-ap-resources'
   const endpoint = isSwitch ? 'switch-lldp' : isSwitchPortInventory ? 'switch-port-inventory'
     : isAcResource ? 'ac-fit-ap-resources' : 'fit-ap-optical'
-  const requestHeader = isSwitch || isSwitchPortInventory ? 'X-NetConsole-Switch-Request'
+  const requestHeader = isSwitch ? 'X-NetConsole-Switch-Request'
+    : isSwitchPortInventory ? 'X-NetConsole-Switch-Port-Request'
     : isAcResource ? 'X-NetConsole-AC-Resource-Request' : 'X-NetConsole-Optical-Request'
   const query = new URLSearchParams({
     site_id: checked.site_id, requested_launch_id: checked.launch_id,
