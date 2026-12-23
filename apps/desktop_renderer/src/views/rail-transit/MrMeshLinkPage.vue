@@ -33,19 +33,35 @@ const columns = [
         </template>
         <span v-if="native.target.value">{{ native.target.value.name }} · {{ native.target.value.address }} ({{ native.target.value.role }})</span>
         <el-button type="primary" :icon="Refresh" :loading="native.busy.value" :disabled="!native.canCollect.value" @click="native.collect">采集 MR Mesh-Link</el-button>
-        <el-button :disabled="!native.target.value || native.busy.value" @click="native.loadHistory">读取 History</el-button>
+        <el-button :disabled="!native.target.value || native.busy.value || native.historyLoading.value" @click="native.loadHistory">读取 History</el-button>
+        <el-button v-if="native.currentTask.value?.individualCancelAvailable" data-testid="mr-mesh-stop" :disabled="native.busy.value" @click="native.stopCurrentTask">停止当前任务</el-button>
+        <el-button v-if="native.recoveryAvailable.value" data-testid="mr-mesh-recover" type="warning" :disabled="native.busy.value" @click="native.recoverCurrent">确认恢复/排空</el-button>
       </div>
     </div>
     <el-alert v-if="native.catalogError.value" :title="native.catalogError.value" type="error" :closable="false" />
     <el-alert v-if="!native.target.value && !native.loading.value" :title="native.runtimeMode.value ? '请选择 MR 与独立管理地址' : '当前局点没有独立批准的 MR Mesh-Link 目标'" type="info" :closable="false" />
     <el-alert v-if="native.error.value" :title="native.error.value" type="error" :closable="false" />
+    <el-alert v-if="native.taskError.value" :title="native.taskError.value" type="error" :closable="false" />
+    <el-alert v-if="native.rawError.value" :title="native.rawError.value" type="error" :closable="false" />
     <el-alert v-if="native.feedback.value" :title="native.feedback.value" type="info" :closable="false" />
-    <div class="data-bar">已对账 History · {{ native.observations.value?.length ?? '—' }} 条 · Raw / Facts / Tasks 由后端正式证据链确认</div>
+    <div class="data-bar">
+      <span>已对账 History · {{ native.observations.value?.length ?? '—' }} 条 · Raw / Facts / Tasks 由后端正式证据链确认</span>
+      <span v-if="native.currentTask.value">任务 {{ native.currentTask.value.taskId }} · {{ native.currentTask.value.state }} · Facts {{ native.currentTask.value.factCount ?? '—' }}</span>
+    </div>
     <el-empty v-if="!native.observations.value?.length" description="暂无已确认 MR Mesh-Link 观测" />
     <NcDataTable v-else table-id="ground-mr-v2-observations" route-key="ground-mr" :data="native.observations.value.map(row => ({ ...row, received_time: wmeshReceivedUtc(row.received_ns) }))" :columns="columns" compact />
+    <section v-if="native.historyItems.value.length" class="history-panel">
+      <div class="history-title">采集 History / Raw</div>
+      <article v-for="item in native.historyItems.value" :key="item.task_id" class="history-item">
+        <div>Task {{ item.task_id }} · {{ item.outcome }} · Facts {{ item.fact_count ?? '—' }} · {{ item.observed_at_ns }}</div>
+        <div class="history-meta">Raw 收据 {{ item.raw_receipt_sha256 ?? '未登记' }}</div>
+        <el-button v-if="item.raw_receipt_sha256" data-testid="mr-mesh-history-raw" size="small" :loading="native.rawLoading.value && native.rawEvidence.value?.taskId !== item.task_id" @click="native.loadRaw(item)">读取已验证 Raw</el-button>
+        <pre v-if="native.rawEvidence.value?.taskId === item.task_id" class="raw-evidence">{{ native.rawEvidence.value.text }}</pre>
+      </article>
+    </section>
   </section>
 </template>
 
 <style scoped>
-.mr-mesh-page{display:flex;flex-direction:column;gap:14px;min-width:0}.page-heading,.controller-actions,.data-bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.page-heading{justify-content:space-between}.page-heading h2{margin:3px 0}.eyebrow{margin:0;color:var(--el-color-primary);font-size:12px;font-weight:700}.controller-actions .el-select{width:270px}.data-bar{padding:10px;background:var(--el-fill-color-light);border-radius:6px;font-size:12px;color:var(--el-text-color-secondary)}
+.mr-mesh-page{display:flex;flex-direction:column;gap:14px;min-width:0}.page-heading,.controller-actions,.data-bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.page-heading{justify-content:space-between}.page-heading h2{margin:3px 0}.eyebrow{margin:0;color:var(--el-color-primary);font-size:12px;font-weight:700}.controller-actions .el-select{width:270px}.data-bar{justify-content:space-between;padding:10px;background:var(--el-fill-color-light);border-radius:6px;font-size:12px;color:var(--el-text-color-secondary)}.history-panel{display:flex;flex-direction:column;gap:8px}.history-title{font-weight:700}.history-item{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px;border:1px solid var(--el-border-color-lighter);border-radius:6px}.history-meta{color:var(--el-text-color-secondary);font-size:12px}.raw-evidence{flex:1 1 100%;max-height:260px;overflow:auto;margin:4px 0 0;padding:10px;background:var(--el-fill-color-light);white-space:pre-wrap}
 </style>

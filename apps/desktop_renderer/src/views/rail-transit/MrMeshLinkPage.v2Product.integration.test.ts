@@ -6,11 +6,11 @@ import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../.
 import MrMeshLinkPage from './MrMeshLinkPage.vue'
 
 const binding = { siteId: '41', launchId: 'a'.repeat(32) }
-const runtime = vi.hoisted(() => ({ collect: vi.fn(async () => ({ status: 'observed' })) }))
+const runtime = vi.hoisted(() => ({ collect: vi.fn(), recover: vi.fn() }))
 vi.mock('../../platform/runtime', async original => ({
   ...await original<typeof import('../../platform/runtime')>(),
   getRuntimeConfig: () => ({ integerPersistentReadOnly: binding, v2RuntimeCollectionOperations: ['mr-mesh-link'] }),
-  getPlatformRuntimeStatus: () => ({ state: 'ready' }), getPlatformAdapter: () => ({ requestV2NativeCollection: runtime.collect }),
+  getPlatformRuntimeStatus: () => ({ state: 'ready' }), getPlatformAdapter: () => ({ requestV2NativeCollection: runtime.collect, recoverV2NativeCollection: runtime.recover }),
   onPlatformRuntimeStatusChanged: () => () => undefined,
 }))
 vi.mock('../../api/client', async original => ({ ...await original<typeof import('../../api/client')>(), apiRequest: vi.fn() }))
@@ -21,6 +21,33 @@ afterEach(() => { clearSiteContext(); setSiteContextMode('legacy'); vi.resetAllM
 it('opens the formal MR Mesh-Link desktop path, collects through Electron, and reads reconciled History', async () => {
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: binding.siteId, revision: binding.launchId, display_name: 'fixture' })
+  runtime.collect.mockResolvedValue({ status: 'observed' })
+  runtime.recover.mockResolvedValue({ status: 'drained' })
+  const rawText = '{"mr":"raw","task_id":"51"}\n'
+  const rawPayload = new TextEncoder().encode(rawText)
+  const rawDigest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', rawPayload)), b => b.toString(16).padStart(2, '0')).join('')
+  let taskState: 'RUNNING' | 'CANCELLED' = 'RUNNING'
+  let cancelAvailable = true
+  const unattended = () => ({
+    model: 'netconsole-v2-integer', schema_version: 1, site_id: 41, launch_id: binding.launchId,
+    state: 'OPEN', availability: 'PARTIAL', terminal_for_launch: false, aggregate_start_available: false,
+    owners: {
+      quick_ping: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+      heartbeat: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+      fit_ap_optical: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+      switch_lldp: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+      switch_port_inventory: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+      ac_fit_ap_resources: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+      ac_mesh_link: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+      config_snapshot: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+      syslog: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+      mr_mesh_link: { configured: true, state: taskState === 'RUNNING' ? 'RUNNING' : 'COMPLETED', drain: 'NOT_PROBED' },
+    },
+    coverage: 'CURRENT_HOST_BOUND_ONLY', quick_ping_task: { status: 'NOT_BOUND', task: null },
+    other_runs: [{ owner: 'mr_mesh_link', identity_origin: 'HOST_BOUND_SESSION', run_id: null, session_id: 52,
+      tasks_binding: 'READ', tasks: [{ task_id: 51, session_id: 52, operation: 'MR_MESH_LINK', state: taskState,
+        outcome: taskState === 'RUNNING' ? null : 'CANCELLED', fact_count: null, individual_cancel_available: cancelAvailable }] }],
+  })
   api.mockImplementation(async path => {
     if (path.startsWith('/api/v2/integer/catalog/devices?')) {
       expect(new URL(path, 'http://localhost').searchParams.get('kind')).toBe('mr')
@@ -30,15 +57,31 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
       return { site_id: 41, launch_id: binding.launchId, device: { device_id: 31, name: 'MR-CT', kind: 'mr', retired: false },
         addresses: { items: [{ address_id: 41, role: 'PRIMARY', address: '192.0.2.41' }], has_more: false, next_cursor: null } }
     }
-    expect(path).toMatch(/^\/api\/v2\/integer\/history-index\/mr-mesh\?/)
-    const query = new URL(path, 'http://localhost').searchParams
-    expect(query.get('role')).toBe('PRIMARY')
-    return { site_id: '41', launch_id: binding.launchId, device_id: '31', address_id: '41', role: 'PRIMARY', operation: 'MR_MESH_LINK',
-      evidence: 'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED', has_more: false,
-      items: [{ task_id: '51', session_id: '52', received_ns: '1797897600123456789', observations: [{ peer_name: 'AP-1',
-        peer_mac: '00:11:22:33:44:55', bssid: '66:77:88:99:aa:bb', interface: 'WLAN0', reported_link_state: 'UP', rssi: -52,
-        radio_mode: '11ac', reported_online_time: '1d' }] }] }
+    if (path.startsWith('/api/v2/integer/history-index/mr-mesh?')) {
+      const query = new URL(path, 'http://localhost').searchParams
+      expect(query.get('role')).toBe('PRIMARY')
+      return { site_id: '41', launch_id: binding.launchId, device_id: '31', address_id: '41', role: 'PRIMARY', operation: 'MR_MESH_LINK',
+        evidence: 'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED', has_more: false,
+        items: [{ task_id: '51', session_id: '52', received_ns: '1797897600123456789', observations: [{ peer_name: 'AP-1',
+          peer_mac: '00:11:22:33:44:55', bssid: '66:77:88:99:aa:bb', interface: 'WLAN0', reported_link_state: 'UP', rssi: -52,
+          radio_mode: '11ac', reported_online_time: '1d' }] }] }
+    }
+    if (path.startsWith('/api/v2/integer/collection-history?')) return {
+      site_id: 41, launch_id: binding.launchId, operation: 'MR_MESH_LINK', device_id: 31, address_id: 41,
+      evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [{ task_id: '51', session_id: '52', site_id: '41', operation: 'MR_MESH_LINK',
+        source_id: null, generation_id: null, device_id: '31', address_id: '41', role: 'PRIMARY', observed_at_ns: '1797897600123456789',
+        outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: 'b'.repeat(64), raw_file_id: 'c'.repeat(32), receipt_file_id: 'd'.repeat(32), raw_locator: 'mr_mesh_link/session-52/1.raw' }],
+    }
+    if (path.startsWith('/api/v2/integer/unattended/tasks?')) return unattended()
+    if (path.startsWith('/api/v2/integer/unattended/tasks/51/cancel?')) {
+      taskState = 'CANCELLED'; cancelAvailable = false
+      return { site_id: 41, launch_id: binding.launchId, task_id: 51, session_id: 52, operation: 'MR_MESH_LINK', state: 'CANCELLED', drain: 'DRAINED' }
+    }
+    throw new Error(`unexpected API path: ${path}`)
   })
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(rawPayload, { status: 200, headers: {
+    'cache-control': 'no-store', 'x-netconsole-raw-receipt-sha256': 'b'.repeat(64), 'x-netconsole-raw-payload-sha256': rawDigest,
+  } })))
   const wrapper = shallowMount(MrMeshLinkPage, { props: { nativeOnly: true }, global: { stubs: {
     ElButton: { props: ['disabled'], template: '<button :disabled="disabled"><slot /></button>' },
     ElInput: { template: '<input />' }, ElSelect: { props: ['modelValue'], template: '<div><slot /></div>' },
@@ -47,7 +90,12 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
   } } })
   try {
     await flushPromises()
-    const vm = wrapper.vm as unknown as { native: { selectDevice: (value: string) => Promise<void>; collect: () => Promise<void>; canCollect: { value: boolean } } }
+    const vm = wrapper.vm as unknown as { native: {
+      selectDevice: (value: string) => Promise<void>; collect: () => Promise<void>; loadRaw: (item: unknown) => Promise<void>
+      stopCurrentTask: () => Promise<void>; recoverCurrent: () => Promise<void>; canCollect: { value: boolean }
+      currentTask: { value: { taskId: string; individualCancelAvailable: boolean } | null }; historyItems: { value: unknown[] }
+      rawEvidence: { value: { text: string } | null }; recoveryAvailable: { value: boolean }
+    } }
     await vm.native.selectDevice('31')
     await flushPromises()
     expect(wrapper.text()).toContain('MR-CT')
@@ -57,5 +105,20 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     await flushPromises()
     expect(runtime.collect).toHaveBeenCalledWith({ operation: 'mr-mesh-link', deviceId: '31', addressId: '41' })
     expect(api.mock.calls.some(([path]) => path.startsWith('/api/v2/integer/history-index/mr-mesh?'))).toBe(true)
+    expect(vm.native.historyItems.value).toHaveLength(1)
+    await vm.native.loadRaw(vm.native.historyItems.value[0])
+    expect(vm.native.rawEvidence.value?.text).toBe(rawText)
+    expect(vm.native.currentTask.value?.individualCancelAvailable).toBe(true)
+    await vm.native.stopCurrentTask()
+    await flushPromises()
+    expect(api.mock.calls.some(([path, options]) => path.startsWith('/api/v2/integer/unattended/tasks/51/cancel?') && options?.method === 'POST')).toBe(true)
+    runtime.collect.mockResolvedValue({ status: 'unconfirmed' })
+    await vm.native.collect()
+    await flushPromises()
+    expect(vm.native.recoveryAvailable.value).toBe(true)
+    await vm.native.recoverCurrent()
+    await flushPromises()
+    expect(runtime.recover).toHaveBeenCalledWith({ operation: 'mr-mesh-link', deviceId: '31', addressId: '41' })
+    expect(vm.native.recoveryAvailable.value).toBe(false)
   } finally { wrapper.unmount() }
 })
