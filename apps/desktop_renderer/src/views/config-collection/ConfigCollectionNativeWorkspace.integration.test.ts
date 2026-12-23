@@ -2,10 +2,10 @@
 import { mount,flushPromises } from '@vue/test-utils'
 import { afterEach,expect,it,vi } from 'vitest'
 import { setActiveSiteContext,clearSiteContext,setSiteContextMode } from '../../stores/siteContext'
-const m=vi.hoisted(()=>({site:'8',launch:'a'.repeat(32),api:vi.fn(),request:vi.fn(),exportFile:vi.fn()}))
+const m=vi.hoisted(()=>({site:'8',launch:'a'.repeat(32),api:vi.fn(),request:vi.fn(),batch:vi.fn(),exportFile:vi.fn()}))
 vi.mock('../../platform/runtime',()=>({
-  getRuntimeConfig:()=>({integerPersistentReadOnly:{siteId:m.site,launchId:m.launch},v2RuntimeCollectionOperations:['config-snapshot']}),
-  getPlatformAdapter:()=>({requestV2NativeCollection:m.request,exportV2ConfigSnapshot:m.exportFile}),
+  getRuntimeConfig:()=>({integerPersistentReadOnly:{siteId:m.site,launchId:m.launch},v2RuntimeCollectionOperations:['config-snapshot'],v2ConfigBatch:true}),
+  getPlatformAdapter:()=>({requestV2NativeCollection:m.request,startV2ConfigBatch:m.batch,exportV2ConfigSnapshot:m.exportFile}),
 }))
 vi.mock('../../api/client',()=>({apiRequest:m.api}))
 vi.mock('./ConfigCollectionView.vue',()=>({default:{template:'<div data-testid="legacy-config">legacy</div>'}}))
@@ -18,12 +18,16 @@ it('selects a registered device backup address, runs ordinary native collection 
   const scope={site_id:m.site,launch_id:m.launch,device_id:'9007199254740994',address_id:'12'}
   const device={device_id:scope.device_id,name:'Synthetic switch',kind:'switch',org_id:null,retired:false,primary_address:'192.0.2.1',backup_address:'192.0.2.2'}
   const empty={items:[],next_cursor:null,has_more:false}
-  let captured=false
+  let captured=false, batchStarted=false
+  const batchId="b".repeat(32)
+  m.batch.mockImplementation(async()=>{batchStarted=true;return {status:"accepted",batchId}})
   m.request.mockImplementation(async()=>{captured=true;return {status:'observed'}})
   m.exportFile.mockResolvedValue({status:'saved'})
   m.api.mockImplementation(async(path:string)=>{
     if(path.includes('/catalog/devices?'))return {...scope,items:[device],next_cursor:null,has_more:false}
     if(path.includes('/catalog/devices/'+device.device_id))return {...scope,device,addresses:{...empty,items:[{address_id:11,role:'PRIMARY',address:'192.0.2.1'},{address_id:12,role:'BACKUP',address:'192.0.2.2'}]},ports:empty,fit_aps:empty}
+    if(path.includes('/config-snapshot/batch-targets?'))return {...scope,items:[{device_id:device.device_id,name:device.name,role:'PRIMARY',address_id:'11',address:'192.0.2.1',eligible:true,reason:null}]}
+    if(path.includes('/config-snapshot/batch?'))return {...scope,batch_id:batchStarted?batchId:null,status:batchStarted?'completed':'idle',items:batchStarted?[{device_id:device.device_id,address_id:'12',role:'BACKUP',address:'192.0.2.2',state:'observed',reason:null,task_id:'17',session_id:'18',fact_count:2,raw_receipt_sha256:'c'.repeat(64)}]:[]}
     if(path.includes('/config-snapshot?'))return {...scope,address_id:new URL(path,'http://localhost').searchParams.get('address_id'),items:captured?[{task_id:'13',session_id:'14',observed_at_ns:'1000000000000',outcome:'OBSERVED',fact_count:2},{task_id:'15',session_id:'16',observed_at_ns:'2000000000000',outcome:'OBSERVED',fact_count:2}]:[]}
     if(path.includes('/config-snapshot/compare?')){
       const query=new URL(path,'http://localhost').searchParams
@@ -37,7 +41,7 @@ it('selects a registered device backup address, runs ordinary native collection 
     throw new Error('unexpected '+path)
   })
   const wrapper=mount(ConfigCollectionEntry,{global:{stubs:{
-    NcDataTable:{props:['data'],emits:['row-click'],template:'<div><div v-for="row in data" :key="row.device_id||row.task_id"><button v-if="row.device_id" @click="$emit(\'row-click\',row)">{{row.name}}</button><slot v-else name="cell-actions" :row="row"/></div></div>'},
+    NcDataTable:{name:'NcDataTable',props:['data'],emits:['row-click','selection-change'],template:'<div><div v-for="row in data" :key="row.device_id||row.task_id"><button v-if="row.device_id" @click="$emit(\'row-click\',row)">{{row.name}}</button><slot v-else name="cell-actions" :row="row"/></div></div>'},
     ElSelect:{props:['modelValue'],emits:['update:modelValue','change'],template:'<select :value="modelValue" @change="$emit(\'update:modelValue\',$event.target.value);$emit(\'change\')"><slot/></select>'},
     ElOption:{props:['label','value'],template:'<option :value="value">{{label}}</option>'},
     ElButton:{props:['disabled'],template:'<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>'},
@@ -77,6 +81,18 @@ it('selects a registered device backup address, runs ordinary native collection 
     expect(m.exportFile).toHaveBeenLastCalledWith({kind:'comparison',format:'json',
       left:{deviceId:device.device_id,addressId:'12',taskId:'13',configType:'running'},
       right:{deviceId:device.device_id,addressId:'12',taskId:'15',configType:'saved'}})
+    await wrapper.findAll('button').find(b=>b.text()==='将当前设备地址加入批次')!.trigger('click')
+    wrapper.findAllComponents({name:'NcDataTable'})[0]!.vm.$emit('selection-change',[device])
+    await flushPromises()
+    await wrapper.findAll('button').find(b=>b.text()==='加入勾选设备（1）')!.trigger('click')
+    await flushPromises()
+    await wrapper.findAll('button').find(b=>b.text()==='批量只读采集（2）')!.trigger('click')
+    await flushPromises()
+    expect(m.batch).toHaveBeenCalledExactlyOnceWith([
+      {device_id:device.device_id,address_id:'12',role:'BACKUP',address:'192.0.2.2'},
+      {device_id:device.device_id,address_id:'11',role:'PRIMARY',address:'192.0.2.1'},
+    ])
+    expect(wrapper.get('[data-testid="config-batch"]').text()).toContain('运行与保存配置已保存')
 
 
   }finally{wrapper.unmount()}

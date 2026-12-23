@@ -318,6 +318,51 @@ class ProductRuntimeConfigSnapshotCoordinator(RuntimeFiniteSshDrainCoordinator, 
         return run_native_finite_ssh_collection(scheduler,site=scope,operation=self.operation,
             device_id=device_id,address_id=address_id,dispatch_id=dispatch_id,runtime_owner=self)
 
+    def attach_batch(self,scheduler,lease_active):
+        from netconsole.backend.v2_product_config_batch import ProductConfigBatch
+        with self._lock:
+            if getattr(self,"batch",None) is not None:
+                raise RuntimeError("configuration batch already installed")
+            self.batch=ProductConfigBatch(self,scheduler,lease_active)
+
+    def start_batch(self,group,targets):
+        with self._lock:
+            if self._stopping:
+                raise PermissionError("configuration stopping")
+            previous=self._latest()
+            if previous is not None and previous.unattended_state not in {"STOPPED","ATTEMPTED"}:
+                raise RuntimeError("prior configuration owner unresolved")
+            self.batch.start(group,targets)
+
+    def prepare(self,device_id,address_id,request_id):
+        with self._lock:
+            batch=getattr(self,"batch",None)
+            if batch is not None and not batch.accepts_individual():
+                raise PermissionError("configuration group owns the operation")
+            return super().prepare(device_id,address_id,request_id)
+
+    def prepare_batch_target(self,device_id,address_id,request_id):
+        with self._lock:
+            scope=super().prepare(device_id,address_id,request_id)
+            return scope,self._get(request_id,device_id,address_id).owner
+
+    def request_shutdown(self):
+        batch=getattr(self,"batch",None)
+        if batch is not None:batch.stop()
+        super().request_shutdown()
+
+    @property
+    def shutdown_drained(self):
+        batch=getattr(self,"batch",None)
+        native=super().shutdown_drained
+        return native and (batch is None or (not batch.busy and batch.observe_recovery()))
+
+    @property
+    def unattended_state(self):
+        batch=getattr(self,"batch",None)
+        if batch is not None and batch.busy:return "BUSY"
+        return super().unattended_state
+
     operations = frozenset({"CONFIG_SNAPSHOT"})
 
     def _make_owner(self, device_id, address_id):

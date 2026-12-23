@@ -12,7 +12,7 @@ import type {
   V2NativeCollectionRequest,
   V2NativeCollectionResult,
   V2NativeTerminalRequest, V2NativeTerminalResult,
-  V2OpticalBatchTarget, V2OpticalBatchResult,
+  V2ConfigBatchTarget, V2OpticalBatchTarget, V2OpticalBatchResult,
   SelectDirectoryResult,
   SelectFileOptions,
   SelectFileResult,
@@ -34,6 +34,7 @@ export interface PlatformAdapter {
   getBackendStatus(): Promise<BackendStatus>
   getRuntimeConfig(): Promise<DesktopRuntimeConfig>
   requestV2NativeCollection?(request: V2NativeCollectionRequest): Promise<V2NativeCollectionResult>
+  startV2ConfigBatch?(targets: readonly V2ConfigBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2OpticalBatch?(targets: readonly V2OpticalBatchTarget[]): Promise<V2OpticalBatchResult>
   recoverV2NativeCollection?(request: V2NativeCollectionRequest): Promise<{status:"drained"|"unconfirmed"}>
   configureV2Ssh?(request: {deviceId:string,addressId:string}): Promise<{status:'accepted' | 'cancelled' | 'failed' | 'unconfirmed'}>

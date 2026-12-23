@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
-import { DESKTOP_IPC, type BackendStatus, type V2NativeCollectionRequest, type V2NativeTerminalRequest, type V2OpticalBatchTarget, type V2ConfigExportRequest } from '../shared/bridge'
+import { DESKTOP_IPC, type BackendStatus, type V2NativeCollectionRequest, type V2NativeTerminalRequest, type V2OpticalBatchTarget, type V2ConfigExportRequest, type V2ConfigBatchTarget } from '../shared/bridge'
 
 type ProductNativeCollectionRequest = Omit<V2NativeCollectionRequest, 'operation'> & {
   readonly operation: V2NativeCollectionRequest['operation'] | 'switch-port-inventory'
@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('netconsoleDesktop', Object.freeze({
   requestV2NativeCollection: (request: ProductNativeCollectionRequest) =>
     ipcRenderer.invoke('netconsole:v2-catalog:native-collection', request),
   recoverV2NativeCollection: (request: V2NativeCollectionRequest) => ipcRenderer.invoke('netconsole:v2-catalog:recover-collection',request),
+  startV2ConfigBatch: (targets: readonly V2ConfigBatchTarget[]) => ipcRenderer.invoke('netconsole:v2-catalog:config-batch',targets),
   startV2OpticalBatch: (targets: readonly V2OpticalBatchTarget[]) => ipcRenderer.invoke('netconsole:v2-catalog:optical-batch',targets),
   configureV2Ssh: (request: {deviceId:string,addressId:string}) =>
     ipcRenderer.invoke('netconsole:v2-catalog:configure-ssh',request),

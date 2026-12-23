@@ -75,6 +75,50 @@ def install_persistent_config_snapshot_routes(app,site,launch_id,*,owner,schedul
             or owner.live_static_enrollment.catalog.root / str(site.site_id) != site.directory):
         raise PermissionError("configuration collection owner differs from selected native Catalog")
 
+    if owner is not None:owner.attach_batch(scheduler,site.active)
+
+    def batch_scope(request,response,site_id,requested_launch_id,extra=(),body=False):
+        response.headers.update(_NO_STORE)
+        if getattr(request.state,"desktop_session_authenticated",False) is not True:
+            raise HTTPException(401,"desktop session required",headers=_NO_STORE)
+        if sorted(key for key,_ in request.query_params.multi_items())!=sorted(("site_id","requested_launch_id",*extra)):
+            raise HTTPException(400,"exact configuration group scope required",headers=_NO_STORE)
+        if not body and (request.headers.get("content-length") not in (None,"0") or "transfer-encoding" in request.headers):
+            raise HTTPException(400,"unexpected configuration group body",headers=_NO_STORE)
+        if (site_id,requested_launch_id)!=(str(site.site_id),launch_id):
+            raise HTTPException(409,"configuration site scope changed",headers=_NO_STORE)
+        if owner is None or not site.active():
+            raise HTTPException(503,"configuration native capability unavailable",headers=_NO_STORE)
+
+    @app.get(_BASE+"/batch-targets")
+    def batch_targets(request:Request,response:Response,site_id:str,requested_launch_id:str,role:str):
+        values=request.query_params.getlist("device_id")
+        batch_scope(request,response,site_id,requested_launch_id,("role",*("device_id" for _ in values)))
+        try:
+            selected=tuple(_integer(value) for value in values)
+            from netconsole.repositories.v2_persistent_config_snapshots import preview_config_batch_targets
+            with owner._admission.hold_site() as (native,_,__):
+                items=preview_config_batch_targets(native,selected,role)
+        except (OSError,ValueError,RuntimeError,sqlite3.DatabaseError):
+            raise HTTPException(503,"configuration group targets unavailable",headers=_NO_STORE) from None
+        return {"site_id":site_id,"launch_id":launch_id,"items":items}
+
+    @app.get(_BASE+"/batch")
+    def batch_status(request:Request,response:Response,site_id:str,requested_launch_id:str):
+        batch_scope(request,response,site_id,requested_launch_id)
+        owner.batch.observe_recovery()
+        return {"site_id":site_id,"launch_id":launch_id,**owner.batch.snapshot()}
+
+    @app.post(_BASE+"/batch/stop")
+    def batch_stop(request:Request,response:Response,site_id:str,requested_launch_id:str,batch_id:str):
+        batch_scope(request,response,site_id,requested_launch_id,("batch_id",))
+        if re.fullmatch("[a-f0-9]{32}",batch_id) is None:
+            raise HTTPException(400,"invalid configuration group",headers=_NO_STORE)
+        try:owner.batch.stop(batch_id)
+        except PermissionError:
+            raise HTTPException(409,"configuration group changed",headers=_NO_STORE) from None
+        return {"site_id":site_id,"launch_id":launch_id,**owner.batch.snapshot(batch_id)}
+
     def scope(request,response,site_id,requested_launch_id,device_id,address_id,extra=()):
         response.headers.update(_NO_STORE)
         if getattr(request.state,"desktop_session_authenticated",False) is not True:

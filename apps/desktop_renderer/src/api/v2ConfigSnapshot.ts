@@ -68,3 +68,38 @@ export async function exportNativeConfig(siteId:string,launchId:string,request:V
   if(!current()||!['saved','cancelled','exists','failed'].includes(result.status))throw new Error('配置导出未确认')
   return result.status
 }
+
+export interface ConfigBatchScope {siteId:string;launchId:string}
+export interface ConfigBatchItem {
+  device_id:string;address_id:string;role:'PRIMARY'|'BACKUP';address:string;
+  state:string;reason:string|null;task_id:string|null;session_id:string|null;fact_count:number|null;raw_receipt_sha256:string|null
+}
+export interface ConfigBatchStatus {site_id:string;launch_id:string;batch_id:string|null;status:string;items:ConfigBatchItem[]}
+const batchQuery=(scope:ConfigBatchScope)=>new URLSearchParams({site_id:scope.siteId,requested_launch_id:scope.launchId})
+export async function readConfigBatch(scope:ConfigBatchScope,signal?:AbortSignal,batchId?:string):Promise<ConfigBatchStatus>{
+  const params=batchQuery(scope)
+  if(batchId!==undefined){if(!/^[a-f0-9]{32}$/.test(batchId))throw new Error('配置批次范围已改变');params.set('batch_id',batchId)}
+  const value=await apiRequest<ConfigBatchStatus>(path+(batchId===undefined?'/batch':'/batch/stop')+'?'+params,
+    {signal,coalesce:false,...(batchId!==undefined?{method:'POST'}:{})})
+  if(value.site_id!==scope.siteId||value.launch_id!==scope.launchId||!['idle','preflight','running','completed','partial','cancelled','failed','drain_unconfirmed'].includes(value.status)
+      ||(value.batch_id===null?value.status!=='idle':!/^[a-f0-9]{32}$/.test(value.batch_id))||(batchId!==undefined&&value.batch_id!==batchId)
+      ||!Array.isArray(value.items)||value.items.length>64||value.items.some(item=>!id(item.device_id)||!id(item.address_id)||!['PRIMARY','BACKUP'].includes(item.role)
+        ||typeof item.address!=='string'||item.address.length>45||!['waiting','ready','queued','running','preparing','observed','raw_only','failed','cancelled','not_submitted','blocked','prepare_unconfirmed','drain_unconfirmed'].includes(item.state)
+        ||(item.task_id!==null&&!id(item.task_id))||(item.session_id!==null&&!id(item.session_id))
+        ||(item.state==='observed'&&(item.fact_count!==2||!id(item.task_id)||!id(item.session_id)||!item.raw_receipt_sha256||!/^[a-f0-9]{64}$/.test(item.raw_receipt_sha256)))))throw new Error('配置批次证据范围未确认')
+  return value
+}
+export interface ConfigBatchPreview {
+  device_id:string;name:string|null;role:'PRIMARY'|'BACKUP';address_id:string|null;address:string|null;eligible:boolean;reason:string|null
+}
+export async function previewConfigBatch(scope:ConfigBatchScope,deviceIds:string[],role:'PRIMARY'|'BACKUP',signal?:AbortSignal):Promise<ConfigBatchPreview[]> {
+  if(!deviceIds.length||deviceIds.length>64||new Set(deviceIds).size!==deviceIds.length||!deviceIds.every(id))throw new Error('批量设备范围无效')
+  const params=batchQuery(scope);params.set('role',role);deviceIds.forEach(value=>params.append('device_id',value))
+  const value=await apiRequest<ConfigBatchScope&{site_id:string;launch_id:string;items:ConfigBatchPreview[]}>(path+'/batch-targets?'+params,{signal,coalesce:false})
+  if(value.site_id!==scope.siteId||value.launch_id!==scope.launchId||!Array.isArray(value.items)||value.items.length!==deviceIds.length
+      ||value.items.some((row,index)=>row.device_id!==deviceIds[index]||row.role!==role||typeof row.eligible!=='boolean'
+        ||(row.eligible?(!id(row.address_id)||typeof row.address!=='string'||row.address.length>45||typeof row.name!=='string'||row.reason!==null)
+          :(row.address_id!==null||row.address!==null||!['device_not_available','requested_address_missing','address_ambiguous_select_individually'].includes(row.reason??'')))))
+    throw new Error('批量设备地址范围未确认')
+  return value.items
+}

@@ -43,3 +43,35 @@ def read_config_snapshot_raw(site,task_id,device_id,address_id):
 def read_config_snapshot_facts(site,task_id):
     with site.transaction_guard(),closing(site._open("history")) as db:
         return tuple(db.execute("SELECT * FROM config_snapshot_facts WHERE task_id=? ORDER BY config_type",(task_id,)))
+
+
+def preview_config_batch_targets(site,device_ids,role):
+    """One bounded Static lookup; absent/ambiguous roles are never fabricated."""
+    from netconsole.core.v2_integer_identity import require_id
+    if (type(device_ids) is not tuple or not 1<=len(device_ids)<=64 or len(set(device_ids))!=len(device_ids)
+            or role not in {"PRIMARY","BACKUP"}):
+        raise ValueError("invalid selected configuration group")
+    for device_id in device_ids:require_id(device_id)
+    slots=",".join("?" for _ in device_ids)
+    with site.transaction_guard(),closing(site._open("static")) as db:
+        rows=db.execute(
+            f"""SELECT d.device_id,d.name,d.kind,d.retired,a.address_id,a.address
+                FROM devices d LEFT JOIN management_addresses a ON a.device_id=d.device_id AND a.role=?
+                WHERE d.device_id IN ({slots}) ORDER BY d.device_id,a.address_id""",
+            (role,*device_ids),
+        ).fetchall()
+    grouped={key:[] for key in device_ids}
+    for row in rows:grouped[row[0]].append(row)
+    results=[]
+    for device_id,items in grouped.items():
+        reason=None
+        if not items or items[0][2] not in {"switch","ac"} or items[0][3]:
+            reason="device_not_available"
+        elif not items[0][4]:
+            reason="requested_address_missing"
+        elif len(items)!=1:
+            reason="address_ambiguous_select_individually"
+        results.append({"device_id":str(device_id),"name":items[0][1] if items else None,
+            "role":role,"address_id":str(items[0][4]) if reason is None else None,
+            "address":items[0][5] if reason is None else None,"eligible":reason is None,"reason":reason})
+    return results

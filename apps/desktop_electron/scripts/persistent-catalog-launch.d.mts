@@ -1,4 +1,4 @@
-import type { BackendStatus, V2NativeCollectionOperation, V2OpticalBatchTarget } from '../src/shared/bridge'
+import type { BackendStatus, V2NativeCollectionOperation, V2OpticalBatchTarget, V2ConfigBatchTarget } from '../src/shared/bridge'
 import type { StaticCatalogImportPreview, StaticCatalogImportStatus } from './persistent-catalog-import-action.mjs'
 
 interface DirectApprovedCatalogActivation {
@@ -162,6 +162,7 @@ export interface OwnedPersistentCatalog {
     useSaved(scopeKey:string):Promise<NativeTerminalSession|'failed'|'unconfirmed'>
     cancel():Promise<'cancelled'|'failed'|'unconfirmed'>
   }>
+  readonly startConfigBatch?: (targets: readonly V2ConfigBatchTarget[]) => Promise<'failed' | 'unconfirmed' | {status:'accepted',batchId:string}>
   readonly startOpticalBatch?: (targets: readonly V2OpticalBatchTarget[]) => Promise<'failed' | 'unconfirmed' | {status:'accepted',batchId:string}>
   readonly prepareRuntimeSftpUpload?: (handle:string,directory:string,name:string,length:number,digest:string)=>
     Promise<'failed'|'exists'|'unconfirmed'|{requestId:string;scope:{target:string;session:NativeTerminalSession}}>

@@ -755,6 +755,16 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
       return msg.status === 'accepted' ? Object.freeze({status:'accepted',batchId:requestId}) : msg.status
     })
   }
+  async function startConfigBatch(targets) {
+    if (!runtimeCollectionOperations.includes('config-snapshot') || !localSshConfiguration || !Array.isArray(targets)
+      || !targets.length || targets.length > 64) return 'failed'
+    const requestId = randomBytes(16).toString('hex')
+    const line = JSON.stringify({ command:'start-config-batch', request_id:requestId, site_id:siteId, launch_id:launchId, targets }) + '\n'
+    if (line.length > 32 * 1024) return 'failed'
+    return runtimePrivateAction(line,'config-batch-start',requestId,15000,msg => {
+      return msg.status === 'accepted' ? Object.freeze({status:'accepted',batchId:requestId}) : msg.status
+    })
+  }
   async function prepareRuntimeSftpUpload(handle,directory,name,length,digest) {
     if(!runtimeTerminalEnabled||!canonicalSite(handle)||typeof directory!=='string'||typeof name!=='string'
         ||!Number.isSafeInteger(length)||length<0||length>16*1024*1024||typeof digest!=='string'||!/^[a-f0-9]{64}$/.test(digest)) return 'failed'
@@ -1078,7 +1088,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         } else if (['static-export', 'static-selected-export', 'trackside-ap-export', 'static-import', 'static-selected-import', 'machine-transfer-export',
           'machine-transfer-import', 'fit-ap-credential', 'switch-lldp-credential',
           'switch-port-inventory-credential', 'ac-fit-ap-resources-credential', 'mr-mesh-link-credential', 'ac-mesh-link-credential', 'config-snapshot-credential',
-          'runtime-collection-prepare', 'runtime-collection-cancel', 'config-schema-prepare', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'runtime-sftp-upload-prepare', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared', 'start-fit-ap-batch'].includes(msg?.event)) {
+          'runtime-collection-prepare', 'runtime-collection-cancel', 'config-schema-prepare', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'runtime-sftp-upload-prepare', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared', 'start-fit-ap-batch', 'config-batch-start'].includes(msg?.event)) {
           const success = ['static-export', 'static-selected-export', 'trackside-ap-export', 'machine-transfer-export'].includes(msg.event)
             ? 'saved' : ['static-import', 'static-selected-import', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
           const runtimeStatuses = msg.event==='runtime-sftp-upload-prepare'?['prepared','exists','failed']:['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare'].includes(msg.event) ? ['prepared','failed']
@@ -1208,6 +1218,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               collectAcMesh: acMeshActions.collect } : {}),
             ...(runtimeCollectionOperations.length ? { runtimeCollectionOperations, prepareRuntimeCollection } : {}),
             ...(localSshConfiguration && runtimeCollectionOperations.includes('fit-ap') ? { startOpticalBatch } : {}),
+            ...(localSshConfiguration && runtimeCollectionOperations.includes('config-snapshot') ? { startConfigBatch } : {}),
             ...(localSshConfiguration ? {
               localSshStatus: (deviceId,addressId) => localSshAction('local-ssh-status',deviceId,addressId),
               saveLocalSsh: (scope,credentials) => localSshAction('local-ssh-save',scope.device_id,scope.address_id,{

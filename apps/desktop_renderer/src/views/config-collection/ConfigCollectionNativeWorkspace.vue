@@ -9,10 +9,10 @@ import type { SharedConfigDiffModel } from '../../components/config-diff/configD
 import ConfigDiffViewer from '../../components/config-diff/ConfigDiffViewer.vue'
 import { configCollectionDiffModel } from './configDiffAdapter'
 import { activeSiteContext } from '../../stores/siteContext'
-import { getRuntimeConfig } from '../../platform/runtime'
+import { getRuntimeConfig,getPlatformAdapter } from '../../platform/runtime'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { listIntegerInventory,getIntegerInventoryDetail,type InventoryDevice,type InventoryDetail } from '../../api/v2DeviceInventory'
-import { listNativeConfigHistory,readNativeConfigContent,compareNativeConfigs,exportNativeConfig,type ConfigTarget,type ConfigHistoryItem,type NativeConfigContent,type ConfigSnapshotChoice } from '../../api/v2ConfigSnapshot'
+import { listNativeConfigHistory,readNativeConfigContent,compareNativeConfigs,exportNativeConfig,type ConfigTarget,type ConfigHistoryItem,type NativeConfigContent,type ConfigSnapshotChoice,readConfigBatch,previewConfigBatch,type ConfigBatchStatus } from '../../api/v2ConfigSnapshot'
 
 const context=()=> {
   const cfg=getRuntimeConfig()
@@ -43,9 +43,69 @@ function target():ConfigTarget|undefined {
   if (!scope||!device||device.retired||!addresses.value.some(a=>String(a.address_id)===address.value)) return
   return {siteId:scope.siteId,launchId:scope.launchId,deviceId:String(device.device_id),addressId:address.value}
 }
-const ready=computed(()=>{const v=target();return !!v&&canRequestV2NativeCollection('config-snapshot',v.deviceId,v.addressId)})
+type BatchTarget={device_id:string;address_id:string;role:'PRIMARY'|'BACKUP';address:string;name:string}
+const batchAvailable=computed(()=>getRuntimeConfig().v2ConfigBatch===true&&!!context())
+const groupSelection=ref<InventoryDevice[]>([]),groupRole=ref<"PRIMARY"|"BACKUP">("PRIMARY")
+const previewBusy=ref(false);let previewRequest:AbortController|undefined
+const groupTargets=ref<BatchTarget[]>([]),group=ref<ConfigBatchStatus>(),groupPending=ref(false)
+const groupBusy=computed(()=>groupPending.value||['preflight','running','drain_unconfirmed'].includes(group.value?.status??''))
+let groupRequest:AbortController|undefined,groupTimer:ReturnType<typeof setTimeout>|undefined
+function addGroupTarget(){
+  const t=target(),row=addresses.value.find(a=>String(a.address_id)===t?.addressId)
+  if(!t||!row||groupBusy.value||groupTargets.value.length>=64||groupTargets.value.some(a=>a.device_id===t.deviceId&&a.address_id===t.addressId))return
+  if(row.role!=='PRIMARY'&&row.role!=='BACKUP')return
+  groupTargets.value.push({device_id:t.deviceId,address_id:t.addressId,role:row.role,address:row.address,name:selected.value!.device.name})
+}
+async function addCheckedGroup(){
+  const scope=context(),ids=groupSelection.value.map(row=>String(row.device_id)),role=groupRole.value
+  if(!scope||!ids.length||ids.length>64||groupBusy.value||previewBusy.value)return
+  previewRequest?.abort();const call=previewRequest=new AbortController();previewBusy.value=true
+  try{
+    const rows=await previewConfigBatch(scope,ids,role,call.signal)
+    if(!scopeSame(scope)||call.signal.aborted||previewRequest!==call)return
+    const unavailable=rows.filter(row=>!row.eligible)
+    if(unavailable.length){error.value='未加入本次勾选范围：'+unavailable.map(row=>(row.name??'未找到设备')+'（'+(row.reason==='requested_address_missing'?'无所选角色地址':row.reason==='address_ambiguous_select_individually'?'角色有多个地址，请单独选择':'设备不可用')+'）').join('；');return}
+    const additions=rows.filter(row=>!groupTargets.value.some(t=>t.device_id===row.device_id&&t.address_id===row.address_id))
+    if(groupTargets.value.length+additions.length>64){error.value='每批最多64个已确认管理地址';return}
+    groupTargets.value.push(...additions.map(row=>({device_id:row.device_id,address_id:row.address_id!,role:row.role,address:row.address!,name:row.name!})))
+    error.value=''
+  }catch{if(scopeSame(scope)&&!call.signal.aborted)error.value='勾选设备管理地址未确认，未加入批次'}
+  finally{if(previewRequest===call)previewBusy.value=false}
+}
+function resetGroup(){
+  groupRequest?.abort();previewRequest?.abort();clearTimeout(groupTimer);groupSelection.value=[];previewBusy.value=false;groupTargets.value=[];group.value=undefined;groupPending.value=false
+}
+async function refreshGroup(expected?:string,stop=false){
+  const scope=context()
+  if(!scope||!batchAvailable.value||disposed)return
+  groupRequest?.abort();clearTimeout(groupTimer)
+  const call=groupRequest=new AbortController()
+  try{
+    const value=await readConfigBatch(scope,call.signal,stop?expected:undefined)
+    if(!scopeSame(scope)||call.signal.aborted||groupRequest!==call)return
+    if(expected&&value.batch_id!==expected)throw new Error('批次已变化')
+    group.value=value
+    if(['preflight','running','drain_unconfirmed'].includes(value.status))groupTimer=setTimeout(()=>void refreshGroup(value.batch_id??undefined),1000)
+  }catch{if(scopeSame(scope)&&!call.signal.aborted)error.value='配置批次状态未确认；请刷新核验，不重复提交'}
+}
+async function startGroup(){
+  const scope=context(),start=getPlatformAdapter().startV2ConfigBatch
+  if(!scope||!batchAvailable.value||!start||!groupTargets.value.length||busy.value||groupBusy.value)return
+  const selected=groupTargets.value.map(({name,...t})=>t)
+  groupPending.value=true
+  try{
+    const result=await start(selected)
+    if(!scopeSame(scope))return
+    if(result.status==='accepted')await refreshGroup(result.batchId)
+    else if(result.status!=='cancelled'){error.value='批量采集未确认启动，请刷新状态';await refreshGroup()}
+  }catch{if(scopeSame(scope)){error.value='配置批次未确认启动';await refreshGroup()}}
+  finally{if(scopeSame(scope))groupPending.value=false}
+}
+const batchStateLabel:Record<string,string>={waiting:'待预检',ready:'预检通过',queued:'排队',preparing:'准备',running:'采集中',observed:'运行与保存配置已保存',raw_only:'仅原始响应',failed:'失败',cancelled:'已取消',not_submitted:'未提交',blocked:'地址或凭据缺失',prepare_unconfirmed:'准备未确认',drain_unconfirmed:'排空未确认'}
+const ready=computed(()=>{const v=target();return !!v&&!groupBusy.value&&canRequestV2NativeCollection('config-snapshot',v.deviceId,v.addressId)})
 const same=(a:ConfigTarget)=> JSON.stringify(target())===JSON.stringify(a)
 const tableColumns:NcTableColumn<InventoryDevice>[]=[
+  {key:"selection",label:"",type:"selection",valueType:"selection",hideable:false},
   {key:'name',label:'设备名称',valueType:'name',minWidth:170},
   {key:'primary_address',label:'主管理地址',valueType:'ip'},
   {key:'backup_address',label:'备用管理地址',valueType:'ip'},
@@ -70,7 +130,7 @@ function scopeSame(scope:{siteId:string;launchId:string}) {const s=context();ret
 async function load(append=false) {
   const scope=context();available.value=!!scope
   if (!scope) return
-  if (!append) {clearTarget();devices.value=[];cursor.value=null}
+  if (!append) {clearTarget();groupSelection.value=[];devices.value=[];cursor.value=null}
   listRequest?.abort();const call=listRequest=new AbortController();loading.value=true
   try {
     const page=await listIntegerInventory(scope.siteId,{search:search.value.trim(),organization:'',kind:kind.value},
@@ -186,9 +246,9 @@ watch(()=>[comparisonKey(leftChoice.value),comparisonKey(rightChoice.value)],()=
   comparisonRequest?.abort();crossModel.value=undefined;comparing.value=false
 },{flush:'sync'})
 watch(address,()=>{void loadHistory()})
-watch(()=>[activeSiteContext.value?.siteId,activeSiteContext.value?.revision],()=>{generation++;busy.value=false;leftChoice.value=rightChoice.value=undefined;listRequest?.abort();clearTarget();void load()},{flush:'sync'})
-onMounted(()=>{void load()})
-onBeforeUnmount(()=>{disposed=true;generation++;listRequest?.abort();detailRequest?.abort();historyRequest?.abort();contentRequest?.abort();comparisonRequest?.abort()})
+watch(()=>[activeSiteContext.value?.siteId,activeSiteContext.value?.revision],()=>{generation++;busy.value=false;resetGroup();void refreshGroup();leftChoice.value=rightChoice.value=undefined;listRequest?.abort();clearTarget();void load()},{flush:'sync'})
+onMounted(()=>{void load();void refreshGroup()})
+onBeforeUnmount(()=>{disposed=true;resetGroup();generation++;listRequest?.abort();detailRequest?.abort();historyRequest?.abort();contentRequest?.abort();comparisonRequest?.abort()})
 </script>
 <template>
 <section class="config-collection">
@@ -204,7 +264,7 @@ onBeforeUnmount(()=>{disposed=true;generation++;listRequest?.abort();detailReque
         <el-select v-model="address" :disabled="busy || !selected" placeholder="管理地址" data-testid="config-address"><el-option v-for="a in addresses" :key="a.address_id" :value="String(a.address_id)" :label="`${a.role==='PRIMARY'?'主':'备'} ${a.address}`"/></el-select>
         <el-button data-testid="config-collect" type="primary" :loading="busy" :disabled="!ready" @click="collect">采集 running / saved</el-button>
       </div>
-      <NcDataTable v-loading="loading" :data="devices" :columns="tableColumns" table-id="config-devices" route-key="/config-collection" row-key="device_id" height="100%" @row-click="chooseDevice"/>
+      <NcDataTable v-loading="loading" :data="devices" :columns="tableColumns" table-id="config-devices" route-key="/config-collection" row-key="device_id" height="100%" @row-click="chooseDevice" @selection-change="groupSelection=$event"/>
       <el-button v-if="cursor!==null" :disabled="loading||busy" @click="load(true)">加载更多设备</el-button>
     </div>
     <div class="content-card snapshot-card">
@@ -218,6 +278,17 @@ onBeforeUnmount(()=>{disposed=true;generation++;listRequest?.abort();detailReque
         <template #cell-actions="{row}"><el-button link :disabled="row.outcome!=='OBSERVED'" @click="chooseSnapshot(row,'left')">设为左侧</el-button><el-button link :disabled="row.outcome!=='OBSERVED'" @click="chooseSnapshot(row,'right')">设为右侧</el-button><el-button link type="primary" :icon="View" :disabled="row.outcome!=='OBSERVED'" @click="view(row)">查看</el-button></template>
       </NcDataTable>
     </div>
+  </div>
+  <div v-if="available&&batchAvailable" class="content-card" data-testid="config-batch">
+    <div class="card-heading"><div><h2>批量只读配置采集</h2><p>逐项选择已登记设备地址，使用各地址本机已保存的凭据；全部预检通过才采集。</p></div>
+      <div class="heading-actions"><el-select v-model="groupRole" aria-label="勾选设备管理地址角色"><el-option label="主管理地址" value="PRIMARY"/><el-option label="备用管理地址" value="BACKUP"/></el-select><el-button :disabled="!groupSelection.length||groupSelection.length>64||groupBusy" :loading="previewBusy" @click="addCheckedGroup">加入勾选设备（{{groupSelection.length}}）</el-button><el-button :disabled="!target()||groupBusy||groupTargets.length>=64" @click="addGroupTarget">将当前设备地址加入批次</el-button>
+      <el-button type="primary" :disabled="!groupTargets.length||busy||groupBusy" :loading="groupPending" @click="startGroup">批量只读采集（{{groupTargets.length}}）</el-button>
+      <el-button :disabled="groupBusy" @click="groupTargets=[]">清空范围</el-button>
+      <el-button @click="refreshGroup()">刷新批次状态</el-button>
+      <el-button type="warning" :disabled="!group?.batch_id||!['preflight','running'].includes(group.status)" @click="refreshGroup(group?.batch_id??undefined,true)">停止批次</el-button></div></div>
+    <div v-for="(item,index) in groupTargets" :key="item.device_id+':'+item.address_id">{{item.name}} · {{item.role==='PRIMARY'?'主':'备'}} {{item.address}} <el-button link :disabled="groupBusy" @click="groupTargets.splice(index,1)">移除</el-button></div>
+    <el-alert v-if="group?.status==='drain_unconfirmed'" title="原采集资源尚未确认关闭，不能继续提交，请在任务中心核验。" type="warning" :closable="false"/>
+    <div v-for="item in group?.items??[]" :key="item.device_id+':'+item.address_id">{{item.role==='PRIMARY'?'主':'备'}} {{item.address}} · {{batchStateLabel[item.state]}}</div>
   </div>
   <div v-if="content||crossModel" class="content-card result-card">
     <div class="card-heading"><div><h2>配置结果</h2><p>已核验的原始配置快照</p></div><div class="heading-actions">

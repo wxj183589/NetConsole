@@ -6,6 +6,7 @@ import {
   type V2NativeCollectionResult,
   type V2NativeTerminalRequest, type V2NativeTerminalResult,
   type V2OpticalBatchTarget,
+  type V2ConfigBatchTarget,
   type V2OpticalBatchResult,
   type WorkspaceWindowSnapshot,
 } from '../shared/bridge'
@@ -34,6 +35,7 @@ export type PersistentCatalogSurface = 'catalog' | 'product'
 const operatorDirectory = (): string => join(app.getPath('appData'), 'NetConsole-V2-Operator')
 const channel = 'netconsole:v2-catalog:runtime'
 const nativeCollectionChannel = 'netconsole:v2-catalog:native-collection'
+const configBatchChannel = 'netconsole:v2-catalog:config-batch'
 const opticalBatchChannel = 'netconsole:v2-catalog:optical-batch'
 const recoverNativeCollectionChannel = 'netconsole:v2-catalog:recover-collection'
 const localSshChannel = 'netconsole:v2-catalog:configure-ssh'
@@ -195,8 +197,9 @@ async function presentPersistentCatalog(
   let nextSite: string | undefined
   let fileActionPending: Promise<unknown> | undefined
   const nativeCollectionScope = createPersistentNativeCollectionScope()
+  let configBatchFenced = false
   let opticalBatchFenced = false
-  const fileActionBusy = () => Boolean(fileActionPending) || nativeCollectionScope.busyForFile() || opticalBatchFenced
+  const fileActionBusy = () => Boolean(fileActionPending) || nativeCollectionScope.busyForFile() || opticalBatchFenced || configBatchFenced
   const menu: Electron.MenuItemConstructorOptions[] = []
   const isCurrent = () => !window.isDestroyed() && !isStopping() && nextSite === undefined
   const fileMenu: Electron.MenuItemConstructorOptions[] = []
@@ -684,6 +687,7 @@ async function presentPersistentCatalog(
       integerPersistentReadOnly: { siteId: owned.siteId, launchId: owned.launchId },
       ...(surface === 'product' ? {
         ...(owned.localSshStatus && owned.saveLocalSsh && owned.resetLocalSsh ? { v2LocalSshConfiguration: true } : {}),
+        ...(owned.startConfigBatch ? { v2ConfigBatch: true as const } : {}),
         ...(owned.startOpticalBatch ? { v2OpticalBatch: true as const } : {}),
         ...(owned.runtimeCollectionOperations?.length ? { v2RuntimeCollectionOperations: owned.runtimeCollectionOperations } : {}),
         ...(owned.runtimeTerminalEnabled ? { v2RuntimeTerminal: true } : {}),
@@ -796,6 +800,24 @@ async function presentPersistentCatalog(
       await new Promise(resolve => setTimeout(resolve,1000))
     }
   }
+  async function monitorConfigBatchFence(batchId:string) {
+    // A private accepted group outlives its start IPC. Keep file/copy/site
+    // actions fenced until the exact native group reports terminal drain.
+    const query=new URLSearchParams({site_id:owned.siteId,requested_launch_id:owned.launchId})
+    while (isCurrent() && configBatchFenced) {
+      try {
+        const response=await fetch(owned.baseUrl+'/api/v2/integer/catalog/config-snapshot/batch?'+query,{
+          headers:{'X-NetConsole-Session':owned.token},redirect:'error',signal:AbortSignal.timeout(3000),
+        })
+        if (!response.ok || response.headers.get('cache-control')!=='no-store') return
+        const value=await response.json()
+        if (value?.site_id!==owned.siteId || value?.launch_id!==owned.launchId || value?.batch_id!==batchId) return
+        if (['completed','cancelled','partial','failed'].includes(value.status)) { configBatchFenced=false;return }
+        if (!['running','preflight','drain_unconfirmed'].includes(value.status)) return
+      } catch { return } // Unconfirmed ownership remains fenced until close.
+      await new Promise(resolve => setTimeout(resolve,1000))
+    }
+  }
   ipcMain.handle(recoverNativeCollectionChannel,async(event,value:unknown):Promise<{status:'drained'|'unconfirmed'}>=>{
     requireShell(event)
     if(surface!=='product'||owned.copyReadonly||fileActionPending|| !value || typeof value!=='object') return {status:'unconfirmed'}
@@ -836,6 +858,41 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
         opticalBatchFenced=true
         void monitorOpticalBatchFence(result.batchId)
       } else if (result==='unconfirmed') opticalBatchFenced=true
+      return typeof result === 'string' ? {status:result} : result
+    })()
+    fileActionPending = pending
+    try { return await pending }
+    finally { if (fileActionPending === pending) fileActionPending = undefined }
+  })
+  ipcMain.handle(configBatchChannel, async (event,value:unknown): Promise<V2OpticalBatchResult> => {
+    requireShell(event)
+    if (surface !== 'product' || owned.copyReadonly || !owned.startConfigBatch || fileActionBusy()
+      || !Array.isArray(value) || value.length < 1 || value.length > 64) return {status:'failed'}
+    const validId = (id:unknown): id is string => typeof id === 'string' && /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
+    const targets: V2ConfigBatchTarget[] = []
+    const devices = new Set<string>()
+    for (const candidate of value) {
+      if (!candidate || typeof candidate !== 'object' || Object.keys(candidate).sort().join(',') !== 'address,address_id,device_id,role'
+        || !validId(candidate.device_id) || !validId(candidate.address_id)
+        || devices.has(candidate.device_id+":"+candidate.address_id) || !['PRIMARY','BACKUP'].includes(candidate.role)
+        || typeof candidate.address !== 'string' || candidate.address.length > 45 || !/^[0-9a-fA-F:.]+$/.test(candidate.address)) return {status:'failed'}
+      devices.add(candidate.device_id+":"+candidate.address_id)
+      targets.push({device_id:candidate.device_id,address_id:candidate.address_id,role:candidate.role,address:candidate.address})
+    }
+    const pending = (async (): Promise<V2OpticalBatchResult> => {
+      const choice = await dialog.showMessageBox(window,{
+        type:'question', title:'批量只读配置采集', message:`当前局点已选 ${targets.length} 个设备管理地址`,
+        detail:`仅使用这些地址各自已保存的本机加密 SSH 凭据；每个地址仅执行读取运行配置、保存配置。如任何地址或凭据缺失，全部暂停在预检，不自动替换。
+${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管理' : '备用'}`).join('\n')}${targets.length>20 ? `\n另有 ${targets.length-20} 个已选择地址，详见页面完整范围。` : ''}`,
+        buttons:['使用所选地址保存的凭据并采集','取消'], defaultId:1,cancelId:1,
+      })
+      if (!isCurrent()) return {status:'unconfirmed'}
+      if (choice.response !== 0) return {status:'cancelled'}
+      const result = await owned.startConfigBatch!(targets)
+      if (typeof result !== 'string') {
+        configBatchFenced=true
+        void monitorConfigBatchFence(result.batchId)
+      } else if (result==='unconfirmed') configBatchFenced=true
       return typeof result === 'string' ? {status:result} : result
     })()
     fileActionPending = pending
@@ -1043,6 +1100,7 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
     ipcMain.removeHandler(channel)
     ipcMain.removeHandler(nativeCollectionChannel)
     ipcMain.removeHandler(opticalBatchChannel)
+    ipcMain.removeHandler(configBatchChannel)
     ipcMain.removeHandler(recoverNativeCollectionChannel)
     ipcMain.removeHandler(localSshChannel)
     ipcMain.removeHandler(nativeTerminalChannel)

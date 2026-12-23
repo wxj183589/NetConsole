@@ -16,6 +16,7 @@ export interface DesktopRuntimeConfig {
   readonly integerPersistentReadOnly?: { readonly siteId: string; readonly launchId: string }
   readonly v2NativeCollectionScopes?: readonly V2NativeCollectionScope[]
   readonly v2LocalSshConfiguration?: true
+  readonly v2ConfigBatch?: true
   readonly v2OpticalBatch?: true
   readonly v2RuntimeCollectionOperations?: readonly V2NativeCollectionOperation[]
   readonly v2RuntimeTerminal?: true
@@ -66,6 +67,7 @@ export interface V2NativeTerminalSession {
 }
 export type V2NativeTerminalResult = { readonly status: 'opened'; readonly session: V2NativeTerminalSession }
   | { readonly status: 'failed' | 'unconfirmed' | 'cancelled' }
+export type V2ConfigBatchTarget = Omit<V2OpticalBatchTarget, "ac_id">
 export interface V2OpticalBatchTarget {
   readonly device_id: string
   readonly address_id: string
@@ -530,6 +532,7 @@ export interface NetConsoleDesktopBridge {
   getBackendStatus(): Promise<BackendStatus>
   getRuntimeConfig(): Promise<DesktopRuntimeConfig>
   requestV2NativeCollection?(request: V2NativeCollectionRequest): Promise<V2NativeCollectionResult>
+  startV2ConfigBatch?(targets: readonly V2ConfigBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2OpticalBatch?(targets: readonly V2OpticalBatchTarget[]): Promise<V2OpticalBatchResult>
   recoverV2NativeCollection?(request: V2NativeCollectionRequest): Promise<{status:"drained"|"unconfirmed"}>
   configureV2Ssh?(request: {deviceId:string,addressId:string}): Promise<{status:'accepted' | 'cancelled' | 'failed' | 'unconfirmed'}>
