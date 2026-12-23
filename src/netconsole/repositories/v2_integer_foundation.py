@@ -966,6 +966,43 @@ class IntegerSite:
             )
         return org_id
 
+    def rename_organization(
+        self, org_id: int, name: str, *, expected_name: str,
+        expected_kind: str, expected_parent_id: int | None,
+    ) -> int:
+        """Rename exactly one witnessed same-site node; never move or rekey it.
+
+        The enclosing persistent writer supplies native guard and generation
+        publication. This transaction still verifies the selected node's exact
+        metadata before any business mutation, not only at client preview.
+        """
+        org_id = require_id(org_id)
+        name = _name(name)
+        if expected_name != _name(expected_name) or type(expected_kind) is not str or expected_kind not in {
+            "line", "station", "depot", "parking_yard", "other",
+        }:
+            raise ValueError("invalid expected organization metadata")
+        if expected_parent_id is not None:
+            expected_parent_id = require_id(expected_parent_id)
+        with closing(self._open("static", writable=True)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT name,kind,parent_org_id FROM organizations WHERE org_id=?", (org_id,),
+            ).fetchone()
+            if row != (expected_name, expected_kind, expected_parent_id):
+                raise ValueError("organization metadata changed; refresh before rename")
+            if name == expected_name:
+                return org_id
+            duplicate = connection.execute(
+                """SELECT 1 FROM organizations WHERE org_id<>? AND name=? AND kind=?
+                   AND (parent_org_id=? OR (parent_org_id IS NULL AND ? IS NULL))""",
+                (org_id, name, expected_kind, expected_parent_id, expected_parent_id),
+            ).fetchone()
+            if duplicate is not None:
+                raise ValueError("duplicate organization under the same parent")
+            connection.execute("UPDATE organizations SET name=? WHERE org_id=?", (name, org_id))
+        return org_id
+
     def register_device(self, name: str, *, kind: str = "other", org_id: int | None = None) -> int:
         if org_id is not None:
             require_id(org_id)

@@ -36,14 +36,23 @@ export function organizationTree(items: IntegerCatalogOrganization[]): Organizat
 
 
 /** No renderer or URL flag can confer a write capability. */
-export function inventoryWriteReady(value: unknown, site: string, launch: string, metadataOnly = false): boolean {
+function inventoryScopedReady(value: unknown, site: string, launch: string): value is Record<string, unknown> {
   if (!value || typeof value !== 'object') return false
   const ready = value as Record<string, unknown>
   try {
     return ready.model === 'netconsole-v2-integer' && ready.schema_version === 1
       && ready.status === 'ready' && ready.profile === 'persistent-readonly'
-      && (ready.write_enabled === true || metadataOnly && ready.metadata_edit_enabled === true) && ready.launch_id === launch
+      && ready.launch_id === launch
       && (typeof ready.site_id === 'string' || typeof ready.site_id === 'number')
       && identity(ready.site_id) === site
   } catch { return false }
+}
+
+export function inventoryWriteReady(value: unknown, site: string, launch: string, metadataOnly = false): boolean {
+  return inventoryScopedReady(value, site, launch)
+    && (value.write_enabled === true || metadataOnly && value.metadata_edit_enabled === true)
+}
+
+export function inventoryOrganizationRenameReady(value: unknown, site: string, launch: string): boolean {
+  return inventoryScopedReady(value, site, launch) && value.organization_rename_enabled === true
 }

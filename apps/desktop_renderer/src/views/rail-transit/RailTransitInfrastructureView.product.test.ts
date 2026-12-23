@@ -7,14 +7,14 @@ import { ApiRequestError } from '../../api/client'
 
 const m = vi.hoisted(() => ({
   runtime: vi.fn(), ready: vi.fn(), profile: vi.fn(), organizations: vi.fn(), list: vi.fn(), detail: vi.fn(),
-  legacyRefresh: vi.fn(), legacyObserver: vi.fn(), observe: vi.fn(), create: vi.fn(), update: vi.fn(), updateOrg: vi.fn(),
+  legacyRefresh: vi.fn(), legacyObserver: vi.fn(), observe: vi.fn(), create: vi.fn(), update: vi.fn(), updateOrg: vi.fn(), renameOrg: vi.fn(),
 }))
 vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: m.runtime, onPlatformRuntimeStatusChanged: m.observe }))
 vi.mock('../../api/v2IntegerCatalog', () => ({
   getIntegerRuntimeReady: m.ready, getIntegerCatalogSiteProfile: m.profile, listIntegerCatalogOrganizations: m.organizations,
   updateIntegerCatalogDevice: m.update,
 }))
-vi.mock('../../api/v2OrganizationInventory', () => ({ createIntegerCatalogOrganization: m.create, updateIntegerCatalogOrganization: m.updateOrg }))
+vi.mock('../../api/v2OrganizationInventory', () => ({ createIntegerCatalogOrganization: m.create, updateIntegerCatalogOrganization: m.updateOrg, renameIntegerCatalogOrganization: m.renameOrg }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail }))
 vi.mock('../../stores/siteContext', async () => {
   const { ref } = await import('vue')
@@ -174,6 +174,47 @@ describe('mature native organization workspace', () => {
     expect(wrapper.text()).not.toContain(highId)
     wrapper.unmount()
   })
+  it('ordinary enrolled rename selects exact same-named node and never offers parent move or create', async () => {
+    m.ready.mockResolvedValue({ ...ready, write_enabled: false, organization_rename_enabled: true })
+    const sameName = { org_id: '9007199254740999', name: 'Demo Station', kind: 'station', parent_org_id: targetOrg }
+    const rows = [...editableRows, sameName]
+    m.organizations.mockResolvedValue(pages(rows))
+    const wrapper = await open('?org_id=' + highId + '&org_site=' + site + '&org_launch=' + launch)
+    await flushPromises()
+    expect(button(wrapper, '新增节点').attributes('disabled')).toBeDefined()
+    await button(wrapper, '编辑节点').trigger('click')
+    await flushPromises()
+    const parent = wrapper.get('select[aria-label="上级组织"]')
+    expect(parent.attributes('disabled')).toBeDefined()
+    await wrapper.get('input[aria-label="组织名称"]').setValue('Precise rename')
+    m.renameOrg.mockImplementationOnce(async () => {
+      m.organizations.mockResolvedValue(pages(rows.map(org => org.org_id === highId ? { ...org, name: 'Precise rename' } : org)))
+      return { ...scope, org_id: highId }
+    })
+    await button(wrapper, '保存').trigger('click'); await flushPromises()
+    expect(m.renameOrg).toHaveBeenCalledWith(site, highId, {
+      name: 'Precise rename', expected_name: 'Demo Station', expected_kind: 'station', expected_parent_id: 1,
+    })
+    expect(m.updateOrg).not.toHaveBeenCalled()
+    expect(m.create).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('已保存组织并重新读取实际资料')
+    wrapper.unmount()
+  })
+
+  it('ordinary rename rejects revoked capability and no optimistic overwrite', async () => {
+    m.ready.mockResolvedValue({ ...ready, organization_rename_enabled: true })
+    const wrapper = await open('?org_id=' + highId + '&org_site=' + site + '&org_launch=' + launch)
+    await flushPromises()
+    await button(wrapper, '编辑节点').trigger('click'); await flushPromises()
+    await wrapper.get('input[aria-label="组织名称"]').setValue('Not authorized')
+    m.ready.mockResolvedValue(ready)
+    await button(wrapper, '保存').trigger('click'); await flushPromises()
+    expect(m.renameOrg).not.toHaveBeenCalled()
+    expect(m.updateOrg).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('当前局点没有组织写入授权')
+    wrapper.unmount()
+  })
+
   it('refuses organization editing when original source was independently changed or writer readiness revoked', async () => {
     const wrapper = await openOrganizationEdit()
     await wrapper.get('input[aria-label="组织名称"]').setValue('Renamed station')

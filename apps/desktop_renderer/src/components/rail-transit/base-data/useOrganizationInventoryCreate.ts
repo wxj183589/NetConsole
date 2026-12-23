@@ -1,9 +1,9 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
-import { createIntegerCatalogOrganization, updateIntegerCatalogOrganization, type IntegerOrganizationKind } from '../../../api/v2OrganizationInventory'
+import { createIntegerCatalogOrganization, renameIntegerCatalogOrganization, updateIntegerCatalogOrganization, type IntegerOrganizationKind } from '../../../api/v2OrganizationInventory'
 import { getIntegerRuntimeReady, type IntegerCatalogOrganization } from '../../../api/v2IntegerCatalog'
 import { getRuntimeConfig } from '../../../platform/runtime'
 import { apiErrorDetail } from '../../../api/client'
-import { identity, inventoryWriteReady } from '../../../views/devices/deviceInventoryIdentity'
+import { identity, inventoryWriteReady, inventoryOrganizationRenameReady } from '../../../views/devices/deviceInventoryIdentity'
 import type { InventoryScope } from '../../../views/devices/useDeviceInventory'
 
 export const organizationCreateKinds: { kind: IntegerOrganizationKind; label: string }[] = [
@@ -25,6 +25,8 @@ export function useOrganizationInventoryCreate(
   select: (id: string) => void,
 ) {
   const authorized = ref(false)
+  const renameAuthorized = ref(false)
+  const editingRenameOnly = ref(false)
   const busy = ref(false)
   const visible = ref(false)
   const mode = ref<'create' | 'edit'>('create')
@@ -47,6 +49,7 @@ export function useOrganizationInventoryCreate(
   async function refreshCapability(): Promise<boolean> {
     readyRequest?.abort()
     authorized.value = false
+    renameAuthorized.value = false
     const request = readyRequest = new AbortController()
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
     if (!active(site, launch, stamp)) return false
@@ -54,7 +57,8 @@ export function useOrganizationInventoryCreate(
       const ready = await getIntegerRuntimeReady(request.signal)
       if (request.signal.aborted || request !== readyRequest || !active(site, launch, stamp)) return false
       authorized.value = inventoryWriteReady(ready, site, launch)
-      return authorized.value
+      renameAuthorized.value = inventoryOrganizationRenameReady(ready, site, launch)
+      return authorized.value || renameAuthorized.value
     } catch { return false }
   }
 
@@ -76,7 +80,8 @@ export function useOrganizationInventoryCreate(
     return true
   }
   const canCreate = computed(() => authorized.value && organizations().length > 0)
-  const canEdit = canCreate
+  const canEdit = computed(() => (authorized.value || renameAuthorized.value) && organizations().length > 0)
+  const renameOnly = computed(() => editingRenameOnly.value || !authorized.value && renameAuthorized.value)
   const editingId = computed(() => original.value ? identity(original.value.org_id) : '')
   const parentAllowed = computed(() => mode.value === 'create'
     ? knownParent(form.parent) : Boolean(editingId.value && allowedEditParent(editingId.value, form.parent)))
@@ -87,7 +92,7 @@ export function useOrganizationInventoryCreate(
 
   function open(selected: string): void {
     if (!canCreate.value || busy.value || !active(scope.expectedSiteId, scope.expectedLaunchId, generation)) return
-    mode.value = 'create'; original.value = undefined
+    mode.value = 'create'; original.value = undefined; editingRenameOnly.value = false
     Object.assign(form, { name: '', kind: 'station', parent: knownParent(selected) ? selected : '' })
     error.value = ''
     notice.value = undefined
@@ -97,7 +102,7 @@ export function useOrganizationInventoryCreate(
     if (!canEdit.value || busy.value || !active(scope.expectedSiteId, scope.expectedLaunchId, generation)) return
     const row = organizations().find(item => identity(item.org_id) === selected)
     if (!row) return
-    mode.value = 'edit'; original.value = { ...row }
+    mode.value = 'edit'; original.value = { ...row }; editingRenameOnly.value = !authorized.value
     Object.assign(form, { name: row.name, kind: row.kind, parent: identity(row.parent_org_id) })
     error.value = ''
     notice.value = undefined
@@ -108,7 +113,7 @@ export function useOrganizationInventoryCreate(
   }
 
   async function save(): Promise<void> {
-    if (!visible.value || !canCreate.value || busy.value || !valid.value) return
+    if (!visible.value || !(mode.value === 'edit' ? canEdit.value : canCreate.value) || busy.value || !valid.value) return
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
     if (!active(site, launch, stamp)) return
     const parent = form.parent
@@ -138,11 +143,22 @@ export function useOrganizationInventoryCreate(
         (editing ? !previous || !allowedEditParent(identity(previous.org_id), parent) : !knownParent(parent))) {
         throw new Error('当前局点没有组织写入授权，或上级组织已变更。')
       }
+      const exactRename = editing && (editingRenameOnly.value || !authorized.value)
+      if (editing ? (exactRename
+        ? !previous || !renameAuthorized.value || parent !== identity(previous.parent_org_id) || kind !== previous.kind
+        : !authorized.value) : !authorized.value) {
+        throw new Error('当前运行范围仅允许已核验组织名称修改，不能新增或移动组织。')
+      }
       const existing = new Set(organizations().map(item => identity(item.org_id)))
       dispatched = true
-      const result = editing && previous
-        ? await updateIntegerCatalogOrganization(site, identity(previous.org_id), { name, parent_id: parent ? wireParent(parent) : null })
-        : await createIntegerCatalogOrganization(site, { name, kind: kind as IntegerOrganizationKind, parent_id: wireParent(parent) })
+      const result = exactRename && previous
+        ? await renameIntegerCatalogOrganization(site, identity(previous.org_id), {
+          name, expected_name: previous.name, expected_kind: previous.kind,
+          expected_parent_id: previous.parent_org_id,
+        })
+        : editing && previous
+          ? await updateIntegerCatalogOrganization(site, identity(previous.org_id), { name, parent_id: parent ? wireParent(parent) : null })
+          : await createIntegerCatalogOrganization(site, { name, kind: kind as IntegerOrganizationKind, parent_id: wireParent(parent) })
       receivedReceipt = true
       if (!active(site, launch, stamp)) return
       if (identity(result.site_id) !== site || result.launch_id !== launch) throw new Error('组织写入回执与当前局点不匹配')
@@ -185,7 +201,8 @@ export function useOrganizationInventoryCreate(
     generation++
     readyRequest?.abort()
     authorized.value = false
-    mode.value = 'create'; original.value = undefined
+    renameAuthorized.value = false
+    mode.value = 'create'; original.value = undefined; editingRenameOnly.value = false
     visible.value = false
     busy.value = false
     error.value = ''
@@ -193,5 +210,5 @@ export function useOrganizationInventoryCreate(
   }
   watch(() => [scope.expectedSiteId, scope.expectedLaunchId], () => { reset(); void refreshCapability() }, { immediate: true })
   onBeforeUnmount(() => { mounted = false; reset() })
-  return { canCreate, canEdit, mode, editingId, parentAllowed, busy, valid, visible, form, error, notice, open, openEdit, close, save, refreshCapability }
+  return { canCreate, canEdit, renameOnly, mode, editingId, parentAllowed, busy, valid, visible, form, error, notice, open, openEdit, close, save, refreshCapability }
 }

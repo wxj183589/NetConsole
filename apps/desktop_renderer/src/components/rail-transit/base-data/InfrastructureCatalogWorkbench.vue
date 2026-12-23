@@ -82,7 +82,7 @@ watch(() => [props.requestedOrgId, props.requestedSiteId, props.requestedLaunchI
 const writer = useOrganizationInventoryCreate(props, () => organizations.value, loadOrganizations, id => {
   choose([id]); activeTab.value = 'node-info'
 })
-const { canCreate, canEdit, mode: organizationMode, editingId, parentAllowed, busy: createBusy, valid: createValid, visible: createVisible,
+const { canCreate, canEdit, renameOnly, mode: organizationMode, editingId, parentAllowed, busy: createBusy, valid: createValid, visible: createVisible,
   form: createForm, error: createError, notice, open: openCreate, openEdit: openEditOrganization, close: closeCreate, save: saveCreate,
 } = writer
 // The native device writer already protects stable IDs and management
@@ -266,11 +266,11 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
         </el-form-item>
         <el-form-item label="上级组织" :required="organizationMode === 'create'">
           <el-tree-select v-model="createForm.parent" :data="parentTree" node-key="id" :props="{ value: 'id', label: 'label', children: 'children' }"
-            check-strictly filterable :clearable="organizationMode === 'edit'" :value-on-clear="''"
+            check-strictly filterable :disabled="organizationMode === 'edit' && renameOnly" :clearable="organizationMode === 'edit' && !renameOnly" :value-on-clear="''"
             :placeholder="organizationMode === 'edit' ? '无上级组织' : '请选择上级组织'" aria-label="上级组织" />
           <small v-if="organizationMode === 'edit' && !parentAllowed">上级组织不能是自己或下级节点。</small>
         </el-form-item>
-        <p v-if="organizationMode === 'edit'">仅更新名称及上级组织，原组织整数身份和直属设备归属保持不变。</p>
+        <p v-if="organizationMode === 'edit'">{{ renameOnly ? '仅修改已核验节点的名称；原组织整数身份、上级组织和直属设备归属保持不变。' : '仅更新名称及上级组织，原组织整数身份和直属设备归属保持不变。' }}</p>
         <el-form-item label="组织名称" required>
           <el-input v-model="createForm.name" :maxlength="255" aria-label="组织名称" />
         </el-form-item>

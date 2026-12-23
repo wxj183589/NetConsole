@@ -166,3 +166,26 @@ def test_enrolled_metadata_refuses_additive_and_uncertain_publication(admitted,m
         assert admitted.site.device(admitted.device)[1]=="must preserve"
     with pytest.raises((ValueError,PermissionError)):
         admitted.admission()
+
+
+def test_exact_organization_rename_uses_enrolled_native_guard_and_successor(admitted):
+    owner = admitted.owner
+    previous = owner.static_receipt
+    with owner.hold_site():
+        with pytest.raises(PermissionError, match="sharing"):
+            with owner.metadata_writer().open(runtime=owner):
+                pytest.fail("writer overlapped the native collector guard")
+    assert owner.static_receipt == previous
+    with owner.metadata_writer().open(runtime=owner) as writer_session:
+        assert writer_session.mutate(lambda site: site.rename_organization(
+            admitted.line, "Renamed line", expected_name="line", expected_kind="line", expected_parent_id=None,
+        )) == admitted.line
+    assert owner.static_receipt != previous
+    assert not (admitted.control/"product-catalog-write-approval.json").exists()
+    restarted = admitted.admission()
+    with restarted.hold_site() as (site,_,__):
+        with site._open("static") as db:
+            assert db.execute("SELECT org_id,name,kind,parent_org_id FROM organizations").fetchall() == [
+                (admitted.line,"Renamed line","line",None)]
+            assert db.execute("SELECT device_id,org_id FROM devices").fetchall()==[(admitted.device,admitted.line)]
+            assert db.execute("SELECT line_org_id FROM site_profile").fetchall()==[(admitted.line,)]

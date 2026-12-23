@@ -705,3 +705,35 @@ def test_persistent_snapshot_chunk_boundary_exact_canonical_bytes_and_budgets(is
     with pytest.raises(ValueError, match="byte limit"):
         site.export_static_snapshot(include_collection_config=True)
     assert (site.directory / "static.sqlite3").read_bytes() == before
+
+
+def test_ordinary_organization_exact_rename_preserves_ids_members_and_distinct_same_name(isolated):
+    from contextlib import closing
+
+    primary = foundation.initialize_integer_site(isolated, 61)
+    other = foundation.initialize_integer_site(isolated, 62)
+    line = primary.register_organization("Line", "line")
+    depot = primary.register_organization("Depot", "depot", line)
+    target = primary.register_organization("Station", "station", line)
+    sibling = primary.register_organization("Other", "station", line)
+    same_name = primary.register_organization("Station", "station", depot)
+    child = primary.register_organization("Child", "other", target)
+    device = primary.save_device("AP", kind="fit_ap", org_id=target, primary_address="192.0.2.1")
+    other.register_organization("Other line", "line")
+    other_before = other.export_static_snapshot()
+    with pytest.raises(ValueError, match="duplicate"):
+        primary.rename_organization(target, "Other", expected_name="Station", expected_kind="station", expected_parent_id=line)
+    with pytest.raises(ValueError, match="metadata changed"):
+        primary.rename_organization(target, "Renamed", expected_name="Station", expected_kind="station", expected_parent_id=depot)
+    with pytest.raises(ValueError, match="metadata changed"):
+        primary.rename_organization(target, "Renamed", expected_name="stale", expected_kind="station", expected_parent_id=line)
+    assert primary.rename_organization(target, "Renamed", expected_name="Station", expected_kind="station", expected_parent_id=line) == target
+    with pytest.raises(ValueError, match="metadata changed"):
+        primary.rename_organization(target, "repeat", expected_name="Station", expected_kind="station", expected_parent_id=line)
+    with closing(primary._open("static")) as db:
+        assert db.execute("SELECT org_id,name,parent_org_id FROM organizations WHERE org_id IN (?,?,?,?) ORDER BY org_id",
+                          (target,same_name,child,sibling)).fetchall()==[
+            (target,"Renamed",line),(sibling,"Other",line),(same_name,"Station",depot),(child,"Child",target)]
+        assert db.execute("SELECT device_id,org_id FROM devices").fetchall()==[(device,target)]
+        assert db.execute("SELECT address_id,device_id,address FROM management_addresses").fetchall()==[(1,device,"192.0.2.1")]
+    assert other.export_static_snapshot()==other_before

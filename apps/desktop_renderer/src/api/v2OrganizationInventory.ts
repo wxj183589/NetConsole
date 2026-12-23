@@ -39,3 +39,20 @@ export function updateIntegerCatalogOrganization(
     { method: 'PUT', body: JSON.stringify(payload), coalesce: false },
   )
 }
+
+export interface IntegerOrganizationRename {
+  name: string
+  expected_name: string
+  expected_kind: string
+  expected_parent_id: IntegerWireId | null
+}
+
+/** Exact optimistic rename; cannot move a node or replace its stable identity. */
+export function renameIntegerCatalogOrganization(
+  siteId: string, organizationId: string, payload: IntegerOrganizationRename,
+): Promise<IntegerOrganizationReceipt> {
+  return apiRequest<IntegerOrganizationReceipt>(
+    `/api/v2/integer/catalog/organizations/${encodeURIComponent(organizationId)}/rename?site_id=${encodeURIComponent(siteId)}`,
+    { method: 'PUT', body: JSON.stringify(payload), coalesce: false },
+  )
+}
