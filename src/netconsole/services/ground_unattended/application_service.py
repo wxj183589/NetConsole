@@ -159,6 +159,12 @@ from netconsole.services.ground_unattended.history_query import GroundHistoryQue
 from netconsole.services.ground_unattended.history_v2_heartbeat import HeartbeatHistoryReader, query_pinned_heartbeat
 from netconsole.services.ground_unattended.history_v2_quick_ping import QuickPingBatchReader, QuickPingHistoryReader, query_pinned_quick_ping
 from netconsole.services.ground_unattended.history_v2_syslog import query_pinned_syslog
+from netconsole.services.ground_unattended.timeline_projection import (
+    merge_timeline_rows,
+    project_event_times,
+    quick_ping_timeline_rows,
+    source_for_event,
+)
 from netconsole.services.v2_syslog_history_replay import PublishedSyslogEvent
 from netconsole.services.ground_unattended.syslog_runtime import (
     WmeshRealtimeParser,
@@ -491,6 +497,15 @@ class GroundUnattendedApplicationService:
             ).report(**query)
         except ValueError as exc:
             raise GroundUnattendedError("GROUND_PROBE_REPORT_INVALID", str(exc), status_code=422) from exc
+
+    def vehicle_quality_report(self, site_id: str, **query) -> dict:
+        self._require_site(site_id)
+        try:
+            return GroundProbeFactsRepository.alongside(
+                self.repository.db_path, site_id,
+            ).vehicle_quality_report(**query)
+        except ValueError as exc:
+            raise GroundUnattendedError("GROUND_VEHICLE_QUALITY_INVALID", str(exc), status_code=422) from exc
 
     def history(
         self, site_id: str, *, data_type: str = "", run_id: str = "", train_id: str = "",
@@ -4115,6 +4130,25 @@ class GroundUnattendedApplicationService:
         page_size = max(1, min(int(page_size), 500))
         offset = (page - 1) * page_size
         run = self._resolve_run(run_id)
+        quick_run = None
+        quick_rows: list[dict[str, Any]] = []
+        quick_run_reader = getattr(self.repository, "get_quick_ping_run", None)
+        quick_event_reader = getattr(self.repository, "list_quick_ping_events", None)
+        if run and callable(quick_run_reader):
+            quick_run = quick_run_reader(str(run["run_id"]))
+            if quick_run is not None and callable(quick_event_reader):
+                quick_rows = quick_ping_timeline_rows(
+                    quick_run,
+                    quick_event_reader(str(run["run_id"])),
+                    train_id=train_id,
+                    mr_id=filter_mr_id,
+                    mr_role=mr_role,
+                    event_type=event_type,
+                    query=query,
+                    start_at=start_at,
+                    end_at=end_at,
+                )
+        base_limit = min(500, offset + page_size) if quick_run is not None else page_size
         rows = (
             self.repository.list_events(
                 str(run["run_id"]),
@@ -4125,12 +4159,19 @@ class GroundUnattendedApplicationService:
                 mr_role=mr_role,
                 start_at=start_at,
                 end_at=end_at,
-                limit=page_size,
-                offset=offset,
+                limit=base_limit,
+                offset=0 if quick_run is not None else offset,
             )
             if run
             else []
         )
+        base_total = self.repository.count_events(
+            str(run["run_id"]), train_id=train_id, event_type=event_type, query=query,
+            mr_id=filter_mr_id, mr_role=mr_role, start_at=start_at, end_at=end_at,
+        ) if run else 0
+        total = base_total + len(quick_rows)
+        if quick_run is not None:
+            rows = merge_timeline_rows(rows, quick_rows, offset=offset, limit=page_size)
         inventory = self.repository.list_inventory(include_removed=True)
         train_by_id = {str(row.get("train_id") or ""): row for row in inventory}
         endpoint_by_id = {
@@ -4165,6 +4206,7 @@ class GroundUnattendedApplicationService:
         resolver.preload_parsed(parsed_rows)
         for row, parsed in zip(rows, parsed_rows, strict=True):
             details = dict(row.get("details") or {})
+            event_times = project_event_times(row, details)
             mr_id = str(row.get("mr_id") or "")
             train_id_value = str(row.get("train_id") or "")
             train = train_by_id.get(train_id_value) or {}
@@ -4251,11 +4293,13 @@ class GroundUnattendedApplicationService:
                 GroundTimelineEventDTO(
                     event_id=row["id"],
                     ts=row["ts"],
-                    event_at=row["ts"],
+                    event_at=event_times["event_at"],
+                    time_semantic=event_times["time_semantic"],
                     run_date=str(run.get("run_date") or ""),
-                    source=str(details.get("source") or details.get("event_source") or ""),
-                    device_time=str(details.get("device_time") or ""),
-                    received_at=str(details.get("received_at") or details.get("receive_time") or ""),
+                    source=source_for_event(row.get("event_type"), details),
+                    device_time=event_times["device_time"],
+                    received_at=event_times["received_at"],
+                    raw_ref=event_times["raw_ref"],
                     event_type=row["event_type"],
                     severity=row["severity"],
                     train_id=train_id_value,
@@ -4365,18 +4409,7 @@ class GroundUnattendedApplicationService:
             )
         return GroundTimelinePageDTO(
             items=items,
-            total=self.repository.count_events(
-                str(run["run_id"]),
-                train_id=train_id,
-                event_type=event_type,
-                query=query,
-                mr_id=filter_mr_id,
-                mr_role=mr_role,
-                start_at=start_at,
-                end_at=end_at,
-            )
-            if run
-            else 0,
+            total=total,
             page=page,
             page_size=page_size,
             total_exact=True,

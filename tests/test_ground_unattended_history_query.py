@@ -81,6 +81,23 @@ def test_all_durable_sources_identity_and_raw_integrity(indexed):
     assert service.query(event_type="RADIO_DOWN")["total"] == 2
 
 
+def test_history_projection_exposes_dual_time_and_raw_reference(indexed):
+    _, service = indexed
+    with sqlite3.connect(service.db_path) as conn:
+        conn.execute(
+            "UPDATE ground_unattended_events SET details_json=? WHERE site_id=? AND id=1",
+            (json.dumps({"mr_role": "CT", "device_time": "2026-11-07T09:59:59+08:00", "received_at": "2026-11-07T10:00:01+08:00", "raw_file_id": "raw-1", "raw_line_number": 7}), "demo"),
+        )
+        conn.commit()
+    item = service.query(data_type="timeline", page_size=10)["items"][0]
+    assert item["event_at"] == STAMP
+    assert item["device_time"] == "2026-11-07T09:59:59+08:00"
+    assert item["received_at"] == "2026-11-07T10:00:01+08:00"
+    assert item["time_semantic"] == "receive_time"
+    assert item["raw_ref"] == "raw-1#line=7"
+    assert item["details"]["details"]["raw_file_id"] == "raw-1"
+
+
 def test_mixed_history_timeline_page_uses_global_timestamp_index(indexed):
     path, service = indexed
     with sqlite3.connect(path) as conn:

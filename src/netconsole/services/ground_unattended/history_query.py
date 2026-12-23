@@ -328,9 +328,36 @@ class GroundHistoryQueryService:
                     details[key[:-5]] = value
             else:
                 details[key] = value
+        event_at = str(row["ts"] or "")
+        event_details = details.get("details") if isinstance(details.get("details"), dict) else {}
+
+        def detail_value(*keys: str) -> Any:
+            for key in keys:
+                if details.get(key) not in (None, ""):
+                    return details[key]
+                if event_details.get(key) not in (None, ""):
+                    return event_details[key]
+            return ""
+
+        received_at = str(
+            detail_value("received_at", "receive_time", "received_utc")
+        )
+        device_time = str(detail_value("device_time", "device_time_with_offset"))
+        raw_file_id = str(detail_value("raw_file_id", "file_id"))
+        raw_line_number = detail_value("raw_line_number", "line_number")
+        raw_ref = (
+            f"{raw_file_id}#line={raw_line_number}"
+            if raw_file_id and raw_line_number is not None
+            else raw_file_id
+        )
         return {
             "record_id": f"{row['source_table']}:{row['source_identity']}",
             **{key: str(row[key] or "") for key in ("data_type", "ts", "run_id", "train_id", "mr_id", "mr_role", "status", "summary", "event_type")},
+            "event_at": event_at,
+            "time_semantic": "receive_time" if received_at and received_at != event_at else "event_time",
+            "device_time": device_time,
+            "received_at": received_at,
+            "raw_ref": raw_ref,
             "details": details,
         }
 

@@ -1128,10 +1128,12 @@ class GroundTimelineEventDTO(ApiModel):
     event_id: int | str
     ts: str
     event_at: str = ""
+    time_semantic: Literal["event_time", "receive_time"] = "event_time"
     run_date: str = ""
     source: str = ""
     device_time: str = ""
     received_at: str = ""
+    raw_ref: str = ""
     event_type: str
     severity: str = "info"
     train_id: str = ""
@@ -1594,6 +1596,11 @@ class GroundHistoryRecordDTO(ApiModel):
     record_id: str
     data_type: str
     ts: str = ""
+    event_at: str = ""
+    time_semantic: Literal["event_time", "receive_time"] = "event_time"
+    device_time: str = ""
+    received_at: str = ""
+    raw_ref: str = ""
     run_id: str = ""
     train_id: str = ""
     mr_id: str = ""

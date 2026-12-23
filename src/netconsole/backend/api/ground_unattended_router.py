@@ -206,6 +206,35 @@ def get_probe_fact_report(
     ))
 
 
+@router.get("/history/vehicle-quality")
+def get_vehicle_quality_report(
+    request: Request,
+    start: str,
+    end: str,
+    grain: Literal["total", "minute", "hour", "day", "week", "month"] = "total",
+    time_zone: str = "UTC",
+    source: str = "",
+    line_id: str = "",
+    direction: str = "",
+    station_id: str = "",
+    train_id: str = "",
+    mr_id: str = "",
+    mr_role: str = "",
+    section_id: str = "",
+) -> dict:
+    filters = {
+        key: value for key, value in {
+            "source": source, "line_id": line_id, "direction": direction,
+            "station_id": station_id, "train_id": train_id, "mr_id": mr_id,
+            "mr_role": mr_role, "section_id": section_id,
+        }.items() if value
+    }
+    return _call(lambda: _service(request).vehicle_quality_report(
+        _site_id(request), start=start, end=end, grain=grain, time_zone=time_zone,
+        filters=filters,
+    ))
+
+
 @router.post(
     "/history/export", response_model=RailTransitTaskDTO,
     status_code=status.HTTP_202_ACCEPTED,
