@@ -428,6 +428,8 @@ def _machine_export_delta(destination, site_id: int, source_id: int, generation_
         ):
             raise ValueError("machine transfer export checkpoint resources differ")
     current_by_id = {item["local_id"]: {**item, "expected_revision": 0} for item in current}
+    if prior_schema == 1 and any("device_metadata" in item for item in current_by_id.values()):
+        prior_schema = 2
     changes = []
     for local_id in sorted(set(previous) | set(current_by_id)):
         old, new = previous.get(local_id), current_by_id.get(local_id)

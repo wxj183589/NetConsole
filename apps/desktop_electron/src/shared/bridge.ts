@@ -102,6 +102,7 @@ export type V2MeshBatchResult = {
   readonly status: 'completed' | 'partial' | 'failed' | 'cancelled' | 'unconfirmed'
   readonly items: readonly V2MeshBatchItemResult[]
 }
+export type V2MeshBatchCancelResult = { readonly status: 'requested' | 'idle' }
 
 export interface V2NativeTerminalRequest {
   readonly deviceId: string
@@ -590,6 +591,7 @@ export interface NetConsoleDesktopBridge {
   startV2AcResourceBatch?(targets: readonly V2AcResourceBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2SwitchBatch?(request: V2SwitchBatchRequest): Promise<V2SwitchBatchResult>
   startV2MeshBatch?(request: V2MeshBatchRequest): Promise<V2MeshBatchResult>
+  cancelV2MeshBatch?(): Promise<V2MeshBatchCancelResult>
   recoverV2NativeCollection?(request: V2NativeCollectionRequest): Promise<{status:"drained"|"unconfirmed"}>
   configureV2Ssh?(request: {deviceId:string,addressId:string}): Promise<{status:'accepted' | 'cancelled' | 'failed' | 'unconfirmed'}>
   requestV2NativeTerminal?(request: V2NativeTerminalRequest): Promise<V2NativeTerminalResult>

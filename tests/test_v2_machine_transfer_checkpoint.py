@@ -16,7 +16,11 @@ def test_duplicate_transfer_clears_only_its_committed_pending_marker(tmp_path, m
     ledger_path.parent.mkdir(parents=True)
     manifest = {"site_id": 503, "source_id": 17, "generation_id": 23, "revision": 4}
     package_id = "a" * 64
-    ledger = [{**manifest, "package_id": package_id}]
+    ledger = [{
+        "package_id": package_id, "source_id": manifest["source_id"],
+        "generation_id": manifest["generation_id"], "revision": manifest["revision"],
+        "device_bindings": [[91, 11]], "task_bindings": [[701, 801]],
+    }]
     ledger_path.write_bytes(_canonical({"schema": 1, "packages": ledger}))
     marker = ledger_path.with_name("import-pending.json")
     marker.write_bytes(_canonical({
@@ -39,7 +43,11 @@ def test_duplicate_transfer_does_not_hide_another_unconfirmed_import(tmp_path, m
     ledger_path = tmp_path / "raw" / "machine-transfer" / "import-ledger.json"
     ledger_path.parent.mkdir(parents=True)
     manifest = {"site_id": 503, "source_id": 17, "generation_id": 23, "revision": 4}
-    ledger_path.write_bytes(_canonical({"schema": 1, "packages": [{**manifest, "package_id": "a" * 64}]}))
+    ledger_path.write_bytes(_canonical({"schema": 1, "packages": [{
+        "package_id": "a" * 64, "source_id": manifest["source_id"],
+        "generation_id": manifest["generation_id"], "revision": manifest["revision"],
+        "device_bindings": [], "task_bindings": [],
+    }]}))
     marker = ledger_path.with_name("import-pending.json")
     marker.write_bytes(_canonical({
         **manifest, "package_id": "b" * 64, "schema": 2,

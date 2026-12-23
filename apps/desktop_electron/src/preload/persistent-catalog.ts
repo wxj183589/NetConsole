@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld('netconsoleDesktop', Object.freeze({
   startV2AcResourceBatch: (targets: readonly V2AcResourceBatchTarget[]) => ipcRenderer.invoke('netconsole:v2-catalog:ac-resource-batch',targets),
   startV2SwitchBatch: (request: V2SwitchBatchRequest) => ipcRenderer.invoke('netconsole:v2-catalog:switch-batch',request),
   startV2MeshBatch: (request: V2MeshBatchRequest) => ipcRenderer.invoke('netconsole:v2-catalog:mesh-batch', request),
+  cancelV2MeshBatch: () => ipcRenderer.invoke('netconsole:v2-catalog:mesh-batch-cancel'),
   configureV2Ssh: (request: {deviceId:string,addressId:string}) =>
     ipcRenderer.invoke('netconsole:v2-catalog:configure-ssh',request),
   exportV2ConfigSnapshot: (request:V2ConfigExportRequest) => ipcRenderer.invoke('netconsole:v2-catalog:config-export',request),

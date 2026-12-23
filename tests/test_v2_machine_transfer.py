@@ -71,9 +71,10 @@ def test_slave_return_creates_missing_fit_ap_maps_ids_persists_raw_facts_and_is_
     receiver.register_device("host-only", kind="switch")
     ac = 17
     ap = 29
+    # The package must not require the controller to precede its FIT-AP.
     resources = [
-        _resource(ac, "AC from slave", "ac", "192.0.2.51"),
         _resource(ap, "FIT-AP absent on host", "fit_ap", "192.0.2.52", controller=ac, ports=["radio-1"]),
+        _resource(ac, "AC from slave", "ac", "192.0.2.51"),
     ]
     payload = b"raw-fit-ap-resource-response\n"
     facts = [_fact(7001, ac, "AC_FIT_AP_RESOURCES", "192.0.2.51", [{"ap": "FIT-AP absent on host", "online": True}], "raw/7001.bin", payload, 10)]
@@ -1887,6 +1888,46 @@ def test_confirmed_archive_metadata_versioned_actual_export_and_host_conflict_pr
             "device_metadata":{**meta,"source":"GUESSED"}})
 
 
+def test_machine_export_promotes_legacy_checkpoint_for_confirmed_metadata(isolated):
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    from types import SimpleNamespace
+    from io import StringIO
+
+    (isolated / "sender").mkdir()
+    (isolated / "exchange").mkdir()
+    sender = foundation.initialize_integer_site(isolated / "sender", 513)
+    source = sender.register_source("site-source")
+    generation = sender.enroll_source_generation(source)
+    device = sender.save_device("confirmed-switch", kind="switch", primary_address="192.0.2.53")
+    metadata = {
+        "vendor": "Vendor", "model": "Model", "serial": "SN-53",
+        "source": "USER_CONFIRMED", "updated_at_ns": 153,
+    }
+    with closing(sender._open("static", writable=True)) as db, db:
+        db.execute(foundation._DEVICE_METADATA_DDL)
+        db.execute("INSERT INTO device_metadata VALUES(?,?,?,?,?,?)", (device, *metadata.values()))
+
+    destination = SimpleNamespace(canonical_root=isolated / "exchange")
+    state_path = destination.canonical_root / "machine-transfer-export-state.json"
+    state_path.write_bytes(json.dumps({
+        "schema": 1, "source_id": source, "generation_id": generation,
+        "revision": 0, "resources": [],
+    }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode())
+    output = StringIO()
+    child._machine_export_command(
+        {"command": "export-machine-transfer", "request_id": "b" * 32,
+         "site_id": 513, "launch_id": "a" * 32, "filename": "return.zip"},
+        destination=destination, site=sender, site_id=513, launch_id="a" * 32,
+        source_id=source, generation_id=generation, output=output,
+    )
+
+    assert json.loads(output.getvalue())["status"] == "saved"
+    assert json.loads(state_path.read_bytes())["schema"] == 2
+    package = destination.canonical_root / "return.zip"
+    assert transfer._read_package(package)[1]["schema"] == 2
+
+
 def test_archive_metadata_import_interruption_preserves_exact_source_and_refuses_changed_checkpoint(isolated,monkeypatch):
     from netconsole.application.rail_transit import v2_machine_transfer as transfer
     (isolated/"host").mkdir()
@@ -3318,6 +3359,37 @@ def test_machine_transfer_rejects_malformed_ledger_before_next_revision_writes(i
     assert resumed.imported and dict(resumed.device_bindings) == dict(first.device_bindings)
     duplicate = import_machine_return(site, next_package, source_id=source, generation_id=generation)
     assert not duplicate.imported and duplicate.device_bindings == resumed.device_bindings
+
+
+def test_machine_transfer_rejects_non_contiguous_or_duplicate_ledger_revision_before_writes(isolated):
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 501)
+    source = site.register_source("peer")
+    generation = site.enroll_source_generation(source)
+    resource = _resource(10, "returned switch", "switch", "192.0.2.10")
+    first_package = isolated / "revision-one.zip"
+    export_machine_return(
+        first_package, site_id=501, source_id=source, generation_id=generation,
+        base_revision=0, revision=1, resources=[resource], facts=[], raw={},
+    )
+    import_machine_return(site, first_package, source_id=source, generation_id=generation)
+    ledger_path = site.directory / "raw" / "machine-transfer" / "import-ledger.json"
+    ledger = json.loads(ledger_path.read_bytes())
+    entry = ledger["packages"][0]
+    ledger["packages"].append({**entry, "package_id": "f" * 64})
+    ledger_path.write_bytes(json.dumps(ledger, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode())
+
+    next_package = isolated / "revision-two.zip"
+    export_machine_return(
+        next_package, site_id=501, source_id=source, generation_id=generation,
+        base_revision=1, revision=2,
+        resources=[{**resource, "expected_revision": 1, "name": "renamed switch"}], facts=[], raw={},
+    )
+    before_static = (site.directory / "static.sqlite3").read_bytes()
+    with pytest.raises(ValueError, match="ledger.*revision"):
+        import_machine_return(site, next_package, source_id=source, generation_id=generation)
+    assert (site.directory / "static.sqlite3").read_bytes() == before_static
+    assert not (site.directory / "raw" / "machine-transfer" / "import-pending.json").exists()
 
 
 def test_catalog_child_import_reads_back_static_increment_before_four_store_publish(isolated):

@@ -55,6 +55,7 @@ const opticalBatchChannel = 'netconsole:v2-catalog:optical-batch'
 const acResourceBatchChannel = 'netconsole:v2-catalog:ac-resource-batch'
 const switchBatchChannel = 'netconsole:v2-catalog:switch-batch'
 const meshBatchChannel = 'netconsole:v2-catalog:mesh-batch'
+const meshBatchCancelChannel = 'netconsole:v2-catalog:mesh-batch-cancel'
 const recoverNativeCollectionChannel = 'netconsole:v2-catalog:recover-collection'
 const localSshChannel = 'netconsole:v2-catalog:configure-ssh'
 const nativeTerminalChannel = 'netconsole:v2-catalog:native-terminal'
@@ -252,6 +253,7 @@ async function presentPersistentCatalog(
   let acResourceBatchFenced = false
   type CollectionBatchKind = 'optical' | 'ac-resource' | 'config' | 'switch' | 'mesh'
   const collectionBatchPending = new Set<CollectionBatchKind>()
+  let cancelMeshBatch: (() => void) | undefined
   const fileActionBusy = () => Boolean(fileActionPending) || collectionBatchPending.size > 0
     || nativeCollectionScope.busyForFile() || opticalBatchFenced || acResourceBatchFenced || configBatchFenced
   const menu: Electron.MenuItemConstructorOptions[] = []
@@ -1274,13 +1276,25 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
       })
       if (!isCurrent()) return { status: 'unconfirmed', items: [] }
       if (choice.response !== 0) return { status: 'cancelled', items: [] }
-      return runMeshBatchInWaves(targets, target => runOrdinaryNativeCollection({
-        operation, deviceId: target.device_id, addressId: target.address_id,
-      }))
+      let cancelled = false
+      cancelMeshBatch = () => { cancelled = true }
+      try {
+        return await runMeshBatchInWaves(targets, target => runOrdinaryNativeCollection({
+          operation, deviceId: target.device_id, addressId: target.address_id,
+        }), () => cancelled)
+      } finally {
+        cancelMeshBatch = undefined
+      }
     })()
     collectionBatchPending.add('mesh')
     try { return await pending }
     finally { collectionBatchPending.delete('mesh') }
+  })
+  ipcMain.handle(meshBatchCancelChannel, event => {
+    requireShell(event)
+    if (!cancelMeshBatch) return { status: 'idle' as const }
+    cancelMeshBatch()
+    return { status: 'requested' as const }
   })
   ipcMain.handle(localSshChannel, async (event, value: unknown) => {
     requireShell(event)
@@ -1500,6 +1514,7 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     ipcMain.removeHandler(opticalBatchChannel)
     ipcMain.removeHandler(switchBatchChannel)
     ipcMain.removeHandler(meshBatchChannel)
+    ipcMain.removeHandler(meshBatchCancelChannel)
     ipcMain.removeHandler(configBatchChannel)
     ipcMain.removeHandler(recoverNativeCollectionChannel)
     ipcMain.removeHandler(localSshChannel)

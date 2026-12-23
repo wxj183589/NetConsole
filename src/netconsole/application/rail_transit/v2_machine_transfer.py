@@ -1413,6 +1413,9 @@ def _read_ledger(path: Path) -> list[dict[str, object]]:
         raise ValueError("machine transfer import ledger is invalid")
     packages = value["packages"]
     seen_packages = set()
+    revisions_by_source: dict[tuple[int, int], set[int]] = {}
+    bindings_by_source: dict[tuple[int, int], dict[int, int]] = {}
+    tasks_by_source: dict[tuple[int, int], set[int]] = {}
     for entry in packages:
         if type(entry) is not dict or set(entry) != _LEDGER_ENTRY_KEYS:
             raise ValueError("machine transfer import ledger entry is invalid")
@@ -1421,9 +1424,14 @@ def _read_ledger(path: Path) -> list[dict[str, object]]:
         if entry["package_id"] in seen_packages:
             raise ValueError("machine transfer import ledger contains duplicate package identity")
         seen_packages.add(entry["package_id"])
-        _positive(entry["source_id"], "ledger source_id")
-        _positive(entry["generation_id"], "ledger generation_id")
-        _positive(entry["revision"], "ledger revision")
+        source_id = _positive(entry["source_id"], "ledger source_id")
+        generation_id = _positive(entry["generation_id"], "ledger generation_id")
+        revision = _positive(entry["revision"], "ledger revision")
+        scope = source_id, generation_id
+        revisions = revisions_by_source.setdefault(scope, set())
+        if revision in revisions:
+            raise ValueError("machine transfer import ledger contains duplicate revision")
+        revisions.add(revision)
         for field in ("device_bindings", "task_bindings"):
             bindings = entry[field]
             if type(bindings) is not list or any(type(pair) is not list or len(pair) != 2 for pair in bindings):
@@ -1436,6 +1444,19 @@ def _read_ledger(path: Path) -> list[dict[str, object]]:
                     raise ValueError(f"machine transfer import ledger {field} contain duplicate identity")
                 remote_ids.add(remote)
                 local_ids.add(local)
+                if field == "device_bindings":
+                    previous = bindings_by_source.setdefault(scope, {}).get(remote)
+                    if previous is not None and previous != local:
+                        raise ValueError("machine transfer import ledger device binding drift")
+                    bindings_by_source[scope][remote] = local
+                else:
+                    tasks = tasks_by_source.setdefault(scope, set())
+                    if remote in tasks:
+                        raise ValueError("machine transfer import ledger contains duplicate task identity")
+                    tasks.add(remote)
+    for scope, revisions in revisions_by_source.items():
+        if revisions != set(range(1, max(revisions) + 1)):
+            raise ValueError(f"machine transfer import ledger revision sequence is invalid for {scope}")
     return packages
 
 
@@ -1502,8 +1523,8 @@ def _clear_final_import_checkpoint(ledger_path: Path, ledger, manifest, package_
     except (UnicodeDecodeError, json.JSONDecodeError):
         raise ValueError("machine transfer pending import checkpoint is invalid") from None
     scope = {
-        "site_id": manifest["site_id"], "source_id": manifest["source_id"],
-        "generation_id": manifest["generation_id"], "revision": manifest["revision"], "package_id": package_id,
+        "source_id": manifest["source_id"], "generation_id": manifest["generation_id"],
+        "revision": manifest["revision"], "package_id": package_id,
     }
     committed = any(
         type(entry) is dict and all(entry.get(key) == value for key, value in scope.items())
@@ -1943,6 +1964,8 @@ def _plan_resource_address_additions(site,source_id,generation_id,resources):
 def _resource_bindings(site, source_id: int, generation_id: int, resources: list[dict[str, object]]) -> dict[int, int]:
     additions=_plan_resource_address_additions(site,source_id,generation_id,resources)
     result: dict[int, int] = {}
+    # Establish every source-to-host identity before resolving cross-resource
+    # FIT-AP controller links; package order is not a dependency contract.
     for item in resources:
         remote = item["local_id"]
         mapped = site.resolve_source_device(SourceDeviceKey(source_id, generation_id, remote))
@@ -1973,6 +1996,11 @@ def _resource_bindings(site, source_id: int, generation_id: int, resources: list
                 site.add_managed_device_addresses(mapped,current_name,kind=current_kind,org_id=current_org_id,
                     primary_address=item["primary_address"],backup_address=item["backup_address"],expected_roles=additions[remote])
         result[remote] = mapped
+    for item in resources:
+        if item["op"] == "retire":
+            continue
+        remote = item["local_id"]
+        mapped = result[remote]
         for port in item["ports"]:
             with closing(site._open("static")) as db:
                 exists = db.execute("SELECT 1 FROM ports WHERE device_id=? AND name=?", (mapped, port)).fetchone()
@@ -2930,10 +2958,10 @@ def _ensure_completed_lldp_current(
     with closing(site._open("dynamic")) as db:
         _qualify_lldp(db, site.site_id)
         prior = db.execute(_READ, (target, address_id)).fetchone()
-    if prior is not None and prior[2] == stamp and prior[:4] == expected[:4] and prior != expected:
+    if prior is not None and prior[4] == stamp and prior[:4] == expected[:4] and prior != expected:
         raise ValueError("machine transfer completed LLDP Current differs; no replay")
     if prior is not None and (
-        prior[2] >= stamp or (prior[0] == source_id and prior[1] > generation_id)
+        prior[4] >= stamp or (prior[2] == source_id and prior[3] > generation_id)
     ):
         if not _HEX64.fullmatch(prior[5] or ""):
             raise ValueError("machine transfer completed LLDP Current evidence is invalid")

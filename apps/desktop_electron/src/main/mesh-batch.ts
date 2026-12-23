@@ -22,10 +22,11 @@ function terminalStatus(items: readonly V2MeshBatchItemResult[], total: number):
  * silently replaced with another management address.
  */
 export async function runMeshBatchInWaves(
-  targets: readonly V2MeshBatchTarget[], runTarget: RunMeshTarget,
+  targets: readonly V2MeshBatchTarget[], runTarget: RunMeshTarget, shouldCancel: () => boolean = () => false,
 ): Promise<V2MeshBatchResult> {
   const items: V2MeshBatchItemResult[] = []
   for (let offset = 0; offset < targets.length; offset += 2) {
+    if (shouldCancel()) return { status: 'cancelled', items }
     const wave = targets.slice(offset, offset + 2)
     const results = await Promise.all(wave.map(async target => {
       try {
@@ -40,6 +41,7 @@ export async function runMeshBatchInWaves(
       }
     }))
     items.push(...results)
+    if (offset + wave.length < targets.length && shouldCancel()) return { status: 'cancelled', items }
   }
   return { status: terminalStatus(items, targets.length), items }
 }

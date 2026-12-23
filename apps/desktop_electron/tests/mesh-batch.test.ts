@@ -65,4 +65,25 @@ describe('MESH batch Electron admission waves', () => {
     expect(result.status).toBe('unconfirmed')
     expect(result.items.map(item => item.status)).toEqual(['unconfirmed', 'observed', 'observed'])
   })
+
+  it('stops before the next wave while retaining completed target evidence', async () => {
+    let cancel = false
+    const runTarget = vi.fn(async target => ({ status: 'observed' as const, task_id: target.device_id }))
+
+    const result = await runMeshBatchInWaves(targets, runTarget, () => cancel)
+
+    expect(result.status).toBe('completed')
+    cancel = true
+    const cancelled = await runMeshBatchInWaves(targets, runTarget, () => cancel)
+    expect(cancelled).toEqual({ status: 'cancelled', items: [] })
+
+    cancel = false
+    const partial = await runMeshBatchInWaves(targets, async target => {
+      cancel = true
+      return { status: 'observed' as const, task_id: target.device_id }
+    }, () => cancel)
+    expect(partial.status).toBe('cancelled')
+    expect(partial.items.map(item => item.device_id)).toEqual(['11', '12'])
+    expect(runTarget).toHaveBeenCalledTimes(3)
+  })
 })
