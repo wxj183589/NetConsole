@@ -658,3 +658,157 @@ def test_operator_preparation_allocates_task_and_empty_pair_only_after_confirmat
         prep.confirm_fixed_product_mr_mesh(control_dir,slot.target,review=review.append,confirm=lambda:True)
     with closing(site._open("tasks")) as db:
         assert db.execute("SELECT count(*) FROM tasks").fetchone() == (2,)
+
+
+def test_catalog_eighth_owner_presents_exact_task_and_pending_stop_then_raw_only(formal_mr_owner, monkeypatch):
+    from threading import Thread
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_persistent_catalog as product
+    site, slot, raw, receipt, events, record, host, bind = formal_mr_owner
+    owner=bind()
+    @contextmanager
+    def live_scope(enrollment, **kwargs):
+        assert enrollment == owner.live_static_enrollment
+        view=_ReadOnlySite(site.directory,site.site_id,Event())
+        try:
+            yield view
+        finally:
+            view.closed.set()
+    monkeypatch.setattr(product,"open_pinned_live_static_catalog_scope",live_scope)
+    entered,released=Event(),Event()
+    def send(*args,**kwargs):
+        entered.set()
+        assert released.wait(2)
+        return _RESPONSE.decode()
+    host.send_command_timing=send
+    launch="a"*32
+    token="synthetic-mr-desktop-session-token"
+    scope={"site_id":"8","launch_id":launch}
+    headers={"x-netconsole-session":token}
+    q={"site_id":"8","requested_launch_id":launch,"device_id":str(slot.target.device_id),"address_id":str(slot.target.address_id)}
+    path="/api/v2/integer/unattended"
+    with product.open_v2_persistent_catalog(
+        slot.reservation.enrollment,session_token=token,launch_id=launch,
+        live_static_enrollment=owner.live_static_enrollment,mr_mesh_owner=owner,
+    ) as app:
+        client=TestClient(app)
+        status=client.get(path+"/status",params=scope,headers=headers).json()
+        assert len(status["owners"]) == 8 and status["owners"]["mr_mesh_link"] == {
+            "configured":True,"state":"NOT_STARTED","drain":"NOT_PROBED",
+        }
+        snapshot=client.get(path+"/tasks",params=scope,headers=headers).json()
+        assert snapshot["other_runs"] == [{
+            "owner":"mr_mesh_link","identity_origin":"HOST_BOUND_SESSION","run_id":None,"session_id":12,
+            "tasks_binding":"READ","tasks":[{"task_id":11,"session_id":12,"operation":"MR_MESH_LINK",
+                "state":"ADMITTED","outcome":None,"fact_count":None}],
+        }]
+        results=[]
+        worker=Thread(target=lambda:results.append(client.post(
+            "/api/v2/integer/catalog/mr-mesh-link/collect",params=q,headers=headers,
+        )))
+        worker.start()
+        try:
+            assert entered.wait(2), results
+            busy=client.get(path+"/status",params=scope,headers=headers).json()
+            assert busy["owners"]["mr_mesh_link"]["state"] == "BUSY"
+            pending=client.post(path+"/stop",params=scope,headers=headers)
+            assert pending.status_code == 202
+            assert pending.json()["state"] == "DRAIN_PENDING"
+            assert pending.json()["owners"]["mr_mesh_link"]["drain"] == "UNCONFIRMED"
+        finally:
+            released.set()
+            worker.join(4)
+        assert not worker.is_alive() and len(results)==1
+        assert results[0].status_code==200 and results[0].json()["status"]=="raw_only"
+        drained=client.post(path+"/stop",params=scope,headers=headers)
+        assert drained.status_code==200 and drained.json()["state"]=="DRAINED"
+        assert drained.json()["owners"]["mr_mesh_link"]["drain"]=="DRAINED"
+        tasks=client.get(path+"/tasks",params=scope,headers=headers).json()
+        assert tasks["other_runs"][0]["tasks"][0]["state"]=="RAW_ONLY"
+        assert raw.read_bytes()==_RESPONSE
+
+
+def test_shutdown_before_mr_dispatch_cancels_prepared_admission_without_command(formal_mr_owner):
+    site, slot, raw, receipt, events, record, host, bind = formal_mr_owner
+    owner=bind()
+    assert owner.task_snapshot()["tasks"][0]["state"]=="ADMITTED"
+    owner.request_shutdown()
+    assert owner.shutdown_drained and owner.shutdown_drained
+    task=owner.task_snapshot()["tasks"][0]
+    assert task["state"]=="CANCELLED" and task["outcome"]=="CANCELLED"
+    assert host.calls==0 and raw.read_bytes()==receipt.read_bytes()==b""
+
+
+def test_mr_queued_scheduler_visible_with_prepared_task_and_stop_cancels_without_capture(formal_mr_owner, monkeypatch):
+    from threading import Thread
+    from time import monotonic, sleep
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_persistent_catalog as product
+    from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
+    from netconsole.core.v2_collection_scheduler import ScheduleAdmission
+    site, slot, raw, receipt, events, record, host, bind = formal_mr_owner
+    owner=bind()
+    @contextmanager
+    def live_scope(enrollment, **kwargs):
+        view=_ReadOnlySite(site.directory,site.site_id,Event())
+        try:
+            yield view
+        finally:
+            view.closed.set()
+    monkeypatch.setattr(product,"open_pinned_live_static_catalog_scope",live_scope)
+    schedulers=[]
+    @contextmanager
+    def shared_scheduler():
+        with open_catalog_collection_scheduler() as scheduler:
+            schedulers.append(scheduler)
+            yield scheduler
+    monkeypatch.setattr(product,"open_catalog_collection_scheduler",shared_scheduler)
+    launch="a"*32
+    token="synthetic-mr-desktop-session-token"
+    scope={"site_id":"8","launch_id":launch}
+    headers={"x-netconsole-session":token}
+    q={"site_id":"8","requested_launch_id":launch,"device_id":str(slot.target.device_id),"address_id":str(slot.target.address_id)}
+    path="/api/v2/integer/unattended"
+    entered,released=Event(),Event()
+    def occupying_job(stop):
+        entered.set()
+        assert released.wait(3)
+        return {"status":"fixture"}
+    with product.open_v2_persistent_catalog(
+        slot.reservation.enrollment,session_token=token,launch_id=launch,
+        live_static_enrollment=owner.live_static_enrollment,mr_mesh_owner=owner,
+    ) as app:
+        client=TestClient(app)
+        admission, _future=schedulers[0].submit("isolated-other-job","isolated-device",occupying_job,estimated_raw_bytes=1)
+        assert admission==ScheduleAdmission.ACCEPTED and entered.wait(2)
+        results=[]
+        worker=Thread(target=lambda:results.append(client.post(
+            "/api/v2/integer/catalog/mr-mesh-link/collect",params=q,headers=headers,
+        )))
+        worker.start()
+        try:
+            until=monotonic()+1.5
+            while monotonic()<until:
+                queued=client.get(path+"/tasks",params=scope,headers=headers).json()
+                if queued["owners"]["mr_mesh_link"]["state"]=="QUEUED":
+                    break
+                sleep(.015)
+            assert queued["owners"]["mr_mesh_link"]["state"]=="QUEUED"
+            assert queued["other_runs"][0]["tasks"][0]["state"]=="ADMITTED"
+            pending=client.post(path+"/stop",params=scope,headers=headers)
+            assert pending.status_code==202
+        finally:
+            released.set()
+            worker.join(4)
+        assert not worker.is_alive() and results[0].status_code==503
+        until=monotonic()+2
+        while monotonic()<until:
+            drain=client.post(path+"/stop",params=scope,headers=headers)
+            if drain.status_code==200:
+                break
+            sleep(.015)
+        assert drain.status_code==200
+        final=client.get(path+"/tasks",params=scope,headers=headers).json()
+        assert final["other_runs"][0]["tasks"][0]["state"]=="CANCELLED"
+        assert final["owners"]["mr_mesh_link"]["drain"]=="DRAINED"
+        assert host.calls==0 and raw.read_bytes()==receipt.read_bytes()==b""

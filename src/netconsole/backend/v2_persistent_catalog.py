@@ -1212,7 +1212,11 @@ def open_v2_persistent_catalog(
             switch_closed = switch_lldp_owner is None or switch_lldp_owner.shutdown_drained
             switch_port_closed = switch_port_owner is None or switch_port_owner.shutdown_drained
             ac_resource_closed = ac_resource_owner is None or ac_resource_owner.shutdown_drained
-            mr_mesh_closed = mr_mesh_owner is None or mr_mesh_owner.shutdown_drained
+            mr_mesh_closed = mr_mesh_owner is None or (
+                (collection_scheduler is None or collection_scheduler.job_state(
+                    catalog_collection_job_id("MR_MESH_LINK", site.site_id, mr_mesh_owner.request.device_id),
+                ) not in {"QUEUED", "RUNNING"}) and mr_mesh_owner.shutdown_drained
+            )
             drain_observations.update(
                 quick_ping="DRAINED" if ping_closed else "UNCONFIRMED",
                 syslog="DRAINED" if syslog_closed else ("FINALIZATION_FAILED" if syslog_released else "UNCONFIRMED"),
@@ -1221,6 +1225,7 @@ def open_v2_persistent_catalog(
                 switch_lldp="DRAINED" if switch_closed else "UNCONFIRMED",
                 switch_port_inventory="DRAINED" if switch_port_closed else "UNCONFIRMED",
                 ac_fit_ap_resources="DRAINED" if ac_resource_closed else "UNCONFIRMED",
+                mr_mesh_link="DRAINED" if mr_mesh_closed else "UNCONFIRMED",
             )
             if not ping_closed:
                 shutdown_error = "Quick Ping owner exit remains unconfirmed"
@@ -1263,6 +1268,7 @@ def open_v2_persistent_catalog(
             "switch_lldp": switch_lldp_owner is not None,
             "switch_port_inventory": switch_port_owner is not None,
             "ac_fit_ap_resources": ac_resource_owner is not None,
+            "mr_mesh_link": mr_mesh_owner is not None,
         }
 
         def finite_owner_state(owner, operation: str, device_id: int) -> str:
@@ -1317,6 +1323,8 @@ def open_v2_persistent_catalog(
                     if configured["switch_port_inventory"] else "NOT_STARTED",
                 "ac_fit_ap_resources": finite_owner_state(ac_resource_owner, "AC_FIT_AP_RESOURCES", ac_resource_owner.request.ac_id)
                     if configured["ac_fit_ap_resources"] else "NOT_STARTED",
+                "mr_mesh_link": finite_owner_state(mr_mesh_owner, "MR_MESH_LINK", mr_mesh_owner.request.device_id)
+                    if configured["mr_mesh_link"] else "NOT_STARTED",
             }
             stopping = quick_ping_stopping.is_set()
             result = shutdown_result
@@ -1428,6 +1436,16 @@ def open_v2_persistent_catalog(
                     "session_id": encode_id(raw_scope.session_id),
                     "tasks_binding": syslog_tasks["status"],
                     "tasks": syslog_tasks["tasks"],
+                })
+            if mr_mesh_owner is not None:
+                mr_tasks = mr_mesh_owner.task_snapshot()
+                runs.append({
+                    "owner": "mr_mesh_link",
+                    "identity_origin": "HOST_BOUND_SESSION",
+                    "run_id": None,
+                    "session_id": mr_tasks["session_id"],
+                    "tasks_binding": mr_tasks["status"],
+                    "tasks": mr_tasks["tasks"],
                 })
             return {
                 **observed,

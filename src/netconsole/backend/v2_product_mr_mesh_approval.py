@@ -7,6 +7,7 @@ Host remains responsible for acquiring and closing the exact endpoint session.
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, nullcontext
 from threading import Event, Lock
+from sqlite3 import DatabaseError
 
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
     ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
@@ -28,7 +29,9 @@ from netconsole.repositories.v2_persistent_catalog import (
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, finish_collection_task, transition_collection_task,
 )
-from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget, current_mr_mesh_scope
+from netconsole.repositories.v2_persistent_mr_mesh_link import (
+    IntegerMrMeshTarget, current_mr_mesh_scope, read_exact_mr_mesh_task,
+)
 from netconsole.storage.v2_catalog_operator_receipt import _hex
 from netconsole.storage.v2_host_operator_approval import _hold_product_grant
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
@@ -124,6 +127,7 @@ class ProductMrMeshOwner:
         self._dispatch = None
         self._used = False
         self._terminal_unconfirmed = False
+        self._cancelled_unstarted = False
 
     @property
     def live_static_enrollment(self):
@@ -160,6 +164,28 @@ class ProductMrMeshOwner:
         if not self._stop.is_set() or not self._lock.acquire(blocking=False):
             return False
         try:
+            if not self._used and not self._cancelled_unstarted:
+                # The finite admission was allocated before launch. Closing a
+                # never-started owner must record cancellation, not leave a
+                # persisted ADMITTED row that can no longer be dispatched.
+                slot = self._binding.slot
+                try:
+                    with _hold_mr_grant(self._selection, self._receipt, self._binding.launch_id) as grant:
+                        if grant != self._binding:
+                            return False
+                        with self._reserve() as site:
+                            address, task = read_exact_mr_mesh_task(site, slot.target, slot.task_id, slot.session_id)
+                            if address != slot.address:
+                                return False
+                            if task.state == "ADMITTED":
+                                finish_collection_task(
+                                    site, self._admission(), outcome="CANCELLED", error_code="owner_stopped_before_dispatch",
+                                )
+                            elif task.state not in {"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"}:
+                                return False
+                    self._cancelled_unstarted = True
+                except (OSError, RuntimeError, TypeError, ValueError, DatabaseError):
+                    return False
             return not self._terminal_unconfirmed and (self._dispatch is None or self._dispatch.shutdown_drained)
         finally:
             self._lock.release()
@@ -171,7 +197,37 @@ class ProductMrMeshOwner:
         try:
             if self._terminal_unconfirmed:
                 return "DRAIN_UNCONFIRMED"
+            if self._cancelled_unstarted:
+                return "STOPPED"
             return "ATTEMPTED" if self._used else "NOT_STARTED"
+        finally:
+            self._lock.release()
+
+    def task_snapshot(self) -> dict:
+        """Expose only the protected current native session and exact persisted task."""
+        slot = self._binding.slot
+        snapshot = {"session_id": encode_id(slot.session_id), "status": "UNAVAILABLE", "tasks": []}
+        if not self._lock.acquire(blocking=False):
+            return snapshot
+        try:
+            with _hold_mr_grant(self._selection, self._receipt, self._binding.launch_id) as grant:
+                if grant != self._binding:
+                    return snapshot
+                with self._reserve() as site:
+                    address, task = read_exact_mr_mesh_task(site, slot.target, slot.task_id, slot.session_id)
+                    if address != slot.address or task.state not in {
+                        "ADMITTED", "DISPATCH_CLAIMED", "RUNNING", "COMPLETED", "RAW_ONLY",
+                        "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED",
+                    }:
+                        return snapshot
+            snapshot.update(status="READ", tasks=[{
+                "task_id": encode_id(task.task_id), "session_id": encode_id(task.session_id),
+                "operation": task.operation, "state": task.state, "outcome": task.outcome,
+                "fact_count": task.fact_count,
+            }])
+            return snapshot
+        except (OSError, RuntimeError, TypeError, ValueError, DatabaseError):
+            return snapshot
         finally:
             self._lock.release()
 

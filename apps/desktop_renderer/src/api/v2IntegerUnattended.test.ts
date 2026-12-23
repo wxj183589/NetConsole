@@ -10,7 +10,7 @@ const ready: IntegerUnattendedStatus = {
   state: 'OPEN', availability: 'PARTIAL', terminal_for_launch: false, aggregate_start_available: false,
   owners: {
     quick_ping: absent, heartbeat: absent, fit_ap_optical: absent, switch_lldp: absent,
-    switch_port_inventory: absent, ac_fit_ap_resources: absent,
+    switch_port_inventory: absent, ac_fit_ap_resources: absent, mr_mesh_link: absent,
     syslog: { configured: true, state: 'READY', drain: 'NOT_PROBED' },
   },
 }
@@ -97,4 +97,32 @@ it('accepts a queued exact owner without treating queue admission as persisted T
   expect(result.owners.switch_lldp.state).toBe('QUEUED')
   expect(result.quick_ping_task.task).toBeNull()
   expect(result.other_runs).toEqual([])
+})
+
+it('verifies the eighth owner and exact finite MR session without inventing a Ground run', async () => {
+  const snapshot = {
+    ...ready, coverage: 'CURRENT_HOST_BOUND_ONLY',
+    owners: { ...ready.owners, mr_mesh_link: { configured: true, state: 'QUEUED', drain: 'NOT_PROBED' } },
+    quick_ping_task: { status: 'NOT_BOUND', task: null },
+    other_runs: [{
+      owner: 'mr_mesh_link', identity_origin: 'HOST_BOUND_SESSION', run_id: null,
+      session_id: '9007199254740997', tasks_binding: 'READ',
+      tasks: [{task_id: 55, session_id: '9007199254740997', operation: 'MR_MESH_LINK',
+        state: 'ADMITTED', outcome: null, fact_count: null}],
+    }],
+  }
+  vi.stubGlobal('fetch', vi.fn(async () => json(snapshot)))
+  expect((await getIntegerUnattendedTasks(scope)).owners.mr_mesh_link.state).toBe('QUEUED')
+  const wrongRun = { ...snapshot, other_runs: [{ ...snapshot.other_runs[0], identity_origin: 'HOST_BOUND_RUN', run_id: 55 }] }
+  vi.stubGlobal('fetch', vi.fn(async () => json(wrongRun)))
+  await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('Host')
+  const wrongSession = { ...snapshot, other_runs: [{ ...snapshot.other_runs[0], session_id: 99 }] }
+  vi.stubGlobal('fetch', vi.fn(async () => json(wrongSession)))
+  await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('Host')
+  const wrongDrain = { ...ready, state: 'DRAINED', terminal_for_launch: true, owners: {
+    ...ready.owners, syslog: { configured: true, state: 'STOPPED', drain: 'DRAINED' },
+    mr_mesh_link: { configured: true, state: 'DRAIN_UNCONFIRMED', drain: 'UNCONFIRMED' },
+  } }
+  vi.stubGlobal('fetch', vi.fn(async () => json(wrongDrain)))
+  await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('Host')
 })

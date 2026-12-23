@@ -18,7 +18,7 @@ let request: AbortController | undefined
 const names: Record<UnattendedOwner, string> = {
   quick_ping: 'Quick Ping', syslog: 'Syslog', heartbeat: 'Heartbeat',
   fit_ap_optical: 'FIT-AP 光衰', switch_lldp: '交换机 LLDP',
-  switch_port_inventory: '交换机端口', ac_fit_ap_resources: 'AC/FIT-AP 资源',
+  switch_port_inventory: '交换机端口', ac_fit_ap_resources: 'AC/FIT-AP 资源', mr_mesh_link: 'MR Mesh-Link',
 }
 const aggregateLabels: Record<IntegerUnattendedStatus['state'], string> = {
   EMPTY: '没有已绑定的采集所有者', OPEN: '当前会话开放（不代表正在采集）',
@@ -162,7 +162,7 @@ onBeforeUnmount(reset)
         </div>
         <div v-for="run in tasks.other_runs" :key="run.owner">
           <p>
-            {{ names[run.owner] }}：Host 绑定 Run ID {{ run.run_id }}
+            {{ names[run.owner] }}：<span v-if="run.run_id !== null">Host 绑定 Run ID {{ run.run_id }}</span><span v-else>当前批准的有限采集会话</span>
             <span v-if="run.session_id !== null"> · Session ID {{ run.session_id }}</span>
             · {{ taskBindingLabels[run.tasks_binding] }}
           </p>

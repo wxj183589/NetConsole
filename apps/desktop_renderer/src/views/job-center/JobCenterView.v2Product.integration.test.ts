@@ -54,6 +54,7 @@ function snapshot() {
       switch_lldp: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
       switch_port_inventory: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
       ac_fit_ap_resources: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
+      mr_mesh_link: { configured: true, state: 'ATTEMPTED', drain: 'NOT_PROBED' },
     },
     coverage: 'CURRENT_HOST_BOUND_ONLY',
     quick_ping_task: {
@@ -62,6 +63,8 @@ function snapshot() {
     },
     other_runs: [{ owner: 'heartbeat', identity_origin: 'HOST_BOUND_RUN', run_id: '11', session_id: null, tasks_binding: 'READ', tasks: [
       { task_id: '12', session_id: '13', operation: 'HEARTBEAT', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1 },
+    ] }, { owner: 'mr_mesh_link', identity_origin: 'HOST_BOUND_SESSION', run_id: null, session_id: '15', tasks_binding: 'READ', tasks: [
+      { task_id: '14', session_id: '15', operation: 'MR_MESH_LINK', state: 'RAW_ONLY', outcome: 'RAW_ONLY', fact_count: null },
     ] }],
   }
 }
@@ -89,6 +92,7 @@ describe('JobCenterView V2 product integration', () => {
     expect(wrapper.text()).toContain('Quick Ping')
     expect(wrapper.text()).toContain('结果已验证')
     expect(wrapper.text()).toContain('Heartbeat')
+    expect(wrapper.text()).toContain('MR Mesh-Link')
     expect(wrapper.text()).toContain('交换机端口')
     expect(wrapper.text()).toContain('AC/FIT-AP 资源')
     expect(wrapper.text()).toContain('回放 Raw')

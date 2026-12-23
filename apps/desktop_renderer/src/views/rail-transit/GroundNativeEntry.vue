@@ -152,7 +152,7 @@ const unattendedTaskStateLabel = (value: string): string => ({
 const unattendedTaskOutcomeLabel = (value: string | null): string => ({
   OBSERVED: '事实已观测', RAW_ONLY: '仅保留原始数据', FAILED: '失败', CANCELLED: '已取消', DRAIN_UNCONFIRMED: '停止未确认',
 }[value || ''] || '未结束')
-const unattendedOwnerLabel = (value: 'heartbeat' | 'syslog'): string => value === 'heartbeat' ? 'Heartbeat' : 'Syslog'
+const unattendedOwnerLabel = (value: 'heartbeat' | 'syslog' | 'mr_mesh_link'): string => ({ heartbeat: 'Heartbeat', syslog: 'Syslog', mr_mesh_link: 'MR Mesh-Link' } as const)[value]
 const unattendedHistoryTasks = computed(() => (unattendedTasks.value?.other_runs || []).flatMap(run => run.tasks.map(task => ({
   owner: unattendedOwnerLabel(run.owner),
   taskId: String(task.task_id),

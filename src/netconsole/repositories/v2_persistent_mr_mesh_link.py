@@ -7,6 +7,7 @@ import sqlite3
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id
 from netconsole.repositories.v2_integer_foundation import _MR_MESH_LINK_DDL, _SCHEMA_VERSION
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
+from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
 
 
 
@@ -50,10 +51,8 @@ def current_mr_mesh_address(site: _ReadOnlySite, target: IntegerMrMeshTarget) ->
     return address[0]
 
 
-def current_mr_mesh_scope(
-    site: _ReadOnlySite, target: IntegerMrMeshTarget, task_id: int, session_id: int, *, preclaim: bool = False,
-) -> tuple[str, str]:
-    """Check active native Static and Tasks under the caller-held site guard."""
+def read_exact_mr_mesh_task(site: _ReadOnlySite, target: IntegerMrMeshTarget, task_id: int, session_id: int):
+    """Read one exact independently approved MR admission, not the site-wide task list."""
     require_id(task_id)
     require_id(session_id)
     address = current_mr_mesh_address(site, target)
@@ -67,10 +66,23 @@ def current_mr_mesh_scope(
                  AND ca.device_id=? AND ca.address_id=? AND ca.role=?""",
             (task_id, session_id, key.source_id, key.generation_id, target.device_id, target.address_id, target.role),
         ).fetchone()
-    allowed = {"ADMITTED"} if preclaim else {"DISPATCH_CLAIMED", "RUNNING", "COMPLETED"}
-    if task is None or task[0] not in allowed:
+    if task is None:
         raise PermissionError("MR Mesh-Link approved address, generation or task/session scope changed")
-    return address, task[0]
+    status = read_collection_task(site, task_id)
+    if status is None or (status.session_id, status.operation, status.state) != (session_id, "MR_MESH_LINK", task[0]):
+        raise PermissionError("MR Mesh-Link task readback changed")
+    return address, status
+
+
+def current_mr_mesh_scope(
+    site: _ReadOnlySite, target: IntegerMrMeshTarget, task_id: int, session_id: int, *, preclaim: bool = False,
+) -> tuple[str, str]:
+    """Check active native Static and Tasks under the caller-held site guard."""
+    address, status = read_exact_mr_mesh_task(site, target, task_id, session_id)
+    allowed = {"ADMITTED"} if preclaim else {"DISPATCH_CLAIMED", "RUNNING", "COMPLETED"}
+    if status.state not in allowed:
+        raise PermissionError("MR Mesh-Link approved address, generation or task/session scope changed")
+    return address, status.state
 
 
 def _qualify(db, site_id):
