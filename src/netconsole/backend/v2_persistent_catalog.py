@@ -910,6 +910,7 @@ def open_v2_persistent_catalog(
                 "device_primary_add_enabled": ordinary_static_write,
                 "organization_rename_enabled": ordinary_static_write,
                 "organization_create_enabled": ordinary_static_write,
+                "site_create_enabled": ordinary_static_write and runtime_metadata.static_receipt.primary_site_id is None if runtime_metadata is not None else False,
                 "organization_retire_unused_enabled": ordinary_static_write,
                 "address_correction_enabled": write_enabled and address_correction_scope,
                 **({
@@ -1712,6 +1713,24 @@ def open_v2_persistent_catalog(
                 raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
             return {**binding, "device_id": encode_id(identity), "retired": True}
 
+        @app.post("/api/v2/integer/catalog/sites")
+        def create_product_site(response: Response, site_id: str, requested_launch_id: str,
+                                payload: object = Body(...)) -> dict:
+            current = write_scope(site_id,response,metadata=True)
+            if (current is not runtime_metadata or runtime_metadata is None
+                or requested_launch_id != launch_id or current.static_receipt.primary_site_id is not None):
+                raise HTTPException(403,"ordinary primary site creation requires exact active scope",headers=_NO_STORE)
+            if type(payload) is not dict or set(payload)!={"display_name","confirmed"} or payload["confirmed"] is not True:
+                raise HTTPException(422,"explicit new-site confirmation and name required",headers=_NO_STORE)
+            from netconsole.backend.v2_product_site_create import create_empty_product_site
+            try:
+                new_site=create_empty_product_site(current,payload["display_name"])
+            except ValueError as exc:
+                raise HTTPException(400,str(exc),headers=_NO_STORE) from exc
+            except (OSError,RuntimeError,sqlite3.DatabaseError) as exc:
+                raise HTTPException(409,"site creation not confirmed; keep pending evidence and inspect before retry",headers=_NO_STORE) from exc
+            return {**binding,"created_site_id":encode_id(new_site),"restart_required":True}
+
         @app.post("/api/v2/integer/catalog/organizations")
         def create_organization(response: Response, site_id: str, payload: object = Body(...)) -> dict:
             writer = write_scope(site_id, response, metadata=True)
@@ -1793,6 +1812,7 @@ def open_v2_persistent_catalog(
                 "/api/v2/integer/catalog/devices",
                 "/api/v2/integer/catalog/devices/{device_id}",
                 "/api/v2/integer/catalog/devices/{device_id}/archive-metadata",
+                "/api/v2/integer/catalog/sites",
                 "/api/v2/integer/catalog/organizations",
                 "/api/v2/integer/catalog/organizations/{org_id}",
                 "/api/v2/integer/catalog/organizations/{org_id}/rename",
@@ -1800,7 +1820,7 @@ def open_v2_persistent_catalog(
             }
             app.router.routes = [
                 route for route in app.router.routes if route.path not in write_paths
-                or (runtime_metadata is not None and route.path in {"/api/v2/integer/catalog/devices", "/api/v2/integer/catalog/organizations"}
+                or (runtime_metadata is not None and route.path in {"/api/v2/integer/catalog/devices", "/api/v2/integer/catalog/organizations", "/api/v2/integer/catalog/sites"}
                     and "POST" in route.methods)
                 or (runtime_metadata is not None and route.path in {"/api/v2/integer/catalog/devices/{device_id}",
                         "/api/v2/integer/catalog/organizations/{org_id}/retire"}

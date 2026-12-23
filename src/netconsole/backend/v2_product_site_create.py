@@ -1,0 +1,179 @@
+"""Ordinary enrolled primary adds one independently protected empty integer site.
+
+No input path, caller-chosen ID, collection grant or replacement of an existing
+site. The held primary runtime collector guard serializes legitimate creation.
+Unknown or incomplete namespace/pending evidence remains a fail-closed blocker.
+"""
+from contextlib import ExitStack
+from hashlib import sha256
+import json
+import re
+
+from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import (
+    IntegerPersistentAddSiteOperator, IntegerPersistentAddSitePin,
+    IntegerPersistentBootstrapPin, _write_marker_handle,
+)
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
+from netconsole.backend.v2_product_primary_anchor import primary_dependent_ids, validate_primary_dependents
+from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
+from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
+from netconsole.storage.v2_catalog_operator_receipt import (
+    TrustedCatalogReceiptLocation, _protected_profile, read_approved_catalog_receipt,
+    read_fixed_catalog_roster,
+)
+from netconsole.storage.v2_operator_evidence_profile import _create_native_directory
+
+_LIMIT=16*1024
+
+
+def _canonical(value):
+    return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode()
+
+
+def _snapshot(site_id,name):
+    records={key:[] for key in ("organizations","devices","management_addresses","ports","fit_ap_ac",
+                                "rail_segments","fit_ap_segments","site_profile","vehicles","syslog_settings")}
+    records["organizations"]=[{"org_id":1,"name":name,"kind":"line","parent_org_id":None}]
+    records["site_profile"]=[{"site_id":encode_id(site_id),"display_name":name,"line_org_id":1}]
+    records["syslog_settings"]=[{"site_id":encode_id(site_id),"bind_address":"0.0.0.0","port":514,
+                                 "tcp_enabled":True,"udp_enabled":True}]
+    raw=_canonical({"kind":"netconsole-v2-static-snapshot","schema":4,"site_id":encode_id(site_id),"records":records})
+    preflight_static_snapshot(raw,expected_site_id=site_id)
+    return raw
+
+
+def _write_verified(owner,path,data,forbidden,*,existing=None):
+    with ExitStack() as stack:
+        if existing is None:
+            handle,identity=_create_file(owner,path,stack,forbidden|{owner.file_id})
+        else:
+            handle,identity=_pin_raw_object(owner,path,stack,write=True)
+            if identity in forbidden or identity!=existing[0] or owner.api.read_snapshot(handle,owner.api.snapshot_length(handle,_LIMIT))!=existing[1]:
+                raise PermissionError("site creation authority changed")
+        _write_marker_handle(handle,data)
+        owner.api.rewind(handle)
+        if owner.api.read_snapshot(handle,owner.api.snapshot_length(handle,_LIMIT))!=data:
+            raise PermissionError("site creation protected publication unconfirmed")
+    with ExitStack() as stack:
+        handle,read_id=_pin_raw_object(owner,path,stack)
+        if read_id!=identity or owner.api.read_snapshot(handle,owner.api.snapshot_length(handle,_LIMIT))!=data:
+            raise PermissionError("site creation exact protected readback differs")
+    return identity
+
+
+def _read_optional(owner,path):
+    with ExitStack() as stack:
+        try:
+            handle,identity=_pin_raw_object(owner,path,stack)
+        except FileNotFoundError:
+            return None
+        return identity,owner.api.read_snapshot(handle,owner.api.snapshot_length(handle,_LIMIT))
+
+
+def create_empty_product_site(runtime,name):
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    if (type(runtime) is not ProductRuntimeAdmission or type(name) is not str or
+        name!=name.strip() or not 1<=len(name)<=255 or any(ord(c)<32 or ord(c)==127 for c in name)):
+        raise ValueError("valid explicitly confirmed V2 site name required")
+    selection,primary=runtime._selection,runtime.static_receipt
+    if selection.additive or primary.primary_site_id is not None:
+        raise PermissionError("new sites are created from the enrolled primary")
+    operator=selection.location.directory.parent
+    if operator.name!="NetConsole-V2-Operator":
+        raise PermissionError("fixed protected operator required")
+    with runtime.hold_site(exclusive=True) as (_site,_root,_held), _protected_profile(operator) as authority:
+        from contextlib import closing
+        with closing(_site._open("static")) as db:
+            if db.execute("SELECT display_name FROM site_profile").fetchone()==(name,):
+                raise ValueError("a site with this name already exists")
+        ids=validate_primary_dependents(selection,primary)
+        if len(ids)>=8:
+            raise ValueError("protected site roster limit reached")
+        roster_path=operator/"catalog-site-roster.json"
+        prior_roster=_read_optional(authority,roster_path)
+        roster=(read_fixed_catalog_roster(operator,primary.site_id) if prior_roster else {})
+        if set(roster)!=set(ids):
+            raise PermissionError("site namespace and roster differ")
+        # Existing retained CONTROL directories, retired sites and all ID
+        # reservations count; partial/unknown paths are preserved, not adopted.
+        reserved={primary.site_id,*ids}
+        for entry in operator.iterdir():
+            match=re.fullmatch(r"catalog-control-([1-9][0-9]{0,18})",entry.name)
+            if match:
+                key=require_id(int(match[1])); reserved.add(key)
+                if key not in roster:
+                    raise PermissionError("unregistered site CONTROL requires independent recovery")
+            if entry.name.startswith("site-create-pending-"):
+                match=re.fullmatch(r"site-create-pending-([1-9][0-9]{0,18})\.json",entry.name)
+                if match is None:
+                    raise PermissionError("unknown site creation evidence")
+                key=require_id(int(match[1])); reserved.add(key)
+                evidence=_read_optional(authority,entry)
+                value=None if evidence is None else json.loads(evidence[1])
+                if (type(value) is not dict or set(value)!={"kind","schema","root_volume_id","root_file_id","site_id","display_name","static_snapshot_sha256","primary_ready_marker_sha256","state"}
+                    or value["kind"]!="netconsole-v2-site-create-pending" or type(value["schema"]) is not int or value["schema"]!=1
+                    or type(value["display_name"]) is not str or not re.fullmatch(r"[0-9a-f]{64}",str(value["static_snapshot_sha256"]))
+                    or not re.fullmatch(r"[0-9a-f]{64}",str(value["primary_ready_marker_sha256"]))
+                    or value.get("state")!="COMMITTED" or key not in roster
+                    or decode_id(value.get("site_id"))!=key or value.get("root_volume_id")!=primary.root_volume_id
+                    or value.get("root_file_id")!=primary.root_file_id or _canonical(value)!=evidence[1]):
+                    raise PermissionError("previous site creation requires independent recovery")
+                if value.get("display_name")==name:
+                    raise ValueError("a site with this name was already created")
+        high_path=operator/"site-create-highwater.json"
+        prior_high=_read_optional(authority,high_path)
+        if prior_high:
+            value=json.loads(prior_high[1])
+            if (type(value) is not dict or set(value)!={"kind","schema","root_volume_id","root_file_id","last_site_id"}
+                or value["kind"]!="netconsole-v2-site-create-highwater" or type(value["schema"]) is not int or value["schema"]!=1
+                or value["root_volume_id"]!=primary.root_volume_id or value["root_file_id"]!=primary.root_file_id
+                or _canonical(value)!=prior_high[1]):
+                raise PermissionError("site allocation highwater identity differs")
+            reserved.add(decode_id(value["last_site_id"]))
+        site_id=require_id(max(reserved)+1)
+        raw=_snapshot(site_id,name)
+        scope={"root_volume_id":primary.root_volume_id,"root_file_id":primary.root_file_id}
+        forbidden={authority.file_id,primary.root_file_id,selection.location.file_id}
+        # Persist monotonic allocation before DATA or CONTROL creation, then
+        # keep a per-site intent until the exact roster and receipt read back.
+        _write_verified(authority,high_path,_canonical({"kind":"netconsole-v2-site-create-highwater",
+            "schema":1,**scope,"last_site_id":encode_id(site_id)}),forbidden,existing=prior_high)
+        pending=operator/f"site-create-pending-{site_id}.json"
+        intent=_canonical({"kind":"netconsole-v2-site-create-pending","schema":1,**scope,
+            "site_id":encode_id(site_id),"display_name":name,"static_snapshot_sha256":sha256(raw).hexdigest(),
+            "primary_ready_marker_sha256":primary.ready_marker_sha256,"state":"PENDING"})
+        pending_id=_write_verified(authority,pending,intent,forbidden)
+        if primary_dependent_ids(primary.root,primary.site_id)!=ids or runtime.static_receipt!=primary:
+            raise PermissionError("primary namespace changed during site creation")
+        digest=sha256(raw).hexdigest()
+        plan=IntegerPersistentAddSitePin(
+            IntegerPersistentBootstrapPin(primary.root_volume_id,primary.root_file_id,encode_id(primary.site_id),primary.static_snapshot_sha256),
+            IntegerPersistentBootstrapPin(primary.root_volume_id,primary.root_file_id,encode_id(site_id),digest),
+            primary.ready_marker_sha256)
+        result=IntegerPersistentAddSiteOperator(primary.root,plan,raw).construct()
+        folder=operator/f"catalog-control-{site_id}"
+        _create_native_directory(folder,authority.acl._owner)
+        with _protected_profile(folder) as control:
+            if control.canonical_root!=folder or control.volume_id!=authority.volume_id or control.file_id in forbidden:
+                raise PermissionError("new site CONTROL identity unconfirmed")
+            location=TrustedCatalogReceiptLocation(folder,control.volume_id,control.file_id)
+            receipt=_canonical({"kind":"netconsole-v2-catalog-enrollment","schema":2,
+                "site_id":encode_id(site_id),"state":"READY","root":str(primary.root),
+                "site_schema":result.site_schema,**scope,"static_snapshot_sha256":digest,
+                "ready_marker_sha256":result.ready_marker_sha256,
+                "primary_site_id":encode_id(primary.site_id),"primary_ready_marker_sha256":primary.ready_marker_sha256})
+            _write_verified(control,folder/"catalog-enrollment.json",receipt,forbidden|{control.file_id})
+            enrolled=read_approved_catalog_receipt(location,expected_site_id=site_id,expected_site_schema=result.site_schema,additive=True)
+            if enrolled.ready_marker_sha256!=result.ready_marker_sha256:
+                raise PermissionError("new site receipt differs")
+        roster[site_id]=location
+        value={"kind":"netconsole-v2-catalog-site-roster","schema":1,"primary_site_id":encode_id(primary.site_id),
+               "sites":[{"site_id":encode_id(key),"volume_id":loc.volume_id,"file_id":loc.file_id} for key,loc in sorted(roster.items())]}
+        _write_verified(authority,roster_path,_canonical(value),forbidden,existing=prior_roster)
+        if validate_primary_dependents(selection,primary)!=frozenset(roster):
+            raise PermissionError("created site roster verification failed")
+        if _read_optional(authority,pending)!=(pending_id,intent):
+            raise PermissionError("site creation pending intent changed")
+        _write_verified(authority,pending,_canonical({**json.loads(intent),"state":"COMMITTED"}),forbidden,existing=(pending_id,intent))
+        return site_id

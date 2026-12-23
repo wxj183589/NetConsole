@@ -24,7 +24,8 @@ from netconsole.storage import v2_catalog_operator_receipt as controls
 @pytest.fixture
 def admitted(tmp_path,monkeypatch):
     root=tmp_path/"data";root.mkdir()
-    control=tmp_path/"control";control.mkdir()
+    operator=tmp_path/"NetConsole-V2-Operator";operator.mkdir()
+    control=operator/"catalog-control";control.mkdir()
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","test")
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE","0")
     monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA",raising=False)
@@ -73,6 +74,7 @@ def admitted(tmp_path,monkeypatch):
         def snapshot_chunks(self,path,length): yield self.read_snapshot(path,length)
         def rewind(self,path): pass
     class Acl:
+        _owner="S-1-5-21-1"
         def check(self,*_a,**_kw): pass
     @contextmanager
     def root_pin(path):
@@ -1042,3 +1044,81 @@ def test_organization_retirement_rejects_existing_engineering_and_unverified_his
     with closing(admitted.site._open("static")) as db:
         assert db.execute("SELECT 1 FROM sqlite_schema WHERE name='organization_retirements'").fetchone() is None
     assert list(admitted.control.glob("organization-retirement-before-*.sqlite3"))
+
+
+def test_enrolled_primary_product_new_sites_allocate_persisted_ids_and_cold_read(admitted,monkeypatch):
+    from netconsole.backend import v2_product_site_create as creation
+    from netconsole.application.rail_transit import v2_integer_persistent_bootstrap as bootstrap
+    from netconsole.storage import v2_persistent_bootstrap as storage_bootstrap
+    from contextlib import closing
+    owner=admitted.owner
+    operator=admitted.control.parent
+    original_profile=writer._protected_profile
+    @contextmanager
+    def profile(path):
+        if path==admitted.control:
+            with original_profile(path) as held: yield held
+            return
+        assert path==operator or path.parent==operator and path.name.startswith("catalog-control-")
+        identity=path.stat().st_ino.to_bytes(16,"little").hex()
+        yield SimpleNamespace(canonical_root=path,volume_id=owner.static_receipt.root_volume_id,
+                              file_id=identity,api=admitted.Native(),acl=admitted.Acl())
+    for module in (creation,controls,primary_anchor,writer,local_source):
+        monkeypatch.setattr(module,"_protected_profile",profile)
+    monkeypatch.setattr(creation,"_create_native_directory",lambda path,owner:path.mkdir())
+    monkeypatch.setattr(creation,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    monkeypatch.setattr(bootstrap,"pin_persistent_windows_root",writer.pin_persistent_windows_root)
+    monkeypatch.setattr(bootstrap,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    monkeypatch.setattr(bootstrap.IntegerPersistentBootstrapOperator,"_reject_test_promotion",staticmethod(lambda:None))
+    monkeypatch.setattr(bootstrap,"_rename_no_replace",lambda source,target:source.rename(target) if not target.exists() else pytest.fail("replace attempted"))
+    # The actual formula/readback, schema builder, new DATA publication and
+    # protected receipt/roster are executed. Only Win32 platform APIs emulated.
+    before={p:p.read_bytes() for p in [admitted.marker,admitted.receipt_path,*admitted.site.directory.glob("*.sqlite3")]}
+    path="/api/v2/integer/catalog/sites"
+    params={"site_id":"8","requested_launch_id":owner.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
+            runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.get("/api/v2/integer/ready",headers=headers).json()["site_create_enabled"]
+        assert client.post(path,params=params,headers=headers,json={"display_name":"new","confirmed":False}).status_code==422
+        assert client.post(path,params={**params,"requested_launch_id":"b"*32},headers=headers,json={"display_name":"new","confirmed":True}).status_code==403
+        first=client.post(path,params=params,headers=headers,json={"display_name":"New line","confirmed":True})
+        assert first.status_code==200,first.text
+        assert first.json()["created_site_id"]==9
+        second=client.post(path,params=params,headers=headers,json={"display_name":"Second new line","confirmed":True})
+        assert second.status_code==200,second.text
+        assert second.json()["created_site_id"]==10
+        duplicate=client.post(path,params=params,headers=headers,json={"display_name":"New line","confirmed":True})
+        assert duplicate.status_code==400
+        original=bootstrap.IntegerPersistentAddSiteOperator.construct
+        monkeypatch.setattr(bootstrap.IntegerPersistentAddSiteOperator,"construct",lambda *_: (_ for _ in ()).throw(OSError("injected interrupted publication")))
+        assert client.post(path,params=params,headers=headers,json={"display_name":"Interrupted","confirmed":True}).status_code==409
+        monkeypatch.setattr(bootstrap.IntegerPersistentAddSiteOperator,"construct",original)
+        assert client.post(path,params=params,headers=headers,json={"display_name":"Cannot reuse ID","confirmed":True}).status_code==409
+        assert json.loads((operator/"site-create-pending-11.json").read_bytes())["state"]=="PENDING"
+        assert not (admitted.root/"11").exists()
+    assert all(p.read_bytes()==raw for p,raw in before.items())
+    assert json.loads((operator/"site-create-highwater.json").read_bytes())["last_site_id"]==11
+    assert set(controls.read_fixed_catalog_roster(operator,8))=={9,10}
+    from netconsole.backend import v2_product_native_launch as native, v2_product_launch_rotation as rotation
+    for module in (native,rotation):
+        monkeypatch.setattr(module,"_protected_profile",profile)
+        monkeypatch.setattr(module,"_write_marker_handle",lambda p,b:p.write_bytes(b))
+    monkeypatch.setattr(rotation,"pin_persistent_windows_root",writer.pin_persistent_windows_root)
+    monkeypatch.setattr(controls,"read_fixed_catalog_selection",lambda *_:admitted.selection)
+    for key,name in ((9,"New line"),(10,"Second new line")):
+        location=controls.read_fixed_catalog_roster(operator,8)[key]
+        receipt=controls.read_approved_catalog_receipt(location,expected_site_id=key,expected_site_schema=3,additive=True)
+        proof=primary_anchor.verify_primary_anchor_successor(admitted.selection,owner.static_receipt,receipt)
+        selected=controls.ApprovedCatalogSelection(location,key,True)
+        launch=rotation.stage_first_additive_runtime_launch(selected,receipt,verified_primary_anchor=proof)
+        assert native.consume_product_native_launch(selected,receipt)==launch
+        reopened=runtime.ProductRuntimeAdmission(selected,receipt,launch,verified_primary_anchor=proof)
+        with reopened.hold_site() as (site,_,__):
+            with closing(site._open("static")) as db:
+                assert db.execute("SELECT display_name,line_org_id FROM site_profile").fetchone()==(name,1)
+                assert db.execute("SELECT count(*) FROM devices").fetchone()==(0,)
+            for domain in ("dynamic","tasks","history"):
+                with closing(site._open(domain)): pass
+        assert all((admitted.root/str(key)/layer).is_dir() for layer in ("raw","facts","archive","derived"))
+        assert json.loads((operator/f"site-create-pending-{key}.json").read_bytes())["state"]=="COMMITTED"

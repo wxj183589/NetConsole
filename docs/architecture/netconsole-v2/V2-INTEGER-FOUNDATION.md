@@ -44,3 +44,7 @@ Static 快照 schema 4 可显式纳入该局点的 Syslog 监听配置：一个 
 ### V2 组织软退役（Static 完整快照 schema 6）
 
 显式退役不删除 `organizations` 原行、整数身份或历史。首次受控操作先在独立 CONTROL 写入并回读 `organization-retirement-before-<site>-<READY SHA>.sqlite3` 及匹配 JSON 证据，随后在同一 Static 事务建立可选 `organization_retirements`（既有设备档案扩展保留；如尚未建立则创建空的精确 schema 5 表），记录原组织整数 ID 和退役时间。保留完整原生外键与禁止退役组织被新父子、设备、区间、车辆和局点引用的精确触发器；已有引用、根节点及不能证明无历史使用的记录拒绝退役。未确认提交仅停止选中代次，不覆盖历史数据。schema 6 完整快照包含全部 schema 5 字段及退役记录，旧 V2 schema 1–5 仍按原合同解析；尚未包含退役记录的机器资源增量明确拒绝该站的导出，不得静默丢失退役状态。
+
+### 普通 V2 新局点创建
+
+正常产品设置页只接收用户确认的局点名称。仅主局点已登记原生运行时可在选中站独占停止 guard 下创建新局点。已存在 DATA 及受保护 CONTROL/roster、尚未结束的阶段/意图必须先核实；最多一个主局点及八个附加局点。保护 CONTROL 中 `site-create-highwater.json` 在分配编号之前持久化，`site-create-pending-{site_id}.json` 记录新编号及经核验的快照摘要；失败保留 PENDING 证据，不复用，不自动重建。新局点使用空的全新 schema 4 Static、四库、Raw/Facts/Derived/Archive 及原生 collector guard；独立新 CONTROL 及 enrollment 确认后才发布 roster，并将意图更新为 COMMITTED。原主局点与其他已登记 DATA、READY 和 enrollment 不修改。正常退出并重启后由已有原生局点菜单读取新 roster；不会隐式切换或开启采集，也不自动发放 Host 授权。

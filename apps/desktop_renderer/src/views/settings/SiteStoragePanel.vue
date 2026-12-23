@@ -4,9 +4,9 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowDown, MoreFilled } from '@element-plus/icons-vue'
 
 import { activateSite, applySiteCleanup, applySiteRetention, auditSite, createSite, exportSite, exportLightweightBundle, getDataRoot, getLatestSiteAudit, getLatestSiteRetention, getSiteReturnImportReceipt, importSite, inspectSitePackage, listSites, migrateDataRoot, migrateSite, preflightSiteActivation, prepareSiteCleanup, rebuildDemoSite, scanSiteRetention, trashSite, updateSite, validateDataRoot, type DataRootSnapshot, type SiteCollectionReturnAuthority, type SiteConflictChoice, type SiteConflictResolution, type SitePackageInspection, type SitePackageType, type SiteRecord, type SiteRetentionCandidate, type SiteRetentionReport, type SiteReturnLldpCounts } from '../../api/siteStorage'
-import { ApiRequestError } from '../../api/client'
+import { ApiRequestError, apiErrorDetail } from '../../api/client'
 import { getPlatformAdapter, getRuntimeConfig, getPlatformRuntimeStatus, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
-import { getIntegerCatalogSiteProfile, getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
+import { createIntegerProductSite, getIntegerCatalogSiteProfile, getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
 import { identity } from '../devices/deviceInventoryIdentity'
 import { getTask } from '../../api/tasks'
 import { changeTerminalMigrationDisplay, previewTerminalMigrationDisplay, type TerminalMigrationDisplay } from '../../api/terminal'
@@ -233,7 +233,7 @@ const selectedRetentionBytes = computed(() => selectedRetentionCandidates.value.
 // a V2 site through legacy API or manufacture a roster from arbitrary IDs.
 const productMode = ref(Boolean(getRuntimeConfig().integerPersistentReadOnly)
   || siteContextMode.value === 'v2-product')
-const productSite = ref<{ siteId: string; launchId: string; displayName: string }>()
+const productSite = ref<{ siteId: string; launchId: string; displayName: string; canCreate:boolean }>()
 const productRuntimeReady = ref(getPlatformRuntimeStatus().state === 'ready')
 let productRead: AbortController | undefined
 let stopRuntimeStatus: (() => void) | undefined
@@ -272,7 +272,7 @@ async function reloadProductSite(): Promise<void> {
       || identity(profile.site_id) !== binding.siteId || profile.launch_id !== binding.launchId
       || identity(profile.site_profile.site_id) !== binding.siteId
       || !profile.site_profile.display_name.trim()) throw new Error('局点已变更，请重新读取')
-    productSite.value = { ...binding, displayName: profile.site_profile.display_name }
+    productSite.value = { ...binding, displayName: profile.site_profile.display_name, canCreate:ready.site_create_enabled === true }
   } catch {
     if (!request.signal.aborted) error.value = '当前局点读取失败，请刷新或检查局点菜单'
   } finally {
@@ -356,6 +356,33 @@ async function focus(): Promise<void> {
   await nextTick()
   panelRoot.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
   panelRoot.value?.focus({ preventScroll: true })
+}
+
+async function newProductSite(): Promise<void> {
+  const previous=productSite.value
+  if (!previous?.canCreate || busy.value || !productRuntimeReady.value) return
+  const displayName=(await prompt('请输入新局点/线路名称','新建 V2 局点'))?.trim()
+  if (!displayName) return
+  if (!await confirmAction({type:'WARNING',title:'新建 V2 局点',message:`创建独立局点「${displayName}」？`,
+    detail:'将自动分配不可复用的整数编号并建立独立业务数据库，不修改任何已有局点。创建后重启软件即可切换。',
+    confirmText:'确认创建'})) return
+  const binding=getRuntimeConfig().integerPersistentReadOnly
+  if (!productRuntimeReady.value || binding?.siteId!==previous.siteId || binding.launchId!==previous.launchId) return
+  busy.value=true
+  try {
+    const result=await createIntegerProductSite(previous.siteId,previous.launchId,displayName)
+    if (identity(result.site_id)!==previous.siteId || result.launch_id!==previous.launchId ||
+        identity(result.created_site_id)===previous.siteId || !identity(result.created_site_id) ||
+        result.restart_required!==true) throw new Error('新局点创建回执未确认')
+    const current=getRuntimeConfig().integerPersistentReadOnly
+    if (current?.siteId===previous.siteId && current.launchId===previous.launchId)
+      ElMessage.success('新局点已登记并核验，请正常退出并重启 NetConsole 后从局点菜单选择。')
+  } catch (cause) {
+    const note=apiErrorDetail(cause).originalMessage
+    ElMessage.warning(note.includes('roster limit') ? '当前最多支持一个主局点及八个附加局点，未创建。'
+      : note.includes('name already') || note.includes('name was already') ? '该局点名称已存在或已创建，请重启核对。'
+      : '新局点创建未确认，请保留现有数据并核对局点，不要直接重复提交。')
+  } finally {busy.value=false}
 }
 
 async function newSite(): Promise<void> {
@@ -1292,6 +1319,7 @@ function displayValue(value: unknown): string { if (value === null || value === 
     <div class="panel-heading">
       <div><h2>局点与数据管理</h2><p>当前局点使用 V2 独立业务数据。</p></div>
       <div class="actions">
+        <el-button v-if="productSite?.canCreate" data-testid="create-product-site" :disabled="busy || !productRuntimeReady" @click="newProductSite">新建局点</el-button>
         <el-button data-testid="refresh-product-site" :loading="loading" :disabled="!productRuntimeReady" @click="reloadProductSite">刷新当前局点</el-button>
       </div>
     </div>

@@ -1462,6 +1462,25 @@ describe('mature site storage in V2 product', () => {
     expect(wrapper.text()).not.toContain('杭州10号线')
     expect(api.listSites).not.toHaveBeenCalled()
   })
+  it('creates a new integer site from name only and confirmed active primary without legacy calls',async()=>{
+    setSiteContextMode('v2-product')
+    bind(siteA,launchA,'杭州9号线')
+    vi.mocked(integer.getIntegerRuntimeReady).mockResolvedValue({
+      model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',
+      site_id:siteA,launch_id:launchA,site_create_enabled:true,
+    })
+    const prompt=vi.spyOn(ElMessageBox,'prompt').mockResolvedValue({value:'测试新局点',action:'confirm'} as never)
+    vi.spyOn(ElMessageBox,'confirm').mockResolvedValueOnce('confirm' as never)
+    vi.mocked(integer.createIntegerProductSite).mockResolvedValue({site_id:siteA,launch_id:launchA,created_site_id:'9007199254740994',restart_required:true})
+    const wrapper=mountPanel({global:{directives:{loading:()=>undefined}}})
+    await flushPromises()
+    await wrapper.get('[data-testid="create-product-site"]').trigger('click')
+    await flushPromises()
+    expect(prompt).toHaveBeenCalledTimes(1)
+    expect(integer.createIntegerProductSite).toHaveBeenCalledWith(siteA,launchA,'测试新局点')
+    expect(api.createSite).not.toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain('9007199254740994')
+  })
   it('disables refresh while rebinding and drops an old delayed profile even if its previous binding still exists', async () => {
     setSiteContextMode('v2-product')
     bind(siteA, launchA, '杭州9号线')
