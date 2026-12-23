@@ -30,6 +30,7 @@ class _Job:
     future: Future[object]
     stop: Event
     estimated_bytes: int
+    exclusive: bool = False
     submitted_at: float = field(default_factory=monotonic)
     ticket: int = 0
 
@@ -66,6 +67,7 @@ class CollectionScheduler:
         self._queues: dict[str, deque[_Job]] = {}
         self._jobs: dict[str, _Job] = {}
         self._active_devices: set[str] = set()
+        self._active_exclusive = False
         self._reserved_bytes = 0
         self._ticket = 0
         self._served = 0
@@ -86,6 +88,7 @@ class CollectionScheduler:
         *,
         priority: int = 50,
         estimated_raw_bytes: int = 0,
+        exclusive: bool = False,
     ) -> tuple[str, Future[object] | None]:
         if not isinstance(job_id, str) or not job_id.strip():
             raise ValueError("job_id is required")
@@ -97,6 +100,8 @@ class CollectionScheduler:
             raise ValueError("priority must be between 0 and 100")
         if type(estimated_raw_bytes) is not int or not 0 <= estimated_raw_bytes <= self.raw_budget_bytes:
             raise ValueError("estimated raw bytes exceed the scheduler budget")
+        if type(exclusive) is not bool:
+            raise ValueError("exclusive scheduler admission must be boolean")
         pressure = self._pressure()
         if pressure is ResourceAction.STOP_CAPTURE:
             return ScheduleAdmission.RESOURCE_STOP, None
@@ -113,7 +118,7 @@ class CollectionScheduler:
                 return ScheduleAdmission.SATURATED, None
             future: Future[object] = Future()
             self._ticket += 1
-            job = _Job(job_id, device_key, priority, run, future, Event(), estimated_raw_bytes, ticket=self._ticket)
+            job = _Job(job_id, device_key, priority, run, future, Event(), estimated_raw_bytes, exclusive=exclusive, ticket=self._ticket)
             self._jobs[job_id] = job
             self._queues[device_key] = deque((job,))
             self._reserved_bytes += estimated_raw_bytes
@@ -211,12 +216,17 @@ class CollectionScheduler:
     def _pick(self) -> _Job | None:
         now = monotonic()
         candidates = [queue[0] for device, queue in self._queues.items() if device not in self._active_devices and queue]
-        if not candidates:
+        if not candidates or self._active_exclusive:
             return None
         def score(job: _Job) -> tuple[float, float, int]:
             age_bonus = min(100.0, (now - job.submitted_at) / self.aging_seconds * 25.0)
             return job.priority + age_bonus, now - job.submitted_at, -self._last_served.get(job.device_key, 0)
-        return max(candidates, key=score)
+        candidate = max(candidates, key=score)
+        # A selected exclusive job is a drain barrier, not a competing
+        # worker: do not let newer shared jobs keep it waiting forever.
+        if candidate.exclusive and self._active_devices:
+            return None
+        return candidate
 
     def _worker(self) -> None:
         while True:
@@ -232,6 +242,7 @@ class CollectionScheduler:
                 queue = self._queues.pop(job.device_key)
                 queue.popleft()
                 self._active_devices.add(job.device_key)
+                self._active_exclusive = job.exclusive
                 self._served += 1
                 self._last_served[job.device_key] = self._served
             failure = None
@@ -245,6 +256,8 @@ class CollectionScheduler:
             finally:
                 with self._condition:
                     self._active_devices.discard(job.device_key)
+                    if job.exclusive:
+                        self._active_exclusive = False
                     self._jobs.pop(job.job_id, None)
                     self._reserved_bytes -= job.estimated_bytes
                     self._condition.notify_all()

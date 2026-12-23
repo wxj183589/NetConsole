@@ -172,3 +172,42 @@ def test_scheduler_pending_cancellation_checks_exact_ticket_not_reused_job_id():
     finally:
         release.set()
         scheduler.shutdown()
+
+
+def test_runtime_scheduler_two_devices_and_exclusive_barrier():
+    from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
+
+    first_started, second_started, release = Event(), Event(), Event()
+    exclusive_started, exclusive_release, later_started = Event(), Event(), Event()
+    with open_catalog_collection_scheduler(runtime_shared=True) as scheduler:
+        def first(_):
+            first_started.set()
+            assert release.wait(3)
+
+        def second(_):
+            second_started.set()
+            assert release.wait(3)
+
+        def exclusive(_):
+            exclusive_started.set()
+            assert exclusive_release.wait(3)
+
+        try:
+            _, one = scheduler.submit("one", "site:1", first)
+            _, two = scheduler.submit("two", "site:2", second)
+            assert first_started.wait(2) and second_started.wait(2)
+            assert scheduler.active_count == 2
+            assert scheduler.submit("same-device", "site:1", lambda _: None)[0] == ScheduleAdmission.ALREADY_ACTIVE
+            _, barrier = scheduler.submit("barrier", "site:3", exclusive, exclusive=True, priority=100)
+            _, later = scheduler.submit("later", "site:4", lambda _: later_started.set())
+            assert scheduler.pending_count == 2 and not exclusive_started.is_set()
+            release.set()
+            one.result(2); two.result(2)
+            assert exclusive_started.wait(2)
+            assert scheduler.active_count == 1 and not later_started.is_set()
+            exclusive_release.set()
+            barrier.result(2); later.result(2)
+            assert later_started.is_set()
+        finally:
+            release.set()
+            exclusive_release.set()

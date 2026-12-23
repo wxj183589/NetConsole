@@ -1,8 +1,8 @@
 """Bounded ordinary multi-target Quick Ping using the existing native owner.
 
-One selected address enters the shared Catalog scheduler at a time. This is
-not another pool or collector. Other operations can take scheduler turns
-between targets, and the native site guard remains exclusive. A queued or
+A bounded wave of independent device addresses enters the shared Catalog
+scheduler. This is not another pool. Device identity stays exclusive, while
+the trusted runtime owns one physical site guard for active native owners. A queued or
 unattempted selection is never represented as a persisted Task.
 """
 from collections.abc import Callable
@@ -90,13 +90,13 @@ class ProductQuickPingBatch:
         self._sequence = 0
         self._state = "READY"
         self._rows: list[_TargetOutcome] = []
-        self._pending: tuple[str, Future] | None = None
-        self._active: tuple[IntegerQuickPingDesktopApplication, _TargetOutcome] | None = None
+        self._pending: dict[str, Future] = {}
+        self._active: dict[tuple[int,int], tuple[IntegerQuickPingDesktopApplication, _TargetOutcome]] = {}
 
     @property
     def busy(self):
         with self._lock:
-            return self._running or self._active is not None
+            return self._running or bool(self._active)
 
     def snapshot(self):
         with self._lock:
@@ -127,11 +127,16 @@ class ProductQuickPingBatch:
     def request_stop(self):
         self._stop.set()
         with self._lock:
-            pending, active = self._pending, self._active
-        if pending is not None:
-            self._scheduler.cancel_pending(*pending)
-        if active is not None:
-            active[0].request_stop()
+            pending, active = tuple(self._pending.items()), tuple(self._active.values())
+        for ticket in pending:
+            self._scheduler.cancel_pending(*ticket)
+        for application, row in active:
+            try:
+                application.request_stop()
+            except Exception:
+                # Still request every other independently owned child to
+                # stop. Only its actual native exit can prove this one drained.
+                self._update(row, reason="STOP_REQUEST_UNCONFIRMED")
 
     def request_shutdown(self):
         with self._lock:
@@ -145,22 +150,23 @@ class ProductQuickPingBatch:
             with self._lock:
                 if self._running:
                     return False
-                active = self._active
-            if active is None:
-                return True
-            application, row = active
-            try:
-                if not application.release_after_confirmed_exit():
-                    return False
-            except Exception:
-                return False
-            self._record_persisted(application, row)
-            with self._lock:
-                if self._active is active:
-                    self._active = None
-                    self._state = "FAILED"
+                active = tuple(self._active.items())
+            for key, (application, row) in active:
+                try:
+                    if not application.release_after_confirmed_exit():
+                        continue
+                except Exception:
+                    continue
+                self._record_persisted(application, row)
+                with self._lock:
+                    self._active.pop(key, None)
                     row.state, row.reason = "FAILED_UNCONFIRMED", "DRAIN_CONFIRMED_AFTER_FAILURE"
-            return True
+            with self._lock:
+                if self._active:
+                    return False
+                if active:
+                    self._state = "FAILED"
+                return True
         finally:
             self._drain_lock.release()
 
@@ -169,7 +175,7 @@ class ProductQuickPingBatch:
         with self._lock:
             if self._closed or not self._lease_active():
                 raise RuntimeError("Quick Ping batch host stopping")
-            if self._running or self._active is not None:
+            if self._running or self._active:
                 raise RuntimeError("Quick Ping batch already owns an operation")
             self._running = True
             self._stop.clear()
@@ -177,21 +183,44 @@ class ProductQuickPingBatch:
             self._state = "RUNNING"
             self._rows = [_TargetOutcome(item.device_id,item.address_id) for item in targets]
         try:
-            for row in self._rows:
-                if self._stop.is_set() or not self._lease_active():
-                    break
-                if not self._submit_one(row):
-                    break
-                # A native child with uncertain exit still owns this site.
+            remaining = list(self._rows)
+            # A bounded wave can have only one selected address per device.
+            # Preserve selection order within each device without fabricating
+            # scheduler jobs for targets not yet submitted.
+            while remaining and not self._stop.is_set() and self._lease_active():
+                wave = []
+                devices = set()
+                for row in remaining:
+                    if row.device_id not in devices:
+                        devices.add(row.device_id)
+                        wave.append(row)
+                    if len(wave) >= self._scheduler.max_active:
+                        break
+                accepted = []
+                rejected = False
+                for row in wave:
+                    if self._stop.is_set() or not self._lease_active():
+                        break
+                    remaining.remove(row)
+                    ticket = self._submit_one(row)
+                    if ticket is None:
+                        rejected = True
+                        break
+                    accepted.append(ticket)
+                # Even if a later submit failed, drain every accepted ticket
+                # and preserve its individual durable outcome first.
+                for ticket in accepted:
+                    if not self._join_one(*ticket):
+                        rejected = True
                 with self._lock:
-                    if self._active is not None:
+                    if self._active or rejected:
                         break
         finally:
             with self._lock:
                 for row in self._rows:
                     if row.admission == "NOT_SUBMITTED":
                         row.reason = "STOPPED_BEFORE_ADMISSION" if self._stop.is_set() else "BATCH_ADMISSION_HALTED"
-                if self._active is not None:
+                if self._active:
                     self._state = "DRAIN_UNCONFIRMED"
                 elif all(row.state == "COMPLETED" for row in self._rows):
                     self._state = "COMPLETED"
@@ -199,7 +228,7 @@ class ProductQuickPingBatch:
                     self._state = "CANCELLED"
                 else:
                     self._state = "PARTIAL"
-                self._pending = None
+                self._pending.clear()
                 self._running = False
         return self.snapshot()
 
@@ -221,16 +250,19 @@ class ProductQuickPingBatch:
             )
         except (OSError, RuntimeError, TypeError, ValueError):
             self._update(row,state="NOT_STARTED",admission="SUBMISSION_FAILED",reason="ADMISSION_REJECTED")
-            return False
+            return None
         if admission != ScheduleAdmission.ACCEPTED or future is None:
             self._update(row,state="NOT_STARTED",admission=admission,reason="ADMISSION_REJECTED")
-            return False
+            return None
         with self._lock:
             if row.admission == "SUBMITTING":
                 row.admission = "ACCEPTED"
-            self._pending = (job_id,future)
+            self._pending[job_id] = future
         if self._stop.is_set():
             self._scheduler.cancel_pending(job_id,future)
+        return row, job_id, future, deadline
+
+    def _join_one(self, row, job_id, future, deadline):
         try:
             try:
                 future.result(timeout=max(0.0,deadline-monotonic()))
@@ -250,7 +282,7 @@ class ProductQuickPingBatch:
             self._update(row,state="FAILED_UNCONFIRMED",reason="DISPATCH_FAILED")
         finally:
             with self._lock:
-                self._pending = None
+                self._pending.pop(job_id, None)
         return not self._stop.is_set() and self._lease_active()
 
     def _record_persisted(self, application, row):
@@ -300,7 +332,7 @@ class ProductQuickPingBatch:
                         raise TypeError("invalid native Quick Ping batch application")
                     admitted = application.approval.start.approved_admission
                     with self._lock:
-                        self._active = (application,row)
+                        self._active[(row.device_id, row.address_id)] = (application,row)
                         row.task_id,row.session_id = admitted.task_id,admitted.session_id
                         row.role = application.approval.start.scope.approved_request.role
                         row.address = application.approval.start.approved_address
@@ -330,6 +362,7 @@ class ProductQuickPingBatch:
                         self._update(row,raw_records=application.raw_records)
                         if not drained:
                             self._update(row,state="DRAIN_UNCONFIRMED",reason="NATIVE_EXIT_UNCONFIRMED")
+                            self.request_stop()
                         else:
                             persisted = self._record_persisted(application,row)
                             if row.state == "COMPLETED":
@@ -349,7 +382,7 @@ class ProductQuickPingBatch:
                                     except (OSError, ValueError, RuntimeError, TypeError, DatabaseError):
                                         self._update(row,state="FAILED_UNCONFIRMED",reason="COMPLETION_PROOF_UNAVAILABLE")
                             with self._lock:
-                                self._active = None
+                                self._active.pop((row.device_id,row.address_id), None)
         except Exception:
             # The after-owner identity verification also matters. Preserve
             # task/session and raw/fact counts even if it now fails closed.

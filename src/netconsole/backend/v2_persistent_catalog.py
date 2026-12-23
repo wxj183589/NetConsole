@@ -417,7 +417,7 @@ def open_v2_persistent_catalog(
     ), (
         catalog_write_owner.open() if catalog_write_owner is not None else nullcontext()
     ) as write_session, (
-        open_catalog_collection_scheduler() if runtime_admission is not None or any(owner is not None for owner in finite_owners) else nullcontext()
+        open_catalog_collection_scheduler(runtime_shared=runtime_admission is not None) if runtime_admission is not None or any(owner is not None for owner in finite_owners) else nullcontext()
     ) as collection_scheduler:
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
         app.add_middleware(DesktopSessionMiddleware, token=session_token)

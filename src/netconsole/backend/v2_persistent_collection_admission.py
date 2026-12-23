@@ -16,12 +16,13 @@ _NO_STORE = {"Cache-Control": "no-store"}
 
 
 @contextmanager
-def open_catalog_collection_scheduler() -> Iterator[CollectionScheduler]:
-    # The current Windows collector guard covers the entire site during
-    # capture. One worker avoids overlapping native reservations until storage
-    # supports independent per-device leases; the shared bounded queue is not
-    # a second storage owner and never relaxes the protected guard.
-    scheduler = CollectionScheduler(max_active=1, max_queue=4, raw_budget_bytes=4 * _RAW_LIMIT)
+def open_catalog_collection_scheduler(*, runtime_shared: bool = False) -> Iterator[CollectionScheduler]:
+    # Legacy grants keep one finite worker. The enrolled parent-native
+    # broker supports two device owners, independent Raw slots, and a short
+    # SQLite transaction gate. Unconverted finite owners retain an exclusive
+    # scheduler barrier until their full native writer path is verified.
+    scheduler = CollectionScheduler(max_active=2 if runtime_shared else 1, max_queue=4,
+                                    raw_budget_bytes=4 * _RAW_LIMIT)
     try:
         yield scheduler
     finally:
@@ -53,6 +54,7 @@ def run_catalog_collection(
 
     admission, future = scheduler.submit(
         job_id, f"{site_id}:{device_id}", dispatch, estimated_raw_bytes=_RAW_LIMIT,
+        exclusive=operation != "QUICK_PING",
     )
     if admission != ScheduleAdmission.ACCEPTED or future is None:
         raise HTTPException(503, "collection admission unavailable", headers=_NO_STORE)

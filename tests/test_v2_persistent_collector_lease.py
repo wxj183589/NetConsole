@@ -1630,6 +1630,9 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
     monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", live)
     spawned = []
     block_capture,child_entered,child_stopped,unconfirmed_exit=Event(),Event(),Event(),Event()
+    parallel_entered = Event()
+    from threading import Lock
+    active_targets, target_lock = set(), Lock()
 
     class Child:
         def __init__(self, target):
@@ -1640,7 +1643,11 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
                 yield (json.dumps({"resp": {"host": self.target, "seq": i, "size": 72, "rtt": .1}}) + "\n").encode(), _RAW_TIME, 100
                 if block_capture.is_set():
                     child_entered.set()
-                    assert child_stopped.wait(2)
+                    with target_lock:
+                        active_targets.add(self.target)
+                        if len(active_targets) == 2:
+                            parallel_entered.set()
+                    assert child_stopped.wait(3)
                     return
             yield (json.dumps({"summary": {"host": self.target, "xmt": 3, "rcv": 3, "loss": 0}}) + "\n").encode(), "2026-12-21T00:01:01.123+08:00", 100
 
@@ -1855,7 +1862,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             response=client.post(batch_path+"/start",params=batch_params,headers=headers,json={"targets":[q,other_q]})
             assert response.status_code==200,response.text
             result=response.json()
-            assert result["status"]=="completed" and [r["task_id"] for r in result["items"]]==[4,5]
+            assert result["status"]=="completed" and sorted(r["task_id"] for r in result["items"])==[4,5]
             assert client.get(batch_path+"/status",params=batch_params,headers=headers).json()==result
             for item in result["items"]:
                 read=client.get(batch_path+"/history",params={**batch_params,"task_id":item["task_id"],"session_id":item["session_id"]},headers=headers)
@@ -1866,20 +1873,20 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             running=Thread(target=lambda:final_http.append(client.post(batch_path+"/start",params=batch_params,headers=headers,json={"targets":[q,other_q]})))
             running.start()
             try:
-                assert child_entered.wait(2)
+                assert parallel_entered.wait(3), active_targets
                 running_status=client.get(batch_path+"/status",params=batch_params,headers=headers).json()
-                assert running_status["items"][0]["state"]=="RUNNING"
+                assert [r["state"] for r in running_status["items"]]==["RUNNING","RUNNING"]
                 assert client.post(base+"/start",params=batch_params,headers=headers,json=q).status_code==409
                 assert client.post(batch_path+"/stop",params=batch_params,headers=headers).status_code==200
                 running.join(2)
                 assert not running.is_alive()
                 stopped=final_http[0].json()
-                assert stopped["status"]=="cancelled" and stopped["items"][0]["task_id"]==6
-                assert stopped["items"][1]["task_id"] is None
+                assert stopped["status"]=="cancelled" and sorted(r["task_id"] for r in stopped["items"])==[6,7]
+                assert all(r["state"]=="CANCELLED" and r["raw_records"]==1 for r in stopped["items"])
             finally:
                 child_stopped.set()
                 running.join(2)
-                block_capture.clear();child_entered.clear();child_stopped.clear()
+                block_capture.clear();child_entered.clear();child_stopped.clear();parallel_entered.clear();active_targets.clear()
     if mode == "fresh":
         from threading import Thread
         from time import monotonic, sleep
@@ -1896,17 +1903,17 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             # independent Task/Session IDs, actual persisted Facts proof.
             result=batch.start({"targets":[chosen,other]})
             assert result["status"]=="completed",result
-            assert [r["task_id"] for r in result["items"]]==[7,8]
+            assert [r["task_id"] for r in result["items"]]==[8,9]
             for item in result["items"]:
                 assert item["state"]=="COMPLETED" and item["persisted_state"]=="COMPLETED" and item["facts"]==3
                 target,probes,address=batch.read_completed(item["task_id"],item["session_id"])
                 assert (target.device_id,target.address_id)==(item["device_id"],item["address_id"])
                 assert len(probes)==3 and address in ("127.0.0.1","127.0.0.2")
             with pytest.raises(PermissionError):
-                batch.read_completed(7,8)
+                batch.read_completed(8,9)
             result=batch.start({"targets":[chosen,invalid]})
             assert result["status"]=="partial"
-            assert result["items"][0]["state"]=="COMPLETED" and result["items"][0]["task_id"]==9
+            assert result["items"][0]["state"]=="COMPLETED" and result["items"][0]["task_id"]==10
             assert result["items"][1]["state"]=="NOT_STARTED" and result["items"][1]["reason"]=="TARGET_REJECTED" and result["items"][1]["task_id"] is None
             # Hold the sole shared worker with unrelated native work, cancel
             # the exact pending ticket; no hidden task is ever admitted.
@@ -1975,7 +1982,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
                 assert not active_thread.is_alive()
                 assert final[0]["status"]=="cancelled"
                 first,later=final[0]["items"]
-                assert (first["state"],first["task_id"],first["persisted_state"],first["raw_records"])==("CANCELLED",10,"DISPATCH_CLAIMED",1)
+                assert (first["state"],first["task_id"],first["persisted_state"],first["raw_records"])==("CANCELLED",11,"DISPATCH_CLAIMED",1)
                 assert later["state"]=="NOT_STARTED" and later["task_id"] is None
             finally:
                 child_stopped.set()
@@ -1986,7 +1993,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             unconfirmed_exit.set()
             final=batch.start({"targets":[chosen,other]})
             assert final["status"]=="drain_unconfirmed" and batch.busy
-            assert final["items"][0]["task_id"]==11 and final["items"][1]["task_id"] is None
+            assert final["items"][0]["task_id"]==12 and final["items"][1]["task_id"] is None
             assert not batch.shutdown_drained()
             with pytest.raises(RuntimeError,match="already owns"):
                 batch.start({"targets":[chosen]})
@@ -1994,15 +2001,15 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             assert batch.shutdown_drained() and not batch.busy
         with sqlite3.connect(tasks) as db:
             assert db.execute("SELECT task_id,state FROM tasks ORDER BY task_id").fetchall()==[
-                *[(i,"COMPLETED") for i in range(1,6)],(6,"DISPATCH_CLAIMED"),(7,"COMPLETED"),(8,"COMPLETED"),(9,"COMPLETED"),(10,"DISPATCH_CLAIMED"),(11,"DISPATCH_CLAIMED")]
-        assert len(spawned)==11 and spawned.count("127.0.0.2")==2
+                *[(i,"COMPLETED") for i in range(1,6)],(6,"DISPATCH_CLAIMED"),(7,"DISPATCH_CLAIMED"),(8,"COMPLETED"),(9,"COMPLETED"),(10,"COMPLETED"),(11,"DISPATCH_CLAIMED"),(12,"DISPATCH_CLAIMED")]
+        assert len(spawned)==12 and spawned.count("127.0.0.2")==3
     with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
         db.execute("INSERT INTO source_generations VALUES (?,2)", (local_source,))
     db.close()
     assert reopened.local_source_state() == "BLOCKED"
     with pytest.raises(PermissionError):
         reopened.allocate_target(11,22)
-    assert len(spawned) == (11 if mode == "fresh" else 3) and not exclusive
+    assert len(spawned) == (12 if mode == "fresh" else 3) and not exclusive
 
 
 def test_enrolled_quick_ping_completion_reopens_original_native_proof(facts_trial):
