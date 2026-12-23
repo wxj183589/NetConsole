@@ -78,6 +78,37 @@ it('uses visible device, role and date selection, keyset page and selected fact 
   wrapper.unmount()
 })
 
+it.each(['single', 'multi'] as const)('shows safe retry feedback and clears busy state after a rejected %s V2 download', async (mode) => {
+  const wrapper=open();await flushPromises()
+  if(mode==='single'){
+    wrapper.findAllComponents({name:'ElSelect'})[0]!.vm.$emit('update:modelValue','HEARTBEAT')
+    wrapper.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','17');await flushPromises()
+    wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','13')
+    wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
+  }else{
+    mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
+    mocks.detail.mockResolvedValue({...wire,device,addresses:{items:[{address_id:13,address:'10.0.0.3',role:'BACKUP'},{address_id:14,address:'10.0.0.4',role:'PRIMARY'}],has_more:false,next_cursor:null}})
+    wrapper.unmount()
+    const multi=open();await flushPromises()
+    multi.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','17');await flushPromises()
+    multi.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','13');await flushPromises()
+    await multi.findAll('button').find(item=>item.text()==='加入多地址范围')!.trigger('click')
+    multi.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
+    mocks.download.mockRejectedValueOnce(new Error('private native save path detail'))
+    await multi.findAll('button').find(item=>item.text()==='导出所选多地址 Raw/Facts')!.trigger('click');await flushPromises()
+    expect(multi.text()).toContain('多地址导出失败，可重试。')
+    expect(multi.text()).not.toContain('private native save path detail')
+    expect(multi.findAll('button').find(item=>item.text()==='导出所选多地址 Raw/Facts')!.attributes('disabled')).toBeUndefined()
+    multi.unmount();return
+  }
+  mocks.download.mockRejectedValueOnce(new Error('private native save path detail'))
+  await wrapper.findAll('button').find(item=>item.text()==='导出 V2 Raw/Facts')!.trigger('click');await flushPromises()
+  expect(wrapper.text()).toContain('V2 导出失败，可重试。')
+  expect(wrapper.text()).not.toContain('private native save path detail')
+  expect(wrapper.findAll('button').find(item=>item.text()==='导出 V2 Raw/Facts')!.attributes('disabled')).toBeUndefined()
+  wrapper.unmount()
+})
+
 it('exports only the supported Heartbeat V2 range through the native download caller', async () => {
   const wrapper = open(); await flushPromises()
   wrapper.findAllComponents({ name: 'ElSelect' })[0]!.vm.$emit('update:modelValue', 'HEARTBEAT')
