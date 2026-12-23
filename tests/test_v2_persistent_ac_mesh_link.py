@@ -699,7 +699,9 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
     from fastapi.testclient import TestClient
     from netconsole.backend import v2_product_runtime_admission as runtime
     from netconsole.backend import v2_product_ac_mesh_approval as approvals
-    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator, runtime_mesh_private_command
+    from io import StringIO
+    import json
     from netconsole.backend.v2_persistent_ac_mesh_link import install_persistent_ac_mesh_collect_route
     from netconsole.core.v2_collection_scheduler import CollectionScheduler
     from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
@@ -751,14 +753,25 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
     wrong_address=site.register_management_address(wrong,"PRIMARY","192.0.2.14")
     with pytest.raises(PermissionError):
         owner.prepare(wrong,wrong_address,"e"*32)
-    scope=owner.prepare(old_slot.target.ac_id,old_slot.target.address_id,dispatch)
+    output=StringIO()
+    def private(message):
+        assert runtime_mesh_private_command(message,coordinators={"AC_MESH_LINK":owner},site_id=site.site_id,
+            launch_id=launch,running=lambda:True,output=output)
+        assert message=={}
+        return json.loads(output.getvalue().splitlines()[-1])
+    prepared=private({"command":"prepare-runtime-collection","operation":"ac-mesh-link","request_id":dispatch,
+        "site_id":"8","launch_id":launch,"device_id":str(old_slot.target.ac_id),"address_id":str(old_slot.target.address_id)})
+    assert prepared["status"]=="prepared"
+    scope=prepared["scope"]
     assert scope["device_id"]==str(old_slot.target.ac_id) and scope["role"]=="BACKUP"
     assert not host.calls and old_raw.read_bytes()==old_receipt.read_bytes()==b""
     with pytest.raises((RuntimeError,PermissionError)):
         owner.prepare(old_slot.target.ac_id,old_slot.target.address_id,"f"*32)
     with pytest.raises(PermissionError):
         owner.provide(dispatch,{**scope,"address_id":"999"},22,"fixture","secret")
-    owner.provide(dispatch,scope,22,"fixture","secret")
+    credential=private({"command":"provide-ac-mesh-link-credential","request_id":dispatch,
+        "scope":scope,"port":22,"username":"fixture","password":"sensitive-fixture"})
+    assert credential["status"]=="accepted" and "sensitive-fixture" not in output.getvalue()
     app=FastAPI()
     @app.middleware("http")
     async def desktop(request,call_next):
@@ -779,7 +792,9 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
         assert len(host.calls)==1 and events==["1.raw","1.receipt","session-closed"]
         next_scope=owner.prepare(old_slot.target.ac_id,old_slot.target.address_id,"2"*32)
         assert next_scope==scope
-        assert owner.cancel("2"*32)
+        cancelled=private({"command":"cancel-runtime-collection","operation":"ac-mesh-link","request_id":"2"*32,
+            "site_id":"8","launch_id":launch})
+        assert cancelled["status"]=="cancelled"
         assert owner.task_snapshot()["tasks"][0]["state"]=="CANCELLED"
         with pytest.raises(PermissionError):
             owner.prepare(old_slot.target.ac_id,old_slot.target.address_id,dispatch)

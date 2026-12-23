@@ -167,6 +167,10 @@ class ProductRuntimeMeshCoordinator:
             self._prepared[request_id] = _Prepared(request_id, owner, device_id, address_id)
             return owner.pending.scope
 
+    def has_request(self, request_id: str) -> bool:
+        with self._lock:
+            return request_id in self._seen_requests
+
     def provide(self, request_id, scope, port, username, password):
         with self._lock:
             if self._stopping:
@@ -247,3 +251,76 @@ class ProductRuntimeMeshCoordinator:
         with self._lock:
             latest = self._latest(device_id,address_id)
         return latest.read_current_observation() if latest else ("NOT_STARTED", ())
+
+
+def runtime_mesh_private_command(message, *, coordinators, site_id: int, launch_id: str, running, output) -> bool:
+    """Private parent command adapter, never a public HTTP credential endpoint.
+
+    The trusted child dispatcher owns this adapter and supplies only its
+    currently mounted coordinators. On normal GUI selection the parent sends
+    an exact integer target; the native child returns its private credential
+    scope, which the parent uses for the existing one-shot credential prompt.
+    """
+    import json
+    import re
+    from sqlite3 import DatabaseError
+
+    names = {"ac-mesh-link": "AC_MESH_LINK", "mr-mesh-link": "MR_MESH_LINK"}
+    if type(message) is not dict:
+        return False
+    command = message.get("command")
+    operation = message.get("operation")
+    if type(command) is not str:
+        return False
+    if command in {"prepare-runtime-collection", "cancel-runtime-collection"}:
+        if type(operation) is not str or operation not in names:
+            return False
+        event = "runtime-collection-prepare" if command.startswith("prepare") else "runtime-collection-cancel"
+        mode = "prepare" if command.startswith("prepare") else "cancel"
+    else:
+        operation = next((name for name in names if command == f"provide-{name}-credential"), None)
+        if operation is None:
+            return False
+        event, mode = f"{operation}-credential", "credential"
+    request_id = message.get("request_id")
+    if not _hex(request_id, 32):
+        message.clear()
+        return False
+    coordinator = coordinators.get(names[operation])
+    if coordinator is None:
+        return False
+    if type(coordinator) is not ProductRuntimeMeshCoordinator or coordinator.operation != names[operation]:
+        raise ValueError("private runtime Mesh-Link coordinator differs from mounted capability")
+    if mode == "credential" and not coordinator.has_request(request_id):
+        # A separate old fixed grant can retain its own private channel while
+        # ordinary runtime requests use only the runtime coordinator.
+        return False
+    result = {"event": event, "request_id": request_id, "status": "failed"}
+    try:
+        if not running() or not coordinator.matches(coordinator.live_static_enrollment.catalog, launch_id):
+            raise PermissionError("runtime Mesh-Link parent launch changed")
+        if mode == "credential":
+            if message.keys() != {"command", "request_id", "scope", "port", "username", "password"}:
+                raise PermissionError("invalid private credential request fields")
+            coordinator.provide(request_id,message["scope"],message["port"],message["username"],message["password"])
+            result["status"] = "accepted"
+        else:
+            common = {"command", "request_id", "operation", "site_id", "launch_id"}
+            expected = common | {"device_id", "address_id"} if mode == "prepare" else common
+            if message.keys() != expected or (message["site_id"],message["launch_id"]) != (str(site_id),launch_id):
+                raise PermissionError("runtime Mesh-Link private selection scope differs")
+            if mode == "prepare":
+                ids = (message["device_id"], message["address_id"])
+                if any(type(value) is not str or re.fullmatch(r"[1-9][0-9]{0,18}", value) is None for value in ids):
+                    raise PermissionError("runtime Mesh-Link requires canonical integer selectors")
+                result["scope"] = coordinator.prepare(*(require_id(int(value)) for value in ids),request_id)
+                result["status"] = "prepared"
+            else:
+                result["status"] = "cancelled" if coordinator.cancel(request_id) else "unconfirmed"
+    except (OSError, RuntimeError, TypeError, ValueError, DatabaseError):
+        pass
+    finally:
+        message.clear()
+    output.write(json.dumps(result,separators=(",",":"))+"\n")
+    output.flush()
+    return True
