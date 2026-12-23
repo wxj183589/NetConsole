@@ -651,7 +651,6 @@ def test_optical_return_native_receipts_map_ap_and_ac_and_preserve_newer_current
     from io import StringIO
     from threading import Event
     from types import SimpleNamespace
-    from netconsole.core.v2_integer_identity import SourceDeviceKey
     from zipfile import ZipFile
     from netconsole.application.rail_transit import v2_machine_transfer as transfer
     from netconsole.application.rail_transit.v2_persistent_fit_ap import FitApOpticalCapture
