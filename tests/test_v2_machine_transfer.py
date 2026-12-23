@@ -3029,6 +3029,36 @@ def test_machine_retire_is_idempotent_and_preserves_binding_without_orphan_evide
     assert not list((site.directory / "raw" / "machine-transfer").glob("*.raw"))
 
 
+def test_machine_transfer_rejects_stale_resource_revision_without_static_or_ledger_change(isolated):
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 501)
+    source = site.register_source("peer")
+    generation = site.enroll_source_generation(source)
+    initial = _resource(10, "initial", "switch", "192.0.2.10")
+    first_package = isolated / "initial-resource.zip"
+    export_machine_return(
+        first_package, site_id=501, source_id=source, generation_id=generation,
+        base_revision=0, revision=1, resources=[initial], facts=[], raw={},
+    )
+    first = import_machine_return(site, first_package, source_id=source, generation_id=generation)
+    mapped = dict(first.device_bindings)[10]
+    before_ledger = (site.directory / "raw" / "machine-transfer" / "import-ledger.json").read_bytes()
+    stale = {**initial, "name": "stale update", "expected_revision": 0}
+    stale_package = isolated / "stale-resource.zip"
+    export_machine_return(
+        stale_package, site_id=501, source_id=source, generation_id=generation,
+        base_revision=1, revision=2, resources=[stale], facts=[], raw={},
+    )
+    with pytest.raises(ValueError, match="resource revision"):
+        import_machine_return(site, stale_package, source_id=source, generation_id=generation)
+    assert site.resolve_source_device(SourceDeviceKey(source, generation, 10)) == mapped
+    assert site.device(mapped) == (mapped, "initial", False)
+    assert (site.directory / "raw" / "machine-transfer" / "import-ledger.json").read_bytes() == before_ledger
+    assert not (site.directory / "raw" / "machine-transfer" / "import-pending.json").exists()
+
+
 @pytest.mark.parametrize("kind,operation",[("mr","MR_MESH_LINK"),("ac","AC_MESH_LINK")])
 def test_mesh_resource_increment_adds_both_missing_addresses_and_is_idempotent(isolated,kind,operation):
     from netconsole.core.v2_integer_identity import SourceDeviceKey
