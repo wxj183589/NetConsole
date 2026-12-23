@@ -395,12 +395,46 @@ def open_v2_persistent_catalog(
             runtime_admission=runtime_admission,
         )
 
+        def fixed_syslog_evidence(*, task_id=None, after=0, before=None, limit=100, after_task_id=None):
+            # Fixed-grant current owner only; enrolled runtime has its own
+            # independently verified mapped History path. A Static lease
+            # alone never becomes broad site-level History authority.
+            if runtime_admission is not None or type(syslog_application_factory) is not ProductSyslogFactory:
+                return ()
+            if not syslog_lock.acquire(blocking=False):
+                raise RuntimeError("Syslog owner is busy")
+            try:
+                if type(syslog_application) is not IntegerSyslogDesktopRuntime:
+                    return ()
+                tasks_file_id, entries = syslog_application.closed_collection_entries(
+                    task_id=task_id, after=after, before=before, limit=limit, after_task_id=after_task_id,
+                )
+                if not entries:
+                    return ()
+                from netconsole.backend.v2_product_runtime_syslog_history import read_fixed_syslog_collection_evidence
+                results = []
+                for observed, admission, retained in entries:
+                    evidence = read_fixed_syslog_collection_evidence(
+                        syslog_application_factory, tasks_file_id=tasks_file_id,
+                        admission=admission, retained=retained,
+                    )
+                    if evidence.item.observed_at_ns != observed:
+                        raise ValueError("Syslog current owner's verified History time changed")
+                    results.append(evidence)
+                return tuple(results)
+            finally:
+                syslog_lock.release()
+
         def live_finite_task_evidence(task_id: int):
             if not site.active():
                 raise RuntimeError("persistent V2 lease ended")
             exact_readers = (fit_ap_optical_owner, switch_lldp_owner, switch_port_owner, ac_resource_owner, mr_mesh_owner, ac_mesh_owner)
             matches = [owner for owner in exact_readers if owner is not None and owner.last_task_id == task_id]
             matches.extend(owner for owner in runtime_finite.values() if owner.owns_task(task_id))
+            if not matches:
+                syslog = fixed_syslog_evidence(task_id=task_id)
+                if len(syslog) == 1:
+                    return syslog[0]
             if len(matches) != 1:
                 raise PermissionError("live collection readback requires an exact finite owner Task")
             try:
@@ -480,6 +514,12 @@ def open_v2_persistent_catalog(
                         after_observed_at_ns=after, before_observed_at_ns=before, limit=limit,
                         after_task_id=cursor_task,
                     )
+                elif operation == "SYSLOG":
+                    if runtime_admission is not None or type(syslog_application_factory) is not ProductSyslogFactory:
+                        raise PermissionError("live Syslog collection History requires exact current fixed owner")
+                    items = tuple(evidence.item for evidence in fixed_syslog_evidence(
+                        after=after, before=before, limit=limit, after_task_id=cursor_task,
+                    ))
                 else:
                     if cursor_task is not None:
                         raise PermissionError("collection History cursor requires approved History domain")
