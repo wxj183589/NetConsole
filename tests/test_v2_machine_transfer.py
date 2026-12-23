@@ -1280,6 +1280,14 @@ def test_mr_mesh_return_verifies_original_command_and_host_positive_observations
                             source_id=source,generation_id=generation,receipt_sha=bound.raw_receipt_sha256)
     actual=read_mr_mesh_observations(view,expected)
     assert len(actual)==2 and [row[13] for row in actual]==[51,30]
+    with mesh.pin_persistent_windows_root(slot.reservation.enrollment.root) as root, ExitStack() as held:
+        assert transfer.verify_imported_mr_mesh_evidence(view,root,held,bound)==(payload,body)
+    returned=host.directory/"raw"/bound.raw_locator
+    returned.write_bytes(payload+b"changed")
+    with mesh.pin_persistent_windows_root(slot.reservation.enrollment.root) as root, ExitStack() as held:
+        with pytest.raises(ValueError,match="wrapper differs"):
+            transfer.verify_imported_mr_mesh_evidence(view,root,held,bound)
+    returned.write_bytes(payload)
     repeat=transfer.import_machine_return(host,package,source_id=source,generation_id=generation,allowed_operations=operation)
     assert not repeat.imported and repeat.task_bindings==result.task_bindings
     bad=[{**facts[0],"items":[{**facts[0]["items"][0],"reported_rssi":999},facts[0]["items"][1]]}]

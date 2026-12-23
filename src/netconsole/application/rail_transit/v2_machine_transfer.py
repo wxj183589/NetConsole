@@ -8,7 +8,7 @@ source-generation binding for every incoming local device number.
 
 from __future__ import annotations
 
-from contextlib import closing, ExitStack, contextmanager
+from contextlib import closing, ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
@@ -1242,6 +1242,12 @@ class _IntegerPublicationSite:
     def active(self) -> bool:
         return True
 
+    def transaction_guard(self):
+        # Import is exclusively stopped by the runtime owner; retain the
+        # short transaction gate when the backing site exposes one.
+        guard = getattr(self._site, "transaction_guard", None)
+        return guard() if guard is not None else nullcontext()
+
     def _open(self, store: str, *, writable: bool = False):
         return self._site._open(store, writable=writable)
 
@@ -1597,6 +1603,68 @@ def verify_imported_heartbeat_evidence(site, root, held, bound, row):
                and type(entry.get("task_bindings")) is list and [remote,bound.task_id] in entry["task_bindings"]]
     if len(matches) != 1 or not site.active():
         raise PermissionError("imported Heartbeat package is not durably reconciled")
+    return payload,body
+
+
+def verify_imported_mr_mesh_evidence(site, root, held, item):
+    """Reparse the original peer response and compare the exact mapped durable Facts."""
+    from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+    from netconsole.repositories.v2_persistent_collection_tasks import _read_completed_raw_binding
+    from netconsole.repositories.v2_persistent_mr_mesh_link import read_mr_mesh_observations
+    from netconsole.services.online_mr.v2_native_mesh_projection import parse_native_mr_mesh_rows
+
+    bound = _read_completed_raw_binding(site, operation="MR_MESH_LINK", locator=item.raw_locator,
+        source_id=item.source_id, generation_id=item.generation_id, device_id=item.device_id,
+        address_id=item.address_id, role=item.role, fact_count=item.fact_count, receipt_sha256=item.raw_receipt_sha256)
+    match = re.fullmatch(r"machine-transfer/([a-f0-9]{16})-([1-9][0-9]{0,18})\.raw",bound.raw_locator or "")
+    if match is None or bound != item:
+        raise PermissionError("exact mapped MR Mesh-Link return required")
+    prefix, remote = match[1], require_id(int(match[2]))
+    folder=site.directory/"raw"/"machine-transfer"
+    _pin_raw_object(root,folder,held,directory=True)
+    raw_handle,_=_pin_raw_object(root,site.directory/"raw"/bound.raw_locator,held)
+    receipt_handle,_=_pin_raw_object(root,(site.directory/"raw"/bound.raw_locator).with_suffix(".receipt"),held)
+    payload=root.api.read_snapshot(raw_handle,root.api.snapshot_length(raw_handle,MAX_RAW_BYTES))
+    body=root.api.read_snapshot(receipt_handle,root.api.snapshot_length(receipt_handle,4096))
+    digest=sha256(body).hexdigest()
+    metadata=json.loads(body)
+    if (type(metadata) is not dict or metadata.get("kind")!="mr-mesh-link-command"
+            or metadata.get("remote_task_id")!=remote or metadata.get("remote_terminal_at_ns")!=bound.observed_at_ns
+            or digest!=bound.raw_receipt_sha256 or metadata.get("raw_sha256")!=sha256(payload).hexdigest()
+            or (bound.raw_file_id,bound.receipt_file_id)!=(sha256(bound.raw_locator.encode()).hexdigest()[:32],sha256(digest.encode()).hexdigest()[:32])):
+        raise ValueError("imported MR Mesh-Link transfer wrapper differs")
+    original=metadata["source_receipt"].encode("ascii")
+    source=json.loads(original)
+    if sha256(original).hexdigest()!=metadata.get("source_receipt_sha256"):
+        raise ValueError("imported MR Mesh-Link original receipt differs")
+    fact={"operation":"MR_MESH_LINK","source_receipt":metadata["source_receipt"],"source_receipt_sha256":metadata["source_receipt_sha256"],
+          "raw_sha256":metadata["raw_sha256"],"device_local_id":source["target"]["device_id"],"role":bound.role,
+          "address":source["address"],"remote_task_id":remote,"remote_session_id":source["session_id"],
+          "observed_at_ns":source["received_ns"],"terminal_at_ns":bound.observed_at_ns,
+          "items":[dict(zip(_MR_MESH_RETURN_FIELDS,row,strict=True)) for row in parse_native_mr_mesh_rows(payload)]}
+    target,_,records=_verified_return_mr_mesh(fact,payload,site_id=site.site_id,source_id=bound.source_id,generation_id=bound.generation_id)
+    with site.transaction_guard(), closing(site._open("static")) as static:
+        mapping=static.execute("SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=?",
+            (bound.source_id,bound.generation_id,target.device_id)).fetchone()
+        address=static.execute("SELECT device_id,role,address FROM management_addresses WHERE address_id=?",(bound.address_id,)).fetchone()
+    if mapping!=(bound.device_id,) or address!=(bound.device_id,bound.role,fact["address"]) or len(records)!=bound.fact_count:
+        raise PermissionError("imported MR Mesh-Link mapped identity differs")
+    ledger_handle,_=_pin_raw_object(root,folder/"import-ledger.json",held)
+    ledger=root.api.read_snapshot(ledger_handle,root.api.snapshot_length(ledger_handle,MAX_TRANSFER_BYTES))
+    value=json.loads(ledger)
+    if type(value) is not dict or value.keys()!={"schema","packages"} or value["schema"]!=1 or type(value["packages"]) is not list or _canonical(value)!=ledger:
+        raise ValueError("imported MR Mesh-Link package ledger invalid")
+    matches=[entry for entry in value["packages"] if type(entry) is dict and type(entry.get("package_id")) is str
+             and _HEX64.fullmatch(entry["package_id"]) and entry["package_id"].startswith(prefix)
+             and (entry.get("source_id"),entry.get("generation_id"))==(bound.source_id,bound.generation_id)
+             and type(entry.get("task_bindings")) is list and [remote,bound.task_id] in entry["task_bindings"]]
+    if len(matches)!=1 or _returned_raw_evidence(matches[0]["package_id"],fact,payload)!=(bound.raw_locator,body):
+        raise PermissionError("imported MR Mesh-Link package is not durably reconciled")
+    expected=_mr_mesh_host_rows(site,fact,payload,session=bound.session_id,target=bound.device_id,address_id=bound.address_id,
+        source_id=bound.source_id,generation_id=bound.generation_id,receipt_sha=digest)
+    read_mr_mesh_observations(site,expected)
+    if not site.active():
+        raise PermissionError("imported MR Mesh-Link lease ended")
     return payload,body
 
 
