@@ -1758,9 +1758,9 @@ def _plan_resource_address_additions(site,source_id,generation_id,resources):
                 missing=set(proposed)-set(existing)
                 if (current!=(item["kind"],0) or len(rows)!=len(existing)
                         or any(proposed.get(role)!=address for role,address in existing.items())
-                        or len(missing)>1 or missing and "PRIMARY" not in proposed):
+                        or missing and "PRIMARY" not in proposed):
                     raise ValueError("source resource conflicts with the bound host device; existing address roles immutable")
-                if missing: additions[remote]=next(iter(missing))
+                if missing: additions[remote]=frozenset(missing)
             for role,address in proposed.items():
                 if mapped is not None and role in existing:
                     continue  # Exact already-bound role is unchanged.
@@ -1801,8 +1801,8 @@ def _resource_bindings(site, source_id: int, generation_id: int, resources: list
             site.bind_source_device(SourceDeviceKey(source_id, generation_id, remote), mapped)
         else:
             if remote in additions:
-                site.add_managed_device_address(mapped,item["name"],kind=item["kind"],org_id=item["org_id"],
-                    primary_address=item["primary_address"],backup_address=item["backup_address"],expected_role=additions[remote])
+                site.add_managed_device_addresses(mapped,item["name"],kind=item["kind"],org_id=item["org_id"],
+                    primary_address=item["primary_address"],backup_address=item["backup_address"],expected_roles=additions[remote])
             else:
                 site.save_device(item["name"],kind=item["kind"],org_id=item["org_id"],device_id=mapped)
         result[remote] = mapped
