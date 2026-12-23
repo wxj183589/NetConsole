@@ -1,6 +1,6 @@
 import { apiRequest } from './client'
 import { validIntegerId, type IntegerWireId } from './v2IntegerCatalog'
-import type { V2AcResourceBatchTarget } from '../../../desktop_electron/src/shared/bridge'
+export type V2AcResourceBatchTarget = { readonly ac_id: string; readonly address_id: string; readonly role: 'PRIMARY' | 'BACKUP'; readonly address: string }
 
 type AcResourceBatchItemState = 'waiting' | 'ready' | 'blocked' | 'queued' | 'preparing' | 'running'
   | 'observed' | 'raw_only' | 'failed' | 'cancelled' | 'not_submitted' | 'readback_unconfirmed' | 'drain_unconfirmed'

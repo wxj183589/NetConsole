@@ -21,7 +21,7 @@ afterEach(() => { clearSiteContext(); setSiteContextMode('legacy'); vi.resetAllM
 it('uses actual AC name and backup address, one exact collection and observed rows without legacy queries or invented grouping', async () => {
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: binding.siteId, revision: binding.launchId, display_name: 'fixture' })
-  runtime.collect.mockResolvedValue({status:'observed', task_id:'51', session_id:'61', raw_receipt_sha256:'a'.repeat(64)})
+  runtime.collect.mockResolvedValue({status:'observed', task_id:'51', session_id:'61', raw_receipt_sha256:'a'.repeat(64)} as never)
   let read = 0
   api.mockImplementation(async path => {
     if (path.startsWith('/api/v2/integer/catalog/devices/21?')) return {

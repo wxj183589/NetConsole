@@ -2,6 +2,7 @@ import type { V2MeshBatchRequest, V2MeshBatchResult } from '../../../desktop_ele
 import { getPlatformAdapter } from '../platform/runtime'
 
 export type { V2MeshBatchOperation, V2MeshBatchTarget, V2MeshBatchRequest, V2MeshBatchResult } from '../../../desktop_electron/src/shared/bridge'
+export type V2MeshBatchItemResult = V2MeshBatchResult['items'][number]
 
 function assertMeshBatchResult(value: V2MeshBatchResult): V2MeshBatchResult {
   if (!value || !['completed', 'partial', 'failed', 'unconfirmed'].includes(value.status)

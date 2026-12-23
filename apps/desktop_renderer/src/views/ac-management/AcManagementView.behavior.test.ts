@@ -1013,9 +1013,9 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
 it('submits multiple AC resource targets once and stops the owned batch through status API', async () => {
   const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
   const wired = { site_id: scope.siteId, launch_id: scope.launchId }
-  const ac1 = { device_id: '9007199254740994', name: 'AC-1', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.1', backup_address: null }
-  const ac2 = { device_id: '9007199254740995', name: 'AC-2', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.2', backup_address: '192.0.2.9' }
-  const detail = (ac: typeof ac1) => ({ ...wired, device: ac, controller_id: null, controller_name: null,
+  const ac1 = { device_id: '9007199254740994', name: 'AC-1', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.1', backup_address: null } as const
+  const ac2 = { device_id: '9007199254740995', name: 'AC-2', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.2', backup_address: '192.0.2.9' } as const
+  const detail = (ac: typeof ac1 | typeof ac2) => ({ ...wired, device: ac, controller_id: null, controller_name: null,
     addresses: { items: ac.device_id === ac1.device_id
       ? [{ address_id: '11', role: 'PRIMARY', address: ac.primary_address }]
       : [{ address_id: '12', role: 'PRIMARY', address: ac.primary_address }, { address_id: '99', role: 'BACKUP', address: ac.backup_address! }], has_more: false, next_cursor: null },
@@ -1046,7 +1046,7 @@ it('submits multiple AC resource targets once and stops the owned batch through 
     await selectors[1]!.setValue(true)
     await flushPromises()
     expect(wrapper.text()).toContain('已选 2 个 AC')
-    expect(wrapper.get(`[data-testid="native-ac-batch-address-${ac2.device_id}"]`).element.value).toBe('12')
+    expect((wrapper.get(`[data-testid="native-ac-batch-address-${ac2.device_id}"]`).element as HTMLSelectElement).value).toBe('12')
     await wrapper.get(`[data-testid="native-ac-batch-address-${ac2.device_id}"]`).setValue('99')
     const nativeRequestCallsBeforeBatch = mocks.requestNativeCollection.mock.calls.length
     await wrapper.get('[data-testid="native-ac-resource-batch-start"]').trigger('click')

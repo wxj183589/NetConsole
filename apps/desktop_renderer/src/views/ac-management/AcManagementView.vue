@@ -59,7 +59,7 @@ import type {
 } from '../../types/acWebParity'
 import { displayInterfaceName } from '../../utils/interfaceName'
 import { acConfigDiffModel } from './configDiffAdapter'
-import type { V2AcResourceBatchTarget } from '../../../desktop_electron/src/shared/bridge'
+type V2AcResourceBatchTarget = { readonly ac_id: string; readonly address_id: string; readonly role: 'PRIMARY' | 'BACKUP'; readonly address: string }
 
 const store = useAcManagementStore()
 const AcControllersView = defineAsyncComponent(() => import('./AcControllersView.vue'))
