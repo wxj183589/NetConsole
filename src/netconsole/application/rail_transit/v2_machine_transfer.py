@@ -1502,8 +1502,8 @@ def _clear_final_import_checkpoint(ledger_path: Path, ledger, manifest, package_
     except (UnicodeDecodeError, json.JSONDecodeError):
         raise ValueError("machine transfer pending import checkpoint is invalid") from None
     scope = {
-        "site_id": manifest["site_id"], "source_id": manifest["source_id"],
-        "generation_id": manifest["generation_id"], "revision": manifest["revision"], "package_id": package_id,
+        "source_id": manifest["source_id"], "generation_id": manifest["generation_id"],
+        "revision": manifest["revision"], "package_id": package_id,
     }
     committed = any(
         type(entry) is dict and all(entry.get(key) == value for key, value in scope.items())
@@ -2930,10 +2930,10 @@ def _ensure_completed_lldp_current(
     with closing(site._open("dynamic")) as db:
         _qualify_lldp(db, site.site_id)
         prior = db.execute(_READ, (target, address_id)).fetchone()
-    if prior is not None and prior[2] == stamp and prior[:4] == expected[:4] and prior != expected:
+    if prior is not None and prior[4] == stamp and prior[:4] == expected[:4] and prior != expected:
         raise ValueError("machine transfer completed LLDP Current differs; no replay")
     if prior is not None and (
-        prior[2] >= stamp or (prior[0] == source_id and prior[1] > generation_id)
+        prior[4] >= stamp or (prior[2] == source_id and prior[3] > generation_id)
     ):
         if not _HEX64.fullmatch(prior[5] or ""):
             raise ValueError("machine transfer completed LLDP Current evidence is invalid")
