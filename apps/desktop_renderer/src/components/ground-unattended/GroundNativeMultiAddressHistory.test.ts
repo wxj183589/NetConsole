@@ -170,7 +170,7 @@ it('opens actual mature scatter only after all current-page probe evidence and c
   const item={run_id:1,session_id:null,sequence:1,task_id:null,capture_launch_id:null,source_id:4,generation_id:5,device_id:17,address_id:13,role:'BACKUP',received_at:stamp,received_utc:stamp}
   request.mockResolvedValue({items:[item],has_more:false,next_cursor:null})
   const verified={target_ip:'实际备用地址',received_at:stamp,status:'SUCCESS',rtt_display_ms:0,loss_percent:0}
-  chartProof.mockResolvedValueOnce([verified]).mockRejectedValueOnce(Error('Raw unavailable'))
+  chartProof.mockResolvedValueOnce([verified]).mockRejectedValueOnce(Error('Raw unavailable')).mockResolvedValueOnce([verified])
   const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets:[targets[0]!]},global:{stubs:{ElButton:button,ElSlider:true,ElSelect:true,ElOption:true,QuickPingChart:true}}})
   await flushPromises()
   expect(wrapper.findComponent({name:'QuickPingChart'}).exists()).toBe(false)
@@ -184,5 +184,14 @@ it('opens actual mature scatter only after all current-page probe evidence and c
   await wrapper.findAll('button').find(b=>b.text()==='从起始时间重新查询')!.trigger('click');await flushPromises()
   expect(wrapper.findComponent({name:'QuickPingChart'}).exists()).toBe(false)
   expect(wrapper.text()).toContain('未绘制部分结果')
+  expect(wrapper.get('[data-testid="native-replay-clock"]').text()).toContain('1 / 1 条观测')
+  await wrapper.findAll('button').find(b=>b.text()==='重新核验本页')!.trigger('click');await flushPromises()
+  expect(chartProof).toHaveBeenCalledTimes(3)
+  expect(wrapper.findComponent({name:'QuickPingChart'}).exists()).toBe(true)
+  expect(wrapper.text()).not.toContain('未绘制部分结果')
+  await wrapper.findAll('button').find(b=>b.text()==='关闭本页探测图')!.trigger('click');await flushPromises()
+  expect(wrapper.findComponent({name:'QuickPingChart'}).exists()).toBe(false)
+  expect(wrapper.findAll('li')).toHaveLength(1)
+  expect(wrapper.get('[data-testid="native-replay-clock"]').text()).toContain('1 / 1 条观测')
   wrapper.unmount()
 })
