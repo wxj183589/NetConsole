@@ -197,14 +197,15 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
 
 
 @pytest.mark.parametrize("additive", [False, True])
-def test_unattended_start_three_native_sources_share_only_current_launch_guard(monkeypatch, tmp_path, enrolled, additive):
+@pytest.mark.parametrize("cancel_batch", [False, True])
+def test_unattended_start_three_native_sources_share_only_current_launch_guard(monkeypatch, tmp_path, enrolled, additive, cancel_batch):
     """Three independently admitted native owners really persist while all are active.
 
     Socket ingress and SQLite are real; Windows handle/child mechanics use the
     established controlled fixture. A non-runtime caller stays excluded by
     the physical guard throughout the overlap.
     """
-    from threading import Event
+    from threading import Event, Lock
     from concurrent.futures import ThreadPoolExecutor
     import json
     from netconsole.application.rail_transit import (
@@ -234,6 +235,7 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
     monkeypatch.setattr(qp_desktop, "runtime_mode", lambda: qp_desktop.RuntimeMode.DESKTOP)
     monkeypatch.setattr(qp_native, "runtime_mode", lambda: qp_desktop.RuntimeMode.DESKTOP)
     qp_entered, release_qp = Event(), Event()
+    entered_targets, entered_lock = set(), Lock()
     spawned = []
     class QuickChild:
         def __init__(self, target):
@@ -242,8 +244,11 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
             for i in range(3):
                 yield (json.dumps({"resp":{"host":self.target,"seq":i,"size":72,"rtt":.1}})+"\n").encode(), _RAW_TIME, 100
                 if i == 0:
-                    qp_entered.set()
-                    assert release_qp.wait(8)
+                    with entered_lock:
+                        entered_targets.add(self.target)
+                        if len(entered_targets)==2:
+                            qp_entered.set()
+                    assert release_qp.wait(12)
             yield (json.dumps({"summary":{"host":self.target,"xmt":3,"rcv":3,"loss":0}})+"\n").encode(), "2026-12-21T00:01:01.123+08:00", 100
         def request_stop(self):
             release_qp.set()
@@ -267,7 +272,7 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
                 _STAMP, kwargs["timeout_ms"],
             )
             (entered if seq == 1 else second_probe).set()
-        assert kwargs["stop_event"].wait(10)
+        assert kwargs["stop_event"].wait(15)
         return iter(())
 
     monkeypatch.setattr(adapter, "run_fping_v5_json", fping)
@@ -303,12 +308,12 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(client.post,endpoint,params=scope,headers=headers,json=selection)
             try:
-                assert entered.wait(4) and qp_entered.wait(4), "actual native owners did not overlap"
+                assert entered.wait(5) and qp_entered.wait(5), "actual native owners did not overlap"
                 status = client.get(url+"unattended/status",params=scope,headers=headers).json()
                 assert status["owners"]["heartbeat"]["state"] == status["owners"]["syslog"]["state"] == "RUNNING"
                 assert status["owners"]["quick_ping"]["state"] in {"RUNNING","BUSY"}
                 batch_live = client.get(url+"quick-ping/batch/status",params=scope,headers=headers).json()
-                assert any(item["state"]=="RUNNING" for item in batch_live["items"])
+                assert sum(item["state"]=="RUNNING" for item in batch_live["items"]) == 2
                 assert client.post(endpoint,params=scope,headers=headers,json=selection).status_code == 409
                 with pytest.raises((PermissionError,OSError)):
                     with collector._reserve_persistent_v2_collector(physical_only):
@@ -326,17 +331,21 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
                 assert second_probe.wait(3)
                 assert client.get(url+"heartbeat/status",params=scope,headers=headers).json()["state"] == "RUNNING"
                 assert client.get(url+"syslog/status",params=scope,headers=headers).json()["state"] == "RUNNING"
+                if cancel_batch:
+                    first_stop=client.post(url+"unattended/stop",params=scope,headers=headers)
+                    assert first_stop.status_code in {200,202}, first_stop.text
             finally:
                 next_probe.set()
                 release_qp.set()
             started = future.result(timeout=10)
         assert started.status_code == 202, started.text
-        assert {item["owner"]:item["status"] for item in started.json()["start_results"]} == {
-            "quick_ping":"ACCEPTED","heartbeat":"ACCEPTED","syslog":"ACCEPTED"}
+        outcomes={item["owner"]:item["status"] for item in started.json()["start_results"]}
+        assert outcomes["heartbeat"]==outcomes["syslog"]=="ACCEPTED"
+        assert outcomes["quick_ping"] == ("CANCELLED" if cancel_batch else "ACCEPTED")
         assert set(spawned) == {"127.0.0.1","192.0.2.3"}
         completed = client.get(url+"quick-ping/batch/status",params=scope,headers=headers).json()
-        assert completed["status"] == "completed" and len(completed["items"]) == 2
-        assert client.post(url+"unattended/stop",params=scope,headers=headers).status_code == 200
+        assert completed["status"] == ("cancelled" if cancel_batch else "completed") and len(completed["items"]) == 2
+        _wait(lambda: client.post(url+"unattended/stop",params=scope,headers=headers).status_code == 200)
         result = client.get(url+"unattended/status",params=scope,headers=headers).json()
         assert result["state"] == "DRAINED" and result["terminal_for_launch"]
         assert result["owners"]["heartbeat"]["drain"] == result["owners"]["syslog"]["drain"] == "DRAINED"
@@ -352,10 +361,14 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
         assert heartbeat_facts.json()["count"] == 2
         assert {row["address_id"] for row in heartbeat_facts.json()["facts"]} == {22}
         for item in completed["items"]:
-            assert item["facts"]==3 and item["persisted_state"]=="COMPLETED"
             prior = client.get(url+"quick-ping/batch/history",params=scope|{"task_id":item["task_id"],"session_id":item["session_id"]},headers=headers)
-            assert prior.status_code==200,prior.text
-            assert len(prior.json()["facts"])==3
+            if cancel_batch:
+                assert item["persisted_state"]!="COMPLETED" and item["raw_records"]>=1
+                assert prior.status_code==403
+            else:
+                assert item["facts"]==3 and item["persisted_state"]=="COMPLETED"
+                assert prior.status_code==200,prior.text
+                assert len(prior.json()["facts"])==3
         # The terminal launch deliberately closes its live Syslog command
         # surface. Read the durable independent History instead of reopening
         # an owner just to get an in-memory view.
