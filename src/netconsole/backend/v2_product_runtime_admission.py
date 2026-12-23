@@ -329,11 +329,15 @@ class ProductRuntimeAdmission:
         self.pins = replace(self.pins, reservation=ApprovedV2CollectorReservation(renewed, self.pins.reservation.guard_file_id))
 
     def metadata_writer(self):
-        from netconsole.backend.v2_persistent_catalog_writer import PersistentCatalogWriteOwner, _require_no_additive_successor
+        from netconsole.backend.v2_persistent_catalog_writer import PersistentCatalogWriteOwner
+        from netconsole.backend.v2_product_primary_anchor import validate_primary_dependents
 
         if self._receipt.primary_site_id is not None or self._selection.additive:
             raise PermissionError("ordinary metadata mutation requires enrolled primary")
-        _require_no_additive_successor(self.enrollment.root, self.enrollment.site_id)
+        try:
+            validate_primary_dependents(self._selection, self._receipt)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise PermissionError("primary dependent site proof unavailable") from exc
         return PersistentCatalogWriteOwner(self.enrollment, self._selection, self._receipt, self.launch_id)
 
     @property

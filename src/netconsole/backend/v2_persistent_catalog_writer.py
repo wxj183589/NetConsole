@@ -12,7 +12,7 @@ import re
 from threading import RLock
 
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
-from netconsole.core.v2_integer_identity import decode_id
+from netconsole.core.v2_integer_identity import decode_id, require_id
 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite, _SCHEMA_VERSION
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment, _no_live_journals, _rollback_header
 from netconsole.storage.v2_catalog_operator_receipt import (
@@ -86,7 +86,13 @@ class PersistentCatalogWriteOwner:
             if (type(runtime) is not ProductRuntimeAdmission or not runtime.matches(self.enrollment, self.launch_id)
                     or runtime.static_receipt != self.receipt):
                 raise PermissionError("ordinary metadata writer requires the exact enrolled runtime owner")
-        with (runtime.hold_static_mutation() if runtime is not None else nullcontext()), pin_persistent_windows_root(self.enrollment.root) as root, ExitStack() as held:
+        from netconsole.backend.v2_product_primary_anchor import hold_primary_dependents
+        with (
+            runtime.hold_static_mutation() if runtime is not None else nullcontext()
+        ), pin_persistent_windows_root(self.enrollment.root) as root, ExitStack() as held, ExitStack() as dependencies:
+            dependent_ids = dependencies.enter_context(
+                hold_primary_dependents(self.selection, self.receipt)
+            ) if runtime is not None else None
             if (root.volume_id, root.file_id) != (
                 self.enrollment.approved_root_volume_id, self.enrollment.approved_root_file_id,
             ):
@@ -160,6 +166,7 @@ class PersistentCatalogWriteOwner:
                     marker_value=marker_value, receipt=self.receipt,
                     receipt_id=receipt_identity.file_id,
                     grant_id=None if grant_identity is None else grant_identity.file_id,
+                    dependent_ids=dependent_ids,
                 )
                 yield session
                 if runtime is not None and session.receipt != self.receipt:
@@ -170,6 +177,19 @@ class PersistentCatalogWriteOwner:
                         raise PersistentCatalogWriteBlocked(
                             "ordinary metadata writer stopped after an unconfirmed successor"
                         ) from exc
+                # Independently verify and release the retained dependent
+                # roster/receipt/marker handles before releasing the native
+                # primary guard. On an uncertain postcheck, block only the
+                # exact published primary marker; never rewrite a dependent.
+                try:
+                    dependencies.close()
+                except BaseException as exc:
+                    if runtime is not None and session.receipt != self.receipt:
+                        session.stop_unaccepted_successor()
+                        raise PersistentCatalogWriteBlocked(
+                            "ordinary metadata writer stopped after unconfirmed dependent postcheck"
+                        ) from exc
+                    raise
 
 
 @dataclass(slots=True)
@@ -190,6 +210,7 @@ class PersistentCatalogWriteSession:
     receipt: ApprovedCatalogReceipt
     receipt_id: object
     grant_id: object | None
+    dependent_ids: frozenset[int] | None = None
     _lock: RLock = field(default_factory=RLock, repr=False)
     _failed: bool = field(default=False, init=False, repr=False)
 
@@ -221,6 +242,7 @@ class PersistentCatalogWriteSession:
                     )
                 if hashlib.sha256(_static_snapshot(self.site)).hexdigest() != self.receipt.static_snapshot_sha256:
                     raise PermissionError("persistent Catalog database changed outside the approved writer")
+                self._verify_dependent_namespace()
                 return True
             except Exception:
                 self._failed = True
@@ -244,21 +266,22 @@ class PersistentCatalogWriteSession:
                     writing, expected_id=self.receipt_id, raw_writer=True,
                 )
                 grant_handle = self._open_grant(writing, raw_writer=True)
-                if self.grant_id is None:
-                    # Hold the primary marker writable; concurrent additive
-                    # admission has to hold the same marker read-only.
-                    _require_no_additive_successor(self.site.root, self.site.site_id)
+                self._verify_dependent_namespace()
                 marker_raw = self._read_handle(marker_handle)
                 receipt_raw = self._read_handle(receipt_handle)
                 grant_raw = self._read_grant(grant_handle)
                 self._validate_live_state(marker_raw, receipt_raw, grant_raw)
                 if hashlib.sha256(_static_snapshot(self.site)).hexdigest() != self.receipt.static_snapshot_sha256:
                     raise PermissionError("persistent Catalog database changed outside the approved writer")
+                # Refuse an exhausted generation before the business write.
+                require_id(self.marker_value.get("catalog_generation", 0) + 1)
                 committed = False
                 try:
                     result = operation(self.site)
                     committed = True
+                    self._verify_dependent_namespace()
                     self._publish_generation(marker_handle, receipt_handle, grant_handle)
+                    self._verify_dependent_namespace()
                     return result
                 except BaseException as exc:
                     if committed:
@@ -288,7 +311,10 @@ class PersistentCatalogWriteSession:
                     self._read_handle(marker_handle), self._read_handle(receipt_handle), self._read_grant(grant_handle),
                 )
                 try:
-                    return self._publish_generation(marker_handle, receipt_handle, grant_handle)
+                    self._verify_dependent_namespace()
+                    digest = self._publish_generation(marker_handle, receipt_handle, grant_handle)
+                    self._verify_dependent_namespace()
+                    return digest
                 except BaseException as exc:
                     self._stop_after_uncertain_commit(marker_handle)
                     raise PersistentCatalogWriteBlocked(
@@ -310,7 +336,12 @@ class PersistentCatalogWriteSession:
             include_collection_config="syslog_settings" in names,
         )
         digest = hashlib.sha256(snapshot).hexdigest()
-        marker_value = {**self.marker_value, "static_snapshot_sha256": digest}
+        if digest == self.receipt.static_snapshot_sha256:
+            # A semantic no-op is not a new primary revision and must not
+            # consume an ordinal or create a duplicate forward proof.
+            return digest
+        generation = require_id(self.marker_value.get("catalog_generation", 0) + 1)
+        marker_value = {**self.marker_value, "static_snapshot_sha256": digest, "catalog_generation": generation}
         marker_raw = json.dumps(marker_value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
         if len(marker_raw) > _MAX_MARKER:
             raise ValueError("persistent Catalog generation marker is too large")
@@ -344,6 +375,16 @@ class PersistentCatalogWriteSession:
         self.marker_value = marker_value
         self.receipt = updated_receipt
         return digest
+
+    def _verify_dependent_namespace(self) -> None:
+        # Called only while the primary READY marker is held as native
+        # raw_writer; legitimate additive publication must pin it read-only.
+        if self.dependent_ids is None:
+            _require_no_additive_successor(self.site.root, self.site.site_id)
+            return
+        from netconsole.backend.v2_product_primary_anchor import primary_dependent_ids
+        if primary_dependent_ids(self.site.root, self.site.site_id) != self.dependent_ids:
+            raise PermissionError("primary dependent namespace changed before publication")
 
     def _read_handle(self, handle) -> bytes:
         self.api.rewind(handle)
@@ -414,6 +455,9 @@ def _parse_marker(
     if (
         type(value) is not dict or value.get("kind") != "netconsole-v2-persistent"
         or value.get("schema") != 1 or value.get("profile") != "integer-v2"
+        or ("catalog_generation" in value and (
+            type(value["catalog_generation"]) is not int or not 1 <= value["catalog_generation"] <= (1 << 63) - 1
+        ))
         or value.get("state") != "READY" or value.get("site_schema") != _SCHEMA_VERSION
         or decode_id(value.get("site_id")) != enrollment.site_id
         or value.get("root_volume_id") != volume or value.get("root_file_id") != root_id

@@ -147,6 +147,16 @@ def test_enrolled_product_metadata_edit_no_grant_and_restart_preserves_ids(admit
 @pytest.mark.parametrize("failure",["receipt","successor"])
 def test_enrolled_metadata_refuses_additive_and_uncertain_publication(admitted,monkeypatch,failure):
     owner=admitted.owner
+    original_profile=primary_anchor._protected_profile
+    @contextmanager
+    def missing_roster_profile(path):
+        if path==admitted.control.parent:
+            yield SimpleNamespace(canonical_root=path,volume_id=owner.static_receipt.root_volume_id,
+                file_id="7"*32,api=admitted.Native(),acl=admitted.Acl())
+        else:
+            with original_profile(path) as held:
+                yield held
+    monkeypatch.setattr(primary_anchor,"_protected_profile",missing_roster_profile)
     headers={"x-netconsole-session":"a"*32}
     base=f"/api/v2/integer/catalog/devices/{admitted.device}"
     payload={"name":"must preserve","kind":"switch","org_id":admitted.line}
@@ -328,3 +338,156 @@ def test_primary_metadata_successor_chain_preserves_additive_original_anchor(adm
         primary_anchor.validate_primary_dependents(admitted.selection,current)
     stage.rmdir()
     assert {p.relative_to(destination):p.read_bytes() for p in destination.rglob("*") if p.is_file()}==before
+
+
+def test_exact_organization_rename_uses_enrolled_native_guard_and_successor(admitted):
+    owner = admitted.owner
+    previous = owner.static_receipt
+    with owner.hold_site():
+        with pytest.raises(PermissionError, match="sharing"):
+            with owner.metadata_writer().open(runtime=owner):
+                pytest.fail("writer overlapped the native collector guard")
+    assert owner.static_receipt == previous
+    with owner.metadata_writer().open(runtime=owner) as writer_session:
+        assert writer_session.mutate(lambda site: site.rename_organization(
+            admitted.line, "Renamed line", expected_name="line", expected_kind="line", expected_parent_id=None,
+        )) == admitted.line
+    assert owner.static_receipt != previous
+    assert not (admitted.control/"product-catalog-write-approval.json").exists()
+    restarted = admitted.admission()
+    with restarted.hold_site() as (site,_,__):
+        with site._open("static") as db:
+            assert db.execute("SELECT org_id,name,kind,parent_org_id FROM organizations").fetchall() == [
+                (admitted.line,"Renamed line","line",None)]
+            assert db.execute("SELECT device_id,org_id FROM devices").fetchall()==[(admitted.device,admitted.line)]
+            assert db.execute("SELECT line_org_id FROM site_profile").fetchall()==[(admitted.line,)]
+
+
+def _registered_secondary(admitted, monkeypatch):
+    """Provision a real isolated additive site and protected roster witness."""
+    old = admitted.owner.static_receipt
+    second = foundation.initialize_integer_site(admitted.root, 9)
+    line = second.register_organization("second line", "line")
+    second.register_site_profile("second site", line)
+    second.set_syslog_settings()
+    second.register_device("second device")
+    (second.directory / collector._GUARD).touch()
+    digest = sha256(writer._static_snapshot(foundation.PersistentIntegerSite(admitted.root,9))).hexdigest()
+    secondary_raw = json.dumps({
+        "kind":"netconsole-v2-site-ready","schema":1,"profile":"integer-v2","state":"READY",
+        "site_id":9,"site_schema":3,"root_volume_id":old.root_volume_id,"root_file_id":old.root_file_id,
+        "static_snapshot_sha256":digest,"primary_ready_marker_sha256":old.ready_marker_sha256,
+    },sort_keys=True,separators=(",",":")).encode()
+    secondary_marker = second.directory / repo_catalog._ADDITIVE_MARKER
+    secondary_marker.write_bytes(secondary_raw)
+    secondary = controls.ApprovedCatalogReceipt(
+        old.root,old.root_volume_id,old.root_file_id,9,old.site_schema,digest,sha256(secondary_raw).hexdigest(),
+        old.site_id,old.ready_marker_sha256,
+    )
+    operator = admitted.control.parent
+    secondary_control = operator/"catalog-control-9"
+    secondary_control.mkdir()
+    (secondary_control/"catalog-enrollment.json").write_bytes(json.dumps({
+        "kind":"netconsole-v2-catalog-enrollment","schema":2,"site_id":9,"state":"READY","root":str(old.root),
+        "site_schema":old.site_schema,"root_volume_id":old.root_volume_id,"root_file_id":old.root_file_id,
+        "static_snapshot_sha256":digest,"ready_marker_sha256":secondary.ready_marker_sha256,
+        "primary_site_id":8,"primary_ready_marker_sha256":old.ready_marker_sha256,
+    },sort_keys=True,separators=(",",":")).encode())
+    location = controls.TrustedCatalogReceiptLocation(secondary_control,old.root_volume_id,"6"*32)
+    roster = operator/"catalog-site-roster.json"
+    roster.write_bytes(json.dumps({
+        "kind":"netconsole-v2-catalog-site-roster","schema":1,"primary_site_id":8,
+        "sites":[{"site_id":9,"volume_id":old.root_volume_id,"file_id":"6"*32}],
+    },sort_keys=True,separators=(",",":")).encode())
+    original_profile = primary_anchor._protected_profile
+    @contextmanager
+    def profile(path):
+        if path==admitted.control:
+            with original_profile(path) as held:
+                yield held
+        else:
+            assert path in (operator,secondary_control)
+            with original_profile(admitted.control) as native:
+                yield SimpleNamespace(canonical_root=path,volume_id=old.root_volume_id,
+                    file_id="7"*32 if path==operator else "6"*32,api=native.api,acl=native.acl)
+    monkeypatch.setattr(primary_anchor,"_protected_profile",profile)
+    monkeypatch.setattr(controls,"_protected_profile",profile)
+    # The production parser requires the fixed operator directory name,
+    # whereas this synthetic fixture's parent is a pytest scratch path.
+    monkeypatch.setattr(controls,"read_fixed_catalog_roster",lambda *_:{9:location})
+    before = {p.relative_to(second.directory):p.read_bytes() for p in second.directory.rglob("*") if p.is_file()}
+    return secondary, secondary_marker, roster, before
+
+
+def test_registered_secondary_survives_primary_a_b_a_and_noop_generations(admitted, monkeypatch):
+    owner = admitted.owner
+    initial = owner.static_receipt
+    secondary, secondary_marker, roster, before = _registered_secondary(admitted,monkeypatch)
+    revisions=[initial.ready_marker_sha256]
+    for name, generation in (("B",1),("before",2),("before",2),("C",3)):
+        with owner.metadata_writer().open(runtime=owner) as session:
+            # Native dependent holds remain through primary mutation and proof.
+            assert "read" in admitted.locks[secondary_marker]
+            assert "read" in admitted.locks[roster]
+            assert session.mutate(lambda site:site.save_device(name,kind="switch",org_id=admitted.line,
+                                device_id=admitted.device))==admitted.device
+        current=owner.static_receipt
+        assert json.loads(admitted.marker.read_bytes())["catalog_generation"]==generation
+        assert current.static_snapshot_sha256 == initial.static_snapshot_sha256 if name=="before" else current.static_snapshot_sha256 != initial.static_snapshot_sha256
+        if len(revisions)==generation+1:
+            assert current.ready_marker_sha256==revisions[-1]
+        else:
+            assert current.ready_marker_sha256 not in revisions
+            revisions.append(current.ready_marker_sha256)
+        proof=primary_anchor.verify_primary_anchor_successor(admitted.selection,current,secondary)
+        assert proof.original_marker_sha256==initial.ready_marker_sha256
+        with repo_catalog.open_pinned_catalog_scope(primary_anchor.enrollment_for_receipt(secondary,verified_primary_anchor=proof)) as site:
+            with site._open("static") as db:
+                assert db.execute("SELECT name FROM devices").fetchall()==[("second device",)]
+        assert {p.relative_to(secondary_marker.parent):p.read_bytes() for p in secondary_marker.parent.rglob("*") if p.is_file()}==before
+    assert len(revisions)==4
+    assert len(list(admitted.control.glob("primary-static-successor-*.json")))==3
+    assert admitted.admission().static_receipt==owner.static_receipt
+
+
+def test_primary_writer_rechecks_unregistered_namespace_before_and_after_mutation(admitted,monkeypatch):
+    owner=admitted.owner
+    _registered_secondary(admitted,monkeypatch)
+    unknown=admitted.root/"10"
+    with owner.metadata_writer().open(runtime=owner) as session:
+        unknown.mkdir()
+        with pytest.raises(PermissionError,match="namespace"):
+            session.mutate(lambda site:pytest.fail("unknown site should block before DB commit"))
+        unknown.rmdir()
+    original=owner.static_receipt
+    with pytest.raises(writer.PersistentCatalogWriteBlocked,match="uncertain"):
+        with owner.metadata_writer().open(runtime=owner) as session:
+            def changed_namespace(site):
+                result=site.save_device("committed but blocked",kind="switch",org_id=admitted.line,device_id=admitted.device)
+                unknown.mkdir()
+                return result
+            session.mutate(changed_namespace)
+    assert json.loads(admitted.marker.read_bytes())["state"]=="INCOMPLETE"
+    assert owner.static_receipt==original
+    assert admitted.site.device(admitted.device)[1]=="committed but blocked"
+
+
+def test_primary_writer_uncertain_dependent_postcheck_blocks_exact_successor(admitted,monkeypatch):
+    owner=admitted.owner
+    secondary, marker, roster, before=_registered_secondary(admitted,monkeypatch)
+    real_accept=runtime.ProductRuntimeAdmission.accept_static_successor
+    def changed_after_successor(self,previous,successor):
+        real_accept(self,previous,successor)
+        # Emulate an external actor bypassing the native readonly pin. The
+        # real native pin disallows an ordinary competing write; readback
+        # still detects unexpected modification and stops the primary.
+        roster.write_bytes(b"{}")
+    monkeypatch.setattr(runtime.ProductRuntimeAdmission,"accept_static_successor",changed_after_successor)
+    with pytest.raises(writer.PersistentCatalogWriteBlocked,match="dependent postcheck"):
+        with owner.metadata_writer().open(runtime=owner) as session:
+            session.mutate(lambda site:site.save_device("committed before drift",kind="switch",org_id=admitted.line,device_id=admitted.device))
+    assert json.loads(admitted.marker.read_bytes())["state"]=="INCOMPLETE"
+    assert admitted.site.device(admitted.device)[1]=="committed before drift"
+    assert {p.relative_to(marker.parent):p.read_bytes() for p in marker.parent.rglob("*") if p.is_file()}==before
+    with pytest.raises((ValueError,PermissionError)):
+        admitted.admission()
