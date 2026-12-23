@@ -487,6 +487,31 @@ it('paginates nearby copied Syslog using the exact saved cursor without falling 
   wrapper.unmount()
 })
 
+it('shows clipboard failures only on the page that initiated the copy', async () => {
+  mocks.scope.mockResolvedValue({ ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' })
+  mocks.index.mockResolvedValueOnce({ items: [row], has_more: true, next_cursor: { received_utc: row.received_utc, collection_id: 8, sequence: 0 } })
+    .mockResolvedValueOnce({ items: [{ ...row, sequence: 1 }], has_more: false, next_cursor: null })
+  const wrapper = open()
+  try {
+    await flushPromises()
+    const action = (label: string) => wrapper.findAll('button').find(item => item.text() === label)!
+    const failure = '复制当前页失败。'
+    await action('查询回放').trigger('click'); await flushPromises()
+    let reject!: (reason: Error) => void
+    mocks.clipboard.mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail }))
+    await action('复制当前页').trigger('click')
+    await action('下一页').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('第 2 页')
+    reject(new Error('old clipboard failure')); await flushPromises()
+    expect(wrapper.text()).not.toContain(failure)
+    expect(action('复制当前页').attributes('disabled')).toBeUndefined()
+
+    mocks.clipboard.mockRejectedValueOnce(new Error('current clipboard failure'))
+    await action('复制当前页').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain(failure)
+  } finally { wrapper.unmount() }
+})
+
 it('links exact same-time page markers to the chosen list row without new queries or inferred observations', async () => {
   const second = {...row,session_id:9}
   const factResponse = await mocks.facts(); mocks.facts.mockClear(); mocks.facts.mockResolvedValue({...factResponse,session_id:9})
