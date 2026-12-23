@@ -5,13 +5,14 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { SwitchLldpPage } from '../../api/v2SwitchLldpScope'
 
 const mocks = vi.hoisted(() => ({
-  runtimeOperations: [] as string[], canNative: vi.fn(), requestNative: vi.fn(),
+  runtimeOperations: [] as string[], canNative: vi.fn(), requestNative: vi.fn(), recoverNative: vi.fn(),
   getSwitchLldpPage: vi.fn(), getSwitchLldpCollectionStatus: vi.fn(), collectSwitchLldp: vi.fn(),
   getSwitchPortInventory: vi.fn(), canRequestSwitchPortInventory: vi.fn(), requestSwitchPortInventoryCollection: vi.fn(),
 }))
 vi.mock('../../api/v2SwitchLldp', () => mocks)
 vi.mock('../../platform/runtime', () => ({
   getRuntimeConfig: () => ({ hostType: 'electron', v2RuntimeCollectionOperations: mocks.runtimeOperations }),
+  getPlatformAdapter: () => ({ recoverV2NativeCollection: mocks.recoverNative }),
 }))
 vi.mock('../../platform/v2NativeCollection', () => ({
   canRequestV2NativeCollection: mocks.canNative, requestV2NativeCollection: mocks.requestNative,
@@ -38,7 +39,7 @@ const availability = (collection_available: boolean) => ({
 })
 beforeEach(() => { mocks.getSwitchLldpCollectionStatus.mockResolvedValue(availability(false)) })
 afterEach(() => {
-  mocks.runtimeOperations = []; mocks.canNative.mockReset(); mocks.requestNative.mockReset()
+  mocks.runtimeOperations = []; mocks.canNative.mockReset(); mocks.requestNative.mockReset(); mocks.recoverNative.mockReset()
   mocks.getSwitchLldpPage.mockReset()
   mocks.getSwitchLldpCollectionStatus.mockReset()
   mocks.collectSwitchLldp.mockReset()
@@ -292,5 +293,58 @@ it('uses ordinary private Host collection for selected backup and never fixed PO
   expect(mocks.collectSwitchLldp).not.toHaveBeenCalled()
   expect(wrapper.text()).toContain('本次采集已发布')
   expect(mocks.getSwitchLldpPage).toHaveBeenCalledTimes(2)
+  wrapper.unmount()
+})
+
+it('confirms only the original selected backup native exit before enabling a new LLDP action', async () => {
+  mocks.runtimeOperations = ['switch-lldp']
+  mocks.canNative.mockReturnValue(true)
+  mocks.requestNative.mockResolvedValueOnce({status:'unconfirmed'}).mockResolvedValueOnce({status:'observed'})
+  mocks.recoverNative.mockResolvedValueOnce({status:'unconfirmed'}).mockResolvedValueOnce({status:'drained'})
+  const backup = {...absent,address_id:13}
+  mocks.getSwitchLldpPage.mockResolvedValue(backup)
+  const wrapper = mount(Panel,{props:{...props,addresses:[...props.addresses,{address_id:13,role:'BACKUP',address:'192.0.2.13'}]}})
+  await wrapper.get('select').setValue('13')
+  await flushPromises()
+  await wrapper.findAll('button').find(b=>b.text()==='采集一次 LLDP')!.trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('原生退出确认前不可再次采集')
+  expect(wrapper.findAll('button').some(b=>b.text()==='采集一次 LLDP')).toBe(false)
+  await wrapper.get('[data-testid="lldp-recover-native"]').trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('原生退出仍未确认')
+  expect(mocks.requestNative).toHaveBeenCalledTimes(1)
+  await wrapper.get('[data-testid="lldp-recover-native"]').trigger('click')
+  await flushPromises()
+  expect(mocks.recoverNative).toHaveBeenCalledTimes(2)
+  expect(mocks.recoverNative).toHaveBeenCalledWith({operation:'switch-lldp',deviceId:'9',addressId:'13'})
+  expect(wrapper.text()).toContain('已确认上次原生采集退出')
+  expect(wrapper.text()).not.toContain('本次采集已发布')
+  expect(mocks.requestNative).toHaveBeenCalledTimes(1)
+  await wrapper.findAll('button').find(b=>b.text()==='采集一次 LLDP')!.trigger('click')
+  await flushPromises()
+  expect(mocks.requestNative).toHaveBeenCalledTimes(2)
+  wrapper.unmount()
+})
+
+it('remembers the exact uncertain native address after detaching the renderer request',async()=>{
+  mocks.runtimeOperations=['switch-lldp']
+  mocks.canNative.mockReturnValue(true)
+  mocks.getSwitchLldpPage.mockImplementation(scope=>Promise.resolve({...absent,address_id:Number(scope.addressId)}))
+  let settle!: (value:unknown)=>void
+  mocks.requestNative.mockReturnValueOnce(new Promise(resolve=>{settle=resolve}))
+  const wrapper=mount(Panel,{props:{...props,addresses:[...props.addresses,{address_id:13,role:'BACKUP',address:'192.0.2.13'}]}})
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+  await wrapper.findAll('button').find(b=>b.text()==='采集一次 LLDP')!.trigger('click')
+  await wrapper.get('select').setValue('13')
+  settle({status:'unconfirmed'})
+  await flushPromises()
+  expect(wrapper.findAll('button').some(b=>b.text()==='采集一次 LLDP')).toBe(false)
+  expect(wrapper.find('[data-testid="lldp-recover-native"]').exists()).toBe(false)
+  expect(wrapper.text()).toContain('切回原地址确认释放')
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+  expect(wrapper.find('[data-testid="lldp-recover-native"]').exists()).toBe(true)
   wrapper.unmount()
 })

@@ -2177,6 +2177,12 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
                 assert original.raw_locator is not None and original.outcome=="DRAIN_UNCONFIRMED"
             blocked_qp=client.post(base+"/start",params=qp_query,headers=headers,json=other)
             assert blocked_qp.status_code==503 and "DRAIN_UNCONFIRMED" in blocked_qp.text
+            exact_recover=lldp_path+"/collect/recover"
+            uncertain_headers={**headers,"x-netconsole-switch-request":uncertain_request}
+            assert client.post(exact_recover,params=lldp_query).status_code==401
+            assert client.post(exact_recover,params=lldp_query,headers=headers).status_code==403
+            assert client.post(exact_recover,params={**lldp_query,"address_id":"22"},headers=uncertain_headers).status_code==403
+            assert client.post(exact_recover,params=lldp_query,headers=uncertain_headers).json()["status"]=="unconfirmed"
             assert prepare_lldp("1"*32)["status"]=="failed"
             assert not reopened.collector_guard_drained
             lldp_close_confirmed.set()
@@ -2187,11 +2193,14 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             kept_raw=uncertain_raw.read_bytes()
             uncertain_raw.write_bytes(kept_raw+b"tampered fixture")
             try:
-                assert prepare_lldp("1"*32)["status"]=="failed"
+                assert client.post(exact_recover,params=lldp_query,headers=uncertain_headers).json()["status"]=="unconfirmed"
                 assert not reopened.collector_guard_drained
                 assert client.get("/api/v2/integer/ready",headers=headers).json()["collection_finite_budget"]["parked_native_slots"]==1
             finally:
                 uncertain_raw.write_bytes(kept_raw)
+            recovered=client.post(exact_recover,params=lldp_query,headers=uncertain_headers)
+            assert recovered.status_code==200 and recovered.json()["status"]=="drained"
+            assert client.post(exact_recover,params=lldp_query,headers=uncertain_headers).json()["status"]=="drained"
             assert prepare_lldp("1"*32)["status"]=="prepared"
             with reopened.hold_site() as (leased,_,__):
                 resolved=read_collection_history_task(leased,int(uncertain_task["task_id"]))

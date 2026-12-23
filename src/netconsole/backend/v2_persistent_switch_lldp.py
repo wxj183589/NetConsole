@@ -102,6 +102,36 @@ def install_persistent_switch_lldp_route(
             "address_id": encode_id(address), "collection_available": available,
         }
 
+    @app.post("/api/v2/integer/catalog/switch-lldp/collect/recover")
+    def recover_switch(
+        request: Request, response: Response, site_id: str, requested_launch_id: str,
+        device_id: str, address_id: str,
+    ) -> dict:
+        response.headers.update(_NO_STORE)
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if site_id != str(site.site_id) or requested_launch_id != launch_id:
+            raise HTTPException(409, "persistent V2 switch LLDP recovery scope changed", headers=_NO_STORE)
+        if (sorted(key for key, _ in request.query_params.multi_items())
+                != ["address_id", "device_id", "requested_launch_id", "site_id"]
+                or request.headers.get("content-length") not in (None, "0")
+                or "transfer-encoding" in request.headers):
+            raise HTTPException(400, "switch LLDP recovery requires only exact scope", headers=_NO_STORE)
+        switch,address = _id(device_id),_id(address_id)
+        dispatch_id = request.headers.get("x-netconsole-switch-request")
+        if runtime_owner is None or not runtime_owner.has_request(dispatch_id):
+            raise HTTPException(403, "original switch LLDP owner required", headers=_NO_STORE)
+        if not site.active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        try:
+            confirmed = runtime_owner.recover_exact(switch,address,dispatch_id)
+        except PermissionError:
+            raise HTTPException(403, "original switch LLDP recovery scope differs",headers=_NO_STORE) from None
+        except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError):
+            confirmed = False
+        return {"site_id":encode_id(site.site_id),"launch_id":launch_id,"device_id":encode_id(switch),
+                "address_id":encode_id(address),"status":"drained" if confirmed else "unconfirmed"}
+
     @app.post("/api/v2/integer/catalog/switch-lldp/collect")
     def collect_switch(
         request: Request, response: Response, site_id: str, requested_launch_id: str,

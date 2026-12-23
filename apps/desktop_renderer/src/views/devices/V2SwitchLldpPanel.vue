@@ -9,7 +9,7 @@ import type { SwitchPortInventoryItem, SwitchPortInventoryPage } from '../../api
 import { collectSwitchLldp, getSwitchLldpCollectionStatus, getSwitchLldpPage } from '../../api/v2SwitchLldp'
 import type { SwitchLldpCollectionResult, SwitchLldpPage, SwitchLldpScope } from '../../api/v2SwitchLldpScope'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
-import { getRuntimeConfig } from '../../platform/runtime'
+import { getRuntimeConfig, getPlatformAdapter } from '../../platform/runtime'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 
 const props = defineProps<{
@@ -27,6 +27,13 @@ const availabilityState = ref<'idle' | 'checking' | 'ready' | 'unavailable'>('id
 const collecting = ref(false)
 const collectionResult = ref<SwitchLldpCollectionResult | { status: 'observed' | 'raw_only'; count: null; reason?: undefined }>()
 const collectionUnconfirmed = ref(false)
+const uncertainAddress = ref('')
+const ordinaryPendingAddress = ref('')
+const recoveryBusy = ref(false)
+const recoveryMessage = ref('')
+const ordinaryFailed = ref(false)
+let recoveryGeneration = 0
+
 const portPage = ref<SwitchPortInventoryPage>()
 const lastPortPage = ref<SwitchPortInventoryPage>()
 const portCompared = ref(false)
@@ -72,7 +79,11 @@ function reset() {
   availabilityState.value = 'idle'
   collecting.value = false
   collectionResult.value = undefined
-  collectionUnconfirmed.value = false
+  collectionUnconfirmed.value = !!addressId.value && uncertainAddress.value === addressId.value
+  recoveryGeneration += 1
+  recoveryBusy.value = false
+  recoveryMessage.value = ''
+  ordinaryFailed.value = false
   portPage.value = undefined
   portState.value = 'idle'
   portError.value = ''
@@ -194,6 +205,8 @@ async function collectPortInventory() {
 }
 
 watch(() => [props.siteId, props.launchId, props.deviceId], () => {
+  uncertainAddress.value = ''
+  ordinaryPendingAddress.value = ''
   addressId.value = ''
   reset()
 }, { flush: 'sync' })
@@ -218,7 +231,7 @@ async function load(cursor?: string) {
   // Read-only availability is independent from Dynamic current lookup; a
   // missing/invalid status response cannot grant a collection action.
   if (ordinaryLldpEnabled()) {
-    collectionAvailable.value = canRequestV2NativeCollection('switch-lldp', String(scope.deviceId), String(scope.addressId))
+    collectionAvailable.value = !uncertainAddress.value && !ordinaryPendingAddress.value && canRequestV2NativeCollection('switch-lldp', String(scope.deviceId), String(scope.addressId))
     availabilityState.value = 'ready'
   } else {
     void getSwitchLldpCollectionStatus(scope, current.signal).then(result => {
@@ -244,8 +257,12 @@ async function load(cursor?: string) {
 }
 
 async function collect() {
-  if (!hasAddress() || !collectionAvailable.value || collecting.value) return
+  if (!hasAddress() || !collectionAvailable.value || collecting.value || collectionUnconfirmed.value || recoveryBusy.value || uncertainAddress.value || ordinaryPendingAddress.value) return
   const scope = currentScope()
+  const ordinary = ordinaryLldpEnabled()
+  const sameDevice = () => String(props.siteId) === String(scope.siteId) && props.launchId === scope.launchId
+    && String(props.deviceId) === String(scope.deviceId)
+  if (ordinary) ordinaryPendingAddress.value = String(scope.addressId)
   request?.abort()
   request = undefined
   if (state.value === 'loading') state.value = 'idle'
@@ -257,18 +274,28 @@ async function collect() {
   collectionAvailable.value = false
   collectionResult.value = undefined
   collectionUnconfirmed.value = false
+  recoveryMessage.value = ''
+  ordinaryFailed.value = false
   try {
-    if (ordinaryLldpEnabled()) {
+    if (ordinary) {
       // Never fall back to a fixed direct POST when the native owner exists;
       // the private parent must prepare the exact selected management address.
       if (!canRequestV2NativeCollection('switch-lldp', String(scope.deviceId), String(scope.addressId))) throw new Error('当前采集范围无效')
       const result = await requestV2NativeCollection({
         operation: 'switch-lldp', deviceId: String(scope.deviceId), addressId: String(scope.addressId),
       })
+      if (ordinary && sameDevice() && result.status === 'unconfirmed') {
+        uncertainAddress.value = String(scope.addressId)
+        if (addressId.value === uncertainAddress.value) collectionUnconfirmed.value = true
+      }
+      if (ordinary && sameDevice() && ordinaryPendingAddress.value === String(scope.addressId)) ordinaryPendingAddress.value = ''
       if (collectionRequest !== current || current.signal.aborted) return
       if (result.status === 'observed' || result.status === 'raw_only') {
         collectionResult.value = { status: result.status, count: null }
+      } else if (result.status === 'failed') {
+        ordinaryFailed.value = true
       } else {
+        uncertainAddress.value = String(scope.addressId)
         collectionUnconfirmed.value = true
       }
     } else {
@@ -279,14 +306,55 @@ async function collect() {
     collecting.value = false
     await load()
   } catch {
-    if (collectionRequest === current && !current.signal.aborted) {
-      collectionUnconfirmed.value = true
+    if (ordinary && sameDevice()) {
+      uncertainAddress.value = String(scope.addressId)
+      if (addressId.value === uncertainAddress.value) collectionUnconfirmed.value = true
     }
+    if (collectionRequest === current && !current.signal.aborted) collectionUnconfirmed.value = true
   } finally {
+    if (ordinary && sameDevice() && ordinaryPendingAddress.value === String(scope.addressId)) ordinaryPendingAddress.value = ''
+    if (ordinary && sameDevice() && collectionRequest !== current && !uncertainAddress.value && hasAddress()) void load()
     if (collectionRequest === current) {
       collectionRequest = undefined
       collecting.value = false
     }
+  }
+}
+
+async function recoverNativeLldp(): Promise<void> {
+  if (!hasAddress() || !ordinaryLldpEnabled() || !collectionUnconfirmed.value
+    || uncertainAddress.value !== addressId.value || collecting.value || recoveryBusy.value) return
+  const scope = currentScope()
+  const generation = ++recoveryGeneration
+  const adapter = getPlatformAdapter()
+  if (!adapter.recoverV2NativeCollection) {
+    recoveryMessage.value = '当前桌面未提供原生关闭确认，请通过任务中心停止并排空。'
+    return
+  }
+  recoveryBusy.value = true
+  recoveryMessage.value = ''
+  const sameDevice = () => String(props.siteId) === String(scope.siteId) && props.launchId === scope.launchId
+    && String(props.deviceId) === String(scope.deviceId)
+  try {
+    const result = await adapter.recoverV2NativeCollection({
+      operation:'switch-lldp',deviceId:String(scope.deviceId),addressId:String(scope.addressId),
+    })
+    if (!sameDevice()) return
+    if (result.status === 'drained' && uncertainAddress.value === String(scope.addressId)) {
+      uncertainAddress.value = ''
+      collectionUnconfirmed.value = false
+      collectionResult.value = undefined
+      ordinaryFailed.value = true
+      recoveryMessage.value = '已确认上次原生采集退出。上次失败/未确认结果保持不变，现在可以重新发起采集。'
+      if (hasAddress()) await load()
+    } else if (generation === recoveryGeneration) {
+      recoveryMessage.value = '原生退出仍未确认。不会重新启动采集，请稍后再次确认。'
+    }
+  } catch {
+    if (sameDevice() && generation === recoveryGeneration)
+      recoveryMessage.value = '原生退出确认失败，请稍后再试；不会自动重新采集。'
+  } finally {
+    if (generation === recoveryGeneration) recoveryBusy.value = false
   }
 }
 
@@ -314,7 +382,7 @@ onUnmounted(reset)
     </label>
     <p v-else>无可用管理地址。</p>
     <div v-if="addressId">
-      <button v-if="collectionAvailable && !collecting" type="button" @click="collect">采集一次 LLDP</button>
+      <button v-if="collectionAvailable && !collecting && !collectionUnconfirmed && !uncertainAddress && !ordinaryPendingAddress && !recoveryBusy" type="button" @click="collect">采集一次 LLDP</button>
       <p v-if="collecting" role="status">正在执行已批准的 LLDP 采集并保存原始数据…</p>
       <p v-else-if="collectionResult?.status === 'observed'" role="status">
         本次采集已发布<span v-if="collectionResult.count !== null">：{{ collectionResult.count }} 个邻居</span>。
@@ -325,11 +393,18 @@ onUnmounted(reset)
         下方如有记录，为已有当前观测，不代表本次采集结果。
       </p>
       <p v-else-if="collectionUnconfirmed" role="alert">
-        本次采集结果未确认。不会自动重试，请刷新核对当前数据及独立批准状态。
+        本次采集失败或结果未确认。不会自动重试；原生退出确认前不可再次采集。
       </p>
+      <p v-else-if="ordinaryFailed" role="status">上次采集未成功或结果未确认，不代表已更新当前 LLDP。</p>
+      <p v-else-if="uncertainAddress" role="alert">另一管理地址的原生采集退出尚未确认，请切回原地址确认释放。</p>
       <p v-else-if="availabilityState === 'checking'" role="status">正在核对独立采集批准…</p>
       <p v-else-if="availabilityState === 'unavailable'">独立采集批准状态不可用。</p>
       <p v-else-if="availabilityState === 'ready' && !collectionAvailable">当前无可用的独立采集批准。</p>
+      <button v-if="collectionUnconfirmed && ordinaryLldpEnabled() && uncertainAddress === addressId" type="button"
+        data-testid="lldp-recover-native" :disabled="recoveryBusy" @click="recoverNativeLldp">
+        {{ recoveryBusy ? '正在确认原生退出…' : '确认上次采集退出' }}
+      </button>
+      <p v-if="recoveryMessage" role="status">{{ recoveryMessage }}</p>
       <button v-if="collectionUnconfirmed && state === 'idle'" type="button" @click="load()">刷新状态与当前记录</button>
     </div>
     <p v-if="state === 'loading'" role="status">正在读取交换机 LLDP…</p>

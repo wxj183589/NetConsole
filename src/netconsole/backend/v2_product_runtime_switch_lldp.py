@@ -290,6 +290,24 @@ class ProductRuntimeSwitchLldpCoordinator(ProductRuntimeFiniteCoordinator):
             owner = self._get(dispatch_id, device_id, address_id).owner
         return owner if owner.unattended_state == "DRAIN_UNCONFIRMED" else None
 
+    def recover_exact(self, device_id, address_id, dispatch_id):
+        """Only a retained original private request can confirm its own drain."""
+        with self._lock:
+            owner = self._get(dispatch_id, device_id, address_id).owner
+        if owner.unattended_state == "DRAIN_UNCONFIRMED" and not owner.recover_drain():
+            return False
+        if owner.unattended_state == "NOT_STARTED":
+            # A timed-out HTTP that never reached its native owner can be
+            # explicitly cancelled; don't create or start another task here.
+            if not owner.cancel_unstarted_after_rejection():
+                return False
+        if owner.unattended_state in {"BUSY", "DRAIN_UNCONFIRMED", "NOT_STARTED"}:
+            return False
+        snapshot = owner.task_snapshot()
+        return snapshot["status"] == "READ" and len(snapshot["tasks"]) == 1 and snapshot["tasks"][0]["state"] in {
+            "COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED",
+        }
+
     def cancel_rejected(self, device_id, address_id, dispatch_id):
         with self._lock:
             selected = self._get(dispatch_id, device_id, address_id).owner
