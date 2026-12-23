@@ -144,14 +144,27 @@ def _switch_port_evidence(dynamic, site_id, candidates, ambiguous, is_current_sw
     return result
 
 
-def _read_current(static, dynamic, site_id, page):
-    _qualify_lldp(dynamic, site_id)
-    _qualify_optical(dynamic, site_id)
-    ids = tuple(row[0] for row in page)
-    page_addresses = _bounded(static.execute(
+def _page_addresses(static,page):
+    ids=tuple(row[0] for row in page)
+    return _bounded(static.execute(
         f"""SELECT device_id,address_id,address FROM management_addresses
             WHERE device_id IN ({_placeholders(ids)}) LIMIT ?""", (*ids, _MAX_ADDRESSES + 1),
     ), _MAX_ADDRESSES) if ids else []
+
+
+def _zero_switch_rows(dynamic):
+    return _bounded(dynamic.execute(
+        """SELECT device_id,address_id,source_id,generation_id,observed_at_ns,evidence
+           FROM switch_lldp_current WHERE neighbors_json='[]' LIMIT ?""", (_MAX_EVIDENCE + 1,),
+    ), _MAX_EVIDENCE)
+
+
+def _read_current(static, dynamic, site_id, page, *, page_addresses=None, matching=None, zero=None,qualified=False):
+    if not qualified:
+        _qualify_lldp(dynamic, site_id)
+        _qualify_optical(dynamic, site_id)
+    ids=tuple(row[0] for row in page)
+    if page_addresses is None:page_addresses=_page_addresses(static,page)
     ips = sorted({row[2] for row in page_addresses})
     owners = defaultdict(set)
     if ips:
@@ -161,18 +174,16 @@ def _read_current(static, dynamic, site_id, page):
             (*ips, _MAX_EVIDENCE + 1),
         ), _MAX_EVIDENCE):
             owners[ip].add(device)
-        matching = _bounded(dynamic.execute(
-            f"""SELECT l.device_id,l.address_id,l.source_id,l.generation_id,l.observed_at_ns,l.evidence,j.value
-                FROM switch_lldp_current l, json_each(l.neighbors_json) j
-                WHERE json_extract(j.value,'$.neighbor_ip') IN ({_placeholders(ips)}) LIMIT ?""",
-            (*ips, _MAX_EVIDENCE + 1),
-        ), _MAX_EVIDENCE)
-    else:
-        matching = []
-    zero = _bounded(dynamic.execute(
-        """SELECT device_id,address_id,source_id,generation_id,observed_at_ns,evidence
-           FROM switch_lldp_current WHERE neighbors_json='[]' LIMIT ?""", (_MAX_EVIDENCE + 1,),
-    ), _MAX_EVIDENCE)
+        if matching is None:
+            matching = _bounded(dynamic.execute(
+                f"""SELECT l.device_id,l.address_id,l.source_id,l.generation_id,l.observed_at_ns,l.evidence,j.value
+                    FROM switch_lldp_current l, json_each(l.neighbors_json) j
+                    WHERE json_extract(j.value,'$.neighbor_ip') IN ({_placeholders(ips)}) LIMIT ?""",
+                (*ips, _MAX_EVIDENCE + 1),
+            ), _MAX_EVIDENCE)
+    elif matching is None:
+        matching=[]
+    if zero is None:zero=_zero_switch_rows(dynamic)
     optical = _bounded(dynamic.execute(
         f"""SELECT fit_ap_id,address_id,interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,evidence
             FROM fit_ap_optical_current WHERE fit_ap_id IN ({_placeholders(ids)}) LIMIT ?""",
@@ -306,12 +317,86 @@ def read_trackside_ap_inventory_summary(
     return {"inventory_count": total, "planned_count": planned, "assigned_station_count": grouped, "linked_ac_count": linked}
 
 
-def read_trackside_ap_business(
-    site, *, after_id: int | None = None, limit: int = _MAX_PAGE,
-    ap_name: str | None = None, station: str | None = None, station_id: int | None = None,
-    organization_id: int | None = None, include_descendants: bool = False, selected_ids: tuple[int,...] = (),
-) -> dict:
-    """One exact site page. Static rows remain visible even if Dynamic is unavailable."""
+def _inventory_rows(static,*,after_id,limit,ap_name,station,station_id,organization_id,include_descendants,selected_ids):
+    selection_clause=" AND ap.device_id IN ("+",".join("?" for _ in selected_ids)+")" if selected_ids else ""
+    rows = static.execute(
+        """WITH RECURSIVE selected_orgs(org_id) AS (
+               SELECT org_id FROM organizations WHERE org_id=?
+               UNION
+               SELECT child.org_id FROM organizations child JOIN selected_orgs parent ON child.parent_org_id=parent.org_id
+               WHERE ?=1
+           )
+           SELECT ap.device_id,ap.name,org.name,ac.device_id,
+                  (SELECT COUNT(*) FROM fit_ap_segments s WHERE s.fit_ap_id=ap.device_id),
+                  direct.org_id,direct.name,direct.kind
+           FROM devices ap
+           LEFT JOIN organizations org ON org.org_id=ap.org_id AND org.kind IN ('station','depot','parking_yard')
+           LEFT JOIN organizations direct ON direct.org_id=ap.org_id
+           LEFT JOIN fit_ap_ac rel ON rel.fit_ap_id=ap.device_id
+           LEFT JOIN devices ac ON ac.device_id=rel.ac_id AND ac.kind='ac' AND ac.retired=0
+           WHERE ap.kind='fit_ap' AND ap.retired=0 AND ap.device_id>?
+             AND (? IS NULL OR instr(lower(ap.name),lower(?))>0)
+             AND (? IS NULL OR org.name=?) AND (? IS NULL OR org.org_id=?)
+             AND (? IS NULL OR ap.org_id IN (SELECT org_id FROM selected_orgs))
+           """+selection_clause+" ORDER BY ap.device_id LIMIT ?",
+        (organization_id, int(include_descendants), after_id or 0, ap_name, ap_name, station, station, station_id, station_id,
+         organization_id, *selected_ids, limit + 1),
+    ).fetchall()
+    return rows
+
+
+def _project_page(rows,limit,evidence=None):
+    page=rows[:limit]
+    facts_available=evidence is not None
+    devices,candidates,ambiguous,optical,zero_count,switch_ports=evidence or ({},{},set(),{},None,{})
+    items = []
+    for ap, name, org, ac, planned, organization, organization_name, organization_kind in page:
+        ll = candidates.get(ap, {})
+        optics = optical.get(ap, [])
+        association = "unavailable" if not facts_available else (
+            "ambiguous" if ap in ambiguous or len(ll) > 1 else "reported_ip_match" if len(ll) == 1 else "not_observed"
+        )
+        optical_state = "unavailable" if not facts_available else (
+            "ambiguous" if len(optics) > 1 else "not_observed" if not optics else
+            "rx_unavailable" if optics[0][1] is None else "observed"
+        )
+        switch_name = interface = mac = rx = lldp_time = optical_time = switch_id = switch_address_id = None
+        if association == "reported_ip_match":
+            (switch_id, interface, reported_mac), (lldp_time, _peer, switch_address_id) = next(iter(ll.items()))
+            switch_name = devices[switch_id][0]
+            mac = reported_mac if reported_mac is not None and _MAC.fullmatch(reported_mac) else None
+        if optical_state in {"observed", "rx_unavailable"}:
+            optical_time, rx = optics[0]
+        port_time, link, switch_rx = switch_ports.get(ap, (None, None, None)) if facts_available else (None, None, None)
+        times = [stamp for stamp in (lldp_time, optical_time, port_time) if stamp is not None]
+        # Keep independent observation timestamps: physical port status
+        # does not prove AP reachability or threshold alarm state.
+        items.append({
+            "fit_ap_id": encode_id(ap), "ac_id": None if ac is None else encode_id(ac),
+            "switch_device_id": None if switch_id is None else encode_id(switch_id),
+            "switch_address_id": None if switch_address_id is None else encode_id(switch_address_id),
+            "planning_state": "segment_recorded" if planned else "not_recorded",
+            "planning_count": planned,
+            "organization": None if organization is None else {
+                "org_id": encode_id(organization), "name": organization_name, "kind": organization_kind,
+            },
+            "association_state": association, "ap_optical_state": optical_state,
+            "lldp_observed_at_ns": None if lldp_time is None else str(lldp_time),
+            "ap_optical_observed_at_ns": None if optical_time is None else str(optical_time),
+            "switch_port_observed_at_ns": None if port_time is None else str(port_time),
+            "site": org, "device_name": switch_name, "switch_vendor": None, "interface_name": interface,
+            "link_status": link, "ap_mac": mac, "ap_name": name, "switch_rx_power": switch_rx,
+            "switch_optical_status": None, "ap_rx_power": rx, "ap_optical_status": None,
+            "updated_at": str(max(times)) if times else None,
+        })
+    return {
+        "items": items, "next_cursor": encode_id(page[-1][0]) if len(rows) > limit else None,
+        "facts_status": "available" if facts_available else "unavailable",
+        "verified_zero_switch_observations": zero_count,
+    }
+
+
+def _read_options(site,*,after_id,limit,ap_name,station,station_id,organization_id,include_descendants,selected_ids):
     if after_id is not None:
         require_id(after_id)
     if type(limit) is not int or not 1 <= limit <= _MAX_PAGE or not site.active():
@@ -320,94 +405,117 @@ def read_trackside_ap_business(
     if type(selected_ids) is not tuple or len(selected_ids)>64 or len(set(selected_ids))!=len(selected_ids):
         raise ValueError("invalid exact trackside AP selection")
     for identity in selected_ids:require_id(identity)
-    selection_clause=" AND ap.device_id IN ("+",".join("?" for _ in selected_ids)+")" if selected_ids else ""
+    return dict(after_id=after_id,limit=limit,ap_name=ap_name,station=station,station_id=station_id,
+        organization_id=organization_id,include_descendants=include_descendants,selected_ids=selected_ids)
 
+
+def _begin_read(connection):
+    connection.execute("PRAGMA trusted_schema=OFF")
+    connection.execute("PRAGMA query_only=ON")
+    connection.execute("BEGIN")
+
+
+def read_trackside_ap_business(
+    site, *, after_id: int | None = None, limit: int = _MAX_PAGE,
+    ap_name: str | None = None, station: str | None = None, station_id: int | None = None,
+    organization_id: int | None = None, include_descendants: bool = False, selected_ids: tuple[int,...] = (),
+) -> dict:
+    """One exact site page. Static rows remain visible even if Dynamic is unavailable."""
+    options=_read_options(site,after_id=after_id,limit=limit,ap_name=ap_name,station=station,station_id=station_id,
+        organization_id=organization_id,include_descendants=include_descendants,selected_ids=selected_ids)
     with closing(site._open("static")) as static:
-        static.execute("PRAGMA trusted_schema=OFF")
-        static.execute("PRAGMA query_only=ON")
-        static.execute("BEGIN")
-        rows = static.execute(
-            """WITH RECURSIVE selected_orgs(org_id) AS (
-                   SELECT org_id FROM organizations WHERE org_id=?
-                   UNION
-                   SELECT child.org_id FROM organizations child JOIN selected_orgs parent ON child.parent_org_id=parent.org_id
-                   WHERE ?=1
-               )
-               SELECT ap.device_id,ap.name,org.name,ac.device_id,
-                      (SELECT COUNT(*) FROM fit_ap_segments s WHERE s.fit_ap_id=ap.device_id),
-                      direct.org_id,direct.name,direct.kind
-               FROM devices ap
-               LEFT JOIN organizations org ON org.org_id=ap.org_id AND org.kind IN ('station','depot','parking_yard')
-               LEFT JOIN organizations direct ON direct.org_id=ap.org_id
-               LEFT JOIN fit_ap_ac rel ON rel.fit_ap_id=ap.device_id
-               LEFT JOIN devices ac ON ac.device_id=rel.ac_id AND ac.kind='ac' AND ac.retired=0
-               WHERE ap.kind='fit_ap' AND ap.retired=0 AND ap.device_id>?
-                 AND (? IS NULL OR instr(lower(ap.name),lower(?))>0)
-                 AND (? IS NULL OR org.name=?) AND (? IS NULL OR org.org_id=?)
-                 AND (? IS NULL OR ap.org_id IN (SELECT org_id FROM selected_orgs))
-               """+selection_clause+" ORDER BY ap.device_id LIMIT ?",
-            (organization_id, int(include_descendants), after_id or 0, ap_name, ap_name, station, station, station_id, station_id,
-             organization_id, *selected_ids, limit + 1),
-        ).fetchall()
-        page = rows[:limit]
-        facts_available = "dynamic" in site.domains
-        devices, candidates, ambiguous, optical, zero_count, switch_ports = {}, {}, set(), {}, None, {}
-        if facts_available:
+        _begin_read(static)
+        rows=_inventory_rows(static,**options)
+        evidence=None
+        if "dynamic" in site.domains:
             try:
                 with closing(site._open("dynamic")) as dynamic:
-                    dynamic.execute("PRAGMA trusted_schema=OFF")
-                    dynamic.execute("PRAGMA query_only=ON")
-                    dynamic.execute("BEGIN")
-                    devices, candidates, ambiguous, optical, zero_count, switch_ports = _read_current(static, dynamic, site.site_id, page)
-            except (OSError, ValueError, sqlite3.DatabaseError):
-                # A failed or unverified Dynamic read is not evidence of zero.
-                # Preserve the available Static inventory without claiming facts.
-                facts_available = False
-        items = []
-        for ap, name, org, ac, planned, organization, organization_name, organization_kind in page:
-            ll = candidates.get(ap, {})
-            optics = optical.get(ap, [])
-            association = "unavailable" if not facts_available else (
-                "ambiguous" if ap in ambiguous or len(ll) > 1 else "reported_ip_match" if len(ll) == 1 else "not_observed"
-            )
-            optical_state = "unavailable" if not facts_available else (
-                "ambiguous" if len(optics) > 1 else "not_observed" if not optics else
-                "rx_unavailable" if optics[0][1] is None else "observed"
-            )
-            switch_name = interface = mac = rx = lldp_time = optical_time = switch_id = switch_address_id = None
-            if association == "reported_ip_match":
-                (switch_id, interface, reported_mac), (lldp_time, _peer, switch_address_id) = next(iter(ll.items()))
-                switch_name = devices[switch_id][0]
-                mac = reported_mac if reported_mac is not None and _MAC.fullmatch(reported_mac) else None
-            if optical_state in {"observed", "rx_unavailable"}:
-                optical_time, rx = optics[0]
-            port_time, link, switch_rx = switch_ports.get(ap, (None, None, None)) if facts_available else (None, None, None)
-            times = [stamp for stamp in (lldp_time, optical_time, port_time) if stamp is not None]
-            # Keep independent observation timestamps: physical port status
-            # does not prove AP reachability or threshold alarm state.
-            items.append({
-                "fit_ap_id": encode_id(ap), "ac_id": None if ac is None else encode_id(ac),
-                "switch_device_id": None if switch_id is None else encode_id(switch_id),
-                "switch_address_id": None if switch_address_id is None else encode_id(switch_address_id),
-                "planning_state": "segment_recorded" if planned else "not_recorded",
-                "planning_count": planned,
-                "organization": None if organization is None else {
-                    "org_id": encode_id(organization), "name": organization_name, "kind": organization_kind,
-                },
-                "association_state": association, "ap_optical_state": optical_state,
-                "lldp_observed_at_ns": None if lldp_time is None else str(lldp_time),
-                "ap_optical_observed_at_ns": None if optical_time is None else str(optical_time),
-                "switch_port_observed_at_ns": None if port_time is None else str(port_time),
-                "site": org, "device_name": switch_name, "switch_vendor": None, "interface_name": interface,
-                "link_status": link, "ap_mac": mac, "ap_name": name, "switch_rx_power": switch_rx,
-                "switch_optical_status": None, "ap_rx_power": rx, "ap_optical_status": None,
-                "updated_at": str(max(times)) if times else None,
-            })
-    return {
-        "items": items, "next_cursor": encode_id(page[-1][0]) if len(rows) > limit else None,
-        "facts_status": "available" if facts_available else "unavailable",
-        "verified_zero_switch_observations": zero_count,
-    }
+                    _begin_read(dynamic)
+                    evidence=_read_current(static,dynamic,site.site_id,rows[:limit])
+            except (OSError,ValueError,sqlite3.DatabaseError):
+                pass # Explicit Static-only; unavailable evidence is not zero.
+        return _project_page(rows,limit,evidence)
+
+
+_EXPORT_WINDOW_PAGES=10
+_EXPORT_WINDOW_BYTES=16*1024*1024
+
+class _WindowEvidenceTooLarge(ValueError):
+    pass
+
+
+def _window_matches(dynamic,addresses):
+    """One SQLite JSON scan per bounded window, then exact per-page partitions."""
+    pages_by_ip=defaultdict(set)
+    for index,rows in enumerate(addresses):
+        for _,__,ip in rows:pages_by_ip[ip].add(index)
+    matching=[[] for _ in addresses]
+    if pages_by_ip:
+        # The union can contain more IPs than SQLite's bind-variable limit;
+        # a bound JSON array is only a query parameter, not a new stored cache.
+        ips=json.dumps(sorted(pages_by_ip),separators=(",",":"))
+        limit=_MAX_EVIDENCE*len(addresses)
+        cursor=dynamic.execute(
+            """SELECT l.device_id,l.address_id,l.source_id,l.generation_id,l.observed_at_ns,l.evidence,j.value,
+                      json_extract(j.value,'$.neighbor_ip')
+               FROM switch_lldp_current l, json_each(l.neighbors_json) j
+               WHERE json_extract(j.value,'$.neighbor_ip') IN (SELECT value FROM json_each(?)) LIMIT ?""",
+            (ips,limit+1))
+        count=0;size=0
+        for row in cursor:
+            count+=1
+            size+=len(row[6].encode("utf-8"))
+            if size>_EXPORT_WINDOW_BYTES:
+                cursor.close()
+                raise _WindowEvidenceTooLarge("bounded window evidence bytes exceeded")
+            if count>limit:raise ValueError("trackside AP observation scope exceeds bounded read")
+            for index in pages_by_ip[row[-1]]:
+                matching[index].append(row[:-1])
+                if len(matching[index])>_MAX_EVIDENCE:
+                    raise ValueError("trackside AP observation scope exceeds bounded read")
+    return matching
+
+
+def iter_trackside_ap_snapshot_pages(site,*,ap_name=None,station=None,station_id=None,organization_id=None,
+                                     include_descendants=False,selected_ids=()):
+    """Private export iterator for an already exclusively held consistent native site.
+
+    Keep only ten pages of Static rows/addresses/matching LLDP evidence. No
+    persistent cache or change to normal page ambiguity/provenance rules.
+    Both SQLite read transactions live only for this report invocation.
+    """
+    options=_read_options(site,after_id=None,limit=_MAX_PAGE,ap_name=ap_name,station=station,station_id=station_id,
+        organization_id=organization_id,include_descendants=include_descendants,selected_ids=selected_ids)
+    if "dynamic" not in site.domains:raise PermissionError("trackside AP snapshot requires Dynamic")
+    try:
+        with closing(site._open("static")) as static,closing(site._open("dynamic")) as dynamic:
+            _begin_read(static);_begin_read(dynamic)
+            _qualify_lldp(dynamic,site.site_id);_qualify_optical(dynamic,site.site_id)
+            zero=_zero_switch_rows(dynamic)
+            more=True
+            while more:
+                if not site.active():raise PermissionError("trackside AP snapshot lease ended")
+                window=[]
+                for _ in range(_EXPORT_WINDOW_PAGES):
+                    rows=_inventory_rows(static,**options)
+                    window.append(rows)
+                    more=len(rows)>_MAX_PAGE
+                    if not more:break
+                    options["after_id"]=rows[_MAX_PAGE-1][0]
+                addresses=[_page_addresses(static,rows[:_MAX_PAGE]) for rows in window]
+                try:matches=_window_matches(dynamic,addresses)
+                except _WindowEvidenceTooLarge:
+                    # Preserve previous per-page bounds for extreme but valid
+                    # large responses instead of retaining ten pages in memory.
+                    matches=[None]*len(window)
+                for rows,page_addresses,matching in zip(window,addresses,matches,strict=True):
+                    if not site.active():raise PermissionError("trackside AP snapshot lease ended")
+                    evidence=_read_current(static,dynamic,site.site_id,rows[:_MAX_PAGE],
+                        page_addresses=page_addresses,matching=matching,zero=zero,qualified=True)
+                    yield _project_page(rows,_MAX_PAGE,evidence)
+    except (OSError,ValueError,sqlite3.DatabaseError) as exc:
+        if isinstance(exc,PermissionError):raise
+        raise ValueError("trackside AP Dynamic facts unavailable; workbook not exported") from exc
 
 
 def read_trackside_ap_placement(site, *, fit_ap_id: int, after_id: int | None = None, limit: int = _MAX_PAGE) -> dict:

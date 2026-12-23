@@ -8,7 +8,7 @@ from openpyxl.styles import Font
 
 from netconsole.application.rail_transit.v2_static_catalog_publish import _publish_approved_export_bytes
 from netconsole.core.v2_integer_identity import decode_id, require_id
-from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_business
+from netconsole.repositories.v2_persistent_trackside_ap import iter_trackside_ap_snapshot_pages
 from netconsole.services.excel_autosize import apply_worksheet_autofit
 from netconsole.storage.v2_persistent_bootstrap import HeldPrivateWindowsDirectory
 
@@ -86,11 +86,10 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
     try:
         total, cursor, zero_count = 0, None, None
         actual=set()
-        while True:
+        for page in iter_trackside_ap_snapshot_pages(site,ap_name=ap_name,station=station,station_id=station_id,
+                organization_id=organization_id,include_descendants=include_descendants,selected_ids=selected_ids):
             if not site.active():
                 raise PermissionError("trackside AP Catalog closed during export")
-            page = read_trackside_ap_business(site, after_id=cursor,ap_name=ap_name,station=station,station_id=station_id,
-                organization_id=organization_id,include_descendants=include_descendants,selected_ids=selected_ids)
             if page["facts_status"] != "available" or page["verified_zero_switch_observations"] is None:
                 raise ValueError("trackside AP Dynamic facts unavailable; workbook not exported")
             if zero_count is None:
