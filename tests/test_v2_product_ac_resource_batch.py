@@ -2,6 +2,8 @@
 
 from io import StringIO
 import json
+from concurrent.futures import Future
+from time import monotonic
 
 import pytest
 
@@ -49,3 +51,29 @@ def test_ac_resource_batch_owner_rejects_untyped_targets_before_thread_start():
         batch.start("a" * 32, [_target()])
     with pytest.raises(ValueError, match="exact AC management address"):
         batch.start("a" * 32, (AcResourceBatchTarget("11", "12", "PRIMARY", "192.0.2.011"),))
+
+
+def test_ac_resource_batch_wave_limit_follows_scheduler_capacity(monkeypatch):
+    class Scheduler:
+        max_active = 3
+
+    batch = ProductAcResourceBatch(None, Scheduler(), lambda: True)
+    batch._rows = [{"state": "waiting"} for _ in range(4)]
+    batch._pending = {}
+    batch._dispatch = {}
+    observed = []
+
+    def submit(index, target, key, store):
+        future = Future()
+        batch._change(index, state="queued")
+        return object(), future, monotonic() + 10
+
+    def release_one(futures, **_):
+        observed.append(len(futures))
+        next(future for future in futures if not future.done()).set_result(True)
+
+    monkeypatch.setattr(batch, "_submit", submit)
+    monkeypatch.setattr("netconsole.backend.v2_product_ac_resource_batch.wait", release_one)
+    batch._run_waves(tuple(AcResourceBatchTarget(str(i + 1), str(i + 11), "PRIMARY", f"192.0.2.{i + 1}") for i in range(4)), (), None)
+
+    assert max(observed) == 3

@@ -236,11 +236,12 @@ class ProductAcResourceBatch:
         remaining = list(range(len(targets)))
         active = {}
         halted = False
+        wave_limit = max(1, int(getattr(self.scheduler, "max_active", 1)))
         try:
             while remaining or active:
                 if self._stop.is_set() or not self.lease_active():
                     halted = True
-                while not halted and remaining and len(active) < 2:
+                while not halted and remaining and len(active) < wave_limit:
                     index = remaining.pop(0)
                     queued = self._submit(index, targets[index], keys[index], store)
                     if queued is None:
