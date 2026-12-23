@@ -955,6 +955,8 @@ def open_v2_persistent_catalog(
                 "rail_placement_edit_enabled": ordinary_static_write,
                 "device_create_enabled": ordinary_static_write,
                 "device_retire_enabled": ordinary_static_write,
+                "device_batch_organization_enabled": ordinary_static_write,
+                "device_batch_retire_enabled": ordinary_static_write,
                 "device_backup_add_enabled": ordinary_static_write,
                 "device_primary_add_enabled": ordinary_static_write,
                 "organization_rename_enabled": ordinary_static_write,
@@ -1706,6 +1708,31 @@ def open_v2_persistent_catalog(
             except ValueError as exc:
                 raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
             return {**binding, "device_id": encode_id(device_id)}
+
+        @app.post("/api/v2/integer/catalog/devices/batch-organization")
+        @app.post("/api/v2/integer/catalog/devices/batch-retire")
+        def batch_devices(request:Request,response:Response,site_id:str,requested_launch_id:str,payload:object=Body(...)):
+            writer=write_scope(site_id,response,metadata=True)
+            if writer is not runtime_metadata:
+                raise HTTPException(403,"ordinary native device batch writer unavailable",headers=_NO_STORE)
+            if requested_launch_id!=launch_id or sorted(key for key,_ in request.query_params.multi_items())!=["requested_launch_id","site_id"]:
+                raise HTTPException(409,"device batch scope changed",headers=_NO_STORE)
+            from netconsole.repositories.v2_persistent_device_batch import (parse_device_move,move_device_organizations,readback_device_organizations,
+                parse_device_retirement,retire_device_selection,readback_retired_devices,BatchScopeChanged)
+            try:
+                if request.url.path.endswith("/batch-retire"):
+                    targets=parse_device_retirement(payload)
+                    mutate(writer,lambda current:retire_device_selection(current,targets))
+                    with runtime_metadata.hold_site() as (current,_,__):receipt=readback_retired_devices(current,targets)
+                else:
+                    targets,destination=parse_device_move(payload)
+                    changed=mutate(writer,lambda current:move_device_organizations(current,targets,destination))
+                    with runtime_metadata.hold_site() as (current,_,__):receipt=readback_device_organizations(current,targets,destination,changed)
+            except BatchScopeChanged as exc:
+                raise HTTPException(409,str(exc),headers=_NO_STORE) from None
+            except ValueError as exc:
+                raise HTTPException(400,str(exc),headers=_NO_STORE) from None
+            return {**binding,**receipt}
 
         @app.put("/api/v2/integer/catalog/devices/{device_id}")
         def update_device(response: Response, site_id: str, device_id: str, payload: object = Body(...)) -> dict:
