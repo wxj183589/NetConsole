@@ -2179,6 +2179,17 @@ def _ensure_completed_syslog_facts(host, rows):
         raise ValueError("returned Syslog saved mapped Facts differ")
 
 
+def _ensure_completed_heartbeat_fact(host, expected):
+    """Restore one wholly missing imported Heartbeat Fact from its Raw projection."""
+    from netconsole.repositories.v2_persistent_heartbeat_facts import publish_native_heartbeat_fact
+
+    stored = publish_native_heartbeat_fact(
+        host, host.directory / "history.sqlite3", expected[:2], expected,
+    )
+    if stored != (expected,):
+        raise ValueError("returned Heartbeat saved Facts differ")
+
+
 def _check_completed_syslog_return(host,package_id,fact,payload,record,*,source_id,generation_id):
     remote,task,session=record
     bound,raw,receipt=read_collection_raw_evidence(host,task)
@@ -2311,10 +2322,9 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
         rows=_ac_mesh_host_rows(host,fact,payload,session=session,target=target,address_id=address_id,source_id=source_id,generation_id=generation_id,receipt_sha=item.raw_receipt_sha256)
         _ensure_completed_ac_mesh_history(host, rows)
     if fact["operation"] == "HEARTBEAT":
-        from netconsole.repositories.v2_persistent_heartbeat_facts import read_native_heartbeat_fact
         expected = _host_heartbeat_row(host,fact,payload,session=session,target=target,address_id=address_id,
                                        source_id=source_id,generation_id=generation_id,receipt_sha=item.raw_receipt_sha256)
-        read_native_heartbeat_fact(host,expected[:2],expected)
+        _ensure_completed_heartbeat_fact(host, expected)
     if fact["operation"] == "SWITCH_LLDP":
         _ensure_completed_lldp_current(
             site, target=target, address_id=address_id, source_id=source_id,

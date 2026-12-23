@@ -556,6 +556,153 @@ def test_heartbeat_machine_return_reconciles_native_capture_and_host_ids(monkeyp
            generation_id=target.generation_id,base_revision=1,revision=2,resources=[],facts=bad,raw=raw)
 
 
+def test_heartbeat_duplicate_import_recovers_missing_facts(monkeypatch,tmp_path,enrolled):
+    from contextlib import ExitStack, closing
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence, read_collection_task
+
+    owned, leaf, _control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    enrollment, launch = owned.enrollment, owned.launch_id
+    token = "a" * 32
+    headers = {"x-netconsole-session": token}
+    params = {"site_id": str(enrollment.site_id), "launch_id": launch}
+    chosen = {"device_id": "11", "address_id": "22"}
+    entered = Event()
+    payload = b'{"timeout":{"host":"127.0.0.1","seq":1}}'
+
+    def fping(**kwargs):
+        kwargs["process_observer"](_Child())
+        kwargs["persist_timed_output"](
+            payload, _STAMP, kwargs["timeout_ms"],
+        )
+        entered.set()
+        assert kwargs["stop_event"].wait(3)
+        return iter(())
+
+    monkeypatch.setattr(adapter, "run_fping_v5_json", fping)
+    with catalog.open_v2_persistent_catalog(
+        enrollment,
+        session_token=token,
+        launch_id=launch,
+        runtime_admission=owned,
+        live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.post(
+            "/api/v2/integer/runtime/local-source", params=params, headers=headers, json=chosen,
+        ).status_code == 200
+        assert client.post(
+            "/api/v2/integer/heartbeat/start", params=params, headers=headers, json=chosen,
+        ).status_code == 202
+        assert entered.wait(3)
+        assert client.post(
+            "/api/v2/integer/heartbeat/stop", params=params, headers=headers,
+        ).status_code == 200
+
+    target = owned.resolve_target(11, 22)
+    with owned.hold_site() as (sender, root, _held):
+        def read_native(item):
+            with ExitStack() as opened:
+                raw_path = leaf / "raw" / item.raw_locator
+                raw_handle, raw_id = pair._pin_raw_object(root, raw_path, opened)
+                receipt_handle, receipt_id = pair._pin_raw_object(
+                    root, raw_path.with_suffix(".receipt"), opened,
+                )
+                assert (raw_id, receipt_id) == (item.raw_file_id, item.receipt_file_id)
+                return (
+                    root.api.read_snapshot(raw_handle, root.api.snapshot_length(raw_handle, 4096)),
+                    root.api.read_snapshot(receipt_handle, root.api.snapshot_length(receipt_handle, 4096)),
+                )
+
+        facts, raw_payloads, selected = transfer.capture_machine_return_facts(
+            sender,
+            source_id=target.source_id,
+            generation_id=target.generation_id,
+            exported_task_ids=[],
+            read_raw_pair=read_native,
+            operations=frozenset({"HEARTBEAT"}),
+        )
+    assert len(facts) == len(raw_payloads) == len(selected) == 1
+
+    receiver_root = tmp_path / "heartbeat-host"
+    receiver_root.mkdir()
+    receiver = PersistentIntegerSite(receiver_root, enrollment.site_id)
+    receiver.directory.mkdir()
+    _build_integer_site(receiver.directory, receiver.site_id, include_formal_heartbeat=True)
+    host_source = receiver.register_source("sender")
+    assert host_source == target.source_id
+    assert receiver.enroll_source_generation(host_source) == target.generation_id
+    receiver.save_device("host-owned", kind="switch")
+    resources = [{
+        "op": "upsert", "local_id": 11, "expected_revision": 0, "name": "sender-device",
+        "kind": "switch", "org_id": None, "primary_address": "192.0.2.1",
+        "backup_address": "127.0.0.1", "controller_local_id": None, "ports": [],
+    }]
+    package = tmp_path / "heartbeat-return-missing-facts.zip"
+    transfer.export_machine_return(
+        package,
+        site_id=enrollment.site_id,
+        source_id=target.source_id,
+        generation_id=target.generation_id,
+        base_revision=0,
+        revision=1,
+        resources=resources,
+        facts=facts,
+        raw=raw_payloads,
+    )
+    operation = frozenset({"HEARTBEAT"})
+    imported = transfer.import_machine_return(
+        receiver,
+        package,
+        source_id=target.source_id,
+        generation_id=target.generation_id,
+        allowed_operations=operation,
+    )
+    assert imported.imported
+
+    view = _ReadOnlySite(receiver.directory, receiver.site_id, Event())
+    task_id = imported.task_bindings[0][1]
+    task_before = read_collection_task(view, task_id)
+    bound, body, receipt = read_collection_raw_evidence(view, task_id)
+    with closing(receiver._open("history", writable=True)) as db:
+        expected = db.execute(
+            "SELECT * FROM heartbeat_facts WHERE run_id=? AND sequence=1", (bound.session_id,),
+        ).fetchone()
+        assert expected is not None
+        db.execute("DELETE FROM heartbeat_facts WHERE run_id=?", (bound.session_id,))
+        db.commit()
+
+    duplicate = transfer.import_machine_return(
+        receiver,
+        package,
+        source_id=target.source_id,
+        generation_id=target.generation_id,
+        allowed_operations=operation,
+    )
+    assert not duplicate.imported and duplicate.task_bindings == imported.task_bindings
+    with closing(receiver._open("history")) as db:
+        assert db.execute(
+            "SELECT * FROM heartbeat_facts WHERE run_id=? AND sequence=1", (bound.session_id,),
+        ).fetchone() == expected
+    assert read_collection_task(view, task_id) == task_before
+    assert read_collection_raw_evidence(view, task_id)[1:] == (body, receipt)
+
+    with closing(receiver._open("history", writable=True)) as db:
+        db.execute(
+            "UPDATE heartbeat_facts SET timeout_ms=timeout_ms+1 WHERE run_id=? AND sequence=1",
+            (bound.session_id,),
+        )
+        db.commit()
+    with pytest.raises(ValueError, match="Heartbeat.*differs"):
+        transfer.import_machine_return(
+            receiver,
+            package,
+            source_id=target.source_id,
+            generation_id=target.generation_id,
+            allowed_operations=operation,
+        )
+
+
 def test_private_runtime_heartbeat_transfer_selected_peer_roundtrip(monkeypatch,tmp_path,enrolled):
     from io import StringIO
     from netconsole.backend import v2_persistent_catalog_child as child
