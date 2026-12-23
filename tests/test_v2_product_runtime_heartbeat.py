@@ -1,0 +1,165 @@
+"""Ordinary product Heartbeat: actual HTTP, native owner and SQLite; Linux pin/child emulation."""
+from contextlib import contextmanager
+import hashlib
+import sqlite3
+from threading import Event
+from types import SimpleNamespace
+
+from fastapi.testclient import TestClient
+from netconsole.application.rail_transit import (
+    v2_integer_persistent_collector_lease as collector,
+    v2_persistent_heartbeat as heartbeat,
+    v2_persistent_heartbeat_desktop as adapter,
+    v2_persistent_raw_pair as pair,
+)
+from netconsole.backend import v2_product_runtime_admission as runtime, v2_product_runtime_heartbeat as runtime_hb
+from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.backend.v2_persistent_heartbeat import install_persistent_heartbeat_routes
+from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.repositories.v2_integer_foundation import _build_integer_site
+from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation
+from test_v2_persistent_collector_lease import enrolled
+from test_v2_product_heartbeat_approval import _Child
+from test_v2_persistent_heartbeat import _STAMP
+
+
+def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_path, enrolled):
+    reservation, leaf, guard, _, exclusive = enrolled
+    tasks = leaf / "tasks.sqlite3"
+    enrollment = reservation.enrollment
+    # Use the complete official fresh-site schema, not the older QP-only test fixture.
+    full = tmp_path / "full-synthetic-site"
+    full.mkdir()
+    _build_integer_site(full, enrollment.site_id, include_formal_quick_ping=True,
+                        include_formal_syslog=True, include_formal_heartbeat=True,
+                        include_formal_ac_mesh=True, include_formal_mr_mesh=True)
+    for domain in ("static", "dynamic", "tasks", "history"):
+        (leaf / f"{domain}.sqlite3").write_bytes((full / f"{domain}.sqlite3").read_bytes())
+    with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
+        db.executescript("""
+            INSERT INTO devices(device_id,name,kind) VALUES (11,'synthetic switch','switch'),(33,'second','switch');
+            INSERT INTO management_addresses VALUES (21,11,'PRIMARY','192.0.2.1'),
+                (22,11,'BACKUP','127.0.0.1'),(23,33,'PRIMARY','192.0.2.3');
+        """)
+    db.close()
+    task_file_id = (b"t"*16).hex()
+    identities = {guard: reservation.guard_file_id, tasks: task_file_id}
+    volume = int(enrollment.approved_root_volume_id, 16)
+
+    class Driver:
+        def open_checked(self, path, stack, *, directory, read_control, raw_writer=False,
+                         snapshot_reader=False, pinned_index=False):
+            if not path.exists():
+                raise FileNotFoundError(path)
+            assert directory == path.is_dir() and not path.is_symlink()
+            if raw_writer and path == guard:
+                if guard in exclusive:
+                    raise PermissionError("native guard busy")
+                exclusive.add(guard)
+                stack.callback(exclusive.remove, guard)
+            identity = identities.setdefault(path, hashlib.sha256(str(path).encode()).hexdigest()[:32])
+            return path, SimpleNamespace(volume=volume, file_id=bytes.fromhex(identity))
+
+        def create_empty_raw_slot(self, path, stack):
+            path.touch(exist_ok=False)
+            return self.open_checked(path, stack, directory=False, read_control=True)
+
+        def snapshot_length(self, path, limit):
+            size = path.stat().st_size
+            if size > limit:
+                raise ValueError("native length bound")
+            return size
+
+        def read_snapshot(self, path, length):
+            return path.read_bytes()[:length]
+
+        def snapshot_chunks(self, path, length):
+            yield self.read_snapshot(path, length)
+
+    @contextmanager
+    def pin(path):
+        assert path == enrollment.root
+        yield SimpleNamespace(api=Driver(), acl=SimpleNamespace(check=lambda *_a, **_k: None),
+                              volume_id=enrollment.approved_root_volume_id,
+                              file_id=enrollment.approved_root_file_id)
+
+    for module in (runtime, collector, heartbeat):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    monkeypatch.setattr(runtime_hb, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(heartbeat, "_publish_approved_empty_pair", lambda *a, **kw: pair._publish_approved_empty_pair(*a, **kw, write_and_flush=lambda path, data: path.write_bytes(data)))
+    monkeypatch.setattr(adapter, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr("netconsole.application.rail_transit.v2_integer_heartbeat_desktop.runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(adapter, "_pin_tools", lambda held: tmp_path / "synthetic-fping.exe")
+
+    from netconsole.backend import v2_product_local_source as source_profile
+    from netconsole.storage import v2_catalog_operator_receipt as controls
+    monkeypatch.setattr(controls, "_BOUNDARY_NAMES", frozenset())
+    control = tmp_path / "synthetic-operator-control"
+    control.mkdir()
+    @contextmanager
+    def protected(path):
+        assert path == control
+        yield SimpleNamespace(api=Driver(), acl=SimpleNamespace(check=lambda *_a, **_k: None),
+                              volume_id=enrollment.approved_root_volume_id, file_id="c"*32, canonical_root=control)
+    monkeypatch.setattr(source_profile, "_protected_profile", protected)
+    monkeypatch.setattr(source_profile, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    selection = ApprovedCatalogSelection(
+        TrustedCatalogReceiptLocation(control, enrollment.approved_root_volume_id, "c"*32), enrollment.site_id,
+    )
+    receipt = ApprovedCatalogReceipt(
+        enrollment.root, enrollment.approved_root_volume_id, enrollment.approved_root_file_id, enrollment.site_id,
+        3, enrollment.approved_snapshot_sha256, enrollment.approved_ready_marker_sha256,
+    )
+    monkeypatch.setattr(runtime, "read_approved_catalog_receipt", lambda *_a, **_k: receipt)
+    launch = "a"*32
+    owned = runtime.ProductRuntimeAdmission(selection, receipt, launch)
+
+    from fastapi import FastAPI
+    from netconsole.backend.v2_persistent_catalog import DesktopSessionMiddleware
+    token = "a"*32
+    headers = {"x-netconsole-session": token}
+    params = {"site_id": str(enrollment.site_id), "launch_id": launch}
+    chosen = {"device_id": "11", "address_id": "22"}
+    base = "/api/v2/integer/heartbeat"
+    # The ordinary trusted runtime profile is established once, not a task grant.
+    owned.register_local_source(11, 22)
+    entered = Event()
+    def fping(**kwargs):
+        assert kwargs["target"] == "127.0.0.1"
+        kwargs["process_observer"](_Child())
+        kwargs["persist_timed_output"](b'{"resp":{"host":"127.0.0.1","seq":1,"rtt":12.25}}', _STAMP, kwargs["timeout_ms"])
+        entered.set()
+        assert kwargs["stop_event"].wait(3)
+        return iter(())
+    monkeypatch.setattr(adapter, "run_fping_v5_json", fping)
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=token)
+    owner = install_persistent_heartbeat_routes(app,enrollment,launch,lease_active=lambda:True,factory=None,runtime_admission=owned)
+    with TestClient(app) as client:
+        assert client.get(base+"/status",params=params).status_code == 401
+        ready = client.get(base+"/status", params=params, headers=headers).json()
+        assert ready["state"]=="READY" and ready["run_id"] is None and ready["runtime_admission"] is True
+        assert client.post(base+"/start",params=params, headers=headers,json={"device_id":"11","address_id":"23"}).status_code == 403
+        ids=[]
+        for _ in range(2):
+            started=client.post(base+"/start",params=params,headers=headers,json=chosen)
+            assert started.status_code == 202, started.text
+            body=started.json()
+            ids.append(body["run_id"])
+            assert body["target"]["role"]=="BACKUP"
+            assert entered.wait(3)
+            entered.clear()
+            assert client.post(base+"/start",params=params,headers=headers,json=chosen).status_code==409
+            stopped=client.post(base+"/stop",params=params,headers=headers)
+            assert stopped.status_code==200, stopped.text
+            assert stopped.json()["drained"]
+            facts=client.get(base+"/facts",params=params,headers=headers).json()
+            assert facts["count"]==1 and facts["facts"][0]["address_id"]==22
+            assert owner.task_snapshot()["status"]=="READ"
+        assert ids[1]>ids[0]
+    assert owner.close()
+    with sqlite3.connect(leaf/"history.sqlite3") as db:
+        assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone()==(2,)
+        assert db.execute("SELECT count(*) FROM collection_history_index WHERE outcome='OBSERVED'").fetchone()==(2,)
+    assert len(list(control.glob("heartbeat-runtime-site-*-run-*-slot-*.proof")))==2
+    assert len(list((leaf/"raw"/"heartbeat").glob("run-*/1.raw")))==2

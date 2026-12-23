@@ -16,7 +16,11 @@ interface IntegerHeartbeatBinding {
 
 export type IntegerHeartbeatState = 'READY' | 'RUNNING' | 'STOPPED' | 'COMPLETED' | 'FAILED' | 'DRAIN_UNCONFIRMED'
 
-export interface IntegerHeartbeatStatus extends IntegerHeartbeatBinding {
+export interface IntegerHeartbeatStatus extends Omit<IntegerHeartbeatBinding, 'run_id'> {
+  run_id: IntegerWireId | null
+  runtime_selection_required?: boolean
+  runtime_admission?: boolean
+  target?: { device_id: IntegerWireId; address_id: IntegerWireId; role: "PRIMARY" | "BACKUP"; address: string }
   state: IntegerHeartbeatState
   drained: boolean
   drain_unconfirmed: boolean
@@ -101,11 +105,11 @@ function heartbeatPath(
   return `/api/v2/integer/heartbeat/${path}?${new URLSearchParams({ site_id: siteId, launch_id: scope.launchId })}`
 }
 
-function assertBinding(scope: IntegerHeartbeatScope, response: IntegerHeartbeatBinding): void {
+function assertBinding(scope: IntegerHeartbeatScope, response: Omit<IntegerHeartbeatBinding, "run_id"> & { run_id: IntegerWireId | null }, allowIdle = false): void {
   if (
     !response || response.model !== 'netconsole-v2-integer' || response.schema_version !== 1
     || integerHeartbeatIdText(response.site_id) !== String(scope.siteId) || response.launch_id !== scope.launchId
-    || integerHeartbeatIdText(response.run_id) === null
+    || (!allowIdle && integerHeartbeatIdText(response.run_id) === null)
   ) throw new Error('Host 返回的 Heartbeat 范围不匹配')
 }
 
@@ -131,14 +135,23 @@ function assertFactRows(response: IntegerHeartbeatBinding, rows: IntegerHeartbea
 }
 
 async function requestStatus(
-  scope: IntegerHeartbeatScope, endpoint: 'status' | 'start' | 'stop', signal?: AbortSignal,
+  scope: IntegerHeartbeatScope, endpoint: 'status' | 'start' | 'stop', signal?: AbortSignal, selection?: {deviceId: string; addressId: string},
 ): Promise<IntegerHeartbeatStatus> {
+  if (selection && (integerHeartbeatIdText(selection.deviceId) !== selection.deviceId
+      || integerHeartbeatIdText(selection.addressId) !== selection.addressId || endpoint !== 'start'))
+    throw new Error('请选择有效的设备及管理地址')
   const result = await apiRequest<IntegerHeartbeatStatus>(heartbeatPath(scope, endpoint), {
-    ...(endpoint === 'status' ? {} : { method: 'POST' }), signal, coalesce: false,
+    ...(endpoint === 'status' ? {} : { method: 'POST' }),
+    ...(selection ? { body: JSON.stringify({device_id: selection.deviceId, address_id: selection.addressId}) } : {}),
+    signal, coalesce: false,
   })
-  assertBinding(scope, result)
+  assertBinding(scope, result, result?.runtime_selection_required === true && result.state === 'READY' && result.run_id === null)
   if (!STATES.includes(result.state) || typeof result.drained !== 'boolean'
     || typeof result.drain_unconfirmed !== 'boolean' || (result.drained && result.drain_unconfirmed)
+    || result.runtime_selection_required === true && (
+      typeof result.runtime_admission !== 'boolean' || (result.run_id !== null && (!result.target
+        || !integerHeartbeatIdText(result.target.device_id) || !integerHeartbeatIdText(result.target.address_id)
+        || !['PRIMARY','BACKUP'].includes(result.target.role) || !result.target.address)))
   ) throw new Error('Host 返回的 Heartbeat 状态无效')
   return result
 }
@@ -147,8 +160,8 @@ export function getIntegerHeartbeatStatus(scope: IntegerHeartbeatScope, signal?:
   return requestStatus(scope, 'status', signal)
 }
 
-export function startIntegerHeartbeat(scope: IntegerHeartbeatScope, signal?: AbortSignal): Promise<IntegerHeartbeatStatus> {
-  return requestStatus(scope, 'start', signal)
+export function startIntegerHeartbeat(scope: IntegerHeartbeatScope, signal?: AbortSignal, selection?: {deviceId:string; addressId:string}): Promise<IntegerHeartbeatStatus> {
+  return requestStatus(scope, 'start', signal, selection)
 }
 
 export function stopIntegerHeartbeat(scope: IntegerHeartbeatScope, signal?: AbortSignal): Promise<IntegerHeartbeatStatus> {

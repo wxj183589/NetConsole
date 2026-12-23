@@ -15,7 +15,7 @@ import {
   type IntegerHeartbeatFact, type IntegerHeartbeatHistoryItem, type IntegerHeartbeatHistoryScope,
   type IntegerHeartbeatHistoryScopeDiscovery, type IntegerHeartbeatScope, type IntegerHeartbeatStatus,
 } from '../../api/v2IntegerHeartbeat'
-import type { IntegerWireId } from '../../api/v2IntegerCatalog'
+import { listIntegerCatalogDevices, getIntegerCatalogDevice, type IntegerWireId, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail } from '../../api/v2IntegerCatalog'
 import type { NcTableColumn } from '../../components/table'
 import type { GroundEndpoint, GroundPingTarget, GroundTrain, GroundHeartbeatPage, GroundHeartbeatMr, GroundHeartbeatTrain, GroundHeartbeatInventoryAction, GroundHeartbeatInventoryPreview } from '../../types/groundUnattended'
 import MrMonitoringDrawer from '../../components/ground-unattended/MrMonitoringDrawer.vue'
@@ -54,6 +54,17 @@ const nativeMode = computed(() => { nativeRuntimeRevision.value; return props.na
 const nativeScope = ref<IntegerHeartbeatScope>()
 const nativeStatus = ref<IntegerHeartbeatStatus>()
 const nativeStatusCurrent = ref(false)
+const nativeDevices = ref<IntegerCatalogDevice[]>([])
+const nativeDeviceNext = ref<IntegerWireId | null>(null)
+const nativeDeviceDetail = ref<IntegerCatalogDeviceDetail>()
+const nativeDeviceId = ref('')
+const nativeAddressId = ref('')
+const nativeTargetBusy = ref(false)
+let nativeTargetRequest: AbortController | undefined
+const nativeRuntimeSelection = computed(() => nativeStatus.value?.runtime_selection_required === true)
+const nativeSelectedAddress = computed(() => nativeDeviceDetail.value?.addresses.items.find(row => String(row.address_id) === nativeAddressId.value))
+const nativeSelectionAllowed = computed(() => nativeRuntimeSelection.value && nativeStatusCurrent.value
+  && nativeStatus.value?.runtime_admission === true && nativeStatus.value.drained && !nativeBusy.value && !nativeTargetBusy.value)
 const nativeBusy = ref<'status' | 'start' | 'stop' | 'readback' | ''>('')
 const nativeMayNeedStop = ref(false)
 const nativeError = ref('')
@@ -105,10 +116,13 @@ const nativeStatusLabel = computed(() => !nativeStatusCurrent.value
   READY: '就绪', RUNNING: '运行中', STOPPED: '已停止', COMPLETED: '已完成', FAILED: '失败', DRAIN_UNCONFIRMED: '停止未确认',
 } as Record<string, string>)[nativeStatus.value?.state || ''] || '未读取')
 const nativeCanStart = computed(() => !props.nativeStartBlocked && !nativeBusy.value && nativeStatusCurrent.value
-  && nativeStatus.value?.state === 'READY' && nativeStatus.value.drained)
+  && nativeStatus.value?.drained && (nativeRuntimeSelection.value
+    ? nativeSelectionAllowed.value && ['READY','COMPLETED','STOPPED','FAILED'].includes(nativeStatus.value.state)
+      && !!nativeDeviceDetail.value && !nativeDeviceDetail.value.device.retired && !!nativeSelectedAddress.value
+    : nativeStatus.value.state === 'READY'))
 const nativeCanStop = computed(() => !nativeBusy.value && nativeMayNeedStop.value)
 const nativeCanReadback = computed(() => !nativeBusy.value && nativeStatusCurrent.value && Boolean(nativeStatus.value)
-  && nativeStatus.value!.state !== 'RUNNING')
+  && nativeStatus.value!.state !== 'RUNNING' && nativeStatus.value!.run_id !== null)
 const nativeVisibleHistory = computed(() => {
   const [start, end] = nativeHistoryRange.value
   if (!start || !end) return nativeHistory.value
@@ -147,7 +161,7 @@ function isCurrentNativeScope(scope: IntegerHeartbeatScope): boolean {
 }
 function resetNative(message = ''): void {
   nativeGeneration += 1
-  nativeRequest?.abort(); nativeHistoryRequest?.abort()
+  nativeRequest?.abort(); nativeHistoryRequest?.abort(); resetNativeTarget()
   if (nativeStatusTimer) clearTimeout(nativeStatusTimer)
   nativeStatusTimer = undefined
   nativeRequest = undefined; nativeHistoryRequest = undefined
@@ -187,6 +201,9 @@ async function readNativeFacts(scope: IntegerHeartbeatScope, request: AbortContr
   const result = await getIntegerHeartbeatReadback(scope, request.signal)
   if (request.signal.aborted || !isCurrentNativeScope(scope)) return
   if (integerHeartbeatIdText(result.run_id) !== integerHeartbeatIdText(nativeStatus.value?.run_id)) throw new Error('Heartbeat 数据与当前运行不匹配')
+  const target = nativeStatus.value?.target
+  if (nativeRuntimeSelection.value && (!target || result.readback.some(row => String(row.device_id) !== String(target.device_id)
+    || String(row.address_id) !== String(target.address_id) || row.role !== target.role))) throw new Error('Heartbeat 数据与实际接纳目标不匹配')
   nativeFacts.value = result.readback
 }
 async function readNativeCompletionFacts(scope: IntegerHeartbeatScope, request: AbortController): Promise<void> {
@@ -199,6 +216,52 @@ async function readNativeCompletionFacts(scope: IntegerHeartbeatScope, request: 
       nativeError.value = nativeErrorText(cause, 'readback')
     }
   }
+}
+async function loadNativeTargets(append = false): Promise<void> {
+  const scope = nativeScope.value
+  if (!scope || !isCurrentNativeScope(scope) || !nativeRuntimeSelection.value || nativeTargetBusy.value) return
+  const cursor = append ? nativeDeviceNext.value : undefined
+  if (append && cursor === null) return
+  const request = nativeTargetRequest = new AbortController(), generation = nativeGeneration
+  nativeTargetBusy.value = true
+  try {
+    const result = await listIntegerCatalogDevices(String(scope.siteId), { limit: 500, ...(cursor ? {afterId:cursor} : {}), signal: request.signal })
+    if (request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
+    if (String(result.site_id) !== String(scope.siteId) || result.launch_id !== scope.launchId
+      || result.items.length > 500 || result.has_more && (integerHeartbeatIdText(result.next_cursor) === null || String(result.next_cursor) === String(cursor)))
+      throw new Error('设备目录与当前局点不匹配')
+    const fresh = result.items.filter(row => !row.retired)
+    nativeDevices.value = append ? [...nativeDevices.value, ...fresh.filter(row => !nativeDevices.value.some(old => String(old.device_id) === String(row.device_id)))] : fresh
+    nativeDeviceNext.value = result.next_cursor
+  } catch {
+    if (generation === nativeGeneration && !request.signal.aborted) nativeError.value = '当前设备目录暂不可读取。'
+  } finally { if (nativeTargetRequest === request) { nativeTargetRequest = undefined; nativeTargetBusy.value = false } }
+}
+async function selectNativeDevice(id: unknown): Promise<void> {
+  const scope = nativeScope.value
+  if (typeof id !== 'string' || !scope || !isCurrentNativeScope(scope) || !nativeSelectionAllowed.value
+    || !nativeDevices.value.some(row => String(row.device_id) === id)) return
+  const generation = nativeGeneration, request = nativeTargetRequest = new AbortController()
+  nativeDeviceId.value = id; nativeAddressId.value = ''; nativeDeviceDetail.value = undefined
+  nativeTargetBusy.value = true
+  try {
+    const detail = await getIntegerCatalogDevice(String(scope.siteId), id, { signal: request.signal })
+    if (request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
+    if (String(detail.site_id) !== String(scope.siteId) || detail.launch_id !== scope.launchId || String(detail.device.device_id) !== id || detail.device.retired)
+      throw new Error('设备详情与当前局点不匹配')
+    nativeDeviceDetail.value = detail
+  } catch {
+    if (generation === nativeGeneration && !request.signal.aborted) nativeError.value = '当前设备管理地址暂不可读取。'
+  } finally { if (nativeTargetRequest === request) { nativeTargetRequest = undefined; nativeTargetBusy.value = false } }
+}
+function selectNativeAddress(id: unknown): void {
+  if (typeof id === 'string' && nativeSelectionAllowed.value && nativeDeviceDetail.value?.addresses.items.some(row => String(row.address_id) === id))
+    nativeAddressId.value = id
+}
+function resetNativeTarget(): void {
+  nativeTargetRequest?.abort(); nativeTargetRequest = undefined; nativeTargetBusy.value = false
+  nativeDevices.value = []; nativeDeviceNext.value = null; nativeDeviceDetail.value = undefined
+  nativeDeviceId.value = ''; nativeAddressId.value = ''
 }
 function scheduleNativeStatus(): void {
   if (nativeStatusTimer) clearTimeout(nativeStatusTimer)
@@ -223,11 +286,18 @@ async function performNative(operation: 'status' | 'start' | 'stop' | 'readback'
       await readNativeCompletionFacts(scope, request)
     } else {
       const result = operation === 'start'
-        ? await startIntegerHeartbeat(scope, request.signal)
+        ? nativeRuntimeSelection.value
+          ? await startIntegerHeartbeat(scope, request.signal, {deviceId:nativeDeviceId.value, addressId:nativeAddressId.value})
+          : await startIntegerHeartbeat(scope, request.signal)
         : operation === 'stop'
           ? await stopIntegerHeartbeat(scope, request.signal)
           : await getIntegerHeartbeatStatus(scope, request.signal)
       if (request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
+      if (operation === 'start' && nativeRuntimeSelection.value && (!result.target
+        || String(result.target.device_id) !== nativeDeviceId.value || String(result.target.address_id) !== nativeAddressId.value
+        || result.target.role !== nativeSelectedAddress.value?.role || result.target.address !== nativeSelectedAddress.value?.address)) {
+        throw new Error('Heartbeat 实际接纳目标与所选地址不匹配')
+      }
       nativeStatus.value = result; nativeStatusCurrent.value = true; nativeMayNeedStop.value = !result.drained
       if (result.state === 'COMPLETED') await readNativeCompletionFacts(scope, request)
       scheduleNativeStatus()
@@ -246,7 +316,7 @@ async function initializeNative(): Promise<void> {
   const scope = currentNativeScope()
   if (!scope) { resetNative(siteContextState.value === 'switching' ? '正在切换局点，请稍候。' : '当前局点暂时无法进行 Heartbeat。'); return }
   const generation = ++nativeGeneration
-  nativeRequest?.abort(); nativeHistoryRequest?.abort()
+  nativeRequest?.abort(); nativeHistoryRequest?.abort(); resetNativeTarget()
   if (nativeStatusTimer) clearTimeout(nativeStatusTimer)
   nativeStatusTimer = undefined
   const request = nativeRequest = new AbortController()
@@ -280,6 +350,7 @@ async function initializeNative(): Promise<void> {
     const status = await getIntegerHeartbeatStatus(scope, request.signal)
     if (request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
     nativeStatus.value = status; nativeStatusCurrent.value = true; nativeMayNeedStop.value = !status.drained
+    if (status.runtime_selection_required === true) await loadNativeTargets()
     if (status.state === 'COMPLETED') await readNativeCompletionFacts(scope, request)
     scheduleNativeStatus()
   } catch (cause) {
@@ -463,6 +534,17 @@ const metrics = computed(() => {
       <el-tag :type="!nativeStatusCurrent ? 'warning' : nativeStatus?.state === 'RUNNING' ? 'success' : nativeStatus?.state === 'FAILED' ? 'danger' : 'info'">{{ nativeStatusLabel }}</el-tag>
     </header>
     <div class="native-heartbeat-actions">
+      <template v-if="nativeRuntimeSelection">
+        <el-select :model-value="nativeDeviceId" placeholder="选择设备" filterable :disabled="!nativeSelectionAllowed" @update:model-value="selectNativeDevice">
+          <el-option v-for="device in nativeDevices" :key="String(device.device_id)" :label="device.name" :value="String(device.device_id)" />
+        </el-select>
+        <el-button v-if="nativeDeviceNext !== null" :disabled="!nativeSelectionAllowed" @click="loadNativeTargets(true)">更多设备</el-button>
+        <el-select :model-value="nativeAddressId" placeholder="选择管理地址" :disabled="!nativeSelectionAllowed || !nativeDeviceDetail" @update:model-value="selectNativeAddress">
+          <el-option v-for="address in nativeDeviceDetail?.addresses.items || []" :key="String(address.address_id)" :label="`${address.role === 'PRIMARY' ? '主用' : '备用'} · ${address.address}`" :value="String(address.address_id)" />
+        </el-select>
+        <span v-if="!nativeStatus?.runtime_admission && nativeStatus?.drained">当前采集来源尚未就绪，请在快速 Ping 完成本机采集身份初始化或稍后刷新。</span>
+        <span>单地址有限检测窗口（最多16个原始样本或16秒）</span>
+      </template>
       <el-button type="primary" :loading="nativeBusy === 'start'" :disabled="!nativeCanStart" @click="performNative('start')">开始检测</el-button>
       <el-button type="danger" plain :loading="nativeBusy === 'stop'" :disabled="!nativeCanStop" @click="performNative('stop')">停止检测</el-button>
       <el-button :loading="nativeBusy === 'status'" :disabled="Boolean(nativeBusy)" @click="performNative('status')">刷新状态</el-button>
@@ -471,6 +553,7 @@ const metrics = computed(() => {
     <el-alert v-if="nativeError" :title="nativeError" type="error" :closable="false" />
     <div class="state-banner" :class="`state-${(nativeStatusCurrent && nativeStatus?.state || 'unknown').toLowerCase()}`">
       <strong>当前状态：{{ nativeStatusLabel }}</strong>
+      <span v-if="nativeStatus?.target">当前已接纳目标：{{ nativeStatus.target.role === 'PRIMARY' ? '主用' : '备用' }} · {{ nativeStatus.target.address }}</span>
       <span v-if="nativeStatusCurrent && nativeStatus">停止状态：{{ nativeStatus.state === 'READY' ? '尚未启动' : nativeStatus.drained ? '已确认完成' : '尚未确认' }}</span>
       <span v-else-if="nativeStatus || nativeMayNeedStop">停止状态：尚未确认</span>
       <span v-else>等待读取状态</span>

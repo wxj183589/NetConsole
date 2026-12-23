@@ -9,7 +9,7 @@ import HeartbeatPage from './HeartbeatPage.vue'
 import OverviewPage from './OverviewPage.vue'
 
 const api = vi.hoisted(() => ({ heartbeat: vi.fn(), timeline: vi.fn(), syslog: vi.fn() }))
-const nativeApi = vi.hoisted(() => ({ status: vi.fn(), start: vi.fn(), stop: vi.fn(), readback: vi.fn(), historyScope: vi.fn(), history: vi.fn() }))
+const nativeApi = vi.hoisted(() => ({ devices: vi.fn(), device: vi.fn(), status: vi.fn(), start: vi.fn(), stop: vi.fn(), readback: vi.fn(), historyScope: vi.fn(), history: vi.fn() }))
 const runtime = vi.hoisted(() => ({ config: {} as { integerPersistentReadOnly?: { siteId: string; launchId: string } }, listener: undefined as (() => void) | undefined }))
 const injected = vi.hoisted(() => ({ current: {} as Record<string, unknown> }))
 vi.mock('../../api/groundUnattended', () => ({ getGroundHeartbeat: api.heartbeat, listGroundTimeline: api.timeline, requestGroundSyslogControl: api.syslog }))
@@ -21,6 +21,10 @@ vi.mock('../../api/v2IntegerHeartbeat', () => ({
   getIntegerHeartbeatHistoryScope: nativeApi.historyScope,
   getIntegerHeartbeatHistory: nativeApi.history,
   integerHeartbeatIdText: (value: unknown) => String(value),
+}))
+vi.mock('../../api/v2IntegerCatalog', async original => ({
+  ...await original<typeof import('../../api/v2IntegerCatalog')>(),
+  listIntegerCatalogDevices: nativeApi.devices, getIntegerCatalogDevice: nativeApi.device,
 }))
 vi.mock('../../platform/runtime', () => ({
   getRuntimeConfig: () => runtime.config,
@@ -67,6 +71,40 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); vi.useRealTimers(); runtime.config = {}; runtime.listener = undefined; clearSiteContext() })
 
 describe('persisted heartbeat UI', () => {
+  it('starts only selected enrolled native Heartbeat target without a per-run approval', async () => {
+    const scope = { siteId: '41', launchId: 'a'.repeat(32) }
+    const binding = {model:'netconsole-v2-integer', schema_version:1, site_id:'41', launch_id:scope.launchId}
+    const flags = {runtime_selection_required:true, runtime_admission:true}
+    const target = {device_id:'4', address_id:'5', role:'BACKUP', address:'127.0.0.2'}
+    const ready = {...binding, ...flags, run_id:null, state:'READY', drained:true, drain_unconfirmed:false}
+    const completed = {...binding,...flags,run_id:'7',target,state:'COMPLETED',drained:true,drain_unconfirmed:false}
+    const device = {device_id:'4',name:'Synthetic MR',kind:'mr',org_id:null,retired:false}
+    runtime.config = {integerPersistentReadOnly:scope}
+    setActiveSiteContext({site_id:'41',display_name:'Synthetic site',revision:'r1'})
+    nativeApi.status.mockResolvedValue(ready)
+    nativeApi.historyScope.mockResolvedValue(binding)
+    nativeApi.devices.mockResolvedValue({...binding,items:[device],next_cursor:null,has_more:false})
+    nativeApi.device.mockResolvedValue({...binding,device,addresses:{items:[{address_id:'5',role:'BACKUP',address:'127.0.0.2'}]}})
+    nativeApi.start.mockResolvedValue(completed)
+    nativeApi.readback.mockResolvedValue({...binding,run_id:'7',count:1,readback:[{...binding,run_id:'7',device_id:'4',address_id:'5',role:'BACKUP',sequence:'1',source_id:'2',generation_id:'3',received_at:'2026-12-22T05:00:00Z',probe_sequence:0,outcome:'REPLY',rtt_ms:4,timeout_ms:1000}]})
+    const wrapper = shallowMount(HeartbeatPage, {props,global})
+    try {
+      await flushPromises()
+      const vm = wrapper.vm as unknown as {nativeCanStart:boolean;nativeFacts:unknown[];selectNativeDevice:(id:string)=>Promise<void>;selectNativeAddress:(id:string)=>void;performNative:(operation:'start')=>Promise<void>}
+      expect(vm.nativeCanStart).toBe(false)
+      await vm.performNative('start')
+      expect(nativeApi.start).not.toHaveBeenCalled()
+      await vm.selectNativeDevice('4')
+      vm.selectNativeAddress('5')
+      expect(vm.nativeCanStart).toBe(true)
+      await vm.performNative('start')
+      expect(nativeApi.start).toHaveBeenCalledExactlyOnceWith(scope,expect.any(AbortSignal),{deviceId:'4',addressId:'5'})
+      expect(vm.nativeFacts).toHaveLength(1)
+      expect(wrapper.text()).toContain('当前已接纳目标：备用 · 127.0.0.2')
+      expect(api.heartbeat).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
   it('uses the mature Heartbeat page for trusted native start, stop, facts and filtered history', async () => {
     const scope = { siteId: '41', launchId: 'a'.repeat(32) }
     const binding = { model: 'netconsole-v2-integer', schema_version: 1, site_id: scope.siteId, launch_id: scope.launchId, run_id: '7' }

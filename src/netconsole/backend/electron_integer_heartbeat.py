@@ -72,6 +72,9 @@ class IntegerHeartbeatDesktopApplication:
     def readback(self) -> tuple[dict[str, object], ...]:
         return self._runtime.readback()
 
+    def collection_tasks(self) -> tuple[dict[str, object], ...]:
+        return self._runtime.collection_tasks()
+
 
 def _read_time(value: str) -> datetime:
     stamp = datetime.fromisoformat(value)
