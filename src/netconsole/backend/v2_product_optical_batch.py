@@ -209,6 +209,8 @@ class ProductOpticalBatch:
                     except (OSError, RuntimeError, ValueError, DatabaseError):
                         keys.append(None)
                         self._change(index,state="blocked",reason="target_or_saved_credential_unavailable")
+                if any(key is None for key in keys):
+                    return
                 with self._lock:
                     self._status = "running"
                 self._run_waves(targets,keys,store)
@@ -234,7 +236,7 @@ class ProductOpticalBatch:
                 self._active = False
 
     def _run_waves(self,targets,keys,store):
-        remaining=[index for index, key in enumerate(keys) if key is not None]
+        remaining=list(range(len(targets)))
         active={}
         halted=False
         try:
