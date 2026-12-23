@@ -147,6 +147,8 @@ async function collect() {
     items.value = [...result.items]
     feedback.value = result.status === 'completed'
       ? '批量采集完成；每个目标的 Raw / Facts / Tasks / History 由正式 owner 独立保留'
+      : result.status === 'cancelled'
+        ? '已取消，未提交任何 MESH 采集目标。'
       : result.status === 'unconfirmed'
         ? '批量存在未确认目标；已保留各目标 Raw / Tasks / History 证据，未自动重试'
         : '批量已返回逐目标结果；请按目标核对 Raw / Facts / Tasks / History'

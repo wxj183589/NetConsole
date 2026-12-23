@@ -17,8 +17,9 @@ function terminalStatus(items: readonly V2MeshBatchItemResult[], total: number):
 }
 
 /** Keep MESH admission bounded while each target remains owned by the existing
- * native owner and scheduler. An unconfirmed/failed target stops later waves;
- * it is never retried or silently replaced with another management address.
+ * native owner and scheduler. An unconfirmed/failed target is retained in the
+ * result but does not stop independent later waves; it is never retried or
+ * silently replaced with another management address.
  */
 export async function runMeshBatchInWaves(
   targets: readonly V2MeshBatchTarget[], runTarget: RunMeshTarget,
@@ -39,9 +40,6 @@ export async function runMeshBatchInWaves(
       }
     }))
     items.push(...results)
-    if (results.some(item => item.status === 'unconfirmed' || item.status === 'failed')) {
-      return { status: terminalStatus(items, targets.length), items }
-    }
   }
   return { status: terminalStatus(items, targets.length), items }
 }

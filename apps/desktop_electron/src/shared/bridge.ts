@@ -76,7 +76,7 @@ export interface V2SwitchBatchItemResult extends V2SwitchBatchTarget {
   readonly raw_receipt_sha256?: V2NativeCollectionResult['raw_receipt_sha256']
 }
 export type V2SwitchBatchResult = {
-  readonly status: 'completed' | 'partial' | 'failed' | 'unconfirmed'
+  readonly status: 'completed' | 'partial' | 'failed' | 'cancelled' | 'unconfirmed'
   readonly items: readonly V2SwitchBatchItemResult[]
 }
 
@@ -99,7 +99,7 @@ export interface V2MeshBatchItemResult extends V2MeshBatchTarget {
   readonly raw_receipt_sha256?: V2NativeCollectionResult['raw_receipt_sha256']
 }
 export type V2MeshBatchResult = {
-  readonly status: 'completed' | 'partial' | 'failed' | 'unconfirmed'
+  readonly status: 'completed' | 'partial' | 'failed' | 'cancelled' | 'unconfirmed'
   readonly items: readonly V2MeshBatchItemResult[]
 }
 

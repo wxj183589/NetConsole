@@ -8,7 +8,7 @@ export type { V2SwitchBatchItemResult, V2SwitchBatchOperation, V2SwitchBatchTarg
 function assertSwitchBatchResult(value: V2SwitchBatchResult, request: V2SwitchBatchRequest): V2SwitchBatchResult {
   const targets = new Map(request.targets.map(target => [`${target.device_id}:${target.address_id}`, target]))
   const seen = new Set<string>()
-  if (!value || !['completed', 'partial', 'failed', 'unconfirmed'].includes(value.status)
+  if (!value || !['completed', 'partial', 'failed', 'cancelled', 'unconfirmed'].includes(value.status)
     || !Array.isArray(value.items)
     || value.items.some(item => !item || typeof item !== 'object'
       || !targets.has(`${item.device_id}:${item.address_id}`)

@@ -19,7 +19,9 @@ function terminalStatus(items: readonly V2SwitchBatchItemResult[], total: number
 /**
  * Dispatch at most two exact targets per wave. Each target remains owned by
  * the existing native owner/scheduler callback; this helper only controls the
- * Electron-side admission wave and never retries an unconfirmed target.
+ * Electron-side admission wave and never retries an unconfirmed target. A
+ * failed or unconfirmed target is retained in the result without suppressing
+ * independent later targets.
  */
 export async function runSwitchBatchInWaves(
   targets: readonly V2SwitchBatchTarget[], runTarget: RunSwitchTarget,
@@ -40,9 +42,6 @@ export async function runSwitchBatchInWaves(
       }
     }))
     items.push(...results)
-    if (results.some(item => item.status === 'unconfirmed' || item.status === 'failed')) {
-      return { status: terminalStatus(items, targets.length), items }
-    }
   }
   return { status: terminalStatus(items, targets.length), items }
 }
