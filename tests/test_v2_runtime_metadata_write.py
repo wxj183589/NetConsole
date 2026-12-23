@@ -1398,3 +1398,50 @@ def test_version_upgrade_refuses_live_ap_controller_retirement_deletion_and_revi
         db.execute("DELETE FROM organizations WHERE org_id=?",(empty,))
     with pytest.raises(ValueError,match="cannot omit"):
         create_static_upgrade(retired,writer._static_snapshot(source),site_id=8)
+
+
+@pytest.mark.parametrize("additive",[False,True])
+def test_product_site_rename_formal_scope_duplicate_sibling_and_cold_persistence(admitted,monkeypatch,additive):
+    from contextlib import closing
+    f=_additive_runtime(admitted,monkeypatch)
+    owner=f.owner if additive else admitted.owner
+    selected=9 if additive else 8
+    sibling=8 if additive else 9
+    previous="second site" if additive else "test primary"
+    duplicate="test primary" if additive else "second site"
+    old=owner.static_receipt
+    other_control=admitted.receipt_path if additive else f.control/"catalog-enrollment.json"
+    before={p:p.read_bytes() for p in [other_control,admitted.marker if additive else f.marker,f.roster,
+        *[p for p in (admitted.root/str(sibling)).rglob("*") if p.is_file()],
+        *[admitted.root/str(selected)/f"{domain}.sqlite3" for domain in ("dynamic","tasks","history")]]}
+    path="/api/v2/integer/catalog/site-profile/rename"
+    params={"site_id":str(selected),"requested_launch_id":owner.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    base={"display_name":"Renamed exact site","expected_name":previous,"confirmed":True}
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
+            runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app, TestClient(app) as client:
+        assert client.get("/api/v2/integer/ready",headers=headers).json()["site_rename_enabled"]
+        assert client.put(path,params=params,json=base).status_code==401
+        assert client.put(path,params={**params,"site_id":str(sibling)},headers=headers,json=base).status_code==409
+        assert client.put(path,params={**params,"requested_launch_id":"9"*32},headers=headers,json=base).status_code==409
+        assert client.put(path,params=params,headers=headers,json={**base,"expected_name":"stale"}).status_code==400
+        assert client.put(path,params=params,headers=headers,json={**base,"display_name":duplicate}).status_code==400
+        reply=client.put(path,params=params,headers=headers,json=base)
+        assert reply.status_code==200,reply.text
+        assert reply.json()["display_name"]=="Renamed exact site"
+        assert client.put(path,params=params,headers=headers,json=base).status_code==400
+        assert client.get("/api/v2/integer/catalog/site-profile",params={"site_id":str(selected)},headers=headers).json()["site_profile"]["display_name"]=="Renamed exact site"
+    assert owner.static_receipt!=old
+    if additive:
+        successor=owner.static_receipt
+        f.native.persist_product_native_launch_closed(f.selection,old,f.launch,catalog_successor=successor,runtime_successor=True)
+        fresh=f.rotation.rotate_stopped_product_native_launch(f.selection,successor,verified_primary_anchor=f.proof)
+        assert f.native.consume_product_native_launch(f.selection,successor)==fresh
+        restarted=runtime.ProductRuntimeAdmission(f.selection,successor,fresh,verified_primary_anchor=f.proof)
+    else:
+        restarted=admitted.admission()
+    with restarted.hold_site() as (site,_,__):
+        with closing(site._open("static")) as db:
+            assert db.execute("SELECT site_id,display_name,line_org_id FROM site_profile").fetchone()==(selected,"Renamed exact site",1)
+            assert db.execute("SELECT name FROM organizations WHERE org_id=1").fetchone()==(("second line" if additive else "line"),)
+    assert all(p.read_bytes()==data for p,data in before.items())

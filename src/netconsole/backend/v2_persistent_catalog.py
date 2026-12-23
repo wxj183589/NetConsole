@@ -962,6 +962,7 @@ def open_v2_persistent_catalog(
                 "device_primary_add_enabled": ordinary_static_write,
                 "organization_rename_enabled": ordinary_static_write,
                 "organization_create_enabled": ordinary_static_write,
+                "site_rename_enabled": ordinary_static_write,
                 "site_create_enabled": ordinary_static_write and runtime_metadata.static_receipt.primary_site_id is None if runtime_metadata is not None else False,
                 "organization_retire_unused_enabled": ordinary_static_write,
                 "address_correction_enabled": write_enabled and address_correction_scope,
@@ -1851,6 +1852,22 @@ def open_v2_persistent_catalog(
                 raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
             return {**binding, "device_id": encode_id(identity), "retired": True}
 
+        @app.put("/api/v2/integer/catalog/site-profile/rename")
+        def rename_product_site_profile(request: Request,response: Response,site_id: str,requested_launch_id: str,
+                                        payload: object=Body(...)) -> dict:
+            owner=write_scope(site_id,response,metadata=True)
+            if (owner is not runtime_metadata or runtime_metadata is None or requested_launch_id!=launch_id
+                    or sorted(key for key,_ in request.query_params.multi_items())!=["requested_launch_id","site_id"]):
+                raise HTTPException(409,"ordinary site rename requires exact active scope",headers=_NO_STORE)
+            if type(payload) is not dict or set(payload)!={"display_name","expected_name","confirmed"} or payload["confirmed"] is not True:
+                raise HTTPException(422,"exact selected site label confirmation required",headers=_NO_STORE)
+            from netconsole.backend.v2_product_site_create import rename_product_site
+            try:
+                saved=mutate(owner,lambda site:rename_product_site(owner,site,name=payload["display_name"],expected_name=payload["expected_name"]))
+            except ValueError as exc:
+                raise HTTPException(400,str(exc),headers=_NO_STORE) from exc
+            return {**binding,"display_name":saved}
+
         @app.post("/api/v2/integer/catalog/sites")
         def create_product_site(response: Response, site_id: str, requested_launch_id: str,
                                 payload: object = Body(...)) -> dict:
@@ -1951,6 +1968,7 @@ def open_v2_persistent_catalog(
                 "/api/v2/integer/catalog/devices/{device_id}",
                 "/api/v2/integer/catalog/devices/{device_id}/archive-metadata",
                 "/api/v2/integer/catalog/sites",
+                "/api/v2/integer/catalog/site-profile/rename",
                 "/api/v2/integer/catalog/organizations",
                 "/api/v2/integer/catalog/organizations/{org_id}",
                 "/api/v2/integer/catalog/organizations/{org_id}/rename",
@@ -1967,6 +1985,7 @@ def open_v2_persistent_catalog(
                     "/api/v2/integer/catalog/devices/{device_id}",
                     "/api/v2/integer/catalog/devices/{device_id}/archive-metadata",
                     "/api/v2/integer/catalog/organizations/{org_id}/rename",
+                    "/api/v2/integer/catalog/site-profile/rename",
                 }
                     and "PUT" in route.methods)
             ]

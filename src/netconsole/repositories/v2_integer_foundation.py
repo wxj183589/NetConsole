@@ -978,6 +978,21 @@ class IntegerSite:
             "tcp_enabled": bool(row[2]), "udp_enabled": bool(row[3]),
         })
 
+    def rename_site_profile(self, name: str, *, expected_name: str) -> str:
+        """Change the selected site's display label, not its integer identity."""
+        if type(name) is not str or name!=_name(name) or any(ord(c)<32 or ord(c)==127 for c in name) or type(expected_name) is not str:
+            raise ValueError("valid confirmed site display name required")
+        with closing(self._open("static",writable=True)) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            prior=db.execute("SELECT display_name,line_org_id FROM site_profile WHERE site_id=?",(self.site_id,)).fetchone()
+            if prior is None or prior[0]!=expected_name:
+                raise ValueError("site name changed; refresh before editing")
+            if name!=expected_name:
+                if db.execute("UPDATE site_profile SET display_name=? WHERE site_id=? AND display_name=?",
+                              (name,self.site_id,expected_name)).rowcount!=1:
+                    raise ValueError("site name changed before commit")
+            return name
+
     def register_site_profile(self, display_name: str, line_org_id: int) -> None:
         line_org_id = require_id(line_org_id)
         with closing(self._open("static", writable=True)) as db, db:

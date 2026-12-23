@@ -4,7 +4,7 @@ No input path, caller-chosen ID, collection grant or replacement of an existing
 site. The held primary runtime collector guard serializes legitimate creation.
 Unknown or incomplete namespace/pending evidence remains a fail-closed blocker.
 """
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 import json
 import re
@@ -102,6 +102,75 @@ def _publish_roster(authority,path,value,forbidden,prior,site_id):
     return stage_id
 
 
+@contextmanager
+def hold_other_site_labels(runtime,name):
+    """Hold other registered native READY/Static pins while changing a label."""
+    from netconsole.backend import v2_persistent_catalog_writer as writer
+    from netconsole.storage.v2_catalog_operator_receipt import read_fixed_catalog_selection,read_fixed_catalog_roster,read_approved_catalog_receipt
+    from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
+    from netconsole.repositories.v2_persistent_catalog import _MAX_MARKER,_no_live_journals,_rollback_header
+    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+    selected=runtime.static_receipt
+    primary_id=selected.primary_site_id or selected.site_id
+    operator=runtime._selection.location.directory.parent
+    ids=primary_dependent_ids(selected.root,primary_id)
+    if not ids:
+        if selected.site_id!=primary_id:
+            raise PermissionError("selected secondary namespace missing")
+        yield
+        return
+    roster=read_fixed_catalog_roster(operator,primary_id)
+    if set(roster)!=set(ids) or selected.site_id!=primary_id and roster.get(selected.site_id)!=runtime._selection.location:
+        raise PermissionError("site label roster changed")
+    with writer.pin_persistent_windows_root(selected.root) as root,ExitStack() as held:
+        if (root.volume_id,root.file_id)!=(selected.root_volume_id,selected.root_file_id):
+            raise PermissionError("site label root changed")
+        for site_id in sorted({primary_id,*ids}-{selected.site_id}):
+            if site_id==primary_id:
+                primary=read_fixed_catalog_selection(operator)
+                if primary.additive or primary.site_id!=primary_id:
+                    raise PermissionError("site label primary selection changed")
+                location=primary.location
+            else:
+                location=roster[site_id]
+            receipt=read_approved_catalog_receipt(location,expected_site_id=site_id,expected_site_schema=selected.site_schema,
+                                                   additive=site_id!=primary_id)
+            if (receipt.root,receipt.root_volume_id,receipt.root_file_id,receipt.primary_site_id)!=(
+                selected.root,root.volume_id,root.file_id,None if site_id==primary_id else primary_id):
+                raise PermissionError("site label sibling receipt mismatch")
+            directory=selected.root/str(site_id)
+            _pin_raw_object(root,directory,held,directory=True)
+            marker_path=selected.root/".netconsole-v2-persistent" if site_id==primary_id else directory/".netconsole-v2-site-ready"
+            marker,_=_pin_raw_object(root,marker_path,held)
+            if sha256(root.api.read_snapshot(marker,root.api.snapshot_length(marker,_MAX_MARKER))).hexdigest()!=receipt.ready_marker_sha256:
+                raise PermissionError("site label sibling READY changed")
+            ready,_=_pin_raw_object(root,directory/"ready",held)
+            if root.api.snapshot_length(ready,0)!=0:
+                raise PermissionError("site label sibling not ready")
+            static_path=directory/"static.sqlite3"
+            native_static,_=_pin_raw_object(root,static_path,held)
+            _no_live_journals(static_path)
+            _rollback_header(next(root.api.snapshot_chunks(native_static,root.api.snapshot_length(native_static,1<<50)),b""))
+            site=PersistentIntegerSite(selected.root,site_id)
+            if sha256(writer._static_snapshot(site)).hexdigest()!=receipt.static_snapshot_sha256:
+                raise PermissionError("site label sibling logical Static changed")
+            profile=IntegerCatalog(site).get_site_profile()
+            if profile is None:
+                raise PermissionError("registered site profile missing")
+            if profile.display_name==name:
+                raise ValueError("a site with this name already exists")
+        yield
+
+
+def rename_product_site(runtime,site,*,name,expected_name):
+    if (type(name) is not str or type(expected_name) is not str or name!=name.strip() or
+            not 1<=len(name)<=255 or any(ord(c)<32 or ord(c)==127 for c in name)):
+        raise ValueError("valid confirmed site display name required")
+    if site.site_id!=runtime.static_receipt.site_id or site.root!=runtime.static_receipt.root:
+        raise PermissionError("current site label identity changed")
+    with hold_other_site_labels(runtime,name):
+        return site.rename_site_profile(name,expected_name=expected_name)
+
 def create_empty_product_site(runtime,name):
     return _create_product_site(runtime,name)
 
@@ -139,7 +208,7 @@ def _create_product_site(runtime,name,*,incoming=None):
     operator=selection.location.directory.parent
     if operator.name!="NetConsole-V2-Operator":
         raise PermissionError("fixed protected operator required")
-    with runtime.hold_site(exclusive=True) as (_site,_root,_held), _protected_profile(operator) as authority:
+    with runtime.hold_site(exclusive=True) as (_site,_root,_held), _protected_profile(operator) as authority, hold_other_site_labels(runtime,name):
         from contextlib import closing
         with closing(_site._open("static")) as db:
             if db.execute("SELECT display_name FROM site_profile").fetchone()==(name,):

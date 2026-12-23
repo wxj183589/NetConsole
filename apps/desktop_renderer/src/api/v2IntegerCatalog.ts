@@ -29,6 +29,7 @@ export interface IntegerRuntimeReady {
   organization_rename_enabled?: boolean
   organization_create_enabled?: boolean
   site_create_enabled?: boolean
+  site_rename_enabled?: boolean
   organization_retire_unused_enabled?: boolean
   /** Host permits a no-evidence correction request; the writer still proves eligibility. */
   address_correction_enabled?: boolean
@@ -463,5 +464,13 @@ export function createIntegerProductSite(site: string,launch: string,displayName
   return apiRequest<{site_id:IntegerWireId;launch_id:string;created_site_id:IntegerWireId;restart_required:true}>(
     `/api/v2/integer/catalog/sites?${params}`, {
       method:'POST',body:JSON.stringify({display_name:displayName,confirmed:true}),coalesce:false,
+    })
+}
+
+export function renameIntegerProductSite(site:string,launch:string,expectedName:string,displayName:string) {
+  const params=new URLSearchParams({site_id:site,requested_launch_id:launch})
+  return apiRequest<{site_id:IntegerWireId;launch_id:string;display_name:string}>(
+    `/api/v2/integer/catalog/site-profile/rename?${params}`,{
+      method:'PUT',body:JSON.stringify({display_name:displayName,expected_name:expectedName,confirmed:true}),coalesce:false,
     })
 }

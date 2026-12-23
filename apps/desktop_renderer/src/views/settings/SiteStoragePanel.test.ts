@@ -1481,6 +1481,30 @@ describe('mature site storage in V2 product', () => {
     expect(api.createSite).not.toHaveBeenCalled()
     expect(wrapper.text()).not.toContain('9007199254740994')
   })
+  it('renames the exact active V2 site through native API and refreshes its displayed label',async()=>{
+    setSiteContextMode('v2-product')
+    bind(siteA,launchA,'杭州9号线')
+    vi.mocked(integer.getIntegerRuntimeReady).mockResolvedValue({
+      model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',
+      site_id:siteA,launch_id:launchA,site_rename_enabled:true,
+    })
+    vi.spyOn(ElMessageBox,'prompt').mockResolvedValue({value:'杭州9号线维护局点',action:'confirm'} as never)
+    vi.spyOn(ElMessageBox,'confirm').mockResolvedValueOnce('confirm' as never)
+    vi.mocked(integer.renameIntegerProductSite).mockImplementation(async()=>{
+      vi.mocked(integer.getIntegerCatalogSiteProfile).mockResolvedValue({
+        site_id:siteA,launch_id:launchA,site_profile:{site_id:siteA,display_name:'杭州9号线维护局点',line_org_id:1},
+      })
+      return {site_id:siteA,launch_id:launchA,display_name:'杭州9号线维护局点'}
+    })
+    const wrapper=mountPanel({global:{directives:{loading:()=>undefined}}})
+    await flushPromises()
+    await wrapper.get('[data-testid="rename-product-site"]').trigger('click')
+    await flushPromises()
+    expect(integer.renameIntegerProductSite).toHaveBeenCalledWith(siteA,launchA,'杭州9号线','杭州9号线维护局点')
+    expect(wrapper.text()).toContain('杭州9号线维护局点')
+    expect(api.updateSite).not.toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain(siteA)
+  })
   it('disables refresh while rebinding and drops an old delayed profile even if its previous binding still exists', async () => {
     setSiteContextMode('v2-product')
     bind(siteA, launchA, '杭州9号线')

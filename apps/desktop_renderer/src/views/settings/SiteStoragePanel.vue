@@ -6,7 +6,7 @@ import { ArrowDown, MoreFilled } from '@element-plus/icons-vue'
 import { activateSite, applySiteCleanup, applySiteRetention, auditSite, createSite, exportSite, exportLightweightBundle, getDataRoot, getLatestSiteAudit, getLatestSiteRetention, getSiteReturnImportReceipt, importSite, inspectSitePackage, listSites, migrateDataRoot, migrateSite, preflightSiteActivation, prepareSiteCleanup, rebuildDemoSite, scanSiteRetention, trashSite, updateSite, validateDataRoot, type DataRootSnapshot, type SiteCollectionReturnAuthority, type SiteConflictChoice, type SiteConflictResolution, type SitePackageInspection, type SitePackageType, type SiteRecord, type SiteRetentionCandidate, type SiteRetentionReport, type SiteReturnLldpCounts } from '../../api/siteStorage'
 import { ApiRequestError, apiErrorDetail } from '../../api/client'
 import { getPlatformAdapter, getRuntimeConfig, getPlatformRuntimeStatus, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
-import { createIntegerProductSite, getIntegerCatalogSiteProfile, getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
+import { createIntegerProductSite, renameIntegerProductSite, getIntegerCatalogSiteProfile, getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
 import { identity } from '../devices/deviceInventoryIdentity'
 import { getTask } from '../../api/tasks'
 import { changeTerminalMigrationDisplay, previewTerminalMigrationDisplay, type TerminalMigrationDisplay } from '../../api/terminal'
@@ -233,7 +233,7 @@ const selectedRetentionBytes = computed(() => selectedRetentionCandidates.value.
 // a V2 site through legacy API or manufacture a roster from arbitrary IDs.
 const productMode = ref(Boolean(getRuntimeConfig().integerPersistentReadOnly)
   || siteContextMode.value === 'v2-product')
-const productSite = ref<{ siteId: string; launchId: string; displayName: string; canCreate:boolean }>()
+const productSite = ref<{ siteId: string; launchId: string; displayName: string; canCreate:boolean; canRename:boolean }>()
 const productRuntimeReady = ref(getPlatformRuntimeStatus().state === 'ready')
 let productRead: AbortController | undefined
 let stopRuntimeStatus: (() => void) | undefined
@@ -272,7 +272,7 @@ async function reloadProductSite(): Promise<void> {
       || identity(profile.site_id) !== binding.siteId || profile.launch_id !== binding.launchId
       || identity(profile.site_profile.site_id) !== binding.siteId
       || !profile.site_profile.display_name.trim()) throw new Error('局点已变更，请重新读取')
-    productSite.value = { ...binding, displayName: profile.site_profile.display_name, canCreate:ready.site_create_enabled === true }
+    productSite.value = { ...binding, displayName: profile.site_profile.display_name, canCreate:ready.site_create_enabled === true,canRename:ready.site_rename_enabled===true }
   } catch {
     if (!request.signal.aborted) error.value = '当前局点读取失败，请刷新或检查局点菜单'
   } finally {
@@ -356,6 +356,33 @@ async function focus(): Promise<void> {
   await nextTick()
   panelRoot.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
   panelRoot.value?.focus({ preventScroll: true })
+}
+
+async function renameProductSite():Promise<void>{
+  const previous=productSite.value
+  if(!previous?.canRename||busy.value||!productRuntimeReady.value)return
+  const displayName=(await prompt('请输入新的局点显示名称','重命名 V2 局点',previous.displayName))?.trim()
+  if(!displayName||displayName===previous.displayName)return
+  if(!await confirmAction({type:'WARNING',title:'重命名 V2 局点',
+    message:`将「${previous.displayName}」重命名为「${displayName}」？`,
+    detail:'仅修改显示名称，不修改局点编号、线路组织、数据目录、历史数据或现场设备。',confirmText:'确认改名'}))return
+  const binding=getRuntimeConfig().integerPersistentReadOnly
+  if(!productRuntimeReady.value||binding?.siteId!==previous.siteId||binding.launchId!==previous.launchId)return
+  busy.value=true
+  try{
+    const result=await renameIntegerProductSite(previous.siteId,previous.launchId,previous.displayName,displayName)
+    if(identity(result.site_id)!==previous.siteId||result.launch_id!==previous.launchId||result.display_name!==displayName)
+      throw new Error('局点改名回执未确认')
+    const current=getRuntimeConfig().integerPersistentReadOnly
+    if(current?.siteId===previous.siteId&&current.launchId===previous.launchId&&productRuntimeReady.value){
+      await reloadProductSite()
+      await refreshSiteContext()
+      ElMessage.success('局点名称已更新。')
+    }
+  }catch(cause){
+    const note=apiErrorDetail(cause).originalMessage
+    ElMessage.warning(note.includes('name already')?'此局点名称已存在。':'局点名称更新未确认，请先刷新核对当前资料。')
+  }finally{busy.value=false}
 }
 
 async function newProductSite(): Promise<void> {
@@ -1319,6 +1346,7 @@ function displayValue(value: unknown): string { if (value === null || value === 
     <div class="panel-heading">
       <div><h2>局点与数据管理</h2><p>当前局点使用 V2 独立业务数据。</p></div>
       <div class="actions">
+        <el-button v-if="productSite?.canRename" data-testid="rename-product-site" :disabled="busy || !productRuntimeReady" @click="renameProductSite">重命名局点</el-button>
         <el-button v-if="productSite?.canCreate" data-testid="create-product-site" :disabled="busy || !productRuntimeReady" @click="newProductSite">新建局点</el-button>
         <el-button data-testid="refresh-product-site" :loading="loading" :disabled="!productRuntimeReady" @click="reloadProductSite">刷新当前局点</el-button>
       </div>
