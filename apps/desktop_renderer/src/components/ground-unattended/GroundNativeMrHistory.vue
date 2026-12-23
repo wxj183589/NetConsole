@@ -4,11 +4,13 @@ import { downloadBackendResource } from '../../platform/runtime'
 import { getNativeMrHistory, meshObservationDownloadRequest, type MrHistoryTarget, type MrCommand, type MrHistoryCursor } from '../../api/v2NativeMrHistory'
 import type { HistoryV2Event } from '../../types/historyV2'
 import { formatBusinessDateTime } from '../../utils/dateTime'
+import { t } from '../../i18n/runtime'
 const props=defineProps<{target:MrHistoryTarget;focused:string|null;ac?:boolean;peer?:boolean}>()
 const emit=defineEmits<{markers:[events:HistoryV2Event[]]}>()
 const commands=ref<MrCommand[]>([]), loading=ref(false), error=ref(false), cancelled=ref(false), loaded=ref(false)
 const index=ref(0), next=ref<MrHistoryCursor|null>(null), cursors=ref<(MrHistoryCursor|undefined)[]>([undefined])
 let controller:AbortController|undefined
+const attempted=ref<{page:number;after?:MrHistoryCursor}>()
 let visible=true
 let exportGeneration=0
 const exporting=ref(false),exportNotice=ref('')
@@ -18,15 +20,21 @@ const stamp=(ns:string)=>formatBusinessDateTime(utc(ns))+'.'+String(BigInt(ns)%1
 function stop(){controller?.abort();controller=undefined;loading.value=false;cancelled.value=true}
 async function load(page=0,after?:MrHistoryCursor){
   controller?.abort();const request=controller=new AbortController()
+  attempted.value={page,after}
   loading.value=true;error.value=false;cancelled.value=false
   try{
     const result=await getNativeMrHistory(props.target,{after,signal:request.signal,...(props.ac?{operation:'AC_MESH_LINK' as const}:{}),...(props.peer?{peer:true}:{})})
     if(controller!==request||request.signal.aborted)return
+    attempted.value=undefined
     commands.value=result.items;next.value=result.next_cursor;loaded.value=true;index.value=page;cursors.value[page]=after;cursors.value.splice(page+1)
     emit('markers',result.items.map(item=>({event_id:key(item),timestamp:utc(item.received_ns),event_type:props.ac?'AC_COMMAND_OBSERVATION':'MR_COMMAND_OBSERVATION',
       label:(props.peer?'回传 ':'本机 ')+(props.ac?'AC':'MR')+' 已核证命令观测',severity:'info',source_id:String(item.source_id),time_semantic:'receive_time'})))
   }catch{if(controller===request&&!request.signal.aborted)error.value=true}
   finally{if(controller===request){loading.value=false;controller=undefined}}
+}
+function retry(){
+  const previous=attempted.value
+  if(previous&&!loading.value&&(error.value||cancelled.value))void load(previous.page,previous.after)
 }
 async function exportObservations(){
   if(exporting.value||!visible)return
@@ -52,6 +60,7 @@ defineExpose({stop,restart:()=>load(),loading})
   <p v-if="loading">正在读取 {{ac?'AC':'MR'}}</p><p v-if="error" role="alert">{{ac?'AC':'MR'}} 本页读取或原始证据核验失败。</p><p v-if="cancelled">已停止 {{ac?'AC':'MR'}} 查询。</p>
   <p v-if="loaded&&!commands.length&&!loading&&!error&&!cancelled">没有匹配的已提交 {{ac?'AC':'MR'}} 观测。</p>
   <el-button v-if="loading" @click="stop">停止 {{ac?'AC':'MR'}} 查询</el-button>
+  <el-button v-if="attempted && (error || cancelled)" data-testid="mesh-observation-retry" @click="retry">{{ t('common.retry', '重试') }}</el-button>
   <el-button @click="load()">重新读取 {{ac?'AC':'MR'}}</el-button>
   <el-button :disabled="exporting" :loading="exporting" @click="exportObservations">导出所选范围全部{{peer?'回传':'本机'}}观测及原始回显</el-button>
   <p>导出需停止采集，最多256个完整命令、16384条观测、32 MiB；超过上限不保存部分文件。</p>
