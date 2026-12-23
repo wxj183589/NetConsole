@@ -80,3 +80,8 @@ export function inventoryOrganizationCreateReady(value: unknown, site: string, l
 export function inventoryPrimaryAddReady(value: unknown, site: string, launch: string): boolean {
   return inventoryScopedReady(value, site, launch) && value.device_primary_add_enabled === true
 }
+
+
+export function inventoryOrganizationRemoveReady(value: unknown, site: string, launch: string): boolean {
+  return inventoryScopedReady(value, site, launch) && value.organization_remove_unused_enabled === true
+}

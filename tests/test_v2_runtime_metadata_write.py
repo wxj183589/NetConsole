@@ -846,3 +846,41 @@ def test_ordinary_missing_primary_enrollment_retains_existing_role_identity(admi
         assert after[-1][0]>(before[-1][0] if before else 1)
         assert after[-1][1:]==("PRIMARY","192.0.2.58")
     assert history.read_bytes()==history_before
+
+
+@pytest.mark.parametrize("additive",[False,True])
+def test_ordinary_unused_organization_removal_keeps_exportable_highwater(admitted,monkeypatch,additive):
+    f=_additive_runtime(admitted,monkeypatch) if additive else None
+    owner=f.owner if f else admitted.owner
+    site_id=9 if additive else 8
+    params={"site_id":str(site_id)}
+    headers={"x-netconsole-session":"a"*32}
+    path="/api/v2/integer/catalog/organizations"
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
+            runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app, TestClient(app) as client:
+        assert client.get("/api/v2/integer/ready",headers=headers).json()["organization_remove_unused_enabled"]
+        def add(name,parent=1):
+            response=client.post(path,params=params,headers=headers,json={"name":name,"kind":"station","parent_id":parent})
+            assert response.status_code==200,response.text
+            return response.json()["org_id"]
+        unused=add("unused"); linked=add("linked"); parent=add("parent"); highest=add("child",parent)
+        with owner.metadata_writer().open(runtime=owner) as session:
+            session.mutate(lambda site:site.save_device("owned device",kind="switch",org_id=linked,primary_address="192.0.2.88"))
+        def remove(identity,name,parent=1,site=site_id):
+            return client.request("DELETE",f"{path}/{identity}/unused",params={"site_id":str(site)},headers=headers,
+                json={"expected_name":name,"expected_kind":"station","expected_parent_id":parent})
+        assert remove(unused,"wrong").status_code==400
+        assert remove(unused,"unused",site=8 if additive else 9).status_code==409
+        assert remove(parent,"parent").status_code==400
+        assert remove(linked,"linked").status_code==400
+        assert remove(highest,"child",parent).status_code==400
+        result=remove(unused,"unused")
+        assert result.status_code==200,result.text
+        assert result.json()["removed"]
+        assert add("new")>highest
+    restarted=(runtime.ProductRuntimeAdmission(f.selection,owner.static_receipt,"b"*32,verified_primary_anchor=f.proof)
+        if additive else admitted.admission())
+    with restarted.hold_site() as (site,_,__):
+        with site._open("static") as db:
+            assert db.execute("SELECT org_id FROM organizations WHERE org_id=?",(unused,)).fetchone() is None
+            assert db.execute("SELECT seq FROM sqlite_sequence WHERE name='organizations'").fetchone()[0]>highest

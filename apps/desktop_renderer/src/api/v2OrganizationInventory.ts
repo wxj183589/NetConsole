@@ -56,3 +56,13 @@ export function renameIntegerCatalogOrganization(
     { method: 'PUT', body: JSON.stringify(payload), coalesce: false },
   )
 }
+
+/** Only native proof of unused empty organization permits removal. */
+export function removeUnusedIntegerCatalogOrganization(
+  siteId: string, organizationId: string, payload: Omit<IntegerOrganizationRename, 'name'>,
+): Promise<IntegerOrganizationReceipt & { removed: true }> {
+  return apiRequest(
+    `/api/v2/integer/catalog/organizations/${encodeURIComponent(organizationId)}/unused?site_id=${encodeURIComponent(siteId)}`,
+    { method: 'DELETE', body: JSON.stringify(payload), coalesce: false },
+  )
+}

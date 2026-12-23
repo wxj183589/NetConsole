@@ -1041,6 +1041,40 @@ class IntegerSite:
             connection.execute("UPDATE organizations SET name=? WHERE org_id=?", (name, org_id))
         return org_id
 
+    def remove_unused_organization(
+        self, org_id: int, *, expected_name: str, expected_kind: str, expected_parent_id: int,
+    ) -> int:
+        """Remove only a provably unused non-root node without reducing exported ID high-water."""
+        org_id, expected_parent_id = require_id(org_id), require_id(expected_parent_id)
+        if expected_name != _name(expected_name) or expected_kind not in {"station", "depot", "parking_yard", "other"}:
+            raise ValueError("invalid organization removal expectation")
+        with ExitStack() as held, closing(self._open("static", writable=True)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT name,kind,parent_org_id FROM organizations WHERE org_id=?", (org_id,)).fetchone()
+            if row != (expected_name, expected_kind, expected_parent_id):
+                raise ValueError("organization metadata changed; refresh before removal")
+            # Existing full snapshots encode rows, not sqlite_sequence. Retain
+            # the greatest allocated live number so another new computer
+            # importing that snapshot cannot ever reuse the removed identity.
+            maximum = db.execute("SELECT max(org_id) FROM organizations").fetchone()[0]
+            if org_id >= maximum:
+                raise ValueError("latest organization identity must be retained to preserve exported ID high-water")
+            for query, params in (
+                ("SELECT 1 FROM organizations WHERE parent_org_id=? LIMIT 1", (org_id,)),
+                ("SELECT 1 FROM devices WHERE org_id=? LIMIT 1", (org_id,)),
+                ("SELECT 1 FROM rail_segments WHERE from_org_id=? OR to_org_id=? LIMIT 1", (org_id, org_id)),
+                ("SELECT 1 FROM site_profile WHERE line_org_id=? LIMIT 1", (org_id,)),
+                ("SELECT 1 FROM vehicles WHERE home_org_id=? LIMIT 1", (org_id,)),
+            ):
+                if db.execute(query, params).fetchone() is not None:
+                    raise ValueError("organization is referenced and must be retained")
+            try:
+                self._hold_no_collection_evidence(held)
+            except ValueError as exc:
+                raise ValueError("organization removal requires a site without prior collection evidence") from exc
+            db.execute("DELETE FROM organizations WHERE org_id=?", (org_id,))
+        return org_id
+
     def register_device(self, name: str, *, kind: str = "other", org_id: int | None = None) -> int:
         if org_id is not None:
             require_id(org_id)
@@ -1063,6 +1097,10 @@ class IntegerSite:
             "SELECT 1 FROM source_device_bindings WHERE device_id=? LIMIT 1", (device_id,),
         ).fetchone() is not None:
             raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
+        self._hold_no_collection_evidence(held)
+
+    def _hold_no_collection_evidence(self, held: ExitStack) -> None:
+        """Hold rollback reader locks and prove all known evidence stores empty."""
         for store, proofs in _ADDRESS_CORRECTION_TABLES.items():
             location = self.directory / f"{store}.sqlite3"
             # WAL readers cannot block a concurrent writer's commit. Only

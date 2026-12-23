@@ -82,7 +82,7 @@ watch(() => [props.requestedOrgId, props.requestedSiteId, props.requestedLaunchI
 const writer = useOrganizationInventoryCreate(props, () => organizations.value, loadOrganizations, id => {
   choose([id]); activeTab.value = 'node-info'
 })
-const { canCreate, canEdit, renameOnly, mode: organizationMode, editingId, parentAllowed, busy: createBusy, valid: createValid, visible: createVisible,
+const { removeAuthorized, removeUnused, canCreate, canEdit, renameOnly, mode: organizationMode, editingId, parentAllowed, busy: createBusy, valid: createValid, visible: createVisible,
   form: createForm, error: createError, notice, open: openCreate, openEdit: openEditOrganization, close: closeCreate, save: saveCreate,
 } = writer
 // The native device writer already protects stable IDs and management
@@ -245,7 +245,7 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
         </section>
         <section v-if="activeTab === 'node-info'" class="tab-workspace detail-workspace" aria-label="节点信息">
           <header class="tab-heading"><div><h3>{{ locationName }}</h3><p>已持久化的静态组织资料</p></div><el-button :disabled="!node || !canEdit || createBusy || moveVisible || moveChecking"
-            @click="node && openEditOrganization(identity(node.org_id))">编辑节点</el-button></header>
+            @click="node && openEditOrganization(identity(node.org_id))">编辑节点</el-button><el-button v-if="removeAuthorized" type="danger" plain :disabled="!node || node.kind === 'line' || node.parent_org_id === null || children.length > 0 || createBusy || createVisible || moveVisible || moveChecking" @click="node && removeUnused(node)">移除空组织</el-button></header>
           <dl v-if="node" class="node-info-grid">
             <div><dt>节点名称</dt><dd>{{ node.name }}</dd></div>
             <div><dt>节点类别</dt><dd>{{ label(node.kind) }}</dd></div>

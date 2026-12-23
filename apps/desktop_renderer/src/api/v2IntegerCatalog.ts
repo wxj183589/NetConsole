@@ -23,6 +23,7 @@ export interface IntegerRuntimeReady {
   /** Exact ordinary organization rename, never organization creation, move or deletion. */
   organization_rename_enabled?: boolean
   organization_create_enabled?: boolean
+  organization_remove_unused_enabled?: boolean
   /** Host permits a no-evidence correction request; the writer still proves eligibility. */
   address_correction_enabled?: boolean
   /** Enrolled product runtime can admit a user-selected native Quick Ping. */

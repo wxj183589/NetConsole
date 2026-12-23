@@ -896,6 +896,7 @@ def open_v2_persistent_catalog(
                 "device_primary_add_enabled": ordinary_static_write,
                 "organization_rename_enabled": ordinary_static_write,
                 "organization_create_enabled": ordinary_static_write,
+                "organization_remove_unused_enabled": ordinary_static_write,
                 "address_correction_enabled": write_enabled and address_correction_scope,
                 **({
                     "enrolled_history_read": True,
@@ -1696,6 +1697,23 @@ def open_v2_persistent_catalog(
                 raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
             return {**binding, "org_id": encode_id(saved)}
 
+        @app.delete("/api/v2/integer/catalog/organizations/{org_id}/unused")
+        def remove_unused_organization(response: Response, site_id: str, org_id: str,
+                                       payload: object = Body(...)) -> dict:
+            writer = write_scope(site_id, response, metadata=True)
+            if writer is not runtime_metadata:
+                raise HTTPException(403, "ordinary organization writer unavailable", headers=_NO_STORE)
+            if type(payload) is not dict or set(payload) != {"expected_name", "expected_kind", "expected_parent_id"}:
+                raise HTTPException(422, "exact organization removal expectation required", headers=_NO_STORE)
+            try:
+                saved = mutate(writer, lambda site: site.remove_unused_organization(
+                    require_id(_optional_id(org_id)), expected_name=payload["expected_name"],
+                    expected_kind=payload["expected_kind"], expected_parent_id=decode_id(payload["expected_parent_id"]),
+                ))
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
+            return {**binding, "org_id": encode_id(saved), "removed": True}
+
         if write_session is None:
             # Keep an unapproved persistent Catalog genuinely read-only: do not
             # expose mutation routes that can be mistaken for an authorization failure.
@@ -1706,12 +1724,14 @@ def open_v2_persistent_catalog(
                 "/api/v2/integer/catalog/organizations",
                 "/api/v2/integer/catalog/organizations/{org_id}",
                 "/api/v2/integer/catalog/organizations/{org_id}/rename",
+                "/api/v2/integer/catalog/organizations/{org_id}/unused",
             }
             app.router.routes = [
                 route for route in app.router.routes if route.path not in write_paths
                 or (runtime_metadata is not None and route.path in {"/api/v2/integer/catalog/devices", "/api/v2/integer/catalog/organizations"}
                     and "POST" in route.methods)
-                or (runtime_metadata is not None and route.path == "/api/v2/integer/catalog/devices/{device_id}"
+                or (runtime_metadata is not None and route.path in {"/api/v2/integer/catalog/devices/{device_id}",
+                        "/api/v2/integer/catalog/organizations/{org_id}/unused"}
                     and "DELETE" in route.methods)
                 or (runtime_metadata is not None and route.path in {
                     "/api/v2/integer/catalog/devices/{device_id}",

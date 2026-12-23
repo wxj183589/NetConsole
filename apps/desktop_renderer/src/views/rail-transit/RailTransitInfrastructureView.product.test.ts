@@ -7,14 +7,15 @@ import { ApiRequestError } from '../../api/client'
 
 const m = vi.hoisted(() => ({
   runtime: vi.fn(), ready: vi.fn(), profile: vi.fn(), organizations: vi.fn(), list: vi.fn(), detail: vi.fn(),
-  legacyRefresh: vi.fn(), legacyObserver: vi.fn(), observe: vi.fn(), create: vi.fn(), update: vi.fn(), updateOrg: vi.fn(), renameOrg: vi.fn(),
+  legacyRefresh: vi.fn(), legacyObserver: vi.fn(), observe: vi.fn(), create: vi.fn(), update: vi.fn(), updateOrg: vi.fn(), renameOrg: vi.fn(), removeOrg: vi.fn(), confirm: vi.fn(),
 }))
 vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: m.runtime, onPlatformRuntimeStatusChanged: m.observe }))
 vi.mock('../../api/v2IntegerCatalog', () => ({
   getIntegerRuntimeReady: m.ready, getIntegerCatalogSiteProfile: m.profile, listIntegerCatalogOrganizations: m.organizations,
   updateIntegerCatalogDevice: m.update,
 }))
-vi.mock('../../api/v2OrganizationInventory', () => ({ createIntegerCatalogOrganization: m.create, updateIntegerCatalogOrganization: m.updateOrg, renameIntegerCatalogOrganization: m.renameOrg }))
+vi.mock('../../api/v2OrganizationInventory', () => ({ createIntegerCatalogOrganization: m.create, updateIntegerCatalogOrganization: m.updateOrg, renameIntegerCatalogOrganization: m.renameOrg, removeUnusedIntegerCatalogOrganization: m.removeOrg }))
+vi.mock('../../components/feedback/useConfirm', () => ({ useConfirm: () => ({ confirm: m.confirm }) }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail }))
 vi.mock('../../stores/siteContext', async () => {
   const { ref } = await import('vue')
@@ -139,6 +140,24 @@ describe('mature native organization workspace', () => {
     expect(m.create).toHaveBeenCalledWith(site,{name:'New Station',kind:'station',parent_id:highId})
     expect(wrapper.text()).toContain('已新增组织并重新读取实际资料')
     expect(m.updateOrg).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+  it('requires explicit confirmation and exact scoped empty organization readback before reporting removal', async () => {
+    const higher = { org_id:'9007199254740999', parent_org_id:1, kind:'station', name:'Later node' }
+    m.ready.mockResolvedValue({...ready, organization_remove_unused_enabled:true})
+    m.organizations.mockResolvedValue(pages([...orgRows,higher]))
+    m.list.mockResolvedValue(pages([]))
+    m.confirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    m.removeOrg.mockImplementation(async () => {
+      m.organizations.mockResolvedValue(pages([orgRows[0],higher]))
+      return {...scope,org_id:highId,removed:true}
+    })
+    const wrapper=await open('?org_id='+highId+'&org_site='+site+'&org_launch='+launch); await flushPromises()
+    await button(wrapper,'移除空组织').trigger('click'); await flushPromises()
+    expect(m.removeOrg).not.toHaveBeenCalled()
+    await button(wrapper,'移除空组织').trigger('click'); await flushPromises()
+    expect(m.removeOrg).toHaveBeenCalledWith(site,highId,{expected_name:'Demo Station',expected_kind:'station',expected_parent_id:1})
+    expect(wrapper.text()).toContain('已移除未使用空组织')
     wrapper.unmount()
   })
   it('disables organization creation when runtime lacks explicit write permission and refuses stale approval before dispatch', async () => {

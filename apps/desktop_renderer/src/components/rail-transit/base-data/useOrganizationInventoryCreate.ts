@@ -1,9 +1,10 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
-import { createIntegerCatalogOrganization, renameIntegerCatalogOrganization, updateIntegerCatalogOrganization, type IntegerOrganizationKind } from '../../../api/v2OrganizationInventory'
+import { removeUnusedIntegerCatalogOrganization, createIntegerCatalogOrganization, renameIntegerCatalogOrganization, updateIntegerCatalogOrganization, type IntegerOrganizationKind } from '../../../api/v2OrganizationInventory'
 import { getIntegerRuntimeReady, type IntegerCatalogOrganization } from '../../../api/v2IntegerCatalog'
 import { getRuntimeConfig } from '../../../platform/runtime'
 import { apiErrorDetail } from '../../../api/client'
-import { identity, inventoryWriteReady, inventoryOrganizationRenameReady, inventoryOrganizationCreateReady } from '../../../views/devices/deviceInventoryIdentity'
+import { identity, inventoryWriteReady, inventoryOrganizationRenameReady, inventoryOrganizationCreateReady, inventoryOrganizationRemoveReady } from '../../../views/devices/deviceInventoryIdentity'
+import { useConfirm } from '../../feedback/useConfirm'
 import type { InventoryScope } from '../../../views/devices/useDeviceInventory'
 
 export const organizationCreateKinds: { kind: IntegerOrganizationKind; label: string }[] = [
@@ -24,6 +25,8 @@ export function useOrganizationInventoryCreate(
   reload: () => Promise<void>,
   select: (id: string) => void,
 ) {
+  const { confirm } = useConfirm()
+  const removeAuthorized = ref(false)
   const authorized = ref(false)
   const renameAuthorized = ref(false)
   const createAuthorized = ref(false)
@@ -52,6 +55,7 @@ export function useOrganizationInventoryCreate(
     authorized.value = false
     renameAuthorized.value = false
     createAuthorized.value = false
+    removeAuthorized.value = false
     const request = readyRequest = new AbortController()
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
     if (!active(site, launch, stamp)) return false
@@ -61,7 +65,8 @@ export function useOrganizationInventoryCreate(
       authorized.value = inventoryWriteReady(ready, site, launch)
       renameAuthorized.value = inventoryOrganizationRenameReady(ready, site, launch)
       createAuthorized.value = inventoryOrganizationCreateReady(ready, site, launch)
-      return authorized.value || renameAuthorized.value || createAuthorized.value
+      removeAuthorized.value = inventoryOrganizationRemoveReady(ready, site, launch)
+      return authorized.value || renameAuthorized.value || createAuthorized.value || removeAuthorized.value
     } catch { return false }
   }
 
@@ -200,12 +205,57 @@ export function useOrganizationInventoryCreate(
       if (stamp === generation) { busy.value = false; void refreshCapability() }
     }
   }
+  async function removeUnused(row: IntegerCatalogOrganization) {
+    if (!removeAuthorized.value || busy.value || row.parent_org_id === null || row.kind === 'line') return
+    const previous = { ...row }, id = identity(row.org_id), parent = identity(row.parent_org_id)
+    const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
+    busy.value = true
+    notice.value = undefined
+    let dispatched = false
+    let receipt = false
+    try {
+      if (!await confirm({ type: 'WARNING', title: '移除空组织', message: `确定移除「${previous.name}」？`,
+        detail: '仅允许从未使用、无设备、子组织及工程关联且能保留编号高水位的空节点。任何业务记录均不会被删除。',
+        confirmText: '确认移除' })) return
+      if (!active(site, launch, stamp)) return
+      await reload()
+      if (!active(site, launch, stamp) || !await refreshCapability() || !removeAuthorized.value) return
+      const current = organizations().find(item => identity(item.org_id) === id)
+      if (!current || current.name !== previous.name || current.kind !== previous.kind ||
+        identity(current.parent_org_id) !== parent) throw new Error('所选组织已变化，请重新核对。')
+      dispatched = true
+      const result = await removeUnusedIntegerCatalogOrganization(site, id, {
+        expected_name: previous.name, expected_kind: previous.kind, expected_parent_id: previous.parent_org_id,
+      })
+      receipt = true
+      if (!active(site, launch, stamp)) return
+      if (identity(result.site_id) !== site || result.launch_id !== launch || identity(result.org_id) !== id ||
+        result.removed !== true) throw new Error('移除回执未确认')
+      await reload()
+      if (!active(site, launch, stamp)) return
+      if (!organizations().some(item => identity(item.org_id) === parent) ||
+        organizations().some(item => identity(item.org_id) === id)) throw new Error('移除读回未确认')
+      select(parent)
+      notice.value = { type: 'success', text:'已移除未使用空组织，编号不会复用。' }
+    } catch (cause) {
+      if (!active(site, launch, stamp)) return
+      const status = apiErrorDetail(cause).status ?? 0
+      const uncertain = receipt || (dispatched && ![400,401,403,404,422].includes(status))
+      notice.value = { type:'warning', text: uncertain
+        ? '移除结果未确认，请刷新核对，不要重复提交。'
+        : '无法移除：当前仅允许无引用、无采集证据且非最高编号的空组织。' }
+      if (uncertain) await reload()
+    } finally {
+      if (stamp === generation) { busy.value = false; void refreshCapability() }
+    }
+  }
   function reset() {
     generation++
     readyRequest?.abort()
     authorized.value = false
     renameAuthorized.value = false
     createAuthorized.value = false
+    removeAuthorized.value = false
     mode.value = 'create'; original.value = undefined; editingRenameOnly.value = false
     visible.value = false
     busy.value = false
@@ -214,5 +264,5 @@ export function useOrganizationInventoryCreate(
   }
   watch(() => [scope.expectedSiteId, scope.expectedLaunchId], () => { reset(); void refreshCapability() }, { immediate: true })
   onBeforeUnmount(() => { mounted = false; reset() })
-  return { canCreate, canEdit, renameOnly, mode, editingId, parentAllowed, busy, valid, visible, form, error, notice, open, openEdit, close, save, refreshCapability }
+  return { removeAuthorized, removeUnused, canCreate, canEdit, renameOnly, mode, editingId, parentAllowed, busy, valid, visible, form, error, notice, open, openEdit, close, save, refreshCapability }
 }
