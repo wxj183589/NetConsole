@@ -4,7 +4,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import re
-from threading import Event, Lock
+from threading import Lock
 
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
@@ -24,7 +24,7 @@ from netconsole.application.rail_transit.v2_persistent_syslog_segment import (
 from netconsole.services.ground_unattended.integer_syslog_ingress import (
     IntegerSyslogDurableReceipt, IntegerSyslogEnvelope, IntegerSyslogRawAdmission,
 )
-from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, admit_collection_task, finish_collection_task, transition_collection_task,
 )
@@ -110,7 +110,7 @@ def _create_file(root, path, stack: ExitStack, forbidden: set[str]) -> tuple[int
 class _PersistentSyslogRawRun:
     """A lease-bound, one-use Raw handoff with one synchronous in-flight batch."""
 
-    def __init__(self, approval, root, run, run_id, directory_ids):
+    def __init__(self, approval, root, run, run_id, directory_ids, *, site, index_ids):
         self._approval = approval
         self._root = root
         self._run = run
@@ -123,13 +123,9 @@ class _PersistentSyslogRawRun:
         self._chain = _INITIAL_CHAIN
         self._tail: tuple[TrustedPersistentSyslogSegment, PersistentSyslogSeal] | None = None
         self._closed: ClosedSyslogRawRun | None = None
-        self._collection_site = _ReadOnlySite(
-            approval.reservation.enrollment.root / str(approval.scope.site_id), approval.scope.site_id, Event(),
-        )
-        self._collection_enabled = all(
-            (self._collection_site.directory / f"{domain}.sqlite3").is_file()
-            for domain in ("tasks", "history")
-        )
+        self._collection_site = site
+        self._collection_index_ids = index_ids
+        self._collection_enabled = index_ids is not None
         self._collection_entries: list[tuple[CollectionAdmission, TrustedPersistentSyslogSegment, PersistentSyslogSeal, int]] = []
         self._collection_tasks: list[dict[str, object]] = []
 
@@ -253,6 +249,10 @@ class _PersistentSyslogRawRun:
             self._state = "CLOSED"
             return self._closed
 
+    @property
+    def collection_index_ids(self):
+        return self._collection_index_ids
+
     def collection_tasks(self):
         with self._lock:
             return tuple(dict(row) for row in self._collection_tasks)
@@ -292,6 +292,27 @@ class _PersistentSyslogRawRun:
         with self._lock:
             self._state = "RELEASED"
             self._collection_site.closed.set()
+
+
+def _pin_collection_indexes(root, site, held, forbidden):
+    """Keep original writable Tasks/History object identities during capture."""
+    paths = tuple(site.directory / f"{domain}.sqlite3" for domain in ("tasks", "history"))
+    present = tuple(path.is_file() for path in paths)
+    if present == (False, False):
+        return None  # Explicit Raw-only fixture; no fabricated Tasks/History.
+    if present != (True, True):
+        raise PermissionError("Syslog collection Tasks/History pair incomplete")
+    identities = []
+    for path in paths:
+        _no_live_journals(path)
+        handle, identity = root.api.open_checked(path, held, directory=False, read_control=True, pinned_index=True)
+        root.acl.check(handle, protected=False)
+        file_id = bytes(identity.file_id).hex()
+        if f"{int(identity.volume):016x}" != root.volume_id or file_id in {*forbidden, *identities}:
+            raise PermissionError("Syslog collection index aliases a native object")
+        _rollback_header(next(root.api.snapshot_chunks(handle, root.api.snapshot_length(handle, 1 << 50)), b""))
+        identities.append(file_id)
+    return tuple(identities)
 
 
 @contextmanager
@@ -335,7 +356,10 @@ def open_persistent_syslog_raw_run(approval: TrustedPersistentSyslogRawRun):
         if run_id in identities:
             raise ValueError("Syslog run directory aliases a pinned object")
         identities.add(run_id)
-        writer = _PersistentSyslogRawRun(approval, root, run, run_id, identities)
+        index_ids = _pin_collection_indexes(root, site, held, identities)
+        if index_ids is not None:
+            identities.update(index_ids)
+        writer = _PersistentSyslogRawRun(approval, root, run, run_id, identities, site=site, index_ids=index_ids)
         try:
             yield writer
         finally:

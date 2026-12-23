@@ -5,10 +5,12 @@ from __future__ import annotations
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 import hashlib
+from heapq import nsmallest
 import json
 from threading import Event, RLock
 from typing import Callable
 
+from netconsole.application.rail_transit import v2_persistent_syslog_raw_run as raw_run
 from netconsole.application.rail_transit.v2_persistent_syslog_history import (
     PublishedSyslogFact, TrustedPersistentSyslogHistory, publish_closed_syslog_history, read_closed_syslog_history,
 )
@@ -17,7 +19,7 @@ from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import (
     open_persistent_syslog_raw_run,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
-from netconsole.repositories.v2_persistent_collection_tasks import finish_collection_task
+from netconsole.repositories.v2_persistent_collection_tasks import finish_collection_task, read_collection_task
 
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
@@ -94,6 +96,8 @@ class _NativeRunHandoff:
         self.stop_failed = False
         self.release_uncertain = False
         self._collection_tasks: tuple[dict[str, object], ...] = ()
+        self._collection_entries = {}
+        self._collection_index_ids = None
         self._facts: tuple[dict[str, object], ...] = ()
 
     def begin(self):
@@ -104,6 +108,9 @@ class _NativeRunHandoff:
             if self.approval.before_start is not None:
                 self.approval.before_start()
             self.writer = self.resources.enter_context(open_persistent_syslog_raw_run(self.approval.raw))
+            self._collection_index_ids = self.writer.collection_index_ids
+            if self._collection_index_ids is not None and self._collection_index_ids[1] != self.approval.history_file_id:
+                raise PermissionError("Syslog current History file differs from approved identity")
             if self.approval.before_listen is not None:
                 self.approval.before_listen(self.writer._collection_site)
         except BaseException:
@@ -155,7 +162,8 @@ class _NativeRunHandoff:
             try:
                 for admission, segment in entries:
                     facts = self.history(segment, publish=True)
-                    self._promote_collection_task(admission, segment, len(facts))
+                    observed = self._promote_collection_task(admission, segment, len(facts))
+                    self._collection_entries[admission.task_id] = (observed, admission, segment)
                     self._facts = (*self._facts, *(asdict(item) for item in facts))
                     self._collection_tasks = tuple(
                         {
@@ -170,13 +178,47 @@ class _NativeRunHandoff:
 
     def _promote_collection_task(self, admission, segment, fact_count: int) -> None:
         raw = self.approval.raw
-        site = _ReadOnlySite(raw.reservation.enrollment.root / str(raw.scope.site_id), raw.scope.site_id, Event())
-        finish_collection_task(
-            site, admission, outcome="OBSERVED", fact_count=fact_count,
-            raw_receipt_sha256=segment.seal.receipt_sha256, raw_file_id=segment.slot.raw_file_id,
-            receipt_file_id=segment.slot.receipt_file_id,
-            raw_locator=f"syslog/run-{segment.slot.scope.run_id}-session-{segment.slot.scope.session_id}-stream-{segment.slot.scope.raw_stream_id}/{segment.slot.segment_id}.raw",
-        )
+        if self._collection_index_ids is None:
+            raise PermissionError("Syslog collection index was not pinned under actual writer")
+        with (
+            raw_run._reserve_persistent_v2_collector(raw.reservation, approved_static_file_id=self.approval.static_file_id) as site,
+            raw_run.pin_persistent_windows_root(raw.reservation.enrollment.root) as root,
+            ExitStack() as held,
+        ):
+            if (root.volume_id, root.file_id) != (raw.reservation.enrollment.approved_root_volume_id,
+                                                  raw.reservation.enrollment.approved_root_file_id):
+                raise PermissionError("Syslog root identity changed before task completion")
+            if raw_run._pin_collection_indexes(root, site, held, {root.file_id, raw.reservation.guard_file_id,
+                    raw.raw_layer_id, self.approval.static_file_id}) != self._collection_index_ids:
+                raise PermissionError("Syslog Tasks/History identities changed before completion")
+            finish_collection_task(
+                site, admission, outcome="OBSERVED", fact_count=fact_count,
+                raw_receipt_sha256=segment.seal.receipt_sha256, raw_file_id=segment.slot.raw_file_id,
+                receipt_file_id=segment.slot.receipt_file_id,
+                raw_locator=f"syslog/run-{segment.slot.scope.run_id}-session-{segment.slot.scope.session_id}-stream-{segment.slot.scope.raw_stream_id}/{segment.slot.segment_id}.raw",
+            )
+            completed = read_collection_task(site, admission.task_id)
+            if completed is None or completed.state != "COMPLETED" or completed.outcome != "OBSERVED" or completed.fact_count != fact_count or completed.completed_at_ns is None:
+                raise ValueError("Syslog completed task cold readback unconfirmed")
+            return completed.completed_at_ns
+
+    def closed_collection_entries(self, *, task_id=None, after=0, before=None, limit=100, after_task_id=None):
+        if self.closed is None or self.stop_failed or self._collection_index_ids is None:
+            return None, ()
+        if task_id is not None:
+            row = self._collection_entries.get(task_id)
+            return self._collection_index_ids[0], (() if row is None else (row,))
+        cursor = None
+        if after_task_id is not None:
+            row = self._collection_entries.get(after_task_id)
+            if row is None or row[0] != after:
+                raise PermissionError("Syslog History cursor is not owned by this closed run")
+            cursor = (after, after_task_id)
+        rows = nsmallest(limit, (row for row in self._collection_entries.values()
+                       if row[0] >= after and (before is None or row[0] < before)
+                       and (cursor is None or (row[0], row[1].task_id) > cursor)),
+                      key=lambda row: (row[0], row[1].task_id))
+        return self._collection_index_ids[0], tuple(rows)
 
     def history(self, batch: PersistedSyslogBatch | RetainedSyslogSegment, *, publish: bool):
         raw = self.approval.raw
@@ -368,6 +410,10 @@ class IntegerSyslogDesktopRuntime:
             if self._native is None:
                 return ()
             return tuple(dict(item) for item in self._native.collection_tasks())
+
+    def closed_collection_entries(self, **selection):
+        with self._lock:
+            return self._native.closed_collection_entries(**selection) if self._native is not None else (None, ())
 
     def closed_raw_witness(self) -> ClosedSyslogRawRun | None:
         """Exact successful stop witness for the host to retain, separate from renderer status."""
