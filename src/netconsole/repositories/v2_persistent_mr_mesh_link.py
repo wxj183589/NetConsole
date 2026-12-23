@@ -111,10 +111,15 @@ def publish_mr_mesh_observations(site, rows):
             try:
                 _qualify(db, site.site_id)
                 existing = tuple(db.execute(_READ, rows[0][:2]).fetchall())
-                if existing and existing != rows:
+                expected_by_key = {row[:3]: row for row in rows}
+                existing_by_key = {row[:3]: row for row in existing}
+                if len(expected_by_key) != len(rows) or len(existing_by_key) != len(existing):
+                    raise ValueError("MR Mesh-Link response contains duplicate observation identity")
+                if any(expected_by_key.get(key) != row for key, row in existing_by_key.items()):
                     raise ValueError("MR Mesh-Link immutable response conflicts with earlier observations")
-                if not existing:
-                    db.executemany(f"INSERT INTO mr_mesh_link_observations ({_COLUMNS}) VALUES ({','.join('?' for _ in range(17))})", rows)
+                missing = [row for key, row in expected_by_key.items() if key not in existing_by_key]
+                if missing:
+                    db.executemany(f"INSERT INTO mr_mesh_link_observations ({_COLUMNS}) VALUES ({','.join('?' for _ in range(17))})", missing)
                 if not site.active():
                     raise PermissionError("MR Mesh-Link collector reservation ended")
                 db.execute("COMMIT")

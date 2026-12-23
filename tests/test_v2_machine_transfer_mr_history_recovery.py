@@ -170,9 +170,9 @@ def test_duplicate_machine_import_recovers_missing_mr_history_but_rejects_partia
             "DELETE FROM mr_mesh_link_observations WHERE session_id=? AND sequence=? AND ordinal=?",
             (local_session, 1, 1),
         )
-    with pytest.raises(ValueError, match="committed observations differ"):
-        transfer.import_machine_return(
-            receiver, package, source_id=source, generation_id=generation, allowed_operations=scope,
-        )
+    repeat = transfer.import_machine_return(
+        receiver, package, source_id=source, generation_id=generation, allowed_operations=scope,
+    )
+    assert not repeat.imported
     with closing(receiver._open("history")) as db:
-        assert len(db.execute(mesh_sql, (local_session, 1)).fetchall()) == 1
+        assert db.execute(mesh_sql, (local_session, 1)).fetchall() == original
