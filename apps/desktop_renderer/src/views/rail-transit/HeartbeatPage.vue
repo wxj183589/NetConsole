@@ -22,7 +22,7 @@ import MrMonitoringDrawer from '../../components/ground-unattended/MrMonitoringD
 import NcContextMenu from '../../components/NcContextMenu.vue'
 import { useGroundContext } from './useGroundUnattended'
 const props = defineProps<{
-  nativeOnly?: boolean
+  nativeOnly?: boolean; nativeStartBlocked?: boolean
   trains: GroundTrain[]; pingTargets: GroundPingTarget[]; trainColumns: NcTableColumn<GroundTrain>[]; pingColumns: NcTableColumn<GroundPingTarget>[]
   trainTableMaxHeight?: string | number; pingTableMaxHeight?: string | number; trainFilter: string
   pingFilter: { query: string; endpoint: string; station: string; section: string; minLoss: number }
@@ -103,7 +103,7 @@ const heartbeatStats = computed(() => heartbeat.value?.heartbeat_statistics)
 const nativeStatusLabel = computed(() => ({
   READY: '就绪', RUNNING: '运行中', STOPPED: '已停止', COMPLETED: '已完成', FAILED: '失败', DRAIN_UNCONFIRMED: '停止未确认',
 } as Record<string, string>)[nativeStatus.value?.state || ''] || '未读取')
-const nativeCanStart = computed(() => !nativeBusy.value && nativeStatusCurrent.value
+const nativeCanStart = computed(() => !props.nativeStartBlocked && !nativeBusy.value && nativeStatusCurrent.value
   && nativeStatus.value?.state === 'READY' && nativeStatus.value.drained)
 const nativeCanStop = computed(() => !nativeBusy.value && nativeMayNeedStop.value)
 const nativeCanReadback = computed(() => !nativeBusy.value && nativeStatusCurrent.value && Boolean(nativeStatus.value)

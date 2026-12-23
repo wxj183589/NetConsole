@@ -15,7 +15,7 @@ import {
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 
-const props = defineProps<{ trains: GroundTrain[]; active: boolean; mrId?: string; nativeOnly?: boolean }>()
+const props = defineProps<{ trains: GroundTrain[]; active: boolean; mrId?: string; nativeOnly?: boolean; nativeStartBlocked?: boolean }>()
 const nativeRuntimeRevision = ref(0)
 const nativeRuntimeAvailable = ref(true)
 const nativeAtEntry = Boolean(getRuntimeConfig().integerPersistentReadOnly)
@@ -48,7 +48,7 @@ const nativeSelectedAddress = computed(() => nativeAddresses.value.find((item) =
 const nativeCanStart = computed(() => {
   const approved = nativeApprovedTarget.value
   const address = nativeSelectedAddress.value
-  return Boolean(nativeState.value === '未开始' && nativeScope.value && approved && nativeDeviceId.value === String(approved.device_id)
+  return Boolean(!props.nativeStartBlocked && nativeState.value === '未开始' && nativeScope.value && approved && nativeDeviceId.value === String(approved.device_id)
     && address && nativeAddressId.value === String(approved.address_id)
     && address.role === approved.role && address.address === approved.address)
 })

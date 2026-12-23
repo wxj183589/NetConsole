@@ -17,7 +17,7 @@ import type { GroundSyslogTableKey } from './groundSyslogPresentation'
 import V2QueryToolbar from '../../components/workspace/V2QueryToolbar.vue'
 import V2StatusStrip, { type V2StatusStripItem } from '../../components/workspace/V2StatusStrip.vue'
 import V2VirtualDataList from '../../components/workspace/V2VirtualDataList.vue'
-const props = defineProps<{ nativeOnly?: boolean; active?: boolean }>()
+const props = defineProps<{ nativeOnly?: boolean; nativeStartBlocked?: boolean; active?: boolean }>()
 const { Delete, Refresh, NcDataTable, NcMultiValueFilter, NcLogWorkspace, groundEventLabel, groundSourceLabel, groundStatusLabel, health, syslogRecords, syslogCategoryPages, syslogCategoryRevision, syslogTotal, syslogLoading, syslogAutoRefresh, syslogDiagnostics, syslogTotalExact, syslogBackendState, syslogRequestId, syslogLastAttemptAt, syslogFailureCount, syslogErrorCode, selectedSyslogRecords, syslogAdvancedFiltersOpen, syslogDeleteDerived, syslogDeleteLoading, syslogTimeRange, syslogFilter, syslogIssue, historicalRun, syslogDeleteBlocked, syslogAdvancedFilterCount, syslogHasActiveFilters, syslogColumns, loadSyslog, resetSyslogCategoryPages, openBackendLogs, showSyslogRecord, syslogRowKey, deleteSyslog } = useGroundContext()
 const { syslogStatistics, syslogSortOrder } = useGroundContext()
 const syslogViewMode = ref<'table' | 'stream'>('table')
@@ -50,7 +50,7 @@ let nativeGeneration = 0
 const nativeStatusLabel = computed(() => ({
   READY: '就绪', RUNNING: '运行中', PARTIAL: '部分监听', STOPPED: '已停止', UNAVAILABLE: '不可用',
 } as Record<string, string>)[nativeStatus.value?.state || ''] || '未读取')
-const nativeCanStart = computed(() => !nativeBusy.value && nativeStatusCurrent.value && nativeStatus.value?.state === 'READY')
+const nativeCanStart = computed(() => !props.nativeStartBlocked && !nativeBusy.value && nativeStatusCurrent.value && nativeStatus.value?.state === 'READY')
 const nativeCanStop = computed(() => !nativeBusy.value && nativeStatusCurrent.value
   && ['RUNNING', 'PARTIAL'].includes(nativeStatus.value?.state || ''))
 const nativeProtocols = computed(() => [

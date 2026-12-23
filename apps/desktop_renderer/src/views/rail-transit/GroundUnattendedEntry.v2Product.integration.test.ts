@@ -16,6 +16,10 @@ const runtime = vi.hoisted(() => ({
   listeners: new Set<(status: BackendStatus) => void>(),
   requests: [] as { path: string; query: URLSearchParams; method: string; signal?: AbortSignal | null }[],
   taskRuns: [] as unknown[],
+  drainState: 'OPEN' as 'OPEN' | 'DRAIN_PENDING' | 'DRAINED' | 'DRAIN_FAILED',
+  stopResults: [] as Array<'DRAIN_PENDING' | 'DRAINED' | 'DRAIN_FAILED'>,
+  stopGate: undefined as Promise<void> | undefined,
+  failTasks: false,
 }))
 vi.mock('../../router/v2ProductGuard', () => ({ isV2ProductMode: () => runtime.product }))
 vi.mock('../../platform/runtime', async importOriginal => ({
@@ -56,6 +60,18 @@ function emitRuntime(status: BackendStatus) {
   runtime.listeners.forEach(listener => listener(status))
 }
 
+function aggregateSnapshot() {
+  const state = runtime.drainState
+  const drained = state === 'DRAINED', failed = state === 'DRAIN_FAILED'
+  const activeOwner = { configured: true, state: drained || failed ? 'STOPPED' : 'RUNNING', drain: drained || failed ? 'DRAINED' : 'UNCONFIRMED' }
+  const readyOwner = { ...activeOwner, state: drained || failed ? 'STOPPED' : 'READY' }
+  return { ...binding, state, availability: 'ALL_CONFIGURED', terminal_for_launch: state !== 'OPEN', aggregate_start_available: false,
+    owners: {
+      quick_ping: activeOwner, heartbeat: activeOwner,
+      syslog: failed ? { ...activeOwner, drain: 'FINALIZATION_FAILED' } : activeOwner,
+      fit_ap_optical: readyOwner, switch_lldp: readyOwner, switch_port_inventory: readyOwner, ac_fit_ap_resources: readyOwner,
+    } }
+}
 function installTransport() {
   // Real API client, auth headers, URL and V2 response validators; only the
   // fixture transport substitutes for a live Windows Host.
@@ -69,28 +85,15 @@ function installTransport() {
     if (url.searchParams.has('launch_id')) expect(url.searchParams.get('launch_id')).toBe(launchId)
     const path = url.pathname.replace('/api/v2/integer/', '')
     switch (path) {
-      case 'unattended/status': return response({ ...binding, state: 'OPEN', availability: 'ALL_CONFIGURED', terminal_for_launch: false, aggregate_start_available: false,
-        owners: {
-          quick_ping: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' }, heartbeat: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' },
-          syslog: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' }, fit_ap_optical: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
-          switch_lldp: { configured: true, state: 'READY', drain: 'UNCONFIRMED' }, switch_port_inventory: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
-          ac_fit_ap_resources: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
-        } })
-      case 'unattended/tasks': return response({ ...binding, state: 'OPEN', availability: 'ALL_CONFIGURED', terminal_for_launch: false, aggregate_start_available: false,
-        coverage: 'CURRENT_HOST_BOUND_ONLY', quick_ping_task: { status: 'NOT_BOUND', task: null }, other_runs: runtime.taskRuns,
-        owners: {
-          quick_ping: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' }, heartbeat: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' },
-          syslog: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' }, fit_ap_optical: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
-          switch_lldp: { configured: true, state: 'READY', drain: 'UNCONFIRMED' }, switch_port_inventory: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
-          ac_fit_ap_resources: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
-        } })
-      case 'unattended/stop': return response({ ...binding, state: 'DRAINED', availability: 'ALL_CONFIGURED', terminal_for_launch: true, aggregate_start_available: false,
-        owners: {
-          quick_ping: { configured: true, state: 'STOPPED', drain: 'DRAINED' }, heartbeat: { configured: true, state: 'STOPPED', drain: 'DRAINED' },
-          syslog: { configured: true, state: 'STOPPED', drain: 'DRAINED' }, fit_ap_optical: { configured: true, state: 'STOPPED', drain: 'DRAINED' },
-          switch_lldp: { configured: true, state: 'STOPPED', drain: 'DRAINED' }, switch_port_inventory: { configured: true, state: 'STOPPED', drain: 'DRAINED' },
-          ac_fit_ap_resources: { configured: true, state: 'STOPPED', drain: 'DRAINED' },
-        } })
+      case 'unattended/status': return response(aggregateSnapshot())
+      case 'unattended/tasks': return runtime.failTasks ? response({ detail: 'Task evidence unavailable' }, 403) : response({
+        ...aggregateSnapshot(), coverage: 'CURRENT_HOST_BOUND_ONLY', quick_ping_task: { status: 'NOT_BOUND', task: null }, other_runs: runtime.taskRuns,
+      })
+      case 'unattended/stop': {
+        await runtime.stopGate
+        runtime.drainState = runtime.stopResults.shift() || 'DRAINED'
+        return response(aggregateSnapshot(), runtime.drainState === 'DRAIN_PENDING' ? 202 : runtime.drainState === 'DRAIN_FAILED' ? 503 : 200)
+      }
       case 'heartbeat/status': return response({ ...binding, run_id: 7, state: 'RUNNING', drained: false, drain_unconfirmed: false })
       case 'heartbeat/history/scope': return response({})
       case 'heartbeat/stop': return response({ ...binding, run_id: 7, state: 'COMPLETED', drained: true, drain_unconfirmed: false })
@@ -151,6 +154,7 @@ beforeEach(() => {
   runtime.config.integerPersistentReadOnly = scope
   runtime.requests.length = 0
   runtime.taskRuns = []
+  runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false
   runtime.listeners.clear()
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: siteId, display_name: 'Synthetic site', revision: launchId })
@@ -187,6 +191,87 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       await vi.waitFor(() => expect(wrapper.routeRouter.currentRoute.value.name).toBe('ground-unattended-replay'))
       expect(wrapper.routeRouter.currentRoute.value.query).toEqual({ from: 'unattended', tab: 'playback' })
       expect(wrapper.find('[data-testid="ground-replay-route"]').exists()).toBe(true)
+      assertNoLegacy()
+    } finally { wrapper.unmount() }
+  })
+
+  it('serializes aggregate stop and polling, retries a confirmed pending drain, and blocks child starts for that launch', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    runtime.stopResults = ['DRAIN_PENDING', 'DRAINED']
+    let release!: () => void
+    runtime.stopGate = new Promise<void>(resolve => { release = resolve })
+    const wrapper = await openPage('quick-ping')
+    try {
+      await waitPage(wrapper, '.native-quick-ping-page')
+      await vi.waitFor(() => expect(wrapper.findAll('button').find(button => button.text() === '开始检测')?.element.disabled).toBe(false))
+      const stop = wrapper.get('[data-testid="v2-unattended-stop"]')
+      await stop.trigger('click')
+      await vi.waitFor(() => expect(countPath('/unattended/stop')).toBe(1))
+      const statusCount = countPath('/unattended/status')
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(countPath('/unattended/status')).toBe(statusCount)
+      expect(stop.attributes('disabled')).toBeDefined()
+      expect(wrapper.findAll('button').find(button => button.text() === '开始检测')?.element.disabled).toBe(true)
+      await stop.trigger('click')
+      expect(countPath('/unattended/stop')).toBe(1)
+      release()
+      await vi.waitFor(() => expect(stop.text()).toBe('继续确认排空'))
+      await vi.waitFor(() => expect(stop.attributes('disabled')).toBeUndefined())
+      expect(wrapper.text()).toContain('仍有所有者排空未确认')
+      expect(wrapper.text()).not.toContain('V2 无人值守：已停止')
+      await stop.trigger('click')
+      await vi.waitFor(() => expect(wrapper.text()).toContain('V2 无人值守：已停止'))
+      expect(countPath('/unattended/stop')).toBe(2)
+      expect(stop.attributes('disabled')).toBeDefined()
+      expect(wrapper.findAll('button').find(button => button.text() === '开始检测')?.element.disabled).toBe(true)
+      expect(countPath('/quick-ping/start')).toBe(0)
+      assertNoLegacy()
+    } finally { release(); wrapper.unmount() }
+  }, 15000)
+
+  it('invalidates an in-flight stop on site/runtime loss and ignores a late native reply', async () => {
+    let release!: () => void
+    runtime.stopGate = new Promise<void>(resolve => { release = resolve })
+    const wrapper = await openPage('quick-ping')
+    try {
+      await waitPage(wrapper, '.native-quick-ping-page')
+      await vi.waitFor(() => expect(wrapper.get('[data-testid="v2-unattended-stop"]').attributes('disabled')).toBeUndefined())
+      await wrapper.get('[data-testid="v2-unattended-stop"]').trigger('click')
+      await vi.waitFor(() => expect(countPath('/unattended/stop')).toBe(1))
+      const stop = runtime.requests.find(request => request.path.endsWith('/unattended/stop'))!
+      markSiteContextSwitching()
+      emitRuntime({ state: 'starting' })
+      await nextTick(); await flushPromises()
+      expect(stop.signal?.aborted).toBe(true)
+      delete runtime.config.integerPersistentReadOnly
+      release()
+      await flushPromises()
+      expect(wrapper.text()).toContain('V2 无人值守：未读取')
+      expect(wrapper.text()).not.toContain('V2 无人值守：已停止')
+      expect(wrapper.get('[data-testid="v2-unattended-stop"]').attributes('disabled')).toBeDefined()
+      const count = runtime.requests.length
+      emitRuntime({ state: 'failed' })
+      await nextTick(); await flushPromises()
+      expect(runtime.requests.length).toBe(count)
+      assertNoLegacy()
+    } finally { release(); wrapper.unmount() }
+  })
+
+  it('reports finalization failure and keeps a verified aggregate state when the Tasks evidence lookup fails', async () => {
+    runtime.stopResults = ['DRAIN_FAILED']
+    const wrapper = await openPage('syslog')
+    try {
+      await waitPage(wrapper, '.native-syslog-page')
+      const stop = wrapper.get('[data-testid="v2-unattended-stop"]')
+      await vi.waitFor(() => expect(stop.attributes('disabled')).toBeUndefined())
+      runtime.failTasks = true
+      await stop.trigger('click')
+      await vi.waitFor(() => expect(wrapper.text()).toContain('V2 无人值守：停止失败'))
+      expect(wrapper.text()).toContain('统一任务证据暂不可读取')
+      expect(wrapper.text()).toContain('不可重新启动此运行')
+      expect(wrapper.text()).not.toContain('V2 无人值守：已停止')
+      expect(stop.attributes('disabled')).toBeDefined()
+      expect(wrapper.get('[data-testid="mature-syslog-start"]').attributes('disabled')).toBeDefined()
       assertNoLegacy()
     } finally { wrapper.unmount() }
   })
@@ -237,8 +322,6 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
     }
     try {
       await vi.waitFor(() => expect(wrapper.text()).toContain('V2 无人值守：运行中'))
-      await wrapper.findAll('button').find(button => button.text() === '停止并等待所有者排空')!.trigger('click')
-      await vi.waitFor(() => expect(countPath('/unattended/stop')).toBe(1))
       await waitPage(wrapper, '.native-quick-ping-page')
       await selectTab('heartbeat')
       await waitPage(wrapper, '.native-heartbeat-page')
