@@ -2069,9 +2069,9 @@ def test_native_device_archive_csv_exports_exact_filtered_scope_without_credenti
         assert response.headers["cache-control"] == "no-store"
         assert response.headers["content-disposition"].endswith('device-archive.csv"')
         assert list(csv.reader(StringIO(response.content.decode("utf-8-sig")))) == [
-            ["局点", "设备名称", "设备类型", "组织归属", "管理 IP", "备用地址", "资源状态"],
-            ["真实局点", "'=unsafe", "交换机", "Station", "", "198.51.100.8", "在库"],
-            ["真实局点", "Switch B", "交换机", "Archive line", "198.51.100.9", "", "在库"],
+            ["局点", "设备名称", "设备类型", "组织归属", "管理 IP", "备用地址", "资源状态", "厂商", "型号", "序列号", "资料来源", "确认时间 UTC"],
+            ["真实局点", "'=unsafe", "交换机", "Station", "", "198.51.100.8", "在库", "", "", "", "", ""],
+            ["真实局点", "Switch B", "交换机", "Archive line", "198.51.100.9", "", "在库", "", "", "", "", ""],
         ]
         for invalid, status in (({"site_id": "2"}, 409), ({"requested_launch_id": "b"*32}, 409),
                                 ({"unassigned": "true"}, 400), ({"org_id": "01"}, 400),

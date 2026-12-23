@@ -65,13 +65,17 @@ def read_device_metadata(site,device_id):
         return _record(db,device_id)
 
 
+def validate_device_metadata_values(vendor,model,serial):
+    return tuple(_text(value) for value in (vendor,model,serial))
+
+
 def write_device_metadata(site,device_id,*,vendor,model,serial,expected_updated_at_ns):
     """Only the protected runtime Catalog writer may invoke on a persistent site.
 
     First extension table creation and row insertion are one transaction,
     after the owning session has verified the independent pre-upgrade backup.
     """
-    values=tuple(_text(v) for v in (vendor,model,serial))
+    values=validate_device_metadata_values(vendor,model,serial)
     if expected_updated_at_ns is not None:
         require_id(expected_updated_at_ns)
     with closing(site._open("static",writable=True)) as db:

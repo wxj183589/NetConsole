@@ -1,5 +1,11 @@
 import { apiRequest } from './client'
-import { identity } from '../views/devices/deviceInventoryIdentity'
+import { validIntegerId } from './v2IntegerCatalog'
+
+function identity(value:unknown):string {
+  if (typeof value==='number' && (!Number.isSafeInteger(value)||value<=0)) throw new Error('设备档案身份无效')
+  if ((typeof value!=='string' && typeof value!=='number') || !validIntegerId(String(value))) throw new Error('设备档案身份无效')
+  return String(value)
+}
 
 export interface DeviceArchiveMetadata {
   vendor: string | null

@@ -2,6 +2,7 @@
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
+from datetime import datetime, timezone
 from hashlib import sha256
 import os
 import csv
@@ -65,7 +66,7 @@ from netconsole.backend.v2_persistent_syslog_history import (
 )
 from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
-from netconsole.repositories.v2_persistent_device_metadata import read_device_metadata, write_device_metadata, DeviceMetadataConflict
+from netconsole.repositories.v2_persistent_device_metadata import read_device_metadata, write_device_metadata, DeviceMetadataConflict, validate_device_metadata_values
 from netconsole.repositories.v2_persistent_catalog import (
     TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment, open_pinned_catalog_scope,
     open_pinned_live_static_catalog_scope,
@@ -182,7 +183,7 @@ def _install_catalog_device_reads(app, scope, binding):
         target = StringIO(newline="")
         writer = csv.writer(target, quoting=csv.QUOTE_ALL)
         # No internal IDs, credentials or unverified vendor/model/status fields.
-        writer.writerow(("局点", "设备名称", "设备类型", "组织归属", "管理 IP", "备用地址", "资源状态"))
+        writer.writerow(("局点", "设备名称", "设备类型", "组织归属", "管理 IP", "备用地址", "资源状态", "厂商", "型号", "序列号", "资料来源", "确认时间 UTC"))
         def cell(value):
             value = "" if value is None else str(value)
             # Spreadsheet formula injection: include tabs/CR/LF and leading whitespace.
@@ -191,9 +192,13 @@ def _install_catalog_device_reads(app, scope, binding):
         for row in rows:
             writer.writerow(tuple(cell(value) for value in (
                 row[8], row[1], kinds[row[2]], row[7] if row[3] is not None else "未分组",
-                row[5], row[6], "已退役" if row[4] else "在库",
+                row[5], row[6], "已退役" if row[4] else "在库", row[9], row[10], row[11],
+                "用户确认" if row[12] else None,
+                None if row[13] is None else datetime.fromtimestamp(row[13]//1_000_000_000,timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + f".{row[13]%1_000_000_000:09d}Z",
             )))
         payload = target.getvalue().encode("utf-8-sig")
+        if len(payload) > 16 * 1024 * 1024:
+            raise HTTPException(413, "archive export exceeds 16 MiB; narrow the filter", headers=_NO_STORE)
         return Response(payload, media_type="text/csv", headers={**_NO_STORE,
             "Content-Disposition": 'attachment; filename="netconsole-v2-device-archive.csv"',
             "Content-Length": str(len(payload))})
@@ -1598,6 +1603,13 @@ def open_v2_persistent_catalog(
                 if revision is not None and type(revision) is not str:
                     raise ValueError("exact archive version required")
                 expected=_optional_id(revision)
+                values=validate_device_metadata_values(payload["vendor"],payload["model"],payload["serial"])
+                with runtime_metadata.hold_site() as (site,_,__):
+                    prior=read_device_metadata(site,identity)
+                if (None if prior is None else prior.updated_at_ns)!=expected:
+                    raise DeviceMetadataConflict("archive metadata changed")
+                if prior is None and all(v is None for v in values):
+                    raise ValueError("no confirmed device metadata to save")
                 value=mutate(writer,lambda site:write_device_metadata(site,identity,vendor=payload["vendor"],
                     model=payload["model"],serial=payload["serial"],expected_updated_at_ns=expected),device_metadata=True)
             except DeviceMetadataConflict:

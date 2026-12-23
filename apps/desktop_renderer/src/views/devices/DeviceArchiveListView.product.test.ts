@@ -7,7 +7,7 @@ import DeviceArchiveListView from './DeviceArchiveListView.vue'
 
 const m = vi.hoisted(() => ({
   config: vi.fn(), observe: vi.fn(), ready: vi.fn(), profile: vi.fn(), organizations: vi.fn(),
-  download: vi.fn(), inventory: vi.fn(), detail: vi.fn(), history: vi.fn(), raw: vi.fn(),
+  archiveRead:vi.fn(), archiveWrite:vi.fn(), download: vi.fn(), inventory: vi.fn(), detail: vi.fn(), history: vi.fn(), raw: vi.fn(),
   legacyGet: vi.fn(), legacyList: vi.fn(), legacyGroups: vi.fn(), legacyTotals: vi.fn(),
 }))
 vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: m.config, onPlatformRuntimeStatusChanged: m.observe, downloadBackendResource: m.download }))
@@ -22,6 +22,7 @@ vi.mock('../../api/deviceManagement', () => ({
 vi.mock('../../api/v2IntegerCatalog', () => ({
   getIntegerRuntimeReady: m.ready, getIntegerCatalogSiteProfile: m.profile, listIntegerCatalogOrganizations: m.organizations,
 }))
+vi.mock('../../api/v2DeviceArchiveMetadata',()=>({getArchiveMetadata:m.archiveRead,putArchiveMetadata:m.archiveWrite}))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.inventory, getIntegerInventoryDetail: m.detail }))
 vi.mock('../../api/v2CollectionHistory', () => ({ getV2CollectionHistory: m.history, getV2CollectionHistoryRawEvidence: m.raw }))
 vi.mock('./DeviceArchiveMaintenanceDialog.vue', () => ({ default: { template: '<div data-testid="legacy-maintenance"/>' } }))
@@ -60,6 +61,7 @@ beforeEach(() => {
   m.history.mockResolvedValue({ ...scope, operation: 'SWITCH_LLDP', device_id: device, address_id: backup,
     evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [item] })
   m.raw.mockResolvedValue(new TextEncoder().encode('独立核验的原始 LLDP'))
+  m.archiveRead.mockResolvedValue(null)
 })
 afterEach(() => { clearSiteContext(); setSiteContextMode('legacy') })
 
@@ -163,6 +165,31 @@ it('exports only the visible applied native organization scope via a user-select
     query:{ site_id:site, requested_launch_id:launch, org_id:'2', kind:'switch' },
     suggestedName:'NetConsole-V2-设备档案.csv',filters:[{name:'CSV 文件',extensions:['csv']}] })
   expect(wrapper.text()).toContain('已保存当前筛选范围的基础档案')
+  assertNoLegacy()
+  wrapper.unmount()
+})
+
+it('shows only confirmed archive fields, updates exact current revision and independently rereads values', async () => {
+  m.ready.mockResolvedValue({ ...scope, model:'netconsole-v2-integer', schema_version:1, profile:'persistent-readonly', status:'ready',device_archive_metadata_edit_enabled:true })
+  const old={vendor:'H3C',model:null,serial:null,source:'USER_CONFIRMED',updated_at_ns:'1797990123456789012'}
+  const fresh={...old,model:'S-data',updated_at_ns:'1797990123456789013'}
+  m.archiveRead.mockResolvedValueOnce(old).mockResolvedValueOnce(fresh)
+  m.archiveWrite.mockResolvedValueOnce(fresh)
+  const wrapper=await render()
+  await button(wrapper,'查看').trigger('click');await flushPromises()
+  const region=wrapper.get('[aria-label="设备档案基础资料"]')
+  expect(region.text()).toContain('H3C')
+  expect(region.text()).toContain('未登记')
+  expect(region.text()).toContain('用户确认')
+  await button(wrapper,'维护基础档案').trigger('click')
+  await region.get('input[aria-label="档案型号"]').setValue('S-data')
+  await region.get('form').trigger('submit')
+  await flushPromises()
+  expect(m.archiveWrite).toHaveBeenCalledExactlyOnceWith({siteId:site,launchId:launch,deviceId:device},
+    {vendor:'H3C',model:'S-data',serial:null,expected_updated_at_ns:old.updated_at_ns})
+  expect(m.archiveRead).toHaveBeenCalledTimes(2)
+  expect(region.text()).toContain('S-data')
+  expect(region.find('form').exists()).toBe(false)
   assertNoLegacy()
   wrapper.unmount()
 })

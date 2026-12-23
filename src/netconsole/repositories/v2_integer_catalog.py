@@ -343,14 +343,30 @@ class IntegerCatalog:
         """A single pinned Static read, including the actual direct organization label."""
         cte, where, params = _inventory_filter(search=search, organization_id=organization_id,
             unassigned=unassigned, kind=kind, after_id=None)
+        from netconsole.repositories.v2_persistent_device_metadata import _table, _text
         with closing(self.site._open("static")) as connection:
             connection.execute("PRAGMA query_only = ON").close()
+            connection.execute("BEGIN").close()
+            metadata = _table(connection)
+            fields = ", m.vendor, m.model, m.serial, m.source, m.updated_at_ns" if metadata else ", NULL,NULL,NULL,NULL,NULL"
+            join = " LEFT JOIN device_metadata m ON m.device_id=d.device_id " if metadata else " "
             with closing(connection.execute(
-                cte + "SELECT " + _INVENTORY_DEVICE_COLUMNS + ", o.name, (SELECT display_name FROM site_profile WHERE site_id = ?) FROM devices d "
-                "LEFT JOIN organizations o ON o.org_id=d.org_id WHERE " + where
+                cte + "SELECT " + _INVENTORY_DEVICE_COLUMNS + ", o.name, (SELECT display_name FROM site_profile WHERE site_id = ?)" + fields + " FROM devices d "
+                "LEFT JOIN organizations o ON o.org_id=d.org_id" + join + "WHERE " + where
                 + " ORDER BY d.device_id LIMIT ?", (*params[:1], self.site.site_id, *params[1:], 5001) if cte else (self.site.site_id, *params, 5001),
             )) as cursor:
-                return cursor.fetchall()
+                rows=cursor.fetchall()
+                for row in rows:
+                    if row[12] is None:
+                        if any(value is not None for value in (*row[9:12],row[13])):
+                            raise ValueError("archive metadata source missing")
+                    else:
+                        if row[12]!="USER_CONFIRMED":
+                            raise ValueError("archive metadata source not verified")
+                        require_id(row[13])
+                        for value in row[9:12]:
+                            _text(value)
+                return rows
 
     def get_device(
         self,
