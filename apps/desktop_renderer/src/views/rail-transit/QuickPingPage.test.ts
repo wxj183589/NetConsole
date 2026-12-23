@@ -166,7 +166,7 @@ describe('QuickPingPage', () => {
     } finally { wrapper.unmount() }
   })
 
-  it('runs two mature selected addresses in native batch and reads exact per-item results',async()=>{
+  it('runs two selected addresses, retries only the failed row and discards a late failure after a new batch',async()=>{
     enableNative()
     nativeApi.ready.mockResolvedValue({...nativeTarget,status:'ready',quick_ping_runtime_admission:true,quick_ping_batch_supported:true,quick_ping_batch_admission:true})
     const base={model:'netconsole-v2-integer',schema_version:1,site_id:nativeScope.siteId,launch_id:nativeScope.launchId,drain_unconfirmed:false}
@@ -181,11 +181,12 @@ describe('QuickPingPage', () => {
     nativeApi.batchStart.mockResolvedValue({...base,status:'completed',batch_sequence:1,items:[one,two]})
     nativeApi.batchHistory.mockResolvedValue({...nativeVerifiedHistory(),task_id:102,session_id:202,
       target:{device_id:11,address_id:33,role:'BACKUP',approved_address:'127.0.0.2'}})
-    const wrapper=shallowMount(QuickPingPage,{props:{trains:[],active:true}})
+    const wrapper=shallowMount(QuickPingPage,{props:{trains:[],active:true},
+      global:{stubs:{ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot /></button>'}}}})
     try {
       await flushPromises()
       const vm=wrapper.vm as unknown as {nativeAddressId:string;loadNativeDevice:(id:string)=>Promise<void>;
-        addNativeBatchTarget:()=>void;startNativeBatch:()=>Promise<void>;readNativeBatchHistory:(row:unknown)=>Promise<void>;
+        addNativeBatchTarget:()=>void;startNativeBatch:()=>Promise<void>;nativeError:string;
         batchSelections:unknown[];batchCanStart:boolean}
       await vm.loadNativeDevice('11')
       vm.nativeAddressId='22';await flushPromises();vm.addNativeBatchTarget();vm.addNativeBatchTarget()
@@ -199,9 +200,35 @@ describe('QuickPingPage', () => {
       expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('Task 101')
       expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('Session 202')
       expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain(`Raw ${'102'.padStart(64,'a')}`)
-      await vm.readNativeBatchHistory(two)
-      expect(nativeApi.batchHistory).toHaveBeenCalledExactlyOnceWith(nativeScope.siteId,nativeScope.launchId,'102','202',expect.any(AbortSignal))
+      const rows=()=>wrapper.get('[data-testid="native-batch-results"]').findAll('tbody tr')
+      const action=(index:number)=>rows()[index]!.get('[data-testid="native-batch-history"]')
+      const error='[data-testid="native-batch-history-error"]'
+      vm.nativeError='已有操作提示'
+      nativeApi.batchHistory.mockRejectedValueOnce(new Error('archive unavailable'))
+      await action(1).trigger('click');await flushPromises()
+      expect(rows()[0]!.find(error).exists()).toBe(false)
+      expect(rows()[1]!.get(error).text()).toContain('此地址的检测结果暂未确认')
+      expect(action(1).text()).toBe('重试')
+      expect(vm.nativeError).toBe('已有操作提示')
+      expect(wrapper.find('[data-testid="native-batch-history-result"]').exists()).toBe(false)
+      await action(1).trigger('click');await flushPromises()
+      expect(nativeApi.batchHistory.mock.calls.map(args=>args.slice(0,4))).toEqual([
+        [nativeScope.siteId,nativeScope.launchId,'102','202'],[nativeScope.siteId,nativeScope.launchId,'102','202'],
+      ])
+      expect(wrapper.find(error).exists()).toBe(false)
       expect(wrapper.get('[data-testid="native-batch-history-result"]').text()).toContain('第 3 次')
+
+      let rejectOld!:(error:Error)=>void
+      nativeApi.batchHistory.mockImplementationOnce(()=>new Promise((_resolve,reject)=>{rejectOld=reject}))
+      await action(1).trigger('click')
+      const signal=nativeApi.batchHistory.mock.calls[2]![4] as AbortSignal
+      nativeApi.batchStart.mockResolvedValueOnce({...base,status:'completed',batch_sequence:2,items:[one,two]})
+      await vm.startNativeBatch();await flushPromises()
+      expect(signal.aborted).toBe(true)
+      rejectOld(new Error('late error'));await flushPromises()
+      expect(wrapper.find(error).exists()).toBe(false)
+      expect(action(1).text()).toBe('查看结果')
+      expect(wrapper.find('[data-testid="native-batch-history-result"]').exists()).toBe(false)
       expect(api.start).not.toHaveBeenCalled();expect(nativeApi.start).not.toHaveBeenCalled()
     }finally{wrapper.unmount()}
   })

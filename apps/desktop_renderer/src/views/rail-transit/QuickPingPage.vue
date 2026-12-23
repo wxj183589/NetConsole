@@ -71,6 +71,7 @@ const batchSubmitting = ref(false)
 const batchUnknown = ref(false)
 const batchHistory = ref<{ item:IntegerQuickPingBatchItem; facts:IntegerQuickPingFact[]; address:string; role:'PRIMARY'|'BACKUP' }>()
 const batchHistoryLoading = ref(false)
+const batchHistoryFailure = ref('')
 const batchMinimumSequence = ref(0)
 let batchController:AbortController|undefined
 let batchPollController:AbortController|undefined
@@ -109,12 +110,18 @@ function nativeErrorText(cause: unknown, fallback: string): string {
   return fallback
 }
 
+function resetBatchHistory(): void {
+  batchHistoryController?.abort()
+  batchHistoryController=undefined
+  batchHistory.value=undefined;batchHistoryLoading.value=false;batchHistoryFailure.value=''
+}
 function resetBatch(): void {
-  batchController?.abort();batchPollController?.abort();batchHistoryController?.abort()
+  resetBatchHistory()
+  batchController?.abort();batchPollController?.abort()
   if(batchPollTimer) clearTimeout(batchPollTimer)
-  batchController=undefined;batchPollController=undefined;batchHistoryController=undefined;batchPollTimer=undefined
+  batchController=undefined;batchPollController=undefined;batchPollTimer=undefined
   batchSupported.value=false;batchAdmission.value=false;batchSelections.value=[];batchResult.value=undefined
-  batchSubmitting.value=false;batchUnknown.value=false;batchHistory.value=undefined;batchHistoryLoading.value=false;batchMinimumSequence.value=0
+  batchSubmitting.value=false;batchUnknown.value=false;batchMinimumSequence.value=0
 }
 function resetNative(message = ''): void {
   resetBatch()
@@ -643,7 +650,8 @@ async function startNativeBatch():Promise<void> {
   const generation=nativeGeneration
   batchController?.abort()
   const controller=batchController=new AbortController()
-  batchHistory.value=undefined;nativeError.value='';batchUnknown.value=false
+  resetBatchHistory()
+  nativeError.value='';batchUnknown.value=false
   batchMinimumSequence.value=(batchResult.value?.batch_sequence||0)+1
   batchSubmitting.value=true
   scheduleBatchPoll(scope,generation)
@@ -685,16 +693,22 @@ async function stopNativeBatch():Promise<void> {
     if(generation===nativeGeneration&&exactNativeScope(scope)) nativeError.value='批量停止尚未确认，请继续核对实际状态。'
   }
 }
+function batchHistoryKey(item:IntegerQuickPingBatchItem):string {
+  return JSON.stringify([batchResult.value?.batch_sequence,item.device_id,item.address_id,item.task_id,item.session_id])
+}
 async function readNativeBatchHistory(item:IntegerQuickPingBatchItem):Promise<void> {
   const scope=nativeScope.value,generation=nativeGeneration
   if(!scope||!exactNativeScope(scope)||batchBusy.value||item.state!=='COMPLETED'||!item.task_id||!item.session_id) return
   batchHistoryController?.abort()
   const request=batchHistoryController=new AbortController()
   const sequence=batchResult.value?.batch_sequence
-  batchHistoryLoading.value=true;batchHistory.value=undefined;nativeError.value=''
+  const key=batchHistoryKey(item)
+  const current=()=>generation===nativeGeneration&&batchHistoryController===request&&!request.signal.aborted
+    &&exactNativeScope(scope)&&sequence===batchResult.value?.batch_sequence
+  batchHistoryLoading.value=true;batchHistory.value=undefined;batchHistoryFailure.value=''
   try {
     const history=await getIntegerQuickPingBatchHistory(scope.siteId,scope.launchId,String(item.task_id),String(item.session_id),request.signal)
-    if(generation!==nativeGeneration||batchHistoryController!==request||request.signal.aborted||!exactNativeScope(scope)||sequence!==batchResult.value?.batch_sequence) return
+    if(!current()) return
     const target=quickPingHistoryTarget(history.target)
     if(history.model!=='netconsole-v2-integer'||history.schema_version!==1||String(history.site_id)!==scope.siteId
        ||history.launch_id!==scope.launchId||String(history.task_id)!==String(item.task_id)||String(history.session_id)!==String(item.session_id)
@@ -705,7 +719,7 @@ async function readNativeBatchHistory(item:IntegerQuickPingBatchItem):Promise<vo
          ||(fact.outcome==='REPLY'?typeof fact.rtt_ms!=='number'||!Number.isFinite(fact.rtt_ms)||fact.rtt_ms<0:fact.outcome!=='NO_REPLY'||fact.rtt_ms!==null))) throw new Error('检测事实未确认')
     batchHistory.value={item,facts:history.facts,role:target.role,address:target.approvedAddress}
   }catch {
-    if(generation===nativeGeneration&&batchHistoryController===request&&exactNativeScope(scope)) nativeError.value='所选批量检测历史暂未确认。'
+    if(current()) batchHistoryFailure.value=key
   }finally {
     if(batchHistoryController===request) { batchHistoryController=undefined;batchHistoryLoading.value=false }
   }
@@ -1241,7 +1255,10 @@ onBeforeUnmount(() => {
         <tbody><tr v-for="item in batchResult.items" :key="batchKey(item.device_id,item.address_id)">
           <td>{{ batchName(item) }}</td><td>{{ batchAddress(item) }}</td><td>{{ batchStateLabel(item.state,item.admission) }}</td><td>{{ item.state==='COMPLETED' ? item.facts : '—' }}</td>
           <td>Task {{ item.task_id ?? '—' }} · Session {{ item.session_id ?? '—' }} · Raw {{ item.raw_receipt_sha256 ?? '—' }}</td>
-          <td><el-button text :disabled="batchBusy || item.state!=='COMPLETED' || batchHistoryLoading" data-testid="native-batch-history" @click="readNativeBatchHistory(item)">查看结果</el-button></td>
+          <td>
+            <span v-if="batchHistoryFailure === batchHistoryKey(item)" role="alert" data-testid="native-batch-history-error">{{ t('ground.quick.batch_history_failed', '此地址的检测结果暂未确认。') }}</span>
+            <el-button text :disabled="batchBusy || item.state!=='COMPLETED' || batchHistoryLoading" data-testid="native-batch-history" @click="readNativeBatchHistory(item)">{{ batchHistoryFailure === batchHistoryKey(item) ? t('common.retry', '重试') : '查看结果' }}</el-button>
+          </td>
         </tr></tbody>
       </table>
       <div v-if="batchHistory" data-testid="native-batch-history-result">
