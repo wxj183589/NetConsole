@@ -239,7 +239,7 @@ def publish_verified_quick_ping_completion(
         return PublishedQuickPingCompletion(admitted, approval.launch_id, facts_digest, len(rows))
 
 
-def read_enrolled_quick_ping_completion(site, root, held, *, task_id, session_id, capture_launch_id, include_raw=False):
+def read_enrolled_quick_ping_completion(site, root, held, *, task_id, session_id, capture_launch_id, include_raw=False, include_origin=False):
     """Cold-reconcile an original completed run, not a new execution grant."""
     if not site.active() or not {"static", "tasks", "history"}.issubset(site.domains):
         raise PermissionError("enrolled Quick Ping replay requires native site and domain pins")
@@ -248,6 +248,11 @@ def read_enrolled_quick_ping_completion(site, root, held, *, task_id, session_id
     )
     admitted = AdmittedQuickPing(site.site_id, target.admission_id, task_id, session_id)
     proof = json.loads(payload, object_pairs_hook=_unique)
+    if type(proof) is dict and proof.get("kind") == "netconsole-v2-quick-ping-machine-return":
+        from netconsole.application.rail_transit.v2_machine_transfer import verify_imported_quick_ping_completion
+        imported=verify_imported_quick_ping_completion(site,root,held,target=target,probes=probes,rows=rows,proof_body=payload,task_id=task_id,session_id=session_id)
+        result=imported if include_raw else imported[:3]
+        return (result,"MACHINE_RETURN") if include_origin else result
     keys = {"kind","schema","admitted","target","address","launch_id","exit_status","directory_id","slots","receipts"}
     if (type(proof) is not dict or set(proof) != keys
             or json.dumps(proof, sort_keys=True, separators=(",", ":")).encode("ascii") != payload
@@ -312,9 +317,8 @@ def read_enrolled_quick_ping_completion(site, root, held, *, task_id, session_id
     )
     if _facts_rows(SimpleNamespace(launch_id=capture_launch_id), projection, records, proof["exit_status"]) != rows or not site.active():
         raise ValueError("Quick Ping original Raw projection differs from committed Facts")
-    if include_raw:
-        return target, probes, str(address), rows, payload, tuple(raw_pairs)
-    return target, probes, str(address)
+    result=(target, probes, str(address), rows, payload, tuple(raw_pairs)) if include_raw else (target, probes, str(address))
+    return (result,"NATIVE_CAPTURE") if include_origin else result
 
 
 @contextmanager

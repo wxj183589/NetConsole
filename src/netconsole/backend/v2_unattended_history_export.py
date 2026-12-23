@@ -329,10 +329,11 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                             observation = (*key,row.sequence,row.source_id,row.generation_id,row.received_at)
                             if key not in seen:
                                 with ExitStack() as pairs:
-                                    target, probes, address, rows, proof, originals = read_enrolled_quick_ping_completion(
+                                    verified,origin = read_enrolled_quick_ping_completion(
                                         site,root,pairs,task_id=row.task_id,session_id=row.collection_id,
-                                        capture_launch_id=row.capture_launch_id,include_raw=True,
+                                        capture_launch_id=row.capture_launch_id,include_raw=True,include_origin=True,
                                     )
+                                    target,probes,address,rows,proof,originals=verified
                                     if (target.site_id,target.device_id,target.address_id,target.role) != (
                                             site.site_id,device_id,address_id,role):
                                         raise PermissionError("Quick Ping 历史身份与当前选定设备地址不一致")
@@ -348,6 +349,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                                                 "capture_launch_id":row.capture_launch_id},
                                         "target":{**asdict(target),"approved_address":address},
                                         "facts":[dict(zip(_QUICK_PING_FIELDS,fact,strict=True)) for fact in rows],
+                                        "origin":origin,
                                         "completion_proof":{"sha256":hashlib.sha256(proof).hexdigest(),
                                                             "payload_base64":base64.b64encode(proof).decode("ascii")},
                                         "raw":[{"sequence":seq,"received_at":stamp,

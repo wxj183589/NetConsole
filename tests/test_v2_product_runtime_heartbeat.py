@@ -363,7 +363,7 @@ def test_private_runtime_heartbeat_transfer_selected_peer_roundtrip(monkeypatch,
         msg={"command":kind,"request_id":"2"*32,"site_id":owner.enrollment.site_id,
              "launch_id":owner.launch_id,"filename":name,**extra}
         out=StringIO()
-        assert child._runtime_heartbeat_transfer_command(msg,runtime=owner,destination=destination,
+        assert child._runtime_collection_transfer_command(msg,runtime=owner,destination=destination,
                 site_id=owner.enrollment.site_id,launch_id=owner.launch_id,running=lambda:True,output=out)
         return json.loads(out.getvalue())["status"]
     with catalog.open_v2_persistent_catalog(sender.enrollment,session_token=token,launch_id=sender.launch_id,

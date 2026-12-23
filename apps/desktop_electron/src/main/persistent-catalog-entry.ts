@@ -380,25 +380,30 @@ async function presentPersistentCatalog(
       },
     })
   }
-  if (surface === 'product' && owned.machineTransferDirectory && owned.exportMachineHeartbeatReturn && owned.importMachineHeartbeatReturn) {
+  for (const kind of ['heartbeat','quickPing'] as const) {
+    const quickPing = kind === 'quickPing'
+    const label = quickPing ? '快速 Ping' : 'Heartbeat'
+    if (surface !== 'product' || !owned.machineTransferDirectory ||
+        !(quickPing ? owned.exportMachineQuickPingReturn && owned.importMachineQuickPingReturn :
+                      owned.exportMachineHeartbeatReturn && owned.importMachineHeartbeatReturn)) continue
     fileMenu.push({
-      label: '导出 V2 Heartbeat 回传包…',
+      label: `导出 V2 ${label} 回传包…`,
       click: () => {
         if (fileActionPending || !isCurrent()) return
         fileActionPending = (async () => {
           const result = await runMachineReturnExport({
-            owned, isCurrent, heartbeat: true,
+            owned, isCurrent, heartbeat: !quickPing, quickPing,
             confirm: async () => (await dialog.showMessageBox(window, {
-              type: 'question', title: '导出 Heartbeat 回传包',
-              message: '导出本机已完成的 Heartbeat 采集记录？',
+              type: 'question', title: `导出 ${label} 回传包`,
+              message: `导出本机已完成的 ${label} 采集记录？`,
               detail: '请先停止采集并排空。包含本机来源的原始探测记录、事实、任务和基础资源增量；其他来源及其他采集类型不导出。保存到已登记交换目录。',
               buttons: ['取消', '确认导出'], defaultId: 0, cancelId: 0,
             })).response === 1,
-            choose: defaultPath => dialog.showSaveDialog(window, { title: '导出 Heartbeat 回传包', defaultPath,
-              filters: [{ name: 'NetConsole V2 Heartbeat', extensions: ['zip'] }], properties: ['dontAddToRecent'] }),
+            choose: defaultPath => dialog.showSaveDialog(window, { title: `导出 ${label} 回传包`, defaultPath,
+              filters: [{ name: `NetConsole V2 ${label}`, extensions: ['zip'] }], properties: ['dontAddToRecent'] }),
           }).catch(() => 'failed' as const)
           if (!isCurrent() || result === 'cancelled' || result === 'unavailable') return
-          const messages = { saved: 'Heartbeat 增量回传包已保存。', unchanged: '没有新的完整 Heartbeat 记录。',
+          const messages = { saved: `${label} 增量回传包已保存。`, unchanged: `没有新的完整 ${label} 记录。`,
             recovered: '已恢复上一包的修订记录，此次没有重复导出。', exists: '文件已存在，未覆盖。',
             outside: '请选择已登记交换目录。', failed: '导出失败，请检查采集是否停止、来源和证据是否完整。',
             unconfirmed: '未收到确认，请先检查交换目录及已保存文件。' }
@@ -406,21 +411,21 @@ async function presentPersistentCatalog(
         })().catch(() => undefined).finally(() => { fileActionPending = undefined })
       },
     }, {
-      label: '导入 V2 Heartbeat 回传包…',
+      label: `导入 V2 ${label} 回传包…`,
       click: () => {
         if (fileActionPending || !isCurrent()) return
         fileActionPending = (async () => {
           const result = await runMachineTransferImport({
-            owned, isCurrent, heartbeat: true,
+            owned, isCurrent, heartbeat: !quickPing, quickPing,
             choose: options => dialog.showOpenDialog(window, { ...options, properties: ['openFile', 'dontAddToRecent'] }),
             confirm: async filename => (await dialog.showMessageBox(window, {
-              type: 'question', title: '导入 Heartbeat 回传包', message: `导入 ${filename}？`,
+              type: 'question', title: `导入 ${label} 回传包`, message: `导入 ${filename}？`,
               detail: '请先停止采集。只接收当前局点已登记的其他电脑来源和代次，核对原始探测证据并建立本地身份映射；不会导回本机或重复写入，也不接收其他采集类型。',
               buttons: ['取消', '确认导入'], defaultId: 0, cancelId: 0,
             })).response === 1,
           }).catch(() => 'failed' as const)
           if (!isCurrent() || result === 'cancelled' || result === 'unavailable') return
-          const messages = { imported: 'Heartbeat 回传包已核对，已存在的映射与记录不会重复导入。',
+          const messages = { imported: `${label} 回传包已核对，已存在的映射与记录不会重复导入。`,
             outside: '请选择已登记交换目录。', failed: '导入失败，请检查停止状态、来源登记和身份或版本冲突。',
             unconfirmed: '未收到确认，请先检查局点 History。' }
           await dialog.showMessageBox(window, {message:messages[result],type:result === 'imported' ? 'info':'warning'})

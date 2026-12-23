@@ -18,14 +18,14 @@ export async function runMachineTransferExport({ owned, isCurrent, choose }) {
   return exportMachineTransfer(win32.basename(result.filePath))
 }
 
-export async function runMachineReturnExport({ owned, isCurrent, choose, confirm, lldp = false, optical = false, heartbeat = false }) {
+export async function runMachineReturnExport({ owned, isCurrent, choose, confirm, lldp = false, optical = false, heartbeat = false, quickPing = false }) {
   const { machineTransferDirectory } = owned
-  if ([lldp,optical,heartbeat].filter(Boolean).length > 1) return 'unavailable'
-  const exportMachineReturn = heartbeat ? owned.exportMachineHeartbeatReturn : optical ? owned.exportMachineOpticalReturn : lldp ? owned.exportMachineLldpReturn : owned.exportMachineReturn
+  if ([lldp,optical,heartbeat,quickPing].filter(Boolean).length > 1) return 'unavailable'
+  const exportMachineReturn = quickPing ? owned.exportMachineQuickPingReturn : heartbeat ? owned.exportMachineHeartbeatReturn : optical ? owned.exportMachineOpticalReturn : lldp ? owned.exportMachineLldpReturn : owned.exportMachineReturn
   if (!machineTransferDirectory || !exportMachineReturn || !isCurrent()) return 'unavailable'
   if (!await confirm()) return 'cancelled'
   if (!isCurrent()) return 'unavailable'
-  const suggested = win32.join(machineTransferDirectory, `NetConsole-V2-${heartbeat ? 'Heartbeat-' : optical ? 'Optical-' : lldp ? 'LLDP-' : ''}Return-${owned.siteId}.zip`)
+  const suggested = win32.join(machineTransferDirectory, `NetConsole-V2-${quickPing ? 'Quick-Ping-' : heartbeat ? 'Heartbeat-' : optical ? 'Optical-' : lldp ? 'LLDP-' : ''}Return-${owned.siteId}.zip`)
   const result = await choose(suggested)
   if (result.canceled || !result.filePath) return 'cancelled'
   if (!isCurrent()) return 'unavailable'
@@ -36,10 +36,11 @@ export async function runMachineReturnExport({ owned, isCurrent, choose, confirm
   return exportMachineReturn(win32.basename(result.filePath))
 }
 
-export async function runMachineTransferImport({ owned, isCurrent, choose, confirm, heartbeat = false }) {
+export async function runMachineTransferImport({ owned, isCurrent, choose, confirm, heartbeat = false, quickPing = false }) {
   const { machineTransferDirectory } = owned
-  const importMachineTransfer = heartbeat ? owned.importMachineHeartbeatReturn : owned.importMachineTransfer
-  if (!machineTransferDirectory || !importMachineTransfer || (heartbeat && typeof confirm !== 'function') || !isCurrent()) return 'unavailable'
+  if (heartbeat && quickPing) return 'unavailable'
+  const importMachineTransfer = quickPing ? owned.importMachineQuickPingReturn : heartbeat ? owned.importMachineHeartbeatReturn : owned.importMachineTransfer
+  if (!machineTransferDirectory || !importMachineTransfer || ((heartbeat || quickPing) && typeof confirm !== 'function') || !isCurrent()) return 'unavailable'
   const result = await choose({
     defaultPath: machineTransferDirectory,
     filters: [{ name: 'NetConsole V2 从机回传包', extensions: ['zip'] }],

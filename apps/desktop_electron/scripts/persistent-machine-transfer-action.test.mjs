@@ -99,3 +99,19 @@ test('runtime Heartbeat transfer uses explicit scope-specific actions and refuse
   assert.equal(await runMachineTransferImport({ owned:hb,isCurrent:()=>true,choose:chooseImport,confirm,heartbeat:true }), 'imported')
   assert.deepEqual(calls,['heartbeat.zip','heartbeat.zip'])
 })
+
+
+test('Quick Ping return does not reuse Heartbeat permission or broaden import scope', async () => {
+  const calls = []
+  const hb = { ...owned, exportMachineHeartbeatReturn: async()=>assert.fail('wrong exporter'),
+    importMachineHeartbeatReturn: async()=>assert.fail('wrong importer') }
+  const choose = async suggested=>({canceled:false,filePath:'D:\\exchange\\quick.zip'})
+  const select = async()=>({canceled:false,filePaths:['D:\\exchange\\quick.zip']})
+  const confirm=async()=>true
+  assert.equal(await runMachineReturnExport({owned:hb,isCurrent:()=>true,choose,confirm,quickPing:true}),'unavailable')
+  const qp={...hb,exportMachineQuickPingReturn:async name=>{calls.push(name);return 'saved'},importMachineQuickPingReturn:async name=>{calls.push(name);return 'imported'}}
+  assert.equal(await runMachineReturnExport({owned:qp,isCurrent:()=>true,choose,confirm,quickPing:true}),'saved')
+  assert.equal(await runMachineTransferImport({owned:qp,isCurrent:()=>true,choose:select,confirm,quickPing:true,heartbeat:true}),'unavailable')
+  assert.equal(await runMachineTransferImport({owned:qp,isCurrent:()=>true,choose:select,confirm,quickPing:true}),'imported')
+  assert.deepEqual(calls,['quick.zip','quick.zip'])
+})

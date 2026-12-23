@@ -892,10 +892,10 @@ input.on('line',line=>{
     if(url.pathname==='/api/v2/integer/collection-history/'+base.task_id+'/raw'){res.setHeader('x-netconsole-raw-receipt-sha256','${digest}');return res.end('synthetic Raw')}
     res.writeHead(404).end()
    })
-   server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,export_directory:process.cwd(),machine_runtime_heartbeat_return:true,local_ssh_configuration:true,runtime_terminal_enabled:true,runtime_collection_operations:['ac-mesh-link','mr-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory']}))
- }else if(['export-heartbeat-transfer','import-heartbeat-transfer'].includes(msg.command)){
-   const valid=msg.site_id===8&&msg.launch_id===initial.launch_id&&msg.filename==='heartbeat.zip'&&Object.keys(msg).sort().join(',')==='command,filename,launch_id,request_id,site_id'
-   const writing=msg.command==='export-heartbeat-transfer'
+   server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,export_directory:process.cwd(),machine_runtime_heartbeat_return:true,machine_runtime_quick_ping_return:true,local_ssh_configuration:true,runtime_terminal_enabled:true,runtime_collection_operations:['ac-mesh-link','mr-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory']}))
+ }else if(['export-heartbeat-transfer','import-heartbeat-transfer','export-quick-ping-transfer','import-quick-ping-transfer'].includes(msg.command)){
+   const valid=msg.site_id===8&&msg.launch_id===initial.launch_id&&['heartbeat.zip','quick.zip'].includes(msg.filename)&&Object.keys(msg).sort().join(',')==='command,filename,launch_id,request_id,site_id'
+   const writing=msg.command.startsWith('export-')
    emit({event:writing?'machine-transfer-export':'machine-transfer-import',request_id:msg.request_id,status:valid?(writing?'saved':'imported'):'failed'})
  }else if(msg.command==='prepare-runtime-collection'){
    const valid=msg.site_id==='8'&&msg.launch_id===initial.launch_id&&['ac-mesh-link','mr-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory'].includes(msg.operation)&&msg.device_id==='9'&&msg.address_id==='6'
@@ -940,6 +940,8 @@ input.on('line',line=>{
     assert.equal(owned.importMachineTransfer,undefined)
     assert.equal(await owned.exportMachineHeartbeatReturn('heartbeat.zip'),'saved')
     assert.equal(await owned.importMachineHeartbeatReturn('heartbeat.zip'),'imported')
+    assert.equal(await owned.exportMachineQuickPingReturn('quick.zip'),'saved')
+    assert.equal(await owned.importMachineQuickPingReturn('quick.zip'),'imported')
     assert.equal(await owned.exportMachineHeartbeatReturn('wrong.zip'),'failed')
     assert.deepEqual(owned.runtimeCollectionOperations,['ac-mesh-link','mr-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory'])
     assert.equal(await owned.prepareRuntimeCollection('fit-ap','9','6'),'failed')

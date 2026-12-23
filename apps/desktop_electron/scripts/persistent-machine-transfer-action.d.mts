@@ -12,6 +12,7 @@ export function runMachineTransferImport(options: {
   choose: (options: { defaultPath: string; filters: Array<{ name: string; extensions: string[] }> }) => Promise<{ canceled: boolean; filePaths?: string[] }>
   confirm?: (filename: string) => Promise<boolean>
   heartbeat?: boolean
+  quickPing?: boolean
 }): Promise<MachineTransferImportResult | 'unavailable' | 'cancelled' | 'outside'>
 
 export function runMachineReturnExport(options: {
@@ -22,4 +23,5 @@ export function runMachineReturnExport(options: {
   lldp?: boolean
   optical?: boolean
   heartbeat?: boolean
+  quickPing?: boolean
 }): Promise<MachineTransferExportResult | 'cancelled' | 'unavailable' | 'outside'>

@@ -115,6 +115,8 @@ export interface OwnedPersistentCatalog {
   readonly exportMachineOpticalReturn?: (filename: string) => Promise<MachineTransferExportResult>
   readonly exportMachineHeartbeatReturn?: (filename: string) => Promise<MachineTransferExportResult>
   readonly importMachineHeartbeatReturn?: (filename: string) => Promise<MachineTransferImportResult>
+  readonly exportMachineQuickPingReturn?: (filename: string) => Promise<MachineTransferExportResult>
+  readonly importMachineQuickPingReturn?: (filename: string) => Promise<MachineTransferImportResult>
   readonly importMachineTransfer?: (filename: string) => Promise<MachineTransferImportResult>
   readonly exportTracksideApWorkbook?: (filename: string) => Promise<StaticExportResult>
   readonly stoppedSiteCopyTarget?: string

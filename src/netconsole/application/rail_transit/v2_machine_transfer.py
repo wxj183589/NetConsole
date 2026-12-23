@@ -9,7 +9,7 @@ source-generation binding for every incoming local device number.
 from __future__ import annotations
 
 from contextlib import closing, ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
 import os
@@ -41,13 +41,15 @@ _LLDP_RETURN_OPERATIONS = frozenset({"SWITCH_LLDP"})
 _OPTICAL_RETURN_OPERATIONS = frozenset({"FIT_AP_OPTICAL"})
 _HEARTBEAT_RETURN_OPERATIONS = frozenset({"HEARTBEAT"})
 _RECEIPT_RETURN_OPERATIONS = _LLDP_RETURN_OPERATIONS | _OPTICAL_RETURN_OPERATIONS | _HEARTBEAT_RETURN_OPERATIONS
-_OPERATIONS = _BASE_RETURN_OPERATIONS | _RECEIPT_RETURN_OPERATIONS
+_QUICK_PING_RETURN_OPERATIONS = frozenset({"QUICK_PING"})
+_OPERATIONS = _BASE_RETURN_OPERATIONS | _RECEIPT_RETURN_OPERATIONS | _QUICK_PING_RETURN_OPERATIONS
 _RETURN_OPERATIONS = {
     "AC_FIT_AP_RESOURCES": ("fit_ap_resource_facts", "ac_id", "resources_json", "ac_fit_ap_resources", "ac-fit-ap-resources"),
     "SWITCH_PORT_INVENTORY": ("switch_port_facts", "device_id", "ports_json", "switch_port_inventory", "switch-port-inventory"),
     "SWITCH_LLDP": (None, "device_id", None, "switch_lldp", "switch-lldp"),
     "FIT_AP_OPTICAL": (None, "device_id", None, "fit_ap_optical", "fit-ap-optical"),
     "HEARTBEAT": (None, "device_id", None, "heartbeat", "heartbeat-timed-output"),
+    "QUICK_PING": (None, "device_id", None, "quick_ping", "quick-ping-machine-return"),
 }
 _MAX_EXPORT_TASK_LEDGER = 100_000
 _MANIFEST_KEYS = frozenset({
@@ -157,7 +159,7 @@ def _normalize_fact(item: object) -> dict[str, object]:
     if type(item) is not dict:
         raise ValueError("invalid V2 machine collection result")
     receipt_bound = item.get("operation") in _RECEIPT_RETURN_OPERATIONS
-    extra = {"source_receipt", "source_receipt_sha256", "terminal_at_ns"} if receipt_bound else set()
+    extra = {"source_receipt", "source_receipt_sha256", "terminal_at_ns"} if receipt_bound else ({"completion_proof_sha256"} if item.get("operation")=="QUICK_PING" else set())
     if item.keys() != _FACT_KEYS | extra:
         raise ValueError("invalid V2 machine collection result")
     _reject_uuid_fields(item)
@@ -184,6 +186,8 @@ def _normalize_fact(item: object) -> dict[str, object]:
         raise ValueError("returned collection requires exact source receipt")
     if receipt_bound:
         _positive(item["terminal_at_ns"], "collection terminal timestamp")
+    if operation == "QUICK_PING" and (type(item["completion_proof_sha256"]) is not str or not _HEX64.fullmatch(item["completion_proof_sha256"])):
+        raise ValueError("Quick Ping return requires exact original completion proof digest")
     return {
         **item,
         "remote_task_id": _positive(item["remote_task_id"], "remote task_id"),
@@ -661,6 +665,125 @@ def capture_machine_return_facts(
     return facts, raw, selected
 
 
+def _quick_ping_return_items(rows):
+    names = ("received_at","outcome","rtt_ms","receipt_sha256","run_sha256")
+    return [{"probe_sequence":row[1],**dict(zip(names,row[9:14],strict=True))} for row in rows]
+
+
+def _verified_return_quick_ping(fact,payload,*,site_id,source_id,generation_id):
+    """Reproject exactly three replies/timeouts and the original summary/exit."""
+    import base64
+    from types import SimpleNamespace
+    from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import _facts_rows, _unique
+    from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import canonical_quick_ping_receipt
+    from netconsole.repositories.v2_persistent_quick_ping_admission import AdmittedQuickPing,QuickPingAdmission
+    from netconsole.core.v2_history_index_scope import history_epoch_millis
+    packet=json.loads(payload,object_pairs_hook=_unique)
+    if type(packet) is not dict or set(packet)!={"completion_proof","raw_pairs"} or _canonical(packet)!=payload:
+        raise ValueError("Quick Ping return Raw container invalid")
+    proof_body=base64.b64decode(packet["completion_proof"],validate=True)
+    proof=json.loads(proof_body,object_pairs_hook=_unique)
+    if (type(proof) is not dict or set(proof)!={"kind","schema","admitted","target","address","launch_id","exit_status","directory_id","slots","receipts"}
+            or proof["kind"]!="netconsole-v2-quick-ping-native-completion" or type(proof["schema"]) is not int or proof["schema"]!=1
+            or json.dumps(proof,sort_keys=True,separators=(",",":")).encode("ascii")!=proof_body
+            or sha256(proof_body).hexdigest()!=fact["completion_proof_sha256"] or len(proof_body)>16384
+            or type(proof["exit_status"]) is not int or proof["exit_status"] not in {0,1}
+            or type(proof["launch_id"]) is not str or _HEX32.fullmatch(proof["launch_id"]) is None):
+        raise ValueError("Quick Ping return original completion proof invalid")
+    from ipaddress import ip_address
+    address=ip_address(proof["address"])
+    if str(address)!=proof["address"] or address.is_unspecified or address.is_multicast:
+        raise ValueError("Quick Ping return original target invalid")
+    a=AdmittedQuickPing(**proof["admitted"])
+    t=QuickPingAdmission(**proof["target"])
+    if ((a.site_id,a.task_id,a.session_id,a.admission_id)!=(site_id,fact["remote_task_id"],fact["remote_session_id"],t.admission_id)
+            or (t.site_id,t.source_id,t.generation_id,t.device_id,t.role,proof["address"])
+            !=(site_id,source_id,generation_id,fact["device_local_id"],fact["role"],fact["address"])):
+        raise ValueError("Quick Ping return original scope differs")
+    pairs,slots,receipts=packet["raw_pairs"],proof["slots"],proof["receipts"]
+    if (type(pairs) is not list or type(slots) is not list or type(receipts) is not list
+            or not 4<=len(pairs)==len(receipts)<=len(slots)<=8):
+        raise ValueError("Quick Ping return bounded exact completion pairs required")
+    ids=[proof["directory_id"]]
+    for i,slot in enumerate(slots,1):
+        if type(slot) is not list or len(slot)!=3 or type(slot[0]) is not int or slot[0]!=i:
+            raise ValueError("Quick Ping return slot sequence differs")
+        ids.extend(slot[1:])
+    if any(type(value) is not str or not _HEX32.fullmatch(value) for value in ids) or len(set(ids))!=len(ids):
+        raise ValueError("Quick Ping original slot identities alias")
+    records=[]; verified=[]; originals=[]
+    for i,pair in enumerate(pairs,1):
+        if type(pair) is not list or len(pair)!=4 or type(pair[0]) is not int or pair[0]!=i:
+            raise ValueError("Quick Ping return receipt order differs")
+        raw=base64.b64decode(pair[2],validate=True); receipt=base64.b64decode(pair[3],validate=True)
+        meta=json.loads(receipt,object_pairs_hook=_unique)
+        if type(meta) is not dict or pair[1]!=meta.get("received_at"):
+            raise ValueError("Quick Ping return original stamp differs")
+        canonical,seal=canonical_quick_ping_receipt(i,a,t,proof["address"],raw,pair[1],meta.get("timeout_ms"))
+        if canonical!=receipt or asdict(seal)!=receipts[i-1]:
+            raise ValueError("Quick Ping return original Raw/receipt differs")
+        records.append((raw,pair[1],meta["timeout_ms"]));verified.append(seal);originals.append((i,pair[1],raw,receipt))
+    run=SimpleNamespace(claim=SimpleNamespace(admitted=a,approved_target=t,address=proof["address"]),receipts=tuple(verified))
+    rows=_facts_rows(SimpleNamespace(launch_id=proof["launch_id"]),run,records,proof["exit_status"])
+    if (_quick_ping_return_items(rows)!=fact["items"] or sha256(payload).hexdigest()!=fact["raw_sha256"]
+            or min(history_epoch_millis(row[9])*1_000_000 for row in rows)!=fact["observed_at_ns"]):
+        raise ValueError("Quick Ping return immutable Facts differ from original projection")
+    return t,a,rows,proof,tuple(originals)
+
+
+def capture_machine_return_quick_ping(site,root,*,source_id,generation_id,exported_task_ids):
+    """Export only previously completed, original native Quick Ping runs."""
+    import base64
+    from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import read_enrolled_quick_ping_completion
+    from netconsole.core.v2_history_index_scope import history_epoch_millis
+    seen=_return_task_ids(exported_task_ids)
+    with closing(site._open("static")) as db:
+        if db.execute("SELECT 1 FROM source_generations WHERE source_id=? AND generation_id=? AND generation_id=(SELECT max(generation_id) FROM source_generations WHERE source_id=?)",(source_id,generation_id,source_id)).fetchone() is None:
+            raise PermissionError("Quick Ping return source generation is not current")
+    facts=[]; raw={}; selected=set(); budget=0
+    with closing(site._open("tasks")) as db:
+        candidates=db.execute("SELECT t.task_id,s.session_id FROM quick_ping_admissions a JOIN sessions s USING(session_id) "
+            "JOIN tasks t USING(task_id) WHERE s.source_id=? AND s.generation_id=? AND t.state='COMPLETED' ORDER BY t.task_id",
+            (require_id(source_id),require_id(generation_id)))
+        pending=[]
+        try:
+            for task,session in candidates:
+                if task not in seen:
+                    pending.append((task,session))
+                    if len(pending)>=MAX_FACTS:
+                        break
+        finally:
+            candidates.close()
+    for task,session in pending:
+        if len(seen)+len(selected)>=_MAX_EXPORT_TASK_LEDGER:
+            if not facts: raise ValueError("machine return exported task ledger is full")
+            break
+        with closing(site._open("history")) as db:
+            launch=db.execute("SELECT launch_id FROM quick_ping_facts WHERE session_id=? AND probe_sequence=0",(session,)).fetchone()
+        if launch is None: raise ValueError("completed Quick Ping return has no committed probes")
+        with ExitStack() as held:
+            result,origin=read_enrolled_quick_ping_completion(site,root,held,task_id=task,
+                  session_id=session,capture_launch_id=launch[0],include_raw=True,include_origin=True)
+            if origin!="NATIVE_CAPTURE":
+                continue
+            target,_probes,address,rows,proof,originals=result
+        member=f"raw/{task}.bin"
+        payload=_canonical({"completion_proof":base64.b64encode(proof).decode("ascii"),
+                            "raw_pairs":[[seq,stamp,base64.b64encode(body).decode("ascii"),base64.b64encode(receipt).decode("ascii")] for seq,stamp,body,receipt in originals]})
+        fact=_normalize_fact({"remote_task_id":task,"remote_session_id":session,"operation":"QUICK_PING",
+             "device_local_id":target.device_id,"address":address,"role":target.role,
+             "observed_at_ns":min(history_epoch_millis(row[9])*1_000_000 for row in rows),
+             "items":_quick_ping_return_items(rows),"raw_member":member,"raw_sha256":sha256(payload).hexdigest(),
+             "completion_proof_sha256":sha256(proof).hexdigest()})
+        _verified_return_quick_ping(fact,payload,site_id=site.site_id,source_id=source_id,generation_id=generation_id)
+        size=len(payload)+len(_canonical(fact))+256
+        if len(payload)>MAX_RAW_BYTES or budget+size>MAX_TRANSFER_BYTES-MAX_RAW_BYTES:
+            if not facts: raise ValueError("Quick Ping return observation exceeds package bound")
+            break
+        budget+=size; facts.append(fact);raw[member]=payload;selected.add(task)
+    return facts,raw,selected
+
+
 def _package_digest(manifest: bytes, resources: bytes, facts: bytes, raw: list[tuple[str, bytes]]) -> str:
     digest = sha256()
     for value in (manifest, resources, facts):
@@ -723,6 +846,8 @@ def _planned_machine_return(*, site_id, source_id, generation_id, base_revision,
             _verified_return_optical(fact, payload, site_id=site_id, source_id=source_id, generation_id=generation_id)
         if fact["operation"] == "HEARTBEAT":
             _verified_return_heartbeat(fact,payload,site_id=site_id,source_id=source_id,generation_id=generation_id)
+        if fact["operation"] == "QUICK_PING":
+            _verified_return_quick_ping(fact,payload,site_id=site_id,source_id=source_id,generation_id=generation_id)
         raw_items.append((member, payload))
     if len({name for name, _ in raw_items}) != len(raw_items):
         raise ValueError("returned Raw members must be unique")
@@ -837,6 +962,8 @@ def _read_package(path: Path) -> tuple[str, dict, list[dict], list[dict], dict[s
                 _verified_return_optical(fact, payload, site_id=manifest["site_id"], source_id=manifest["source_id"], generation_id=manifest["generation_id"])
             if fact["operation"] == "HEARTBEAT":
                 _verified_return_heartbeat(fact,payload,site_id=manifest["site_id"],source_id=manifest["source_id"],generation_id=manifest["generation_id"])
+            if fact["operation"] == "QUICK_PING":
+                _verified_return_quick_ping(fact,payload,site_id=manifest["site_id"],source_id=manifest["source_id"],generation_id=manifest["generation_id"])
             raw[name] = payload
         if set(names) != required | set(raw):
             raise ValueError("machine transfer contains unreferenced Raw")
@@ -1069,6 +1196,8 @@ def _returned_raw_evidence(package_id, fact, payload):
     if fact["operation"] in _RECEIPT_RETURN_OPERATIONS:
         metadata.update(source_receipt=fact["source_receipt"], source_receipt_sha256=fact["source_receipt_sha256"],
                         remote_terminal_at_ns=fact["terminal_at_ns"])
+    if fact["operation"] == "QUICK_PING":
+        metadata.update(completion_proof_sha256=fact["completion_proof_sha256"], remote_session_id=fact["remote_session_id"])
     receipt = _canonical(metadata)
     if len(receipt) > 4096:
         raise ValueError("machine transfer receipt exceeds its bounded size")
@@ -1154,6 +1283,112 @@ def verify_imported_heartbeat_evidence(site, root, held, bound, row):
     return payload,body
 
 
+def _quick_ping_host_rows(host,fact,payload,*,task,session,target,address_id,source_id,generation_id):
+    _t,_a,source_rows,_proof,_records=_verified_return_quick_ping(fact,payload,site_id=host.site_id,source_id=source_id,generation_id=generation_id)
+    return tuple((session,row[1],host.site_id,task,source_id,generation_id,target,address_id,row[8],*row[9:]) for row in source_rows)
+
+
+def _quick_ping_import_proof(package_id,fact,receipt_sha,locator):
+    return _canonical({"kind":"netconsole-v2-quick-ping-machine-return","schema":1,"package_id":package_id,
+                       "remote_task_id":fact["remote_task_id"],"remote_session_id":fact["remote_session_id"],
+                       "source_proof_sha256":fact["completion_proof_sha256"],"raw_locator":locator,"receipt_sha256":receipt_sha})
+
+
+def _publish_return_quick_ping(host,request,admitted,package_id,fact,payload,locator,receipt_sha):
+    """Complete the exact imported admission without claiming a local child dispatch."""
+    from netconsole.repositories.v2_persistent_quick_ping_facts import _publish_verified_facts,read_quick_ping_completion_evidence
+    from netconsole.repositories.v2_persistent_quick_ping_admission import _admission_transaction,_exact_task_state
+    rows=_quick_ping_host_rows(host,fact,payload,task=admitted.task_id,session=admitted.session_id,target=request.device_id,address_id=request.address_id,
+                              source_id=request.source_id,generation_id=request.generation_id)
+    proof=_quick_ping_import_proof(package_id,fact,receipt_sha,locator)
+    _publish_verified_facts(host,host.directory/"history.sqlite3",admitted.session_id,rows,proof=proof)
+    with _admission_transaction(host) as db:
+        if _exact_task_state(db,request,admitted)!="ADMITTED" or db.execute(
+                "UPDATE tasks SET state='COMPLETED' WHERE task_id=? AND state='ADMITTED'",(admitted.task_id,)).rowcount!=1:
+            raise ValueError("Quick Ping returned admission changed before completion")
+    target,probes,actual,observed=read_quick_ping_completion_evidence(host,task_id=admitted.task_id,session_id=admitted.session_id,launch_id=rows[0][-1])
+    if target!=request or actual!=rows or observed!=proof or len(probes)!=3:
+        raise ValueError("Quick Ping returned durable Facts or completion proof differ")
+
+
+def _check_completed_quick_ping_return(host,package_id,fact,payload,record,*,target,address_id,source_id,generation_id):
+    from netconsole.repositories.v2_persistent_quick_ping_facts import read_quick_ping_completion_evidence
+    from netconsole.repositories.v2_persistent_collection_tasks import _read_bounded
+    remote,task,session=record
+    locator,receipt=_returned_raw_evidence(package_id,fact,payload)
+    raw_path=host.directory/"raw"/locator
+    for path in (raw_path,raw_path.with_suffix(".receipt")):
+        if path.resolve()!=path.absolute() or not path.is_file():
+            raise ValueError("returned Quick Ping Raw path is missing or redirected")
+    if _read_bounded(raw_path,MAX_RAW_BYTES)!=payload or _read_bounded(raw_path.with_suffix(".receipt"),4096)!=receipt:
+        raise ValueError("returned Quick Ping Raw or receipt differs")
+    rows=_quick_ping_host_rows(host,fact,payload,task=task,session=session,target=target,address_id=address_id,
+                               source_id=source_id,generation_id=generation_id)
+    request,probes,actual,proof=read_quick_ping_completion_evidence(host,task_id=task,session_id=session,launch_id=rows[0][-1])
+    if (request.device_id,request.address_id,request.source_id,request.generation_id,request.role)!=(target,address_id,source_id,generation_id,fact["role"]) or actual!=rows or len(probes)!=3 or proof!=_quick_ping_import_proof(package_id,fact,sha256(receipt).hexdigest(),locator):
+        raise ValueError("returned Quick Ping exact completed Facts differ")
+
+
+def verify_imported_quick_ping_completion(site,root,held,*,target,probes,rows,proof_body,task_id,session_id):
+    """Original remote run and durable local mapping, no synthetic native file IDs."""
+    import base64
+    from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+    from netconsole.core.v2_history_index_scope import history_epoch_millis
+    proof=json.loads(proof_body)
+    if (type(proof) is not dict or proof.keys()!={"kind","schema","package_id","remote_task_id","remote_session_id","source_proof_sha256","raw_locator","receipt_sha256"}
+            or proof["kind"]!="netconsole-v2-quick-ping-machine-return" or type(proof["schema"]) is not int or proof["schema"]!=1 or _canonical(proof)!=proof_body
+            or any(type(proof[key]) is not str or not _HEX64.fullmatch(proof[key]) for key in ("package_id","source_proof_sha256","receipt_sha256"))):
+        raise PermissionError("imported Quick Ping completion proof invalid")
+    remote=require_id(proof["remote_task_id"]); require_id(proof["remote_session_id"])
+    locator=f"machine-transfer/{proof['package_id'][:16]}-{remote}.raw"
+    if proof["raw_locator"]!=locator:
+        raise PermissionError("imported Quick Ping locator changed")
+    folder=site.directory/"raw"/"machine-transfer"
+    _pin_raw_object(root,folder,held,directory=True)
+    path=site.directory/"raw"/locator
+    raw_handle,_=_pin_raw_object(root,path,held)
+    receipt_handle,_=_pin_raw_object(root,path.with_suffix(".receipt"),held)
+    raw=root.api.read_snapshot(raw_handle,root.api.snapshot_length(raw_handle,MAX_RAW_BYTES))
+    receipt=root.api.read_snapshot(receipt_handle,root.api.snapshot_length(receipt_handle,4096))
+    if sha256(receipt).hexdigest()!=proof["receipt_sha256"]:
+        raise ValueError("imported Quick Ping wrapper digest differs")
+    try:
+        container=json.loads(raw)
+        original=base64.b64decode(container["completion_proof"],validate=True)
+        meta=json.loads(original)
+        remote_target=meta["target"]
+        require_id(remote_target["device_id"])
+        if type(meta["address"]) is not str: raise ValueError("invalid original address")
+    except (TypeError,KeyError,ValueError) as exc:
+        raise ValueError("imported Quick Ping original proof invalid") from exc
+    fact={"remote_task_id":remote,"remote_session_id":proof["remote_session_id"],"operation":"QUICK_PING",
+          "device_local_id":remote_target["device_id"],"address":meta["address"],"role":target.role,
+          "observed_at_ns":min(history_epoch_millis(row[9])*1_000_000 for row in rows),
+          "items":_quick_ping_return_items(rows),"raw_member":f"raw/{remote}.bin","raw_sha256":sha256(raw).hexdigest(),
+          "completion_proof_sha256":proof["source_proof_sha256"]}
+    _t,_a,source_rows,original_proof,original_pairs=_verified_return_quick_ping(fact,raw,site_id=site.site_id,
+                                               source_id=target.source_id,generation_id=target.generation_id)
+    expected=tuple((session_id,row[1],site.site_id,task_id,target.source_id,target.generation_id,target.device_id,target.address_id,row[8],*row[9:]) for row in source_rows)
+    if expected!=rows or _returned_raw_evidence(proof["package_id"],fact,raw)!=(locator,receipt):
+        raise ValueError("imported Quick Ping mapped immutable Facts differ")
+    with closing(site._open("static")) as db:
+        mapping=db.execute("SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=?",
+                           (target.source_id,target.generation_id,remote_target["device_id"])).fetchone()
+    if mapping!=(target.device_id,):
+        raise PermissionError("imported Quick Ping source mapping differs")
+    ledger_handle,_=_pin_raw_object(root,folder/"import-ledger.json",held)
+    ledger=root.api.read_snapshot(ledger_handle,root.api.snapshot_length(ledger_handle,MAX_TRANSFER_BYTES))
+    value=json.loads(ledger)
+    if type(value) is not dict or value.keys()!={"schema","packages"} or value["schema"]!=1 or type(value["packages"]) is not list or _canonical(value)!=ledger:
+        raise ValueError("Quick Ping imported package ledger invalid")
+    matches=[entry for entry in value["packages"] if type(entry) is dict and entry.get("package_id")==proof["package_id"]
+             and (entry.get("source_id"),entry.get("generation_id"))==(target.source_id,target.generation_id)
+             and type(entry.get("task_bindings")) is list and [remote,task_id] in entry["task_bindings"]]
+    if len(matches)!=1 or not site.active():
+        raise PermissionError("Quick Ping imported package is not durably reconciled")
+    return target,probes,meta["address"],rows,original,original_pairs
+
+
 def _check_completed_return(site, host, package_id, fact, payload, record, *, source_id, generation_id):
     remote, task, session = record
     if _positive(remote, "checkpoint remote task") != fact["remote_task_id"]:
@@ -1164,6 +1399,9 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
     if target is None:
         raise ValueError("machine transfer checkpoint target is missing")
     address_id = _address_id(site, target, fact["role"], fact["address"])
+    if fact["operation"]=="QUICK_PING":
+        _check_completed_quick_ping_return(host,package_id,fact,payload,record,target=target,address_id=address_id,source_id=source_id,generation_id=generation_id)
+        return
     locator, expected_receipt = _returned_raw_evidence(package_id, fact, payload)
     stamp = fact.get("terminal_at_ns", fact["observed_at_ns"])
     item, actual_payload, receipt = read_collection_raw_evidence(host, task)
@@ -1233,6 +1471,14 @@ def import_machine_return(
         from netconsole.repositories.v2_integer_foundation import _verify_formal_heartbeat_schema
         with closing(site._open("history")) as db:
             _verify_formal_heartbeat_schema(db)
+    if any(fact["operation"]=="QUICK_PING" for fact in facts):
+        from netconsole.repositories.v2_integer_foundation import _verify_formal_quick_ping_schema
+        from netconsole.repositories.v2_persistent_quick_ping_facts import _has_completion_evidence
+        with closing(site._open("history")) as db:
+            _verify_formal_quick_ping_schema(db,"history")
+            if not _has_completion_evidence(db): raise PermissionError("Quick Ping returned proof storage is not provisioned")
+        with closing(site._open("tasks")) as db:
+            _verify_formal_quick_ping_schema(db,"tasks")
     ledger_path = _ledger_path(site)
     ledger = _read_ledger(ledger_path)
     same = next((item for item in ledger if item["package_id"] == package_id), None)
@@ -1298,6 +1544,20 @@ def import_machine_return(
                 if controller is None:
                     raise ValueError("returned optical references an unknown source controller")
             checkpoint.update(inflight=[fact["remote_task_id"], None, None])
+            if fact["operation"]=="QUICK_PING":
+                from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target,admit_runtime_quick_ping
+                resolved=resolve_runtime_target(host,target,address_id,source_id=source_id,generation_id=generation_id)
+                if (resolved.role,resolved.address)!=(fact["role"],fact["address"]):
+                    raise ValueError("Quick Ping returned address binding differs")
+                request,admitted=admit_runtime_quick_ping(host,resolved)
+                exact=[fact["remote_task_id"],admitted.task_id,admitted.session_id]
+                checkpoint.update(inflight=exact)
+                body=raw[fact["raw_member"]]
+                locator,receipt_sha=_write_raw(site,package_id,fact,body)
+                _publish_return_quick_ping(host,request,admitted,package_id,fact,body,locator,receipt_sha)
+                checkpoint.update(tasks=checkpoint.record["tasks"]+[exact],inflight=None)
+                task_bindings.append((fact["remote_task_id"],admitted.task_id))
+                continue
             admission = admit_collection_task(
                 host, operation=fact["operation"], session_id=_next_heartbeat_return_session(host) if fact["operation"]=="HEARTBEAT" else None, source_id=source_id, generation_id=generation_id,
                 device_id=target, address_id=address_id, role=fact["role"], admitted_at_ns=fact["observed_at_ns"],

@@ -676,6 +676,12 @@ it('displays verified enrolled Quick Ping historical facts with original probe a
   expect(wrapper.text()).toContain('历史地址：10.0.0.4')
   expect(wrapper.text()).toContain('已核对原始日志、回执、任务及已提交事实')
   expect(wrapper.text()).not.toContain('未重新验证源站 Raw')
+  mocks.facts.mockResolvedValue({ ...wire, model:'netconsole-v2-integer', schema_version:1, task_id:6, session_id:8,
+    prior_launch_id:row.capture_launch_id, has_more:false, next_cursor:null, evidence:'ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED',
+    target:{device_id:17,address_id:13,role:'BACKUP',approved_address:'10.0.0.4'},
+    facts:[{probe_sequence:0,received_at:row.received_at,outcome:'REPLY',rtt_ms:3}] })
+  await wrapper.findAll('button').find(item => item.text() === '查看采样')!.trigger('click'); await flushPromises()
+  expect(wrapper.text()).toContain('非本机原生采集')
   wrapper.unmount()
 })
 

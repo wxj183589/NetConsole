@@ -776,3 +776,156 @@ def test_interrupted_return_resumes_exact_terminal_or_holds_unknown_phase(isolat
         with pytest.raises(ValueError,match="previous import is unconfirmed"):
             import_machine_return(site,package,source_id=source,generation_id=generation)
         assert marker.read_bytes()==before
+
+
+from test_v2_persistent_collector_lease import enrolled, quick_ping, facts_trial
+
+
+def test_quick_ping_return_exact_native_run_and_mapped_facts(monkeypatch,tmp_path,facts_trial):
+    from threading import Event
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_quick_ping_facts import read_quick_ping_completion_evidence
+    facts_owner,authority,tasks,history,_paths,proof=facts_trial
+    assert facts_owner.publish_completed_quick_ping_facts(authority,proof(losses=(1,),sequences=(2,0,1)),current_launch_id=authority.launch_id)==3
+    enrollment=authority.start.scope.reservation.enrollment
+    request=authority.start.scope.approved_request
+    source=_ReadOnlySite(tasks.parent,enrollment.site_id,Event())
+    with facts_owner.pin_persistent_windows_root(enrollment.root) as root:
+        facts,raw,selected=transfer.capture_machine_return_quick_ping(source,root,source_id=request.source_id,generation_id=request.generation_id,exported_task_ids=[])
+        assert transfer.capture_machine_return_quick_ping(source,root,source_id=request.source_id,generation_id=request.generation_id,exported_task_ids=selected)==([],{},set())
+    assert len(facts)==1 and len(raw)==1
+    assert [item["outcome"] for item in facts[0]["items"]]==["REPLY","NO_REPLY","REPLY"]
+    host_root=tmp_path/"independent-host"
+    host_root.mkdir()
+    host=foundation.PersistentIntegerSite(host_root,enrollment.site_id)
+    host.directory.mkdir()
+    foundation._build_integer_site(host.directory,enrollment.site_id,include_formal_quick_ping=True)
+    for i in range(request.source_id):
+        peer=host.register_source(f"peer-{i}")
+    assert peer==request.source_id
+    for _ in range(request.generation_id):
+        generation=host.enroll_source_generation(peer)
+    assert generation==request.generation_id
+    host.save_device("existing host device",kind="switch")
+    resource=_resource(request.device_id,"sender switch","switch","192.0.2.77")
+    resource["backup_address"]="127.0.0.1"
+    package=tmp_path/"quick-ping-return.zip"
+    exported=transfer.export_machine_return(package,site_id=host.site_id,source_id=peer,generation_id=generation,
+                           base_revision=0,revision=1,resources=[resource],facts=facts,raw=raw)
+    with pytest.raises(PermissionError):
+        transfer.import_machine_return(host,package,source_id=peer,generation_id=generation)
+    import_scope=frozenset({"QUICK_PING"})
+    # Recovery verifies existing completed task/facts; it may not repeat admission.
+    publish=transfer._publish_return_quick_ping
+    def interrupt(*args,**kwargs):
+        publish(*args,**kwargs)
+        raise OSError("post completion interruption")
+    monkeypatch.setattr(transfer,"_publish_return_quick_ping",interrupt)
+    with pytest.raises(OSError,match="post completion"):
+        transfer.import_machine_return(host,package,source_id=peer,generation_id=generation,allowed_operations=import_scope)
+    monkeypatch.setattr(transfer,"_publish_return_quick_ping",publish)
+    result=transfer.import_machine_return(host,package,source_id=peer,generation_id=generation,allowed_operations=import_scope)
+    assert result.imported and result.package_id==exported.package_id
+    mapped=dict(result.device_bindings)[request.device_id]
+    task=result.task_bindings[0][1]
+    target,probes,rows,completion=read_quick_ping_completion_evidence(_ReadOnlySite(host.directory,host.site_id,Event()),task_id=task,
+                                                          session_id=1,launch_id=authority.launch_id)
+    assert target.device_id==mapped!=request.device_id and target.role=="BACKUP"
+    assert [probe.outcome for probe in probes]==["REPLY","NO_REPLY","REPLY"]
+    assert probes[1].rtt_ms is None and json.loads(completion)["kind"]=="netconsole-v2-quick-ping-machine-return"
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+    receiver_root=SimpleNamespace(api=root.api,acl=root.acl,volume_id=root.volume_id,file_id="e"*32)
+    view=_ReadOnlySite(host.directory,host.site_id,Event())
+    def replay():
+        with ExitStack() as held:
+            return facts_owner.read_enrolled_quick_ping_completion(view,receiver_root,held,task_id=task,session_id=1,
+              capture_launch_id=authority.launch_id,include_origin=True)
+    assert replay()==((target,probes,"127.0.0.1"),"MACHINE_RETURN")
+    returned=host.directory/"raw"/json.loads(completion)["raw_locator"]
+    original=returned.read_bytes()
+    returned.write_bytes(original+b"x")
+    try:
+        with pytest.raises(ValueError):
+            replay()
+    finally:
+        returned.write_bytes(original)
+    assert replay()==((target,probes,"127.0.0.1"),"MACHINE_RETURN")
+    repeat=transfer.import_machine_return(host,package,source_id=peer,generation_id=generation,allowed_operations=import_scope)
+    assert not repeat.imported and repeat.task_bindings==result.task_bindings
+    bad=[{**facts[0],"items":[{**facts[0]["items"][0],"rtt_ms":999},*facts[0]["items"][1:]]}]
+    with pytest.raises(ValueError,match="Facts differ"):
+        transfer.export_machine_return(tmp_path/"wrong-quick.zip",site_id=host.site_id,source_id=peer,generation_id=generation,
+                                      base_revision=1,revision=2,resources=[],facts=bad,raw=raw)
+
+
+def test_private_runtime_quick_ping_transfer_selected_peer(monkeypatch,tmp_path,enrolled):
+    from io import StringIO
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    from netconsole.application.rail_transit import (
+        v2_persistent_quick_ping_facts as facts_owner, v2_persistent_quick_ping_native as native,
+        v2_persistent_quick_ping_runner as runner, v2_persistent_quick_ping_raw as raw,
+        v2_persistent_quick_ping_raw_provision as provision,
+    )
+    from netconsole.backend import v2_persistent_catalog_child as child,v2_persistent_catalog as catalog
+    from netconsole.backend import electron_integer_quick_ping as desktop,v2_product_runtime_admission as runtime
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    from test_v2_product_runtime_heartbeat import runtime_site_fixture
+    from test_v2_persistent_collector_lease import _RAW_TIME,enrolled as enrolled_fixture
+    sender,leaf,_control,pin,_=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    for module in (facts_owner,runner,provision,raw):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    monkeypatch.setattr(provision,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    monkeypatch.setattr(raw,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    monkeypatch.setattr(native,"runtime_mode",lambda:desktop.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(desktop,"runtime_mode",lambda:desktop.RuntimeMode.DESKTOP)
+    class Child:
+        def __init__(self,host): self.host=host
+        def records(self):
+            for seq in range(3):
+                yield json.dumps({"resp":{"host":self.host,"seq":seq,"rtt":12.5}}).encode()+b"\n",_RAW_TIME,100
+            yield json.dumps({"summary":{"host":self.host,"xmt":3,"rcv":3,"loss":0}}).encode()+b"\n",_RAW_TIME,100
+        def finish(self): return 0
+    monkeypatch.setattr(native,"_spawn_desktop",lambda host,*_args:Child(host))
+    sender.register_local_source(11,22)
+    enrollment=sender.enrollment
+    params={"site_id":str(enrollment.site_id),"launch_id":sender.launch_id}
+    token="a"*32; headers={"x-netconsole-session":token}
+    directory=tmp_path/"approved-exchange";directory.mkdir()
+    with pin(enrollment.root) as root:
+        destination=SimpleNamespace(canonical_root=directory,api=root.api,acl=root.acl,volume_id=root.volume_id,file_id="e"*32)
+    def action(owner,kind,name):
+        command={"command":kind,"request_id":"3"*32,"site_id":owner.enrollment.site_id,"launch_id":owner.launch_id,"filename":name}
+        out=StringIO()
+        assert child._runtime_collection_transfer_command(command,runtime=owner,destination=destination,site_id=owner.enrollment.site_id,
+             launch_id=owner.launch_id,running=lambda:True,output=out)
+        return json.loads(out.getvalue())["status"]
+    with catalog.open_v2_persistent_catalog(enrollment,session_token=token,launch_id=sender.launch_id,
+              runtime_admission=sender,live_static_enrollment=sender.live_static_enrollment) as app,TestClient(app) as client:
+        for address in ("21","22"):
+            response=client.post("/api/v2/integer/quick-ping/start",params=params,headers=headers,json={"device_id":"11","address_id":address})
+            assert response.status_code==200,response.text
+        assert action(sender,"export-quick-ping-transfer","quick.zip")=="saved"
+        assert action(sender,"export-quick-ping-transfer","quick2.zip")=="unchanged"
+        assert action(sender,"import-quick-ping-transfer","quick.zip")=="failed"
+    host_tmp=tmp_path/"host-product";host_tmp.mkdir()
+    host_fixture=enrolled_fixture.__wrapped__(monkeypatch,host_tmp)
+    host,_leaf,_control,_pin,_=runtime_site_fixture(monkeypatch,host_tmp,host_fixture)
+    target_site=foundation.PersistentIntegerSite(host.enrollment.root,host.enrollment.site_id)
+    peer=target_site.register_source("sender")
+    generation=target_site.enroll_source_generation(peer)
+    target_site.bind_source_device(SourceDeviceKey(peer,generation,11),11)
+    target_site.bind_source_device(SourceDeviceKey(peer,generation,33),33)
+    host.register_local_source(11,21)
+    assert host.resolve_target(11,21).source_id!=peer
+    assert action(host,"import-heartbeat-transfer","quick.zip")=="failed"
+    assert action(host,"import-quick-ping-transfer","quick.zip")=="imported"
+    assert action(host,"import-quick-ping-transfer","quick.zip")=="imported"
+    reopened=runtime.ProductRuntimeAdmission(host._selection,host._receipt,"b"*32)
+    with reopened.hold_site() as (site,root,held):
+        for i,address in enumerate(("192.0.2.1","127.0.0.1"),1):
+            result,origin=facts_owner.read_enrolled_quick_ping_completion(site,root,held,task_id=i,session_id=i,
+                capture_launch_id=sender.launch_id,include_origin=True)
+            assert origin=="MACHINE_RETURN" and result[2]==address and len(result[1])==3
