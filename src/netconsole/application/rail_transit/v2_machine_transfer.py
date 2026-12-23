@@ -2253,6 +2253,87 @@ def _ensure_completed_heartbeat_fact(host, expected):
         raise ValueError("returned Heartbeat saved Facts differ")
 
 
+def _restore_completed_collection_history(
+    host, *, package_id, fact, payload, task, session, target, address_id, source_id, generation_id,
+):
+    """Rebuild one missing History index row only from completed Tasks and exact Raw evidence."""
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        CollectionAdmission, _read_bounded, read_collection_history_task,
+    )
+
+    if read_collection_history_task(host, task) is not None:
+        return
+    locator, expected_receipt = _returned_raw_evidence(package_id, fact, payload)
+    raw_root = host.directory.resolve() / "raw"
+    raw_path = raw_root / Path(locator)
+    receipt_path = raw_path.with_suffix(".receipt")
+    if (
+        raw_root.resolve() != raw_root
+        or raw_path.is_absolute() and not raw_path.is_relative_to(raw_root)
+        or not raw_path.is_relative_to(raw_root)
+        or raw_path.resolve() != raw_path
+        or not raw_path.is_file()
+        or receipt_path.resolve() != receipt_path
+        or not receipt_path.is_file()
+        or _read_bounded(raw_path, MAX_RAW_BYTES) != payload
+        or _read_bounded(receipt_path, 4096) != expected_receipt
+    ):
+        raise ValueError("completed Raw evidence is missing or differs; no History recovery")
+    receipt_sha = sha256(expected_receipt).hexdigest()
+    stamp = fact.get("terminal_at_ns", fact["observed_at_ns"])
+    raw_file_id = sha256(locator.encode()).hexdigest()[:32]
+    receipt_file_id = sha256(receipt_sha.encode()).hexdigest()[:32]
+    with closing(host._open("tasks")) as db:
+        row = db.execute(
+            "SELECT t.state,c.task_id,c.session_id,c.operation,c.source_id,c.generation_id,"
+            "c.device_id,c.address_id,c.role,c.completed_at_ns,c.outcome,c.fact_count,c.raw_receipt_sha256,"
+            "c.raw_file_id,c.receipt_file_id,c.raw_locator FROM collection_admissions c "
+            "JOIN tasks t USING(task_id) WHERE c.task_id=? LIMIT 2",
+            (task,),
+        ).fetchone()
+    expected = (
+        "COMPLETED", task, session, fact["operation"], source_id, generation_id, target, address_id,
+        fact["role"], stamp, "OBSERVED", len(fact["items"]), receipt_sha,
+        raw_file_id, receipt_file_id, locator,
+    )
+    if row != expected:
+        raise ValueError("completed Tasks admission does not match Raw History recovery scope")
+    finish_collection_task(
+        host,
+        CollectionAdmission(host.site_id, task, session, fact["operation"], source_id, generation_id,
+                            target, address_id, fact["role"]),
+        outcome="OBSERVED",
+        fact_count=len(fact["items"]),
+        raw_receipt_sha256=receipt_sha,
+        raw_file_id=raw_file_id,
+        receipt_file_id=receipt_file_id,
+        raw_locator=locator,
+        observed_at_ns=stamp,
+        advance_task_state=False,
+    )
+
+
+def _read_completed_collection_raw_evidence(
+    host, *, package_id, fact, payload, task, session, target, address_id, source_id, generation_id,
+):
+    try:
+        return read_collection_raw_evidence(host, task)
+    except LookupError:
+        _restore_completed_collection_history(
+            host,
+            package_id=package_id,
+            fact=fact,
+            payload=payload,
+            task=task,
+            session=session,
+            target=target,
+            address_id=address_id,
+            source_id=source_id,
+            generation_id=generation_id,
+        )
+        return read_collection_raw_evidence(host, task)
+
+
 def _check_completed_syslog_return(host,package_id,fact,payload,record,*,source_id,generation_id):
     remote,task,session=record
     bound,raw,receipt=read_collection_raw_evidence(host,task)
@@ -2352,7 +2433,18 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
         return
     locator, expected_receipt = _returned_raw_evidence(package_id, fact, payload)
     stamp = fact.get("terminal_at_ns", fact["observed_at_ns"])
-    item, actual_payload, receipt = read_collection_raw_evidence(host, task)
+    item, actual_payload, receipt = _read_completed_collection_raw_evidence(
+        host,
+        package_id=package_id,
+        fact=fact,
+        payload=payload,
+        task=task,
+        session=session,
+        target=target,
+        address_id=address_id,
+        source_id=source_id,
+        generation_id=generation_id,
+    )
     status = read_collection_task(host, task)
     if (
         (item.task_id,item.session_id,item.site_id,item.operation,item.source_id,item.generation_id,item.device_id,

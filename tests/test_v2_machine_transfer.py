@@ -901,6 +901,60 @@ def test_checkpoint_before_admission_restarts_without_duplicate_task(isolated, m
         assert db.execute("SELECT count(*) FROM collection_history_index").fetchone() == (1,)
 
 
+def test_completed_ac_resource_import_recovers_missing_history_raw_binding(isolated):
+    from threading import Event
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 513)
+    source = site.register_source("slave")
+    generation = site.enroll_source_generation(source)
+    payload = b"ac-resource-response"
+    resource = _resource(92, "returned AC", "ac", "192.0.2.92")
+    fact = _fact(
+        102,
+        92,
+        "AC_FIT_AP_RESOURCES",
+        "192.0.2.92",
+        [{"ap": "FIT-AP-92", "online": True}],
+        "raw/102.bin",
+        payload,
+        30,
+    )
+    package = isolated / "exchange" / "missing-history.zip"
+    export_machine_return(
+        package,
+        site_id=513,
+        source_id=source,
+        generation_id=generation,
+        base_revision=0,
+        revision=1,
+        resources=[resource],
+        facts=[fact],
+        raw={fact["raw_member"]: payload},
+    )
+    first = import_machine_return(site, package, source_id=source, generation_id=generation)
+    task_id = first.task_bindings[0][1]
+    with closing(site._open("history", writable=True)) as db:
+        original = db.execute(
+            "SELECT * FROM collection_history_index WHERE task_id=?", (task_id,),
+        ).fetchone()
+        assert original is not None
+        db.execute("DELETE FROM collection_history_index WHERE task_id=?", (task_id,))
+        db.commit()
+    duplicate = import_machine_return(site, package, source_id=source, generation_id=generation)
+    assert not duplicate.imported and duplicate.task_bindings == first.task_bindings
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    bound, restored_payload, restored_receipt = read_collection_raw_evidence(view, task_id)
+    assert restored_payload == payload
+    with closing(site._open("history")) as db:
+        assert db.execute(
+            "SELECT * FROM collection_history_index WHERE task_id=?", (task_id,),
+        ).fetchone() == original
+    assert bound.raw_locator == original[15] and restored_receipt == (site.directory / "raw" / original[15]).with_suffix(".receipt").read_bytes()
+
+
 from test_v2_persistent_collector_lease import enrolled, quick_ping, facts_trial
 
 
