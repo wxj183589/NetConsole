@@ -1417,3 +1417,149 @@ def test_bounded_stop_preserves_all_buffered_raw_without_claiming_completion(bou
     assert owner.received_count == 2 and not exclusive
     assert [paths[1].read_bytes(), paths[3].read_bytes()] == list(records)
     assert owner.release_after_confirmed_exit()
+
+
+def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_run(quick_ping, monkeypatch):
+    """Real selected-product HTTP, native pin/child boundaries emulated on Linux."""
+    from threading import Event
+    from fastapi.testclient import TestClient
+    from netconsole.application.rail_transit import (
+        v2_persistent_quick_ping_facts as facts, v2_persistent_quick_ping_raw as raw,
+        v2_persistent_quick_ping_runner as runner, v2_persistent_quick_ping_raw_provision as provision,
+        v2_persistent_quick_ping_native as native,
+    )
+    from netconsole.backend import v2_product_runtime_admission as runtime, v2_persistent_catalog as catalog
+    from netconsole.backend import electron_integer_quick_ping as desktop
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.storage.v2_catalog_operator_receipt import (
+        ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation,
+    )
+
+    authority, tasks, guard, _, exclusive = quick_ping
+    enrollment = authority.reservation.enrollment
+    with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
+        db.execute("UPDATE management_addresses SET address='127.0.0.1' WHERE address_id=22")
+    db.close()
+    identities = {guard: authority.reservation.guard_file_id, tasks: authority.tasks_file_id}
+    volume = int(enrollment.approved_root_volume_id, 16)
+
+    class Driver:
+        def open_checked(self, path, stack, *, directory, read_control, raw_writer=False,
+                         snapshot_reader=False, pinned_index=False):
+            if not path.exists():
+                raise FileNotFoundError(path)
+            assert directory == path.is_dir() and not path.is_symlink()
+            if raw_writer and path == guard:
+                if guard in exclusive:
+                    raise PermissionError("native guard busy")
+                exclusive.add(guard)
+                stack.callback(exclusive.remove, guard)
+            identity = identities.setdefault(path, hashlib.sha256(str(path).encode()).hexdigest()[:32])
+            return path, SimpleNamespace(volume=volume, file_id=bytes.fromhex(identity))
+
+        def create_empty_raw_slot(self, path, stack):
+            path.touch(exist_ok=False)
+            return self.open_checked(path, stack, directory=False, read_control=True)
+
+        def snapshot_length(self, path, limit):
+            size = path.stat().st_size
+            if size > limit:
+                raise ValueError("native length bound")
+            return size
+
+        def read_snapshot(self, path, length):
+            return path.read_bytes()[:length]
+
+        def snapshot_chunks(self, path, length):
+            yield self.read_snapshot(path, length)
+
+    @contextmanager
+    def pin(path):
+        assert path == enrollment.root
+        yield SimpleNamespace(api=Driver(), acl=SimpleNamespace(check=lambda *_a, **_k: None),
+                              volume_id=enrollment.approved_root_volume_id,
+                              file_id=enrollment.approved_root_file_id)
+
+    for module in (runtime, collector, facts, runner, provision, raw):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    monkeypatch.setattr(provision, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(raw, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(desktop, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(native, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
+
+    control = __import__("pathlib").Path.cwd() / "synthetic-operator-control"
+    selection = ApprovedCatalogSelection(
+        TrustedCatalogReceiptLocation(control, enrollment.approved_root_volume_id, "c"*32), enrollment.site_id,
+    )
+    receipt = ApprovedCatalogReceipt(
+        enrollment.root, enrollment.approved_root_volume_id, enrollment.approved_root_file_id, enrollment.site_id,
+        3, enrollment.approved_snapshot_sha256, enrollment.approved_ready_marker_sha256,
+    )
+    monkeypatch.setattr(runtime, "read_approved_catalog_receipt", lambda *_a, **_k: receipt)
+    launch = "a"*32
+    owned = runtime.ProductRuntimeAdmission(selection, receipt, launch)
+
+    @contextmanager
+    def live(candidate):
+        assert candidate == owned.live_static_enrollment
+        closed = Event()
+        try:
+            yield _ReadOnlySite(tasks.parent, enrollment.site_id, closed, ("static",))
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", live)
+    spawned = []
+
+    class Child:
+        def records(self):
+            for i in range(3):
+                yield (json.dumps({"resp": {"host": "127.0.0.1", "seq": i, "size": 72, "rtt": .1}}) + "\n").encode(), _RAW_TIME, 100
+            yield (json.dumps({"summary": {"host": "127.0.0.1", "xmt": 3, "rcv": 3, "loss": 0}}) + "\n").encode(), _RAW_TIME, 100
+
+        def finish(self):
+            return 0
+
+    def spawn(target, count, elapsed):
+        assert target == "127.0.0.1" and count == 4 and guard in exclusive
+        spawned.append(target)
+        return Child()
+
+    monkeypatch.setattr(native, "_spawn_desktop", spawn)
+    token = "a"*32
+    headers = {"x-netconsole-session": token}
+    params = {"site_id": str(enrollment.site_id), "launch_id": launch}
+    base = "/api/v2/integer/quick-ping"
+    with catalog.open_v2_persistent_catalog(
+        enrollment, session_token=token, launch_id=launch, runtime_admission=owned,
+        live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.get("/api/v2/integer/ready", headers=headers).json()["quick_ping_runtime_admission"] is True
+        chosen = {"device_id": "11", "address_id": "22"}
+        assert client.post(base + "/start", params=params, json=chosen).status_code == 401
+        assert client.post(base + "/start", params=params, headers=headers, json={"device_id": "11", "address_id": "23"}).status_code == 403
+        preview = client.get(base + "/target", params={**params, **chosen}, headers=headers)
+        assert preview.json()["role"] == "BACKUP" and preview.json()["address"] == "127.0.0.1"
+        assert not spawned
+        ids = []
+        for _ in range(2):
+            result = client.post(base + "/start", params=params, headers=headers, json=chosen)
+            assert result.status_code == 200, result.text
+            body = result.json()
+            assert body["status"] == "completed" and body["facts"] == 3
+            ids.append((body["task_id"], body["session_id"]))
+            exact = client.get(base + "/target", params=params, headers=headers).json()
+            assert (exact["device_id"], exact["address_id"]) == (11, 22)
+            query = {**params, "task_id": body["task_id"], "session_id": body["session_id"]}
+            evidence = client.get(base + "/history", params=query, headers=headers)
+            assert evidence.status_code == 200, evidence.text
+            assert len(evidence.json()["facts"]) == 3
+        assert ids == [(1, 1), (2, 2)]
+        assert spawned == ["127.0.0.1", "127.0.0.1"]
+        identities[tasks] = "d"*32
+        assert client.post(base + "/start", params=params, headers=headers, json=chosen).status_code != 200
+        assert len(spawned) == 2
+        identities[tasks] = authority.tasks_file_id
+    with sqlite3.connect(tasks) as db:
+        assert db.execute("SELECT state FROM tasks ORDER BY task_id").fetchall() == [("COMPLETED",), ("COMPLETED",)]
+    assert not exclusive

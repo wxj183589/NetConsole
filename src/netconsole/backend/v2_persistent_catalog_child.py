@@ -727,6 +727,7 @@ def serve_from_parent(
         host_approval: CatalogHostApproval | None = None
         if host_approval_supplier is not None and site_id == selection.site_id:
             host_approval = host_approval_supplier.supply(selection)
+        runtime_admission = None
         live_catalog = None
         if product_approval_provider is not None and site_id == selection.site_id:
             renewed_identity = False
@@ -830,6 +831,20 @@ def serve_from_parent(
                 selection, receipt, request["launch_id"], allow_launch_bound=approved_launch is not None and not renewed_identity,
                 allow_catalog_write=approved_launch is not None,
             )
+            if approved_launch is not None and is_fixed:
+                from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+
+                try:
+                    runtime = ProductRuntimeAdmission(selection, receipt, approved_launch)
+                    if live_catalog is not None and runtime.live_static_enrollment != live_catalog:
+                        raise PermissionError("runtime Static identity conflicts with current owner")
+                    runtime_admission = runtime
+                    live_catalog = runtime.live_static_enrollment
+                except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
+                    # Missing native guard or unconfirmed storage is a real
+                    # prerequisite, never silently authorize a different site.
+                    pass
+
         if private_credential is not None and (host_approval is None or host_approval.fit_ap_optical_owner is None):
             private_credential.discard()
         if prompt_credential is not None and (host_approval is None or host_approval.fit_ap_optical_owner is None):
@@ -851,6 +866,8 @@ def serve_from_parent(
             owner_kwargs = {"session_token": request["session_token"], "launch_id": request["launch_id"]}
             if live_catalog is not None:
                 owner_kwargs["live_static_enrollment"] = live_catalog
+            if runtime_admission is not None:
+                owner_kwargs["runtime_admission"] = runtime_admission
             if host_approval is not None:
                 if host_approval.quick_ping_application_factory is not None:
                     owner_kwargs["quick_ping_application_factory"] = host_approval.quick_ping_application_factory

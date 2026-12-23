@@ -1,0 +1,218 @@
+"""Parent-session runtime admission for ordinary native V2 collection actions.
+
+The independently enrolled root remains the boundary. Renderer selections are
+only integer resource selectors, never paths, credentials, source or grant IDs.
+The site-wide native guard stays exclusive; no parallel SQLite writer bypass.
+"""
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass
+
+from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
+from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
+    ApprovedV2CollectorReservation, TrustedQuickPingApproval, TrustedQuickPingDispatchApproval,
+    _GUARD, _reserve_persistent_v2_collector,
+)
+from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
+    TrustedQuickPingFactsApproval, TrustedQuickPingPreparationApproval,
+    _require_history_schema, abandon_persistent_quick_ping_preparation,
+)
+from netconsole.application.rail_transit.v2_persistent_quick_ping_raw_provision import provision_persistent_quick_ping_raw
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
+from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
+from netconsole.repositories.v2_persistent_catalog import (
+    TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment,
+)
+from netconsole.repositories.v2_product_runtime_targets import admit_runtime_quick_ping, resolve_runtime_target
+from netconsole.storage.v2_catalog_operator_receipt import (
+    ApprovedCatalogReceipt, ApprovedCatalogSelection, _hex, read_approved_catalog_receipt,
+)
+from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeSitePins:
+    reservation: ApprovedV2CollectorReservation
+    static_file_id: str
+    dynamic_file_id: str
+    tasks_file_id: str
+    history_file_id: str
+    raw_layer_id: str
+
+
+class ProductRuntimeAdmission:
+    """Created only after the actual protected parent launch was consumed."""
+
+    def __init__(self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str):
+        if (type(selection) is not ApprovedCatalogSelection or type(receipt) is not ApprovedCatalogReceipt
+                or selection.additive or receipt.primary_site_id is not None or selection.site_id != receipt.site_id
+                or not _hex(launch_id, 32)):
+            raise PermissionError("ordinary runtime admission requires enrolled primary site and trusted parent")
+        self._selection, self._receipt, self.launch_id = selection, receipt, launch_id
+        self.enrollment = TrustedV2CatalogEnrollment(
+            receipt.root, receipt.site_id, receipt.ready_marker_sha256, receipt.root_volume_id,
+            receipt.root_file_id, receipt.static_snapshot_sha256,
+        )
+        self._check_receipt()
+        with pin_persistent_windows_root(receipt.root) as root, ExitStack() as held:
+            self._check_root(root)
+            directory = receipt.root / str(receipt.site_id)
+            _, directory_id = _pin_raw_object(root, directory, held, directory=True)
+            guard, guard_id = _pin_raw_object(root, directory / _GUARD, held)
+            if root.api.snapshot_length(guard, 0) != 0:
+                raise PermissionError("native runtime guard is not empty")
+            ids = [self._pin_index(root, directory / f"{domain}.sqlite3", held) for domain in
+                   ("static", "dynamic", "tasks", "history")]
+            _, raw_id = _pin_raw_object(root, directory / "raw", held, directory=True)
+            if len({root.file_id, directory_id, guard_id, raw_id, *ids}) != 8:
+                raise PermissionError("native runtime site identities alias")
+            self.pins = RuntimeSitePins(ApprovedV2CollectorReservation(self.enrollment, guard_id), *ids, raw_id)
+        with self.hold_site():
+            pass
+
+    @staticmethod
+    def _pin_index(root, path, held):
+        handle, identity = root.api.open_checked(path, held, directory=False, read_control=True, pinned_index=True)
+        root.acl.check(handle, protected=False)
+        if f"{int(identity.volume):016x}" != root.volume_id:
+            raise PermissionError("native runtime index crossed volume")
+        return bytes(identity.file_id).hex()
+
+    def _check_root(self, root):
+        if (root.volume_id, root.file_id) != (self._receipt.root_volume_id, self._receipt.root_file_id):
+            raise PermissionError("native runtime root identity changed")
+
+    def _check_receipt(self):
+        if read_approved_catalog_receipt(
+            self._selection.location, expected_site_id=self.enrollment.site_id, expected_site_schema=_SCHEMA_VERSION,
+        ) != self._receipt:
+            raise PermissionError("native runtime enrollment changed")
+
+    @property
+    def live_static_enrollment(self):
+        return TrustedLiveStaticCatalogEnrollment(self.enrollment, self.pins.static_file_id)
+
+    def matches(self, enrollment, launch_id):
+        return (enrollment, launch_id) == (self.enrollment, self.launch_id)
+
+    @contextmanager
+    def hold_site(self):
+        """Yield (site, root, held) with exact native indexes, root and guard pinned."""
+        self._check_receipt()
+        p = self.pins
+        with (
+            _reserve_persistent_v2_collector(p.reservation, approved_static_file_id=p.static_file_id,
+                                             approved_tasks_file_id=p.tasks_file_id) as site,
+            pin_persistent_windows_root(self.enrollment.root) as root,
+            ExitStack() as held,
+        ):
+            self._check_root(root)
+            for domain in ("static", "dynamic", "tasks", "history"):
+                identity = self._pin_index(root, site.directory / f"{domain}.sqlite3", held)
+                if identity != getattr(p, f"{domain}_file_id"):
+                    raise PermissionError("native runtime index identity changed")
+                with closing(site._open(domain)):
+                    pass
+            if _pin_raw_object(root, site.directory / "raw", held, directory=True)[1] != p.raw_layer_id:
+                raise PermissionError("native runtime Raw identity changed")
+            yield site, root, held
+            self._check_receipt()
+
+    def resolve_target(self, device_id, address_id, operation="QUICK_PING"):
+        with self.hold_site() as (site, _, __):
+            return resolve_runtime_target(site, device_id, address_id)
+
+    def prepare_quick_ping(self, device_id, address_id):
+        p = self.pins
+        with self.hold_site() as (site, _, __):
+            target = resolve_runtime_target(site, device_id, address_id)
+            _require_history_schema(site)
+            request, admitted = admit_runtime_quick_ping(site, target)
+        scope = TrustedQuickPingApproval(p.reservation, p.tasks_file_id, request)
+        preparation = TrustedQuickPingPreparationApproval(scope, p.static_file_id, p.history_file_id, target.address)
+        dispatch = TrustedQuickPingDispatchApproval(scope, admitted, target.address)
+        try:
+            self._check_receipt()
+            slots = provision_persistent_quick_ping_raw(dispatch, approved_raw_layer_id=p.raw_layer_id, slot_count=4)
+            return IntegerQuickPingDesktopApplication(
+                TrustedQuickPingFactsApproval(dispatch, self.launch_id, p.history_file_id, slots),
+            )
+        except BaseException:
+            # Preserve partial Raw and consumed integer IDs, never silently retry.
+            abandon_persistent_quick_ping_preparation(preparation, admitted)
+            raise
+
+    @contextmanager
+    def hold_identity(self):
+        """Keep indexes and Raw location pinned across the actual native owner.
+
+        The owner itself takes the exclusive collector guard, so this context
+        never acquires another guard or opens writable SQLite handles.
+        """
+        self._check_receipt()
+        with pin_persistent_windows_root(self.enrollment.root) as root, ExitStack() as held:
+            self._check_root(root)
+            directory = self.enrollment.root / str(self.enrollment.site_id)
+            for domain in ("static", "dynamic", "tasks", "history"):
+                if self._pin_index(root, directory / f"{domain}.sqlite3", held) != getattr(self.pins, f"{domain}_file_id"):
+                    raise PermissionError("native runtime index identity changed")
+            if _pin_raw_object(root, directory / "raw", held, directory=True)[1] != self.pins.raw_layer_id:
+                raise PermissionError("native runtime Raw identity changed")
+            yield
+            self._check_receipt()
+
+    def require_current(self):
+        with self.hold_identity():
+            pass
+
+    def revalidate_quick_ping(self, approval):
+        with self.hold_site():
+            if approval.start.scope.reservation != self.pins.reservation or (
+                approval.launch_id, approval.history_file_id, approval.start.scope.tasks_file_id
+            ) != (self.launch_id, self.pins.history_file_id, self.pins.tasks_file_id):
+                raise PermissionError("runtime Quick Ping readback scope changed")
+        return approval
+
+
+def provision_finite_raw(root, site, held, *, operation_directory, session_id):
+    """Create a bounded unique Raw pair under caller-held native site/Raw pins."""
+    from netconsole.core.v2_integer_identity import require_id
+
+    if operation_directory not in {"mr_mesh_link", "ac_mesh_link", "switch_lldp", "switch_ports",
+                                   "fit_ap_optical", "ac_resources"}:
+        raise ValueError("unsupported finite Raw operation")
+    require_id(session_id)
+    raw = site.directory / "raw"
+    base = raw / operation_directory
+    try:
+        base.mkdir()
+    except FileExistsError:
+        pass
+    _, raw_id = _pin_raw_object(root, raw, held, directory=True)
+    _, base_id = _pin_raw_object(root, base, held, directory=True)
+    scoped = base / f"session-{session_id}"
+    scoped.mkdir()
+    _, directory_id = _pin_raw_object(root, scoped, held, directory=True)
+    identities = {root.file_id, raw_id, base_id, directory_id}
+    if len(identities) != 4:
+        raise ValueError("finite Raw directories alias")
+    files = []
+    paths = (scoped / "1.raw", scoped / "1.receipt")
+    with ExitStack() as writers:
+        for path in paths:
+            handle, identity = root.api.create_empty_raw_slot(path, writers)
+            root.acl.check(handle, protected=False)
+            file_id = bytes(identity.file_id).hex()
+            if f"{int(identity.volume):016x}" != root.volume_id or file_id in identities:
+                raise ValueError("finite Raw file aliases or crossed volume")
+            if root.api.snapshot_length(handle, 0) != 0:
+                raise ValueError("finite Raw slot not empty")
+            _write_marker_handle(handle, b"")
+            identities.add(file_id)
+            files.append(file_id)
+    for path, expected in zip(paths, files, strict=True):
+        with ExitStack() as verify:
+            handle, actual = _pin_raw_object(root, path, verify)
+            if actual != expected or root.api.snapshot_length(handle, 0) != 0:
+                raise ValueError("finite Raw slot readback changed")
+    return directory_id, *files
