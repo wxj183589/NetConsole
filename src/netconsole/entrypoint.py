@@ -503,6 +503,11 @@ def main() -> int:
         from netconsole.backend.v2_product_quick_ping_prepare import packaged_main
 
         return packaged_main()
+    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-machine-return-prepare":
+        from netconsole.backend.v2_product_machine_return_prepare import packaged_main
+
+        return packaged_main()
+
     if len(sys.argv) >= 2 and sys.argv[1] == "--v2-static-import-prepare":
         from netconsole.backend.v2_static_catalog_import_prepare import packaged_main
 

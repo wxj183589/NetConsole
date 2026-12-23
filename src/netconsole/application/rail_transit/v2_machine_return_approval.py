@@ -15,6 +15,19 @@ _RETURN_GRANT = "catalog-machine-return-approval.json"
 _RETURN_OPERATIONS = ["AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY"]
 
 
+def _approval_bytes(destination, enrollment, source_id: int, generation_id: int) -> bytes:
+    if enrollment.approved_root_volume_id is None or enrollment.approved_root_file_id is None:
+        raise ValueError("machine return requires independently pinned DATA root")
+    return json.dumps({
+        "kind": "netconsole-v2-machine-return-approval", "schema": 1,
+        "site_id": encode_id(enrollment.site_id), "root_volume_id": enrollment.approved_root_volume_id,
+        "root_file_id": enrollment.approved_root_file_id,
+        "source_id": encode_id(source_id), "generation_id": encode_id(generation_id),
+        "directory": str(destination.canonical_root), "volume_id": destination.volume_id,
+        "file_id": destination.file_id, "operations": _RETURN_OPERATIONS,
+    }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
 @contextmanager
 def hold_machine_return_approval(
     operator: Path, destination, enrollment, *, source_id: int, generation_id: int,
@@ -28,17 +41,6 @@ def hold_machine_return_approval(
         if f"{int(identity.volume):016x}" != control.volume_id:
             raise ValueError("machine return approval crossed authority volume")
         raw = control.api.read_snapshot(handle, control.api.snapshot_length(handle, 4096))
-        expected = {
-            "kind": "netconsole-v2-machine-return-approval", "schema": 1,
-            "site_id": encode_id(enrollment.site_id), "root_volume_id": enrollment.approved_root_volume_id,
-            "root_file_id": enrollment.approved_root_file_id,
-            "source_id": encode_id(source_id), "generation_id": encode_id(generation_id),
-            "directory": str(destination.canonical_root), "volume_id": destination.volume_id,
-            "file_id": destination.file_id, "operations": _RETURN_OPERATIONS,
-        }
-        if (
-            expected["root_volume_id"] is None or expected["root_file_id"] is None
-            or raw != json.dumps(expected, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ):
+        if raw != _approval_bytes(destination, enrollment, source_id, generation_id):
             raise ValueError("machine return approval scope differs")
         yield

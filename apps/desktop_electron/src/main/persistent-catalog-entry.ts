@@ -451,6 +451,23 @@ async function presentPersistentCatalog(
       catalogSyslogPreparationMenu(showPreparationNotice, app.isPackaged),
     )
     menu.push(catalogStaticImportPreparationMenu(showPreparationNotice, app.isPackaged))
+    menu.push({
+      label: '采集结果回传',
+      submenu: [{
+        label: '独立审批与回传说明…',
+        click: () => showPreparationNotice({
+          type: 'info', title: 'V2 采集结果回传授权',
+          message: '基础资料的 Static 导出许可不包含 Raw/Facts 回传。菜单不会签发授权或执行命令。',
+          detail: '停止采集、排空并正常关闭 V2 后，在 Windows 本地操作员交互控制台执行：\n'
+            + (app.isPackaged
+              ? '.\\resources\\backend\\NetConsoleBackend.exe --v2-machine-return-prepare --confirm-return-approval'
+              : 'python -m netconsole.backend.v2_product_machine_return_prepare --confirm-return-approval')
+            + '\n核对控制台自动读取的已登记局点、采集来源及批准目录，明确键入 APPROVE RETURN。'
+            + '现有授权不会覆盖；只允许已完成的 AC/FIT-AP 资源和交换机端口采集结果回传。'
+            + '重新打开产品后，只有独立授权有效才会出现对应导出菜单。',
+        }),
+      }],
+    })
   }
   const nativeCollectors = surface === 'product' ? [
     { scope: owned.fitApCredentialScope, provide: owned.provideFitApCredential, collect: owned.collectFitApOptical,
