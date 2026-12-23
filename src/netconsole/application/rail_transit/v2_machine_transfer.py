@@ -22,6 +22,7 @@ from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionHistoryItem, admit_collection_task, finish_collection_task, transition_collection_task,
+    read_collection_raw_evidence, read_collection_task,
 )
 from netconsole.repositories.v2_integer_foundation import _verify_collection_schema
 from netconsole.repositories.v2_persistent_fit_ap_resources import publish_fit_ap_resource_snapshot
@@ -801,52 +802,93 @@ def _write_ledger(path: Path, packages: list[dict[str, object]]) -> None:
             staging.unlink(missing_ok=True)
 
 
+class _ImportCheckpoint:
+    """Per-package native import progress. Never guess an unrecorded local task."""
+
+    def __init__(self, path, record):
+        self.path, self.record = path, record
+
+    def update(self, **changes):
+        if self.path.read_bytes() != _canonical(self.record):
+            raise ValueError("machine transfer pending import checkpoint changed")
+        next_record = {**self.record, **changes}
+        encoded = _canonical(next_record)
+        if len(encoded) > MAX_TRANSFER_BYTES:
+            raise ValueError("machine transfer pending import checkpoint exceeds bound")
+        staging = None
+        try:
+            with NamedTemporaryFile(prefix=".machine-import-", suffix=".part", dir=self.path.parent, delete=False) as stream:
+                staging = Path(stream.name)
+                stream.write(encoded)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if self.path.read_bytes() != _canonical(self.record):
+                raise ValueError("machine transfer pending import checkpoint changed")
+            os.replace(staging, self.path)
+            if self.path.read_bytes() != encoded:
+                raise ValueError("machine transfer pending import checkpoint readback differs")
+            self.record = next_record
+        finally:
+            if staging is not None:
+                staging.unlink(missing_ok=True)
+
+
 @contextmanager
 def _hold_import_checkpoint(ledger_path: Path, ledger, manifest, package_id):
-    """Refuse a second mutation if an earlier partial import is unconfirmed.
-
-    Existing mutable four-domain writes cannot be rolled back as a whole.
-    Until automatic per-stage resume exists, retain the exact package
-    checkpoint and require independent reconciliation instead of duplicating
-    tasks or overwriting valid history.
-    """
+    """Resume only exact, durable package boundaries under the held write owner."""
     marker = ledger_path.with_name("import-pending.json")
+    scope = {
+        "site_id": manifest["site_id"], "source_id": manifest["source_id"],
+        "generation_id": manifest["generation_id"], "revision": manifest["revision"], "package_id": package_id,
+    }
+    record = None
     if marker.exists() or marker.is_symlink():
-        if marker.is_symlink() or marker.stat().st_size > 4096:
+        if marker.is_symlink() or marker.stat().st_size > MAX_TRANSFER_BYTES:
             raise ValueError("machine transfer pending import checkpoint is invalid")
         observed = marker.read_bytes()
         try:
-            record = json.loads(observed)
+            previous = json.loads(observed)
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise ValueError("machine transfer pending import checkpoint is invalid") from None
-        if (
-            type(record) is not dict or observed != _canonical(record)
-            or not any(record == {
-                "site_id": manifest["site_id"], "source_id": entry["source_id"],
-                "generation_id": entry["generation_id"], "revision": entry["revision"], "package_id": entry["package_id"],
-            } for entry in ledger)
+        if type(previous) is not dict or observed != _canonical(previous):
+            raise ValueError("machine transfer pending import checkpoint is invalid")
+        old_scope = {key: previous.get(key) for key in scope}
+        if any(old_scope == {
+            "site_id": manifest["site_id"], "source_id": entry["source_id"],
+            "generation_id": entry["generation_id"], "revision": entry["revision"], "package_id": entry["package_id"],
+        } for entry in ledger):
+            marker.unlink()  # Exact final ledger already committed.
+        elif (
+            old_scope == scope and previous.keys() == scope.keys() | {"schema", "bindings", "tasks", "inflight"}
+            and previous["schema"] == 2 and type(previous["bindings"]) is list and type(previous["tasks"]) is list
+            and (previous["inflight"] is None or type(previous["inflight"]) is list)
         ):
+            record = previous
+        else:
             raise ValueError("machine transfer previous import is unconfirmed; reconcile before retry")
-        marker.unlink()  # Ledger proves this exact pending package committed.
-    record = _canonical({
-        "site_id": manifest["site_id"], "source_id": manifest["source_id"],
-        "generation_id": manifest["generation_id"], "revision": manifest["revision"], "package_id": package_id,
-    })
-    with marker.open("xb") as stream:
-        identity = os.fstat(stream.fileno())
-        stream.write(record)
-        stream.flush()
-        os.fsync(stream.fileno())
-    try:
-        yield
-    except BaseException:
-        # Preserve durable pending evidence: some domain writes may have committed.
-        raise
-    else:
-        found = marker.lstat()
-        if (found.st_dev, found.st_ino) != (identity.st_dev, identity.st_ino) or marker.read_bytes() != record:
-            raise ValueError("machine transfer pending import checkpoint changed")
-        marker.unlink()
+    if record is None:
+        record = {**scope, "schema": 2, "bindings": None, "tasks": [], "inflight": None}
+        with marker.open("xb") as stream:
+            stream.write(_canonical(record))
+            stream.flush()
+            os.fsync(stream.fileno())
+    checkpoint = _ImportCheckpoint(marker, record)
+    yield checkpoint
+    if marker.is_symlink() or marker.read_bytes() != _canonical(checkpoint.record):
+        raise ValueError("machine transfer pending import checkpoint changed")
+    marker.unlink()
+
+
+def _validate_import_bindings(site, source_id, generation_id, resources, saved):
+    if type(saved) is not list or any(type(row) is not list or len(row) != 2 for row in saved):
+        raise ValueError("machine transfer completed Static bindings are invalid")
+    bindings = {_positive(remote, "remote device"): _positive(local, "host device") for remote, local in saved}
+    if len(bindings) != len(saved) or set(bindings) != {item["local_id"] for item in resources}:
+        raise ValueError("machine transfer completed Static resource scope differs")
+    for remote, local in bindings.items():
+        if site.resolve_source_device(SourceDeviceKey(source_id, generation_id, remote)) != local or site.device(local) is None:
+            raise ValueError("machine transfer completed Static identity changed; no replay")
+    return bindings
 
 
 def _address_id(site, device_id: int, role: str, address: str) -> int:
@@ -922,13 +964,9 @@ def _resource_bindings(site, source_id: int, generation_id: int, resources: list
     return result
 
 
-def _write_raw(site, package_id: str, fact: dict[str, object], payload: bytes) -> tuple[str, str]:
-    folder = site.directory / "raw" / "machine-transfer"
-    folder.mkdir(parents=True, exist_ok=True)
+def _returned_raw_evidence(package_id, fact, payload):
     stem = f"{package_id[:16]}-{fact['remote_task_id']}"
     locator = f"machine-transfer/{stem}.raw"
-    raw_path = site.directory / "raw" / locator
-    receipt_path = raw_path.with_suffix(".receipt")
     kind = _RETURN_OPERATIONS[fact["operation"]][4]
     metadata = {"kind": kind, "raw_sha256": sha256(payload).hexdigest(), "remote_task_id": fact["remote_task_id"]}
     if fact["operation"] in _RECEIPT_RETURN_OPERATIONS:
@@ -937,13 +975,82 @@ def _write_raw(site, package_id: str, fact: dict[str, object], payload: bytes) -
     receipt = _canonical(metadata)
     if len(receipt) > 4096:
         raise ValueError("machine transfer receipt exceeds its bounded size")
+    return locator, receipt
+
+
+def _write_raw(site, package_id: str, fact: dict[str, object], payload: bytes) -> tuple[str, str]:
+    locator, receipt = _returned_raw_evidence(package_id, fact, payload)
+    raw_path = site.directory / "raw" / locator
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    receipt_path = raw_path.with_suffix(".receipt")
     for path, value in ((raw_path, payload), (receipt_path, receipt)):
+        if path.resolve() != path.absolute():
+            raise ValueError("machine transfer Raw path is redirected")
         if path.exists():
-            if path.read_bytes() != value:
+            if path.stat().st_size != len(value) or path.read_bytes() != value:
                 raise ValueError("machine transfer Raw path has conflicting existing bytes")
         else:
-            path.write_bytes(value)
+            with path.open("xb") as stream:
+                stream.write(value)
+                stream.flush()
+                os.fsync(stream.fileno())
+        if path.stat().st_size != len(value) or path.read_bytes() != value:
+            raise ValueError("machine transfer Raw durable readback differs")
     return locator, sha256(receipt).hexdigest()
+
+
+def _check_completed_return(site, host, package_id, fact, payload, record, *, source_id, generation_id):
+    remote, task, session = record
+    if _positive(remote, "checkpoint remote task") != fact["remote_task_id"]:
+        raise ValueError("machine transfer checkpoint task differs")
+    _positive(task, "host task")
+    _positive(session, "host session")
+    target = site.resolve_source_device(SourceDeviceKey(source_id, generation_id, fact["device_local_id"]))
+    if target is None:
+        raise ValueError("machine transfer checkpoint target is missing")
+    address_id = _address_id(site, target, fact["role"], fact["address"])
+    locator, expected_receipt = _returned_raw_evidence(package_id, fact, payload)
+    stamp = fact.get("terminal_at_ns", fact["observed_at_ns"])
+    item, actual_payload, receipt = read_collection_raw_evidence(host, task)
+    status = read_collection_task(host, task)
+    if (
+        (item.task_id,item.session_id,item.site_id,item.operation,item.source_id,item.generation_id,item.device_id,
+         item.address_id,item.role,item.observed_at_ns,item.outcome,item.fact_count,item.raw_locator)
+        != (task,session,site.site_id,fact["operation"],source_id,generation_id,target,address_id,
+            fact["role"],stamp,"OBSERVED",len(fact["items"]),locator)
+        or actual_payload != payload or receipt != expected_receipt
+        or status is None or (status.session_id,status.operation,status.state,status.outcome,status.fact_count,status.completed_at_ns)
+        != (session,fact["operation"],"COMPLETED","OBSERVED",len(fact["items"]),stamp)
+    ):
+        raise ValueError("machine transfer completed task evidence differs; no replay")
+    with closing(host._open("tasks")) as db:
+        witness = db.execute(
+            "SELECT c.session_id,c.operation,c.source_id,c.generation_id,c.device_id,c.address_id,c.role,"
+            "c.completed_at_ns,c.outcome,c.fact_count,c.raw_receipt_sha256,c.raw_file_id,c.receipt_file_id,c.raw_locator,"
+            "s.source_id,s.generation_id FROM collection_admissions c JOIN sessions s "
+            "ON s.session_id=c.session_id AND s.task_id=c.task_id WHERE c.task_id=?", (task,),
+        ).fetchone()
+    if witness != (
+        session,fact["operation"],source_id,generation_id,target,address_id,fact["role"],stamp,"OBSERVED",
+        len(fact["items"]),item.raw_receipt_sha256,item.raw_file_id,item.receipt_file_id,locator,source_id,generation_id,
+    ):
+        raise ValueError("machine transfer completed Tasks and History identities differ; no replay")
+    # Verify the immutable structured table for operation types which have one.
+    table, device_column, field, _, _ = _RETURN_OPERATIONS[fact["operation"]]
+    if table is not None:
+        if fact["operation"] == "SWITCH_PORT_INVENTORY":
+            from netconsole.repositories.v2_persistent_switch_ports import _ports_json
+            expected = _ports_json(fact["items"])
+        else:
+            from netconsole.repositories.v2_persistent_fit_ap_resources import _resources_json
+            expected = _resources_json(fact["items"])
+        with closing(host._open("history")) as db:
+            found = db.execute(
+                f"SELECT session_id,site_id,{device_column},address_id,source_id,generation_id,observed_at_ns,evidence,{field} "
+                f"FROM {table} WHERE task_id=?", (task,),
+            ).fetchone()
+        if found != (session,site.site_id,target,address_id,source_id,generation_id,fact["observed_at_ns"],fact["raw_sha256"],expected):
+            raise ValueError("machine transfer completed immutable Facts differ; no replay")
 
 
 def import_machine_return(
@@ -976,12 +1083,40 @@ def import_machine_return(
     }
     if any(fact["remote_task_id"] in already_returned for fact in facts):
         raise ValueError("machine transfer task was already returned in an earlier revision")
-    with _hold_import_checkpoint(ledger_path, ledger, manifest, package_id):
-        bindings = _resource_bindings(site, source_id, generation_id, resources)
+    with _hold_import_checkpoint(ledger_path, ledger, manifest, package_id) as checkpoint:
+        if checkpoint.record["bindings"] is None:
+            bindings = _resource_bindings(site, source_id, generation_id, resources)
+            checkpoint.update(bindings=[[remote, local] for remote, local in sorted(bindings.items())])
+        else:
+            bindings = _validate_import_bindings(site, source_id, generation_id, resources, checkpoint.record["bindings"])
         publication = _IntegerPublicationSite(site)
         host = _ReadOnlySite(site.directory, site.site_id, __import__("threading").Event())
-        task_bindings: list[tuple[int, int]] = []
-        for fact in facts:
+        completed = checkpoint.record["tasks"]
+        if (type(completed) is not list or len(completed) > len(facts)
+                or any(type(row) is not list or len(row) != 3 for row in completed)):
+            raise ValueError("machine transfer checkpoint task prefix is invalid")
+        for row in completed:
+            for value in row:
+                _positive(value, "checkpoint task identity")
+        if len({row[1] for row in completed}) != len(completed) or len({row[2] for row in completed}) != len(completed):
+            raise ValueError("machine transfer checkpoint duplicate host task/session")
+        for fact, record in zip(facts, completed):
+            _check_completed_return(site, host, package_id, fact, raw[fact["raw_member"]], record,
+                                    source_id=source_id, generation_id=generation_id)
+        inflight = checkpoint.record["inflight"]
+        if inflight is not None:
+            if len(completed) >= len(facts) or type(inflight) is not list or len(inflight) != 3 or None in inflight:
+                raise ValueError("machine transfer previous import is unconfirmed; unknown task admission")
+            fact = facts[len(completed)]
+            try:
+                _check_completed_return(site, host, package_id, fact, raw[fact["raw_member"]], inflight,
+                                        source_id=source_id, generation_id=generation_id)
+            except (ValueError, LookupError, OSError) as exc:
+                raise ValueError("machine transfer previous import is unconfirmed; exact unfinished task blocked") from exc
+            checkpoint.update(tasks=completed + [inflight], inflight=None)
+            completed = checkpoint.record["tasks"]
+        task_bindings = [(row[0], row[1]) for row in completed]
+        for fact in facts[len(completed):]:
             target = bindings.get(fact["device_local_id"]) or site.resolve_source_device(SourceDeviceKey(source_id, generation_id, fact["device_local_id"]))
             if target is None:
                 raise ValueError("returned fact references an unknown source device")
@@ -995,10 +1130,13 @@ def import_machine_return(
                 controller = bindings.get(request.ac_id) or site.resolve_source_device(SourceDeviceKey(source_id, generation_id, request.ac_id))
                 if controller is None:
                     raise ValueError("returned optical references an unknown source controller")
+            checkpoint.update(inflight=[fact["remote_task_id"], None, None])
             admission = admit_collection_task(
                 host, operation=fact["operation"], session_id=None, source_id=source_id, generation_id=generation_id,
                 device_id=target, address_id=address_id, role=fact["role"], admitted_at_ns=fact["observed_at_ns"],
             )
+            exact = [fact["remote_task_id"], admission.task_id, admission.session_id]
+            checkpoint.update(inflight=exact)
             transition_collection_task(host, admission, expected="ADMITTED", state="RUNNING")
             locator, receipt_sha = _write_raw(site, package_id, fact, raw[fact["raw_member"]])
             evidence = fact["raw_sha256"]
@@ -1029,6 +1167,7 @@ def import_machine_return(
                 raw_file_id=sha256(locator.encode()).hexdigest()[:32], receipt_file_id=sha256(receipt_sha.encode()).hexdigest()[:32],
                 raw_locator=locator, observed_at_ns=fact.get("terminal_at_ns", fact["observed_at_ns"]),
             )
+            checkpoint.update(tasks=checkpoint.record["tasks"] + [exact], inflight=None)
             task_bindings.append((fact["remote_task_id"], admission.task_id))
         ledger.append({
             "package_id": package_id, "source_id": source_id, "generation_id": generation_id,

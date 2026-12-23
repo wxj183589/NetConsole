@@ -322,7 +322,7 @@ def test_machine_return_approval_is_distinct_from_static_grant_and_pins_scope(is
         record[key] = old
 
 
-def test_partial_import_preserves_pending_checkpoint_not_a_second_write(isolated, monkeypatch):
+def test_completed_static_checkpoint_finalizes_without_rewriting_host_edit(isolated, monkeypatch):
     from netconsole.application.rail_transit import v2_machine_transfer as transfer
     (isolated / "host").mkdir()
     site = foundation.initialize_integer_site(isolated / "host", 504)
@@ -337,9 +337,14 @@ def test_partial_import_preserves_pending_checkpoint_not_a_second_write(isolated
         import_machine_return(site, package, source_id=source, generation_id=generation)
     before = (site.directory / "raw" / "machine-transfer" / "import-pending.json").read_bytes()
     monkeypatch.setattr(transfer, "_write_ledger", original)
-    with pytest.raises(ValueError, match="previous import is unconfirmed"):
-        import_machine_return(site, package, source_id=source, generation_id=generation)
-    assert (site.directory / "raw" / "machine-transfer" / "import-pending.json").read_bytes() == before
+    mapped = json.loads(before)["bindings"][0][1]
+    site.save_device("host edited", kind="switch", device_id=mapped)
+    monkeypatch.setattr(transfer, "_resource_bindings", lambda *a: pytest.fail("replaying completed Static"))
+    recovered = import_machine_return(site, package, source_id=source, generation_id=generation)
+    assert recovered.imported and dict(recovered.device_bindings) == {91: mapped}
+    assert site.device(mapped) == (mapped, "host edited", False)
+    assert not (site.directory / "raw" / "machine-transfer" / "import-pending.json").exists()
+    assert not import_machine_return(site, package, source_id=source, generation_id=generation).imported
 
 
 def test_export_after_unconfirmed_package_does_not_reuse_revision(isolated, monkeypatch):
@@ -693,3 +698,81 @@ def test_optical_return_native_receipts_map_ap_and_ac_and_preserve_newer_current
     with pytest.raises(ValueError,match="facts differ"):
         export_machine_return(folder/"tamper.zip",site_id=509,source_id=source,generation_id=generation,
             base_revision=3,revision=4,resources=[],facts=[{**fact,"items":[]}],raw={fact["raw_member"]:payload})
+
+@pytest.mark.parametrize("stage", ["terminal", "prefix", "after_admit", "partial_static", "tamper", "fact_tamper"])
+def test_interrupted_return_resumes_exact_terminal_or_holds_unknown_phase(isolated, monkeypatch, stage):
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    (isolated/"host").mkdir()
+    site=foundation.initialize_integer_site(isolated/"host",511)
+    source=site.register_source("slave")
+    generation=site.enroll_source_generation(source)
+    package=isolated/"exchange"/"return.zip"
+    other=isolated/"exchange"/"other.zip"
+    resources=[_resource(91,"switch","switch","192.0.2.91"),_resource(92,"AC","ac","192.0.2.92")]
+    facts=[_fact(101,91,"SWITCH_PORT_INVENTORY","192.0.2.91",[{"interface_name":"Gi1/0/1","status":"up"}],"raw/101.bin",b"switch",10),
+           _fact(102,92,"AC_FIT_AP_RESOURCES","192.0.2.92",[{"ap":"AP","online":True}],"raw/102.bin",b"ac",20)]
+    raw={"raw/101.bin":b"switch","raw/102.bin":b"ac"}
+    export_machine_return(package,site_id=511,source_id=source,generation_id=generation,base_revision=0,revision=1,
+        resources=resources,facts=facts,raw=raw)
+    export_machine_return(other,site_id=511,source_id=source,generation_id=generation,base_revision=0,revision=1,
+        resources=[_resource(99,"different","switch","192.0.2.99")],facts=[],raw={})
+    real_finish=transfer.finish_collection_task
+    real_admit=transfer.admit_collection_task
+    real_static=transfer._resource_bindings
+    def finish_then_crash(*a,**kw):
+        real_finish(*a,**kw)
+        raise OSError("crash after terminal COMMIT")
+    def admit_then_crash(*a,**kw):
+        real_admit(*a,**kw)
+        raise OSError("crash before local admission witness")
+    def static_then_crash(site,source,generation,resources):
+        real_static(site,source,generation,resources[:1])
+        raise OSError("crash during Static resource admission")
+    real_update=transfer._ImportCheckpoint.update
+    def checkpoint_then_crash(self,**changes):
+        real_update(self,**changes)
+        if changes.get("tasks"):
+            raise OSError("crash after exact completed task checkpoint")
+    if stage=="prefix":
+        monkeypatch.setattr(transfer._ImportCheckpoint,"update",checkpoint_then_crash)
+    elif stage in ("terminal","tamper","fact_tamper"):
+        monkeypatch.setattr(transfer,"finish_collection_task",finish_then_crash)
+    elif stage=="after_admit":
+        monkeypatch.setattr(transfer,"admit_collection_task",admit_then_crash)
+    else:
+        monkeypatch.setattr(transfer,"_resource_bindings",static_then_crash)
+    with pytest.raises(OSError,match="crash"):
+        import_machine_return(site,package,source_id=source,generation_id=generation)
+    monkeypatch.setattr(transfer._ImportCheckpoint,"update",real_update)
+    monkeypatch.setattr(transfer,"finish_collection_task",real_finish)
+    monkeypatch.setattr(transfer,"admit_collection_task",real_admit)
+    monkeypatch.setattr(transfer,"_resource_bindings",real_static)
+    marker=site.directory/"raw"/"machine-transfer"/"import-pending.json"
+    checkpoint=json.loads(marker.read_bytes())
+    with pytest.raises(ValueError,match="previous import is unconfirmed"):
+        import_machine_return(site,other,source_id=source,generation_id=generation)
+    if stage in ("terminal","prefix"):
+        existing=(checkpoint["inflight"] if stage=="terminal" else checkpoint["tasks"][0])[1]
+        mapped=dict(checkpoint["bindings"])[91]
+        site.save_device("host updated",kind="switch",device_id=mapped)
+        monkeypatch.setattr(transfer,"_resource_bindings",lambda *a: pytest.fail("Static replay"))
+        result=import_machine_return(site,package,source_id=source,generation_id=generation)
+        assert dict(result.task_bindings)[101]==existing and len(result.task_bindings)==2
+        assert site.device(mapped)==(mapped,"host updated",False)
+        with closing(site._open("history")) as db:
+            assert db.execute("SELECT count(*) FROM collection_history_index").fetchone()==(2,)
+        with closing(site._open("tasks")) as db:
+            assert db.execute("SELECT count(*) FROM collection_admissions").fetchone()==(2,)
+        assert not marker.exists()
+    else:
+        if stage=="tamper":
+            raw_path=next((site.directory/"raw"/"machine-transfer").glob("*.raw"))
+            raw_path.write_bytes(b"corrupt")
+        elif stage=="fact_tamper":
+            with closing(site._open("history", writable=True)) as db:
+                db.execute("UPDATE switch_port_facts SET ports_json='[]'")
+                db.commit()
+        before=marker.read_bytes()
+        with pytest.raises(ValueError,match="previous import is unconfirmed"):
+            import_machine_return(site,package,source_id=source,generation_id=generation)
+        assert marker.read_bytes()==before
