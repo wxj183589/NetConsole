@@ -100,7 +100,8 @@ const joinAllowed = computed(() => dataState.value === 'RUNNING' && selectedSysl
 const exitAllowed = computed(() => selectedSyslogMrs.value.some((id) => selectableSyslogRows.value.some((mr) => mr.mr_uuid === id && ['CONFIGURED', 'FAILED', 'UNKNOWN'].includes(mr.syslog_status || ''))))
 const dataStateMessage = computed(() => heartbeat.value?.data_state_message || '')
 const heartbeatStats = computed(() => heartbeat.value?.heartbeat_statistics)
-const nativeStatusLabel = computed(() => ({
+const nativeStatusLabel = computed(() => !nativeStatusCurrent.value
+  ? (nativeStatus.value || nativeMayNeedStop.value ? '未确认' : '未读取') : ({
   READY: '就绪', RUNNING: '运行中', STOPPED: '已停止', COMPLETED: '已完成', FAILED: '失败', DRAIN_UNCONFIRMED: '停止未确认',
 } as Record<string, string>)[nativeStatus.value?.state || ''] || '未读取')
 const nativeCanStart = computed(() => !props.nativeStartBlocked && !nativeBusy.value && nativeStatusCurrent.value
@@ -136,7 +137,7 @@ function currentNativeScope(): IntegerHeartbeatScope | undefined {
   const scope = getRuntimeConfig().integerPersistentReadOnly
   const site = activeSiteContext.value
   if (!nativeRuntimeAvailable.value || !scope || siteContextState.value === 'switching'
-    || (props.nativeOnly && (!site || siteContextState.value !== 'ready')) || (site && site.siteId !== scope.siteId)) return undefined
+    || (props.nativeOnly && (!site || siteContextState.value !== 'ready' || site.revision !== scope.launchId)) || (site && site.siteId !== scope.siteId)) return undefined
   return scope
 }
 function isCurrentNativeScope(scope: IntegerHeartbeatScope): boolean {
@@ -173,11 +174,11 @@ async function loadNativeHistory(afterSequence?: IntegerWireId): Promise<void> {
     const result = await getIntegerHeartbeatHistory(scope, historyScope.priorLaunchId, String(historyScope.runId), {
       afterSequence, limit: 32, signal: request.signal,
     })
-    if (request.signal.aborted) return
+    if (request.signal.aborted || !isCurrentNativeScope(scope)) return
     nativeHistory.value = afterSequence === undefined ? result.items : [...nativeHistory.value, ...result.items]
     nativeHistoryHasMore.value = result.has_more; nativeHistoryCursor.value = result.next_cursor; nativeHistoryState.value = 'ready'
   } catch (cause) {
-    if (request.signal.aborted) return
+    if (request.signal.aborted || !isCurrentNativeScope(scope)) return
     nativeHistory.value = []; nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null
     nativeHistoryState.value = 'failed'; nativeHistoryError.value = cause instanceof Error ? cause.message : '历史记录暂时不可用，请稍后重试。'
   } finally { if (nativeHistoryRequest === request) nativeHistoryRequest = undefined }
@@ -187,6 +188,17 @@ async function readNativeFacts(scope: IntegerHeartbeatScope, request: AbortContr
   if (request.signal.aborted || !isCurrentNativeScope(scope)) return
   if (integerHeartbeatIdText(result.run_id) !== integerHeartbeatIdText(nativeStatus.value?.run_id)) throw new Error('Heartbeat 数据与当前运行不匹配')
   nativeFacts.value = result.readback
+}
+async function readNativeCompletionFacts(scope: IntegerHeartbeatScope, request: AbortController): Promise<void> {
+  nativeFacts.value = []
+  try { await readNativeFacts(scope, request) }
+  catch (cause) {
+    if (!request.signal.aborted && isCurrentNativeScope(scope)) {
+      // The current Host status already proved terminal drain. Independent
+      // Facts readback may fail; do not turn terminal evidence into unknown.
+      nativeError.value = nativeErrorText(cause, 'readback')
+    }
+  }
 }
 function scheduleNativeStatus(): void {
   if (nativeStatusTimer) clearTimeout(nativeStatusTimer)
@@ -204,10 +216,11 @@ async function performNative(operation: 'status' | 'start' | 'stop' | 'readback'
   const request = nativeRequest = new AbortController()
   const generation = nativeGeneration
   nativeBusy.value = operation; nativeError.value = ''
-  if (operation === 'start') { nativeStatusCurrent.value = false; nativeMayNeedStop.value = true; nativeFacts.value = [] }
+  if (operation === 'start' || operation === 'stop') nativeStatusCurrent.value = false
+  if (operation === 'start') { nativeMayNeedStop.value = true; nativeFacts.value = [] }
   try {
     if (operation === 'readback') {
-      await readNativeFacts(scope, request)
+      await readNativeCompletionFacts(scope, request)
     } else {
       const result = operation === 'start'
         ? await startIntegerHeartbeat(scope, request.signal)
@@ -216,11 +229,15 @@ async function performNative(operation: 'status' | 'start' | 'stop' | 'readback'
           : await getIntegerHeartbeatStatus(scope, request.signal)
       if (request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
       nativeStatus.value = result; nativeStatusCurrent.value = true; nativeMayNeedStop.value = !result.drained
-      if (result.state === 'COMPLETED') await readNativeFacts(scope, request)
+      if (result.state === 'COMPLETED') await readNativeCompletionFacts(scope, request)
       scheduleNativeStatus()
     }
   } catch (cause) {
-    if (!request.signal.aborted && generation === nativeGeneration) { nativeStatusCurrent.value = false; nativeError.value = nativeErrorText(cause, operation) }
+    if (!request.signal.aborted && generation === nativeGeneration && isCurrentNativeScope(scope)) {
+      nativeStatusCurrent.value = false; nativeError.value = nativeErrorText(cause, operation)
+      const code = apiErrorDetail(cause).status
+      if (operation === 'start' && (code === 401 || code === 403)) nativeMayNeedStop.value = false
+    }
   } finally { if (nativeRequest === request) { nativeRequest = undefined; nativeBusy.value = '' } }
 }
 async function initializeNative(): Promise<void> {
@@ -230,21 +247,45 @@ async function initializeNative(): Promise<void> {
   if (!scope) { resetNative(siteContextState.value === 'switching' ? '正在切换局点，请稍候。' : '当前局点暂时无法进行 Heartbeat。'); return }
   const generation = ++nativeGeneration
   nativeRequest?.abort(); nativeHistoryRequest?.abort()
+  if (nativeStatusTimer) clearTimeout(nativeStatusTimer)
+  nativeStatusTimer = undefined
   const request = nativeRequest = new AbortController()
+  // A different site/launch never inherits stop authority or pagination
+  // evidence from the previous admitted owner.
+  if (nativeScope.value?.siteId !== scope.siteId || nativeScope.value?.launchId !== scope.launchId) {
+    nativeMayNeedStop.value = false; nativeHistoryRange.value = []
+  }
   nativeScope.value = scope; nativeStatus.value = undefined; nativeStatusCurrent.value = false; nativeBusy.value = 'status'; nativeError.value = ''
   nativeFacts.value = []; nativeHistory.value = []; nativeHistoryScope.value = undefined; nativeHistoryState.value = 'idle'; nativeHistoryError.value = ''
+  nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null
+  // History is optional evidence, not a prerequisite for the current
+  // lifecycle. Do not hold start/stop Busy while its independent lookup runs.
+  const discovery = nativeHistoryRequest = new AbortController()
+  nativeHistoryState.value = 'loading'
+  void (async () => {
+    try {
+      const result = await getIntegerHeartbeatHistoryScope(scope, discovery.signal)
+      if (discovery.signal.aborted || generation !== nativeGeneration
+        || nativeHistoryRequest !== discovery || !isCurrentNativeScope(scope)) return
+      nativeHistoryScope.value = discoverNativeHistoryScope(result, scope)
+      nativeHistoryState.value = nativeHistoryScope.value ? 'idle' : 'unavailable'
+    } catch (cause) {
+      if (discovery.signal.aborted || generation !== nativeGeneration
+        || nativeHistoryRequest !== discovery || !isCurrentNativeScope(scope)) return
+      nativeHistoryState.value = apiErrorDetail(cause).status === 403 ? 'unavailable' : 'failed'
+      nativeHistoryError.value = 'Heartbeat 历史范围暂不可读取，请稍后重试。'
+    } finally { if (nativeHistoryRequest === discovery) nativeHistoryRequest = undefined }
+  })()
   try {
-    const [status, historyScope] = await Promise.all([
-      getIntegerHeartbeatStatus(scope, request.signal), getIntegerHeartbeatHistoryScope(scope, request.signal),
-    ])
+    const status = await getIntegerHeartbeatStatus(scope, request.signal)
     if (request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
     nativeStatus.value = status; nativeStatusCurrent.value = true; nativeMayNeedStop.value = !status.drained
-    nativeHistoryScope.value = discoverNativeHistoryScope(historyScope, scope)
-    nativeHistoryState.value = nativeHistoryScope.value ? 'idle' : 'unavailable'
-    if (status.state === 'COMPLETED') await readNativeFacts(scope, request)
+    if (status.state === 'COMPLETED') await readNativeCompletionFacts(scope, request)
     scheduleNativeStatus()
   } catch (cause) {
-    if (!request.signal.aborted && generation === nativeGeneration) { nativeStatusCurrent.value = false; nativeError.value = nativeErrorText(cause, 'status') }
+    if (!request.signal.aborted && generation === nativeGeneration && isCurrentNativeScope(scope)) {
+      nativeError.value = nativeErrorText(cause, 'status')
+    }
   } finally { if (nativeRequest === request) { nativeRequest = undefined; nativeBusy.value = '' } }
 }
 async function loadHeartbeat(): Promise<void> {
@@ -419,7 +460,7 @@ const metrics = computed(() => {
   <section v-if="nativeMode" class="heartbeat-page native-heartbeat-page" aria-label="Heartbeat">
     <header class="heading">
       <div><h2>Heartbeat</h2><span class="subtitle">设备心跳检测 · 实时状态与已验证数据</span></div>
-      <el-tag :type="nativeStatus?.state === 'RUNNING' ? 'success' : nativeStatus?.state === 'FAILED' ? 'danger' : 'info'">{{ nativeStatusLabel }}</el-tag>
+      <el-tag :type="!nativeStatusCurrent ? 'warning' : nativeStatus?.state === 'RUNNING' ? 'success' : nativeStatus?.state === 'FAILED' ? 'danger' : 'info'">{{ nativeStatusLabel }}</el-tag>
     </header>
     <div class="native-heartbeat-actions">
       <el-button type="primary" :loading="nativeBusy === 'start'" :disabled="!nativeCanStart" @click="performNative('start')">开始检测</el-button>
@@ -428,9 +469,10 @@ const metrics = computed(() => {
       <el-button :loading="nativeBusy === 'readback'" :disabled="!nativeCanReadback" @click="performNative('readback')">读取当前数据</el-button>
     </div>
     <el-alert v-if="nativeError" :title="nativeError" type="error" :closable="false" />
-    <div class="state-banner" :class="`state-${(nativeStatus?.state || 'unknown').toLowerCase()}`">
+    <div class="state-banner" :class="`state-${(nativeStatusCurrent && nativeStatus?.state || 'unknown').toLowerCase()}`">
       <strong>当前状态：{{ nativeStatusLabel }}</strong>
-      <span v-if="nativeStatus">停止状态：{{ nativeStatus.drained ? '已确认完成' : '尚未确认' }}</span>
+      <span v-if="nativeStatusCurrent && nativeStatus">停止状态：{{ nativeStatus.state === 'READY' ? '尚未启动' : nativeStatus.drained ? '已确认完成' : '尚未确认' }}</span>
+      <span v-else-if="nativeStatus || nativeMayNeedStop">停止状态：尚未确认</span>
       <span v-else>等待读取状态</span>
     </div>
     <div class="metrics native-heartbeat-metrics">

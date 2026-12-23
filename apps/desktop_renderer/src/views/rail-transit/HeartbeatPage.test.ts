@@ -104,6 +104,73 @@ describe('persisted heartbeat UI', () => {
     wrapper.unmount()
   })
 
+  it('preserves verified native status and a completed drain when History discovery or Facts readback is unavailable', async () => {
+    const scope = { siteId: '41', launchId: 'a'.repeat(32) }
+    const binding = { model: 'netconsole-v2-integer', schema_version: 1, site_id: scope.siteId, launch_id: scope.launchId, run_id: '7' }
+    runtime.config = { integerPersistentReadOnly: scope }
+    setActiveSiteContext({ site_id: scope.siteId, display_name: 'Synthetic site', revision: 'r1' })
+    nativeApi.status.mockResolvedValue({ ...binding, state: 'READY', drained: true, drain_unconfirmed: false })
+    let rejectHistory!: (reason: Error) => void
+    nativeApi.historyScope.mockReturnValue(new Promise((_resolve, reject) => { rejectHistory = reject }))
+    nativeApi.start.mockResolvedValue({ ...binding, state: 'RUNNING', drained: false, drain_unconfirmed: false })
+    nativeApi.stop.mockResolvedValue({ ...binding, state: 'COMPLETED', drained: true, drain_unconfirmed: false })
+    nativeApi.readback.mockRejectedValue(new Error('facts unavailable'))
+    const wrapper = shallowMount(HeartbeatPage, { props: props as never, global })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      nativeCanStart: boolean; nativeCanStop: boolean; nativeStatusCurrent: boolean; nativeError: string; nativeFacts: unknown[];
+      nativeHistoryScope: unknown; nativeHistoryState: string; performNative: (operation: 'start' | 'stop') => Promise<void>
+    }
+    expect(vm.nativeStatusCurrent).toBe(true)
+    expect(vm.nativeCanStart).toBe(true)
+    expect(vm.nativeHistoryScope).toBeUndefined()
+    expect(vm.nativeHistoryState).toBe('loading')
+    expect(wrapper.text()).toContain('停止状态：尚未启动')
+    await vm.performNative('start')
+    rejectHistory(new Error('history approval unavailable'))
+    await flushPromises()
+    expect(vm.nativeHistoryState).toBe('failed')
+    expect(vm.nativeCanStop).toBe(true)
+    await vm.performNative('stop')
+    expect(vm.nativeStatusCurrent).toBe(true)
+    expect(vm.nativeCanStop).toBe(false)
+    expect(vm.nativeFacts).toEqual([])
+    expect(vm.nativeError).toContain('Heartbeat 数据暂时不可用')
+    expect(wrapper.text()).toContain('停止状态：已确认完成')
+    expect(api.heartbeat).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('never inherits an earlier site stop action when the next site status is unavailable', async () => {
+    const scope = { siteId: '41', launchId: 'a'.repeat(32) }
+    const binding = { model: 'netconsole-v2-integer', schema_version: 1, site_id: scope.siteId, launch_id: scope.launchId, run_id: '7' }
+    runtime.config = { integerPersistentReadOnly: scope }
+    setActiveSiteContext({ site_id: scope.siteId, display_name: 'Synthetic A', revision: 'r1' })
+    nativeApi.status.mockResolvedValue({ ...binding, state: 'RUNNING', drained: false, drain_unconfirmed: false })
+    nativeApi.historyScope.mockResolvedValue({})
+    const wrapper = shallowMount(HeartbeatPage, { props: props as never, global })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      nativeCanStop: boolean; nativeCanStart: boolean; nativeStatusCurrent: boolean; nativeHistoryRange: Date[];
+      performNative: (operation: 'stop') => Promise<void>
+    }
+    expect(vm.nativeCanStop).toBe(true)
+    vm.nativeHistoryRange = [new Date('2026-12-22T05:00:00Z'), new Date('2026-12-22T06:00:00Z')]
+    const siteB = { siteId: '42', launchId: 'c'.repeat(32) }
+    runtime.config = { integerPersistentReadOnly: siteB }
+    nativeApi.status.mockRejectedValue(new Error('new site status unavailable'))
+    setActiveSiteContext({ site_id: siteB.siteId, display_name: 'Synthetic B', revision: 'r2' })
+    await flushPromises()
+    expect(vm.nativeStatusCurrent).toBe(false)
+    expect(vm.nativeCanStop).toBe(false)
+    expect(vm.nativeCanStart).toBe(false)
+    expect(vm.nativeHistoryRange).toEqual([])
+    await vm.performNative('stop')
+    expect(nativeApi.stop).not.toHaveBeenCalled()
+    expect(api.heartbeat).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('shows loading without an empty total and offers refresh after the first request fails', async () => {
     let reject!: (reason: Error) => void
     api.heartbeat.mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail }))
