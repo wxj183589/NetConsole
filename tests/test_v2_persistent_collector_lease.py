@@ -2181,6 +2181,17 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             assert not reopened.collector_guard_drained
             lldp_close_confirmed.set()
             lldp_close_uncertain.clear()
+            # Verified native exit alone is insufficient if a retained Raw
+            # witness cannot be independently re-read before guard release.
+            uncertain_raw=leaf/"raw"/original.raw_locator
+            kept_raw=uncertain_raw.read_bytes()
+            uncertain_raw.write_bytes(kept_raw+b"tampered fixture")
+            try:
+                assert prepare_lldp("1"*32)["status"]=="failed"
+                assert not reopened.collector_guard_drained
+                assert client.get("/api/v2/integer/ready",headers=headers).json()["collection_finite_budget"]["parked_native_slots"]==1
+            finally:
+                uncertain_raw.write_bytes(kept_raw)
             assert prepare_lldp("1"*32)["status"]=="prepared"
             with reopened.hold_site() as (leased,_,__):
                 resolved=read_collection_history_task(leased,int(uncertain_task["task_id"]))

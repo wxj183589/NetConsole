@@ -8,6 +8,7 @@ from time import time_ns
 from netconsole.application.rail_transit.v2_persistent_switch_lldp import ApprovedSwitchLldpSlot
 from netconsole.application.rail_transit.v2_integer_trackside_switch import IntegerTracksideSwitchRequest, _read_current_switch_address
 from netconsole.backend.v2_product_switch_lldp_approval import ProductSwitchLldpOwner
+from netconsole.backend.v2_product_finite_collection_readback import read_exact_finite_collection
 from netconsole.backend.v2_product_fit_ap_credentials import PendingSwitchLldpCredential
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
 from netconsole.core.v2_integer_identity import encode_id
@@ -133,13 +134,16 @@ class RuntimeSwitchLldpOwner(ProductSwitchLldpOwner):
                     return False
                 try:
                     item = self._runtime_binding.admission
-                    with self._runtime_admission.hold_site() as (site, _, __):
+                    with self._runtime_admission.hold_site() as (site, root, held):
                         confirm_collection_drain(site, item, confirmed_at_ns=time_ns())
                         task = read_collection_task(site,item.task_id)
                         history = read_collection_history_task(site,item.task_id)
                         if (task is None or history is None or task.state != "FAILED" or history.outcome != "FAILED"
                                 or task.session_id != item.session_id or history.session_id != item.session_id):
                             return False
+                        if self._readback is not None:
+                            read_exact_finite_collection(root,site,held,proof=self._readback,
+                                forbidden_ids=self._runtime_binding.data_ids)
                     scheduler,key = self._parked_scheduler
                     if not scheduler.owns_parked_device(key,self):
                         return False
