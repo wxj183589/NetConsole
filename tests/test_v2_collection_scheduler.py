@@ -153,3 +153,22 @@ def test_scheduler_shutdown_stops_admission_and_waits_for_running_drain():
     finally:
         release.set()
         scheduler.shutdown()
+
+
+def test_scheduler_pending_cancellation_checks_exact_ticket_not_reused_job_id():
+    scheduler = CollectionEngine().create_scheduler(max_queue=2)
+    entered, release = Event(), Event()
+    try:
+        _, blocker = scheduler.submit("block", "device-a", lambda _stop: (entered.set(), release.wait(2)))
+        assert entered.wait(2)
+        _, first = scheduler.submit("reuse", "device-b", lambda _stop: "must not execute")
+        assert scheduler.cancel_pending("reuse", first) and first.cancelled()
+        admission, second = scheduler.submit("reuse", "device-b", lambda _stop: "new job")
+        assert admission == ScheduleAdmission.ACCEPTED
+        assert not scheduler.cancel_pending("reuse", first)
+        assert not scheduler.cancel_pending("block", blocker)
+        release.set()
+        assert second.result(timeout=2) == "new job"
+    finally:
+        release.set()
+        scheduler.shutdown()

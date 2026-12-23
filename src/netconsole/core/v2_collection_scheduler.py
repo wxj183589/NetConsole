@@ -137,6 +137,24 @@ class CollectionScheduler:
             job.future.cancel()
         return True
 
+    def cancel_pending(self, job_id: str, future: Future[object]) -> bool:
+        """Cancel only the exact still-queued ticket, never a later retry.
+
+        A running capture may already own durable Raw; callers must join it
+        instead of converting a queue deadline into a device interruption.
+        """
+        with self._condition:
+            job = self._jobs.get(job_id)
+            if job is None or job.future is not future or job.device_key not in self._queues:
+                return False
+            job.stop.set()
+            self._queues.pop(job.device_key)
+            self._jobs.pop(job_id)
+            self._reserved_bytes -= job.estimated_bytes
+            self._condition.notify_all()
+        future.cancel()
+        return True
+
     def shutdown(self, *, wait: bool = True) -> None:
         """Close admission, cancel pending jobs and request cooperative drain."""
         cancelled = []

@@ -7,6 +7,8 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import NativeFitApOpticalDeferred
 from netconsole.backend.v2_product_fit_ap_optical_approval import ProductFitApOpticalOwner
+from netconsole.backend.v2_persistent_collection_admission import run_catalog_collection
+from netconsole.core.v2_collection_scheduler import CollectionScheduler
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current
 
@@ -24,8 +26,11 @@ def _id(value: str) -> int:
 
 def install_persistent_fit_ap_optical_route(
     app: FastAPI, site, launch_id: str, *, owner: ProductFitApOpticalOwner | None = None,
+    scheduler: CollectionScheduler | None = None,
 ) -> None:
     """Attach to the existing Desktop-session middleware and parent-owned lease."""
+    if owner is not None and type(scheduler) is not CollectionScheduler:
+        raise ValueError("Host collection owner requires the shared Catalog scheduler")
     if owner is not None and (
         type(owner) is not ProductFitApOpticalOwner or owner.request.site_id != site.site_id
         or not owner.matches(owner.live_static_enrollment.catalog, launch_id)
@@ -90,8 +95,13 @@ def install_persistent_fit_ap_optical_route(
             raise HTTPException(403, "operator optical collection approval required", headers=_NO_STORE)
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        dispatch_id = request.headers.get("x-netconsole-optical-request")
         try:
-            return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **owner.run(dispatch_id=request.headers.get("x-netconsole-optical-request"))}
+            return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **run_catalog_collection(
+                    scheduler, operation="FIT_AP_OPTICAL", site_id=site.site_id,
+                    device_id=ap, lease_active=site.active,
+                    run=lambda: owner.run(dispatch_id=dispatch_id),
+                )}
         except NativeFitApOpticalDeferred as deferred:
             capture = deferred.projection.capture
             return {

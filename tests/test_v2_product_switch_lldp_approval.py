@@ -5,7 +5,7 @@ from dataclasses import replace
 from hashlib import sha256
 import socket
 import sqlite3
-from threading import Event, Thread
+from threading import Event, Thread, current_thread
 from types import SimpleNamespace
 
 import paramiko
@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from netconsole.application.rail_transit import v2_persistent_switch_lldp as switch
 from netconsole.application.rail_transit import v2_switch_host_session as host
 from netconsole.backend import v2_product_switch_lldp_approval as product
+from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
 from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
 from netconsole.backend.v2_persistent_switch_lldp import install_persistent_switch_lldp_route
 from netconsole.core.runtime_mode import RuntimeMode
@@ -134,18 +135,59 @@ def protected_switch(native_switch, monkeypatch, tmp_path):  # noqa: F811
             selection, receipt, _LAUNCH, budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1), **kwargs,
         )
 
-    def app(owner):
-        instance = FastAPI()
-        instance.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
-        view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
-        install_persistent_switch_lldp_route(instance, view, _LAUNCH, owner=owner)
-        return instance
+    with open_catalog_collection_scheduler() as scheduler:
+        def app(owner):
+            instance = FastAPI()
+            instance.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+            view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+            install_persistent_switch_lldp_route(instance, view, _LAUNCH, owner=owner, scheduler=scheduler)
+            return instance
 
-    params = dict(site_id=str(site.site_id), requested_launch_id=_LAUNCH,
-                  device_id=str(request.device_id), address_id=str(request.address_id))
-    return SimpleNamespace(site=site, slot=slot, owner=owner, app=app, params=params, proof=proof, raw=raw,
-                           record=record, grant_path=grant_path, payload=payload, pinned=pinned,
-                           selection=selection, receipt=receipt, budget=budget)
+        params = dict(site_id=str(site.site_id), requested_launch_id=_LAUNCH,
+                      device_id=str(request.device_id), address_id=str(request.address_id))
+        yield SimpleNamespace(site=site, slot=slot, owner=owner, app=app, params=params, proof=proof, raw=raw,
+                               record=record, grant_path=grant_path, payload=payload, pinned=pinned,
+                               selection=selection, receipt=receipt, budget=budget, scheduler=scheduler)
+
+
+def test_queue_expiry_does_not_claim_or_collect_approved_switch_after_deadline(protected_switch, monkeypatch):
+    from netconsole.backend import v2_persistent_collection_admission as admission
+
+    f = protected_switch
+    entering, release = Event(), Event()
+    reads = []
+
+    class Session:
+        host = f.slot.approved_address
+
+        def send_command_timing(self, command, **_options):
+            reads.append(command)
+            return (_HEADER + _ROW + _END).decode()
+
+    owner = f.owner(session=Session())
+    state, blocker = f.scheduler.submit(
+        "blocked", "other-device", lambda stop: (entering.set(), release.wait(3)),
+    )
+    assert state == "ACCEPTED" and blocker is not None
+    assert entering.wait(2)
+    monkeypatch.setattr(admission, "_QUEUE_START_SECONDS", .05)
+    try:
+        with TestClient(f.app(owner)) as client:
+            response = client.post(_PATH + "/collect", params=f.params, headers=_HEADERS)
+            assert response.status_code == 503
+            assert "queue start deadline" in response.json()["detail"]
+            assert owner.last_task_id is None and not reads
+            assert not f.proof.exists() and f.raw.read_bytes() == b""
+            assert f.scheduler.pending_count == 0
+            release.set()
+            assert blocker.result(timeout=2) == (None, True)
+            # Exact native owner grant was not consumed by queue expiry.
+            monkeypatch.setattr(admission, "_QUEUE_START_SECONDS", 5)
+            response = client.post(_PATH + "/collect", params=f.params, headers=_HEADERS)
+            assert response.status_code == 200 and response.json()["status"] == "observed"
+            assert len(reads) == 1 and f.raw.read_bytes()
+    finally:
+        release.set()
 
 
 @pytest.mark.parametrize("output,count", [(_HEADER + _ROW + _END, 1), (_HEADER + _END, 0), (_HEADER, None)])
@@ -390,10 +432,12 @@ def test_actual_product_child_switch_loopback_finite_post_get_and_shutdown(switc
     f, exercise = switch_product_child
     port, commands, done = simulated_switch
     asked = []
+    dispatch_threads = []
 
     def credentials(slot):
         assert slot == f.slot and f.proof.is_file()
         asked.append(slot)
+        dispatch_threads.append(current_thread().name)
         return host.HostSwitchSshCredential(slot, port, _USER, _PASSWORD)
 
     def callback(app, kwargs):
@@ -412,6 +456,7 @@ def test_actual_product_child_switch_loopback_finite_post_get_and_shutdown(switc
 
     exercise(callback, credential_provider=credentials)
     assert done.wait(3) and asked == [f.slot]
+    assert dispatch_threads == ["v2-collection-0"]
     assert commands.count(b"display lldp neighbor-information list") == 1
     assert b"NEIGHBOR" in f.raw.read_bytes()
 

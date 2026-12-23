@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from netconsole.application.rail_transit import v2_persistent_fit_ap_optical as optical
 from netconsole.backend import v2_product_fit_ap_optical_approval as product
+from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
 from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
@@ -149,20 +150,21 @@ def protected_optical(native_optics, monkeypatch, tmp_path):  # noqa: F811
             sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
         )
 
-    def app(owner):
-        instance = FastAPI()
-        instance.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
-        view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
-        install_persistent_fit_ap_optical_route(instance, view, _LAUNCH, owner=owner)
-        return instance
+    with open_catalog_collection_scheduler() as scheduler:
+        def app(owner):
+            instance = FastAPI()
+            instance.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+            view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+            install_persistent_fit_ap_optical_route(instance, view, _LAUNCH, owner=owner, scheduler=scheduler)
+            return instance
 
-    params = dict(site_id=str(site.site_id), requested_launch_id=_LAUNCH,
-                  fit_ap_id=str(request.fit_ap_id), address_id=str(request.address_id))
-    return SimpleNamespace(
-        owner=owner, app=app, params=params, record=record, grant_path=grant_path,
-        calls=calls, session=session, raw=raw, proof=proof, selection=selection, receipt=receipt,
-        slot=approved, payload=payload, site=site, budget=budget,
-    )
+        params = dict(site_id=str(site.site_id), requested_launch_id=_LAUNCH,
+                      fit_ap_id=str(request.fit_ap_id), address_id=str(request.address_id))
+        yield SimpleNamespace(
+            owner=owner, app=app, params=params, record=record, grant_path=grant_path,
+            calls=calls, session=session, raw=raw, proof=proof, selection=selection, receipt=receipt,
+            slot=approved, payload=payload, site=site, budget=budget,
+        )
 
 
 def test_real_product_post_scope_raw_publish_live_read_and_one_use(protected_optical):

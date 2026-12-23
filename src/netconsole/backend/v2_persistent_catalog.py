@@ -17,6 +17,7 @@ from netconsole.application.rail_transit.v2_integer_syslog_desktop import (
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
 from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import QuickPingStopped
+from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
 from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
 from netconsole.backend.v2_persistent_ac_resources import install_persistent_ac_resource_route
@@ -311,9 +312,12 @@ def open_v2_persistent_catalog(
         # Do not hold read-only Windows handles on the peer writer's
         # independently pinned Tasks and History objects.
         lease = open_pinned_live_static_catalog_scope(live_static_enrollment, **pin_options)
+    finite_owners = (fit_ap_optical_owner, switch_lldp_owner, switch_port_owner, ac_resource_owner)
     with lease as site, (
         catalog_write_owner.open() if catalog_write_owner is not None else nullcontext()
-    ) as write_session:
+    ) as write_session, (
+        open_catalog_collection_scheduler() if any(owner is not None for owner in finite_owners) else nullcontext()
+    ) as collection_scheduler:
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
         app.add_middleware(DesktopSessionMiddleware, token=session_token)
         quick_ping_lock = Lock()
@@ -489,6 +493,8 @@ def open_v2_persistent_catalog(
                 switch_port_owner.request_shutdown()
             if ac_resource_owner is not None:
                 ac_resource_owner.request_shutdown()
+            if collection_scheduler is not None:
+                collection_scheduler.shutdown(wait=False)
             owner = syslog_application
             if type(owner) is IntegerSyslogDesktopRuntime:
                 owner.request_shutdown()
@@ -500,11 +506,11 @@ def open_v2_persistent_catalog(
             "model": "netconsole-v2-integer", "site_id": encode_id(site.site_id),
             "schema_version": 1, "launch_id": launch_id,
         }
-        install_persistent_fit_ap_optical_route(app, site, launch_id, owner=fit_ap_optical_owner)
+        install_persistent_fit_ap_optical_route(app, site, launch_id, owner=fit_ap_optical_owner, scheduler=collection_scheduler)
         install_persistent_fit_ap_resources_route(app, site, launch_id)
-        install_persistent_ac_resource_route(app, site, launch_id, owner=ac_resource_owner)
-        install_persistent_switch_lldp_route(app, site, launch_id, owner=switch_lldp_owner)
-        install_persistent_switch_ports_route(app, site, launch_id, owner=switch_port_owner)
+        install_persistent_ac_resource_route(app, site, launch_id, owner=ac_resource_owner, scheduler=collection_scheduler)
+        install_persistent_switch_lldp_route(app, site, launch_id, owner=switch_lldp_owner, scheduler=collection_scheduler)
+        install_persistent_switch_ports_route(app, site, launch_id, owner=switch_port_owner, scheduler=collection_scheduler)
         install_persistent_trackside_ap_route(app, site, launch_id)
         install_persistent_syslog_history_route(
             app, enrollment, launch_id, lease_active=site.active, reader=syslog_history_reader,
@@ -1147,6 +1153,9 @@ def open_v2_persistent_catalog(
                 shutdown_error = "switch port owner drain remains unconfirmed"
             elif not ac_resource_closed:
                 shutdown_error = "AC resource owner drain remains unconfirmed"
+            if collection_scheduler is not None and (collection_scheduler.active_count or collection_scheduler.pending_count):
+                shutdown_error = "finite collection scheduler drain remains unconfirmed"
+                return "pending"
             if not ping_closed or not (syslog_closed or syslog_released) or not heartbeat_closed or not optical_closed or not switch_closed or not switch_port_closed or not ac_resource_closed:
                 return "pending"
             shutdown_result = "closed" if syslog_closed else "failed"

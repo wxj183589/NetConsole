@@ -6,6 +6,8 @@ import sqlite3
 from fastapi import FastAPI, HTTPException, Request, Response
 
 from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourceOwner
+from netconsole.backend.v2_persistent_collection_admission import run_catalog_collection
+from netconsole.core.v2_collection_scheduler import CollectionScheduler
 from netconsole.core.v2_integer_identity import encode_id, require_id
 
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -22,7 +24,10 @@ def _id(value: str) -> int:
 
 def install_persistent_ac_resource_route(
     app: FastAPI, site, launch_id: str, *, owner: ProductAcResourceOwner | None = None,
+    scheduler: CollectionScheduler | None = None,
 ) -> None:
+    if owner is not None and type(scheduler) is not CollectionScheduler:
+        raise ValueError("Host collection owner requires the shared Catalog scheduler")
     if owner is not None and (
         type(owner) is not ProductAcResourceOwner or owner.request.site_id != site.site_id
         or not owner.matches(owner.live_static_enrollment.catalog, launch_id)
@@ -52,11 +57,16 @@ def install_persistent_ac_resource_route(
             raise HTTPException(403, "operator AC resource approval required", headers=_NO_STORE)
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        dispatch_id = request.headers.get("x-netconsole-ac-resource-request")
         try:
             return {
                 "site_id": encode_id(site.site_id), "launch_id": launch_id,
                 "ac_id": encode_id(ac), "address_id": encode_id(address),
-                **owner.run(dispatch_id=request.headers.get("x-netconsole-ac-resource-request")),
+                **run_catalog_collection(
+                    scheduler, operation="AC_FIT_AP_RESOURCES", site_id=site.site_id,
+                    device_id=ac, lease_active=site.active,
+                    run=lambda: owner.run(dispatch_id=dispatch_id),
+                ),
             }
         except PermissionError:
             raise HTTPException(403, "operator AC resource approval unavailable", headers=_NO_STORE) from None

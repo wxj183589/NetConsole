@@ -5,6 +5,8 @@ import sqlite3
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
+from netconsole.backend.v2_persistent_collection_admission import run_catalog_collection
+from netconsole.core.v2_collection_scheduler import CollectionScheduler
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.backend.v2_product_switch_ports_approval import ProductSwitchPortOwner
 from netconsole.repositories.v2_persistent_switch_ports import read_switch_port_current
@@ -23,7 +25,10 @@ def _id(value: str) -> int:
 
 def install_persistent_switch_ports_route(
     app: FastAPI, site, launch_id: str, *, owner: ProductSwitchPortOwner | None = None,
+    scheduler: CollectionScheduler | None = None,
 ) -> None:
+    if owner is not None and type(scheduler) is not CollectionScheduler:
+        raise ValueError("Host collection owner requires the shared Catalog scheduler")
     if owner is not None and (
         type(owner) is not ProductSwitchPortOwner or owner.request.site_id != site.site_id
         or not owner.matches(owner.live_static_enrollment.catalog, launch_id)
@@ -79,11 +84,16 @@ def install_persistent_switch_ports_route(
             raise HTTPException(403, "switch port target differs from approved scope", headers=_NO_STORE)
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        dispatch_id = request.headers.get("x-netconsole-switch-port-request")
         try:
             return {
                 "site_id": encode_id(site.site_id), "launch_id": launch_id,
                 "device_id": encode_id(device), "address_id": encode_id(address),
-                **owner.run(dispatch_id=request.headers.get("x-netconsole-switch-port-request")),
+                **run_catalog_collection(
+                    scheduler, operation="SWITCH_PORT_INVENTORY", site_id=site.site_id,
+                    device_id=device, lease_active=site.active,
+                    run=lambda: owner.run(dispatch_id=dispatch_id),
+                ),
             }
         except PermissionError:
             raise HTTPException(403, "operator switch port approval unavailable", headers=_NO_STORE) from None
