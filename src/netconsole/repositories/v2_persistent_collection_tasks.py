@@ -765,3 +765,81 @@ def read_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHi
     """Read one indexed Raw payload without changing the existing caller contract."""
     item, payload, _receipt = read_collection_raw_evidence(site, task_id)
     return item, payload
+
+
+def read_persisted_task_page(site, *, operation=None, state=None, before_session_id=None, limit=50):
+    """Read a bounded page from the existing Tasks owner, not live run state."""
+    from netconsole.repositories.v2_integer_foundation import _verify_formal_quick_ping_schema
+
+    _require_collection_read_domains(site, "tasks", "static")
+    operations = _OPERATIONS | {"QUICK_PING"}
+    states = {"ADMITTED", "DISPATCH_CLAIMED", "PREPARATION_ABANDONED", "RUNNING",
+              "COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED"}
+    if operation is not None and operation not in operations:
+        raise ValueError("unknown task operation")
+    if state is not None and state not in states:
+        raise ValueError("unknown persisted task state")
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("bounded task page required")
+    if before_session_id is not None:
+        _positive(before_session_id, "before_session_id")
+    items = []
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        _verify_collection_schema(db, "tasks")
+        qp = db.execute("SELECT 1 FROM sqlite_schema WHERE name='quick_ping_admissions'").fetchone()
+        if qp:
+            _verify_formal_quick_ping_schema(db, "tasks")
+        # Seek the session primary key; bound work before joins and filters.
+        where = "" if before_session_id is None else "WHERE session_id < ?"
+        args = () if before_session_id is None else (before_session_id,)
+        qp_columns = "q.admission_id,q.device_id,q.address_id,q.role" if qp else "NULL,NULL,NULL,NULL"
+        qp_join = "LEFT JOIN quick_ping_admissions q USING(session_id)" if qp else ""
+        rows = db.execute(
+            "WITH picked AS (SELECT session_id,task_id,source_id,generation_id FROM sessions "
+            + where + " ORDER BY session_id DESC LIMIT ?) "
+            "SELECT p.session_id,p.task_id,p.source_id,p.generation_id,t.state,"
+            "c.task_id,c.operation,c.source_id,c.generation_id,c.device_id,c.address_id,c.role,"
+            "c.admitted_at_ns,c.completed_at_ns,c.outcome,c.fact_count," + qp_columns +
+            " FROM picked p LEFT JOIN tasks t ON t.task_id=p.task_id "
+            "LEFT JOIN collection_admissions c USING(session_id) " + qp_join +
+            " ORDER BY p.session_id DESC", (*args, limit + 1),
+        ).fetchall()
+        for row in rows[:limit]:
+            sid, tid, source, generation, persisted, ct, op, cs, cg, device, address, role, admitted, completed, outcome, facts, qi, qd, qa, qr = row
+            if ct is None and qi is None:
+                continue
+            if persisted not in states or (ct is not None and qi is not None):
+                raise ValueError("invalid persisted task ownership")
+            if qi is not None:
+                op, device, address, role = "QUICK_PING", qd, qa, qr
+                if source is None or generation is None:
+                    raise ValueError("missing Quick Ping source identity")
+            elif tid != ct or (source, generation) != (cs, cg) or op not in _OPERATIONS:
+                raise ValueError("persisted task/session identity mismatch")
+            if (operation is not None and op != operation) or (state is not None and persisted != state):
+                continue
+            items.append(dict(session_id=sid, task_id=tid, operation=op, state=persisted, device_id=device,
+                              address_id=address, role=role, admitted_at_ns=admitted, completed_at_ns=completed,
+                              outcome=outcome, fact_count=facts))
+        # Current labels are descriptive only, not historical snapshots or remapping.
+        targets = tuple(dict.fromkeys((item["device_id"], item["address_id"], item["role"])
+                                      for item in items if item["device_id"] is not None))
+        labels = {}
+        if targets:
+            with closing(site._open("static")) as static:
+                static.execute("BEGIN")
+                labels = {(d, a, r): (name, address) for d, a, r, name, address in static.execute(
+                    "WITH picked(device_id,address_id,role) AS (VALUES "
+                    + ",".join("(?,?,?)" for _ in targets) + ") "
+                    "SELECT p.device_id,p.address_id,p.role,d.name,a.address FROM picked p "
+                    "LEFT JOIN devices d ON d.device_id=p.device_id LEFT JOIN management_addresses a "
+                    "ON a.device_id=p.device_id AND a.address_id=p.address_id AND a.role=p.role",
+                    tuple(value for target in targets for value in target),
+                )}
+        for item in items:
+            name, address = labels.get((item["device_id"], item["address_id"], item["role"]), (None, None))
+            item.update(device_name=name, current_address=address)
+    if not site.active():
+        raise ValueError("persistent Tasks lease ended during query")
+    return items, rows[limit-1][0] if len(rows) > limit else None

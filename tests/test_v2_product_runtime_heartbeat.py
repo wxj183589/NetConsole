@@ -333,6 +333,35 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
         assert all(item["facts"][0]["role"]=="BACKUP" and item["facts"][0]["outcome"]=="REPLY" for item in document["items"])
         assert client.get(export,params=selection|{"from_at":"2026-01-02T04:00:00.000Z","before_at":"2026-01-02T04:00:01.000Z"},headers=headers).status_code==404
         assert client.post("/api/v2/integer/unattended/stop",params=params,headers=headers).status_code==200
+    # A fresh catalog launch has no current-run memory but preserves the real
+    # Tasks rows for both previously executed Heartbeat and Quick Ping owners.
+    restarted = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "b"*32)
+    with catalog.open_v2_persistent_catalog(enrollment, session_token=token, launch_id=restarted.launch_id,
+            runtime_admission=restarted, live_static_enrollment=restarted.live_static_enrollment) as app, TestClient(app) as client:
+        query = {"site_id":str(enrollment.site_id), "requested_launch_id":restarted.launch_id}
+        path = "/api/v2/integer/tasks/history"
+        assert client.get(path,params=query).status_code == 401
+        assert client.get(path,params=query|{"requested_launch_id":launch},headers=headers).status_code == 409
+        assert client.get(path,params=query|{"limit":101},headers=headers).status_code == 409
+        assert client.get("/api/v2/integer/unattended/tasks",params={"site_id":query["site_id"],"launch_id":restarted.launch_id},headers=headers).json()["other_runs"] == []
+        result=client.get(path,params=query|{"limit":1},headers=headers)
+        assert result.status_code==200,result.text
+        rows=[]
+        while True:
+            page=result.json()
+            rows.extend(page["items"])
+            if page["next_cursor"] is None:break
+            result=client.get(path,params=query|{"limit":1,"before_session_id":page["next_cursor"]},headers=headers)
+            assert result.status_code==200,result.text
+        assert len(rows)>=4 and len({r["session_id"] for r in rows})==len(rows),rows
+        hb=[r for r in rows if r["operation"]=="HEARTBEAT"]
+        qp=[r for r in rows if r["operation"]=="QUICK_PING"]
+        assert len(hb)>=2 and len(qp)==2
+        assert len([r for r in hb if r["outcome"]=="OBSERVED" and r["fact_count"]==1])==2
+        assert all(r["current_address"]=="127.0.0.1" for r in hb)
+        assert all(r["state"]=="COMPLETED" and r["fact_count"] is None for r in qp)
+        filtered=client.get(path,params=query|{"operation":"QUICK_PING","state":"COMPLETED"},headers=headers).json()
+        assert set(r["task_id"] for r in filtered["items"])==set(r["task_id"] for r in qp)
     assert_runtime_heartbeat_counts(leaf)
     assert len(list(control.glob("heartbeat-runtime-site-*-run-*-slot-*.proof")))==2
     assert len(list((leaf/"raw"/"heartbeat").glob("run-*/1.raw")))==2

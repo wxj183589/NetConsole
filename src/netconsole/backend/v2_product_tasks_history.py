@@ -1,0 +1,47 @@
+"""Read-only persisted task history for the normal enrolled product."""
+from sqlite3 import DatabaseError
+
+from fastapi import FastAPI, HTTPException, Request, Response
+
+from netconsole.core.v2_integer_identity import encode_id
+from netconsole.repositories.v2_persistent_collection_tasks import read_persisted_task_page
+
+_NO_STORE = {"Cache-Control": "no-store"}
+
+
+def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime):
+    if runtime is None:
+        return
+
+    @app.get("/api/v2/integer/tasks/history")
+    def task_history(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                     operation: str | None = None, state: str | None = None,
+                     before_session_id: str | None = None, limit: int = 50):
+        response.headers.update(_NO_STORE)
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if (site_id, requested_launch_id) != (str(site.site_id), launch_id) or not site.active():
+            raise HTTPException(409, "selected site/runtime changed", headers=_NO_STORE)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        if len(keys) != len(set(keys)) or set(keys) - {
+            "site_id", "requested_launch_id", "operation", "state", "before_session_id", "limit",
+        }:
+            raise HTTPException(400, "invalid task history query", headers=_NO_STORE)
+        try:
+            cursor = None if before_session_id is None else int(before_session_id)
+            if cursor is not None and str(cursor) != before_session_id:
+                raise ValueError("noncanonical cursor")
+            with runtime.hold_site() as (owned, _, __):
+                rows, next_cursor = read_persisted_task_page(
+                    owned, operation=operation, state=state, before_session_id=cursor, limit=limit,
+                )
+        except (OSError, ValueError, TypeError, RuntimeError, DatabaseError):
+            raise HTTPException(409, "persisted Tasks unavailable or invalid scope", headers=_NO_STORE) from None
+        if not site.active():
+            raise HTTPException(409, "selected site/runtime changed", headers=_NO_STORE)
+        for row in rows:
+            for name in ("task_id", "session_id", "device_id", "address_id", "admitted_at_ns", "completed_at_ns"):
+                if row[name] is not None:
+                    row[name] = encode_id(row[name])
+        return {"site_id": site_id, "launch_id": launch_id, "items": rows,
+                "next_cursor": None if next_cursor is None else encode_id(next_cursor)}
