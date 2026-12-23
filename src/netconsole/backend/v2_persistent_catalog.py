@@ -957,6 +957,7 @@ def open_v2_persistent_catalog(
                 "device_retire_enabled": ordinary_static_write,
                 "device_batch_organization_enabled": ordinary_static_write,
                 "device_batch_retire_enabled": ordinary_static_write,
+                "device_batch_create_enabled": ordinary_static_write,
                 "device_backup_add_enabled": ordinary_static_write,
                 "device_primary_add_enabled": ordinary_static_write,
                 "organization_rename_enabled": ordinary_static_write,
@@ -1733,6 +1734,32 @@ def open_v2_persistent_catalog(
             except ValueError as exc:
                 raise HTTPException(400,str(exc),headers=_NO_STORE) from None
             return {**binding,**receipt}
+
+        @app.post("/api/v2/integer/catalog/devices/batch-create/preview")
+        @app.post("/api/v2/integer/catalog/devices/batch-create")
+        def device_batch_create(request:Request,response:Response,site_id:str,requested_launch_id:str,payload:object=Body(...)):
+            writer=write_scope(site_id,response,metadata=True)
+            if writer is not runtime_metadata:
+                raise HTTPException(403,"ordinary native device import unavailable",headers=_NO_STORE)
+            if requested_launch_id!=launch_id or sorted(key for key,_ in request.query_params.multi_items())!=["requested_launch_id","site_id"]:
+                raise HTTPException(409,"device import scope changed",headers=_NO_STORE)
+            from netconsole.repositories.v2_persistent_device_import import (parse_import_scope,preview_device_import,create_device_import,
+                readback_device_import,DeviceImportRejected,BatchScopeChanged)
+            preview=request.url.path.endswith("/preview")
+            try:
+                text,destination,digest=parse_import_scope(payload,commit=not preview)
+                if preview:
+                    with runtime_metadata.hold_site() as (current,_,__):result=preview_device_import(current,text,destination)
+                else:
+                    rows=mutate(writer,lambda current:create_device_import(current,text,destination,digest))
+                    with runtime_metadata.hold_site() as (current,_,__):result={"rows":readback_device_import(current,destination,rows)}
+            except DeviceImportRejected as exc:
+                raise HTTPException(409,detail={"code":"DEVICE_IMPORT_REJECTED","message":"设备导入未写入，请重新预览","details":{"errors":exc.errors}},headers=_NO_STORE) from None
+            except BatchScopeChanged as exc:
+                raise HTTPException(409,str(exc),headers=_NO_STORE) from None
+            except ValueError as exc:
+                raise HTTPException(400,str(exc),headers=_NO_STORE) from None
+            return {**binding,**result}
 
         @app.put("/api/v2/integer/catalog/devices/{device_id}")
         def update_device(response: Response, site_id: str, device_id: str, payload: object = Body(...)) -> dict:

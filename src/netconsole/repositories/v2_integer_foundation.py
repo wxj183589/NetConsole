@@ -781,6 +781,20 @@ def _management_address(value: str | None) -> str | None:
         raise ValueError("expected a concrete IP address") from exc
 
 
+def _validate_managed_device_target(connection,name,kind,org_id,primary_address,backup_address):
+    if primary_address is None:
+        raise ValueError("ordinary device creation requires a primary management address")
+    for address in (primary_address,backup_address):
+        if address is not None:
+            ip=ip_address(address)
+            if ip.is_unspecified or ip.is_multicast or address=="255.255.255.255":
+                raise ValueError("ordinary device creation requires usable management addresses")
+    if connection.execute("""SELECT 1 FROM devices d JOIN management_addresses a USING(device_id)
+        WHERE d.name=? AND d.kind=? AND d.org_id IS ? AND a.role='PRIMARY' AND a.address=? LIMIT 1""",
+        (name,kind,org_id,primary_address)).fetchone():
+        raise ValueError("ordinary device identity already exists; reconcile before new allocation")
+
+
 @dataclass(frozen=True, slots=True)
 class IntegerSite:
     root: Path
@@ -1270,19 +1284,7 @@ class IntegerSite:
                 primary_address = _management_address(None if primary_address is _UNCHANGED_ADDRESS else primary_address)
                 backup_address = _management_address(None if backup_address is _UNCHANGED_ADDRESS else backup_address)
                 if _ordinary_create:
-                    if primary_address is None:
-                        raise ValueError("ordinary device creation requires a primary management address")
-                    for address in (primary_address, backup_address):
-                        if address is not None:
-                            ip = ip_address(address)
-                            if ip.is_unspecified or ip.is_multicast or address == "255.255.255.255":
-                                raise ValueError("ordinary device creation requires usable management addresses")
-                    if connection.execute(
-                        """SELECT 1 FROM devices d JOIN management_addresses a USING(device_id)
-                           WHERE d.name=? AND d.kind=? AND d.org_id IS ? AND a.role='PRIMARY'
-                             AND a.address=? LIMIT 1""", (name, kind, org_id, primary_address),
-                    ).fetchone() is not None:
-                        raise ValueError("ordinary device identity already exists; reconcile before new allocation")
+                    _validate_managed_device_target(connection,name,kind,org_id,primary_address,backup_address)
                 device_id = require_id(connection.execute(
                     "INSERT INTO devices(name,kind,org_id) VALUES (?, ?, ?)",
                     (name, kind, org_id),
