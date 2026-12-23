@@ -32,7 +32,7 @@ it.each([{...page,group_total:3},{...page,groups:[{...page.groups[0],role:'PRIMA
 it('checks deterministic next IP page against the still-selected plan and fixed anchor',async()=>{
  const plan:IntegerUnattendedLiveTarget[]=Array.from({length:5},(_,i)=>({device_id:i+1,address_id:i+10,address:'192.0.2.'+(i+10),role:'PRIMARY',kind:'QUICK_PING'}))
  const result={...page,group_page:2,group_total:5,groups:[{...plan[4],sources:[{kind:'QUICK_PING',status:'READY',observed:0,lost:0,event_total:0,events:[]}]}]}
- const fetchMock=vi.fn(async()=>response(result));vi.stubGlobal('fetch',fetchMock)
+ const fetchMock=vi.fn(async(_input:RequestInfo|URL)=>response(result));vi.stubGlobal('fetch',fetchMock)
  expect((await readLiveLossGroups(scope,plan,60,2,end,new AbortController().signal)).groups).toHaveLength(1)
  const url=new URL(String(fetchMock.mock.calls[0]?.[0]),'http://localhost')
  expect(url.searchParams.get('group_page')).toBe('2')
