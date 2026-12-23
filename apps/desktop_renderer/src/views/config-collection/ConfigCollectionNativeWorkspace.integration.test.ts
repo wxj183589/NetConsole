@@ -2,16 +2,17 @@
 import { mount,flushPromises } from '@vue/test-utils'
 import { afterEach,expect,it,vi } from 'vitest'
 import { setActiveSiteContext,clearSiteContext,setSiteContextMode } from '../../stores/siteContext'
-const m=vi.hoisted(()=>({site:'8',launch:'a'.repeat(32),api:vi.fn(),request:vi.fn(),batch:vi.fn(),exportFile:vi.fn()}))
+const m=vi.hoisted(()=>({site:'8',launch:'a'.repeat(32),api:vi.fn(),request:vi.fn(),batch:vi.fn(),exportFile:vi.fn(),listeners:new Set<(status:{state:string})=>void>()}))
 vi.mock('../../platform/runtime',()=>({
   getRuntimeConfig:()=>({hostType:'electron',integerPersistentReadOnly:{siteId:m.site,launchId:m.launch},v2RuntimeCollectionOperations:['config-snapshot'],v2ConfigBatch:true}),
+  onPlatformRuntimeStatusChanged:(listener:(status:{state:string})=>void)=>{m.listeners.add(listener);return ()=>m.listeners.delete(listener)},
   getPlatformAdapter:()=>({requestV2NativeCollection:m.request,startV2ConfigBatch:m.batch,exportV2ConfigSnapshot:m.exportFile}),
 }))
 vi.mock('../../api/client',()=>({apiRequest:m.api}))
 vi.mock('./ConfigCollectionView.vue',()=>({default:{template:'<div data-testid="legacy-config">legacy</div>'}}))
 vi.mock('../../components/config-diff/ConfigDiffViewer.vue',()=>({default:{props:['model'],template:'<div data-testid="config-diff">{{model.original.content}} → {{model.modified.content}}</div>'}}))
 import ConfigCollectionEntry from './ConfigCollectionEntry.vue'
-afterEach(()=>{setSiteContextMode('legacy');clearSiteContext();vi.clearAllMocks()})
+afterEach(()=>{setSiteContextMode('legacy');clearSiteContext();m.listeners.clear();vi.clearAllMocks()})
 
 it('selects a registered device backup address, runs ordinary native collection and opens persisted snapshot comparison',async()=>{
   setSiteContextMode('legacy');setActiveSiteContext({site_id:m.site,display_name:'测试局点',revision:m.launch})
@@ -111,5 +112,16 @@ it('selects a registered device backup address, runs ordinary native collection 
     expect(batchStopped).toBe(true)
     expect(wrapper.get('[data-testid="config-batch"]').text()).toContain('已取消')
 
+    m.launch='b'.repeat(32)
+    scope.launch_id=m.launch
+    for(const listener of m.listeners)listener({state:'ready'})
+    await flushPromises()
+    expect(wrapper.text()).toContain('当前局点尚未启用原生配置采集')
+    expect(wrapper.find('[data-testid="config-address"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('sysname B')
+    expect(wrapper.find('[data-testid="config-diff"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="left-snapshot-choice"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="right-snapshot-choice"]').exists()).toBe(false)
+    expect(m.api.mock.calls.some(([path])=>String(path).includes('/catalog/devices?'))).toBe(true)
   }finally{wrapper.unmount()}
 })
