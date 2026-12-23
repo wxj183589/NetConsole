@@ -169,6 +169,14 @@ def runtime_syslog_test_receive_bounds(directory):
         return db.execute("SELECT MIN(received_ns),MAX(received_ns) FROM syslog_facts").fetchone()
 
 
+def runtime_syslog_finalization_rows(directory):
+    """Independent fixture cold read; no production SQL callers."""
+    with closing(sqlite3.connect(directory / "history.sqlite3")) as db:
+        facts = db.execute("SELECT * FROM syslog_facts ORDER BY sequence").fetchall()
+        tasks = db.execute("SELECT outcome,raw_locator FROM collection_history_index WHERE operation='SYSLOG' ORDER BY task_id").fetchall()
+    return facts,tasks
+
+
 def corrupt_runtime_syslog_test_raw_binding(directory):
     """Only isolated fault-injection fixture: break earliest segment's Tasks identity."""
     with closing(sqlite3.connect(directory / "tasks.sqlite3")) as db, db:

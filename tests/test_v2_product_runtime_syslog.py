@@ -17,6 +17,7 @@ from test_v2_product_runtime_heartbeat import runtime_site_fixture, enrolled  # 
 from test_v2_product_heartbeat_approval import _wait
 from test_v2_persistent_syslog_raw_run import (
     assert_runtime_syslog_counts, runtime_syslog_test_receive_bounds, corrupt_runtime_syslog_test_raw_binding,
+    runtime_syslog_finalization_rows,
 )
 
 
@@ -834,8 +835,6 @@ def test_runtime_syslog_failed_group_restart_keeps_uncertain_raw_and_reserves_ne
 
 @pytest.mark.parametrize("case",["complete","partial","damage"])
 def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeypatch,tmp_path,enrolled,case):
-    from contextlib import closing
-    import sqlite3
     from netconsole.backend import v2_product_runtime_syslog_history as replay
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
@@ -881,9 +880,7 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
     old_run,=(leaf/"raw"/"syslog").glob("run-*")
     assert (old_run/"run.closed").exists()
     assert len(list(control.glob("syslog-runtime-*-closed.proof")))==1
-    with closing(sqlite3.connect(leaf/"history.sqlite3")) as db:
-        old_rows=db.execute("SELECT * FROM syslog_facts ORDER BY sequence").fetchall()
-        before=db.execute("SELECT outcome,raw_locator FROM collection_history_index WHERE operation='SYSLOG' ORDER BY task_id").fetchall()
+    old_rows,before=runtime_syslog_finalization_rows(leaf)
     assert len(old_rows)==1 and all(row[0]=="RAW_ONLY" for row in before)
     if case=="damage":
         receipt=old_run/"1.receipt"
@@ -904,9 +901,8 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
         expected_recovery={"complete":"RECOVERED","partial":"PARTIAL","damage":"UNCONFIRMED"}[case]
         assert started.json()["finalization_recovery"]["state"]==expected_recovery
         assert started.json()["finalization_recovery"]["promoted_segments"]==(0 if case=="damage" else 1)
-        with closing(sqlite3.connect(leaf/"history.sqlite3")) as db:
-            assert db.execute("SELECT * FROM syslog_facts ORDER BY sequence").fetchall()==old_rows
-            after=db.execute("SELECT outcome,raw_locator FROM collection_history_index WHERE operation='SYSLOG' ORDER BY task_id").fetchall()
+        recovered_rows,after=runtime_syslog_finalization_rows(leaf)
+        assert recovered_rows==old_rows
         assert after==([("OBSERVED",before[0][1]),*before[1:]] if case!="damage" else before)
         assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code==200
     assert {path.name:path.read_bytes() for path in old_run.iterdir()}==original
