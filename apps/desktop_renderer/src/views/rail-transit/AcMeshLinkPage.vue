@@ -102,6 +102,7 @@ onBeforeUnmount(() => { generation++; request?.abort(); apRequest?.abort() })
   <el-alert v-if="!native.target.value && !native.loading.value" :title="native.runtimeMode.value ? '请选择 AC 与独立管理地址' : '当前局点没有独立批准的 AC Mesh-Link 目标'" type="info" :closable="false" />
   <el-alert v-if="native.error.value" :title="native.error.value" type="error" :closable="false" />
   <el-alert v-if="native.feedback.value" :title="native.feedback.value" type="info" :closable="false" />
+  <div v-if="native.evidence.value" class="data-bar" data-testid="native-ac-mesh-evidence">Task {{ native.evidence.value.task_id || '—' }} · Session {{ native.evidence.value.session_id || '—' }} · Facts {{ native.evidence.value.fact_count ?? '—' }} · Raw receipt SHA-256 {{ native.evidence.value.raw_receipt_sha256 || '—' }}</div>
   <div class="data-bar">实际 AC 命令观测 · {{ native.observations.value?.length ?? '—' }} 条 · 不推断车站、车辆、当前在线状态或未观测链路</div>
   <el-empty v-if="!native.observations.value?.length" description="暂无已确认 AC 观测" />
   <NcDataTable v-else table-id="ground-ac-v2-observations" route-key="ground-ac" :data="native.observations.value.map(row => ({ ...row, received_time: wmeshReceivedUtc(row.received_ns) }))"
