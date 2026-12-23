@@ -1538,10 +1538,10 @@ def serve_from_parent(
                                     if mode=="preview-copy-recovery":
                                         if not all(type(command[k]) is str and 1<=len(command[k])<=2048 and "\0" not in command[k] for k in expected):
                                             raise ValueError("invalid recovery selected paths")
-                                        selection=preview_copy_recovery(runtime_admission,operator,command["directory"],command["manifest_path"],command["destination_parent"])
-                                        recovery_preview=(req,selection)
-                                        fields={"preview":{"site_id":str(selection.site_id),"target":str(selection.target),
-                                            "manifest_sha256":selection.manifest_sha256}}
+                                        recovery_selection=preview_copy_recovery(runtime_admission,operator,command["directory"],command["manifest_path"],command["destination_parent"])
+                                        recovery_preview=(req,recovery_selection)
+                                        fields={"preview":{"site_id":str(recovery_selection.site_id),"target":str(recovery_selection.target),
+                                            "manifest_sha256":recovery_selection.manifest_sha256}}
                                         status="prepared"
                                     elif previous is not None and previous[0]==command["preview_id"]:
                                         status="unconfirmed"
