@@ -5,10 +5,21 @@ import { getPlatformAdapter } from '../platform/runtime'
 
 export type { V2SwitchBatchItemResult, V2SwitchBatchOperation, V2SwitchBatchTarget, V2SwitchBatchRequest, V2SwitchBatchResult } from '../../../desktop_electron/src/shared/bridge'
 
-function assertSwitchBatchResult(value: V2SwitchBatchResult): V2SwitchBatchResult {
+function assertSwitchBatchResult(value: V2SwitchBatchResult, request: V2SwitchBatchRequest): V2SwitchBatchResult {
+  const targets = new Map(request.targets.map(target => [`${target.device_id}:${target.address_id}`, target]))
+  const seen = new Set<string>()
   if (!value || !['completed', 'partial', 'failed', 'unconfirmed'].includes(value.status)
     || !Array.isArray(value.items)
     || value.items.some(item => !item || typeof item !== 'object'
+      || !targets.has(`${item.device_id}:${item.address_id}`)
+      || item.role !== targets.get(`${item.device_id}:${item.address_id}`)?.role
+      || item.address !== targets.get(`${item.device_id}:${item.address_id}`)?.address
+      || (() => {
+        const key = `${item.device_id}:${item.address_id}`
+        const duplicate = seen.has(key)
+        seen.add(key)
+        return duplicate
+      })()
       || (item.task_id !== undefined && !(typeof item.task_id === 'string' || Number.isSafeInteger(item.task_id)))
       || (item.session_id !== undefined && !(typeof item.session_id === 'string' || Number.isSafeInteger(item.session_id)))
       || (item.fact_count !== undefined && item.fact_count !== null
@@ -30,5 +41,5 @@ export async function startSwitchBatch(request: V2SwitchBatchRequest): Promise<V
   if (!request.targets.length) throw new Error('至少选择一台交换机')
   const adapter = getPlatformAdapter()
   if (!adapter.startV2SwitchBatch) throw new Error('当前桌面未提供正式交换机批量采集入口')
-  return assertSwitchBatchResult(await adapter.startV2SwitchBatch(request))
+  return assertSwitchBatchResult(await adapter.startV2SwitchBatch(request), request)
 }
