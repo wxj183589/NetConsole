@@ -1461,6 +1461,31 @@ class _ImportCheckpoint:
                 staging.unlink(missing_ok=True)
 
 
+def _clear_final_import_checkpoint(ledger_path: Path, ledger, manifest, package_id):
+    """Remove only the exact marker left after this package was committed."""
+    marker = ledger_path.with_name("import-pending.json")
+    if not marker.exists() and not marker.is_symlink():
+        return
+    if marker.is_symlink() or marker.stat().st_size > MAX_TRANSFER_BYTES:
+        raise ValueError("machine transfer pending import checkpoint is invalid")
+    observed = marker.read_bytes()
+    try:
+        previous = json.loads(observed)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ValueError("machine transfer pending import checkpoint is invalid") from None
+    scope = {
+        "site_id": manifest["site_id"], "source_id": manifest["source_id"],
+        "generation_id": manifest["generation_id"], "revision": manifest["revision"], "package_id": package_id,
+    }
+    committed = any(
+        type(entry) is dict and all(entry.get(key) == value for key, value in scope.items())
+        for entry in ledger
+    )
+    if type(previous) is not dict or observed != _canonical(previous) or any(previous.get(key) != value for key, value in scope.items()) or not committed:
+        raise ValueError("machine transfer previous import is unconfirmed; reconcile before retry")
+    marker.unlink()
+
+
 @contextmanager
 def _hold_import_checkpoint(ledger_path: Path, ledger, manifest, package_id):
     """Resume only exact, durable package boundaries under the held write owner."""
@@ -2569,6 +2594,7 @@ def import_machine_return(
     if same:
         if len(same)!=1:
             raise ValueError("completed machine transfer ledger contains duplicate package identity")
+        _clear_final_import_checkpoint(ledger_path, ledger, manifest, package_id)
         return _reconcile_completed_package(site,package_id,manifest,resources,facts,raw,same[0],source_id=source_id,generation_id=generation_id)
     prior = [item for item in ledger if item["source_id"] == source_id and item["generation_id"] == generation_id]
     latest = max((item["revision"] for item in prior), default=0)
