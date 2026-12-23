@@ -209,27 +209,50 @@ def admit_collection_task(
     values = _validate_scope(site, operation, session_id, source_id, generation_id, device_id, address_id, role)
     stamp = _positive(time_ns() if admitted_at_ns is None else admitted_at_ns, "admitted_at_ns")
     with _tasks_transaction(site) as db:
-        if values[1] is not None and db.execute("SELECT 1 FROM sessions WHERE session_id=?", (values[1],)).fetchone() is not None:
-            raise ValueError("collection session_id is already bound")
-        task_id = _positive(db.execute("INSERT INTO tasks(state) VALUES ('ADMITTED')").lastrowid, "task_id")
-        if values[1] is None:
-            session_id = _positive(db.execute(
-                "INSERT INTO sessions(task_id,source_id,generation_id) VALUES (?,?,?)",
-                (task_id, values[2], values[3]),
-            ).lastrowid, "session_id")
-        else:
-            session_id = values[1]
-            db.execute(
-                "INSERT INTO sessions(session_id,task_id,source_id,generation_id) VALUES (?,?,?,?)",
-                (session_id, task_id, values[2], values[3]),
-            )
+        return _insert_collection_admission(db, values, operation, role, stamp)
+
+
+def _insert_collection_admission(db, values, operation, role, stamp) -> CollectionAdmission:
+    if values[1] is not None and db.execute("SELECT 1 FROM sessions WHERE session_id=?", (values[1],)).fetchone() is not None:
+        raise ValueError("collection session_id is already bound")
+    task_id = _positive(db.execute("INSERT INTO tasks(state) VALUES ('ADMITTED')").lastrowid, "task_id")
+    if values[1] is None:
+        session_id = _positive(db.execute(
+            "INSERT INTO sessions(task_id,source_id,generation_id) VALUES (?,?,?)",
+            (task_id, values[2], values[3]),
+        ).lastrowid, "session_id")
+    else:
+        session_id = values[1]
         db.execute(
-            """INSERT INTO collection_admissions(
-                task_id,session_id,operation,source_id,generation_id,device_id,address_id,role,admitted_at_ns
-            ) VALUES (?,?,?,?,?,?,?,?,?)""",
-            (task_id, session_id, operation, values[2], values[3], values[4], values[5], role, stamp),
+            "INSERT INTO sessions(session_id,task_id,source_id,generation_id) VALUES (?,?,?,?)",
+            (session_id, task_id, values[2], values[3]),
         )
+    db.execute(
+        """INSERT INTO collection_admissions(
+            task_id,session_id,operation,source_id,generation_id,device_id,address_id,role,admitted_at_ns
+        ) VALUES (?,?,?,?,?,?,?,?,?)""",
+        (task_id, session_id, operation, values[2], values[3], values[4], values[5], role, stamp),
+    )
     return CollectionAdmission(values[0], task_id, session_id, operation, values[2], values[3], values[4], values[5], role)
+
+
+def admit_running_native_syslog_segment(site: _ReadOnlySite) -> CollectionAdmission:
+    """Atomically admit, claim and start this synchronous native Raw writer.
+
+    The caller already owns the admitted site/run and serialized segment.
+    The same FULL Tasks transaction commits all lifecycle evidence before
+    returning; no Raw file can be allocated using a partly admitted task.
+    Scheduler-owned and other finite tasks still use the ordinary three-step
+    public lifecycle.
+    """
+    operation = "SYSLOG"
+    values = _validate_scope(site, operation, None, None, None, None, None, None)
+    stamp = _positive(time_ns(), "admitted_at_ns")
+    with _tasks_transaction(site) as db:
+        admission = _insert_collection_admission(db, values, operation, None, stamp)
+        _transition_collection_task_in_transaction(db, admission, "ADMITTED", "DISPATCH_CLAIMED")
+        _transition_collection_task_in_transaction(db, admission, "DISPATCH_CLAIMED", "RUNNING")
+        return admission
 
 
 def bind_existing_collection_task(
@@ -302,15 +325,18 @@ def transition_collection_task(site: _ReadOnlySite, admission: CollectionAdmissi
     }:
         raise ValueError("invalid collection task transition")
     with _tasks_transaction(site) as db:
-        _require_committed_admission(db, admission)
-        if db.execute("UPDATE tasks SET state=? WHERE task_id=? AND state=?", (state, admission.task_id, expected)).rowcount != 1:
-            raise ValueError("collection task state changed")
-        if state == "RUNNING":
-            db.execute(
-                "UPDATE collection_admissions SET started_at_ns=? WHERE task_id=? AND started_at_ns IS NULL",
-                (time_ns(), admission.task_id),
-            )
+        _transition_collection_task_in_transaction(db, admission, expected, state)
 
+
+def _transition_collection_task_in_transaction(db, admission, expected, state) -> None:
+    _require_committed_admission(db, admission)
+    if db.execute("UPDATE tasks SET state=? WHERE task_id=? AND state=?", (state, admission.task_id, expected)).rowcount != 1:
+        raise ValueError("collection task state changed")
+    if state == "RUNNING":
+        db.execute(
+            "UPDATE collection_admissions SET started_at_ns=? WHERE task_id=? AND started_at_ns IS NULL",
+            (time_ns(), admission.task_id),
+        )
 
 def finish_collection_task(
     site: _ReadOnlySite, admission: CollectionAdmission, *, outcome: str, fact_count: int | None = None,

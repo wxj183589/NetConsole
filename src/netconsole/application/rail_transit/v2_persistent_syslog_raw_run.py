@@ -26,7 +26,7 @@ from netconsole.services.ground_unattended.integer_syslog_ingress import (
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, admit_collection_task, finish_collection_task, transition_collection_task,
+    CollectionAdmission, admit_running_native_syslog_segment, finish_collection_task,
 )
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
@@ -160,13 +160,7 @@ class _PersistentSyslogRawRun:
             )
             admission = None
             if self._collection_enabled:
-                with self._collection_site.transaction_guard():
-                    admission = admit_collection_task(
-                        self._collection_site, operation="SYSLOG", session_id=None,
-                        source_id=None, generation_id=None, device_id=None, address_id=None, role=None,
-                    )
-                    transition_collection_task(self._collection_site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
-                    transition_collection_task(self._collection_site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+                admission = admit_running_native_syslog_segment(self._collection_site)
                 self._collection_tasks[admission.task_id] = {
                     "task_id": admission.task_id, "session_id": admission.session_id,
                     "operation": admission.operation, "state": "RUNNING", "outcome": None,

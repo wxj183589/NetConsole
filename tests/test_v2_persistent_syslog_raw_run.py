@@ -894,3 +894,44 @@ def test_slow_native_disk_stop_retry_distinguishes_timed_wait_from_actual_receip
     finally:
         release.set()
         runtime.stop(timeout=3)
+
+
+def test_native_segment_atomic_task_admission_rolls_back_before_raw_allocation(monkeypatch,tmp_path):
+    from netconsole.repositories import v2_persistent_collection_tasks as tasks_repo
+
+    approval,api,run,leased=_fixture(monkeypatch,tmp_path,with_history=True)
+    transition=tasks_repo._transition_collection_task_in_transaction
+    create=rolling._create_file
+    task_db=run.parents[2]/"tasks.sqlite3"
+    def fail_transition(db,admission,expected,state):
+        if state=="RUNNING":
+            raise OSError("injected native admission interrupted before commit")
+        return transition(db,admission,expected,state)
+    with rolling.open_persistent_syslog_raw_run(approval) as writer:
+        writer.admit(site_id=12,run_id=21)
+        with monkeypatch.context() as patch:
+            patch.setattr(tasks_repo,"_transition_collection_task_in_transaction",fail_transition)
+            with pytest.raises(OSError,match="interrupted before commit"):
+                writer.persist(_env(1,b"no durable admission"))
+        assert not list(run.glob("*.raw")) and not list(run.glob("*.receipt"))
+        assert not writer.collection_tasks()
+        with closing(sqlite3.connect(task_db)) as db:
+            for name in ("tasks","sessions","collection_admissions"):
+                assert db.execute(f"SELECT count(*) FROM {name}").fetchone()==(0,)
+        def create_after_commit(root,path,stack,forbidden):
+            if path.name=="1.raw":
+                # Independent cold SQLite read: the real Task/session and
+                # final RUNNING state must be committed before the first
+                # native Raw slot is created.
+                with closing(sqlite3.connect(task_db)) as db:
+                    row=db.execute("SELECT t.state,a.operation,a.admitted_at_ns,a.started_at_ns,s.task_id,a.task_id "
+                        "FROM collection_admissions a JOIN tasks t USING(task_id) JOIN sessions s USING(session_id)").fetchone()
+                assert row[:2]==("RUNNING","SYSLOG") and 0<row[2]<=row[3] and row[4]==row[5]
+            return create(root,path,stack,forbidden)
+        monkeypatch.setattr(rolling,"_create_file",create_after_commit)
+        receipt=writer.persist(_env(1,b"exact committed task"))
+        assert receipt.sequence==1
+        assert writer.close().records==1
+    assert not leased and (run/"run.closed").exists()
+    with closing(sqlite3.connect(run.parents[2]/"history.sqlite3")) as db:
+        assert db.execute("SELECT outcome,fact_count FROM collection_history_index").fetchone()==("RAW_ONLY",1)
