@@ -63,6 +63,7 @@ const platformMocks = vi.hoisted(() => ({
   hostType: 'browser' as 'browser' | 'electron',
   runtimeBinding: undefined as { siteId: string; launchId: string } | undefined,
   v2NativeCollectionScopes: [] as { operation: 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources'; deviceId: string; addressId: string }[],
+  v2RuntimeCollectionOperations: [] as Array<'fit-ap'>,
   requestV2NativeCollection: vi.fn(),
 }))
 const confirmMocks = vi.hoisted(() => ({
@@ -102,6 +103,7 @@ vi.mock('../../platform/runtime', () => ({
     hostType: platformMocks.hostType,
     integerPersistentReadOnly: platformMocks.runtimeBinding,
     v2NativeCollectionScopes: platformMocks.v2NativeCollectionScopes,
+    v2RuntimeCollectionOperations: platformMocks.v2RuntimeCollectionOperations,
   }),
   onPlatformRuntimeStatusChanged: () => () => undefined,
   getPlatformAdapter: () => ({
@@ -615,6 +617,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     platformMocks.hostType = 'browser'
     platformMocks.runtimeBinding = undefined
     platformMocks.v2NativeCollectionScopes = []
+    platformMocks.v2RuntimeCollectionOperations = []
     platformMocks.requestV2NativeCollection.mockReset()
     nativeApi.getTracksideApBusinessPage.mockReset()
     nativeApi.getTracksideApInventorySummary.mockReset()
@@ -854,6 +857,62 @@ describe('TracksideApBusinessView mounted behavior', () => {
     markSiteContextSwitching()
     await flushPromises()
     expect(wrapper.find('[aria-label="待采集 AP"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('uses ordinary runtime selected AP collection sequentially, reads back exact Current and stops after Raw-only', async () => {
+    const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+    const base: NativeRow = {
+      fit_ap_id: '9007199254740995', ac_id: 3, planning_state: 'not_recorded', association_state: 'unavailable',
+      ap_optical_state: 'unavailable', lldp_observed_at_ns: null, ap_optical_observed_at_ns: null,
+      site: 'TEST station A', device_name: null, switch_vendor: null, interface_name: null, link_status: null,
+      ap_mac: null, ap_name: 'First AP', switch_rx_power: null, switch_optical_status: null,
+      ap_rx_power: null, ap_optical_status: null, updated_at: null,
+    }
+    const rows = [base, { ...base, fit_ap_id: '9007199254740997', ap_name: 'Second AP' },
+      { ...base, fit_ap_id: '9007199254740998', ap_name: 'Third AP' }]
+    const addresses = new Map(rows.map((row, index) => [String(row.fit_ap_id), { address_id: String(41 + index), role: 'PRIMARY', address: `192.0.2.${11 + index}` }]))
+    nativeApi.getTracksideApBusinessPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
+      items: rows, next_cursor: null, facts_status: 'unavailable', verified_zero_switch_observations: null })
+    nativeApi.getIntegerCatalogDevice.mockImplementation(async (_site: string, id: string) => ({
+      site_id: scope.siteId, launch_id: scope.launchId,
+      device: { device_id: id, name: rows.find(row => String(row.fit_ap_id) === id)?.ap_name, kind: 'fit_ap', retired: false, org_id: 1 },
+      controller_id: 3, addresses: { items: [addresses.get(id)], has_more: false, next_cursor: null },
+      ports: { items: [], has_more: false, next_cursor: null },
+    }))
+    nativeApi.getFitApOpticalPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
+      fit_ap_id: base.fit_ap_id, address_id: '41', next_cursor: null, items: [
+        { interface: 'GE1/0/1', ac_id: 3, source_id: 4, generation_id: 1, observed_at_ns: '101', rx_dbm: -7, tx_dbm: null },
+      ] })
+    nativeApi.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId, items: [], has_more: false })
+    platformMocks.hostType = 'electron'
+    platformMocks.runtimeBinding = scope
+    platformMocks.v2RuntimeCollectionOperations = ['fit-ap']
+    let finish!: (result: { status: string }) => void
+    platformMocks.requestV2NativeCollection.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      .mockResolvedValueOnce({ status: 'raw_only' })
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
+    const wrapper = await mountView()
+    await buttons(wrapper, '选择本页 AP')[0].trigger('click')
+    await buttons(wrapper, '核对采集目标')[0].trigger('click')
+    await flushPromises()
+    expect(platformMocks.requestV2NativeCollection).not.toHaveBeenCalled()
+    await buttons(wrapper, '采集所选光衰')[0].trigger('click')
+    await flushPromises()
+    expect(platformMocks.requestV2NativeCollection).toHaveBeenCalledExactlyOnceWith({ operation: 'fit-ap', deviceId: base.fit_ap_id, addressId: '41' })
+    finish({ status: 'observed' })
+    await flushPromises()
+    expect(platformMocks.requestV2NativeCollection.mock.calls.map(call => call[0])).toEqual([
+      { operation: 'fit-ap', deviceId: rows[0].fit_ap_id, addressId: '41' },
+      { operation: 'fit-ap', deviceId: rows[1].fit_ap_id, addressId: '42' },
+    ])
+    const basket = wrapper.get('[aria-label="待采集 AP"]')
+    expect(basket.text()).toContain('First AP · 192.0.2.11：已发布，当前光衰读回 1 条')
+    expect(basket.text()).toContain('Second AP · 192.0.2.12：原始数据已保存，当前事实未确认')
+    expect(basket.text()).toContain('Third AP · 192.0.2.13：未提交')
+    expect(basket.text()).toContain('已停止继续提交')
+    expect(api.startTracksideApUpdate).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 

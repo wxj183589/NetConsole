@@ -236,12 +236,21 @@ const nativeVisibleRows = computed(() => (nativePage.value?.items || []).filter(
 const NATIVE_AP_SELECTION_LIMIT = 40
 const nativeSelectedApRows = ref<NativeTracksideRow[]>([])
 const nativeSelectionRole = ref<'PRIMARY' | 'BACKUP'>('PRIMARY')
-type NativeApSelectionTarget = { deviceId: string; addressId: string; name: string; address: string }
+type NativeApSelectionTarget = { deviceId: string; addressId: string; acId: string; role: 'PRIMARY' | 'BACKUP'; name: string; address: string }
 type NativeApSelectionFailure = { name: string; reason: string }
 const nativeSelectionTargets = ref<NativeApSelectionTarget[]>([])
 const nativeSelectionFailures = ref<NativeApSelectionFailure[]>([])
 const nativeSelectionBusy = ref(false)
 const nativeSelectionChecked = ref(false)
+const nativeBatchBusy = ref(false)
+const nativeBatchStop = ref(false)
+const nativeBatchResults = ref<{ target: NativeApSelectionTarget; status: string }[]>([])
+const nativeBatchNotice = ref('')
+let nativeBatchRevision = 0
+const nativeRuntimeOptical = computed(() => {
+  nativeRuntimeRevision.value
+  return Boolean(nativeScope.value && getRuntimeConfig().v2RuntimeCollectionOperations?.includes('fit-ap'))
+})
 let nativeSelectionController: AbortController | undefined
 const nativeSelectedApIds = computed(() => new Set(nativeSelectedApRows.value.map(row => String(row.fit_ap_id))))
 function invalidateNativeSelectionCheck(): void {
@@ -251,9 +260,13 @@ function invalidateNativeSelectionCheck(): void {
   nativeSelectionChecked.value = false
   nativeSelectionTargets.value = []
   nativeSelectionFailures.value = []
+  if (!nativeBatchBusy.value) {
+    nativeBatchResults.value = []
+    nativeBatchNotice.value = ''
+  }
 }
 function toggleNativeSelectedAp(row: NativeTracksideRow, checked: boolean): void {
-  if (!nativeScope.value || nativeSelectionBusy.value) return
+  if (!nativeScope.value || nativeSelectionBusy.value || nativeBatchBusy.value) return
   const id = tracksideApId(row.fit_ap_id)
   const current = nativeVisibleRows.value.find(item => tracksideApId(item.fit_ap_id) === id)
   if (!current) return
@@ -263,11 +276,26 @@ function toggleNativeSelectedAp(row: NativeTracksideRow, checked: boolean): void
     nativeSelectedApRows.value = [...nativeSelectedApRows.value, current]
   }
 }
+function selectNativeVisibleAp(): void {
+  if (!nativeScope.value || nativeSelectionBusy.value || nativeBatchBusy.value || nativeLoading.value) return
+  const missing = nativeVisibleRows.value.filter(row => !nativeSelectedApIds.value.has(String(row.fit_ap_id)))
+  if (nativeSelectedApRows.value.length + missing.length > NATIVE_AP_SELECTION_LIMIT) {
+    ElMessage.warning(`当前最多选择 ${NATIVE_AP_SELECTION_LIMIT} 个 AP，请先移除部分目标；未修改选择。`)
+    return
+  }
+  invalidateNativeSelectionCheck()
+  nativeSelectedApRows.value = [...nativeSelectedApRows.value, ...missing]
+}
 function clearNativeSelectedAp(): void {
+  nativeBatchRevision += 1
+  nativeBatchStop.value = true
+  nativeBatchResults.value = []
+  nativeBatchNotice.value = ''
   invalidateNativeSelectionCheck()
   nativeSelectedApRows.value = []
 }
 function removeNativeSelectedAp(id: string): void {
+  if (nativeBatchBusy.value) return
   invalidateNativeSelectionCheck()
   nativeSelectedApRows.value = nativeSelectedApRows.value.filter(item => String(item.fit_ap_id) !== id)
 }
@@ -275,7 +303,7 @@ watch(nativeSelectionRole, invalidateNativeSelectionCheck, { flush: 'sync' })
 async function checkNativeSelectedAp(): Promise<void> {
   const scope = nativeScope.value
   const key = nativeScopeKey.value
-  if (!scope || nativeSelectionBusy.value || !nativeSelectedApRows.value.length || !pageActive.value) return
+  if (!scope || nativeSelectionBusy.value || nativeBatchBusy.value || !nativeSelectedApRows.value.length || !pageActive.value) return
   invalidateNativeSelectionCheck()
   const controller = nativeSelectionController = new AbortController()
   const rows = [...nativeSelectedApRows.value]
@@ -301,7 +329,8 @@ async function checkNativeSelectedAp(): Promise<void> {
           const addresses = detail.addresses.items.filter(address => address.role === role && Boolean(address.address))
           if (addresses.length !== 1 || detail.addresses.has_more) return { failure: { name, reason: '未能核实唯一所选管理地址' } }
           const address = addresses[0]
-          return { target: { name: detail.device.name, deviceId: id, addressId: tracksideApId(address.address_id), address: address.address } }
+          return { target: { name: detail.device.name, deviceId: id, addressId: tracksideApId(address.address_id),
+            acId: tracksideApId(detail.controller_id), role, address: address.address } }
         } catch { return { failure: { name, reason: '当前基础资料不可读取' } } }
       }))
       if (!current()) return
@@ -321,6 +350,85 @@ async function checkNativeSelectedAp(): Promise<void> {
     }
   }
 }
+async function runNativeSelectedAp(): Promise<void> {
+  const scope = nativeScope.value
+  const scopeKey = nativeScopeKey.value
+  if (!scope || !nativeRuntimeOptical.value || nativeBatchBusy.value || nativeCollectionBusy.value
+    || !nativeSelectionChecked.value || !nativeSelectionTargets.value.length || nativeSelectionFailures.value.length) return
+  const targets = [...nativeSelectionTargets.value]
+  const revision = ++nativeBatchRevision
+  const current = () => revision === nativeBatchRevision && scopeKey === nativeScopeKey.value && pageActive.value
+  nativeBatchBusy.value = true
+  nativeCollectionBusy.value = true
+  nativeBatchStop.value = false
+  nativeBatchResults.value = targets.map(target => ({ target, status: '等待采集' }))
+  nativeBatchNotice.value = '逐个提交所选目标，使用正常采集授权提示；停止将在当前目标结束后生效。'
+  // A checked basket is single-use. Rechecking the latest Catalog is required
+  // before another run, and every native prepare independently validates it.
+  nativeSelectionChecked.value = false
+  try {
+    for (const [index, target] of targets.entries()) {
+      if (!current() || nativeBatchStop.value || !nativeRuntimeOptical.value) break
+      const entry = nativeBatchResults.value[index]
+      entry.status = '核对并采集…'
+      try {
+        // Check displayed endpoint and relation before requesting any new
+        // native prompt. The child rechecks the exact current native target.
+        const detail = await getIntegerCatalogDevice(scope.siteId, target.deviceId)
+        if (!current() || nativeBatchStop.value) break
+        const address = detail.addresses.items.find(item => String(item.address_id) === target.addressId)
+        if (String(detail.site_id) !== scope.siteId || detail.launch_id !== scope.launchId
+          || String(detail.device.device_id) !== target.deviceId || detail.device.kind !== 'fit_ap' || detail.device.retired
+          || String(detail.controller_id) !== target.acId || address?.role !== target.role || address.address !== target.address) {
+          entry.status = '目标已变化，未采集'
+          nativeBatchStop.value = true
+          break
+        }
+        if (!canRequestV2NativeCollection('fit-ap', target.deviceId, target.addressId)) {
+          entry.status = '正式运行时采集入口不可用'
+          nativeBatchStop.value = true
+          break
+        }
+        const result = await requestV2NativeCollection({ operation: 'fit-ap', deviceId: target.deviceId, addressId: target.addressId })
+        if (!current()) return
+        if (result.status === 'observed') {
+          entry.status = '原始数据已保存，当前事实已发布；正在读回'
+          try {
+            const page = await getFitApOpticalPage({ ...scope, fitApId: target.deviceId, addressId: target.addressId })
+            if (!current()) return
+            if (String(page.site_id) !== scope.siteId || page.launch_id !== scope.launchId
+              || String(page.fit_ap_id) !== target.deviceId || String(page.address_id) !== target.addressId
+              || !page.items.length || page.items.some(item => String(item.ac_id) !== target.acId)) throw new Error('当前事实未核实')
+            entry.status = `已发布，当前光衰读回 ${page.items.length} 条（本页）`
+          } catch {
+            if (!current()) return
+            entry.status = '已发布，但当前事实读回未确认'
+            nativeBatchStop.value = true
+          }
+        } else {
+          entry.status = result.status === 'raw_only' ? '原始数据已保存，当前事实未确认'
+            : result.status === 'unconfirmed' ? '结果未确认，请勿重复提交' : '采集未完成或未授权'
+          nativeBatchStop.value = true
+        }
+      } catch {
+        if (!current()) return
+        entry.status = '采集请求未确认，请核对任务记录'
+        nativeBatchStop.value = true
+      }
+    }
+    if (current()) {
+      for (const entry of nativeBatchResults.value) {
+        if (entry.status === '等待采集' || entry.status === '核对并采集…') entry.status = '未提交'
+      }
+      nativeBatchNotice.value = nativeBatchStop.value ? '已停止继续提交，请核对各目标结果。' : '已处理所选目标；未选中的 AP 没有采集。'
+      await refreshNativeBusinessAfterCollection()
+    }
+  } finally {
+    nativeBatchBusy.value = false
+    nativeCollectionBusy.value = false
+  }
+}
+
 const nativeLoading = ref(false)
 const nativeError = ref('')
 const nativeDraft = reactive({ apName: '', station: '' })
@@ -2213,7 +2321,8 @@ onBeforeUnmount(() => {
     </header>
     <section class="scope-summary">
       <span>包含已登记 FIT-AP 及已验证事实，不要求区间规划。交换机端口链路及收光为独立观测，不代表 AP 在线率。</span>
-      <span>在 AP 详情页对已批准目标执行单任务采集，Excel 导出使用「文件」菜单。返回后读取实际发布的数据；全站批量更新、工程编辑、在线统计和 WPS 同步仍不可用。</span>
+      <span v-if="nativeRuntimeOptical">正常运行时可选择多个 AP 并核对后逐个采集；每个目标独立保存原始数据与事实。尚不支持一次提交不受限的全站批量。全新局点若尚未初始化本机采集身份，可在 Quick Ping 完成一次初始化；无需为每次采集准备外部文件。Excel 导出使用「文件」菜单。</span>
+      <span v-else>在 AP 详情页对已批准目标执行单任务采集，Excel 导出使用「文件」菜单。返回后读取实际发布的数据；全站批量更新、工程编辑、在线统计和 WPS 同步仍不可用。</span>
     </section>
     <section class="kpi-strip" data-testid="native-trackside-inventory-summary">
       <div class="kpi-primary">
@@ -2259,7 +2368,7 @@ onBeforeUnmount(() => {
           <template #cell-ap_name="{ row }">
             <el-checkbox :model-value="nativeSelectedApIds.has(String(row.fit_ap_id))"
               :aria-label="`选择 ${row.ap_name}`"
-              :disabled="nativeSelectionBusy || (!nativeSelectedApIds.has(String(row.fit_ap_id)) && nativeSelectedApRows.length >= NATIVE_AP_SELECTION_LIMIT)"
+              :disabled="nativeSelectionBusy || nativeBatchBusy || (!nativeSelectedApIds.has(String(row.fit_ap_id)) && nativeSelectedApRows.length >= NATIVE_AP_SELECTION_LIMIT)"
               @update:model-value="checked => toggleNativeSelectedAp(row, checked === true)" />
             <el-button link type="primary" @click="openNativeDetail(row)">{{ row.ap_name }}</el-button>
           </template>
@@ -2268,26 +2377,32 @@ onBeforeUnmount(() => {
       <section v-if="nativeSelectedApRows.length" class="content-card" aria-label="待采集 AP">
         <div class="actions">
           <strong>已选择 {{ nativeSelectedApRows.length }} 个 AP（最多 {{ NATIVE_AP_SELECTION_LIMIT }} 个，可跨页及站点筛选选择）</strong>
-          <el-select v-model="nativeSelectionRole" placeholder="选择管理地址角色" :disabled="nativeSelectionBusy">
+          <el-select v-model="nativeSelectionRole" placeholder="选择管理地址角色" :disabled="nativeSelectionBusy || nativeBatchBusy">
             <el-option label="主管理地址" value="PRIMARY" />
             <el-option label="备用管理地址" value="BACKUP" />
           </el-select>
-          <el-button :loading="nativeSelectionBusy" :disabled="nativeLoading" @click="checkNativeSelectedAp">核对采集目标</el-button>
-          <el-button @click="clearNativeSelectedAp">清空选择</el-button>
+          <el-button :loading="nativeSelectionBusy" :disabled="nativeLoading || nativeBatchBusy" @click="checkNativeSelectedAp">核对采集目标</el-button>
+          <el-button :disabled="nativeBatchBusy" @click="clearNativeSelectedAp">清空选择</el-button>
         </div>
         <div v-for="row in nativeSelectedApRows" :key="String(row.fit_ap_id)">
           {{ row.ap_name }} · {{ row.site || '未确认站点' }}
-          <el-button link :disabled="nativeSelectionBusy" @click="removeNativeSelectedAp(String(row.fit_ap_id))">移除</el-button>
+          <el-button link :disabled="nativeSelectionBusy || nativeBatchBusy" @click="removeNativeSelectedAp(String(row.fit_ap_id))">移除</el-button>
         </div>
         <template v-if="nativeSelectionChecked">
           <p role="status">已核实 {{ nativeSelectionTargets.length }} 个目标，{{ nativeSelectionFailures.length }} 个目标待核查。核对基础资料不代表已经批准采集。</p>
           <p v-for="target in nativeSelectionTargets" :key="target.deviceId">{{ target.name }} · {{ target.address }}</p>
           <p v-for="failure in nativeSelectionFailures" :key="`${failure.name}:${failure.reason}`">{{ failure.name }}：{{ failure.reason }}</p>
+          <el-button v-if="nativeRuntimeOptical" type="primary"
+            :disabled="nativeCollectionBusy || nativeSelectionFailures.length > 0 || !nativeSelectionTargets.length" @click="runNativeSelectedAp">采集所选光衰</el-button>
         </template>
+        <el-button v-if="nativeBatchBusy" :disabled="nativeBatchStop" @click="nativeBatchStop = true">当前目标结束后停止</el-button>
+        <p v-if="nativeBatchNotice" role="status">{{ nativeBatchNotice }}</p>
+        <p v-for="entry in nativeBatchResults" :key="entry.target.deviceId">{{ entry.target.name }} · {{ entry.target.address }}：{{ entry.status }}</p>
       </section>
       <div class="pagination">
         <span>第 {{ nativeCursors.length }} 页 · 本页显示 {{ nativePage ? nativeVisibleRows.length : '—' }} / {{ nativePage?.items.length ?? '—' }} 条</span>
         <div class="actions">
+          <el-button :disabled="nativeLoading || nativeSelectionBusy || nativeBatchBusy || !nativeScope || !nativeVisibleRows.length" @click="selectNativeVisibleAp">选择本页 AP</el-button>
           <el-button :disabled="nativeLoading || !nativeScope || !nativeVisibleRows.length" @click="copyNativePage">{{ nativeOpticalFilter || nativeAssociationFilter ? '复制本页筛选结果' : '复制本页表格' }}</el-button>
           <el-button :disabled="nativeLoading || !nativeScope || nativeCursors.length <= 1" @click="loadNativeRows(nativeCursors.slice(0, -1))">上一页</el-button>
           <el-button :disabled="nativeLoading || !nativeScope || nativePage?.next_cursor == null" @click="nativePage?.next_cursor != null && loadNativeRows([...nativeCursors, nativePage.next_cursor])">下一页</el-button>
