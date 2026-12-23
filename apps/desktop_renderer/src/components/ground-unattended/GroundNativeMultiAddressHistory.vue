@@ -49,6 +49,7 @@ function toggleChart(){
 }
 let lanes:Lane[]=[]
 let controller:AbortController|undefined
+let queryGeneration=0
 const loading=ref(false),failed=ref(false),cancelled=ref(false),page=ref(0),more=ref(false)
 const failedTargets=ref<string[]>([])
 const targetCount=computed(()=>new Set(props.targets.map(t=>t.deviceId+':'+t.addressId)).size)
@@ -86,11 +87,16 @@ function pause(){
   if(timer!==undefined){clearInterval(timer);timer=undefined}
   playing.value=false
 }
+function cancelRead(){
+  if(!controller)return
+  pause();controller.abort();controller=undefined;loading.value=false;cancelled.value=true
+}
 function stop(){
   pause();clearChart()
   if(controller){controller.abort();controller=undefined;loading.value=false;cancelled.value=true}
 }
 function reset(from:number){
+  queryGeneration+=1
   stop();focused.value=null;rows.value=[];page.value=0;failed.value=false;cancelled.value=false;failedTargets.value=[];more.value=props.targets.length>0
   playhead.value=from;const before=new Date(viewEnd.value).toISOString()
   lanes=props.targets.map(target=>({target:{...target,from:new Date(from).toISOString(),before},buffer:[],exhausted:false}))
@@ -107,8 +113,8 @@ function compare(a:Row,b:Row){
   for(let i=0;i<x.length;i++){if(x[i]!==y[i])return x[i]!<y[i]!?-1:1}
   return 0
 }
-async function read(){
-  if(loading.value||!more.value||!lanes.length||lanes.length>56 || targetCount.value>16 || lanes.filter(l=>l.target.kind==='MR_MESH_LINK'||l.target.kind==='AC_MESH_LINK').length>8)return
+async function read():Promise<boolean>{
+  if(loading.value||!more.value||!lanes.length||lanes.length>56 || targetCount.value>16 || lanes.filter(l=>l.target.kind==='MR_MESH_LINK'||l.target.kind==='AC_MESH_LINK').length>8)return false
   const pending=controller=new AbortController()
   // Clone only one bounded page per lane; failures/cancellation preserve the previous committed view and cursor.
   const draft=lanes.map(lane=>({...lane,buffer:[...lane.buffer]}))
@@ -126,20 +132,20 @@ async function read(){
           const {role:_role,name:_name,address:_address,...selection}=target
           if(lane.after&&!('raw_stream_id' in lane.after))throw new Error('cursor')
           const result=await getEnrolledSyslogHistory(selection,{after:lane.after,limit:32,signal:pending.signal})
-          if(controller!==pending||pending.signal.aborted)return
+          if(controller!==pending||pending.signal.aborted)return false
           lane.buffer=result.items.map(item=>({kind:'LOG',target,item}))
           lane.exhausted=!result.has_more;lane.after=result.next_cursor??undefined
         }else if(target.kind==='MR_MESH_LINK'||target.kind==='AC_MESH_LINK'){
           const {kind,peer,name:_name,address:_address,...selection}=target
           if(lane.after&&!('task_id' in lane.after))throw new Error('cursor')
           const result=await getNativeMrHistory(selection,{after:lane.after,signal:pending.signal,operation:kind,peer})
-          if(controller!==pending||pending.signal.aborted)return
+          if(controller!==pending||pending.signal.aborted)return false
           lane.buffer=result.items.map(item=>({kind:'MESH',target,item}))
           lane.exhausted=!result.has_more;lane.after=result.next_cursor??undefined
         }else if(target.kind==='QUICK_PING'||target.kind==='HEARTBEAT'){
           if(lane.after&&!('received_utc' in lane.after))throw new Error('cursor')
           const result=await getIntegerHistoryIndex(target,{after:lane.after,limit:32,signal:pending.signal})
-          if(controller!==pending||pending.signal.aborted)return
+          if(controller!==pending||pending.signal.aborted)return false
           lane.buffer=result.items.map(item=>({kind:'PROBE',target,item}))
           lane.exhausted=!result.has_more;lane.after=result.next_cursor??undefined
         }else throw new Error('unsupported selected history source')
@@ -151,14 +157,16 @@ async function read(){
       if(!earliest)break
       nextRows.push(earliest.buffer.shift()!)
     }
-    if(controller!==pending||pending.signal.aborted)return
+    if(controller!==pending||pending.signal.aborted)return false
     lanes=draft;focused.value=null;rows.value=nextRows;page.value+=1;more.value=draft.some(lane=>lane.buffer.length||!lane.exhausted)
     emit('clearDetail');if(chartEnabled.value)void loadChart()
+    return true
   }catch{
     if(controller===pending&&!pending.signal.aborted){
       failed.value=true;pause()
       failedTargets.value=readingTarget ? [targetLabel(readingTarget)] : []
     }
+    return false
   }
   finally{if(controller===pending){loading.value=false;controller=undefined;lastTick=performance.now()}}
 }
@@ -208,7 +216,11 @@ function toggleReplay(){
   lastTick=performance.now();playing.value=true;timer=setInterval(tick,100)
 }
 function updateSpeed(value:0.5|1|2|5){if([0.5,1,2,5].includes(value)){lastTick=performance.now();speed.value=value}}
-async function manualNext(){pause();clearChart();const previous=page.value;await read();if(page.value!==previous&&rows.value.length)playhead.value=Number(order(rows.value[0]!)[0]!/1_000_000n)}
+async function manualNext(){
+  pause();const generation=queryGeneration,previous=page.value
+  if(!await read()||queryGeneration!==generation||page.value===previous||!rows.value.length)return
+  playhead.value=Number(order(rows.value[0]!)[0]!/1_000_000n)
+}
 watch(()=>props.targets,resetFull,{immediate:true,flush:'sync'})
 onBeforeUnmount(stop)
 const time=(stamp:string)=>formatBusinessDateTime(stamp)+'.'+String(new Date(stamp).getUTCMilliseconds()).padStart(3,'0')
@@ -229,12 +241,12 @@ function show(row:Row,nearby=false){
     <h3>所选 {{targetCount}} 个地址的接收时间顺序</h3>
     <p>每页最多32条，按真实接收时间合并各明确地址与所选来源的独立分页；探测索引保留来源/代次，已映射 Syslog 保留实际接收纳秒与原始证据类型。Syslog 无历史地址角色；MR/AC 命令仅是已核证状态观测，不是切换时刻。回传观测需停止采集后读取。不以当前角色推断历史位置或事件因果。没有记录不代表丢包。运行期间新事实可能变化；停止采集后导出完整获证范围，不以当前页为完整区间。</p>
     <el-button :disabled="loading" @click="restart()">从起始时间重新查询</el-button>
-    <el-button v-if="loading" @click="stop">停止多地址查询</el-button>
+    <el-button v-if="loading" @click="cancelRead">停止多地址查询</el-button>
     <p v-if="failed" role="alert">读取失败，未跳过任何地址。此前页面保持不变，可重试。</p>
     <div v-if="failedTargets.length" data-testid="ground-multi-history-failed-targets">
       <p v-for="target in failedTargets" :key="target">{{ target }}</p>
     </div>
-    <p v-if="cancelled" role="status">查询已停止，此前页面保持不变。</p>
+    <p v-if="cancelled" role="status">查询已停止，此前已核验的记录和图表保持不变。</p>
     <p v-if="page&&!rows.length&&!loading">没有已提交的匹配事实。</p>
     <HistoryV2TimeNavigator v-if="targets.length" :full-start="fullStart" :full-end="fullEnd" :viewport="viewport" :events="markers" :selected-time="cursorTime"
       source-mode="archive-read-only" :replay-playing="playing" :playback-speed="speed" @toggle-replay="toggleReplay" @reset-replay="restart()"

@@ -165,12 +165,122 @@ it('stops a playing cursor on failed continuation and retains the previously ver
   }finally{wrapper.unmount();vi.useRealTimers()}
 })
 
+it('retains the verified chart on failed continuation and replaces it only after the next page is verified',async()=>{
+  const stamp=binding.from,nextStamp=new Date(Date.parse(stamp)+1000).toISOString()
+  const item={run_id:1,session_id:null,sequence:1,task_id:null,capture_launch_id:null,source_id:4,generation_id:5,
+    device_id:17,address_id:13,role:'BACKUP',received_at:stamp,received_utc:stamp}
+  const items=Array.from({length:32},(_,index)=>({...item,sequence:index+1}))
+  const nextItem={...item,sequence:33,received_at:nextStamp,received_utc:nextStamp}
+  const cursor={received_utc:stamp,collection_id:1,sequence:32}
+  request.mockReset().mockResolvedValueOnce({items,has_more:true,next_cursor:cursor})
+    .mockRejectedValueOnce(Error('next page unavailable'))
+    .mockResolvedValueOnce({items:[nextItem],has_more:false,next_cursor:null})
+  const verified={target_ip:'实际备用地址',received_at:stamp,status:'SUCCESS',rtt_display_ms:0,loss_percent:0}
+  const nextVerified={...verified,received_at:nextStamp,rtt_display_ms:10}
+  let finish!: (value:typeof verified[])=>void
+  chartProof.mockReset().mockResolvedValueOnce([verified])
+    .mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+  const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets:[targets[0]!]},global:{stubs:{ElButton:button,QuickPingChart:true}}})
+  try{
+    await flushPromises()
+    const click=async(label:string)=>{await wrapper.findAll('button').find(b=>b.text()===label)!.trigger('click');await flushPromises()}
+    await click('核验本页探测并绘图')
+    const graph=wrapper.findComponent({name:'QuickPingChart'})
+    expect(graph.props('rows')).toEqual([verified])
+    await click('下一页')
+    expect(wrapper.text()).toContain('第 1 页')
+    expect(wrapper.text()).toContain('未跳过任何地址')
+    expect(wrapper.findComponent({name:'QuickPingChart'}).vm).toBe(graph.vm)
+    expect(graph.props('rows')).toEqual([verified])
+    expect(chartProof).toHaveBeenCalledTimes(1)
+
+    await click('重试当前读取')
+    expect(request.mock.calls[1]![1].after).toEqual(cursor)
+    expect(request.mock.calls[2]![1].after).toEqual(cursor)
+    expect(wrapper.text()).toContain('第 2 页')
+    expect(wrapper.findComponent({name:'QuickPingChart'}).exists()).toBe(false)
+    expect(chartProof.mock.calls[1]![0]).toEqual([{target:targets[0],item:nextItem}])
+    finish([nextVerified]);await flushPromises()
+    expect(wrapper.findComponent({name:'QuickPingChart'}).props('rows')).toEqual([nextVerified])
+    expect(wrapper.findComponent({name:'QuickPingChart'}).props('selectedTime')).toBe(nextStamp)
+    await click('关闭本页探测图')
+    chartProof.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+    await click('核验本页探测并绘图')
+    const signal=chartProof.mock.calls[2]![1] as AbortSignal
+    await wrapper.setProps({targets:[]});await flushPromises()
+    expect(signal.aborted).toBe(true)
+    finish([nextVerified]);await flushPromises()
+    expect(wrapper.findComponent({name:'QuickPingChart'}).exists()).toBe(false)
+  }finally{wrapper.unmount()}
+})
+
+it('keeps the current verified chart and page when the next lane read is cancelled',async()=>{
+  const stamp=binding.from,item={run_id:1,session_id:null,sequence:1,task_id:null,capture_launch_id:null,source_id:4,generation_id:5,
+    device_id:17,address_id:13,role:'BACKUP',received_at:stamp,received_utc:stamp}
+  const pageItems=Array.from({length:32},(_,index)=>({...item,sequence:index+1}))
+  request.mockReset().mockResolvedValueOnce({items:pageItems,has_more:true,next_cursor:{received_utc:stamp,collection_id:1,sequence:32}})
+  let finish!: (value:{items:typeof pageItems;has_more:boolean;next_cursor:null})=>void
+  request.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+  const verified={target_ip:'实际备用地址',received_at:stamp,status:'SUCCESS',rtt_display_ms:0,loss_percent:0}
+  chartProof.mockReset().mockResolvedValueOnce([verified])
+  const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets:[targets[0]!]},global:{stubs:{ElButton:button,QuickPingChart:true}}})
+  try{
+    await flushPromises()
+    const click=async(label:string)=>{await wrapper.findAll('button').find(b=>b.text()===label)!.trigger('click');await flushPromises()}
+    await click('核验本页探测并绘图')
+    await click('下一页')
+    const oldChart=wrapper.findComponent({name:'QuickPingChart'})
+    expect(oldChart.props('rows')).toEqual([verified])
+    await wrapper.findAll('button').find(b=>b.text()==='下一页')!.trigger('click')
+    await wrapper.findAll('button').find(b=>b.text()==='停止多地址查询')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已核验的记录和图表保持不变')
+    expect(wrapper.text()).toContain('第 1 页')
+    expect(wrapper.findComponent({name:'QuickPingChart'}).props('rows')).toEqual([verified])
+    finish({items:[],has_more:false,next_cursor:null});await flushPromises()
+    expect(wrapper.findAll('li')).toHaveLength(32)
+    expect(wrapper.findComponent({name:'QuickPingChart'}).props('rows')).toEqual([verified])
+  }finally{wrapper.unmount()}
+})
+
+it('does not let a late manual page callback move the cursor after a new viewport query',async()=>{
+  const stamp=binding.from,nextStamp=new Date(Date.parse(stamp)+1000).toISOString()
+  const item={run_id:1,session_id:null,sequence:1,task_id:null,capture_launch_id:null,source_id:4,generation_id:5,
+    device_id:17,address_id:13,role:'BACKUP',received_at:stamp,received_utc:stamp}
+  const first=Array.from({length:32},(_,index)=>({...item,sequence:index+1}))
+  const second=Array.from({length:32},(_,index)=>({...item,sequence:index+33,received_at:nextStamp,received_utc:nextStamp}))
+  const firstCursor={received_utc:stamp,collection_id:1,sequence:32},secondCursor={received_utc:nextStamp,collection_id:1,sequence:64}
+  let finish!: (value:{items:typeof second;has_more:boolean;next_cursor:null})=>void
+  request.mockReset().mockResolvedValueOnce({items:first,has_more:true,next_cursor:firstCursor})
+    .mockResolvedValueOnce({items:second,has_more:true,next_cursor:secondCursor})
+    .mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+  const viewportStart=new Date(Date.parse(stamp)+2000).toISOString()
+  const viewportEnd=new Date(Date.parse(stamp)+4000).toISOString()
+  const positioned={...item,sequence:70,received_at:viewportStart,received_utc:viewportStart}
+  request.mockResolvedValueOnce({items:[positioned],has_more:false,next_cursor:null})
+  const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets:[{...targets[0]!,before:new Date(Date.parse(stamp)+5000).toISOString()}]},global:{stubs:{ElButton:button}}})
+  try{
+    await flushPromises()
+    const click=async(label:string)=>{await wrapper.findAll('button').find(b=>b.text()===label)!.trigger('click');await flushPromises()}
+    await click('下一页')
+    expect(wrapper.text()).toContain('第 2 页')
+    await wrapper.findAll('button').find(b=>b.text()==='下一页')!.trigger('click')
+    await wrapper.findComponent({name:'HistoryV2TimeNavigator'}).vm.$emit('update:viewport',{start_time:viewportStart,end_time:viewportEnd})
+    await flushPromises()
+    expect(wrapper.text()).toContain('第 1 页')
+    expect(wrapper.get('[data-testid="native-replay-clock"]').text()).toContain('游标 2026-12-21 08:00:02.000')
+    finish({items:[],has_more:false,next_cursor:null});await flushPromises()
+    expect(wrapper.text()).toContain('第 1 页')
+    expect(wrapper.get('[data-testid="native-replay-clock"]').text()).toContain('游标 2026-12-21 08:00:02.000')
+  }finally{wrapper.unmount()}
+})
+
 it('opens actual mature scatter only after all current-page probe evidence and clears it on failed new scope',async()=>{
   const stamp=binding.from
   const item={run_id:1,session_id:null,sequence:1,task_id:null,capture_launch_id:null,source_id:4,generation_id:5,device_id:17,address_id:13,role:'BACKUP',received_at:stamp,received_utc:stamp}
-  request.mockResolvedValue({items:[item],has_more:false,next_cursor:null})
+  request.mockReset().mockResolvedValue({items:[item],has_more:false,next_cursor:null})
   const verified={target_ip:'实际备用地址',received_at:stamp,status:'SUCCESS',rtt_display_ms:0,loss_percent:0}
-  chartProof.mockResolvedValueOnce([verified]).mockRejectedValueOnce(Error('Raw unavailable')).mockResolvedValueOnce([verified])
+  chartProof.mockReset().mockResolvedValueOnce([verified]).mockRejectedValueOnce(Error('Raw unavailable')).mockResolvedValueOnce([verified])
   const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets:[targets[0]!]},global:{stubs:{ElButton:button,ElSlider:true,ElSelect:true,ElOption:true,QuickPingChart:true}}})
   await flushPromises()
   expect(wrapper.findComponent({name:'QuickPingChart'}).exists()).toBe(false)
