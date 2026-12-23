@@ -5,7 +5,9 @@ import json
 
 import pytest
 
-from netconsole.backend.v2_product_ac_resource_batch import ac_resource_batch_private_command, parse_targets
+from netconsole.backend.v2_product_ac_resource_batch import (
+    AcResourceBatchTarget, ProductAcResourceBatch, ac_resource_batch_private_command, parse_targets,
+)
 
 
 def _target(ac_id="11", address_id="12", address="192.0.2.11"):
@@ -39,3 +41,11 @@ def test_ac_resource_batch_private_command_clears_input_and_returns_only_status(
     assert message == {}
     assert json.loads(output.getvalue()) == {"event": "start-ac-resource-batch", "request_id": "a" * 32, "status": "accepted"}
     assert coordinator.calls[0][0] == "a" * 32
+
+
+def test_ac_resource_batch_owner_rejects_untyped_targets_before_thread_start():
+    batch = ProductAcResourceBatch(None, None, lambda: True)
+    with pytest.raises(ValueError, match="typed AC resource batch targets"):
+        batch.start("a" * 32, [_target()])
+    with pytest.raises(ValueError, match="exact AC management address"):
+        batch.start("a" * 32, (AcResourceBatchTarget("11", "12", "PRIMARY", "192.0.2.011"),))

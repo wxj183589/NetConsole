@@ -84,6 +84,9 @@ class ProductAcResourceBatch:
     def start(self, group, targets):
         if type(group) is not str or re.fullmatch(r"[0-9a-f]{32}", group) is None:
             raise ValueError("invalid private AC resource batch identity")
+        if type(targets) is not tuple or not all(type(item) is AcResourceBatchTarget for item in targets):
+            raise ValueError("typed AC resource batch targets required")
+        targets = parse_targets([asdict(item) for item in targets])
         with self._lock:
             if self._active or self._parked or self._status == "drain_unconfirmed" or group in self._seen or not self.lease_active():
                 raise PermissionError("AC resource batch active, stopped or duplicate")
