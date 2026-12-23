@@ -8,8 +8,8 @@ import sqlite3
 
 from netconsole.core.v2_history_index_scope import history_epoch_millis
 from netconsole.repositories.v2_integer_foundation import (
-    _AC_MESH_LINK_DDL, _MR_MESH_LINK_DDL, _HISTORY_RECEIVED_MS, _SCHEMA_VERSION,
-    _verify_formal_heartbeat_schema, _verify_formal_quick_ping_schema, _verify_formal_syslog_schema,
+    _AC_MESH_LINK_DDL, _MR_MESH_LINK_DDL, _HISTORY_RECEIVED_MS, _SCHEMA_VERSION, _COLLECTION_HISTORY_RAW_LOCATOR_DDL,
+    _verify_formal_heartbeat_schema, _verify_formal_quick_ping_schema, _verify_formal_syslog_schema, _verify_collection_schema,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_history_index import _KINDS
@@ -42,6 +42,7 @@ _SYSLOG_HISTORY_RANGE_DDL = (
 _MAINTENANCE_KINDS = {
     **{kind: value[:3] for kind, value in _KINDS.items()},
     "SYSLOG": ("syslog_facts", "syslog_facts_mapped_history_range", _SYSLOG_HISTORY_RANGE_DDL),
+    "COLLECTION_RAW_LOCATOR": ("collection_history_index", "collection_history_raw_locator", _COLLECTION_HISTORY_RAW_LOCATOR_DDL),
 }
 _INDEXES = {value[1]: (value[0], value[2]) for value in _MAINTENANCE_KINDS.values()}
 
@@ -106,6 +107,8 @@ def _logical_snapshot(db, site_id, *, kinds=None, exclude_empty_mr=False):
         _verify_formal_heartbeat_schema(db)
     if "syslog_facts" in selected:
         _verify_formal_syslog_schema(db, "history")
+    if "collection_history_index" in selected:
+        _verify_collection_schema(db, "history")
     _index_state(db)
     optional = _optional_mesh_schema(db)
     omit_mr = (exclude_empty_mr and "mr_mesh_link_observations" in optional
@@ -129,7 +132,7 @@ def _logical_snapshot(db, site_id, *, kinds=None, exclude_empty_mr=False):
     counts = []
     for table in sorted(tables):
         digest.update(_encode(table))
-        expression = f",{_HISTORY_RECEIVED_MS}" if table in selected and table != "syslog_facts" else ""
+        expression = f",{_HISTORY_RECEIVED_MS}" if table in selected and table in ("quick_ping_facts", "heartbeat_facts") else ""
         count = 0
         with closing(db.execute(f"SELECT *{expression} FROM {table} ORDER BY {_ORDER[table]}")) as rows:
             for row in rows:

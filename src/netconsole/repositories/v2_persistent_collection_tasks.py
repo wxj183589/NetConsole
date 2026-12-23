@@ -14,7 +14,7 @@ from time import time_ns
 
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import (
-    _SCHEMA_VERSION, _verify_collection_schema,
+    _SCHEMA_VERSION, _verify_collection_schema, _COLLECTION_HISTORY_RAW_LOCATOR_DDL,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
 
@@ -516,8 +516,8 @@ def read_completed_heartbeat_raw_binding(
 ) -> CollectionHistoryItem:
     """Resolve one exact committed slot under the held native History/Tasks guard.
 
-    The current schema has no Raw locator index; limit VM work rather than
-    silently falling back to an unbounded scan on very old large stores.
+    Fresh schemas have the exact locator index. Existing native stores require
+    explicit stopped maintenance; keep their fallback work bounded.
     """
     _require_collection_read_domains(site, "history", "tasks")
     for value in (run_id, sequence, source_id, generation_id, device_id, address_id):
@@ -528,6 +528,12 @@ def read_completed_heartbeat_raw_binding(
     with closing(site._open("history")) as db:
         db.execute("BEGIN")
         _verify_collection_schema(db, "history")
+        raw_index = db.execute(
+            "SELECT type,tbl_name,sql FROM sqlite_schema WHERE name='collection_history_raw_locator'",
+        ).fetchone()
+        if raw_index is not None and (raw_index[:2] != ("index", "collection_history_index")
+                or " ".join((raw_index[2] or "").split()) != " ".join(_COLLECTION_HISTORY_RAW_LOCATOR_DDL.split())):
+            raise ValueError("History Raw locator index differs from canonical V2 contract")
         work = 0
 
         def bound_work():
@@ -537,21 +543,34 @@ def read_completed_heartbeat_raw_binding(
 
         db.set_progress_handler(bound_work, 1000)
         try:
-            rows = db.execute(
-                "SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,"
-                "observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator "
-                "FROM collection_history_index INDEXED BY collection_history_target_time "
-                "WHERE operation='HEARTBEAT' AND device_id=? AND address_id=? AND raw_locator=? LIMIT 2",
-                (device_id, address_id, locator),
-            ).fetchall()
+            columns = (
+                "task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,"
+                "observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator"
+            )
+            if raw_index is not None:
+                # A canonical locator must identify one committed slot across
+                # the entire site, not only within the selected target.
+                rows = db.execute(
+                    f"SELECT {columns} FROM collection_history_index INDEXED BY collection_history_raw_locator "
+                    "WHERE raw_locator=? LIMIT 2", (locator,),
+                ).fetchall()
+            else:
+                # Existing native roots remain readable within the bounded
+                # work budget until explicitly stopped/backed-up maintenance.
+                rows = db.execute(
+                    f"SELECT {columns} FROM collection_history_index INDEXED BY collection_history_target_time "
+                    "WHERE operation='HEARTBEAT' AND device_id=? AND address_id=? AND raw_locator=? LIMIT 2",
+                    (device_id, address_id, locator),
+                ).fetchall()
         finally:
             db.set_progress_handler(None, 0)
     if len(rows) != 1:
         raise PermissionError("exact unique Heartbeat Raw/History binding required")
     item = CollectionHistoryItem(*rows[0])
     if (
-        (item.site_id, item.source_id, item.generation_id, item.role, item.outcome, item.fact_count,
-         item.raw_receipt_sha256) != (site.site_id, source_id, generation_id, role, "OBSERVED", 1, receipt_sha256)
+        (item.site_id, item.operation, item.source_id, item.generation_id, item.device_id, item.address_id,
+         item.role, item.outcome, item.fact_count, item.raw_receipt_sha256)
+        != (site.site_id, "HEARTBEAT", source_id, generation_id, device_id, address_id, role, "OBSERVED", 1, receipt_sha256)
         or any(type(value) is not str or not _HEX32.fullmatch(value) for value in (item.raw_file_id, item.receipt_file_id))
         or item.raw_file_id == item.receipt_file_id
     ):

@@ -121,6 +121,12 @@ def trial(monkeypatch, tmp_path):
     with closing(sqlite3.connect(history)) as db, db:
         db.execute("DROP INDEX heartbeat_history_range")
         db.execute("DROP INDEX quick_ping_history_range")
+        db.execute("DROP INDEX collection_history_raw_locator")
+        db.executemany("INSERT INTO collection_history_index VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+            (i, i, 12, "HEARTBEAT", 3, 4, device, 2, "PRIMARY", 100, "OBSERVED", 1,
+             "a"*64, "b"*32, "c"*32, locator)
+            for i, device, locator in ((1,1,"heartbeat/run-21/1.raw"), (2,2,"heartbeat/run-21/1.raw"), (3,1,None))
+        ))
         db.execute("INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES(1,99,123,'earlier')")
         db.execute("INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES(1,99,124,'retired')")
         db.execute("DELETE FROM device_events WHERE event_id=2")
@@ -547,3 +553,69 @@ def test_mr_upgrade_rejects_wrong_native_history_pin_before_ddl(trial):
     with pytest.raises(PermissionError, match="store identity changed"):
         maintenance.upgrade_approved_mr_mesh_history(wrong, trial.manifest, trial.owner)
     assert _fingerprints(trial.site) == before and trial.owner.stopped
+
+
+def test_raw_locator_explicit_stopped_upgrade_preserves_rows_and_other_files(trial):
+    from netconsole.repositories.v2_integer_foundation import _COLLECTION_HISTORY_RAW_LOCATOR_DDL
+    trial.approval = replace(trial.approval, kinds=("COLLECTION_RAW_LOCATOR",))
+    before = _fingerprints(trial.site, exclude_history=True)
+    backup_before = _fingerprints(trial.backup)
+    result = _apply(trial)
+    assert result.created == ("collection_history_raw_locator",)
+    assert result.schema_version_after - result.schema_version_before == 1
+    assert dict(result.logical.row_counts)["collection_history_index"] == 3
+    with closing(sqlite3.connect(trial.history)) as db:
+        assert db.execute("SELECT sql FROM sqlite_schema WHERE name='collection_history_raw_locator'").fetchone() == (
+            _COLLECTION_HISTORY_RAW_LOCATOR_DDL,
+        )
+        query = ("SELECT task_id FROM collection_history_index INDEXED BY collection_history_raw_locator "
+                 "WHERE raw_locator=? ORDER BY task_id LIMIT 2")
+        assert db.execute(query, ("heartbeat/run-21/1.raw",)).fetchall() == [(1,), (2,)]
+        assert "SEARCH" in str(db.execute("EXPLAIN QUERY PLAN " + query, ("heartbeat/run-21/1.raw",)).fetchall())
+    physical = trial.history.read_bytes()
+    repeated = _apply(trial)
+    assert repeated.created == () and repeated.logical == result.logical
+    assert trial.history.read_bytes() == physical
+    assert _fingerprints(trial.site, exclude_history=True) == before
+    assert _fingerprints(trial.backup) == backup_before
+    assert trial.owner.events == ["stop", "drain", "close", "release"] * 2
+
+
+def test_raw_locator_index_seeks_deep_equal_time_collection_without_prefix_scan():
+    from netconsole.repositories.v2_integer_foundation import (
+        _COLLECTION_HISTORY_INDEX_DDL, _COLLECTION_HISTORY_LOOKUP_DDL, _COLLECTION_HISTORY_RAW_LOCATOR_DDL,
+    )
+    count = 20_000
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute(_COLLECTION_HISTORY_INDEX_DDL)
+        db.execute(_COLLECTION_HISTORY_LOOKUP_DDL)
+        db.executemany("INSERT INTO collection_history_index VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+            (i,i,12,"HEARTBEAT",3,4,1,2,"PRIMARY",100,"OBSERVED",1,"a"*64,"b"*32,"c"*32,
+             f"heartbeat/run-{i}/1.raw") for i in range(1,count+1)
+        ))
+        locator = f"heartbeat/run-{count}/1.raw"
+        old = ("SELECT * FROM collection_history_index INDEXED BY collection_history_target_time "
+               "WHERE operation='HEARTBEAT' AND device_id=1 AND address_id=2 AND raw_locator=? LIMIT 2")
+        new = ("SELECT * FROM collection_history_index INDEXED BY collection_history_raw_locator "
+               "WHERE raw_locator=? LIMIT 2")
+
+        def measured(query):
+            steps = 0
+            def tick():
+                nonlocal steps
+                steps += 1
+                return 0
+            db.set_progress_handler(tick, 100)
+            try:
+                result = db.execute(query, (locator,)).fetchall()
+            finally:
+                db.set_progress_handler(None, 0)
+            return result, steps
+
+        baseline, old_steps = measured(old)
+        db.execute(_COLLECTION_HISTORY_RAW_LOCATOR_DDL)
+        candidate, new_steps = measured(new)
+        assert candidate == baseline and len(candidate) == 1 and candidate[0][0] == count
+        plan = str(db.execute("EXPLAIN QUERY PLAN " + new, (locator,)).fetchall())
+        assert "SEARCH" in plan and "collection_history_raw_locator" in plan and "TEMP B-TREE" not in plan
+        assert old_steps >= 500 and new_steps <= 2

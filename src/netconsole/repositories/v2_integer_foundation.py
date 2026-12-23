@@ -119,6 +119,10 @@ _COLLECTION_HISTORY_LOOKUP_DDL = (
     "CREATE INDEX collection_history_target_time ON collection_history_index("
     "operation,device_id,address_id,observed_at_ns,task_id)"
 )
+_COLLECTION_HISTORY_RAW_LOCATOR_DDL = (
+    "CREATE INDEX collection_history_raw_locator ON collection_history_index(raw_locator) "
+    "WHERE raw_locator IS NOT NULL"
+)
 _COLLECTION_SESSIONS_DDL = """CREATE TABLE sessions (
     session_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(session_id > 0),
     task_id INTEGER NOT NULL REFERENCES tasks(task_id),
@@ -540,7 +544,7 @@ _STORES = {
             PRIMARY KEY(session_id, receipt_sequence),
             UNIQUE(session_id, probe_sequence)
         ) STRICT;
-        """ + _COLLECTION_HISTORY_INDEX_DDL + ";" + _COLLECTION_HISTORY_LOOKUP_DDL + """
+        """ + _COLLECTION_HISTORY_INDEX_DDL + ";" + _COLLECTION_HISTORY_LOOKUP_DDL + ";" + _COLLECTION_HISTORY_RAW_LOCATOR_DDL + """
     """,
 }
 # Provisioned by the isolated TEST initializer only, never the persistent

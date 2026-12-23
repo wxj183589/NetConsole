@@ -459,3 +459,43 @@ def test_formal_collection_history_http_composite_cursor_is_exact_and_closed_sco
     view = _ReadOnlySite(collection_site.directory, 1, Event(), domains=("static",))
     with backend.open_v2_persistent_catalog(enrollment, session_token=token, launch_id=launch) as app, TestClient(app) as client:
         assert client.get(endpoint, params=cursor, headers=headers).status_code == 403
+
+
+def test_completed_heartbeat_exact_locator_index_and_bounded_old_root_fallback(collection_site):
+    from netconsole.repositories.v2_integer_foundation import _COLLECTION_HISTORY_RAW_LOCATOR_DDL
+    from netconsole.repositories.v2_persistent_collection_tasks import read_completed_heartbeat_raw_binding
+
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    scope = dict(run_id=9, sequence=1, source_id=2, generation_id=3,
+                 device_id=4, address_id=5, role="PRIMARY", receipt_sha256="a"*64)
+    task = admit_collection_task(view, operation="HEARTBEAT", session_id=None, source_id=2, generation_id=3,
+                                 device_id=4, address_id=5, role="PRIMARY")
+    transition_collection_task(view, task, expected="ADMITTED", state="RUNNING")
+    finish_collection_task(view, task, outcome="OBSERVED", fact_count=1, raw_receipt_sha256="a"*64,
+                           raw_file_id="b"*32, receipt_file_id="c"*32, raw_locator="heartbeat/run-9/1.raw")
+    assert read_completed_heartbeat_raw_binding(view, **scope).task_id == task.task_id
+    path = collection_site.directory / "history.sqlite3"
+    with closing(sqlite3.connect(path)) as db, db:
+        plan = db.execute("EXPLAIN QUERY PLAN SELECT task_id FROM collection_history_index "
+                          "INDEXED BY collection_history_raw_locator WHERE raw_locator=? LIMIT 2",
+                          ("heartbeat/run-9/1.raw",)).fetchall()
+        assert "SEARCH" in str(plan) and "collection_history_raw_locator" in str(plan)
+        db.execute("DROP INDEX collection_history_raw_locator")
+    # No implicit DDL on read of an existing root.
+    before = path.read_bytes()
+    assert read_completed_heartbeat_raw_binding(view, **scope).task_id == task.task_id
+    assert path.read_bytes() == before
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE INDEX collection_history_raw_locator ON collection_history_index(task_id)")
+    with pytest.raises(ValueError, match="canonical"):
+        read_completed_heartbeat_raw_binding(view, **scope)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DROP INDEX collection_history_raw_locator")
+        db.execute(_COLLECTION_HISTORY_RAW_LOCATOR_DDL)
+        # Different target sharing the same file locator is also ambiguous.
+        db.execute("INSERT INTO collection_history_index SELECT task_id+100,session_id+100,site_id,operation,"
+                   "source_id,generation_id,device_id+100,address_id,role,observed_at_ns,outcome,fact_count,"
+                   "raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator FROM collection_history_index WHERE task_id=?",
+                   (task.task_id,))
+    with pytest.raises(PermissionError, match="unique"):
+        read_completed_heartbeat_raw_binding(view, **scope)
