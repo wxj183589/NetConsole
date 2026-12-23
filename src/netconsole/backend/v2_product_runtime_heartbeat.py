@@ -6,6 +6,7 @@ The existing native finite window still owns durable per-slot Tasks and Facts.
 """
 from contextlib import ExitStack, contextmanager
 import json
+from os import scandir
 import re
 
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
@@ -102,6 +103,20 @@ class RuntimeHeartbeatFactory:
         ))
 
 
+def _scan_runtime_heartbeat_high_water(directory, pattern, high):
+    """Inspect every existing name with bounded enumeration memory.
+
+    Keep CONTROL/Raw recovery authority exactly as before; no cached high
+    water, index of known markers, timestamp inference or skipped prefix.
+    """
+    with scandir(directory) as entries:
+        for entry in entries:
+            match = pattern.fullmatch(entry.name)
+            if match:
+                high = max(high, require_id(int(match[1])))
+    return high
+
+
 def prepare_runtime_heartbeat(runtime, device_id, address_id):
     """Reserve native Raw pairs and mint only a runtime-bound native window."""
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
@@ -133,10 +148,7 @@ def prepare_runtime_heartbeat(runtime, device_id, address_id):
         proof_pattern = re.compile(rf"heartbeat-runtime-site-{site.site_id}-run-([1-9][0-9]*)-allocated\.proof")
         raw_pattern = re.compile(r"run-([1-9][0-9]*)")
         for directory, pattern in ((base, raw_pattern), (control.canonical_root, proof_pattern)):
-            for entry in directory.iterdir():
-                match = pattern.fullmatch(entry.name)
-                if match:
-                    high = max(high, require_id(int(match[1])))
+            high = _scan_runtime_heartbeat_high_water(directory, pattern, high)
         run_id = require_id(high + 1)
         with site.transaction_guard():
             require_unused_native_heartbeat_run(site, run_id)
