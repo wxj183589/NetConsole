@@ -1121,6 +1121,8 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         return await call_next(request)
     view=_ReadOnlySite(site.directory,site.site_id,Event());scheduler=CollectionScheduler()
     install_persistent_mr_mesh_collect_route(app,view,launch,scheduler=scheduler,runtime_owner=owner)
+    from netconsole.backend.v2_product_runtime_mr_history import install_runtime_mr_history
+    install_runtime_mr_history(app,admission,lease_active=view.active)
     try:
         params={"site_id":"8","requested_launch_id":launch,"device_id":scope["device_id"],"address_id":scope["address_id"]}
         result=TestClient(app).post("/api/v2/integer/catalog/mr-mesh-link/collect",params=params,
@@ -1131,5 +1133,17 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert db.execute("SELECT source_id FROM collection_admissions WHERE task_id=?",(result.json()["task_id"],)).fetchone()==(local_source,)
         assert old_raw.read_bytes()==old_receipt.read_bytes()==b""
         assert owner.task_snapshot()["tasks"][0]["state"]=="COMPLETED"
+        observed = owner.read_collection_evidence(int(result.json()["task_id"])).item.observed_at_ns
+        history_params = params | {"role":"BACKUP","from_ns":str(observed-1),"before_ns":str(observed+1)}
+        history = TestClient(app).get("/api/v2/integer/history-index/mr-mesh",params=history_params)
+        assert history.status_code==200, history.text
+        item, = history.json()["items"]
+        assert item["source_id"]==local_source and item["received_ns"]==str(observed)
+        assert [row["reported_link_state"] for row in item["observations"]]==["Active(ax)","Standby(a)"]
+        assert history.json()["has_more"] is False
+        assert TestClient(app).get("/api/v2/integer/history-index/mr-mesh",params=history_params | {"role":"PRIMARY"}).status_code==403
+        raw_path=site.directory/"raw"/f"mr_mesh_link/session-{item['session_id']}/1.raw"
+        raw_path.write_bytes(b"changed")
+        assert TestClient(app).get("/api/v2/integer/history-index/mr-mesh",params=history_params).status_code==503
     finally:
         owner.request_shutdown();assert owner.shutdown_drained;scheduler.shutdown();view.closed.set()

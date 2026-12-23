@@ -494,6 +494,10 @@ def open_v2_persistent_catalog(
             runtime_admission=runtime_admission,
         )
 
+        if runtime_admission is not None:
+            from netconsole.backend.v2_product_runtime_mr_history import install_runtime_mr_history
+            install_runtime_mr_history(app, runtime_admission, lease_active=site.active)
+
         def fixed_syslog_evidence(*, task_id=None, after=0, before=None, limit=100, after_task_id=None):
             # Fixed-grant current owner only; enrolled runtime has its own
             # independently verified mapped History path. A Static lease

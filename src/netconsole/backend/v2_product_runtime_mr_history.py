@@ -1,0 +1,120 @@
+"""Ordinary enrolled local MR command observations, independently reconciled with Raw."""
+from contextlib import ExitStack
+from hashlib import sha256
+import json
+import re
+from sqlite3 import DatabaseError
+
+from fastapi import HTTPException, Query, Request, Response
+from netconsole.application.rail_transit.v2_persistent_history_index import _require_enrolled_history_target
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.core.v2_integer_identity import encode_id, require_id, SourceDeviceKey
+from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence, read_collection_task
+from netconsole.repositories.v2_persistent_mr_mesh_link import read_native_mr_history_page, read_mr_mesh_observations, IntegerMrMeshTarget, read_exact_mr_mesh_task
+from netconsole.services.online_mr.v2_native_mesh_projection import parse_native_mr_mesh_rows, MR_MESH_COMMAND, MAX_MR_MESH_RAW
+
+_PATH = "/api/v2/integer/history-index/mr-mesh"
+_NO_STORE = {"Cache-Control":"no-store"}
+
+
+def _verified_command(site, root, item):
+    task = read_collection_task(site, item.task_id)
+    if task is None or (task.session_id,task.operation,task.state,task.outcome,task.fact_count,task.completed_at_ns) != (
+        item.session_id,"MR_MESH_LINK","COMPLETED","OBSERVED",item.fact_count,item.observed_at_ns):
+        raise ValueError("MR terminal Tasks mismatch")
+    match = re.fullmatch(r"mr_mesh_link/session-([1-9][0-9]*)/([1-9][0-9]*)\.raw",item.raw_locator or "")
+    if match is None or int(match[1]) != item.session_id:
+        raise ValueError("invalid native MR raw locator")
+    sequence = require_id(int(match[2]))
+    with ExitStack() as held:
+        domain = site.directory/"raw"/"mr_mesh_link"
+        folder = domain/f"session-{item.session_id}"
+        _pin_raw_object(root,domain,held,directory=True)
+        _pin_raw_object(root,folder,held,directory=True)
+        raw, raw_id = _pin_raw_object(root,folder/f"{sequence}.raw",held)
+        receipt, receipt_id = _pin_raw_object(root,folder/f"{sequence}.receipt",held)
+        if (raw_id,receipt_id)!=(item.raw_file_id,item.receipt_file_id):
+            raise PermissionError("MR original Raw identities changed")
+        payload=root.api.read_snapshot(raw,root.api.snapshot_length(raw,MAX_MR_MESH_RAW))
+        body=root.api.read_snapshot(receipt,root.api.snapshot_length(receipt,4096))
+        indexed, checked_payload, checked_receipt=read_collection_raw_evidence(site,item.task_id)
+        if indexed!=item or payload!=checked_payload or body!=checked_receipt:
+            raise ValueError("MR Raw index changed")
+        fields=json.loads(body)
+        target=fields.get("target",{})
+        if type(target) is not dict or type(target.get("source")) is not dict:
+            raise ValueError("MR original receipt target malformed")
+        source=target["source"]
+        expected={"kind":"mr-mesh-link-command","schema":1,"target": {
+            "site_id":item.site_id,"device_id":item.device_id,"address_id":item.address_id,"role":item.role,
+            "source":{"source_id":item.source_id,"generation_id":item.generation_id,
+                      "local_device_id":require_id(source.get("local_device_id"))}},
+            "address":fields.get("address"),"task_id":item.task_id,"session_id":item.session_id,
+            "sequence":sequence,"command":MR_MESH_COMMAND,"received_ns":item.observed_at_ns,
+            "size":len(payload),"raw_sha256":sha256(payload).hexdigest()}
+        from ipaddress import ip_address
+        if str(ip_address(expected["address"]))!=expected["address"] or body!=json.dumps(expected,sort_keys=True,separators=(",",":")).encode("ascii") or sha256(body).hexdigest()!=item.raw_receipt_sha256:
+            raise ValueError("MR original receipt scope differs")
+        with site.transaction_guard():
+            _current_address, exact = read_exact_mr_mesh_task(site, IntegerMrMeshTarget(
+                item.site_id, SourceDeviceKey(item.source_id,item.generation_id,source["local_device_id"]),
+                item.device_id,item.address_id,item.role),item.task_id,item.session_id)
+            if exact != task:
+                raise ValueError("MR exact admission changed")
+        rows=tuple((item.session_id,sequence,ordinal,item.device_id,item.address_id,item.source_id,item.generation_id,
+                    item.observed_at_ns,*record,item.raw_receipt_sha256)
+                   for ordinal,record in enumerate(parse_native_mr_mesh_rows(payload),1))
+        if len(rows)!=item.fact_count or not 1<=len(rows)<=256:
+            raise ValueError("MR original observation count differs")
+        with site.transaction_guard():
+            read_mr_mesh_observations(site,rows)
+        return {"task_id":encode_id(item.task_id),"session_id":encode_id(item.session_id),
+                "received_ns":str(item.observed_at_ns),"source_id":encode_id(item.source_id),
+                "generation_id":encode_id(item.generation_id),"observed_address":expected["address"],
+                "observations":[{"ordinal":row[2],"peer_name":row[8],"peer_mac":row[9],
+                    "bssid":row[10],"interface":row[11],"reported_link_state":row[12],"rssi":row[13],
+                    "radio_mode":row[14],"reported_online_time":row[15]} for row in rows]}
+
+
+def install_runtime_mr_history(app, runtime, *, lease_active):
+    @app.get(_PATH)
+    def history(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,address_id:str,
+                role:str,from_ns:str,before_ns:str,after_ns:str|None=None,after_task_id:str|None=None,
+                limit:int=Query(4,ge=1,le=8)):
+        response.headers.update(_NO_STORE)
+        if getattr(request.state,"desktop_session_authenticated",False) is not True:
+            raise HTTPException(401,"desktop session required",headers=_NO_STORE)
+        if (site_id,requested_launch_id)!=(str(runtime.enrollment.site_id),runtime.launch_id):
+            raise HTTPException(409,"MR history scope changed",headers=_NO_STORE)
+        def number(value):
+            if not isinstance(value,str) or re.fullmatch(r"[1-9][0-9]{0,18}",value) is None:
+                raise ValueError("invalid integer scope")
+            return require_id(int(value))
+        try:
+            keys=[k for k,_ in request.query_params.multi_items()]
+            if len(keys)!=len(set(keys)) or set(keys)-{"site_id","requested_launch_id","device_id","address_id","role","from_ns","before_ns","after_ns","after_task_id","limit"}:
+                raise ValueError("invalid keys")
+            device,address,start,end=map(number,(device_id,address_id,from_ns,before_ns))
+            if role not in {"PRIMARY","BACKUP"} or not 0<end-start<=31*86400*10**9 or (after_ns is None)!=(after_task_id is None):
+                raise ValueError("invalid range")
+            after=None if after_ns is None else (number(after_ns),number(after_task_id))
+        except ValueError:
+            raise HTTPException(400,"invalid MR history scope",headers=_NO_STORE) from None
+        if not lease_active():
+            raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
+        try:
+            with runtime.hold_site() as (site,root,_held), runtime.hold_local_source(site) as identity:
+                _require_enrolled_history_target(site,device,address,role)
+                page,more=read_native_mr_history_page(site,device_id=device,address_id=address,role=role,
+                    source_id=identity.source_id,generation_id=identity.generation_id,start=start,before=end,after=after,limit=limit)
+                items=[_verified_command(site,root,item) for item in page]
+        except PermissionError:
+            raise HTTPException(403,"MR history scope or native evidence unavailable",headers=_NO_STORE) from None
+        except (ValueError,TypeError,LookupError,OSError,RuntimeError,DatabaseError):
+            raise HTTPException(503,"MR history evidence unavailable",headers=_NO_STORE) from None
+        if not lease_active():
+            raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
+        return {"site_id":encode_id(runtime.enrollment.site_id),"launch_id":runtime.launch_id,"device_id":encode_id(device),
+                "address_id":encode_id(address),"role":role,"from_ns":from_ns,"before_ns":before_ns,
+                "evidence":"NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED","items":items,"has_more":more,
+                "next_cursor":None if not more else {"received_ns":items[-1]["received_ns"],"task_id":items[-1]["task_id"]}}
