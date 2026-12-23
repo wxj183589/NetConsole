@@ -6,7 +6,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.application.rail_transit.v2_trackside_ap_export import build_trackside_ap_workbook
 from netconsole.core.v2_integer_identity import encode_id, require_id
-from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_business, read_trackside_ap_inventory_summary, read_trackside_ap_placement
+from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_business, read_trackside_ap_inventory_summary, read_trackside_ap_placement, read_trackside_ap_selection
 
 _NO_STORE = {"Cache-Control": "no-store"}
 
@@ -101,6 +101,29 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str) ->
             raise HTTPException(503, "persistent V2 trackside AP data unavailable", headers=_NO_STORE) from None
         return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **page}
 
+
+    @app.get("/api/v2/integer/catalog/trackside-ap/selection")
+    def trackside_ap_selection(request: Request, response: Response, site_id: str, requested_launch_id: str,
+        role: str, ap_name: str | None = Query(None, max_length=200),
+        station_id: str | None = Query(None, max_length=19),
+        organization_id: str | None = Query(None, max_length=19),
+        include_descendants: str | None = Query(None, max_length=1)) -> dict:
+        require_scope(request, response, site_id, requested_launch_id,
+                      {"site_id", "requested_launch_id", "role", "ap_name", "station_id", "organization_id", "include_descendants"})
+        station_key = require_filters(ap_name, None, station_id)
+        organization, descendants = require_organization(None, station_id, organization_id, include_descendants)
+        if role not in ("PRIMARY", "BACKUP") or station_key is None and organization is None:
+            raise HTTPException(400, "exact AP organization and role required", headers=_NO_STORE)
+        try:
+            result = read_trackside_ap_selection(site, role=role, station_id=station_key, organization_id=organization,
+                                                 include_descendants=descendants, ap_name=ap_name)
+        except LookupError:
+            raise HTTPException(404, "AP organization not enrolled", headers=_NO_STORE) from None
+        except OverflowError:
+            raise HTTPException(413, "AP selection exceeds 5000 devices", headers=_NO_STORE) from None
+        except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+            raise HTTPException(503, "AP selection unavailable", headers=_NO_STORE) from None
+        return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **result}
 
     @app.get("/api/v2/integer/catalog/trackside-ap/placement")
     def trackside_ap_placement(

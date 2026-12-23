@@ -304,3 +304,53 @@ export function tracksideApOpticalFactTsv(rows: readonly TracksideApOpticalFactE
     }),
   ].join('\r\n')
 }
+
+export type TracksideApSelectionRole = 'PRIMARY' | 'BACKUP'
+export interface TracksideApSelection {
+  site_id: IntegerWireId
+  launch_id: string
+  organization_id: IntegerWireId
+  organization_name: string
+  include_descendants: boolean
+  role: TracksideApSelectionRole
+  target_count: number
+  ready_count: number
+  items: {
+    device_id: IntegerWireId; name: string; organization_name: string
+    ac_id: IntegerWireId | null; address_id: IntegerWireId | null; address: string | null
+    state: 'ready' | 'missing_ac' | 'missing_address' | 'ambiguous_address'
+  }[]
+}
+export function tracksideApSelectionPath(scope: TracksideApBusinessScope, filters: TracksideApFilters, role: TracksideApSelectionRole): string {
+  if ((filters.stationId === undefined && filters.organizationId === undefined) || filters.station
+    || !['PRIMARY', 'BACKUP'].includes(role)) throw new Error('须选择已登记组织与管理地址角色')
+  const params = tracksideFilterParams(scope, filters)
+  params.set('role', role)
+  return `/api/v2/integer/catalog/trackside-ap/selection?${params}`
+}
+export function assertTracksideApSelection(scope: TracksideApBusinessScope, filters: TracksideApFilters,
+                                          role: TracksideApSelectionRole, value: TracksideApSelection) {
+  const expected = filters.stationId ?? filters.organizationId
+  if (expected === undefined || !value || tracksideApId(value.site_id) !== tracksideApId(scope.siteId)
+    || value.launch_id !== scope.launchId || tracksideApId(value.organization_id) !== tracksideApId(expected)
+    || value.include_descendants !== Boolean(filters.includeDescendants) || value.role !== role
+    || typeof value.organization_name !== 'string' || !value.organization_name || !Array.isArray(value.items)
+    || value.items.length > 5000 || value.target_count !== value.items.length) throw new Error('全站 AP 范围无效')
+  let last = 0n
+  let ready = 0
+  for (const item of value.items) {
+    const id = BigInt(tracksideApId(item.device_id))
+    if (item.ac_id !== null) tracksideApId(item.ac_id)
+    if (item.address_id !== null) tracksideApId(item.address_id)
+    if (id <= last || typeof item.name !== 'string' || !item.name || typeof item.organization_name !== 'string' || !item.organization_name
+      || (item.address_id === null ? item.address !== null : typeof item.address !== 'string' || !item.address)
+      || !['ready', 'missing_ac', 'missing_address', 'ambiguous_address'].includes(item.state)
+      || (item.state === 'ready' ? item.ac_id === null || item.address_id === null
+        : item.state === 'missing_ac' ? item.ac_id !== null : item.ac_id === null || item.address_id !== null)) {
+      throw new Error('全站 AP 目标身份无效')
+    }
+    if (item.state === 'ready') ready++
+    last = id
+  }
+  if (value.ready_count !== ready) throw new Error('全站 AP 目标统计不一致')
+}

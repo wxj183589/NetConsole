@@ -1,6 +1,6 @@
 import { apiRequest } from './client'
-import { assertTracksideApPage, assertTracksideApSummary, assertTracksideApPlacement, tracksideApPath, tracksideApSummaryPath, tracksideApPlacementPath } from './v2TracksideApScope'
-import type { TracksideApBusinessPage, TracksideApBusinessScope, TracksideApFilters, TracksideApInventorySummary, TracksideApPlacement } from './v2TracksideApScope'
+import { assertTracksideApPage, assertTracksideApSummary, assertTracksideApPlacement, tracksideApPath, tracksideApSummaryPath, tracksideApPlacementPath, tracksideApSelectionPath, assertTracksideApSelection } from './v2TracksideApScope'
+import type { TracksideApBusinessPage, TracksideApBusinessScope, TracksideApFilters, TracksideApInventorySummary, TracksideApPlacement, TracksideApSelection, TracksideApSelectionRole } from './v2TracksideApScope'
 
 export async function getTracksideApBusinessPage(
   scope: TracksideApBusinessScope, options: TracksideApFilters & { after?: number | string; signal?: AbortSignal } = {},
@@ -29,5 +29,14 @@ export async function getTracksideApPlacement(
     signal: options.signal, coalesce: false,
   })
   assertTracksideApPlacement(scope, fitApId, result, options.after)
+  return result
+}
+
+export async function getTracksideApSelection(scope: TracksideApBusinessScope,
+  options: TracksideApFilters & { role: TracksideApSelectionRole; signal?: AbortSignal }): Promise<TracksideApSelection> {
+  const result = await apiRequest<TracksideApSelection>(tracksideApSelectionPath(scope, options, options.role), {
+    signal: options.signal, coalesce: false,
+  })
+  assertTracksideApSelection(scope, options, options.role, result)
   return result
 }

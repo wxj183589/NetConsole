@@ -44,7 +44,7 @@ const api = vi.hoisted(() => ({
   updateTracksideWpsTarget: vi.fn(),
   tracksideApBusinessDownloadRequest: vi.fn(),
 }))
-const nativeApi = vi.hoisted(() => ({ getTracksideApBusinessPage: vi.fn(), getTracksideApInventorySummary: vi.fn(), getTracksideApPlacement: vi.fn(), listIntegerCatalogOrganizations: vi.fn(), getIntegerCatalogDevice: vi.fn(), getFitApOpticalPage: vi.fn(), getSwitchLldpPage: vi.fn() }))
+const nativeApi = vi.hoisted(() => ({ getTracksideApBusinessPage: vi.fn(), getTracksideApInventorySummary: vi.fn(), getTracksideApPlacement: vi.fn(), getTracksideApSelection: vi.fn(), listIntegerCatalogOrganizations: vi.fn(), getIntegerCatalogDevice: vi.fn(), getFitApOpticalPage: vi.fn(), getSwitchLldpPage: vi.fn() }))
 const taskApi = vi.hoisted(() => ({
   acknowledgeAllTaskAlerts: vi.fn(),
   acknowledgeTask: vi.fn(),
@@ -88,7 +88,7 @@ const consoleMocks = vi.hoisted(() => ({
 }))
 
 vi.mock('../../api/tracksideApBusiness', () => api)
-vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: nativeApi.getTracksideApBusinessPage, getTracksideApInventorySummary: nativeApi.getTracksideApInventorySummary, getTracksideApPlacement: nativeApi.getTracksideApPlacement }))
+vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: nativeApi.getTracksideApBusinessPage, getTracksideApInventorySummary: nativeApi.getTracksideApInventorySummary, getTracksideApPlacement: nativeApi.getTracksideApPlacement, getTracksideApSelection: nativeApi.getTracksideApSelection }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: nativeApi.getSwitchLldpPage }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: nativeApi.getFitApOpticalPage }))
 vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({
@@ -625,6 +625,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     nativeApi.getTracksideApInventorySummary.mockImplementation(async (scope: { siteId: string; launchId: string }) => ({
       site_id: scope.siteId, launch_id: scope.launchId, inventory_count: 2, planned_count: 1, assigned_station_count: 1, linked_ac_count: 0,
     }))
+    nativeApi.getTracksideApSelection.mockReset()
     nativeApi.getTracksideApPlacement.mockReset()
     nativeApi.getTracksideApPlacement.mockRejectedValue(new Error('fixture unavailable'))
     nativeApi.listIntegerCatalogOrganizations.mockReset()
@@ -719,12 +720,28 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(placement.get('a').attributes('href')).toContain('org_id=4')
     expect(placement.get('a').attributes('href')).toContain(`org_launch=${scope.launchId}`)
     expect(nativeApi.getTracksideApPlacement).toHaveBeenCalledWith(scope, row.fit_ap_id, expect.objectContaining({ signal: expect.anything() }))
+    nativeApi.getTracksideApSelection.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId, organization_id: orgId,
+      organization_name: station.name, include_descendants: true, role: 'PRIMARY', target_count: 41, ready_count: 40,
+      items: Array.from({length:41}, (_, index) => ({device_id: String(index+1), name: '全站 AP '+(index+1),
+        organization_name: child.name, ac_id: index===40 ? null : '82', address_id:'83', address:'192.0.2.8',
+        state: index===40 ? 'missing_ac' : 'ready'})) })
+    await buttons(wrapper, '核对当前组织全部 AP')[0].trigger('click')
+    await flushPromises()
+    expect(nativeApi.getTracksideApSelection.mock.lastCall?.[1]).toMatchObject({ organizationId: orgId, includeDescendants: true, role: 'PRIMARY' })
+    const preview = wrapper.get('[aria-label="整站 AP 采集范围"]')
+    expect(preview.text()).toContain('全部 41 个 AP，基础资料齐备 40 个，待核对 1 个')
+    expect(preview.text()).not.toContain('全站 AP 41')
+    await buttons(wrapper, '下一组')[0].trigger('click')
+    expect(preview.text()).toContain('全站 AP 41')
+    expect(preview.text()).toContain('AC 关系未登记')
+    expect(platformMocks.requestV2NativeCollection).not.toHaveBeenCalled()
     // Selecting the same-named unrelated organization by exact identity
     // neither includes the prior station nor infers a shared plan.
     await wrapper.findAll('select')[0].setValue('org:5')
     await buttons(wrapper, '查询')[0].trigger('click')
     await flushPromises()
     expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1]).toMatchObject({ organizationId: '5', includeDescendants: true })
+    expect(wrapper.text()).not.toContain('全部 41 个 AP')
     expect(api.listTracksideApBusiness).not.toHaveBeenCalled()
     wrapper.unmount()
   })

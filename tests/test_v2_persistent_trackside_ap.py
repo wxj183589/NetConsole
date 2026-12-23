@@ -386,3 +386,45 @@ def test_organization_subtree_filter_and_exact_persisted_placement_on_live_stati
         assert client.get(_PATH + "/placement", params=params | {"fit_ap_id": str(ap)}, headers={}).status_code == 401
         assert client.get(_PATH + "/placement", params=params | {"fit_ap_id": str(ap), "requested_launch_id": "c"*32}, headers=headers).status_code == 409
     assert before == {p.name: p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+
+
+def test_whole_station_selection_previews_all_exact_targets_no_collection(inventory):
+    site, scope, ap, missing, _, ac, *_ = inventory
+    with closing(site._open("static")) as db:
+        station = db.execute("SELECT org_id FROM devices WHERE device_id=?", (ap,)).fetchone()[0]
+    subgroup = site.register_organization("Subgroup", "other", station)
+    fallback = site.register_device("Only primary", kind="fit_ap", org_id=station)
+    site.enroll_fit_ap(fallback, ac)
+    site.register_management_address(fallback, "PRIMARY", "198.51.100.1")
+    good = site.register_management_address(ap, "BACKUP", "192.0.2.23")
+    ambiguous = site.register_device("Ambiguous", kind="fit_ap", org_id=subgroup)
+    site.enroll_fit_ap(ambiguous, ac)
+    site.register_management_address(ambiguous, "BACKUP", "198.51.100.2")
+    site.register_management_address(ambiguous, "BACKUP", "198.51.100.3")
+    with closing(site._open("static", writable=True)) as db, db:
+        db.executemany("INSERT INTO devices(name,kind,org_id) VALUES(?,'fit_ap',?)", ((f"Bulk {i}", subgroup) for i in range(45)))
+    before = {p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+    install_persistent_trackside_ap_route(app, scope, _LAUNCH)
+    headers = {DESKTOP_SESSION_HEADER: _TOKEN}
+    path = _PATH + "/selection"
+    query = {"site_id": str(site.site_id), "requested_launch_id": _LAUNCH, "organization_id": str(station),
+             "include_descendants": "1", "role": "BACKUP"}
+    with TestClient(app) as client:
+        assert client.get(path, params=query).status_code == 401
+        response = client.get(path, params=query, headers=headers)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["target_count"] == 48 and result["ready_count"] == 1
+        rows = {int(row["device_id"]): row for row in result["items"]}
+        assert missing not in rows
+        assert rows[ap]["state"] == "ready" and int(rows[ap]["address_id"]) == good
+        assert rows[fallback]["state"] == "missing_address" and rows[fallback]["address"] is None
+        assert rows[ambiguous]["state"] == "ambiguous_address" and rows[ambiguous]["address_id"] is None
+        partial = client.get(path, params=query | {"include_descendants":"0"}, headers=headers).json()
+        assert partial["target_count"] == 2
+        for invalid, status in (({"requested_launch_id":"b"*32},409),({"role":"BOTH"},400),
+                                ({"organization_id":"01"},400),({"source_id":"1"},400)):
+            assert client.get(path, params=query | invalid, headers=headers).status_code == status
+    assert before == {p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}

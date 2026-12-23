@@ -458,3 +458,58 @@ def read_trackside_ap_placement(site, *, fit_ap_id: int, after_id: int | None = 
         "planning_count": count, "items": items,
         "next_cursor": encode_id(rows[limit - 1][0]) if len(rows) > limit else None,
     }
+
+
+def read_trackside_ap_selection(site, *, role: str, station_id: int | None = None,
+                                organization_id: int | None = None, include_descendants: bool = False,
+                                ap_name: str | None = None) -> dict:
+    """Preview one explicit registered organization scope from a single Static snapshot.
+
+    This is not an execution grant or proof of reachability. No Dynamic scan,
+    credentials, source allocation, or network collection during selection.
+    """
+    _validate_inventory_filters(ap_name, None, station_id, organization_id, include_descendants)
+    if not site.active() or role not in ("PRIMARY", "BACKUP") or (station_id is None and organization_id is None):
+        raise ValueError("invalid exact AP selection scope")
+    selected = station_id if station_id is not None else organization_id
+    with closing(site._open("static")) as static:
+        static.execute("PRAGMA trusted_schema=OFF")
+        static.execute("PRAGMA query_only=ON")
+        static.execute("BEGIN")
+        org = static.execute("SELECT kind,name FROM organizations WHERE org_id=?", (selected,)).fetchone()
+        if org is None or (station_id is not None and org[0] not in ("station", "depot", "parking_yard")):
+            raise LookupError("selected AP organization not enrolled")
+        rows = static.execute(
+            """WITH RECURSIVE selected_orgs(org_id) AS (
+                   SELECT org_id FROM organizations WHERE org_id=?
+                   UNION SELECT child.org_id FROM organizations child
+                     JOIN selected_orgs parent ON child.parent_org_id=parent.org_id WHERE ?=1
+               )
+               SELECT ap.device_id, ap.name, direct.name, ac.device_id,
+                      count(addr.address_id), min(addr.address_id), min(addr.address)
+               FROM devices ap
+               JOIN selected_orgs scope ON scope.org_id=ap.org_id
+               JOIN organizations direct ON direct.org_id=ap.org_id
+               LEFT JOIN fit_ap_ac rel ON ap.device_id=rel.fit_ap_id
+               LEFT JOIN devices ac ON ac.device_id=rel.ac_id AND ac.kind='ac' AND ac.retired=0
+               LEFT JOIN management_addresses addr ON addr.device_id=ap.device_id AND addr.role=?
+               WHERE ap.kind='fit_ap' AND ap.retired=0
+                  AND (? IS NULL OR instr(lower(ap.name),lower(?))>0)
+               GROUP BY ap.device_id ORDER BY ap.device_id LIMIT 5001""",
+            (selected, int(include_descendants), role, ap_name, ap_name),
+        ).fetchall()
+    if len(rows) > 5000:
+        raise OverflowError("AP selection exceeds bounded preview")
+    if not site.active():
+        raise ValueError("AP selection lease ended")
+    items = []
+    for device, name, group, ac, count, address_id, address in rows:
+        state = "ready" if ac is not None and count == 1 else (
+            "missing_ac" if ac is None else "missing_address" if count == 0 else "ambiguous_address")
+        items.append({"device_id": encode_id(device), "name": name, "organization_name": group,
+                      "ac_id": None if ac is None else encode_id(ac),
+                      "address_id": encode_id(address_id) if count == 1 else None,
+                      "address": address if count == 1 else None, "state": state})
+    return {"organization_id": encode_id(selected), "organization_name": org[1],
+            "include_descendants": include_descendants, "role": role,
+            "items": items, "target_count": len(items), "ready_count": sum(item["state"] == "ready" for item in items)}

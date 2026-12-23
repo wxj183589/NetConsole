@@ -43,9 +43,9 @@ import type { SwitchLldpAssociation, SwitchLldpPage } from '../../api/v2SwitchLl
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
-import { getTracksideApBusinessPage, getTracksideApInventorySummary, getTracksideApPlacement } from '../../api/v2TracksideAp'
+import { getTracksideApBusinessPage, getTracksideApInventorySummary, getTracksideApPlacement, getTracksideApSelection } from '../../api/v2TracksideAp'
 import { TRACKSIDE_AP_COLUMNS, TRACKSIDE_OPTICAL_EVIDENCE_LABELS, TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS, countTracksidePageEvidence, tracksideApDisplayValue, tracksideApId, tracksideApPageTsv, tracksideApOpticalFactTsv } from '../../api/v2TracksideApScope'
-import type { TracksideApBusinessPage as NativeTracksidePage, TracksideApBusinessRow as NativeTracksideRow, TracksideApFilters, TracksideApInventorySummary, TracksideApOpticalFactExportRow, TracksideApPlacement, TracksideApOrganization } from '../../api/v2TracksideApScope'
+import type { TracksideApBusinessPage as NativeTracksidePage, TracksideApBusinessRow as NativeTracksideRow, TracksideApFilters, TracksideApInventorySummary, TracksideApOpticalFactExportRow, TracksideApPlacement, TracksideApOrganization, TracksideApSelection, TracksideApSelectionRole } from '../../api/v2TracksideApScope'
 import { getActiveSite } from '../../api/siteStorage'
 import type { NcDataTableContextMenuItem } from '../../components/table/NcDataTableContextMenu'
 import {
@@ -586,6 +586,38 @@ const nativeLoading = ref(false)
 const nativeError = ref('')
 const nativeDraft = reactive({ apName: '', station: '', includeDescendants: false })
 const nativeApplied = ref<TracksideApFilters>({ apName: '', station: '' })
+const nativeGroupRole = ref<TracksideApSelectionRole>('PRIMARY')
+const nativeGroupPreview = ref<TracksideApSelection>()
+const nativeGroupBusy = ref(false)
+const nativeGroupError = ref('')
+const nativeGroupPage = ref(1)
+const nativeExactGroup = computed(() => nativeApplied.value.organizationId !== undefined || nativeApplied.value.stationId !== undefined)
+const nativeGroupPageRows = computed(() => nativeGroupPreview.value?.items.slice((nativeGroupPage.value - 1) * 40, nativeGroupPage.value * 40) || [])
+const nativeGroupStateNames = { ready: '基础资料齐备', missing_ac: 'AC 关系未登记', missing_address: '未登记所选管理地址', ambiguous_address: '所选地址不唯一' }
+let nativeGroupRequest: AbortController | undefined
+function clearNativeGroupPreview() {
+  nativeGroupRequest?.abort()
+  nativeGroupRequest = undefined
+  nativeGroupPreview.value = undefined
+  nativeGroupBusy.value = false
+  nativeGroupError.value = ''
+  nativeGroupPage.value = 1
+}
+watch([nativeScopeKey, nativeApplied, nativeGroupRole, pageActive], clearNativeGroupPreview, { flush: 'sync' })
+async function previewNativeGroup() {
+  const scope = nativeScope.value
+  if (!scope || !nativeExactGroup.value || nativeGroupBusy.value || !pageActive.value || nativeLoading.value) return
+  clearNativeGroupPreview()
+  const key = nativeScopeKey.value
+  const request = nativeGroupRequest = new AbortController()
+  nativeGroupBusy.value = true
+  try {
+    const result = await getTracksideApSelection(scope, { ...nativeApplied.value, role: nativeGroupRole.value, signal: request.signal })
+    if (!request.signal.aborted && nativeGroupRequest === request && key === nativeScopeKey.value && pageActive.value) nativeGroupPreview.value = result
+  } catch {
+    if (!request.signal.aborted && nativeGroupRequest === request && key === nativeScopeKey.value) nativeGroupError.value = '整站范围暂不可核实；超过 5000 台时请缩小已登记组织范围。'
+  } finally { if (nativeGroupRequest === request) { nativeGroupRequest = undefined; nativeGroupBusy.value = false } }
+}
 const nativeCursors = ref<(number | string | undefined)[]>([undefined])
 const nativeSummary = ref<TracksideApInventorySummary>()
 const nativeSummaryError = ref(false)
@@ -1099,6 +1131,7 @@ async function refreshNativeBusinessAfterCollection(): Promise<void> {
 }
 
 function invalidateNative(clearFilters = false): void {
+  clearNativeGroupPreview()
   clearNativeSelectedAp()
   closeNativeDetail()
   nativeRevision += 1
@@ -2615,6 +2648,25 @@ onBeforeUnmount(() => {
           </template>
         </NcDataTable>
       </div>
+      <section v-if="nativeExactGroup" class="content-card" aria-label="整站 AP 采集范围">
+        <div class="actions">
+          <strong>整站范围核对</strong>
+          <el-select v-model="nativeGroupRole" aria-label="整站管理地址角色" :disabled="nativeGroupBusy">
+            <el-option label="主管理地址" value="PRIMARY" /><el-option label="备用管理地址" value="BACKUP" />
+          </el-select>
+          <el-button :loading="nativeGroupBusy" :disabled="nativeLoading || nativeBatchBusy || nativeOpticalReviewBusy" @click="previewNativeGroup">核对当前组织全部 AP</el-button>
+        </div>
+        <small>仅核对已应用组织（含所选子级范围及 AP 名称筛选），不以本页或当前光衰状态筛选代替整站。仅基础资料核对，不启动采集或生成授权。</small>
+        <p v-if="nativeGroupError" role="alert">{{ nativeGroupError }}</p>
+        <template v-if="nativeGroupPreview">
+          <p role="status">{{ nativeGroupPreview.organization_name }} · {{ nativeGroupPreview.include_descendants ? '包含子级' : '直接归属' }} · 全部 {{ nativeGroupPreview.target_count }} 个 AP，基础资料齐备 {{ nativeGroupPreview.ready_count }} 个，待核对 {{ nativeGroupPreview.target_count - nativeGroupPreview.ready_count }} 个。</p>
+          <div v-for="item in nativeGroupPageRows" :key="String(item.device_id)">
+            {{ item.name }} · {{ item.organization_name }} · {{ item.address || '—' }} · {{ nativeGroupStateNames[item.state] }}
+          </div>
+          <el-button :disabled="nativeGroupPage <= 1" @click="nativeGroupPage--">上一组</el-button>
+          <el-button :disabled="nativeGroupPage * 40 >= nativeGroupPreview.target_count" @click="nativeGroupPage++">下一组</el-button>
+        </template>
+      </section>
       <section v-if="nativeSelectedApRows.length" class="content-card" aria-label="待采集 AP">
         <div class="actions">
           <strong>已选择 {{ nativeSelectedApRows.length }} 个 AP（最多 {{ NATIVE_AP_SELECTION_LIMIT }} 个，可跨页及站点筛选选择）</strong>
