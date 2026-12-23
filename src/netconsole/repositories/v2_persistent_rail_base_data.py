@@ -11,7 +11,8 @@ def read_rail_base_data(site):
     with closing(site._open("static")) as db:
         db.execute("PRAGMA query_only=ON");db.execute("BEGIN")
         homes=db.execute("SELECT org_id,name,kind,parent_org_id FROM organizations WHERE kind IN ('depot','parking_yard') ORDER BY org_id LIMIT ?",(_MAX+1,)).fetchall()
-        stations=db.execute("SELECT org_id,name,parent_org_id FROM organizations WHERE kind='station' ORDER BY org_id LIMIT ?",(_MAX+1,)).fetchall()
+        stations=db.execute("SELECT s.org_id,s.name,s.parent_org_id,p.name FROM organizations s LEFT JOIN organizations p ON p.org_id=s.parent_org_id WHERE s.kind='station' ORDER BY s.org_id LIMIT ?",(_MAX+1,)).fetchall()
+        profile=db.execute("SELECT display_name FROM site_profile WHERE site_id=?",(site.site_id,)).fetchone()
         segments=db.execute("SELECT segment_id,from_org_id,to_org_id,direction FROM rail_segments ORDER BY segment_id LIMIT ?",(_MAX+1,)).fetchall()
         vehicles=db.execute("SELECT vehicle_id,fleet_code,home_org_id FROM vehicles ORDER BY vehicle_id LIMIT ?",(_MAX+1,)).fetchall()
         if max(map(len,(homes,stations,segments,vehicles)))>_MAX:raise ValueError("rail base-data workspace limit exceeded")
@@ -19,8 +20,9 @@ def read_rail_base_data(site):
         homes=[r for r in homes if r[0] in ids];stations=[r for r in stations if r[0] in ids]
         names={r[0]:r[1] for r in stations};home_names={r[0]:r[1] for r in homes}
         if any(a not in names or b not in names for _,a,b,_ in segments) or any(h is not None and h not in home_names for _,_,h in vehicles):raise ValueError("rail resource references invalid")
-    return {"stations":[{"org_id":encode_id(i),"name":n} for i,n,_ in stations],
-        "segments":[{"segment_id":encode_id(i),"from_station":names[a],"to_station":names[b],"direction":d} for i,a,b,d in segments],
+    parent_names={r[0]:r[3] for r in stations}
+    return {"site_name":None if profile is None else profile[0],"stations":[{"org_id":encode_id(i),"name":n,"parent_name":pname} for i,n,_,pname in stations],
+        "segments":[{"segment_id":encode_id(i),"from_station":names[a],"from_parent":parent_names[a],"to_station":names[b],"to_parent":parent_names[b],"direction":d} for i,a,b,d in segments],
         "homes":[{"org_id":encode_id(i),"name":n,"kind":k,"parent_org_id":None if p is None else encode_id(p)} for i,n,k,p in homes],
         "vehicles":[{"vehicle_id":encode_id(i),"fleet_code":code,"home_org_id":None if h is None else encode_id(h),"home_name":home_names.get(h)} for i,code,h in vehicles]}
 
@@ -67,21 +69,21 @@ def export_rail_base_data(site,category):
     from io import StringIO
     data=read_rail_base_data(site)
     headers={
-        "stations":("已登记车站（非站序）",),
-        "segments":("登记起点站","登记终点站","登记方向"),
+        "stations":("已登记车站（非站序）","上级组织"),
+        "segments":("登记起点站","起点上级组织","登记终点站","终点上级组织","登记方向"),
         "vehicles":("列车/车辆编号","所属车辆段/停车场"),
     }
     if category not in headers:raise ValueError("invalid rail base-data export category")
     keys={
-        "stations":("name",),"segments":("from_station","to_station","direction"),"vehicles":("fleet_code","home_name"),
+        "stations":("name","parent_name"),"segments":("from_station","from_parent","to_station","to_parent","direction"),"vehicles":("fleet_code","home_name"),
     }
     def cell(value):
         value="" if value is None else str(value)
         return "'"+value if value.startswith(("\t","\r","\n")) or value.lstrip().startswith(("=","+","-","@")) else value
     output=StringIO(newline="")
     writer=csv.writer(output,quoting=csv.QUOTE_ALL)
-    writer.writerow(headers[category])
-    for row in data[category]:writer.writerow([cell(row[key]) for key in keys[category]])
+    writer.writerow(("局点",*headers[category]))
+    for row in data[category]:writer.writerow([cell(data["site_name"]),*[cell(row[key]) for key in keys[category]]])
     payload=output.getvalue().encode("utf-8-sig")
     if len(payload)>8*1024*1024:raise ValueError("rail base-data export exceeds 8 MiB")
     return payload

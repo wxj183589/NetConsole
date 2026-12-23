@@ -1,4 +1,6 @@
 from contextlib import closing
+from io import StringIO
+import csv
 from fastapi.testclient import TestClient
 from netconsole.backend import v2_persistent_catalog as catalog
 from test_v2_runtime_metadata_write import admitted  # noqa:F401
@@ -36,6 +38,17 @@ def test_vehicle_base_data_explicit_home_and_cold_read(admitted):
         assert changed.json()["vehicle_id"]==identity and changed.json()["vehicles"][0]["fleet_code"]=="Train-A-corrected"
         assert changed.json()["vehicles"][0]["home_org_id"] is None
         assert c.put(edit_path,params=scope,headers=headers,json=edit).status_code==409
+        for category in ("stations","segments","vehicles"):
+            export=c.get(path+"/export",params=scope|{"category":category},headers=headers)
+            assert export.status_code==200,export.text
+            assert export.headers["content-type"].startswith("text/csv") and int(export.headers["content-length"])==len(export.content)
+            rows=list(csv.reader(StringIO(export.content.decode("utf-8-sig"))))
+            assert rows[0][0]=="局点" and rows[1][0]=="test primary"
+            if category=="stations":assert "非站序" in rows[0][1]
+            if category=="segments":assert rows[1][1:]==["A","line","B","line","UP"]
+            if category=="vehicles":assert rows[1][1:]==["Train-A-corrected",""]
+        assert c.get(path+"/export",params=scope|{"category":"history"},headers=headers).status_code==400
+        assert c.get(path+"/export",params=scope|{"category":"vehicles","path":"anything"},headers=headers).status_code==409
     restarted=admitted.admission()
     with restarted.hold_site() as (s,_,__):
         with closing(s._open("static")) as db:

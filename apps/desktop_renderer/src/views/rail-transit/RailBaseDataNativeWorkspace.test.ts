@@ -2,9 +2,9 @@
 import { mount,flushPromises } from '@vue/test-utils'
 import { it,expect,vi } from 'vitest'
 import Workspace from './RailBaseDataNativeWorkspace.vue'
-const m=vi.hoisted(()=>({request:vi.fn(),confirm:vi.fn(),scope:{siteId:'8',launchId:'a'.repeat(32)}}))
+const m=vi.hoisted(()=>({request:vi.fn(),confirm:vi.fn(),download:vi.fn(),scope:{siteId:'8',launchId:'a'.repeat(32)}}))
 vi.mock('../../api/client',()=>({apiRequest:m.request}))
-vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({integerPersistentReadOnly:m.scope}),onPlatformRuntimeStatusChanged:()=>()=>undefined}))
+vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({integerPersistentReadOnly:m.scope}),onPlatformRuntimeStatusChanged:()=>()=>undefined,downloadBackendResource:m.download}))
 vi.mock('../../components/feedback/useConfirm',()=>({useConfirm:()=>({confirm:m.confirm})}))
 it('registers confirmed native vehicle home and reads actual vehicle/list without fabricating station sequence',async()=>{
   const data={site_id:8,launch_id:m.scope.launchId,stations:[{org_id:1,name:'A'},{org_id:2,name:'B'}],segments:[{segment_id:3,from_station:'A',to_station:'B',direction:'UP'}],homes:[{org_id:4,name:'Depot',kind:'depot',parent_org_id:null}],vehicles:[]}
@@ -30,5 +30,9 @@ it('registers confirmed native vehicle home and reads actual vehicle/list withou
   await wrapper.get('[data-testid="vehicle-register"]').trigger('click');await flushPromises()
   expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/rail-base-data/vehicles/6?'),expect.objectContaining({method:'PUT',body:'{"fleet_code":"Train-A-corrected","home":null,"expected_fleet_code":"Train-A","expected_home_org_id":"4"}'}))
   expect(wrapper.text()).toContain('Train-A-corrected')
+  m.download.mockResolvedValue({status:'saved'})
+  await wrapper.get('[data-testid="rail-export-vehicles"]').trigger('click');await flushPromises()
+  expect(m.download).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({apiPath:'/api/v2/integer/catalog/rail-base-data/export',query:{site_id:'8',requested_launch_id:m.scope.launchId,category:'vehicles'}}))
+  expect(wrapper.text()).toContain('已保存当前局点车辆基础信息')
   wrapper.unmount()
 })

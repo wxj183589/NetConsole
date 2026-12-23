@@ -57,6 +57,27 @@ describe('backend download manager', () => {
     expect(await readFile(target)).toEqual(payload)
   })
 
+  it('exports exact native rail base-data CSV to a user-selected file and rejects wrong scope/format',async()=>{
+    const scope={siteId:'8',launchId:'a'.repeat(32)}
+    const request={apiPath:'/api/v2/integer/catalog/rail-base-data/export',query:{site_id:'8',requested_launch_id:scope.launchId,category:'vehicles'},suggestedName:'rail.csv'}
+    expect(()=>validatePersistentArtifactRequest({...request,query:{...request.query,category:'history'}},scope)).toThrow()
+    expect(()=>validatePersistentArtifactRequest({...request,query:{...request.query,site_id:'9'}},scope)).toThrow()
+    expect(()=>validatePersistentArtifactRequest({...request,suggestedName:'rail.exe'},scope)).toThrow()
+    const bytes=Buffer.from('局点,车号\n测试,Train-A\n')
+    const dir=await tempDirectory(),target=resolve(dir,'rail.csv')
+    const server=await loopbackServer((req,res)=>{
+      expect(req.url).toContain('category=vehicles')
+      res.writeHead(200,{'Cache-Control':'no-store','Content-Length':bytes.length,'Content-Type':'text/csv'})
+      res.end(bytes)
+    })
+    const manager=new BackendDownloadManager({backend:{getRuntimeInfo:()=>({baseUrl:server.origin,apiToken:'f'.repeat(48)})},
+      dialog:{showSaveDialog:async()=>({canceled:false,filePath:target})},window:{},pathRegistry:new GrantedPathRegistry(),exclusivePublication:true})
+    expect((await manager.download(validatePersistentArtifactRequest(request,scope))).status).toBe('saved')
+    expect(await readFile(target)).toEqual(bytes)
+    expect((await manager.download(validatePersistentArtifactRequest(request,scope))).status).toBe('failed')
+    expect(await readFile(target)).toEqual(bytes)
+  })
+
   it('uses exact native persistent product scope, verifies Raw and never replaces selected workbook or raced path',async()=>{
     const scope={siteId:'19',launchId:'a'.repeat(32)}
     const query={site_id:scope.siteId,requested_launch_id:scope.launchId}
