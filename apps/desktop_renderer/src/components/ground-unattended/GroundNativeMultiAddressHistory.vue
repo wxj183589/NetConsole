@@ -125,7 +125,9 @@ function restart(){
   if(Number.isFinite(viewStart.value)&&viewEnd.value>viewStart.value){reset(viewStart.value);void read()}
 }
 function resetFull(){
-  viewport.value=null;restart()
+  stop();viewport.value=null
+  if(!props.targets.length){rows.value=[];lanes=[];playhead.value=null;page.value=0;more.value=false;return}
+  restart()
 }
 function changeViewport(next:HistoryV2Viewport){
   const from=Date.parse(next.start_time),before=Date.parse(next.end_time)
@@ -165,7 +167,7 @@ function toggleReplay(){
   lastTick=performance.now();playing.value=true;timer=setInterval(tick,100)
 }
 function updateSpeed(value:0.5|1|2|5){if([0.5,1,2,5].includes(value)){lastTick=performance.now();speed.value=value}}
-function manualNext(){pause();void read()}
+async function manualNext(){pause();const previous=page.value;await read();if(page.value!==previous&&rows.value.length)playhead.value=Number(order(rows.value[0]!)[0]!/1_000_000n)}
 watch(()=>props.targets,resetFull,{immediate:true,flush:'sync'})
 onBeforeUnmount(stop)
 const time=(stamp:string)=>formatBusinessDateTime(stamp)+'.'+String(new Date(stamp).getUTCMilliseconds()).padStart(3,'0')

@@ -119,7 +119,7 @@ const multiExportSelection = computed(() => {
   return {...binding,operation:kind.value,from:start.toISOString(),before:end.toISOString(),
     targets:multiTargets.value.map(({deviceId,addressId})=>({deviceId,addressId}))}
 })
-const multiQueryOpen=ref(false)
+const multiQueryOpen=ref(false),singleReplayOpen=ref(false)
 const multiOtherProbe=ref(false),multiSyslog=ref(false),multiMeshLocal=ref(false),multiMeshPeer=ref(false)
 const meshEligibleCount=computed(()=>multiTargets.value.filter(t=>t.deviceKind==='mr'||t.deviceKind==='ac').length)
 const meshBudgetExceeded=computed(()=>meshEligibleCount.value*(Number(multiMeshLocal.value)+Number(multiMeshPeer.value))>8)
@@ -248,6 +248,13 @@ const combinedTarget = computed(() => {
   return {...target, role: address.role as 'PRIMARY' | 'BACKUP'}
 })
 function openCombined() { clearHistory(); if (combinedTarget.value && pagedSyslog.value) combined.value = true }
+const singleReplayTargets=computed(()=>{
+  const requested=selection.value,device=selectedDevice.value,address=selectedAddress.value
+  if(!enrolledHistory.value||!requested||!device||!address||(address.role!=='PRIMARY'&&address.role!=='BACKUP')||unassociatedMode.value)return []
+  const target={...requested,name:device.name,address:address.address,role:address.role as 'PRIMARY'|'BACKUP'}
+  return [target]
+})
+function openSingleReplay(){clearHistory();if(singleReplayTargets.value.length)singleReplayOpen.value=true}
 const exportSelection = computed(() => {
   const requested = selection.value
   if (!requested || (requested.kind === 'QUICK_PING' && !enrolledHistory.value) || unassociatedMode.value) return undefined
@@ -281,7 +288,7 @@ function clearNeighbors() {
   neighborCursors.value = [undefined]; neighborPageNumber.value = 0
 }
 function clearHistory() {
-  combined.value = false; multiQueryOpen.value=false
+  combined.value = false; multiQueryOpen.value=false; singleReplayOpen.value=false
   clearObservationFocus(); clearNearbyLogs(); clearNeighbors()
   reviewRequest?.abort(); reviewRequest = undefined; rangeReview.value = undefined; rangeReviewKind.value = undefined
   historyRequest?.abort(); historyRequest = undefined; page.value = undefined; syslogPage.value = undefined; queryScope.value = undefined
@@ -743,6 +750,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       </template>
       <el-date-picker v-model="range" type="datetimerange" start-placeholder="开始时间" end-placeholder="结束时间" />
       <el-button v-if="!unassociatedMode" type="primary" :disabled="!selection || catalogLoading" :loading="loading" @click="query">查询回放</el-button>
+      <el-button v-if="enrolledHistory && !unassociatedMode" :disabled="!singleReplayTargets.length || catalogLoading" @click="openSingleReplay">播放所选地址历史</el-button>
       <el-button v-if="!unassociatedMode && pagedSyslog" :disabled="!combinedTarget || catalogLoading" @click="openCombined">多来源时间轴</el-button>
       <el-button v-if="exportSelection" :disabled="catalogLoading || exporting || (exportSelection.operation === 'SYSLOG' && !syslogSiteExportConfirmed)" :loading="exporting" @click="exportV2History">{{ exportSelection.operation === 'SYSLOG' ? '导出整站 Syslog Raw/Facts' : '导出 V2 Raw/Facts' }}</el-button>
       <el-button v-if="canRestoreQueriedRange" :disabled="loading" @click="restoreQueriedRange">返回上次查询区间</el-button>
@@ -792,6 +800,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-button v-if="multiTargets.length" :disabled="!multiExportSelection || catalogLoading || exporting" :loading="exporting" @click="exportMultiHistory(true)">联合导出快速 Ping + Heartbeat</el-button>
       <p v-if="multiTargets.length">先停止采集再导出。全部范围统一核验证据；不会将已显示页或部分成功记录冒充完整导出。无事实记录不代表丢包；工程归属不代表历史位置。</p>
     </section>
+    <GroundNativeMultiAddressHistory v-if="singleReplayOpen && singleReplayTargets.length" :targets="singleReplayTargets" @detail="readHistoryFact" @nearby="showNearbyLogs" @clear-detail="clearFacts();clearNearbyLogs()" />
     <GroundNativeMultiAddressHistory v-if="multiQueryOpen && multiQueryTargets.length" :targets="multiQueryTargets" @detail="readHistoryFact" @nearby="showNearbyLogs" @clear-detail="clearFacts();clearNearbyLogs()" />
     <GroundNativeCombinedHistory v-if="combined && combinedTarget && pagedSyslog" :target="combinedTarget" :copied="stoppedCopy" :mr-eligible="selectedDevice?.kind === 'mr'" :ac-eligible="selectedDevice?.kind === 'ac'" @detail="readHistoryFact" @clear-detail="clearFacts" />
     <GroundCopyUnassociatedSyslog v-if="unassociatedMode && pagedSyslog && scope" :scope="scope" :range="range" :enrolled="enrolledHistory" />
