@@ -74,6 +74,10 @@ def test_ac_resource_batch_wave_limit_follows_scheduler_capacity(monkeypatch):
 
     monkeypatch.setattr(batch, "_submit", submit)
     monkeypatch.setattr("netconsole.backend.v2_product_ac_resource_batch.wait", release_one)
-    batch._run_waves(tuple(AcResourceBatchTarget(str(i + 1), str(i + 11), "PRIMARY", f"192.0.2.{i + 1}") for i in range(4)), (), None)
+    batch._run_waves(
+        tuple(AcResourceBatchTarget(str(i + 1), str(i + 11), "PRIMARY", f"192.0.2.{i + 1}") for i in range(4)),
+        (None,) * 4,
+        None,
+    )
 
     assert max(observed) == 3
