@@ -1254,6 +1254,40 @@ class IntegerSite:
             raise ValueError("expected a current V2 device")
         return row[0]
 
+    def add_managed_device_backup(self, device_id: int, name: str, *, kind: str,
+                                  org_id: int | None, primary_address: str,
+                                  backup_address: str) -> int:
+        """Add an observed backup to a current device without altering used addresses."""
+        device_id = require_id(device_id)
+        name = _name(name)
+        primary, backup = _management_address(primary_address), _management_address(backup_address)
+        if primary is None or backup is None:
+            raise ValueError("backup enrollment requires existing primary and a concrete backup address")
+        ip = ip_address(backup)
+        if ip.is_unspecified or ip.is_multicast or backup == "255.255.255.255":
+            raise ValueError("backup enrollment requires a usable backup address")
+        if org_id is not None:
+            org_id = require_id(org_id)
+        with closing(self._open("static", writable=True)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if self._require_current_device(connection, device_id) != kind:
+                raise ValueError("ordinary device edits cannot change device type")
+            if org_id is not None and connection.execute(
+                "SELECT 1 FROM organizations WHERE org_id=?", (org_id,),
+            ).fetchone() is None:
+                raise ValueError("device organization does not exist in this site")
+            rows = connection.execute(
+                "SELECT role,address FROM management_addresses WHERE device_id=?", (device_id,),
+            ).fetchall()
+            if rows != [("PRIMARY", primary)]:
+                raise ValueError("backup enrollment requires exact unchanged primary and no existing backup")
+            connection.execute(
+                "INSERT INTO management_addresses(device_id,role,address) VALUES (?,'BACKUP',?)",
+                (device_id,backup),
+            )
+            connection.execute("UPDATE devices SET name=?,org_id=? WHERE device_id=?", (name,org_id,device_id))
+            return device_id
+
     def retire_managed_device(self, device_id: int) -> bool:
         """Retire without deleting identity, addresses, ports or collected evidence.
 

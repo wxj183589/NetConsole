@@ -387,6 +387,26 @@ describe('mature inventory write authorization', () => {
     expect(m.success).not.toHaveBeenCalled()
     wrapper.unmount()
   })
+  it('ordinary enrolled operator can add absent backup, retaining exact primary address identity', async () => {
+    m.ready.mockResolvedValue({ ...ready, write_enabled: false, metadata_edit_enabled: true, device_backup_add_enabled: true })
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '编辑'); await flushPromises()
+    expect(wrapper.get('[data-testid="inventory-primary-address"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="inventory-backup-address"]').attributes('disabled')).toBeUndefined()
+    const base = await m.detail.mock.results[0].value
+    await wrapper.get('[data-testid="inventory-backup-address"]').setValue('198.51.100.8')
+    m.update.mockImplementationOnce(async () => {
+      m.detail.mockResolvedValue({...base, addresses:{...base.addresses,items:[
+        ...base.addresses.items,{address_id:4,role:'BACKUP',address:'198.51.100.8'},
+      ]}})
+      return {site_id:8,launch_id:launch,device_id:highId}
+    })
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.update).toHaveBeenCalledWith('8',highId,{name:device.name,kind:device.kind,org_id:2,primary_address:'192.0.2.1',backup_address:'198.51.100.8'})
+    expect(m.success).toHaveBeenCalledWith('设备已保存')
+    wrapper.unmount()
+  })
+
   it('does not send an address correction after the native capability is revoked', async () => {
     m.ready.mockResolvedValue({ ...ready, address_correction_enabled: true })
     const wrapper = open(); await flushPromises()

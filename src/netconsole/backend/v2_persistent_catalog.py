@@ -790,6 +790,7 @@ def open_v2_persistent_catalog(
                 "metadata_edit_enabled": write_enabled or ordinary_static_write,
                 "device_create_enabled": ordinary_static_write,
                 "device_retire_enabled": ordinary_static_write,
+                "device_backup_add_enabled": ordinary_static_write,
                 "organization_rename_enabled": ordinary_static_write,
                 "address_correction_enabled": write_enabled and address_correction_scope,
                 **({
@@ -1373,7 +1374,7 @@ def open_v2_persistent_catalog(
             ):
                 raise HTTPException(422, "device edits require native V2 metadata and optional address pair", headers=_NO_STORE)
             correcting_address = "primary_address" in payload
-            if correcting_address and (writer is runtime_metadata or not address_correction_scope):
+            if correcting_address and writer is not runtime_metadata and not address_correction_scope:
                 raise HTTPException(403, "management address correction requires a catalog-only owner with no approved collection or history read", headers=_NO_STORE)
             try:
                 identity = _optional_id(device_id)
@@ -1388,6 +1389,8 @@ def open_v2_persistent_catalog(
                     values.pop("backup_address")
                 def edit_device(site):
                     if writer is runtime_metadata:
+                        if correcting_address:
+                            return site.add_managed_device_backup(identity, **values)
                         current = IntegerCatalog(site).get_device(identity, limit=1)
                         if current is None or current.device.kind != values["kind"] or current.device.retired:
                             raise ValueError("ordinary metadata edits cannot change device type or retired identity")

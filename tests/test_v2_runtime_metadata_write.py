@@ -134,7 +134,7 @@ def test_enrolled_product_metadata_edit_no_grant_and_restart_preserves_ids(admit
         assert client.post(base,params=params,headers=headers,json={**payload,"primary_address":None,"backup_address":None}).status_code==400
         assert client.delete(path,params={"site_id":"9"},headers=headers).status_code==409
         assert client.put(path,params=params,headers=headers,json={**payload,"kind":"mr"}).status_code==400
-        assert client.put(path,params=params,headers=headers,json={**payload,"primary_address":"192.0.2.2","backup_address":None}).status_code==403
+        assert client.put(path,params=params,headers=headers,json={**payload,"primary_address":"192.0.2.2","backup_address":None}).status_code==400
         response=client.put(path,params=params,headers=headers,json=payload)
         assert response.status_code==200,response.text
         assert owner.static_receipt != initial
@@ -601,3 +601,37 @@ def test_enrolled_retire_preserves_integer_references_and_history(admitted):
     assert owner.static_receipt!=previous
     assert all(path.read_bytes()==before for path,before in nonstatic.items())
     assert (admitted.site.directory/"raw"/"preserved.bin").read_bytes()==b"isolated historical raw"
+
+def test_enrolled_backup_enrollment_http_retains_old_address_id_and_history(admitted):
+    owner=admitted.owner
+    headers={"x-netconsole-session":"a"*32}
+    path=f"/api/v2/integer/catalog/devices/{admitted.device}"
+    params={"site_id":"8"}
+    payload={"name":"before","kind":"switch","org_id":admitted.line,
+             "primary_address":"192.0.2.1","backup_address":"192.0.2.2"}
+    previous=owner.static_receipt
+    from contextlib import closing
+    with closing(admitted.site._open("history",writable=True)) as db, db:
+        db.execute("INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES (?,1,123,?)",
+                   (admitted.device,"kept"))
+    history=admitted.site.directory/"history.sqlite3"
+    before=history.read_bytes()
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
+        runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app, TestClient(app) as client:
+        assert client.get("/api/v2/integer/ready",headers=headers).json()["device_backup_add_enabled"]
+        assert client.put(path,params=params,json=payload).status_code==401
+        assert client.put(path,params={"site_id":"9"},headers=headers,json=payload).status_code==409
+        assert client.put(path,params=params,headers=headers,json={**payload,"primary_address":"192.0.2.99"}).status_code==400
+        assert client.put(path,params=params,headers=headers,json={**payload,"backup_address":"0.0.0.0"}).status_code==400
+        assert owner.static_receipt==previous
+        result=client.put(path,params=params,headers=headers,json=payload)
+        assert result.status_code==200,result.text
+        assert client.put(path,params=params,headers=headers,json=payload).status_code==400
+        assert client.put(path,params=params,headers=headers,json={**payload,"backup_address":"192.0.2.3"}).status_code==400
+    restarted=admitted.admission()
+    with restarted.hold_site() as (site,_,__):
+        with site._open("static") as db:
+            assert db.execute("SELECT address_id,device_id,role,address FROM management_addresses ORDER BY address_id").fetchall()==[
+                (1,admitted.device,"PRIMARY","192.0.2.1"),(2,admitted.device,"BACKUP","192.0.2.2")]
+    assert history.read_bytes()==before
+    assert owner.static_receipt!=previous

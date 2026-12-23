@@ -16,6 +16,8 @@ export interface IntegerRuntimeReady {
   device_create_enabled?: boolean
   /** Ordinary protected retirement preserves historical identity. */
   device_retire_enabled?: boolean
+  /** Existing primary may retain identity while a previously absent backup is enrolled. */
+  device_backup_add_enabled?: boolean
   /** Exact ordinary organization rename, never organization creation, move or deletion. */
   organization_rename_enabled?: boolean
   /** Host permits a no-evidence correction request; the writer still proves eligibility. */
