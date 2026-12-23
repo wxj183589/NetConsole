@@ -12,6 +12,8 @@ export interface IntegerRuntimeReady {
   write_enabled?: boolean
   /** Ordinary enrolled product can edit names and organization, not IDs/addresses/type. */
   metadata_edit_enabled?: boolean
+  /** Ordinary product may allocate a new device with a primary address. */
+  device_create_enabled?: boolean
   /** Exact ordinary organization rename, never organization creation, move or deletion. */
   organization_rename_enabled?: boolean
   /** Host permits a no-evidence correction request; the writer still proves eligibility. */

@@ -491,3 +491,33 @@ def test_primary_writer_uncertain_dependent_postcheck_blocks_exact_successor(adm
     assert {p.relative_to(marker.parent):p.read_bytes() for p in marker.parent.rglob("*") if p.is_file()}==before
     with pytest.raises((ValueError,PermissionError)):
         admitted.admission()
+
+
+def test_ordinary_managed_device_creation_native_writer_receipt_and_registered_secondary(admitted,monkeypatch):
+    owner=admitted.owner
+    secondary, marker, roster, before=_registered_secondary(admitted,monkeypatch)
+    previous=owner.static_receipt
+    nonstatic = {p.name:p.read_bytes() for p in admitted.site.directory.glob("*.sqlite3") if p.name!="static.sqlite3"}
+    with owner.metadata_writer().open(runtime=owner) as session:
+        new=session.mutate(lambda site:site.create_managed_device(
+            "New switch",kind="switch",org_id=admitted.line,primary_address="192.0.2.1",backup_address=None))
+    assert new>admitted.device and owner.static_receipt!=previous
+    with owner.metadata_writer().open(runtime=owner) as session:
+        with pytest.raises(ValueError,match="identity already exists"):
+            session.mutate(lambda site:site.create_managed_device(
+                "New switch",kind="switch",org_id=admitted.line,primary_address="192.0.2.1",backup_address="192.0.2.2"))
+    assert {p.name:p.read_bytes() for p in admitted.site.directory.glob("*.sqlite3") if p.name!="static.sqlite3"}==nonstatic
+    assert {p.relative_to(marker.parent):p.read_bytes() for p in marker.parent.rglob("*") if p.is_file()}==before
+    current=owner.static_receipt
+    proof=primary_anchor.verify_primary_anchor_successor(admitted.selection,current,secondary)
+    with repo_catalog.open_pinned_catalog_scope(primary_anchor.enrollment_for_receipt(secondary,verified_primary_anchor=proof)):
+        pass
+    restarted=admitted.admission()
+    with restarted.hold_site() as (site,_,__):
+        with site._open("static") as db:
+            assert db.execute("SELECT name,kind,org_id FROM devices WHERE device_id=?",(new,)).fetchone()==(
+                "New switch","switch",admitted.line)
+            assert db.execute("SELECT address_id,role,address FROM management_addresses WHERE device_id=?",(new,)).fetchall()==[
+                (2,"PRIMARY","192.0.2.1")]
+            assert db.execute("SELECT count(*) FROM source_device_bindings WHERE device_id=?",(new,)).fetchone()==(0,)
+    assert not (admitted.control/"product-catalog-write-approval.json").exists()

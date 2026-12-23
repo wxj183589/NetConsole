@@ -1061,6 +1061,23 @@ class IntegerSite:
             if safe_path(layer) != layer or not layer.is_dir() or next(layer.iterdir(), None) is not None:
                 raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
 
+    def create_managed_device(
+        self, name: str, *, kind: str, org_id: int | None,
+        primary_address: str, backup_address: str | None = None,
+    ) -> int:
+        """Ordinary product enrollment; allocate IDs, never infer or reuse one.
+
+        A literal IP is not a globally unique device key: distinct devices
+        and PRIMARY/BACKUP roles may deliberately share it. An identical
+        operator-visible name/kind/organization/primary target, including
+        retired identities, needs explicit business reconciliation instead of
+        allocating a duplicate or reviving the original.
+        """
+        return self.save_device(
+            name, kind=kind, org_id=org_id, primary_address=primary_address,
+            backup_address=backup_address, _ordinary_create=True,
+        )
+
     def save_device(
         self,
         name: str,
@@ -1070,15 +1087,18 @@ class IntegerSite:
         primary_address: str | None | object = _UNCHANGED_ADDRESS,
         backup_address: str | None | object = _UNCHANGED_ADDRESS,
         device_id: int | None = None,
+        _ordinary_create: bool = False,
     ) -> int:
         """Create a device or safely edit metadata without changing address identity."""
         name = _name(name)
-        if kind not in {"switch", "ac", "fit_ap", "mr", "other"}:
+        if type(kind) is not str or kind not in {"switch", "ac", "fit_ap", "mr", "other"}:
             raise ValueError("invalid V2 device kind")
         if org_id is not None:
             org_id = require_id(org_id)
         if device_id is not None:
             device_id = require_id(device_id)
+        if _ordinary_create and device_id is not None:
+            raise ValueError("ordinary device creation cannot select an existing integer identity")
         with closing(self._open("static", writable=True)) as connection, ExitStack() as evidence, connection:
             connection.execute("BEGIN IMMEDIATE")
             if org_id is not None and connection.execute(
@@ -1088,6 +1108,20 @@ class IntegerSite:
             if device_id is None:
                 primary_address = _management_address(None if primary_address is _UNCHANGED_ADDRESS else primary_address)
                 backup_address = _management_address(None if backup_address is _UNCHANGED_ADDRESS else backup_address)
+                if _ordinary_create:
+                    if primary_address is None:
+                        raise ValueError("ordinary device creation requires a primary management address")
+                    for address in (primary_address, backup_address):
+                        if address is not None:
+                            ip = ip_address(address)
+                            if ip.is_unspecified or ip.is_multicast or address == "255.255.255.255":
+                                raise ValueError("ordinary device creation requires usable management addresses")
+                    if connection.execute(
+                        """SELECT 1 FROM devices d JOIN management_addresses a USING(device_id)
+                           WHERE d.name=? AND d.kind=? AND d.org_id IS ? AND a.role='PRIMARY'
+                             AND a.address=? LIMIT 1""", (name, kind, org_id, primary_address),
+                    ).fetchone() is not None:
+                        raise ValueError("ordinary device identity already exists; reconcile before new allocation")
                 device_id = require_id(connection.execute(
                     "INSERT INTO devices(name,kind,org_id) VALUES (?, ?, ?)",
                     (name, kind, org_id),

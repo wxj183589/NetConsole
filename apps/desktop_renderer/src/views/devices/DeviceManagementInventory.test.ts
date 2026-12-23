@@ -435,6 +435,50 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
+  it('ordinary product allocates a device with primary required and backup optional, no manual ID', async () => {
+    m.ready.mockResolvedValue({ ...ready, write_enabled: false, metadata_edit_enabled: true, device_create_enabled: true })
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="station"]').trigger('click'); await flushPromises()
+    await wrapper.get('[data-testid="inventory-create"]').trigger('click')
+    await wrapper.get('[data-testid="inventory-device-name"]').setValue('Managed new')
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.create).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('请输入主管理地址')
+    await wrapper.get('[data-testid="inventory-primary-address"]').setValue('192.0.2.5')
+    m.create.mockResolvedValueOnce({ site_id: 8, launch_id: launch, device_id: highId })
+    m.detail.mockResolvedValueOnce({ site_id: 8, launch_id: launch, device: { ...device, name:'Managed new', kind:'other' },
+      addresses:{ items:[{ address_id: 55, role:'PRIMARY', address:'192.0.2.5' }], has_more:false, next_cursor:null },
+      ports:{ items:[], has_more:false, next_cursor:null }, fit_aps:{ items:[], has_more:false, next_cursor:null },
+      controller_id:null, controller_name:null })
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.create).toHaveBeenCalledWith('8',{name:'Managed new',kind:'other',org_id:2,primary_address:'192.0.2.5',backup_address:null})
+    expect(m.detail.mock.lastCall?.[1]).toBe(highId)
+    expect(m.success).toHaveBeenCalledWith('设备已创建')
+    expect(m.retire).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('ordinary create accepts shared address roles only when independently read back IDs differ', async () => {
+    m.ready.mockResolvedValue({ ...ready, write_enabled: false, metadata_edit_enabled: true, device_create_enabled: true })
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="inventory-create"]').trigger('click')
+    await wrapper.get('[data-testid="inventory-device-name"]').setValue('Dual-role device')
+    await wrapper.get('[data-testid="inventory-primary-address"]').setValue('192.0.2.5')
+    await wrapper.get('[data-testid="inventory-backup-address"]').setValue('192.0.2.5')
+    m.create.mockResolvedValueOnce({ site_id: 8, launch_id: launch, device_id: highId })
+    m.detail.mockResolvedValueOnce({ site_id: 8, launch_id: launch,
+      device: { ...device, org_id:null, name:'Dual-role device', kind:'other' },
+      addresses:{ items:[{ address_id: 55, role:'PRIMARY', address:'192.0.2.5' },
+        { address_id:55, role:'BACKUP', address:'192.0.2.5' }], has_more:false, next_cursor:null },
+      ports:{ items:[], has_more:false, next_cursor:null }, fit_aps:{ items:[], has_more:false, next_cursor:null },
+      controller_id:null, controller_name:null })
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.create).toHaveBeenCalledTimes(1)
+    expect(m.warning).toHaveBeenCalled()
+    expect(m.success).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('shows the exact persisted new device outside the current search without changing the filter or duplicating detail GET', async () => {
     const wrapper = open(); await flushPromises()
     await wrapper.get('[data-testid="station"]').trigger('click'); await flushPromises()

@@ -737,3 +737,42 @@ def test_ordinary_organization_exact_rename_preserves_ids_members_and_distinct_s
         assert db.execute("SELECT device_id,org_id FROM devices").fetchall()==[(device,target)]
         assert db.execute("SELECT address_id,device_id,address FROM management_addresses").fetchall()==[(1,device,"192.0.2.1")]
     assert other.export_static_snapshot()==other_before
+
+
+def test_ordinary_create_allocates_independent_device_and_address_ids_without_guessing_identity(isolated):
+    site=foundation.initialize_integer_site(isolated,71)
+    other=foundation.initialize_integer_site(isolated,72)
+    org=site.register_organization("Actual org","line")
+    elsewhere=site.register_organization("Same site other org","line")
+    foreign_org=other.register_organization("Other site org","line")
+    other.register_organization("Foreign org not in primary","station",foreign_org)
+    other.register_organization("Another foreign org","station",foreign_org)
+    before=other.export_static_snapshot()
+    first=site.create_managed_device("Device",kind="switch",org_id=org,primary_address="2001:0DB8:0:0:0:0:0:1")
+    assert first==1
+    with pytest.raises(ValueError,match="identity already exists"):
+        site.create_managed_device("Device",kind="switch",org_id=org,primary_address="2001:db8::1",backup_address="192.0.2.1")
+    second=site.create_managed_device("Device",kind="switch",org_id=elsewhere,primary_address="2001:db8::1",backup_address="2001:db8::1")
+    assert second==2
+    third=site.create_managed_device("Different device",kind="switch",org_id=org,primary_address="2001:db8::1")
+    assert third==3
+    with pytest.raises(ValueError,match="organization does not exist"):
+        site.create_managed_device("Wrong org",kind="switch",org_id=3,primary_address="192.0.2.6")
+    for target in (None,"","bogus","0.0.0.0","::","255.255.255.255","239.0.0.1","ff02::1"):
+        with pytest.raises(ValueError):
+            site.create_managed_device("Invalid",kind="switch",org_id=org,primary_address=target)
+    with pytest.raises(ValueError,match="usable"):
+        site.create_managed_device("Bad backup",kind="switch",org_id=org,primary_address="192.0.2.6",backup_address="0.0.0.0")
+    assert site.retire_device(first)
+    with pytest.raises(ValueError,match="identity already exists"):
+        site.create_managed_device("Device",kind="switch",org_id=org,primary_address="2001:db8::1")
+    fourth=site.create_managed_device("New identity",kind="other",org_id=None,primary_address="192.0.2.6")
+    assert fourth==4
+    with closing(site._open("static")) as db:
+        assert db.execute("SELECT device_id,retired FROM devices ORDER BY device_id").fetchall()==[(1,1),(2,0),(3,0),(4,0)]
+        assert db.execute("SELECT address_id,device_id,role,address FROM management_addresses ORDER BY address_id").fetchall()==[
+            (1,first,"PRIMARY","2001:db8::1"),
+            (2,second,"PRIMARY","2001:db8::1"),(3,second,"BACKUP","2001:db8::1"),
+            (4,third,"PRIMARY","2001:db8::1"),(5,fourth,"PRIMARY","192.0.2.6")]
+        assert db.execute("SELECT count(*) FROM source_device_bindings").fetchone()==(0,)
+    assert other.export_static_snapshot()==before
