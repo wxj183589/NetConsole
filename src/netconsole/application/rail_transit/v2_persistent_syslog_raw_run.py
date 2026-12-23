@@ -26,7 +26,8 @@ from netconsole.services.ground_unattended.integer_syslog_ingress import (
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, admit_running_native_syslog_segment, finish_collection_task,
+    CollectionAdmission, NativeSyslogRawFinalization, NATIVE_SYSLOG_RAW_FINALIZATION_BATCH,
+    admit_running_native_syslog_segment, finish_collection_task, finish_native_syslog_raw_batch,
 )
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
@@ -235,13 +236,16 @@ class _PersistentSyslogRawRun:
                     ) != payload:
                         raise ValueError("Syslog closed run marker changed after native flush")
                 self._close_marker_bytes = len(payload)
-                for admission, slot, seal, count in self._collection_entries:
-                    self._finish_collection_entry(
-                        admission, outcome="RAW_ONLY", fact_count=count,
-                        raw_receipt_sha256=seal.receipt_sha256, raw_file_id=slot.raw_file_id,
-                        receipt_file_id=slot.receipt_file_id,
-                        raw_locator=f"syslog/run-{slot.scope.run_id}-session-{slot.scope.session_id}-stream-{slot.scope.raw_stream_id}/{slot.segment_id}.raw",
-                    )
+                for start in range(0,len(self._collection_entries),NATIVE_SYSLOG_RAW_FINALIZATION_BATCH):
+                    chunk = self._collection_entries[start:start+NATIVE_SYSLOG_RAW_FINALIZATION_BATCH]
+                    finish_native_syslog_raw_batch(self._collection_site,tuple(
+                        NativeSyslogRawFinalization(admission,count,seal.receipt_sha256,slot.raw_file_id,
+                            slot.receipt_file_id,
+                            f"syslog/run-{slot.scope.run_id}-session-{slot.scope.session_id}-stream-{slot.scope.raw_stream_id}/{slot.segment_id}.raw")
+                        for admission,slot,seal,count in chunk
+                    ))
+                    for admission,_slot,_seal,count in chunk:
+                        self._collection_tasks[admission.task_id].update(state="RAW_ONLY",outcome="RAW_ONLY",fact_count=count)
             except BaseException:
                 self._state = "FAILED"
                 raise

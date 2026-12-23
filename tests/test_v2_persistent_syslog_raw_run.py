@@ -935,3 +935,41 @@ def test_native_segment_atomic_task_admission_rolls_back_before_raw_allocation(m
     assert not leased and (run/"run.closed").exists()
     with closing(sqlite3.connect(run.parents[2]/"history.sqlite3")) as db:
         assert db.execute("SELECT outcome,fact_count FROM collection_history_index").fetchone()==("RAW_ONLY",1)
+
+
+def test_closed_raw_task_publication_group_rolls_back_only_failed_group(monkeypatch,tmp_path):
+    from netconsole.repositories import v2_persistent_collection_tasks as tasks_repo
+
+    approval,api,run,leased=_fixture(monkeypatch,tmp_path,with_history=True)
+    with rolling.open_persistent_syslog_raw_run(approval) as writer:
+        writer.admit(site_id=12,run_id=21)
+        batches=[writer.persist_batch((_env(i,f"raw {i}".encode()),)) for i in range(1,11)]
+        before=writer.collection_tasks()
+        fail_task=before[-1]["task_id"]
+        commit=tasks_repo._commit_collection_finish
+        def fail_second_group(db,site,admission,**kwargs):
+            if admission.task_id==fail_task and kwargs["outcome"]=="RAW_ONLY":
+                raise OSError("injected terminal group interruption")
+            return commit(db,site,admission,**kwargs)
+        with monkeypatch.context() as patch:
+            patch.setattr(tasks_repo,"_commit_collection_finish",fail_second_group)
+            with pytest.raises(OSError,match="group interruption"):
+                writer.close()
+        assert (run/"run.closed").exists()  # source marker, never independent successful close proof
+        assert [row["state"] for row in writer.collection_tasks()]==["RAW_ONLY"]*8+["RUNNING"]*2
+        with closing(sqlite3.connect(run.parents[2]/"history.sqlite3")) as db:
+            # First bounded group is durable; last group's first update must
+            # rollback together with its failing second update.
+            assert db.execute("SELECT task_id,outcome FROM collection_history_index ORDER BY task_id").fetchall()==[
+                (row["task_id"],"RAW_ONLY") for row in before[:8]]
+        with closing(sqlite3.connect(run.parents[2]/"tasks.sqlite3")) as db:
+            assert db.execute("SELECT state FROM tasks ORDER BY task_id").fetchall()==[
+                (state,) for state in ["RAW_ONLY"]*8+["RUNNING"]*2]
+        writer.abort_collection_tasks()
+        assert [row["state"] for row in writer.collection_tasks()]==["RAW_ONLY"]*8+["DRAIN_UNCONFIRMED"]*2
+    assert not leased
+    assert len(list(run.glob("*.raw")))==len(list(run.glob("*.receipt")))==10
+    for batch in batches:
+        segment_id=batch.slot.segment_id
+        assert sha256((run/f"{segment_id}.raw").read_bytes()).hexdigest()==batch.seal.raw_sha256
+        assert sha256((run/f"{segment_id}.receipt").read_bytes()).hexdigest()==batch.seal.receipt_sha256

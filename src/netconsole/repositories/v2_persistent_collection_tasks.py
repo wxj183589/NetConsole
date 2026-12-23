@@ -345,6 +345,24 @@ def finish_collection_task(
     observed_at_ns: int | None = None, advance_task_state: bool = True,
     config_facts: tuple[tuple[str, str, int, int], ...] | None = None, config_raw_sha256: str | None = None,
 ) -> None:
+    prepared = _prepare_collection_finish(
+        site, admission, outcome=outcome, fact_count=fact_count,
+        raw_receipt_sha256=raw_receipt_sha256, raw_file_id=raw_file_id,
+        receipt_file_id=receipt_file_id, raw_locator=raw_locator, error_code=error_code,
+        observed_at_ns=observed_at_ns, advance_task_state=advance_task_state,
+        config_facts=config_facts, config_raw_sha256=config_raw_sha256,
+    )
+    with _tasks_history_transaction(site) as db:
+        _commit_collection_finish(db, site, admission, **prepared)
+
+
+def _prepare_collection_finish(
+    site: _ReadOnlySite, admission: CollectionAdmission, *, outcome: str, fact_count: int | None = None,
+    raw_receipt_sha256: str | None = None, raw_file_id: str | None = None,
+    receipt_file_id: str | None = None, raw_locator: str | None = None, error_code: str | None = None,
+    observed_at_ns: int | None = None, advance_task_state: bool = True,
+    config_facts: tuple[tuple[str, str, int, int], ...] | None = None, config_raw_sha256: str | None = None,
+) -> dict:
     _require_admission_identity(site, admission)
     if outcome not in {"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED"}:
         raise ValueError("invalid collection task outcome")
@@ -377,79 +395,139 @@ def finish_collection_task(
         facts = config_facts
     elif config_facts is not None or config_raw_sha256 is not None:
         raise ValueError("configuration Facts cannot be supplied to another operation or outcome")
-    with _tasks_history_transaction(site) as db:
-        _require_committed_admission(db, admission)
-        if facts:
-            from netconsole.repositories.v2_integer_foundation import _verify_exact_table, _CONFIG_SNAPSHOT_FACTS_DDL
-            _verify_exact_table(db, "config_snapshot_facts", _CONFIG_SNAPSHOT_FACTS_DDL,
-                                "configuration Facts", schema="history_db")
-            expected_facts = tuple((
-                admission.task_id, admission.session_id, site.site_id, admission.source_id,
-                admission.generation_id, admission.device_id, admission.address_id, admission.role,
-                completed, row[0], config_raw_sha256, row[1], row[2], row[3],
-            ) for row in facts)
-            old_facts = tuple(db.execute(
-                "SELECT * FROM history_db.config_snapshot_facts WHERE task_id=? ORDER BY config_type", (admission.task_id,),
-            ))
-            if old_facts and old_facts != tuple(sorted(expected_facts, key=lambda row: row[9])):
-                raise ValueError("configuration committed Facts differ from exact Raw")
-            if not old_facts:
-                db.executemany("INSERT INTO history_db.config_snapshot_facts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", expected_facts)
-        existing = db.execute(
-            """SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,
-               observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator
-               FROM history_db.collection_history_index WHERE task_id=?""", (admission.task_id,),
-        ).fetchone()
-        expected = (
-            admission.task_id, admission.session_id, site.site_id, admission.operation,
-            admission.source_id, admission.generation_id, admission.device_id, admission.address_id,
-            admission.role, completed, outcome, fact_count, raw_receipt_sha256, raw_file_id,
-            receipt_file_id, raw_locator,
+    return dict(outcome=outcome, fact_count=fact_count, raw_receipt_sha256=raw_receipt_sha256,
+                raw_file_id=raw_file_id, receipt_file_id=receipt_file_id, raw_locator=raw_locator,
+                error_code=error_code, completed=completed, state=state, facts=facts,
+                config_raw_sha256=config_raw_sha256, advance_task_state=advance_task_state)
+
+
+def _commit_collection_finish(db, site, admission, *, outcome, fact_count, raw_receipt_sha256,
+                              raw_file_id, receipt_file_id, raw_locator, error_code, completed,
+                              state, facts, config_raw_sha256, advance_task_state):
+    _require_committed_admission(db, admission)
+    if facts:
+        from netconsole.repositories.v2_integer_foundation import _verify_exact_table, _CONFIG_SNAPSHOT_FACTS_DDL
+        _verify_exact_table(db, "config_snapshot_facts", _CONFIG_SNAPSHOT_FACTS_DDL,
+                            "configuration Facts", schema="history_db")
+        expected_facts = tuple((
+            admission.task_id, admission.session_id, site.site_id, admission.source_id,
+            admission.generation_id, admission.device_id, admission.address_id, admission.role,
+            completed, row[0], config_raw_sha256, row[1], row[2], row[3],
+        ) for row in facts)
+        old_facts = tuple(db.execute(
+            "SELECT * FROM history_db.config_snapshot_facts WHERE task_id=? ORDER BY config_type", (admission.task_id,),
+        ))
+        if old_facts and old_facts != tuple(sorted(expected_facts, key=lambda row: row[9])):
+            raise ValueError("configuration committed Facts differ from exact Raw")
+        if not old_facts:
+            db.executemany("INSERT INTO history_db.config_snapshot_facts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", expected_facts)
+    existing = db.execute(
+        """SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,
+           observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator
+           FROM history_db.collection_history_index WHERE task_id=?""", (admission.task_id,),
+    ).fetchone()
+    expected = (
+        admission.task_id, admission.session_id, site.site_id, admission.operation,
+        admission.source_id, admission.generation_id, admission.device_id, admission.address_id,
+        admission.role, completed, outcome, fact_count, raw_receipt_sha256, raw_file_id,
+        receipt_file_id, raw_locator,
+    )
+    if existing is None:
+        db.execute(
+            """INSERT INTO history_db.collection_history_index(
+                task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,
+                observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", expected,
         )
-        if existing is None:
-            db.execute(
-                """INSERT INTO history_db.collection_history_index(
-                    task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,
-                    observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", expected,
-            )
-        elif existing[0:9] + existing[12:] == expected[0:9] + expected[12:] and existing[10] == "RAW_ONLY" and outcome == "OBSERVED":
-            db.execute(
-                "UPDATE history_db.collection_history_index SET observed_at_ns=?,outcome='OBSERVED',fact_count=? WHERE task_id=?",
-                (completed, fact_count, admission.task_id),
-            )
-        elif existing[0:9] + existing[10:] != expected[0:9] + expected[10:]:
-            raise ValueError("collection History evidence differs from the existing committed row")
-        else:
-            completed = existing[9]
+    elif existing[0:9] + existing[12:] == expected[0:9] + expected[12:] and existing[10] == "RAW_ONLY" and outcome == "OBSERVED":
+        db.execute(
+            "UPDATE history_db.collection_history_index SET observed_at_ns=?,outcome='OBSERVED',fact_count=? WHERE task_id=?",
+            (completed, fact_count, admission.task_id),
+        )
+    elif existing[0:9] + existing[10:] != expected[0:9] + expected[10:]:
+        raise ValueError("collection History evidence differs from the existing committed row")
+    else:
+        completed = existing[9]
+    if db.execute(
+        """UPDATE collection_admissions SET completed_at_ns=?,outcome=?,fact_count=?,raw_receipt_sha256=?,
+           raw_file_id=?,receipt_file_id=?,raw_locator=?,error_code=? WHERE task_id=?""",
+        (completed, outcome, fact_count, raw_receipt_sha256, raw_file_id, receipt_file_id, raw_locator, error_code, admission.task_id),
+    ).rowcount != 1:
+        raise ValueError("collection admission disappeared before completion")
+    if not advance_task_state:
+        return
+    current = db.execute("SELECT state FROM tasks WHERE task_id=?", (admission.task_id,)).fetchone()
+    if current == (state,):
+        return
+    if current == ("RAW_ONLY",) and state == "COMPLETED":
+        if db.execute("UPDATE tasks SET state='COMPLETED' WHERE task_id=? AND state='RAW_ONLY'", (admission.task_id,)).rowcount != 1:
+            raise ValueError("collection task RAW_ONLY promotion changed")
+        return
+    if current in {("ADMITTED",), ("DISPATCH_CLAIMED",)} and state in {
+        "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED",
+    }:
         if db.execute(
-            """UPDATE collection_admissions SET completed_at_ns=?,outcome=?,fact_count=?,raw_receipt_sha256=?,
-               raw_file_id=?,receipt_file_id=?,raw_locator=?,error_code=? WHERE task_id=?""",
-            (completed, outcome, fact_count, raw_receipt_sha256, raw_file_id, receipt_file_id, raw_locator, error_code, admission.task_id),
+            "UPDATE tasks SET state=? WHERE task_id=? AND state=?",
+            (state, admission.task_id, current[0]),
         ).rowcount != 1:
-            raise ValueError("collection admission disappeared before completion")
-        if not advance_task_state:
-            return
-        current = db.execute("SELECT state FROM tasks WHERE task_id=?", (admission.task_id,)).fetchone()
-        if current == (state,):
-            return
-        if current == ("RAW_ONLY",) and state == "COMPLETED":
-            if db.execute("UPDATE tasks SET state='COMPLETED' WHERE task_id=? AND state='RAW_ONLY'", (admission.task_id,)).rowcount != 1:
-                raise ValueError("collection task RAW_ONLY promotion changed")
-            return
-        if current in {("ADMITTED",), ("DISPATCH_CLAIMED",)} and state in {
-            "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED",
-        }:
-            if db.execute(
-                "UPDATE tasks SET state=? WHERE task_id=? AND state=?",
-                (state, admission.task_id, current[0]),
-            ).rowcount != 1:
-                raise ValueError("collection task early terminal transition changed")
-            return
-        if current != ("RUNNING",) or db.execute(
-            "UPDATE tasks SET state=? WHERE task_id=? AND state='RUNNING'", (state, admission.task_id),
-        ).rowcount != 1:
-            raise ValueError("collection task is not running")
+            raise ValueError("collection task early terminal transition changed")
+        return
+    if current != ("RUNNING",) or db.execute(
+        "UPDATE tasks SET state=? WHERE task_id=? AND state='RUNNING'", (state, admission.task_id),
+    ).rowcount != 1:
+        raise ValueError("collection task is not running")
+
+
+@dataclass(frozen=True, slots=True)
+class NativeSyslogRawFinalization:
+    admission: CollectionAdmission
+    fact_count: int
+    raw_receipt_sha256: str
+    raw_file_id: str
+    receipt_file_id: str
+    raw_locator: str
+
+
+NATIVE_SYSLOG_RAW_FINALIZATION_BATCH = 8
+
+
+def finish_native_syslog_raw_batch(site, entries: tuple[NativeSyslogRawFinalization, ...]):
+    """Publish only verified closed Raw segments as a bounded Tasks/History unit.
+
+    The native owner has sealed each pair and verified its closed run marker;
+    no Facts claim is made. A failure rolls back this entire bounded group.
+    The normal task transition and persisted admission checks are unchanged.
+    """
+    if type(entries) is not tuple or not 1 <= len(entries) <= NATIVE_SYSLOG_RAW_FINALIZATION_BATCH:
+        raise ValueError("native Syslog Raw completion group outside the bound")
+    plans = []
+    prior = None
+    ids = set()
+    file_ids = set()
+    for entry in entries:
+        if (type(entry) is not NativeSyslogRawFinalization or type(entry.admission) is not CollectionAdmission
+                or entry.admission.operation != "SYSLOG" or type(entry.fact_count) is not int
+                or not 1<=entry.fact_count<=64 or type(entry.raw_locator) is not str):
+            raise ValueError("native Syslog Raw completion requires exact segment scope")
+        match = re.fullmatch(r"(syslog/run-[1-9][0-9]{0,18}-session-[1-9][0-9]{0,18}-stream-[1-9][0-9]{0,18})/([1-9][0-9]{0,18})\.raw", entry.raw_locator)
+        if match is None or (prior is not None and (match[1],int(match[2])) != (prior[0],prior[1]+1)):
+            raise ValueError("native Syslog Raw completion segments must be consecutive in one run")
+        prior=(match[1],int(match[2]))
+        if entry.admission.task_id in ids:
+            raise ValueError("duplicate native Syslog Raw completion task")
+        ids.add(entry.admission.task_id)
+        prepared = _prepare_collection_finish(site,entry.admission,outcome="RAW_ONLY",fact_count=entry.fact_count,
+            raw_receipt_sha256=entry.raw_receipt_sha256,raw_file_id=entry.raw_file_id,
+            receipt_file_id=entry.receipt_file_id,raw_locator=entry.raw_locator)
+        if (not _HEX64.fullmatch(entry.raw_receipt_sha256 or "") or not _HEX32.fullmatch(entry.raw_file_id or "")
+                or not _HEX32.fullmatch(entry.receipt_file_id or "") or entry.raw_file_id==entry.receipt_file_id
+                or file_ids.intersection((entry.raw_file_id,entry.receipt_file_id))):
+            raise ValueError("native Syslog Raw completion identities differ")
+        file_ids.update((entry.raw_file_id,entry.receipt_file_id))
+        plans.append((entry.admission,prepared))
+    with _tasks_history_transaction(site) as db:
+        for admission,prepared in plans:
+            _commit_collection_finish(db,site,admission,**prepared)
 
 
 def confirm_collection_drain(site: _ReadOnlySite, admission: CollectionAdmission, *, confirmed_at_ns: int) -> int:
