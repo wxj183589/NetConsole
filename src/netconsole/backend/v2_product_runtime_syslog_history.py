@@ -83,19 +83,9 @@ def read_enrolled_syslog_page(runtime, *, device_id, address_id, received_from_n
                 if run not in runs:
                     runs[run] = _runtime_run_evidence(runtime, control, proofs, site, *run)
                 evidence, closed = runs[run]
-                retained = evidence.read(segment_id)
-                approval = TrustedPersistentSyslogHistory(
-                    retained.slot, retained.seal, closed, runtime.pins.static_file_id, runtime.pins.history_file_id,
+                _bound, full, _payload, _receipt = read_enrolled_syslog_segment(
+                    runtime, site, root, evidence, closed, run_id, session_id, stream_id, segment_id,
                 )
-                bound = read_completed_syslog_raw_binding(
-                    site, run_id=run_id, session_id=session_id, raw_stream_id=stream_id,
-                    segment_id=segment_id, fact_count=retained.seal.count,
-                    receipt_sha256=retained.seal.receipt_sha256,
-                )
-                if (bound.raw_file_id,bound.receipt_file_id) != (retained.slot.raw_file_id,retained.slot.receipt_file_id):
-                    raise PermissionError("Syslog terminal Tasks Raw identity differs from native proof")
-                with ExitStack() as segment_pins:
-                    full = read_held_closed_syslog_rows(site, root, segment_pins, approval)
                 # Compare only selected rows and release the full segment
                 # before opening the next one. No accumulated Raw or Facts.
                 by_sequence = {item[2]: (*item[:12], *item[13:]) for item in full}
@@ -103,6 +93,24 @@ def read_enrolled_syslog_page(runtime, *, device_id, address_id, received_from_n
                     raise ValueError("selected Syslog row differs from original Raw projection")
                 del full, by_sequence
         return rows, more
+
+
+
+def read_enrolled_syslog_segment(runtime, site, root, evidence, closed, run_id, session_id, stream_id, segment_id):
+    """One exact closed segment under the caller's trusted runtime guard."""
+    retained = evidence.read(segment_id)
+    approval = TrustedPersistentSyslogHistory(
+        retained.slot, retained.seal, closed, runtime.pins.static_file_id, runtime.pins.history_file_id,
+    )
+    bound = read_completed_syslog_raw_binding(
+        site, run_id=run_id, session_id=session_id, raw_stream_id=stream_id,
+        segment_id=segment_id, fact_count=retained.seal.count, receipt_sha256=retained.seal.receipt_sha256,
+    )
+    if (bound.raw_file_id,bound.receipt_file_id) != (retained.slot.raw_file_id,retained.slot.receipt_file_id):
+        raise PermissionError("Syslog terminal Tasks Raw identity differs from native proof")
+    with ExitStack() as segment_pins:
+        full, payload, receipt = read_held_closed_syslog_rows(site, root, segment_pins, approval, include_raw=True)
+    return bound, full, payload, receipt
 
 
 def read_fixed_syslog_collection_evidence(factory, *, tasks_file_id, admission, retained):

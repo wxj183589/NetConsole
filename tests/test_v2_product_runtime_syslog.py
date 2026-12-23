@@ -135,7 +135,30 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         assert len({(item["session_id"],item["raw_stream_id"],item["sequence"]) for item in items}) == 4
         raw_path = leaf/"raw"/"syslog"/f"run-{run_ids[0]}-session-{run_ids[0]}-stream-{run_ids[0]}"/"1.raw"
         original = raw_path.read_bytes()
+        from datetime import UTC, datetime, timedelta
+        import base64
+        import json
+        from netconsole.backend import v2_unattended_history_export as export
+        from netconsole.storage import v2_catalog_operator_receipt as controls
+        monkeypatch.setattr(controls,"_protected_profile",protected)
+        epoch = datetime(1970,1,1,tzinfo=UTC)
+        start = (epoch+timedelta(milliseconds=low//1_000_000)).isoformat(timespec="milliseconds")
+        end = (epoch+timedelta(milliseconds=high//1_000_000+1)).isoformat(timespec="milliseconds")
+        selection = dict(operation="SYSLOG",from_at=start,before_at=end,device_id=None,address_id=None)
+        with monkeypatch.context() as patch:
+            patch.setattr(export,"_ENROLLED_PAGE",1)
+            spool = export.build_enrolled_unattended_history_export(reopened,**selection)
+        document = json.loads(b"".join(export.iter_enrolled_export(spool)))
+        assert spool.closed and document["summary"] == {"items":4,"facts":4,"complete_committed_range":True}
+        assert {item["facts"][0]["message"] for item in document["items"]} == {"UDP-0","TCP-0","UDP-1","TCP-1"}
+        assert all(base64.b64decode(item["raw"]["payload_base64"]).startswith(b"NCSYSLOG\x01") for item in document["items"])
+        assert document["interval"]["time_basis"] == "RECEIVED_AT"
+        assert "RAW_ONLY_OR_MISSING_NOT_ENUMERATED" in document["coverage"]
+        with pytest.raises(ValueError,match="整站范围"):
+            export.build_enrolled_unattended_history_export(reopened,**(selection|{"device_id":11,"address_id":22}))
         raw_path.write_bytes(original + b"x")
+        with pytest.raises(ValueError):
+            export.build_enrolled_unattended_history_export(reopened,**selection)
         assert client.get(endpoint,params=params,headers=headers).status_code == 503
         raw_path.write_bytes(original)
         corrupt_runtime_syslog_test_raw_binding(leaf)

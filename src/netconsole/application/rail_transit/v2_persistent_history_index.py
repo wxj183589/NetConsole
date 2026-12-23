@@ -99,7 +99,7 @@ def _require_enrolled_history_target(site, device_id, address_id, role):
 
 
 def read_enrolled_heartbeat_fact(site, root, held, *, run_id, sequence, source_id, generation_id,
-                                 device_id, address_id, role, received_utc):
+                                 device_id, address_id, role, received_utc, include_raw=False):
     """Reconcile persisted Fact, terminal Tasks and native immutable Raw pair."""
     if not site.active() or not {"static", "tasks", "history"}.issubset(site.domains):
         raise PermissionError("enrolled Heartbeat replay requires pinned Static/Tasks/History")
@@ -132,4 +132,4 @@ def read_enrolled_heartbeat_fact(site, root, held, *, run_id, sequence, source_i
         raise ValueError("Heartbeat persisted Raw/receipt digest differs")
     if _project(projection_scope, payload, row[9], row[13], seal) != row or not site.active():
         raise ValueError("Heartbeat persisted Fact differs from exact Raw projection")
-    return row
+    return (row, bound, payload, body) if include_raw else row

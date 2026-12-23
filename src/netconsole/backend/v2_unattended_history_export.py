@@ -204,3 +204,170 @@ def build_v2_unattended_history_export(
         "items": items,
     }
     return json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+_ENROLLED_MAX_ITEMS = 1024
+_ENROLLED_MAX_FACTS = 16384
+_ENROLLED_MAX_BYTES = 64 * 1024 * 1024
+_ENROLLED_PAGE = 64
+
+
+def iter_enrolled_export(spool):
+    """Stream an already fully verified temporary file; close on completion/disconnect."""
+    try:
+        while chunk := spool.read(65536):
+            yield chunk
+    finally:
+        spool.close()
+
+
+def build_enrolled_unattended_history_export(runtime, *, operation, from_at, before_at, device_id, address_id):
+    """Build an atomic-to-caller receipt-time export in a temporary disk spool.
+
+    Only committed Facts in the exact half-open interval are enumerated. The
+    user gets no attachment until the entire selected range is reconciled.
+    Raw-only/missing records are not claimed as enumerated; a Syslog segment
+    crossing the time boundary is refused rather than widening the selection.
+    """
+    from tempfile import TemporaryFile
+    from contextlib import ExitStack
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.core.v2_history_index_scope import HistoryIndexSelection, history_utc_millis, history_epoch_millis
+    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+    from netconsole.repositories.v2_persistent_history_index import read_history_index
+    from netconsole.repositories.v2_persistent_syslog_facts import read_site_syslog_export_keys
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
+    from netconsole.application.rail_transit.v2_persistent_history_index import read_enrolled_heartbeat_fact
+    from netconsole.backend.v2_product_runtime_syslog_history import _runtime_run_evidence, read_enrolled_syslog_segment
+    from netconsole.storage.v2_catalog_operator_receipt import _protected_profile
+
+    if type(runtime) is not ProductRuntimeAdmission:
+        raise PermissionError("exact enrolled runtime export required")
+    if operation not in _OPERATIONS:
+        raise ValueError("当前 V2 无人值守导出仅支持 Heartbeat 和 Syslog")
+    start_text, end_text = history_utc_millis(from_at), history_utc_millis(before_at)
+    start, end = history_epoch_millis(start_text)*1_000_000, history_epoch_millis(end_text)*1_000_000
+    if not 0 <= start < end <= (1<<63)-1 or end-start > 31*86_400*10**9:
+        raise ValueError("导出时间范围必须为非空且不超过 31 天的半开区间")
+    if operation == "SYSLOG" and (device_id is not None or address_id is not None):
+        raise ValueError("Syslog V2 导出仅接受明确的整站范围，不接受设备或地址筛选")
+    if operation == "HEARTBEAT":
+        require_id(device_id)
+        require_id(address_id)
+
+    spool = TemporaryFile(mode="w+b")  # Never under the user's persistent DATA root.
+    items = facts_count = 0
+
+    def write(fragment):
+        if spool.tell()+len(fragment) > _ENROLLED_MAX_BYTES:
+            raise ValueError("导出文件超出安全上限，请缩小时间范围")
+        spool.write(fragment)
+
+    def emit(site, bound, rows, payload, receipt, fields):
+        nonlocal items, facts_count
+        if items >= _ENROLLED_MAX_ITEMS or facts_count+len(rows) > _ENROLLED_MAX_FACTS:
+            raise ValueError("导出记录超出安全上限，请缩小时间范围")
+        task = read_collection_task(site, bound.task_id)
+        if (task is None or task.state != "COMPLETED" or task.outcome != "OBSERVED"
+                or task.completed_at_ns != bound.observed_at_ns or task.fact_count != len(rows)
+                or bound.fact_count != len(rows) or hashlib.sha256(receipt).hexdigest() != bound.raw_receipt_sha256
+                or not site.active()):
+            raise ValueError("导出任务、回执与已提交 Facts 不一致")
+        item = {
+            "history":asdict(bound), "task":asdict(task),
+            "facts":[dict(zip(fields,row,strict=True)) for row in rows],
+            "raw":{"sha256":hashlib.sha256(payload).hexdigest(), "size_bytes":len(payload),
+                   "payload_base64":base64.b64encode(payload).decode("ascii"),
+                   "receipt_base64":base64.b64encode(receipt).decode("ascii")},
+        }
+        if items:
+            write(b",")
+        write(json.dumps(item,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode("utf-8"))
+        items += 1
+        facts_count += len(rows)
+
+    try:
+        with runtime.hold_site() as (site, root, _held):
+            header = {
+                "model":"netconsole-v2-unattended-history-export","schema_version":1,
+                "evidence":"V2_TASKS_HISTORY_RAW_FACTS_RECONCILED","authority":"NATIVE_ENROLLED_RUNTIME",
+                "coverage":"COMMITTED_FACTS_ONLY_RAW_ONLY_OR_MISSING_NOT_ENUMERATED",
+                "site_id":str(site.site_id),"operation":operation,
+                "interval":{"from":start_text,"before":end_text,"end_inclusive":False,"time_basis":"RECEIVED_AT"},
+                "device_id":device_id,"address_id":address_id,
+            }
+            write(json.dumps(header,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8")[:-1]+b',"items":[')
+            if operation == "HEARTBEAT":
+                detail = IntegerCatalog(site).get_device(device_id, after_address_id=address_id-1 or None, limit=1)
+                if detail is None or len(detail.addresses.items) != 1 or detail.addresses.items[0].address_id != address_id:
+                    raise PermissionError("Heartbeat 设备和管理地址不属于当前局点")
+                role = detail.addresses.items[0].role
+                selection = HistoryIndexSelection("HEARTBEAT",device_id,address_id,role,start_text,end_text)
+                other = HistoryIndexSelection("HEARTBEAT",device_id,address_id,"BACKUP" if role=="PRIMARY" else "PRIMARY",start_text,end_text)
+                if read_history_index(site,other,limit=1)[0]:
+                    raise PermissionError("历史地址角色与当前登记不一致，拒绝不完整导出")
+                cursor = None
+                while True:
+                    page, more = read_history_index(site,selection,after=cursor,limit=_ENROLLED_PAGE)
+                    for row in page:
+                        with ExitStack() as pair:
+                            fact,bound,payload,receipt = read_enrolled_heartbeat_fact(
+                                site,root,pair,run_id=row.collection_id,sequence=row.sequence,
+                                source_id=row.source_id,generation_id=row.generation_id,device_id=device_id,
+                                address_id=address_id,role=role,received_utc=row.received_utc,include_raw=True,
+                            )
+                            if fact[9] != row.received_at:
+                                raise ValueError("Heartbeat 原始接收时间与选定索引不一致")
+                            emit(site,bound,(fact,),payload,receipt,_HEARTBEAT_FIELDS)
+                    if not more:
+                        break
+                    cursor = page[-1].cursor()
+            else:
+                location = runtime._selection.location
+                with _protected_profile(location.directory) as control:
+                    if (control.volume_id,control.file_id) != (location.volume_id,location.file_id):
+                        raise PermissionError("Syslog 原始停止证明位置已改变")
+                    cursor = None
+                    seen = set()
+                    pending = set()
+                    while True:
+                        page, more = read_site_syslog_export_keys(
+                            site,received_from_ns=start,received_before_ns=end,after=cursor,limit=_ENROLLED_PAGE,
+                        )
+                        for key in page:
+                            received, session, stream, sequence, run, segment = key
+                            segment_key = (run,session,stream,segment)
+                            if segment_key not in seen:
+                                # Keep only one native proof and Raw segment in memory.
+                                with ExitStack() as proofs:
+                                    evidence,closed = _runtime_run_evidence(runtime,control,proofs,site,run,session,stream)
+                                    bound,rows,payload,receipt = read_enrolled_syslog_segment(
+                                        runtime,site,root,evidence,closed,run,session,stream,segment,
+                                    )
+                                    if any(not start <= fact[8] < end for fact in rows):
+                                        raise ValueError("所选时间范围截断 Syslog 原始封段，请扩大至完整封段范围")
+                                    emit(site,bound,rows,payload,receipt,_SYSLOG_FIELDS)
+                                    pending.update((fact[8],fact[0],fact[1],fact[2],fact[3],fact[4]) for fact in rows)
+                                seen.add(segment_key)
+                            if key not in pending:
+                                raise ValueError("Syslog 已提交索引与完整原始封段不一致")
+                            pending.remove(key)
+                        if not more:
+                            break
+                        cursor = page[-1][:4]
+                    if pending:
+                        raise ValueError("Syslog 完整封段事实未全部出现在所选已提交范围")
+            if not items:
+                raise LookupError("所选范围没有已提交 V2 History")
+            if not site.active():
+                raise PermissionError("导出期间局点租约已结束")
+            write(b'],"summary":'+json.dumps({"items":items,"facts":facts_count,"complete_committed_range":True},
+                                             separators=(",",":")).encode("ascii")+b"}")
+        # hold_site revalidates the native enrollment on exit. A failed
+        # verification destroys the spool before opening the HTTP attachment.
+        spool.flush()
+        spool.seek(0)
+        return spool
+    except BaseException:
+        spool.close()
+        raise

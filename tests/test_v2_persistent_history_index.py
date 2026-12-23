@@ -492,8 +492,30 @@ def test_enrolled_heartbeat_fact_reconciles_terminal_tasks_original_receipt_and_
         assert response.json()["evidence"] == "ENROLLED_TASKS_RAW_FACTS_RECONCILED"
         assert response.json()["fact"]["rtt_ms"] == 12.25
         assert all(p.read_bytes() == content for p, content in before.items())
+        # The selected user time is receipt time, deliberately not the
+        # terminal task wall-clock completion time from this fixture.
+        import base64
+        from netconsole.backend import v2_unattended_history_export as export
+        selection = dict(operation="HEARTBEAT",from_at=_START,before_at=_END,
+                         device_id=slot.device_id,address_id=slot.address_id)
+        spool = export.build_enrolled_unattended_history_export(admission,**selection)
+        document = json.loads(b"".join(export.iter_enrolled_export(spool)))
+        assert spool.closed and document["interval"]["time_basis"] == "RECEIVED_AT"
+        assert document["summary"] == {"items":1,"facts":1,"complete_committed_range":True}
+        assert base64.b64decode(document["items"][0]["raw"]["payload_base64"]) == before[raw]
+        assert base64.b64decode(document["items"][0]["raw"]["receipt_base64"]) == before[receipt]
+        assert document["items"][0]["facts"][0]["rtt_ms"] == 12.25
+        assert "RAW_ONLY_OR_MISSING_NOT_ENUMERATED" in document["coverage"]
+        with pytest.raises(LookupError):
+            export.build_enrolled_unattended_history_export(admission,**(selection | {"from_at":_END,"before_at":"2026-12-22T02:00:00.000Z"}))
+        with monkeypatch.context() as patch:
+            patch.setattr(export,"_ENROLLED_MAX_BYTES",16)
+            with pytest.raises(ValueError,match="安全上限"):
+                export.build_enrolled_unattended_history_export(admission,**selection)
         raw.write_bytes(body.replace(b"12.25", b"10.00"))
         assert client.get(endpoint, params=params, headers=_HEADERS).status_code == 503
+        with pytest.raises(ValueError):
+            export.build_enrolled_unattended_history_export(admission,**selection)
         raw.write_bytes(before[raw])
         with closing(sqlite3.connect(f.directory/"history.sqlite3")) as db, db:
             db.execute("UPDATE heartbeat_facts SET rtt_ms=13")

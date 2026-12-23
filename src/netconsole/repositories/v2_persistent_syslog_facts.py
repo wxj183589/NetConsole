@@ -244,3 +244,50 @@ def _read_copy_syslog_scoped(site, scope, identity, matches, received_from_ns, r
         if not site.active():
             raise ValueError("stopped copy lease ended")
         return rows[:limit], len(rows) > limit
+
+
+def read_site_syslog_export_keys(site, *, received_from_ns, received_before_ns, after=None, limit=64):
+    """Site-scoped committed receipt-time keys for explicitly whole-site export.
+
+    There is no global receive-time index on older native stores. Limit SQLite
+    VM work; fail closed instead of advertising a truncated or unbounded scan.
+    """
+    if (not site.active() or "history" not in site.domains
+            or type(received_from_ns) is not int or type(received_before_ns) is not int
+            or not 0 <= received_from_ns < received_before_ns <= (1 << 63)-1
+            or received_before_ns - received_from_ns > 31*86_400*10**9
+            or type(limit) is not int or not 1 <= limit <= 64):
+        raise ValueError("bounded native site Syslog export range required")
+    with closing(site._open("history")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        _verify_formal_syslog_schema(db, "history")
+        db.execute("BEGIN")
+        work = 0
+        def progress():
+            nonlocal work
+            work += 1
+            return int(work > 4000 or not site.active())
+        db.set_progress_handler(progress, 1000)
+        source = " FROM syslog_facts WHERE received_ns>=? AND received_ns<?"
+        args = (received_from_ns, received_before_ns)
+        if after is not None:
+            if (type(after) is not tuple or len(after) != 4 or type(after[0]) is not int
+                    or not received_from_ns <= after[0] < received_before_ns):
+                raise ValueError("invalid site Syslog export cursor")
+            for value in after[1:]:
+                require_id(value)
+            if db.execute("SELECT 1" + source + " AND (received_ns,session_id,raw_stream_id,sequence)=(?,?,?,?) LIMIT 2",
+                          (*args,*after)).fetchall() != [(1,)]:
+                raise PermissionError("site Syslog export cursor is not committed")
+            source += " AND (received_ns,session_id,raw_stream_id,sequence)>(?,?,?,?)"
+            args = (after[0], received_before_ns, *after)
+        rows = tuple(db.execute("SELECT received_ns,session_id,raw_stream_id,sequence,run_id,segment_id" + source
+                                + " ORDER BY received_ns,session_id,raw_stream_id,sequence LIMIT ?", (*args,limit+1)))
+        for row in rows:
+            if type(row[0]) is not int or not received_from_ns <= row[0] < received_before_ns:
+                raise ValueError("site Syslog export received time differs")
+            for value in row[1:]:
+                require_id(value)
+        if not site.active():
+            raise PermissionError("site Syslog export lease ended")
+        return rows[:limit], len(rows)>limit

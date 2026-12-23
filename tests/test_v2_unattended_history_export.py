@@ -36,7 +36,7 @@ def site(tmp_path):
     return _ReadOnlySite(folder, 19, Event())
 
 
-def _seed(site, operation, *, publish=True, device_id=17, address_id=13, target_ip="192.0.2.1"):
+def _seed(site, operation, *, publish=True, device_id=17, address_id=13, target_ip="192.0.2.1", syslog_span_ns=1):
     if operation == "HEARTBEAT":
         scope = (111, 222, site.site_id, 3, 4, device_id, address_id, "PRIMARY", target_ip)
         slot = SimpleNamespace(scope=lambda: scope, target=scope[-1])
@@ -56,7 +56,7 @@ def _seed(site, operation, *, publish=True, device_id=17, address_id=13, target_
         messages = tuple(IntegerSyslogEnvelope(
             site.site_id, scope.run_id, scope.session_id, scope.raw_stream_id, seq,
             f"<13>Jan 15 00:00:01 switch audit-{seq}".encode(), "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff",
-            514, IntegerSyslogTransport.TCP if seq % 2 else IntegerSyslogTransport.UDP, _OBSERVED + seq,
+            514, IntegerSyslogTransport.TCP if seq % 2 else IntegerSyslogTransport.UDP, _OBSERVED + seq*syslog_span_ns,
         ) for seq in range(1, 65))
         revision = "a" * 64
         payload, receipt = _encode_records(scope, revision, 1, 1, messages)
@@ -189,3 +189,44 @@ def test_formal_catalog_export_route_requires_committed_facts(site, monkeypatch)
         rejected = client.get(endpoint, params=request, headers=headers)
         assert rejected.status_code == 409
         assert "content-disposition" not in rejected.headers
+
+
+def test_enrolled_syslog_export_refuses_cut_original_segment_without_attachment(site, monkeypatch):
+    from contextlib import contextmanager
+    from datetime import UTC, datetime, timedelta
+    from netconsole.backend import v2_unattended_history_export as export
+    from netconsole.backend import v2_product_runtime_syslog_history as native_replay
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.storage import v2_catalog_operator_receipt as controls
+
+    admission,payload,receipt = _seed(site,"SYSLOG",syslog_span_ns=1_000_000)
+    bound = read_collection_history(site,operation="SYSLOG",device_id=None,address_id=None)[0]
+    facts = export._committed_facts(site,bound,payload,receipt)
+    rows = tuple(tuple(item[name] for name in export._SYSLOG_FIELDS) for item in facts)
+    runtime = object.__new__(ProductRuntimeAdmission)
+    runtime._selection = SimpleNamespace(location=SimpleNamespace(directory=site.directory.parent,volume_id="v",file_id="f"))
+
+    @contextmanager
+    def held(_runtime):
+        yield site,None,None
+
+    @contextmanager
+    def protected(_path):
+        yield SimpleNamespace(volume_id="v",file_id="f")
+
+    # Isolate the segment boundary policy; the supplied row sequence was
+    # actually decoded from the original persisted fixture Raw/receipt above.
+    monkeypatch.setattr(ProductRuntimeAdmission,"hold_site",held)
+    monkeypatch.setattr(controls,"_protected_profile",protected)
+    monkeypatch.setattr(native_replay,"_runtime_run_evidence",lambda *_: (None,None))
+    monkeypatch.setattr(native_replay,"read_enrolled_syslog_segment",lambda *_: (bound,rows,payload,receipt))
+    epoch = datetime(1970,1,1,tzinfo=UTC)
+    start = (epoch+timedelta(milliseconds=_OBSERVED//1_000_000)).isoformat(timespec="milliseconds")
+    cut = (epoch+timedelta(milliseconds=_OBSERVED//1_000_000+32)).isoformat(timespec="milliseconds")
+    end = (epoch+timedelta(milliseconds=_OBSERVED//1_000_000+65)).isoformat(timespec="milliseconds")
+    selection = dict(operation="SYSLOG",from_at=start,before_at=cut,device_id=None,address_id=None)
+    with pytest.raises(ValueError,match="截断 Syslog 原始封段"):
+        export.build_enrolled_unattended_history_export(runtime,**selection)
+    spool = export.build_enrolled_unattended_history_export(runtime,**(selection|{"before_at":end}))
+    doc = json.loads(b"".join(export.iter_enrolled_export(spool)))
+    assert spool.closed and doc["summary"] == {"items":1,"facts":64,"complete_committed_range":True}
