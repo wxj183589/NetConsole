@@ -385,6 +385,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let machineTransferGenerationId
   let selectedStaticExport = false
   let selectedStaticImport = false
+  let selectedStaticUpgrade = false
   let machineReturnCollectionResults = false
   let machineReturnLldpResults = false
   let machineReturnOpticalResults = false
@@ -533,6 +534,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     ? runAction('preview-selected-static', 'static-selected-preview', { path }, 30000) : Promise.resolve('failed')
   const importSelectedStatic = previewId => selectedStaticImport && /^[0-9a-f]{32}$/.test(previewId)
     ? runAction('import-selected-static', 'static-selected-import', { preview_id: previewId }, 60000) : Promise.resolve('failed')
+  const exportSelectedStaticUpgrade = (basePath,path) => selectedStaticUpgrade && selectedPath(basePath) && selectedPath(path)
+    ? runAction('export-selected-static-upgrade','static-upgrade-export',{base_path:basePath,path},30000) : Promise.resolve('failed')
+  const previewSelectedStaticUpgrade = path => selectedStaticUpgrade && selectedPath(path)
+    ? runAction('preview-selected-static-upgrade','static-upgrade-preview',{path},30000) : Promise.resolve('failed')
+  const applySelectedStaticUpgrade = previewId => selectedStaticUpgrade && /^[0-9a-f]{32}$/.test(previewId)
+    ? runAction('apply-selected-static-upgrade','static-upgrade-apply',{preview_id:previewId},60000) : Promise.resolve('failed')
   const exportStaticSnapshot = filename => exportDirectory && typeof filename === 'string' && filename.length <= 101
     ? runAction('export-static', 'static-export', { filename }, 10000) : Promise.resolve('failed')
   const importStaticSnapshot = () => importSiteId && importPreview ? runAction('import-static', 'static-import', {}, 30000) : Promise.resolve('failed')
@@ -890,7 +897,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
                  || msg.ac_fit_ap_resources_credential_scope !== undefined
                  || msg.machine_transfer_source_id !== undefined
                  || msg.machine_transfer_generation_id !== undefined
-                 || msg.machine_return_collection_results !== undefined || msg.machine_return_lldp_results !== undefined || msg.machine_return_optical_results !== undefined || msg.machine_runtime_heartbeat_return !== undefined || msg.machine_runtime_quick_ping_return !== undefined || msg.machine_runtime_syslog_return !== undefined || msg.machine_runtime_mr_mesh_return !== undefined || msg.machine_runtime_ac_mesh_return !== undefined || msg.machine_runtime_lldp_return !== undefined || msg.machine_runtime_optical_return !== undefined || msg.machine_runtime_base_return !== undefined || msg.selected_static_export !== undefined || msg.selected_static_import !== undefined) throw new Error('Invalid isolated copy reader surface')
+                 || msg.machine_return_collection_results !== undefined || msg.machine_return_lldp_results !== undefined || msg.machine_return_optical_results !== undefined || msg.machine_runtime_heartbeat_return !== undefined || msg.machine_runtime_quick_ping_return !== undefined || msg.machine_runtime_syslog_return !== undefined || msg.machine_runtime_mr_mesh_return !== undefined || msg.machine_runtime_ac_mesh_return !== undefined || msg.machine_runtime_lldp_return !== undefined || msg.machine_runtime_optical_return !== undefined || msg.machine_runtime_base_return !== undefined || msg.selected_static_export !== undefined || msg.selected_static_import !== undefined || msg.selected_static_upgrade !== undefined) throw new Error('Invalid isolated copy reader surface')
           } else if (msg.stopped_copy_readonly !== undefined) {
             throw new Error('Unexpected stopped-copy selection')
           }
@@ -924,6 +931,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             if (msg.selected_static_import !== undefined) {
               if (msg.selected_static_import !== true || !selectedStaticExport || surface !== 'product' || copyReadonly) throw new Error('Invalid selected Static import scope')
               selectedStaticImport = true
+            }
+            if (msg.selected_static_upgrade !== undefined) {
+              if (msg.selected_static_upgrade !== true || !selectedStaticExport || surface !== 'product' || copyReadonly) throw new Error('Invalid selected Static upgrade scope')
+              selectedStaticUpgrade = true
             }
             if (msg.export_directory !== undefined) {
               if (typeof msg.export_directory !== 'string' || !isAbsolute(msg.export_directory)
@@ -1076,6 +1087,20 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               machineReturnOpticalResults = true
             }
           }
+        } else if (msg?.event === 'static-upgrade-preview') {
+          if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId) {
+            if (msg.status==='preview' && msg.preview_id===actionPending.requestId && Object.keys(msg).length===5) {
+              const p=msg.preview
+              const allowed=['organizations','devices','management_addresses','ports','fit_ap_ac','rail_segments','fit_ap_segments','vehicles','device_metadata']
+              if (!p || Object.keys(p).sort().join(',')!=='base_snapshot_sha256,counts,site_id,target_snapshot_sha256' ||
+                  p.site_id!==siteId || !/^[0-9a-f]{64}$/.test(p.base_snapshot_sha256) || !/^[0-9a-f]{64}$/.test(p.target_snapshot_sha256) ||
+                  p.base_snapshot_sha256===p.target_snapshot_sha256 || !p.counts || Array.isArray(p.counts) ||
+                  Object.keys(p.counts).length===0 || Object.keys(p.counts).some(k=>!allowed.includes(k) || !Number.isSafeInteger(p.counts[k]) || p.counts[k]<1) ||
+                  Object.values(p.counts).reduce((a,b)=>a+b,0)>50000) throw new Error('Invalid selected Static upgrade preview')
+              settleAction(Object.freeze({previewId:msg.preview_id,preview:Object.freeze({...p,counts:Object.freeze({...p.counts})})}))
+            } else if (['exists','failed'].includes(msg.status)&&Object.keys(msg).length===3) settleAction(msg.status)
+            else protocolFailure=true
+          } else if (!actionUncertain) protocolFailure=true
         } else if (msg?.event === 'static-selected-preview') {
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId) {
             if (msg.status === 'preview' && msg.preview_id === actionPending.requestId && Object.keys(msg).length === 5) {
@@ -1085,12 +1110,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             } else if (['exists', 'failed'].includes(msg.status) && Object.keys(msg).length === 3) settleAction(msg.status)
             else protocolFailure = true
           } else if (!actionUncertain) protocolFailure = true
-        } else if (['static-export', 'static-selected-export', 'trackside-ap-export', 'static-import', 'static-selected-import', 'machine-transfer-export',
+        } else if (['static-export', 'static-selected-export', 'static-upgrade-export','static-upgrade-apply','trackside-ap-export', 'static-import', 'static-selected-import', 'machine-transfer-export',
           'machine-transfer-import', 'fit-ap-credential', 'switch-lldp-credential',
           'switch-port-inventory-credential', 'ac-fit-ap-resources-credential', 'mr-mesh-link-credential', 'ac-mesh-link-credential', 'config-snapshot-credential',
           'runtime-collection-prepare', 'runtime-collection-cancel', 'config-schema-prepare', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'runtime-sftp-upload-prepare', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared', 'start-fit-ap-batch', 'config-batch-start'].includes(msg?.event)) {
-          const success = ['static-export', 'static-selected-export', 'trackside-ap-export', 'machine-transfer-export'].includes(msg.event)
-            ? 'saved' : ['static-import', 'static-selected-import', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
+          const success = ['static-export', 'static-selected-export', 'static-upgrade-export', 'trackside-ap-export', 'machine-transfer-export'].includes(msg.event)
+            ? 'saved' : ['static-import', 'static-selected-import', 'static-upgrade-apply', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
           const runtimeStatuses = msg.event==='runtime-sftp-upload-prepare'?['prepared','exists','failed']:['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare'].includes(msg.event) ? ['prepared','failed']
             : ['runtime-collection-cancel','runtime-terminal-cancel'].includes(msg.event) ? ['cancelled','unconfirmed','failed']
               : msg.event === 'runtime-terminal-open' ? ['opened','failed'] : null
@@ -1162,6 +1187,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             ...(copyReaderScope ? { copyReaderScope } : {}),
             ...(selectedStaticExport ? { exportSelectedStatic } : {}),
             ...(selectedStaticImport ? { previewSelectedStatic, importSelectedStatic } : {}),
+            ...(selectedStaticUpgrade ? {exportSelectedStaticUpgrade,previewSelectedStaticUpgrade,applySelectedStaticUpgrade} : {}),
             ...(exportDirectory ? { exportDirectory, exportStaticSnapshot } : {}),
             ...(machineTransferSourceId && machineTransferGenerationId && exportDirectory ? {
               machineTransferDirectory: exportDirectory, machineTransferSourceId, machineTransferGenerationId,

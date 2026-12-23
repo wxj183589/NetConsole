@@ -310,6 +310,48 @@ async function presentPersistentCatalog(
   } else if (surface === 'product' && !owned.copyReadonly) {
     fileMenu.push({ label: '导入 V2 轻量包（Static）（尚未核验）', enabled: false })
   }
+  if (surface === 'product' && owned.exportSelectedStaticUpgrade && owned.previewSelectedStaticUpgrade && owned.applySelectedStaticUpgrade) {
+    fileMenu.push({
+      label:'导出 V2 基础资料升级包（仅新增）…',
+      click: () => {
+        if (fileActionBusy() || !isCurrent()) return
+        fileActionPending=(async()=>{
+          const base=await dialog.showOpenDialog(window,{title:'选择上一个经核验的完整 Static 快照',filters:[{name:'V2 Static',extensions:['json']}],properties:['openFile','dontAddToRecent']})
+          if (!isCurrent() || base.canceled || !base.filePaths[0]) return
+          const destination=await dialog.showSaveDialog(window,{title:'保存新增基础资料升级包',defaultPath:'NetConsole-V2-Static-Upgrade.json',filters:[{name:'V2 Static Upgrade',extensions:['json']}],properties:['dontAddToRecent']})
+          if (!isCurrent() || destination.canceled || !destination.filePath) return
+          if ((await dialog.showMessageBox(window,{type:'question',title:'确认导出基础资料升级',message:'对照选定的上一版资料，导出当前局点新增资源？',
+            detail:'已有资料必须逐项相同；不导出历史、Raw 或任务，不覆盖已有文件。',buttons:['取消','导出'],defaultId:0,cancelId:0})).response!==1 || !isCurrent()) return
+          const result=await owned.exportSelectedStaticUpgrade!(base.filePaths[0],destination.filePath)
+          if (isCurrent()) await dialog.showMessageBox(window,{type:result==='saved'?'info':'warning',
+            message:result==='saved'?'已保存带前一版摘要的 V2 基础资料升级包。':result==='exists'?'目标文件已存在，未覆盖。':result==='unconfirmed'?'导出结果未确认，请先检查目标文件。':'不能导出升级包：前一版必须是同局点完整资料，仅允许新增且不能改变原记录。'})
+        })().catch(()=>undefined).finally(()=>{fileActionPending=undefined})
+      },
+    },{
+      label:'导入 V2 基础资料升级包（仅新增）…',
+      click:()=>{
+        if (fileActionBusy() || !isCurrent()) return
+        fileActionPending=(async()=>{
+          const chosen=await dialog.showOpenDialog(window,{title:'选择已核验的 V2 基础资料升级包',filters:[{name:'V2 Static Upgrade',extensions:['json']}],properties:['openFile','dontAddToRecent']})
+          if (!isCurrent() || chosen.canceled || !chosen.filePaths[0]) return
+          const result=await owned.previewSelectedStaticUpgrade!(chosen.filePaths[0])
+          if (!isCurrent()) return
+          if (typeof result==='string') {
+            await dialog.showMessageBox(window,{type:'warning',message:'无法预览：必须与当前局点及前一版资料完全一致，仅允许新增；普通轻量包不作为升级凭证。'})
+            return
+          }
+          const labels:Record<string,string>={organizations:'组织',devices:'设备',management_addresses:'管理地址',ports:'端口',
+            fit_ap_ac:'AC/FIT-AP 关联',rail_segments:'区间',fit_ap_segments:'AP 区间关联',vehicles:'车辆',device_metadata:'设备档案'}
+          const detail=Object.entries(result.preview.counts).map(([key,count])=>`${labels[key]}：新增 ${count}`).join('\n')
+          if ((await dialog.showMessageBox(window,{type:'question',title:'确认新增基础资料',message:'将核验完成的新增资源写入当前局点？',
+            detail:detail+'\n已有资源、整数身份及历史不会更改。请先停止采集，写入成功后会保存新的基础资料版本。',buttons:['取消','确认升级'],defaultId:0,cancelId:0})).response!==1 || !isCurrent()) return
+          const applied=await owned.applySelectedStaticUpgrade!(result.previewId)
+          if (isCurrent()) await dialog.showMessageBox(window,{type:applied==='imported'?'info':'warning',
+            message:applied==='imported'?'新增基础资料已更新。请刷新相关业务页面或重启软件，历史不受影响。':applied==='unconfirmed'?'升级结果未确认，请核对当前资料，不要重复提交。':'升级被拒绝或未完成，请检查采集停止状态、版本及已有资料冲突。'})
+        })().catch(()=>undefined).finally(()=>{fileActionPending=undefined})
+      },
+    })
+  }
   if (surface === 'product' && owned.machineTransferDirectory
       && owned.exportMachineTransfer && owned.importMachineTransfer) {
     fileMenu.push({

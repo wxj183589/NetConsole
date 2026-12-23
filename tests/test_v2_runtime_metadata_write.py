@@ -1199,3 +1199,101 @@ def test_enrolled_primary_product_new_sites_allocate_persisted_ids_and_cold_read
                 with closing(site._open(domain)): pass
         assert all((admitted.root/str(key)/layer).is_dir() for layer in ("raw","facts","archive","derived"))
         assert json.loads((operator/f"site-create-pending-{key}.json").read_bytes())["state"]=="COMMITTED"
+
+
+def test_exact_full_static_version_upgrade_adds_resources_and_keeps_real_history(admitted,monkeypatch):
+    from netconsole.application.rail_transit.v2_static_catalog_upgrade import create_static_upgrade,apply_static_upgrade
+    from contextlib import closing
+    owner=admitted.owner
+    # Preserve real existing synthetic business history and machine source.
+    with owner.metadata_writer().open(runtime=owner) as session:
+        def prepare(site):
+            peer=site.register_source("known-source")
+            generation=site.enroll_source_generation(peer)
+            site.bind_source_device(__import__("netconsole.core.v2_integer_identity",fromlist=["SourceDeviceKey"]).SourceDeviceKey(peer,generation,88),admitted.device)
+            return peer,generation
+        peer,generation=session.mutate(prepare)
+    with closing(admitted.site._open("history",writable=True)) as db,db:
+        db.execute("INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES (?,1,123,'preserved')",(admitted.device,))
+    raw_path=admitted.site.directory/"raw"/"existing.bin";raw_path.write_bytes(b"existing original")
+    before={p:p.read_bytes() for p in [raw_path,*[admitted.site.directory/f"{store}.sqlite3" for store in ("dynamic","tasks","history")]]}
+    base=writer._static_snapshot(foundation.PersistentIntegerSite(admitted.root,8))
+    source_root=admitted.root.parent/"upgrade-source";source_root.mkdir()
+    source=foundation.initialize_integer_site_from_snapshot(source_root,8,base)
+    station=source.register_managed_organization("new station","station",admitted.line)
+    new_device=source.save_device("new switch",kind="switch",org_id=station,primary_address="192.0.2.22",backup_address="192.0.2.23")
+    source.register_port(new_device,"Eth1/1")
+    target=writer._static_snapshot(source)
+    package=create_static_upgrade(base,target,site_id=8)
+    prior=owner.static_receipt
+    from netconsole.application.rail_transit import v2_static_catalog_selected as files
+    from netconsole.application.rail_transit import v2_static_catalog_publish as publisher
+    from netconsole.backend.v2_persistent_catalog_child import _SelectedStaticActions
+    from io import StringIO
+    download=admitted.root.parent/"UpgradeDownloads";download.mkdir()
+    upgrade_path=download/"upgrade.json";upgrade_path.write_bytes(package)
+    base_path=download/"base.json";base_path.write_bytes(base)
+    @contextmanager
+    def selected_parent(path):
+        assert path==download
+        yield SimpleNamespace(canonical_root=path,volume_id=prior.root_volume_id,file_id=path.stat().st_ino.to_bytes(16,"little").hex(),
+                              api=admitted.Native(),acl=admitted.Acl())
+    monkeypatch.setattr(files,"pin_selected_windows_directory",selected_parent)
+    monkeypatch.setattr(bootstrap.IntegerPersistentBootstrapOperator,"_reject_test_promotion",staticmethod(lambda:None))
+    monkeypatch.setattr(publisher,"_rename_no_replace",lambda a,b:a.rename(b) if not b.exists() else pytest.fail("overwrite"))
+    actions=_SelectedStaticActions(operator=admitted.control.parent,receipt=prior,
+        capture=lambda:writer._static_snapshot(foundation.PersistentIntegerSite(admitted.root,8)),verify_owner=lambda:True,runtime=owner)
+    def command(name,**fields):
+        output=StringIO()
+        message={"command":name,"request_id":"a"*32,"site_id":8,"launch_id":owner.launch_id,**fields}
+        assert actions.command(message,site_id=8,launch_id=owner.launch_id,output=output)
+        return json.loads(output.getvalue())
+    assert command("apply-selected-static-upgrade",preview_id="a"*32)["status"]=="failed"
+    preview=command("preview-selected-static-upgrade",path=str(upgrade_path))
+    assert preview["status"]=="preview",preview
+    assert preview["preview"]["counts"]=={"organizations":1,"devices":1,"management_addresses":2,"ports":1}
+    assert command("apply-selected-static-upgrade",preview_id=preview["preview_id"])["status"]=="imported"
+    assert command("apply-selected-static-upgrade",preview_id=preview["preview_id"])["status"]=="failed"
+    output_path=download/"exported.json"
+    assert command("export-selected-static-upgrade",base_path=str(base_path),path=str(output_path))["status"]=="saved"
+    assert output_path.read_bytes()==package
+    assert owner.static_receipt.static_snapshot_sha256==sha256(target).hexdigest()
+    reopened=admitted.admission()
+    with reopened.hold_site() as (site,_,__):
+        with closing(site._open("static")) as db:
+            assert db.execute("SELECT device_id,name FROM devices ORDER BY device_id").fetchall()==[(admitted.device,"before"),(new_device,"new switch")]
+            assert db.execute("SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=88",(peer,generation)).fetchone()==(admitted.device,)
+    assert all(p.read_bytes()==value for p,value in before.items())
+    with reopened.metadata_writer().open(runtime=reopened) as session:
+        with pytest.raises(ValueError,match="exact preceding"):
+            session.mutate(lambda site:apply_static_upgrade(site,package,expected_base=reopened.static_receipt.static_snapshot_sha256),managed_transfer=True)
+        with pytest.raises(ValueError,match="versioned Static"):
+            session.mutate(lambda site:apply_static_upgrade(site,target,expected_base=reopened.static_receipt.static_snapshot_sha256),managed_transfer=True)
+    source.save_device("changed old name",kind="switch",device_id=admitted.device)
+    with pytest.raises(ValueError,match="modify or omit"):
+        create_static_upgrade(base,writer._static_snapshot(source),site_id=8)
+
+
+def test_version_upgrade_respects_hidden_sqlite_highwater_and_rolls_back_all_resources(admitted):
+    from netconsole.application.rail_transit.v2_static_catalog_upgrade import create_static_upgrade,apply_static_upgrade
+    from contextlib import closing
+    owner=admitted.owner
+    base=writer._static_snapshot(admitted.site)
+    source_root=admitted.root.parent/"upgrade-source-reservation";source_root.mkdir()
+    source=foundation.initialize_integer_site_from_snapshot(source_root,8,base)
+    station=source.register_managed_organization("new station","station",admitted.line)
+    device=source.save_device("new switch",kind="switch",org_id=station,primary_address="192.0.2.22")
+    package=create_static_upgrade(base,writer._static_snapshot(source),site_id=8)
+    # Simulate a previously consumed but absent ID. Snapshot row equality alone
+    # cannot authorize reusing sqlite_sequence high-water.
+    with closing(admitted.site._open("static",writable=True)) as db,db:
+        db.execute("UPDATE sqlite_sequence SET seq=? WHERE name='devices'",(device+1,))
+    prior=owner.static_receipt
+    with owner.metadata_writer().open(runtime=owner) as session:
+        with pytest.raises(ValueError,match="consumed integer ID"):
+            session.mutate(lambda site:apply_static_upgrade(site,package,expected_base=prior.static_snapshot_sha256),managed_transfer=True)
+    with closing(admitted.site._open("static")) as db:
+        assert db.execute("SELECT seq FROM sqlite_sequence WHERE name='devices'").fetchone()==(device+1,)
+        assert db.execute("SELECT 1 FROM organizations WHERE org_id=?",(station,)).fetchone() is None
+    assert owner.static_receipt==prior
+    assert writer._static_snapshot(admitted.site)==base

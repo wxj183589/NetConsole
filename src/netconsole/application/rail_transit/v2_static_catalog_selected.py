@@ -106,3 +106,76 @@ def apply_selected_static(selected: SelectedStaticImport, *, operator: Path, pri
             primary.ready_marker_sha256,
         )
         return IntegerPersistentAddSiteOperator(primary.root, plan, raw).construct()
+
+
+@dataclass(frozen=True,slots=True)
+class SelectedStaticUpgrade:
+    path: Path
+    directory_volume_id: str
+    directory_file_id: str
+    file_id: str
+    package_sha256: str
+    site_id: int
+    base_snapshot_sha256: str
+    target_snapshot_sha256: str
+    counts: tuple[tuple[str,int],...]
+
+
+@contextmanager
+def _read_selected_upgrade(path,*,operator,runtime,capture):
+    from netconsole.application.rail_transit.v2_static_catalog_upgrade import (
+        MAX_UPGRADE_BYTES,read_static_upgrade,compare_additive_static,
+    )
+    with _selected_parent(path,operator=operator,data_root=runtime.enrollment.root) as (parent,filename),ExitStack() as held:
+        handle,identity=parent.api.open_checked(parent.canonical_root/filename,held,directory=False,read_control=True,snapshot_reader=True)
+        parent.acl.check(handle,protected=False)
+        if f"{int(identity.volume):016x}"!=parent.volume_id:
+            raise PermissionError("selected upgrade crossed native volume")
+        raw=parent.api.read_snapshot(handle,parent.api.snapshot_length(handle,MAX_UPGRADE_BYTES))
+        site_id=runtime.enrollment.site_id
+        base_digest,target_digest,target=read_static_upgrade(raw,site_id=site_id)
+        base=capture()
+        if sha256(base).hexdigest()!=base_digest or runtime.static_receipt.static_snapshot_sha256!=base_digest:
+            raise ValueError("selected upgrade base does not match the current exact enrolled Static")
+        _,_,delta=compare_additive_static(base,target,site_id=site_id)
+        preview=SelectedStaticUpgrade(path,parent.volume_id,parent.file_id,bytes(identity.file_id).hex(),
+            sha256(raw).hexdigest(),site_id,base_digest,target_digest,tuple(sorted((table,len(rows)) for table,rows in delta.items() if rows)))
+        yield preview,raw
+
+
+def preview_selected_upgrade(path,*,operator,runtime,capture):
+    with _read_selected_upgrade(path,operator=operator,runtime=runtime,capture=capture) as (preview,_):
+        return preview
+
+
+def apply_selected_upgrade(preview,*,operator,runtime,capture):
+    from netconsole.application.rail_transit.v2_static_catalog_upgrade import apply_static_upgrade
+    if type(preview) is not SelectedStaticUpgrade:
+        raise PermissionError("exact confirmed Static upgrade preview required")
+    with _read_selected_upgrade(preview.path,operator=operator,runtime=runtime,capture=capture) as (confirmed,raw):
+        if confirmed!=preview:
+            raise PermissionError("selected upgrade file or base changed after confirmation")
+        with runtime.metadata_writer().open(runtime=runtime) as session:
+            return session.mutate(lambda site:apply_static_upgrade(site,raw,expected_base=preview.base_snapshot_sha256),managed_transfer=True)
+
+
+def export_selected_upgrade(base_path,path,*,operator,runtime,capture):
+    from netconsole.application.rail_transit.v2_static_catalog_upgrade import create_static_upgrade,read_static_upgrade
+    from netconsole.application.rail_transit.v2_static_catalog_publish import _publish_approved_export_bytes
+    if path==base_path:
+        raise FileExistsError("upgrade output cannot overwrite its base")
+    with _read_selected(base_path,operator=operator,data_root=runtime.enrollment.root) as (selected,base):
+        if selected.preview.site_id!=runtime.enrollment.site_id:
+            raise ValueError("upgrade base belongs to a different site")
+        target=capture()
+        if sha256(target).hexdigest()!=runtime.static_receipt.static_snapshot_sha256:
+            raise PermissionError("upgrade target is not current enrolled Static")
+        raw=create_static_upgrade(base,target,site_id=runtime.enrollment.site_id)
+        read_static_upgrade(raw,site_id=runtime.enrollment.site_id)
+        with _selected_parent(path,operator=operator,data_root=runtime.enrollment.root) as (folder,filename):
+            _publish_approved_export_bytes(folder,filename,raw,site_id=runtime.enrollment.site_id)
+            with ExitStack() as held:
+                handle,native=folder.api.open_checked(folder.canonical_root/filename,held,directory=False,read_control=True,snapshot_reader=True)
+                folder.acl.check(handle,protected=False)
+                if f"{int(native.volume):016x}"!=folder.volume_id or folder.api.snapshot_length(handle,len(raw))!=len(raw) or folder.api.read_snapshot(handle,len(raw))!=raw:
+                    raise PermissionError("Static upgrade publication readback differs")

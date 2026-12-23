@@ -102,6 +102,9 @@ export interface OwnedPersistentCatalog {
   readonly importPreview?: StaticCatalogImportPreview
   readonly importStaticSnapshot?: () => Promise<StaticCatalogImportStatus>
   readonly exportSelectedStatic?: (path: string) => Promise<StaticExportResult>
+  readonly exportSelectedStaticUpgrade?: (basePath: string,path: string) => Promise<StaticExportResult>
+  readonly previewSelectedStaticUpgrade?: (path: string) => Promise<StaticCatalogImportStatus | Readonly<{previewId:string;preview:Readonly<{site_id:string;base_snapshot_sha256:string;target_snapshot_sha256:string;counts:Readonly<Record<string,number>>}>}>>
+  readonly applySelectedStaticUpgrade?: (previewId: string) => Promise<StaticCatalogImportStatus>
   readonly previewSelectedStatic?: (path: string) => Promise<StaticCatalogImportStatus | Readonly<{ previewId: string; preview: StaticCatalogImportPreview }>>
   readonly importSelectedStatic?: (previewId: string) => Promise<StaticCatalogImportStatus>
   readonly exportDirectory?: string

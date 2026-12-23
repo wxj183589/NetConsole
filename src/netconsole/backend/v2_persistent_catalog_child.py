@@ -157,7 +157,49 @@ class _SelectedStaticActions:
         self.runtime = runtime
         self.preview = None
 
+    def upgrade_command(self,message,*,site_id,launch_id,output):
+        from netconsole.application.rail_transit.v2_static_catalog_selected import (
+            apply_selected_upgrade,export_selected_upgrade,preview_selected_upgrade,
+        )
+        events={"export-selected-static-upgrade":"static-upgrade-export",
+            "preview-selected-static-upgrade":"static-upgrade-preview","apply-selected-static-upgrade":"static-upgrade-apply"}
+        if type(message) is not dict or message.get("command") not in events:
+            return False
+        command=message["command"]; request_id=message.get("request_id")
+        result,fields="failed",{}
+        previous=getattr(self,"upgrade_preview",None)
+        self.upgrade_preview=None
+        try:
+            common={"command","request_id","site_id","launch_id"}
+            expected={"base_path","path"} if command=="export-selected-static-upgrade" else {"path"} if command=="preview-selected-static-upgrade" else {"preview_id"}
+            if (set(message)!=common|expected or not _hex(request_id,32) or decode_id(message["site_id"])!=site_id
+                or message["launch_id"]!=launch_id or self.runtime is None or not self.verify_owner()):
+                raise PermissionError("selected upgrade owner scope differs")
+            if command=="export-selected-static-upgrade":
+                export_selected_upgrade(_path(message["base_path"]),_path(message["path"]),operator=self.operator,runtime=self.runtime,capture=self.capture)
+                result="saved"
+            elif command=="preview-selected-static-upgrade":
+                preview=preview_selected_upgrade(_path(message["path"]),operator=self.operator,runtime=self.runtime,capture=self.capture)
+                self.upgrade_preview=(request_id,preview,self.runtime.static_receipt)
+                fields={"preview_id":request_id,"preview":{"site_id":str(preview.site_id),
+                    "base_snapshot_sha256":preview.base_snapshot_sha256,"target_snapshot_sha256":preview.target_snapshot_sha256,
+                    "counts":dict(preview.counts)}}
+                result="preview"
+            else:
+                if previous is None or previous[0]!=message["preview_id"] or previous[2]!=self.runtime.static_receipt:
+                    raise PermissionError("confirmed upgrade preview missing or stale")
+                apply_selected_upgrade(previous[1],operator=self.operator,runtime=self.runtime,capture=self.capture)
+                result="imported"
+        except FileExistsError:
+            result="exists"
+        except (OSError,ValueError,RuntimeError,TypeError,sqlite3.DatabaseError):
+            result="failed"
+        _event(output,events[command],request_id=request_id,status=result,**fields)
+        return True
+
     def command(self, message, *, site_id, launch_id, output):
+        if self.upgrade_command(message,site_id=site_id,launch_id=launch_id,output=output):
+            return True
         from netconsole.application.rail_transit.v2_static_catalog_selected import (
             apply_selected_static, export_selected_static, preview_selected_static,
         )
@@ -1627,7 +1669,8 @@ def serve_from_parent(
                 {"import_site_id": str(import_approval.target_site_id), "import_preview": import_preview}
                 if import_approval is not None and import_preview is not None else {}
             ), **({"selected_static_export": True,
-                    **({"selected_static_import": True} if receipt.primary_site_id is None and runtime_admission is not None else {})}
+                    **({"selected_static_import": True} if receipt.primary_site_id is None and runtime_admission is not None else {}),
+                    **({"selected_static_upgrade":True} if runtime_admission is not None else {})}
                    if selected_static is not None else {}),
                 **({"copy_reader_scope": copy_reader_scope} if copy_reader_scope is not None else {}),
                 **({"machine_runtime_heartbeat_return": True, "machine_runtime_quick_ping_return": True, "machine_runtime_syslog_return": True, "machine_runtime_mr_mesh_return": True, "machine_runtime_ac_mesh_return": True, "machine_runtime_lldp_return": True, "machine_runtime_optical_return": True, "machine_runtime_base_return": True} if runtime_admission is not None and export_destination is not None else {}),
