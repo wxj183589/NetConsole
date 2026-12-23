@@ -221,6 +221,7 @@ def local_ssh_private_command(message, *, store, site_id, launch_id, running, ou
                 operation = {
                     "fit-ap":"FIT_AP_OPTICAL", "switch-lldp":"SWITCH_LLDP",
                     "switch-port-inventory":"SWITCH_PORT_INVENTORY",
+                    "config-snapshot":"CONFIG_SNAPSHOT",
                     "ac-fit-ap-resources":"AC_FIT_AP_RESOURCES",
                     "mr-mesh-link":"MR_MESH_LINK", "ac-mesh-link":"AC_MESH_LINK",
                 }.get(message["operation"])

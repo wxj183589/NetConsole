@@ -317,6 +317,7 @@ def finish_collection_task(
     raw_receipt_sha256: str | None = None, raw_file_id: str | None = None,
     receipt_file_id: str | None = None, raw_locator: str | None = None, error_code: str | None = None,
     observed_at_ns: int | None = None, advance_task_state: bool = True,
+    config_facts: tuple[tuple[str, str, int, int], ...] | None = None, config_raw_sha256: str | None = None,
 ) -> None:
     _require_admission_identity(site, admission)
     if outcome not in {"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED"}:
@@ -337,8 +338,37 @@ def finish_collection_task(
     completed = _positive(time_ns() if observed_at_ns is None else observed_at_ns, "observed_at_ns")
     state = {"OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED",
              "CANCELLED": "CANCELLED", "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED"}[outcome]
+    facts = ()
+    if admission.operation == "CONFIG_SNAPSHOT" and outcome == "OBSERVED":
+        if (type(config_facts) is not tuple or len(config_facts) != 2 or fact_count != 2
+                or type(config_raw_sha256) is not str or not _HEX64.fullmatch(config_raw_sha256)
+                or any(value is None for value in (raw_receipt_sha256, raw_file_id, receipt_file_id, raw_locator))
+                or any(type(row) is not tuple or len(row) != 4 or type(row[1]) is not str
+                       or not _HEX64.fullmatch(row[1]) or type(row[2]) is not int or not 0 < row[2] <= 1024*1024
+                       or type(row[3]) is not int or not 0 < row[3] <= row[2] for row in config_facts)
+                or tuple(row[0] for row in config_facts) != ("running", "saved")):
+            raise ValueError("configuration OBSERVED requires exact two raw-backed configuration Facts")
+        facts = config_facts
+    elif config_facts is not None or config_raw_sha256 is not None:
+        raise ValueError("configuration Facts cannot be supplied to another operation or outcome")
     with _tasks_history_transaction(site) as db:
         _require_committed_admission(db, admission)
+        if facts:
+            from netconsole.repositories.v2_integer_foundation import _verify_exact_table, _CONFIG_SNAPSHOT_FACTS_DDL
+            _verify_exact_table(db, "config_snapshot_facts", _CONFIG_SNAPSHOT_FACTS_DDL,
+                                "configuration Facts", schema="history_db")
+            expected_facts = tuple((
+                admission.task_id, admission.session_id, site.site_id, admission.source_id,
+                admission.generation_id, admission.device_id, admission.address_id, admission.role,
+                completed, row[0], config_raw_sha256, row[1], row[2], row[3],
+            ) for row in facts)
+            old_facts = tuple(db.execute(
+                "SELECT * FROM history_db.config_snapshot_facts WHERE task_id=? ORDER BY config_type", (admission.task_id,),
+            ))
+            if old_facts and old_facts != tuple(sorted(expected_facts, key=lambda row: row[9])):
+                raise ValueError("configuration committed Facts differ from exact Raw")
+            if not old_facts:
+                db.executemany("INSERT INTO history_db.config_snapshot_facts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", expected_facts)
         existing = db.execute(
             """SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,
                observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator

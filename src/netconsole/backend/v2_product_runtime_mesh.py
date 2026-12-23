@@ -304,7 +304,8 @@ def runtime_finite_private_command(message, *, coordinators, site_id: int, launc
 
     names = {"ac-mesh-link": "AC_MESH_LINK", "mr-mesh-link": "MR_MESH_LINK",
              "fit-ap": "FIT_AP_OPTICAL", "switch-lldp": "SWITCH_LLDP",
-             "switch-port-inventory": "SWITCH_PORT_INVENTORY", "ac-fit-ap-resources": "AC_FIT_AP_RESOURCES"}
+             "switch-port-inventory": "SWITCH_PORT_INVENTORY", "ac-fit-ap-resources": "AC_FIT_AP_RESOURCES",
+             "config-snapshot": "CONFIG_SNAPSHOT"}
     if type(message) is not dict:
         return False
     command = message.get("command")

@@ -1,0 +1,263 @@
+"""Native ordinary read-only configuration collection, one exact credential scope."""
+from contextlib import closing
+from dataclasses import dataclass, asdict, field
+from hashlib import sha256
+import json
+from threading import Event, Lock
+
+from netconsole.application.rail_transit.v2_config_snapshot_capture import (
+    IntegerConfigSnapshotTarget, capture_config_snapshots, project_config_snapshots,
+)
+from netconsole.application.rail_transit.v2_fit_ap_host_session import _open_direct, _close_owned
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object, _publish_approved_empty_pair
+from netconsole.backend.v2_product_fit_ap_credentials import _PendingCollectorCredential
+from netconsole.backend.v2_product_finite_collection_readback import (
+    ExactFiniteCollectionReadback, read_exact_finite_collection, pin_collection_indexes,
+)
+from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
+from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
+from netconsole.repositories.v2_config_snapshot_schema import require_config_snapshot_schema
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task, transition_collection_task,
+)
+from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
+
+
+@dataclass(frozen=True, slots=True)
+class _Binding:
+    target: IntegerConfigSnapshotTarget
+    admission: CollectionAdmission
+    raw_directory_id: str
+    raw_file_id: str
+    receipt_file_id: str
+
+    @property
+    def locator(self):
+        return f"config_snapshot/session-{self.admission.session_id}/1.raw"
+
+
+@dataclass(frozen=True, slots=True)
+class _Credential:
+    target: IntegerConfigSnapshotTarget
+    port: int
+    username: str = field(repr=False)
+    password: str = field(repr=False)
+
+    def __post_init__(self):
+        if (type(self.port) is not int or not 1 <= self.port <= 65535
+                or type(self.username) is not str or not 0 < len(self.username) <= 255 or "\0" in self.username
+                or type(self.password) is not str or not 0 < len(self.password) <= 1024 or "\0" in self.password):
+            raise ValueError("invalid private configuration credential")
+
+
+def _scope(target, launch):
+    return {**{field: str(value) if type(value) is int else value for field,value in asdict(target).items()}, "launch_id": launch}
+
+
+class RuntimeConfigSnapshotOwner:
+    def __init__(self, runtime, binding, *, budget, sample):
+        self._runtime, self._runtime_binding = runtime, binding
+        self._budget, self._sample = budget, sample
+        self._stop, self._lock = Event(), Lock()
+        self._used = self._drained = self._unconfirmed = False
+        self._proof = None
+        self.pending = _PendingCollectorCredential(binding.target, _scope(binding.target, runtime.launch_id), _Credential)
+
+    @property
+    def last_task_id(self):
+        return self._runtime_binding.admission.task_id
+
+    @property
+    def unattended_state(self):
+        if self._unconfirmed:
+            return "DRAIN_UNCONFIRMED"
+        if self._lock.locked():
+            return "BUSY"
+        if self._drained:
+            return "STOPPED" if self._stop.is_set() else "ATTEMPTED"
+        return "NOT_STARTED"
+
+    @property
+    def shutdown_drained(self):
+        return self._stop.is_set() and self._drained and not self._lock.locked() and not self._unconfirmed
+
+    def accepts_pending_credential(self, binding, pending):
+        return binding == self._runtime_binding and pending is self.pending and not self._used and not self._stop.is_set()
+
+    def task_snapshot(self):
+        a = self._runtime_binding.admission
+        if self._lock.locked():
+            return {"session_id": str(a.session_id), "status": "UNAVAILABLE", "tasks": []}
+        with self._runtime.hold_site() as (site, _, __):
+            task = read_collection_task(site, a.task_id)
+            if task is None:
+                raise RuntimeError("configuration task missing")
+            return {"session_id": str(a.session_id), "status": "READ", "tasks": [{
+                "task_id": str(a.task_id), "session_id": str(a.session_id), "operation": a.operation,
+                "state": task.state, "outcome": task.outcome, "fact_count":task.fact_count,
+            }]}
+
+    def request_shutdown(self):
+        self._stop.set()
+        self.pending.discard()
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            if not self._used and not self._drained:
+                with self._runtime.hold_site() as (site, _, __):
+                    finish_collection_task(site, self._runtime_binding.admission, outcome="CANCELLED",
+                                           error_code="owner_stopped_before_dispatch")
+                self._drained = True
+        except Exception:
+            self._unconfirmed = True
+            raise
+        finally:
+            self._lock.release()
+
+    def _validate_target(self, site, identity):
+        target = self._runtime_binding.target
+        current = resolve_runtime_target(site, target.device_id, target.address_id,
+                                         source_id=identity.source_id, generation_id=identity.generation_id)
+        if (current.kind not in {"switch", "ac"} or
+            (current.device_id,current.address_id,current.source_id,current.generation_id,current.local_device_id,current.role,current.address) !=
+            (target.device_id,target.address_id,target.source_id,target.generation_id,target.local_device_id,target.role,target.address)):
+            raise PermissionError("configuration selected H3C target changed")
+
+    def run(self, *, dispatch_id):
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("configuration collection already running")
+        b = self._runtime_binding
+        target, a = b.target, b.admission
+        proof = None
+        try:
+            if self._used or self._stop.is_set() or not self.pending.authorized(dispatch_id):
+                raise PermissionError("configuration private dispatch no longer valid")
+            self._used = True
+            credential = self.pending(target)
+            with self._runtime.hold_site(exclusive=True) as (site, root, held), self._runtime.hold_local_source(site) as identity:
+                self._validate_target(site, identity)
+                require_config_snapshot_schema(site)
+                current = read_collection_task(site, a.task_id)
+                if current is None or (current.state, current.session_id, current.operation) != ("ADMITTED",a.session_id,a.operation):
+                    raise PermissionError("configuration prepared Tasks changed")
+                folder = site.directory / "raw" / "config_snapshot" / f"session-{a.session_id}"
+                _, folder_id = _pin_raw_object(root, folder, held, directory=True)
+                if folder_id != b.raw_directory_id:
+                    raise PermissionError("configuration Raw directory changed")
+                forbidden = {b.raw_directory_id,b.raw_file_id,b.receipt_file_id,self._runtime.pins.static_file_id,
+                             self._runtime.pins.dynamic_file_id}
+                ids = pin_collection_indexes(root,site,held,forbidden_ids=forbidden,
+                    expected=(self._runtime.pins.tasks_file_id,self._runtime.pins.history_file_id))
+                def publish(payload=None, stamp=None):
+                    nonlocal proof
+                    receipt = None if payload is None else json.dumps({
+                        "kind":"config-snapshot","raw_sha256":sha256(payload).hexdigest(),"observed_at_ns":stamp,
+                        "task_id":a.task_id,"session_id":a.session_id,
+                    },sort_keys=True,separators=(",",":")).encode("ascii")
+                    try:
+                        _publish_approved_empty_pair(root,folder,sequence=1,raw_file_id=b.raw_file_id,
+                            receipt_file_id=b.receipt_file_id,payload=payload,receipt=receipt,
+                            payload_limit=4*1024*1024,receipt_limit=4096)
+                    except BaseException:
+                        self._unconfirmed = True
+                        raise
+                    if receipt is not None:
+                        proof = (sha256(receipt).hexdigest(),stamp)
+                publish()
+                transition_collection_task(site,a,expected="ADMITTED",state="DISPATCH_CLAIMED")
+                transition_collection_task(site,a,expected="DISPATCH_CLAIMED",state="RUNNING")
+                outcome, facts, payload = "FAILED", (), None
+                from netmiko import ConnectHandler
+                session = owned = None
+                try:
+                    session,owned = _open_direct(target.address,credential,self._stop,connector=ConnectHandler)
+                    _,payload,facts,_ = capture_config_snapshots(target,session=session,budget=self._budget,
+                        sample=self._sample,stop=self._stop,persist_raw=publish)
+                    outcome = "OBSERVED"
+                except Exception as exc:
+                    outcome = "RAW_ONLY" if proof else ("CANCELLED" if self._stop.is_set() else "FAILED")
+                    if self._unconfirmed or "CloseUnconfirmed" in type(exc).__name__:
+                        self._unconfirmed = True
+                        outcome = "DRAIN_UNCONFIRMED"
+                finally:
+                    if owned is not None:
+                        try:
+                            _close_owned(session,owned)
+                        except Exception:
+                            self._unconfirmed = True
+                            outcome = "DRAIN_UNCONFIRMED"
+                if outcome == "OBSERVED" and self._stop.is_set():
+                    outcome = "RAW_ONLY"
+                count = 2 if outcome == "OBSERVED" else (0 if proof else None)
+                kwargs = dict(outcome=outcome,fact_count=count)
+                if proof:
+                    kwargs.update(raw_receipt_sha256=proof[0],raw_file_id=b.raw_file_id,
+                                  receipt_file_id=b.receipt_file_id,raw_locator=b.locator,observed_at_ns=proof[1])
+                if outcome == "OBSERVED":
+                    kwargs.update(config_facts=tuple((f.kind,f.body_sha256,f.body_bytes,f.body_lines) for f in facts),
+                                  config_raw_sha256=sha256(payload).hexdigest())
+                else:
+                    kwargs["error_code"]="configuration_capture_incomplete"
+                finish_collection_task(site,a,**kwargs)
+                if proof and outcome in {"OBSERVED","RAW_ONLY"}:
+                    self._proof = ExactFiniteCollectionReadback(a,ids,outcome,count,proof[0],b.raw_directory_id,b.raw_file_id,b.receipt_file_id,b.locator)
+                self._drained = not self._unconfirmed
+                return {"task_id":str(a.task_id),"session_id":str(a.session_id),"outcome":outcome,"fact_count":count}
+        except Exception:
+            self._unconfirmed = True
+            raise
+        finally:
+            self.pending.discard()
+            self._lock.release()
+
+    def read_collection_evidence(self, task_id):
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("configuration owner not drained")
+        try:
+            proof = self._proof
+            if proof is None or task_id != self.last_task_id or self._unconfirmed:
+                raise PermissionError("configuration exact current owner result unavailable")
+            b = self._runtime_binding
+            with self._runtime.hold_site() as (site,root,held):
+                evidence = read_exact_finite_collection(root,site,held,proof=proof,
+                    forbidden_ids={b.raw_directory_id,b.raw_file_id,b.receipt_file_id})
+                if proof.outcome == "OBSERVED":
+                    facts,_ = project_config_snapshots(b.target,evidence.item.observed_at_ns,evidence.payload)
+                    with site.transaction_guard(), closing(site._open("history")) as db:
+                        rows=tuple(db.execute("SELECT * FROM config_snapshot_facts WHERE task_id=? ORDER BY config_type",(task_id,)))
+                    a=proof.admission
+                    if rows != tuple((a.task_id,a.session_id,a.site_id,a.source_id,a.generation_id,a.device_id,a.address_id,
+                        a.role,evidence.item.observed_at_ns,f.kind,sha256(evidence.payload).hexdigest(),
+                        f.body_sha256,f.body_bytes,f.body_lines) for f in facts):
+                        raise PermissionError("configuration committed Facts differ from Raw proof")
+                return evidence
+        finally:
+            self._lock.release()
+
+
+class ProductRuntimeConfigSnapshotCoordinator(ProductRuntimeFiniteCoordinator):
+    operations = frozenset({"CONFIG_SNAPSHOT"})
+
+    def _make_owner(self, device_id, address_id):
+        runtime = self._admission
+        preview = runtime.preview_target(device_id,address_id)
+        if preview.kind not in {"switch","ac"}:
+            raise PermissionError("configuration collection supports registered H3C switch or AC")
+        with runtime.hold_site() as (site,_,__):
+            require_config_snapshot_schema(site)
+        allocated=runtime.allocate_target(device_id,address_id,self.operation)
+        with runtime.hold_site() as (site,root,held), runtime.hold_local_source(site) as identity:
+            current=resolve_runtime_target(site,device_id,address_id,source_id=identity.source_id,generation_id=identity.generation_id)
+            if current != allocated or (current.kind,current.role,current.address) != (preview.kind,preview.role,preview.address):
+                raise PermissionError("configuration target changed during allocation")
+            require_config_snapshot_schema(site)
+            target=IntegerConfigSnapshotTarget(site.site_id,current.source_id,current.generation_id,current.local_device_id,
+                current.device_id,current.address_id,current.role,current.address)
+            admission=admit_collection_task(site,operation=self.operation,session_id=None,source_id=target.source_id,
+                generation_id=target.generation_id,device_id=target.device_id,address_id=target.address_id,role=target.role)
+            try:
+                ids=provision_finite_raw(root,site,held,operation_directory="config_snapshot",session_id=admission.session_id)
+                return RuntimeConfigSnapshotOwner(runtime,_Binding(target,admission,*ids),budget=self._budget,sample=self._sample)
+            except BaseException as exc:
+                finish_collection_task(site,admission,outcome="FAILED",error_code=type(exc).__name__)
+                raise
