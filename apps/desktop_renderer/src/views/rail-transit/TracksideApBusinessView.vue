@@ -534,7 +534,7 @@ async function pollNativeOpticalBatch(scope: NonNullable<typeof nativeScope.valu
         || row.address !== known[index].address || row.role !== known[index].role))) throw new Error('批量结果与已选择范围不同')
       applyOpticalBatchStatus(result,known)
       if (!nativeBatchBusy.value) {
-        if (result.status !== 'idle') await refreshNativeBusinessAfterCollection()
+        if (result.status !== 'idle') await refreshNativeBusinessAfterCollection(result)
         return
       }
       await new Promise(resolve => setTimeout(resolve,500))
@@ -1203,12 +1203,18 @@ function refreshNativeAfterMenu(): void {
   if (nativeCursors.value.length > 1) void loadNativeSummary()
 }
 
-async function refreshNativeBusinessAfterCollection(): Promise<void> {
+async function refreshNativeBusinessAfterCollection(batch?: OpticalBatchStatus): Promise<void> {
   if (!nativeMode.value || !nativeScope.value || !pageActive.value) return
   // Native collection commits Raw and Current outside this page request.
   // Re-read the business projection before reporting the operation finished.
   await loadNativeRows(nativeCursors.value)
   await loadNativeSummary()
+  const row = nativeDetailRow.value
+  const addressId = nativeOpticalAddress.value
+  if (batch && nativeDetailVisible.value && row && addressId
+    && batch.items.some(item => String(item.device_id) === String(row.fit_ap_id) && String(item.address_id) === addressId)) {
+    await loadNativeOptical()
+  }
 }
 
 function invalidateNative(clearFilters = false): void {
