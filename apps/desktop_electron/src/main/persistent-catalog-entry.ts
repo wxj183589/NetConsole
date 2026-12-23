@@ -8,7 +8,7 @@ import {
   type WorkspaceWindowSnapshot,
 } from '../shared/bridge'
 import { validateRendererReadyReport, validateWorkspaceWindowSnapshot } from '../shared/validation'
-import { createPersistentShellScope } from '../../scripts/persistent-shell-scope.mjs'
+import { createPersistentShellScope, createPersistentNativeCollectionScope } from '../../scripts/persistent-shell-scope.mjs'
 import { resolveDesktopBackgroundColor } from './config'
 import { existsSync, realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -184,6 +184,8 @@ async function presentPersistentCatalog(
   const partition = window.webContents.session
   let nextSite: string | undefined
   let fileActionPending: Promise<unknown> | undefined
+  const nativeCollectionScope = createPersistentNativeCollectionScope()
+  const fileActionBusy = () => Boolean(fileActionPending) || nativeCollectionScope.busyForFile()
   const menu: Electron.MenuItemConstructorOptions[] = []
   const isCurrent = () => !window.isDestroyed() && !isStopping() && nextSite === undefined
   const fileMenu: Electron.MenuItemConstructorOptions[] = []
@@ -191,7 +193,7 @@ async function presentPersistentCatalog(
     fileMenu.push({
       label: '导出基础资料快照',
       click: () => {
-        if (fileActionPending || !isCurrent()) return
+        if (fileActionBusy() || !isCurrent()) return
         fileActionPending = (async () => {
           const exportAction = owned.exportSelectedStatic ? runSelectedStaticExport : runStaticCatalogExport
           const result = await exportAction({
@@ -226,7 +228,7 @@ async function presentPersistentCatalog(
     fileMenu.push({
       label: '导出轨旁 AP 业务 Excel',
       click: () => {
-        if (fileActionPending || !isCurrent()) return
+        if (fileActionBusy() || !isCurrent()) return
         fileActionPending = (async () => {
           const result = await runTracksideApExcelExport({
             owned, isCurrent,
@@ -254,7 +256,7 @@ async function presentPersistentCatalog(
     fileMenu.push({
       label: '导入 V2 轻量包（Static）',
       click: () => {
-        if (fileActionPending || !isCurrent()) return
+        if (fileActionBusy() || !isCurrent()) return
         fileActionPending = (async () => {
           const importAction = owned.previewSelectedStatic && owned.importSelectedStatic ? runSelectedStaticImport : runStaticCatalogImport
           const result = await importAction({
@@ -295,7 +297,7 @@ async function presentPersistentCatalog(
     fileMenu.push({
       label: '导出 V2 主机资源交换包',
       click: () => {
-        if (fileActionPending || !isCurrent()) return
+        if (fileActionBusy() || !isCurrent()) return
         fileActionPending = (async () => {
           const result = await runMachineTransferExport({
             owned, isCurrent,
@@ -322,7 +324,7 @@ async function presentPersistentCatalog(
     for (const kind of ['base', 'lldp', 'optical']) if (kind === 'optical' ? owned.exportMachineOpticalReturn : kind === 'lldp' ? owned.exportMachineLldpReturn : owned.exportMachineReturn) fileMenu.push({
       label: kind === 'optical' ? '导出 V2 FIT-AP 光衰回传包' : kind === 'lldp' ? '导出 V2 交换机 LLDP 回传包' : '导出 V2 采集结果回传包（AC/FIT-AP、交换机端口）',
       click: () => {
-        if (fileActionPending || !isCurrent()) return
+        if (fileActionBusy() || !isCurrent()) return
         fileActionPending = (async () => {
           const result = await runMachineReturnExport({
             owned, isCurrent, lldp: kind === 'lldp', optical: kind === 'optical',
@@ -356,7 +358,7 @@ async function presentPersistentCatalog(
     fileMenu.push({
       label: '导入从机 V2 回传包',
       click: () => {
-        if (fileActionPending || !isCurrent()) return
+        if (fileActionBusy() || !isCurrent()) return
         fileActionPending = (async () => {
           const result = await runMachineTransferImport({
             owned, isCurrent,
@@ -389,7 +391,7 @@ async function presentPersistentCatalog(
     fileMenu.push({
       label: `导出 V2 ${label} 回传包…`,
       click: () => {
-        if (fileActionPending || !isCurrent()) return
+        if (fileActionBusy() || !isCurrent()) return
         fileActionPending = (async () => {
           const result = await runMachineReturnExport({
             owned, isCurrent, heartbeat: !quickPing, quickPing,
@@ -413,7 +415,7 @@ async function presentPersistentCatalog(
     }, {
       label: `导入 V2 ${label} 回传包…`,
       click: () => {
-        if (fileActionPending || !isCurrent()) return
+        if (fileActionBusy() || !isCurrent()) return
         fileActionPending = (async () => {
           const result = await runMachineTransferImport({
             owned, isCurrent, heartbeat: !quickPing, quickPing,
@@ -438,7 +440,7 @@ async function presentPersistentCatalog(
     fileMenu.push({
       label: '停止并复制整站 Data…',
       click: () => {
-        if (fileActionPending || !isCurrent()) return
+        if (fileActionBusy() || !isCurrent()) return
         fileActionPending = (async () => {
           const confirmation = await dialog.showMessageBox(window, {
             type: 'question', title: '停止并复制整站 Data',
@@ -467,7 +469,7 @@ async function presentPersistentCatalog(
     fileMenu.push({
       label: '打开已独立批准的整站副本（只读）…',
       click: () => {
-        if (fileActionPending || !isCurrent()) return
+        if (fileActionBusy() || !isCurrent()) return
         fileActionPending = (async () => {
           const result = await dialog.showMessageBox(window, {
             type: 'question', message: `关闭当前局点后只读打开副本局点 ${copyReader.siteId}？`,
@@ -485,7 +487,7 @@ async function presentPersistentCatalog(
     fileMenu.push({
       label: '关闭只读副本并返回原局点…',
       click: () => {
-        if (fileActionPending || !isCurrent()) return
+        if (fileActionBusy() || !isCurrent()) return
         fileActionPending = (async () => {
           const result = await requestReturnFromStoppedCopy({
             owned, canReturnToSource, isCurrent,
@@ -505,14 +507,14 @@ async function presentPersistentCatalog(
   }
   if (fileMenu.length) menu.push({ label: '文件', submenu: fileMenu })
   menu.push(catalogSiteMenu(owned, siteId => {
-    if (!fileActionPending && isCurrent()) {
+    if (!fileActionBusy() && isCurrent()) {
       nextSite = siteId
       window.close()
     }
   }))
   if (surface === 'product' && !owned.copyReadonly) {
     const showPreparationNotice = (notice: Electron.MessageBoxOptions) => {
-      if (!fileActionPending && isCurrent()) {
+      if (!fileActionBusy() && isCurrent()) {
         fileActionPending = dialog.showMessageBox(window, notice).then(() => undefined)
           .catch(() => undefined).finally(() => { fileActionPending = undefined })
       }
@@ -569,7 +571,7 @@ async function presentPersistentCatalog(
     menu.push({ label, submenu: [{
       label: `为批准的 ${task} 任务提供 SSH 凭据`,
       click: () => {
-        if (fileActionPending || submitted || !isCurrent()) return
+        if (fileActionBusy() || submitted || !isCurrent()) return
         fileActionPending = (async () => {
           const result = await promptFitApCredential(window, scope, isCurrent, credentials => {
             submitted = true
@@ -588,7 +590,7 @@ async function presentPersistentCatalog(
     }, {
       id: actionId, label: `执行已批准的 ${task} 采集`, enabled: false,
       click: () => {
-        if (!accepted || collectionRequested || fileActionPending || !isCurrent()) return
+        if (!accepted || collectionRequested || fileActionBusy() || !isCurrent()) return
         fileActionPending = (async () => {
           const confirm = await dialog.showMessageBox(window, {
             type: 'question', message: `采集局点 ${scope.site_id} · 设备 ${device} (${scope.address}) ${task}？`,
@@ -673,7 +675,7 @@ async function presentPersistentCatalog(
   const requireShell = (event: IpcMainInvokeEvent) => {
     if (!shellScope.allowed(event) || !isCurrent()) throw new Error('Untrusted V2 product shell')
   }
-  const requestNativeCollection = async (request: ProductNativeCollectionRequest): Promise<V2NativeCollectionResult> => {
+  const requestNativeCollection = async (request: ProductNativeCollectionRequest, captureStarted?: () => void): Promise<V2NativeCollectionResult> => {
     if (owned.runtimeCollectionOperations?.includes(request.operation) && owned.prepareRuntimeCollection) {
       const prepared = await owned.prepareRuntimeCollection(request.operation, request.deviceId, request.addressId)
       if (typeof prepared === 'string') return { status: prepared }
@@ -697,7 +699,12 @@ async function presentPersistentCatalog(
         const cancelled = await prepared.cancel()
         return { status: cancelled === 'cancelled' && credentials !== 'unconfirmed' ? 'failed' : 'unconfirmed' }
       }
-      return { status: await prepared.collect() }
+      const capture = prepared.collect()
+      captureStarted?.()
+      const status = await capture
+      // A non-success HTTP after dispatch does not prove that the native
+      // owner never admitted a task or has already drained its resources.
+      return { status: status === 'failed' ? 'unconfirmed' : status }
     }
     const collector = nativeCollectors.find(item => item.operation === request.operation)
     if (!collector?.scope || !collector.provide || !collector.collect) throw new Error('V2 原生采集未获批准')
@@ -718,7 +725,7 @@ async function presentPersistentCatalog(
   ipcMain.handle(localSshChannel, async (event, value: unknown) => {
     requireShell(event)
     if (surface !== 'product' || owned.copyReadonly || !owned.localSshStatus || !owned.saveLocalSsh || !owned.resetLocalSsh
-      || fileActionPending || !value || typeof value !== 'object') return { status: 'failed' }
+      || fileActionBusy() || !value || typeof value !== 'object') return { status: 'failed' }
     const request = value as Record<string,unknown>
     if (Object.keys(request).sort().join(',') !== 'addressId,deviceId'
       || typeof request.deviceId !== 'string' || typeof request.addressId !== 'string'
@@ -746,8 +753,30 @@ async function presentPersistentCatalog(
   ipcMain.handle(nativeCollectionChannel, async (event, value: unknown): Promise<V2NativeCollectionResult> => {
     requireShell(event)
     if (surface !== 'product' || owned.copyReadonly) throw new Error('V2 原生采集只允许正式产品入口')
-    if (fileActionPending) throw new Error('已有 V2 原生采集或文件操作正在执行')
     const request = validateNativeCollectionRequest(value)
+    const ordinary = owned.runtimeCollectionOperations?.includes(request.operation) && owned.prepareRuntimeCollection
+    if (fileActionPending || (!ordinary && fileActionBusy())) throw new Error('已有 V2 凭据或文件操作正在执行')
+    if (ordinary) {
+      const admission = nativeCollectionScope.reserve(request.deviceId)
+      let pending: Promise<V2NativeCollectionResult>
+      let status: V2NativeCollectionResult['status'] = 'unconfirmed'
+      pending = requestNativeCollection(request, () => {
+        admission.captureStarted()
+        // The private child prompt/credential protocol is still single-flight.
+        // Its HTTP collection now has its own exact per-device ownership.
+        if (fileActionPending === pending) fileActionPending = undefined
+      })
+      admission.attach(pending)
+      fileActionPending = pending
+      try {
+        const result = await pending
+        status = result.status
+        return result
+      } finally {
+        admission.finish(status)
+        if (fileActionPending === pending) fileActionPending = undefined
+      }
+    }
     const pending = requestNativeCollection(request)
     fileActionPending = pending
     try {
@@ -758,7 +787,7 @@ async function presentPersistentCatalog(
   })
   ipcMain.handle(nativeTerminalChannel, async (event, value: unknown): Promise<V2NativeTerminalResult> => {
     requireShell(event)
-    if (surface !== 'product' || owned.copyReadonly || !owned.runtimeTerminalEnabled || !owned.prepareRuntimeTerminal || fileActionPending)
+    if (surface !== 'product' || owned.copyReadonly || !owned.runtimeTerminalEnabled || !owned.prepareRuntimeTerminal || fileActionBusy())
       throw new Error('当前产品终端连接不可用')
     const request = value as V2NativeTerminalRequest
     const id = (v: unknown): v is string => typeof v === 'string' && /^[1-9][0-9]{0,18}$/.test(v) && BigInt(v)<=9223372036854775807n
@@ -858,7 +887,7 @@ async function presentPersistentCatalog(
     workspaceSnapshot = null
     if (!window.isDestroyed()) window.destroy()
     setWindow(undefined)
-    await fileActionPending
+    await Promise.allSettled([fileActionPending, nativeCollectionScope.drainHttp()])
     await partition.clearStorageData()
     await partition.closeAllConnections()
   }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createPersistentShellScope } from './persistent-shell-scope.mjs'
+import { createPersistentShellScope, createPersistentNativeCollectionScope } from './persistent-shell-scope.mjs'
 
 test('persistent shell accepts only exact initial owned frame and same frame SPA history updates', () => {
   const origin = 'http://127.0.0.1:50001'
@@ -31,4 +31,60 @@ test('persistent shell accepts only exact initial owned frame and same frame SPA
   contents.mainFrame = frame
   destroyed = true
   assert.equal(scope.allowed(event), false)
+})
+
+test('ordinary native HTTP captures release only prompt lock and retain independent device ownership', async () => {
+  const scope = createPersistentNativeCollectionScope()
+  let finishA, finishB
+  const a = scope.reserve('11')
+  a.attach(new Promise(resolve => { finishA = resolve }))
+  assert.equal(scope.busyForFile(), true)
+  assert.throws(() => scope.reserve('33'), /凭据操作/)
+  a.captureStarted()
+  assert.throws(() => scope.reserve('11'), /设备采集/)
+  const b = scope.reserve('33')
+  b.attach(new Promise(resolve => { finishB = resolve }))
+  b.captureStarted()
+  assert.throws(() => scope.reserve('44'), /设备采集/)
+  let drained = false
+  const draining = scope.drainHttp().then(() => { drained = true })
+  finishA('observed')
+  a.finish('observed')
+  await Promise.resolve()
+  assert.equal(drained, false)
+  assert.equal(scope.busyForFile(), true)
+  finishB('raw_only')
+  b.finish('raw_only')
+  await draining
+  assert.equal(scope.busyForFile(), false)
+})
+
+test('unconfirmed native result parks exact device and still blocks destructive file/close handoff', async () => {
+  const scope = createPersistentNativeCollectionScope()
+  const rejected = scope.reserve('11')
+  rejected.finish('unconfirmed')
+  assert.equal(scope.busyForFile(), true)
+  assert.throws(() => scope.reserve('11'), /设备采集/)
+  const independent = scope.reserve('33')
+  const failed = Promise.reject(new Error('transport uncertain'))
+  independent.attach(failed)
+  independent.captureStarted()
+  await scope.drainHttp() // HTTP settlement is not a native drain proof.
+  independent.finish('unconfirmed')
+  assert.equal(scope.busyForFile(), true)
+  assert.throws(() => scope.reserve('44'), /设备采集/)
+  const newWindow = createPersistentNativeCollectionScope()
+  assert.equal(newWindow.busyForFile(), false) // Outer launch must independently prove prior close.
+})
+
+test('a confirmed pre-dispatch rejection releases its slot, but failed HTTP is not native drain evidence', () => {
+  const scope = createPersistentNativeCollectionScope()
+  const rejected = scope.reserve('11')
+  rejected.finish('failed')
+  assert.equal(scope.busyForFile(), false)
+  const started = scope.reserve('11')
+  started.captureStarted()
+  started.finish('failed')
+  assert.equal(scope.busyForFile(), true)
+  assert.throws(() => scope.reserve('11'), /设备采集/)
 })
