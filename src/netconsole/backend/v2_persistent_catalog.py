@@ -772,12 +772,14 @@ def open_v2_persistent_catalog(
                 raise HTTPException(400, "invalid V2 unattended export query", headers=_NO_STORE)
             if format != "json":
                 raise HTTPException(400, "V2 无人值守导出仅支持 JSON", headers=_NO_STORE)
-            if operation not in ({"HEARTBEAT", "SYSLOG", "QUICK_PING"} if runtime_admission is not None
+            if operation not in ({"HEARTBEAT", "SYSLOG", "QUICK_PING", "PROBE_COMBINED"} if runtime_admission is not None
                                  else {"HEARTBEAT", "SYSLOG"}):
                 raise HTTPException(409, "当前 V2 无人值守导出不支持该业务范围", headers=_NO_STORE)
             selected_targets=None
+            if operation == 'PROBE_COMBINED' and targets is None:
+                raise HTTPException(400,'combined probe export requires explicit targets',headers=_NO_STORE)
             if targets is not None:
-                if runtime_admission is None or operation not in {"HEARTBEAT","QUICK_PING"} or len(targets)>1024 or device_id is not None or address_id is not None:
+                if runtime_admission is None or operation not in {"HEARTBEAT","QUICK_PING","PROBE_COMBINED"} or len(targets)>1024 or device_id is not None or address_id is not None:
                     raise HTTPException(400,"invalid enrolled V2 multi-target export scope",headers=_NO_STORE)
                 import json
                 try:

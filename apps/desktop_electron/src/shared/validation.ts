@@ -1212,7 +1212,8 @@ function validateNativeUnattendedExportScope(query: Record<string, string>, allo
   if (!validId(query.site_id) || !/^[a-f0-9]{32}$/.test(query.requested_launch_id)
     || query.format !== 'json' || !Number.isFinite(from) || !Number.isFinite(before)
     || from < 0 || before > 9223372036854 || before <= from || before - from > 31 * 86_400_000
-    || (query.operation === 'HEARTBEAT' || query.operation === 'QUICK_PING'
+    || (query.operation === 'PROBE_COMBINED' ? !validTargets : false)
+    || (query.operation === 'HEARTBEAT' || query.operation === 'QUICK_PING' || query.operation === 'PROBE_COMBINED'
       ? ('targets' in query ? !validTargets : !validId(query.device_id) || !validId(query.address_id))
       : query.operation !== 'SYSLOG' || 'device_id' in query || 'address_id' in query || 'targets' in query)) {
     throw new TypeError('invalid native V2 unattended export scope')

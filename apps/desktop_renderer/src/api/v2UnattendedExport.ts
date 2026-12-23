@@ -1,6 +1,6 @@
 import type { BackendDownloadRequest } from '../../../desktop_electron/src/shared/bridge'
 
-export type V2UnattendedExportOperation = 'QUICK_PING' | 'HEARTBEAT' | 'SYSLOG'
+export type V2UnattendedExportOperation = 'QUICK_PING' | 'HEARTBEAT' | 'SYSLOG' | 'PROBE_COMBINED'
 
 export interface V2UnattendedExportSelection {
   siteId: string
@@ -22,6 +22,7 @@ export function v2UnattendedHistoryDownloadRequest(selection: V2UnattendedExport
       || targets.length < 1 || targets.length > 16 || targets.some(t => !validId(t.deviceId) || !validId(t.addressId))
       || new Set(targets.map(t => t.deviceId + ':' + t.addressId)).size !== targets.length) throw new Error('V2 多地址导出范围无效')
   }
+  if (targets === undefined && selection.operation === 'PROBE_COMBINED') throw new Error('联合探测导出必须明确选择管理地址')
   if (targets === undefined && selection.operation !== 'SYSLOG' && (!selection.deviceId || !selection.addressId)) throw new Error('V2 导出缺少整数设备或地址')
   if (selection.operation === 'SYSLOG' && (selection.deviceId || selection.addressId)) throw new Error('Syslog V2 导出不接受设备或地址筛选')
   const query: Record<string, string> = {

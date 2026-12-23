@@ -26,7 +26,7 @@ from netconsole.services.ground_unattended.integer_syslog_ingress import Integer
 _MAX_ROWS = 100
 _MAX_BYTES = 16 * 1024 * 1024
 _OPERATIONS = {"HEARTBEAT", "SYSLOG"}
-_ENROLLED_OPERATIONS = _OPERATIONS | {"QUICK_PING"}
+_ENROLLED_OPERATIONS = _OPERATIONS | {"QUICK_PING", "PROBE_COMBINED"}
 _QUICK_PING_FIELDS = (
     "session_id", "probe_sequence", "site_id", "task_id", "source_id", "generation_id",
     "device_id", "address_id", "role", "received_at", "outcome", "rtt_ms",
@@ -258,6 +258,10 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
         raise ValueError("导出时间范围必须为非空且不超过 31 天的半开区间")
     if operation == "SYSLOG" and (device_id is not None or address_id is not None or targets is not None):
         raise ValueError("Syslog V2 导出仅接受明确的整站范围，不接受设备或地址筛选")
+    combined = operation == "PROBE_COMBINED"
+    probe_kinds = ("QUICK_PING", "HEARTBEAT") if combined else (operation,)
+    if combined and targets is None:
+        raise ValueError("联合探测导出必须明确选择管理地址")
     if targets is not None:
         if (device_id is not None or address_id is not None or type(targets) is not tuple
                 or not 1<=len(targets)<=16 or any(type(pair) is not tuple or len(pair)!=2 for pair in targets)):
@@ -277,7 +281,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
 
     spool = TemporaryFile(mode="w+b")  # Never under the user's persistent DATA root.
     items = facts_count = 0
-    target_counts={pair:0 for pair in selections_requested}
+    target_counts={(kind,*pair):0 for kind in probe_kinds for pair in selections_requested}
 
     def write(fragment):
         if spool.tell()+len(fragment) > _ENROLLED_MAX_BYTES:
@@ -331,28 +335,35 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                     if detail is None or len(detail.addresses.items)!=1 or detail.addresses.items[0].address_id!=selected_address:
                         raise PermissionError("设备和管理地址不属于当前局点")
                     role=detail.addresses.items[0].role
-                    selection=HistoryIndexSelection(operation,selected_device,selected_address,role,start_text,end_text)
-                    other=HistoryIndexSelection(operation,selected_device,selected_address,"BACKUP" if role=="PRIMARY" else "PRIMARY",start_text,end_text)
-                    if read_history_index(site,other,limit=1)[0]:
-                        raise PermissionError("历史地址角色与当前登记不一致，拒绝不完整导出")
-                    selections.append(selection)
+                    for kind in probe_kinds:
+                        scope=HistoryIndexSelection(kind,selected_device,selected_address,role,start_text,end_text)
+                        other=HistoryIndexSelection(kind,selected_device,selected_address,"BACKUP" if role=="PRIMARY" else "PRIMARY",start_text,end_text)
+                        if read_history_index(site,other,limit=1)[0]:
+                            raise PermissionError("历史地址角色与当前登记不一致，拒绝不完整导出")
+                        selections.append(scope)
                 if targets is not None:
-                    header["targets"]=[{"device_id":scope.device_id,"address_id":scope.address_id,"role":scope.role} for scope in selections]
+                    header["targets"]=[{"device_id":scope.device_id,"address_id":scope.address_id,"role":scope.role}
+                                       for scope in selections if scope.kind == probe_kinds[0]]
+                if combined:
+                    header["operations"]=list(probe_kinds)
+                    header["coverage_scope"]="EXPLICIT_PROBE_TARGETS_ONLY"
+                    header["ordering"]="FIRST_VERIFIED_OBSERVATION_RECEIVED_AT; COMPLETE_QUICK_PING_RUN_GROUPED"
             write(json.dumps(header,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8")[:-1]+b',"items":[')
-            if operation in {"HEARTBEAT", "QUICK_PING"}:
+            if operation in {"HEARTBEAT", "QUICK_PING", "PROBE_COMBINED"}:
                 from heapq import merge
                 def pages(scope):
                     cursor=None
                     while True:
                         page,more=read_history_index(site,scope,after=cursor,limit=_ENROLLED_PAGE)
-                        yield from page
+                        yield from ((scope.kind,row) for row in page)
                         if not more: break
                         cursor=page[-1].cursor()
                 seen=set()
                 pending=set()
-                for row in merge(*(pages(scope) for scope in selections),key=lambda row:(row.received_utc,row.collection_id,row.sequence,row.device_id,row.address_id)):
+                for kind,row in merge(*(pages(scope) for scope in selections),
+                        key=lambda entry:(entry[1].received_utc,entry[0],entry[1].collection_id,entry[1].sequence,entry[1].device_id,entry[1].address_id)):
                     device_id,address_id,role=row.device_id,row.address_id,row.role
-                    if operation == "QUICK_PING":
+                    if kind == "QUICK_PING":
                         key = (row.task_id,row.collection_id,row.capture_launch_id)
                         observation = (*key,row.sequence,row.source_id,row.generation_id,row.device_id,row.address_id,row.role,row.received_at)
                         if key not in seen:
@@ -386,7 +397,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                                             "receipt_base64":base64.b64encode(receipt).decode("ascii")}
                                            for seq,stamp,raw,receipt in originals],
                                 },len(probes))
-                                target_counts[(device_id,address_id)]+=len(probes)
+                                target_counts[(kind,device_id,address_id)]+=len(probes)
                                 pending.update((*key,fact[1],fact[4],fact[5],fact[6],fact[7],fact[8],fact[9]) for fact in rows)
                             seen.add(key)
                         if observation not in pending:
@@ -402,7 +413,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                         if fact[9] != row.received_at:
                             raise ValueError("Heartbeat 原始接收时间与选定索引不一致")
                         emit(site,bound,(fact,),payload,receipt,_HEARTBEAT_FIELDS)
-                        target_counts[(device_id,address_id)]+=1
+                        target_counts[(kind,device_id,address_id)]+=1
                 if pending:
                     raise ValueError("Quick Ping 三探针未全部出现在所选已提交范围")
             else:
@@ -451,7 +462,9 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                 raise PermissionError("导出期间局点租约已结束")
             summary={"items":items,"facts":facts_count,"complete_committed_range":True}
             if targets is not None:
-                summary["targets"]=[{"device_id":device,"address_id":address,"facts":count} for (device,address),count in target_counts.items()]
+                summary["targets"]=[{"device_id":device,"address_id":address,"facts":count,
+                                     **({"operation":kind} if combined else {})}
+                                    for (kind,device,address),count in target_counts.items()]
             write(b'],"summary":'+json.dumps(summary,
                                              separators=(",",":")).encode("ascii")+b"}")
         # hold_site revalidates the native enrollment on exit. A failed

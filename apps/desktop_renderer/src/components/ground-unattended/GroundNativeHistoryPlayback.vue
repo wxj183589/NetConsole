@@ -95,17 +95,18 @@ const multiQueryTargets=computed(() => {
   return multiTargets.value.flatMap(t=>kinds.map(kind=>({...t,siteId:requested.siteId,launchId:requested.launchId,kind,from:requested.from,before:requested.before} as (MultiTarget & Scope & {kind:'QUICK_PING'|'HEARTBEAT';from:string;before:string}) | (MultiTarget & Scope & {kind:'SYSLOG';from:string;before:string}))))
 })
 function queryMulti(){clearHistory();if(multiQueryTargets.value.length)multiQueryOpen.value=true}
-async function exportMultiHistory(){
+async function exportMultiHistory(combinedProbes=false){
   const requested=multiExportSelection.value
-  if(!requested||!visible||exporting.value||catalogLoading.value)return
+  if(!requested||!visible||exporting.value||catalogLoading.value||combinedProbes&&!multiOtherProbe.value)return
   const generation=exportGeneration
-  const stillCurrent=()=>visible&&exportGeneration===generation&&multiExportSelection.value===requested
+  const includeOther=multiOtherProbe.value
+  const stillCurrent=()=>visible&&exportGeneration===generation&&multiExportSelection.value===requested&&(!combinedProbes||multiOtherProbe.value===includeOther)
     && trustedScope()?.siteId===requested.siteId&&trustedScope()?.launchId===requested.launchId
   if(!stillCurrent())return
   exporting.value=true;exportNotice.value=''
   try{
-    const result=await downloadBackendResource(v2UnattendedHistoryDownloadRequest(requested))
-    if(stillCurrent())exportNotice.value=result.status==='saved'?'多地址 V2 Raw/Facts 对账文件已保存。':
+    const result=await downloadBackendResource(v2UnattendedHistoryDownloadRequest(combinedProbes?{...requested,operation:'PROBE_COMBINED'}:requested))
+    if(stillCurrent())exportNotice.value=result.status==='saved'?(combinedProbes?'Quick Ping + Heartbeat 联合 Raw/Facts 对账文件已保存。':'多地址 V2 Raw/Facts 对账文件已保存。'):
       result.status==='cancelled'?'已取消多地址导出。':result.status==='started'?'已发起保存，尚未确认完成。':result.error||'多地址导出未完成。'
   }catch(cause){if(stillCurrent())exportNotice.value=cause instanceof Error?cause.message:String(cause)}
   finally{exporting.value=false}
@@ -711,7 +712,8 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
         <p>上述附加来源仅影响查询时间轴；完整范围导出仍仅包含上方选定探测来源，避免未经验证的混合导出。</p>
       </template>
       <el-button v-if="multiTargets.length" :disabled="!multiExportSelection || catalogLoading" @click="queryMulti">查询多地址时间轴</el-button>
-      <el-button v-if="multiTargets.length" :disabled="!multiExportSelection || catalogLoading || exporting" :loading="exporting" @click="exportMultiHistory">导出所选多地址 Raw/Facts</el-button>
+      <el-button v-if="multiTargets.length" :disabled="!multiExportSelection || catalogLoading || exporting" :loading="exporting" @click="exportMultiHistory(false)">导出所选多地址 Raw/Facts</el-button>
+      <el-button v-if="multiTargets.length && multiOtherProbe" :disabled="!multiExportSelection || catalogLoading || exporting" :loading="exporting" @click="exportMultiHistory(true)">联合导出快速 Ping + Heartbeat</el-button>
       <p v-if="multiTargets.length">先停止采集再导出。全部范围统一核验证据；不会将已显示页或部分成功记录冒充完整导出。无事实记录不代表丢包；工程归属不代表历史位置。</p>
     </section>
     <GroundNativeMultiAddressHistory v-if="multiQueryOpen && multiQueryTargets.length" :targets="multiQueryTargets" @detail="readHistoryFact" @nearby="showNearbyLogs" @clear-detail="clearFacts();clearNearbyLogs()" />
