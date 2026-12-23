@@ -18,7 +18,7 @@ function validOutcome(fact:{outcome:string;rtt_ms:number|null}){
 export async function verifyPageProbeChart(rows:PageProbe[],signal:AbortSignal):Promise<Array<Record<string,unknown>>>{
   if(rows.length>32)throw Error('本页探测数量超出上限')
   const chart:Array<Record<string,unknown>>=[]
-  const qp=new Map<string,IntegerQuickPingHistory>(),seen=new Set<string>()
+  const qp=new Map<string,IntegerQuickPingHistory>(),seen=new Set<string>(),labels=new Map<string,Map<string,string>>()
   for(const {target,item} of rows){
     signal.throwIfAborted()
     const {name,...selection}=target
@@ -59,9 +59,13 @@ export async function verifyPageProbeChart(rows:PageProbe[],signal:AbortSignal):
       if(verified.received_at!==item.received_at||!validOutcome(verified))throw Error('本页 Heartbeat 原始证据不匹配')
       fact=verified;observedAddress=verified.observed_target;returned=verified.machine_return===true
     }
-    const label=[name,selection.kind==='QUICK_PING'?'快速 Ping':'Heartbeat',item.role==='PRIMARY'?'主':'备',
+    const baseLabel=[name,selection.kind==='QUICK_PING'?'快速 Ping':'Heartbeat',item.role==='PRIMARY'?'主':'备',
       observedAddress??'实际探测地址未记录',returned?'其他电脑回传':'本机',`来源 ${source}/代次 ${generation}`].join(' / ')
-    chart.push({target_ip:label,received_at:fact.received_at,status:fact.outcome==='REPLY'?'SUCCESS':'PACKET_LOSS',
+    const identities=labels.get(baseLabel)??new Map<string,string>()
+    labels.set(baseLabel,identities)
+    const targetKey=device+':'+address
+    if(!identities.has(targetKey))identities.set(targetKey,identities.size?baseLabel+'（另一登记地址 '+(identities.size+1)+'）':baseLabel)
+    chart.push({target_ip:identities.get(targetKey)!,received_at:fact.received_at,status:fact.outcome==='REPLY'?'SUCCESS':'PACKET_LOSS',
       rtt_display_ms:fact.rtt_ms,loss_percent:fact.outcome==='REPLY'?0:100})
   }
   return chart

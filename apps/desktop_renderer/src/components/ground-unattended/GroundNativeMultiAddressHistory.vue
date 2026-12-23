@@ -8,6 +8,8 @@ import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
 import { observationPageMarkers } from './nativeHistoryPageNavigation'
 import {getNativeMrHistory,type MrCommand,type MrHistoryCursor} from '../../api/v2NativeMrHistory'
 import type {HistoryV2Event,HistoryV2Viewport} from '../../types/historyV2'
+import QuickPingChart from './QuickPingChart.vue'
+import {verifyPageProbeChart} from './nativeHistoryPageProbeChart'
 
 type ProbeTarget = HistorySelection & {name:string;address:string}
 type LogTarget = Omit<ProbeTarget,'kind'> & {kind:'SYSLOG'}
@@ -18,6 +20,33 @@ type Lane = {target:Target; buffer:Row[]; after?:HistoryCursor|CopySyslogCursor|
 const props = defineProps<{targets:Target[]}>()
 const emit = defineEmits<{detail:[row:HistoryIndexItem,selection:HistorySelection];nearby:[row:HistoryIndexItem,selection:HistorySelection];clearDetail:[]}>()
 const rows=ref<Row[]>([])
+const chartEnabled=ref(false),chartRows=ref<Array<Record<string,unknown>>>([]),chartLoading=ref(false),chartFailed=ref(false),chartCancelled=ref(false)
+let chartRequest:AbortController|undefined
+function clearChart(){
+  chartRequest?.abort();chartRequest=undefined;chartRows.value=[];chartLoading.value=false;chartFailed.value=false;chartCancelled.value=false
+}
+function cancelChart(){
+  if(!chartRequest)return
+  clearChart();chartCancelled.value=true;pause()
+}
+async function loadChart(){
+  clearChart()
+  if(!chartEnabled.value)return
+  const pageRows=rows.value
+  const probes=pageRows.flatMap(row=>row.kind==='PROBE'?[{target:row.target,item:row.item}]:[])
+  if(!probes.length)return
+  const pending=chartRequest=new AbortController();chartLoading.value=true
+  try{
+    const result=await verifyPageProbeChart(probes,pending.signal)
+    if(chartRequest!==pending||pending.signal.aborted||rows.value!==pageRows||!chartEnabled.value)return
+    chartRows.value=result
+  }catch{if(chartRequest===pending&&!pending.signal.aborted){chartFailed.value=true;pause()}}
+  finally{if(chartRequest===pending){chartRequest=undefined;chartLoading.value=false;lastTick=performance.now()}}
+}
+function toggleChart(){
+  chartEnabled.value=!chartEnabled.value
+  if(chartEnabled.value){pause();void loadChart()}else clearChart()
+}
 let lanes:Lane[]=[]
 let controller:AbortController|undefined
 const loading=ref(false),failed=ref(false),cancelled=ref(false),page=ref(0),more=ref(false)
@@ -53,7 +82,7 @@ function pause(){
   playing.value=false
 }
 function stop(){
-  pause()
+  pause();clearChart()
   if(controller){controller.abort();controller=undefined;loading.value=false;cancelled.value=true}
 }
 function reset(from:number){
@@ -117,7 +146,7 @@ async function read(){
     }
     if(controller!==pending||pending.signal.aborted)return
     lanes=draft;focused.value=null;rows.value=nextRows;page.value+=1;more.value=draft.some(lane=>lane.buffer.length||!lane.exhausted)
-    emit('clearDetail')
+    emit('clearDetail');if(chartEnabled.value)void loadChart()
   }catch{if(controller===pending&&!pending.signal.aborted){failed.value=true;pause()}}
   finally{if(controller===pending){loading.value=false;controller=undefined;lastTick=performance.now()}}
 }
@@ -148,7 +177,7 @@ function selectMarker(stamp:string){
 }
 function tick(){
   const now=performance.now(),elapsed=Math.max(0,now-lastTick);lastTick=now
-  if(!playing.value||loading.value||failed.value||cancelled.value||playhead.value===null)return
+  if(!playing.value||loading.value||failed.value||cancelled.value||playhead.value===null||chartEnabled.value&&(chartLoading.value||chartFailed.value||chartCancelled.value))return
   const proposed=Math.min(viewEnd.value,playhead.value+elapsed*speed.value)
   const last=rows.value.at(-1)
   // Never advance into an unread page. Ceil nanoseconds only for the
@@ -162,12 +191,12 @@ function tick(){
 }
 function toggleReplay(){
   if(playing.value){pause();return}
-  if(loading.value||failed.value||cancelled.value||playhead.value===null||!page.value)return
+  if(loading.value||failed.value||cancelled.value||playhead.value===null||!page.value||chartEnabled.value&&(chartLoading.value||chartFailed.value||chartCancelled.value))return
   if(playhead.value>=viewEnd.value){restart();return}
   lastTick=performance.now();playing.value=true;timer=setInterval(tick,100)
 }
 function updateSpeed(value:0.5|1|2|5){if([0.5,1,2,5].includes(value)){lastTick=performance.now();speed.value=value}}
-async function manualNext(){pause();const previous=page.value;await read();if(page.value!==previous&&rows.value.length)playhead.value=Number(order(rows.value[0]!)[0]!/1_000_000n)}
+async function manualNext(){pause();clearChart();const previous=page.value;await read();if(page.value!==previous&&rows.value.length)playhead.value=Number(order(rows.value[0]!)[0]!/1_000_000n)}
 watch(()=>props.targets,resetFull,{immediate:true,flush:'sync'})
 onBeforeUnmount(stop)
 const time=(stamp:string)=>formatBusinessDateTime(stamp)+'.'+String(new Date(stamp).getUTCMilliseconds()).padStart(3,'0')
@@ -199,8 +228,24 @@ function show(row:Row,nearby=false){
       <input type="range" aria-label="回放时间游标" :min="0" :max="viewEnd-viewStart-1" :step="1"
         :value="Math.min(viewEnd-viewStart-1,Math.max(0,Math.floor(playhead!-viewStart)))" @change="seekInput"/>
     </label>
-    <p v-if="cursorTime" role="status" data-testid="native-replay-clock">游标 {{time(cursorTime)}} · {{loading?'读取所选来源，游标等待':playing?'播放中':playhead!>=viewEnd?'到达范围终点':'已暂停'}} · 本页游标已到达 {{reachedCount}} / {{rows.length}} 条观测。空白时段没有已核证显示，不代表在线或丢包；图示游标为毫秒，原始日志/命令时间仍保留纳秒。</p>
+    <p v-if="cursorTime" role="status" data-testid="native-replay-clock">游标 {{time(cursorTime)}} · {{loading?'读取所选来源，游标等待':chartLoading?'核验本页探测，游标等待':playing?'播放中':playhead!>=viewEnd?'到达范围终点':'已暂停'}} · 本页游标已到达 {{reachedCount}} / {{rows.length}} 条观测。空白时段没有已核证显示，不代表在线或丢包；图示游标为毫秒，原始日志/命令时间仍保留纳秒。</p>
     <p>调整时间范围或拖动游标将从新起点重新分页读取已选地址和来源；播放到未读取页时暂停时间推进，读取失败不会跳过。仅当前页标记，并非证明整个区间连续采集。</p>
+    <section aria-label="本页真实探测趋势">
+      <el-button :disabled="loading" @click="toggleChart">{{chartEnabled?'关闭本页探测图':'核验本页探测并绘图'}}</el-button>
+      <el-button v-if="chartLoading" @click="cancelChart">停止核验探测</el-button>
+      <el-button v-if="chartFailed||chartCancelled" @click="loadChart">重新核验本页</el-button>
+      <template v-if="chartEnabled">
+        <p>只绘制本页已逐项核对 Raw/Tasks/Facts 的真实快速 Ping/Heartbeat 单包结果，与上方同一时间游标及事件标记对齐。未收到回复为已观察单包失败，不是持续离线；空白不补零、不连线。跨页会重新核验，不累计所有历史到内存。</p>
+        <p v-if="chartLoading" role="status">正在独立核验本页真实采样；未核验完成前不绘图。</p>
+        <p v-if="chartFailed" role="alert">本页存在探测证据核验失败，未绘制部分结果；重新核验或关闭图表后继续。</p>
+        <p v-if="chartCancelled" role="status">已停止核验；未绘制未经核对的记录。</p>
+        <p v-if="!chartLoading&&!chartFailed&&!chartCancelled&&!chartRows.length">本页没有已核证的探测结果。</p>
+        <QuickPingChart v-if="chartRows.length" :rows="chartRows" :interval-ms="0" :active="true" :start="fullStart" :end="fullEnd"
+          :visible-start="viewport?.start_time??fullStart" :visible-end="viewport?.end_time??fullEnd" :selected-time="cursorTime??''" discrete-samples
+          @viewport-change="changeViewport({start_time:$event.start,end_time:$event.end})"/>
+        <p v-if="chartRows.length">本页已核证 {{chartRows.length}} 个实际探测样本；同毫秒多条记录仍分别保留于图表提示及原始明细。</p>
+      </template>
+    </section>
     <ol>
       <li v-for="row in rows" :key="rowKey(row)" :class="{focused:focused===rowKey(row)}">
         <template v-if="row.kind==='PROBE'">
