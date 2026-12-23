@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import DeviceManagementInventory from './DeviceManagementInventory.vue'
 import { organizationTree } from './useDeviceInventory'
@@ -681,7 +681,9 @@ describe('mature inventory write authorization', () => {
     m.moveBatch.mockReset().mockResolvedValue({site_id:8,launch_id:launch,device_ids:[highId,second.device_id],changed_ids:[highId,second.device_id],org_id:1})
     const wrapper=open();await flushPromises()
     await wrapper.get('[data-testid="select-current-page"]').trigger('click');await flushPromises()
-    wrapper.findComponent('[data-testid="inventory-batch-destination"]').vm.$emit('update:modelValue','1');await flushPromises()
+    const destination=wrapper.findComponent('[data-testid="inventory-batch-destination"]')
+    if (!("vm" in destination)) throw new Error("expected selected organization Vue component")
+    ;(destination as VueWrapper).vm.$emit('update:modelValue','1');await flushPromises()
     await wrapper.get('[data-testid="inventory-batch-organization"]').trigger('click');await flushPromises()
     expect(m.moveBatch).toHaveBeenCalledTimes(1)
     expect(wrapper.text()).toContain('已独立读回 2 台')
