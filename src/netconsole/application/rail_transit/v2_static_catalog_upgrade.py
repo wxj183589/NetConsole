@@ -41,6 +41,7 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
     if not previous.records.get("site_profile") or set(previous.records)!=set(following.records):
         raise ValueError("Static upgrade requires identical complete schema; explicit extension activation is separate")
     delta={}
+    retired_previous_orgs={row["org_id"] for row in previous.records.get("organization_retirements",())}
     for table,columns,_ in _projections():
         if table not in previous.records:
             continue
@@ -64,7 +65,7 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
                 # comparing timestamps. Revision is monotonic within source.
                 delta.setdefault("device_metadata_updates",[]).append(after)
             elif allow_existing and table=="organizations" and {**row,"name":after["name"]}==after:
-                if any(retired["org_id"]==row["org_id"] for retired in previous.records.get("organization_retirements",())):
+                if row["org_id"] in retired_previous_orgs:
                     raise ValueError("retired organization cannot be renamed")
                 delta.setdefault("organization_renames",[]).append(after)
             elif allow_existing and table=="devices" and not row["retired"] and {**row,"name":after["name"]}==after:
@@ -76,8 +77,13 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
         delta[table]=[row for key,row in new.items() if key not in old]
         if table in _FIXED and delta[table] and not (allow_existing and table=="organization_retirements"):
             raise ValueError("Static upgrade cannot alter existing site configuration or retirement history")
-        if table in _ALLOCATED and any(row[columns[0]]<=max((key[0] for key in old),default=0) for row in delta[table]):
-            raise ValueError("Static upgrade cannot fill historical integer ID gaps")
+        if table in _ALLOCATED and delta[table]:
+            # The previous implementation rescanned every old ID for every
+            # added row. The once-computed exact old maximum gives identical
+            # gap/high-water semantics with linear work in both snapshots.
+            highest=max((key[0] for key in old),default=0)
+            if any(row[columns[0]]<=highest for row in delta[table]):
+                raise ValueError("Static upgrade cannot fill historical integer ID gaps")
     new_devices={row["device_id"] for row in delta.get("devices",())}
     seen_orgs=set()
     renamed_orgs={row["org_id"] for row in delta.get("organization_renames",())}
