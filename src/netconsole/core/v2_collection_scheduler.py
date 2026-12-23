@@ -21,6 +21,17 @@ class ScheduleAdmission(str):
     STOPPED = "STOPPED"
 
 
+class CollectionPrelaunchResourceBlocked(RuntimeError):
+    """A queued ticket reached the worker but no owner was started."""
+    def __init__(self, pressure: Pressure):
+        self.admission = (
+            ScheduleAdmission.RESOURCE_STOP if pressure.action is ResourceAction.STOP_CAPTURE
+            else ScheduleAdmission.RESOURCE_HOLD
+        )
+        self.reasons = pressure.reasons
+        super().__init__(self.admission)
+
+
 @dataclass(slots=True)
 class _Job:
     job_id: str
@@ -200,18 +211,21 @@ class CollectionScheduler:
         with self._condition:
             return len(self._jobs) - len(self._active_devices)
 
-    def _pressure(self) -> ResourceAction | None:
+    def resource_pressure(self) -> Pressure:
+        """Fresh typed evidence, without interrupting any admitted owner."""
         if self._resource_probe is None:
-            return None
+            return Pressure(ResourceAction.NORMAL, ())
         try:
             pressure = self._resource_probe()
         except (OSError, RuntimeError, ValueError):
-            return ResourceAction.STOP_CAPTURE
+            return Pressure(ResourceAction.STOP_CAPTURE, ("RESOURCE_PROBE_FAILED",))
         if type(pressure) is not Pressure:
-            return ResourceAction.STOP_CAPTURE
-        return pressure.action if pressure.action in (
-            ResourceAction.STOP_CAPTURE, ResourceAction.HOLD_NEW_CAPTURE,
-        ) else None
+            return Pressure(ResourceAction.STOP_CAPTURE, ("RESOURCE_PROBE_INVALID",))
+        return pressure
+
+    def _pressure(self) -> ResourceAction | None:
+        pressure = self.resource_pressure()
+        return None if pressure.may_start_capture else pressure.action
 
     def _pick(self) -> _Job | None:
         now = monotonic()
@@ -250,6 +264,13 @@ class CollectionScheduler:
                 if not job.future.set_running_or_notify_cancel():
                     continue
                 try:
+                    # A pending ticket may wait behind a different device.
+                    # Re-sample before any owner/Raw/Task admission; never
+                    # interpret resource pressure as a request to kill a
+                    # capture that already started.
+                    pressure = self.resource_pressure()
+                    if not pressure.may_start_capture:
+                        raise CollectionPrelaunchResourceBlocked(pressure)
                     result = job.run(job.stop)
                 except BaseException as exc:
                     failure = exc

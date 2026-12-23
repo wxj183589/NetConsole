@@ -204,6 +204,23 @@ describe('QuickPingPage', () => {
     }finally{wrapper.unmount()}
   })
 
+  it('explains actual resource rejection without exposing technical task identities',async()=>{
+    enableNative()
+    nativeApi.ready.mockResolvedValue({...nativeTarget,status:'ready',quick_ping_runtime_admission:true,quick_ping_batch_supported:true,quick_ping_batch_admission:true})
+    nativeApi.batchStatus.mockResolvedValue({model:'netconsole-v2-integer',schema_version:1,site_id:nativeScope.siteId,
+      launch_id:nativeScope.launchId,drain_unconfirmed:false,status:'partial',batch_sequence:1,items:[{
+        device_id:11,address_id:22,role:null,address:null,state:'NOT_STARTED',admission:'RESOURCE_STOP',
+        task_id:null,session_id:null,persisted_state:null,facts:null,raw_records:null,reason:'RESOURCE_CHANGED_BEFORE_DISPATCH',
+      }]})
+    const wrapper=shallowMount(QuickPingPage,{props:{trains:[],active:true}})
+    try {
+      await flushPromises()
+      expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('未启动：存储资源不足或未确认')
+      expect(wrapper.get('[data-testid="native-batch-results"]').text()).not.toContain('RESOURCE_STOP')
+      expect(nativeApi.start).not.toHaveBeenCalled()
+    } finally {wrapper.unmount()}
+  })
+
   it('restores an active batch and stops that actual owned batch without single/legacy stop',async()=>{
     enableNative()
     nativeApi.ready.mockResolvedValue({...nativeTarget,status:'ready',quick_ping_runtime_admission:false,quick_ping_batch_supported:true,quick_ping_batch_admission:false})

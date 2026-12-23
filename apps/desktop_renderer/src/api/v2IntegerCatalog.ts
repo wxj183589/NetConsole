@@ -27,6 +27,7 @@ export interface IntegerRuntimeReady {
   quick_ping_runtime_admission?: boolean
   quick_ping_batch_supported?: boolean
   quick_ping_batch_admission?: boolean
+  collection_disk_resources?: { free_bytes: number|null; finite_raw_headroom_bytes: number; minimum_remaining_bytes: number; action: string; reasons: string[] }
   /** Backend proved an unused enrolled site is eligible for initial local provenance setup. */
   quick_ping_local_source_setup?: boolean
 }

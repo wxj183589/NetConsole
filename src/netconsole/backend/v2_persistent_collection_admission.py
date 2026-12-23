@@ -4,25 +4,51 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError, TimeoutError
 from contextlib import contextmanager
 from threading import Event
+from pathlib import Path
+from shutil import disk_usage
 from time import monotonic
 
 from fastapi import HTTPException
 
-from netconsole.core.v2_collection_scheduler import CollectionScheduler, ScheduleAdmission
+from netconsole.core.v2_collection_scheduler import CollectionScheduler, ScheduleAdmission, CollectionPrelaunchResourceBlocked
+from netconsole.core.v2_collection_resources import Pressure, ResourceAction, ResourceBudget, ResourceSample, decide_pressure
 
 _RAW_LIMIT = 4 * 1024 * 1024
+_RAW_BUDGET = 4 * _RAW_LIMIT
+_DISK_BUDGET = ResourceBudget()
 _QUEUE_START_SECONDS = 5
 _NO_STORE = {"Cache-Control": "no-store"}
 
 
+def catalog_disk_resource_status(data_root: Path) -> dict:
+    """Measure the selected native volume; reserve headroom for all finite Raw."""
+    try:
+        free = disk_usage(data_root).free
+        pressure = decide_pressure(ResourceSample(max(0, free - _RAW_BUDGET)), _DISK_BUDGET)
+    except (OSError, TypeError, ValueError, RuntimeError):
+        free = None
+        pressure = Pressure(ResourceAction.STOP_CAPTURE, ("DISK_PROBE_FAILED",))
+    return {
+        "free_bytes": free, "finite_raw_headroom_bytes": _RAW_BUDGET,
+        "minimum_remaining_bytes": _DISK_BUDGET.disk_reserve_bytes,
+        "action": pressure.action.value, "reasons": list(pressure.reasons),
+    }
+
+
+def _disk_pressure(data_root: Path) -> Pressure:
+    observed = catalog_disk_resource_status(data_root)
+    return Pressure(ResourceAction(observed["action"]), tuple(observed["reasons"]))
+
+
 @contextmanager
-def open_catalog_collection_scheduler(*, runtime_shared: bool = False) -> Iterator[CollectionScheduler]:
+def open_catalog_collection_scheduler(*, runtime_shared: bool = False, data_root: Path | None = None) -> Iterator[CollectionScheduler]:
     # Legacy grants keep one finite worker. The enrolled parent-native
     # broker supports two device owners, independent Raw slots, and a short
     # SQLite transaction gate. Unconverted finite owners retain an exclusive
     # scheduler barrier until their full native writer path is verified.
     scheduler = CollectionScheduler(max_active=2 if runtime_shared else 1, max_queue=4,
-                                    raw_budget_bytes=4 * _RAW_LIMIT)
+                                    raw_budget_bytes=_RAW_BUDGET,
+                                    resource_probe=(lambda: _disk_pressure(data_root)) if data_root is not None else None)
     try:
         yield scheduler
     finally:
@@ -57,7 +83,7 @@ def run_catalog_collection(
         exclusive=operation != "QUICK_PING",
     )
     if admission != ScheduleAdmission.ACCEPTED or future is None:
-        raise HTTPException(503, "collection admission unavailable", headers=_NO_STORE)
+        raise HTTPException(503, f"collection admission unavailable: {admission}", headers=_NO_STORE)
     try:
         try:
             return future.result(timeout=max(0.0, deadline - monotonic()))
@@ -67,5 +93,7 @@ def run_catalog_collection(
             # It has started or already reached terminal state. A caller
             # deadline cannot be used as proof of a drained owner or lost Raw.
             return future.result()
+    except CollectionPrelaunchResourceBlocked as blocked:
+        raise HTTPException(503, f"collection not started: {blocked.admission} ({','.join(blocked.reasons)})", headers=_NO_STORE) from None
     except CancelledError:
         raise HTTPException(503, "collection admission stopped before start", headers=_NO_STORE) from None

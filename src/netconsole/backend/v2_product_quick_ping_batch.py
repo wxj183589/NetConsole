@@ -25,7 +25,7 @@ from netconsole.backend.v2_persistent_collection_admission import (
 )
 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 from netconsole.backend.v2_product_local_source import hold_profile
-from netconsole.core.v2_collection_scheduler import CollectionScheduler, ScheduleAdmission
+from netconsole.core.v2_collection_scheduler import CollectionScheduler, ScheduleAdmission, CollectionPrelaunchResourceBlocked
 from netconsole.core.v2_integer_identity import encode_id, require_id
 
 _MAX_TARGETS = 64
@@ -252,7 +252,10 @@ class ProductQuickPingBatch:
             self._update(row,state="NOT_STARTED",admission="SUBMISSION_FAILED",reason="ADMISSION_REJECTED")
             return None
         if admission != ScheduleAdmission.ACCEPTED or future is None:
-            self._update(row,state="NOT_STARTED",admission=admission,reason="ADMISSION_REJECTED")
+            self._update(row,state="NOT_STARTED",admission=admission,
+                         reason="RESOURCE_ADMISSION_REJECTED" if admission in (
+                             ScheduleAdmission.RESOURCE_STOP, ScheduleAdmission.RESOURCE_HOLD,
+                         ) else "ADMISSION_REJECTED")
             return None
         with self._lock:
             if row.admission == "SUBMITTING":
@@ -273,6 +276,9 @@ class ProductQuickPingBatch:
                 # Once running, never turn a waiting timeout into a lost
                 # owner result or claim that accepted Raw has been discarded.
                 future.result()
+        except CollectionPrelaunchResourceBlocked as blocked:
+            self._update(row,state="NOT_STARTED",admission=blocked.admission,reason="RESOURCE_CHANGED_BEFORE_DISPATCH")
+            return False
         except CancelledError:
             self._update(row,state="NOT_STARTED",reason="QUEUE_CANCELLED")
             return False

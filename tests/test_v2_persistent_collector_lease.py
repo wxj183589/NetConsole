@@ -1693,6 +1693,23 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         assert response.status_code == 200, response.text
         assert client.get("/api/v2/integer/ready", headers=headers).json()["quick_ping_runtime_admission"] is True
         assert client.post(setup, params=params, headers=headers, json=chosen).status_code == 409
+        from netconsole.backend import v2_persistent_collection_admission as disk_budget
+        actual_disk_usage = disk_budget.disk_usage
+        def low_space(path):
+            assert path == enrollment.root
+            return SimpleNamespace(free=disk_budget._DISK_BUDGET.disk_reserve_bytes + disk_budget._RAW_BUDGET)
+        monkeypatch.setattr(disk_budget, "disk_usage", low_space)
+        try:
+            status = client.get("/api/v2/integer/ready", headers=headers).json()["collection_disk_resources"]
+            assert status["action"] == "STOP_CAPTURE" and status["reasons"] == ["DISK_RESERVE"]
+            denied = client.post(base + "/start", params=params, headers=headers, json=chosen)
+            assert denied.status_code == 503 and "RESOURCE_STOP" in denied.text
+            batch = client.post(base + "/batch/start", params=params, headers=headers, json={"targets":[chosen]}).json()
+            assert batch["status"] == "partial" and batch["items"][0]["admission"] == "RESOURCE_STOP"
+            assert batch["items"][0]["task_id"] is None
+            assert not spawned
+        finally:
+            monkeypatch.setattr(disk_budget, "disk_usage", actual_disk_usage)
         # Another machine's matching peer binding cannot override local provenance.
         local_source = 8 if mode == "peer" else 1
         with sqlite3.connect(tasks.parent / "static.sqlite3") as db:

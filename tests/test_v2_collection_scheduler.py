@@ -211,3 +211,51 @@ def test_runtime_scheduler_two_devices_and_exclusive_barrier():
         finally:
             release.set()
             exclusive_release.set()
+
+
+def test_formal_disk_headroom_rejects_new_or_waiting_capture_without_interrupting_owner(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    import pytest
+    from netconsole.backend import v2_persistent_collection_admission as formal
+    from netconsole.core.v2_collection_scheduler import CollectionPrelaunchResourceBlocked
+
+    free = 2 * 1024**3
+    measured = []
+
+    def measure(path):
+        assert path == tmp_path
+        measured.append(path)
+        return SimpleNamespace(free=free)
+
+    monkeypatch.setattr(formal, "disk_usage", measure)
+    entered, release, finished, queued_started = Event(), Event(), Event(), Event()
+    with formal.open_catalog_collection_scheduler(runtime_shared=False, data_root=tmp_path) as scheduler:
+        def running(stop):
+            entered.set()
+            assert release.wait(3)
+            assert not stop.is_set()
+            finished.set()
+
+        try:
+            _, owner = scheduler.submit("running", "site:1", running)
+            assert entered.wait(2)
+            accepted, queued = scheduler.submit("queued", "site:2", lambda _: queued_started.set())
+            assert accepted == ScheduleAdmission.ACCEPTED
+            # Space drops while the already accepted ticket is waiting.
+            free = formal._DISK_BUDGET.disk_reserve_bytes + formal._RAW_BUDGET
+            state = formal.catalog_disk_resource_status(tmp_path)
+            assert state["free_bytes"] == free and state["reasons"] == ["DISK_RESERVE"]
+            assert scheduler.submit("new", "site:3", lambda _: None)[0] == ScheduleAdmission.RESOURCE_STOP
+            release.set()
+            owner.result(2)
+            assert finished.is_set()
+            with pytest.raises(CollectionPrelaunchResourceBlocked) as exc:
+                queued.result(2)
+            assert exc.value.admission == ScheduleAdmission.RESOURCE_STOP
+            assert not queued_started.is_set() and scheduler.active_count == scheduler.pending_count == 0
+            free = 2 * 1024**3
+            accepted, resumed = scheduler.submit("new", "site:3", lambda _: "resumed")
+            assert accepted == ScheduleAdmission.ACCEPTED and resumed.result(2) == "resumed"
+            assert measured
+        finally:
+            release.set()

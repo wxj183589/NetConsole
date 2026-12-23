@@ -25,7 +25,7 @@ from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDeskt
 from netconsole.backend.v2_product_quick_ping_batch import ProductQuickPingBatch
 from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import QuickPingStopped
 from netconsole.backend.v2_persistent_collection_admission import (
-    catalog_collection_job_id, open_catalog_collection_scheduler, run_catalog_collection,
+    catalog_collection_job_id, open_catalog_collection_scheduler, run_catalog_collection, catalog_disk_resource_status,
 )
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
 from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
@@ -417,7 +417,10 @@ def open_v2_persistent_catalog(
     ), (
         catalog_write_owner.open() if catalog_write_owner is not None else nullcontext()
     ) as write_session, (
-        open_catalog_collection_scheduler(runtime_shared=runtime_admission is not None) if runtime_admission is not None or any(owner is not None for owner in finite_owners) else nullcontext()
+        open_catalog_collection_scheduler(
+            runtime_shared=runtime_admission is not None,
+            data_root=runtime_admission.enrollment.root if runtime_admission is not None else None,
+        ) if runtime_admission is not None or any(owner is not None for owner in finite_owners) else nullcontext()
     ) as collection_scheduler:
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
         app.add_middleware(DesktopSessionMiddleware, token=session_token)
@@ -861,6 +864,7 @@ def open_v2_persistent_catalog(
                 "address_correction_enabled": write_enabled and address_correction_scope,
                 **({
                     "enrolled_history_read": True,
+                    "collection_disk_resources": catalog_disk_resource_status(runtime_admission.enrollment.root),
                     "quick_ping_runtime_admission": source_state == "READY",
                     "quick_ping_batch_supported": runtime_quick_ping_batch is not None,
                     "quick_ping_batch_admission": source_state == "READY",
