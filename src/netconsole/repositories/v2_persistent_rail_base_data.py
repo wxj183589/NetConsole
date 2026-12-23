@@ -34,3 +34,28 @@ def add_registered_vehicle(site,fleet_code,home):
         if db.execute("SELECT 1 FROM vehicles WHERE fleet_code=?",(code,)).fetchone():raise BatchScopeChanged("vehicle fleet code already registered")
         if db.execute("SELECT count(*) FROM vehicles").fetchone()[0]>=_MAX:raise ValueError("rail base-data workspace limit exceeded")
     return site.register_vehicle(code,home_org_id=target)
+
+
+def edit_registered_vehicle(site,vehicle_id,expected_code,expected_home,fleet_code,home):
+    """Change confirmed base attributes without replacing vehicle identity."""
+    from netconsole.core.v2_integer_identity import require_id
+    identity=require_id(vehicle_id)
+    code=_name(fleet_code)
+    if len(code)>80 or any(ord(c)<32 or ord(c)==127 for c in code):
+        raise ValueError("vehicle fleet code invalid")
+    if type(expected_code) is not str or not 1<=len(expected_code)<=80:
+        raise ValueError("exact prior vehicle code required")
+    read_rail_base_data(site)
+    with closing(site._open("static",writable=True)) as db,db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT fleet_code,home_org_id FROM vehicles WHERE vehicle_id=?",(identity,)).fetchone()!=(expected_code,expected_home):
+            raise BatchScopeChanged("vehicle base data changed; refresh")
+        target=_validate_destination(db,home)
+        if home is not None and home[2] not in ("depot","parking_yard"):
+            raise ValueError("vehicle home must be a depot or parking yard")
+        if db.execute("SELECT 1 FROM vehicles WHERE fleet_code=? AND vehicle_id<>?",(code,identity)).fetchone():
+            raise BatchScopeChanged("vehicle fleet code already registered")
+        db.execute("UPDATE vehicles SET fleet_code=?,home_org_id=? WHERE vehicle_id=?",(code,target,identity))
+        if db.execute("SELECT fleet_code,home_org_id FROM vehicles WHERE vehicle_id=?",(identity,)).fetchone()!=(code,target):
+            raise BatchScopeChanged("vehicle update readback mismatch")
+        return identity
