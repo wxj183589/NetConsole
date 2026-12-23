@@ -249,13 +249,52 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 verify_optical_current_rows(site,rows)
         return proof
 
+    def recover_parked_owner(self, owner, scheduler, device_id):
+        # Reach only an already mounted exact owner. A numeric ID alone is
+        # never proof for releasing another collector's reservation.
+        with self._lock:
+            if not any(item.owner is owner and item.device_id==device_id for item in self._prepared.values()):
+                return False
+        try:
+            key=f"{self._admission.enrollment.site_id}:{device_id}"
+            if not scheduler.owns_parked_device(key,owner):
+                return False
+            if owner.unattended_state=="DRAIN_UNCONFIRMED" and not owner.confirm_drain():
+                return False
+            snapshot=owner.task_snapshot()
+            from netconsole.backend.v2_product_runtime_mesh import _TERMINAL
+            if (not owner.shutdown_drained or snapshot["status"]!="READ" or len(snapshot["tasks"])!=1
+                or snapshot["tasks"][0]["state"] not in _TERMINAL):
+                return False
+            return scheduler.release_parked_device(key,owner)
+        except (OSError,RuntimeError,ValueError,DatabaseError):
+            return False
+
+    def recover_target(self,dispatch,device_id,address_id,scheduler):
+        with self._lock:
+            owner=self._get(dispatch,device_id,address_id).owner
+        if owner is None or (self.batch is not None and self.batch.owns_parked_owner(owner)):
+            return False
+        return self.recover_parked_owner(owner,scheduler,device_id)
+
     def request_shutdown(self):
         if self.batch is not None:
             self.batch.stop()
+            self.batch.recover()
         super().request_shutdown()
 
     @property
     def shutdown_drained(self):
+        # Close requests already signalled all exact owners. A later drain
+        # probe may finish the original native cleanup without starting I/O.
+        if self._stopping and self.batch is not None and not self.batch.busy:
+            self.batch.recover()
+            with self._lock:
+                uncertain=tuple((item.owner,item.device_id) for item in self._prepared.values()
+                                if item.owner.unattended_state=="DRAIN_UNCONFIRMED")
+            for owner,device in uncertain:
+                if not self.batch.owns_parked_owner(owner):
+                    self.recover_parked_owner(owner,self.batch.scheduler,device)
         return (self.batch is None or not self.batch.busy) and super().shutdown_drained
 
     @staticmethod

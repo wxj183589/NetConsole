@@ -18,6 +18,10 @@ export function createElectronAdapter(bridge: NetConsoleDesktopBridge): Platform
     getAppInfo: () => bridge.getAppInfo(),
     getBackendStatus: async () => validateBackendStatus(await bridge.getBackendStatus()),
     getRuntimeConfig: async () => validateRuntimeConfig(await bridge.getRuntimeConfig()),
+    recoverV2NativeCollection: async request => {
+      if (!bridge.recoverV2NativeCollection) return {status:'unconfirmed'}
+      return bridge.recoverV2NativeCollection(request)
+    },
     startV2OpticalBatch: async targets => {
       if (!bridge.startV2OpticalBatch) throw new Error('当前 Electron 不支持正式 AP 批量采集')
       return bridge.startV2OpticalBatch(targets)

@@ -244,6 +244,7 @@ const nativeSelectionFailures = ref<NativeApSelectionFailure[]>([])
 const nativeSelectionBusy = ref(false)
 const nativeSelectionChecked = ref(false)
 const nativeBatchBusy = ref(false)
+const nativeBatchUnconfirmed=ref(false)
 const nativeBatchStop = ref(false)
 type NativeBatchState = 'waiting' | 'running' | 'observed' | 'readback_unconfirmed' | 'raw_only' | 'unconfirmed' | 'failed' | 'not_submitted'
 const nativeBatchResults = ref<{ target: NativeApSelectionTarget; state: NativeBatchState; status: string }[]>([])
@@ -499,7 +500,8 @@ function applyOpticalBatchStatus(result: OpticalBatchStatus, known: NativeApSele
       state,status: row.state === 'observed' ? `${status} · ${row.fact_count} 条` : status }
   })
   nativeBatchBusy.value = ['preflight','running'].includes(result.status)
-  nativeCollectionBusy.value = nativeBatchBusy.value
+  nativeBatchUnconfirmed.value = result.status === 'drain_unconfirmed'
+  nativeCollectionBusy.value = nativeBatchBusy.value || nativeBatchUnconfirmed.value
   nativeBatchNotice.value = result.status === 'preflight' ? '正在核对全部所选地址与本机凭据，尚未开始采集。'
     : result.status === 'running' ? '不同 AC 最多两路并行，同一 AC 按序；已保存的事实不因停止而丢弃。'
     : result.status === 'completed' ? '本组全部完成，已核证事实与原始数据。'
@@ -581,11 +583,18 @@ function refreshNativeOpticalBatch() {
 }
 async function stopNativeSelectedAp() {
   const scope = nativeScope.value
-  if (!scope || !nativeBatchBusy.value || !currentNativeBatchId.value) return
+  if (!scope || (!nativeBatchBusy.value && !nativeBatchUnconfirmed.value) || !currentNativeBatchId.value) return
   const batchId = currentNativeBatchId.value
+  const wasUnconfirmed=nativeBatchUnconfirmed.value
   nativeBatchStop.value = true
   nativeBatchNotice.value = '已请求停止，等待当前原生任务排空与持久证据确认。'
-  try { await stopOpticalBatch(scope,batchId) }
+  try {
+    const status=await stopOpticalBatch(scope,batchId)
+    if (wasUnconfirmed && nativeScopeKey.value && currentNativeBatchId.value===batchId) {
+      applyOpticalBatchStatus(status,nativeBatchResults.value.map(row=>row.target))
+      if(nativeBatchBusy.value) refreshNativeOpticalBatch()
+    }
+  }
   catch { nativeBatchNotice.value = '停止未确认，请刷新批次状态。' }
   finally { nativeBatchStop.value = false }
 }
@@ -965,6 +974,26 @@ async function loadNativeOptical(after?: string): Promise<void> {
     }
   }
 }
+async function recoverNativeFitApOptical() {
+  const recovery=getPlatformAdapter().recoverV2NativeCollection
+  const row=nativeDetailRow.value, addressId=nativeOpticalAddress.value, key=nativeScopeKey.value
+  if(!recovery||!row||!addressId||!key||nativeCollectionBusy.value||nativeBatchBusy.value||nativeBatchUnconfirmed.value) return
+  const deviceId=tracksideApId(row.fit_ap_id)
+  const current=()=>pageActive.value&&nativeDetailVisible.value&&key===nativeScopeKey.value
+    &&String(nativeDetailRow.value?.fit_ap_id)===deviceId&&nativeOpticalAddress.value===addressId
+  nativeCollectionBusy.value=true
+  try {
+    const result=await recovery({operation:"fit-ap",deviceId,addressId})
+    if (!current()) return
+    if(result.status==='drained'){
+      nativeCollectionError.value=''
+      nativeCollectionStatus.value='原任务资源已确认关闭；原失败记录及原始数据保留，未重新采集。'
+      nativeOpticalHistoryRevision.value++
+      await loadNativeOptical()
+    }else nativeCollectionError.value='没有可核实的待排空原任务，或原资源关闭仍未确认。'
+  }catch{if(current()) nativeCollectionError.value='原任务排空未能确认，请勿重复采集。'}
+  finally{nativeCollectionBusy.value=false}
+}
 async function collectNativeFitApOptical(): Promise<void> {
   const row = nativeDetailRow.value
   const key = nativeScopeKey.value
@@ -991,7 +1020,7 @@ async function collectNativeFitApOptical(): Promise<void> {
 
     if (result.status === 'observed') ElMessage.success('AP 光衰已采集并发布到 V2 当前事实；原始数据已保存。')
     else if (result.status === 'raw_only') ElMessage.warning('AP 光衰原始数据已保存，但当前事实尚未发布。')
-    else throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : 'AP 光衰采集失败，未发布当前事实。')
+    else throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : 'AP 光衰采集未完成验收，请核对原任务与持久状态，必要时确认排空。')
     await loadNativeOptical()
     if (!isCurrent()) return
     const readback = nativeOpticalPage.value
@@ -1146,7 +1175,7 @@ async function refreshNativeBusinessAfterCollection(): Promise<void> {
 function invalidateNative(clearFilters = false): void {
   batchPollController?.abort()
   currentNativeBatchId.value = undefined
-  nativeBatchBusy.value = nativeCollectionBusy.value = false
+  nativeBatchBusy.value = nativeBatchUnconfirmed.value = nativeCollectionBusy.value = false
   clearNativeGroupPreview()
   clearNativeSelectedAp()
   closeNativeDetail()
@@ -2732,7 +2761,7 @@ onBeforeUnmount(() => {
         </section>
       </section>
       <section v-if="nativeOpticalBatchAvailable && (nativeBatchBusy || nativeBatchNotice || nativeBatchResults.length)" class="content-card" aria-label="AP 原生批量任务">
-        <el-button :disabled="!nativeBatchBusy || nativeBatchStop || !currentNativeBatchId" @click="stopNativeSelectedAp">停止批量采集并排空</el-button>
+        <el-button :disabled="(!nativeBatchBusy && !nativeBatchUnconfirmed) || nativeBatchStop || !currentNativeBatchId" @click="stopNativeSelectedAp">{{ nativeBatchUnconfirmed ? '重新确认原任务排空' : '停止批量采集并排空' }}</el-button>
         <el-button @click="refreshNativeOpticalBatch">刷新批次状态</el-button>
         <p v-if="nativeBatchNotice" role="status">{{ nativeBatchNotice }}</p>
         <p v-if="nativeBatchResults.length" role="status" data-testid="native-ap-batch-counts">
@@ -2845,6 +2874,8 @@ onBeforeUnmount(() => {
             </el-select>
             <el-button :disabled="!nativeOpticalAddress || nativeOpticalLoading || nativeDetail.controller_id === null" @click="loadNativeOptical()">刷新光衰</el-button>
             <el-button v-if="nativeOpticalAddress && canRequestV2NativeCollection('fit-ap', String(nativeDetailRow.fit_ap_id), nativeOpticalAddress)" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy || nativeOpticalReviewBusy" @click="collectNativeFitApOptical">采集当前光衰</el-button>
+            <el-button v-if="nativeRuntimeOptical && nativeOpticalAddress && getPlatformAdapter().recoverV2NativeCollection"
+              :disabled="nativeCollectionBusy || nativeBatchBusy || nativeBatchUnconfirmed" @click="recoverNativeFitApOptical">确认原任务排空</el-button>
             <span v-if="nativeDetail.addresses.has_more">当前仅显示首批管理地址。</span>
           </div>
           <p v-if="!nativeOpticalAddresses.length">没有可用管理地址。</p>

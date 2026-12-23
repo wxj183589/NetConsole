@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld('netconsoleDesktop', Object.freeze({
   getRuntimeConfig: () => ipcRenderer.invoke('netconsole:v2-catalog:runtime'),
   requestV2NativeCollection: (request: ProductNativeCollectionRequest) =>
     ipcRenderer.invoke('netconsole:v2-catalog:native-collection', request),
+  recoverV2NativeCollection: (request: V2NativeCollectionRequest) => ipcRenderer.invoke('netconsole:v2-catalog:recover-collection',request),
   startV2OpticalBatch: (targets: readonly V2OpticalBatchTarget[]) => ipcRenderer.invoke('netconsole:v2-catalog:optical-batch',targets),
   configureV2Ssh: (request: {deviceId:string,addressId:string}) =>
     ipcRenderer.invoke('netconsole:v2-catalog:configure-ssh',request),

@@ -557,7 +557,8 @@ def test_independent_ac_optical_group_two_actual_workers_and_same_ac_exclusive(o
     assert f.coordinator.shutdown_drained
 
 
-def test_optical_unconfirmed_transport_fences_exact_ap_and_parent_ac_in_shared_scheduler(ordinary, monkeypatch):
+@pytest.mark.parametrize("recover",[False,True])
+def test_optical_unconfirmed_transport_fences_exact_ap_and_parent_ac_in_shared_scheduler(ordinary, monkeypatch,recover):
     from time import monotonic,sleep
     from netconsole.backend import v2_product_ssh_credentials as credentials
     from netconsole.backend.v2_product_optical_batch import optical_batch_private_command
@@ -577,11 +578,12 @@ def test_optical_unconfirmed_transport_fences_exact_ap_and_parent_ac_in_shared_s
     monkeypatch.setattr(credentials,"unprotect_windows_data",lambda cipher,entropy:vault[(cipher,entropy)])
     credentials.ProductSshCredentialStore(f.runtime).save(f.ap,f.backup,credentials.SshConfiguration(22,"fixture","synthetic-secret"))
     original=fixed.open_native_fit_ap_ssh_session
+    confirmed=Event()
     @contextmanager
     def close_unconfirmed(slot,**kwargs):
         with original(slot,**kwargs) as session:
             yield session
-        raise HostFitApSshCloseUnconfirmed("synthetic native close not confirmed")
+        raise HostFitApSshCloseUnconfirmed("synthetic native close not confirmed",confirmed.is_set)
     monkeypatch.setattr(fixed,"open_native_fit_ap_ssh_session",close_unconfirmed)
     with open_catalog_collection_scheduler(runtime_shared=True) as scheduler:
         app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token="b"*32)
@@ -611,5 +613,76 @@ def test_optical_unconfirmed_transport_fences_exact_ap_and_parent_ac_in_shared_s
             assert result==ScheduleAdmission.DRAIN_UNCONFIRMED and future is None
         assert not scheduler.release_parked_device(f"{f.site.site_id}:{f.ap}",object())
         assert f.coordinator.batch.snapshot()["status"]=="drain_unconfirmed"
+        assert not f.runtime.collector_guard_drained
+        task_id=int(state["items"][0]["task_id"])
+        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+        with f.runtime.hold_site() as (native,_,__):
+            indexed,original_raw,_=read_collection_raw_evidence(native,task_id)
+            assert indexed.outcome=="DRAIN_UNCONFIRMED" and original_raw==f.payload
+        if recover:
+            stop="/api/v2/integer/catalog/fit-ap-optical/batch/stop"
+            with TestClient(app) as client:
+                initial=client.post(stop,params=query|{"batch_id":"d"*32},headers=headers)
+                assert initial.json()["status"]=="drain_unconfirmed"
+                assert scheduler.budget_snapshot()["parked_native_slots"]==1
+                confirmed.set()
+                resolved=client.post(stop,params=query|{"batch_id":"d"*32},headers=headers)
+                assert resolved.status_code==200,resolved.text
+                assert resolved.json()["status"]=="partial" and resolved.json()["items"][0]["state"]=="failed"
+            assert scheduler.budget_snapshot()["parked_native_slots"]==0
+            assert f.runtime.collector_guard_drained
+            recovered_proof=f.coordinator.read_collection_evidence(task_id)
+            assert recovered_proof.task.state=="FAILED" and recovered_proof.payload==original_raw
+            with f.runtime.hold_site() as (native,_,__):
+                item,raw,_=read_collection_raw_evidence(native,task_id)
+                assert item.outcome=="FAILED" and item.observed_at_ns==indexed.observed_at_ns and raw==original_raw
+                with closing(native._open("tasks")) as db:
+                    code=db.execute("SELECT error_code FROM collection_admissions WHERE task_id=?",(task_id,)).fetchone()[0]
+                    assert code.startswith("HOST_CLOSE_UNCONFIRMED;CONFIRMED_")
+            for device in (f.ap,detail.controller_id):
+                result,future=scheduler.submit(f"safe:{device}",f"{f.site.site_id}:{device}",lambda stop:"safe")
+                assert result==ScheduleAdmission.ACCEPTED and future.result()=="safe"
+            assert f.calls==["display transceiver diagnosis interface","closed"]
         f.coordinator.request_shutdown()
-        assert not f.coordinator.shutdown_drained
+        assert f.coordinator.shutdown_drained is recover
+
+
+def test_single_optical_recovery_requires_original_private_dispatch_and_closed_native_handle(ordinary,monkeypatch):
+    from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+    f=ordinary
+    closed=Event()
+    original=fixed.open_native_fit_ap_ssh_session
+    @contextmanager
+    def close_unconfirmed(slot,**kwargs):
+        with original(slot,**kwargs) as session:yield session
+        raise HostFitApSshCloseUnconfirmed("synthetic native close not confirmed",closed.is_set)
+    monkeypatch.setattr(fixed,"open_native_fit_ap_ssh_session",close_unconfirmed)
+    def prepare(dispatch):
+        return f.private({"command":"prepare-runtime-collection","operation":"fit-ap","request_id":dispatch,
+                          "site_id":str(f.site.site_id),"launch_id":f.launch,"device_id":str(f.ap),"address_id":str(f.backup)})
+    dispatch="c"*32
+    prepared=prepare(dispatch)
+    assert prepared["status"]=="prepared"
+    assert f.private({"command":"provide-fit-ap-credential","request_id":dispatch,"scope":prepared["scope"],
+                     "port":22,"username":"fixture","password":"synthetic-secret"})["status"]=="accepted"
+    with open_catalog_collection_scheduler(runtime_shared=True) as scheduler:
+        app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token="b"*32)
+        view=_ReadOnlySite(f.site.directory,f.site.site_id,Event(),domains=("static",))
+        install_persistent_fit_ap_optical_route(app,view,f.launch,runtime_owner=f.coordinator,scheduler=scheduler)
+        query={"site_id":str(f.site.site_id),"requested_launch_id":f.launch,"fit_ap_id":str(f.ap),"address_id":str(f.backup)}
+        headers={DESKTOP_SESSION_HEADER:"b"*32}
+        path="/api/v2/integer/catalog/fit-ap-optical"
+        with TestClient(app) as client:
+            assert client.post(path+"/collect",params=query,headers=headers|{"x-netconsole-optical-request":dispatch}).status_code==503
+            assert scheduler.budget_snapshot()["parked_native_slots"]==1
+            assert client.post(path+"/recover",params=query,headers=headers).status_code==403
+            assert client.post(path+"/recover",params=query,headers=headers|{"x-netconsole-optical-request":"f"*32}).status_code==403
+            assert client.post(path+"/recover",params=query,headers=headers|{"x-netconsole-optical-request":dispatch}).json()["status"]=="unconfirmed"
+            closed.set()
+            assert client.post(path+"/recover",params=query,headers=headers|{"x-netconsole-optical-request":dispatch}).json()["status"]=="drained"
+            assert f.calls==["display transceiver diagnosis interface","closed"]
+            assert scheduler.budget_snapshot()["parked_native_slots"]==0
+        assert f.runtime.collector_guard_drained
+        assert prepare("e"*32)["status"]=="prepared"
+    f.coordinator.request_shutdown()
+    assert f.coordinator.shutdown_drained

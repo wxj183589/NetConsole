@@ -33,6 +33,7 @@ const operatorDirectory = (): string => join(app.getPath('appData'), 'NetConsole
 const channel = 'netconsole:v2-catalog:runtime'
 const nativeCollectionChannel = 'netconsole:v2-catalog:native-collection'
 const opticalBatchChannel = 'netconsole:v2-catalog:optical-batch'
+const recoverNativeCollectionChannel = 'netconsole:v2-catalog:recover-collection'
 const localSshChannel = 'netconsole:v2-catalog:configure-ssh'
 const nativeTerminalChannel = 'netconsole:v2-catalog:native-terminal'
 const nativeSftpDownloadChannel = 'netconsole:v2-catalog:sftp-download'
@@ -743,11 +744,22 @@ async function presentPersistentCatalog(
         const value=await response.json()
         if (value?.site_id!==owned.siteId || value?.launch_id!==owned.launchId || value?.batch_id!==batchId) return
         if (['completed','cancelled','partial','failed'].includes(value.status)) { opticalBatchFenced=false;return }
-        if (!['running','preflight'].includes(value.status)) return
+        if (!['running','preflight','drain_unconfirmed'].includes(value.status)) return
       } catch { return } // Unconfirmed ownership remains fenced until close.
       await new Promise(resolve => setTimeout(resolve,1000))
     }
   }
+  ipcMain.handle(recoverNativeCollectionChannel,async(event,value:unknown):Promise<{status:'drained'|'unconfirmed'}>=>{
+    requireShell(event)
+    if(surface!=='product'||owned.copyReadonly||fileActionPending|| !value || typeof value!=='object') return {status:'unconfirmed'}
+    const request=value as Record<string,unknown>
+    const valid=(v:unknown):v is string=>typeof v==='string'&&/^[1-9][0-9]{0,18}$/.test(v)&&BigInt(v)<=9223372036854775807n
+    if(Object.keys(request).sort().join(',')!=='addressId,deviceId,operation'||!valid(request.deviceId)||!valid(request.addressId)
+      || (request.operation!=='fit-ap'&&request.operation!=='switch-lldp')||!owned.runtimeCollectionOperations?.includes(request.operation)) return {status:'unconfirmed'}
+    const deviceId=request.deviceId,addressId=request.addressId
+    const confirmed=await nativeCollectionScope.recover(deviceId,{operation:request.operation,addressId})
+    return {status:confirmed?'drained':'unconfirmed'}
+  })
   ipcMain.handle(opticalBatchChannel, async (event,value:unknown): Promise<V2OpticalBatchResult> => {
     requireShell(event)
     if (surface !== 'product' || owned.copyReadonly || !owned.startOpticalBatch || fileActionPending || opticalBatchFenced
@@ -954,6 +966,7 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
     ipcMain.removeHandler(channel)
     ipcMain.removeHandler(nativeCollectionChannel)
     ipcMain.removeHandler(opticalBatchChannel)
+    ipcMain.removeHandler(recoverNativeCollectionChannel)
     ipcMain.removeHandler(localSshChannel)
     ipcMain.removeHandler(nativeTerminalChannel)
     ipcMain.removeHandler(nativeSftpDownloadChannel)

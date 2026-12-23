@@ -883,6 +883,16 @@ input.on('line',line=>{
     const config=pending.operation==='config-snapshot'
     const operation=config?'CONFIG_SNAPSHOT':acResources?'AC_FIT_AP_RESOURCES':lldp?'SWITCH_LLDP':switchPorts?'SWITCH_PORT_INVENTORY':pending.operation==='ac-mesh-link'?'AC_MESH_LINK':'MR_MESH_LINK'
     const base={site_id:8,launch_id:initial.launch_id,task_id:40+count,session_id:60+count}
+    if(url.pathname==='/api/v2/integer/catalog/fit-ap-optical/collect'){
+      const valid=pending.operation==='fit-ap'&&pending.credential&&req.headers['x-netconsole-optical-request']===pending.id
+        &&q.get('fit_ap_id')===pending.scope.fit_ap_id&&q.get('address_id')===pending.scope.address_id
+      pending.uncertain=valid;res.writeHead(valid?503:403).end();return
+    }
+    if(url.pathname==='/api/v2/integer/catalog/fit-ap-optical/recover'){
+      if(!pending.uncertain||req.method!=='POST'||req.headers['x-netconsole-optical-request']!==pending.id
+        ||q.get('fit_ap_id')!==pending.scope.fit_ap_id||q.get('address_id')!==pending.scope.address_id){res.writeHead(403).end();return}
+      return data({site_id:'8',launch_id:initial.launch_id,fit_ap_id:pending.scope.fit_ap_id,address_id:pending.scope.address_id,status:'drained'})
+    }
     if(url.pathname==='/api/v2/integer/catalog/'+pending.operation+'/collect'){
       const header=config?'x-netconsole-config-snapshot-request':acResources?'x-netconsole-ac-resource-request':lldp?'x-netconsole-switch-request':switchPorts?'x-netconsole-switch-port-request':pending.operation==='ac-mesh-link'?'x-netconsole-ac-mesh-request':'x-netconsole-mr-mesh-request'
       if(req.method!=='POST'||!pending.credential||req.headers[header]!==pending.id||q.get(acResources?'ac_id':'device_id')!==(acResources?pending.scope.ac_id:pending.scope.device_id)||q.get('address_id')!==pending.scope.address_id){res.writeHead(403).end();return}
@@ -905,9 +915,9 @@ input.on('line',line=>{
      && !('password' in msg)&&Object.keys(msg).sort().join(',')==='command,launch_id,request_id,site_id,targets'
    emit({event:msg.command,request_id:msg.request_id,status:valid?'accepted':'failed'})
  }else if(msg.command==='prepare-runtime-collection'){
-   const valid=msg.site_id==='8'&&msg.launch_id===initial.launch_id&&['ac-mesh-link','mr-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory','config-snapshot'].includes(msg.operation)&&msg.device_id==='9'&&msg.address_id==='6'
+   const valid=msg.site_id==='8'&&msg.launch_id===initial.launch_id&&['ac-mesh-link','mr-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory','config-snapshot','fit-ap'].includes(msg.operation)&&msg.device_id==='9'&&msg.address_id==='6'
    if(!valid){emit({event:'runtime-collection-prepare',request_id:msg.request_id,status:'failed'});return}
-   count++;pending={id:msg.request_id,operation:msg.operation,scope:{site_id:'8',launch_id:initial.launch_id,...(msg.operation==='ac-fit-ap-resources'?{ac_id:msg.device_id}:{device_id:msg.device_id,local_device_id:'10'}),address_id:msg.address_id,source_id:'1',generation_id:'2',role:'BACKUP',address:'192.0.2.1'}}
+   count++;pending={id:msg.request_id,operation:msg.operation,scope:{site_id:'8',launch_id:initial.launch_id,...(msg.operation==='fit-ap'?{fit_ap_id:msg.device_id,ac_id:'3',controller_local_id:'4',target_local_id:'10'}:msg.operation==='ac-fit-ap-resources'?{ac_id:msg.device_id}:{device_id:msg.device_id,local_device_id:'10'}),address_id:msg.address_id,source_id:'1',generation_id:'2',role:'BACKUP',address:'192.0.2.1'}}
    emit({event:'runtime-collection-prepare',request_id:msg.request_id,status:'prepared',scope:pending.scope})
  }else if(msg.command==='local-ssh-status'){
    emit({event:msg.command,request_id:msg.request_id,status:'accepted',credential:{site_id:'8',device_id:msg.device_id,address_id:msg.address_id,configured:true,unreadable:false,role:'BACKUP',address:'192.0.2.1',scope_key:'a'.repeat(64)}})
@@ -955,7 +965,13 @@ input.on('line',line=>{
     assert.deepEqual(owned.runtimeCollectionOperations,['ac-mesh-link','mr-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory','fit-ap','config-snapshot'])
     const batch=await owned.startOpticalBatch([{device_id:'9',address_id:'6',ac_id:'3',role:'PRIMARY',address:'192.0.2.1'},{device_id:'10',address_id:'7',ac_id:'3',role:'BACKUP',address:'192.0.2.2'}])
     assert.equal(batch.status,'accepted');assert.match(batch.batchId,/^[0-9a-f]{32}$/)
-    assert.equal(await owned.prepareRuntimeCollection('fit-ap','9','6'),'failed')
+    assert.equal(await owned.prepareRuntimeCollection('fit-ap','999','6'),'failed')
+    const optical=await owned.prepareRuntimeCollection('fit-ap','9','6')
+    assert.equal(await optical.recover(),false)
+    assert.equal(await optical.provide({username:'fixture',password:'secret',port:22}),'accepted')
+    assert.equal(await optical.collect(),'failed')
+    assert.equal(await optical.recover(),true)
+    assert.equal(await optical.collect(),'failed')
     assert.equal(await owned.prepareRuntimeCollection('ac-mesh-link','999','6'),'failed')
     const cancelled=await owned.prepareRuntimeCollection('ac-mesh-link','9','6')
     assert.equal(await cancelled.cancel(),'cancelled')

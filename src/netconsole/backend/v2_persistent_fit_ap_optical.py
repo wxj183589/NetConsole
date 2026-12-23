@@ -70,9 +70,27 @@ def install_persistent_fit_ap_optical_route(
                 raise HTTPException(400,"invalid optical batch stop scope",headers=_NO_STORE)
             try:
                 runtime_owner.batch.stop(batch_id)
+                runtime_owner.batch.recover(batch_id)
             except PermissionError:
                 raise HTTPException(409,"optical batch identity changed",headers=_NO_STORE) from None
             return {"site_id":site_id,"launch_id":launch_id,**runtime_owner.batch.snapshot()}
+
+    if runtime_owner is not None:
+        @app.post("/api/v2/integer/catalog/fit-ap-optical/recover")
+        def recover_optical(request: Request,response: Response,site_id: str,requested_launch_id: str,
+                            fit_ap_id: str,address_id: str):
+            batch_scope(request,response,site_id,requested_launch_id)
+            if sorted(key for key,_ in request.query_params.multi_items()) != ["address_id","fit_ap_id","requested_launch_id","site_id"] or (
+                request.headers.get("content-length") not in (None,"0") or "transfer-encoding" in request.headers):
+                raise HTTPException(400,"invalid optical recovery scope",headers=_NO_STORE)
+            ap,address=_id(fit_ap_id),_id(address_id)
+            dispatch=request.headers.get("x-netconsole-optical-request")
+            try:
+                confirmed=runtime_owner.recover_target(dispatch,ap,address,scheduler)
+            except PermissionError:
+                raise HTTPException(403,"exact native optical recovery owner required",headers=_NO_STORE) from None
+            return {"site_id":site_id,"launch_id":launch_id,"fit_ap_id":fit_ap_id,"address_id":address_id,
+                    "status":"drained" if confirmed else "unconfirmed"}
 
     @app.get("/api/v2/integer/catalog/fit-ap-optical")
     def fit_ap_optical(

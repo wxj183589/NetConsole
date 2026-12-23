@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 from threading import Event, Lock
+from sqlite3 import DatabaseError
 from time import time_ns
 
 from netconsole.application.rail_transit.v2_fit_ap_host_session import (
@@ -146,6 +147,12 @@ class ProductFitApOpticalOwner:
         self._budget, self._sample = budget, sample
         self._stop, self._lock, self._used = Event(), Lock(), False
         self._close_unconfirmed = False
+        self._drain_probe = None
+        self._drain_stack = None
+        self._drain_site = None
+        self._drain_admission = None
+        self._drain_index_ids = None
+        self._drain_readback = None
         self._last_task_id: int | None = None
         self._readback: ExactFiniteCollectionReadback | None = None
 
@@ -195,6 +202,53 @@ class ProductFitApOpticalOwner:
             return False
         try:
             return not self._close_unconfirmed
+        finally:
+            self._lock.release()
+
+    def confirm_drain(self) -> bool:
+        """Only original native handles and exact Task/History proof release quarantine."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if not self._close_unconfirmed:
+                return self._stop.is_set()
+            if (not callable(self._drain_probe) or self._drain_stack is None or self._drain_site is None
+                or self._drain_admission is None or not self._drain_site.active()):
+                return False
+            if not self._drain_probe():
+                return False
+            from netconsole.repositories.v2_persistent_collection_tasks import (
+                confirm_collection_drain, read_collection_task, read_collection_history_task,
+            )
+            with self._hold_grant(self._selection,self._receipt,self._grant.launch) as grant, ExitStack() as held:
+                if grant != self._grant:
+                    return False
+                site=self._drain_site
+                enrollment=grant.slot.target.reservation.enrollment
+                root=held.enter_context(pin_persistent_windows_root(enrollment.root))
+                if (root.volume_id,root.file_id)!=(enrollment.approved_root_volume_id,enrollment.approved_root_file_id):
+                    return False
+                pin_collection_indexes(root,site,held,forbidden_ids=grant.data_ids,expected=self._drain_index_ids)
+                admission=self._drain_admission
+                confirm_collection_drain(site,admission,confirmed_at_ns=time_ns())
+                task=read_collection_task(site,admission.task_id)
+                history=read_collection_history_task(site,admission.task_id)
+                if task is None or history is None or (task.state,task.outcome,history.outcome,history.session_id) != (
+                    "FAILED","FAILED","FAILED",admission.session_id):
+                    return False
+                if self._drain_readback is not None:
+                    verified=read_exact_finite_collection(root,site,held,proof=self._drain_readback,forbidden_ids=grant.data_ids)
+                    if verified.task!=task or verified.item!=history:
+                        return False
+            # Releasing the exact retained native hold itself must succeed.
+            self._drain_stack.close()
+            self._drain_stack=self._drain_site=self._drain_probe=None
+            self._readback=self._drain_readback
+            self._close_unconfirmed=False
+            self._stop.set()
+            return True
+        except (OSError,RuntimeError,ValueError,DatabaseError):
+            return False
         finally:
             self._lock.release()
 
@@ -275,6 +329,7 @@ class ProductFitApOpticalOwner:
                     transition_collection_task(task_site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
                     transition_collection_task(task_site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
                 self._used = True
+                drain_witness = None
                 try:
                     self._claim(grant, evidence)
                     if self._collector is not None:
@@ -288,13 +343,21 @@ class ProductFitApOpticalOwner:
                                 grant.slot, credential_provider=self._credential_provider,
                                 budget=self._budget, sample=self._sample, stop=self._stop,
                             ) as session:
-                                witness, count = run_native_fit_ap_optical(
-                                    grant.slot, collect=ApprovedH3cFitApOpticalCollector(grant.slot.target, session),
-                                    budget=self._budget, sample=self._sample, stop=self._stop,
-                                    revalidate=self._revalidate_analysis, retain_unconfirmed=self._retain_unconfirmed,
-                                )
-                        except HostFitApSshCloseUnconfirmed:
+                                try:
+                                    witness, count = run_native_fit_ap_optical(
+                                        grant.slot, collect=ApprovedH3cFitApOpticalCollector(grant.slot.target, session),
+                                        budget=self._budget, sample=self._sample, stop=self._stop,
+                                        revalidate=self._revalidate_analysis, retain_unconfirmed=self._retain_unconfirmed,
+                                    )
+                                    drain_witness=witness
+                                except NativeFitApOpticalDeferred as deferred:
+                                    drain_witness=deferred.projection
+                                    raise
+                        except HostFitApSshCloseUnconfirmed as exc:
                             self._close_unconfirmed = True
+                            self._drain_probe=exc.take_exit_probe()
+                            self._drain_admission=admission
+                            self._drain_index_ids=index_ids
                             raise
                 except NativeFitApOpticalDeferred as deferred:
                     result = {
@@ -320,13 +383,30 @@ class ProductFitApOpticalOwner:
                     )
                     raise
                 except HostFitApSshCloseUnconfirmed:
-                    with _reserve_persistent_v2_collector(
-                        grant.slot.target.reservation, approved_static_file_id=grant.slot.static_file_id,
-                    ) as task_site:
-                        finish_collection_task(
-                            task_site, admission, outcome="DRAIN_UNCONFIRMED", error_code="HOST_CLOSE_UNCONFIRMED",
-                            observed_at_ns=time_ns(),
-                        )
+                    # Keep the actual physical native guard alive across the
+                    # uncertain resource exit. No new task or transport is
+                    # authorized while this exact ownership remains parked.
+                    recovery_stack=ExitStack()
+                    try:
+                        task_site=recovery_stack.enter_context(_reserve_persistent_v2_collector(
+                            grant.slot.target.reservation,approved_static_file_id=grant.slot.static_file_id))
+                        self._drain_stack=recovery_stack
+                        self._drain_site=task_site
+                        raw={} if drain_witness is None else {
+                            "raw_receipt_sha256":drain_witness.receipt_sha256,
+                            "raw_file_id":grant.slot.raw_file_id,"receipt_file_id":grant.slot.receipt_file_id,
+                            "raw_locator":f"fit_ap_optical/session-{grant.slot.capture.session_id}/{grant.slot.capture.sequence}.raw",
+                        }
+                        finish_collection_task(task_site,admission,outcome="DRAIN_UNCONFIRMED",
+                            error_code="HOST_CLOSE_UNCONFIRMED",observed_at_ns=time_ns(),**raw)
+                        if drain_witness is not None:
+                            self._drain_readback=ExactFiniteCollectionReadback(admission,index_ids,"FAILED",None,
+                                drain_witness.receipt_sha256,grant.slot.raw_directory_id,grant.slot.raw_file_id,
+                                grant.slot.receipt_file_id,raw["raw_locator"])
+                    except BaseException:
+                        if self._drain_stack is None:
+                            recovery_stack.close()
+                        raise
                     raise
                 except BaseException as exc:
                     with _reserve_persistent_v2_collector(
@@ -372,7 +452,8 @@ class ProductFitApOpticalOwner:
             proof = self._readback
             if (
                 proof is None or proof.admission.task_id != task_id
-                or self._stop.is_set() or self._close_unconfirmed
+                or self._close_unconfirmed
+                or (self._stop.is_set() and not (proof.outcome=="FAILED" and proof is self._drain_readback))
             ):
                 raise PermissionError("finite collection readback requires exact current owner result")
             with self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant:

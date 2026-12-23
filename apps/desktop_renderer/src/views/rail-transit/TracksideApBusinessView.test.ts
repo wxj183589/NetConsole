@@ -1040,7 +1040,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
-  it.each(['raw-only', 'operator-stop', 'site-change'] as const)('uses ordinary runtime selected AP collection, exact readback and safe queue stop (%s)', async scenario => {
+  it.each(['raw-only', 'operator-stop', 'site-change','drain-unconfirmed'] as const)('uses ordinary runtime selected AP collection, exact readback and safe queue stop (%s)', async scenario => {
     const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const base: NativeRow = {
       fit_ap_id: '9007199254740995', ac_id: 3, planning_state: 'not_recorded', association_state: 'unavailable',
@@ -1100,15 +1100,28 @@ describe('TracksideApBusinessView mounted behavior', () => {
       markSiteContextSwitching()
       await flushPromises()
     }
-    finish({site_id:scope.siteId,launch_id:scope.launchId,batch_id:batchId,status:scenario==='raw-only'?'partial':'cancelled',
+    finish({site_id:scope.siteId,launch_id:scope.launchId,batch_id:batchId,status:scenario==='drain-unconfirmed'?'drain_unconfirmed':scenario==='raw-only'?'partial':'cancelled',
       items:targets.map((target,index)=>({...target,name:rows[index].ap_name,
-        state:index===0?'observed':index===1&&scenario==='raw-only'?'raw_only':'not_submitted',
+        state:index===0?'observed':index===1&&scenario==='raw-only'?'raw_only':index===1&&scenario==='drain-unconfirmed'?'drain_unconfirmed':'not_submitted',
         task_id:index===0?'11':index===1&&scenario==='raw-only'?'12':null,session_id:index===0?'21':index===1&&scenario==='raw-only'?'22':null,
         raw_receipt_sha256:index===0||index===1&&scenario==='raw-only'?'a'.repeat(64):null,fact_count:index===0?1:null,reason:null}))})
     await flushPromises()
     expect(platformMocks.requestV2NativeCollection).not.toHaveBeenCalled()
     if (scenario === 'site-change') {
       expect(wrapper.find('[aria-label="AP 原生批量任务"]').exists()).toBe(false)
+      wrapper.unmount()
+      return
+    }
+    if (scenario==='drain-unconfirmed') {
+      expect(wrapper.text()).toContain('停止排空未确认')
+      platformMocks.stopOpticalBatch.mockResolvedValueOnce({site_id:scope.siteId,launch_id:scope.launchId,batch_id:batchId,status:'partial',
+        items:targets.map((target,index)=>({...target,name:rows[index].ap_name,state:index===0?'observed':index===1?'failed':'not_submitted',
+          task_id:index===0?'11':null,session_id:index===0?'21':null,raw_receipt_sha256:index===0?'a'.repeat(64):null,fact_count:index===0?1:null,reason:null}))})
+      await buttons(wrapper,'重新确认原任务排空')[0].trigger('click'); await flushPromises()
+      expect(platformMocks.stopOpticalBatch).toHaveBeenCalledWith(scope,batchId)
+      expect(wrapper.text()).toContain('Second AP · 192.0.2.12：采集失败')
+      expect(platformMocks.startV2OpticalBatch).toHaveBeenCalledTimes(1)
+      expect(platformMocks.requestV2NativeCollection).not.toHaveBeenCalled()
       wrapper.unmount()
       return
     }

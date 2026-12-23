@@ -66,6 +66,7 @@ class ProductOpticalBatch:
         self._rows = []
         self._pending = {}
         self._dispatch = {}
+        self._parked = {}
 
     @property
     def busy(self):
@@ -83,7 +84,7 @@ class ProductOpticalBatch:
         if type(group) is not str or not re.fullmatch("[0-9a-f]{32}", group):
             raise ValueError("invalid private optical group identity")
         with self._lock:
-            if self._active or self._status == "drain_unconfirmed" or group in self._seen or not self.lease_active():
+            if self._active or self._parked or self._status == "drain_unconfirmed" or group in self._seen or not self.lease_active():
                 raise PermissionError("optical group active, stopped or duplicate")
             self._seen.add(group)
             self._group, self._status, self._active = group, "preflight", True
@@ -110,6 +111,30 @@ class ProductOpticalBatch:
                 self.coordinator.cancel(dispatch)
             except (OSError, RuntimeError, ValueError, DatabaseError):
                 pass
+
+    def owns_parked_owner(self,owner):
+        with self._lock:
+            return any(value is owner for value in self._parked.values())
+
+    def recover(self, group=None):
+        """Confirm exact retained owners only; never reissue an optical command."""
+        with self._lock:
+            if group is not None and group != self._group:
+                raise PermissionError("optical group scope changed")
+            if self._active:
+                return False
+            parked=tuple(self._parked.items())
+        for index,owner in parked:
+            device=self._rows[index]["device_id"]
+            if self.coordinator.recover_parked_owner(owner, self.scheduler, int(device)):
+                with self._lock:
+                    if self._parked.get(index) is owner:
+                        self._parked.pop(index)
+                        self._rows[index].update(state="failed",reason="native_exit_confirmed_after_prior_failure")
+        with self._lock:
+            if self._status=="drain_unconfirmed" and not self._parked and all(row["state"]!="drain_unconfirmed" for row in self._rows):
+                self._status="partial"
+            return self._status!="drain_unconfirmed"
 
     @staticmethod
     def _ids(row):
@@ -334,6 +359,8 @@ class ProductOpticalBatch:
                     # device key and Raw budget for the unconfirmed owner.
                     # Do not release on a failed Task read or timed-out SSH.
                     self.scheduler.park_device(f"{self.runtime.enrollment.site_id}:{device}",owner_token)
+                    with self._lock:
+                        self._parked[index]=owner_token
                 elif task["outcome"] in ("OBSERVED","RAW_ONLY"):
                     state = "readback_unconfirmed"
                 elif self._stop.is_set():

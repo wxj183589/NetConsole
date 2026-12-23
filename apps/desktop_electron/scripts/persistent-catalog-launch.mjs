@@ -733,6 +733,24 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         try { return await collectApprovedFitApOptical(`http://127.0.0.1:${announced}`, token, scope, requestId, fetch, operation) }
         catch { return 'unconfirmed' }
       },
+      ...(['fit-ap','switch-lldp'].includes(operation) ? {recover:async()=>{
+        if(!requested||shutdown.requested()||childExited||protocolFailure)return false
+        const optical=operation==='fit-ap'
+        const targetKey=optical?'fit_ap_id':'device_id'
+        const path=optical?'fit-ap-optical/recover':'switch-lldp/collect/recover'
+        const requestHeader=optical?'X-NetConsole-Optical-Request':'X-NetConsole-Switch-Request'
+        const query=new URLSearchParams({site_id:siteId,requested_launch_id:launchId,[targetKey]:deviceId,address_id:addressId})
+        try {
+          const response=await fetch(`http://127.0.0.1:${announced}/api/v2/integer/catalog/${path}?`+query,{
+            method:'POST',redirect:'error',signal:AbortSignal.timeout(10000),
+            headers:{'X-NetConsole-Session':token,[requestHeader]:requestId},
+          })
+          if(!response.ok||response.headers.get('cache-control')!=='no-store')return false
+          const result=await readBoundBody(response)
+          return result?.site_id===siteId&&result?.launch_id===launchId&&result?.[targetKey]===deviceId
+            &&result?.address_id===addressId&&result?.status==='drained'
+        }catch{return false}
+      }} : {}),
       cancel: async () => {
         if (cancelled || requested) return 'unconfirmed'
         cancelled = true
