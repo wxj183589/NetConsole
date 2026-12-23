@@ -2,8 +2,9 @@
 import { mount,flushPromises } from '@vue/test-utils'
 import { beforeEach,expect,it,vi } from 'vitest'
 import DeviceBatchImportDialog from './DeviceBatchImportDialog.vue'
-const m=vi.hoisted(()=>({preview:vi.fn(),create:vi.fn(),ready:vi.fn(),confirm:vi.fn(),scope:{siteId:'8',launchId:'a'.repeat(32)}}))
-vi.mock('../../api/v2DeviceInventory',()=>({previewDeviceBatchImport:m.preview,createDeviceBatchImport:m.create}))
+import { ApiRequestError } from '../../api/client'
+const m=vi.hoisted(()=>({preview:vi.fn(),create:vi.fn(),workbook:vi.fn(),ready:vi.fn(),confirm:vi.fn(),scope:{siteId:'8',launchId:'a'.repeat(32)}}))
+vi.mock('../../api/v2DeviceInventory',()=>({previewDeviceBatchImport:m.preview,createDeviceBatchImport:m.create,readDeviceImportWorkbook:m.workbook}))
 vi.mock('../../api/v2IntegerCatalog',()=>({getIntegerRuntimeReady:m.ready}))
 vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({integerPersistentReadOnly:m.scope})}))
 vi.mock('../../components/feedback/useConfirm',()=>({useConfirm:()=>({confirm:m.confirm})}))
@@ -17,6 +18,7 @@ const text='名称\t类型\t主地址\t备用地址\nSwitch A\tswitch\t192.0.2.1
 beforeEach(()=>{
   vi.resetAllMocks()
   m.preview.mockResolvedValue(validPreview)
+  m.workbook.mockResolvedValue({ ...binding, text })
   m.create.mockResolvedValue({...binding,rows:[{...row,device_id:99}]})
   m.ready.mockResolvedValue(ready)
   m.confirm.mockResolvedValue(true)
@@ -33,6 +35,51 @@ async function open(){
   await w.get('[data-testid="batch-import-text"]').setValue(text)
   return w
 }
+function chooseFile(target:{element:HTMLInputElement}|HTMLInputElement,file:File){
+  const input='element' in target?target.element:target
+  Object.defineProperty(input,'files',{configurable:true,value:{item:(index:number)=>index===0?file:null}})
+  return input.dispatchEvent(new Event('change'))
+}
+it('clears picker on cancel and accepts the same xlsx again before native enrollment',async()=>{
+  const w=await open()
+  const input=w.get<HTMLInputElement>('[data-testid="batch-import-file"]')
+  await chooseFile(input,new File([], 'devices.xlsx'))
+  await flushPromises()
+  expect(m.workbook).toHaveBeenCalledTimes(1)
+  expect(input.element.value).toBe('')
+  expect(w.text()).toContain('已读取 devices.xlsx')
+  m.workbook.mockRejectedValueOnce(new ApiRequestError('sheet rejected',400,'INVALID_WORKBOOK'))
+  await chooseFile(input,new File([], 'devices.xlsx'))
+  await flushPromises()
+  expect(m.workbook).toHaveBeenCalledTimes(2)
+  expect(input.element.value).toBe('')
+  expect(w.text()).toContain('sheet rejected')
+  m.workbook.mockResolvedValueOnce({ ...binding, text })
+  await chooseFile(input,new File([], 'devices.xlsx'))
+  await flushPromises()
+  expect(m.workbook).toHaveBeenCalledTimes(3)
+  expect(input.element.value).toBe('')
+  expect(w.text()).toContain('已读取 devices.xlsx')
+  await w.get('[data-testid="batch-import-preview"]').trigger('click');await flushPromises()
+  await w.get('[data-testid="batch-import-confirm"]').trigger('click');await flushPromises()
+  expect(m.create).toHaveBeenCalledExactlyOnceWith('8',m.scope.launchId,text,{org_id:'1',name:'Line',kind:'line',parent_org_id:null},'1'.repeat(64))
+  w.unmount()
+})
+
+it('does not upload a cancelled picker or a locally rejected file',async()=>{
+  const w=await open()
+  const input=w.get<HTMLInputElement>('[data-testid="batch-import-file"]')
+  Object.defineProperty(input.element,'files',{configurable:true,value:{item:()=>null}})
+  await input.trigger('change');await flushPromises()
+  expect(m.workbook).not.toHaveBeenCalled()
+  await chooseFile(input.element,new File([], 'devices.csv'))
+  await flushPromises()
+  expect(m.workbook).not.toHaveBeenCalled()
+  expect(input.element.value).toBe('')
+  expect(w.text()).toContain('请选择 .xlsx')
+  w.unmount()
+})
+
 it('requires valid preview and explicit confirmation before native enrollment',async()=>{
   m.preview.mockResolvedValueOnce({...binding,rows:[],errors:[{line:2,message:'重复'}],preview_digest:null})
   const w=await open()

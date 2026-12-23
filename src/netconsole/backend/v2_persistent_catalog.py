@@ -15,6 +15,7 @@ from time import monotonic, time_ns
 from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 
 from netconsole.application.rail_transit.v2_integer_syslog_desktop import IntegerSyslogDesktopRuntime
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (PublishedQuickPingCompletion, read_enrolled_quick_ping_completion)
@@ -1920,6 +1921,37 @@ def open_v2_persistent_catalog(
             except ValueError as exc:
                 raise HTTPException(400,str(exc),headers=_NO_STORE) from None
             return {**binding,**receipt}
+
+        @app.post("/api/v2/integer/catalog/devices/batch-create/workbook")
+        async def read_device_import_workbook(request: Request, response: Response, site_id: str,
+                                              requested_launch_id: str, filename: str):
+            from netconsole.services.v2_device_import_workbook import MAX_WORKBOOK_BYTES, device_workbook_to_table
+
+            writer = write_scope(site_id, response, metadata=True)
+            if writer is not runtime_metadata:
+                raise HTTPException(403, "ordinary native device import unavailable", headers=_NO_STORE)
+            if requested_launch_id != launch_id or sorted(key for key, _ in request.query_params.multi_items()) != ["filename", "requested_launch_id", "site_id"]:
+                raise HTTPException(409, "device import scope changed", headers=_NO_STORE)
+            if request.headers.get("content-type") != "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+                raise HTTPException(415, "请选择 .xlsx 工作簿", headers=_NO_STORE)
+            if request.headers.get("content-encoding", "identity").lower() != "identity":
+                raise HTTPException(415, "不支持压缩的上传请求", headers=_NO_STORE)
+            raw_length = request.headers.get("content-length")
+            if raw_length is not None:
+                if not raw_length.isascii() or not raw_length.isdecimal():
+                    raise HTTPException(400, "请求长度无效", headers=_NO_STORE)
+                if int(raw_length) > MAX_WORKBOOK_BYTES:
+                    raise HTTPException(413, "工作簿超过 1 MiB", headers=_NO_STORE)
+            content = bytearray()
+            async for chunk in request.stream():
+                if len(content) + len(chunk) > MAX_WORKBOOK_BYTES:
+                    raise HTTPException(413, "工作簿超过 1 MiB", headers=_NO_STORE)
+                content.extend(chunk)
+            try:
+                table = await run_in_threadpool(device_workbook_to_table, filename, bytes(content))
+            except ValueError as exc:
+                raise HTTPException(400, str(exc), headers=_NO_STORE) from None
+            return {**binding, "text": table}
 
         @app.post("/api/v2/integer/catalog/devices/batch-create/preview")
         @app.post("/api/v2/integer/catalog/devices/batch-create")
