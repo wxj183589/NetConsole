@@ -859,6 +859,16 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
       return msg.status === 'accepted' ? Object.freeze({status:'accepted',batchId:requestId}) : msg.status
     })
   }
+  async function startAcResourceBatch(targets) {
+    if (!runtimeCollectionOperations.includes('ac-fit-ap-resources') || !localSshConfiguration || !Array.isArray(targets)
+      || !targets.length || targets.length > 1000) return 'failed'
+    const requestId = randomBytes(16).toString('hex')
+    const line = JSON.stringify({ command:'start-ac-resource-batch', request_id:requestId, site_id:siteId, launch_id:launchId, targets }) + '\n'
+    if (line.length > 256 * 1024) return 'failed'
+    return runtimePrivateAction(line,'ac-resource-batch-start',requestId,15000,msg => {
+      return msg.status === 'accepted' ? Object.freeze({status:'accepted',batchId:requestId}) : msg.status
+    })
+  }
   async function prepareRuntimeSftpDirectory(handle,directory,name) {
     if(!runtimeTerminalEnabled||!canonicalSite(handle)||typeof directory!=='string'||typeof name!=='string') return 'failed'
     const requestId=randomBytes(16).toString('hex')
@@ -1361,6 +1371,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               collectAcMesh: acMeshActions.collect } : {}),
             ...(runtimeCollectionOperations.length ? { runtimeCollectionOperations, prepareRuntimeCollection } : {}),
             ...(localSshConfiguration && runtimeCollectionOperations.includes('fit-ap') ? { startOpticalBatch } : {}),
+            ...(localSshConfiguration && runtimeCollectionOperations.includes('ac-fit-ap-resources') ? { startAcResourceBatch } : {}),
             ...(localSshConfiguration && runtimeCollectionOperations.includes('config-snapshot') ? { startConfigBatch } : {}),
             ...(localSshConfiguration ? {
               localSshStatus: (deviceId,addressId) => localSshAction('local-ssh-status',deviceId,addressId),

@@ -135,6 +135,98 @@ def qualify_runtime_ac_resource(site):
 class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
     operations=frozenset({"AC_FIT_AP_RESOURCES"})
 
+    batch = None
+
+    def attach_batch(self, scheduler, lease_active):
+        from netconsole.backend.v2_product_ac_resource_batch import ProductAcResourceBatch
+        if self.batch is not None:
+            raise RuntimeError("AC resource batch already attached")
+        self.batch = ProductAcResourceBatch(self, scheduler, lease_active)
+
+    def start_batch(self, request_id, targets):
+        with self._lock:
+            if self.batch is None or self._stopping:
+                raise PermissionError("AC resource batch unavailable or stopping")
+            self.batch.start(request_id, targets)
+
+    def prepare(self, device_id, address_id, request_id):
+        with self._lock:
+            if self.batch is not None and self.batch.busy:
+                raise RuntimeError("AC resource batch owns finite dispatch")
+            return super().prepare(device_id, address_id, request_id)
+
+    def prepare_batch_target(self, device_id, address_id, request_id, expected_role, expected_address):
+        from netconsole.backend.v2_product_runtime_mesh import _MAX_RETAINED, _Prepared
+        from netconsole.storage.v2_catalog_operator_receipt import _hex
+        require_id(device_id); require_id(address_id)
+        with self._lock:
+            if self.batch is None or not self.batch.busy or self._stopping or not _hex(request_id, 32) or request_id in self._seen_requests:
+                raise PermissionError("AC resource batch not active or duplicate dispatch")
+            for item in self._prepared.values():
+                if item.device_id == device_id and item.owner.unattended_state in {"BUSY", "NOT_STARTED", "DRAIN_UNCONFIRMED"}:
+                    raise RuntimeError("same AC already owns a native task")
+            if len(self._prepared) >= _MAX_RETAINED:
+                stale_id = next((key for key, item in self._prepared.items()
+                    if item.owner.unattended_state not in {"BUSY", "NOT_STARTED", "DRAIN_UNCONFIRMED"}), None)
+                if stale_id is None:
+                    raise RuntimeError("AC resource owner retention full")
+                del self._prepared[stale_id]
+            self._seen_requests.add(request_id)
+            owner = self._make_owner(device_id, address_id)
+            capture = owner._runtime_binding.slot.capture
+            if (capture.role, capture.approved_address) != (expected_role, expected_address):
+                owner.request_shutdown()
+                raise PermissionError("AC management address changed before native admission")
+            self._prepared[request_id] = _Prepared(request_id, owner, device_id, address_id)
+            return owner.pending.scope
+
+    def batch_owner_token(self, dispatch, device_id=None, address_id=None):
+        with self._lock:
+            return self._get(dispatch, device_id, address_id).owner
+
+    def batch_task_snapshot(self, dispatch):
+        with self._lock:
+            return self._get(dispatch).owner.task_snapshot()
+
+    def read_batch_evidence(self, dispatch):
+        with self._lock:
+            owner = self._get(dispatch).owner
+        return owner.read_collection_evidence(owner.last_task_id)
+
+    def recover_parked_owner(self, owner, scheduler, device_id):
+        with self._lock:
+            if not any(item.owner is owner and item.device_id == device_id for item in self._prepared.values()):
+                return False
+        try:
+            key = f"{self._admission.enrollment.site_id}:{device_id}"
+            if not scheduler.owns_parked_device(key, owner) or not owner.shutdown_drained:
+                return False
+            snapshot = owner.task_snapshot()
+            if snapshot["status"] != "READ" or len(snapshot["tasks"]) != 1:
+                return False
+            return scheduler.release_parked_device(key, owner)
+        except (OSError, RuntimeError, ValueError, DatabaseError):
+            return False
+
+    def recover_target(self, dispatch, device_id, address_id, scheduler):
+        with self._lock:
+            owner = self._get(dispatch, device_id, address_id).owner
+        if self.batch is not None and self.batch.owns_parked_owner(owner):
+            return False
+        return self.recover_parked_owner(owner, scheduler, device_id)
+
+    def request_shutdown(self):
+        if self.batch is not None:
+            self.batch.stop()
+            self.batch.recover()
+        super().request_shutdown()
+
+    @property
+    def shutdown_drained(self):
+        if self._stopping and self.batch is not None and not self.batch.busy:
+            self.batch.recover()
+        return (self.batch is None or not self.batch.busy) and super().shutdown_drained
+
     def _make_owner(self,device_id,address_id):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
         runtime=self._admission

@@ -51,6 +51,7 @@ from netconsole.backend.v2_product_ac_mesh_approval import PendingAcMeshCredenti
 from netconsole.backend.v2_product_runtime_mesh import runtime_finite_private_command as _runtime_finite_command
 from netconsole.backend.v2_product_config_batch import runtime_config_batch_private_command
 from netconsole.backend.v2_product_optical_batch import optical_batch_private_command
+from netconsole.backend.v2_product_ac_resource_batch import ac_resource_batch_private_command
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore, local_ssh_private_command
 from netconsole.backend.v2_product_runtime_terminal import runtime_terminal_private_command
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
@@ -95,7 +96,7 @@ def _read_control(stream):
     line = stream.readline(_MAX_LINE + 1)
     # Only explicitly bounded native group commands may exceed the
     # legacy control-line cap; other commands retain the original limit.
-    limit = 256 * 1024 if line.startswith(('{"command":"start-fit-ap-batch",','{"command":"start-config-batch",')) else _MAX_LINE
+    limit = 256 * 1024 if line.startswith(('{"command":"start-fit-ap-batch",','{"command":"start-ac-resource-batch",','{"command":"start-config-batch",')) else _MAX_LINE
     if len(line) > _MAX_LINE and limit > _MAX_LINE and not line.endswith("\n"):
         line += stream.readline(limit + 1 - len(line))
     if not line or len(line) > limit or not line.endswith("\n"):
@@ -1672,6 +1673,8 @@ def serve_from_parent(
                                 output=output,
                             ))
                             or optical_batch_private_command(command,coordinator=runtime_finite_owners.get("FIT_AP_OPTICAL"),
+                                site_id=site_id, launch_id=request["launch_id"], running=lambda: server.started and not server.should_exit,output=output)
+                            or ac_resource_batch_private_command(command,coordinator=runtime_finite_owners.get("AC_FIT_AP_RESOURCES"),
                                 site_id=site_id, launch_id=request["launch_id"], running=lambda: server.started and not server.should_exit,output=output)
                             or runtime_config_batch_private_command(command,owner=runtime_finite_owners.get("CONFIG_SNAPSHOT"),
                                 site_id=site_id,launch_id=request["launch_id"],running=lambda: server.started and not server.should_exit,output=output)

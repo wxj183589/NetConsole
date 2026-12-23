@@ -31,6 +31,10 @@ export function createElectronAdapter(bridge: NetConsoleDesktopBridge): Platform
       if (!bridge.startV2OpticalBatch) throw new Error('当前 Electron 不支持正式 AP 批量采集')
       return bridge.startV2OpticalBatch(targets)
     },
+    startV2AcResourceBatch: async targets => {
+      if (!bridge.startV2AcResourceBatch) throw new Error('当前 Electron 不支持正式 AC/FIT-AP 批量采集')
+      return bridge.startV2AcResourceBatch(targets)
+    },
     requestV2NativeCollection: async request => {
       if (!bridge.requestV2NativeCollection) throw new Error('V2 原生采集入口未加载，请完全退出 NetConsole 后重启')
       return bridge.requestV2NativeCollection(request)
@@ -131,6 +135,7 @@ export function validateRuntimeConfig(value: DesktopRuntimeConfig): DesktopRunti
     const runtimeOperations = value.v2RuntimeCollectionOperations
     if (value.v2ConfigBatch !== undefined && (value.v2ConfigBatch !== true || !value.v2LocalSshConfiguration || !runtimeOperations?.includes('config-snapshot'))) throw new Error('无效的 V2 配置批量能力')
     if (value.v2OpticalBatch !== undefined && (value.v2OpticalBatch !== true || !value.v2LocalSshConfiguration || !runtimeOperations?.includes('fit-ap'))) throw new Error('无效的 V2 AP 批量能力')
+    if (value.v2AcResourceBatch !== undefined && (value.v2AcResourceBatch !== true || !value.v2LocalSshConfiguration || !runtimeOperations?.includes('ac-fit-ap-resources'))) throw new Error('无效的 V2 AC/FIT-AP 批量能力')
     if (runtimeOperations !== undefined && (!Array.isArray(runtimeOperations) || new Set(runtimeOperations).size !== runtimeOperations.length
       || runtimeOperations.some(operation => !['fit-ap','switch-lldp','switch-port-inventory','ac-fit-ap-resources','mr-mesh-link','ac-mesh-link','config-snapshot'].includes(operation)))) {
       throw new Error('Electron 返回了无效的 V2 普通采集能力')
@@ -142,9 +147,9 @@ export function validateRuntimeConfig(value: DesktopRuntimeConfig): DesktopRunti
     }
     return { apiBaseUrl: url.origin, apiToken: value.apiToken, integerPersistentReadOnly: {
       siteId: persistent.siteId, launchId: persistent.launchId,
-    }, ...(value.v2ConfigBatch ? {v2ConfigBatch:true as const} : {}), ...(value.v2OpticalBatch ? {v2OpticalBatch:true as const} : {}), ...(value.v2LocalSshConfiguration ? { v2LocalSshConfiguration: true as const } : {}), ...(nativeScopes ? { v2NativeCollectionScopes: nativeScopes } : {}), ...(runtimeOperations ? { v2RuntimeCollectionOperations: runtimeOperations } : {}), ...(value.v2RuntimeTerminal ? { v2RuntimeTerminal: true } : {}) }
+    }, ...(value.v2ConfigBatch ? {v2ConfigBatch:true as const} : {}), ...(value.v2OpticalBatch ? {v2OpticalBatch:true as const} : {}), ...(value.v2AcResourceBatch ? {v2AcResourceBatch:true as const} : {}), ...(value.v2LocalSshConfiguration ? { v2LocalSshConfiguration: true as const } : {}), ...(nativeScopes ? { v2NativeCollectionScopes: nativeScopes } : {}), ...(runtimeOperations ? { v2RuntimeCollectionOperations: runtimeOperations } : {}), ...(value.v2RuntimeTerminal ? { v2RuntimeTerminal: true } : {}) }
   }
-  if (value.v2ConfigBatch !== undefined || value.v2OpticalBatch !== undefined || value.v2RuntimeTerminal !== undefined || value.v2LocalSshConfiguration !== undefined || value.v2NativeCollectionScopes !== undefined || value.v2RuntimeCollectionOperations !== undefined) throw new Error('Electron 返回了无效的 V2 原生采集范围')
+  if (value.v2ConfigBatch !== undefined || value.v2OpticalBatch !== undefined || value.v2AcResourceBatch !== undefined || value.v2RuntimeTerminal !== undefined || value.v2LocalSshConfiguration !== undefined || value.v2NativeCollectionScopes !== undefined || value.v2RuntimeCollectionOperations !== undefined) throw new Error('Electron 返回了无效的 V2 原生采集范围')
   const scope = value.integerTest
   if (scope !== undefined) {
     if (

@@ -1026,6 +1026,8 @@ input.on('line',line=>{
     assert.equal(batch.status,'accepted');assert.match(batch.batchId,/^[0-9a-f]{32}$/)
     const configBatch=await owned.startConfigBatch([{device_id:'9',address_id:'6',role:'PRIMARY',address:'192.0.2.1'},{device_id:'9',address_id:'7',role:'BACKUP',address:'192.0.2.2'}])
     assert.equal(configBatch.status,'accepted');assert.match(configBatch.batchId,/^[0-9a-f]{32}$/)
+    const acResourceBatch=await owned.startAcResourceBatch([{ac_id:'3',address_id:'6',role:'PRIMARY',address:'192.0.2.1'}])
+    assert.equal(acResourceBatch.status,'accepted');assert.match(acResourceBatch.batchId,/^[0-9a-f]{32}$/)
 
     assert.equal(await owned.prepareRuntimeCollection('fit-ap','999','6'),'failed')
     const optical=await owned.prepareRuntimeCollection('fit-ap','9','6')

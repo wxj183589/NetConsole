@@ -6,6 +6,7 @@ import {
   type V2NativeCollectionResult,
   type V2NativeTerminalRequest, type V2NativeTerminalResult,
   type V2OpticalBatchTarget,
+  type V2AcResourceBatchTarget,
   type V2ConfigBatchTarget,
   type V2OpticalBatchResult,
   type WorkspaceWindowSnapshot,
@@ -43,6 +44,7 @@ const channel = 'netconsole:v2-catalog:runtime'
 const nativeCollectionChannel = 'netconsole:v2-catalog:native-collection'
 const configBatchChannel = 'netconsole:v2-catalog:config-batch'
 const opticalBatchChannel = 'netconsole:v2-catalog:optical-batch'
+const acResourceBatchChannel = 'netconsole:v2-catalog:ac-resource-batch'
 const recoverNativeCollectionChannel = 'netconsole:v2-catalog:recover-collection'
 const localSshChannel = 'netconsole:v2-catalog:configure-ssh'
 const nativeTerminalChannel = 'netconsole:v2-catalog:native-terminal'
@@ -58,6 +60,7 @@ type ProductOwnedPersistentCatalog = OwnedPersistentCatalog & {
   readonly switchPortInventoryCredentialScope?: NonNullable<OwnedPersistentCatalog['switchCredentialScope']>
   readonly provideSwitchPortInventoryCredential?: NonNullable<OwnedPersistentCatalog['provideSwitchCredential']>
   readonly collectSwitchPortInventory?: NonNullable<OwnedPersistentCatalog['collectSwitchLldp']>
+  readonly startAcResourceBatch?: (targets: readonly V2AcResourceBatchTarget[]) => Promise<{status:'accepted';batchId:string} | 'failed' | 'cancelled' | 'unconfirmed'>
 }
 
 function validateNativeCollectionRequest(value: unknown): ProductNativeCollectionRequest {
@@ -236,7 +239,8 @@ async function presentPersistentCatalog(
   const nativeCollectionScope = createPersistentNativeCollectionScope()
   let configBatchFenced = false
   let opticalBatchFenced = false
-  const fileActionBusy = () => Boolean(fileActionPending) || nativeCollectionScope.busyForFile() || opticalBatchFenced || configBatchFenced
+  let acResourceBatchFenced = false
+  const fileActionBusy = () => Boolean(fileActionPending) || nativeCollectionScope.busyForFile() || opticalBatchFenced || acResourceBatchFenced || configBatchFenced
   const menu: Electron.MenuItemConstructorOptions[] = []
   const isCurrent = () => !window.isDestroyed() && !isStopping() && nextSite === undefined
   const fileMenu: Electron.MenuItemConstructorOptions[] = []
@@ -861,6 +865,7 @@ async function presentPersistentCatalog(
         ...(owned.localSshStatus && owned.saveLocalSsh && owned.resetLocalSsh ? { v2LocalSshConfiguration: true } : {}),
         ...(owned.startConfigBatch ? { v2ConfigBatch: true as const } : {}),
         ...(owned.startOpticalBatch ? { v2OpticalBatch: true as const } : {}),
+        ...(owned.startAcResourceBatch ? { v2AcResourceBatch: true as const } : {}),
         ...(owned.runtimeCollectionOperations?.length ? { v2RuntimeCollectionOperations: owned.runtimeCollectionOperations } : {}),
         ...(owned.runtimeTerminalEnabled ? { v2RuntimeTerminal: true } : {}),
         v2NativeCollectionScopes: [
@@ -994,6 +999,22 @@ async function presentPersistentCatalog(
       await new Promise(resolve => setTimeout(resolve,1000))
     }
   }
+  async function monitorAcResourceBatchFence(batchId:string) {
+    const query=new URLSearchParams({site_id:owned.siteId,requested_launch_id:owned.launchId,summary:'1'})
+    while (isCurrent() && acResourceBatchFenced) {
+      try {
+        const response=await fetch(owned.baseUrl+'/api/v2/integer/catalog/ac-fit-ap-resources/batch/status?'+query,{
+          headers:{'X-NetConsole-Session':owned.token},redirect:'error',signal:AbortSignal.timeout(3000),
+        })
+        if (!response.ok || response.headers.get('cache-control')!=='no-store') return
+        const value=await response.json()
+        if (value?.site_id!==owned.siteId || value?.launch_id!==owned.launchId || value?.batch_id!==batchId) return
+        if (['completed','cancelled','partial','failed'].includes(value.status)) { acResourceBatchFenced=false; return }
+        if (!['running','preflight','drain_unconfirmed'].includes(value.status)) return
+      } catch { return }
+      await new Promise(resolve => setTimeout(resolve,1000))
+    }
+  }
   async function monitorConfigBatchFence(batchId:string) {
     // A private accepted group outlives its start IPC. Keep file/copy/site
     // actions fenced until the exact native group reports terminal drain.
@@ -1052,6 +1073,39 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
         opticalBatchFenced=true
         void monitorOpticalBatchFence(result.batchId)
       } else if (result==='unconfirmed') opticalBatchFenced=true
+      return typeof result === 'string' ? {status:result} : result
+    })()
+    fileActionPending = pending
+    try { return await pending }
+    finally { if (fileActionPending === pending) fileActionPending = undefined }
+  })
+  ipcMain.handle(acResourceBatchChannel, async (event,value:unknown): Promise<V2OpticalBatchResult> => {
+    requireShell(event)
+    if (surface !== 'product' || owned.copyReadonly || !owned.startAcResourceBatch || fileActionPending || acResourceBatchFenced
+      || !Array.isArray(value) || value.length < 1 || value.length > 1000) return {status:'failed'}
+    const validId = (id:unknown): id is string => typeof id === 'string' && /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
+    const targets: V2AcResourceBatchTarget[] = []
+    const devices = new Set<string>()
+    for (const candidate of value) {
+      if (!candidate || typeof candidate !== 'object' || Object.keys(candidate).sort().join(',') !== 'ac_id,address,address_id,role'
+        || !validId(candidate.ac_id) || !validId(candidate.address_id) || devices.has(candidate.ac_id) || !['PRIMARY','BACKUP'].includes(candidate.role)
+        || typeof candidate.address !== 'string' || candidate.address.length > 45 || !/^[0-9a-fA-F:.]+$/.test(candidate.address)) return {status:'failed'}
+      devices.add(candidate.ac_id)
+      targets.push({ac_id:candidate.ac_id,address_id:candidate.address_id,role:candidate.role,address:candidate.address})
+    }
+    const pending = (async (): Promise<V2OpticalBatchResult> => {
+      const choice = await dialog.showMessageBox(window,{
+        type:'question', title:'AC/FIT-AP 批量资源采集', message:`当前局点已选 ${targets.length} 个 AC 管理地址`,
+        detail:`仅使用这些地址各自已保存的本机加密 SSH 凭据；如任何地址、关系或凭据缺失，全部暂停在预检，不自动替换。\n${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管理' : '备用'}`).join('\n')}${targets.length>20 ? `\n另有 ${targets.length-20} 个已选择地址，详见页面完整范围。` : ''}`,
+        buttons:['使用所选地址保存的凭据并采集','取消'], defaultId:1,cancelId:1,
+      })
+      if (!isCurrent()) return {status:'unconfirmed'}
+      if (choice.response !== 0) return {status:'cancelled'}
+      const result = await owned.startAcResourceBatch!(targets)
+      if (typeof result !== 'string') {
+        acResourceBatchFenced=true
+        void monitorAcResourceBatchFence(result.batchId)
+      } else if (result==='unconfirmed') acResourceBatchFenced=true
       return typeof result === 'string' ? {status:result} : result
     })()
     fileActionPending = pending
