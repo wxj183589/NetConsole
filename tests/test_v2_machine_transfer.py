@@ -3064,6 +3064,52 @@ def test_machine_transfer_rejects_stale_resource_revision_without_static_or_ledg
     assert not (site.directory / "raw" / "machine-transfer" / "import-pending.json").exists()
 
 
+def test_machine_transfer_stale_package_leaves_no_residue_then_valid_revision_resumes(isolated):
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 501)
+    source = site.register_source("peer")
+    generation = site.enroll_source_generation(source)
+    initial = _resource(10, "initial", "switch", "192.0.2.10")
+    first_package = isolated / "initial.zip"
+    export_machine_return(
+        first_package, site_id=501, source_id=source, generation_id=generation,
+        base_revision=0, revision=1, resources=[initial], facts=[], raw={},
+    )
+    first = import_machine_return(site, first_package, source_id=source, generation_id=generation)
+    mapped = dict(first.device_bindings)[10]
+    ledger_path = site.directory / "raw" / "machine-transfer" / "import-ledger.json"
+    before_ledger = ledger_path.read_bytes()
+
+    stale_package = isolated / "stale-base.zip"
+    export_machine_return(
+        stale_package, site_id=501, source_id=source, generation_id=generation,
+        base_revision=2, revision=3, resources=[{**initial, "expected_revision": 2}], facts=[], raw={},
+    )
+    with pytest.raises(ValueError, match="stale|missing base"):
+        import_machine_return(site, stale_package, source_id=source, generation_id=generation)
+    assert ledger_path.read_bytes() == before_ledger
+    assert not (site.directory / "raw" / "machine-transfer" / "import-pending.json").exists()
+    assert not list((site.directory / "raw" / "machine-transfer").glob("*.raw"))
+    assert site.resolve_source_device(SourceDeviceKey(source, generation, 10)) == mapped
+
+    valid = {**initial, "expected_revision": 1, "backup_address": "192.0.2.11"}
+    valid_package = isolated / "valid-next.zip"
+    export_machine_return(
+        valid_package, site_id=501, source_id=source, generation_id=generation,
+        base_revision=1, revision=2, resources=[valid], facts=[], raw={},
+    )
+    resumed = import_machine_return(site, valid_package, source_id=source, generation_id=generation)
+    assert resumed.imported and dict(resumed.device_bindings) == {10: mapped}
+    duplicate = import_machine_return(site, valid_package, source_id=source, generation_id=generation)
+    assert not duplicate.imported and duplicate.device_bindings == resumed.device_bindings
+    with closing(site._open("static")) as db:
+        assert db.execute(
+            "SELECT role,address FROM management_addresses WHERE device_id=? ORDER BY address_id", (mapped,),
+        ).fetchall() == [("PRIMARY", "192.0.2.10"), ("BACKUP", "192.0.2.11")]
+
+
 def test_retired_ac_keeps_machine_return_evidence_but_hides_dynamic_current(isolated):
     from threading import Event
     from types import SimpleNamespace
