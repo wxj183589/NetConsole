@@ -35,6 +35,7 @@ test('builds the isolated V2 product bundle with its startup identity', async ()
 
 test('emits official isolated V2 portable and NSIS target contracts', async () => {
   const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.match(packageJson.scripts['dev:v2-product'], /build:main.*build:renderer:v2-product.*electron \. --v2-product/u)
   assert.match(packageJson.scripts['package:v2-product:dual'], /package-v2-product\.mjs --target both/u)
   assert.match(packageJson.scripts['package:v2-product:portable'], /package-v2-product\.mjs --target portable/u)
   assert.match(packageJson.scripts['package:v2-product:nsis'], /package-v2-product\.mjs --target nsis/u)
