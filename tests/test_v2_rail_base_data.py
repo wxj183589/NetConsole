@@ -1,11 +1,14 @@
+import csv
 from contextlib import closing
 from io import StringIO
-import csv
-from fastapi.testclient import TestClient
-from netconsole.backend import v2_persistent_catalog as catalog
-from test_v2_runtime_metadata_write import admitted  # noqa:F401
 
-def test_vehicle_base_data_explicit_home_and_cold_read(admitted):
+from fastapi.testclient import TestClient
+from test_v2_runtime_metadata_write import admitted  # noqa: F401
+
+from netconsole.backend import v2_persistent_catalog as catalog
+
+
+def test_vehicle_base_data_explicit_home_and_cold_read(admitted):  # noqa: F811
     owner=admitted.owner
     with owner.metadata_writer().open(runtime=owner) as w:
         first=w.mutate(lambda s:s.register_organization("A","station",admitted.line))
@@ -20,6 +23,11 @@ def test_vehicle_base_data_explicit_home_and_cold_read(admitted):
         assert c.get(path,params=scope).status_code==401
         old=c.get(path,params=scope,headers=headers).json()
         assert old["vehicles"]==[] and old["segments"][0]["direction"]=="UP"
+        assert [(row["org_id"], row["parent_org_id"]) for row in old["stations"]] == [
+            (first, admitted.line), (last, admitted.line),
+        ]
+        segment = old["segments"][0]
+        assert (segment["from_org_id"], segment["to_org_id"]) == (first, last)
         assert c.post(path+"/vehicles",params=scope,headers=headers,json=values|{"home":home|{"name":"wrong"}}).status_code==409
         assert c.post(path+"/vehicles",params=scope|{"requested_launch_id":"b"*32},headers=headers,json=values).status_code==409
         result=c.post(path+"/vehicles",params=scope,headers=headers,json=values)
@@ -49,8 +57,16 @@ def test_vehicle_base_data_explicit_home_and_cold_read(admitted):
             if category=="vehicles":assert rows[1][1:]==["Train-A-corrected",""]
         assert c.get(path+"/export",params=scope|{"category":"history"},headers=headers).status_code==400
         assert c.get(path+"/export",params=scope|{"category":"vehicles","path":"anything"},headers=headers).status_code==409
+        station = old["stations"][0]
+        rename = f"/api/v2/integer/catalog/organizations/{station['org_id']}/rename"
+        payload = {"name": "A renamed", "expected_name": station["name"], "expected_kind": "station",
+                   "expected_parent_id": station["parent_org_id"]}
+        result = c.put(rename, params={"site_id": "8"}, headers=headers, json=payload)
+        assert result.status_code == 200, result.text
+        refreshed = c.get(path, params=scope, headers=headers).json()
+        assert refreshed["stations"][0] == station | {"name": "A renamed"}
+        assert refreshed["segments"][0] == segment | {"from_station": "A renamed"}
     restarted=admitted.admission()
-    with restarted.hold_site() as (s,_,__):
-        with closing(s._open("static")) as db:
-            assert db.execute("SELECT vehicle_id,fleet_code,home_org_id FROM vehicles ORDER BY vehicle_id").fetchall()[0]==(identity,"Train-A-corrected",None)
+    with restarted.hold_site() as (s,_,__), closing(s._open("static")) as db:
+        assert db.execute("SELECT vehicle_id,fleet_code,home_org_id FROM vehicles ORDER BY vehicle_id").fetchall()[0]==(identity,"Train-A-corrected",None)
     assert all(p.read_bytes()==raw for p,raw in other.items())
