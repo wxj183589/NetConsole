@@ -222,6 +222,10 @@ _SYSLOG_HISTORY_RANGE_DDL = (
     "CREATE INDEX syslog_facts_mapped_history_range ON syslog_facts("
     "device_id,address_id,received_ns,session_id,raw_stream_id,sequence) WHERE mapping_state='MAPPED'"
 )
+_SYSLOG_SITE_RANGE_DDL = (
+    "CREATE INDEX syslog_facts_site_history_range ON syslog_facts("
+    "received_ns,session_id,raw_stream_id,sequence)"
+)
 _SYSLOG_BY_SEGMENT_DDL = "CREATE INDEX syslog_facts_segment ON syslog_facts(session_id,raw_stream_id,segment_id,sequence)"
 _SYSLOG_ADDRESS_LOOKUP_DDL = "CREATE INDEX syslog_management_addr_lookup ON management_addresses(address)"
 _FORMAL_SYSLOG_SCHEMA = {
@@ -1459,6 +1463,7 @@ def _build_integer_site(
                     connection.execute(ddl)
                 if domain == "history":
                     connection.execute(_SYSLOG_HISTORY_RANGE_DDL)
+                    connection.execute(_SYSLOG_SITE_RANGE_DDL)
             if include_formal_mr_mesh and domain == "history":
                 connection.execute(_MR_MESH_LINK_DDL)
             if domain == "history":

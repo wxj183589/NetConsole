@@ -122,6 +122,7 @@ def trial(monkeypatch, tmp_path):
         db.execute("DROP INDEX heartbeat_history_range")
         db.execute("DROP INDEX quick_ping_history_range")
         db.execute("DROP INDEX syslog_facts_mapped_history_range")
+        db.execute("DROP INDEX syslog_facts_site_history_range")
         db.execute("DROP INDEX collection_history_raw_locator")
         db.execute("DROP TABLE quick_ping_completion_evidence")
         db.executemany("INSERT INTO collection_history_index VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
@@ -641,3 +642,74 @@ def test_quick_ping_stopped_proof_table_upgrade_does_not_backfill_old_runs(trial
     repeated = maintenance.upgrade_approved_quick_ping_proof_history(approval, trial.manifest, trial.owner)
     assert not repeated.created and trial.history.read_bytes() == after
     assert _fingerprints(trial.site, exclude_history=True) == before and _fingerprints(trial.backup) == backup
+
+
+def test_stopped_site_global_syslog_receive_index_upgrade_preserves_all_mapping_states(trial):
+    from threading import Event
+    from netconsole.repositories.v2_persistent_syslog_facts import read_site_syslog_export_keys
+    trial.approval = replace(trial.approval, kinds=("SYSLOG_SITE_RANGE",))
+    before = _fingerprints(trial.site, exclude_history=True)
+    backup = _fingerprints(trial.backup)
+    site = _ReadOnlySite(trial.site,12,Event())
+    def read_all():
+        cursor = None
+        result = []
+        while True:
+            rows, more = read_site_syslog_export_keys(site,received_from_ns=100,received_before_ns=104,after=cursor,limit=2)
+            result.extend(rows)
+            if not more:
+                return result
+            cursor=rows[-1][:4]
+    old = read_all()
+    actual_before = trial.history.read_bytes()
+    assert len(old) == 5 and trial.history.read_bytes() == actual_before
+    result = _apply(trial)
+    assert result.created == ("syslog_facts_site_history_range",)
+    assert result.schema_version_after-result.schema_version_before == 1
+    assert read_all() == old
+    with closing(sqlite3.connect(trial.history)) as db:
+        plan = str(db.execute("EXPLAIN QUERY PLAN SELECT received_ns,session_id,raw_stream_id,sequence,run_id,segment_id "
+            "FROM syslog_facts INDEXED BY syslog_facts_site_history_range WHERE received_ns>=? AND received_ns<? "
+            "ORDER BY received_ns,session_id,raw_stream_id,sequence LIMIT 65",(100,104)).fetchall())
+        assert "SEARCH" in plan and "syslog_facts_site_history_range" in plan and "TEMP B-TREE" not in plan
+    physical = trial.history.read_bytes()
+    assert _apply(trial).created == () and trial.history.read_bytes() == physical
+    assert _fingerprints(trial.site, exclude_history=True) == before and _fingerprints(trial.backup) == backup
+
+
+def test_syslog_site_receive_keyset_seeks_dense_equal_time_suffix(tmp_path):
+    from threading import Event
+    from netconsole.repositories.v2_persistent_syslog_facts import read_site_syslog_export_keys
+    folder = tmp_path/"site"
+    folder.mkdir()
+    _build_integer_site(folder,12,include_formal_syslog=True)
+    path = folder/"history.sqlite3"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executemany("INSERT INTO syslog_facts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(
+            (1,2,i,3,1,"TCP","192.0.2.1",514,100 if i<=20_000 else 101,3,
+             "a"*64,"b"*64,"test","PARSED","RFC5424",5,"test",None,None,None,None,"UNMAPPED")
+            for i in range(1,20_004)
+        ))
+        query = ("SELECT sequence FROM syslog_facts INDEXED BY syslog_facts_site_history_range "
+                 "WHERE received_ns=? AND (session_id,raw_stream_id,sequence)>(?,?,?) "
+                 "ORDER BY session_id,raw_stream_id,sequence LIMIT 5")
+        callbacks=0
+        def progress():
+            nonlocal callbacks
+            callbacks+=1
+            return 0
+        db.set_progress_handler(progress,100)
+        assert db.execute(query,(100,1,2,19998)).fetchall() == [(19999,),(20000,)]
+        db.set_progress_handler(None,0)
+        plan = str(db.execute("EXPLAIN QUERY PLAN "+query,(100,1,2,19998)).fetchall())
+        assert "SEARCH" in plan and "TEMP B-TREE" not in plan
+        assert callbacks <= 2
+    site = _ReadOnlySite(folder,12,Event())
+    before = path.read_bytes()
+    rows, more = read_site_syslog_export_keys(site,received_from_ns=100,received_before_ns=102,
+                                              after=(100,1,2,19998),limit=4)
+    assert [row[3] for row in rows] == [19999,20000,20001,20002] and more
+    tail, more = read_site_syslog_export_keys(site,received_from_ns=100,received_before_ns=102,
+                                              after=rows[-1][:4],limit=4)
+    assert [row[3] for row in tail] == [20003] and not more
+    assert path.read_bytes() == before

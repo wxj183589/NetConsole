@@ -6,7 +6,7 @@ import sqlite3
 import re
 
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.repositories.v2_integer_foundation import _verify_formal_syslog_schema
+from netconsole.repositories.v2_integer_foundation import _verify_formal_syslog_schema, _SYSLOG_SITE_RANGE_DDL
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 
 _MAX_BATCH = 64
@@ -268,21 +268,36 @@ def read_site_syslog_export_keys(site, *, received_from_ns, received_before_ns, 
             work += 1
             return int(work > 4000 or not site.active())
         db.set_progress_handler(progress, 1000)
-        source = " FROM syslog_facts WHERE received_ns>=? AND received_ns<?"
-        args = (received_from_ns, received_before_ns)
+        index = db.execute("SELECT type,tbl_name,sql FROM sqlite_schema WHERE name='syslog_facts_site_history_range'").fetchone()
+        if index is not None and (index[:2] != ("index","syslog_facts")
+                or " ".join((index[2] or "").split()) != " ".join(_SYSLOG_SITE_RANGE_DDL.split())):
+            raise ValueError("site Syslog History receive-time index differs from canonical V2 contract")
+        source = (" FROM syslog_facts INDEXED BY syslog_facts_site_history_range" if index is not None
+                  else " FROM syslog_facts")
+        columns = "SELECT received_ns,session_id,raw_stream_id,sequence,run_id,segment_id"
+        rows = []
         if after is not None:
             if (type(after) is not tuple or len(after) != 4 or type(after[0]) is not int
                     or not received_from_ns <= after[0] < received_before_ns):
                 raise ValueError("invalid site Syslog export cursor")
             for value in after[1:]:
                 require_id(value)
-            if db.execute("SELECT 1" + source + " AND (received_ns,session_id,raw_stream_id,sequence)=(?,?,?,?) LIMIT 2",
-                          (*args,*after)).fetchall() != [(1,)]:
+            if db.execute("SELECT 1" + source + " WHERE (received_ns,session_id,raw_stream_id,sequence)=(?,?,?,?) LIMIT 2",
+                          after).fetchall() != [(1,)]:
                 raise PermissionError("site Syslog export cursor is not committed")
-            source += " AND (received_ns,session_id,raw_stream_id,sequence)>(?,?,?,?)"
-            args = (after[0], received_before_ns, *after)
-        rows = tuple(db.execute("SELECT received_ns,session_id,raw_stream_id,sequence,run_id,segment_id" + source
-                                + " ORDER BY received_ns,session_id,raw_stream_id,sequence LIMIT ?", (*args,limit+1)))
+            # Seek the equal-nanosecond suffix directly on the composite
+            # index, then fill the page from later timestamps. This avoids
+            # rescanning long timestamp ties on every continuation.
+            rows = db.execute(columns+source+" WHERE received_ns=? AND (session_id,raw_stream_id,sequence)>(?,?,?)"
+                              " ORDER BY session_id,raw_stream_id,sequence LIMIT ?", (*after,limit+1)).fetchall()
+            start, comparison = after[0], ">"
+        else:
+            start, comparison = received_from_ns, ">="
+        remaining = limit+1-len(rows)
+        if remaining:
+            rows.extend(db.execute(columns+source+f" WHERE received_ns{comparison}? AND received_ns<?"
+                                   " ORDER BY received_ns,session_id,raw_stream_id,sequence LIMIT ?",
+                                   (start,received_before_ns,remaining)).fetchall())
         for row in rows:
             if type(row[0]) is not int or not received_from_ns <= row[0] < received_before_ns:
                 raise ValueError("site Syslog export received time differs")
@@ -290,4 +305,4 @@ def read_site_syslog_export_keys(site, *, received_from_ns, received_before_ns, 
                 require_id(value)
         if not site.active():
             raise PermissionError("site Syslog export lease ended")
-        return rows[:limit], len(rows)>limit
+        return tuple(rows[:limit]), len(rows)>limit
