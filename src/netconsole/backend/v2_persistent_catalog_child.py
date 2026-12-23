@@ -1510,9 +1510,43 @@ def serve_from_parent(
 
             def stop() -> None:
                 nonlocal copy_request_id, copy_action, config_upgrade_action, config_upgrade_request_id, config_upgrade_prepare_id, selected_copy_action, selected_copy_prepare_id
+                recovery_preview=None
                 try:
                     while True:
                         command = _read_control(control)
+                        if type(command) is dict and command.get("command") in {"preview-copy-recovery","apply-copy-recovery"}:
+                            from netconsole.backend.v2_product_verified_copy_recovery import preview_copy_recovery,recover_verified_copy
+                            mode=command["command"]
+                            event="copy-recovery-preview" if mode=="preview-copy-recovery" else "copy-recovery-apply"
+                            req=command.get("request_id")
+                            previous=recovery_preview
+                            recovery_preview=None
+                            status="failed";fields={}
+                            if _hex(req,32):
+                                try:
+                                    common={"command","request_id","site_id","launch_id"}
+                                    expected={"directory","manifest_path","destination_parent"} if mode=="preview-copy-recovery" else {"preview_id"}
+                                    if (runtime_admission is None or not server.started or server.should_exit or command.keys()!=common|expected
+                                        or command["site_id"]!=str(site_id) or command["launch_id"]!=request["launch_id"]):
+                                        raise PermissionError("verified recovery scope differs")
+                                    if mode=="preview-copy-recovery":
+                                        if not all(type(command[k]) is str and 1<=len(command[k])<=2048 and "\0" not in command[k] for k in expected):
+                                            raise ValueError("invalid recovery selected paths")
+                                        selection=preview_copy_recovery(runtime_admission,operator,command["directory"],command["manifest_path"],command["destination_parent"])
+                                        recovery_preview=(req,selection)
+                                        fields={"preview":{"site_id":str(selection.site_id),"target":str(selection.target),
+                                            "manifest_sha256":selection.manifest_sha256}}
+                                        status="prepared"
+                                    elif previous is not None and previous[0]==command["preview_id"]:
+                                        status="unconfirmed"
+                                        recover_verified_copy(runtime_admission,operator,previous[1])
+                                        status="saved"
+                                except FileExistsError:
+                                    if status!="unconfirmed":status="exists"
+                                except (OSError,ValueError,RuntimeError,TypeError,KeyError,sqlite3.DatabaseError):
+                                    pass
+                                _event(output,event,request_id=req,status=status,**fields)
+                            continue
                         if type(command) is dict and command.get("command") == "prepare-config-schema-upgrade":
                             config_upgrade_action = None
                             config_upgrade_prepare_id = None

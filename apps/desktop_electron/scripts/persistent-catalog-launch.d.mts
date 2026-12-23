@@ -96,6 +96,9 @@ export interface OwnedPersistentCatalog {
   readonly siteChoices: readonly string[]
   readonly copyReadonly: boolean
   readonly copyReaderScope?: Readonly<{ digest: string; siteId: string; directory: string; originBinding: string; selection?: Readonly<{directory:string;manifest_path:string}> }>
+  readonly prepareCopyRecovery?: (directory:string,manifestPath:string,destinationParent:string)=>Promise<'failed'|'unconfirmed'|'exists'|Readonly<{
+    siteId:string;target:string;manifestSha256:string;run():Promise<StaticExportResult>
+  }>>
   readonly previewSelectedCopyReader?: (directory:string,manifestPath:string)=>Promise<'failed'|'unconfirmed'|Readonly<{
     digest:string;siteId:string;directory:string;manifestSha256:string;originBinding:string;confirm():boolean
   }>>

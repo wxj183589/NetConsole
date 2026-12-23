@@ -471,6 +471,29 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
       })
     })
   }
+  async function prepareCopyRecovery(directory,manifestPath,destinationParent){
+    if(!selectedStoppedCopy||copyReadonly||![directory,manifestPath,destinationParent].every(path=>typeof path==='string'&&isAbsolute(path)&&path.length<=2048&&!path.includes('\0')))return 'failed'
+    const previewId=randomBytes(16).toString('hex')
+    const prepared=await runtimePrivateAction(JSON.stringify({command:'preview-copy-recovery',request_id:previewId,
+      site_id:siteId,launch_id:launchId,directory,manifest_path:manifestPath,destination_parent:destinationParent})+'\n',
+      'copy-recovery-preview',previewId,15000,msg=>{
+        if(msg.status!=='prepared')return msg.status
+        const p=msg.preview
+        if(!p||Object.keys(p).sort().join(',')!=='manifest_sha256,site_id,target'||!canonicalSite(p.site_id)||
+          !/^[0-9a-f]{64}$/.test(p.manifest_sha256)||typeof p.target!=='string'||!isAbsolute(p.target)||
+          p.target.length>2048||p.target.includes('\0'))throw new Error('Invalid verified recovery preview')
+        return Object.freeze({siteId:p.site_id,target:p.target,manifestSha256:p.manifest_sha256})
+      })
+    if(typeof prepared==='string')return prepared
+    let used=false
+    return Object.freeze({...prepared,run:async()=>{
+      if(used||shutdown.requested()||actionPending||actionUncertain||protocolFailure||childExited)return 'failed'
+      used=true
+      const requestId=randomBytes(16).toString('hex')
+      return runtimePrivateAction(JSON.stringify({command:'apply-copy-recovery',request_id:requestId,
+        site_id:siteId,launch_id:launchId,preview_id:previewId})+'\n','copy-recovery-apply',requestId,30*60*1000,msg=>msg.status)
+    }})
+  }
   async function previewSelectedCopyReader(directory,manifestPath){
     if(!selectedStoppedCopy||copyReadonly||![directory,manifestPath].every(path=>typeof path==='string'&&isAbsolute(path)&&path.length<=2048&&!path.includes('\0')))return 'failed'
     const requestId=randomBytes(16).toString('hex')
@@ -1190,17 +1213,17 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         } else if (['static-export', 'static-selected-export', 'static-upgrade-export','static-upgrade-apply','trackside-ap-export', 'static-import', 'static-selected-import', 'machine-transfer-export',
           'machine-transfer-import', 'fit-ap-credential', 'switch-lldp-credential',
           'switch-port-inventory-credential', 'ac-fit-ap-resources-credential', 'mr-mesh-link-credential', 'ac-mesh-link-credential', 'config-snapshot-credential',
-          'runtime-collection-prepare', 'runtime-collection-cancel', 'config-schema-prepare', 'selected-stopped-copy-prepare', 'selected-copy-reader-preview', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'runtime-sftp-upload-prepare', 'runtime-sftp-directory-prepare', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared', 'start-fit-ap-batch', 'config-batch-start'].includes(msg?.event)) {
+          'runtime-collection-prepare', 'runtime-collection-cancel', 'config-schema-prepare', 'selected-stopped-copy-prepare', 'selected-copy-reader-preview','copy-recovery-preview','copy-recovery-apply', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'runtime-sftp-upload-prepare', 'runtime-sftp-directory-prepare', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared', 'start-fit-ap-batch', 'config-batch-start'].includes(msg?.event)) {
           const success = ['static-export', 'static-selected-export', 'static-upgrade-export', 'trackside-ap-export', 'machine-transfer-export'].includes(msg.event)
             ? 'saved' : ['static-import', 'static-selected-import', 'static-upgrade-apply', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
-          const runtimeStatuses = ['runtime-sftp-upload-prepare','runtime-sftp-directory-prepare'].includes(msg.event)?['prepared','exists','failed']:['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare','selected-stopped-copy-prepare','selected-copy-reader-preview'].includes(msg.event) ? ['prepared','failed']
+          const runtimeStatuses = msg.event==='copy-recovery-preview'?['prepared','exists','failed']:msg.event==='copy-recovery-apply'?['saved','exists','failed','unconfirmed']:['runtime-sftp-upload-prepare','runtime-sftp-directory-prepare'].includes(msg.event)?['prepared','exists','failed']:['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare','selected-stopped-copy-prepare','selected-copy-reader-preview'].includes(msg.event) ? ['prepared','failed']
             : ['runtime-collection-cancel','runtime-terminal-cancel'].includes(msg.event) ? ['cancelled','unconfirmed','failed']
               : msg.event === 'runtime-terminal-open' ? ['opened','failed'] : null
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId
               && (runtimeStatuses || (msg.event.endsWith('-credential') ? [success, 'failed']
                 : [success, 'exists', ...(msg.event === 'machine-transfer-export' ? ['unchanged', 'recovered', 'unsupported_static_extension'] : msg.event === 'machine-transfer-import' ? ['metadata_upgrade_required', 'metadata_conflict'] : []), 'failed'])).includes(msg.status)) {
             if (actionPending.validate) {
-              const expectedKeys = (['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare','runtime-sftp-upload-prepare','runtime-sftp-directory-prepare','selected-stopped-copy-prepare','selected-copy-reader-preview'].includes(msg.event) && msg.status === 'prepared')
+              const expectedKeys = (['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare','runtime-sftp-upload-prepare','runtime-sftp-directory-prepare','selected-stopped-copy-prepare','selected-copy-reader-preview','copy-recovery-preview'].includes(msg.event) && msg.status === 'prepared')
                 || (msg.event === 'runtime-terminal-open' && msg.status === 'opened') || (msg.event==='local-ssh-status' && msg.status==='accepted') ? 4 : 3
               if (Object.keys(msg).length !== expectedKeys) throw new Error('Unexpected private runtime response')
               settleAction(actionPending.validate(msg))
@@ -1299,7 +1322,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             } : {}),
             ...(tracksideApExport ? { exportTracksideApWorkbook } : {}),
             ...(stoppedSiteCopyTarget ? { stoppedSiteCopyTarget, copyStoppedSite } : {}),
-            ...(selectedStoppedCopy ? {prepareSelectedStoppedCopy,previewSelectedCopyReader} : {}),
+            ...(selectedStoppedCopy ? {prepareSelectedStoppedCopy,previewSelectedCopyReader,prepareCopyRecovery} : {}),
             ...(configSchemaUpgrade ? {prepareConfigSchemaUpgrade} : {}),
             get configSchemaUpgradeConfirmed() {return configSchemaUpgrade&&configUpgradeRequest?.status==='upgraded'&&childExited&&childExitClean&&closedEvent&&!protocolFailure},
 

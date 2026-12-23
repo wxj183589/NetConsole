@@ -396,6 +396,30 @@ def test_ordinary_selected_copy_no_manual_grant_actual_closed_manifest_and_cold_
             for domain in ("static","dynamic","tasks","history"):
                 with closing(site._open(domain)):pass
     assert _directory_rows(moved)==before and _directory_rows(f.source.directory)==original
+    from netconsole.backend import v2_product_verified_copy_recovery as recovery
+    monkeypatch.setattr(recovery,"pin_selected_windows_directory",f.destination_pin)
+    runtime.static_receipt=r
+    selected=recovery.preview_copy_recovery(runtime,f.control.parent,moved,sidecar,f.destination.parent)
+    assert not selected.target.exists()
+    binary=moved/"raw"/"capture.sealed"
+    binary.write_bytes(b"tampered backup")
+    with pytest.raises(ValueError):
+        recovery.recover_verified_copy(runtime,f.control.parent,selected)
+    assert not selected.target.exists()
+    binary.write_bytes(b"test evidence")
+    restored=recovery.recover_verified_copy(runtime,f.control.parent,selected)
+    restored_manifest=restored.directory.parent/(restored.directory.name+".manifest.json")
+    assert restored_manifest.read_bytes()==result.manifest
+    assert _directory_rows(restored.directory)==before
+    assert _directory_rows(moved)==before and _directory_rows(f.source.directory)==original
+    assert not (restored.directory/".netconsole-v2-collector.guard").exists()
+    with hold_selected_copy_reader(f.control.parent,r.root,restored.directory,restored_manifest) as (new_admission,raw,_):
+        with copy_read.open_verified_stopped_site_copy(new_admission,raw,pin_destination=f.destination_pin) as site:
+            assert (site.directory/"raw"/"capture.sealed").read_bytes()==b"test evidence"
+            with closing(site._open("history")) as db:
+                assert db.execute("SELECT event_kind FROM device_events").fetchone()==("link-event",)
+    with pytest.raises(FileExistsError):
+        recovery.recover_verified_copy(runtime,f.control.parent,selected)
     sidecar.write_bytes(b"{}")
     with pytest.raises((ValueError,KeyError)):
         preview_selected_copy_reader(runtime,f.control.parent,str(moved),str(sidecar))

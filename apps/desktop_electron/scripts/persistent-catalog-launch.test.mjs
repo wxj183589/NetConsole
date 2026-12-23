@@ -1270,6 +1270,11 @@ input.on('line',line=>{
    res.end(JSON.stringify({model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',site_id:copy?'9':'8',launch_id:initial.launch_id,...(copy?{stopped_copy_readonly:true}:{})}))
   })
   server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:copy?'9':'8',site_choices:[copy?'9':'8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,...(copy?{stopped_copy_readonly:true}:{selected_stopped_copy:true})}))
+ }else if(msg.command==='preview-copy-recovery'){
+   const valid=msg.site_id==='8'&&msg.launch_id===initial.launch_id&&msg.directory&&msg.manifest_path&&msg.destination_parent
+   emit({event:'copy-recovery-preview',request_id:msg.request_id,status:valid?'prepared':'failed',...(valid?{preview:{site_id:'9',target:msg.destination_parent+'/new-copy',manifest_sha256:'e'.repeat(64)}}:{})})
+ }else if(msg.command==='apply-copy-recovery'){
+   emit({event:'copy-recovery-apply',request_id:msg.request_id,status:msg.preview_id?'saved':'failed'})
  }else if(msg.command==='preview-selected-copy-reader'){
    emit({event:'selected-copy-reader-preview',request_id:msg.request_id,status:'prepared',preview:{
      digest:'${digest}',site_id:'9',directory:msg.directory,manifest_path:msg.manifest_path,manifest_sha256:'${'e'.repeat(64)}',origin_binding:'${origin}'
@@ -1291,6 +1296,11 @@ input.on('line',line=>{
       },
       present:async owner=>{
         if(owners.length===1){
+          const recovery=await owner.prepareCopyRecovery(directory,manifest,root)
+          assert.equal(recovery.target,join(root,'new-copy'))
+          assert.equal(await recovery.run(),'saved')
+          assert.equal(await recovery.run(),'failed')
+          assert.equal((await owner.getBackendStatus()).state,'ready')
           const preview=await owner.previewSelectedCopyReader(directory,manifest)
           assert.equal(preview.siteId,'9')
           assert.equal(owner.copyReaderScope,undefined)
@@ -1302,6 +1312,7 @@ input.on('line',line=>{
         assert.equal(owner.copyReadonly,true)
         assert.equal(owner.previewSelectedCopyReader,undefined)
         assert.equal(owner.prepareSelectedStoppedCopy,undefined)
+        assert.equal(owner.prepareCopyRecovery,undefined)
         return undefined
       },
     })

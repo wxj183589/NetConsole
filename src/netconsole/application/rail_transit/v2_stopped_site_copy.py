@@ -174,43 +174,53 @@ def _copy_site_from_held_plan(
         _require_absent(target)
 
         with prepare() as plan:
-            if target.is_relative_to(plan.directory) or plan.directory.is_relative_to(target):
-                raise ValueError("site copy target overlaps the pinned original source")
-            temporary_name = f".netconsole-v2-copy-{token_hex(16)}"
-            stage = parent.canonical_root / temporary_name
-            stage.mkdir()
-            try:
-                with ExitStack() as held_stage:
-                    staged = _child_scope(parent, stage, held_stage)
-                    if (staged.volume_id, staged.file_id) == (source.source_volume_id, source.source_file_id):
-                        raise ValueError("site copy staging aliases the original source")
-                    _check_children(staged.canonical_root, (), set())
-                    _copy_stage(staged, plan)
-                _rename_no_replace(stage, target)
+            return _publish_verified_copy_plan(parent,target,plan,source.source_volume_id,source.source_file_id)
 
-                with ExitStack() as held_target:
-                    copied = _child_scope(parent, target, held_target)
-                    if copied.file_id != staged.file_id:
-                        raise ValueError("published site copy does not match the staged native directory")
-                    payload = tuple(entry for entry in plan.entries if entry.parts != ("ready",))
-                    _verify_copied_payload(copied, payload, plan.site_id)
-                    result = StoppedSiteCopyResult(
-                        target, plan.site_id, copied.volume_id, copied.file_id, plan.manifest, plan.manifest_sha256,
-                        plan.excluded_source_controls,
-                    )
-                    # Flush a new empty witness before exposing READY. Native
-                    # no-replace move is the publication point; do not remove
-                    # a target if publication becomes uncertain.
-                    marker_stage = parent.canonical_root / (temporary_name + ".ready")
-                    marker_id = _write_new_file(parent, marker_stage, (), 0)
-                    _rename_no_replace(marker_stage, target / "ready")
-                    marker, published_id = _pin_entry(copied, ("ready",), directory=False)
-                    if published_id != marker_id or copied.api.snapshot_length(marker, 0) != 0:
-                        raise ValueError("published site copy READY identity is unconfirmed")
-                    return result
-            except Exception as exc:
-                exc.add_note("V2 site copy failed; incomplete staging or target evidence was not removed")
-                raise
+
+def _publish_verified_copy_plan(parent,target,plan,source_volume_id,source_file_id):
+    """Publish a held, independently verified immutable copy plan only.
+
+    Neither this helper nor its result is writable site admission. Callers
+    own the exact source native read lease and parent pin for the entire call.
+    """
+    _require_absent(target)
+    if target.is_relative_to(plan.directory) or plan.directory.is_relative_to(target):
+        raise ValueError("site copy target overlaps the pinned original source")
+    temporary_name = f".netconsole-v2-copy-{token_hex(16)}"
+    stage = parent.canonical_root / temporary_name
+    stage.mkdir()
+    try:
+        with ExitStack() as held_stage:
+            staged = _child_scope(parent, stage, held_stage)
+            if (staged.volume_id, staged.file_id) == (source_volume_id, source_file_id):
+                raise ValueError("site copy staging aliases the original source")
+            _check_children(staged.canonical_root, (), set())
+            _copy_stage(staged, plan)
+        _rename_no_replace(stage, target)
+
+        with ExitStack() as held_target:
+            copied = _child_scope(parent, target, held_target)
+            if copied.file_id != staged.file_id:
+                raise ValueError("published site copy does not match the staged native directory")
+            payload = tuple(entry for entry in plan.entries if entry.parts != ("ready",))
+            _verify_copied_payload(copied, payload, plan.site_id)
+            result = StoppedSiteCopyResult(
+                target, plan.site_id, copied.volume_id, copied.file_id, plan.manifest, plan.manifest_sha256,
+                plan.excluded_source_controls,
+            )
+            # Flush a new empty witness before exposing READY. Native
+            # no-replace move is the publication point; do not remove
+            # a target if publication becomes uncertain.
+            marker_stage = parent.canonical_root / (temporary_name + ".ready")
+            marker_id = _write_new_file(parent, marker_stage, (), 0)
+            _rename_no_replace(marker_stage, target / "ready")
+            marker, published_id = _pin_entry(copied, ("ready",), directory=False)
+            if published_id != marker_id or copied.api.snapshot_length(marker, 0) != 0:
+                raise ValueError("published site copy READY identity is unconfirmed")
+            return result
+    except Exception as exc:
+        exc.add_note("V2 site copy failed; incomplete staging or target evidence was not removed")
+        raise
 
 
 __all__ = ["StoppedSiteCopyResult", "TrustedNewSiteCopyDestination", "copy_stopped_site"]
