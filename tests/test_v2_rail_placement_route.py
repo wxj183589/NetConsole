@@ -9,11 +9,11 @@ def test_rail_placement_explicit_registered_segment_and_cold_read(admitted):
     with owner.metadata_writer().open(runtime=owner) as session:
         start=session.mutate(lambda s:s.register_organization("A","station",admitted.line))
         end=session.mutate(lambda s:s.register_organization("B","station",admitted.line))
-        ap=session.mutate(lambda s:s.save_device("AP1",kind="fit_ap",org_id=start))
+        ap=session.mutate(lambda s:s.save_device("AP1",kind="fit_ap",org_id=start,primary_address="192.0.2.31",backup_address="192.0.2.32"))
         child=session.mutate(lambda s:s.register_organization("机房","other",start))
-        switch=session.mutate(lambda s:s.save_device("SW-A",kind="switch",org_id=child))
-        unplaced=session.mutate(lambda s:s.save_device("AP2",kind="fit_ap",org_id=end))
-        other=session.mutate(lambda s:s.save_device("SW-B",kind="switch",org_id=end))
+        switch=session.mutate(lambda s:s.save_device("SW-A",kind="switch",org_id=child,primary_address="192.0.2.33"))
+        unplaced=session.mutate(lambda s:s.save_device("AP2",kind="fit_ap",org_id=end,primary_address="192.0.2.34"))
+        other=session.mutate(lambda s:s.save_device("SW-B",kind="switch",org_id=end,primary_address="192.0.2.35"))
     headers={"x-netconsole-session":"a"*32}
     path="/api/v2/integer/catalog/rail-placement"
     scope={"site_id":"8","requested_launch_id":owner.launch_id}
@@ -68,5 +68,26 @@ def test_rail_placement_explicit_registered_segment_and_cold_read(admitted):
         assert [row["device_id"] for row in interval.json()["items"]]==[ap]
         assert all(row["device_id"] not in {unplaced,other,switch} for row in interval.json()["items"])
         assert client.get(devices,params=scope|{"kind":"STATION","location_id":str(admitted.line)},headers=headers).status_code==403
+        addresses="/api/v2/integer/history-index/location-addresses"
+        assert client.get(addresses,params=station).status_code==401
+        first=client.get(addresses,params=station,headers=headers)
+        assert first.status_code==200,first.text
+        row=first.json()["items"][0]
+        assert (row["device_id"],row["role"],row["address"])==(ap,"PRIMARY","192.0.2.31")
+        assert first.json()["has_more"] and first.json()["next_cursor"]==row["address_id"]
+        next=client.get(addresses,params=station|{"after_id":str(row["address_id"])},headers=headers).json()
+        assert [(r["device_id"],r["role"],r["address"]) for r in next["items"]]==[(ap,"BACKUP","192.0.2.32")]
+        station_all=client.get(addresses,params=station|{"limit":32},headers=headers).json()
+        assert [r["device_id"] for r in station_all["items"]]==[ap,ap,switch]
+        backup=client.get(addresses,params=station|{"role":"BACKUP"},headers=headers).json()
+        assert backup["role"]=="BACKUP" and len(backup["items"])==1 and backup["items"][0]["address"]=="192.0.2.32"
+        assert client.get(addresses,params=station|{"role":"BACKUP","after_id":str(row["address_id"])},headers=headers).status_code==400
+        interval_params=scope|{"kind":"SEGMENT","location_id":str(segment)}
+        interval_addresses=client.get(addresses,params=interval_params,headers=headers).json()
+        assert [(r["device_id"],r["address"]) for r in interval_addresses["items"]]==[(ap,"192.0.2.31"),(ap,"192.0.2.32")]
+        assert client.get(addresses,params=interval_params|{"after_id":str(station_all["items"][-1]["address_id"])},headers=headers).status_code==400
+        assert client.get(addresses,params=station|{"site_id":"999"},headers=headers).status_code==409
+        assert client.get(addresses,params=station|{"role":"BOTH"},headers=headers).status_code==400
+
 
     assert all(p.read_bytes()==old for p,old in untouched.items())

@@ -1,5 +1,5 @@
 import {afterEach,expect,it,vi} from 'vitest'
-import {readHistoryLocations,readHistoryLocationDevices} from './v2HistoryLocationScope'
+import {readHistoryLocations,readHistoryLocationDevices,readHistoryLocationAddresses} from './v2HistoryLocationScope'
 const scope={siteId:'8',launchId:'a'.repeat(32)}
 const binding={site_id:8,launch_id:scope.launchId,evidence:'CURRENT_REGISTERED_ENGINEERING_ONLY'}
 const location={kind:'SEGMENT' as const,id:'5',label:'A → B'}
@@ -20,4 +20,20 @@ it('rejects a device of another kind in an explicit segment and a changed site',
  await expect(readHistoryLocationDevices(scope,location,{signal:new AbortController().signal})).rejects.toThrow('身份')
  vi.stubGlobal('fetch',vi.fn(async()=>response({...locations,site_id:9})))
  await expect(readHistoryLocations(scope,new AbortController().signal)).rejects.toThrow('局点')
+})
+
+it('checks exact registered address scope, role, monotonic cursor and segment device kind',async()=>{
+  const item={address_id:11,device_id:12,name:'AP-A',kind:'fit_ap',retired:false,role:'BACKUP',address:'192.0.2.32'}
+  const page={...binding,kind:'SEGMENT',location_id:5,role:'BACKUP',items:[item],has_more:false,next_cursor:null}
+  const fetchMock=vi.fn().mockResolvedValueOnce(response(page));vi.stubGlobal('fetch',fetchMock)
+  const request={role:'BACKUP' as const,afterId:10,signal:new AbortController().signal}
+  expect((await readHistoryLocationAddresses(scope,location,request)).items).toEqual([item])
+  const url=new URL(String(fetchMock.mock.calls[0]?.[0]),'http://localhost')
+  expect(Object.fromEntries(url.searchParams)).toMatchObject({kind:'SEGMENT',location_id:'5',limit:'32',role:'BACKUP',after_id:'10'})
+  for(const wrong of [{...item,role:'PRIMARY'},{...item,kind:'mr'},{...item,address_id:10}]){
+    vi.stubGlobal('fetch',vi.fn(async()=>response({...page,items:[wrong]})))
+    await expect(readHistoryLocationAddresses(scope,location,request)).rejects.toThrow('身份')
+  }
+  vi.stubGlobal('fetch',vi.fn(async()=>response({...page,role:null})))
+  await expect(readHistoryLocationAddresses(scope,location,request)).rejects.toThrow('范围')
 })
