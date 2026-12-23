@@ -2288,13 +2288,63 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
             raise ValueError("machine transfer completed immutable Facts differ; no replay")
 
 
+def _resume_unfinished_quick_ping_return(site, host, package_id, fact, payload, record, *, source_id, generation_id):
+    """Resume the exact unclaimed imported admission, not a native process dispatch."""
+    from netconsole.repositories.v2_persistent_quick_ping_admission import (
+        AdmittedQuickPing, QuickPingAdmission, _admission_transaction, _exact_task_state,
+    )
+    from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+    remote, task, session = record
+    if remote != fact["remote_task_id"]:
+        raise ValueError("unfinished Quick Ping remote task differs")
+    require_id(task)
+    require_id(session)
+    target=site.resolve_source_device(SourceDeviceKey(source_id,generation_id,fact["device_local_id"]))
+    if target is None:
+        raise ValueError("unfinished Quick Ping source mapping differs")
+    address_id=_address_id(site,target,fact["role"],fact["address"])
+    resolved=resolve_runtime_target(host,target,address_id,source_id=source_id,generation_id=generation_id)
+    if (resolved.local_device_id,resolved.role,resolved.address)!=(fact["device_local_id"],fact["role"],fact["address"]):
+        raise ValueError("unfinished Quick Ping resolved identity differs")
+    with _admission_transaction(host) as db:
+        row=db.execute("SELECT admission_id FROM quick_ping_admissions WHERE session_id=?",(session,)).fetchall()
+        if len(row)!=1:
+            raise ValueError("unfinished Quick Ping has no unique exact admission")
+        request=QuickPingAdmission(site.site_id,row[0][0],source_id,generation_id,target,address_id,fact["role"])
+        admitted=AdmittedQuickPing(site.site_id,request.admission_id,task,session)
+        if (_exact_task_state(db,request,admitted)!="ADMITTED" or db.execute(
+                "SELECT 1 FROM collection_admissions WHERE task_id=? OR session_id=? LIMIT 1",(task,session)).fetchone() is not None):
+            raise ValueError("unfinished Quick Ping admission is not the exact unclaimed peer task")
+    if read_collection_history_task(host,task) is not None:
+        raise ValueError("unfinished Quick Ping has conflicting generic History")
+    # The normal writer checks every existing byte pair before reuse. Preflight
+    # both members to avoid creating one while the other is already conflicting.
+    from netconsole.repositories.v2_persistent_collection_tasks import _read_bounded
+    locator,receipt=_returned_raw_evidence(package_id,fact,payload)
+    path=site.directory/"raw"/locator
+    for candidate,expected,limit in ((path,payload,MAX_RAW_BYTES),(path.with_suffix(".receipt"),receipt,4096)):
+        if candidate.resolve()!=candidate.absolute() or candidate.is_symlink():
+            raise ValueError("unfinished Quick Ping Raw path redirected")
+        if candidate.exists() and (not candidate.is_file() or _read_bounded(candidate,limit)!=expected):
+            raise ValueError("unfinished Quick Ping existing Raw evidence differs")
+    locator,receipt_sha=_write_raw(site,package_id,fact,payload)
+    # Native History writer transaction compares existing immutable rows AND
+    # completion proof before committing. Unknown/conflicting rows stay intact.
+    _publish_return_quick_ping(host,request,admitted,package_id,fact,payload,locator,receipt_sha)
+    _check_completed_quick_ping_return(host,package_id,fact,payload,record,target=target,address_id=address_id,
+        source_id=source_id,generation_id=generation_id)
+
+
 def _resume_unfinished_exact_return(site,host,publication,package_id,fact,payload,record,*,source_id,generation_id):
-    """Only checkpoint-proven operation-specific switch/HB tasks may resume.
+    """Only checkpoint-proven operation-specific tasks may resume.
 
     An unknown admission, inconsistent scope, partial/changed Raw bytes or
     non-idempotent existing Facts remains blocked; never allocate another ID.
     """
     from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission, read_collection_history_task, _read_bounded
+    if fact["operation"]=="QUICK_PING":
+        return _resume_unfinished_quick_ping_return(site,host,package_id,fact,payload,record,source_id=source_id,generation_id=generation_id)
     if fact["operation"] not in {"SWITCH_PORT_INVENTORY","HEARTBEAT"} or record[0]!=fact["remote_task_id"]:
         raise ValueError("exact unfinished task recovery not available for this operation")
     remote,task,session=record

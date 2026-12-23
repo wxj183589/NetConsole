@@ -878,7 +878,8 @@ def test_quick_ping_return_exact_native_run_and_mapped_facts(monkeypatch,tmp_pat
                                       base_revision=1,revision=2,resources=[],facts=bad,raw=raw)
 
 
-def test_private_runtime_quick_ping_transfer_selected_peer(monkeypatch,tmp_path,enrolled):
+@pytest.mark.parametrize("stage", ["normal", "before_raw", "after_facts"])
+def test_private_runtime_quick_ping_transfer_selected_peer(monkeypatch,tmp_path,enrolled,stage):
     from io import StringIO
     from types import SimpleNamespace
     from fastapi.testclient import TestClient
@@ -939,8 +940,44 @@ def test_private_runtime_quick_ping_transfer_selected_peer(monkeypatch,tmp_path,
     host.register_local_source(11,21)
     assert host.resolve_target(11,21).source_id!=peer
     assert action(host,"import-heartbeat-transfer","quick.zip")=="failed"
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    from netconsole.repositories import v2_persistent_quick_ping_facts as repository
+    marker=target_site.directory/"raw"/"machine-transfer"/"import-pending.json"
+    if stage != "normal":
+        write=transfer._write_raw
+        publish=repository._publish_verified_facts
+        def before_raw(*args,**kwargs):
+            raise OSError("interrupted before Raw publication")
+        def after_facts(*args,**kwargs):
+            publish(*args,**kwargs)
+            raise OSError("interrupted after immutable Facts")
+        monkeypatch.setattr(transfer,"_write_raw",before_raw if stage=="before_raw" else write)
+        monkeypatch.setattr(repository,"_publish_verified_facts",after_facts if stage=="after_facts" else publish)
+        assert action(host,"import-quick-ping-transfer","quick.zip")=="failed"
+        pending=json.loads(marker.read_bytes())
+        assert pending["inflight"][1:]==[1,1] and pending["tasks"]==[]
+        monkeypatch.setattr(transfer,"_write_raw",write)
+        monkeypatch.setattr(repository,"_publish_verified_facts",publish)
+        host=runtime.ProductRuntimeAdmission(host._selection,host._receipt,"d"*32)
+        if stage=="after_facts":
+            receipt=next(marker.parent.glob("*.receipt"))
+            saved=receipt.read_bytes()
+            receipt.write_bytes(saved+b"x")
+            assert action(host,"import-quick-ping-transfer","quick.zip")=="failed"
+            assert json.loads(marker.read_bytes())==pending
+            receipt.write_bytes(saved)
+            with closing(target_site._open("history",writable=True)) as db:
+                db.execute("UPDATE quick_ping_facts SET rtt_ms=99 WHERE session_id=1 AND probe_sequence=0")
+                db.commit()
+            assert action(host,"import-quick-ping-transfer","quick.zip")=="failed"
+            assert json.loads(marker.read_bytes())==pending
+            with closing(target_site._open("history",writable=True)) as db:
+                assert db.execute("SELECT rtt_ms FROM quick_ping_facts WHERE session_id=1 AND probe_sequence=0").fetchone()==(99,)
+                db.execute("UPDATE quick_ping_facts SET rtt_ms=12.5 WHERE session_id=1 AND probe_sequence=0")
+                db.commit()
     assert action(host,"import-quick-ping-transfer","quick.zip")=="imported"
     assert action(host,"import-quick-ping-transfer","quick.zip")=="imported"
+    assert not marker.exists()
     reopened=runtime.ProductRuntimeAdmission(host._selection,host._receipt,"b"*32)
     with reopened.hold_site() as (site,root,held):
         for i,address in enumerate(("192.0.2.1","127.0.0.1"),1):
