@@ -391,6 +391,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let mrMeshCredentialScope
   let acMeshCredentialScope
   let runtimeCollectionOperations = []
+  let localSshConfiguration = false
   let siteId = fixedSelection ? undefined : validated.siteId
   const requestedLaunchId = randomBytes(16).toString('hex')
   let launchId = surface === 'catalog' ? requestedLaunchId : undefined
@@ -574,6 +575,25 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
       finally { line = undefined }
     })
   }
+  async function localSshAction(command, deviceId, addressId, fields = {}) {
+    if (!localSshConfiguration || !canonicalSite(deviceId) || !canonicalSite(addressId)) return 'failed'
+    const requestId = randomBytes(16).toString('hex')
+    return runtimePrivateAction(JSON.stringify({
+      command, request_id: requestId, site_id: siteId, launch_id: launchId,
+      device_id: deviceId, address_id: addressId, ...fields,
+    }) + '\n', command, requestId, 15000, msg => {
+      if (command !== 'local-ssh-status' || msg.status !== 'accepted') return msg.status
+      const v = msg.credential
+      if (!v || Object.keys(v).sort().join(',') !== 'address,address_id,configured,device_id,role,scope_key,site_id,unreadable'
+        || v.site_id !== siteId || v.device_id !== deviceId || v.address_id !== addressId
+        || typeof v.configured !== 'boolean' || typeof v.unreadable !== 'boolean' || (v.configured && v.unreadable) || !['PRIMARY','BACKUP'].includes(v.role)
+        || typeof v.scope_key !== 'string' || !/^[a-f0-9]{64}$/.test(v.scope_key)
+        || typeof v.address !== 'string' || !/^[0-9a-fA-F:.]+$/.test(v.address)) {
+        throw new Error('Invalid private local SSH target scope')
+      }
+      return Object.freeze(v)
+    })
+  }
   async function prepareRuntimeCollection(operation, deviceId, addressId) {
     if (!runtimeCollectionOperations.includes(operation) || !canonicalSite(deviceId) || !canonicalSite(addressId)) return 'failed'
     const requestId = randomBytes(16).toString('hex')
@@ -732,6 +752,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               if (surface !== 'product') throw new Error('Unexpected AC Mesh-Link credential scope')
               acMeshCredentialScope = validateFitApCredentialScope(msg.ac_mesh_link_credential_scope, siteId, launchId, 'ac-mesh-link')
             }
+            if (msg.local_ssh_configuration !== undefined) {
+              if (surface !== 'product' || copyReadonly || msg.local_ssh_configuration !== true) throw new Error('Invalid local SSH configuration capability')
+              localSshConfiguration = true
+            }
             if (msg.runtime_collection_operations !== undefined) {
               const operations = msg.runtime_collection_operations
               if (surface !== 'product' || copyReadonly || !Array.isArray(operations)
@@ -790,7 +814,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         } else if (['static-export', 'static-selected-export', 'trackside-ap-export', 'static-import', 'static-selected-import', 'machine-transfer-export',
           'machine-transfer-import', 'fit-ap-credential', 'switch-lldp-credential',
           'switch-port-inventory-credential', 'ac-fit-ap-resources-credential', 'mr-mesh-link-credential', 'ac-mesh-link-credential',
-          'runtime-collection-prepare', 'runtime-collection-cancel'].includes(msg?.event)) {
+          'runtime-collection-prepare', 'runtime-collection-cancel', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset'].includes(msg?.event)) {
           const success = ['static-export', 'static-selected-export', 'trackside-ap-export', 'machine-transfer-export'].includes(msg.event)
             ? 'saved' : ['static-import', 'static-selected-import', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
           const runtimeStatuses = msg.event === 'runtime-collection-prepare' ? ['prepared','failed']
@@ -799,7 +823,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               && (runtimeStatuses || (msg.event.endsWith('-credential') ? [success, 'failed']
                 : [success, 'exists', ...(msg.event === 'machine-transfer-export' ? ['unchanged', 'recovered'] : []), 'failed'])).includes(msg.status)) {
             if (actionPending.validate) {
-              const expectedKeys = msg.event === 'runtime-collection-prepare' && msg.status === 'prepared' ? 4 : 3
+              const expectedKeys = (msg.event === 'runtime-collection-prepare' && msg.status === 'prepared' || msg.event === 'local-ssh-status' && msg.status === 'accepted') ? 4 : 3
               if (Object.keys(msg).length !== expectedKeys) throw new Error('Unexpected private runtime response')
               settleAction(actionPending.validate(msg))
             } else settleAction(msg.status)
@@ -884,7 +908,14 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               collectMrMesh: mrMeshActions.collect } : {}),
             ...(acMeshCredentialScope ? { acMeshCredentialScope, provideAcMeshCredential: acMeshActions.provide,
               collectAcMesh: acMeshActions.collect } : {}),
-            ...(runtimeCollectionOperations.length ? { runtimeCollectionOperations, prepareRuntimeCollection } : {}), close: shutdown.close,
+            ...(runtimeCollectionOperations.length ? { runtimeCollectionOperations, prepareRuntimeCollection } : {}),
+            ...(localSshConfiguration ? {
+              localSshStatus: (deviceId,addressId) => localSshAction('local-ssh-status',deviceId,addressId),
+              saveLocalSsh: (scope,credentials) => localSshAction('local-ssh-save',scope.device_id,scope.address_id,{
+                scope_key:scope.scope_key,replace_existing:scope.configured || scope.unreadable,port:credentials.port,username:credentials.username,password:credentials.password,
+              }),
+              resetLocalSsh: scope => localSshAction('local-ssh-reset',scope.device_id,scope.address_id,{scope_key:scope.scope_key}),
+            } : {}), close: shutdown.close,
           })
         } catch (error) {
           // Connection refusal may just be a not-yet-listening owned child.

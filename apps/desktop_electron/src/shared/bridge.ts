@@ -15,6 +15,7 @@ export interface BackendStatus {
 export interface DesktopRuntimeConfig {
   readonly integerPersistentReadOnly?: { readonly siteId: string; readonly launchId: string }
   readonly v2NativeCollectionScopes?: readonly V2NativeCollectionScope[]
+  readonly v2LocalSshConfiguration?: true
   readonly v2RuntimeCollectionOperations?: readonly V2NativeCollectionOperation[]
   apiBaseUrl: string
   apiToken: string
@@ -494,6 +495,7 @@ export interface NetConsoleDesktopBridge {
   getBackendStatus(): Promise<BackendStatus>
   getRuntimeConfig(): Promise<DesktopRuntimeConfig>
   requestV2NativeCollection?(request: V2NativeCollectionRequest): Promise<V2NativeCollectionResult>
+  configureV2Ssh?(request: {deviceId:string,addressId:string}): Promise<{status:'accepted' | 'cancelled' | 'failed' | 'unconfirmed'}>
   getUiPreference?(key: UiPreferenceKey): Promise<unknown | null>
   setUiPreference?(key: UiPreferenceKey, value: unknown | null): Promise<void>
   openTaskWindow(context?: TaskWindowContext): Promise<NativeActionResult>

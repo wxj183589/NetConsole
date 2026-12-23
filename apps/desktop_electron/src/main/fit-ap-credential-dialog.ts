@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import {
   isTrustedFitApPromptSender, type AcResourceCredentialScope, type FitApCredentials,
-  type FitApCredentialScope, type SwitchCredentialScope,
+  type FitApCredentialScope, type SwitchCredentialScope, type LocalSshCredentialScope,
 } from '../../scripts/persistent-catalog-launch.mjs'
 import { secureWebPreferences } from './security'
 
@@ -11,34 +11,37 @@ const channel = 'netconsole:v2-fit-ap:credential'
 type NativeCredentialOperation = 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources' | 'mr-mesh-link' | 'ac-mesh-link'
 
 export async function promptFitApCredential(
-  parent: BrowserWindow, scope: FitApCredentialScope | SwitchCredentialScope | AcResourceCredentialScope, isCurrent: () => boolean,
+  parent: BrowserWindow, scope: FitApCredentialScope | SwitchCredentialScope | AcResourceCredentialScope | LocalSshCredentialScope, isCurrent: () => boolean,
   provide: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>,
   operation?: NativeCredentialOperation,
 ): Promise<'accepted' | 'failed' | 'unconfirmed' | 'cancelled'> {
   if (!isCurrent()) return 'cancelled'
   // Values are fixed child-announced decimal IDs, ASCII IP and role. Do not
   // embed any credential in HTML, URL, argv, files or a product page.
+  const local = 'scope_key' in scope
   const isSwitchPortInventory = operation === 'switch-port-inventory'
   const isSwitch = 'device_id' in scope
   const isAcResource = !isSwitch && !('fit_ap_id' in scope)
   const isMrMesh = operation === 'mr-mesh-link'
   const isAcMesh = operation === 'ac-mesh-link'
-  const name = isAcMesh ? 'AC Mesh-Link' : isMrMesh ? 'MR Mesh-Link' : isSwitchPortInventory ? '交换机端口' : isSwitch ? '交换机 LLDP' : isAcResource ? 'AC/FIT-AP 资源' : 'FIT-AP 光衰'
-  const identity = isSwitch ? `${isAcMesh ? 'AC' : isMrMesh ? 'MR' : '交换机'} ${scope.device_id}`
+  const name = local ? '设备连接设置' : isAcMesh ? 'AC Mesh-Link' : isMrMesh ? 'MR Mesh-Link' : isSwitchPortInventory ? '交换机端口' : isSwitch ? '交换机 LLDP' : isAcResource ? 'AC/FIT-AP 资源' : 'FIT-AP 光衰'
+  const identity = local ? '' : isSwitch ? `${isAcMesh ? 'AC' : isMrMesh ? 'MR' : '交换机'} ${scope.device_id}`
     : isAcResource ? `AC ${scope.ac_id}`
       : `AC ${scope.ac_id} · AP ${'fit_ap_id' in scope ? scope.fit_ap_id : '未知'}`
   const html = `<!doctype html><html lang="zh"><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; form-action 'none'; base-uri 'none'">
 <title>${name} SSH 凭据</title>
-<h3>仅为已批准的 ${name} 任务提供一次凭据</h3>
-<p>局点 ${scope.site_id} · ${identity} · 地址 ${scope.address_id} (${scope.role})</p>
+<h3>${local ? '配置此管理地址的 SSH 凭据' : '仅为已批准的 ' + name + ' 任务提供一次凭据'}</h3>
+${local ? `<p>目标 ${scope.address} · ${scope.role === 'PRIMARY' ? '主管理地址' : '备用管理地址'}</p>
+<p>凭据由 Windows 本机账户加密保存，不随轻量包传输。此操作不会启动采集。</p>`
+ : `<p>局点 ${scope.site_id} · ${identity} · 地址 ${scope.address_id} (${scope.role})</p>
 <p>目标 ${scope.address} · 来源 ${scope.source_id} · 代次 ${scope.generation_id}</p>
-<p>凭据不保存；此操作不会启动采集。取消请关闭窗口。</p>
+<p>凭据不保存；此操作不会启动采集。取消请关闭窗口。</p>`}
 <form id="credential" autocomplete="off">
 <label>SSH 端口 <input id="port" type="number" min="1" max="65535" value="22" required></label><br>
 <label>用户名 <input id="username" maxlength="255" autocomplete="off" required></label><br>
 <label>密码 <input id="password" type="password" maxlength="1024" autocomplete="off" required></label><br>
-<button type="submit">提供一次凭据</button></form></html>`
+<button type="submit">${local ? '保存配置' : '提供一次凭据'}</button></form></html>`
   const url = 'data:text/html;charset=utf-8,' + encodeURIComponent(html)
   const modal = new BrowserWindow({
     parent, modal: true, show: false, width: 560, height: 360, resizable: false,

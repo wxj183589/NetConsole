@@ -926,3 +926,53 @@ input.on('line',line=>{
     await owned.close(); owned=undefined
   } finally {if(owned)await owned.close().catch(()=>undefined);await unlink(executable);await rmdir(root)}
 })
+
+test('owned child local SSH configuration returns scoped boolean only and uses private exact commands', {
+  skip: process.platform === 'win32' || /\s/u.test(process.execPath),
+}, async () => {
+  const root=await mkdtemp(join(tmpdir(),'netconsole-local-ssh-'))
+  const executable=join(root,'fake.mjs')
+  await writeFile(executable,`#!${process.execPath}
+import {createServer} from 'node:http'
+import {createInterface} from 'node:readline'
+const input=createInterface({input:process.stdin})
+const emit=value=>process.stdout.write(JSON.stringify(value)+'\\n')
+let initial,server,configured=false
+input.on('line',line=>{
+ const msg=JSON.parse(line)
+ if(!initial){
+   initial=msg
+   server=createServer((req,res)=>{
+     res.setHeader('Cache-Control','no-store')
+     res.end(JSON.stringify({model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',site_id:'8',launch_id:initial.launch_id}))
+   })
+   server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,local_ssh_configuration:true}))
+ } else if(msg.command==='shutdown'){input.close();server.close(()=>emit({event:'closed'}));server.closeAllConnections()}
+ else if(msg.command.startsWith('local-ssh-')){
+   const result={event:msg.command,request_id:msg.request_id,status:'failed'}
+   if(msg.site_id==='8'&&msg.launch_id===initial.launch_id&&msg.device_id==='9'&&msg.address_id==='6'){
+     if(msg.command==='local-ssh-status'){
+       result.status='accepted';result.credential={site_id:'8',device_id:'9',address_id:'6',configured,unreadable:false,role:'BACKUP',address:'192.0.2.1',scope_key:'a'.repeat(64)}
+     } else if(msg.scope_key==='a'.repeat(64)&&msg.command==='local-ssh-save'&&msg.username==='fixture'&&msg.password==='synthetic'&&msg.port===22&&msg.replace_existing===configured){
+       configured=true;result.status='accepted'
+     } else if(msg.scope_key==='a'.repeat(64)&&msg.command==='local-ssh-reset'){configured=false;result.status='accepted'}
+   }
+   emit(result)
+ }
+})
+`,{mode:0o700})
+  let owned
+  try {
+    owned=await launchApprovedCatalog({operatorDirectory:join(root,'NetConsole-V2-Operator'),pythonExecutable:executable,backendSourceRoot:root},{surface:'product',timeoutMs:3000})
+    assert.equal(await owned.localSshStatus('10','6'),'failed')
+    const status=await owned.localSshStatus('9','6')
+    assert.equal(status.configured,false)
+    assert.equal(await owned.saveLocalSsh(status,{username:'fixture',password:'synthetic',port:22}),'accepted')
+    const current=await owned.localSshStatus('9','6')
+    assert.equal(current.configured,true)
+    assert.equal('password' in current,false)
+    assert.equal(await owned.resetLocalSsh(current),'accepted')
+    assert.equal((await owned.localSshStatus('9','6')).configured,false)
+    await owned.close();owned=undefined
+  } finally {if(owned)await owned.close().catch(()=>undefined);await unlink(executable);await rmdir(root)}
+})

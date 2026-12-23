@@ -7,7 +7,7 @@ import { routerKey } from 'vue-router'
 import { ApiRequestError } from '../../api/client'
 
 const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(),
-  lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), nativeCollect: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
+  lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp, getSwitchLldpCollectionStatus: m.lldpStatus, collectSwitchLldp: m.lldpCollect }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail }))
@@ -15,7 +15,7 @@ vi.mock('../../api/v2IntegerCatalog', () => ({
   listIntegerCatalogOrganizations: m.organizations, getIntegerRuntimeReady: m.ready,
   createIntegerCatalogDevice: m.create, updateIntegerCatalogDevice: m.update, retireIntegerCatalogDevice: m.retire,
 }))
-vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: m.runtime, getPlatformAdapter: () => ({ requestV2NativeCollection: m.nativeCollect }) }))
+vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: m.runtime, getPlatformAdapter: () => ({ requestV2NativeCollection: m.nativeCollect, configureV2Ssh: m.configureSsh }) }))
 vi.mock('../../components/feedback/useConfirm', () => ({ useConfirm: () => ({ confirm: m.confirm }) }))
 vi.mock('element-plus', async importOriginal => ({
   ...(await importOriginal<typeof import('element-plus')>()),
@@ -291,6 +291,16 @@ describe('mature inventory write authorization', () => {
       addresses:{items:[{address_id: 3, role:'PRIMARY',address:'192.0.2.1'}],has_more:false,next_cursor:null},
       ports:{items:[],has_more:false,next_cursor:null},fit_aps:{items:[],has_more:false,next_cursor:null},
     })
+  })
+  it('opens private local SSH configuration from exact mature device address, without returning credentials', async () => {
+    m.runtime.mockReturnValue({hostType:'electron',integerPersistentReadOnly:{siteId:'8',launchId:launch},v2LocalSshConfiguration:true})
+    m.configureSsh.mockResolvedValue({status:'accepted'})
+    const wrapper=open(); await flushPromises()
+    await clickText(wrapper,'详情'); await flushPromises()
+    await clickText(wrapper,'SSH 配置'); await flushPromises()
+    expect(m.configureSsh).toHaveBeenCalledWith({deviceId:highId,addressId:'3'})
+    expect(wrapper.text()).toContain('本机凭据配置已确认')
+    wrapper.unmount()
   })
   it('enables only exact backend write readiness and edits by precise persistent ID, not row index', async () => {
     const wrapper = open(); await flushPromises()

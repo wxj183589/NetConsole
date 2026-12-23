@@ -28,6 +28,7 @@ export type PersistentCatalogSurface = 'catalog' | 'product'
 const operatorDirectory = (): string => join(app.getPath('appData'), 'NetConsole-V2-Operator')
 const channel = 'netconsole:v2-catalog:runtime'
 const nativeCollectionChannel = 'netconsole:v2-catalog:native-collection'
+const localSshChannel = 'netconsole:v2-catalog:configure-ssh'
 type ProductNativeCollectionOperation = V2NativeCollectionOperation | 'switch-port-inventory'
 type ProductNativeCollectionRequest = Omit<V2NativeCollectionRequest, 'operation'> & {
   readonly operation: ProductNativeCollectionOperation
@@ -570,6 +571,7 @@ async function presentPersistentCatalog(
       apiBaseUrl: owned.baseUrl, apiToken: owned.token,
       integerPersistentReadOnly: { siteId: owned.siteId, launchId: owned.launchId },
       ...(surface === 'product' ? {
+        ...(owned.localSshStatus && owned.saveLocalSsh && owned.resetLocalSsh ? { v2LocalSshConfiguration: true } : {}),
         ...(owned.runtimeCollectionOperations?.length ? { v2RuntimeCollectionOperations: owned.runtimeCollectionOperations } : {}),
         v2NativeCollectionScopes: [
           ...(owned.fitApCredentialScope ? [{
@@ -643,6 +645,34 @@ async function presentPersistentCatalog(
     }
     return { status: await collector.collect() }
   }
+  ipcMain.handle(localSshChannel, async (event, value: unknown) => {
+    requireShell(event)
+    if (surface !== 'product' || owned.copyReadonly || !owned.localSshStatus || !owned.saveLocalSsh || !owned.resetLocalSsh
+      || fileActionPending || !value || typeof value !== 'object') return { status: 'failed' }
+    const request = value as Record<string,unknown>
+    if (Object.keys(request).sort().join(',') !== 'addressId,deviceId'
+      || typeof request.deviceId !== 'string' || typeof request.addressId !== 'string'
+      || !/^[1-9][0-9]{0,18}$/.test(request.deviceId) || !/^[1-9][0-9]{0,18}$/.test(request.addressId)) return { status: 'failed' }
+    const pending = (async () => {
+      const scope = await owned.localSshStatus!(request.deviceId as string,request.addressId as string)
+      if (typeof scope === 'string' || !isCurrent()) return { status: typeof scope === 'string' ? scope : 'unconfirmed' }
+      const canReset = scope.configured || scope.unreadable
+      const choice = await dialog.showMessageBox(window, {
+        type:'question', title:'设备 SSH 连接配置',
+        message:`${scope.address}（${scope.role === 'PRIMARY' ? '主管理地址' : '备用管理地址'}）`,
+        detail: scope.unreadable ? '本机凭据无法验证。可以明确重新配置或清除，均不会启动采集。' : scope.configured ? '已配置本机加密凭据。可重新设置或清除，均不会启动采集。' : '尚未配置本机凭据；配置不会启动采集。',
+        buttons: canReset ? ['重新配置','清除配置','取消'] : ['配置凭据','取消'],
+        cancelId: canReset ? 2 : 1, defaultId: canReset ? 2 : 1,
+      })
+      if (!isCurrent()) return { status:'unconfirmed' }
+      if (choice.response === 0) return { status: await promptFitApCredential(window, scope, isCurrent, fields => owned.saveLocalSsh!(scope,fields)) }
+      if (canReset && choice.response === 1) return { status: await owned.resetLocalSsh!(scope) }
+      return { status:'cancelled' }
+    })()
+    fileActionPending = pending
+    try { return await pending }
+    finally { if (fileActionPending === pending) fileActionPending = undefined }
+  })
   ipcMain.handle(nativeCollectionChannel, async (event, value: unknown): Promise<V2NativeCollectionResult> => {
     requireShell(event)
     if (surface !== 'product' || owned.copyReadonly) throw new Error('V2 原生采集只允许正式产品入口')
@@ -705,6 +735,7 @@ async function presentPersistentCatalog(
   } finally {
     ipcMain.removeHandler(channel)
     ipcMain.removeHandler(nativeCollectionChannel)
+    ipcMain.removeHandler(localSshChannel)
     for (const shellChannel of shellChannels) ipcMain.removeHandler(shellChannel)
     removeStatus()
     workspaceSnapshot = null

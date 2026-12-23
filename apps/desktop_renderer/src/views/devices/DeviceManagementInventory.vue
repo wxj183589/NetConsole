@@ -14,7 +14,7 @@ import type { InventoryDevice } from '../../api/v2DeviceInventory'
 import { useDeviceInventory } from './useDeviceInventory'
 import { useDeviceInventoryWrite } from './useDeviceInventoryWrite'
 import { identity } from './deviceInventoryIdentity'
-import { getRuntimeConfig } from '../../platform/runtime'
+import { getRuntimeConfig, getPlatformAdapter } from '../../platform/runtime'
 
 const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string }>()
 const inventory = useDeviceInventory(props)
@@ -24,6 +24,29 @@ const {
   selected, detail, detailLoading, detailError, load, loadOrganizations, searchDevices, selectGroup,
   previousPage, nextPage, showDetail, closeDetail, presentVerifiedDetail,
 } = inventory
+const sshConfigBusy = ref(false)
+const sshConfigStatus = ref('')
+const sshConfigAvailable = computed(() => {
+  try { return getRuntimeConfig().v2LocalSshConfiguration === true && getRuntimeConfig().integerPersistentReadOnly?.siteId === props.expectedSiteId
+    && getRuntimeConfig().integerPersistentReadOnly?.launchId === props.expectedLaunchId }
+  catch { return false }
+})
+async function configureSsh(addressId: string) {
+  if (!sshConfigAvailable.value || !detail.value || detail.value.device.retired || sshConfigBusy.value) return
+  const site=props.expectedSiteId, launch=props.expectedLaunchId, deviceId=identity(detail.value.device.device_id)
+  const active=()=>site===props.expectedSiteId && launch===props.expectedLaunchId && detail.value?.device.device_id != null
+    && identity(detail.value.device.device_id)===deviceId
+  sshConfigBusy.value=true; sshConfigStatus.value=''
+  try {
+    const action=getPlatformAdapter().configureV2Ssh
+    if (!action) throw new Error('设备连接配置入口不可用')
+    const result=await action({deviceId,addressId})
+    if (active()) sshConfigStatus.value=result.status==='accepted' ? '本机凭据配置已确认'
+      : result.status==='cancelled' ? '' : '凭据配置未确认；请重新打开配置核对。'
+  } catch { if (active()) sshConfigStatus.value='设备连接配置不可用。' }
+  finally { sshConfigBusy.value=false }
+}
+watch([()=>props.expectedSiteId,()=>props.expectedLaunchId,()=>detail.value?.device.device_id],()=>{sshConfigStatus.value=''})
 const labels: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', fit_ap: 'FIT-AP', mr: 'MR', other: '其他' }
 const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(String(row.org_id)) ?? '组织待核实'
 const writer = useDeviceInventoryWrite(props, () => load(true))
@@ -346,9 +369,9 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
               </dl></section>
               <section class="device-detail-section"><h3>管理地址</h3><dl>
                 <template v-for="address in detail.addresses.items" :key="String(address.address_id)">
-                  <dt>{{ address.role === 'PRIMARY' ? '主管理地址' : '备用管理地址' }}</dt><dd class="device-address">{{ address.address }}</dd>
+                  <dt>{{ address.role === 'PRIMARY' ? '主管理地址' : '备用管理地址' }}</dt><dd class="device-address">{{ address.address }} <el-button v-if="sshConfigAvailable && !detail.device.retired" link :disabled="sshConfigBusy || busy" @click="configureSsh(String(address.address_id))">SSH 配置</el-button></dd>
                 </template>
-              </dl><p v-if="!detail.addresses.items.length">未配置管理地址</p>
+              </dl><p v-if="sshConfigStatus" role="status">{{ sshConfigStatus }}</p><p v-if="!detail.addresses.items.length">未配置管理地址</p>
                 <el-button v-if="detail.addresses.has_more" link :disabled="detailLoading" @click="moreDetail('addresses')">加载更多地址</el-button>
               </section>
               <section class="device-detail-section"><h3>端口</h3>

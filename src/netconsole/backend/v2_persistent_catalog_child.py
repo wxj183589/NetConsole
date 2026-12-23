@@ -48,6 +48,7 @@ from netconsole.backend.v2_product_switch_ports_approval import _hold_native_gra
 from netconsole.backend.v2_product_mr_mesh_approval import PendingMrMeshCredential, _hold_mr_grant
 from netconsole.backend.v2_product_ac_mesh_approval import PendingAcMeshCredential, _hold_ac_grant
 from netconsole.backend.v2_product_runtime_mesh import runtime_finite_private_command as _runtime_finite_command
+from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore, local_ssh_private_command
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.backend.v2_product_native_launch import consume_product_native_launch, persist_product_native_launch_closed
 from netconsole.backend.v2_product_launch_rotation import rotate_stopped_product_native_launch
@@ -1259,6 +1260,8 @@ def serve_from_parent(
                 except (OSError, RuntimeError, ValueError, TypeError):
                     pass
 
+            local_ssh = ProductSshCredentialStore(runtime_admission) if runtime_admission is not None else None
+
             def stop() -> None:
                 nonlocal copy_request_id, copy_action
                 try:
@@ -1287,6 +1290,8 @@ def serve_from_parent(
                                 command, destination=export_destination if can_export_trackside_ap else None,
                                 site_id=site_id, launch_id=request["launch_id"], capture=capture_ap, output=output,
                             )
+                            or local_ssh_private_command(command,store=local_ssh,site_id=site_id,
+                                launch_id=request["launch_id"],running=lambda: server.started and not server.should_exit,output=output)
                             or _runtime_finite_command(
                                 command, coordinators=runtime_finite_owners, site_id=site_id,
                                 launch_id=request["launch_id"], running=lambda: server.started and not server.should_exit,
@@ -1399,6 +1404,7 @@ def serve_from_parent(
                 **({"ac_fit_ap_resources_credential_scope": ac_resource_prompt.scope} if ac_resource_prompt is not None else {}),
                 **({"mr_mesh_link_credential_scope": mr_mesh_prompt.scope} if mr_mesh_prompt is not None else {}),
                 **({"ac_mesh_link_credential_scope": ac_mesh_prompt.scope} if ac_mesh_prompt is not None else {}),
+                **({"local_ssh_configuration": True} if local_ssh is not None else {}),
                 **({"runtime_collection_operations": [
                     name for operation, name in (("AC_MESH_LINK", "ac-mesh-link"), ("MR_MESH_LINK", "mr-mesh-link"), ("FIT_AP_OPTICAL", "fit-ap"), ("AC_FIT_AP_RESOURCES", "ac-fit-ap-resources"), ("SWITCH_LLDP", "switch-lldp"), ("SWITCH_PORT_INVENTORY", "switch-port-inventory"))
                     if operation in runtime_finite_owners

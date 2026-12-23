@@ -68,6 +68,17 @@ export interface AcResourceCredentialScope {
   readonly generation_id: string
 }
 export interface FitApCredentials { port: number; username: string; password: string }
+export interface LocalSshCredentialScope {
+  readonly site_id: string
+  readonly device_id: string
+  readonly address_id: string
+  readonly role: 'PRIMARY' | 'BACKUP'
+  readonly address: string
+  readonly scope_key: string
+  readonly configured: boolean
+  readonly unreadable: boolean
+}
+
 export interface OwnedPersistentCatalog {
   readonly baseUrl: string
   readonly launchId: string
@@ -112,6 +123,9 @@ export interface OwnedPersistentCatalog {
   readonly acMeshCredentialScope?: SwitchCredentialScope
   readonly provideAcMeshCredential?: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>
   readonly collectAcMesh?: () => Promise<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>
+  readonly localSshStatus?: (deviceId:string,addressId:string) => Promise<LocalSshCredentialScope | 'failed' | 'unconfirmed'>
+  readonly saveLocalSsh?: (scope:LocalSshCredentialScope,credentials:FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>
+  readonly resetLocalSsh?: (scope:LocalSshCredentialScope) => Promise<'accepted' | 'failed' | 'unconfirmed'>
   readonly runtimeCollectionOperations?: readonly V2NativeCollectionOperation[]
   readonly prepareRuntimeCollection?: (operation: V2NativeCollectionOperation, deviceId: string, addressId: string) => Promise<'failed' | 'unconfirmed' | {
     scope: FitApCredentialScope | SwitchCredentialScope | AcResourceCredentialScope

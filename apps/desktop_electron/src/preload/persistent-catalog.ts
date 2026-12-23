@@ -10,6 +10,8 @@ contextBridge.exposeInMainWorld('netconsoleDesktop', Object.freeze({
   getRuntimeConfig: () => ipcRenderer.invoke('netconsole:v2-catalog:runtime'),
   requestV2NativeCollection: (request: ProductNativeCollectionRequest) =>
     ipcRenderer.invoke('netconsole:v2-catalog:native-collection', request),
+  configureV2Ssh: (request: {deviceId:string,addressId:string}) =>
+    ipcRenderer.invoke('netconsole:v2-catalog:configure-ssh',request),
   getAppInfo: () => ipcRenderer.invoke(DESKTOP_IPC.getAppInfo),
   getBackendStatus: () => ipcRenderer.invoke(DESKTOP_IPC.getBackendStatus),
   getWorkspaceWindowState: () => ipcRenderer.invoke(DESKTOP_IPC.getWorkspaceWindowState),

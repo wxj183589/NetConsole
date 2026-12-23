@@ -11,6 +11,7 @@ from hashlib import sha256
 from ipaddress import ip_address
 import json
 import re
+from sqlite3 import DatabaseError
 
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
@@ -125,9 +126,12 @@ class ProductSshCredentialStore:
 
     def status(self, device_id, address_id):
         with self._hold(device_id, address_id) as (control, path, scope):
+            try:
+                configured, unreadable = self._read_configuration(control, path, scope) is not None, False
+            except PermissionError:
+                configured, unreadable = False, True
             return {key: scope[key] for key in ("site_id", "device_id", "address_id", "role", "address")} | {
-                "scope_key": self._scope_key(scope),
-                "configured": self._read_configuration(control, path, scope) is not None,
+                "scope_key": self._scope_key(scope), "configured": configured, "unreadable": unreadable,
             }
 
     def configured(self, device_id, address_id):
@@ -210,7 +214,7 @@ def local_ssh_private_command(message, *, store, site_id, launch_id, running, ou
             else:
                 store.reset(*target,expected_scope=key)
         result["status"] = "accepted"
-    except (OSError, ValueError, RuntimeError, TypeError):
+    except (OSError, ValueError, RuntimeError, TypeError, DatabaseError):
         pass
     finally:
         message.clear()
