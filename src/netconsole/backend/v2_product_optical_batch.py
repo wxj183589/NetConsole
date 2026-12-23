@@ -265,7 +265,7 @@ class ProductOpticalBatch:
                 return False
             return self._capture(index,target,key,store)
         self._change(index,state="queued")
-        admission, future = self.scheduler.submit(job, f"{self.runtime.enrollment.site_id}:{device}", run, estimated_raw_bytes=_RAW_LIMIT)
+        admission, future = self.scheduler.submit(job, f"{self.runtime.enrollment.site_id}:{device}", run, estimated_raw_bytes=_RAW_LIMIT, dependency_keys=(f"{self.runtime.enrollment.site_id}:{target.ac_id}",))
         if admission != ScheduleAdmission.ACCEPTED or future is None:
             self._change(index,state="not_submitted",reason="scheduler_unavailable")
             return None
@@ -280,12 +280,14 @@ class ProductOpticalBatch:
         dispatch = token_hex(16)
         device,address = self._ids(target)
         prepared = False
+        owner_token = None
         try:
             if self._credential_key(store,target)[0] != key or self._stop.is_set():
                 raise PermissionError("optical selected credential changed")
             self._change(index,state="preparing")
             scope = self.coordinator.prepare_batch_target(device,address,dispatch,int(target.ac_id))
             prepared = True
+            owner_token = self.coordinator.batch_owner_token(dispatch)
             with self._lock:
                 self._dispatch[index] = dispatch
             if (scope.get("fit_ap_id"),scope.get("address_id"),scope.get("ac_id"),scope.get("role"),scope.get("address")) != (
@@ -314,8 +316,11 @@ class ProductOpticalBatch:
         except (OSError, RuntimeError, ValueError, DatabaseError):
             state, facts = "failed", {}
             if prepared:
-                snapshot = self.coordinator.batch_task_snapshot(dispatch)
-                task = snapshot["tasks"][0] if snapshot and snapshot["status"] == "READ" and len(snapshot["tasks"]) == 1 else None
+                try:
+                    snapshot = self.coordinator.batch_task_snapshot(dispatch)
+                    task = snapshot["tasks"][0] if snapshot and snapshot["status"] == "READ" and len(snapshot["tasks"]) == 1 else None
+                except (OSError,RuntimeError,ValueError,DatabaseError):
+                    task = None
                 if task:
                     facts = {"task_id":task["task_id"],"session_id":task["session_id"]}
                 # Discard any pending credential and close the admitted task.
@@ -325,6 +330,10 @@ class ProductOpticalBatch:
                     drained = False
                 if not drained or task is None:
                     state = "drain_unconfirmed"
+                    # Before this actual worker returns, retain its exact
+                    # device key and Raw budget for the unconfirmed owner.
+                    # Do not release on a failed Task read or timed-out SSH.
+                    self.scheduler.park_device(f"{self.runtime.enrollment.site_id}:{device}",owner_token)
                 elif task["outcome"] in ("OBSERVED","RAW_ONLY"):
                     state = "readback_unconfirmed"
                 elif self._stop.is_set():

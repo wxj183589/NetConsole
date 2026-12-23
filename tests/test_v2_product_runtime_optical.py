@@ -555,3 +555,61 @@ def test_independent_ac_optical_group_two_actual_workers_and_same_ac_exclusive(o
                 assert proof.payload==f.payload and proof.item.fact_count==1
     f.coordinator.request_shutdown()
     assert f.coordinator.shutdown_drained
+
+
+def test_optical_unconfirmed_transport_fences_exact_ap_and_parent_ac_in_shared_scheduler(ordinary, monkeypatch):
+    from time import monotonic,sleep
+    from netconsole.backend import v2_product_ssh_credentials as credentials
+    from netconsole.backend.v2_product_optical_batch import optical_batch_private_command
+    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+    from netconsole.core.v2_collection_scheduler import ScheduleAdmission
+    from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+    f=ordinary
+    with f.runtime.hold_site() as (site,_,__):
+        detail=IntegerCatalog(site).get_device(f.ap)
+        address=next(a for a in detail.addresses.items if a.address_id==f.backup)
+    monkeypatch.setattr(credentials,"_protected_profile",profile._protected_profile)
+    monkeypatch.setattr(credentials,"_write_marker_handle",lambda handle,data:handle.write_bytes(data))
+    vault={}
+    def protect(raw,entropy):
+        token=sha256(raw+entropy).digest();vault[(token,entropy)]=raw;return token
+    monkeypatch.setattr(credentials,"protect_windows_data",protect)
+    monkeypatch.setattr(credentials,"unprotect_windows_data",lambda cipher,entropy:vault[(cipher,entropy)])
+    credentials.ProductSshCredentialStore(f.runtime).save(f.ap,f.backup,credentials.SshConfiguration(22,"fixture","synthetic-secret"))
+    original=fixed.open_native_fit_ap_ssh_session
+    @contextmanager
+    def close_unconfirmed(slot,**kwargs):
+        with original(slot,**kwargs) as session:
+            yield session
+        raise HostFitApSshCloseUnconfirmed("synthetic native close not confirmed")
+    monkeypatch.setattr(fixed,"open_native_fit_ap_ssh_session",close_unconfirmed)
+    with open_catalog_collection_scheduler(runtime_shared=True) as scheduler:
+        app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token="b"*32)
+        view=_ReadOnlySite(f.site.directory,f.site.site_id,Event(),domains=("static",))
+        install_persistent_fit_ap_optical_route(app,view,f.launch,runtime_owner=f.coordinator,scheduler=scheduler)
+        query={"site_id":str(f.site.site_id),"requested_launch_id":f.launch}
+        headers={DESKTOP_SESSION_HEADER:"b"*32}
+        msg={"command":"start-fit-ap-batch","request_id":"d"*32,"site_id":query["site_id"],"launch_id":f.launch,
+             "targets":[{"device_id":str(f.ap),"address_id":str(f.backup),"ac_id":str(detail.controller_id),"role":address.role,"address":address.address}]}
+        out=StringIO()
+        assert optical_batch_private_command(msg,coordinator=f.coordinator,site_id=f.site.site_id,launch_id=f.launch,running=lambda:True,output=out)
+        with TestClient(app) as client:
+            deadline=monotonic()+10
+            while monotonic()<deadline:
+                state=client.get("/api/v2/integer/catalog/fit-ap-optical/batch/status",params=query,headers=headers).json()
+                if state["status"] not in ("preflight","running"):break
+                sleep(.01)
+            else:pytest.fail("unconfirmed optical owner did not report")
+        assert state["status"]=="drain_unconfirmed",state
+        assert state["items"][0]["state"]=="drain_unconfirmed"
+        assert f.calls==["display transceiver diagnosis interface","closed"]
+        assert scheduler.budget_snapshot()["parked_native_slots"]==1
+        # Neither another business using that AP endpoint nor a related parent
+        # AC operation may start while this old native owner remains uncertain.
+        for device in (f.ap,detail.controller_id):
+            result,future=scheduler.submit(f"other:{device}",f"{f.site.site_id}:{device}",lambda stop:"unsafe")
+            assert result==ScheduleAdmission.DRAIN_UNCONFIRMED and future is None
+        assert not scheduler.release_parked_device(f"{f.site.site_id}:{f.ap}",object())
+        assert f.coordinator.batch.snapshot()["status"]=="drain_unconfirmed"
+        f.coordinator.request_shutdown()
+        assert not f.coordinator.shutdown_drained

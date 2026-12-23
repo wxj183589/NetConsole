@@ -136,11 +136,18 @@ def install_persistent_fit_ap_optical_route(
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         try:
+            exact_owner = runtime_owner.batch_owner_token(dispatch_id,ap,address) if use_runtime else owner
+            ac_id = (exact_owner._runtime_binding.slot.capture.target.ac_id if use_runtime else exact_owner.request.ac_id)
+            def run_and_fence():
+                try:
+                    return runtime_owner.run(ap,address,dispatch_id=dispatch_id) if use_runtime else exact_owner.run(dispatch_id=dispatch_id)
+                finally:
+                    if exact_owner.unattended_state == "DRAIN_UNCONFIRMED":
+                        scheduler.park_device(f"{site.site_id}:{ap}",exact_owner)
             return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **run_catalog_collection(
                     scheduler, operation="FIT_AP_OPTICAL", site_id=site.site_id,
-                    device_id=ap, lease_active=site.active,
-                    run=(lambda: runtime_owner.run(ap, address, dispatch_id=dispatch_id)) if use_runtime
-                    else (lambda: owner.run(dispatch_id=dispatch_id)),
+                    device_id=ap, lease_active=site.active,run=run_and_fence,
+                    dependency_keys=(f"{site.site_id}:{ac_id}",),
                 )}
         except NativeFitApOpticalDeferred as deferred:
             capture = deferred.projection.capture

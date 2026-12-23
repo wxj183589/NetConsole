@@ -215,6 +215,10 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 raise PermissionError("optical controller changed before native admission")
             return owner.pending.scope
 
+    def batch_owner_token(self, dispatch, device_id=None, address_id=None):
+        with self._lock:
+            return self._get(dispatch,device_id,address_id).owner
+
     def batch_task_snapshot(self, dispatch):
         with self._lock:
             owner = self._get(dispatch).owner
