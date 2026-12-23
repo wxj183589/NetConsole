@@ -1430,11 +1430,13 @@ def open_v2_persistent_catalog(
                     if re.fullmatch("[a-f0-9]{32}", prior_launch_id) is None or prior_launch_id == launch_id:
                         raise ValueError("invalid prior Quick Ping capture launch")
                     with runtime_admission.hold_site() as (read_site, root, held):
-                        target, probes, approved_address = read_enrolled_quick_ping_completion(
+                        verified, origin = read_enrolled_quick_ping_completion(
                             read_site, root, held, task_id=requested_task, session_id=requested_session,
-                            capture_launch_id=prior_launch_id,
+                            capture_launch_id=prior_launch_id, include_origin=True,
                         )
-                    evidence_meta = {"evidence": "ENROLLED_TASKS_RAW_FACTS_RECONCILED"}
+                        target, probes, approved_address = verified
+                    evidence_meta = {"evidence": "ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED"
+                                     if origin == "MACHINE_RETURN" else "ENROLLED_TASKS_RAW_FACTS_RECONCILED"}
                 else:
                     verified = quick_ping_prior_history.read_proof(prior_launch_id, requested_task, requested_session)
                     if type(verified) is not VerifiedQuickPingPriorHistory or encode_id(verified.target.site_id) != binding["site_id"]:
