@@ -434,11 +434,12 @@ async function readSwitches() {
         <p v-else-if="nativeMrMeshHistoryError" role="alert">{{ nativeMrMeshHistoryError }}</p>
         <template v-else-if="nativeMrMeshHistory">
           <p v-if="importedMrMesh">其他电脑回传 MR 事实与原始证据已核对；每页只检查 16 个历史任务。</p>
+          <p data-testid="native-mr-mesh-history-source">历史来源：{{ importedMrMesh ? '其他电脑回传（MACHINE_RETURN_RECONCILED）' : '本机采集（COMMITTED_RAW_AND_CURRENT_INDEX）' }}</p>
           <p v-if="!nativeMrMeshHistory.length">当前页没有已登记的 MR Mesh-Link History。</p>
           <button v-if="importedMrMesh && importedMrMeshCursor" type="button" @click="readImportedMrMeshHistory(true)">下一页</button>
           <details v-for="row in nativeMrMeshHistory" :key="row.task_id">
             <summary>任务 {{ row.task_id }} · {{ row.outcome }} · {{ row.observed_at_ns }}</summary>
-            <p>会话 {{ row.session_id }} · Facts {{ row.fact_count ?? '未生成' }} · Raw 收据 SHA-256 {{ row.raw_receipt_sha256 || '未登记' }}</p>
+            <p data-testid="native-mr-mesh-history-evidence">Task ID：{{ row.task_id }} · Session ID：{{ row.session_id }} · Facts：{{ row.fact_count ?? '未生成' }} · Raw receipt SHA-256：{{ row.raw_receipt_sha256 || '未登记' }}</p>
             <button type="button" data-testid="native-mr-mesh-raw" :disabled="nativeMrMeshRaw?.taskId === row.task_id" @click="readNativeMrMeshRaw(row)">读取该任务 Raw</button>
             <p v-if="nativeMrMeshRaw?.taskId === row.task_id" role="status">Raw 完整性：{{ nativeMrMeshRaw.integrity === 'VERIFIED' ? 'SHA-256 已验证' : '未登记 SHA-256，未做摘要校验' }}</p>
             <pre v-if="nativeMrMeshRaw?.taskId === row.task_id" class="raw-output">{{ nativeMrMeshRaw.text }}</pre>

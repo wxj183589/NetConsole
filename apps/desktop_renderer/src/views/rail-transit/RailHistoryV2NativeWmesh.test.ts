@@ -159,7 +159,11 @@ it('maps the mature MR entry to the installed V2 collection History route withou
     expect(runtime.collect).toHaveBeenCalledWith({ operation: 'mr-mesh-link', deviceId: '21', addressId: '23' })
     expect(wrapper.text()).toContain('MR Mesh-Link 采集事实已确认')
     expect(wrapper.text()).toContain('任务 9007199254740993')
-    expect(wrapper.text()).toContain('Facts 2')
+    expect(wrapper.get('[data-testid="native-mr-mesh-history-source"]').text()).toContain('本机采集（COMMITTED_RAW_AND_CURRENT_INDEX）')
+    expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain('Task ID：9007199254740993')
+    expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain('Session ID：9007199254740994')
+    expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain('Facts：2')
+    expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain(`Raw receipt SHA-256：${historyItem.raw_receipt_sha256}`)
     expect(wrapper.text()).toContain('MR Mesh-Link 历史索引')
     const rawFetch = vi.fn(async (_input: RequestInfo | URL) => new Response('verified mr mesh raw', { status: 200, headers: {
       'cache-control': 'no-store', 'x-netconsole-raw-receipt-sha256': historyItem.raw_receipt_sha256,
@@ -232,6 +236,11 @@ it('reads reconciled peer MR history in the selected visible window and verifies
     vm.nativeDevice='21';await flushPromises();vm.nativeAddress='23';await flushPromises()
     await wrapper.get('[data-testid="imported-mr-mesh-history"]').trigger('click');await flushPromises()
     expect(wrapper.text()).toContain('其他电脑回传 MR 事实与原始证据已核对')
+    expect(wrapper.get('[data-testid="native-mr-mesh-history-source"]').text()).toContain('其他电脑回传（MACHINE_RETURN_RECONCILED）')
+    expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain('Task ID：9007199254740993')
+    expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain('Session ID：4')
+    expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain('Facts：2')
+    expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain(`Raw receipt SHA-256：${row.raw_receipt_sha256}`)
     const rawFetch=vi.fn(async (_input:RequestInfo|URL)=>new Response('verified mr mesh raw',{status:200,headers:{
       'cache-control':'no-store','x-netconsole-raw-receipt-sha256':row.raw_receipt_sha256,
       'x-netconsole-raw-payload-sha256':'58cbf88e24c2a314a45dd2fe5e730496420c90c33fed00c6d8458c2026817161'}}))
