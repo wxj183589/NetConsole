@@ -16,7 +16,7 @@ import type { TaskItem, TaskSummary } from '../../types/task'
 import { taskStatusLabel } from '../../utils/taskStatus'
 import { formatTaskDateTime } from '../../utils/dateTime'
 import { cancelDeviceTaskSchedule, deviceMaintenanceTask, listDeviceTaskSchedules, deviceTaskLabels, type DeviceTaskKind, type DeviceTaskSchedule } from '../../api/deviceOperations'
-import { getIntegerUnattendedTasks, stopIntegerUnattended, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, type IntegerUnattendedTasks, type UnattendedOwner } from '../../api/v2IntegerUnattended'
+import { getIntegerUnattendedTasks, stopIntegerUnattended, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, stopIntegerSyslogRun, type IntegerUnattendedTasks, type UnattendedOwner } from '../../api/v2IntegerUnattended'
 import { getIntegerRuntimeReady, type IntegerRuntimeReady } from '../../api/v2IntegerCatalog'
 import { downloadBackendResource } from '../../platform/runtime'
 import { isFeatureEnabled } from '../../features'
@@ -377,6 +377,25 @@ async function stopV2HeartbeatWindow():Promise<void>{
   }catch(cause){if(v2ScopeReady()&&scope.launchId===v2Scope!.launchId&&scope.siteId===v2Scope!.siteId)v2Error.value=apiErrorDetail(cause).message||'Heartbeat 窗口退出未确认。'}
   finally{v2HeartbeatStopping.value=false}
 }
+const v2SyslogRun=computed(()=>v2Snapshot.value?.other_runs.find(run=>run.owner==='syslog'&&run.individual_stop_available&&run.run_id!==null&&run.session_id!==null))
+const v2SyslogStopping=ref(false)
+async function stopV2SyslogRun():Promise<void>{
+  const run=v2SyslogRun.value
+  if(!run||run.run_id===null||run.session_id===null||!v2ScopeReady()||v2SyslogStopping.value)return
+  const scope={...v2Scope!}
+  if(!await confirm({type:'WARNING',title:'仅停止 Syslog 统一任务',message:'同时停止 TCP/UDP 接收，排空已收到的原始日志并归档；其他采集继续运行。',confirmText:'停止并归档 Syslog'}))return
+  if(!v2ScopeReady()||scope.siteId!==v2Scope!.siteId||scope.launchId!==v2Scope!.launchId)return
+  v2SyslogStopping.value=true
+  try{
+    const result=await stopIntegerSyslogRun(scope,String(run.run_id),String(run.session_id))
+    if(!v2ScopeReady()||scope.siteId!==v2Scope!.siteId||scope.launchId!==v2Scope!.launchId)return
+    if(result.drain==='DRAIN_PENDING')ElMessage.info('Syslog 已请求停止，正在排空，归档尚未确认。')
+    else if(result.archive_confirmed)ElMessage.success('Syslog 已停止并确认归档。')
+    else ElMessage.warning('Syslog 归档未确认。')
+    await refreshV2Tasks()
+  }catch(cause){if(v2ScopeReady()&&scope.siteId===v2Scope!.siteId&&scope.launchId===v2Scope!.launchId)v2Error.value=apiErrorDetail(cause).message||'Syslog 停止归档未确认。'}
+  finally{v2SyslogStopping.value=false}
+}
 const v2IndividualStopping=ref('')
 async function stopV2FiniteTask(row:V2TaskRow):Promise<void>{
   if(!v2ScopeReady()||!row.cancelable||!row.sessionId||!row.operation||v2IndividualStopping.value)return
@@ -612,6 +631,9 @@ function residentProgressLabel(task: TaskItem): string {
           <template v-else>
             <p v-if="v2HeartbeatWindow">Heartbeat {{ v2HeartbeatWindow.target?.address }} · {{ v2HeartbeatWindow.target?.role==='BACKUP'?'备用地址':'主管理地址' }}
               <el-button link type="danger" :loading="v2HeartbeatStopping" :disabled="v2HeartbeatStopping" data-testid="v2-heartbeat-window-stop" @click="stopV2HeartbeatWindow">停止此 Heartbeat 窗口</el-button>
+            </p>
+            <p v-if="v2SyslogRun">Syslog TCP/UDP 统一采集
+              <el-button link type="danger" :loading="v2SyslogStopping" :disabled="v2SyslogStopping" data-testid="v2-syslog-run-stop" @click="stopV2SyslogRun">停止并归档 Syslog</el-button>
             </p>
             <table v-if="v2TaskRows.length" class="v2-task-table">
               <thead><tr><th>任务</th><th>状态</th><th>结果</th><th>历史证据</th></tr></thead>

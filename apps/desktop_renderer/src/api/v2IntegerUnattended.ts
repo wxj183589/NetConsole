@@ -214,7 +214,7 @@ export async function getIntegerUnattendedTasks(
     if (!run || !['heartbeat', 'syslog', 'mr_mesh_link', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources', 'switch_lldp', 'switch_port_inventory', 'config_snapshot'].includes(run.owner) || owners.has(run.owner)
       || !result.owners[run.owner].configured || run.identity_origin !== (['mr_mesh_link', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources', 'switch_lldp', 'switch_port_inventory', 'config_snapshot'].includes(run.owner) ? 'HOST_BOUND_SESSION' : 'HOST_BOUND_RUN')
       || !['NOT_STARTED', 'READ', 'UNAVAILABLE'].includes(run.tasks_binding)
-      || (run.individual_stop_available!==undefined&&(run.owner!=='heartbeat'||typeof run.individual_stop_available!=='boolean'||!run.target||typeof run.target.address!=='string'||!['PRIMARY','BACKUP'].includes(run.target.role)))
+      || (run.individual_stop_available!==undefined&&(!['heartbeat','syslog'].includes(run.owner)||typeof run.individual_stop_available!=='boolean'||run.owner==='heartbeat'&&(!run.target||typeof run.target.address!=='string'||!['PRIMARY','BACKUP'].includes(run.target.role))))
       || !Array.isArray(run.tasks) || (run.tasks_binding !== 'READ' && run.tasks.length !== 0)
       || (['mr_mesh_link', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources', 'switch_lldp', 'switch_port_inventory', 'config_snapshot'].includes(run.owner) ? run.run_id !== null || run.tasks.length !== (run.tasks_binding === 'READ' ? 1 : 0) : integerQuickPingIdText(run.run_id) === null)
       || (run.owner === 'heartbeat' ? run.session_id !== null : integerQuickPingIdText(run.session_id) === null)
@@ -252,6 +252,15 @@ export async function stopIntegerHeartbeatWindow(scope:IntegerUnattendedScope,ru
   const query=new URLSearchParams({site_id:String(scope.siteId),launch_id:scope.launchId})
   const result=await apiRequest<{site_id:IntegerWireId;launch_id:string;run_id:IntegerWireId;drain:'DRAINED'|'DRAIN_PENDING';native_state:string}>(`/api/v2/integer/unattended/heartbeat-runs/${encodeURIComponent(runId)}/stop?${query}`,{method:'POST',signal,coalesce:false})
   if(String(result.site_id)!==String(scope.siteId)||result.launch_id!==scope.launchId||String(result.run_id)!==runId||!['DRAINED','DRAIN_PENDING'].includes(result.drain)||typeof result.native_state!=='string'||result.drain==='DRAINED'&&result.native_state==='DRAIN_UNCONFIRMED')throw new Error('Heartbeat 窗口退出未确认')
+  return result
+}
+
+export async function stopIntegerSyslogRun(scope:IntegerUnattendedScope,runId:string,sessionId:string,signal?:AbortSignal){
+  scopePath(scope,'tasks')
+  if(!validIntegerId(runId)||!validIntegerId(sessionId))throw new Error('无效的 Syslog 统一任务')
+  const query=new URLSearchParams({site_id:String(scope.siteId),launch_id:scope.launchId,session_id:sessionId})
+  const result=await apiRequest<{site_id:IntegerWireId;launch_id:string;run_id:IntegerWireId;session_id:IntegerWireId;drain:'DRAINED'|'DRAIN_PENDING'|'DRAIN_FAILED';archive_confirmed:boolean}>(`/api/v2/integer/unattended/syslog-runs/${encodeURIComponent(runId)}/stop?${query}`,{method:'POST',signal,coalesce:false})
+  if(String(result.site_id)!==String(scope.siteId)||result.launch_id!==scope.launchId||String(result.run_id)!==runId||String(result.session_id)!==sessionId||!['DRAINED','DRAIN_PENDING','DRAIN_FAILED'].includes(result.drain)||result.archive_confirmed!==(result.drain==='DRAINED'))throw new Error('Syslog 统一任务停止归档未确认')
   return result
 }
 

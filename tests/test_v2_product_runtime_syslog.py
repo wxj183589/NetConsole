@@ -108,9 +108,29 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
                 rows=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()["other_runs"]
                 return next(row for row in rows if row["owner"]=="syslog")
             _wait(lambda: len(task_run()["tasks"])==2)
-            stopped=client.post(url+"/stop",params=scope,headers=headers)
+            current=task_run()
+            assert current["individual_stop_available"] is True
+            stop_path=f"/api/v2/integer/unattended/syslog-runs/{current['run_id']}/stop"
+            stop_scope={**scope,"session_id":str(current["session_id"])}
+            assert client.post(stop_path,params={**stop_scope,"session_id":"99999"},headers=headers).status_code==403
+            if run_ids:
+                assert client.post(f"/api/v2/integer/unattended/syslog-runs/{run_ids[0]}/stop",params=stop_scope,headers=headers).status_code==403
+            # Inject one unconfirmed ingress drain without closing the real
+            # dual sockets. The next invocation performs the actual stop.
+            if idx==0:
+                with monkeypatch.context() as delayed:
+                    delayed.setattr(desktop.IntegerSyslogIngress,"stop",lambda *a,**kw:False)
+                    pending=client.post(stop_path,params=stop_scope,headers=headers)
+                    assert pending.status_code==202 and pending.json()["archive_confirmed"] is False
+                    assert not owned.collector_guard_drained
+                    with pytest.raises((PermissionError,OSError)):
+                        with collector._reserve_persistent_v2_collector(physical_only):pass
+            stopped=client.post(stop_path,params=stop_scope,headers=headers)
             assert stopped.status_code==200,stopped.text
-            assert stopped.json()["runtime_admission"] and stopped.json()["state"]=="STOPPED"
+            assert stopped.json()["drain"]=="DRAINED" and stopped.json()["archive_confirmed"] is True
+            status=client.get(url+"/status",params=scope,headers=headers).json()
+            assert status["runtime_admission"] and status["state"]=="STOPPED"
+            assert client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["state"]=="OPEN"
             rows=client.get(url+"/readback",params=scope,headers=headers).json()["readback"]
             assert {row["transport"] for row in rows}=={"UDP","TCP"}
             assert all(row["device_id"]==11 for row in rows)

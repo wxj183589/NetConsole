@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   stopIntegerUnattended: vi.fn(),
   cancelIntegerFiniteTask: vi.fn(),
   stopIntegerHeartbeatWindow: vi.fn(),
+  stopIntegerSyslogRun: vi.fn(),
   downloadBackendResource: vi.fn(),
   apiRequest: vi.fn(),
   confirm: vi.fn(),
@@ -27,6 +28,7 @@ vi.mock('../../api/v2IntegerUnattended', () => ({
   stopIntegerUnattended: mocks.stopIntegerUnattended,
   cancelIntegerFiniteTask: mocks.cancelIntegerFiniteTask,
   stopIntegerHeartbeatWindow: mocks.stopIntegerHeartbeatWindow,
+  stopIntegerSyslogRun: mocks.stopIntegerSyslogRun,
 }))
 vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(), getIntegerRuntimeReady: mocks.getIntegerRuntimeReady }))
 vi.mock('../../api/client', () => ({
@@ -215,6 +217,22 @@ describe('JobCenterView V2 product integration', () => {
     await wrapper.get('[data-testid="v2-heartbeat-window-stop"]').trigger('click')
     await flushPromises()
     expect(mocks.stopIntegerHeartbeatWindow).toHaveBeenCalledExactlyOnceWith(scope,String(run.run_id))
+    expect(mocks.cancelIntegerFiniteTask).not.toHaveBeenCalled()
+    expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('stops unified TCP/UDP Syslog run, not a segment or unrelated owner',async()=>{
+    const live=snapshot()
+    live.other_runs.push({owner:'syslog',identity_origin:'HOST_BOUND_RUN',run_id:'30',session_id:'31',tasks_binding:'READ',tasks:[{task_id:'32',session_id:'31',operation:'SYSLOG',state:'RUNNING',outcome:null,fact_count:null}]} as any)
+    Object.assign(live.other_runs.at(-1)!,{individual_stop_available:true})
+    mocks.getIntegerUnattendedTasks.mockResolvedValue(live)
+    mocks.stopIntegerSyslogRun.mockResolvedValue({drain:'DRAIN_PENDING',archive_confirmed:false})
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    await wrapper.get('[data-testid="v2-syslog-run-stop"]').trigger('click')
+    await flushPromises()
+    expect(mocks.stopIntegerSyslogRun).toHaveBeenCalledExactlyOnceWith(scope,'30','31')
     expect(mocks.cancelIntegerFiniteTask).not.toHaveBeenCalled()
     expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
     wrapper.unmount()

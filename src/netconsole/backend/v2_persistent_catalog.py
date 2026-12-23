@@ -2190,6 +2190,38 @@ def open_v2_persistent_catalog(
             response.status_code=200 if result["drain"]=="DRAINED" else 202
             return {"site_id":encode_id(site.site_id),"launch_id":launch_id,**result}
 
+        @app.post("/api/v2/integer/unattended/syslog-runs/{run_id}/stop")
+        def stop_unattended_syslog_run(request: Request,response: Response,run_id: str,site_id: str,launch_id: str,session_id: str):
+            response.headers.update(_NO_STORE)
+            if getattr(request.state,"desktop_session_authenticated",False) is not True:
+                raise HTTPException(401,"desktop session required",headers=_NO_STORE)
+            if (site_id,launch_id)!=(str(site.site_id),binding["launch_id"]):
+                raise HTTPException(409,"Syslog run launch changed",headers=_NO_STORE)
+            if (sorted(k for k,_ in request.query_params.multi_items())!=["launch_id","session_id","site_id"]
+                    or request.headers.get("content-length") not in (None,"0") or "transfer-encoding" in request.headers):
+                raise HTTPException(400,"exact Syslog run scope required",headers=_NO_STORE)
+            if runtime_admission is None or not site.active():
+                raise HTTPException(403,"ordinary Syslog run unavailable",headers=_NO_STORE)
+            try:
+                if any(not value.isascii() or not value.isdecimal() or len(value)>19 or value.startswith("0") for value in (run_id,session_id)):
+                    raise ValueError("invalid run")
+                selected,session=require_id(int(run_id)),require_id(int(session_id))
+            except ValueError:
+                raise HTTPException(400,"invalid Syslog run identity",headers=_NO_STORE) from None
+            with syslog_lock:
+                application=syslog_application
+                raw_scope=application.current_scope if type(application) is ProductRuntimeSyslog else None
+                if raw_scope is None or (raw_scope.run_id,raw_scope.session_id)!=(selected,session):
+                    raise HTTPException(403,"exact current Syslog unified task required",headers=_NO_STORE)
+                try:sealed=application.stop() is True
+                except (OSError,RuntimeError,TypeError,ValueError,sqlite3.DatabaseError):sealed=False
+                released=application.shutdown_resources_released
+                drain="DRAINED" if sealed and released else "DRAIN_FAILED" if released else "DRAIN_PENDING"
+                result={"site_id":encode_id(site.site_id),"launch_id":launch_id,"run_id":encode_id(selected),
+                        "session_id":encode_id(session),"drain":drain,"archive_confirmed":sealed and released}
+            response.status_code=200 if drain=="DRAINED" else 202 if drain=="DRAIN_PENDING" else 503
+            return result
+
         def unattended_tasks_snapshot() -> dict:
             """One approved current admission, not a site-wide task inventory."""
             observed = unattended_snapshot()
@@ -2279,6 +2311,7 @@ def open_v2_persistent_catalog(
                             "owner": "syslog", "identity_origin": "HOST_BOUND_RUN",
                             "run_id": encode_id(raw_scope.run_id), "session_id": encode_id(raw_scope.session_id),
                             "tasks_binding": syslog_tasks["status"], "tasks": syslog_tasks["tasks"],
+                            **({"individual_stop_available":not syslog_application.shutdown_resources_released} if type(syslog_application) is ProductRuntimeSyslog else {}),
                         })
                 finally:
                     syslog_lock.release()

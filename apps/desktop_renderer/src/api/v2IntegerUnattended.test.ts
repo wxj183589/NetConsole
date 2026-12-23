@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import {
-  getIntegerUnattendedStatus, stopIntegerUnattended, getIntegerUnattendedTasks, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, type IntegerUnattendedStatus,
+  getIntegerUnattendedStatus, stopIntegerUnattended, getIntegerUnattendedTasks, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, stopIntegerSyslogRun, type IntegerUnattendedStatus,
 } from './v2IntegerUnattended'
 
 const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
@@ -225,4 +225,15 @@ it('uses exact Heartbeat window identity and rejects a stale or unconfirmed term
   expect(String(mock.mock.calls[0]![0])).toContain(`/unattended/heartbeat-runs/${runId}/stop?site_id=${scope.siteId}&launch_id=${scope.launchId}`)
   await expect(stopIntegerHeartbeatWindow(scope,runId)).rejects.toThrow('未确认')
   await expect(stopIntegerHeartbeatWindow(scope,runId)).rejects.toThrow('未确认')
+})
+
+
+it('uses exact unified Syslog run/session and rejects unconfirmed archive success',async()=>{
+  const pending={site_id:scope.siteId,launch_id:scope.launchId,run_id:'31',session_id:'32',drain:'DRAIN_PENDING',archive_confirmed:false}
+  const mock=vi.fn().mockResolvedValueOnce(json(pending,202)).mockResolvedValueOnce(json({...pending,drain:'DRAINED'})).mockResolvedValueOnce(json({...pending,session_id:'33'}))
+  vi.stubGlobal('fetch',mock)
+  expect(await stopIntegerSyslogRun(scope,'31','32')).toEqual(pending)
+  expect(String(mock.mock.calls[0]![0])).toContain(`/unattended/syslog-runs/31/stop?site_id=${scope.siteId}&launch_id=${scope.launchId}&session_id=32`)
+  await expect(stopIntegerSyslogRun(scope,'31','32')).rejects.toThrow('未确认')
+  await expect(stopIntegerSyslogRun(scope,'31','32')).rejects.toThrow('未确认')
 })
