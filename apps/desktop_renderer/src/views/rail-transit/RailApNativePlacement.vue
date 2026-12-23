@@ -83,9 +83,15 @@ function beginEditPlacement(row:Row) {
   replacementSegment.value=segmentId!
 }
 function cancelEditPlacement() {editingPlacement.value=undefined;replacementAp.value='';replacementSegment.value=''}
+function isAmbiguousReplacement(candidate:RailPlacement['aps'][number]) {
+  return candidate.device_id!==editingPlacement.value?.device_id&&ambiguousAps.value.has(apLabel(candidate))
+}
+const validReplacement=computed(()=>!!editingPlacement.value
+  &&data.value?.aps.some(a=>a.device_id===replacementAp.value&&!isAmbiguousReplacement(a))
+  &&data.value.segments.some(s=>s.segment_id===replacementSegment.value))
 async function saveEditPlacement() {
   const current=scope.value,prior=editingPlacement.value,deviceId=replacementAp.value,segmentId=replacementSegment.value
-  if(!current||!prior||!matches(current)||!editable.value||busy.value||!data.value?.aps.some(a=>a.device_id===deviceId)||!data.value.segments.some(s=>s.segment_id===segmentId)) return
+  if(!current||!prior||!matches(current)||!editable.value||busy.value||!validReplacement.value) return
   busy.value=true;error.value='';notice.value=''
   try {
     const value=await replaceRailPlacement(current,prior.device_id,prior.segment_id,deviceId,segmentId)
@@ -97,10 +103,10 @@ async function saveEditPlacement() {
 async function removePlacement(row:Row) {
   const current=scope.value,[deviceId,segmentId]=row.key.split(':')
   if(!current||!matches(current)||!editable.value||busy.value||!data.value?.placements.some(p=>p.device_id===deviceId&&p.segment_id===segmentId)) return
-  if(!await confirm({type:'WARNING',title:'移除 AP 布点关联',message:`仅移除「${row.name}」与「${row.interval}」的工程关联；不会删除 AP 或区间。`,confirmText:'确认移除'})) return
-  if(scope.value!==current||!matches(current)) return
   busy.value=true;error.value='';notice.value=''
   try {
+    if(!await confirm({type:'WARNING',title:'移除 AP 布点关联',message:`仅移除「${row.name}」与「${row.interval}」的工程关联；不会删除 AP 或区间。`,confirmText:'确认移除'})) return
+    if(scope.value!==current||!matches(current)||!editable.value||!data.value?.placements.some(p=>p.device_id===deviceId&&p.segment_id===segmentId)) return
     const value=await removeRailPlacement(current,deviceId!,segmentId!)
     if(scope.value!==current||!matches(current)) return
     data.value=value;if(editingPlacement.value?.device_id===deviceId&&editingPlacement.value.segment_id===segmentId)cancelEditPlacement()
@@ -152,9 +158,9 @@ onBeforeUnmount(()=>{unsubscribe?.();clear()})
       <p v-if="already">所选 AP 与区间已关联。</p>
       <div v-if="editingPlacement" class="placement-controls" data-testid="placement-editor">
         <strong>修改既有布点关联</strong>
-        <label>改为 AP <select v-model="replacementAp" :disabled="busy"><option v-for="a in data.aps" :key="a.device_id" :value="a.device_id">{{apLabel(a)}}</option></select></label>
+        <label>改为 AP <select v-model="replacementAp" :disabled="busy"><option v-for="a in data.aps" :key="a.device_id" :value="a.device_id" :disabled="isAmbiguousReplacement(a)">{{apLabel(a)}}{{isAmbiguousReplacement(a) ? '（身份待核对）' : ''}}</option></select></label>
         <label>改为区间 <select v-model="replacementSegment" :disabled="busy"><option v-for="s in data.segments" :key="s.segment_id" :value="s.segment_id">{{segmentNames.get(s.segment_id)}}</option></select></label>
-        <el-button type="primary" :disabled="busy" @click="saveEditPlacement">保存关联修改</el-button>
+        <el-button type="primary" :disabled="busy||!validReplacement" @click="saveEditPlacement">保存关联修改</el-button>
         <el-button :disabled="busy" @click="cancelEditPlacement">取消</el-button>
       </div>
       <section class="association-list" aria-label="已保存区间布点">
