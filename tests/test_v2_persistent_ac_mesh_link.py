@@ -584,3 +584,35 @@ def test_ac_local_prepare_uses_separate_grant_and_new_scope(native_ac, monkeypat
     assert (folder/"1.raw").read_bytes()==(folder/"1.receipt").read_bytes()==b""
     with closing(site._open("tasks")) as db:
         assert db.execute("SELECT operation FROM collection_admissions WHERE task_id=?",(grant["task_id"],)).fetchone()==("AC_MESH_LINK",)
+
+
+def test_ac_collect_route_only_exact_separate_owner_and_shared_scheduler(formal_ac_owner):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend.v2_persistent_ac_mesh_link import install_persistent_ac_mesh_collect_route
+    from netconsole.core.v2_collection_scheduler import CollectionScheduler
+    site,slot,raw,receipt,events,host,bind=formal_ac_owner
+    owner=bind()
+    app=FastAPI()
+    @app.middleware("http")
+    async def desktop(request,call_next):
+        request.state.desktop_session_authenticated=request.headers.get("x-test-session")=="approved"
+        return await call_next(request)
+    view=_ReadOnlySite(site.directory,site.site_id,Event())
+    scheduler=CollectionScheduler()
+    install_persistent_ac_mesh_collect_route(app,view,"b"*32,owner=owner,scheduler=scheduler)
+    client=TestClient(app)
+    path="/api/v2/integer/catalog/ac-mesh-link/collect"
+    params={"site_id":str(slot.target.site_id),"requested_launch_id":"b"*32,"device_id":str(slot.target.ac_id),
+            "address_id":str(slot.target.address_id)}
+    headers={"x-test-session":"approved"}
+    assert client.post(path,params=params).status_code==401
+    assert client.post(path,params={**params,"address_id":"999"},headers=headers).status_code==403
+    assert client.post(path,params={**params,"task_id":"11"},headers=headers).status_code==400
+    assert not events and not host.calls
+    dispatched=client.post(path,params=params,headers=headers)
+    assert dispatched.status_code==200 and dispatched.json()["status"]=="observed"
+    assert client.post(path,params=params,headers=headers).status_code==403
+    assert len(host.calls)==1 and raw.read_bytes()==_RESPONSE.encode()
+    view.closed.set()
+    scheduler.shutdown()

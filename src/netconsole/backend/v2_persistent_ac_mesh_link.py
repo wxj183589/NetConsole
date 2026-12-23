@@ -94,3 +94,14 @@ def install_ac_mesh_history_route(
                 for row in rows
             ],
         }
+
+
+def install_persistent_ac_mesh_collect_route(app: FastAPI, site, launch_id: str, *, owner=None, scheduler=None) -> None:
+    """Independent AC grant route; never accepts internal task or credential data."""
+    from netconsole.backend.v2_product_ac_mesh_approval import ProductAcMeshOwner
+    from netconsole.backend.v2_persistent_mr_mesh_link import _install_mesh_collect_route
+    _install_mesh_collect_route(
+        app, site, launch_id, owner=owner, scheduler=scheduler, owner_type=ProductAcMeshOwner,
+        operation="AC_MESH_LINK", route_name="ac-mesh-link", request_header="x-netconsole-ac-mesh-request",
+        target_id=lambda target: target.ac_id,
+    )
