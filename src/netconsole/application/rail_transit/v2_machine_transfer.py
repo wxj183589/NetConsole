@@ -1711,7 +1711,7 @@ def _recover_unconfirmed_collection_admission(site, fact, *, source_id, generati
     return [fact["remote_task_id"], task, session]
 
 
-def _validate_import_bindings(site, source_id, generation_id, resources, saved):
+def _validate_import_bindings(site, source_id, generation_id, resources, saved, *, restore_missing=False):
     if type(saved) is not list or any(type(row) is not list or len(row) != 2 for row in saved):
         raise ValueError("machine transfer completed Static bindings are invalid")
     bindings = {_positive(remote, "remote device"): _positive(local, "host device") for remote, local in saved}
@@ -1721,6 +1721,8 @@ def _validate_import_bindings(site, source_id, generation_id, resources, saved):
     for remote, local in bindings.items():
         if site.resolve_source_device(SourceDeviceKey(source_id, generation_id, remote)) != local or site.device(local) is None:
             raise ValueError("machine transfer completed Static identity changed; no replay")
+    if restore_missing:
+        _ensure_imported_static_increment(site, source_id, generation_id, resources, bindings)
     with closing(site._open("static")) as db:
         for remote, local in bindings.items():
             item = by_remote[remote]
@@ -1740,6 +1742,57 @@ def _validate_import_bindings(site, source_id, generation_id, resources, saved):
             if len(actual_rows) != len(set(actual_rows)) or dict(actual_rows) != expected or len(actual_rows) != len(expected):
                 raise ValueError("machine transfer completed Static address binding differs")
     return bindings
+
+
+def _ensure_imported_static_increment(site, source_id, generation_id, resources, bindings):
+    """Restore only missing Static edges from an already bound package delta."""
+    additions = _plan_resource_address_additions(site, source_id, generation_id, resources)
+    address_additions = []
+    relations = []
+    ports = []
+    for item in resources:
+        if item["op"] == "retire":
+            continue
+        mapped = bindings[item["local_id"]]
+        if item["local_id"] in additions:
+            with closing(site._open("static")) as db:
+                current = db.execute(
+                    "SELECT name,kind,org_id FROM devices WHERE device_id=? AND retired=0", (mapped,),
+                ).fetchone()
+            if current is None:
+                raise ValueError("machine transfer Static increment target is missing")
+            address_additions.append((
+                mapped, current, item["primary_address"], item["backup_address"], additions[item["local_id"]],
+            ))
+        for port in item["ports"]:
+            with closing(site._open("static")) as db:
+                exists = db.execute(
+                    "SELECT 1 FROM ports WHERE device_id=? AND name=?", (mapped, port),
+                ).fetchone()
+            if exists is None:
+                ports.append((mapped, port))
+        controller = item["controller_local_id"]
+        if controller is not None:
+            controller_id = site.resolve_source_device(SourceDeviceKey(source_id, generation_id, controller))
+            if controller_id is None:
+                raise ValueError("FIT-AP controller is not present in the same machine package")
+            with closing(site._open("static")) as db:
+                relation = db.execute(
+                    "SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (mapped,),
+                ).fetchone()
+            if relation is not None and relation != (controller_id,):
+                raise ValueError("FIT-AP is associated with a different AC")
+            if relation is None:
+                relations.append((mapped, controller_id))
+    for mapped, current, primary, backup, expected_roles in address_additions:
+        site.add_managed_device_addresses(
+            mapped, current[0], kind=current[1], org_id=current[2],
+            primary_address=primary, backup_address=backup, expected_roles=expected_roles,
+        )
+    for mapped, port in ports:
+        site.register_port(mapped, port)
+    for fit_ap, controller in relations:
+        site.enroll_fit_ap(fit_ap, controller)
 
 
 def _validate_resource_revisions(resources, prior, base_revision):
@@ -3195,7 +3248,7 @@ def _reconcile_completed_package(site,package_id,manifest,resources,facts,raw,en
     if (type(entry) is not dict or entry.keys()!={"package_id","source_id","generation_id","revision","device_bindings","task_bindings"}
             or (entry["package_id"],entry["source_id"],entry["generation_id"],entry["revision"])!=(package_id,source_id,generation_id,manifest["revision"])):
         raise ValueError("completed machine transfer ledger scope differs")
-    bindings=_validate_import_bindings(site,source_id,generation_id,resources,entry["device_bindings"])
+    bindings=_validate_import_bindings(site,source_id,generation_id,resources,entry["device_bindings"],restore_missing=True)
     task_bindings=entry["task_bindings"]
     if (type(task_bindings) is not list or len(task_bindings)!=len(facts) or any(type(pair) is not list or len(pair)!=2 for pair in task_bindings)):
         raise ValueError("completed machine transfer ledger task scope differs")
@@ -3304,11 +3357,14 @@ def import_machine_return(
                 return linked
             bindings = static_stage(publish_resources) if static_stage is not None and resources else publish_resources(site)
         else:
-            bindings = _validate_import_bindings(site, source_id, generation_id, resources, checkpoint.record["bindings"])
+            bindings = _validate_import_bindings(
+                site, source_id, generation_id, resources, checkpoint.record["bindings"], restore_missing=True,
+            )
             _apply_machine_metadata(site, bindings, resources, verify_only=True)
         # The formal Main/owner path must prove the Static successor before it
         # is allowed to publish any local Tasks/History.  Duplicate imports
         # already use this validator; first imports need the same readback.
+        _ensure_imported_static_increment(site, source_id, generation_id, resources, bindings)
         bindings = _validate_import_bindings(
             site, source_id, generation_id, resources,
             [[remote, local] for remote, local in sorted(bindings.items())],
