@@ -89,7 +89,28 @@ describe('archive ground history adapter', () => {
       [...result.points].map((point) => point.timestamp).sort(),
     )
     expect(result.query).toEqual(query)
+    expect(result.next_cursor).toBeNull()
     expect(result.truncated).toBe(false)
+  })
+
+  it('preserves truncation but never exposes an unsupported archive cursor', async () => {
+    const query = {
+      ...defaultHistoryV2Query('ground'),
+      metric: ['ping_rtt'],
+      start_time: '2026-12-01T00:00:00.000Z',
+      end_time: '2026-12-01T01:00:00.000Z',
+    }
+    mockedApiRequest.mockResolvedValue({
+      domain: 'ground', query, points: [], events: [],
+      full_start_time: query.start_time, full_end_time: query.end_time,
+      next_cursor: 'not-supported-by-ground-archive', truncated: true,
+      cache: 'miss', source_mode: 'archive-read-only',
+    })
+
+    const result = await new ArchiveGroundDataAdapter().query(query)
+
+    expect(result.truncated).toBe(true)
+    expect(result.next_cursor).toBeNull()
   })
 
   it.each([
