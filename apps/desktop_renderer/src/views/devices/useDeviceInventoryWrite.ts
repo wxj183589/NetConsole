@@ -49,7 +49,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
   const primaryAddAuthorized = ref(false)
   const metadataOnly = ref(false)
   const ordinaryCreate = ref(false)
-  const baselineKind = ref('')
+  const baselineDevice = ref<{ name: string; kind: string; organization: string }>()
   const form = reactive({ name: '', kind: 'other', organization: '', primary: '', backup: '' })
   const { confirm } = useConfirm()
   let statusRequest: AbortController | undefined
@@ -119,7 +119,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
   }
   function clearAddressBaseline() {
     baselineAddresses.value = ''; baselineAddressIds.value = ''; baselineAddressRows.value = []
-    baselineComplete.value = false; baselineKind.value = ''
+    baselineComplete.value = false; baselineDevice.value = undefined
   }
   function oldRoleAddress(role: 'PRIMARY' | 'BACKUP') {
     return baselineAddressRows.value.find(item => item.role === role)?.address ?? null
@@ -152,7 +152,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       if (!active(site, launch, stamp) || request.signal.aborted) return
       verifyBinding(actual, site, launch)
       if (identity(actual.device.device_id) !== editing.value || actual.device.retired) throw new Error('设备编辑身份已变化')
-      baselineKind.value = actual.device.kind
+      baselineDevice.value = { name: actual.device.name, kind: actual.device.kind, organization: identity(actual.device.org_id) }
       baselineAddresses.value = addressSignature(actual)
       baselineAddressIds.value = addressIdSignature(actual)
       baselineAddressRows.value = actual.addresses.items.map(item => ({ id: identity(item.address_id), role: item.role, address: item.address }))
@@ -206,7 +206,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       if (!await refreshCapability() || !active(site, launch, stamp) || !capability.value[action]) throw new Error('当前运行范围未授权写入')
       if (action === 'create' && ordinaryCreate.value && !primary) throw new Error('请输入主管理地址，备用地址可选。')
       ordinaryAllocation = action === 'create' && ordinaryCreate.value
-      if (action === 'update' && metadataOnly.value && payload.kind !== baselineKind.value) {
+      if (action === 'update' && metadataOnly.value && payload.kind !== baselineDevice.value?.kind) {
         throw new Error('普通基础资料编辑不得改变设备类型')
       }
       if (correction) {
@@ -217,6 +217,12 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
         verifyBinding(current, site, launch)
         if (identity(current.device.device_id) !== original || current.device.retired
           || addressSignature(current) !== baselineAddresses.value) throw new Error('管理地址资料已变化，请关闭后重新读取')
+        // Address writes carry the editable archive fields as well as both roles.
+        const baseline = baselineDevice.value
+        if (!baseline || current.device.name !== baseline.name || current.device.kind !== baseline.kind
+          || identity(current.device.org_id) !== baseline.organization) {
+          throw new Error('设备档案已变化，未提交管理地址；请关闭后重新读取。')
+        }
       }
       dispatched = true
       const result = action === 'create'
