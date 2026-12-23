@@ -1,3 +1,4 @@
+import type { V2ConfigExportRequest,V2ConfigExportResult } from '../../../desktop_electron/src/shared/bridge'
 import type {
   AppInfo,
   BackendDownloadRequest,
@@ -37,6 +38,7 @@ export interface PlatformAdapter {
   recoverV2NativeCollection?(request: V2NativeCollectionRequest): Promise<{status:"drained"|"unconfirmed"}>
   configureV2Ssh?(request: {deviceId:string,addressId:string}): Promise<{status:'accepted' | 'cancelled' | 'failed' | 'unconfirmed'}>
   requestV2NativeTerminal?(request: V2NativeTerminalRequest): Promise<V2NativeTerminalResult>
+  exportV2ConfigSnapshot?(request:V2ConfigExportRequest):Promise<V2ConfigExportResult>
   downloadV2NativeSftp?(request:{handle:string;remotePath:string}):Promise<{status:'saved'|'cancelled'|'exists'|'failed'}>
   uploadV2NativeSftp?(request:{handle:string;remoteDirectory:string}):Promise<{status:'uploaded'|'cancelled'|'exists'|'failed'|'unconfirmed'}>
   selectFile(options?: SelectFileOptions): Promise<SelectFileResult>

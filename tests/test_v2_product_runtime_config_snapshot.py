@@ -193,6 +193,23 @@ def test_runtime_config_exact_private_prepare_raw_facts_and_rejected_capture(ord
 
         cold_diff=client.get(path+"/compare",params=comparison|{"requested_launch_id":cold_launch},headers=reopened_headers)
         assert cold_diff.status_code==200 and cold_diff.json()["comparison"]["summary"]["modified"]==1
+        from hashlib import sha256
+        txt=client.get(path+"/"+first["task_id"]+"/export",params=reopened_params|{"config_type":"running","format":"txt"},headers=reopened_headers)
+        assert txt.status_code==200 and txt.content==body["running"].encode()
+        assert txt.headers["x-netconsole-content-sha256"]==sha256(txt.content).hexdigest()
+        snapshot_json=client.get(path+"/"+first["task_id"]+"/export",params=reopened_params|{"config_type":"saved","format":"json"},headers=reopened_headers)
+        assert snapshot_json.status_code==200 and snapshot_json.json()["body_sha256"]==sha256(body["saved"].encode()).hexdigest()
+        assert snapshot_json.json()["content"]==body["saved"] and snapshot_json.json()["role"]=="BACKUP"
+        scope_key={"kind":"snapshot","site_id":str(site.site_id),"launch_id":cold_launch,"device_id":str(device),
+            "address_id":str(backup),"task_id":first["task_id"],"config_type":"saved","format":"json"}
+        assert snapshot_json.headers["x-netconsole-config-export-key"]==sha256(json.dumps(scope_key,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+        comparison_json=client.get(path+"/compare/export",params=comparison|{"requested_launch_id":cold_launch,"format":"json"},headers=reopened_headers)
+        assert comparison_json.status_code==200 and comparison_json.json()["comparison"]==cold_diff.json()["comparison"]
+        comparison_txt=client.get(path+"/compare/export",params=comparison|{"requested_launch_id":cold_launch,"format":"txt"},headers=reopened_headers)
+        assert comparison_txt.status_code==200 and "SYNTHETIC" in comparison_txt.text and "LATER_VERSION" in comparison_txt.text
+        assert client.get(path+"/"+second["task_id"]+"/export",params=reopened_params|{"config_type":"running","format":"txt"},headers=reopened_headers).status_code==503
+        assert client.get(path+"/compare/export",params=comparison|{"requested_launch_id":cold_launch,"format":"txt","right_task_id":second["task_id"]},headers=reopened_headers).status_code==503
+
 
 
 def test_config_comparison_never_reports_missing_or_over_budget_as_equal():

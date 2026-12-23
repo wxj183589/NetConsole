@@ -382,4 +382,4 @@ class ProductRuntimeConfigSnapshotCoordinator(RuntimeFiniteSshDrainCoordinator, 
             if rows != tuple((task_id,item.session_id,site.site_id,item.source_id,item.generation_id,device_id,address_id,
                 item.role,item.observed_at_ns,row.kind,sha256(payload).hexdigest(),row.body_sha256,row.body_bytes,row.body_lines) for row in facts):
                 raise PermissionError("configuration historical Facts differ from Raw proof")
-            return {"observed_at_ns":str(item.observed_at_ns),"running":texts["running"],"saved":texts["saved"]}
+            return {"observed_at_ns":str(item.observed_at_ns),"running":texts["running"],"saved":texts["saved"],"role":target.role,"address":target.address}

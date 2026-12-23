@@ -12,7 +12,7 @@ import { activeSiteContext } from '../../stores/siteContext'
 import { getRuntimeConfig } from '../../platform/runtime'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { listIntegerInventory,getIntegerInventoryDetail,type InventoryDevice,type InventoryDetail } from '../../api/v2DeviceInventory'
-import { listNativeConfigHistory,readNativeConfigContent,compareNativeConfigs,type ConfigTarget,type ConfigHistoryItem,type NativeConfigContent,type ConfigSnapshotChoice } from '../../api/v2ConfigSnapshot'
+import { listNativeConfigHistory,readNativeConfigContent,compareNativeConfigs,exportNativeConfig,type ConfigTarget,type ConfigHistoryItem,type NativeConfigContent,type ConfigSnapshotChoice } from '../../api/v2ConfigSnapshot'
 
 const context=()=> {
   const cfg=getRuntimeConfig()
@@ -20,7 +20,7 @@ const context=()=> {
   if (!scope || cfg.v2RuntimeCollectionOperations?.includes('config-snapshot')!==true || activeSiteContext.value?.siteId!==scope.siteId) return
   return scope
 }
-const available=ref(false),loading=ref(false),busy=ref(false),error=ref(''),message=ref('')
+const available=ref(false),loading=ref(false),busy=ref(false),exporting=ref(false),error=ref(''),message=ref('')
 const search=ref(''),kind=ref('switch')
 const devices=ref<InventoryDevice[]>([]),cursor=ref<string|number|null>(null),selected=ref<InventoryDetail>(),address=ref('')
 const histories=ref<ConfigHistoryItem[]>([]),content=ref<NativeConfigContent>(),resultKind=ref<'running'|'saved'|'compare'>('running')
@@ -158,6 +158,30 @@ async function compareSelected(){
   }catch{if(scopeSame(scope)&&!call.signal.aborted)error.value='两个快照的范围或完整性未确认，未显示差异'}
   finally{if(comparisonRequest===call)comparing.value=false}
 }
+async function exportDisplayed(format:'txt'|'json'){
+  const scope=context()
+  if(!scope||exporting.value||(!content.value&&!crossModel.value))return
+  const selection=(choice:ConfigSnapshotChoice)=>({deviceId:choice.deviceId,addressId:choice.addressId,taskId:choice.taskId,configType:choice.configType})
+  let request:import('../../../../desktop_electron/src/shared/bridge').V2ConfigExportRequest
+  if(crossModel.value&&leftChoice.value&&rightChoice.value){
+    request={kind:'comparison',format,left:selection(leftChoice.value),right:selection(rightChoice.value)}
+  }else if(content.value){
+    const snapshot={deviceId:content.value.device_id,addressId:content.value.address_id,taskId:content.value.task_id}
+    if(resultKind.value==='compare'){
+      if(!model.value)return
+      request={kind:'comparison',format,left:{...snapshot,configType:'saved'},right:{...snapshot,configType:'running'}}
+    }else request={kind:'snapshot',format,snapshot:{...snapshot,configType:resultKind.value}}
+  }else return
+  exporting.value=true;error.value='';message.value=''
+  try{
+    const result=await exportNativeConfig(scope.siteId,scope.launchId,request)
+    if(!scopeSame(scope))return
+    if(result==='saved')message.value='配置证据已保存到选择的本机文件'
+    else if(result==='exists')error.value='本机目标文件已存在，请选择不同文件名；未覆盖原件'
+    else if(result==='failed')error.value='配置导出完整性未确认，未覆盖原件'
+  }catch{if(scopeSame(scope))error.value='配置导出未确认'}
+  finally{exporting.value=false}
+}
 watch(()=>[comparisonKey(leftChoice.value),comparisonKey(rightChoice.value)],()=>{
   comparisonRequest?.abort();crossModel.value=undefined;comparing.value=false
 },{flush:'sync'})
@@ -197,7 +221,7 @@ onBeforeUnmount(()=>{disposed=true;generation++;listRequest?.abort();detailReque
   </div>
   <div v-if="content||crossModel" class="content-card result-card">
     <div class="card-heading"><div><h2>配置结果</h2><p>已核验的原始配置快照</p></div><div class="heading-actions">
-      <template v-if="content"><el-button @click="resultKind='running'">运行配置</el-button><el-button @click="resultKind='saved'">保存配置</el-button><el-button :disabled="!model" @click="resultKind='compare'">对比差异</el-button></template><el-button @click="content=undefined;crossModel=undefined">清空</el-button>
+      <template v-if="content"><el-button @click="resultKind='running'">运行配置</el-button><el-button @click="resultKind='saved'">保存配置</el-button><el-button :disabled="!model" @click="resultKind='compare'">对比差异</el-button></template><el-button :loading="exporting" @click="exportDisplayed('txt')">导出 TXT</el-button><el-button :loading="exporting" @click="exportDisplayed('json')">导出 JSON</el-button><el-button @click="content=undefined;crossModel=undefined">清空</el-button>
     </div></div>
     <el-alert v-if="content&&!model" title="配置过大：正文可独立查看，暂不生成差异明细。" type="info" :closable="false"/>
     <ConfigDiffViewer v-if="crossModel" :model="crossModel"/>

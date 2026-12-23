@@ -23,6 +23,7 @@ import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogN
 import { promptFitApCredential } from './fit-ap-credential-dialog'
 import { saveNativeSftpDownload } from '../../scripts/persistent-sftp-download.mjs'
 import { uploadNativeSftpFile } from '../../scripts/persistent-sftp-upload.mjs'
+import { saveNativeConfigExport, validateNativeConfigExport } from '../../scripts/persistent-config-export.mjs'
 import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } from './security'
 
 /** Both source and packaged launchers use the fixed per-user operator authority.
@@ -39,6 +40,7 @@ const localSshChannel = 'netconsole:v2-catalog:configure-ssh'
 const nativeTerminalChannel = 'netconsole:v2-catalog:native-terminal'
 const nativeSftpDownloadChannel = 'netconsole:v2-catalog:sftp-download'
 const nativeSftpUploadChannel = 'netconsole:v2-catalog:sftp-upload'
+const nativeConfigExportChannel = 'netconsole:v2-catalog:config-export'
 type ProductNativeCollectionOperation = V2NativeCollectionOperation | 'switch-port-inventory'
 type ProductNativeCollectionRequest = Omit<V2NativeCollectionRequest, 'operation'> & {
   readonly operation: ProductNativeCollectionOperation
@@ -979,6 +981,18 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
     try{return {status:await pending}}
     finally{if(fileActionPending===pending)fileActionPending=undefined}
   })
+  ipcMain.handle(nativeConfigExportChannel,async(event,value:unknown)=>{
+    requireShell(event)
+    if(surface!=='product'||owned.copyReadonly||!owned.runtimeCollectionOperations?.includes('config-snapshot')||fileActionBusy())
+      throw new Error('当前产品配置导出不可用')
+    const request=validateNativeConfigExport(value)
+    const pending=saveNativeConfigExport({owned,request,isCurrent,
+      choose:(suggested,format)=>dialog.showSaveDialog(window,{title:'保存本机配置证据',defaultPath:suggested,
+        filters:format==='txt'?[{name:'TXT 文本',extensions:['txt']}]:[{name:'JSON 配置证据',extensions:['json']}]})})
+    fileActionPending=pending
+    try{return {status:await pending}}
+    finally{if(fileActionPending===pending)fileActionPending=undefined}
+  })
   ipcMain.handle(DESKTOP_IPC.getAppInfo, event => {
     requireShell(event)
     return { version: app.getVersion(), platform: process.platform, isPackaged: app.isPackaged }
@@ -1034,6 +1048,7 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
     ipcMain.removeHandler(nativeTerminalChannel)
     ipcMain.removeHandler(nativeSftpDownloadChannel)
     ipcMain.removeHandler(nativeSftpUploadChannel)
+    ipcMain.removeHandler(nativeConfigExportChannel)
     for (const shellChannel of shellChannels) ipcMain.removeHandler(shellChannel)
     removeStatus()
     workspaceSnapshot = null

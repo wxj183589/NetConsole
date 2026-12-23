@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
-import { DESKTOP_IPC, type BackendStatus, type V2NativeCollectionRequest, type V2NativeTerminalRequest, type V2OpticalBatchTarget } from '../shared/bridge'
+import { DESKTOP_IPC, type BackendStatus, type V2NativeCollectionRequest, type V2NativeTerminalRequest, type V2OpticalBatchTarget, type V2ConfigExportRequest } from '../shared/bridge'
 
 type ProductNativeCollectionRequest = Omit<V2NativeCollectionRequest, 'operation'> & {
   readonly operation: V2NativeCollectionRequest['operation'] | 'switch-port-inventory'
@@ -14,6 +14,7 @@ contextBridge.exposeInMainWorld('netconsoleDesktop', Object.freeze({
   startV2OpticalBatch: (targets: readonly V2OpticalBatchTarget[]) => ipcRenderer.invoke('netconsole:v2-catalog:optical-batch',targets),
   configureV2Ssh: (request: {deviceId:string,addressId:string}) =>
     ipcRenderer.invoke('netconsole:v2-catalog:configure-ssh',request),
+  exportV2ConfigSnapshot: (request:V2ConfigExportRequest) => ipcRenderer.invoke('netconsole:v2-catalog:config-export',request),
   requestV2NativeTerminal: (request: V2NativeTerminalRequest) => ipcRenderer.invoke('netconsole:v2-catalog:native-terminal',request),
   downloadV2NativeSftp: (request: {handle:string;remotePath:string}) => ipcRenderer.invoke('netconsole:v2-catalog:sftp-download',request),
   uploadV2NativeSftp: (request: {handle:string;remoteDirectory:string}) => ipcRenderer.invoke('netconsole:v2-catalog:sftp-upload',request),

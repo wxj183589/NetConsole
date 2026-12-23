@@ -32,6 +32,14 @@ export interface V2NativeCollectionScope {
   readonly addressId: string
 }
 
+export interface V2ConfigExportSelection {
+  readonly deviceId:string;readonly addressId:string;readonly taskId:string;readonly configType:'running'|'saved'
+}
+export type V2ConfigExportRequest =
+  | {readonly kind:'snapshot';readonly format:'txt'|'json';readonly snapshot:V2ConfigExportSelection}
+  | {readonly kind:'comparison';readonly format:'txt'|'json';readonly left:V2ConfigExportSelection;readonly right:V2ConfigExportSelection}
+export type V2ConfigExportResult = {status:'saved'|'cancelled'|'exists'|'failed'}
+
 export interface V2NativeCollectionRequest {
   readonly operation: V2NativeCollectionOperation
   readonly deviceId: string
@@ -526,6 +534,7 @@ export interface NetConsoleDesktopBridge {
   recoverV2NativeCollection?(request: V2NativeCollectionRequest): Promise<{status:"drained"|"unconfirmed"}>
   configureV2Ssh?(request: {deviceId:string,addressId:string}): Promise<{status:'accepted' | 'cancelled' | 'failed' | 'unconfirmed'}>
   requestV2NativeTerminal?(request: V2NativeTerminalRequest): Promise<V2NativeTerminalResult>
+  exportV2ConfigSnapshot?(request:V2ConfigExportRequest):Promise<V2ConfigExportResult>
   downloadV2NativeSftp?(request:{handle:string;remotePath:string}):Promise<{status:'saved'|'cancelled'|'exists'|'failed'}>
   uploadV2NativeSftp?(request:{handle:string;remoteDirectory:string}):Promise<{status:'uploaded'|'cancelled'|'exists'|'failed'|'unconfirmed'}>
   getUiPreference?(key: UiPreferenceKey): Promise<unknown | null>

@@ -55,3 +55,16 @@ export async function compareNativeConfigs(left:ConfigSnapshotChoice,right:Confi
     throw new Error('配置快照对比结果未确认')
   return value
 }
+
+import type { V2ConfigExportRequest } from '../../../desktop_electron/src/shared/bridge'
+import { getPlatformAdapter,getRuntimeConfig } from '../platform/runtime'
+export async function exportNativeConfig(siteId:string,launchId:string,request:V2ConfigExportRequest) {
+  const current=()=>{const cfg=getRuntimeConfig();return cfg.integerPersistentReadOnly?.siteId===siteId
+    &&cfg.integerPersistentReadOnly.launchId===launchId&&cfg.v2RuntimeCollectionOperations?.includes('config-snapshot')}
+  if(!current())throw new Error('配置导出局点已变化')
+  const action=getPlatformAdapter().exportV2ConfigSnapshot
+  if(!action)throw new Error('本机配置导出不可用')
+  const result=await action(request)
+  if(!current()||!['saved','cancelled','exists','failed'].includes(result.status))throw new Error('配置导出未确认')
+  return result.status
+}

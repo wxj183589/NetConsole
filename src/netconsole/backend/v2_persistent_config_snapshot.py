@@ -1,5 +1,7 @@
 """Actual authenticated selected-device configuration collection and history."""
 from dataclasses import asdict
+from hashlib import sha256
+import json
 import re
 import sqlite3
 
@@ -29,6 +31,41 @@ def _bounded_diff(original,modified):
     rows,added,removed,modified_count=build_side_by_side_rows(left,right)
     return {"rows":[asdict(row) for row in rows],"summary":{
         "added":added,"removed":removed,"modified":modified_count}}
+
+
+_MAX_CONFIG_EXPORT=16*1024*1024
+
+
+def _export_key(scope:dict):
+    return sha256(json.dumps(scope,sort_keys=True,separators=(",",":")).encode("ascii")).hexdigest()
+
+
+def _download(payload:bytes, media_type:str, scope:dict):
+    if len(payload)>_MAX_CONFIG_EXPORT:
+        raise HTTPException(413,"configuration export exceeds size budget",headers=_NO_STORE)
+    return Response(content=payload,media_type=media_type,headers={
+        **_NO_STORE,"X-NetConsole-Content-Sha256":sha256(payload).hexdigest(),
+        "X-NetConsole-Config-Export-Key":_export_key(scope),
+    })
+
+
+def _comparison_document(left,right,comparison,format,scope):
+    """Exactly the shown diff, never a reinterpreted or truncated comparison."""
+    if comparison is None:
+        raise HTTPException(413,"configuration comparison exceeds size budget",headers=_NO_STORE)
+    if format=="json":
+        document={"format":"netconsole-v2-config-comparison","schema":1,"left":left,"right":right,"comparison":comparison}
+        return _download(json.dumps(document,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8"),
+                         "application/json",scope)
+    if format!="txt":
+        raise HTTPException(400,"unsupported configuration export format",headers=_NO_STORE)
+    # Preserve the established row/status semantics and both line numbers.
+    labels=lambda side:f'{side["address"]} ({side["role"]}) · {side["config_type"]} · {side["observed_at_ns"]} · device {side["device_id"]}'
+    lines=["NetConsole V2 配置差异",f'左侧 {labels(left)}',f'右侧 {labels(right)}',
+           f'新增 {comparison["summary"]["added"]} · 删除 {comparison["summary"]["removed"]} · 修改 {comparison["summary"]["modified"]}']
+    for row in comparison["rows"]:
+        lines.append(f'{row["status"]} {row["left_line"] or ""}\t{row["left_text"]}\t|\t{row["right_line"] or ""}\t{row["right_text"]}')
+    return _download(("\n".join(lines)+"\n").encode("utf-8"),"text/plain",scope)
 
 
 def install_persistent_config_snapshot_routes(app,site,launch_id,*,owner,scheduler):
@@ -80,11 +117,10 @@ def install_persistent_config_snapshot_routes(app,site,launch_id,*,owner,schedul
             raise HTTPException(503,"configuration history unavailable",headers=_NO_STORE) from None
         return {"site_id":site_id,"launch_id":launch_id,"device_id":device_id,"address_id":address_id,"items":items}
 
-    @app.get(_BASE+"/compare")
-    def compare(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,address_id:str,
-                task_id:str,config_type:str,right_device_id:str,right_address_id:str,right_task_id:str,right_config_type:str):
+    def compare_verified(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,address_id:str,
+                task_id:str,config_type:str,right_device_id:str,right_address_id:str,right_task_id:str,right_config_type:str,extra=()):
         left_device,left_address=scope(request,response,site_id,requested_launch_id,device_id,address_id,
-            ("task_id","config_type","right_device_id","right_address_id","right_task_id","right_config_type"))
+            ("task_id","config_type","right_device_id","right_address_id","right_task_id","right_config_type",*extra))
         try:
             left_id,right_device,right_address,right_id=(_integer(task_id),_integer(right_device_id),
                 _integer(right_address_id),_integer(right_task_id))
@@ -104,10 +140,50 @@ def install_persistent_config_snapshot_routes(app,site,launch_id,*,owner,schedul
             raise HTTPException(503,"configuration comparison snapshots not verified",headers=_NO_STORE) from None
         return {"site_id":site_id,"launch_id":launch_id,
                 "left":{"device_id":device_id,"address_id":address_id,"task_id":task_id,
-                        "config_type":config_type,"observed_at_ns":left["observed_at_ns"],"content":original},
+                        "config_type":config_type,"observed_at_ns":left["observed_at_ns"],"content":original,"role":left["role"],"address":left["address"],"body_sha256":sha256(original.encode("utf-8")).hexdigest()},
                 "right":{"device_id":right_device_id,"address_id":right_address_id,"task_id":right_task_id,
-                         "config_type":right_config_type,"observed_at_ns":right["observed_at_ns"],"content":modified},
+                         "config_type":right_config_type,"observed_at_ns":right["observed_at_ns"],"content":modified,"role":right["role"],"address":right["address"],"body_sha256":sha256(modified.encode("utf-8")).hexdigest()},
                 "comparison":difference}
+
+    @app.get(_BASE+"/compare")
+    def compare(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,address_id:str,
+                task_id:str,config_type:str,right_device_id:str,right_address_id:str,right_task_id:str,right_config_type:str):
+        return compare_verified(request,response,site_id,requested_launch_id,device_id,address_id,
+            task_id,config_type,right_device_id,right_address_id,right_task_id,right_config_type)
+
+    @app.get(_BASE+"/compare/export")
+    def export_comparison(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,address_id:str,
+                task_id:str,config_type:str,right_device_id:str,right_address_id:str,right_task_id:str,right_config_type:str,format:str):
+        if format not in {"txt","json"}:
+            raise HTTPException(400,"unsupported configuration export format",headers=_NO_STORE)
+        verified=compare_verified(request,response,site_id,requested_launch_id,device_id,address_id,
+            task_id,config_type,right_device_id,right_address_id,right_task_id,right_config_type,extra=("format",))
+        left=verified["left"]|{"site_id":site_id}
+        right=verified["right"]|{"site_id":site_id}
+        export_scope={"kind":"comparison","site_id":site_id,"launch_id":launch_id,"device_id":device_id,"address_id":address_id,
+            "task_id":task_id,"config_type":config_type,"right_device_id":right_device_id,"right_address_id":right_address_id,
+            "right_task_id":right_task_id,"right_config_type":right_config_type,"format":format}
+        return _comparison_document(left,right,verified["comparison"],format,export_scope)
+
+    @app.get(_BASE+"/{task_id}/export")
+    def export_snapshot(task_id:str,request:Request,response:Response,site_id:str,requested_launch_id:str,
+                        device_id:str,address_id:str,config_type:str,format:str):
+        device,address=scope(request,response,site_id,requested_launch_id,device_id,address_id,("config_type","format"))
+        if config_type not in {"running","saved"} or format not in {"txt","json"}:
+            raise HTTPException(400,"unsupported configuration export selection",headers=_NO_STORE)
+        try:
+            result=owner.snapshot_content(device,address,_integer(task_id))
+        except (PermissionError,ValueError,RuntimeError,OSError,sqlite3.DatabaseError):
+            raise HTTPException(503,"configuration export snapshot not verified",headers=_NO_STORE) from None
+        payload=result[config_type].encode("utf-8")
+        export_scope={"kind":"snapshot","site_id":site_id,"launch_id":launch_id,"device_id":device_id,"address_id":address_id,
+                      "task_id":task_id,"config_type":config_type,"format":format}
+        if format=="txt":
+            return _download(payload,"text/plain",export_scope)
+        document={"format":"netconsole-v2-config-snapshot","schema":1,"site_id":site_id,"device_id":device_id,
+            "address_id":address_id,"task_id":task_id,"config_type":config_type,"observed_at_ns":result["observed_at_ns"],
+            "body_sha256":sha256(payload).hexdigest(),"content":result[config_type],"role":result["role"],"address":result["address"]}
+        return _download(json.dumps(document,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8"),"application/json",export_scope)
 
     @app.get(_BASE+"/{task_id}")
     def content(task_id:str,request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,address_id:str):

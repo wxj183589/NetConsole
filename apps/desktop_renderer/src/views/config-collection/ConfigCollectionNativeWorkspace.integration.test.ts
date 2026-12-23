@@ -2,10 +2,10 @@
 import { mount,flushPromises } from '@vue/test-utils'
 import { afterEach,expect,it,vi } from 'vitest'
 import { setActiveSiteContext,clearSiteContext,setSiteContextMode } from '../../stores/siteContext'
-const m=vi.hoisted(()=>({site:'8',launch:'a'.repeat(32),api:vi.fn(),request:vi.fn()}))
+const m=vi.hoisted(()=>({site:'8',launch:'a'.repeat(32),api:vi.fn(),request:vi.fn(),exportFile:vi.fn()}))
 vi.mock('../../platform/runtime',()=>({
   getRuntimeConfig:()=>({integerPersistentReadOnly:{siteId:m.site,launchId:m.launch},v2RuntimeCollectionOperations:['config-snapshot']}),
-  getPlatformAdapter:()=>({requestV2NativeCollection:m.request}),
+  getPlatformAdapter:()=>({requestV2NativeCollection:m.request,exportV2ConfigSnapshot:m.exportFile}),
 }))
 vi.mock('../../api/client',()=>({apiRequest:m.api}))
 vi.mock('./ConfigCollectionView.vue',()=>({default:{template:'<div data-testid="legacy-config">legacy</div>'}}))
@@ -20,6 +20,7 @@ it('selects a registered device backup address, runs ordinary native collection 
   const empty={items:[],next_cursor:null,has_more:false}
   let captured=false
   m.request.mockImplementation(async()=>{captured=true;return {status:'observed'}})
+  m.exportFile.mockResolvedValue({status:'saved'})
   m.api.mockImplementation(async(path:string)=>{
     if(path.includes('/catalog/devices?'))return {...scope,items:[device],next_cursor:null,has_more:false}
     if(path.includes('/catalog/devices/'+device.device_id))return {...scope,device,addresses:{...empty,items:[{address_id:11,role:'PRIMARY',address:'192.0.2.1'},{address_id:12,role:'BACKUP',address:'192.0.2.2'}]},ports:empty,fit_aps:empty}
@@ -56,6 +57,11 @@ it('selects a registered device backup address, runs ordinary native collection 
     await wrapper.findAll('button').find(b=>b.text()==='查看')!.trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('sysname B')
+    await wrapper.findAll('button').find(b=>b.text()==='导出 TXT')!.trigger('click')
+    await flushPromises()
+    expect(m.exportFile).toHaveBeenCalledWith({kind:'snapshot',format:'txt',snapshot:{deviceId:device.device_id,addressId:'12',taskId:'13',configType:'running'}})
+    expect(wrapper.text()).toContain('配置证据已保存到选择的本机文件')
+
     await wrapper.findAll('button').find(b=>b.text()==='对比差异')!.trigger('click')
     expect(wrapper.get('[data-testid="config-diff"]').text()).toContain('sysname A → sysname B')
     await wrapper.findAll('button').filter(b=>b.text()==='设为左侧')[0]!.trigger('click')
@@ -66,6 +72,12 @@ it('selects a registered device backup address, runs ordinary native collection 
     await wrapper.findAll('button').find(b=>b.text()==='比较左右快照')!.trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="config-diff"]').text()).toContain('sysname B → sysname C')
+    await wrapper.findAll('button').find(b=>b.text()==='导出 JSON')!.trigger('click')
+    await flushPromises()
+    expect(m.exportFile).toHaveBeenLastCalledWith({kind:'comparison',format:'json',
+      left:{deviceId:device.device_id,addressId:'12',taskId:'13',configType:'running'},
+      right:{deviceId:device.device_id,addressId:'12',taskId:'15',configType:'saved'}})
+
 
   }finally{wrapper.unmount()}
 })
