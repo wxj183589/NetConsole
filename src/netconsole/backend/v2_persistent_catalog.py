@@ -726,11 +726,13 @@ def open_v2_persistent_catalog(
             response.headers.update(_NO_STORE)
             write_enabled = write_session is not None and write_session.is_available(site.active)
             source_state = runtime_admission.local_source_state() if runtime_admission is not None else None
+            ordinary_static_write = metadata_ready()
             return {
                 **binding, "status": "ready", "profile": "persistent-readonly",
                 "write_enabled": write_enabled,
-                "metadata_edit_enabled": write_enabled or metadata_ready(),
-                "organization_rename_enabled": metadata_ready(),
+                "metadata_edit_enabled": write_enabled or ordinary_static_write,
+                "device_create_enabled": ordinary_static_write,
+                "organization_rename_enabled": ordinary_static_write,
                 "address_correction_enabled": write_enabled and address_correction_scope,
                 **({
                     "enrolled_history_read": True,
@@ -1289,14 +1291,15 @@ def open_v2_persistent_catalog(
 
         @app.post("/api/v2/integer/catalog/devices")
         def create_device(response: Response, site_id: str, payload: object = Body(...)) -> dict:
-            writer = write_scope(site_id, response)
+            writer = write_scope(site_id, response, metadata=True)
             if type(payload) is not dict or set(payload) != {
                 "name", "kind", "org_id", "primary_address", "backup_address",
             }:
                 raise HTTPException(422, "device payload must contain the native V2 fields", headers=_NO_STORE)
             try:
                 values = _device_write_values(payload)
-                device_id = mutate(writer, lambda site: site.save_device(**values))
+                device_id = mutate(writer, lambda site: site.create_managed_device(**values)
+                                   if writer is runtime_metadata else site.save_device(**values))
             except (OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(409, "persistent V2 Catalog write could not be committed", headers=_NO_STORE) from exc
             except ValueError as exc:
@@ -1422,6 +1425,8 @@ def open_v2_persistent_catalog(
             }
             app.router.routes = [
                 route for route in app.router.routes if route.path not in write_paths
+                or (runtime_metadata is not None and route.path == "/api/v2/integer/catalog/devices"
+                    and "POST" in route.methods)
                 or (runtime_metadata is not None and route.path in {
                     "/api/v2/integer/catalog/devices/{device_id}",
                     "/api/v2/integer/catalog/organizations/{org_id}/rename",

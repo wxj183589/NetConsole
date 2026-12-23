@@ -125,7 +125,7 @@ def test_enrolled_product_metadata_edit_no_grant_and_restart_preserves_ids(admit
         payload={"name":"updated","kind":"switch","org_id":admitted.line}
         path=f"{base}/{admitted.device}"
         assert client.put(path,params=params,json=payload).status_code==401
-        assert client.post(base,params=params,headers=headers,json={**payload,"primary_address":None,"backup_address":None}).status_code==405
+        assert client.post(base,params=params,headers=headers,json={**payload,"primary_address":None,"backup_address":None}).status_code==400
         assert client.delete(path,params=params,headers=headers).status_code==405
         assert client.put(path,params=params,headers=headers,json={**payload,"kind":"mr"}).status_code==400
         assert client.put(path,params=params,headers=headers,json={**payload,"primary_address":"192.0.2.2","backup_address":None}).status_code==403
@@ -521,3 +521,39 @@ def test_ordinary_managed_device_creation_native_writer_receipt_and_registered_s
                 (2,"PRIMARY","192.0.2.1")]
             assert db.execute("SELECT count(*) FROM source_device_bindings WHERE device_id=?",(new,)).fetchone()==(0,)
     assert not (admitted.control/"product-catalog-write-approval.json").exists()
+
+
+def test_enrolled_product_managed_device_creation_http_and_restart(admitted):
+    owner=admitted.owner
+    headers={"x-netconsole-session":"a"*32}
+    base="/api/v2/integer/catalog/devices"
+    params={"site_id":"8"}
+    payload={"name":"new switch","kind":"switch","org_id":admitted.line,
+             "primary_address":"192.0.2.22","backup_address":None}
+    initial=owner.static_receipt
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
+        runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app, TestClient(app) as client:
+        assert client.get("/api/v2/integer/ready",headers=headers).json()["device_create_enabled"]
+        assert client.post(base,params=params,json=payload).status_code==401
+        assert client.post(base,params={"site_id":"9"},headers=headers,json=payload).status_code==409
+        assert client.post(base,params=params,headers=headers,json={**payload,"primary_address":None}).status_code==400
+        assert client.post(base,params=params,headers=headers,json={**payload,"device_id":99}).status_code==422
+        assert owner.static_receipt==initial
+        result=client.post(base,params=params,headers=headers,json=payload)
+        assert result.status_code==200,result.text
+        device_id=result.json()["device_id"]
+        assert device_id>admitted.device
+        assert owner.static_receipt!=initial
+        path=f"{base}/{device_id}"
+        readback=client.get(path,params=params,headers=headers)
+        assert readback.status_code==200,readback.text
+        assert client.post(base,params=params,headers=headers,json=payload).status_code==400
+        assert client.delete(path,params=params,headers=headers).status_code==405
+    assert not (admitted.control/"product-catalog-write-approval.json").exists()
+    restarted=admitted.admission()
+    with restarted.hold_site() as (site,_,__):
+        with site._open("static") as db:
+            assert db.execute("SELECT device_id,name,org_id FROM devices ORDER BY device_id").fetchall()==[
+                (admitted.device,"before",admitted.line),(device_id,"new switch",admitted.line)]
+            assert db.execute("SELECT device_id,address FROM management_addresses ORDER BY address_id").fetchall()==[
+                (admitted.device,"192.0.2.1"),(device_id,"192.0.2.22")]
