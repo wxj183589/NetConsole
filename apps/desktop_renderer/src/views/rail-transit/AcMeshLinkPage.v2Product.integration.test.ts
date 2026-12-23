@@ -101,3 +101,32 @@ it('ordinary AC selection uses registered catalog and backup role, repeats new t
     expect(runtime.collect).toHaveBeenCalledWith({operation:'ac-mesh-link',deviceId:'21',addressId:'24'})
   } finally {wrapper.unmount()}
 })
+
+it('reads the matching AC MESH batch receipt into the formal page evidence bar', async () => {
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: binding.siteId, revision: binding.launchId, display_name: 'fixture' })
+  api.mockImplementation(async path => {
+    if (path.startsWith('/api/v2/integer/catalog/devices/21?')) return {
+      site_id: 41, launch_id: binding.launchId, device: { device_id: 21, name: 'AC-West', kind: 'ac' },
+      addresses: { items: [{ address_id: 23, role: 'PRIMARY', address: '192.0.2.23' }], has_more: false, next_cursor: null },
+    }
+    return { site_id: '41', launch_id: binding.launchId, device_id: '21', address_id: '23',
+      source_mode: 'ac-mesh-link-verified-observations', task_state: 'COMPLETED', items: [] }
+  })
+  const wrapper = shallowMount(AcMeshLinkPage, { props: { nativeOnly: true }, global: { stubs: {
+    ElButton: { props: ['disabled'], template: '<button :disabled="disabled"><slot/></button>' },
+    NcDataTable: { props: ['data'], template: '<div class="facts"></div>' },
+  } } })
+  try {
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { native: { refreshAfterBatch: (result: unknown) => Promise<void> } }
+    await vm.native.refreshAfterBatch({
+      status: 'completed',
+      items: [{ device_id: '21', address_id: '23', role: 'PRIMARY', address: '192.0.2.23', status: 'observed',
+        task_id: '71', session_id: '81', fact_count: 2, raw_receipt_sha256: 'b'.repeat(64) }],
+    })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="native-ac-mesh-evidence"]').text()).toContain('Task 71 · Session 81 · Facts 2')
+    expect(wrapper.get('[data-testid="native-ac-mesh-evidence"]').text()).toContain(`Raw receipt SHA-256 ${'b'.repeat(64)}`)
+  } finally { wrapper.unmount() }
+})

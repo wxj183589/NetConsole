@@ -171,9 +171,16 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
   }
   async function refreshAfterBatch(result: V2MeshBatchResult): Promise<void> {
     const selected = target.value
-    if (!selected || !result.items.some(item => String(item.device_id) === selected.deviceId
-      && String(item.address_id) === selected.addressId
-      && (item.status === 'observed' || item.status === 'raw_only'))) return
+    const item = result.items.find(item => String(item.device_id) === selected?.deviceId
+      && String(item.address_id) === selected?.addressId
+      && (item.status === 'observed' || item.status === 'raw_only'))
+    if (!selected || !item) return
+    evidence.value = {
+      task_id: evidenceId(item.task_id),
+      session_id: evidenceId(item.session_id),
+      fact_count: evidenceFacts(item.fact_count ?? (item.status === 'observed' ? observations.value?.length : null)),
+      raw_receipt_sha256: evidenceDigest(item.raw_receipt_sha256),
+    }
     await loadObservations()
   }
   watch(() => { const value=binding.value; return value ? [value.siteId,value.launchId,runtimeMode.value].join('/') : '' }, () => { resetCatalog(); if (runtimeMode.value) void loadControllers() }, { immediate: true })
