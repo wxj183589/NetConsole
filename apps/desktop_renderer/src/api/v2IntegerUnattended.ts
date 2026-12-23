@@ -179,6 +179,7 @@ export interface IntegerUnattendedTasks extends IntegerUnattendedStatus {
       state: 'ADMITTED' | 'DISPATCH_CLAIMED' | 'RUNNING' | 'COMPLETED' | 'RAW_ONLY' | 'FAILED' | 'CANCELLED' | 'DRAIN_UNCONFIRMED'
       outcome: 'OBSERVED' | 'RAW_ONLY' | 'FAILED' | 'CANCELLED' | 'DRAIN_UNCONFIRMED' | null
       fact_count: number | null
+      individual_cancel_available?: boolean
     }>
   }>
 }
@@ -218,11 +219,25 @@ export async function getIntegerUnattendedTasks(
         || (['mr_mesh_link', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources', 'switch_lldp', 'switch_port_inventory', 'config_snapshot'].includes(run.owner) && integerQuickPingIdText(task.session_id) !== integerQuickPingIdText(run.session_id))
         || !['ADMITTED', 'DISPATCH_CLAIMED', 'RUNNING', 'COMPLETED', 'RAW_ONLY', 'FAILED', 'CANCELLED', 'DRAIN_UNCONFIRMED'].includes(task.state)
         || !(task.outcome === null || ['OBSERVED', 'RAW_ONLY', 'FAILED', 'CANCELLED', 'DRAIN_UNCONFIRMED'].includes(task.outcome))
-        || !(task.fact_count === null || Number.isSafeInteger(task.fact_count) && task.fact_count >= 0))) {
+        || !(task.fact_count === null || Number.isSafeInteger(task.fact_count) && task.fact_count >= 0)
+        || (task.individual_cancel_available !== undefined && (typeof task.individual_cancel_available !== 'boolean' || !['MR_MESH_LINK','AC_MESH_LINK','AC_FIT_AP_RESOURCES','SWITCH_LLDP','SWITCH_PORT_INVENTORY'].includes(task.operation))))) {
       throw new Error('Host 返回的运行标识或 Tasks 关联无效')
     }
     owners.add(run.owner)
   }
+  return result
+}
+
+export async function cancelIntegerFiniteTask(scope:IntegerUnattendedScope, task:{taskId:string;sessionId:string;operation:string},signal?:AbortSignal){
+  const siteId=String(scope.siteId)
+  scopePath(scope,'tasks')
+  if(!validIntegerId(task.taskId)||!validIntegerId(task.sessionId)||!['MR_MESH_LINK','AC_MESH_LINK','AC_FIT_AP_RESOURCES','SWITCH_LLDP','SWITCH_PORT_INVENTORY'].includes(task.operation))throw new Error('无效的当前有限采集任务')
+  const query=new URLSearchParams({site_id:siteId,launch_id:scope.launchId,session_id:task.sessionId,operation:task.operation})
+  const result=await apiRequest<{site_id:IntegerWireId;launch_id:string;task_id:IntegerWireId;session_id:IntegerWireId;operation:string;state:string;drain:'DRAINED'|'DRAIN_PENDING'}>(
+    `/api/v2/integer/unattended/tasks/${encodeURIComponent(task.taskId)}/cancel?${query}`,{method:'POST',signal,coalesce:false})
+  if(String(result.site_id)!==siteId||result.launch_id!==scope.launchId||String(result.task_id)!==task.taskId||String(result.session_id)!==task.sessionId||result.operation!==task.operation
+    ||!['DRAINED','DRAIN_PENDING'].includes(result.drain)||!['ADMITTED','DISPATCH_CLAIMED','RUNNING','COMPLETED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(result.state)
+    ||result.drain==='DRAINED'&&!['COMPLETED','RAW_ONLY','FAILED','CANCELLED'].includes(result.state))throw new Error('单任务退出结果未确认')
   return result
 }
 

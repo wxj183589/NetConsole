@@ -46,6 +46,7 @@ class _Job:
     dependency_keys: tuple[str,...] = ()
     submitted_at: float = field(default_factory=monotonic)
     ticket: int = 0
+    owner_token: object | None = None
 
 
 class CollectionScheduler:
@@ -104,6 +105,7 @@ class CollectionScheduler:
         estimated_raw_bytes: int = 0,
         exclusive: bool = False,
         dependency_keys: tuple[str,...] = (),
+        owner_token: object | None = None,
     ) -> tuple[str, Future[object] | None]:
         if not isinstance(job_id, str) or not job_id.strip():
             raise ValueError("job_id is required")
@@ -143,7 +145,7 @@ class CollectionScheduler:
                 return ScheduleAdmission.SATURATED, None
             future: Future[object] = Future()
             self._ticket += 1
-            job = _Job(job_id, device_key, priority, run, future, Event(), estimated_raw_bytes, exclusive=exclusive, dependency_keys=dependency_keys, ticket=self._ticket)
+            job = _Job(job_id, device_key, priority, run, future, Event(), estimated_raw_bytes, exclusive=exclusive, dependency_keys=dependency_keys, ticket=self._ticket, owner_token=owner_token)
             self._jobs[job_id] = job
             self._queues[device_key] = deque((job,))
             self._reserved_bytes += estimated_raw_bytes
@@ -151,9 +153,24 @@ class CollectionScheduler:
             return ScheduleAdmission.ACCEPTED, future
 
     def cancel(self, job_id: str) -> bool:
+        return self._cancel(job_id)
+
+    def owns_job(self, job_id: str, owner_token: object) -> bool:
+        if owner_token is None:
+            return False
+        with self._condition:
+            item=self._jobs.get(job_id)
+            return item is not None and item.owner_token is owner_token
+
+    def cancel_owned(self, job_id: str, owner_token: object) -> bool:
+        if owner_token is None:
+            return False
+        return self._cancel(job_id,owner_token)
+
+    def _cancel(self, job_id: str, owner_token: object | None=None) -> bool:
         with self._condition:
             job = self._jobs.get(job_id)
-            if job is None:
+            if job is None or owner_token is not None and job.owner_token is not owner_token:
                 return False
             job.stop.set()
             queued = self._queues.pop(job.device_key, None)

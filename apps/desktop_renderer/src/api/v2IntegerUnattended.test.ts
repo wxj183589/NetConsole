@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import {
-  getIntegerUnattendedStatus, stopIntegerUnattended, getIntegerUnattendedTasks, type IntegerUnattendedStatus,
+  getIntegerUnattendedStatus, stopIntegerUnattended, getIntegerUnattendedTasks, cancelIntegerFiniteTask, type IntegerUnattendedStatus,
 } from './v2IntegerUnattended'
 
 const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
@@ -182,4 +182,19 @@ it('validates ordinary switch inventory host session and rejects cross-operation
   const wrong = { ...snapshot, other_runs:[{...snapshot.other_runs[0],tasks:[{...snapshot.other_runs[0]!.tasks[0],operation:'AC_MESH_LINK'}]}] }
   vi.stubGlobal('fetch',vi.fn(async()=>json(wrong)))
   await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('Host')
+})
+
+
+it('cancels exact current finite task and rejects a mismatched or optimistic drain response',async()=>{
+  const task={taskId:'9007199254740994',sessionId:'9007199254740995',operation:'SWITCH_PORT_INVENTORY'}
+  const pending={site_id:scope.siteId,launch_id:scope.launchId,task_id:task.taskId,session_id:task.sessionId,operation:task.operation,state:'RUNNING',drain:'DRAIN_PENDING'}
+  const fetchMock=vi.fn().mockResolvedValueOnce(json(pending,202)).mockResolvedValueOnce(json({...pending,drain:'DRAINED'})).mockResolvedValueOnce(json({...pending,task_id:'3',drain:'DRAINED',state:'CANCELLED'}))
+  vi.stubGlobal('fetch',fetchMock)
+  expect(await cancelIntegerFiniteTask(scope,task)).toEqual(pending)
+  expect(String(fetchMock.mock.calls[0]![0])).toContain(`/unattended/tasks/${task.taskId}/cancel?site_id=${scope.siteId}&launch_id=${scope.launchId}&session_id=${task.sessionId}&operation=${task.operation}`)
+  expect(fetchMock.mock.calls[0]![1]).toMatchObject({method:'POST'})
+  await expect(cancelIntegerFiniteTask(scope,task)).rejects.toThrow('未确认')
+  await expect(cancelIntegerFiniteTask(scope,task)).rejects.toThrow('未确认')
+  await expect(cancelIntegerFiniteTask(scope,{...task,operation:'SYSLOG'})).rejects.toThrow('无效')
+  expect(fetchMock).toHaveBeenCalledTimes(3)
 })

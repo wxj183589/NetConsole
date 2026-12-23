@@ -2323,30 +2323,52 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             assert reopened.collector_guard_drained
             again=client.post(base+"/start",params=qp_query,headers=headers,json=other)
             assert again.status_code==200 and again.json()["facts"]==3
-            # Stop in the middle of actual native command receipt. Previously
-            # received bytes survive and cannot be relabelled successful.
+            # Task-center individual cancel while unrelated Quick Ping is
+            # actively collecting: retain the received first port command.
             partial_token="c"*32
             prepare_port(partial_token)
             partial_headers={**headers,"x-netconsole-switch-port-request":partial_token}
-            port_entered.clear();overlap_release.clear()
-            partial_http=[];stop_http=[]
+            port_entered.clear();overlap_release.clear();overlap_entered.clear();overlap_qp.set()
+            partial_http=[];sibling_http=[]
             partial_owner=port._get(partial_token,33,23).owner
             partial_thread=Thread(target=lambda:partial_http.append(client.post(port_path+"/collect",params=port_query,headers=partial_headers)))
-            stop_thread=Thread(target=lambda:stop_http.append(client.post("/api/v2/integer/unattended/stop",params=qp_query,headers=headers)))
+            sibling_thread=Thread(target=lambda:sibling_http.append(client.post(base+"/start",params=qp_query,headers=headers,json=chosen)))
             partial_thread.start()
             try:
                 assert port_entered.wait(3)
-                stop_thread.start()
-                assert partial_owner._stop.wait(3)
+                sibling_thread.start();assert overlap_entered.wait(3)
+                snapshot=client.get("/api/v2/integer/unattended/tasks",params=qp_query,headers=headers).json()
+                row=next(run for run in snapshot["other_runs"] if run["owner"]=="switch_port_inventory")["tasks"][0]
+                assert row["state"]=="RUNNING" and row["individual_cancel_available"] is True
+                task_id,session_id=str(row["task_id"]),str(row["session_id"])
+                cancel_url=f"/api/v2/integer/unattended/tasks/{task_id}/cancel"
+                exact_cancel={**qp_query,"session_id":session_id,"operation":"SWITCH_PORT_INVENTORY"}
+                assert client.post(cancel_url,params={**exact_cancel,"session_id":"999"},headers=headers).status_code==403
+                assert client.post(cancel_url,params={**exact_cancel,"operation":"QUICK_PING"},headers=headers).status_code==403
+                stopped=client.post(cancel_url,params=exact_cancel,headers=headers)
+                assert stopped.status_code==202 and stopped.json()["drain"]=="DRAIN_PENDING",stopped.text
+                assert partial_owner._stop.is_set() and sibling_thread.is_alive()
+                assert client.get("/api/v2/integer/ready",headers=headers).json()["collection_finite_budget"]["admission_closed"] is False
             finally:
                 overlap_release.set();partial_thread.join(4)
-                if stop_thread.ident is not None:stop_thread.join(4)
+                if sibling_thread.ident is not None:sibling_thread.join(4)
+                overlap_qp.clear()
             assert partial_http[0].status_code==200,partial_http[0].text
+            assert sibling_http[0].status_code==200 and sibling_http[0].json()["facts"]==3
             partial_id=partial_http[0].json()["task_id"]
-            stopped=stop_http[0]
-            if stopped.status_code==202:
-                stopped=client.post("/api/v2/integer/unattended/stop",params=qp_query,headers=headers)
-            assert stopped.status_code==200 and stopped.json()["state"]=="DRAINED"
+            stopped=client.post(cancel_url,params=exact_cancel,headers=headers)
+            assert stopped.status_code==200 and stopped.json()["drain"]=="DRAINED" and stopped.json()["state"]=="RAW_ONLY"
+            # Prepared but never dispatched is an actual persisted ADMITTED
+            # task. Cancel it without opening any SSH session or clearing the
+            # complete site scheduler, then retry the old ticket safely.
+            prepare_port("d"*32)
+            prepared=port.task_snapshot()["tasks"][0]
+            assert prepared["state"]=="ADMITTED"
+            prepared_path=f"/api/v2/integer/unattended/tasks/{prepared['task_id']}/cancel"
+            cancelled=client.post(prepared_path,params={**exact_cancel,"session_id":str(prepared["session_id"])},headers=headers)
+            assert cancelled.status_code==200 and cancelled.json()["state"]=="CANCELLED"
+            assert client.post(cancel_url,params=exact_cancel,headers=headers).json()["state"]=="RAW_ONLY"
+            assert client.post("/api/v2/integer/unattended/stop",params=qp_query,headers=headers).json()["state"]=="DRAINED"
             from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
             with reopened.hold_site() as (leased,_,__):
                 item,payload,_receipt=read_collection_raw_evidence(leased,partial_id)
@@ -2534,6 +2556,12 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             assert client.post(ac_mesh_url,params=ac_params,headers=ac_recovery).status_code==503
             failed_ac=mesh_owners["AC_MESH_LINK"].task_snapshot()["tasks"][0]
             assert failed_ac["state"]=="DRAIN_UNCONFIRMED" and not reopened.collector_guard_drained
+            cancel_ac=f"/api/v2/integer/unattended/tasks/{failed_ac['task_id']}/cancel"
+            cancel_params={**qp_query,"session_id":str(failed_ac["session_id"]),"operation":"AC_MESH_LINK"}
+            pending=client.post(cancel_ac,params=cancel_params,headers=headers)
+            assert pending.status_code==202 and pending.json()["state"]=="DRAIN_UNCONFIRMED"
+            assert not reopened.collector_guard_drained
+            assert client.get("/api/v2/integer/ready",headers=headers).json()["collection_finite_budget"]["parked_native_slots"]==1
             assert client.post(base+"/start",params=qp_query,headers=headers,json={"device_id":"44","address_id":"24"}).status_code==503
             assert client.post(ac_mesh_url+"/recover",params={**ac_params,"address_id":"25"},headers=ac_recovery).status_code==403
             assert client.post(ac_mesh_url+"/recover",params=ac_params,headers=ac_recovery).json()["status"]=="unconfirmed"
@@ -2551,7 +2579,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
     assert reopened.local_source_state() == "BLOCKED"
     with pytest.raises(PermissionError):
         reopened.allocate_target(11,22)
-    assert len(spawned) == (20 if mode == "fresh" else 3) and not exclusive
+    assert len(spawned) == (21 if mode == "fresh" else 3) and not exclusive
 
 
 def test_enrolled_quick_ping_completion_reopens_original_native_proof(facts_trial):

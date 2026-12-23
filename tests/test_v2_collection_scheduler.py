@@ -339,3 +339,21 @@ def test_native_unconfirmed_owner_parks_device_dependency_and_raw_until_exact_co
     finally:
         park.set()
         scheduler.shutdown()
+
+
+def test_cancel_owned_never_cancels_other_or_reused_scheduler_ticket():
+    scheduler=CollectionEngine().create_scheduler(max_queue=3)
+    entered,release=Event(),Event()
+    first,second,unrelated=object(),object(),object()
+    try:
+        _,block=scheduler.submit("block","a",lambda stop:(entered.set(), release.wait(3),stop.is_set()),owner_token=unrelated)
+        assert entered.wait(2)
+        _,old=scheduler.submit("reuse","b",lambda stop:"old",owner_token=first)
+        assert scheduler.cancel_owned("reuse",first) and old.cancelled()
+        _,new=scheduler.submit("reuse","b",lambda stop:stop.is_set(),owner_token=second)
+        assert not scheduler.cancel_owned("reuse",first)
+        assert not scheduler.cancel_owned("block",first)
+        release.set()
+        assert new.result(timeout=2) is False and block.result(timeout=2)[2] is False
+    finally:
+        release.set();scheduler.shutdown()

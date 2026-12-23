@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   getIntegerUnattendedTasks: vi.fn(),
   getIntegerRuntimeReady: vi.fn(),
   stopIntegerUnattended: vi.fn(),
+  cancelIntegerFiniteTask: vi.fn(),
   downloadBackendResource: vi.fn(),
   apiRequest: vi.fn(),
   confirm: vi.fn(),
@@ -23,6 +24,7 @@ vi.mock('../../platform/runtime', () => ({
 vi.mock('../../api/v2IntegerUnattended', () => ({
   getIntegerUnattendedTasks: mocks.getIntegerUnattendedTasks,
   stopIntegerUnattended: mocks.stopIntegerUnattended,
+  cancelIntegerFiniteTask: mocks.cancelIntegerFiniteTask,
 }))
 vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(), getIntegerRuntimeReady: mocks.getIntegerRuntimeReady }))
 vi.mock('../../api/client', () => ({
@@ -163,6 +165,23 @@ describe('JobCenterView V2 product integration', () => {
       query: { site_id: scope.siteId, requested_launch_id: scope.launchId },
       suggestedName: 'NetConsole-V2-Heartbeat-12.raw',
     })
+    wrapper.unmount()
+  })
+
+  it('only cancels the selected persisted finite task and retains unrelated owner state',async()=>{
+    const live=snapshot()
+    const port=live.other_runs.find(run=>run.owner==='switch_port_inventory')!
+    Object.assign(port.tasks[0],{state:'RUNNING',outcome:null,fact_count:null,individual_cancel_available:true})
+    mocks.getIntegerUnattendedTasks.mockResolvedValue(live)
+    mocks.cancelIntegerFiniteTask.mockResolvedValue({drain:'DRAIN_PENDING',state:'RUNNING'})
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="v2-finite-task-stop"]')).toHaveLength(1)
+    await wrapper.get('[data-testid="v2-finite-task-stop"]').trigger('click')
+    await flushPromises()
+    expect(mocks.cancelIntegerFiniteTask).toHaveBeenCalledExactlyOnceWith(scope,{taskId:'20',sessionId:'21',operation:'SWITCH_PORT_INVENTORY'})
+    expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('Heartbeat')
     wrapper.unmount()
   })
 

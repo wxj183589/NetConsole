@@ -2075,6 +2075,39 @@ def open_v2_persistent_catalog(
                 },
             }
 
+        from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainCoordinator
+
+        @app.post("/api/v2/integer/unattended/tasks/{task_id}/cancel")
+        def cancel_unattended_finite_task(request: Request,response: Response,task_id: str,
+                                           site_id: str,launch_id: str,session_id: str,operation: str):
+            response.headers.update(_NO_STORE)
+            if getattr(request.state,"desktop_session_authenticated",False) is not True:
+                raise HTTPException(401,"desktop session required",headers=_NO_STORE)
+            if (site_id,launch_id)!=(str(site.site_id),binding["launch_id"]):
+                raise HTTPException(409,"finite task launch changed",headers=_NO_STORE)
+            if (sorted(k for k,_ in request.query_params.multi_items())!=["launch_id","operation","session_id","site_id"]
+                    or request.headers.get("content-length") not in (None,"0") or "transfer-encoding" in request.headers):
+                raise HTTPException(400,"exact finite task scope required",headers=_NO_STORE)
+            try:
+                if any(not value.isascii() or not value.isdecimal() or len(value)>19 or value.startswith("0") for value in (task_id,session_id)):
+                    raise ValueError("noncanonical task identity")
+                task,session=require_id(int(task_id)),require_id(int(session_id))
+            except ValueError:
+                raise HTTPException(400,"invalid finite task identity",headers=_NO_STORE) from None
+            coordinator=runtime_finite.get(operation)
+            if not isinstance(coordinator,RuntimeFiniteSshDrainCoordinator):
+                raise HTTPException(403,"individual cancellation unavailable for this owner",headers=_NO_STORE)
+            if not site.active():
+                raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
+            try:
+                result=coordinator.cancel_exact_task(collection_scheduler,task,session)
+            except PermissionError:
+                raise HTTPException(403,"exact current-launch task unavailable",headers=_NO_STORE) from None
+            except (OSError,RuntimeError,ValueError,sqlite3.DatabaseError):
+                raise HTTPException(503,"finite task drain not confirmed",headers=_NO_STORE) from None
+            response.status_code=200 if result["drain"]=="DRAINED" else 202
+            return {"site_id":encode_id(site.site_id),"launch_id":launch_id,**result}
+
         def unattended_tasks_snapshot() -> dict:
             """One approved current admission, not a site-wide task inventory."""
             observed = unattended_snapshot()
@@ -2172,7 +2205,7 @@ def open_v2_persistent_catalog(
                     "tasks_binding": runtime_optical_tasks["status"],
                     "tasks": runtime_optical_tasks["tasks"],
                 })
-            runtime_switch_tasks = runtime_switch_lldp.task_snapshot() if runtime_switch_lldp is not None else None
+            runtime_switch_tasks = runtime_switch_lldp.control_snapshot(collection_scheduler) if runtime_switch_lldp is not None else None
             if runtime_switch_tasks is not None:
                 runs.append({
                     "owner": "switch_lldp",
@@ -2182,7 +2215,7 @@ def open_v2_persistent_catalog(
                     "tasks_binding": runtime_switch_tasks["status"],
                     "tasks": runtime_switch_tasks["tasks"],
                 })
-            runtime_switch_port_tasks = runtime_switch_ports.task_snapshot() if runtime_switch_ports is not None else None
+            runtime_switch_port_tasks = runtime_switch_ports.control_snapshot(collection_scheduler) if runtime_switch_ports is not None else None
             if runtime_switch_port_tasks is not None:
                 runs.append({
                     "owner": "switch_port_inventory",
@@ -2192,7 +2225,7 @@ def open_v2_persistent_catalog(
                     "tasks_binding": runtime_switch_port_tasks["status"],
                     "tasks": runtime_switch_port_tasks["tasks"],
                 })
-            runtime_ac_resource_tasks = runtime_ac_resources.task_snapshot() if runtime_ac_resources is not None else None
+            runtime_ac_resource_tasks = runtime_ac_resources.control_snapshot(collection_scheduler) if runtime_ac_resources is not None else None
             if runtime_ac_resource_tasks is not None:
                 runs.append({
                     "owner": "ac_fit_ap_resources",
@@ -2208,7 +2241,7 @@ def open_v2_persistent_catalog(
                     "owner": "config_snapshot", "identity_origin": "HOST_BOUND_SESSION", "run_id": None,
                     "session_id": config_tasks["session_id"], "tasks_binding": config_tasks["status"], "tasks": config_tasks["tasks"],
                 })
-            mr_tasks = runtime_mr.task_snapshot() if runtime_mr is not None else (mr_mesh_owner.task_snapshot() if mr_mesh_owner is not None else None)
+            mr_tasks = runtime_mr.control_snapshot(collection_scheduler) if runtime_mr is not None else (mr_mesh_owner.task_snapshot() if mr_mesh_owner is not None else None)
             if mr_tasks is not None:
                 runs.append({
                     "owner": "mr_mesh_link",
@@ -2218,7 +2251,7 @@ def open_v2_persistent_catalog(
                     "tasks_binding": mr_tasks["status"],
                     "tasks": mr_tasks["tasks"],
                 })
-            ac_tasks = runtime_ac.task_snapshot() if runtime_ac is not None else (ac_mesh_owner.task_snapshot() if ac_mesh_owner is not None else None)
+            ac_tasks = runtime_ac.control_snapshot(collection_scheduler) if runtime_ac is not None else (ac_mesh_owner.task_snapshot() if ac_mesh_owner is not None else None)
             if ac_tasks is not None:
                 runs.append({
                     "owner": "ac_mesh_link",

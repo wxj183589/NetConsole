@@ -1,6 +1,7 @@
 """Shared exact native finite SSH drain lifecycle, not a second scheduler."""
 from contextlib import ExitStack
 from sqlite3 import DatabaseError
+from netconsole.core.v2_integer_identity import encode_id
 from threading import Lock
 from time import time_ns
 
@@ -139,6 +140,62 @@ class RuntimeFiniteSshDrainOwner:
 
 
 class RuntimeFiniteSshDrainCoordinator:
+    def exact_dispatch_owner(self, device_id,address_id,dispatch_id):
+        with self._lock:
+            return self._get(dispatch_id,device_id,address_id).owner
+
+    def _task_owner(self, task_id, session_id):
+        with self._lock:
+            matches=[item for item in self._prepared.values() if (
+                item.owner._drain_admission().task_id,item.owner._drain_admission().session_id)==(task_id,session_id)]
+        if len(matches)!=1:
+            raise PermissionError("exact current-launch finite task required")
+        return matches[0]
+
+    def _control_status(self, item, scheduler):
+        owner=item.owner
+        admission=owner._drain_admission()
+        with self._admission.hold_site() as (site,_,__):
+            task=read_collection_task(site,admission.task_id)
+            if task is None or (task.session_id,task.operation)!=(admission.session_id,admission.operation):
+                raise PermissionError("exact persisted finite task unavailable")
+        key=catalog_collection_job_id(self.operation,admission.site_id,item.device_id)
+        active=scheduler.owns_job(key,owner)
+        cancelable=active or task.state in {"ADMITTED","DISPATCH_CLAIMED","RUNNING","DRAIN_UNCONFIRMED"}
+        return {"task_id":encode_id(task.task_id),"session_id":encode_id(task.session_id),"operation":task.operation,
+                "state":task.state,"outcome":task.outcome,"fact_count":task.fact_count,"individual_cancel_available":cancelable}
+
+    def control_snapshot(self,scheduler):
+        # The actual persisted row remains visible while a running owner holds
+        # its private lock. Never synthesize a task from a scheduler slot.
+        with self._lock:
+            item=next(reversed(self._prepared.values()),None)
+        if item is None:
+            return None
+        admission=item.owner._drain_admission()
+        try:
+            task=self._control_status(item,scheduler)
+            return {"session_id":encode_id(admission.session_id),"status":"READ","tasks":[task]}
+        except (OSError,RuntimeError,ValueError,DatabaseError):
+            return {"session_id":encode_id(admission.session_id),"status":"UNAVAILABLE","tasks":[]}
+
+    def cancel_exact_task(self,scheduler,task_id,session_id):
+        item=self._task_owner(task_id,session_id)
+        owner=item.owner
+        before=self._control_status(item,scheduler)
+        if not before["individual_cancel_available"]:
+            # Idempotent terminal readback, without permitting another task to
+            # be stopped by its reused operation/device scheduler key.
+            return {**before,"drain":"DRAINED"}
+        owner.request_shutdown()
+        key=catalog_collection_job_id(self.operation,owner._drain_admission().site_id,item.device_id)
+        scheduler.cancel_owned(key,owner)
+        drained=owner.shutdown_drained and not scheduler.owns_job(key,owner)
+        after=self._control_status(item,scheduler)
+        if drained and after["state"] not in {"COMPLETED","RAW_ONLY","FAILED","CANCELLED"}:
+            drained=False
+        return {**after,"drain":"DRAINED" if drained else "DRAIN_PENDING"}
+
     def prepare(self, device_id, address_id, request_id):
         with self._lock:
             previous = self._latest()
@@ -182,6 +239,7 @@ def run_native_finite_ssh_collection(scheduler, *, site, operation, device_id, a
     if (runtime_owner is None) == (fixed_owner is None):
         raise PermissionError("one exact finite SSH owner required")
     key = f"{site.site_id}:{device_id}"
+    exact_owner=runtime_owner.exact_dispatch_owner(device_id,address_id,dispatch_id) if runtime_owner is not None else None
 
     def capture():
         if runtime_owner is not None:
@@ -200,7 +258,7 @@ def run_native_finite_ssh_collection(scheduler, *, site, operation, device_id, a
 
     try:
         return run_catalog_collection(scheduler,operation=operation,site_id=site.site_id,
-            device_id=device_id,lease_active=site.active,runtime_shared_owner=runtime_owner is not None,run=capture)
+            device_id=device_id,lease_active=site.active,runtime_shared_owner=runtime_owner is not None,run=capture,owner_token=exact_owner)
     except CatalogCollectionNotStarted as exc:
         duplicate_owned_ticket = exc.admission == "ALREADY_ACTIVE" and scheduler.job_state(
             catalog_collection_job_id(operation,site.site_id,device_id),

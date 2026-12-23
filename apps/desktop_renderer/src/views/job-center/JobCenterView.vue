@@ -16,7 +16,7 @@ import type { TaskItem, TaskSummary } from '../../types/task'
 import { taskStatusLabel } from '../../utils/taskStatus'
 import { formatTaskDateTime } from '../../utils/dateTime'
 import { cancelDeviceTaskSchedule, deviceMaintenanceTask, listDeviceTaskSchedules, deviceTaskLabels, type DeviceTaskKind, type DeviceTaskSchedule } from '../../api/deviceOperations'
-import { getIntegerUnattendedTasks, stopIntegerUnattended, type IntegerUnattendedTasks, type UnattendedOwner } from '../../api/v2IntegerUnattended'
+import { getIntegerUnattendedTasks, stopIntegerUnattended, cancelIntegerFiniteTask, type IntegerUnattendedTasks, type UnattendedOwner } from '../../api/v2IntegerUnattended'
 import { getIntegerRuntimeReady, type IntegerRuntimeReady } from '../../api/v2IntegerCatalog'
 import { downloadBackendResource } from '../../platform/runtime'
 import { isFeatureEnabled } from '../../features'
@@ -128,6 +128,9 @@ type V2TaskRow = {
   state: string
   result: string
   replayRaw: boolean
+  sessionId?: string
+  operation?: string
+  cancelable?: boolean
 }
 const v2TaskRows = computed<V2TaskRow[]>(() => {
   const snapshot = v2Snapshot.value
@@ -142,7 +145,7 @@ const v2TaskRows = computed<V2TaskRow[]>(() => {
   })
   for (const run of snapshot.other_runs) {
     for (const task of run.tasks) rows.push({
-      taskId: String(task.task_id), label: task.operation === 'FIT_AP_OPTICAL' ? 'FIT-AP 光衰' : task.operation === 'AC_MESH_LINK' ? 'AC Mesh-Link' : task.operation === 'MR_MESH_LINK' ? 'MR Mesh-Link' : task.operation === 'HEARTBEAT' ? 'Heartbeat' : 'Syslog',
+      taskId: String(task.task_id),sessionId:String(task.session_id),operation:task.operation,cancelable:task.individual_cancel_available===true, label: task.operation === 'FIT_AP_OPTICAL' ? 'FIT-AP 光衰' : task.operation === 'AC_MESH_LINK' ? 'AC Mesh-Link' : task.operation === 'MR_MESH_LINK' ? 'MR Mesh-Link' : task.operation === 'HEARTBEAT' ? 'Heartbeat' : task.operation==='SWITCH_LLDP'?'交换机 LLDP':task.operation==='SWITCH_PORT_INVENTORY'?'交换机端口':task.operation==='AC_FIT_AP_RESOURCES'?'AC/FIT-AP 资源':task.operation==='CONFIG_SNAPSHOT'?'配置采集':'Syslog',
       state: task.state, result: task.outcome || 'NOT_COMPLETED', replayRaw: !['MR_MESH_LINK', 'AC_MESH_LINK', 'FIT_AP_OPTICAL'].includes(task.operation) || task.outcome === 'OBSERVED' || task.outcome === 'RAW_ONLY',
     })
   }
@@ -353,6 +356,23 @@ async function stopV2Tasks(): Promise<void> {
   } finally {
     v2Stopping.value = false
   }
+}
+
+const v2IndividualStopping=ref('')
+async function stopV2FiniteTask(row:V2TaskRow):Promise<void>{
+  if(!v2ScopeReady()||!row.cancelable||!row.sessionId||!row.operation||v2IndividualStopping.value)return
+  const scope={...v2Scope!}
+  if(!await confirm({type:'WARNING',title:'仅停止选定任务',message:`停止 ${row.label}，等待该任务原始数据排空；其他任务继续运行。`,confirmText:'停止此任务'}))return
+  if(!v2ScopeReady()||scope.siteId!==v2Scope!.siteId||scope.launchId!==v2Scope!.launchId)return
+  v2IndividualStopping.value=row.taskId
+  try{
+    const result=await cancelIntegerFiniteTask(scope,{taskId:row.taskId,sessionId:row.sessionId,operation:row.operation})
+    if(!v2ScopeReady()||scope.siteId!==v2Scope!.siteId||scope.launchId!==v2Scope!.launchId)return
+    if(result.drain==='DRAIN_PENDING')ElMessage.info('仅此任务已请求停止，正在排空，可再次确认。')
+    else ElMessage.success('已确认此任务退出，其他任务未停止。')
+    await refreshV2Tasks()
+  }catch(cause){if(v2ScopeReady()&&scope.siteId===v2Scope!.siteId&&scope.launchId===v2Scope!.launchId)v2Error.value=apiErrorDetail(cause).message||'单任务退出未确认。'}
+  finally{v2IndividualStopping.value=''}
 }
 
 async function replayV2Raw(row: V2TaskRow): Promise<void> {
@@ -576,7 +596,7 @@ function residentProgressLabel(task: TaskItem): string {
               <tbody><tr v-for="row in v2TaskRows" :key="row.taskId">
                 <td>{{ row.label }}</td>
                 <td><NcStatusTag :status="row.state" :label="row.state" /></td>
-                <td>{{ row.result }}</td>
+                <td>{{ row.result }} <el-button v-if="row.cancelable" link type="danger" :disabled="!!v2IndividualStopping" :loading="v2IndividualStopping===row.taskId" data-testid="v2-finite-task-stop" @click="stopV2FiniteTask(row)">停止此任务</el-button></td>
                 <td><el-button v-if="row.replayRaw" link type="primary" :loading="v2RawDownloading === row.taskId" @click="replayV2Raw(row)">回放 Raw</el-button><span v-else>专用 Facts</span></td>
               </tr></tbody>
             </table>
