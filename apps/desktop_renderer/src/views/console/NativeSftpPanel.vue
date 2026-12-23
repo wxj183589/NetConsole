@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
-import { Back, Download, Refresh, Close } from '@element-plus/icons-vue'
+import { Back, Download, Refresh, Close, Upload } from '@element-plus/icons-vue'
 import SftpFileTable from './SftpFileTable.vue'
 import type { TerminalSftpEntry } from '../../api/terminal'
-import {listNativeSftp,downloadNativeSftp,type NativeTerminalScope,type NativeTerminalViewSession} from '../../api/v2NativeTerminal'
+import {listNativeSftp,downloadNativeSftp,uploadNativeSftp,type NativeTerminalScope,type NativeTerminalViewSession} from '../../api/v2NativeTerminal'
 const props=defineProps<{scope:NativeTerminalScope;session:NativeTerminalViewSession}>()
 const emit=defineEmits<{close:[]}>()
 const root=ref(''),path=ref(''),pathInput=ref('')
 const entries=ref<TerminalSftpEntry[]>([]),selected=ref<string[]>([])
-const search=ref(''),fileType=ref('all'),showHidden=ref(false),loading=ref(false),saving=ref(false),error=ref(''),notice=ref('')
+const search=ref(''),fileType=ref('all'),showHidden=ref(false),loading=ref(false),saving=ref(false),uploading=ref(false),error=ref(''),notice=ref('')
 let request:AbortController|undefined
 let disposed=false
 const filtered=computed(()=>entries.value.filter(item=>(showHidden.value||!item.name.startsWith('.'))
@@ -43,6 +43,22 @@ async function download(){
   }catch{if(!disposed)error.value='文件保存未确认'}
   finally{saving.value=false}
 }
+async function upload(){
+  if(!path.value||loading.value||saving.value||uploading.value)return
+  uploading.value=true;notice.value='';error.value=''
+  const directory=path.value
+  try {
+    const result=await uploadNativeSftp(props.scope,props.session.session_handle,directory)
+    if(disposed)return
+    if(result==='uploaded'){
+      if(path.value===directory)await refresh(directory)
+      if(!disposed)notice.value='远程新文件已上传并校验'
+    }else if(result==='exists')error.value='远程目标已存在，没有覆盖。'
+    else if(result==='unconfirmed')error.value='上传未确认。远程可能存在不完整的新文件，请核对后再操作。'
+    else if(result==='failed')error.value='上传条件未确认，未开始写入。'
+  }catch{if(!disposed)error.value='上传状态未确认，请核对远程文件。'}
+  finally{uploading.value=false}
+}
 onMounted(()=>void refresh(''))
 onBeforeUnmount(()=>{disposed=true;request?.abort()})
 </script>
@@ -50,7 +66,7 @@ onBeforeUnmount(()=>{disposed=true;request?.abort()})
   <section class="sftp-panel" aria-label="SFTP 远程文件">
     <header class="sftp-header"><strong>SFTP · {{session.deviceName}} · {{session.address}}</strong><el-button link aria-label="关闭文件面板" @click="emit('close')"><Close/></el-button></header>
     <div class="sftp-toolbar"><el-button title="上级目录" :disabled="path===root||loading" @click="parent"><Back/></el-button><el-input v-model="pathInput" aria-label="远程路径" @keyup.enter="refresh()"/><el-button title="刷新" @click="refresh()"><Refresh/></el-button></div>
-    <div class="sftp-actions"><el-button :loading="saving" :disabled="!eligible" @click="download"><Download/>下载选中文件</el-button><small>当前支持浏览与单文件下载（≤16 MiB）；上传、改名、删除尚未接管。</small></div>
+    <div class="sftp-actions"><el-button :loading="saving" :disabled="!eligible||uploading" @click="download"><Download/>下载选中文件</el-button><el-button :loading="uploading" :disabled="!path||loading||saving" @click="upload"><Upload/>上传新文件</el-button><small>单文件读写 ≤16 MiB；上传需要单独确认，禁止覆盖。改名和删除尚未接管。</small></div>
     <div class="sftp-toolbar"><el-input v-model="search" placeholder="文件名搜索" clearable/><select v-model="fileType" aria-label="文件类型"><option value="all">全部</option><option value="directory">目录</option><option value="file">文件</option></select><label><input v-model="showHidden" type="checkbox"/>隐藏文件</label></div>
     <SftpFileTable :entries="filtered" :selected="selected" :loading="loading" :format-bytes="formatBytes" @select="toggle" @open="open" />
     <small>{{filtered.length}} 项</small><p v-if="error" role="alert">{{error}}</p><p v-if="notice" role="status">{{notice}}</p>

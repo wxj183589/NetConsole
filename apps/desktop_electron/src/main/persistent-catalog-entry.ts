@@ -22,6 +22,7 @@ import { runTracksideApExcelExport } from '../../scripts/persistent-trackside-ap
 import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, requestReturnFromStoppedCopy, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
 import { promptFitApCredential } from './fit-ap-credential-dialog'
 import { saveNativeSftpDownload } from '../../scripts/persistent-sftp-download.mjs'
+import { uploadNativeSftpFile } from '../../scripts/persistent-sftp-upload.mjs'
 import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } from './security'
 
 /** Both source and packaged launchers use the fixed per-user operator authority.
@@ -37,6 +38,7 @@ const recoverNativeCollectionChannel = 'netconsole:v2-catalog:recover-collection
 const localSshChannel = 'netconsole:v2-catalog:configure-ssh'
 const nativeTerminalChannel = 'netconsole:v2-catalog:native-terminal'
 const nativeSftpDownloadChannel = 'netconsole:v2-catalog:sftp-download'
+const nativeSftpUploadChannel = 'netconsole:v2-catalog:sftp-upload'
 type ProductNativeCollectionOperation = V2NativeCollectionOperation | 'switch-port-inventory'
 type ProductNativeCollectionRequest = Omit<V2NativeCollectionRequest, 'operation'> & {
   readonly operation: ProductNativeCollectionOperation
@@ -957,6 +959,24 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
     try{return {status:await pending}}
     finally{if(fileActionPending===pending)fileActionPending=undefined}
   })
+  ipcMain.handle(nativeSftpUploadChannel,async(event,value:unknown)=>{
+    requireShell(event)
+    if(surface!=='product'||owned.copyReadonly||!owned.runtimeTerminalEnabled||!owned.prepareRuntimeSftpUpload||fileActionBusy())
+      throw new Error('当前产品 SFTP 上传不可用')
+    const request=value as {handle:string;remoteDirectory:string}
+    if(!request||typeof request!=='object'||Object.keys(request).sort().join(',')!=='handle,remoteDirectory'
+        ||typeof request.handle!=='string'||typeof request.remoteDirectory!=='string')throw new Error('SFTP 上传选择无效')
+    const pending=uploadNativeSftpFile({owned,handle:request.handle,remoteDirectory:request.remoteDirectory,isCurrent,
+      choose:()=>dialog.showOpenDialog(window,{title:'选择要上传的单个本机文件',properties:['openFile','dontAddToRecent']}),
+      confirm:async({localPath,remotePath,address,role,bytes})=>(await dialog.showMessageBox(window,{
+        type:'question',title:'确认 SFTP 上传',message:`向 ${address}（${role==='PRIMARY'?'主管理地址':'备用管理地址'}）创建新文件？`,
+        detail:`本机文件：${localPath}\n远程目标：${remotePath}\n大小：${bytes} 字节。不会覆盖已有文件。上传中断后可能留下不完整的新文件，不会自动删除或改名。`,
+        buttons:['取消','确认上传'],defaultId:0,cancelId:0,
+      })).response===1})
+    fileActionPending=pending
+    try{return {status:await pending}}
+    finally{if(fileActionPending===pending)fileActionPending=undefined}
+  })
   ipcMain.handle(DESKTOP_IPC.getAppInfo, event => {
     requireShell(event)
     return { version: app.getVersion(), platform: process.platform, isPackaged: app.isPackaged }
@@ -1011,6 +1031,7 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
     ipcMain.removeHandler(localSshChannel)
     ipcMain.removeHandler(nativeTerminalChannel)
     ipcMain.removeHandler(nativeSftpDownloadChannel)
+    ipcMain.removeHandler(nativeSftpUploadChannel)
     for (const shellChannel of shellChannels) ipcMain.removeHandler(shellChannel)
     removeStatus()
     workspaceSnapshot = null

@@ -734,6 +734,20 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
       return msg.status === 'accepted' ? Object.freeze({status:'accepted',batchId:requestId}) : msg.status
     })
   }
+  async function prepareRuntimeSftpUpload(handle,directory,name,length,digest) {
+    if(!runtimeTerminalEnabled||!canonicalSite(handle)||typeof directory!=='string'||typeof name!=='string'
+        ||!Number.isSafeInteger(length)||length<0||length>16*1024*1024||typeof digest!=='string'||!/^[a-f0-9]{64}$/.test(digest)) return 'failed'
+    const requestId=randomBytes(16).toString('hex')
+    const scope=await runtimePrivateAction(JSON.stringify({command:'prepare-runtime-sftp-upload',
+      request_id:requestId,site_id:siteId,launch_id:launchId,handle,directory,name,length,digest})+'\n',
+      'runtime-sftp-upload-prepare',requestId,10000,msg=>{
+        if(msg.status!=='prepared')return msg.status
+        if(!msg.scope||typeof msg.scope.target!=='string'||!msg.scope.session||String(msg.scope.session.session_handle)!==handle)
+          throw new Error('Invalid native SFTP upload scope')
+        return Object.freeze(msg.scope)
+      })
+    return typeof scope==='string'?scope:Object.freeze({requestId,scope})
+  }
   async function prepareRuntimeCollection(operation, deviceId, addressId) {
     if (!runtimeCollectionOperations.includes(operation) || !canonicalSite(deviceId) || !canonicalSite(addressId)) return 'failed'
     const requestId = randomBytes(16).toString('hex')
@@ -1025,17 +1039,17 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         } else if (['static-export', 'static-selected-export', 'trackside-ap-export', 'static-import', 'static-selected-import', 'machine-transfer-export',
           'machine-transfer-import', 'fit-ap-credential', 'switch-lldp-credential',
           'switch-port-inventory-credential', 'ac-fit-ap-resources-credential', 'mr-mesh-link-credential', 'ac-mesh-link-credential', 'config-snapshot-credential',
-          'runtime-collection-prepare', 'runtime-collection-cancel', 'config-schema-prepare', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared', 'start-fit-ap-batch'].includes(msg?.event)) {
+          'runtime-collection-prepare', 'runtime-collection-cancel', 'config-schema-prepare', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'runtime-sftp-upload-prepare', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared', 'start-fit-ap-batch'].includes(msg?.event)) {
           const success = ['static-export', 'static-selected-export', 'trackside-ap-export', 'machine-transfer-export'].includes(msg.event)
             ? 'saved' : ['static-import', 'static-selected-import', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
-          const runtimeStatuses = ['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare'].includes(msg.event) ? ['prepared','failed']
+          const runtimeStatuses = msg.event==='runtime-sftp-upload-prepare'?['prepared','exists','failed']:['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare'].includes(msg.event) ? ['prepared','failed']
             : ['runtime-collection-cancel','runtime-terminal-cancel'].includes(msg.event) ? ['cancelled','unconfirmed','failed']
               : msg.event === 'runtime-terminal-open' ? ['opened','failed'] : null
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId
               && (runtimeStatuses || (msg.event.endsWith('-credential') ? [success, 'failed']
                 : [success, 'exists', ...(msg.event === 'machine-transfer-export' ? ['unchanged', 'recovered', 'unsupported_static_extension'] : msg.event === 'machine-transfer-import' ? ['metadata_upgrade_required', 'metadata_conflict'] : []), 'failed'])).includes(msg.status)) {
             if (actionPending.validate) {
-              const expectedKeys = (['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare'].includes(msg.event) && msg.status === 'prepared')
+              const expectedKeys = (['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare','runtime-sftp-upload-prepare'].includes(msg.event) && msg.status === 'prepared')
                 || (msg.event === 'runtime-terminal-open' && msg.status === 'opened') || (msg.event==='local-ssh-status' && msg.status==='accepted') ? 4 : 3
               if (Object.keys(msg).length !== expectedKeys) throw new Error('Unexpected private runtime response')
               settleAction(actionPending.validate(msg))
@@ -1153,7 +1167,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               }),
               resetLocalSsh: scope => localSshAction('local-ssh-reset',scope.device_id,scope.address_id,{scope_key:scope.scope_key}),
             } : {}),
-            ...(runtimeTerminalEnabled ? { runtimeTerminalEnabled, prepareRuntimeTerminal } : {}), close: shutdown.close,
+            ...(runtimeTerminalEnabled ? { runtimeTerminalEnabled, prepareRuntimeTerminal, prepareRuntimeSftpUpload } : {}), close: shutdown.close,
           })
         } catch (error) {
           // Connection refusal may just be a not-yet-listening owned child.

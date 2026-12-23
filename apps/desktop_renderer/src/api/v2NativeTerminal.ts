@@ -111,3 +111,14 @@ export async function downloadNativeSftp(scope:NativeTerminalScope,handle:number
   if(!['saved','cancelled','exists','failed'].includes(result.status))throw new Error('文件保存状态未确认')
   return result.status
 }
+
+export async function uploadNativeSftp(scope:NativeTerminalScope,handle:number|string,remoteDirectory:string) {
+  ensureScope(scope)
+  if(!validId(handle))throw new Error('终端连接无效')
+  const action=getPlatformAdapter().uploadV2NativeSftp
+  if(!action)throw new Error('原生SFTP上传不可用')
+  const result=await action({handle:String(handle),remoteDirectory})
+  ensureScope(scope)
+  if(!['uploaded','cancelled','exists','failed','unconfirmed'].includes(result.status))throw new Error('文件上传未确认')
+  return result.status
+}

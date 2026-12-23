@@ -114,6 +114,12 @@ def test_native_sftp_real_ssh_sidecar_browse_download_and_close(tmp_path,ordinar
             assert prepare("d"*32,"other.bin")["status"]=="prepared"
             bad=client.post(upload_path,params=params,headers=upload_headers|{"x-netconsole-sftp-request":"d"*32},content=b"x"*len(data))
             assert bad.status_code==403 and not (home/"other.bin").exists()
+            assert prepare("e"*32,"race.bin")["status"]=="prepared"
+            (home/"race.bin").write_bytes(b"existing after authorization")
+            race=client.post(upload_path,params=params,headers=upload_headers|{"x-netconsole-sftp-request":"e"*32},content=data)
+            assert race.status_code==200 and race.json()["status"]=="exists"
+            assert (home/"race.bin").read_bytes()==b"existing after authorization"
+
             assert client.delete("/api/v2/integer/terminal/sessions/1",params=params,headers=headers).json()["status"]=="closed"
             assert client.get(path,params=params|{"remote_path":""},headers=headers).status_code==403
     finally:

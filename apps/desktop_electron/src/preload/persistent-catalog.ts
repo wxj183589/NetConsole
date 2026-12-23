@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld('netconsoleDesktop', Object.freeze({
     ipcRenderer.invoke('netconsole:v2-catalog:configure-ssh',request),
   requestV2NativeTerminal: (request: V2NativeTerminalRequest) => ipcRenderer.invoke('netconsole:v2-catalog:native-terminal',request),
   downloadV2NativeSftp: (request: {handle:string;remotePath:string}) => ipcRenderer.invoke('netconsole:v2-catalog:sftp-download',request),
+  uploadV2NativeSftp: (request: {handle:string;remoteDirectory:string}) => ipcRenderer.invoke('netconsole:v2-catalog:sftp-upload',request),
   getAppInfo: () => ipcRenderer.invoke(DESKTOP_IPC.getAppInfo),
   getBackendStatus: () => ipcRenderer.invoke(DESKTOP_IPC.getBackendStatus),
   getWorkspaceWindowState: () => ipcRenderer.invoke(DESKTOP_IPC.getWorkspaceWindowState),

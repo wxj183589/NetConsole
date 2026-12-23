@@ -2,16 +2,16 @@
 import { mount, flushPromises } from '@vue/test-utils'
 import { defineComponent } from 'vue'
 import { expect,it,vi } from 'vitest'
-const m=vi.hoisted(()=>({api:vi.fn(),download:vi.fn(),launch:'a'.repeat(32)}))
+const m=vi.hoisted(()=>({api:vi.fn(),download:vi.fn(),upload:vi.fn(),launch:'a'.repeat(32)}))
 vi.mock('../../platform/runtime',()=>({
   getRuntimeConfig:()=>({v2RuntimeTerminal:true,integerPersistentReadOnly:{siteId:'7',launchId:m.launch}}),
-  getPlatformAdapter:()=>({downloadV2NativeSftp:m.download}),
+  getPlatformAdapter:()=>({downloadV2NativeSftp:m.download,uploadV2NativeSftp:m.upload}),
 }))
 vi.mock('../../api/client',()=>({apiRequest:m.api}))
 import NativeSftpPanel from './NativeSftpPanel.vue'
 import SftpFileTable from './SftpFileTable.vue'
 const Button=defineComponent({props:{disabled:Boolean,loading:Boolean},emits:['click'],template:'<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>'})
-it('uses original mature file table and exact native SSH scope for browse then selected safe download',async()=>{
+it('uses original mature file table and exact native SSH scope for browse then selected safe download and upload',async()=>{
   const scope={siteId:'7',launchId:m.launch}
   const file={name:'fixture.bin',remote_path:'/home/fixture.bin',is_dir:false,file_type:'file',size:4,modified_time:null,permissions:'-rw-------'}
   const dir={name:'sub',remote_path:'/home/sub',is_dir:true,file_type:'directory',size:null,modified_time:null,permissions:'drwx------'}
@@ -21,6 +21,7 @@ it('uses original mature file table and exact native SSH scope for browse then s
     return {...binding,path:'/home',items:[file,dir]}
   })
   m.download.mockResolvedValue({status:'saved'})
+  m.upload.mockResolvedValue({status:'uploaded'})
   const wrapper=mount(NativeSftpPanel,{props:{scope,session:{session_handle:9,device_id:12,address_id:13,deviceName:'Synthetic',role:'BACKUP',address:'192.0.2.1',protocol:'SSH',state:'OPEN'}},
     global:{stubs:{'el-button':Button,'el-input':true,'el-table':true,'el-table-column':true}}})
   try{
@@ -39,5 +40,9 @@ it('uses original mature file table and exact native SSH scope for browse then s
     await flushPromises()
     expect(m.download).toHaveBeenCalledExactlyOnceWith({handle:'9',remotePath:'/home/fixture.bin'})
     expect(wrapper.text()).toContain('文件校验并保存成功')
+    await wrapper.findAll('button').find(button=>button.text()==='上传新文件')!.trigger('click')
+    await flushPromises()
+    expect(m.upload).toHaveBeenCalledExactlyOnceWith({handle:'9',remoteDirectory:'/home'})
+    expect(wrapper.text()).toContain('远程新文件已上传并校验')
   }finally{wrapper.unmount()}
 })

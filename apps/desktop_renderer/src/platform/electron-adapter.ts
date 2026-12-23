@@ -38,6 +38,10 @@ export function createElectronAdapter(bridge: NetConsoleDesktopBridge): Platform
       if (!bridge.requestV2NativeTerminal) throw new Error("V2 原生终端未加载")
       return bridge.requestV2NativeTerminal(request)
     },
+    uploadV2NativeSftp: async request => {
+      if (!bridge.uploadV2NativeSftp) throw new Error("V2 SFTP 上传不可用")
+      return bridge.uploadV2NativeSftp(request)
+    },
     downloadV2NativeSftp: async request => {
       if (!bridge.downloadV2NativeSftp) throw new Error("V2 SFTP 下载不可用")
       return bridge.downloadV2NativeSftp(request)
