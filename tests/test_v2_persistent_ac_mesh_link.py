@@ -682,3 +682,161 @@ def test_product_ac_mesh_host_child_catalog_and_aggregate_ninth_owner(formal_ac_
             "switch_port_inventory","ac_fit_ap_resources","mr_mesh_link","ac_mesh_link","config_snapshot"}
         assert not status["owners"]["config_snapshot"]["configured"]
         assert status["owners"]["ac_mesh_link"]["configured"]
+        assert not status["owners"]["mr_mesh_link"]["configured"]
+        assert client.get(path+"/observations",params=q,headers=headers).json()["task_state"]=="ADMITTED"
+        result=client.post(path+"/collect",params=q,headers={**headers,"x-netconsole-ac-mesh-request":request_id})
+        assert result.status_code==200 and result.json()["status"]=="observed"
+        facts=client.get(path+"/observations",params=q,headers=headers)
+        assert facts.status_code==200 and facts.json()["task_state"]=="COMPLETED"
+        assert facts.json()["items"][0]["peer_name"]=="MR-02" and facts.json()["items"][0]["rx_packets"]=="123"
+        tasks=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()["other_runs"]
+        assert tasks[0]["owner"]=="ac_mesh_link" and tasks[0]["tasks"][0]["state"]=="COMPLETED"
+        stopped=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
+        assert stopped.status_code==200 and stopped.json()["owners"]["ac_mesh_link"]["drain"]=="DRAINED"
+    assert events==["1.raw","1.receipt","session-closed"]
+
+
+def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant(native_ac, monkeypatch, tmp_path):
+    """Actual shared runtime admission, native pair allocation and finite AC lifecycle; Windows handles emulated."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_product_runtime_admission as runtime
+    from netconsole.backend import v2_product_ac_mesh_approval as approvals
+    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator, runtime_mesh_private_command
+    from io import StringIO
+    import json
+    from netconsole.backend.v2_persistent_ac_mesh_link import install_persistent_ac_mesh_collect_route
+    from netconsole.core.v2_collection_scheduler import CollectionScheduler
+    from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
+    from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation
+
+    site,old_slot,old_raw,old_receipt,events,host=native_ac
+    old_enrollment=old_slot.reservation.enrollment
+    rootpath=old_enrollment.root
+    # The protected control read is replaced below; use a distinct canonical profile ID.
+    control_dir=Path("/isolated-runtime-control")
+    receipt=ApprovedCatalogReceipt(rootpath,old_enrollment.approved_root_volume_id,old_enrollment.approved_root_file_id,
+        site.site_id,_SCHEMA_VERSION,old_enrollment.approved_snapshot_sha256,old_enrollment.approved_ready_marker_sha256)
+    selection=ApprovedCatalogSelection(TrustedCatalogReceiptLocation(control_dir,"a"*16,"9"*32),site.site_id)
+    # Match native pins without relying on the preexisting fixture's old reservation object.
+    @contextmanager
+    def runtime_reserve(approved,*,approved_static_file_id,approved_tasks_file_id,native_static_write=False):
+        assert approved.enrollment==old_enrollment and approved_static_file_id==old_slot.static_file_id
+        assert approved_tasks_file_id==old_slot.tasks_file_id
+        view=_ReadOnlySite(site.directory,site.site_id,Event())
+        try: yield view
+        finally: view.closed.set()
+    guard=site.directory/runtime._GUARD
+    if not guard.exists(): guard.touch()
+    monkeypatch.setattr(runtime,"read_approved_catalog_receipt",lambda *args,**kwargs:receipt)
+    monkeypatch.setattr(runtime,"pin_persistent_windows_root",mesh.pin_persistent_windows_root)
+    monkeypatch.setattr(runtime,"_reserve_persistent_v2_collector",runtime_reserve)
+    monkeypatch.setattr(runtime,"_write_marker_handle",lambda handle,payload:handle.write_bytes(payload))
+    # A distinct local source with a protected profile, not the peer source
+    # already used by the fixture's old fixed task. The target binding is
+    # deliberately absent until the normal runtime admission creates it.
+    local_name="local-collector:fixture"
+    local_source=site.register_source(local_name)
+    local_generation=site.enroll_source_generation(local_source)
+    @contextmanager
+    def local_profile(_runtime):
+        yield None,None,runtime.LocalSourceIdentity(local_source,local_generation,local_name,
+            old_slot.target.ac_id if hasattr(old_slot.target,"ac_id") else old_slot.target.device_id,
+            old_slot.target.address_id,1,"COMMITTED"),"c"*32
+    monkeypatch.setattr(runtime,"hold_profile",local_profile)
+
+    monkeypatch.setattr(mesh,"_reserve_persistent_v2_collector",runtime_reserve)
+    monkeypatch.setattr(approvals,"_reserve_persistent_v2_collector",runtime_reserve)
+    monkeypatch.setattr(approvals,"pin_persistent_windows_root",mesh.pin_persistent_windows_root)
+    # No old external grant may be read. Runtime requires only enrolled root.
+    @contextmanager
+    def denied(*args,**kwargs):
+        pytest.fail("ordinary runtime must not open AC operator grant")
+        yield
+    monkeypatch.setattr(approvals,"_hold_ac_grant",denied)
+    @contextmanager
+    def open_session(slot,*,credential_provider,budget,sample,stop):
+        assert credential_provider(slot).slot==slot
+        yield host
+        events.append("session-closed")
+    monkeypatch.setattr(approvals,"open_native_ac_mesh_ssh_session",open_session)
+    launch="c"*32
+    admission=runtime.ProductRuntimeAdmission(selection,receipt,launch)
+    budget=ResourceBudget()
+    owner=ProductRuntimeMeshCoordinator(admission,"AC_MESH_LINK",budget=budget,sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+    dispatch="d"*32
+    wrong=site.register_device("non-ac",kind="switch")
+    wrong_address=site.register_management_address(wrong,"PRIMARY","192.0.2.14")
+    with pytest.raises(PermissionError):
+        owner.prepare(wrong,wrong_address,"e"*32)
+    output=StringIO()
+    def private(message):
+        assert runtime_mesh_private_command(message,coordinators={"AC_MESH_LINK":owner},site_id=site.site_id,
+            launch_id=launch,running=lambda:True,output=output)
+        assert message=={}
+        return json.loads(output.getvalue().splitlines()[-1])
+    prepared=private({"command":"prepare-runtime-collection","operation":"ac-mesh-link","request_id":dispatch,
+        "site_id":"8","launch_id":launch,"device_id":str(old_slot.target.ac_id),"address_id":str(old_slot.target.address_id)})
+    assert prepared["status"]=="prepared"
+    scope=prepared["scope"]
+    assert scope["device_id"]==str(old_slot.target.ac_id) and scope["role"]=="BACKUP"
+    assert not host.calls and old_raw.read_bytes()==old_receipt.read_bytes()==b""
+    with pytest.raises((RuntimeError,PermissionError)):
+        owner.prepare(old_slot.target.ac_id,old_slot.target.address_id,"f"*32)
+    with pytest.raises(PermissionError):
+        owner.provide(dispatch,{**scope,"address_id":"999"},22,"fixture","secret")
+    credential=private({"command":"provide-ac-mesh-link-credential","request_id":dispatch,
+        "scope":scope,"port":22,"username":"fixture","password":"sensitive-fixture"})
+    assert credential["status"]=="accepted" and "sensitive-fixture" not in output.getvalue()
+    from netconsole.backend import v2_persistent_catalog as product
+    @contextmanager
+    def live_scope(enrollment,**kwargs):
+        view=_ReadOnlySite(site.directory,site.site_id,Event())
+        try: yield view
+        finally: view.closed.set()
+    monkeypatch.setattr(product,"open_pinned_live_static_catalog_scope",live_scope)
+    token="synthetic-runtime-ac-mesh-session"
+    params={"site_id":"8","requested_launch_id":launch,"device_id":scope["device_id"],"address_id":scope["address_id"]}
+    path="/api/v2/integer/catalog/ac-mesh-link"
+    headers={"x-netconsole-session":token}
+    with product.open_v2_persistent_catalog(old_enrollment,session_token=token,launch_id=launch,
+        live_static_enrollment=admission.live_static_enrollment,runtime_admission=admission,
+        runtime_finite_owners={"AC_MESH_LINK":owner}) as app:
+        client=TestClient(app)
+        assert client.post(path+"/collect",params=params,headers={**headers,"x-netconsole-ac-mesh-request":"1"*32}).status_code==403
+        result=client.post(path+"/collect",params=params,headers={**headers,"x-netconsole-ac-mesh-request":dispatch})
+        assert result.status_code==200 and result.json()["status"]=="observed"
+        assert str(result.json()["task_id"])!=str(old_slot.task_id)
+        with closing(site._open("tasks")) as db:
+            assert db.execute("SELECT source_id FROM collection_admissions WHERE task_id=?",(result.json()["task_id"],)).fetchone()==(local_source,)
+        assert client.get(path+"/observations",params=params,headers=headers).json()["items"][0]["peer_name"]=="MR-02"
+        task_id=str(result.json()["task_id"])
+        exact=client.get(f"/api/v2/integer/collection-tasks/{task_id}",params={"site_id":"8","requested_launch_id":launch},headers=headers)
+        assert exact.status_code==200 and exact.json()["state"]=="COMPLETED"
+        index=client.get("/api/v2/integer/collection-history",params={**params,"operation":"AC_MESH_LINK"},headers=headers)
+        assert index.status_code==200 and str(index.json()["items"][0]["task_id"])==task_id
+        replay=client.get(f"/api/v2/integer/collection-history/{task_id}/raw",params={"site_id":"8","requested_launch_id":launch},headers=headers)
+        assert replay.status_code==200 and replay.content==_RESPONSE.encode()
+        observed=int(index.json()["items"][0]["observed_at_ns"])
+        selected={**params,"role":scope["role"],"from_ns":str(observed-1),"before_ns":str(observed+1)}
+        history=client.get("/api/v2/integer/history-index/ac-mesh",params=selected,headers=headers)
+        assert history.status_code==200,history.text
+        command,=history.json()["items"]
+        assert command["received_ns"]==str(observed) and command["source_id"]==local_source
+        assert command["observations"][0]["peer_name"]=="MR-02"
+        assert command["observations"][0]["reported_link_state"]
+        assert history.json()["operation"]=="AC_MESH_LINK"
+        assert not client.get("/api/v2/integer/history-index/mr-mesh",params=selected,headers=headers).json()["items"]
+
+        assert len(host.calls)==1 and events==["1.raw","1.receipt","session-closed"]
+        next_scope=owner.prepare(old_slot.target.ac_id,old_slot.target.address_id,"2"*32)
+        assert next_scope==scope
+        cancelled=private({"command":"cancel-runtime-collection","operation":"ac-mesh-link","request_id":"2"*32,
+            "site_id":"8","launch_id":launch})
+        assert cancelled["status"]=="cancelled"
+        assert owner.task_snapshot()["tasks"][0]["state"]=="CANCELLED"
+        with pytest.raises(PermissionError):
+            owner.prepare(old_slot.target.ac_id,old_slot.target.address_id,dispatch)
+        stopped=client.post("/api/v2/integer/unattended/stop",params={"site_id":"8","launch_id":launch},headers=headers)
+        assert stopped.status_code==200 and stopped.json()["owners"]["ac_mesh_link"]["drain"]=="DRAINED"
+    assert owner.shutdown_drained
