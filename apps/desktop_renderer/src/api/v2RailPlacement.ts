@@ -46,3 +46,12 @@ export async function registerRailSegment(scope:RailPlacementScope,fromOrgId:str
   if(!segment) throw new Error('区间登记未核实')
   return {value,segment}
 }
+
+export interface RailImportRow {line:number;device_id:string|number;segment_id:string|number;ap_name:string;organization:string|null;controller:string|null;from_station:string;to_station:string;direction:string;existing_count:number}
+export interface RailImportPreview {site_id:string|number;launch_id:string;rows:RailImportRow[];errors:{line:number;message:string}[];preview_digest:string|null}
+export function previewRailImport(scope:RailPlacementScope,text:string){
+  return apiRequest<RailImportPreview>(path(scope).replace('/rail-placement?','/rail-placement/import/preview?'),{method:'POST',body:JSON.stringify({text}),coalesce:false})
+}
+export function commitRailImport(scope:RailPlacementScope,text:string,previewDigest:string){
+  return apiRequest<{site_id:string|number;launch_id:string;rows:RailImportRow[]}>(path(scope).replace('/rail-placement?','/rail-placement/import?'),{method:'POST',body:JSON.stringify({text,preview_digest:previewDigest}),coalesce:false})
+}

@@ -3,17 +3,20 @@ import { computed, onMounted, onBeforeUnmount, ref, shallowRef } from 'vue'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
 import { getRailPlacement, addRailPlacement, registerRailSegment, type RailPlacement, type RailPlacementScope } from '../../api/v2RailPlacement'
+import RailPlacementImportDialog from "./RailPlacementImportDialog.vue"
 import RailApDesignRecordTable from '../../components/rail-transit/RailApDesignRecordTable.vue'
 import type { DesignField } from '../../components/rail-transit/railApDesignFields'
 
 const data=shallowRef<RailPlacement>()
 const scope=shallowRef<RailPlacementScope>()
+const importOpen=ref(false)
 const editable=ref(false),busy=ref(false),error=ref(''),notice=ref('')
 const station=ref(''),direction=ref(''),segment=ref(''),ap=ref('')
 const showRegister=ref(false),startStation=ref(''),endStation=ref(''),newDirection=ref('')
 let request:AbortController|undefined
 let unsubscribe:(()=>void)|undefined
 function clear() {
+  importOpen.value=false
   request?.abort();request=undefined;data.value=undefined;scope.value=undefined;editable.value=false;busy.value=false
   station.value='';direction.value='';segment.value='';ap.value='';notice.value=''
   showRegister.value=false;startStation.value='';endStation.value='';newDirection.value=''
@@ -91,7 +94,9 @@ onBeforeUnmount(()=>{unsubscribe?.();clear()})
     <p>仅使用当前局点已登记的站、区间、方向及 AP。CAD 坐标、里程、工程版本与自动布点尚未接管，不推算缺失资料。</p>
     <el-alert v-if="error" :title="error" type="error" :closable="false"/>
     <el-alert v-if="notice" :title="notice" type="success" :closable="false"/>
+    <RailPlacementImportDialog v-if="importOpen&&scope" v-model="importOpen" :scope="scope" @created="()=>{importOpen=false;load()}"/>
     <template v-if="data">
+      <el-button v-if="editable" data-testid="rail-import-open" :disabled="busy" @click="importOpen=true">批量导入工程关联</el-button>
       <div class="placement-controls">
         <label>车站 <select v-model="station" :disabled="busy" @change="direction='';segment=''"><option value="">所有车站</option><option v-for="s in data.stations" :key="s.org_id" :value="s.org_id">{{s.name}}</option></select></label>
         <label>方向 <select v-model="direction" :disabled="busy" @change="segment=''"><option value="">所有方向</option><option v-for="d in directions" :key="d" :value="d">{{directionLabel(d)}}</option></select></label>
