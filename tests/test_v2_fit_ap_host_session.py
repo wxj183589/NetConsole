@@ -547,3 +547,42 @@ def test_pending_credential_discard_invalidates_current_and_future_submission(lo
         pending.supply(scope, 22, _USER, _PASSWORD, "a"*32)
     with pytest.raises(PermissionError):
         pending(slot.target)
+
+
+def test_unconfirmed_close_retains_exact_handles_without_session_or_reconnect():
+    owned, peer = socket.socketpair()
+    exited = Event()
+    class DelayedTransport:
+        def is_active(self):
+            return not exited.is_set()
+        def is_alive(self):
+            return not exited.is_set()
+        def close(self):
+            pass
+        def join(self, timeout):
+            assert timeout > 0
+    transport = DelayedTransport()
+    class Channel:
+        closed = False
+        def close(self):
+            self.closed = True
+    channel = Channel()
+    channel.transport = transport
+    class Session:
+        remote_conn = channel
+        remote_conn_pre = None
+        def disconnect(self):
+            self.remote_conn = None
+    session = Session()
+    try:
+        with pytest.raises(host.HostFitApSshCloseUnconfirmed) as exc:
+            host._close_owned(session,owned)
+        assert owned.fileno() == -1 and session.remote_conn is None and channel.closed
+        retry = exc.value.take_exit_probe()
+        assert retry is not None and exc.value.take_exit_probe() is None
+        assert not retry()
+        exited.set()
+        assert retry() and retry()
+    finally:
+        owned.close()
+        peer.close()

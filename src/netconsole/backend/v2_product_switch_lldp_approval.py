@@ -129,6 +129,7 @@ class ProductSwitchLldpOwner:
         self._budget, self._sample = budget, sample
         self._stop, self._lock, self._used = Event(), Lock(), False
         self._close_unconfirmed = False
+        self._exit_probe = None
         self._last_task_id: int | None = None
         self._readback: ExactFiniteCollectionReadback | None = None
 
@@ -288,6 +289,7 @@ class ProductSwitchLldpOwner:
                     self._close_unconfirmed = True
                     transition_collection_task(task_site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
                     transition_collection_task(task_site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+                witness = None
                 try:
                     self._claim(grant, evidence)
                     if self._session is not None:
@@ -341,13 +343,20 @@ class ProductSwitchLldpOwner:
                     )
                     self._close_unconfirmed = False
                     return {**result, **({"reason": reason} if reason else {})}
-                except HostFitApSshCloseUnconfirmed:
+                except HostFitApSshCloseUnconfirmed as close_failure:
+                    self._exit_probe = close_failure.take_exit_probe()
+                    raw_evidence = {} if witness is None else {
+                        "raw_receipt_sha256": witness.receipt_sha256,
+                        "raw_file_id": grant.slot.raw_file_id, "receipt_file_id": grant.slot.receipt_file_id,
+                        "raw_locator": f"switch_lldp/session-{grant.slot.session_id}/1.raw",
+                    }
                     with _reserve_persistent_v2_collector(
                         grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
                     ) as task_site:
                         finish_collection_task(
                             task_site, admission, outcome="DRAIN_UNCONFIRMED", error_code="HOST_CLOSE_UNCONFIRMED",
-                            observed_at_ns=time_ns(),
+                            observed_at_ns=witness.observed_at_ns if witness is not None else time_ns(),
+                            **raw_evidence,
                         )
                     raise
                 except BaseException as exc:

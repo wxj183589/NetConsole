@@ -426,6 +426,55 @@ def finish_collection_task(
             raise ValueError("collection task is not running")
 
 
+def confirm_collection_drain(site: _ReadOnlySite, admission: CollectionAdmission, *, confirmed_at_ns: int) -> int:
+    """Trusted owner proved a previously uncertain actual native SSH exit.
+
+    Resolve only that exact failed task. Preserve Raw references and the
+    original observation/completion timestamp; original close failure and
+    its later confirmation remain durable in the admission error_code.
+    No Facts or successful outcome can be manufactured by this transition.
+    """
+    _require_admission_identity(site, admission)
+    confirmed_at_ns = _positive(confirmed_at_ns, "confirmed_at_ns")
+    prefix = "HOST_CLOSE_UNCONFIRMED;CONFIRMED_"
+    with _tasks_history_transaction(site) as db:
+        _require_committed_admission(db, admission)
+        current = db.execute(
+            """SELECT t.state,ca.outcome,ca.completed_at_ns,ca.fact_count,
+               ca.raw_receipt_sha256,ca.raw_file_id,ca.receipt_file_id,ca.raw_locator,ca.error_code
+               FROM collection_admissions ca JOIN tasks t USING(task_id) WHERE ca.task_id=?""",
+            (admission.task_id,),
+        ).fetchone()
+        history = db.execute(
+            """SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,
+               outcome,observed_at_ns,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator
+               FROM history_db.collection_history_index WHERE task_id=?""", (admission.task_id,),
+        ).fetchone()
+        expected_scope = (admission.task_id,admission.session_id,site.site_id,admission.operation,
+            admission.source_id,admission.generation_id,admission.device_id,admission.address_id,admission.role)
+        if (current is None or history is None or history[:9] != expected_scope or history[9:] != current[1:8]
+                or current[2] is None or confirmed_at_ns < current[2] or current[3] is not None):
+            raise ValueError("exact uncertain drain evidence differs from durable task/history")
+        if current[:2] == ("FAILED","FAILED") and type(current[8]) is str and current[8].startswith(prefix):
+            prior = current[8][len(prefix):]
+            if not re.fullmatch(r"[1-9][0-9]{0,18}",prior) or int(prior) < current[2]:
+                raise ValueError("existing drain-resolution evidence invalid")
+            return _positive(int(prior), "prior_confirmed_at_ns")
+        if current[:2] != ("DRAIN_UNCONFIRMED","DRAIN_UNCONFIRMED") or current[8] != "HOST_CLOSE_UNCONFIRMED":
+            raise PermissionError("drain confirmation requires the original native close failure")
+        proof = prefix + str(confirmed_at_ns)
+        if db.execute("UPDATE tasks SET state='FAILED' WHERE task_id=? AND state='DRAIN_UNCONFIRMED'",
+                      (admission.task_id,)).rowcount != 1:
+            raise ValueError("uncertain task changed before drain confirmation")
+        if db.execute("UPDATE collection_admissions SET outcome='FAILED',error_code=? WHERE task_id=? AND outcome='DRAIN_UNCONFIRMED'",
+                      (proof,admission.task_id)).rowcount != 1:
+            raise ValueError("uncertain admission changed before drain confirmation")
+        if db.execute("UPDATE history_db.collection_history_index SET outcome='FAILED' WHERE task_id=? AND outcome='DRAIN_UNCONFIRMED'",
+                      (admission.task_id,)).rowcount != 1:
+            raise ValueError("uncertain History changed before drain confirmation")
+        return confirmed_at_ns
+
+
 def read_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskStatus | None:
     _require_collection_read_domains(site, "tasks")
     task_id = _positive(task_id, "task_id")

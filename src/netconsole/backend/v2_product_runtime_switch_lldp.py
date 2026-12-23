@@ -3,6 +3,7 @@ from contextlib import closing, contextmanager, ExitStack
 from dataclasses import dataclass
 from sqlite3 import DatabaseError
 from threading import Lock
+from time import time_ns
 
 from netconsole.application.rail_transit.v2_persistent_switch_lldp import ApprovedSwitchLldpSlot
 from netconsole.application.rail_transit.v2_integer_trackside_switch import IntegerTracksideSwitchRequest, _read_current_switch_address
@@ -12,6 +13,7 @@ from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoord
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task,
+    confirm_collection_drain, read_collection_history_task,
 )
 from netconsole.repositories.v2_persistent_switch_lldp import _qualify, read_switch_lldp_current, _lldp_transaction_guard
 from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target, preview_runtime_target
@@ -37,6 +39,7 @@ class RuntimeSwitchLldpOwner(ProductSwitchLldpOwner):
         self._cancelled_unstarted = False
         self._runtime_capture_lock = Lock()
         self._parked_guard = None
+        self._parked_scheduler = None
         super().__init__(runtime._selection, runtime._receipt, runtime.launch_id,
                          credential_provider=PendingSwitchLldpCredential(runtime.launch_id, binding.slot),
                          budget=budget, sample=sample)
@@ -110,8 +113,53 @@ class RuntimeSwitchLldpOwner(ProductSwitchLldpOwner):
             finally:
                 self._runtime_capture_lock.release()
 
+    def bind_parked_scheduler(self, scheduler, key):
+        with self._runtime_capture_lock:
+            if self._parked_guard is None:
+                raise RuntimeError("runtime LLDP native guard was not parked")
+            self._parked_scheduler = (scheduler,key)
+
+    def recover_drain(self):
+        """Recheck only this owner's retained native handles, then commit failed drain proof."""
+        if not self._runtime_capture_lock.acquire(blocking=False):
+            return False
+        try:
+            if not self._lock.acquire(blocking=False):
+                return False
+            try:
+                if self._parked_guard is None:
+                    return not self._close_unconfirmed
+                if self._parked_scheduler is None or self._exit_probe is None or not self._exit_probe():
+                    return False
+                try:
+                    item = self._runtime_binding.admission
+                    with self._runtime_admission.hold_site() as (site, _, __):
+                        confirm_collection_drain(site, item, confirmed_at_ns=time_ns())
+                        task = read_collection_task(site,item.task_id)
+                        history = read_collection_history_task(site,item.task_id)
+                        if (task is None or history is None or task.state != "FAILED" or history.outcome != "FAILED"
+                                or task.session_id != item.session_id or history.session_id != item.session_id):
+                            return False
+                    self._parked_guard.close()
+                    scheduler,key = self._parked_scheduler
+                    if not scheduler.release_parked_device(key,self):
+                        return False
+                    self._parked_guard = None
+                    self._parked_scheduler = None
+                    self._exit_probe = None
+                    self._close_unconfirmed = False
+                    return True
+                except (OSError, RuntimeError, ValueError, DatabaseError):
+                    return False
+            finally:
+                self._lock.release()
+        finally:
+            self._runtime_capture_lock.release()
+
     @property
     def shutdown_drained(self):
+        if self._stop.is_set() and self._parked_guard is not None:
+            self.recover_drain()
         return self._parked_guard is None and super().shutdown_drained
 
     def _cancel_unstarted_locked(self):
@@ -223,6 +271,13 @@ class ProductRuntimeSwitchLldpCoordinator(ProductRuntimeFiniteCoordinator):
             with runtime.hold_site() as (site, _, __):
                 finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
             raise
+
+    def prepare(self, device_id, address_id, request_id):
+        with self._lock:
+            previous = self._latest()
+        if previous is not None and previous.unattended_state == "DRAIN_UNCONFIRMED":
+            previous.recover_drain()
+        return super().prepare(device_id,address_id,request_id)
 
     def parked_dispatch(self, device_id, address_id, dispatch_id):
         with self._lock:

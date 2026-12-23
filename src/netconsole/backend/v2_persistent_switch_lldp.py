@@ -133,7 +133,9 @@ def install_persistent_switch_lldp_route(
                 finally:
                     parked = runtime_owner.parked_dispatch(switch, address, dispatch_id)
                     if parked is not None:
-                        scheduler.park_device(f"{site.site_id}:{switch}", parked)
+                        key = f"{site.site_id}:{switch}"
+                        scheduler.park_device(key, parked)
+                        parked.bind_parked_scheduler(scheduler,key)
             try:
                 return owner.run(dispatch_id=dispatch_id)
             finally:

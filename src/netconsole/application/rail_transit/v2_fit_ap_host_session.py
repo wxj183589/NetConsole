@@ -4,7 +4,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 import socket
-from threading import Event, Thread
+from threading import Event, Thread, Lock
 from time import monotonic
 
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import _reserve_persistent_v2_collector
@@ -43,7 +43,52 @@ HostFitApCredentialProvider = Callable[[TrustedFitApTargetApproval], HostFitApSs
 
 
 class HostFitApSshCloseUnconfirmed(RuntimeError):
-    """Native SSH resource closure could not be proven; do not report drain."""
+    """An unresolved actual native SSH closure, optionally retry-verifiable."""
+    def __init__(self, message, confirm=None):
+        super().__init__(message)
+        self._confirm = confirm
+        self._confirmed = False
+        self._confirm_lock = Lock()
+
+    def take_exit_probe(self):
+        """Transfer retained handle verification without retaining traceback."""
+        with self._confirm_lock:
+            if self._confirmed:
+                return lambda: True
+            retained, self._confirm = self._confirm, None
+        if retained is None:
+            return None
+        lock = Lock()
+        confirmed = False
+        def retry():
+            nonlocal retained, confirmed
+            with lock:
+                if confirmed:
+                    return True
+                try:
+                    confirmed = retained() is True
+                except Exception:
+                    return False
+                if confirmed:
+                    retained = None
+                return confirmed
+        return retry
+
+    def confirm_exit(self) -> bool:
+        """Retry only the retained known native handles; never reconnect."""
+        with self._confirm_lock:
+            if self._confirmed:
+                return True
+            if self._confirm is None:
+                return False
+            try:
+                confirmed = self._confirm() is True
+            except Exception:
+                return False
+            if confirmed:
+                self._confirmed = True
+                self._confirm = None
+            return confirmed
 
 
 def _check_start(stop: Event, budget: ResourceBudget, sample: Callable[[], ResourceSample]) -> None:
@@ -63,9 +108,27 @@ def _close_socket(owned: socket.socket) -> None:
     owned.close()
 
 
+def _verify_closed_handles(owned, channel, transport) -> bool:
+    # The socket is independently created by this owner. No credentials,
+    # connection factory or Netmiko resolver participates in this retry.
+    try:
+        if owned.fileno() != -1:
+            _close_socket(owned)
+        if transport is not None and (transport.is_active() or transport.is_alive()):
+            transport.close()
+            transport.join(_CLOSE_SECONDS)
+        if channel is not None and not channel.closed:
+            channel.close()
+        return (owned.fileno() == -1
+                and (transport is None or not transport.is_active() and not transport.is_alive())
+                and (channel is None or bool(channel.closed)))
+    except Exception:
+        return False
+
+
 def _close_owned(session, owned: socket.socket) -> None:
     # Netmiko's disconnect clears its references even when internal cleanup
-    # fails. Keep the actual SSH handles long enough to verify their closure.
+    # fails. Preserve only the actual native handles in the retry proof.
     try:
         channel = getattr(session, "remote_conn", None)
         client = getattr(session, "remote_conn_pre", None)
@@ -73,33 +136,33 @@ def _close_owned(session, owned: socket.socket) -> None:
         if transport is None and client is not None:
             transport = client.get_transport()
     except Exception:
-        raise HostFitApSshCloseUnconfirmed("FIT-AP SSH resource identity unavailable") from None
-    finally:
-        # This is the independently opened, finite direct socket, never a shared
-        # relay. Closing it first bounds failed CLI logout/handshake cleanup.
         try:
             _close_socket(owned)
         except OSError:
-            raise HostFitApSshCloseUnconfirmed("FIT-AP SSH socket close unconfirmed") from None
+            pass
+        # Native resource identity was never established. No later callback
+        # can truthfully assert that an unknown transport has exited.
+        raise HostFitApSshCloseUnconfirmed("FIT-AP SSH resource identity unavailable") from None
+
+    def confirm():
+        return _verify_closed_handles(owned, channel, transport)
+
+    try:
+        _close_socket(owned)
+    except OSError:
+        raise HostFitApSshCloseUnconfirmed("FIT-AP SSH socket close unconfirmed", confirm) from None
     if session is not None:
         try:
             session.disconnect()
         except Exception:
-            # A library cleanup error must not hide native resource state.
             pass
-    try:
-        if transport is not None:
-            transport.close()
-            transport.join(_CLOSE_SECONDS)
-        if channel is not None and not channel.closed:
-            channel.close()
-        if (
-            owned.fileno() != -1 or (transport is not None and (transport.is_active() or transport.is_alive()))
-            or (channel is not None and not channel.closed)
-        ):
-            raise HostFitApSshCloseUnconfirmed("FIT-AP SSH resource close unconfirmed")
-    except Exception:
-        raise HostFitApSshCloseUnconfirmed("FIT-AP SSH resource close unconfirmed") from None
+    if not confirm():
+        raise HostFitApSshCloseUnconfirmed("FIT-AP SSH resource close unconfirmed", confirm)
+
+
+def _verify_setup_monitor(watcher) -> bool:
+    watcher.join(_CLOSE_SECONDS)
+    return not watcher.is_alive()
 
 
 def _open_direct(address, credential, stop, *, connector):
@@ -155,9 +218,17 @@ def _open_direct(address, credential, stop, *, connector):
         if watcher is not None:
             watcher.join(_CLOSE_SECONDS)
         if owned is not None:
-            _close_owned(session, owned)
+            try:
+                _close_owned(session, owned)
+            except HostFitApSshCloseUnconfirmed as native:
+                if watcher is not None and watcher.is_alive():
+                    retry = native.take_exit_probe()
+                    raise HostFitApSshCloseUnconfirmed("FIT-AP SSH setup drain unconfirmed",
+                        None if retry is None else lambda: retry() and _verify_setup_monitor(watcher)) from None
+                raise
         if watcher is not None and watcher.is_alive():
-            raise HostFitApSshCloseUnconfirmed("FIT-AP SSH setup monitor exit unconfirmed")
+            raise HostFitApSshCloseUnconfirmed("FIT-AP SSH setup monitor exit unconfirmed",
+                lambda: _verify_setup_monitor(watcher))
         if stop.is_set():
             raise InterruptedError("FIT-AP SSH setup cancelled") from None
         if interrupted.is_set():
@@ -170,8 +241,14 @@ def _open_direct(address, credential, stop, *, connector):
         if watcher is not None:
             watcher.join(_CLOSE_SECONDS)
     if watcher is not None and watcher.is_alive():
-        _close_owned(session, owned)
-        raise HostFitApSshCloseUnconfirmed("FIT-AP SSH setup monitor exit unconfirmed")
+        try:
+            _close_owned(session, owned)
+        except HostFitApSshCloseUnconfirmed as native:
+            retry = native.take_exit_probe()
+            raise HostFitApSshCloseUnconfirmed("FIT-AP SSH setup drain unconfirmed",
+                None if retry is None else lambda: retry() and _verify_setup_monitor(watcher)) from None
+        raise HostFitApSshCloseUnconfirmed("FIT-AP SSH setup monitor exit unconfirmed",
+            lambda: _verify_setup_monitor(watcher))
     return session, owned
 
 

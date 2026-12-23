@@ -499,3 +499,32 @@ def test_completed_heartbeat_exact_locator_index_and_bounded_old_root_fallback(c
                    (task.task_id,))
     with pytest.raises(PermissionError, match="unique"):
         read_completed_heartbeat_raw_binding(view, **scope)
+
+
+def test_confirm_exact_native_drain_preserves_original_raw_and_failure_evidence(collection_site):
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        confirm_collection_drain, read_collection_task, read_collection_history_task,
+    )
+    view = _ReadOnlySite(collection_site.directory,1,Event())
+    admission=admit_collection_task(view,operation="SWITCH_LLDP",session_id=8,source_id=1,generation_id=2,
+        device_id=3,address_id=4,role="PRIMARY",admitted_at_ns=10)
+    transition_collection_task(view,admission,expected="ADMITTED",state="DISPATCH_CLAIMED")
+    transition_collection_task(view,admission,expected="DISPATCH_CLAIMED",state="RUNNING")
+    finish_collection_task(view,admission,outcome="DRAIN_UNCONFIRMED",error_code="HOST_CLOSE_UNCONFIRMED",
+        raw_receipt_sha256="a"*64,raw_file_id="b"*32,receipt_file_id="c"*32,
+        raw_locator="switch_lldp/session-8/1.raw",observed_at_ns=20)
+    original=read_collection_history_task(view,admission.task_id)
+    with pytest.raises(ValueError):
+        confirm_collection_drain(view,admission,confirmed_at_ns=19)
+    with pytest.raises(ValueError):
+        confirm_collection_drain(view,replace(admission,device_id=9),confirmed_at_ns=25)
+    assert read_collection_task(view,admission.task_id).state=="DRAIN_UNCONFIRMED"
+    assert confirm_collection_drain(view,admission,confirmed_at_ns=25)==25
+    assert confirm_collection_drain(view,admission,confirmed_at_ns=30)==25
+    now=read_collection_history_task(view,admission.task_id)
+    assert now==replace(original,outcome="FAILED")
+    task=read_collection_task(view,admission.task_id)
+    assert (task.state,task.outcome,task.fact_count,task.completed_at_ns)==("FAILED","FAILED",None,20)
+    with sqlite3.connect(collection_site.directory/"tasks.sqlite3") as db:
+        assert db.execute("SELECT error_code FROM collection_admissions WHERE task_id=?",(admission.task_id,)).fetchone()==(
+            "HOST_CLOSE_UNCONFIRMED;CONFIRMED_25",)

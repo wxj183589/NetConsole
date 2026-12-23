@@ -2058,6 +2058,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         monkeypatch.setattr(lldp_raw,"_publish_approved_empty_pair",
             lambda *a,**kw: raw_writer(*a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
         lldp_entered=Event()
+        lldp_close_uncertain,lldp_close_confirmed=Event(),Event()
         payload=_HEADER+_ROW+_END
         class LldpHost:
             host="127.0.0.2"
@@ -2070,6 +2071,9 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         def host_session(slot,*,credential_provider,**kwargs):
             assert credential_provider(slot).slot == slot
             yield LldpHost()
+            if lldp_close_uncertain.is_set():
+                from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+                raise HostFitApSshCloseUnconfirmed("synthetic retained transport",lldp_close_confirmed.is_set)
         monkeypatch.setattr(lldp_owner,"open_native_switch_ssh_session",host_session)
         budget=ResourceBudget()
         lldp=ProductRuntimeSwitchLldpCoordinator(reopened,"SWITCH_LLDP",budget=budget,
@@ -2154,6 +2158,41 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             assert ready_again["parked_native_slots"]==0 and ready_again["reserved_raw_bytes"]==0
             renewed=client.post(base+"/start",params=qp_query,headers=headers,json=chosen)
             assert renewed.status_code==200 and renewed.json()["facts"]==3
+            lldp_close_uncertain.set()
+            uncertain_request="d"*32
+            def prepare_lldp(request_id):
+                return private({"command":"prepare-runtime-collection","operation":"switch-lldp","request_id":request_id,
+                    "site_id":str(enrollment.site_id),"launch_id":reopened.launch_id,"device_id":"33","address_id":"23"})
+            uncertain_scope=prepare_lldp(uncertain_request)
+            assert uncertain_scope["status"]=="prepared"
+            assert private({"command":"provide-switch-lldp-credential","request_id":uncertain_request,"scope":uncertain_scope["scope"],
+                "port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+            uncertain=client.post(lldp_path+"/collect",params=lldp_query,headers={**headers,"x-netconsole-switch-request":uncertain_request})
+            assert uncertain.status_code==503 and not reopened.collector_guard_drained
+            uncertain_task=lldp.task_snapshot()["tasks"][0]
+            assert uncertain_task["state"]=="DRAIN_UNCONFIRMED"
+            with reopened.hold_site() as (leased,_,__):
+                from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+                original=read_collection_history_task(leased,int(uncertain_task["task_id"]))
+                assert original.raw_locator is not None and original.outcome=="DRAIN_UNCONFIRMED"
+            blocked_qp=client.post(base+"/start",params=qp_query,headers=headers,json=other)
+            assert blocked_qp.status_code==503 and "DRAIN_UNCONFIRMED" in blocked_qp.text
+            assert prepare_lldp("1"*32)["status"]=="failed"
+            assert not reopened.collector_guard_drained
+            lldp_close_confirmed.set()
+            lldp_close_uncertain.clear()
+            assert prepare_lldp("1"*32)["status"]=="prepared"
+            with reopened.hold_site() as (leased,_,__):
+                resolved=read_collection_history_task(leased,int(uncertain_task["task_id"]))
+                assert resolved == replace(original,outcome="FAILED")
+            with sqlite3.connect(tasks) as db:
+                error=db.execute("SELECT error_code FROM collection_admissions WHERE task_id=?",(int(uncertain_task["task_id"]),)).fetchone()[0]
+                assert error.startswith("HOST_CLOSE_UNCONFIRMED;CONFIRMED_")
+            assert reopened.collector_guard_drained
+            assert private({"command":"cancel-runtime-collection","operation":"switch-lldp","request_id":"1"*32,
+                "site_id":str(enrollment.site_id),"launch_id":reopened.launch_id})["status"]=="cancelled"
+            final=client.post(base+"/start",params=qp_query,headers=headers,json=other)
+            assert final.status_code==200 and final.json()["facts"]==3
             stopped=client.post("/api/v2/integer/unattended/stop",params=qp_query,headers=headers)
             assert stopped.status_code==200 and stopped.json()["state"]=="DRAINED"
     with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
@@ -2162,7 +2201,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
     assert reopened.local_source_state() == "BLOCKED"
     with pytest.raises(PermissionError):
         reopened.allocate_target(11,22)
-    assert len(spawned) == (15 if mode == "fresh" else 3) and not exclusive
+    assert len(spawned) == (16 if mode == "fresh" else 3) and not exclusive
 
 
 def test_enrolled_quick_ping_completion_reopens_original_native_proof(facts_trial):
