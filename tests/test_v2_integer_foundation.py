@@ -153,6 +153,30 @@ def test_static_engineering_resources_use_site_local_integer_references(isolated
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
+def test_static_discovery_replay_is_idempotent_and_conflicts_keep_integer_identity(isolated):
+    site = foundation.initialize_integer_site(isolated, 11)
+    line = site.register_organization("Line", "line")
+    assert site.register_organization("Line", "line") == line
+    station = site.register_organization("Station", "station", line)
+    switch = site.register_device("Switch", kind="switch", org_id=station)
+    port = site.register_port(switch, "GigabitEthernet1/0/1")
+    assert site.register_port(switch, "GigabitEthernet1/0/1") == port
+    address = site.register_management_address(switch, "PRIMARY", "192.0.2.10")
+    assert site.register_management_address(switch, "PRIMARY", "192.0.2.10") == address
+    ac = site.register_device("AC", kind="ac")
+    ap = site.register_device("AP", kind="fit_ap")
+    site.enroll_fit_ap(ap, ac)
+    site.enroll_fit_ap(ap, ac)
+
+    with pytest.raises(ValueError, match="different AC"):
+        site.enroll_fit_ap(ap, site.register_device("Other AC", kind="ac"))
+    with closing(sqlite3.connect(site.directory / "static.sqlite3")) as conn:
+        assert conn.execute("SELECT count(*) FROM organizations").fetchone() == (2,)
+        assert conn.execute("SELECT count(*) FROM ports").fetchone() == (1,)
+        assert conn.execute("SELECT count(*) FROM management_addresses").fetchone() == (1,)
+        assert conn.execute("SELECT count(*) FROM fit_ap_ac").fetchone() == (1,)
+
+
 def test_apply_pack_reopen_replay_and_retirement(isolated):
     from netconsole.core.v2_integer_light_pack import DeviceChange, DeviceLightPack, encode_device_light_pack
 
