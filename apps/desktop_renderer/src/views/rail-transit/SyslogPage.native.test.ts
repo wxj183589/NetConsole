@@ -191,6 +191,35 @@ describe('mature Syslog native page', () => {
     wrapper.unmount()
   })
 
+  it('displays only the current verified Raw storage counts and keeps them separate from reported loss', async () => {
+    const enrolled = {...readyStatus, runtime_owner:true, runtime_admission:true, storage:{}}
+    const storage = {sealed_segments:2, sealed_records:3, message_payload_bytes:123, raw_file_bytes:456,
+      receipt_file_bytes:789, close_marker_bytes:0, closed:false}
+    nativeApi.status.mockResolvedValue(enrolled)
+    nativeApi.reopen.mockResolvedValue({...enrolled, storage, state:'RUNNING', runtime_admission:false})
+    nativeApi.stop.mockResolvedValue({...enrolled, state:'STOPPED', storage:{...storage, close_marker_bytes:321, closed:true}})
+    const wrapper = shallowMount(SyslogPage)
+    try {
+      await flushPromises()
+      expect(wrapper.find('[data-testid="mature-syslog-sealed-storage"]').exists()).toBe(false)
+      const vm = wrapper.vm as unknown as {performNative:(operation:'start'|'stop')=>Promise<void>}
+      await vm.performNative('start')
+      const panel = wrapper.get('[data-testid="mature-syslog-sealed-storage"]')
+      expect(panel.text()).toContain('日志 3 条 / 2 段')
+      expect(panel.text()).toContain('Raw 文件 456 B')
+      expect(panel.text()).toContain('非局点总空间')
+      expect(panel.text()).not.toContain('丢失')
+      await vm.performNative('stop')
+      await nextTick()
+      const stoppedPanel = wrapper.get('[data-testid="mature-syslog-sealed-storage"]')
+      expect(stoppedPanel.text()).toContain('Raw 已封存')
+      expect(stoppedPanel.text()).toContain('封存标记 321 B')
+      setActiveSiteContext({site_id:'99',display_name:'Other site',revision:'r2'})
+      await flushPromises()
+      expect(wrapper.find('[data-testid="mature-syslog-sealed-storage"]').exists()).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
   it('does not call native APIs when Host scope and active site disagree', async () => {
     setActiveSiteContext({ site_id: '99', display_name: 'Wrong site', revision: 'r1' })
     const wrapper = shallowMount(SyslogPage)

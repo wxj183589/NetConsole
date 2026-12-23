@@ -15,6 +15,17 @@ export interface IntegerSyslogSavedListener {
   revision: string
 }
 
+/** Verified logical file lengths for this runtime's sealed prefix only. */
+export interface IntegerSyslogRunStorage {
+  sealed_segments: number
+  sealed_records: number
+  message_payload_bytes: number
+  raw_file_bytes: number
+  receipt_file_bytes: number
+  close_marker_bytes: number
+  closed: boolean
+}
+
 export interface IntegerSyslogStatus {
   model: 'netconsole-v2-integer'
   schema_version: 1
@@ -26,6 +37,7 @@ export interface IntegerSyslogStatus {
   tcp_address: IntegerSyslogAddress | null
   udp_address: IntegerSyslogAddress | null
   loss: Record<string, number | string>
+  storage?: IntegerSyslogRunStorage | Record<string, never>
   runtime_owner?: boolean
   runtime_admission?: boolean
 }

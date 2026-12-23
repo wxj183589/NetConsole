@@ -70,6 +70,13 @@ const nativeProtocolSummary = computed(() => {
   const active = nativeProtocols.value.filter((protocol) => protocol.address !== null).map((protocol) => protocol.label)
   return active.length === 2 ? 'TCP / UDP 均监听' : active.length ? `部分协议监听：${active.join(' / ')}` : '无协议监听'
 })
+const nativeRunStorage = computed(() => {
+  const storage = nativeStatusCurrent.value && nativeStatus.value?.runtime_owner === true ? nativeStatus.value.storage : undefined
+  if (!storage || typeof storage.closed !== 'boolean') return undefined
+  const counts = [storage.sealed_segments, storage.sealed_records, storage.message_payload_bytes,
+    storage.raw_file_bytes, storage.receipt_file_bytes, storage.close_marker_bytes]
+  return counts.every(value => Number.isSafeInteger(value) && value >= 0) ? storage : undefined
+})
 const nativeSavedListener = computed(() => nativeStatus.value?.runtime_owner === true ? nativeStatus.value.saved_listener : nativeConfig.value?.saved_listener || nativeStatus.value?.saved_listener)
 const nativeDeviceOptions = computed(() => Array.from(new Set(nativeHistory.value
   .map((fact) => fact.device_id === null ? '' : String(fact.device_id)).filter(Boolean))).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })))
@@ -446,6 +453,13 @@ function changeCategoryPageSize(page: { page: number }): void {
       </tr></tbody>
     </table>
     <p class="muted">{{ nativeProtocolSummary }} · 丢失/容量证据：{{ nativeStatusCurrent ? nativeLossLabel(nativeStatus?.loss || {}) : '未确认' }}</p>
+    <div v-if="nativeRunStorage" data-testid="mature-syslog-sealed-storage">
+      <p><strong>本次采集已确认落盘</strong> · {{ nativeRunStorage.closed ? 'Raw 已封存' : 'Raw 已验证前缀' }}</p>
+      <p>日志 {{ nativeRunStorage.sealed_records }} 条 / {{ nativeRunStorage.sealed_segments }} 段 · 消息 {{ nativeRunStorage.message_payload_bytes }} B</p>
+      <p>Raw 文件 {{ nativeRunStorage.raw_file_bytes }} B · 回执 {{ nativeRunStorage.receipt_file_bytes }} B · 封存标记 {{ nativeRunStorage.close_marker_bytes }} B</p>
+      <p class="muted">仅统计本次已验证的逻辑文件字节，非局点总空间、物理磁盘占用或完整历史。</p>
+    </div>
+
   </section>
   <section class="native-syslog-card native-syslog-history" aria-label="Syslog History">
     <header><h3>已授权 History</h3><span class="muted">只读；内部 scope 由 Host 自动提供</span></header>
