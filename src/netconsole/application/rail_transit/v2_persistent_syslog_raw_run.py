@@ -127,7 +127,7 @@ class _PersistentSyslogRawRun:
         self._collection_index_ids = index_ids
         self._collection_enabled = index_ids is not None
         self._collection_entries: list[tuple[CollectionAdmission, TrustedPersistentSyslogSegment, PersistentSyslogSeal, int]] = []
-        self._collection_tasks: list[dict[str, object]] = []
+        self._collection_tasks: dict[int, dict[str, object]] = {}
 
     def admit(self, *, site_id: int, run_id: int) -> IntegerSyslogRawAdmission:
         scope = self._approval.scope
@@ -163,11 +163,11 @@ class _PersistentSyslogRawRun:
                     )
                     transition_collection_task(self._collection_site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
                     transition_collection_task(self._collection_site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
-                self._collection_tasks.append({
+                self._collection_tasks[admission.task_id] = {
                     "task_id": admission.task_id, "session_id": admission.session_id,
                     "operation": admission.operation, "state": "RUNNING", "outcome": None,
                     "fact_count": None,
-                })
+                }
             try:
                 with ExitStack() as previous:
                     forbidden = self._pin_tail(previous)
@@ -256,7 +256,7 @@ class _PersistentSyslogRawRun:
 
     def collection_tasks(self):
         with self._lock:
-            return tuple(dict(row) for row in self._collection_tasks)
+            return tuple(dict(row) for row in self._collection_tasks.values())
 
     def collection_entries(self):
         with self._lock:
@@ -268,7 +268,7 @@ class _PersistentSyslogRawRun:
     def abort_collection_tasks(self):
         with self._lock:
             for admission, slot, seal, count in self._collection_entries:
-                row = next((item for item in self._collection_tasks if item["task_id"] == admission.task_id), None)
+                row = self._collection_tasks.get(admission.task_id)
                 if row is None or row["state"] != "RUNNING":
                     continue
                 self._finish_collection_entry(
@@ -286,9 +286,8 @@ class _PersistentSyslogRawRun:
             "OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED",
             "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED",
         }
-        for row in self._collection_tasks:
-            if row["task_id"] == admission.task_id:
-                row.update(state=states[outcome], outcome=outcome, fact_count=fact_count)
+        row = self._collection_tasks[admission.task_id]
+        row.update(state=states[outcome], outcome=outcome, fact_count=fact_count)
 
     def _invalidate(self) -> None:
         with self._lock:

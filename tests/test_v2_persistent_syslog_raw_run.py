@@ -563,3 +563,62 @@ def test_native_product_preflight_reads_saved_dual_protocol_config_under_lease(m
         db.execute("UPDATE syslog_settings SET port=15141 WHERE site_id=12")
     with pytest.raises(PermissionError, match="listener settings changed"):
         product._saved_listener(grant)
+
+
+@pytest.mark.parametrize("clean", [True, False])
+def test_many_sealed_segments_preserve_order_and_cold_index(monkeypatch, tmp_path, clean):
+    approval, _, run, leased = _fixture(monkeypatch, tmp_path, with_history=True)
+    with rolling.open_persistent_syslog_raw_run(approval) as writer:
+        writer.admit(site_id=12, run_id=21)
+        batches = [writer.persist_batch((_env(seq, f"event {seq}".encode()),)) for seq in range(1, 33)]
+        before = writer.collection_tasks()
+        assert [row["state"] for row in before] == ["RUNNING"] * 32
+        before[0]["state"] = "synthetic snapshot mutation"
+        if clean:
+            assert writer.close().segments == 32
+        else:
+            writer.abort_collection_tasks()
+            writer.abort_collection_tasks()  # terminal segments must not be written twice
+        expected = "RAW_ONLY" if clean else "DRAIN_UNCONFIRMED"
+        after = writer.collection_tasks()
+        assert [row["task_id"] for row in after] == [row["task_id"] for row in before]
+        assert all((row["state"], row["outcome"], row["fact_count"]) == (expected, expected, 1) for row in after)
+    assert not leased
+    assert (run / "run.closed").exists() == clean
+    with closing(sqlite3.connect(run.parents[2] / "history.sqlite3")) as db:
+        rows = db.execute("SELECT task_id,outcome,fact_count,raw_receipt_sha256 FROM collection_history_index ORDER BY task_id").fetchall()
+    assert rows == [(row["task_id"], expected, 1, batch.seal.receipt_sha256) for row, batch in zip(after, batches)]
+    for batch in batches:
+        segment_id = batch.slot.segment_id
+        assert sha256((run / f"{segment_id}.raw").read_bytes()).hexdigest() == batch.seal.raw_sha256
+        assert sha256((run / f"{segment_id}.receipt").read_bytes()).hexdigest() == batch.seal.receipt_sha256
+
+
+def test_native_stop_projects_many_segments_in_order(monkeypatch, tmp_path):
+    from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
+
+    approval, api, run, leased = _fixture(monkeypatch, tmp_path, with_history=True)
+    site = run.parents[2]
+    batches = []
+    handoff = desktop._NativeRunHandoff(desktop.NativeSyslogDesktopHandoff(
+        approval, _native_id(api, site / "static.sqlite3", native=False),
+        _native_id(api, site / "history.sqlite3", native=False),
+        batches.append, project_after_close=True,
+    ))
+    handoff.begin()
+    handoff.admit(site_id=12, run_id=21)
+    for seq in range(1, 25):
+        handoff.persist(_env(seq, f"event {seq}".encode()))
+    before = handoff.collection_tasks()
+    handoff.finish(clean=True)
+    assert not leased
+    tasks = handoff.collection_tasks()
+    assert [row["task_id"] for row in tasks] == [row["task_id"] for row in before]
+    assert all((row["state"], row["outcome"], row["fact_count"]) == ("COMPLETED", "OBSERVED", 1) for row in tasks)
+    assert len(handoff.readback()) == len(batches) == 24
+    tasks[0]["state"] = "synthetic snapshot mutation"
+    assert handoff.collection_tasks()[0]["state"] == "COMPLETED"
+    with closing(sqlite3.connect(site / "history.sqlite3")) as db:
+        assert db.execute("SELECT count(*) FROM syslog_facts").fetchone() == (24,)
+        rows = db.execute("SELECT task_id,outcome,fact_count,raw_receipt_sha256 FROM collection_history_index ORDER BY task_id").fetchall()
+    assert rows == [(row["task_id"], "OBSERVED", 1, batch.seal.receipt_sha256) for row, batch in zip(tasks, batches)]

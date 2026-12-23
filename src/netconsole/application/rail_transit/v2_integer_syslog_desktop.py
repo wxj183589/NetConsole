@@ -95,10 +95,10 @@ class _NativeRunHandoff:
         self.used = False
         self.stop_failed = False
         self.release_uncertain = False
-        self._collection_tasks: tuple[dict[str, object], ...] = ()
+        self._collection_tasks: dict[int, dict[str, object]] = {}
         self._collection_entries = {}
         self._collection_index_ids = None
-        self._facts: tuple[dict[str, object], ...] = ()
+        self._facts: list[dict[str, object]] = []
 
     def begin(self):
         if self.used:
@@ -137,19 +137,19 @@ class _NativeRunHandoff:
         try:
             if clean:
                 witness = self.writer.close()
-                self._collection_tasks = self.writer.collection_tasks()
+                self._collection_tasks = {row["task_id"]: row for row in self.writer.collection_tasks()}
                 entries = self.writer.collection_entries()
                 if self.approval.retain_close is not None:
                     self.approval.retain_close(witness, self.approval.static_file_id, self.approval.history_file_id)
                 self.closed = witness
             else:
                 self.writer.abort_collection_tasks()
-                self._collection_tasks = self.writer.collection_tasks()
+                self._collection_tasks = {row["task_id"]: row for row in self.writer.collection_tasks()}
                 self.stop_failed = True
         except BaseException:
             try:
                 self.writer.abort_collection_tasks()
-                self._collection_tasks = self.writer.collection_tasks()
+                self._collection_tasks = {row["task_id"]: row for row in self.writer.collection_tasks()}
             except BaseException:
                 pass
             self.stop_failed = True
@@ -165,13 +165,9 @@ class _NativeRunHandoff:
                     facts = self.history(segment, publish=True)
                     observed = self._promote_collection_task(admission, segment, len(facts))
                     self._collection_entries[admission.task_id] = (observed, admission, segment)
-                    self._facts = (*self._facts, *(asdict(item) for item in facts))
-                    self._collection_tasks = tuple(
-                        {
-                            **row, "state": "COMPLETED", "outcome": "OBSERVED", "fact_count": len(facts),
-                        }
-                        if row["task_id"] == admission.task_id else row
-                        for row in self._collection_tasks
+                    self._facts.extend(asdict(item) for item in facts)
+                    self._collection_tasks[admission.task_id].update(
+                        state="COMPLETED", outcome="OBSERVED", fact_count=len(facts),
                     )
             except BaseException:
                 self.stop_failed = True
@@ -239,7 +235,7 @@ class _NativeRunHandoff:
     def collection_tasks(self):
         if self.writer is not None:
             return self.writer.collection_tasks()
-        return self._collection_tasks
+        return tuple(dict(row) for row in self._collection_tasks.values())
 
     def readback(self):
         return tuple(dict(item) for item in self._facts)
