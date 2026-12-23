@@ -380,7 +380,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let siteChoices = []
   let siteLabels=Object.freeze({})
   const siteLabelListeners=new Set()
-  const siteLabelValid=value=>typeof value==='string'&&value.trim().length>0&&value.length<=255&&!/[\u0000-\u001f\u007f]/u.test(value)
+  const siteLabelValid=value=>typeof value==='string'&&value.trim().length>0&&[...value].length<=255&&!/[\u0000-\u001f\u007f]/u.test(value)
   const onSiteLabelsChanged=listener=>{siteLabelListeners.add(listener);return ()=>siteLabelListeners.delete(listener)}
   let exportDirectory
   let tracksideApExport = false
@@ -1206,12 +1206,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId) {
             if (msg.status==='preview' && msg.preview_id===actionPending.requestId && Object.keys(msg).length===5) {
               const p=msg.preview
-              const allowed=['organizations','devices','management_addresses','ports','fit_ap_ac','rail_segments','fit_ap_segments','vehicles','device_metadata','device_renames','device_retirements','organization_renames','organization_retirements']
+              const allowed=['organizations','devices','management_addresses','ports','fit_ap_ac','rail_segments','fit_ap_segments','vehicles','device_metadata','device_renames','device_retirements','organization_renames','organization_retirements','site_renames']
               if (!p || !['base_snapshot_sha256,counts,site_id,target_snapshot_sha256','base_snapshot_sha256,counts,review,site_id,target_snapshot_sha256'].includes(Object.keys(p).sort().join(',')) ||
                   p.site_id!==siteId || !/^[0-9a-f]{64}$/.test(p.base_snapshot_sha256) || !/^[0-9a-f]{64}$/.test(p.target_snapshot_sha256) ||
                   p.base_snapshot_sha256===p.target_snapshot_sha256 || !p.counts || Array.isArray(p.counts) ||
                   Object.keys(p.counts).length===0 || Object.keys(p.counts).some(k=>!allowed.includes(k) || !Number.isSafeInteger(p.counts[k]) || p.counts[k]<1) ||
-                  Object.values(p.counts).reduce((a,b)=>a+b,0)>50000 || (p.review!==undefined&&(!Array.isArray(p.review)||p.review.length>8||p.review.some(r=>!Array.isArray(r)||r.length!==3||!['device_renames','device_retirements','organization_renames','organization_retirements'].includes(r[0])||!r.slice(1).every(n=>typeof n==='string'&&n.length<=255))))) throw new Error('Invalid selected Static upgrade preview')
+                  Object.values(p.counts).reduce((a,b)=>a+b,0)>50000 || (p.review!==undefined&&(!Array.isArray(p.review)||p.review.length>8||p.review.some(r=>!Array.isArray(r)||r.length!==3||!['device_renames','device_retirements','organization_renames','organization_retirements','site_renames'].includes(r[0])||!r.slice(1).every(n=>typeof n==='string'&&[...n].length<=255))))) throw new Error('Invalid selected Static upgrade preview')
               settleAction(Object.freeze({previewId:msg.preview_id,preview:Object.freeze({...p,counts:Object.freeze({...p.counts})})}))
             } else if (['exists','failed'].includes(msg.status)&&Object.keys(msg).length===3) settleAction(msg.status)
             else protocolFailure=true

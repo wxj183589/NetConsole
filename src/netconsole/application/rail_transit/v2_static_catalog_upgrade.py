@@ -52,7 +52,12 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
             after=new[key]
             if after==row:
                 continue
-            if allow_existing and table=="organizations" and {**row,"name":after["name"]}==after:
+            if allow_existing and table=="site_profile" and {**row,"display_name":after["display_name"]}==after:
+                label=after["display_name"]
+                if label!=label.strip() or not 1<=len(label)<=255 or any(ord(c)<32 or ord(c)==127 for c in label):
+                    raise ValueError("invalid new site display name")
+                delta.setdefault("site_renames",[]).append(after)
+            elif allow_existing and table=="organizations" and {**row,"name":after["name"]}==after:
                 if any(retired["org_id"]==row["org_id"] for retired in previous.records.get("organization_retirements",())):
                     raise ValueError("retired organization cannot be renamed")
                 delta.setdefault("organization_renames",[]).append(after)
@@ -178,7 +183,7 @@ def _verify_rows(db,records):
             raise ValueError("Static upgrade exact transactional resource readback differs")
 
 
-def apply_static_upgrade(site,raw:bytes,*,expected_base:str):
+def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=None):
     """Caller owns ordinary native stopped writer; update only new Static rows."""
     from netconsole.backend.v2_persistent_catalog_writer import _static_snapshot
     site_id=require_id(site.site_id)
@@ -193,6 +198,12 @@ def apply_static_upgrade(site,raw:bytes,*,expected_base:str):
         db.execute("BEGIN IMMEDIATE")
         db.execute("PRAGMA defer_foreign_keys=ON")
         _verify_rows(db,previous.records)
+        if delta.get("site_renames"):
+            if not callable(site_label_guard) or len(delta["site_renames"])!=1:
+                raise PermissionError("site label version upgrade requires the registered sibling name guard")
+            revision=delta["site_renames"][0]
+            held.enter_context(site_label_guard(revision["display_name"]))
+            db.execute("UPDATE site_profile SET display_name=? WHERE site_id=?",(revision["display_name"],site_id))
         if delta.get("organization_retirements"):
             # Same exact conservative native evidence rule as ordinary
             # retirement. Hold the rollback readers until Static commits.

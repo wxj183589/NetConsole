@@ -196,6 +196,11 @@ class _SelectedStaticActions:
                     raise PermissionError("confirmed upgrade preview missing or stale")
                 apply_selected_upgrade(previous[1],operator=self.operator,runtime=self.runtime,capture=self.capture)
                 result="imported"
+                # A site display-name upgrade used the same native writer
+                # and sibling proof as direct rename; notify only after commit.
+                if previous[1].new_site_label is not None:
+                    _event(output,"site-label-updated",site_id=str(site_id),launch_id=launch_id,name=previous[1].new_site_label)
+
         except FileExistsError:
             result="exists"
         except (OSError,ValueError,RuntimeError,TypeError,sqlite3.DatabaseError):

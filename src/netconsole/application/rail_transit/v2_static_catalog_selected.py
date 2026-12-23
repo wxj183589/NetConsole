@@ -120,6 +120,7 @@ class SelectedStaticUpgrade:
     target_snapshot_sha256: str
     counts: tuple[tuple[str,int],...]
     review: tuple[tuple[str,str,str],...] = ()
+    new_site_label: str | None = None
 
 
 @contextmanager
@@ -142,15 +143,18 @@ def _read_selected_upgrade(path,*,operator,runtime,capture):
         old_orgs={row["org_id"]:row for row in previous.records["organizations"]}
         old_devices={row["device_id"]:row for row in previous.records["devices"]}
         review=[]
-        for key in ("organization_renames","device_renames","device_retirements","organization_retirements"):
+        for key in ("site_renames","organization_renames","device_renames","device_retirements","organization_retirements"):
             for after in delta.get(key,()):
                 if len(review)>=8:break
-                before=old_orgs[after["org_id"]] if key.startswith("organization") else old_devices[after["device_id"]]
-                item=(key,before["name"],after.get("name",before["name"]))
-                if len(json.dumps([*review,item],ensure_ascii=True))<=4000:
+                if key=="site_renames":
+                    item=(key,previous.records["site_profile"][0]["display_name"],after["display_name"])
+                else:
+                    before=old_orgs[after["org_id"]] if key.startswith("organization") else old_devices[after["device_id"]]
+                    item=(key,before["name"],after.get("name",before["name"]))
+                if len(json.dumps([*review,item],ensure_ascii=False))<=3000:
                     review.append(item)
         preview=SelectedStaticUpgrade(path,parent.volume_id,parent.file_id,bytes(identity.file_id).hex(),
-            sha256(raw).hexdigest(),site_id,base_digest,target_digest,tuple(sorted((table,len(rows)) for table,rows in delta.items() if rows)),tuple(review))
+            sha256(raw).hexdigest(),site_id,base_digest,target_digest,tuple(sorted((table,len(rows)) for table,rows in delta.items() if rows)),tuple(review),delta["site_renames"][0]["display_name"] if delta.get("site_renames") else None)
         yield preview,raw
 
 
@@ -166,8 +170,10 @@ def apply_selected_upgrade(preview,*,operator,runtime,capture):
     with _read_selected_upgrade(preview.path,operator=operator,runtime=runtime,capture=capture) as (confirmed,raw):
         if confirmed!=preview:
             raise PermissionError("selected upgrade file or base changed after confirmation")
+        from netconsole.backend.v2_product_site_create import hold_other_site_labels
         with runtime.metadata_writer().open(runtime=runtime) as session:
-            return session.mutate(lambda site:apply_static_upgrade(site,raw,expected_base=preview.base_snapshot_sha256),managed_transfer=True)
+            return session.mutate(lambda site:apply_static_upgrade(site,raw,expected_base=preview.base_snapshot_sha256,
+                site_label_guard=lambda name:hold_other_site_labels(runtime,name)),managed_transfer=True)
 
 
 def export_selected_upgrade(base_path,path,*,operator,runtime,capture):

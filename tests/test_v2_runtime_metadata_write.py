@@ -1243,11 +1243,14 @@ def test_exact_full_static_version_upgrade_adds_resources_and_keeps_real_history
     monkeypatch.setattr(publisher,"_rename_no_replace",lambda a,b:a.rename(b) if not b.exists() else pytest.fail("overwrite"))
     actions=_SelectedStaticActions(operator=admitted.control.parent,receipt=prior,
         capture=lambda:writer._static_snapshot(foundation.PersistentIntegerSite(admitted.root,8)),verify_owner=lambda:True,runtime=owner)
+    native_events=[]
     def command(name,**fields):
         output=StringIO()
         message={"command":name,"request_id":"a"*32,"site_id":8,"launch_id":owner.launch_id,**fields}
         assert actions.command(message,site_id=8,launch_id=owner.launch_id,output=output)
-        return json.loads(output.getvalue())
+        events=[json.loads(line) for line in output.getvalue().splitlines()]
+        native_events.extend(events[:-1])
+        return events[-1]
     assert command("apply-selected-static-upgrade",preview_id="a"*32)["status"]=="failed"
     preview=command("preview-selected-static-upgrade",path=str(upgrade_path))
     assert preview["status"]=="preview",preview
@@ -1276,6 +1279,7 @@ def test_exact_full_static_version_upgrade_adds_resources_and_keeps_real_history
         db.execute("UPDATE devices SET name=? WHERE device_id=?",("changed old name",admitted.device))
         db.execute("UPDATE organizations SET name=? WHERE org_id=?",("renamed station",station))
         db.execute("UPDATE devices SET retired=1 WHERE device_id=?",(new_device,))
+        db.execute("UPDATE site_profile SET display_name=? WHERE site_id=8",("new display name",))
     evolved=writer._static_snapshot(source)
     evolved_package=create_static_upgrade(target,evolved,site_id=8)
     assert json.loads(evolved_package)["schema"]==2
@@ -1290,10 +1294,12 @@ def test_exact_full_static_version_upgrade_adds_resources_and_keeps_real_history
     owner=reopened
     preview=command("preview-selected-static-upgrade",path=str(evolved_path))
     assert preview["status"]=="preview",preview
-    assert preview["preview"]["counts"]=={"organization_renames":1,"device_renames":1,"device_retirements":1}
+    assert preview["preview"]["counts"]=={"organization_renames":1,"device_renames":1,"device_retirements":1,"site_renames":1}
+    assert ["site_renames","test primary","new display name"] in preview["preview"]["review"]
     assert ["device_renames","before","changed old name"] in preview["preview"]["review"]
     assert command("apply-selected-static-upgrade",preview_id=preview["preview_id"])["status"]=="imported"
     assert command("apply-selected-static-upgrade",preview_id=preview["preview_id"])["status"]=="failed"
+    assert native_events[-1]=={"event":"site-label-updated","site_id":"8","launch_id":owner.launch_id,"name":"new display name"}
     assert owner.static_receipt.static_snapshot_sha256==sha256(evolved).hexdigest()
     again=admitted.admission()
     with again.hold_site() as (site,_,__):
@@ -1301,6 +1307,7 @@ def test_exact_full_static_version_upgrade_adds_resources_and_keeps_real_history
             assert db.execute("SELECT device_id,name,retired FROM devices ORDER BY device_id").fetchall()==[
                 (admitted.device,"changed old name",0),(new_device,"new switch",1)]
             assert db.execute("SELECT name FROM organizations WHERE org_id=?",(station,)).fetchone()==("renamed station",)
+            assert db.execute("SELECT site_id,display_name,line_org_id FROM site_profile").fetchone()==(8,"new display name",admitted.line)
             assert db.execute("SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=88",(peer,generation)).fetchone()==(admitted.device,)
     assert all(p.read_bytes()==value for p,value in before.items())
     # A different management address or device kind is not a metadata change.
@@ -1495,3 +1502,31 @@ def test_native_database_health_only_stopped_exact_scope_readonly_with_visible_i
         response=client.post(path,params=params,headers=headers,json={"confirmed":True})
         assert response.status_code==200
         assert all(row["status"]=="TIMEOUT" for row in response.json()["databases"])
+
+
+def test_version_upgrade_site_display_name_requires_exact_sibling_guard(admitted,monkeypatch):
+    from netconsole.application.rail_transit.v2_static_catalog_upgrade import create_static_upgrade,apply_static_upgrade
+    from netconsole.backend.v2_product_site_create import hold_other_site_labels
+    from contextlib import closing
+    f=_additive_runtime(admitted,monkeypatch)
+    owner=f.owner
+    selected=foundation.PersistentIntegerSite(admitted.root,9)
+    base=writer._static_snapshot(selected)
+    source_root=admitted.root.parent/"name-upgrade-source";source_root.mkdir()
+    source=foundation.initialize_integer_site_from_snapshot(source_root,9,base)
+    source.rename_site_profile("test primary",expected_name="second site")
+    package=create_static_upgrade(base,writer._static_snapshot(source),site_id=9)
+    prior=owner.static_receipt
+    with owner.metadata_writer().open(runtime=owner) as session:
+        with pytest.raises(PermissionError,match="sibling name guard"):
+            session.mutate(lambda site:apply_static_upgrade(site,package,expected_base=prior.static_snapshot_sha256),managed_transfer=True)
+        with pytest.raises(ValueError,match="name already exists"):
+            session.mutate(lambda site:apply_static_upgrade(site,package,expected_base=prior.static_snapshot_sha256,
+                site_label_guard=lambda name:hold_other_site_labels(owner,name)),managed_transfer=True)
+    assert owner.static_receipt==prior and writer._static_snapshot(selected)==base
+    # Actual source cannot replace the line organization identity.
+    other=source.register_organization("Second line",kind="line")
+    with closing(source._open("static",writable=True)) as db,db:
+        db.execute("UPDATE site_profile SET line_org_id=? WHERE site_id=9",(other,))
+    with pytest.raises(ValueError):
+        create_static_upgrade(base,writer._static_snapshot(source),site_id=9)
