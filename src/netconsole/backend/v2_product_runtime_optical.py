@@ -9,6 +9,7 @@ from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import App
 from netconsole.backend.v2_product_fit_ap_credentials import PendingFitApCredential
 from netconsole.backend.v2_product_fit_ap_optical_approval import ProductFitApOpticalOwner
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
+from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
 from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task,
@@ -161,6 +162,45 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
         if self.batch is not None:
             raise RuntimeError("optical batch already attached")
         self.batch = ProductOpticalBatch(self,scheduler,lease_active)
+
+    def _control_row(self,item,scheduler,site):
+        owner=item.owner;a=owner._runtime_binding.admission
+        task=read_collection_task(site,a.task_id)
+        if task is None or (task.session_id,task.operation)!=(a.session_id,"FIT_AP_OPTICAL"):
+            raise PermissionError("exact optical persisted task unavailable")
+        key=catalog_collection_job_id(self.operation,a.site_id,item.device_id)
+        active=scheduler.owns_job(key,owner) or self.batch is not None and self.batch.owns_active_dispatch(item.request_id)
+        return {"task_id":encode_id(task.task_id),"session_id":encode_id(task.session_id),"operation":task.operation,"state":task.state,
+                "outcome":task.outcome,"fact_count":task.fact_count,"individual_cancel_available":active or task.state in {"ADMITTED","DISPATCH_CLAIMED","RUNNING","DRAIN_UNCONFIRMED"}}
+
+    def control_tasks(self,scheduler):
+        with self._lock:items=tuple(self._prepared.values())
+        if not items:return []
+        rows=[]
+        try:
+            with self._admission.hold_site() as (site,_,__):
+                for item in items:
+                    try:rows.append(self._control_row(item,scheduler,site))
+                    except (OSError,RuntimeError,ValueError,DatabaseError):continue
+        except (OSError,RuntimeError,ValueError,DatabaseError):pass
+        return rows
+
+    def cancel_exact_task(self,scheduler,task_id,session_id):
+        with self._lock:
+            matches=[item for item in self._prepared.values() if (item.owner._runtime_binding.admission.task_id,item.owner._runtime_binding.admission.session_id)==(task_id,session_id)]
+        if len(matches)!=1:raise PermissionError("exact retained optical task required")
+        item=matches[0];owner=item.owner;a=owner._runtime_binding.admission
+        with self._admission.hold_site() as (site,_,__):before=self._control_row(item,scheduler,site)
+        if not before["individual_cancel_available"]:return {**before,"drain":"DRAINED"}
+        group=self.batch is not None and self.batch.cancel_exact_owner(owner,item.request_id,item.device_id)
+        key=catalog_collection_job_id(self.operation,a.site_id,item.device_id)
+        if not group:
+            owner.request_shutdown()
+            scheduler.cancel_owned(key,owner)
+            if owner.unattended_state=="DRAIN_UNCONFIRMED":self.recover_parked_owner(owner,scheduler,item.device_id)
+        with self._admission.hold_site() as (site,_,__):after=self._control_row(item,scheduler,site)
+        drained=owner.shutdown_drained and not after["individual_cancel_available"] and after["state"] in {"COMPLETED","RAW_ONLY","FAILED","CANCELLED"}
+        return {**after,"drain":"DRAINED" if drained else "DRAIN_PENDING"}
 
     def _blocked_previous(self):
         from netconsole.backend.v2_product_runtime_mesh import _TERMINAL

@@ -237,3 +237,12 @@ it('uses exact unified Syslog run/session and rejects unconfirmed archive succes
   await expect(stopIntegerSyslogRun(scope,'31','32')).rejects.toThrow('未确认')
   await expect(stopIntegerSyslogRun(scope,'31','32')).rejects.toThrow('未确认')
 })
+
+
+it('retains exact optical task cancellation state and rejects premature drain',async()=>{
+  const task={taskId:'51',sessionId:'52',operation:'FIT_AP_OPTICAL'}
+  const pending={site_id:scope.siteId,launch_id:scope.launchId,task_id:51,session_id:52,operation:task.operation,state:'DRAIN_UNCONFIRMED',drain:'DRAIN_PENDING'}
+  vi.stubGlobal('fetch',vi.fn().mockResolvedValueOnce(json(pending,202)).mockResolvedValueOnce(json({...pending,drain:'DRAINED'})))
+  expect(await cancelIntegerFiniteTask(scope,task)).toEqual(pending)
+  await expect(cancelIntegerFiniteTask(scope,task)).rejects.toThrow('未确认')
+})

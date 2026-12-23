@@ -162,6 +162,7 @@ export interface IntegerUnattendedTaskEvidence {
 }
 export interface IntegerUnattendedTasks extends IntegerUnattendedStatus {
   coverage: 'CURRENT_HOST_BOUND_ONLY'
+  optical_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'FIT_AP_OPTICAL';state:string;outcome:string|null;fact_count:number|null;individual_cancel_available:boolean}>
   quick_ping_batch_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'QUICK_PING';state:'ADMITTED'|'DISPATCH_CLAIMED'|'COMPLETED'|'PREPARATION_ABANDONED';native_outcome:string;individual_cancel_available:boolean}>
   quick_ping_task: {
     status: 'NOT_BOUND' | 'NOT_AUTHORIZED' | 'BUSY' | 'UNAVAILABLE' | 'READ'
@@ -192,6 +193,7 @@ export async function getIntegerUnattendedTasks(
 ): Promise<IntegerUnattendedTasks> {
   const result = await apiRequest<IntegerUnattendedTasks>(scopePath(scope, 'tasks'), { signal, coalesce: false })
   validate(scope, result)
+  if(result.optical_tasks!==undefined&&(!Array.isArray(result.optical_tasks)||result.optical_tasks.length>64||new Set(result.optical_tasks.map(task=>String(task.task_id))).size!==result.optical_tasks.length||result.optical_tasks.some(task=>integerQuickPingIdText(task.task_id)===null||integerQuickPingIdText(task.session_id)===null||task.operation!=='FIT_AP_OPTICAL'||!['ADMITTED','DISPATCH_CLAIMED','RUNNING','COMPLETED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(task.state)||!(task.outcome===null||['OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(task.outcome))||!(task.fact_count===null||Number.isSafeInteger(task.fact_count)&&task.fact_count>=0)||typeof task.individual_cancel_available!=='boolean')))throw new Error('FIT-AP 光衰持久任务范围未确认')
   if(result.quick_ping_batch_tasks!==undefined&&(!Array.isArray(result.quick_ping_batch_tasks)||result.quick_ping_batch_tasks.length>65||new Set(result.quick_ping_batch_tasks.map(task=>String(task.task_id))).size!==result.quick_ping_batch_tasks.length||result.quick_ping_batch_tasks.some(task=>integerQuickPingIdText(task.task_id)===null||integerQuickPingIdText(task.session_id)===null||task.operation!=='QUICK_PING'||!['ADMITTED','DISPATCH_CLAIMED','COMPLETED','PREPARATION_ABANDONED'].includes(task.state)||typeof task.native_outcome!=='string'||typeof task.individual_cancel_available!=='boolean')))throw new Error('Quick Ping 持久任务范围未确认')
   const evidence = result.quick_ping_task
   if (result.coverage !== 'CURRENT_HOST_BOUND_ONLY' || !evidence
@@ -236,7 +238,7 @@ export async function getIntegerUnattendedTasks(
 export async function cancelIntegerFiniteTask(scope:IntegerUnattendedScope, task:{taskId:string;sessionId:string;operation:string},signal?:AbortSignal){
   const siteId=String(scope.siteId)
   scopePath(scope,'tasks')
-  if(!validIntegerId(task.taskId)||!validIntegerId(task.sessionId)||!['QUICK_PING','MR_MESH_LINK','AC_MESH_LINK','AC_FIT_AP_RESOURCES','SWITCH_LLDP','SWITCH_PORT_INVENTORY','CONFIG_SNAPSHOT'].includes(task.operation))throw new Error('无效的当前有限采集任务')
+  if(!validIntegerId(task.taskId)||!validIntegerId(task.sessionId)||!['QUICK_PING','MR_MESH_LINK','AC_MESH_LINK','AC_FIT_AP_RESOURCES','SWITCH_LLDP','SWITCH_PORT_INVENTORY','CONFIG_SNAPSHOT','FIT_AP_OPTICAL'].includes(task.operation))throw new Error('无效的当前有限采集任务')
   const query=new URLSearchParams({site_id:siteId,launch_id:scope.launchId,session_id:task.sessionId,operation:task.operation})
   const result=await apiRequest<{site_id:IntegerWireId;launch_id:string;task_id:IntegerWireId;session_id:IntegerWireId;operation:string;state:string;drain:'DRAINED'|'DRAIN_PENDING'}>(
     `/api/v2/integer/unattended/tasks/${encodeURIComponent(task.taskId)}/cancel?${query}`,{method:'POST',signal,coalesce:false})

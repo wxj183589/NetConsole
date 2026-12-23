@@ -238,6 +238,24 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it('shows each actual FIT-AP task once and cancels only its exact identity',async()=>{
+    const live=snapshot()
+    const selected={task_id:'40',session_id:'41',operation:'FIT_AP_OPTICAL',state:'RUNNING',outcome:null,fact_count:null,individual_cancel_available:true}
+    const sibling={...selected,task_id:'42',session_id:'43'}
+    live.other_runs.push({owner:'fit_ap_optical',identity_origin:'HOST_BOUND_SESSION',run_id:null,session_id:'41',tasks_binding:'READ',tasks:[selected]} as any)
+    mocks.getIntegerUnattendedTasks.mockResolvedValue({...live,optical_tasks:[selected,sibling]})
+    mocks.cancelIntegerFiniteTask.mockResolvedValue({drain:'DRAIN_PENDING',state:'RUNNING'})
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    const controls=wrapper.findAll('[data-testid="v2-finite-task-stop"]')
+    expect(controls).toHaveLength(2)
+    await controls[0]!.trigger('click')
+    await flushPromises()
+    expect(mocks.cancelIntegerFiniteTask).toHaveBeenCalledExactlyOnceWith(scope,{taskId:'40',sessionId:'41',operation:'FIT_AP_OPTICAL'})
+    expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('stops through the trusted V2 drain contract without falling back to legacy tasks', async () => {
     const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })
     await flushPromises()

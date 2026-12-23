@@ -453,7 +453,8 @@ class ProductFitApOpticalOwner:
             if (
                 proof is None or proof.admission.task_id != task_id
                 or self._close_unconfirmed
-                or (self._stop.is_set() and not (proof.outcome=="FAILED" and proof is self._drain_readback))
+                or (self._stop.is_set() and not ((proof.outcome=="FAILED" and proof is self._drain_readback)
+                    or self._retain_unconfirmed and proof.outcome in {"RAW_ONLY","OBSERVED"}))
             ):
                 raise PermissionError("finite collection readback requires exact current owner result")
             with self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant:

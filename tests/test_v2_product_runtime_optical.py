@@ -439,7 +439,7 @@ def test_optical_batch_private_line_limit_does_not_expand_other_commands():
         _read_control(StringIO('{"command":"start-fit-ap-batch","junk":"' + "x"*262144 + '"}\n'))
 
 
-@pytest.mark.parametrize("stopping",[False,True])
+@pytest.mark.parametrize("stopping",[False,True,"individual"])
 def test_independent_ac_optical_group_two_actual_workers_and_same_ac_exclusive(ordinary, monkeypatch, stopping):
     from time import monotonic,sleep
     from threading import Lock
@@ -524,7 +524,16 @@ def test_independent_ac_optical_group_two_actual_workers_and_same_ac_exclusive(o
                 gate=f.runtime.pins.reservation.runtime_guard.transaction_gate
                 assert gate.acquire(timeout=1)
                 gate.release()
-                if stopping:
+                if stopping=="individual":
+                    row=next(item for item in f.coordinator._prepared.values() if item.device_id==f.ap)
+                    admitted=row.owner._runtime_binding.admission
+                    controls=f.coordinator.control_tasks(scheduler)
+                    assert len([task for task in controls if task["state"]=="RUNNING"])==2
+                    with pytest.raises(PermissionError):f.coordinator.cancel_exact_task(scheduler,admitted.task_id,99999)
+                    result=f.coordinator.cancel_exact_task(scheduler,admitted.task_id,admitted.session_id)
+                    assert result["drain"]=="DRAIN_PENDING" and row.owner._stop.is_set()
+                    assert all(not item.owner._stop.is_set() for item in f.coordinator._prepared.values() if item.device_id!=f.ap)
+                elif stopping:
                     assert client.post(path.replace("/status","/stop"),params=query|{"batch_id":"d"*32},headers=headers).status_code==200
             finally:
                 release.set()
@@ -537,7 +546,14 @@ def test_independent_ac_optical_group_two_actual_workers_and_same_ac_exclusive(o
         assert max(counts)==2
         assert set(closed)==set(started)
         assert f.runtime.collector_guard_drained
-        if stopping:
+        if stopping=="individual":
+            assert result["status"]=="partial",result
+            assert set(started)=={f.ap,ap2,same}
+            assert [row["state"] for row in result["items"]]==["raw_only","observed","observed"]
+            with f.runtime.hold_site() as (site,_,__):
+                item,payload,_=read_collection_raw_evidence(site,int(result["items"][0]["task_id"]))
+                assert payload==f.payload and item.outcome=="RAW_ONLY"
+        elif stopping:
             assert same not in started
             assert result["status"]=="cancelled"
             assert result["items"][1]["state"]=="not_submitted"
@@ -686,3 +702,47 @@ def test_single_optical_recovery_requires_original_private_dispatch_and_closed_n
         assert prepare("e"*32)["status"]=="prepared"
     f.coordinator.request_shutdown()
     assert f.coordinator.shutdown_drained
+
+
+def test_optical_job_center_direct_native_drain_preserves_ap_and_controller_fence(ordinary,monkeypatch):
+    from netconsole.backend import v2_persistent_catalog as product
+    from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+    f=ordinary;closed=Event()
+    @contextmanager
+    def live_scope(enrollment,**kwargs):
+        view=_ReadOnlySite(f.site.directory,f.site.site_id,Event(),domains=("static",))
+        try:yield view
+        finally:view.closed.set()
+    monkeypatch.setattr(product,"open_pinned_live_static_catalog_scope",live_scope)
+    original=fixed.open_native_fit_ap_ssh_session
+    @contextmanager
+    def delayed(slot,**kwargs):
+        with original(slot,**kwargs) as session:yield session
+        raise HostFitApSshCloseUnconfirmed("synthetic retained optical close",closed.is_set)
+    monkeypatch.setattr(fixed,"open_native_fit_ap_ssh_session",delayed)
+    scope={"site_id":str(f.site.site_id),"launch_id":f.launch};headers={DESKTOP_SESSION_HEADER:"b"*32}
+    dispatch="c"*32
+    prepared=f.private({"command":"prepare-runtime-collection","operation":"fit-ap","request_id":dispatch,
+        "site_id":scope["site_id"],"launch_id":f.launch,"device_id":str(f.ap),"address_id":str(f.backup)})
+    assert prepared["status"]=="prepared"
+    assert f.private({"command":"provide-fit-ap-credential","request_id":dispatch,"scope":prepared["scope"],
+        "port":22,"username":"fixture","password":"synthetic-secret"})["status"]=="accepted"
+    with product.open_v2_persistent_catalog(f.runtime.enrollment,session_token="b"*32,launch_id=f.launch,
+        live_static_enrollment=f.runtime.live_static_enrollment,runtime_admission=f.runtime,
+        runtime_finite_owners={"FIT_AP_OPTICAL":f.coordinator}) as app,TestClient(app) as client:
+        params={"site_id":scope["site_id"],"requested_launch_id":f.launch,"fit_ap_id":str(f.ap),"address_id":str(f.backup)}
+        result=client.post("/api/v2/integer/catalog/fit-ap-optical/collect",params=params,headers={**headers,"x-netconsole-optical-request":dispatch})
+        assert result.status_code==503
+        row=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()["optical_tasks"][0]
+        assert row["state"]=="DRAIN_UNCONFIRMED" and row["individual_cancel_available"]
+        path=f"/api/v2/integer/unattended/tasks/{row['task_id']}/cancel";exact={**scope,"session_id":str(row["session_id"]),"operation":"FIT_AP_OPTICAL"}
+        assert client.post(path,params={**exact,"session_id":"9999"},headers=headers).status_code==403
+        result=client.post(path,params=exact,headers=headers)
+        assert result.status_code==202 and result.json()["state"]=="DRAIN_UNCONFIRMED" and not f.runtime.collector_guard_drained
+        assert client.get("/api/v2/integer/ready",headers=headers).json()["collection_finite_budget"]["parked_native_slots"]==1
+        closed.set()
+        result=client.post(path,params=exact,headers=headers)
+        assert result.status_code==200 and result.json()["state"]=="FAILED" and result.json()["drain"]=="DRAINED" and f.runtime.collector_guard_drained
+        proof=f.coordinator.read_collection_evidence(int(row["task_id"]))
+        assert proof.task.state=="FAILED" and proof.payload==f.payload
+        assert client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["state"]=="OPEN"

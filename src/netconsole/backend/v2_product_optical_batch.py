@@ -67,6 +67,7 @@ class ProductOpticalBatch:
         self._pending = {}
         self._dispatch = {}
         self._parked = {}
+        self._individual_cancelled=set()
 
     @property
     def busy(self):
@@ -88,7 +89,7 @@ class ProductOpticalBatch:
                 raise PermissionError("optical group active, stopped or duplicate")
             self._seen.add(group)
             self._group, self._status, self._active = group, "preflight", True
-            self._stop.clear()
+            self._stop.clear();self._individual_cancelled.clear()
             self._rows = [asdict(t) | {"state": "waiting", "reason": None, "task_id": None, "session_id": None,
                                       "fact_count": None, "raw_receipt_sha256": None, "name": None} for t in targets]
         try:
@@ -115,6 +116,31 @@ class ProductOpticalBatch:
     def owns_parked_owner(self,owner):
         with self._lock:
             return any(value is owner for value in self._parked.values())
+
+    def cancel_exact_owner(self,owner,dispatch,device_id):
+        # The private group row token belongs to its originally submitted
+        # scheduler job. Never signal another target or set the group stop.
+        with self._lock:
+            index=next((i for i,value in self._dispatch.items() if value==dispatch),None)
+            parked=next((i for i,value in self._parked.items() if value is owner),None)
+            if index is None and parked is None:return False
+            if index is not None:
+                self._individual_cancelled.add(index)
+                token=self._rows[index]
+            else:token=None
+        owner.request_shutdown()
+        if index is not None:
+            self.scheduler.cancel_owned(catalog_collection_job_id("FIT_AP_OPTICAL",self.runtime.enrollment.site_id,device_id),token)
+        if parked is not None and self.coordinator.recover_parked_owner(owner,self.scheduler,device_id):
+            with self._lock:
+                if self._parked.get(parked) is owner:
+                    self._parked.pop(parked)
+                    self._rows[parked].update(state="failed",reason="native_exit_confirmed_after_prior_failure")
+                if self._status=="drain_unconfirmed" and not self._parked and all(row["state"]!="drain_unconfirmed" for row in self._rows):self._status="partial"
+        return True
+
+    def owns_active_dispatch(self,dispatch):
+        with self._lock:return dispatch in self._dispatch.values()
 
     def recover(self, group=None):
         """Confirm exact retained owners only; never reissue an optical command."""
@@ -290,7 +316,7 @@ class ProductOpticalBatch:
                 return False
             return self._capture(index,target,key,store)
         self._change(index,state="queued")
-        admission, future = self.scheduler.submit(job, f"{self.runtime.enrollment.site_id}:{device}", run, estimated_raw_bytes=_RAW_LIMIT, dependency_keys=(f"{self.runtime.enrollment.site_id}:{target.ac_id}",))
+        admission, future = self.scheduler.submit(job, f"{self.runtime.enrollment.site_id}:{device}", run, estimated_raw_bytes=_RAW_LIMIT, dependency_keys=(f"{self.runtime.enrollment.site_id}:{target.ac_id}",),owner_token=self._rows[index])
         if admission != ScheduleAdmission.ACCEPTED or future is None:
             self._change(index,state="not_submitted",reason="scheduler_unavailable")
             return None
@@ -337,7 +363,8 @@ class ProductOpticalBatch:
                 raise PermissionError("optical exact terminal evidence differs")
             self._change(index,state=item.outcome.lower(),task_id=str(task),session_id=str(item.session_id),
                          fact_count=item.fact_count,raw_receipt_sha256=item.raw_receipt_sha256)
-            return item.outcome == "OBSERVED"
+            with self._lock:individual=index in self._individual_cancelled
+            return item.outcome == "OBSERVED" or individual and item.outcome=="RAW_ONLY"
         except (OSError, RuntimeError, ValueError, DatabaseError):
             state, facts = "failed", {}
             if prepared:
@@ -363,10 +390,12 @@ class ProductOpticalBatch:
                         self._parked[index]=owner_token
                 elif task["outcome"] in ("OBSERVED","RAW_ONLY"):
                     state = "readback_unconfirmed"
-                elif self._stop.is_set():
-                    state = "cancelled"
-            self._change(index,state=state,reason="capture_or_verified_readback_failed",**facts)
-            return False
+                else:
+                    with self._lock:individual=index in self._individual_cancelled
+                    if self._stop.is_set() or individual and task["state"]=="CANCELLED":state="cancelled"
+            self._change(index,state=state,reason="individual_task_stopped" if state=="cancelled" else "capture_or_verified_readback_failed",**facts)
+            with self._lock:individual=index in self._individual_cancelled
+            return individual and state=="cancelled"
         finally:
             with self._lock:
                 self._dispatch.pop(index,None)

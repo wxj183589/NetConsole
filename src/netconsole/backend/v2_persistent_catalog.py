@@ -2134,6 +2134,7 @@ def open_v2_persistent_catalog(
             }
 
         from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainCoordinator
+        from netconsole.backend.v2_product_runtime_optical import ProductRuntimeOpticalCoordinator
 
         @app.post("/api/v2/integer/unattended/tasks/{task_id}/cancel")
         def cancel_unattended_finite_task(request: Request,response: Response,task_id: str,
@@ -2154,7 +2155,7 @@ def open_v2_persistent_catalog(
                 raise HTTPException(400,"invalid finite task identity",headers=_NO_STORE) from None
             coordinator=runtime_finite.get(operation)
             is_quick_ping=operation=="QUICK_PING" and runtime_quick_ping_batch is not None
-            if not is_quick_ping and not isinstance(coordinator,RuntimeFiniteSshDrainCoordinator):
+            if not is_quick_ping and not isinstance(coordinator,(RuntimeFiniteSshDrainCoordinator,ProductRuntimeOpticalCoordinator)):
                 raise HTTPException(403,"individual cancellation unavailable for this owner",headers=_NO_STORE)
             if not site.active():
                 raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
@@ -2388,6 +2389,7 @@ def open_v2_persistent_catalog(
                 **observed,
                 "quick_ping_task": task_read,
                 "quick_ping_batch_tasks":direct_control+(runtime_quick_ping_batch.control_tasks() if runtime_quick_ping_batch is not None else []),
+                "optical_tasks":runtime_optical.control_tasks(collection_scheduler) if runtime_optical is not None else [],
                 "other_runs": runs,
                 "coverage": "CURRENT_HOST_BOUND_ONLY",
             }

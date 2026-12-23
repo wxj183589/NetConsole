@@ -165,7 +165,7 @@ def install_persistent_fit_ap_optical_route(
             return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **run_catalog_collection(
                     scheduler, operation="FIT_AP_OPTICAL", site_id=site.site_id,
                     device_id=ap, lease_active=site.active,run=run_and_fence,
-                    dependency_keys=(f"{site.site_id}:{ac_id}",),
+                    dependency_keys=(f"{site.site_id}:{ac_id}",),owner_token=exact_owner if use_runtime else None,
                 )}
         except NativeFitApOpticalDeferred as deferred:
             capture = deferred.projection.capture
