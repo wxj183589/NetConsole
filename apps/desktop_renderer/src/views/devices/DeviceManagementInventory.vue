@@ -5,6 +5,9 @@ import { Edit, MoreFilled, Plus, Refresh, View } from '@element-plus/icons-vue'
 import ContextPanel from '../../components/workspace/ContextPanel.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
+import type { NcDataTableContextMenuItem } from '../../components/table/NcDataTableContextMenu'
+import { currentNativeConsoleScope, openNativeDeviceConsole } from '../../composables/useNativeDeviceConsole'
+import { isFeatureEnabled } from '../../features'
 import DeviceGroupPanel from './DeviceGroupPanel.vue'
 import DevicePaneDivider from './DevicePaneDivider.vue'
 import DeviceBatchImportDialog from './DeviceBatchImportDialog.vue'
@@ -21,6 +24,22 @@ import { getRuntimeConfig, getPlatformAdapter } from '../../platform/runtime'
 
 const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string }>()
 const inventory = useDeviceInventory(props)
+const consoleError = ref('')
+const consoleMenu: NcDataTableContextMenuItem<InventoryDevice>[] = [{
+  key: 'native-console',
+  label: '打开控制台',
+  visible: () => isFeatureEnabled('module.console') && Boolean(currentNativeConsoleScope()),
+  disabled: ({ row, columnKey }) => row.retired || (columnKey === 'backup_address'
+    ? !row.backup_address : columnKey === 'primary_address' ? !row.primary_address : !(row.primary_address || row.backup_address)),
+  action: async ({ row, columnKey }) => {
+    const scope = currentNativeConsoleScope()
+    if (!scope || scope.siteId !== props.expectedSiteId || scope.launchId !== props.expectedLaunchId) return
+    const role = columnKey === 'backup_address' ? 'BACKUP' : columnKey === 'primary_address' ? 'PRIMARY' : undefined
+    consoleError.value = ''
+    try { await openNativeDeviceConsole(scope, { deviceId: identity(row.device_id), role }) }
+    catch { consoleError.value = '无法打开控制台工作区' }
+  },
+}]
 const router = inject(routerKey, undefined)
 const {
   rows, tree, organizations, names, searchInput, group, kind, size, page, next, loading, loaded, error, organizationError,
@@ -362,12 +381,13 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
         <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon>
           <el-button link @click="load()">重试</el-button>
         </el-alert>
+        <el-alert v-if="consoleError" :title="consoleError" type="error" :closable="false" />
         <div v-loading="loading && loaded" class="content-card table-card" :aria-busy="loading">
           <div class="device-table-host" tabindex="-1">
             <el-skeleton v-if="loading && !loaded" :rows="6" />
             <el-empty v-else-if="!rows.length" :description="error ? '设备资料暂不可用' : '没有符合条件的设备'" />
             <NcDataTable v-else ref="inventoryTable" :stripe="false" compact table-id="device-inventory-v2" route-key="/devices"
-              :data="rows" :columns="columns" row-key="device_id" height="100%" @selection-change="updateSelection" @row-dblclick="openDetail($event)">
+              :data="rows" :columns="columns" :context-menu-items="consoleMenu" row-key="device_id" height="100%" @selection-change="updateSelection" @row-dblclick="openDetail($event)">
               <template #cell-retired="{ row }"><span class="device-status-pill" :data-tone="row.retired ? 'warning' : 'info'">{{ row.retired ? '已退役' : '在库' }}</span></template>
               <template #cell-actions="{ row }">
                 <div class="device-row-actions">
