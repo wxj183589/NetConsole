@@ -1096,6 +1096,64 @@ def _write_raw(site, package_id: str, fact: dict[str, object], payload: bytes) -
     return locator, sha256(receipt).hexdigest()
 
 
+def verify_imported_heartbeat_evidence(site, root, held, bound, row):
+    """Reconcile imported bytes and original source receipt, not local capture IDs."""
+    from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+    from netconsole.core.v2_history_index_scope import history_epoch_millis
+    match = re.fullmatch(r"machine-transfer/([a-f0-9]{16})-([1-9][0-9]{0,18})\.raw",bound.raw_locator or "")
+    if match is None or (bound.session_id, 1) != row[:2]:
+        raise PermissionError("exact mapped Heartbeat return required")
+    prefix, remote = match[1],require_id(int(match[2]))
+    folder = site.directory/"raw"/"machine-transfer"
+    _pin_raw_object(root,folder,held,directory=True)
+    raw_handle,_ = _pin_raw_object(root,site.directory/"raw"/bound.raw_locator,held)
+    receipt_handle,_ = _pin_raw_object(root,(site.directory/"raw"/bound.raw_locator).with_suffix(".receipt"),held)
+    payload = root.api.read_snapshot(raw_handle,root.api.snapshot_length(raw_handle,MAX_RAW_BYTES))
+    body = root.api.read_snapshot(receipt_handle,root.api.snapshot_length(receipt_handle,4096))
+    digest = sha256(body).hexdigest()
+    metadata = json.loads(body)
+    if (
+        type(metadata) is not dict or metadata.keys() != {"kind","raw_sha256","remote_task_id","source_receipt",
+                                                         "source_receipt_sha256","remote_terminal_at_ns"}
+        or _canonical(metadata) != body or digest != bound.raw_receipt_sha256
+        or metadata["kind"] != "heartbeat-timed-output" or metadata["remote_task_id"] != remote
+        or metadata["raw_sha256"] != sha256(payload).hexdigest() or metadata["remote_terminal_at_ns"] != bound.observed_at_ns
+        or (bound.raw_file_id,bound.receipt_file_id) != (sha256(bound.raw_locator.encode()).hexdigest()[:32],sha256(digest.encode()).hexdigest()[:32])
+    ):
+        raise ValueError("imported Heartbeat transfer wrapper differs")
+    original = metadata["source_receipt"].encode("ascii")
+    source = json.loads(original)
+    scope = source.get("scope") if type(source) is dict else None
+    if (sha256(original).hexdigest() != metadata["source_receipt_sha256"] or type(scope) is not list or len(scope) != 9):
+        raise ValueError("imported Heartbeat original receipt differs")
+    fact = {"source_receipt":metadata["source_receipt"],"raw_sha256":metadata["raw_sha256"],
+            "device_local_id":scope[5],"role":row[7],"address":row[8],"items":[_heartbeat_return_item(row)],
+            "observed_at_ns":history_epoch_millis(row[9])*1_000_000,"terminal_at_ns":bound.observed_at_ns}
+    expected = _host_heartbeat_row(site,fact,payload,session=bound.session_id,target=bound.device_id,address_id=bound.address_id,
+                                  source_id=bound.source_id,generation_id=bound.generation_id,receipt_sha=digest)
+    if expected != row:
+        raise ValueError("mapped Heartbeat Fact differs from imported Raw")
+    with closing(site._open("static")) as static:
+        mapping = static.execute(
+            "SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=?",
+            (bound.source_id,bound.generation_id,scope[5]),
+        ).fetchone()
+    if mapping != (bound.device_id,):
+        raise PermissionError("imported Heartbeat source binding differs")
+    ledger_handle,_ = _pin_raw_object(root,folder/"import-ledger.json",held)
+    ledger = root.api.read_snapshot(ledger_handle,root.api.snapshot_length(ledger_handle,MAX_TRANSFER_BYTES))
+    value = json.loads(ledger)
+    if type(value) is not dict or value.keys() != {"schema","packages"} or value["schema"] != 1 or type(value["packages"]) is not list or _canonical(value) != ledger:
+        raise ValueError("imported Heartbeat package ledger invalid")
+    matches = [entry for entry in value["packages"] if type(entry) is dict
+               and type(entry.get("package_id")) is str and _HEX64.fullmatch(entry["package_id"])
+               and entry["package_id"].startswith(prefix) and (entry.get("source_id"),entry.get("generation_id")) == (bound.source_id,bound.generation_id)
+               and type(entry.get("task_bindings")) is list and [remote,bound.task_id] in entry["task_bindings"]]
+    if len(matches) != 1 or not site.active():
+        raise PermissionError("imported Heartbeat package is not durably reconciled")
+    return payload,body
+
+
 def _check_completed_return(site, host, package_id, fact, payload, record, *, source_id, generation_id):
     remote, task, session = record
     if _positive(remote, "checkpoint remote task") != fact["remote_task_id"]:

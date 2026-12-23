@@ -655,6 +655,9 @@ it('uses enrolled native Heartbeat replay instead of current-run or copy-only da
   expect(mocks.nativeHeartbeatFacts).not.toHaveBeenCalled()
   expect(mocks.heartbeat).not.toHaveBeenCalled()
   expect(wrapper.text()).toContain('已核对原始日志、回执、任务及已提交事实')
+  mocks.enrolledHeartbeat.mockResolvedValue({ received_at: hbRow.received_at, probe_sequence: 1, outcome: 'REPLY', rtt_ms: 3, timeout_ms: 120, observed_target: '10.0.0.4', machine_return: true })
+  await wrapper.findAll('button').find(item => item.text() === '查看采样')!.trigger('click'); await flushPromises()
+  expect(wrapper.text()).toContain('非本机原生采集')
   wrapper.unmount()
 })
 

@@ -210,7 +210,7 @@ def install_persistent_history_index_route(
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         try:
             with runtime_admission.hold_site() as (site, root, held):
-                row = read_enrolled_heartbeat_fact(site, root, held, **ids, role=role, received_utc=received_utc)
+                row,origin = read_enrolled_heartbeat_fact(site, root, held, **ids, role=role, received_utc=received_utc, include_origin=True)
         except PermissionError:
             raise HTTPException(403, "exact committed Heartbeat evidence required", headers=_NO_STORE) from None
         except (OSError, RuntimeError, TypeError, ValueError, DatabaseError):
@@ -222,7 +222,7 @@ def install_persistent_history_index_route(
             "model": "netconsole-v2-integer", "schema_version": 1,
             "site_id": encode_id(enrollment.site_id), "launch_id": launch_id,
             **{name: encode_id(value) for name, value in ids.items()}, "role": role, "received_utc": received_utc,
-            "evidence": "ENROLLED_TASKS_RAW_FACTS_RECONCILED",
+            "evidence": "ENROLLED_TASKS_RAW_FACTS_RECONCILED" if origin=="NATIVE_CAPTURE" else "ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED",
             "fact": {"observed_target": row[8], "received_at": row[9],
                      "probe_sequence": encode_id(row[10]) if row[10] else 0,
                      "outcome": row[11], "rtt_ms": row[12], "timeout_ms": row[13]},

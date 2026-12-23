@@ -161,6 +161,7 @@ export interface CopyHeartbeatFact {
   rtt_ms: number | null
   timeout_ms: number
   observed_target: string
+  machine_return?: true
 }
 interface CopyHeartbeatFactResponse {
   model: 'netconsole-v2-integer'
@@ -175,7 +176,7 @@ interface CopyHeartbeatFactResponse {
   address_id: IntegerWireId
   role: HistoryRole
   received_utc: string
-  evidence: 'MANIFEST_BOUND_COMMITTED_FACTS' | 'ENROLLED_TASKS_RAW_FACTS_RECONCILED'
+  evidence: 'MANIFEST_BOUND_COMMITTED_FACTS' | 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' | 'ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED'
   fact: CopyHeartbeatFact
 }
 
@@ -201,7 +202,8 @@ async function getVerifiedHeartbeatFact(selection: HistorySelection, row: Histor
   const result = await apiRequest<CopyHeartbeatFactResponse>(`/api/v2/integer/history-index/heartbeat-fact?${params}`, { signal, coalesce: false })
   signal?.throwIfAborted()
   const fact = result?.fact
-  if (!result || result.model !== 'netconsole-v2-integer' || result.schema_version !== 1 || result.evidence !== evidence
+  const imported = evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' && result?.evidence === 'ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED'
+  if (!result || result.model !== 'netconsole-v2-integer' || result.schema_version !== 1 || (result.evidence !== evidence && !imported)
     || integerQuickPingIdText(result.site_id) !== selection.siteId || result.launch_id !== selection.launchId
     || Object.entries(ids).some(([key, value]) => integerQuickPingIdText(result[key as keyof typeof ids]) !== value)
     || result.role !== row.role || result.received_utc !== row.received_utc || !fact
@@ -210,5 +212,5 @@ async function getVerifiedHeartbeatFact(selection: HistorySelection, row: Histor
     || !Number.isInteger(fact.timeout_ms) || fact.timeout_ms < 1 || fact.timeout_ms > 60_000
     || typeof fact.observed_target !== 'string' || !fact.observed_target.length || fact.observed_target.length > 64 || /\s|[\x00-\x1f]/.test(fact.observed_target)
     || (fact.outcome === 'REPLY' ? typeof fact.rtt_ms !== 'number' || !Number.isFinite(fact.rtt_ms) || fact.rtt_ms < 0 || fact.rtt_ms > 60_000 : fact.outcome !== 'NO_REPLY' || fact.rtt_ms !== null)) throw new Error('副本 Heartbeat 事实身份或证据无效')
-  return fact
+  return imported ? { ...fact, machine_return: true } : fact
 }

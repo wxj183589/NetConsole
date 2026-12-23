@@ -127,6 +127,9 @@ it('rejects a late index page even if the response transport ignores cancellatio
 it('requires exact enrolled Tasks/Raw/Facts evidence, never copy-only evidence', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => json({ ...heartbeatFactResponse, evidence: 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' })))
   await expect(getEnrolledHeartbeatFact(heartbeatSelection, hbRow)).resolves.toEqual(heartbeatFactResponse.fact)
+  vi.stubGlobal('fetch', vi.fn(async () => json({ ...heartbeatFactResponse, evidence: 'ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED' })))
+  await expect(getEnrolledHeartbeatFact(heartbeatSelection, hbRow)).resolves.toEqual({ ...heartbeatFactResponse.fact, machine_return: true })
+  await expect(getCopyHeartbeatFact(heartbeatSelection, hbRow)).rejects.toThrow('Heartbeat')
   vi.stubGlobal('fetch', vi.fn(async () => json(heartbeatFactResponse)))
   await expect(getEnrolledHeartbeatFact(heartbeatSelection, hbRow)).rejects.toThrow('Heartbeat')
 })

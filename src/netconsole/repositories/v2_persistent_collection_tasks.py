@@ -533,6 +533,27 @@ def read_completed_heartbeat_raw_binding(
     )
 
 
+def read_imported_heartbeat_binding(site, *, run_id, sequence, source_id, generation_id, device_id, address_id, role, receipt_sha256):
+    """Identify only an exact mapped machine-return slot, never a native fallback."""
+    _require_collection_read_domains(site, "history", "tasks")
+    if sequence != 1:
+        return None
+    with closing(site._open("history")) as db:
+        _verify_collection_schema(db, "history")
+        saved = db.execute(
+            "SELECT raw_locator,raw_receipt_sha256 FROM collection_history_index "
+            "WHERE session_id=? AND operation='HEARTBEAT' LIMIT 2",(require_id(run_id),),
+        ).fetchall()
+    if len(saved) != 1 or type(saved[0][0]) is not str or not saved[0][0].startswith("machine-transfer/") or saved[0][1] != receipt_sha256:
+        return None
+    locator = saved[0][0]
+    if re.fullmatch(r"machine-transfer/[a-f0-9]{16}-[1-9][0-9]{0,18}\.raw",locator) is None:
+        raise ValueError("imported Heartbeat locator invalid")
+    return _read_completed_raw_binding(site,operation="HEARTBEAT",locator=locator,source_id=source_id,
+              generation_id=generation_id,device_id=device_id,address_id=address_id,role=role,fact_count=1,
+              receipt_sha256=receipt_sha256)
+
+
 def read_completed_syslog_raw_binding(site, *, run_id, session_id, raw_stream_id, segment_id, fact_count, receipt_sha256):
     _require_collection_read_domains(site, "history", "tasks")
     for value in (run_id, session_id, raw_stream_id, segment_id):

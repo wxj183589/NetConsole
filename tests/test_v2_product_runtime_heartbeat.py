@@ -302,6 +302,24 @@ def test_heartbeat_machine_return_reconciles_native_capture_and_host_ids(monkeyp
               generation_id=target.generation_id,device_id=mapped,address_id=bound.address_id,role="BACKUP",
               received_utc=history_utc_millis(_STAMP))
     assert row[11]=="NO_REPLY" and row[12] is None and row[-1]==hashlib.sha256(receipt).hexdigest()
+    # The receiving machine holds its own Raw/domain pins. The independently
+    # emulated driver only supplies native file handles; content is real disk.
+    from netconsole.application.rail_transit.v2_persistent_history_index import read_enrolled_heartbeat_fact
+    receiver_pin=SimpleNamespace(api=root.api,acl=root.acl,volume_id=root.volume_id,file_id="e"*32)
+    def replay():
+        with ExitStack() as held:
+            return read_enrolled_heartbeat_fact(host,receiver_pin,held,run_id=bound.session_id,sequence=1,
+                source_id=target.source_id,generation_id=target.generation_id,device_id=mapped,address_id=bound.address_id,
+                role="BACKUP",received_utc=history_utc_millis(_STAMP),include_origin=True)
+    assert replay()==(row,"MACHINE_RETURN")
+    imported_raw=receiver.directory/"raw"/bound.raw_locator
+    imported_raw.write_bytes(payload+b"x")
+    try:
+        with pytest.raises(ValueError,match="wrapper differs"):
+            replay()
+    finally:
+        imported_raw.write_bytes(payload)
+    assert replay()==(row,"MACHINE_RETURN")
     second=transfer.import_machine_return(receiver,pack,source_id=target.source_id,generation_id=target.generation_id,allowed_operations=operation)
     assert not second.imported and second.task_bindings==result.task_bindings
     bad=[{**facts[0],"items":[{**facts[0]["items"][0],"outcome":"REPLY","rtt_ms":0.1}]}]

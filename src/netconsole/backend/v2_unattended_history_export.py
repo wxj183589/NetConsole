@@ -294,6 +294,8 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                    "payload_base64":base64.b64encode(payload).decode("ascii"),
                    "receipt_base64":base64.b64encode(receipt).decode("ascii")},
         }
+        if bound.raw_locator.startswith("machine-transfer/"):
+            item["origin"] = "MACHINE_RETURN"
         emit_item(item, len(rows))
 
     try:

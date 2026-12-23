@@ -15,7 +15,7 @@ from netconsole.application.rail_transit.v2_persistent_heartbeat import (
     FPING_OUTPUT_LIMIT, _RECEIPT_LIMIT, _project, _receipt,
 )
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
-from netconsole.repositories.v2_persistent_collection_tasks import read_completed_heartbeat_raw_binding
+from netconsole.repositories.v2_persistent_collection_tasks import read_completed_heartbeat_raw_binding, read_imported_heartbeat_binding
 from netconsole.repositories.v2_persistent_heartbeat_facts import read_committed_heartbeat_fact
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_history_index import read_history_index
@@ -99,7 +99,7 @@ def _require_enrolled_history_target(site, device_id, address_id, role):
 
 
 def read_enrolled_heartbeat_fact(site, root, held, *, run_id, sequence, source_id, generation_id,
-                                 device_id, address_id, role, received_utc, include_raw=False):
+                                 device_id, address_id, role, received_utc, include_raw=False, include_origin=False):
     """Reconcile persisted Fact, terminal Tasks and native immutable Raw pair."""
     if not site.active() or not {"static", "tasks", "history"}.issubset(site.domains):
         raise PermissionError("enrolled Heartbeat replay requires pinned Static/Tasks/History")
@@ -110,6 +110,14 @@ def read_enrolled_heartbeat_fact(site, root, held, *, run_id, sequence, source_i
         device_id=device_id, address_id=address_id, role=role, received_utc=received_utc,
     )
     _require_enrolled_history_target(site, device_id, address_id, role)
+    selection = dict(run_id=run_id,sequence=sequence,source_id=source_id,generation_id=generation_id,
+                     device_id=device_id,address_id=address_id,role=role,receipt_sha256=row[-1])
+    imported = read_imported_heartbeat_binding(site,**selection)
+    if imported is not None:
+        from netconsole.application.rail_transit.v2_machine_transfer import verify_imported_heartbeat_evidence
+        payload,body = verify_imported_heartbeat_evidence(site,root,held,imported,row)
+        result = (row,imported,payload,body) if include_raw else row
+        return (result,"MACHINE_RETURN") if include_origin else result
     bound = read_completed_heartbeat_raw_binding(
         site, run_id=run_id, sequence=sequence, source_id=source_id, generation_id=generation_id,
         device_id=device_id, address_id=address_id, role=role, receipt_sha256=row[-1],
@@ -132,4 +140,5 @@ def read_enrolled_heartbeat_fact(site, root, held, *, run_id, sequence, source_i
         raise ValueError("Heartbeat persisted Raw/receipt digest differs")
     if _project(projection_scope, payload, row[9], row[13], seal) != row or not site.active():
         raise ValueError("Heartbeat persisted Fact differs from exact Raw projection")
-    return (row, bound, payload, body) if include_raw else row
+    result = (row, bound, payload, body) if include_raw else row
+    return (result,"NATIVE_CAPTURE") if include_origin else result

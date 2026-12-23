@@ -84,7 +84,7 @@ const stoppedCopy = ref(false)
 const enrolledHistory = ref(false)
 const pagedSyslog = computed(() => stoppedCopy.value || enrolledHistory.value)
 const unassociatedMode = ref(false)
-type HeartbeatReplayFact = HeartbeatProbeFact & { evidence: 'independent' | 'copy' | 'enrolled' }
+type HeartbeatReplayFact = HeartbeatProbeFact & { evidence: 'independent' | 'copy' | 'enrolled' | 'machine-return' }
 const heartbeatFact = ref<HeartbeatReplayFact>()
 let catalogRequest: AbortController | undefined
 let historyRequest: AbortController | undefined
@@ -446,7 +446,7 @@ async function readHistoryFact(row: HistoryIndexItem) {
       fact = { ...copy, evidence: 'copy' }
     } else if (enrolledHistory.value) {
       const verified = await getEnrolledHeartbeatFact(requested, row, controller.signal)
-      fact = { ...verified, evidence: 'enrolled' }
+      fact = { ...verified, evidence: verified.machine_return ? 'machine-return' : 'enrolled' }
     } else {
       const result = await getIntegerHeartbeatFacts({ siteId: requested.siteId, launchId: requested.launchId }, controller.signal)
       const selected = result.facts.find(item => integerHeartbeatIdText(item.sequence) === integerHeartbeatIdText(row.sequence))
@@ -672,7 +672,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     </section>
     <p v-else-if="facts.length" class="playback-boundary">当前选定范围内采样事实不完整或接收时间无法区分；仅显示已核验明细，不绘制推测曲线。</p>
     <section v-if="heartbeatFact" class="track" aria-label="Heartbeat 采样明细">
-      <h3>Heartbeat 采样明细</h3><p class="playback-boundary">{{ heartbeatFact.evidence === 'copy' ? '整站副本已验证清单内的已提交事实，未重新验证源站 Raw。' : heartbeatFact.evidence === 'enrolled' ? '已核对原始日志、回执、任务及已提交事实。' : '当前运行已提交事实；Current Facts 未保存实际探测地址。' }}</p>
+      <h3>Heartbeat 采样明细</h3><p class="playback-boundary">{{ heartbeatFact.evidence === 'copy' ? '整站副本已验证清单内的已提交事实，未重新验证源站 Raw。' : heartbeatFact.evidence === 'enrolled' ? '已核对原始日志、回执、任务及已提交事实。' : heartbeatFact.evidence === 'machine-return' ? '已核对其他电脑回传原始数据、源回执、映射身份及本地任务；非本机原生采集。' : '当前运行已提交事实；Current Facts 未保存实际探测地址。' }}</p>
       <el-descriptions :column="2" border><el-descriptions-item label="接收时间">{{ format(heartbeatFact.received_at) }}</el-descriptions-item><el-descriptions-item label="实际探测地址">{{ heartbeatFact.observed_target || 'Current Facts 未记录' }}</el-descriptions-item><el-descriptions-item label="探测结果">{{ heartbeatFact.outcome === 'REPLY' ? '收到回复' : '未收到回复' }}</el-descriptions-item><el-descriptions-item label="RTT (ms)">{{ heartbeatFact.rtt_ms ?? '未知' }}</el-descriptions-item><el-descriptions-item label="超时设置 (ms)">{{ heartbeatFact.timeout_ms }}</el-descriptions-item></el-descriptions>
     </section>
     <section v-if="facts.length" class="track" aria-label="快速 Ping 采样明细">
