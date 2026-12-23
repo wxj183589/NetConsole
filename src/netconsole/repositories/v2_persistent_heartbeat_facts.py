@@ -102,21 +102,21 @@ def read_native_heartbeat_fact(site, key, expected):
         return tuple(_read_exact(db, key, expected, required=True))
 
 
-def read_stopped_copy_heartbeat_fact(
+def read_committed_heartbeat_fact(
     site, *, run_id: int, sequence: int, source_id: int, generation_id: int,
     device_id: int, address_id: int, role: str, received_utc: str,
 ) -> tuple:
-    """Read one selected committed Fact from an independently manifest-bound copy.
+    """Read one exact committed Fact within an independently held History lease.
 
-    Heartbeat Facts do not contain capture launch identity. Do not fabricate a
-    prior launch or present this as independent source Raw/receipt replay.
+    Caller verifies its distinct authority (stopped-copy manifest or native
+    runtime plus Raw proof); this row lookup alone cannot establish Raw evidence.
     """
     for value in (run_id, sequence, source_id, generation_id, device_id, address_id):
         require_id(value)
     if role not in {"PRIMARY", "BACKUP"} or received_utc != history_utc_millis(received_utc):
-        raise ValueError("invalid copied Heartbeat selection")
+        raise ValueError("invalid committed Heartbeat selection")
     if not site.active():
-        raise PermissionError("stopped-copy lease ended")
+        raise PermissionError("Heartbeat History lease ended")
     with closing(site._open("history")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         _verify_formal_heartbeat_schema(db)
@@ -125,7 +125,7 @@ def read_stopped_copy_heartbeat_fact(
     if len(rows) != 1 or rows[0][:8] != (
         run_id, sequence, site.site_id, source_id, generation_id, device_id, address_id, role,
     ):
-        raise PermissionError("copied Heartbeat identity differs from selected observation")
+        raise PermissionError("committed Heartbeat identity differs from selected observation")
     row = rows[0]
     target, stamp, probe, outcome, rtt, timeout, digest = row[8:]
     address = ip_address(target)
@@ -137,10 +137,15 @@ def read_stopped_copy_heartbeat_fact(
         or type(timeout) is not int or not 1 <= timeout <= 60_000
         or re.fullmatch("[a-f0-9]{64}", digest) is None
     ):
-        raise ValueError("copied Heartbeat Fact differs from selected time or valid persisted shape")
+        raise ValueError("committed Heartbeat Fact differs from selected time or valid persisted shape")
     if not site.active():
-        raise PermissionError("stopped-copy lease ended")
+        raise PermissionError("Heartbeat History lease ended")
     return row
+
+
+def read_stopped_copy_heartbeat_fact(site, **selection) -> tuple:
+    """Existing manifest-bound stopped-copy reader; no source Raw claim."""
+    return read_committed_heartbeat_fact(site, **selection)
 
 
 def publish_native_heartbeat_fact(site, history, key, expected):

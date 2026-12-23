@@ -6,11 +6,11 @@ import GroundNativeHistoryPlayback from './GroundNativeHistoryPlayback.vue'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 
 const binding = { siteId: '19', launchId: 'a'.repeat(32) }
-const mocks = vi.hoisted(() => ({ ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), heartbeat: vi.fn(), nativeHeartbeatFacts: vi.fn(), syslog: vi.fn(), unassociated: vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn(), download: vi.fn() }))
+const mocks = vi.hoisted(() => ({ ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), heartbeat: vi.fn(), enrolledHeartbeat: vi.fn(), nativeHeartbeatFacts: vi.fn(), syslog: vi.fn(), unassociated: vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn(), download: vi.fn() }))
 vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(),
   getIntegerRuntimeReady: mocks.ready, listIntegerCatalogDevices: mocks.devices, getIntegerCatalogDevice: mocks.detail, getIntegerQuickPingHistory: mocks.facts,
 }))
-vi.mock('../../api/v2IntegerHistoryIndex', async original => ({ ...await original<typeof import('../../api/v2IntegerHistoryIndex')>(), getIntegerHistoryIndex: mocks.index, getIntegerHistoryIndexScope: mocks.scope, getCopyHeartbeatFact: mocks.heartbeat }))
+vi.mock('../../api/v2IntegerHistoryIndex', async original => ({ ...await original<typeof import('../../api/v2IntegerHistoryIndex')>(), getIntegerHistoryIndex: mocks.index, getIntegerHistoryIndexScope: mocks.scope, getCopyHeartbeatFact: mocks.heartbeat, getEnrolledHeartbeatFact: mocks.enrolledHeartbeat }))
 vi.mock('../../api/v2IntegerHeartbeat', async original => ({ ...await original<typeof import('../../api/v2IntegerHeartbeat')>(), getIntegerHeartbeatFacts: mocks.nativeHeartbeatFacts }))
 vi.mock('./QuickPingChart.vue', async () => {
   const { defineComponent, h } = await import('vue')
@@ -617,5 +617,24 @@ it('never restores a late main History page after the selected range changes in 
   resolve({ items: [row], has_more: false, next_cursor: null }); await flushPromises()
   expect(wrapper.findAll('button').some(item => item.text() === '查看采样')).toBe(false)
   expect(wrapper.findAll('button.navigator-event')).toHaveLength(0)
+  wrapper.unmount()
+})
+
+it('uses enrolled native Heartbeat replay instead of current-run or copy-only data', async () => {
+  mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1, enrolled_history_read: true })
+  const hbRow = { ...row, session_id: null, run_id: 9, sequence: 1, task_id: null, capture_launch_id: null }
+  mocks.index.mockResolvedValue({ items: [hbRow], has_more: false, next_cursor: null })
+  mocks.enrolledHeartbeat.mockResolvedValue({ received_at: hbRow.received_at, probe_sequence: 1, outcome: 'REPLY', rtt_ms: 3, timeout_ms: 120, observed_target: '10.0.0.4' })
+  const wrapper = open(); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[0]!.vm.$emit('update:modelValue', 'HEARTBEAT')
+  wrapper.findAllComponents({ name: 'ElSelect' })[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[2]!.vm.$emit('update:modelValue', '13')
+  wrapper.findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', [new Date('2026-12-21T00:00:00Z'), new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查看采样')!.trigger('click'); await flushPromises()
+  expect(mocks.enrolledHeartbeat).toHaveBeenCalledWith(expect.objectContaining({ deviceId: '17', addressId: '13' }), hbRow, expect.anything())
+  expect(mocks.nativeHeartbeatFacts).not.toHaveBeenCalled()
+  expect(mocks.heartbeat).not.toHaveBeenCalled()
+  expect(wrapper.text()).toContain('已核对原始日志、回执、任务及已提交事实')
   wrapper.unmount()
 })

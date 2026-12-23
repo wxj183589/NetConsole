@@ -175,12 +175,20 @@ interface CopyHeartbeatFactResponse {
   address_id: IntegerWireId
   role: HistoryRole
   received_utc: string
-  evidence: 'MANIFEST_BOUND_COMMITTED_FACTS'
+  evidence: 'MANIFEST_BOUND_COMMITTED_FACTS' | 'ENROLLED_TASKS_RAW_FACTS_RECONCILED'
   fact: CopyHeartbeatFact
 }
 
 /** This reader is only for a separately opened immutable, verified stopped-copy scope. */
-export async function getCopyHeartbeatFact(selection: HistorySelection, row: HistoryIndexItem, signal?: AbortSignal): Promise<CopyHeartbeatFact> {
+export function getCopyHeartbeatFact(selection: HistorySelection, row: HistoryIndexItem, signal?: AbortSignal): Promise<CopyHeartbeatFact> {
+  return getVerifiedHeartbeatFact(selection, row, 'MANIFEST_BOUND_COMMITTED_FACTS', signal)
+}
+
+export function getEnrolledHeartbeatFact(selection: HistorySelection, row: HistoryIndexItem, signal?: AbortSignal): Promise<CopyHeartbeatFact> {
+  return getVerifiedHeartbeatFact(selection, row, 'ENROLLED_TASKS_RAW_FACTS_RECONCILED', signal)
+}
+
+async function getVerifiedHeartbeatFact(selection: HistorySelection, row: HistoryIndexItem, evidence: CopyHeartbeatFactResponse['evidence'], signal?: AbortSignal): Promise<CopyHeartbeatFact> {
   const ids = { run_id: integerQuickPingIdText(row.run_id), sequence: integerQuickPingIdText(row.sequence),
     source_id: integerQuickPingIdText(row.source_id), generation_id: integerQuickPingIdText(row.generation_id),
     device_id: integerQuickPingIdText(row.device_id), address_id: integerQuickPingIdText(row.address_id) }
@@ -193,7 +201,7 @@ export async function getCopyHeartbeatFact(selection: HistorySelection, row: His
   const result = await apiRequest<CopyHeartbeatFactResponse>(`/api/v2/integer/history-index/heartbeat-fact?${params}`, { signal, coalesce: false })
   signal?.throwIfAborted()
   const fact = result?.fact
-  if (!result || result.model !== 'netconsole-v2-integer' || result.schema_version !== 1 || result.evidence !== 'MANIFEST_BOUND_COMMITTED_FACTS'
+  if (!result || result.model !== 'netconsole-v2-integer' || result.schema_version !== 1 || result.evidence !== evidence
     || integerQuickPingIdText(result.site_id) !== selection.siteId || result.launch_id !== selection.launchId
     || Object.entries(ids).some(([key, value]) => integerQuickPingIdText(result[key as keyof typeof ids]) !== value)
     || result.role !== row.role || result.received_utc !== row.received_utc || !fact

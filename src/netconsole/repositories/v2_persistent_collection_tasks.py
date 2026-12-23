@@ -509,6 +509,71 @@ def read_collection_history_task(site: _ReadOnlySite, task_id: int) -> Collectio
     return item
 
 
+
+def read_completed_heartbeat_raw_binding(
+    site: _ReadOnlySite, *, run_id: int, sequence: int, source_id: int, generation_id: int,
+    device_id: int, address_id: int, role: str, receipt_sha256: str,
+) -> CollectionHistoryItem:
+    """Resolve one exact committed slot under the held native History/Tasks guard.
+
+    The current schema has no Raw locator index; limit VM work rather than
+    silently falling back to an unbounded scan on very old large stores.
+    """
+    _require_collection_read_domains(site, "history", "tasks")
+    for value in (run_id, sequence, source_id, generation_id, device_id, address_id):
+        require_id(value)
+    if role not in _ROLES or type(receipt_sha256) is not str or not _HEX64.fullmatch(receipt_sha256):
+        raise ValueError("invalid exact Heartbeat Raw selection")
+    locator = f"heartbeat/run-{run_id}/{sequence}.raw"
+    with closing(site._open("history")) as db:
+        db.execute("BEGIN")
+        _verify_collection_schema(db, "history")
+        work = 0
+
+        def bound_work():
+            nonlocal work
+            work += 1
+            return int(work > 2000 or not site.active())
+
+        db.set_progress_handler(bound_work, 1000)
+        try:
+            rows = db.execute(
+                "SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,"
+                "observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator "
+                "FROM collection_history_index INDEXED BY collection_history_target_time "
+                "WHERE operation='HEARTBEAT' AND device_id=? AND address_id=? AND raw_locator=? LIMIT 2",
+                (device_id, address_id, locator),
+            ).fetchall()
+        finally:
+            db.set_progress_handler(None, 0)
+    if len(rows) != 1:
+        raise PermissionError("exact unique Heartbeat Raw/History binding required")
+    item = CollectionHistoryItem(*rows[0])
+    if (
+        (item.site_id, item.source_id, item.generation_id, item.role, item.outcome, item.fact_count,
+         item.raw_receipt_sha256) != (site.site_id, source_id, generation_id, role, "OBSERVED", 1, receipt_sha256)
+        or any(type(value) is not str or not _HEX32.fullmatch(value) for value in (item.raw_file_id, item.receipt_file_id))
+        or item.raw_file_id == item.receipt_file_id
+    ):
+        raise PermissionError("Heartbeat committed Raw provenance differs")
+    with closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        _verify_collection_schema(db, "tasks")
+        task = db.execute(
+            "SELECT ca.session_id,ca.operation,ca.source_id,ca.generation_id,ca.device_id,ca.address_id,ca.role,"
+            "t.state,ca.completed_at_ns,ca.outcome,ca.fact_count,ca.raw_receipt_sha256,ca.raw_file_id,ca.receipt_file_id,ca.raw_locator "
+            "FROM collection_admissions ca JOIN tasks t USING(task_id) WHERE ca.task_id=? LIMIT 2",
+            (item.task_id,),
+        ).fetchall()
+    if task != [(
+        item.session_id,item.operation,item.source_id,item.generation_id,item.device_id,item.address_id,item.role,
+        "COMPLETED",item.observed_at_ns,item.outcome,item.fact_count,item.raw_receipt_sha256,item.raw_file_id,
+        item.receipt_file_id,item.raw_locator,
+    )] or not site.active():
+        raise PermissionError("Heartbeat committed Tasks and History binding differs")
+    return item
+
+
 def read_collection_raw_evidence(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHistoryItem, bytes, bytes]:
     """Read one indexed Raw payload and its digest-verified committed receipt."""
     item = read_collection_history_task(site, task_id)

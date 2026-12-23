@@ -2,6 +2,8 @@
 
 from contextlib import ExitStack
 from dataclasses import dataclass
+from hashlib import sha256
+from types import SimpleNamespace
 import re
 
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
@@ -9,7 +11,12 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.core.v2_history_index_scope import HistoryIndexSelection
+from netconsole.application.rail_transit.v2_persistent_heartbeat import (
+    FPING_OUTPUT_LIMIT, _RECEIPT_LIMIT, _project, _receipt,
+)
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+from netconsole.repositories.v2_persistent_collection_tasks import read_completed_heartbeat_raw_binding
+from netconsole.repositories.v2_persistent_heartbeat_facts import read_committed_heartbeat_fact
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_history_index import read_history_index
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
@@ -73,15 +80,56 @@ def read_enrolled_history_index(site, selection, *, after=None, limit=32):
         raise ValueError("exact typed History selection required")
     if not site.active() or not {"static", "history"}.issubset(site.domains):
         raise PermissionError("enrolled History requires pinned Static and History domains")
+    _require_enrolled_history_target(site, selection.device_id, selection.address_id, selection.role)
+    return read_history_index(site, selection, after=after, limit=limit)
+
+
+def _require_enrolled_history_target(site, device_id, address_id, role):
     catalog = IntegerCatalog(site)
     detail = catalog.get_device(
-        selection.device_id, after_address_id=selection.address_id - 1 or None, limit=1,
+        device_id, after_address_id=address_id - 1 or None, limit=1,
     )
     if (
-        detail is None or detail.device.device_id != selection.device_id
+        detail is None or detail.device.device_id != device_id
         or len(detail.addresses.items) != 1
         or (detail.addresses.items[0].address_id, detail.addresses.items[0].role)
-        != (selection.address_id, selection.role)
+        != (address_id, role)
     ):
         raise PermissionError("selected History address is not registered for this enrolled device and role")
-    return read_history_index(site, selection, after=after, limit=limit)
+
+
+def read_enrolled_heartbeat_fact(site, root, held, *, run_id, sequence, source_id, generation_id,
+                                 device_id, address_id, role, received_utc):
+    """Reconcile persisted Fact, terminal Tasks and native immutable Raw pair."""
+    if not site.active() or not {"static", "tasks", "history"}.issubset(site.domains):
+        raise PermissionError("enrolled Heartbeat replay requires pinned Static/Tasks/History")
+    # Exact committed row lookup establishes selection; independently verify
+    # the native Raw pair and its terminal Tasks binding below.
+    row = read_committed_heartbeat_fact(
+        site, run_id=run_id, sequence=sequence, source_id=source_id, generation_id=generation_id,
+        device_id=device_id, address_id=address_id, role=role, received_utc=received_utc,
+    )
+    _require_enrolled_history_target(site, device_id, address_id, role)
+    bound = read_completed_heartbeat_raw_binding(
+        site, run_id=run_id, sequence=sequence, source_id=source_id, generation_id=generation_id,
+        device_id=device_id, address_id=address_id, role=role, receipt_sha256=row[-1],
+    )
+    # The runtime holds the independently pinned Raw layer. Do not trust a
+    # request path or infer a new Raw pair; verify the recorded native IDs.
+    capture = site.directory / "raw" / "heartbeat"
+    folder = capture / f"run-{run_id}"
+    _pin_raw_object(root, capture, held, directory=True)
+    _pin_raw_object(root, folder, held, directory=True)
+    raw, raw_id = _pin_raw_object(root, folder / f"{sequence}.raw", held)
+    receipt, receipt_id = _pin_raw_object(root, folder / f"{sequence}.receipt", held)
+    if (raw_id, receipt_id) != (bound.raw_file_id, bound.receipt_file_id):
+        raise PermissionError("Heartbeat Raw pair native IDs changed")
+    payload = root.api.read_snapshot(raw, root.api.snapshot_length(raw, FPING_OUTPUT_LIMIT))
+    body = root.api.read_snapshot(receipt, root.api.snapshot_length(receipt, _RECEIPT_LIMIT))
+    projection_scope = SimpleNamespace(scope=lambda: row[:9], target=row[8])
+    canonical, seal = _receipt(projection_scope, payload, row[9], row[13])
+    if canonical != body or sha256(body).hexdigest() != bound.raw_receipt_sha256:
+        raise ValueError("Heartbeat persisted Raw/receipt digest differs")
+    if _project(projection_scope, payload, row[9], row[13], seal) != row or not site.active():
+        raise ValueError("Heartbeat persisted Fact differs from exact Raw projection")
+    return row

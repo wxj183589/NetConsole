@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, historyScopeMatches, exactHistoryReceiptTime, type HistoryIndexItem, type HistoryIndexPage, type HistorySelection } from './v2IntegerHistoryIndex'
+import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, getEnrolledHeartbeatFact, historyScopeMatches, exactHistoryReceiptTime, type HistoryIndexItem, type HistoryIndexPage, type HistorySelection } from './v2IntegerHistoryIndex'
 
 const selection: HistorySelection = { siteId: '9007199254740993', launchId: 'a'.repeat(32), kind: 'QUICK_PING',
   deviceId: '9007199254740995', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
@@ -122,4 +122,11 @@ it('rejects a late index page even if the response transport ignores cancellatio
   controller.abort()
   resolve(json(page))
   await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+})
+
+it('requires exact enrolled Tasks/Raw/Facts evidence, never copy-only evidence', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => json({ ...heartbeatFactResponse, evidence: 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' })))
+  await expect(getEnrolledHeartbeatFact(heartbeatSelection, hbRow)).resolves.toEqual(heartbeatFactResponse.fact)
+  vi.stubGlobal('fetch', vi.fn(async () => json(heartbeatFactResponse)))
+  await expect(getEnrolledHeartbeatFact(heartbeatSelection, hbRow)).rejects.toThrow('Heartbeat')
 })

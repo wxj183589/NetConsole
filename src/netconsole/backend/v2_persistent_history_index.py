@@ -9,7 +9,7 @@ from sqlite3 import DatabaseError
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.application.rail_transit.v2_persistent_history_index import (
-    TrustedHistoryIndexApproval, read_closed_history_index, read_enrolled_history_index,
+    TrustedHistoryIndexApproval, read_closed_history_index, read_enrolled_history_index, read_enrolled_heartbeat_fact,
 )
 from netconsole.core.v2_history_index_scope import HistoryIndexCursor, HistoryIndexSelection, history_utc_millis
 from netconsole.core.v2_integer_identity import encode_id, require_id
@@ -178,4 +178,52 @@ def install_persistent_history_index_route(
             "evidence": "COMMITTED_FACT_METADATA_ONLY", "coverage": "RAW_ONLY_OR_MISSING_NOT_ENUMERATED",
             "items": [_wire_item(item, kind) for item in items], "has_more": more,
             "next_cursor": _wire_cursor(items[-1].cursor()) if more else None,
+        }
+
+
+    @app.get(f"{_PATH}/heartbeat-fact")
+    def heartbeat_fact(
+        request: Request, response: Response, site_id: str, requested_launch_id: str,
+        run_id: str, sequence: str, source_id: str, generation_id: str, device_id: str,
+        address_id: str, role: str, received_utc: str,
+    ):
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if (site_id, requested_launch_id) != (str(enrollment.site_id), launch_id):
+            raise HTTPException(409, "persistent V2 History scope changed", headers=_NO_STORE)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        if len(keys) != len(set(keys)) or set(keys) != {
+            "site_id", "requested_launch_id", "run_id", "sequence", "source_id", "generation_id",
+            "device_id", "address_id", "role", "received_utc",
+        }:
+            raise HTTPException(400, "invalid enrolled Heartbeat Fact query", headers=_NO_STORE)
+        if runtime_admission is None:
+            raise HTTPException(403, "enrolled History runtime required", headers=_NO_STORE)
+        names = ("run_id", "sequence", "source_id", "generation_id", "device_id", "address_id")
+        try:
+            ids = dict(zip(names, map(_id, (run_id, sequence, source_id, generation_id, device_id, address_id)), strict=True))
+            if role not in {"PRIMARY", "BACKUP"} or received_utc != history_utc_millis(received_utc):
+                raise ValueError
+        except (TypeError, ValueError):
+            raise HTTPException(400, "invalid enrolled Heartbeat Fact scope", headers=_NO_STORE) from None
+        if not lease_active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        try:
+            with runtime_admission.hold_site() as (site, root, held):
+                row = read_enrolled_heartbeat_fact(site, root, held, **ids, role=role, received_utc=received_utc)
+        except PermissionError:
+            raise HTTPException(403, "exact committed Heartbeat evidence required", headers=_NO_STORE) from None
+        except (OSError, RuntimeError, TypeError, ValueError, DatabaseError):
+            raise HTTPException(503, "Heartbeat Raw/Facts evidence unavailable", headers=_NO_STORE) from None
+        if not lease_active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        response.headers.update(_NO_STORE)
+        return {
+            "model": "netconsole-v2-integer", "schema_version": 1,
+            "site_id": encode_id(enrollment.site_id), "launch_id": launch_id,
+            **{name: encode_id(value) for name, value in ids.items()}, "role": role, "received_utc": received_utc,
+            "evidence": "ENROLLED_TASKS_RAW_FACTS_RECONCILED",
+            "fact": {"observed_target": row[8], "received_at": row[9],
+                     "probe_sequence": encode_id(row[10]) if row[10] else 0,
+                     "outcome": row[11], "rtt_ms": row[12], "timeout_ms": row[13]},
         }

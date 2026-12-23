@@ -8,7 +8,7 @@ import { downloadBackendResource, getPlatformAdapter, getRuntimeConfig, onPlatfo
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevices, getIntegerQuickPingHistory,
   integerQuickPingIdText, quickPingHistoryTarget, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerQuickPingFact, type IntegerWireId } from '../../api/v2IntegerCatalog'
-import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, historyScopeMatches as scopeMatches, exactHistoryReceiptTime, historyReceiptUtc, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
+import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, getEnrolledHeartbeatFact, historyScopeMatches as scopeMatches, exactHistoryReceiptTime, historyReceiptUtc, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
 import { getIntegerHeartbeatFacts, integerHeartbeatIdText, type IntegerHeartbeatFact } from '../../api/v2IntegerHeartbeat'
 import { getCopySyslogHistory, type SyslogReplaySelection, type CopySyslogPage, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import { getLiveSyslogReplay, type LiveSyslogReplayPage } from '../../api/v2LiveSyslogReplay'
@@ -81,8 +81,9 @@ const facts = ref<IntegerQuickPingFact[]>([])
 const historicalAddress = ref<string | null>(null)
 const factEvidence = ref<'independent' | 'copy'>('independent')
 const stoppedCopy = ref(false)
+const enrolledHistory = ref(false)
 const unassociatedMode = ref(false)
-type HeartbeatReplayFact = HeartbeatProbeFact & { evidence: 'independent' | 'copy' }
+type HeartbeatReplayFact = HeartbeatProbeFact & { evidence: 'independent' | 'copy' | 'enrolled' }
 const heartbeatFact = ref<HeartbeatReplayFact>()
 let catalogRequest: AbortController | undefined
 let historyRequest: AbortController | undefined
@@ -174,7 +175,7 @@ function clearHistory() {
 }
 function reset() {
   priorQueriedRange.value = undefined
-  catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; unassociatedMode.value = false; approvedPrefilled.value = false; range.value = []; if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
+  catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; enrolledHistory.value = false; unassociatedMode.value = false; approvedPrefilled.value = false; range.value = []; if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
   deviceSearch.value = ''; activeDeviceSearch.value = ''; devicePage.value = 0; deviceCursors.value = [undefined]
   deviceId.value = ''; addressId.value = ''; addresses.value = []; addressNext.value = null; catalogLoading.value = false; clearHistory()
 }
@@ -230,6 +231,7 @@ async function refresh() {
     if (catalogRequest !== controller || !current(binding, controller)) return
     if (!scopeMatches(ready, binding) || ready.model !== 'netconsole-v2-integer' || ready.status !== 'ready' || ready.schema_version !== 1 || ready.profile !== 'persistent-readonly') throw new Error('局点不匹配')
     scope.value = binding; stoppedCopy.value = (ready as typeof ready & { stopped_copy_readonly?: unknown }).stopped_copy_readonly === true
+    enrolledHistory.value = !stoppedCopy.value && (ready as typeof ready & { enrolled_history_read?: unknown }).enrolled_history_read === true
     if (!stoppedCopy.value && await prefillApproved(binding, controller)) return
     if (catalogRequest === controller && current(binding, controller)) await loadDevices(binding)
   } catch { if (catalogRequest === controller && current(binding, controller)) error.value = '当前局点历史目录尚不可用。' }
@@ -441,6 +443,9 @@ async function readHistoryFact(row: HistoryIndexItem) {
     if (stoppedCopy.value) {
       const copy = await getCopyHeartbeatFact(requested, row, controller.signal)
       fact = { ...copy, evidence: 'copy' }
+    } else if (enrolledHistory.value) {
+      const verified = await getEnrolledHeartbeatFact(requested, row, controller.signal)
+      fact = { ...verified, evidence: 'enrolled' }
     } else {
       const result = await getIntegerHeartbeatFacts({ siteId: requested.siteId, launchId: requested.launchId }, controller.signal)
       const selected = result.facts.find(item => integerHeartbeatIdText(item.sequence) === integerHeartbeatIdText(row.sequence))
@@ -457,7 +462,7 @@ async function readHistoryFact(row: HistoryIndexItem) {
     }
     if (factRequest !== controller || !current(requested, controller)) return
     heartbeatFact.value = fact
-  } catch { if (factRequest === controller && current(requested, controller)) factError.value = stoppedCopy.value ? '副本 Heartbeat 采样事实暂不可读。' : '当前 Heartbeat 事实与所选历史记录不匹配，未显示采样。' }
+  } catch { if (factRequest === controller && current(requested, controller)) factError.value = stoppedCopy.value ? '副本 Heartbeat 采样事实暂不可读。' : enrolledHistory.value ? 'Heartbeat 原始证据或已提交事实核验失败，未显示采样。' : '当前 Heartbeat 事实与所选历史记录不匹配，未显示采样。' }
   finally { if (factRequest === controller) factLoading.value = false }
 }
 function heartbeatDisplayFact(fact: IntegerHeartbeatFact): HeartbeatProbeFact {
@@ -663,7 +668,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     </section>
     <p v-else-if="facts.length" class="playback-boundary">当前选定范围内采样事实不完整或接收时间无法区分；仅显示已核验明细，不绘制推测曲线。</p>
     <section v-if="heartbeatFact" class="track" aria-label="Heartbeat 采样明细">
-      <h3>Heartbeat 采样明细</h3><p class="playback-boundary">{{ heartbeatFact.evidence === 'copy' ? '整站副本已验证清单内的已提交事实，未重新验证源站 Raw。' : '当前运行已提交事实；Current Facts 未保存实际探测地址。' }}</p>
+      <h3>Heartbeat 采样明细</h3><p class="playback-boundary">{{ heartbeatFact.evidence === 'copy' ? '整站副本已验证清单内的已提交事实，未重新验证源站 Raw。' : heartbeatFact.evidence === 'enrolled' ? '已核对原始日志、回执、任务及已提交事实。' : '当前运行已提交事实；Current Facts 未保存实际探测地址。' }}</p>
       <el-descriptions :column="2" border><el-descriptions-item label="接收时间">{{ format(heartbeatFact.received_at) }}</el-descriptions-item><el-descriptions-item label="实际探测地址">{{ heartbeatFact.observed_target || 'Current Facts 未记录' }}</el-descriptions-item><el-descriptions-item label="探测结果">{{ heartbeatFact.outcome === 'REPLY' ? '收到回复' : '未收到回复' }}</el-descriptions-item><el-descriptions-item label="RTT (ms)">{{ heartbeatFact.rtt_ms ?? '未知' }}</el-descriptions-item><el-descriptions-item label="超时设置 (ms)">{{ heartbeatFact.timeout_ms }}</el-descriptions-item></el-descriptions>
     </section>
     <section v-if="facts.length" class="track" aria-label="快速 Ping 采样明细">

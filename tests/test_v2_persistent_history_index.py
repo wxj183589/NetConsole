@@ -432,3 +432,90 @@ def test_enrolled_history_route_requires_runtime_lease_not_per_query_grant(monke
         assert client.get(_PATH, params=params, headers=_HEADERS).status_code == 503
     assert (f.directory / "history.sqlite3").read_bytes() == original
     assert not f.invoked
+
+
+@pytest.mark.parametrize("real_native", [False, pytest.param(True, marks=pytest.mark.skipif(
+    os.name != "nt", reason="requires Windows native immutable Raw handles"))])
+def test_enrolled_heartbeat_fact_reconciles_terminal_tasks_original_receipt_and_native_ids(monkeypatch, tmp_path, real_native):
+    from contextlib import ExitStack, contextmanager
+    from types import SimpleNamespace
+    from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task, transition_collection_task, finish_collection_task
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+
+    f = _product_fixture(monkeypatch, tmp_path, native=real_native)
+    slot = f.slot
+    enrollment = slot.reservation.enrollment
+    body = b'{"resp":{"host":"192.0.2.9","seq":1,"rtt":12.25}}'
+    stamp = "2026-12-22T08:00:00.000+08:00"
+    seal, rows = native.persist_heartbeat_native_slot(slot, body, stamp, 500)
+    assert len(rows) == 1
+    site = _ReadOnlySite(f.directory, enrollment.site_id, Event())
+    task = admit_collection_task(site, operation="HEARTBEAT", session_id=None, source_id=slot.source_id,
+                                 generation_id=slot.generation_id, device_id=slot.device_id,
+                                 address_id=slot.address_id, role=slot.role)
+    transition_collection_task(site, task, expected="ADMITTED", state="RUNNING")
+    finish_collection_task(site, task, outcome="OBSERVED", fact_count=1, raw_receipt_sha256=seal.receipt_sha256,
+                           raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id,
+                           raw_locator=f"heartbeat/run-{slot.run_id}/{slot.sequence}.raw")
+    root = SimpleNamespace(volume_id=enrollment.approved_root_volume_id, file_id=enrollment.approved_root_file_id,
+                           api=f.driver, acl=SimpleNamespace(check=lambda *_a, **_k: None))
+    admission = object.__new__(ProductRuntimeAdmission)
+    admission.enrollment, admission.launch_id = enrollment, _LAUNCH
+
+    @contextmanager
+    def held(current):
+        assert current is admission
+        lease = _ReadOnlySite(f.directory, enrollment.site_id, Event())
+        with ExitStack() as pins:
+            try:
+                yield lease, root, pins
+            finally:
+                lease.closed.set()
+
+    monkeypatch.setattr(ProductRuntimeAdmission, "hold_site", held)
+    server = FastAPI()
+    server.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+    backend.install_persistent_history_index_route(server, enrollment, _LAUNCH, lease_active=lambda: True, runtime_admission=admission)
+    params = dict(site_id=str(enrollment.site_id), requested_launch_id=_LAUNCH, run_id=str(slot.run_id),
+                  sequence=str(slot.sequence), source_id=str(slot.source_id), generation_id=str(slot.generation_id),
+                  device_id=str(slot.device_id), address_id=str(slot.address_id), role=slot.role, received_utc=_START)
+    raw = f.folder / f"{slot.sequence}.raw"
+    receipt = raw.with_suffix(".receipt")
+    before = {p:p.read_bytes() for p in (raw, receipt, f.directory/"tasks.sqlite3", f.directory/"history.sqlite3")}
+    endpoint = _PATH + "/heartbeat-fact"
+    with TestClient(server) as client:
+        assert client.get(endpoint, params=params).status_code == 401
+        assert client.get(endpoint, params=params | {"site_id":"13"}, headers=_HEADERS).status_code == 409
+        assert client.get(endpoint, params=params | {"source_id":"99"}, headers=_HEADERS).status_code == 403
+        response = client.get(endpoint, params=params, headers=_HEADERS)
+        assert response.status_code == 200, response.text
+        assert response.json()["evidence"] == "ENROLLED_TASKS_RAW_FACTS_RECONCILED"
+        assert response.json()["fact"]["rtt_ms"] == 12.25
+        assert all(p.read_bytes() == content for p, content in before.items())
+        raw.write_bytes(body.replace(b"12.25", b"10.00"))
+        assert client.get(endpoint, params=params, headers=_HEADERS).status_code == 503
+        raw.write_bytes(before[raw])
+        with closing(sqlite3.connect(f.directory/"history.sqlite3")) as db, db:
+            db.execute("UPDATE heartbeat_facts SET rtt_ms=13")
+        assert client.get(endpoint, params=params, headers=_HEADERS).status_code == 503
+        with closing(sqlite3.connect(f.directory/"history.sqlite3")) as db, db:
+            db.execute("UPDATE heartbeat_facts SET rtt_ms=12.25")
+        with closing(sqlite3.connect(f.directory/"tasks.sqlite3")) as db, db:
+            db.execute("UPDATE collection_admissions SET raw_file_id=? WHERE task_id=?", ("f"*32, task.task_id))
+        assert client.get(endpoint, params=params, headers=_HEADERS).status_code == 403
+        with closing(sqlite3.connect(f.directory/"tasks.sqlite3")) as db, db:
+            db.execute("UPDATE collection_admissions SET raw_file_id=? WHERE task_id=?", (slot.raw_file_id, task.task_id))
+        if not real_native:
+            f.driver.ids[raw] = bytes.fromhex("f"*32)
+            assert client.get(endpoint, params=params, headers=_HEADERS).status_code == 403
+            f.driver.ids[raw] = bytes.fromhex(slot.raw_file_id)
+        assert client.get(endpoint, params=params, headers=_HEADERS).status_code == 200
+        duplicate = admit_collection_task(site, operation="HEARTBEAT", session_id=None, source_id=slot.source_id,
+                                           generation_id=slot.generation_id, device_id=slot.device_id,
+                                           address_id=slot.address_id, role=slot.role)
+        transition_collection_task(site, duplicate, expected="ADMITTED", state="RUNNING")
+        finish_collection_task(site, duplicate, outcome="OBSERVED", fact_count=1, raw_receipt_sha256=seal.receipt_sha256,
+                               raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id,
+                               raw_locator=f"heartbeat/run-{slot.run_id}/{slot.sequence}.raw")
+        assert client.get(endpoint, params=params, headers=_HEADERS).status_code == 403
+    assert not f.invoked
