@@ -108,6 +108,15 @@ function installTransport() {
           events:[{first_ms:start+5000,last_loss_ms:start+5000,recovered_ms:null,lost:1}]})
       }
 
+      case 'unattended/live-loss-groups': {
+        expect(url.searchParams.get('group_page')).toBe('1')
+        const end=1800000000000,start=end-300000
+        return response({...binding,coverage:'COMMITTED_LOCAL_SOURCE_FACTS_ONLY',start_ms:start,end_ms:end,group_page:1,group_total:1,more_groups:false,
+          groups:[{device_id:4,address_id:5,role:'PRIMARY',address:'192.0.2.10',sources:[
+            {kind:'HEARTBEAT',status:'UNAVAILABLE',observed:null,lost:null,event_total:null,events:[]},
+            {kind:'QUICK_PING',status:'READY',observed:2,lost:1,event_total:1,events:[{first_ms:start+5000,last_loss_ms:start+5000,recovered_ms:null,lost:1}]},
+          ]}]})
+      }
       case 'unattended/tasks': return runtime.failTasks ? response({ detail: 'Task evidence unavailable' }, 403) : response({
         ...aggregateSnapshot(), coverage: 'CURRENT_HOST_BOUND_ONLY', quick_ping_task: { status: 'NOT_BOUND', task: null }, other_runs: runtime.taskRuns,
       })
@@ -116,7 +125,7 @@ function installTransport() {
         await runtime.startGate
         runtime.cycle={active:true,state:'WAITING',period_seconds:7,rounds_started:1,rounds_completed:1,
           last_results:[{owner:'heartbeat',status:'PARTIAL'},{owner:'quick_ping',status:'COMPLETED'}],fault:null}
-        runtime.liveTargets=[{kind:'QUICK_PING',device_id:4,address_id:5,role:'PRIMARY',address:'192.0.2.10'}]
+        runtime.liveTargets=[{kind:'QUICK_PING',device_id:4,address_id:5,role:'PRIMARY',address:'192.0.2.10'}, {kind:'HEARTBEAT',device_id:4,address_id:5,role:'PRIMARY',address:'192.0.2.10'}]
         runtime.heartbeatBatch={active:false,state:'PARTIAL',round:1,complete_windows:true,items:[
           {device_id:4,address_id:5,address:'192.0.2.10',role:'PRIMARY',state:'PARTIAL',reason:null,run_id:9,
            task_count:16,observed:1,raw_only:0,unobserved:15,failed:0,pending:0},
@@ -277,6 +286,10 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       expect(wrapper.get('[data-testid="ground-live-events"]').text()).toContain('未观察到恢复')
       expect(wrapper.get('[data-testid="ground-live-events"]').text()).toContain('192.0.2.10')
       expect(wrapper.find('[data-testid="committed-chart"]').exists()).toBe(true)
+      await vi.waitFor(()=>expect(wrapper.get('[data-testid="ground-live-address-group"]').text()).toContain('192.0.2.10'))
+      expect(wrapper.get('[data-testid="ground-live-address-group"]').text()).toContain('Heartbeat')
+      expect(wrapper.get('[data-testid="ground-live-address-group"]').text()).toContain('本来源暂不可读，未显示观测值')
+      expect(wrapper.get('[data-testid="ground-live-address-group"]').text()).toContain('丢包率 50.0%')
 
 
       expect(wrapper.get('[data-testid="v2-unattended-stop"]').attributes('disabled')).toBeUndefined()

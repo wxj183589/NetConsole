@@ -2632,6 +2632,69 @@ def open_v2_persistent_catalog(
             except (OSError,RuntimeError,TypeError,sqlite3.DatabaseError):
                 raise HTTPException(503,"bounded live History query unavailable",headers=_NO_STORE) from None
 
+        @app.get("/api/v2/integer/unattended/live-loss-groups")
+        def unattended_live_loss_groups(request:Request,response:Response,site_id:str,launch_id:str,
+                                        window_seconds:int=300,group_page:int=1,anchor_end_ms:int|None=None):
+            response.headers.update(_NO_STORE)
+            if getattr(request.state,"desktop_session_authenticated",False) is not True:
+                raise HTTPException(401,"desktop session required",headers=_NO_STORE)
+            if (site_id,launch_id)!=(str(site.site_id),binding["launch_id"]):
+                raise HTTPException(409,"unattended live scope changed",headers=_NO_STORE)
+            keys=[key for key,_ in request.query_params.multi_items()]
+            if len(keys)!=len(set(keys)) or set(keys)-{"site_id","launch_id","window_seconds","group_page","anchor_end_ms"}:
+                raise HTTPException(400,"invalid live group query",headers=_NO_STORE)
+            if runtime_admission is None or not site.active():
+                raise HTTPException(403,"enrolled live groups unavailable",headers=_NO_STORE)
+            now_end=(time_ns()//1_000_000//BUCKET_MS)*BUCKET_MS
+            end=now_end if anchor_end_ms is None else anchor_end_ms
+            if not now_end-600_000<=end<=now_end or end%BUCKET_MS or window_seconds not in WINDOW_SECONDS or not 1<=group_page<=32:
+                raise HTTPException(400,"live group anchor or window out of bounds",headers=_NO_STORE)
+            with live_targets_lock:
+                snapshot=dict(live_targets)
+            grouped={}
+            for (kind,device,address),selected in sorted(snapshot.items(),key=lambda pair:(pair[0][1],pair[0][2],pair[0][0])):
+                grouped.setdefault((device,address),[]).append((kind,selected))
+            if len(grouped)>128 or any(len(items)>2 for items in grouped.values()):
+                raise HTTPException(503,"live group target budget unavailable",headers=_NO_STORE)
+            offset=(group_page-1)*4
+            selected_groups=list(grouped.items())[offset:offset+4]
+            groups=[]
+            try:
+                with runtime_admission.hold_site() as (selected_site,_,__), runtime_admission.hold_local_source(selected_site) as identity:
+                    for (device,address),sources in selected_groups:
+                        selected=sources[0][1]
+                        group={"device_id":selected["device_id"],"address_id":selected["address_id"],"address":selected["address"],
+                               "role":selected["role"],"sources":[]}
+                        for kind,target in sources:
+                            source={"kind":kind,"status":"UNAVAILABLE","observed":None,"lost":None,"event_total":None,"events":[]}
+                            try:
+                                current=preview_runtime_target(selected_site,device,address)
+                                if (current.role,current.address)!=(target["role"],target["address"]) or (current.role,current.address)!=(group["role"],group["address"]):
+                                    raise PermissionError("selected address changed")
+                                summary=read_unattended_live_summary(selected_site,kind=kind,device_id=device,address_id=address,
+                                       role=current.role,source_id=identity.source_id,generation_id=identity.generation_id,end_ms=end,
+                                       window_seconds=window_seconds,event_page=1)
+                            except (PermissionError,ValueError,OSError,RuntimeError,TypeError,sqlite3.DatabaseError):
+                                # Per-source failure stays explicit and never becomes an observed zero.
+                                pass
+                            else:
+                                source.update(status="READY",observed=summary["observed"],lost=summary["lost"],
+                                              event_total=summary["event_total"],events=summary["events"][:4])
+                            group["sources"].append(source)
+                        groups.append(group)
+                if not site.active():
+                    raise PermissionError("live site lease ended")
+                with live_targets_lock:
+                    if snapshot!=live_targets:
+                        raise HTTPException(409,"unattended plan changed",headers=_NO_STORE)
+                return {**binding,"coverage":"COMMITTED_LOCAL_SOURCE_FACTS_ONLY","start_ms":end-window_seconds*1000,
+                        "end_ms":end,"group_page":group_page,"group_total":len(grouped),
+                        "more_groups":offset+4<len(grouped),"groups":groups}
+            except PermissionError:
+                raise HTTPException(403,"live group source unavailable",headers=_NO_STORE) from None
+            except (OSError,RuntimeError,ValueError,TypeError,sqlite3.DatabaseError):
+                raise HTTPException(503,"bounded live groups unavailable",headers=_NO_STORE) from None
+
         install_persistent_unattended_routes(
             app, binding, lease_active=site.active, snapshot=unattended_snapshot, drain=probe_shutdown,
             tasks_snapshot=unattended_tasks_snapshot,

@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import {computed,onBeforeUnmount,onMounted,ref,watch} from 'vue'
+import {computed,nextTick,onBeforeUnmount,onMounted,ref,watch} from 'vue'
 import { ElButton, ElOption, ElSelect } from 'element-plus'
 import GroundPingChart from '../../components/ground-unattended/GroundPingChart.vue'
+import {readLiveLossGroups,liveLossGroupKey,type LiveLossGroups} from '../../api/v2UnattendedLiveGroups'
 import {getIntegerUnattendedLiveSummary,liveTargetKey} from '../../api/v2IntegerUnattended'
 import type {IntegerUnattendedScope,IntegerUnattendedLiveSummary,IntegerUnattendedLiveTarget} from '../../api/v2IntegerUnattended'
 
 const props=defineProps<{scope?:IntegerUnattendedScope;targets:IntegerUnattendedLiveTarget[];active:boolean}>()
 const selectedKey=ref(''),windowSeconds=ref(300),eventPage=ref(1),anchorEnd=ref<number>(),loading=ref(false)
 const summary=ref<IntegerUnattendedLiveSummary>(),error=ref('')
+const grouped=ref<LiveLossGroups>(),groupLoading=ref(false),groupError=ref(''),groupPage=ref(1),groupAnchor=ref<number>()
+let groupRequest:AbortController|undefined
 const target=computed(()=>props.targets.find(item=>liveTargetKey(item)===selectedKey.value))
 const scopeKey=computed(()=>props.scope?String(props.scope.siteId)+'/'+props.scope.launchId:'')
 const targetListKey=computed(()=>props.targets.map(item=>liveTargetKey(item)+'/'+item.role+'/'+item.address).join('|'))
@@ -32,16 +35,41 @@ async function refresh(){
     }
   }finally{if(current===request){request=undefined;loading.value=false}}
 }
+function clearGroups(){groupRequest?.abort();groupRequest=undefined;grouped.value=undefined;groupLoading.value=false;groupError.value='';groupPage.value=1;groupAnchor.value=undefined}
+async function refreshGroups(){
+  const scope=props.scope,targets=[...props.targets],key=targetListKey.value
+  if(!scope||!targets.length||!props.active||groupLoading.value)return
+  groupLoading.value=true;groupError.value=''
+  const current=groupRequest=new AbortController()
+  try{
+    const result=await readLiveLossGroups(scope,targets,windowSeconds.value,groupPage.value,groupAnchor.value,current.signal)
+    if(groupRequest!==current||current.signal.aborted||targetListKey.value!==key||scopeKey.value!==String(scope.siteId)+'/'+scope.launchId)return
+    grouped.value=result
+  }catch{
+    if(groupRequest===current&&!current.signal.aborted){grouped.value=undefined;groupError.value='其他管理地址的已提交观测暂不可读，不代表没有丢包。'}
+  }finally{if(groupRequest===current){groupRequest=undefined;groupLoading.value=false}}
+}
+function changeGroupPage(delta:number){
+  if(!grouped.value||groupLoading.value||delta<0&&groupPage.value<=1||delta>0&&!grouped.value.more_groups)return
+  groupAnchor.value=grouped.value.end_ms;groupPage.value+=delta;grouped.value=undefined;void refreshGroups()
+}
+function liveGroups(){clearGroups();void refreshGroups()}
+async function selectGroup(group:LiveLossGroups['groups'][number],kind:IntegerUnattendedLiveTarget['kind']){
+  const match=props.targets.find(item=>liveLossGroupKey(item)===liveLossGroupKey(group)&&item.kind===kind)
+  const end=grouped.value?.end_ms,key=scopeKey.value
+  if(match&&end!==undefined){selectedKey.value=liveTargetKey(match);await nextTick();if(scopeKey.value!==key||selectedKey.value!==liveTargetKey(match))return;clear();anchorEnd.value=end;void refresh()}
+}
 watch([selectedKey,windowSeconds],()=>{clear();void refresh()})
+watch(windowSeconds,()=>{clearGroups();void refreshGroups()})
 watch([scopeKey,targetListKey],()=>{
-  clear()
+  clear();clearGroups();void refreshGroups()
   const next=props.targets.some(item=>liveTargetKey(item)===selectedKey.value)?selectedKey.value:props.targets[0]?liveTargetKey(props.targets[0]):''
   if(next!==selectedKey.value)selectedKey.value=next
   else void refresh()
 },{immediate:true})
 watch(()=>props.active,value=>{
-  if(!value){request?.abort();request=undefined;loading.value=false}
-  else void refresh()
+  if(!value){request?.abort();request=undefined;loading.value=false;groupRequest?.abort();groupRequest=undefined;groupLoading.value=false}
+  else {void refresh();void refreshGroups()}
 })
 function page(delta:number){
   if(!summary.value||loading.value)return
@@ -52,8 +80,8 @@ function page(delta:number){
   void refresh()
 }
 function live(){anchorEnd.value=undefined;eventPage.value=1;summary.value=undefined;void refresh()}
-onMounted(()=>{timer=setInterval(()=>{if(props.active&&anchorEnd.value===undefined)void refresh()},5000)})
-onBeforeUnmount(()=>{request?.abort();if(timer)clearInterval(timer)})
+onMounted(()=>{timer=setInterval(()=>{if(props.active&&anchorEnd.value===undefined)void refresh();if(props.active&&groupAnchor.value===undefined)void refreshGroups()},5000)})
+onBeforeUnmount(()=>{request?.abort();groupRequest?.abort();if(timer)clearInterval(timer)})
 const stamp=(value:number|null)=>value===null?'未观察到恢复':new Date(value).toLocaleString()
 </script>
 
@@ -87,6 +115,31 @@ const stamp=(value:number|null)=>value===null?'未观察到恢复':new Date(valu
         </div>
       </details>
     </template>
+    <section aria-label="按IP分组的实时丢包事件" class="address-groups">
+      <header class="live-toolbar"><strong>按 IP 分组丢包事件</strong><el-button :disabled="groupLoading" @click="liveGroups">返回最新分组</el-button></header>
+      <p class="boundary">每页最多4个管理地址；同一地址快速 Ping 与 Heartbeat 分别显示，当前窗口最近4组实际未回复事件。点击业务查看完整事件页及真实趋势图。没有观测或读取失败不表示无丢包。</p>
+      <p v-if="groupError" role="alert">{{groupError}}</p>
+      <p v-if="groupLoading" role="status">正在核对多个地址已提交观测。</p>
+      <template v-if="grouped">
+        <details v-for="group in grouped.groups" :key="liveLossGroupKey(group)" open class="loss-events" data-testid="ground-live-address-group">
+          <summary>{{group.address}} · {{group.role==='PRIMARY'?'主管理地址':'备用管理地址'}}</summary>
+          <div v-for="source in group.sources" :key="source.kind" class="group-source">
+            <strong>{{source.kind==='QUICK_PING'?'快速 Ping':'Heartbeat'}}</strong>
+            <el-button link @click="selectGroup(group,source.kind)">查看此业务完整趋势与事件</el-button>
+            <p v-if="source.status==='UNAVAILABLE'">本来源暂不可读，未显示观测值。</p>
+            <template v-else>
+              <p>已观测 {{source.observed}} · 未收到回复 {{source.lost}} · {{source.observed?'丢包率 '+((source.lost! / source.observed)*100).toFixed(1)+'%':'未观察'}}</p>
+              <p v-if="source.observed && !source.event_total">当前已观察样本中没有未回复事件。</p>
+              <p v-if="source.event_total">已观测事件 {{source.event_total}} 组（以下仅最近 {{source.events.length}} 组）</p>
+              <table v-if="source.events.length"><thead><tr><th>开始</th><th>最后未回复</th><th>恢复</th><th>未回复数</th></tr></thead><tbody>
+                <tr v-for="(event,index) in source.events" :key="event.first_ms+'/'+index"><td>{{stamp(event.first_ms)}}</td><td>{{stamp(event.last_loss_ms)}}</td><td>{{stamp(event.recovered_ms)}}</td><td>{{event.lost}}</td></tr>
+              </tbody></table>
+            </template>
+          </div>
+        </details>
+        <div class="live-toolbar"><el-button :disabled="groupLoading||groupPage<=1" @click="changeGroupPage(-1)">上一批IP</el-button><span>第 {{groupPage}} 页 · {{grouped.group_total}} 个地址</span><el-button :disabled="groupLoading||!grouped.more_groups" @click="changeGroupPage(1)">下一批IP</el-button><span v-if="groupAnchor!==undefined">固定时间窗口</span></div>
+      </template>
+    </section>
   </section>
 </template>
 <style scoped>
@@ -95,6 +148,6 @@ const stamp=(value:number|null)=>value===null?'未观察到恢复':new Date(valu
 .live-toolbar :deep(.el-select){min-width:160px;width:230px}
 .boundary{color:var(--nc-text-secondary);font-size:12px;margin:0}
 .live-summary p{margin:0}
-.loss-events table{width:100%;border-collapse:collapse}
+.address-groups{display:grid;gap:6px}.group-source{padding:6px 0}.loss-events table{width:100%;border-collapse:collapse}
 .loss-events th,.loss-events td{text-align:left;padding:6px;border-bottom:1px solid var(--nc-border)}
 </style>

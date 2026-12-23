@@ -651,6 +651,23 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
         other=client.get(live_endpoint,params=scope|{"device_id":"33","address_id":"23","kind":"QUICK_PING","window_seconds":60},headers=headers)
         assert other.status_code==200 and other.json()["event_total"]==2
         assert all(event["recovered_ms"] is None for event in other.json()["events"])
+        group_endpoint=url+"unattended/live-loss-groups"
+        selection=scope|{"window_seconds":60}
+        assert client.get(group_endpoint,params=selection).status_code==401
+        result=client.get(group_endpoint,params=selection,headers=headers)
+        assert result.status_code==200,result.text
+        groups=result.json()
+        assert groups["group_total"]==(3 if multi_hb else 2) and not groups["more_groups"]
+        assert groups["end_ms"]==summary["end_ms"]
+        source_groups={str(group["address_id"]):group for group in groups["groups"]}
+        assert source_groups["22"]["address"]=="127.0.0.1" and source_groups["22"]["role"]=="BACKUP"
+        sources={source["kind"]:source for source in source_groups["22"]["sources"]}
+        assert sources["QUICK_PING"]["observed"]==6 and sources["QUICK_PING"]["lost"]==2
+        assert sources["HEARTBEAT"]["status"]=="READY" and sources["HEARTBEAT"]["observed"]==0
+        assert source_groups["23"]["sources"][0 if not multi_hb else 1]["status"]=="READY"
+        assert client.get(group_endpoint,params=selection|{"anchor_end_ms":summary["end_ms"]-605000},headers=headers).status_code==400
+        assert client.get(group_endpoint,params=selection|{"device_id":"99"},headers=headers).status_code==400
+
         second=client.get(live_endpoint,params=params|{"anchor_end_ms":summary["end_ms"],"event_page":2},headers=headers)
         assert second.status_code==200 and second.json()["events"]==[]
         assert client.get(live_endpoint,params=params|{"anchor_end_ms":summary["end_ms"]-605000},headers=headers).status_code==400
