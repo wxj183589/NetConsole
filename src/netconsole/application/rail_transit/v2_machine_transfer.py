@@ -2301,6 +2301,12 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
         expected = _host_heartbeat_row(host,fact,payload,session=session,target=target,address_id=address_id,
                                        source_id=source_id,generation_id=generation_id,receipt_sha=item.raw_receipt_sha256)
         read_native_heartbeat_fact(host,expected[:2],expected)
+    if fact["operation"] == "SWITCH_LLDP":
+        _ensure_completed_lldp_current(
+            site, target=target, address_id=address_id, source_id=source_id,
+            generation_id=generation_id, stamp=fact["observed_at_ns"],
+            receipt_sha=item.raw_receipt_sha256, items=fact["items"],
+        )
     if table is not None:
         if fact["operation"] == "SWITCH_PORT_INVENTORY":
             from netconsole.repositories.v2_persistent_switch_ports import _ports_json
@@ -2315,6 +2321,58 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
             ).fetchone()
         if found != (session,site.site_id,target,address_id,source_id,generation_id,fact["observed_at_ns"],fact["raw_sha256"],expected):
             raise ValueError("machine transfer completed immutable Facts differ; no replay")
+
+
+def _ensure_completed_lldp_current(
+    site, *, target, address_id, source_id, generation_id, stamp, receipt_sha, items,
+):
+    """Restore the imported LLDP Current projection when its active source is still enrolled.
+
+    Completed package reconciliation used to verify Raw/Tasks/History only.  A
+    missing Current row therefore made a later duplicate import report success
+    without restoring the product read path.  Preserve a newer Current row, but
+    replay this package when the selected source generation is still the active
+    Static binding and its row is absent or older.
+    """
+    with closing(site._open("static")) as db:
+        identity = db.execute(
+            "SELECT d.kind,d.retired FROM devices d JOIN management_addresses a USING(device_id) "
+            "WHERE d.device_id=? AND a.address_id=? AND EXISTS "
+            "(SELECT 1 FROM source_device_bindings b WHERE b.device_id=d.device_id "
+            "AND b.source_id=? AND b.generation_id=?)",
+            (target, address_id, source_id, generation_id),
+        ).fetchone()
+        current_generation = db.execute(
+            "SELECT max(generation_id) FROM source_generations WHERE source_id=?", (source_id,),
+        ).fetchone()
+    if identity is None or identity[0] != "switch" or identity[1] or current_generation != (generation_id,):
+        return
+
+    from netconsole.repositories.v2_persistent_switch_lldp import _READ
+
+    expected = (
+        target, address_id, source_id, generation_id, stamp, receipt_sha,
+        json.dumps(items, ensure_ascii=True, sort_keys=True, separators=(",", ":")),
+    )
+    with closing(site._open("dynamic")) as db:
+        _qualify_lldp(db, site.site_id)
+        prior = db.execute(_READ, (target, address_id)).fetchone()
+    if prior is not None and prior[2] == stamp and prior[:4] == expected[:4] and prior != expected:
+        raise ValueError("machine transfer completed LLDP Current differs; no replay")
+    if prior is not None and (
+        prior[2] >= stamp or (prior[0] == source_id and prior[1] > generation_id)
+    ):
+        if not _HEX64.fullmatch(prior[5] or ""):
+            raise ValueError("machine transfer completed LLDP Current evidence is invalid")
+        return
+    _publish_return_lldp(
+        site, target=target, address_id=address_id, source_id=source_id,
+        generation_id=generation_id, stamp=stamp, receipt_sha=receipt_sha, items=items,
+    )
+    with closing(site._open("dynamic")) as db:
+        _qualify_lldp(db, site.site_id)
+        if db.execute(_READ, (target, address_id)).fetchone() != expected:
+            raise ValueError("machine transfer completed LLDP Current readback differs; no replay")
 
 
 def _resume_unfinished_quick_ping_return(site, host, package_id, fact, payload, record, *, source_id, generation_id):
