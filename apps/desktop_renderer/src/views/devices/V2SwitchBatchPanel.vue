@@ -2,8 +2,9 @@
 import { computed, ref } from 'vue'
 
 import { getIntegerCatalogDevice } from '../../api/v2IntegerCatalog'
-import { startSwitchBatch, type V2SwitchBatchOperation, type V2SwitchBatchResult, type V2SwitchBatchTarget } from '../../api/v2SwitchBatch'
+import { startSwitchBatch, type V2SwitchBatchItemResult, type V2SwitchBatchOperation, type V2SwitchBatchResult, type V2SwitchBatchTarget } from '../../api/v2SwitchBatch'
 import { getRuntimeConfig } from '../../platform/runtime'
+import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
 
 type SwitchRow = { device_id: string; name: string; kind: string; state: string }
 
@@ -18,6 +19,7 @@ const operation = ref<V2SwitchBatchOperation>('switch-port-inventory')
 const state = ref<'idle' | 'loading' | 'completed' | 'partial' | 'failed' | 'unconfirmed'>('idle')
 const message = ref('')
 const result = ref<V2SwitchBatchResult>()
+const historyTarget = ref<V2SwitchBatchItemResult>()
 
 const switchRows = computed(() => props.rows.filter(row => row.kind === 'switch' && row.state !== '已退役'))
 const canStart = computed(() => getRuntimeConfig().v2SwitchBatch === true && selectedIds.value.length > 0 && state.value !== 'loading')
@@ -32,6 +34,7 @@ async function start(): Promise<void> {
   state.value = 'loading'
   message.value = ''
   result.value = undefined
+  historyTarget.value = undefined
   try {
     // Only catalog detail resolution happens here. Collection itself is one
     // batch bridge call; Renderer never invokes one collection per row.
@@ -63,6 +66,10 @@ async function start(): Promise<void> {
     message.value = cause instanceof Error ? cause.message : '交换机批量采集失败'
   }
 }
+
+function openHistory(item: V2SwitchBatchItemResult): void {
+  if (item.status === 'observed' || item.status === 'raw_only') historyTarget.value = item
+}
 </script>
 
 <template>
@@ -93,9 +100,17 @@ async function start(): Promise<void> {
     <p v-if="message" role="status">{{ message }}</p>
     <ul v-if="result?.items.length" aria-label="交换机批量采集结果">
       <li v-for="item in result.items" :key="`${item.device_id}:${item.address_id}`">
-        {{ item.address }}：{{ item.status === 'observed' ? '已发布' : item.status === 'raw_only' ? '已保存原始数据' : item.status === 'unconfirmed' ? '未确认' : '失败' }}
+        <span>{{ item.address }}：{{ item.status === 'observed' ? '已发布' : item.status === 'raw_only' ? '已保存原始数据' : item.status === 'unconfirmed' ? '未确认' : '失败' }} · Task {{ item.task_id ?? '—' }} · Session {{ item.session_id ?? '—' }}</span>
+        <button v-if="item.status === 'observed' || item.status === 'raw_only'" type="button" data-testid="native-switch-batch-history" @click="openHistory(item)">读取该目标 History / Raw</button>
       </li>
     </ul>
+    <section v-if="historyTarget" data-testid="native-switch-batch-history-panel">
+      <V2CollectionHistoryPanel
+        :key="`${operation}-${historyTarget.device_id}-${historyTarget.address_id}`"
+        :site-id="props.siteId" :launch-id="props.launchId"
+        :operation="operation === 'switch-lldp' ? 'SWITCH_LLDP' : 'SWITCH_PORT_INVENTORY'"
+        :device-id="historyTarget.device_id" :address-id="historyTarget.address_id" :address-role="historyTarget.role" />
+    </section>
   </section>
 </template>
 

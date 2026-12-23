@@ -22,7 +22,11 @@ describe('switch batch Electron admission waves', () => {
       if (entered.length === 2) release()
       await gate
       active -= 1
-      return { status: target.device_id === '11' ? 'observed' as const : 'raw_only' as const }
+      return {
+        status: target.device_id === '11' ? 'observed' as const : 'raw_only' as const,
+        task_id: target.device_id === '11' ? '101' : '102',
+        session_id: target.device_id === '11' ? '201' : '202',
+      }
     })
 
     const result = await runSwitchBatchInWaves(targets.slice(0, 2), runTarget)
@@ -31,8 +35,8 @@ describe('switch batch Electron admission waves', () => {
     expect(entered).toEqual(['11', '12'])
     expect(runTarget).toHaveBeenCalledTimes(2)
     expect(result).toMatchObject({ status: 'completed', items: [
-      { device_id: '11', status: 'observed' },
-      { device_id: '12', status: 'raw_only' },
+      { device_id: '11', status: 'observed', task_id: '101', session_id: '201' },
+      { device_id: '12', status: 'raw_only', task_id: '102', session_id: '202' },
     ] })
   })
 

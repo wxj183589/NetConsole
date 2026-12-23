@@ -24,7 +24,9 @@ it('submits all switch targets through one Electron batch bridge call', async ()
   mocks.adapter = { startV2SwitchBatch: mocks.start }
   mocks.start.mockResolvedValue({
     status: 'partial',
-    items: request.targets.map(target => ({ ...target, status: 'observed' as const })),
+    items: request.targets.map((target, index) => ({
+      ...target, status: 'observed' as const, task_id: String(index + 101), session_id: String(index + 201),
+    })),
   })
 
   const result = await startSwitchBatch(request)
@@ -32,6 +34,16 @@ it('submits all switch targets through one Electron batch bridge call', async ()
   expect(mocks.start).toHaveBeenCalledExactlyOnceWith(request)
   expect(result.status).toBe('partial')
   expect(result.items).toHaveLength(2)
+  expect(result.items.map(item => [item.task_id, item.session_id])).toEqual([['101', '201'], ['102', '202']])
+})
+
+it('rejects malformed task or session identities from the Electron bridge', async () => {
+  mocks.start.mockResolvedValue({
+    status: 'completed',
+    items: [{ ...request.targets[0], status: 'observed' as const, task_id: {}, session_id: '201' }],
+  })
+
+  await expect(startSwitchBatch(request)).rejects.toThrow('交换机批量采集返回无效结果')
 })
 
 it('does not invent a batch when the Electron bridge is absent', async () => {

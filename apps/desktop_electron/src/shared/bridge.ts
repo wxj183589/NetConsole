@@ -68,6 +68,8 @@ export interface V2SwitchBatchRequest {
 }
 export interface V2SwitchBatchItemResult extends V2SwitchBatchTarget {
   readonly status: V2NativeCollectionResult['status']
+  readonly task_id?: V2NativeCollectionResult['task_id']
+  readonly session_id?: V2NativeCollectionResult['session_id']
 }
 export type V2SwitchBatchResult = {
   readonly status: 'completed' | 'partial' | 'failed' | 'unconfirmed'
