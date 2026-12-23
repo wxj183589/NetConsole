@@ -188,11 +188,17 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
     const wrapper = await openPage('heartbeat')
     try {
       await vi.waitFor(() => expect(wrapper.find('[data-testid="v2-unattended-history-feedback"]').exists()).toBe(true))
-      expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('Heartbeat Task 8 · 已完成 · 事实已观测 · Facts 1')
-      expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('Syslog Task 12 · 仅原始数据 · 仅保留原始数据 · Facts 0')
-      expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('AC/FIT-AP 资源 Task 14 · 已完成 · 事实已观测 · Facts 1')
-      expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('交换机 LLDP Task 16 · 已完成 · 事实已观测 · Facts 1')
-      expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('交换机端口 Task 18 · 已完成 · 事实已观测 · Facts 2')
+      expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('Heartbeat · 已完成 · 事实已观测 · 事实 1')
+      expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('Syslog · 仅原始数据 · 仅保留原始数据 · 事实 0')
+      expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('AC/FIT-AP 资源 · 已完成 · 事实已观测 · 事实 1')
+      expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('交换机 LLDP · 已完成 · 事实已观测 · 事实 1')
+      expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('交换机端口 · 已完成 · 事实已观测 · 事实 2')
+      const owners = wrapper.get('[data-testid="v2-unattended-owner-status"]')
+      expect(owners.get('[data-owner="syslog"]').text()).toContain('Syslog · 运行中')
+      expect(owners.get('[data-owner="switch_lldp"]').text()).toContain('交换机 LLDP · 待启动')
+      expect(wrapper.text()).toContain('尚不支持全部业务一次启动')
+      expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).not.toContain('Task ')
+
     } finally { wrapper.unmount() }
   })
 
@@ -280,6 +286,9 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       runtime.failTasks = true
       await stop.trigger('click')
       await vi.waitFor(() => expect(wrapper.text()).toContain('V2 无人值守：停止失败'))
+      expect(wrapper.get('[data-owner="syslog"]').text()).toContain('持久化收尾失败')
+      expect(wrapper.get('[data-owner="heartbeat"]').text()).toContain('已经排空')
+
       expect(wrapper.text()).toContain('统一任务证据暂不可读取')
       expect(wrapper.text()).toContain('不可重新启动此运行')
       expect(wrapper.text()).not.toContain('V2 无人值守：已停止')

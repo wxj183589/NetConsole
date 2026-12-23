@@ -8,7 +8,7 @@ import { provideGroundContext } from './useGroundUnattended'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { getIntegerUnattendedStatus, getIntegerUnattendedTasks, stopIntegerUnattended } from '../../api/v2IntegerUnattended'
-import type { IntegerUnattendedStatus, IntegerUnattendedTasks } from '../../api/v2IntegerUnattended'
+import type { IntegerUnattendedStatus, IntegerUnattendedTasks, UnattendedOwner } from '../../api/v2IntegerUnattended'
 
 const props = defineProps<{ initialTab?: string }>()
 const QuickPing = defineAsyncComponent(() => import('./QuickPingPage.vue'))
@@ -141,7 +141,8 @@ const unattendedStateLabel = computed(() => {
   const status = unattendedStatus.value
   if (status?.state === 'OPEN') {
     const states = Object.values(status.owners).filter(owner => owner.configured).map(owner => owner.state)
-    return states.includes('RUNNING') ? '运行中' : states.includes('PARTIAL') ? '部分运行' : '任务准入开放'
+    return states.includes('PARTIAL') ? '部分运行' : states.includes('RUNNING') ? '运行中'
+      : states.includes('QUEUED') ? '等待采集资源' : states.includes('BUSY') || states.includes('OWNED') ? '任务处理中' : '任务准入开放'
   }
   return ({ EMPTY: '未配置', DRAIN_PENDING: '停止中', DRAINED: '已停止', DRAIN_FAILED: '停止失败' } as Record<string, string>)[status?.state || ''] || '未读取'
 })
@@ -153,7 +154,21 @@ const unattendedTaskStateLabel = (value: string): string => ({
 const unattendedTaskOutcomeLabel = (value: string | null): string => ({
   OBSERVED: '事实已观测', RAW_ONLY: '仅保留原始数据', FAILED: '失败', CANCELLED: '已取消', DRAIN_UNCONFIRMED: '停止未确认',
 }[value || ''] || '未结束')
-const unattendedOwnerLabel = (value: 'heartbeat' | 'syslog' | 'mr_mesh_link' | 'ac_mesh_link' | 'fit_ap_optical' | 'ac_fit_ap_resources' | 'switch_lldp' | 'switch_port_inventory'): string => ({ heartbeat: 'Heartbeat', syslog: 'Syslog', mr_mesh_link: 'MR Mesh-Link', ac_mesh_link: 'AC Mesh-Link', fit_ap_optical: 'FIT-AP 光衰', ac_fit_ap_resources: 'AC/FIT-AP 资源', switch_lldp: '交换机 LLDP', switch_port_inventory: '交换机端口' } as const)[value]
+const unattendedOwnerLabel = (value: UnattendedOwner): string => ({ quick_ping: '快速 Ping', heartbeat: 'Heartbeat', syslog: 'Syslog', mr_mesh_link: 'MR Mesh-Link', ac_mesh_link: 'AC Mesh-Link', fit_ap_optical: 'FIT-AP 光衰', ac_fit_ap_resources: 'AC/FIT-AP 资源', switch_lldp: '交换机 LLDP', switch_port_inventory: '交换机端口' } as const)[value]
+const ownerStateLabel = (state: string) => ({
+  NOT_CONFIGURED: '未配置', NOT_STARTED: '未启动', ATTEMPTED: '已尝试', OWNED: '任务持有中',
+  QUEUED: '等待采集资源', BUSY: '处理中', UNKNOWN: '状态未确认', READY: '待启动',
+  RUNNING: '运行中', PARTIAL: '部分运行', STOPPED: '已停止', UNAVAILABLE: '不可用',
+  COMPLETED: '已完成', FAILED: '失败', DRAIN_UNCONFIRMED: '排空未确认',
+} as Record<string, string>)[state] || '状态未确认'
+const ownerDrainLabel = (drain: string) => ({
+  NOT_CONFIGURED: '未配置', NOT_PROBED: '未检查排空', DRAINED: '已经排空',
+  UNCONFIRMED: '排空未确认', FINALIZATION_FAILED: '持久化收尾失败',
+} as Record<string, string>)[drain] || '排空未确认'
+const ownerRows = computed(() => unattendedStatus.value
+  ? (Object.entries(unattendedStatus.value.owners) as Array<[UnattendedOwner, IntegerUnattendedStatus['owners'][UnattendedOwner]]>)
+    .map(([key, owner]) => ({ key, label: unattendedOwnerLabel(key), state: ownerStateLabel(owner.state), drain: ownerDrainLabel(owner.drain) }))
+  : [])
 const unattendedHistoryTasks = computed(() => (unattendedTasks.value?.other_runs || []).flatMap(run => run.tasks.map(task => ({
   owner: unattendedOwnerLabel(run.owner),
   taskId: String(task.task_id),
@@ -204,18 +219,26 @@ async function changeTab(tab: string | number) {
   <section v-if="supportedTab" class="v2-unattended-shell" data-testid="v2-unattended-control">
     <div class="v2-unattended-control" role="status">
       <strong>V2 无人值守：{{ unattendedStateLabel }}</strong>
-      <span v-if="unattendedStatus">已配置 {{ unattendedOwnerCount }} 个采集所有者 · 所有者状态已核验</span>
-      <span v-if="unattendedTasks">当前运行任务证据已核验</span>
-      <span v-if="unattendedTasks?.quick_ping_task.task">Quick Ping Task {{ unattendedTasks.quick_ping_task.task.task_id }} · {{ unattendedTasks.quick_ping_task.task.persisted_state }}</span>
+      <span v-if="unattendedStatus">已配置 {{ unattendedOwnerCount }} 项采集业务 · 状态已读取</span>
+      <span v-if="unattendedTasks">当前任务状态已读取</span>
+      <span v-if="unattendedTasks?.quick_ping_task.task">快速 Ping · {{ unattendedTaskStateLabel(unattendedTasks.quick_ping_task.task.persisted_state) }}</span>
       <button type="button" :disabled="unattendedBusy !== ''" @click="refreshUnattended">刷新统一状态</button>
       <button type="button" :disabled="!unattendedCanStop" data-testid="v2-unattended-stop" @click="stopUnattended">{{ unattendedStatus?.state === 'DRAIN_PENDING' ? '继续确认排空' : '停止并等待所有者排空' }}</button>
       <span v-if="unattendedStatus?.state === 'DRAIN_PENDING'">已提交停止，仍有所有者排空未确认；请继续确认。</span>
       <span v-if="unattendedStatus?.state === 'DRAIN_FAILED'">排空或持久化终态未确认成功；不可重新启动此运行。</span>
       <button type="button" data-testid="v2-unattended-open-replay" @click="openHistoryReplay">打开 History / Raw 回放</button>
     </div>
+    <div v-if="ownerRows.length" class="v2-unattended-owners" data-testid="v2-unattended-owner-status" aria-label="当前各业务真实采集状态">
+      <span v-for="owner in ownerRows" :key="owner.key" :data-owner="owner.key">
+        {{ owner.label }} · {{ owner.state }}<template v-if="unattendedStatus?.terminal_for_launch"> · {{ owner.drain }}</template>
+      </span>
+    </div>
+    <p v-if="unattendedStatus?.state === 'OPEN' && !unattendedStatus.aggregate_start_available" class="v2-unattended-boundary">
+      当前请在各业务页分别启动，尚不支持全部业务一次启动。采集资源占用、等待及失败按实际状态显示。
+    </p>
     <div v-if="unattendedHistoryTasks.length" class="v2-unattended-history" data-testid="v2-unattended-history-feedback" aria-label="已持久化无人值守任务">
       <span v-for="task in unattendedHistoryTasks" :key="`${task.owner}-${task.taskId}-${task.sessionId}`">
-        {{ task.owner }} Task {{ task.taskId }} · {{ task.state }} · {{ task.outcome }} · Facts {{ task.factCount ?? '—' }}
+        {{ task.owner }} · {{ task.state }} · {{ task.outcome }} · 事实 {{ task.factCount ?? '—' }}
       </span>
     </div>
     <p v-if="unattendedError" role="alert">{{ unattendedError }}</p>
@@ -248,6 +271,7 @@ async function changeTab(tab: string | number) {
 .v2-unattended-control span { color: var(--nc-text-secondary); font-size: 12px; }
 .v2-unattended-control button { padding: 4px 8px; border: 1px solid var(--nc-border); border-radius: 4px; background: transparent; cursor: pointer; }
 .v2-unattended-control button:disabled { cursor: not-allowed; opacity: .55; }
-.v2-unattended-history { display: flex; flex-wrap: wrap; gap: 6px 12px; padding: 0 10px; color: var(--nc-text-secondary); font-size: 12px; }
+.v2-unattended-history, .v2-unattended-owners { display: flex; flex-wrap: wrap; gap: 6px 12px; padding: 0 10px; color: var(--nc-text-secondary); font-size: 12px; }
 .v2-unattended-shell > p { margin: 0; color: var(--el-color-danger); }
+.v2-unattended-shell > p.v2-unattended-boundary { color: var(--nc-text-secondary); font-size: 12px; }
 </style>
