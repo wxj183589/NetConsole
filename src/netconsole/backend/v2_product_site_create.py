@@ -72,6 +72,32 @@ def _read_optional(owner,path):
 
 
 def create_empty_product_site(runtime,name):
+    return _create_product_site(runtime,name)
+
+
+def import_new_product_site(runtime, *, raw, site_id):
+    site_id=require_id(site_id)
+    snapshot=preflight_static_snapshot(raw,expected_site_id=site_id)
+    profiles=snapshot.records.get("site_profile")
+    if not profiles:
+        raise ValueError("new site import requires complete Static profile")
+    original_digest=sha256(raw).hexdigest()
+    # Existing formal construction always initializes Syslog listener
+    # settings. For a legal schema-3 package, bind the installed digest to
+    # the explicitly materialized default config, not to absent source rows.
+    if "syslog_settings" not in snapshot.records:
+        body=json.loads(raw)
+        if body["schema"]!=3:
+            raise ValueError("new site import requires complete supported Static profile")
+        body["schema"]=4
+        body["records"]["syslog_settings"]=[{"site_id":encode_id(site_id),"bind_address":"0.0.0.0",
+            "port":514,"tcp_enabled":True,"udp_enabled":True}]
+        raw=_canonical(body)
+        preflight_static_snapshot(raw,expected_site_id=site_id)
+    return _create_product_site(runtime,profiles[0]["display_name"],incoming=(site_id,raw,original_digest))
+
+
+def _create_product_site(runtime,name,*,incoming=None):
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     if (type(runtime) is not ProductRuntimeAdmission or type(name) is not str or
         name!=name.strip() or not 1<=len(name)<=255 or any(ord(c)<32 or ord(c)==127 for c in name)):
@@ -111,10 +137,11 @@ def create_empty_product_site(runtime,name):
                 key=require_id(int(match[1])); reserved.add(key)
                 evidence=_read_optional(authority,entry)
                 value=None if evidence is None else json.loads(evidence[1])
-                if (type(value) is not dict or set(value)!={"kind","schema","root_volume_id","root_file_id","site_id","display_name","static_snapshot_sha256","primary_ready_marker_sha256","state"}
+                if (type(value) is not dict or set(value) not in ({"kind","schema","root_volume_id","root_file_id","site_id","display_name","static_snapshot_sha256","primary_ready_marker_sha256","state"},{"kind","schema","root_volume_id","root_file_id","site_id","display_name","static_snapshot_sha256","primary_ready_marker_sha256","state","source_snapshot_sha256"})
                     or value["kind"]!="netconsole-v2-site-create-pending" or type(value["schema"]) is not int or value["schema"]!=1
                     or type(value["display_name"]) is not str or not re.fullmatch(r"[0-9a-f]{64}",str(value["static_snapshot_sha256"]))
                     or not re.fullmatch(r"[0-9a-f]{64}",str(value["primary_ready_marker_sha256"]))
+                    or "source_snapshot_sha256" in value and not re.fullmatch(r"[0-9a-f]{64}",str(value["source_snapshot_sha256"]))
                     or value.get("state")!="COMMITTED" or key not in roster
                     or decode_id(value.get("site_id"))!=key or value.get("root_volume_id")!=primary.root_volume_id
                     or value.get("root_file_id")!=primary.root_file_id or _canonical(value)!=evidence[1]):
@@ -131,8 +158,15 @@ def create_empty_product_site(runtime,name):
                 or _canonical(value)!=prior_high[1]):
                 raise PermissionError("site allocation highwater identity differs")
             reserved.add(decode_id(value["last_site_id"]))
-        site_id=require_id(max(reserved)+1)
-        raw=_snapshot(site_id,name)
+        if incoming is None:
+            site_id=require_id(max(reserved)+1)
+            raw=_snapshot(site_id,name)
+        else:
+            site_id,raw,source_digest=incoming
+            if site_id in reserved or site_id <= max(reserved):
+                raise FileExistsError("incoming site identity conflicts with existing or reserved allocation; no overwrite")
+            preflight_static_snapshot(raw,expected_site_id=site_id)
+
         scope={"root_volume_id":primary.root_volume_id,"root_file_id":primary.root_file_id}
         forbidden={authority.file_id,primary.root_file_id,selection.location.file_id}
         # Persist monotonic allocation before DATA or CONTROL creation, then
@@ -142,7 +176,8 @@ def create_empty_product_site(runtime,name):
         pending=operator/f"site-create-pending-{site_id}.json"
         intent=_canonical({"kind":"netconsole-v2-site-create-pending","schema":1,**scope,
             "site_id":encode_id(site_id),"display_name":name,"static_snapshot_sha256":sha256(raw).hexdigest(),
-            "primary_ready_marker_sha256":primary.ready_marker_sha256,"state":"PENDING"})
+            "primary_ready_marker_sha256":primary.ready_marker_sha256,"state":"PENDING",
+            **({"source_snapshot_sha256":source_digest} if incoming is not None else {})})
         pending_id=_write_verified(authority,pending,intent,forbidden)
         if primary_dependent_ids(primary.root,primary.site_id)!=ids or runtime.static_receipt!=primary:
             raise PermissionError("primary namespace changed during site creation")

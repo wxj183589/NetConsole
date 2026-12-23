@@ -150,9 +150,10 @@ def _export_command(message, *, destination, site_id, launch_id, capture, output
 class _SelectedStaticActions:
     """Main-only selected path and one-use review state for the enrolled product."""
 
-    def __init__(self, *, operator, receipt, capture, verify_owner):
+    def __init__(self, *, operator, receipt, capture, verify_owner, runtime=None):
         self.operator, self.receipt = operator, receipt
         self.capture, self.verify_owner = capture, verify_owner
+        self.runtime = runtime
         self.preview = None
 
     def command(self, message, *, site_id, launch_id, output):
@@ -186,7 +187,7 @@ class _SelectedStaticActions:
             if command == "import-selected-static":
                 if saved is None or message["preview_id"] != saved[0] or saved[2] != self.receipt:
                     raise PermissionError("Static import confirmation is missing or stale")
-                apply_selected_static(saved[1], operator=self.operator, primary=self.receipt)
+                apply_selected_static(saved[1], operator=self.operator, primary=self.receipt, runtime=self.runtime)
                 result = "imported"
             else:
                 path = _path(message["path"])
@@ -1357,7 +1358,7 @@ def serve_from_parent(
                     return True
 
                 selected_static = _SelectedStaticActions(
-                    operator=operator, receipt=receipt, capture=capture, verify_owner=verify_selected_static_owner,
+                    operator=operator, receipt=receipt, capture=capture, verify_owner=verify_selected_static_owner, runtime=runtime_admission,
                 )
 
             capture_trackside_ap = getattr(app.state, "capture_trackside_ap_workbook", None)
@@ -1618,7 +1619,7 @@ def serve_from_parent(
                 {"import_site_id": str(import_approval.target_site_id), "import_preview": import_preview}
                 if import_approval is not None and import_preview is not None else {}
             ), **({"selected_static_export": True,
-                    **({"selected_static_import": True} if receipt.primary_site_id is None else {})}
+                    **({"selected_static_import": True} if receipt.primary_site_id is None and runtime_admission is not None else {})}
                    if selected_static is not None else {}),
                 **({"copy_reader_scope": copy_reader_scope} if copy_reader_scope is not None else {}),
                 **({"machine_runtime_heartbeat_return": True, "machine_runtime_quick_ping_return": True, "machine_runtime_syslog_return": True, "machine_runtime_mr_mesh_return": True, "machine_runtime_ac_mesh_return": True} if runtime_admission is not None and export_destination is not None else {}),

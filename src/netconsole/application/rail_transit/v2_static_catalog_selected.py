@@ -86,13 +86,18 @@ def preview_selected_static(path: Path, *, operator: Path, primary) -> SelectedS
         return selected
 
 
-def apply_selected_static(selected: SelectedStaticImport, *, operator: Path, primary):
+def apply_selected_static(selected: SelectedStaticImport, *, operator: Path, primary, runtime=None):
     """Reopen the same native file identity, reverify digest, create new site only."""
     if type(selected) is not SelectedStaticImport or primary.primary_site_id is not None:
         raise PermissionError("only an enrolled primary may add a distinct site")
     with _read_selected(selected.path, operator=operator, data_root=primary.root) as (confirmed, raw):
         if confirmed != selected or sha256(raw).hexdigest() != selected.preview.snapshot_sha256:
             raise ValueError("Static selected snapshot changed after review")
+        if runtime is not None:
+            from netconsole.backend.v2_product_site_create import import_new_product_site
+            if runtime.static_receipt != primary or runtime._selection.location.directory.parent != operator:
+                raise PermissionError("selected Static import runtime enrollment changed")
+            return import_new_product_site(runtime,raw=raw,site_id=selected.preview.site_id)
         plan = IntegerPersistentAddSitePin(
             IntegerPersistentBootstrapPin(primary.root_volume_id, primary.root_file_id,
                                           encode_id(primary.site_id), primary.static_snapshot_sha256),

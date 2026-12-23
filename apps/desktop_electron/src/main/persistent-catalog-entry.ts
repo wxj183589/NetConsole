@@ -262,6 +262,7 @@ async function presentPersistentCatalog(
     })
   }
   if ((owned.previewSelectedStatic && owned.importSelectedStatic) || (owned.importSiteId && owned.importPreview && owned.importStaticSnapshot)) {
+    const enrolledSelectionImport = Boolean(owned.previewSelectedStatic && owned.importSelectedStatic)
     fileMenu.push({
       label: '导入 V2 轻量包（Static）',
       click: () => {
@@ -283,14 +284,15 @@ async function presentPersistentCatalog(
                 + `AC/FIT-AP 关联 ${preview.fit_ap_ac} · 区间 ${preview.rail_segments} · AP 区间关联 ${preview.fit_ap_segments} · 车辆 ${preview.vehicles}\n`
                 + (preview.snapshot_schema >= 5 ? `已确认设备档案属性 ${preview.device_metadata} 条\n` : '未包含设备档案扩展属性\n')
                 + (preview.snapshot_schema === 6 ? `已退役组织 ${preview.organization_retirements} 条\n` : '')
-                + `Syslog 配置：${preview.has_syslog_settings ? '包含' : '不包含'}\nSHA-256：${preview.snapshot_sha256}\n`
-                + '使用包内核验的整数局点/资源身份；目标重复或冲突时拒绝，不覆盖现有局点。该切片不携带 Raw、Tasks 或 History，不会自动启用或切换到新局点。',
+                + `Syslog 配置：${preview.has_syslog_settings ? '包含' : enrolledSelectionImport ? '不包含，将初始化 V2 默认监听配置（不启动采集）' : '不包含'}\nSHA-256：${preview.snapshot_sha256}\n`
+                + (enrolledSelectionImport ? '使用包内核验的整数局点/资源身份，独立登记新局点；目标重复、高水位冲突或未结束意图时拒绝，不覆盖已有局点。重启后可切换，不导入 Raw、Tasks 或 History。'
+                  : '使用包内核验的整数局点/资源身份；目标重复或冲突时拒绝，不覆盖现有局点。该切片不携带 Raw、Tasks 或 History，不会自动启用或切换到新局点。'),
               buttons: ['取消', '导入'], defaultId: 0, cancelId: 0, noLink: true,
             })).response === 1,
           }).catch(() => 'failed' as const)
           if (!isCurrent() || result === 'cancelled' || result === 'unavailable') return
           const messages = {
-            imported: 'V2 轻量 Static 包已导入新局点，仍需单独登记后才能打开。',
+            imported: enrolledSelectionImport ? 'V2 轻量 Static 包已导入并独立登记。请正常退出并重启后，从局点菜单选择。' : 'V2 轻量 Static 包已导入新局点，仍需单独登记后才能打开。',
             exists: '目标局点已存在或有重复/冲突记录。没有覆盖，请先检查。',
             failed: '未能导入 V2 轻量 Static 包。',
             unconfirmed: '没有收到导入确认，请先检查目标局点，不要直接重试。',

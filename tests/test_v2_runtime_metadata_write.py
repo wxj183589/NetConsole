@@ -1090,23 +1090,96 @@ def test_enrolled_primary_product_new_sites_allocate_persisted_ids_and_cold_read
         assert second.json()["created_site_id"]==10
         duplicate=client.post(path,params=params,headers=headers,json={"display_name":"New line","confirmed":True})
         assert duplicate.status_code==400
+        from netconsole.application.rail_transit import v2_static_catalog_selected as selected_files
+        from netconsole.backend.v2_persistent_catalog_child import _SelectedStaticActions
+        from io import StringIO
+        source_root=admitted.root.parent/"source-static"
+        source_root.mkdir()
+        source=foundation.initialize_integer_site(source_root,20)
+        line=source.register_organization("Imported line","line")
+        source.register_site_profile("Imported line",line)
+        source.set_syslog_settings()
+        station=source.register_organization("Station A","station",line)
+        end=source.register_organization("Station B","station",line)
+        depot=source.register_organization("Depot","depot",line)
+        blank=source.register_organization("Unused","other",line)
+        source.register_vehicle("Train 1",home_org_id=depot)
+        source.register_rail_segment(station,end,"UP")
+        device=source.save_device("Switch",kind="switch",org_id=station,primary_address="192.0.2.21",backup_address="192.0.2.22")
+        source.register_port(device,"GE1/0/1")
+        ac=source.save_device("AC",kind="ac",org_id=station,primary_address="192.0.2.23")
+        fit=source.save_device("AP",kind="fit_ap",org_id=station)
+        source.enroll_fit_ap(fit,ac)
+        source.retire_unused_organization(blank,expected_name="Unused",expected_kind="other",expected_parent_id=line)
+        with closing(source._open("static",writable=True)) as db,db:
+            db.execute("INSERT INTO device_metadata VALUES(?,?,?,?,?,?)",(device,"Vendor","Model","Serial","USER_CONFIRMED",101))
+        incoming=writer._static_snapshot(foundation.PersistentIntegerSite(source_root,20))
+        assert json.loads(incoming)["schema"]==6
+        download=admitted.root.parent/"Downloads";download.mkdir()
+        incoming_path=download/"site-import.json";incoming_path.write_bytes(incoming)
+        @contextmanager
+        def file_parent(path):
+            assert path==incoming_path.parent
+            yield SimpleNamespace(canonical_root=path,volume_id=owner.static_receipt.root_volume_id,
+                file_id=path.stat().st_ino.to_bytes(16,"little").hex(),api=admitted.Native(),acl=admitted.Acl())
+        monkeypatch.setattr(selected_files,"pin_selected_windows_directory",file_parent)
+        actions=_SelectedStaticActions(operator=operator,receipt=owner.static_receipt,capture=lambda:incoming,
+            verify_owner=lambda:True,runtime=owner)
+        def action(command,**fields):
+            output=StringIO()
+            message={"command":command,"request_id":"b"*32,"site_id":8,"launch_id":owner.launch_id,**fields}
+            assert actions.command(message,site_id=8,launch_id=owner.launch_id,output=output)
+            return json.loads(output.getvalue())
+        preview=action("preview-selected-static",path=str(incoming_path))
+        assert preview["status"]=="preview" and preview["preview"]["snapshot_schema"]==6
+        assert preview["preview"]["device_metadata"]==1 and preview["preview"]["organization_retirements"]==1
+        assert action("import-selected-static",preview_id=preview["preview_id"])["status"]=="imported"
+        assert action("import-selected-static",preview_id=preview["preview_id"])["status"]=="failed"
+        assert action("preview-selected-static",path=str(incoming_path))["status"]=="exists"
+        assert incoming_path.read_bytes()==incoming
+        assert writer._static_snapshot(foundation.PersistentIntegerSite(admitted.root,20))==incoming
+        # Legal pre-Syslog schema3 becomes exact schema4 on first native
+        # enrollment, with source digest kept independently and no old data.
+        legacy=foundation.initialize_integer_site(source_root,21)
+        line21=legacy.register_organization("Previously exported line","line")
+        legacy.register_site_profile("Previously exported line",line21)
+        old_snapshot=legacy.export_static_snapshot(include_site_profile=True)
+        assert json.loads(old_snapshot)["schema"]==3
+        old_path=download/"old-v2.json";old_path.write_bytes(old_snapshot)
+        preview=action("preview-selected-static",path=str(old_path))
+        assert preview["status"]=="preview" and preview["preview"]["snapshot_schema"]==3
+        assert action("import-selected-static",preview_id=preview["preview_id"])["status"]=="imported"
+        actual=writer._static_snapshot(foundation.PersistentIntegerSite(admitted.root,21))
+        assert json.loads(actual)["schema"]==4
+        record=json.loads((operator/"site-create-pending-21.json").read_bytes())
+        assert record["source_snapshot_sha256"]==sha256(old_snapshot).hexdigest()
+        assert record["static_snapshot_sha256"]==sha256(actual).hexdigest()
+        stale=foundation.initialize_integer_site(source_root,11)
+        stale_line=stale.register_organization("Stale lower site","line")
+        stale.register_site_profile("Stale lower site",stale_line)
+        stale_path=download/"lower.json";stale_path.write_bytes(stale.export_static_snapshot(include_site_profile=True))
+        stale_preview=action("preview-selected-static",path=str(stale_path))
+        assert stale_preview["status"]=="preview"
+        assert action("import-selected-static",preview_id=stale_preview["preview_id"])["status"]=="exists"
+        assert not (admitted.root/"11").exists()
+        assert json.loads((operator/"site-create-highwater.json").read_bytes())["last_site_id"]==21
         original=bootstrap.IntegerPersistentAddSiteOperator.construct
         monkeypatch.setattr(bootstrap.IntegerPersistentAddSiteOperator,"construct",lambda *_: (_ for _ in ()).throw(OSError("injected interrupted publication")))
         assert client.post(path,params=params,headers=headers,json={"display_name":"Interrupted","confirmed":True}).status_code==409
         monkeypatch.setattr(bootstrap.IntegerPersistentAddSiteOperator,"construct",original)
         assert client.post(path,params=params,headers=headers,json={"display_name":"Cannot reuse ID","confirmed":True}).status_code==409
-        assert json.loads((operator/"site-create-pending-11.json").read_bytes())["state"]=="PENDING"
-        assert not (admitted.root/"11").exists()
+        assert json.loads((operator/"site-create-pending-22.json").read_bytes())["state"]=="PENDING"
+        assert not (admitted.root/"22").exists()
     assert all(p.read_bytes()==raw for p,raw in before.items())
-    assert json.loads((operator/"site-create-highwater.json").read_bytes())["last_site_id"]==11
-    assert set(controls.read_fixed_catalog_roster(operator,8))=={9,10}
+    assert json.loads((operator/"site-create-highwater.json").read_bytes())["last_site_id"]==22
+    assert set(controls.read_fixed_catalog_roster(operator,8))=={9,10,20,21}
     from netconsole.backend import v2_product_native_launch as native, v2_product_launch_rotation as rotation
     for module in (native,rotation):
         monkeypatch.setattr(module,"_protected_profile",profile)
         monkeypatch.setattr(module,"_write_marker_handle",lambda p,b:p.write_bytes(b))
     monkeypatch.setattr(rotation,"pin_persistent_windows_root",writer.pin_persistent_windows_root)
     monkeypatch.setattr(controls,"read_fixed_catalog_selection",lambda *_:admitted.selection)
-    for key,name in ((9,"New line"),(10,"Second new line")):
+    for key,name in ((9,"New line"),(10,"Second new line"),(20,"Imported line"),(21,"Previously exported line")):
         location=controls.read_fixed_catalog_roster(operator,8)[key]
         receipt=controls.read_approved_catalog_receipt(location,expected_site_id=key,expected_site_schema=3,additive=True)
         proof=primary_anchor.verify_primary_anchor_successor(admitted.selection,owner.static_receipt,receipt)
@@ -1117,7 +1190,7 @@ def test_enrolled_primary_product_new_sites_allocate_persisted_ids_and_cold_read
         with reopened.hold_site() as (site,_,__):
             with closing(site._open("static")) as db:
                 assert db.execute("SELECT display_name,line_org_id FROM site_profile").fetchone()==(name,1)
-                assert db.execute("SELECT count(*) FROM devices").fetchone()==(0,)
+                assert db.execute("SELECT count(*) FROM devices").fetchone()==((3,) if key==20 else (0,))
             for domain in ("dynamic","tasks","history"):
                 with closing(site._open(domain)): pass
         assert all((admitted.root/str(key)/layer).is_dir() for layer in ("raw","facts","archive","derived"))
