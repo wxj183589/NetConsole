@@ -29,14 +29,14 @@ async function refresh(){
   const scope=props.scope,item=target.value
   if(!scope||!item||!props.active||loading.value)return
   const current=request=new AbortController()
-  loading.value=true;error.value=''
+  loading.value=true
   try{
     const result=await getIntegerUnattendedLiveSummary(scope,item,windowSeconds.value,eventPage.value,anchorEnd.value,current.signal)
     if(current!==request||current.signal.aborted||scopeKey.value!==String(scope.siteId)+'/'+scope.launchId||!target.value||liveTargetKey(target.value)!==liveTargetKey(item))return
-    summary.value=result
+    summary.value=result;error.value=''
   }catch{
     if(current===request&&!current.signal.aborted){
-      summary.value=undefined
+      if(anchorEnd.value!==undefined)summary.value=undefined
       error.value='已提交趋势暂不可读取；如查询过大，请缩小范围。未读取不能视为丢包。'
     }
   }finally{if(current===request){request=undefined;loading.value=false}}
@@ -45,19 +45,22 @@ function clearGroups(){groupRequest?.abort();groupRequest=undefined;grouped.valu
 async function refreshGroups(){
   const scope=props.scope,targets=[...props.targets],key=targetListKey.value
   if(!scope||!targets.length||!props.active||groupLoading.value)return
-  groupLoading.value=true;groupError.value=''
+  groupLoading.value=true
   const current=groupRequest=new AbortController()
   try{
     const result=await readLiveLossGroups(scope,targets,windowSeconds.value,groupPage.value,groupAnchor.value,current.signal)
     if(groupRequest!==current||current.signal.aborted||targetListKey.value!==key||scopeKey.value!==String(scope.siteId)+'/'+scope.launchId)return
-    grouped.value=result
+    grouped.value=result;groupError.value=''
   }catch{
-    if(groupRequest===current&&!current.signal.aborted){grouped.value=undefined;groupError.value='其他管理地址的已提交观测暂不可读，不代表没有丢包。'}
+    if(groupRequest===current&&!current.signal.aborted){
+      if(groupAnchor.value!==undefined)grouped.value=undefined
+      groupError.value='其他管理地址的已提交观测暂不可读，不代表没有丢包。'
+    }
   }finally{if(groupRequest===current){groupRequest=undefined;groupLoading.value=false}}
 }
 function changeGroupPage(delta:number){
   if(!grouped.value||groupLoading.value||delta<0&&groupPage.value<=1||delta>0&&!grouped.value.more_groups)return
-  groupAnchor.value=grouped.value.end_ms;groupPage.value+=delta;grouped.value=undefined;void refreshGroups()
+  groupAnchor.value=grouped.value.end_ms;groupPage.value+=delta;grouped.value=undefined;groupError.value='';void refreshGroups()
 }
 function liveGroups(){clearGroups();void refreshGroups()}
 function selectGroup(group:LiveLossGroups['groups'][number],kind:IntegerUnattendedLiveTarget['kind']){
@@ -79,7 +82,7 @@ function page(delta:number){
   if(delta===1&&!summary.value.more_events||delta===-1&&eventPage.value<=1)return
   anchorEnd.value=summary.value.end_ms
   eventPage.value+=delta
-  summary.value=undefined
+  summary.value=undefined;error.value=''
   void refresh()
 }
 onMounted(()=>{timer=setInterval(()=>{if(props.active&&anchorEnd.value===undefined)void refresh();if(props.active&&groupAnchor.value===undefined)void refreshGroups()},5000)})
@@ -103,6 +106,7 @@ const stamp=(value:number|null)=>value===null?'未观察到恢复':new Date(valu
       <p role="alert">{{error}}</p>
       <el-button v-if="anchorEnd!==undefined" data-testid="ground-live-retry" @click="refresh">{{ t('common.retry', '重试') }}</el-button>
     </div>
+    <p v-if="error && summary" data-testid="ground-live-stale">{{ t('ground.live.previous_window', '以下为上一成功窗口，截止时间：') }} {{ stamp(summary.end_ms) }}</p>
     <template v-if="summary">
       <p data-testid="ground-live-count">已观测 {{summary.observed}} 条 · 未收到回复 {{summary.lost}} 条 · 丢包率 {{summary.observed?((summary.lost/summary.observed)*100).toFixed(1)+'%':'未观察'}}</p>
       <GroundPingChart :series="null" :summary="chart"/>
@@ -129,6 +133,7 @@ const stamp=(value:number|null)=>value===null?'未观察到恢复':new Date(valu
       </div>
       <p v-if="groupAnchor!==undefined">固定时间窗口 · 截至 {{stamp(groupAnchor)}} · 第 {{groupPage}} 页</p>
       <p v-if="groupLoading" role="status">正在核对多个地址已提交观测。</p>
+      <p v-if="groupError && grouped" data-testid="ground-live-group-stale">{{ t('ground.live.previous_window', '以下为上一成功窗口，截止时间：') }} {{ stamp(grouped.end_ms) }}</p>
       <template v-if="grouped">
         <details v-for="group in grouped.groups" :key="liveLossGroupKey(group)" open class="loss-events" data-testid="ground-live-address-group">
           <summary>{{group.address}} · {{group.role==='PRIMARY'?'主管理地址':'备用管理地址'}}</summary>
