@@ -48,6 +48,7 @@ from netconsole.backend.v2_product_switch_ports_approval import _hold_native_gra
 from netconsole.backend.v2_product_mr_mesh_approval import PendingMrMeshCredential, _hold_mr_grant
 from netconsole.backend.v2_product_ac_mesh_approval import PendingAcMeshCredential, _hold_ac_grant
 from netconsole.backend.v2_product_runtime_mesh import runtime_finite_private_command as _runtime_finite_command
+from netconsole.backend.v2_product_optical_batch import optical_batch_private_command
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore, local_ssh_private_command
 from netconsole.backend.v2_product_runtime_terminal import runtime_terminal_private_command
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
@@ -90,7 +91,12 @@ def _read_control(stream):
         return fields
 
     line = stream.readline(_MAX_LINE + 1)
-    if not line or len(line) > _MAX_LINE or not line.endswith("\n"):
+    # Only the new, explicitly bounded optical group command may exceed the
+    # legacy control-line cap; other commands retain the original limit.
+    limit = 256 * 1024 if line.startswith('{"command":"start-fit-ap-batch",') else _MAX_LINE
+    if len(line) > _MAX_LINE and limit > _MAX_LINE and not line.endswith("\n"):
+        line += stream.readline(limit + 1 - len(line))
+    if not line or len(line) > limit or not line.endswith("\n"):
         raise ValueError("invalid managed Catalog control line")
     return json.loads(line, object_pairs_hook=unique)
 
@@ -1390,6 +1396,8 @@ def serve_from_parent(
                                 launch_id=request["launch_id"], running=lambda: server.started and not server.should_exit,
                                 output=output,
                             ))
+                            or optical_batch_private_command(command,coordinator=runtime_finite_owners.get("FIT_AP_OPTICAL"),
+                                site_id=site_id, launch_id=request["launch_id"], running=lambda: server.started and not server.should_exit,output=output)
                             or _runtime_finite_command(
                                 command, coordinators=runtime_finite_owners, site_id=site_id,
                                 launch_id=request["launch_id"], running=lambda: server.started and not server.should_exit,

@@ -32,44 +32,45 @@ def _publish_verified_fit_ap_optical(site, rows: tuple[tuple, ...], *, stop: Eve
         raise ValueError("FIT-AP optical requires bounded verified positive observations")
     if stop is not None and stop.is_set():
         return False
-    dynamic = site.directory / "dynamic.sqlite3"
-    _no_live_journals(dynamic)
-    with closing(sqlite3.connect(dynamic.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("PRAGMA synchronous=FULL")
-        if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
-            raise ValueError("FIT-AP optical requires rollback-format Dynamic")
-        db.execute("BEGIN IMMEDIATE")
-        try:
+    with site.transaction_guard():
+        dynamic = site.directory / "dynamic.sqlite3"
+        _no_live_journals(dynamic)
+        with closing(sqlite3.connect(dynamic.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+                raise ValueError("FIT-AP optical requires rollback-format Dynamic")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                _qualify(db, site.site_id)
+                for row in rows:
+                    prior = db.execute(_READ, row[:3]).fetchone()
+                    if prior == row:
+                        continue
+                    if prior is not None and (row[6] <= prior[6] or (row[4] == prior[4] and row[5] < prior[5])):
+                        raise ValueError("FIT-AP optical evidence is stale or conflicts at the same timestamp")
+                    db.execute(
+                        """INSERT INTO fit_ap_optical_current
+                           (fit_ap_id,address_id,interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,evidence)
+                           VALUES (?,?,?,?,?,?,?,?,?,?)
+                           ON CONFLICT(fit_ap_id,address_id,interface) DO UPDATE SET
+                             ac_id=excluded.ac_id,source_id=excluded.source_id,generation_id=excluded.generation_id,
+                             observed_at_ns=excluded.observed_at_ns,rx_dbm=excluded.rx_dbm,
+                             tx_dbm=excluded.tx_dbm,evidence=excluded.evidence""", row,
+                    )
+                if stop is not None and stop.is_set():
+                    db.execute("ROLLBACK")
+                    return False
+                db.execute("COMMIT")
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+        with closing(site._open("dynamic")) as db:
             _qualify(db, site.site_id)
-            for row in rows:
-                prior = db.execute(_READ, row[:3]).fetchone()
-                if prior == row:
-                    continue
-                if prior is not None and (row[6] <= prior[6] or (row[4] == prior[4] and row[5] < prior[5])):
-                    raise ValueError("FIT-AP optical evidence is stale or conflicts at the same timestamp")
-                db.execute(
-                    """INSERT INTO fit_ap_optical_current
-                       (fit_ap_id,address_id,interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,evidence)
-                       VALUES (?,?,?,?,?,?,?,?,?,?)
-                       ON CONFLICT(fit_ap_id,address_id,interface) DO UPDATE SET
-                         ac_id=excluded.ac_id,source_id=excluded.source_id,generation_id=excluded.generation_id,
-                         observed_at_ns=excluded.observed_at_ns,rx_dbm=excluded.rx_dbm,
-                         tx_dbm=excluded.tx_dbm,evidence=excluded.evidence""", row,
-                )
-            if stop is not None and stop.is_set():
-                db.execute("ROLLBACK")
-                return False
-            db.execute("COMMIT")
-        except BaseException:
-            if db.in_transaction:
-                db.execute("ROLLBACK")
-            raise
-    with closing(site._open("dynamic")) as db:
-        _qualify(db, site.site_id)
-        if any(db.execute(_READ, row[:3]).fetchone() != row for row in rows):
-            raise ValueError("FIT-AP optical Dynamic readback did not verify")
-    return True
+            if any(db.execute(_READ, row[:3]).fetchone() != row for row in rows):
+                raise ValueError("FIT-AP optical Dynamic readback did not verify")
+        return True
 
 
 def read_fit_ap_optical_current(site, *, fit_ap_id: int, address_id: int, after: str, limit: int) -> tuple[list, str | None]:
@@ -81,7 +82,7 @@ def read_fit_ap_optical_current(site, *, fit_ap_id: int, address_id: int, after:
         or type(limit) is not int or not 1 <= limit <= 100
     ):
         raise ValueError("invalid optical cursor or limit")
-    with closing(site._open("static")) as static:
+    with site.transaction_guard(), closing(site._open("static")) as static:
         static.execute("PRAGMA query_only=ON")
         static.execute("BEGIN")
         parent = static.execute(
@@ -138,3 +139,13 @@ def read_fit_ap_optical_current(site, *, fit_ap_id: int, address_id: int, after:
             raise ValueError("FIT-AP optical current lease ended")
         page = selected[:limit]
         return page, page[-1][0] if len(selected) > limit else None
+
+
+def verify_optical_current_rows(site, rows: tuple[tuple, ...]) -> None:
+    """Require the same committed Dynamic values, not only an indexed receipt."""
+    if not rows or len(rows) > 128:
+        raise ValueError("optical publication proof requires actual bounded Facts")
+    with site.transaction_guard(), closing(site._open("dynamic")) as db:
+        _qualify(db,site.site_id)
+        if any(db.execute(_READ,row[:3]).fetchone() != row for row in rows):
+            raise PermissionError("optical Current differs from the captured Raw witness")

@@ -43,6 +43,7 @@ import type { SwitchLldpAssociation, SwitchLldpPage } from '../../api/v2SwitchLl
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
+import { getOpticalBatch, stopOpticalBatch, type OpticalBatchStatus } from '../../api/v2OpticalBatch'
 import { getTracksideApBusinessPage, getTracksideApInventorySummary, getTracksideApPlacement, getTracksideApSelection } from '../../api/v2TracksideAp'
 import { TRACKSIDE_AP_COLUMNS, TRACKSIDE_OPTICAL_EVIDENCE_LABELS, TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS, countTracksidePageEvidence, tracksideApDisplayValue, tracksideApId, tracksideApPageTsv, tracksideApOpticalFactTsv } from '../../api/v2TracksideApScope'
 import type { TracksideApBusinessPage as NativeTracksidePage, TracksideApBusinessRow as NativeTracksideRow, TracksideApFilters, TracksideApInventorySummary, TracksideApOpticalFactExportRow, TracksideApPlacement, TracksideApOrganization, TracksideApSelection, TracksideApSelectionRole } from '../../api/v2TracksideApScope'
@@ -476,105 +477,117 @@ async function checkNativeSelectedAp(): Promise<void> {
     }
   }
 }
-async function runNativeSelectedAp(): Promise<void> {
-  const scope = nativeScope.value
-  const scopeKey = nativeScopeKey.value
-  if (!scope || !nativeRuntimeOptical.value || nativeBatchBusy.value || nativeCollectionBusy.value || nativeOpticalReviewBusy.value
-    || !nativeSelectionChecked.value || !nativeSelectionTargets.value.length || nativeSelectionFailures.value.length) return
+const nativeOpticalBatchAvailable = computed(() => {
+  nativeRuntimeRevision.value
+  return Boolean(nativeScope.value && getRuntimeConfig().v2OpticalBatch && getPlatformAdapter().startV2OpticalBatch)
+})
+const currentNativeBatchId = ref<string>()
+let batchPollController: AbortController | undefined
+const batchStatusLabels: Record<OpticalBatchStatus['items'][number]['state'], [NativeBatchState,string]> = {
+  waiting:['waiting','等待预检'], ready:['waiting','基础资料及凭据已核对'], blocked:['failed','关系或本机凭据未能核实，整个批次不会开始'],
+  queued:['waiting','已排队'], preparing:['running','正在准备原生采集'], running:['running','正在采集'],
+  observed:['observed','实际事实及原始数据已经核证'], raw_only:['raw_only','原始数据已保存，事实未发布'],
+  failed:['failed','采集失败'], cancelled:['not_submitted','已停止'], not_submitted:['not_submitted','未提交'],
+  readback_unconfirmed:['readback_unconfirmed','原生任务读回未确认'], drain_unconfirmed:['unconfirmed','停止排空未确认'],
+}
+function applyOpticalBatchStatus(result: OpticalBatchStatus, known: NativeApSelectionTarget[] = []) {
+  currentNativeBatchId.value = result.batch_id || undefined
+  nativeBatchResults.value = result.items.map(row => {
+    const [state,status] = batchStatusLabels[row.state]
+    const name = row.name ?? known.find(t => t.deviceId === row.device_id)?.name ?? row.address
+    return { target:{deviceId:row.device_id,addressId:row.address_id,acId:row.ac_id,role:row.role,address:row.address,name},
+      state,status: row.state === 'observed' ? `${status} · ${row.fact_count} 条` : status }
+  })
+  nativeBatchBusy.value = ['preflight','running'].includes(result.status)
+  nativeCollectionBusy.value = nativeBatchBusy.value
+  nativeBatchNotice.value = result.status === 'preflight' ? '正在核对全部所选地址与本机凭据，尚未开始采集。'
+    : result.status === 'running' ? '不同 AC 最多两路并行，同一 AC 按序；已保存的事实不因停止而丢弃。'
+    : result.status === 'completed' ? '本组全部完成，已核证事实与原始数据。'
+    : result.status === 'cancelled' ? '已请求并结束批次；请核对各目标的实际记录。'
+    : result.status === 'drain_unconfirmed' ? '停止排空未确认，请勿重新发起采集。'
+    : result.status === 'idle' ? '' : '本组部分或全部未完成，请核对每项结果。'
+}
+async function pollNativeOpticalBatch(scope: NonNullable<typeof nativeScope.value>, key: string, revision:number, expected?:string, known:NativeApSelectionTarget[] = []) {
+  batchPollController?.abort()
+  const controller = batchPollController = new AbortController()
+  const current = () => batchPollController === controller && !controller.signal.aborted && revision === nativeBatchRevision
+    && key === nativeScopeKey.value && pageActive.value
+  try {
+    while (current()) {
+      const result = await getOpticalBatch(scope,controller.signal,expected)
+      if (!current()) return
+      if (known.length && (result.items.length !== known.length || result.items.some((row,index) =>
+        row.device_id !== known[index].deviceId || row.address_id !== known[index].addressId || row.ac_id !== known[index].acId
+        || row.address !== known[index].address || row.role !== known[index].role))) throw new Error('批量结果与已选择范围不同')
+      applyOpticalBatchStatus(result,known)
+      if (!nativeBatchBusy.value) {
+        if (result.status !== 'idle') await refreshNativeBusinessAfterCollection()
+        return
+      }
+      await new Promise(resolve => setTimeout(resolve,500))
+    }
+  } catch {
+    if (current()) {
+      nativeBatchNotice.value = '批量状态未能核实；请刷新状态或停止，不要重复启动。'
+      nativeBatchBusy.value = true // uncertain is not idle
+      nativeCollectionBusy.value = true
+    }
+  } finally { if (batchPollController === controller) batchPollController = undefined }
+}
+async function runNativeOpticalBatch(targets: NativeApSelectionTarget[]) {
+  const scope = nativeScope.value, start = getPlatformAdapter().startV2OpticalBatch
+  if (!scope || !nativeOpticalBatchAvailable.value || !start || nativeBatchBusy.value || nativeCollectionBusy.value
+    || nativeOpticalReviewBusy.value || !targets.length || targets.length > 1000) return
+  const key=nativeScopeKey.value,revision=++nativeBatchRevision
   invalidateNativeOpticalReview()
-  const targets = [...nativeSelectionTargets.value]
-  const revision = ++nativeBatchRevision
-  const current = () => revision === nativeBatchRevision && scopeKey === nativeScopeKey.value && pageActive.value
-  nativeBatchBusy.value = true
-  nativeCollectionBusy.value = true
+  nativeBatchBusy.value = nativeCollectionBusy.value = true
   nativeBatchStop.value = false
   nativeBatchHistoryTarget.value = undefined
-  nativeBatchResults.value = targets.map(target => ({ target, state: 'waiting' as const, status: '等待采集' }))
-  nativeBatchNotice.value = '逐个提交所选目标，使用正常采集授权提示；停止将在当前目标结束后生效。'
-  // A checked basket is single-use. Rechecking the latest Catalog is required
-  // before another run, and every native prepare independently validates it.
-  nativeSelectionChecked.value = false
+  nativeBatchResults.value = targets.map(target => ({target,state:'waiting',status:'等待批量确认'}))
+  nativeBatchNotice.value = '请确认所选管理地址及使用本机保存凭据，不再逐台输入。'
   try {
-    for (const [index, target] of targets.entries()) {
-      if (!current() || nativeBatchStop.value) break
-      if (!nativeRuntimeOptical.value) {
-        nativeBatchStop.value = true
-        break
-      }
-      const entry = nativeBatchResults.value[index]
-      entry.state = 'running'
-      entry.status = '正在核对目标…'
-      try {
-        // Check displayed endpoint and relation before requesting any new
-        // native prompt. The child rechecks the exact current native target.
-        try {
-          await recheckNativeOpticalTarget(scope, target)
-        } catch {
-          if (!current()) return
-          entry.state = 'not_submitted'
-          entry.status = '目标未能核实，未采集'
-          nativeBatchStop.value = true
-          break
-        }
-        if (!current() || nativeBatchStop.value) break
-        if (!canRequestV2NativeCollection('fit-ap', target.deviceId, target.addressId)) {
-          entry.state = 'not_submitted'
-          entry.status = '正式运行时采集入口不可用'
-          nativeBatchStop.value = true
-          break
-        }
-        entry.status = '等待本次采集及原生授权结果…'
-        const result = await requestV2NativeCollection({ operation: 'fit-ap', deviceId: target.deviceId, addressId: target.addressId })
-        if (!current()) return
-        if (result.status === 'observed') {
-          entry.status = '原始数据已保存，当前事实已发布；正在读回'
-          try {
-            const page = await getFitApOpticalPage({ ...scope, fitApId: target.deviceId, addressId: target.addressId })
-            if (!current()) return
-            if (String(page.site_id) !== scope.siteId || page.launch_id !== scope.launchId
-              || String(page.fit_ap_id) !== target.deviceId || String(page.address_id) !== target.addressId
-              || !page.items.length || page.items.some(item => String(item.ac_id) !== target.acId)) throw new Error('当前事实未核实')
-            entry.state = 'observed'
-            entry.status = `已发布，当前光衰读回 ${page.items.length} 条（本页）`
-          } catch {
-            if (!current()) return
-            entry.state = 'readback_unconfirmed'
-            entry.status = '已发布，但当前事实读回未确认'
-            nativeBatchStop.value = true
-          }
-        } else {
-          entry.state = result.status === 'raw_only' ? 'raw_only' : result.status === 'unconfirmed' ? 'unconfirmed' : 'failed'
-          entry.status = result.status === 'raw_only' ? '原始数据已保存，当前事实未确认'
-            : result.status === 'unconfirmed' ? '结果未确认，请勿重复提交' : '采集未完成或未授权'
-          nativeBatchStop.value = true
-        }
-      } catch {
-        if (!current()) return
-        entry.state = 'unconfirmed'
-        entry.status = '采集请求未确认，请核对任务记录'
-        nativeBatchStop.value = true
-      }
+    const result = await start(targets.map(t => ({device_id:t.deviceId,address_id:t.addressId,ac_id:t.acId,role:t.role,address:t.address})))
+    if (revision !== nativeBatchRevision || key !== nativeScopeKey.value || !pageActive.value) return
+    if (result.status === 'accepted') {
+      currentNativeBatchId.value = result.batchId
+      await pollNativeOpticalBatch(scope,key,revision,result.batchId,targets)
+    } else if (result.status === 'unconfirmed') {
+      nativeBatchNotice.value = '启动结果未确认，请刷新当前批次状态。'
+    } else {
+      nativeBatchNotice.value = result.status === 'cancelled' ? '已取消，没有开始采集。' : '批次未获准，未开始采集。'
+      nativeBatchResults.value = nativeBatchResults.value.map(row => ({...row,state:'not_submitted',status:'未提交'}))
+      nativeBatchBusy.value = nativeCollectionBusy.value = false
     }
-    if (current()) {
-      for (const entry of nativeBatchResults.value) {
-        if (entry.state === 'waiting' || entry.state === 'running') {
-          entry.state = 'not_submitted'
-          entry.status = '未提交'
-        }
-      }
-      nativeBatchNotice.value = nativeBatchStop.value ? '已停止继续提交，请核对各目标结果。' : '已处理所选目标；未选中的 AP 没有采集。'
-      await refreshNativeBusinessAfterCollection()
-    }
-  } finally {
-    nativeBatchBusy.value = false
-    nativeCollectionBusy.value = false
-  }
+  } catch { if (key === nativeScopeKey.value && revision === nativeBatchRevision) nativeBatchNotice.value = '启动结果未确认，请刷新当前批次状态。' }
 }
-
-function stopNativeSelectedAp(): void {
-  if (!nativeBatchBusy.value || nativeBatchStop.value) return
+async function runNativeSelectedAp() {
+  if (!nativeSelectionChecked.value || nativeSelectionFailures.value.length) return
+  const targets = [...nativeSelectionTargets.value]
+  nativeSelectionChecked.value = false
+  await runNativeOpticalBatch(targets)
+}
+async function runNativeWholeGroup() {
+  const preview = nativeGroupPreview.value
+  if (!preview || preview.ready_count !== preview.target_count || !preview.items.length || preview.items.length > 1000) return
+  await runNativeOpticalBatch(preview.items.map(row => ({
+    deviceId:tracksideApId(row.device_id),addressId:tracksideApId(row.address_id),acId:tracksideApId(row.ac_id),
+    role:preview.role,name:row.name,address:row.address!,
+  })))
+}
+function refreshNativeOpticalBatch() {
+  const scope = nativeScope.value
+  if (!scope || !nativeOpticalBatchAvailable.value || !pageActive.value) return
+  void pollNativeOpticalBatch(scope,nativeScopeKey.value,++nativeBatchRevision)
+}
+async function stopNativeSelectedAp() {
+  const scope = nativeScope.value
+  if (!scope || !nativeBatchBusy.value || !currentNativeBatchId.value) return
+  const batchId = currentNativeBatchId.value
   nativeBatchStop.value = true
-  nativeBatchNotice.value = '已请求停止后续目标。本次正在执行的采集仍需确认保存与结束，不会启动下一目标。'
+  nativeBatchNotice.value = '已请求停止，等待当前原生任务排空与持久证据确认。'
+  try { await stopOpticalBatch(scope,batchId) }
+  catch { nativeBatchNotice.value = '停止未确认，请刷新批次状态。' }
+  finally { nativeBatchStop.value = false }
 }
 function openNativeBatchHistory(target: NativeApSelectionTarget): void {
   if (nativeBatchBusy.value || !nativeScope.value || !nativeBatchResults.value.some(result =>
@@ -1131,6 +1144,9 @@ async function refreshNativeBusinessAfterCollection(): Promise<void> {
 }
 
 function invalidateNative(clearFilters = false): void {
+  batchPollController?.abort()
+  currentNativeBatchId.value = undefined
+  nativeBatchBusy.value = nativeCollectionBusy.value = false
   clearNativeGroupPreview()
   clearNativeSelectedAp()
   closeNativeDetail()
@@ -1316,6 +1332,7 @@ function reloadNativeScope(clearFilters = true): void {
     if (revision !== nativeRevision || !pageMounted || !pageActive.value || !nativeScope.value) return
     void loadNativeStations()
     void loadNativeRows()
+    refreshNativeOpticalBatch()
   })
 }
 watch(nativeScopeKey, () => { if (nativeMode.value) reloadNativeScope() }, { flush: 'sync' })
@@ -2589,7 +2606,7 @@ onBeforeUnmount(() => {
     </header>
     <section class="scope-summary">
       <span>包含已登记 FIT-AP 及已验证事实，不要求区间规划。交换机端口链路及收光为独立观测，不代表 AP 在线率。</span>
-      <span v-if="nativeRuntimeOptical">正常运行时可选择多个 AP 并核对后逐个采集；每个目标独立保存原始数据与事实。尚不支持一次提交不受限的全站批量。全新局点若尚未初始化本机采集身份，可在 Quick Ping 完成一次初始化；无需为每次采集准备外部文件。Excel 导出使用「文件」菜单。</span>
+      <span v-if="nativeRuntimeOptical">正常运行时可核对所选或整站 AP，统一使用各地址已保存的本机凭据；每个目标独立保存原始数据与事实。本次最多1000台。全新局点若尚未初始化本机采集身份，可在 Quick Ping 完成一次初始化；无需为每次采集准备外部文件。Excel 导出使用「文件」菜单。</span>
       <span v-else>在 AP 详情页对已批准目标执行单任务采集，Excel 导出使用「文件」菜单。返回后读取实际发布的数据；全站批量更新、工程编辑、在线统计和 WPS 同步仍不可用。</span>
     </section>
     <section class="kpi-strip" data-testid="native-trackside-inventory-summary">
@@ -2663,6 +2680,10 @@ onBeforeUnmount(() => {
           <div v-for="item in nativeGroupPageRows" :key="String(item.device_id)">
             {{ item.name }} · {{ item.organization_name }} · {{ item.address || '—' }} · {{ nativeGroupStateNames[item.state] }}
           </div>
+          <el-button v-if="nativeOpticalBatchAvailable" type="primary"
+            :disabled="nativeBatchBusy || nativeCollectionBusy || !nativeGroupPreview.target_count || nativeGroupPreview.target_count !== nativeGroupPreview.ready_count || nativeGroupPreview.target_count > 1000"
+            @click="runNativeWholeGroup">采集当前组织全部 AP 光衰</el-button>
+          <small v-if="nativeGroupPreview.target_count > 1000">本次最多采集1000台，请缩小组织范围；不会静默截断。</small>
           <el-button :disabled="nativeGroupPage <= 1" @click="nativeGroupPage--">上一组</el-button>
           <el-button :disabled="nativeGroupPage * 40 >= nativeGroupPreview.target_count" @click="nativeGroupPage++">下一组</el-button>
         </template>
@@ -2687,7 +2708,7 @@ onBeforeUnmount(() => {
           <p v-for="failure in nativeSelectionFailures" :key="`${failure.name}:${failure.reason}`">{{ failure.name }}：{{ failure.reason }}</p>
           <el-button :loading="nativeOpticalReviewBusy" :disabled="nativeBatchBusy || nativeCollectionBusy || !nativeSelectionTargets.length"
             @click="queryNativeSelectedOptical">查询已核实地址当前光衰</el-button>
-          <el-button v-if="nativeRuntimeOptical" type="primary"
+          <el-button v-if="nativeOpticalBatchAvailable" type="primary"
             :disabled="nativeCollectionBusy || nativeOpticalReviewBusy || nativeSelectionFailures.length > 0 || !nativeSelectionTargets.length" @click="runNativeSelectedAp">采集所选光衰</el-button>
         </template>
         <section v-if="nativeOpticalReview.length" aria-label="已选地址光衰查询">
@@ -2709,7 +2730,10 @@ onBeforeUnmount(() => {
             </table>
           </div>
         </section>
-        <el-button v-if="nativeBatchBusy" :disabled="nativeBatchStop" @click="stopNativeSelectedAp">当前目标结束后停止</el-button>
+      </section>
+      <section v-if="nativeOpticalBatchAvailable && (nativeBatchBusy || nativeBatchNotice || nativeBatchResults.length)" class="content-card" aria-label="AP 原生批量任务">
+        <el-button :disabled="!nativeBatchBusy || nativeBatchStop || !currentNativeBatchId" @click="stopNativeSelectedAp">停止批量采集并排空</el-button>
+        <el-button @click="refreshNativeOpticalBatch">刷新批次状态</el-button>
         <p v-if="nativeBatchNotice" role="status">{{ nativeBatchNotice }}</p>
         <p v-if="nativeBatchResults.length" role="status" data-testid="native-ap-batch-counts">
           共 {{ nativeBatchCounts.total }} 个 · 已完成读回 {{ nativeBatchCounts.observed }} · 待核对结果 {{ nativeBatchCounts.unconfirmed }}

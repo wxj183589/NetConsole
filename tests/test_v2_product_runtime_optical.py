@@ -1,5 +1,5 @@
 """Runtime FIT-AP ordinary parent selection, real SQLite/Raw; native handles emulated."""
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from hashlib import sha256
 from io import StringIO
 import json
@@ -88,12 +88,16 @@ def ordinary(enrolled_fit_ap, monkeypatch, tmp_path):  # noqa: F811
     @contextmanager
     def reserve(reservation, *, approved_static_file_id, **_kw):
         assert reservation.enrollment == enrollment and approved_static_file_id == identity(site.directory / "static.sqlite3").hex()
-        view = _ReadOnlySite(site.directory, site.site_id, Event())
-        try:
-            yield view
-        finally:
-            view.closed.set()
+        broker = reservation.runtime_guard
+        with broker.hold(reservation) if broker else nullcontext():
+            view = _ReadOnlySite(site.directory, site.site_id, Event(),_transaction_gate=broker.transaction_gate if broker else None)
+            try:
+                yield view
+            finally:
+                view.closed.set()
 
+    from netconsole.application.rail_transit import v2_integer_persistent_collector_lease as shared_lease
+    monkeypatch.setattr(shared_lease,"pin_persistent_windows_root",root_pin)
     monkeypatch.setattr(admission_module, "read_approved_catalog_receipt", lambda *_a, **_kw: receipt)
     monkeypatch.setattr(admission_module, "pin_persistent_windows_root", root_pin)
     monkeypatch.setattr(admission_module, "_reserve_persistent_v2_collector", reserve)
@@ -316,4 +320,238 @@ def test_runtime_optical_mounted_catalog_shared_scheduler_and_exact_task_evidenc
         assert raw.status_code==200 and raw.content==f.payload
         stop=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
         assert stop.status_code==200 and stop.json()["owners"]["fit_ap_optical"]["drain"]=="DRAINED"
+    assert f.coordinator.shutdown_drained
+
+
+def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw(ordinary, monkeypatch):
+    from time import sleep, monotonic
+    from netconsole.backend import v2_product_ssh_credentials as credentials
+    from netconsole.backend.v2_product_optical_batch import optical_batch_private_command
+    f=ordinary
+    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+    with f.runtime.hold_site() as (scope,_,__):
+        original = IntegerCatalog(scope).get_device(f.ap)
+        selected = next(a for a in original.addresses.items if a.address_id == f.backup)
+    second=f.site.register_device("TEST second optical",kind="fit_ap")
+    f.site.enroll_fit_ap(second,original.controller_id)
+    second_address=f.site.register_management_address(second,"PRIMARY","192.0.2.190")
+    targets=[{"device_id":str(f.ap),"address_id":str(f.backup),"ac_id":str(original.controller_id),
+              "role":selected.role,"address":selected.address},
+             {"device_id":str(second),"address_id":str(second_address),"ac_id":str(original.controller_id),
+              "role":"PRIMARY","address":"192.0.2.190"}]
+    monkeypatch.setattr(credentials,"_protected_profile",profile._protected_profile)
+    monkeypatch.setattr(credentials,"_write_marker_handle",lambda handle,data:handle.write_bytes(data))
+    vault={}
+    def protect(raw,entropy):
+        token=sha256(raw+entropy).digest();vault[(token,entropy)]=raw;return token
+    monkeypatch.setattr(credentials,"protect_windows_data",protect)
+    monkeypatch.setattr(credentials,"unprotect_windows_data",lambda cipher,entropy:vault[(cipher,entropy)])
+    store=credentials.ProductSshCredentialStore(f.runtime)
+    config=credentials.SshConfiguration(22,"synthetic-user","synthetic-secret")
+    store.save(f.ap,f.backup,config)
+    original_open=fixed.open_native_fit_ap_ssh_session
+    @contextmanager
+    def open_current(slot,**kwargs):
+        f.host.host=slot.target.approved_address
+        with original_open(slot,**kwargs) as session: yield session
+    monkeypatch.setattr(fixed,"open_native_fit_ap_ssh_session",open_current)
+    with open_catalog_collection_scheduler() as scheduler:
+        app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token="b"*32)
+        view=_ReadOnlySite(f.site.directory,f.site.site_id,Event(),domains=("static",))
+        install_persistent_fit_ap_optical_route(app,view,f.launch,runtime_owner=f.coordinator,scheduler=scheduler)
+        scope={"site_id":str(f.site.site_id),"requested_launch_id":f.launch}
+        headers={DESKTOP_SESSION_HEADER:"b"*32}
+        path="/api/v2/integer/catalog/fit-ap-optical/batch/status"
+        def start(request_id):
+            out=StringIO()
+            command={"command":"start-fit-ap-batch","request_id":request_id,"site_id":scope["site_id"],
+                     "launch_id":f.launch,"targets":targets}
+            assert optical_batch_private_command(command,coordinator=f.coordinator,site_id=f.site.site_id,
+                launch_id=f.launch,running=lambda:True,output=out)
+            assert not command and "synthetic" not in out.getvalue()
+            return json.loads(out.getvalue())["status"]
+        def wait(client):
+            deadline=monotonic()+15
+            while monotonic() < deadline:
+                value=client.get(path,params=scope,headers=headers).json()
+                if value["status"] not in ("running","preflight"):
+                    return value
+                sleep(.01)
+            pytest.fail("optical batch not drained")
+        with TestClient(app) as client:
+            assert client.get(path,params=scope).status_code==401
+            assert client.get(path,params=scope|{"summary":"1"},headers=headers).json()=={
+                "site_id":scope["site_id"],"launch_id":f.launch,"batch_id":None,"status":"idle"}
+            assert client.get(path,params=scope|{"summary":"0"},headers=headers).status_code==400
+            assert start("d"*32)=="accepted"
+            rejected=wait(client)
+            assert rejected["status"]=="partial" and [r["state"] for r in rejected["items"]]==["not_submitted","blocked"]
+            assert not f.calls
+            store.save(second,second_address,config)
+            assert start("d"*32)=="failed"
+            assert start("e"*32)=="accepted"
+            result=wait(client)
+            assert result["status"]=="completed",result
+            assert [r["state"] for r in result["items"]]==["observed","observed"]
+            assert f.calls==["display transceiver diagnosis interface","closed"]*2
+            for row in result["items"]:
+                evidence=f.coordinator.read_collection_evidence(int(row["task_id"]))
+                assert evidence.payload==f.payload
+                assert evidence.item.device_id==int(row["device_id"]) and evidence.item.role==row["role"]
+                assert evidence.item.raw_receipt_sha256==row["raw_receipt_sha256"]
+            # Running stop is a private owner signal, never a successful
+            # cancellation fabricated from a completed HTTP response.
+            entered, release = Event(),Event()
+            original_send=f.host.send_command_timing
+            def delayed(command,**kwargs):
+                entered.set()
+                assert release.wait(5)
+                return original_send(command,**kwargs)
+            monkeypatch.setattr(f.host,"send_command_timing",delayed)
+            assert start("f"*32)=="accepted"
+            assert entered.wait(5)
+            try:
+                stop_path=path.replace("/status","/stop")
+                assert client.post(stop_path,params=scope|{"batch_id":"e"*32},headers=headers).status_code==409
+                stopped=client.post(stop_path,params=scope|{"batch_id":"f"*32},headers=headers)
+                assert stopped.status_code==200
+                assert stopped.json()["status"]=="running"
+            finally:
+                release.set()
+            terminal=wait(client)
+            assert terminal["status"] in ("cancelled","drain_unconfirmed"),terminal
+            assert terminal["items"][1]["state"]=="not_submitted"
+            assert f.calls==["display transceiver diagnosis interface","closed"]*3
+    f.coordinator.request_shutdown()
+    assert f.coordinator.shutdown_drained
+
+
+def test_optical_batch_private_line_limit_does_not_expand_other_commands():
+    from netconsole.backend.v2_persistent_catalog_child import _read_control
+    from netconsole.backend.v2_product_optical_batch import parse_targets
+    targets=[{"device_id":str(i+1),"address_id":str(i+1),"ac_id":"2","role":"PRIMARY","address":"192.0.2.1"} for i in range(1000)]
+    line=json.dumps({"command":"start-fit-ap-batch","targets":targets},separators=(",",":"))+"\n"
+    assert 8192<len(line)<256*1024
+    assert len(parse_targets(_read_control(StringIO(line))["targets"]))==1000
+    with pytest.raises(ValueError):
+        _read_control(StringIO(line.replace("start-fit-ap-batch","other-command")))
+    with pytest.raises(ValueError):
+        _read_control(StringIO('{"command":"start-fit-ap-batch","junk":"' + "x"*262144 + '"}\n'))
+
+
+@pytest.mark.parametrize("stopping",[False,True])
+def test_independent_ac_optical_group_two_actual_workers_and_same_ac_exclusive(ordinary, monkeypatch, stopping):
+    from time import monotonic,sleep
+    from threading import Lock
+    from netconsole.backend import v2_product_ssh_credentials as credentials
+    from netconsole.backend.v2_product_optical_batch import optical_batch_private_command
+    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+    f=ordinary
+    with f.runtime.hold_site() as (site,_,__):
+        original=IntegerCatalog(site).get_device(f.ap)
+        address=next(a for a in original.addresses.items if a.address_id==f.backup)
+    ac2=f.site.register_device("TEST independent AC",kind="ac")
+    f.site.register_management_address(ac2,"PRIMARY","192.0.2.191")
+    ap2=f.site.register_device("TEST independent AP",kind="fit_ap")
+    f.site.enroll_fit_ap(ap2,ac2)
+    addr2=f.site.register_management_address(ap2,"PRIMARY","192.0.2.192")
+    same=f.site.register_device("TEST same AC AP",kind="fit_ap")
+    f.site.enroll_fit_ap(same,original.controller_id)
+    addr3=f.site.register_management_address(same,"PRIMARY","192.0.2.193")
+    targets=[{"device_id":str(f.ap),"address_id":str(f.backup),"ac_id":str(original.controller_id),"role":address.role,"address":address.address},
+             {"device_id":str(same),"address_id":str(addr3),"ac_id":str(original.controller_id),"role":"PRIMARY","address":"192.0.2.193"},
+             {"device_id":str(ap2),"address_id":str(addr2),"ac_id":str(ac2),"role":"PRIMARY","address":"192.0.2.192"}]
+    monkeypatch.setattr(credentials,"_protected_profile",profile._protected_profile)
+    monkeypatch.setattr(credentials,"_write_marker_handle",lambda handle,data:handle.write_bytes(data))
+    vault={}
+    def protect(raw,entropy):
+        token=sha256(raw+entropy).digest();vault[(token,entropy)]=raw;return token
+    monkeypatch.setattr(credentials,"protect_windows_data",protect)
+    monkeypatch.setattr(credentials,"unprotect_windows_data",lambda cipher,entropy:vault[(cipher,entropy)])
+    store=credentials.ProductSshCredentialStore(f.runtime)
+    for item in targets:
+        store.save(int(item["device_id"]),int(item["address_id"]),credentials.SshConfiguration(22,"fixture","synthetic-secret"))
+    release,both=Event(),Event()
+    active=set()
+    started=[]
+    closed=[]
+    counts=[]
+    lock=Lock()
+    @contextmanager
+    def open_parallel(slot,*,credential_provider,**kwargs):
+        credential=credential_provider(slot.target)
+        assert credential.target==slot.target
+        device=slot.capture.target.fit_ap_id
+        ac=slot.capture.target.ac_id
+        class Session:
+            host=slot.target.approved_address
+            def send_command_timing(self,command,**kw):
+                assert command=="display transceiver diagnosis interface"
+                with lock:
+                    assert ac not in active
+                    active.add(ac);started.append(device);counts.append(len(active))
+                    if len(active)==2: both.set()
+                try:
+                    assert release.wait(10),"native independent groups did not overlap"
+                    return f.payload.decode()
+                finally:
+                    with lock:active.remove(ac)
+        try:
+            yield Session()
+        finally:
+            with lock:closed.append(device)
+    monkeypatch.setattr(fixed,"open_native_fit_ap_ssh_session",open_parallel)
+    with open_catalog_collection_scheduler(runtime_shared=True) as scheduler:
+        app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token="b"*32)
+        view=_ReadOnlySite(f.site.directory,f.site.site_id,Event(),domains=("static",))
+        install_persistent_fit_ap_optical_route(app,view,f.launch,runtime_owner=f.coordinator,scheduler=scheduler)
+        query={"site_id":str(f.site.site_id),"requested_launch_id":f.launch}
+        headers={DESKTOP_SESSION_HEADER:"b"*32}
+        path="/api/v2/integer/catalog/fit-ap-optical/batch/status"
+        out=StringIO()
+        msg={"command":"start-fit-ap-batch","site_id":query["site_id"],"launch_id":f.launch,"request_id":"d"*32,"targets":targets}
+        assert optical_batch_private_command(msg,coordinator=f.coordinator,site_id=f.site.site_id,
+                  launch_id=f.launch,running=lambda:True,output=out)
+        assert json.loads(out.getvalue())["status"]=="accepted"
+        with TestClient(app) as client:
+            try:
+                assert both.wait(8),client.get(path,params=query,headers=headers).json()
+                assert set(started)=={f.ap,ap2} and same not in started
+                assert f.runtime.pins.reservation.runtime_guard._references>=2
+                # The actual short gate is free while both native command
+                # responses are blocked. No SQLite lock is held across capture.
+                gate=f.runtime.pins.reservation.runtime_guard.transaction_gate
+                assert gate.acquire(timeout=1)
+                gate.release()
+                if stopping:
+                    assert client.post(path.replace("/status","/stop"),params=query|{"batch_id":"d"*32},headers=headers).status_code==200
+            finally:
+                release.set()
+            deadline=monotonic()+15
+            while monotonic()<deadline:
+                result=client.get(path,params=query,headers=headers).json()
+                if result["status"] not in ("preflight","running"):break
+                sleep(.01)
+            else:pytest.fail("native group drain not confirmed")
+        assert max(counts)==2
+        assert set(closed)==set(started)
+        assert f.runtime.collector_guard_drained
+        if stopping:
+            assert same not in started
+            assert result["status"]=="cancelled"
+            assert result["items"][1]["state"]=="not_submitted"
+            # A stop during the actual device read still retains the received
+            # Raw and terminal index, irrespective of stopped Current.
+            with f.runtime.hold_site() as (site,_,__):
+                for row in (result["items"][0],result["items"][2]):
+                    item,payload,_=read_collection_raw_evidence(site,int(row["task_id"]))
+                    assert payload==f.payload and item.outcome=="RAW_ONLY"
+        else:
+            assert result["status"]=="completed",result
+            assert set(started)=={f.ap,ap2,same}
+            for row in result["items"]:
+                proof=f.coordinator.read_collection_evidence(int(row["task_id"]))
+                assert proof.payload==f.payload and proof.item.fact_count==1
+    f.coordinator.request_shutdown()
     assert f.coordinator.shutdown_drained

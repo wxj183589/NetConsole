@@ -66,6 +66,7 @@ const platformMocks = vi.hoisted(() => ({
   v2NativeCollectionScopes: [] as { operation: 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources'; deviceId: string; addressId: string }[],
   v2RuntimeCollectionOperations: [] as Array<'fit-ap'>,
   requestV2NativeCollection: vi.fn(),
+  v2OpticalBatch: false, startV2OpticalBatch: vi.fn(), getOpticalBatch: vi.fn(), stopOpticalBatch: vi.fn(),
 }))
 const confirmMocks = vi.hoisted(() => ({
   confirm: vi.fn(async () => true),
@@ -89,6 +90,7 @@ const consoleMocks = vi.hoisted(() => ({
 
 vi.mock('../../api/tracksideApBusiness', () => api)
 vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: nativeApi.getTracksideApBusinessPage, getTracksideApInventorySummary: nativeApi.getTracksideApInventorySummary, getTracksideApPlacement: nativeApi.getTracksideApPlacement, getTracksideApSelection: nativeApi.getTracksideApSelection }))
+vi.mock('../../api/v2OpticalBatch', () => ({getOpticalBatch:platformMocks.getOpticalBatch,stopOpticalBatch:platformMocks.stopOpticalBatch}))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: nativeApi.getSwitchLldpPage }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: nativeApi.getFitApOpticalPage }))
 vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({
@@ -105,6 +107,7 @@ vi.mock('../../platform/runtime', () => ({
     integerPersistentReadOnly: platformMocks.runtimeBinding,
     v2NativeCollectionScopes: platformMocks.v2NativeCollectionScopes,
     v2RuntimeCollectionOperations: platformMocks.v2RuntimeCollectionOperations,
+    v2OpticalBatch: platformMocks.v2OpticalBatch,
   }),
   onPlatformRuntimeStatusChanged: () => () => undefined,
   getPlatformAdapter: () => ({
@@ -113,6 +116,7 @@ vi.mock('../../platform/runtime', () => ({
     openExternalUrl: platformMocks.openExternalUrl,
     writeClipboardText: platformMocks.writeClipboardText,
     requestV2NativeCollection: platformMocks.requestV2NativeCollection,
+    startV2OpticalBatch: platformMocks.startV2OpticalBatch,
   }),
 }))
 vi.mock('../../components/feedback/useConfirm', () => ({
@@ -619,6 +623,10 @@ describe('TracksideApBusinessView mounted behavior', () => {
     platformMocks.runtimeBinding = undefined
     platformMocks.v2NativeCollectionScopes = []
     platformMocks.v2RuntimeCollectionOperations = []
+    platformMocks.v2OpticalBatch = false
+    platformMocks.startV2OpticalBatch.mockReset()
+    platformMocks.getOpticalBatch.mockReset()
+    platformMocks.stopOpticalBatch.mockReset()
     platformMocks.requestV2NativeCollection.mockReset()
     nativeApi.getTracksideApBusinessPage.mockReset()
     nativeApi.getTracksideApInventorySummary.mockReset()
@@ -1060,9 +1068,15 @@ describe('TracksideApBusinessView mounted behavior', () => {
     platformMocks.hostType = 'electron'
     platformMocks.runtimeBinding = scope
     platformMocks.v2RuntimeCollectionOperations = ['fit-ap']
-    let finish!: (result: { status: string }) => void
-    platformMocks.requestV2NativeCollection.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
-      .mockResolvedValueOnce({ status: 'raw_only' })
+    platformMocks.v2OpticalBatch = true
+    const batchId = 'e'.repeat(32)
+    const targets = rows.map((row,index) => ({device_id:String(row.fit_ap_id),address_id:String(41+index),
+      ac_id:'3',role:'PRIMARY',address:`192.0.2.${11+index}`}))
+    let finish!: (result: unknown) => void
+    platformMocks.startV2OpticalBatch.mockResolvedValue({status:'accepted',batchId})
+    platformMocks.getOpticalBatch.mockResolvedValueOnce({site_id:scope.siteId,launch_id:scope.launchId,batch_id:null,status:'idle',items:[]})
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    platformMocks.stopOpticalBatch.mockResolvedValue({status:'running'})
     setSiteContextMode('v2-product')
     setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
     const HistoryStub = defineComponent({ props: { siteId: [String, Number], launchId: String, operation: String, deviceId: [String, Number], addressId: [String, Number] },
@@ -1077,33 +1091,33 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(platformMocks.requestV2NativeCollection).not.toHaveBeenCalled()
     await buttons(wrapper, '采集所选光衰')[0].trigger('click')
     await flushPromises()
-    expect(platformMocks.requestV2NativeCollection).toHaveBeenCalledExactlyOnceWith({ operation: 'fit-ap', deviceId: base.fit_ap_id, addressId: '41' })
+    expect(platformMocks.startV2OpticalBatch).toHaveBeenCalledExactlyOnceWith(targets)
+    expect(platformMocks.requestV2NativeCollection).not.toHaveBeenCalled()
     if (scenario === 'operator-stop') {
-      await buttons(wrapper, '当前目标结束后停止')[0].trigger('click')
-      expect(wrapper.text()).toContain('已请求停止后续目标')
-      expect(buttons(wrapper, '当前目标结束后停止')[0].attributes('disabled')).toBeDefined()
+      await buttons(wrapper, '停止批量采集并排空')[0].trigger('click')
+      expect(platformMocks.stopOpticalBatch).toHaveBeenCalledWith(scope,batchId)
     } else if (scenario === 'site-change') {
       markSiteContextSwitching()
       await flushPromises()
     }
-    finish({ status: 'observed' })
+    finish({site_id:scope.siteId,launch_id:scope.launchId,batch_id:batchId,status:scenario==='raw-only'?'partial':'cancelled',
+      items:targets.map((target,index)=>({...target,name:rows[index].ap_name,
+        state:index===0?'observed':index===1&&scenario==='raw-only'?'raw_only':'not_submitted',
+        task_id:index===0?'11':index===1&&scenario==='raw-only'?'12':null,session_id:index===0?'21':index===1&&scenario==='raw-only'?'22':null,
+        raw_receipt_sha256:index===0||index===1&&scenario==='raw-only'?'a'.repeat(64):null,fact_count:index===0?1:null,reason:null}))})
     await flushPromises()
-    const expected = [{ operation: 'fit-ap', deviceId: rows[0].fit_ap_id, addressId: '41' }]
-    if (scenario === 'raw-only') expected.push({ operation: 'fit-ap', deviceId: rows[1].fit_ap_id, addressId: '42' })
-    expect(platformMocks.requestV2NativeCollection.mock.calls.map(call => call[0])).toEqual(expected)
+    expect(platformMocks.requestV2NativeCollection).not.toHaveBeenCalled()
     if (scenario === 'site-change') {
-      expect(wrapper.find('[aria-label="待采集 AP"]').exists()).toBe(false)
-      expect(nativeApi.getFitApOpticalPage).not.toHaveBeenCalled()
+      expect(wrapper.find('[aria-label="AP 原生批量任务"]').exists()).toBe(false)
       wrapper.unmount()
       return
     }
-    const basket = wrapper.get('[aria-label="待采集 AP"]')
-    expect(basket.text()).toContain('First AP · 192.0.2.11：已发布，当前光衰读回 1 条')
+    const basket = wrapper.get('[aria-label="AP 原生批量任务"]')
+    expect(basket.text()).toContain('First AP · 192.0.2.11：实际事实及原始数据已经核证 · 1 条')
     expect(basket.text()).toContain(scenario === 'raw-only'
-      ? 'Second AP · 192.0.2.12：原始数据已保存，当前事实未确认'
+      ? 'Second AP · 192.0.2.12：原始数据已保存，事实未发布'
       : 'Second AP · 192.0.2.12：未提交')
     expect(basket.text()).toContain('Third AP · 192.0.2.13：未提交')
-    expect(basket.text()).toContain('已停止继续提交')
     const counts = basket.get('[data-testid="native-ap-batch-counts"]').text()
     expect(counts).toContain('已完成读回 1')
     expect(counts).toContain(scenario === 'raw-only' ? '待核对结果 1' : '待核对结果 0')

@@ -44,6 +44,36 @@ def install_persistent_fit_ap_optical_route(
         ) or runtime_owner.live_static_enrollment.catalog.root / str(site.site_id) != site.directory:
             raise ValueError("runtime FIT-AP optical owner differs from authenticated Catalog scope")
 
+    if runtime_owner is not None:
+        runtime_owner.attach_batch(scheduler,site.active)
+
+        def batch_scope(request, response, site_id, launch):
+            response.headers.update(_NO_STORE)
+            if getattr(request.state, "desktop_session_authenticated", False) is not True:
+                raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+            if (site_id,launch) != (str(site.site_id),launch_id) or not site.active():
+                raise HTTPException(409, "optical batch scope changed", headers=_NO_STORE)
+
+        @app.get("/api/v2/integer/catalog/fit-ap-optical/batch/status")
+        def optical_batch_status(request: Request,response: Response,site_id: str,requested_launch_id: str,summary: str | None = None):
+            batch_scope(request,response,site_id,requested_launch_id)
+            expected = ["requested_launch_id","site_id"] if summary is None else ["requested_launch_id","site_id","summary"]
+            if sorted(key for key,_ in request.query_params.multi_items()) != expected or summary not in (None,"1"):
+                raise HTTPException(400,"invalid optical batch status scope",headers=_NO_STORE)
+            return {"site_id":site_id,"launch_id":launch_id,**runtime_owner.batch.snapshot(summary=summary=="1")}
+
+        @app.post("/api/v2/integer/catalog/fit-ap-optical/batch/stop")
+        def optical_batch_stop(request: Request,response: Response,site_id: str,requested_launch_id: str,batch_id: str):
+            batch_scope(request,response,site_id,requested_launch_id)
+            if sorted(key for key,_ in request.query_params.multi_items()) != ["batch_id","requested_launch_id","site_id"] or (
+                request.headers.get("content-length") not in (None,"0") or "transfer-encoding" in request.headers):
+                raise HTTPException(400,"invalid optical batch stop scope",headers=_NO_STORE)
+            try:
+                runtime_owner.batch.stop(batch_id)
+            except PermissionError:
+                raise HTTPException(409,"optical batch identity changed",headers=_NO_STORE) from None
+            return {"site_id":site_id,"launch_id":launch_id,**runtime_owner.batch.snapshot()}
+
     @app.get("/api/v2/integer/catalog/fit-ap-optical")
     def fit_ap_optical(
         response: Response, site_id: str, requested_launch_id: str, fit_ap_id: str, address_id: str,
