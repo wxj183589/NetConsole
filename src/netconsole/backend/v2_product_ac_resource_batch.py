@@ -245,8 +245,10 @@ class ProductAcResourceBatch:
                     index = remaining.pop(0)
                     queued = self._submit(index, targets[index], keys[index], store)
                     if queued is None:
-                        halted = True
-                        break
+                        # One target's admission result is isolated; the
+                        # remaining exact targets still receive their own
+                        # scheduler decision.
+                        continue
                     active[index] = queued
                 if not active:
                     break
@@ -259,19 +261,16 @@ class ProductAcResourceBatch:
                         continue
                     try:
                         if not future.result():
-                            halted = True
+                            continue
                     except CancelledError:
                         self._change(index, state="not_submitted", reason="stopped_or_expired_before_dispatch")
-                        halted = True
                     except CollectionPrelaunchResourceBlocked:
                         self._change(index, state="not_submitted", reason="resource_prelaunch_blocked")
-                        halted = True
                     except (OSError, RuntimeError, ValueError, PermissionError, DatabaseError):
                         with self._lock:
                             state = self._rows[index]["state"]
                         self._change(index, state="not_submitted" if state == "queued" else "drain_unconfirmed",
                                      reason="resource_or_dispatch_unconfirmed")
-                        halted = True
                     finally:
                         del active[index]
                         with self._lock:
