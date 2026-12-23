@@ -209,6 +209,8 @@ class ProductFitApOpticalOwner:
                 raise PermissionError("FIT-AP optical independent evidence changed")
             yield evidence
 
+    _retain_unconfirmed = False
+
     def _revalidate_analysis(self):
         return None
 
@@ -278,7 +280,7 @@ class ProductFitApOpticalOwner:
                     if self._collector is not None:
                         witness, count = run_native_fit_ap_optical(
                             grant.slot, collect=self._collector, budget=self._budget, sample=self._sample, stop=self._stop,
-                            revalidate=self._revalidate_analysis,
+                            revalidate=self._revalidate_analysis, retain_unconfirmed=self._retain_unconfirmed,
                         )
                     else:
                         try:
@@ -289,7 +291,7 @@ class ProductFitApOpticalOwner:
                                 witness, count = run_native_fit_ap_optical(
                                     grant.slot, collect=ApprovedH3cFitApOpticalCollector(grant.slot.target, session),
                                     budget=self._budget, sample=self._sample, stop=self._stop,
-                                    revalidate=self._revalidate_analysis,
+                                    revalidate=self._revalidate_analysis, retain_unconfirmed=self._retain_unconfirmed,
                                 )
                         except HostFitApSshCloseUnconfirmed:
                             self._close_unconfirmed = True

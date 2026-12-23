@@ -140,7 +140,7 @@ def capture_native_fit_ap_optical(
 def run_native_fit_ap_optical(
     approval: ApprovedFitApOpticalSlot, *, collect: ApprovedH3cFitApOpticalCollector,
     budget: ResourceBudget, sample: Callable[[], ResourceSample], stop: Event,
-    revalidate: Callable[[], None] | None = None,
+    revalidate: Callable[[], None] | None = None, retain_unconfirmed: bool = False,
 ) -> tuple[ApprovedFitApOpticalProjection, int]:
     """Run one approved native capture through Raw-first current publication."""
     projection = capture_native_fit_ap_optical(
@@ -155,6 +155,8 @@ def run_native_fit_ap_optical(
     except NativeFitApOpticalDeferred:
         raise
     except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError) as cause:
+        if not retain_unconfirmed:
+            raise
         # Raw and receipt were already independently verified; retain their
         # exact witness even if Current publication cannot be confirmed.
         raise NativeFitApOpticalDeferred(projection) from cause

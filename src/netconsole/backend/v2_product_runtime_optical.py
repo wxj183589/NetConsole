@@ -41,6 +41,8 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
     externally provisioned grant/consumed-proof file.
     """
 
+    _retain_unconfirmed = True
+
     def __init__(self, admission, binding, *, budget, sample):
         self._runtime_admission, self._runtime_binding = admission, binding
         self._cancelled_unstarted = False
@@ -57,7 +59,13 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
             self._runtime_admission._selection, self._runtime_admission._receipt, self._runtime_admission.launch_id,
         ):
             raise PermissionError("runtime optical launch changed")
-        with self._runtime_admission.hold_identity():
+        from netconsole.backend.v2_product_local_source import hold_profile
+        with self._runtime_admission.hold_identity(), hold_profile(self._runtime_admission) as (_, __, identity, file_id):
+            target = self._runtime_binding.slot.capture.target.target
+            if identity is None or file_id != self._runtime_admission._local_profile_id or (
+                identity.source_id, identity.generation_id
+            ) != (target.source_id, target.generation_id):
+                raise PermissionError("runtime optical local source profile changed")
             yield self._runtime_binding
 
     @contextmanager
@@ -85,7 +93,13 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
             raise PermissionError("runtime optical durable dispatch context changed")
 
     def _revalidate_analysis(self):
-        self._runtime_admission.require_current()
+        request = self._runtime_binding.slot.capture.target
+        target = self._runtime_admission.resolve_target(request.fit_ap_id, request.address_id, "FIT_AP_OPTICAL")
+        if (target.source_id, target.generation_id, target.local_device_id, target.role, target.address) != (
+            request.target.source_id, request.target.generation_id, request.target.local_device_id,
+            request.role, self._runtime_binding.slot.target.approved_address,
+        ):
+            raise PermissionError("runtime optical source/target changed before analysis")
 
     @property
     def pending(self):
@@ -141,17 +155,35 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
     operations = frozenset({"FIT_AP_OPTICAL"})
 
     @staticmethod
-    def _controller_address(site, ap_id):
+    def _controller_identity(site, ap):
         with closing(site._open("static")) as db:
-            rows = db.execute(
-                """SELECT ac.device_id, a.address_id FROM fit_ap_ac r
+            controllers = db.execute(
+                """SELECT ac.device_id FROM fit_ap_ac r
                    JOIN devices ac ON ac.device_id=r.ac_id AND ac.kind='ac' AND ac.retired=0
-                   JOIN management_addresses a ON a.device_id=ac.device_id AND a.role='PRIMARY'
-                   WHERE r.fit_ap_id=? LIMIT 2""", (ap_id,),
+                   WHERE r.fit_ap_id=? LIMIT 2""", (ap.device_id,),
             ).fetchall()
-        if len(rows) != 1:
-            raise PermissionError("runtime optical controller lacks a unique enrolled management address")
-        return rows[0]
+            if len(controllers) != 1:
+                raise PermissionError("runtime optical address has no uniquely registered current AC")
+            controller_id = controllers[0][0]
+            bindings = db.execute(
+                """SELECT local_device_id FROM source_device_bindings
+                   WHERE device_id=? AND source_id=? AND generation_id=? LIMIT 2""",
+                (controller_id, ap.source_id, ap.generation_id),
+            ).fetchall()
+            if len(bindings) > 1:
+                raise PermissionError("runtime optical controller local binding is ambiguous")
+            if bindings:
+                # AC is a related integer identity, not a second SSH target.
+                # Do not require a management address if its binding exists.
+                return controller_id, bindings[0][0], None
+            addresses = db.execute(
+                """SELECT address_id,role FROM management_addresses WHERE device_id=?
+                   ORDER BY CASE role WHEN 'PRIMARY' THEN 0 ELSE 1 END,address_id LIMIT 3""",
+                (controller_id,),
+            ).fetchall()
+            if not addresses or len(addresses) > 2 or len({role for _,role in addresses}) != len(addresses):
+                raise PermissionError("runtime optical controller local binding cannot be safely allocated")
+            return controller_id, None, addresses[0][0]
 
     def _make_owner(self, device_id: int, address_id: int):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
@@ -160,21 +192,26 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
         p = runtime.pins
         # Runtime admission owns exact local source allocation; no renderer or
         # per-operation file supplies a source/generation or controller ID.
-        ap = runtime.allocate_target(device_id, address_id, "FIT_AP_OPTICAL")
-        if ap.kind != "fit_ap":
+        preview = runtime.preview_target(device_id, address_id)
+        if preview.kind != "fit_ap":
             raise PermissionError("runtime optical target is not FIT-AP")
+        ap = runtime.allocate_target(device_id, address_id, "FIT_AP_OPTICAL")
+        if ap.kind != preview.kind or (ap.address, ap.role) != (preview.address, preview.role):
+            raise PermissionError("runtime optical selected address changed during binding")
         with runtime.hold_site() as (site, _, __):
-            controller_id, controller_address = self._controller_address(site, device_id)
-        controller = runtime.allocate_target(controller_id, controller_address, "AC_FIT_AP_RESOURCES")
-        if controller.kind != "ac" or (ap.source_id, ap.generation_id) != (controller.source_id, controller.generation_id):
-            raise PermissionError("runtime optical AC and FIT-AP are not in one local source generation")
+            controller_id, controller_local, controller_address = self._controller_identity(site, ap)
+        if controller_local is None:
+            controller = runtime.allocate_target(controller_id, controller_address, "AC_FIT_AP_RESOURCES")
+            if controller.kind != "ac" or (ap.source_id, ap.generation_id) != (controller.source_id, controller.generation_id):
+                raise PermissionError("runtime optical AC and FIT-AP are not in one local source generation")
+            controller_local = controller.local_device_id
         with runtime.hold_site() as (site, root, held):
             # Both exact bindings and relationship are re-read after the
             # writer's allocation transaction, before Tasks/Raw admission.
             target = IntegerFitApRequest(
-                site.site_id, SourceDeviceKey(controller.source_id, controller.generation_id, controller.local_device_id),
+                site.site_id, SourceDeviceKey(ap.source_id, ap.generation_id, controller_local),
                 SourceDeviceKey(ap.source_id, ap.generation_id, ap.local_device_id),
-                controller.device_id, ap.device_id, ap.address_id, ap.role,
+                controller_id, ap.device_id, ap.address_id, ap.role,
             )
             if _read_current_fit_ap_address(site, target) != ap.address:
                 raise PermissionError("runtime optical Static relation changed")
