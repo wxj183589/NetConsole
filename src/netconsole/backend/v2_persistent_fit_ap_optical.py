@@ -26,10 +26,10 @@ def _id(value: str) -> int:
 
 def install_persistent_fit_ap_optical_route(
     app: FastAPI, site, launch_id: str, *, owner: ProductFitApOpticalOwner | None = None,
-    scheduler: CollectionScheduler | None = None,
+    scheduler: CollectionScheduler | None = None, runtime_owner=None,
 ) -> None:
     """Attach to the existing Desktop-session middleware and parent-owned lease."""
-    if owner is not None and type(scheduler) is not CollectionScheduler:
+    if (owner is not None or runtime_owner is not None) and type(scheduler) is not CollectionScheduler:
         raise ValueError("Host collection owner requires the shared Catalog scheduler")
     if owner is not None and (
         type(owner) is not ProductFitApOpticalOwner or owner.request.site_id != site.site_id
@@ -37,6 +37,12 @@ def install_persistent_fit_ap_optical_route(
         or owner.live_static_enrollment.catalog.root / str(site.site_id) != site.directory
     ):
         raise ValueError("FIT-AP optical owner differs from authenticated Catalog scope")
+    if runtime_owner is not None:
+        from netconsole.backend.v2_product_runtime_optical import ProductRuntimeOpticalCoordinator
+        if type(runtime_owner) is not ProductRuntimeOpticalCoordinator or not runtime_owner.matches(
+            runtime_owner.live_static_enrollment.catalog, launch_id,
+        ) or runtime_owner.live_static_enrollment.catalog.root / str(site.site_id) != site.directory:
+            raise ValueError("runtime FIT-AP optical owner differs from authenticated Catalog scope")
 
     @app.get("/api/v2/integer/catalog/fit-ap-optical")
     def fit_ap_optical(
@@ -51,7 +57,9 @@ def install_persistent_fit_ap_optical_route(
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         try:
-            if owner is not None and "dynamic" not in site.domains:
+            if runtime_owner is not None and "dynamic" not in site.domains:
+                rows, cursor = runtime_owner.read_current(fit_ap_id=ap, address_id=address, after=after, limit=limit)
+            elif owner is not None and "dynamic" not in site.domains:
                 rows, cursor = owner.read_current(fit_ap_id=ap, address_id=address, after=after, limit=limit)
             else:
                 rows, cursor = read_fit_ap_optical_current(
@@ -91,22 +99,25 @@ def install_persistent_fit_ap_optical_route(
         ):
             raise HTTPException(400, "FIT-AP optical accepts only exact scope, no payload", headers=_NO_STORE)
         ap, address = _id(fit_ap_id), _id(address_id)
-        if owner is None or (ap, address) != (owner.request.fit_ap_id, owner.request.address_id):
+        dispatch_id = request.headers.get("x-netconsole-optical-request")
+        use_runtime = runtime_owner is not None and runtime_owner.has_request(dispatch_id)
+        if not use_runtime and (owner is None or (ap, address) != (owner.request.fit_ap_id, owner.request.address_id)):
             raise HTTPException(403, "operator optical collection approval required", headers=_NO_STORE)
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
-        dispatch_id = request.headers.get("x-netconsole-optical-request")
         try:
             return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **run_catalog_collection(
                     scheduler, operation="FIT_AP_OPTICAL", site_id=site.site_id,
                     device_id=ap, lease_active=site.active,
-                    run=lambda: owner.run(dispatch_id=dispatch_id),
+                    run=(lambda: runtime_owner.run(ap, address, dispatch_id=dispatch_id)) if use_runtime
+                    else (lambda: owner.run(dispatch_id=dispatch_id)),
                 )}
         except NativeFitApOpticalDeferred as deferred:
             capture = deferred.projection.capture
             return {
                 "site_id": encode_id(site.site_id), "launch_id": launch_id, "status": "raw_only",
-                "task_id": None if owner.last_task_id is None else encode_id(owner.last_task_id),
+                "task_id": (encode_id(runtime_owner.latest_task_id(ap, address)) if use_runtime else
+                            None if owner.last_task_id is None else encode_id(owner.last_task_id)),
                 "session_id": encode_id(capture.session_id), "sequence": encode_id(capture.sequence), "count": None,
             }
         except PermissionError:

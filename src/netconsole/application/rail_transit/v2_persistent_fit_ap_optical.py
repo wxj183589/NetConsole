@@ -9,6 +9,7 @@ from math import isfinite
 from time import time_ns
 from threading import Event
 import re
+import sqlite3
 
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import _reserve_persistent_v2_collector
 from netconsole.application.rail_transit.v2_persistent_fit_ap import (
@@ -139,14 +140,24 @@ def capture_native_fit_ap_optical(
 def run_native_fit_ap_optical(
     approval: ApprovedFitApOpticalSlot, *, collect: ApprovedH3cFitApOpticalCollector,
     budget: ResourceBudget, sample: Callable[[], ResourceSample], stop: Event,
+    revalidate: Callable[[], None] | None = None,
 ) -> tuple[ApprovedFitApOpticalProjection, int]:
     """Run one approved native capture through Raw-first current publication."""
     projection = capture_native_fit_ap_optical(
         approval, collect=collect, budget=budget, sample=sample, stop=stop,
     )
-    if stop.is_set() or not decide_pressure(sample(), budget).may_start_analysis:
-        raise NativeFitApOpticalDeferred(projection)
-    return projection, publish_native_fit_ap_optical(projection, stop=stop)
+    try:
+        if stop.is_set() or not decide_pressure(sample(), budget).may_start_analysis:
+            raise NativeFitApOpticalDeferred(projection)
+        if revalidate is not None:
+            revalidate()
+        return projection, publish_native_fit_ap_optical(projection, stop=stop)
+    except NativeFitApOpticalDeferred:
+        raise
+    except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError) as cause:
+        # Raw and receipt were already independently verified; retain their
+        # exact witness even if Current publication cannot be confirmed.
+        raise NativeFitApOpticalDeferred(projection) from cause
 
 
 def _fit_ap_optical_receipt(

@@ -134,7 +134,7 @@ class ProductFitApOpticalOwner:
             raise ValueError("FIT-AP optical needs exactly one independently authorized Host session or credential provider")
         if type(budget) is not ResourceBudget or not callable(sample):
             raise ValueError("FIT-AP optical requires typed Host resource evidence")
-        with _hold_native_grant(selection, receipt, launch_id) as grant:
+        with self._hold_grant(selection, receipt, launch_id) as grant:
             self._grant = grant
         self._selection, self._receipt = selection, receipt
         self._collector = None
@@ -198,6 +198,28 @@ class ProductFitApOpticalOwner:
         finally:
             self._lock.release()
 
+    @staticmethod
+    def _hold_grant(selection, receipt, launch_id):
+        return _hold_native_grant(selection, receipt, launch_id)
+
+    @contextmanager
+    def _hold_evidence(self, grant):
+        with _protected_profile(grant.location.directory) as evidence:
+            if (evidence.volume_id, evidence.file_id) != (grant.location.volume_id, grant.location.file_id):
+                raise PermissionError("FIT-AP optical independent evidence changed")
+            yield evidence
+
+    def _revalidate_analysis(self):
+        return None
+
+    def _admit_task(self, site, grant):
+        request = grant.slot.capture.target
+        return admit_collection_task(
+            site, operation="FIT_AP_OPTICAL", session_id=grant.slot.capture.session_id,
+            source_id=request.target.source_id, generation_id=request.target.generation_id,
+            device_id=request.fit_ap_id, address_id=request.address_id, role=request.role,
+        )
+
     def _claim(self, grant, profile) -> None:
         slot = grant.slot
         name = f"fit-ap-optical-{slot.capture.target.site_id}-{slot.capture.session_id}-{slot.capture.sequence}-consumed.proof"
@@ -228,15 +250,12 @@ class ProductFitApOpticalOwner:
             )):
                 raise PermissionError("FIT-AP optical owner already used or stopping")
             with (
-                _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant,
-                _protected_profile(self._grant.location.directory) as evidence,
+                self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant,
+                self._hold_evidence(grant) as evidence,
                 ExitStack() as index_hold,
             ):
-                if grant != self._grant or (evidence.volume_id, evidence.file_id) != (
-                    grant.location.volume_id, grant.location.file_id,
-                ):
+                if grant != self._grant:
                     raise PermissionError("FIT-AP optical independent approval changed")
-                request = grant.slot.capture.target
                 with _reserve_persistent_v2_collector(
                     grant.slot.target.reservation, approved_static_file_id=grant.slot.static_file_id,
                 ) as task_site:
@@ -249,11 +268,7 @@ class ProductFitApOpticalOwner:
                     index_ids = pin_collection_indexes(
                         index_root, task_site, index_hold, forbidden_ids=grant.data_ids,
                     )
-                    admission = admit_collection_task(
-                        task_site, operation="FIT_AP_OPTICAL", session_id=grant.slot.capture.session_id,
-                        source_id=request.target.source_id, generation_id=request.target.generation_id,
-                        device_id=request.fit_ap_id, address_id=request.address_id, role=request.role,
-                    )
+                    admission = self._admit_task(task_site, grant)
                     self._last_task_id = admission.task_id
                     transition_collection_task(task_site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
                     transition_collection_task(task_site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
@@ -263,6 +278,7 @@ class ProductFitApOpticalOwner:
                     if self._collector is not None:
                         witness, count = run_native_fit_ap_optical(
                             grant.slot, collect=self._collector, budget=self._budget, sample=self._sample, stop=self._stop,
+                            revalidate=self._revalidate_analysis,
                         )
                     else:
                         try:
@@ -273,6 +289,7 @@ class ProductFitApOpticalOwner:
                                 witness, count = run_native_fit_ap_optical(
                                     grant.slot, collect=ApprovedH3cFitApOpticalCollector(grant.slot.target, session),
                                     budget=self._budget, sample=self._sample, stop=self._stop,
+                                    revalidate=self._revalidate_analysis,
                                 )
                         except HostFitApSshCloseUnconfirmed:
                             self._close_unconfirmed = True
@@ -356,7 +373,7 @@ class ProductFitApOpticalOwner:
                 or self._stop.is_set() or self._close_unconfirmed
             ):
                 raise PermissionError("finite collection readback requires exact current owner result")
-            with _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant:
+            with self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant:
                 if grant != self._grant:
                     raise PermissionError("finite collection readback grant changed")
                 enrollment = grant.slot.target.reservation.enrollment
@@ -384,18 +401,19 @@ class ProductFitApOpticalOwner:
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("FIT-AP optical current read waits for its finite run")
         try:
-            if self._stop.is_set():
-                raise RuntimeError("FIT-AP optical owner is stopping")
+            if self._stop.is_set() or self._close_unconfirmed:
+                raise RuntimeError("FIT-AP optical owner is stopping or not drained")
             slot = self._grant.slot
             enrollment = slot.target.reservation.enrollment
             with (
+                self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant,
                 _reserve_persistent_v2_collector(
                     slot.target.reservation, approved_static_file_id=slot.static_file_id,
                 ) as site,
                 pin_persistent_windows_root(enrollment.root) as root,
                 ExitStack() as held,
             ):
-                if (root.volume_id, root.file_id) != (
+                if grant != self._grant or (root.volume_id, root.file_id) != (
                     enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
                 ):
                     raise PermissionError("FIT-AP optical current read root differs from approval")
