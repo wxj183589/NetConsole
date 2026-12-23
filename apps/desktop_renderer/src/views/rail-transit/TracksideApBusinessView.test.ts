@@ -1147,6 +1147,8 @@ describe('TracksideApBusinessView mounted behavior', () => {
       ? 'Second AP · 192.0.2.12：原始数据已保存，事实未发布'
       : 'Second AP · 192.0.2.12：未提交')
     expect(basket.text()).toContain('Third AP · 192.0.2.13：未提交')
+    expect(basket.text()).toContain('Task 11 · Session 21')
+    expect(basket.text()).toContain(`Raw ${'a'.repeat(64)}`)
     const counts = basket.get('[data-testid="native-ap-batch-counts"]').text()
     expect(counts).toContain('已完成读回 1')
     expect(counts).toContain(scenario === 'raw-only' ? '待核对结果 1' : '待核对结果 0')
