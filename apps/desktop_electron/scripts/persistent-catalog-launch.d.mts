@@ -29,7 +29,7 @@ export type ApprovedCatalogActivation =
 export function validateCatalogApproval(approval: unknown): ApprovedCatalogActivation
 
 export type StaticExportResult = 'saved' | 'exists' | 'failed' | 'unconfirmed'
-export type MachineTransferExportResult = StaticExportResult | 'unchanged'
+export type MachineTransferExportResult = StaticExportResult | 'unchanged' | 'recovered'
 export type MachineTransferImportResult = 'imported' | 'failed' | 'unconfirmed'
 
 export interface FitApCredentialScope {

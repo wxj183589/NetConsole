@@ -667,7 +667,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             ? 'saved' : ['static-import', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId
               && (msg.event.endsWith('-credential') ? [success, 'failed']
-                : [success, 'exists', ...(msg.event === 'machine-transfer-export' ? ['unchanged'] : []), 'failed']).includes(msg.status)) settleAction(msg.status)
+                : [success, 'exists', ...(msg.event === 'machine-transfer-export' ? ['unchanged', 'recovered'] : []), 'failed']).includes(msg.status)) settleAction(msg.status)
           else if (!actionUncertain) protocolFailure = true
         } else if (msg?.event === 'stopped-site-copy') {
           if (!copyRequest || copyRequest.status !== undefined || msg.request_id !== copyRequest.requestId

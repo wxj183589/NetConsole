@@ -380,13 +380,8 @@ class MachineImportReport:
     task_bindings: tuple[tuple[int, int], ...]
 
 
-def export_machine_return(
-    destination: Path, *, site_id: int, source_id: int, generation_id: int, base_revision: int,
-    revision: int, resources: list[dict[str, object]], facts: list[dict[str, object]], raw: dict[str, bytes],
-) -> MachineTransferReport:
-    """Write a canonical bounded package from a slave's completed V2 work."""
-    if not isinstance(destination, Path) or not destination.is_absolute() or destination.exists():
-        raise ValueError("machine transfer destination must be a new absolute file")
+def _planned_machine_return(*, site_id, source_id, generation_id, base_revision, revision, resources, facts, raw):
+    """Deterministic bounded package identity before any publication."""
     site_id, source_id, generation_id = (_positive(value, label) for value, label in (
         (site_id, "site_id"), (source_id, "source_id"), (generation_id, "generation_id"),
     ))
@@ -422,6 +417,20 @@ def export_machine_return(
     })
     resource_bytes, fact_bytes = _canonical(normalized_resources), _canonical(normalized_facts)
     package_id = _package_digest(manifest, resource_bytes, fact_bytes, raw_items)
+    return package_id, manifest, resource_bytes, fact_bytes, raw_items
+
+
+def export_machine_return(
+    destination: Path, *, site_id: int, source_id: int, generation_id: int, base_revision: int,
+    revision: int, resources: list[dict[str, object]], facts: list[dict[str, object]], raw: dict[str, bytes],
+) -> MachineTransferReport:
+    """Write a canonical bounded package from a slave's completed V2 work."""
+    if not isinstance(destination, Path) or not destination.is_absolute() or destination.exists():
+        raise ValueError("machine transfer destination must be a new absolute file")
+    package_id, manifest, resource_bytes, fact_bytes, raw_items = _planned_machine_return(
+        site_id=site_id, source_id=source_id, generation_id=generation_id,
+        base_revision=base_revision, revision=revision, resources=resources, facts=facts, raw=raw,
+    )
     destination.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(prefix=".machine-transfer-", suffix=".part", dir=destination.parent, delete=False) as staged:
         staging = Path(staged.name)
@@ -445,7 +454,7 @@ def export_machine_return(
             raise ValueError("published machine transfer failed exact readback")
     finally:
         staging.unlink(missing_ok=True)
-    return MachineTransferReport(destination, package_id, revision, len(normalized_resources), len(normalized_facts))
+    return MachineTransferReport(destination, package_id, revision, len(resources), len(facts))
 
 
 def _read_package(path: Path) -> tuple[str, dict, list[dict], list[dict], dict[str, bytes]]:

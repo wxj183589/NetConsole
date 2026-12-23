@@ -353,6 +353,7 @@ def test_export_after_unconfirmed_package_does_not_reuse_revision(isolated, monk
     folder.mkdir()
     destination = SimpleNamespace(canonical_root=folder)
     resources = [_resource(91, "switch", "switch", "192.0.2.91")]
+    write_state = child._write_machine_export_state
     monkeypatch.setattr(child, "_write_machine_export_state", lambda *a: (_ for _ in ()).throw(OSError("simulated interruption")))
     with pytest.raises(OSError, match="interruption"):
         child._publish_machine_delta(destination, folder / "one.zip", site_id=505, source_id=source, generation_id=generation,
@@ -361,3 +362,56 @@ def test_export_after_unconfirmed_package_does_not_reuse_revision(isolated, monk
     assert (folder / "machine-transfer-export-pending.json").is_file()
     with pytest.raises(ValueError, match="previous publication is unconfirmed"):
         child._machine_export_delta(destination, 505, source, generation, resources)
+    monkeypatch.setattr(child, "_write_machine_export_state", write_state)
+    assert child._recover_machine_export_state(
+        destination, site_id=505, source_id=source, generation_id=generation,
+        include_results=False, hold_return=None,
+    )
+    assert not (folder / "machine-transfer-export-pending.json").exists()
+    assert child._machine_export_delta(destination, 505, source, generation, resources) == ([], 1, set(), 2)
+
+
+def test_recovery_of_return_requires_exact_package_and_independent_authority(isolated, monkeypatch):
+    from contextlib import nullcontext
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from types import SimpleNamespace
+    folder = isolated / "exports"
+    folder.mkdir()
+    destination = SimpleNamespace(canonical_root=folder)
+    resources = [_resource(91, "switch", "switch", "192.0.2.91")]
+    child._publish_machine_delta(destination, folder / "base.zip", site_id=506, source_id=1, generation_id=1,
+        base_revision=0, resources=resources, changes=resources, facts=[], raw={}, exported_task_ids=set(), schema=2)
+    payload = b"native response"
+    fact = _fact(9001, 91, "SWITCH_PORT_INVENTORY", "192.0.2.91",
+                 [{"interface_name":"Gi1/0/1","status":"up"}], "raw/9001.bin", payload, 20)
+    write_state = child._write_machine_export_state
+    monkeypatch.setattr(child, "_write_machine_export_state", lambda *a: (_ for _ in ()).throw(OSError("simulated interruption")))
+    path = folder / "return.zip"
+    with pytest.raises(OSError, match="interruption"):
+        child._publish_machine_delta(destination, path, site_id=506, source_id=1, generation_id=1,
+            base_revision=1, resources=resources, changes=[], facts=[fact], raw={"raw/9001.bin":payload},
+            exported_task_ids={9001}, schema=2, include_results=True)
+    monkeypatch.setattr(child, "_write_machine_export_state", write_state)
+    state = (folder / "machine-transfer-export-state.json").read_bytes()
+    with pytest.raises(ValueError):
+        child._recover_machine_export_state(destination, site_id=506, source_id=1, generation_id=1,
+            include_results=False, hold_return=None)
+    with pytest.raises(ValueError, match="separate existing operator approval"):
+        child._recover_machine_export_state(destination, site_id=506, source_id=1, generation_id=1,
+            include_results=True, hold_return=None)
+
+    package_bytes = path.read_bytes()
+    path.unlink()
+    # Different canonical packet with same source/revision cannot advance checkpoint.
+    changed = b"different response"
+    tampered = {**fact,"raw_sha256":sha256(changed).hexdigest()}
+    export_machine_return(path, site_id=506, source_id=1, generation_id=1, base_revision=1,
+        revision=2, resources=[], facts=[tampered], raw={"raw/9001.bin":changed})
+    with pytest.raises(ValueError, match="package identity differs"):
+        child._recover_machine_export_state(destination, site_id=506, source_id=1, generation_id=1,
+            include_results=True, hold_return=nullcontext)
+    assert (folder / "machine-transfer-export-state.json").read_bytes() == state
+    path.write_bytes(package_bytes)
+    assert child._recover_machine_export_state(destination, site_id=506, source_id=1, generation_id=1,
+        include_results=True, hold_return=nullcontext)
+    assert child._machine_export_delta(destination, 506, 1, 1, resources) == ([], 2, {9001}, 2)

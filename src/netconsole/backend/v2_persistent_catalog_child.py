@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict
+from hashlib import sha256
+from zipfile import BadZipFile
 import json
 import os
 import re
@@ -23,7 +25,7 @@ from starlette.staticfiles import StaticFiles
 from netconsole.application.rail_transit.v2_static_catalog_import_approval import read_static_catalog_import_approval
 from netconsole.application.rail_transit.v2_machine_transfer import (
     capture_machine_return_facts, export_machine_return, import_machine_return,
-    native_machine_return_raw_reader, _return_task_ids, _normalize_resource,
+    native_machine_return_raw_reader, _return_task_ids, _normalize_resource, _planned_machine_return, _read_package,
 )
 from netconsole.application.rail_transit.v2_machine_return_approval import hold_machine_return_approval
 from netconsole.application.rail_transit.v2_static_catalog_publish import (
@@ -281,8 +283,7 @@ def _machine_export_delta(destination, site_id: int, source_id: int, generation_
     return changes, previous_revision, previous_tasks, prior_schema
 
 
-def _write_machine_export_state(destination, site_id: int, source_id: int, generation_id: int, revision: int, resources, exported_task_ids, schema):
-    path = destination.canonical_root / "machine-transfer-export-state.json"
+def _machine_export_state_bytes(site_id: int, source_id: int, generation_id: int, revision: int, resources, exported_task_ids, schema):
     body = {"schema": schema, "source_id": source_id, "generation_id": generation_id,
             "revision": revision, "resources": [{**item, "expected_revision": 0} for item in resources]}
     if schema == 2:
@@ -292,6 +293,23 @@ def _write_machine_export_state(destination, site_id: int, source_id: int, gener
     encoded = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     if len(encoded) > 16 * 1024 * 1024:
         raise ValueError("machine transfer export state exceeds bound")
+    return encoded
+
+
+def _machine_export_checkpoint_bytes(destination):
+    path = destination.canonical_root / "machine-transfer-export-state.json"
+    if not path.exists():
+        if path.is_symlink():
+            raise ValueError("machine transfer checkpoint path is not canonical")
+        return None
+    if safe_path(path) != path or path.stat().st_size > 16 * 1024 * 1024:
+        raise ValueError("machine transfer checkpoint path is not canonical")
+    return path.read_bytes()
+
+
+def _write_machine_export_state(destination, site_id, source_id, generation_id, revision, resources, exported_task_ids, schema):
+    path = destination.canonical_root / "machine-transfer-export-state.json"
+    encoded = _machine_export_state_bytes(site_id, source_id, generation_id, revision, resources, exported_task_ids, schema)
     if path.exists() and safe_path(path) != path:
         raise ValueError("machine transfer export state path is not canonical")
     staging = None
@@ -309,31 +327,47 @@ def _write_machine_export_state(destination, site_id: int, source_id: int, gener
 
 def _publish_machine_delta(
     destination, path, *, site_id, source_id, generation_id, base_revision,
-    resources, changes, facts, raw, exported_task_ids, schema,
+    resources, changes, facts, raw, exported_task_ids, schema, include_results=False,
 ):
     # A crash after ZIP publication but before the revision checkpoint must
     # never release a second different package with the same revision.
     pending = destination.canonical_root / "machine-transfer-export-pending.json"
+    base = _machine_export_checkpoint_bytes(destination)
+    next_state = _machine_export_state_bytes(
+        site_id, source_id, generation_id, base_revision + 1, resources, exported_task_ids, schema,
+    )
+    package_id, *_ = _planned_machine_return(
+        site_id=site_id, source_id=source_id, generation_id=generation_id, base_revision=base_revision,
+        revision=base_revision + 1, resources=changes, facts=facts, raw=raw,
+    )
+    marker = json.dumps({
+        "schema": 2, "site_id": site_id, "source_id": source_id, "generation_id": generation_id,
+        "revision": base_revision + 1, "filename": path.name, "package_id": package_id,
+        "base_sha256": None if base is None else sha256(base).hexdigest(),
+        "next_sha256": sha256(next_state).hexdigest(), "state_schema": schema,
+        "collection_results": include_results,
+    }, sort_keys=True, separators=(",", ":")).encode()
     identity = None
     published = False
     try:
         with pending.open("xb") as stream:
             stat = os.fstat(stream.fileno())
             identity = stat.st_dev, stat.st_ino
-            stream.write(json.dumps({
-                "site_id": site_id, "source_id": source_id, "generation_id": generation_id,
-                "revision": base_revision + 1, "filename": path.name,
-            }, sort_keys=True, separators=(",", ":")).encode())
+            stream.write(marker)
             stream.flush()
             os.fsync(stream.fileno())
-        export_machine_return(
+        report = export_machine_return(
             path, site_id=site_id, source_id=source_id, generation_id=generation_id,
             base_revision=base_revision, revision=base_revision + 1, resources=changes, facts=facts, raw=raw,
         )
+        if report.package_id != package_id:
+            raise ValueError("machine transfer prepared package identity changed")
         _write_machine_export_state(
             destination, site_id, source_id, generation_id, base_revision + 1,
             resources, exported_task_ids, schema,
         )
+        if _machine_export_checkpoint_bytes(destination) != next_state:
+            raise ValueError("machine transfer checkpoint readback differs")
         published = True
     finally:
         # A missing final package permits retry. An uncertain published package
@@ -348,9 +382,83 @@ def _publish_machine_delta(
                 pass
 
 
+def _recover_machine_export_state(destination, *, site_id, source_id, generation_id, include_results, hold_return):
+    """Recover only a previously published exact package after a lost checkpoint."""
+    pending = destination.canonical_root / "machine-transfer-export-pending.json"
+    if not pending.exists() and not pending.is_symlink():
+        return False
+    if safe_path(pending) != pending or pending.stat().st_size > 4096:
+        raise ValueError("machine transfer pending export scope differs")
+    marker = pending.read_bytes()
+    pending_identity = pending.stat()
+    record = json.loads(marker)
+    if (
+        type(record) is not dict
+        or record.keys() != {"schema", "site_id", "source_id", "generation_id", "revision", "filename",
+                             "package_id", "base_sha256", "next_sha256", "state_schema", "collection_results"}
+        or json.dumps(record, sort_keys=True, separators=(",", ":")).encode() != marker
+        or record["schema"] != 2
+        or (record["site_id"], record["source_id"], record["generation_id"]) != (site_id, source_id, generation_id)
+        or type(record["revision"]) is not int or record["revision"] < 1
+        or record["state_schema"] not in (1, 2)
+        or type(record["collection_results"]) is not bool
+        or record["collection_results"] != include_results
+        or not _hex(record["package_id"], 64) or not _hex(record["next_sha256"], 64)
+        or record["base_sha256"] is not None and not _hex(record["base_sha256"], 64)
+    ):
+        raise ValueError("machine transfer previous publication cannot be independently reconciled")
+    if include_results and not callable(hold_return):
+        raise ValueError("machine return recovery requires the separate existing operator approval")
+    path = destination.canonical_root / _machine_filename(record["filename"])
+    if not path.exists() or safe_path(path) != path:
+        raise ValueError("machine transfer previous package is not available")
+    with hold_return() if include_results else nullcontext():
+        package_id, manifest, changes, facts, _ = _read_package(path)
+        if package_id != record["package_id"] or (
+            manifest["site_id"], manifest["source_id"], manifest["generation_id"], manifest["revision"]
+        ) != (site_id, source_id, generation_id, record["revision"]):
+            raise ValueError("machine transfer previously published package identity differs")
+        if facts and not include_results:
+            raise ValueError("unexpected Raw in Static checkpoint")
+        prior = _machine_export_checkpoint_bytes(destination)
+        prior_digest = None if prior is None else sha256(prior).hexdigest()
+        if prior_digest != record["next_sha256"]:
+            if prior_digest != record["base_sha256"]:
+                raise ValueError("machine transfer prior checkpoint changed")
+            state = json.loads(prior) if prior is not None else {
+                "resources": [], "revision": 0, "exported_task_ids": [],
+            }
+            if state["revision"] != manifest["base_revision"]:
+                raise ValueError("machine transfer pending revision chain differs")
+            resources = {item["local_id"]: item for item in state["resources"]}
+            for delta in changes:
+                if delta["op"] == "retire":
+                    resources.pop(delta["local_id"], None)
+                else:
+                    resources[delta["local_id"]] = {**delta, "expected_revision": 0}
+            tasks = _return_task_ids(state.get("exported_task_ids", []))
+            tasks.update(fact["remote_task_id"] for fact in facts)
+            resources = [resources[key] for key in sorted(resources)]
+            next_state = _machine_export_state_bytes(
+                site_id, source_id, generation_id, record["revision"], resources, tasks, record["state_schema"],
+            )
+            if sha256(next_state).hexdigest() != record["next_sha256"]:
+                raise ValueError("machine transfer reconstructed checkpoint differs")
+            _write_machine_export_state(
+                destination, site_id, source_id, generation_id, record["revision"], resources, tasks, record["state_schema"],
+            )
+            if _machine_export_checkpoint_bytes(destination) != next_state:
+                raise ValueError("machine transfer recovered checkpoint readback differs")
+        found = pending.lstat()
+        if (found.st_dev, found.st_ino) != (pending_identity.st_dev, pending_identity.st_ino) or pending.read_bytes() != marker:
+            raise ValueError("machine transfer pending marker changed during reconciliation")
+        pending.unlink()
+    return True
+
+
 def _machine_export_command(
     message, *, destination, site, site_id, launch_id, source_id, generation_id,
-    output, capture_return=None,
+    output, capture_return=None, hold_return=None,
 ):
     if type(message) is not dict or message.get("command") != "export-machine-transfer":
         return False
@@ -368,6 +476,12 @@ def _machine_export_command(
             or decode_id(message["site_id"]) != site_id or message["launch_id"] != launch_id
         ):
             raise ValueError("machine transfer export owner scope declined")
+        if _recover_machine_export_state(
+            destination, site_id=site_id, source_id=source_id, generation_id=generation_id,
+            include_results=include_results, hold_return=hold_return,
+        ):
+            _event(output, "machine-transfer-export", request_id=request_id, status="recovered")
+            return True
         path = destination.canonical_root / filename
         resources = _machine_resources(site)
         changes, base_revision, previous_tasks, prior_schema = _machine_export_delta(destination, site_id, source_id, generation_id, resources)
@@ -386,11 +500,12 @@ def _machine_export_command(
                         destination, path, site_id=site_id, source_id=source_id, generation_id=generation_id,
                         base_revision=base_revision, resources=resources, changes=changes, facts=facts, raw=raw,
                         exported_task_ids=previous_tasks | selected_tasks, schema=prior_schema,
+                        include_results=include_results,
                     )
                     result = "saved"
     except FileExistsError:
         result = "exists"
-    except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+    except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError, BadZipFile):
         result = "failed"
     _event(output, "machine-transfer-export", request_id=request_id, status=result)
     return True
@@ -420,7 +535,7 @@ def _machine_import_command(
         result = "imported"
     except FileNotFoundError:
         result = "failed"
-    except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+    except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError, BadZipFile):
         result = "failed"
     _event(output, "machine-transfer-import", request_id=request_id, status=result)
     return True
@@ -841,13 +956,18 @@ def serve_from_parent(
                     pass
 
             @contextmanager
-            def capture_machine_results(previous_tasks):
+            def hold_machine_results():
                 if not can_return_collection_results or not server.started or server.should_exit:
                     raise ValueError("approved machine collection return is not available")
                 with hold_machine_return_approval(
                     operator, export_destination, enrollment,
                     source_id=machine_source_id, generation_id=machine_generation_id,
-                ), native_machine_return_raw_reader(
+                ):
+                    yield
+
+            @contextmanager
+            def capture_machine_results(previous_tasks):
+                with hold_machine_results(), native_machine_return_raw_reader(
                     machine_site, root_volume_id=enrollment.approved_root_volume_id,
                     root_file_id=enrollment.approved_root_file_id,
                 ) as read_raw:
@@ -934,6 +1054,7 @@ def serve_from_parent(
                                 site_id=site_id, launch_id=request["launch_id"],
                                 source_id=machine_source_id, generation_id=machine_generation_id, output=output,
                                 capture_return=capture_machine_results if can_return_collection_results else None,
+                                hold_return=hold_machine_results if can_return_collection_results else None,
                             )
                             or _machine_import_command(
                                 command, destination=export_destination, write_owner=machine_write_owner,
