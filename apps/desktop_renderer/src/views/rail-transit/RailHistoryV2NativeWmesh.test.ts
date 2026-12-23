@@ -380,5 +380,24 @@ it('reads ordinary enrolled WMESH histories by exact mapped address and bounded 
     expect(wrapper.getComponent(GroundNativeMrHistory).props()).toMatchObject({peer:true,target:{...binding,deviceId:'21',addressId:'23',role:'BACKUP',from:'2026-12-22T00:00:00.000Z',before:'2026-12-22T00:01:00.000Z'}})
     await wrapper.get('[data-testid="mr-complete-local-history"]').trigger('click');await flushPromises()
     expect(wrapper.getComponent(GroundNativeMrHistory).props('peer')).toBe(false)
+
+    const exportAction=()=>wrapper.get('[data-testid="native-wmesh-export-range"]')
+    const exportStatus='[data-testid="native-wmesh-export-status"]'
+    let finish!:(value:{status:'saved'})=>void
+    runtime.download.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+    await exportAction().trigger('click')
+    expect(wrapper.get(exportStatus).text()).toContain('导出仍在进行')
+    await wrapper.setProps({endTime:'2026-12-22T00:02:00Z'})
+    expect(wrapper.get(exportStatus).text()).toContain('导出仍在进行')
+    expect(exportAction().attributes('disabled')).toBeDefined()
+    finish({status:'saved'});await flushPromises()
+    expect(wrapper.find(exportStatus).exists()).toBe(false)
+    expect(exportAction().attributes('disabled')).toBeUndefined()
+
+    runtime.download.mockRejectedValueOnce(new Error('internal export detail'))
+    await exportAction().trigger('click');await flushPromises()
+    expect(wrapper.get(exportStatus).text()).toContain('导出未完成，可重试')
+    expect(wrapper.text()).not.toContain('internal export detail')
+    expect(exportAction().attributes('disabled')).toBeUndefined()
   }finally{wrapper.unmount()}
 })
