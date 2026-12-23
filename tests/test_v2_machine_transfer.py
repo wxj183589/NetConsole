@@ -113,7 +113,7 @@ def test_machine_transfer_revision_conflict_and_switch_fact_return(isolated):
         import_machine_return(site, conflicting, source_id=source, generation_id=generation)
 
 
-def _native_collection_fixture(site, source, generation, device, operation, role, stamp):
+def _native_collection_fixture(site, source, generation, device, operation, role, stamp, *, native_path_ids=False):
     """Provision isolated, deterministic completed evidence, not actual Windows capture."""
     from threading import Event
     from netconsole.core.v2_integer_identity import SourceDeviceKey
@@ -168,7 +168,8 @@ def _native_collection_fixture(site, source, generation, device, operation, role
     path.with_suffix(".receipt").write_bytes(receipt)
     finish_collection_task(
         owner, admission, outcome="OBSERVED", fact_count=count, raw_receipt_sha256=sha256(receipt).hexdigest(),
-        raw_file_id=f"{2*admission.task_id:032x}", receipt_file_id=f"{2*admission.task_id+1:032x}",
+        raw_file_id=sha256(str(path).encode()).hexdigest()[:32] if native_path_ids else f"{2*admission.task_id:032x}",
+        receipt_file_id=sha256(str(path.with_suffix(".receipt")).encode()).hexdigest()[:32] if native_path_ids else f"{2*admission.task_id+1:032x}",
         raw_locator=locator, observed_at_ns=stamp,
     )
     return admission, raw_payload, path
@@ -1651,3 +1652,80 @@ def test_private_runtime_optical_return_reopens_peer_current(monkeypatch,tmp_pat
         result=client.get(url,params=params,headers={"x-netconsole-session":token})
         assert result.status_code==200,result.text
         assert len(result.json()["items"])==1 and result.json()["items"][0]["rx_dbm"]==-7.55
+
+def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,enrolled):
+    from io import StringIO
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_persistent_catalog_child as child,v2_persistent_catalog as catalog
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.backend.v2_product_runtime_ac_resources import ProductRuntimeAcResourceCoordinator
+    from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
+    from netconsole.storage import v2_persistent_bootstrap as storage
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history,read_collection_raw_evidence
+    from netconsole.application.rail_transit.v2_machine_transfer import _address_id
+    from netconsole.core.v2_collection_resources import ResourceBudget,ResourceSample
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    from test_v2_product_runtime_heartbeat import runtime_site_fixture
+    from test_v2_persistent_collector_lease import enrolled as enrolled_fixture
+    sender,_leaf,_control,pin,_protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    site=foundation.PersistentIntegerSite(sender.enrollment.root,sender.enrollment.site_id)
+    ac=site.save_device("new AC",kind="ac",primary_address="192.0.2.77")
+    switch=site.save_device("new switch",kind="switch",primary_address="192.0.2.78",backup_address="192.0.2.79")
+    sender_addr=_address_id(site,ac,"PRIMARY","192.0.2.77")
+    sender.register_local_source(ac,sender_addr)
+    selected=sender.resolve_target(ac,sender_addr)
+    source,generation=selected.source_id,selected.generation_id
+    first,ac_raw,_=_native_collection_fixture(site,source,generation,ac,"AC_FIT_AP_RESOURCES","PRIMARY",100,native_path_ids=True)
+    second,sw_raw,_=_native_collection_fixture(site,source,generation,switch,"SWITCH_PORT_INVENTORY","BACKUP",110,native_path_ids=True)
+    exchange=tmp_path/"base-exchange";exchange.mkdir()
+    with pin(sender.enrollment.root) as root:
+        destination=SimpleNamespace(canonical_root=exchange,api=root.api,acl=root.acl,volume_id=root.volume_id,file_id="f"*32)
+    monkeypatch.setattr(storage,"pin_persistent_windows_root",pin)
+    def action(owner,command,filename="base.zip"):
+        message={"command":command,"request_id":"4"*32,"site_id":owner.enrollment.site_id,"launch_id":owner.launch_id,"filename":filename}
+        out=StringIO()
+        assert child._runtime_collection_transfer_command(message,runtime=owner,destination=destination,site_id=owner.enrollment.site_id,
+            launch_id=owner.launch_id,running=lambda:True,output=out)
+        return json.loads(out.getvalue())["status"]
+    assert action(sender,"export-base-collection-transfer")=="saved"
+    assert action(sender,"export-base-collection-transfer","again.zip")=="unchanged"
+    assert action(sender,"import-base-collection-transfer")=="failed"
+    receiver_tmp=tmp_path/"base-receiver";receiver_tmp.mkdir()
+    recipient_fixture=enrolled_fixture.__wrapped__(monkeypatch,receiver_tmp)
+    receiver,_leaf,_control,_pin,_protected=runtime_site_fixture(monkeypatch,receiver_tmp,recipient_fixture,writable_receipt=True)
+    recipient=foundation.PersistentIntegerSite(receiver.enrollment.root,receiver.enrollment.site_id)
+    assert recipient.register_source("sender")==source
+    assert recipient.enroll_source_generation(source)==generation
+    recipient.bind_source_device(SourceDeviceKey(source,generation,11),11)
+    recipient.bind_source_device(SourceDeviceKey(source,generation,33),33)
+    receiver.register_local_source(11,21)
+    prior=receiver.static_receipt
+    assert action(receiver,"import-lldp-transfer")=="failed"
+    assert action(receiver,"import-base-collection-transfer")=="imported"
+    assert receiver.static_receipt!=prior
+    assert action(receiver,"import-base-collection-transfer")=="imported"
+    host=ProductRuntimeAdmission(receiver._selection,receiver._receipt,"b"*32)
+    host_ac=recipient.resolve_source_device(SourceDeviceKey(source,generation,ac))
+    host_sw=recipient.resolve_source_device(SourceDeviceKey(source,generation,switch))
+    ac_addr=_address_id(recipient,host_ac,"PRIMARY","192.0.2.77")
+    sw_addr=_address_id(recipient,host_sw,"BACKUP","192.0.2.79")
+    with host.hold_site() as (site,root,held):
+        for operation,device,address,expected in (("AC_FIT_AP_RESOURCES",host_ac,ac_addr,ac_raw),("SWITCH_PORT_INVENTORY",host_sw,sw_addr,sw_raw)):
+            item,=read_collection_history(site,operation=operation,device_id=device,address_id=address)
+            bound,data,_=read_collection_raw_evidence(site,item.task_id)
+            assert data==expected and bound.fact_count==1
+    budget=ResourceBudget()
+    owners={"AC_FIT_AP_RESOURCES":ProductRuntimeAcResourceCoordinator(host,"AC_FIT_AP_RESOURCES",budget=budget,sample=lambda:ResourceSample(budget.disk_soft_bytes+1)),
+            "SWITCH_PORT_INVENTORY":ProductRuntimeSwitchPortCoordinator(host,"SWITCH_PORT_INVENTORY",budget=budget,sample=lambda:ResourceSample(budget.disk_soft_bytes+1))}
+    token="a"*32
+    with catalog.open_v2_persistent_catalog(host.enrollment,session_token=token,launch_id=host.launch_id,
+          runtime_admission=host,live_static_enrollment=host.live_static_enrollment,runtime_finite_owners=owners) as app,TestClient(app) as client:
+        shared={"site_id":str(host.enrollment.site_id),"requested_launch_id":host.launch_id}
+        for route,key,device,address in (("ac-fit-ap-resources","ac_id",host_ac,ac_addr),("switch-port-inventory","device_id",host_sw,sw_addr)):
+            url=f"/api/v2/integer/catalog/{route}"
+            params=shared|{key:str(device),"address_id":str(address)}
+            assert client.get(url,params=params).status_code==401
+            result=client.get(url,params=params,headers={"x-netconsole-session":token})
+            assert result.status_code==200,result.text
+            assert result.json()["status"]=="observed" and len(result.json()["items"])==1

@@ -191,3 +191,18 @@ test('RuntimeOptical return selects only the confirmed RuntimeOptical action', a
   assert.equal(await runMachineTransferImport({owned:logs,isCurrent:()=>true,choose:select,confirm,runtimeOptical:true}),'imported')
   assert.deepEqual(calls,['runtimeOptical.zip','runtimeOptical.zip'])
 })
+
+test('RuntimeBase return selects only the confirmed RuntimeBase action', async () => {
+  const calls=[]
+  const qp={...owned, exportMachineQuickPingReturn:async()=>assert.fail('wrong exporter'),importMachineQuickPingReturn:async()=>assert.fail('wrong importer')}
+  const choose=async()=>({canceled:false,filePath:'D:\\exchange\\runtimeBase.zip'})
+  const select=async()=>({canceled:false,filePaths:['D:\\exchange\\runtimeBase.zip']})
+  const confirm=async()=>true
+  assert.equal(await runMachineReturnExport({owned:qp,isCurrent:()=>true,choose,confirm,runtimeBase:true}),'unavailable')
+  const logs={...qp,exportMachineRuntimeBaseReturn:async name=>{calls.push(name);return 'saved'},importMachineRuntimeBaseReturn:async name=>{calls.push(name);return 'imported'}}
+  assert.equal(await runMachineReturnExport({owned:logs,isCurrent:()=>true,choose,confirm,runtimeBase:true,quickPing:true}),'unavailable')
+  assert.equal(await runMachineReturnExport({owned:logs,isCurrent:()=>true,choose,confirm,runtimeBase:true}),'saved')
+  assert.equal(await runMachineTransferImport({owned:logs,isCurrent:()=>true,choose:select,runtimeBase:true}),'unavailable')
+  assert.equal(await runMachineTransferImport({owned:logs,isCurrent:()=>true,choose:select,confirm,runtimeBase:true}),'imported')
+  assert.deepEqual(calls,['runtimeBase.zip','runtimeBase.zip'])
+})

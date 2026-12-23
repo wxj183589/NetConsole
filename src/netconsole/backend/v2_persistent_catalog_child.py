@@ -717,10 +717,11 @@ def _machine_import_command(
 
 def _runtime_collection_transfer_command(message, *, runtime, destination, site_id, launch_id, running, output):
     """Private Main action, never a generic Renderer permission or external per-op grant."""
-    if type(message) is not dict or message.get("command") not in {"export-heartbeat-transfer","import-heartbeat-transfer","export-quick-ping-transfer","import-quick-ping-transfer","export-syslog-transfer","import-syslog-transfer","export-mr-mesh-transfer","import-mr-mesh-transfer","export-ac-mesh-transfer","import-ac-mesh-transfer","export-lldp-transfer","import-lldp-transfer","export-optical-transfer","import-optical-transfer"}:
+    if type(message) is not dict or message.get("command") not in {"export-heartbeat-transfer","import-heartbeat-transfer","export-quick-ping-transfer","import-quick-ping-transfer","export-syslog-transfer","import-syslog-transfer","export-mr-mesh-transfer","import-mr-mesh-transfer","export-ac-mesh-transfer","import-ac-mesh-transfer","export-lldp-transfer","import-lldp-transfer","export-optical-transfer","import-optical-transfer","export-base-collection-transfer","import-base-collection-transfer"}:
         return False
     export = message["command"].startswith("export-")
-    operation = "FIT_AP_OPTICAL" if "optical" in message["command"] else "SWITCH_LLDP" if "lldp" in message["command"] else "AC_MESH_LINK" if "ac-mesh" in message["command"] else "MR_MESH_LINK" if "mr-mesh" in message["command"] else "SYSLOG" if "syslog" in message["command"] else "QUICK_PING" if "quick-ping" in message["command"] else "HEARTBEAT"
+    operation = "BASE_COLLECTION" if "base-collection" in message["command"] else "FIT_AP_OPTICAL" if "optical" in message["command"] else "SWITCH_LLDP" if "lldp" in message["command"] else "AC_MESH_LINK" if "ac-mesh" in message["command"] else "MR_MESH_LINK" if "mr-mesh" in message["command"] else "SYSLOG" if "syslog" in message["command"] else "QUICK_PING" if "quick-ping" in message["command"] else "HEARTBEAT"
+    allowed_operations = frozenset({"AC_FIT_AP_RESOURCES","SWITCH_PORT_INVENTORY"}) if operation=="BASE_COLLECTION" else frozenset({operation})
     event = "machine-transfer-export" if export else "machine-transfer-import"
     request_id = message.get("request_id")
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
@@ -749,8 +750,8 @@ def _runtime_collection_transfer_command(message, *, runtime, destination, site_
                     else:
                         with native_machine_return_raw_reader(candidate,root_volume_id=root.volume_id,root_file_id=root.file_id) as read:
                             yield capture_machine_return_facts(site,source_id=identity.source_id,generation_id=identity.generation_id,
-                                exported_task_ids=previous,read_raw_pair=read,operations=frozenset({operation}))
-                flag = "include_optical_results" if operation=="FIT_AP_OPTICAL" else "include_lldp_results" if operation=="SWITCH_LLDP" else "include_ac_mesh_results" if operation=="AC_MESH_LINK" else "include_mr_mesh_results" if operation=="MR_MESH_LINK" else "include_syslog_results" if operation=="SYSLOG" else "include_quick_ping_results" if operation=="QUICK_PING" else "include_heartbeat_results"
+                                exported_task_ids=previous,read_raw_pair=read,operations=allowed_operations)
+                flag = "include_collection_results" if operation=="BASE_COLLECTION" else "include_optical_results" if operation=="FIT_AP_OPTICAL" else "include_lldp_results" if operation=="SWITCH_LLDP" else "include_ac_mesh_results" if operation=="AC_MESH_LINK" else "include_mr_mesh_results" if operation=="MR_MESH_LINK" else "include_syslog_results" if operation=="SYSLOG" else "include_quick_ping_results" if operation=="QUICK_PING" else "include_heartbeat_results"
                 forwarded = {**message,"command":"export-machine-transfer",flag:True}
                 buffered = StringIO()
                 _machine_export_command(forwarded,destination=destination,site=candidate,site_id=site_id,launch_id=launch_id,
@@ -761,7 +762,8 @@ def _runtime_collection_transfer_command(message, *, runtime, destination, site_
                     capture_mr_mesh_return=capture,hold_mr_mesh_return=nullcontext,
                     capture_ac_mesh_return=capture,hold_ac_mesh_return=nullcontext,
                     capture_lldp_return=capture,hold_lldp_return=nullcontext,
-                    capture_optical_return=capture,hold_optical_return=nullcontext,require_facts=True)
+                    capture_optical_return=capture,hold_optical_return=nullcontext,
+                    capture_return=capture,hold_return=nullcontext,require_facts=True)
                 status = json.loads(buffered.getvalue())["status"]
         else:
             path = destination.canonical_root/filename
@@ -772,7 +774,7 @@ def _runtime_collection_transfer_command(message, *, runtime, destination, site_
                 destination.api.snapshot_length(handle,16*1024*1024)
                 package,manifest,_resources,facts,_raw = _read_package(path)
                 source,generation = manifest["source_id"],manifest["generation_id"]
-                if manifest["site_id"] != site_id or not facts or any(fact["operation"] != operation for fact in facts):
+                if manifest["site_id"] != site_id or not facts or any(fact["operation"] not in allowed_operations for fact in facts):
                     raise PermissionError("selected package is not an enrolled peer collection return")
                 with runtime.metadata_writer().open(runtime=runtime) as session:
                     candidate=session.site
@@ -786,7 +788,7 @@ def _runtime_collection_transfer_command(message, *, runtime, destination, site_
                             if db.execute("SELECT 1 FROM source_generations WHERE source_id=? AND generation_id=? AND generation_id=(SELECT max(generation_id) FROM source_generations WHERE source_id=?)", (source,generation,source)).fetchone() is None:
                                 raise PermissionError("selected peer generation is not currently enrolled")
                         import_machine_return(candidate,path,source_id=source,generation_id=generation,
-                            allowed_operations=frozenset({operation}),expected_package_id=package,
+                            allowed_operations=allowed_operations,expected_package_id=package,
                             static_stage=lambda operation: session.mutate(operation,managed_transfer=True))
         _event(output,event,request_id=request_id,status=status if export else "imported")
     except MachineMetadataUpgradeRequired:
@@ -1624,7 +1626,7 @@ def serve_from_parent(
                     **({"selected_static_import": True} if receipt.primary_site_id is None and runtime_admission is not None else {})}
                    if selected_static is not None else {}),
                 **({"copy_reader_scope": copy_reader_scope} if copy_reader_scope is not None else {}),
-                **({"machine_runtime_heartbeat_return": True, "machine_runtime_quick_ping_return": True, "machine_runtime_syslog_return": True, "machine_runtime_mr_mesh_return": True, "machine_runtime_ac_mesh_return": True, "machine_runtime_lldp_return": True, "machine_runtime_optical_return": True} if runtime_admission is not None and export_destination is not None else {}),
+                **({"machine_runtime_heartbeat_return": True, "machine_runtime_quick_ping_return": True, "machine_runtime_syslog_return": True, "machine_runtime_mr_mesh_return": True, "machine_runtime_ac_mesh_return": True, "machine_runtime_lldp_return": True, "machine_runtime_optical_return": True, "machine_runtime_base_return": True} if runtime_admission is not None and export_destination is not None else {}),
                 **({"machine_transfer_source_id": str(machine_source_id),
                    "machine_transfer_generation_id": str(machine_generation_id),
                    **({"machine_return_collection_results": True} if can_return_collection_results else {}),

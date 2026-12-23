@@ -395,6 +395,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let machineRuntimeAcMeshReturn = false
   let machineRuntimeLldpReturn = false
   let machineRuntimeOpticalReturn = false
+  let machineRuntimeBaseReturn = false
   let fitApCredentialScope
   let switchCredentialScope
   let switchPortInventoryCredentialScope
@@ -592,6 +593,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   const importMachineRuntimeOpticalReturn = filename => machineRuntimeOpticalReturn && exportDirectory
     && typeof filename === 'string' && filename.length <= 101
     ? runAction('import-optical-transfer', 'machine-transfer-import', { filename }, 60000) : Promise.resolve('failed')
+  const exportMachineRuntimeBaseReturn = filename => machineRuntimeBaseReturn && exportDirectory
+    && typeof filename === 'string' && filename.length <= 101
+    ? runAction('export-base-collection-transfer', 'machine-transfer-export', { filename }, 30000) : Promise.resolve('failed')
+  const importMachineRuntimeBaseReturn = filename => machineRuntimeBaseReturn && exportDirectory
+    && typeof filename === 'string' && filename.length <= 101
+    ? runAction('import-base-collection-transfer', 'machine-transfer-import', { filename }, 60000) : Promise.resolve('failed')
   const importMachineTransfer = filename => machineTransferSourceId && machineTransferGenerationId
     && exportDirectory && typeof filename === 'string' && filename.length <= 101
     ? runAction('import-machine-transfer', 'machine-transfer-import', { filename }, 60000) : Promise.resolve('failed')
@@ -873,7 +880,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
                  || msg.ac_fit_ap_resources_credential_scope !== undefined
                  || msg.machine_transfer_source_id !== undefined
                  || msg.machine_transfer_generation_id !== undefined
-                 || msg.machine_return_collection_results !== undefined || msg.machine_return_lldp_results !== undefined || msg.machine_return_optical_results !== undefined || msg.machine_runtime_heartbeat_return !== undefined || msg.machine_runtime_quick_ping_return !== undefined || msg.machine_runtime_syslog_return !== undefined || msg.machine_runtime_mr_mesh_return !== undefined || msg.machine_runtime_ac_mesh_return !== undefined || msg.machine_runtime_lldp_return !== undefined || msg.machine_runtime_optical_return !== undefined || msg.selected_static_export !== undefined || msg.selected_static_import !== undefined) throw new Error('Invalid isolated copy reader surface')
+                 || msg.machine_return_collection_results !== undefined || msg.machine_return_lldp_results !== undefined || msg.machine_return_optical_results !== undefined || msg.machine_runtime_heartbeat_return !== undefined || msg.machine_runtime_quick_ping_return !== undefined || msg.machine_runtime_syslog_return !== undefined || msg.machine_runtime_mr_mesh_return !== undefined || msg.machine_runtime_ac_mesh_return !== undefined || msg.machine_runtime_lldp_return !== undefined || msg.machine_runtime_optical_return !== undefined || msg.machine_runtime_base_return !== undefined || msg.selected_static_export !== undefined || msg.selected_static_import !== undefined) throw new Error('Invalid isolated copy reader surface')
           } else if (msg.stopped_copy_readonly !== undefined) {
             throw new Error('Unexpected stopped-copy selection')
           }
@@ -1045,6 +1052,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               }
               machineRuntimeOpticalReturn = true
             }
+            if (msg.machine_runtime_base_return !== undefined) {
+              if (msg.machine_runtime_base_return !== true || !exportDirectory || surface !== 'product') {
+                throw new Error('Invalid enrolled runtime Base return scope')
+              }
+              machineRuntimeBaseReturn = true
+            }
             if (msg.machine_return_optical_results !== undefined) {
               if (msg.machine_return_optical_results !== true || !machineTransferSourceId
                   || !machineTransferGenerationId || !exportDirectory || surface !== 'product') {
@@ -1167,6 +1180,9 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             } : {}),
             ...(machineRuntimeOpticalReturn && exportDirectory ? {
               machineTransferDirectory: exportDirectory, exportMachineRuntimeOpticalReturn, importMachineRuntimeOpticalReturn,
+            } : {}),
+            ...(machineRuntimeBaseReturn && exportDirectory ? {
+              machineTransferDirectory: exportDirectory, exportMachineRuntimeBaseReturn, importMachineRuntimeBaseReturn,
             } : {}),
             ...(tracksideApExport ? { exportTracksideApWorkbook } : {}),
             ...(stoppedSiteCopyTarget ? { stoppedSiteCopyTarget, copyStoppedSite } : {}),
