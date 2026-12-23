@@ -244,7 +244,6 @@ class ProductQuickPingBatch:
             remaining = list(self._rows)
             inflight = {}
             wake = Event()
-            rejected = False
             # One accepted ticket per device; completion of an independent
             # device permits the next address without waiting for a slow peer.
             while remaining or inflight:
@@ -253,10 +252,9 @@ class ProductQuickPingBatch:
                     _, _, future, deadline = ticket
                     if not future.done() and (future.running() or monotonic() < deadline):
                         continue
-                    if not self._join_one(*ticket):
-                        rejected = True
+                    self._join_one(*ticket)
                     del inflight[device_id]
-                while (remaining and not rejected and not self._stop.is_set()
+                while (remaining and not self._stop.is_set()
                        and self._lease_active() and len(inflight) < self._scheduler.max_active):
                     row = next((item for item in remaining if item.device_id not in inflight), None)
                     if row is None:
@@ -264,8 +262,9 @@ class ProductQuickPingBatch:
                     remaining.remove(row)
                     ticket = self._submit_one(row)
                     if ticket is None:
-                        rejected = True
-                        break
+                        # Record this target's admission failure and keep
+                        # independent devices eligible for the same batch.
+                        continue
                     inflight[row.device_id] = ticket
                     ticket[2].add_done_callback(lambda _: wake.set())
                 if not inflight:
