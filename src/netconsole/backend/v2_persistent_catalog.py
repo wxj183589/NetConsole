@@ -965,6 +965,7 @@ def open_v2_persistent_catalog(
                 "device_batch_retire_enabled": ordinary_static_write,
                 "device_batch_create_enabled": ordinary_static_write,
                 "device_port_create_enabled": ordinary_static_write,
+                "fit_ap_controller_create_enabled": ordinary_static_write,
                 "device_backup_add_enabled": ordinary_static_write,
                 "device_primary_add_enabled": ordinary_static_write,
                 "organization_rename_enabled": ordinary_static_write,
@@ -1895,6 +1896,27 @@ def open_v2_persistent_catalog(
                 identity=_id(device_id);org=_id(payload["expected_org_id"],True)
                 port_id=mutate(writer,lambda current:add_registered_port(current,identity,payload["device_name"],payload["device_kind"],org,payload["port_name"]))
                 with runtime_metadata.hold_site() as (current,_,__):result=readback_registered_port(current,identity,port_id,payload["port_name"])
+            except BatchScopeChanged as exc:
+                raise HTTPException(409,str(exc),headers=_NO_STORE) from None
+            except ValueError as exc:
+                raise HTTPException(400,str(exc),headers=_NO_STORE) from None
+            return {**binding,**result}
+
+        @app.post("/api/v2/integer/catalog/devices/{device_id}/fit-ap-controller")
+        def add_fit_ap_controller(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,payload:object=Body(...)):
+            writer=write_scope(site_id,response,metadata=True)
+            if writer is not runtime_metadata:
+                raise HTTPException(403,"ordinary native engineering assignment unavailable",headers=_NO_STORE)
+            if requested_launch_id!=launch_id or sorted(key for key,_ in request.query_params.multi_items())!=["requested_launch_id","site_id"]:
+                raise HTTPException(409,"engineering assignment scope changed",headers=_NO_STORE)
+            if type(payload) is not dict or set(payload)!={"ap_name","ap_org_id","ac_id","ac_name","ac_org_id"} or any(type(payload[k]) is not str for k in ("ap_name","ac_name","ac_id")):
+                raise HTTPException(422,"explicit registered AP and AC required",headers=_NO_STORE)
+            from netconsole.repositories.v2_persistent_fit_ap_assignment import register_fit_ap_controller,readback_fit_ap_controller
+            from netconsole.repositories.v2_persistent_device_batch import _id,BatchScopeChanged
+            try:
+                ap_id=_id(device_id);ac_id=_id(payload["ac_id"]);ap_org=_id(payload["ap_org_id"],True);ac_org=_id(payload["ac_org_id"],True)
+                mutate(writer,lambda current:register_fit_ap_controller(current,ap_id,payload["ap_name"],ap_org,ac_id,payload["ac_name"],ac_org))
+                with runtime_metadata.hold_site() as (current,_,__):result=readback_fit_ap_controller(current,ap_id,ac_id)
             except BatchScopeChanged as exc:
                 raise HTTPException(409,str(exc),headers=_NO_STORE) from None
             except ValueError as exc:
