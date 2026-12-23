@@ -299,7 +299,7 @@ async function readNativeMrMeshRaw(row: V2CollectionHistoryItem) {
 }
 async function copyNativeEvidence(row?: NativeWmeshRow) {
   const key = props.nativeScope; const selection = nativeSelection.value; const rows = nativeRows.value
-  if (!key || !selection || !rows?.length || !currentBinding(key) || (row && !rows.includes(row))) return
+  if (loading.value || !key || !selection || !rows?.length || !currentBinding(key) || (row && !rows.includes(row))) return
   const name = nativeDevices.value.find(device => String(device.device_id) === selection.deviceId)?.name
   if (!name) return
   try {
@@ -420,7 +420,7 @@ async function readSwitches() {
           <p>传输：{{ row.transport }} · 来源端口：{{ row.source_port }} · Syslog：{{ row.format || '未识别' }} / {{ row.parse_state }}</p>
           <p>日志内容（History 事实）：<span v-if="row.message !== null && row.message !== undefined">{{ row.message }}</span><span v-else>未能解析出日志文本。</span></p>
           <p>当前许可只读经验证的 History 事实，不提供原始报文字节。</p>
-          <el-button data-testid="native-wmesh-copy-row" @click="copyNativeEvidence(row)">复制此条日志（CSV）</el-button>
+          <el-button data-testid="native-wmesh-copy-row" :disabled="loading" @click="copyNativeEvidence(row)">复制此条日志（CSV）</el-button>
         </details>
       </template>
       <section class="mr-mesh-history" aria-label="V2 MR Mesh-Link 历史">
