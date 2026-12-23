@@ -1413,6 +1413,9 @@ def _read_ledger(path: Path) -> list[dict[str, object]]:
         raise ValueError("machine transfer import ledger is invalid")
     packages = value["packages"]
     seen_packages = set()
+    revisions_by_source: dict[tuple[int, int], set[int]] = {}
+    bindings_by_source: dict[tuple[int, int], dict[int, int]] = {}
+    tasks_by_source: dict[tuple[int, int], set[int]] = {}
     for entry in packages:
         if type(entry) is not dict or set(entry) != _LEDGER_ENTRY_KEYS:
             raise ValueError("machine transfer import ledger entry is invalid")
@@ -1421,9 +1424,14 @@ def _read_ledger(path: Path) -> list[dict[str, object]]:
         if entry["package_id"] in seen_packages:
             raise ValueError("machine transfer import ledger contains duplicate package identity")
         seen_packages.add(entry["package_id"])
-        _positive(entry["source_id"], "ledger source_id")
-        _positive(entry["generation_id"], "ledger generation_id")
-        _positive(entry["revision"], "ledger revision")
+        source_id = _positive(entry["source_id"], "ledger source_id")
+        generation_id = _positive(entry["generation_id"], "ledger generation_id")
+        revision = _positive(entry["revision"], "ledger revision")
+        scope = source_id, generation_id
+        revisions = revisions_by_source.setdefault(scope, set())
+        if revision in revisions:
+            raise ValueError("machine transfer import ledger contains duplicate revision")
+        revisions.add(revision)
         for field in ("device_bindings", "task_bindings"):
             bindings = entry[field]
             if type(bindings) is not list or any(type(pair) is not list or len(pair) != 2 for pair in bindings):
@@ -1436,6 +1444,19 @@ def _read_ledger(path: Path) -> list[dict[str, object]]:
                     raise ValueError(f"machine transfer import ledger {field} contain duplicate identity")
                 remote_ids.add(remote)
                 local_ids.add(local)
+                if field == "device_bindings":
+                    previous = bindings_by_source.setdefault(scope, {}).get(remote)
+                    if previous is not None and previous != local:
+                        raise ValueError("machine transfer import ledger device binding drift")
+                    bindings_by_source[scope][remote] = local
+                else:
+                    tasks = tasks_by_source.setdefault(scope, set())
+                    if remote in tasks:
+                        raise ValueError("machine transfer import ledger contains duplicate task identity")
+                    tasks.add(remote)
+    for scope, revisions in revisions_by_source.items():
+        if revisions != set(range(1, max(revisions) + 1)):
+            raise ValueError(f"machine transfer import ledger revision sequence is invalid for {scope}")
     return packages
 
 
