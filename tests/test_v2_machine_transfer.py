@@ -1291,6 +1291,151 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
     assert all(item["origin"]=="MACHINE_RETURN" and item["raw"]["encoding"]=="MACHINE_RETURN_CONTAINER" for item in document["items"])
 
 
+def test_syslog_duplicate_import_recovers_missing_facts(monkeypatch, tmp_path, enrolled):
+    from threading import Event
+    import socket
+    from fastapi.testclient import TestClient
+    from netconsole.application.rail_transit import (
+        v2_machine_transfer as transfer,
+        v2_persistent_raw_pair as pair,
+        v2_persistent_syslog_history as history,
+        v2_persistent_syslog_raw_run as raw,
+        v2_persistent_syslog_segment as segment,
+    )
+    from netconsole.application.rail_transit.v2_integer_syslog_desktop import SyslogListenerConfig
+    from netconsole.backend import (
+        v2_persistent_catalog as catalog,
+        v2_product_runtime_syslog_history as replay,
+        v2_product_syslog_evidence as evidence,
+    )
+    from netconsole.repositories import v2_persistent_syslog_facts as facts_repository
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence, read_collection_task
+    from netconsole.storage import v2_catalog_operator_receipt as controls
+    from test_v2_product_runtime_heartbeat import runtime_site_fixture
+    from test_v2_product_runtime_syslog import _port, _wait
+
+    sender, _leaf, _control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    for module in (raw, history, segment):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    for module in (raw, evidence):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(
+        segment,
+        "_publish_approved_empty_pair",
+        lambda *args, **kwargs: pair._publish_approved_empty_pair(*args, **kwargs, write_and_flush=lambda path, data: path.write_bytes(data)),
+    )
+    for module in (evidence, replay, controls):
+        monkeypatch.setattr(module, "_protected_profile", protected)
+
+    sender.register_local_source(11, 22)
+    target = sender.resolve_target(11, 22)
+    enrollment = sender.enrollment
+    token = "a" * 32
+    params = {"site_id": str(enrollment.site_id), "launch_id": sender.launch_id}
+    headers = {"x-netconsole-session": token}
+    url = "/api/v2/integer/syslog"
+    config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
+    with catalog.open_v2_persistent_catalog(
+        enrollment,
+        session_token=token,
+        launch_id=sender.launch_id,
+        runtime_admission=sender,
+        live_static_enrollment=sender.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        saved = client.get(url + "/config", params=params, headers=headers).json()["saved_listener"]
+        assert client.put(
+            url + "/config", params=params, headers=headers,
+            json={**config.as_settings(), "expected_revision": saved["revision"]},
+        ).status_code == 200
+        assert client.post(url + "/reopen", params=params, headers=headers).status_code == 200
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.sendto(b"<34>Dec 22 12:00:00 host unknown", ("127.0.0.1", config.port))
+        _wait(
+            lambda: len(next(
+                row for row in client.get(
+                    "/api/v2/integer/unattended/tasks", params=params, headers=headers,
+                ).json()["other_runs"] if row["owner"] == "syslog"
+            )["tasks"]) == 1
+        )
+        assert client.post(url + "/stop", params=params, headers=headers).status_code == 200
+
+    with sender.hold_site(exclusive=True) as (site, root, _held):
+        captured, raw_payloads, _ids = transfer.capture_machine_return_syslog(
+            sender,
+            site,
+            root,
+            source_id=target.source_id,
+            generation_id=target.generation_id,
+            exported_task_ids=[],
+            runtime_run_evidence=replay._runtime_run_evidence,
+            read_segment=replay.read_enrolled_syslog_segment,
+        )
+    assert len(captured) == len(raw_payloads) == 1
+
+    root = tmp_path / "host"
+    root.mkdir()
+    host = foundation.PersistentIntegerSite(root, enrollment.site_id)
+    host.directory.mkdir()
+    foundation._build_integer_site(host.directory, host.site_id, include_formal_syslog=True)
+    peer = host.register_source("sender")
+    generation = host.enroll_source_generation(peer)
+    host.save_device("host-known-but-source-unknown", kind="switch", primary_address="127.0.0.2")
+    resource = _resource(11, "sender", "switch", "192.0.2.1")
+    resource["backup_address"] = "127.0.0.1"
+    package = tmp_path / "syslog-return-missing-facts.zip"
+    export_machine_return(
+        package,
+        site_id=host.site_id,
+        source_id=peer,
+        generation_id=generation,
+        base_revision=0,
+        revision=1,
+        resources=[resource],
+        facts=captured,
+        raw=raw_payloads,
+    )
+    scope = frozenset({"SYSLOG"})
+    imported = transfer.import_machine_return(
+        host, package, source_id=peer, generation_id=generation, allowed_operations=scope,
+    )
+    assert imported.imported
+
+    view = _ReadOnlySite(host.directory, host.site_id, Event())
+    task_id = dict(imported.task_bindings)[captured[0]["remote_task_id"]]
+    task_before = read_collection_task(view, task_id)
+    bound, payload, receipt = read_collection_raw_evidence(view, task_id)
+    with closing(host._open("history", writable=True)) as db:
+        expected = tuple(db.execute(
+            "SELECT * FROM syslog_facts WHERE session_id=? ORDER BY sequence", (bound.session_id,),
+        ).fetchall())
+        assert expected
+        db.execute("DELETE FROM syslog_facts WHERE session_id=?", (bound.session_id,))
+        db.commit()
+    base = tuple(row[:-3] for row in expected)
+    assert facts_repository._read_verified_syslog_facts(view, base, required=False) == ()
+
+    duplicate = transfer.import_machine_return(
+        host, package, source_id=peer, generation_id=generation, allowed_operations=scope,
+    )
+    assert not duplicate.imported
+    assert facts_repository._read_verified_syslog_facts(view, base) == expected
+    assert read_collection_task(view, task_id) == task_before
+    assert read_collection_raw_evidence(view, task_id)[1:] == (payload, receipt)
+
+    with closing(host._open("history", writable=True)) as db:
+        db.execute(
+            "UPDATE syslog_facts SET message=message || ' conflict' WHERE session_id=? AND sequence=1",
+            (bound.session_id,),
+        )
+        db.commit()
+    with pytest.raises(ValueError, match="Syslog.*differs"):
+        transfer.import_machine_return(
+            host, package, source_id=peer, generation_id=generation, allowed_operations=scope,
+        )
+
+
 def test_confirmed_archive_metadata_versioned_actual_export_and_host_conflict_preflight(isolated):
     from netconsole.backend import v2_persistent_catalog_child as child
     from netconsole.application.rail_transit import v2_machine_transfer as transfer

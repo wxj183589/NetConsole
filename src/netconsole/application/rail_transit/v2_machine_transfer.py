@@ -2161,8 +2161,25 @@ def _mapped_syslog_return_rows(host,fact,payload,*,session,source_id,generation_
     return (tuple(result),*verified[4:]) if include_radio_events else tuple(result)
 
 
+def _ensure_completed_syslog_facts(host, rows):
+    """Restore a wholly missing imported Syslog Facts segment from its Raw projection."""
+    from netconsole.repositories.v2_persistent_syslog_facts import (
+        _publish_verified_syslog_facts, _read_verified_syslog_facts,
+    )
+
+    base = tuple(row[:-3] for row in rows)
+    existing = _read_verified_syslog_facts(host, base, required=False)
+    if existing and existing != rows:
+        raise ValueError("returned Syslog saved mapped Facts differ")
+    if not existing:
+        _publish_verified_syslog_facts(
+            host, host.directory / "history.sqlite3", base, mapped_rows=rows,
+        )
+    if _read_verified_syslog_facts(host, base) != rows:
+        raise ValueError("returned Syslog saved mapped Facts differ")
+
+
 def _check_completed_syslog_return(host,package_id,fact,payload,record,*,source_id,generation_id):
-    from netconsole.repositories.v2_persistent_syslog_facts import _read_verified_syslog_facts
     remote,task,session=record
     bound,raw,receipt=read_collection_raw_evidence(host,task)
     mapping=json.loads(receipt).get("host_mapping")
@@ -2176,8 +2193,7 @@ def _check_completed_syslog_return(host,package_id,fact,payload,record,*,source_
     _read_completed_raw_binding(host,operation="SYSLOG",locator=expected_locator,source_id=None,generation_id=None,device_id=None,address_id=None,
                                 role=None,fact_count=len(fact["items"]),receipt_sha256=bound.raw_receipt_sha256)
     rows=_mapped_syslog_return_rows(host,fact,payload,session=session,source_id=source_id,generation_id=generation_id,receipt_sha=bound.raw_receipt_sha256,saved_mapping=mapping)
-    if _read_verified_syslog_facts(host,tuple(row[:-3] for row in rows))!=rows:
-        raise ValueError("returned Syslog saved mapped Facts differ")
+    _ensure_completed_syslog_facts(host, rows)
 
 
 def read_imported_syslog_segment(site,root,held,*,run_id,session_id,stream_id,segment_id,include_radio_events=False,include_original_payloads=False):
