@@ -1419,7 +1419,8 @@ def test_bounded_stop_preserves_all_buffered_raw_without_claiming_completion(bou
     assert owner.release_after_confirmed_exit()
 
 
-def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_run(quick_ping, monkeypatch):
+@pytest.mark.parametrize("peer_only", [False, True])
+def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_run(enrolled, monkeypatch, peer_only, tmp_path):
     """Real selected-product HTTP, native pin/child boundaries emulated on Linux."""
     from threading import Event
     from fastapi.testclient import TestClient
@@ -1435,12 +1436,32 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation,
     )
 
-    authority, tasks, guard, _, exclusive = quick_ping
-    enrollment = authority.reservation.enrollment
+    reservation, leaf, guard, _, exclusive = enrolled
+    tasks = leaf / "tasks.sqlite3"
+    enrollment = reservation.enrollment
+    # Use the complete official fresh-site schema, not the older QP-only test fixture.
+    full = tmp_path / "full-synthetic-site"
+    full.mkdir()
+    _build_integer_site(full, enrollment.site_id, include_formal_quick_ping=True,
+                        include_formal_syslog=True, include_formal_heartbeat=True,
+                        include_formal_ac_mesh=True, include_formal_mr_mesh=True)
+    for domain in ("static", "dynamic", "tasks", "history"):
+        (leaf / f"{domain}.sqlite3").write_bytes((full / f"{domain}.sqlite3").read_bytes())
     with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
-        db.execute("UPDATE management_addresses SET address='127.0.0.1' WHERE address_id=22")
+        db.executescript("""
+            INSERT INTO devices(device_id,name,kind) VALUES (11,'synthetic switch','switch'),(33,'second','switch');
+            INSERT INTO management_addresses VALUES (21,11,'PRIMARY','192.0.2.1'),
+                (22,11,'BACKUP','127.0.0.1'),(23,33,'PRIMARY','192.0.2.3');
+        """)
+        if peer_only:
+            db.executescript("""
+                INSERT INTO sources VALUES (7,'imported peer');
+                INSERT INTO source_generations VALUES (7,1);
+                INSERT INTO source_device_bindings VALUES (7,1,1,11);
+            """)
     db.close()
-    identities = {guard: authority.reservation.guard_file_id, tasks: authority.tasks_file_id}
+    task_file_id = (b"t"*16).hex()
+    identities = {guard: reservation.guard_file_id, tasks: task_file_id}
     volume = int(enrollment.approved_root_volume_id, 16)
 
     class Driver:
@@ -1487,7 +1508,18 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
     monkeypatch.setattr(desktop, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
     monkeypatch.setattr(native, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
 
-    control = __import__("pathlib").Path.cwd() / "synthetic-operator-control"
+    from netconsole.backend import v2_product_local_source as source_profile
+    from netconsole.storage import v2_catalog_operator_receipt as controls
+    monkeypatch.setattr(controls, "_BOUNDARY_NAMES", frozenset())
+    control = tmp_path / "synthetic-operator-control"
+    control.mkdir()
+    @contextmanager
+    def protected(path):
+        assert path == control
+        yield SimpleNamespace(api=Driver(), acl=SimpleNamespace(check=lambda *_a, **_k: None),
+                              volume_id=enrollment.approved_root_volume_id, file_id="c"*32)
+    monkeypatch.setattr(source_profile, "_protected_profile", protected)
+    monkeypatch.setattr(source_profile, "_write_marker_handle", lambda path, data: path.write_bytes(data))
     selection = ApprovedCatalogSelection(
         TrustedCatalogReceiptLocation(control, enrollment.approved_root_volume_id, "c"*32), enrollment.site_id,
     )
@@ -1500,8 +1532,8 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
     owned = runtime.ProductRuntimeAdmission(selection, receipt, launch)
 
     @contextmanager
-    def live(candidate):
-        assert candidate == owned.live_static_enrollment
+    def live(candidate, *, hold_files=True):
+        assert candidate == owned.live_static_enrollment and not hold_files
         closed = Event()
         try:
             yield _ReadOnlySite(tasks.parent, enrollment.site_id, closed, ("static",))
@@ -1534,10 +1566,34 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         enrollment, session_token=token, launch_id=launch, runtime_admission=owned,
         live_static_enrollment=owned.live_static_enrollment,
     ) as app, TestClient(app) as client:
-        assert client.get("/api/v2/integer/ready", headers=headers).json()["quick_ping_runtime_admission"] is True
+        ready = client.get("/api/v2/integer/ready", headers=headers).json()
+        assert ready["quick_ping_runtime_admission"] is False
+        assert ready["quick_ping_local_source_setup"] is not peer_only
         chosen = {"device_id": "11", "address_id": "22"}
+        setup = "/api/v2/integer/runtime/local-source"
+        assert client.post(setup, params=params, json=chosen).status_code == 401
+        if peer_only:
+            assert client.post(setup, params=params, headers=headers, json=chosen).status_code == 409
+            assert client.post(base + "/start", params=params, headers=headers, json=chosen).status_code == 403
+            assert not spawned
+            assert not (control / source_profile._FILENAME).exists()
+            return
+        response = client.post(setup, params=params, headers=headers, json=chosen)
+        assert response.status_code == 200, response.text
+        assert client.get("/api/v2/integer/ready", headers=headers).json()["quick_ping_runtime_admission"] is True
+        assert client.post(setup, params=params, headers=headers, json=chosen).status_code == 409
+        # Another machine's matching peer binding cannot override local provenance.
+        with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
+            db.executescript("""
+                INSERT INTO sources VALUES (7,'imported peer');
+                INSERT INTO source_generations VALUES (7,1);
+                INSERT INTO source_device_bindings VALUES (7,1,8,11),(7,1,9,33);
+            """)
+        db.close()
         assert client.post(base + "/start", params=params, json=chosen).status_code == 401
         assert client.post(base + "/start", params=params, headers=headers, json={"device_id": "11", "address_id": "23"}).status_code == 403
+        allocated = owned.allocate_target(33, 23)
+        assert (allocated.source_id, allocated.local_device_id) == (1, 2)
         preview = client.get(base + "/target", params={**params, **chosen}, headers=headers)
         assert preview.json()["role"] == "BACKUP" and preview.json()["address"] == "127.0.0.1"
         assert not spawned
@@ -1559,7 +1615,18 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         identities[tasks] = "d"*32
         assert client.post(base + "/start", params=params, headers=headers, json=chosen).status_code != 200
         assert len(spawned) == 2
-        identities[tasks] = authority.tasks_file_id
+        identities[tasks] = task_file_id
     with sqlite3.connect(tasks) as db:
         assert db.execute("SELECT state FROM tasks ORDER BY task_id").fetchall() == [("COMPLETED",), ("COMPLETED",)]
+        assert db.execute("SELECT source_id,generation_id FROM sessions ORDER BY session_id").fetchall() == [(1,1),(1,1)]
     assert not exclusive
+    reopened = runtime.ProductRuntimeAdmission(selection, receipt, "b"*32)
+    assert reopened.local_source_state() == "READY"
+    assert reopened.resolve_target(33,23).source_id == 1
+    with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
+        db.execute("INSERT INTO source_generations VALUES (1,2)")
+    db.close()
+    assert reopened.local_source_state() == "BLOCKED"
+    with pytest.raises(PermissionError):
+        reopened.allocate_target(11,22)
+    assert len(spawned) == 2 and not exclusive

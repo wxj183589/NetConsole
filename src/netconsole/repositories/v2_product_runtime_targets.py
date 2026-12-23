@@ -19,7 +19,7 @@ class RuntimeCollectionTarget:
     kind: str
 
 
-def resolve_runtime_target(site, device_id: int, address_id: int) -> RuntimeCollectionTarget:
+def resolve_runtime_target(site, device_id: int, address_id: int, *, source_id: int, generation_id: int) -> RuntimeCollectionTarget:
     require_id(device_id)
     require_id(address_id)
     with closing(site._open("static")) as db:
@@ -29,9 +29,10 @@ def resolve_runtime_target(site, device_id: int, address_id: int) -> RuntimeColl
                FROM management_addresses a JOIN devices d USING(device_id)
                JOIN source_device_bindings b USING(device_id)
                WHERE d.device_id=? AND a.address_id=? AND d.retired=0
+                 AND b.source_id=? AND b.generation_id=?
                  AND b.generation_id=(SELECT max(g.generation_id) FROM source_generations g
                                       WHERE g.source_id=b.source_id)
-               LIMIT 2""", (device_id, address_id),
+               LIMIT 2""", (device_id, address_id, require_id(source_id), require_id(generation_id)),
         ).fetchall()
     if len(rows) != 1:
         raise PermissionError("runtime target has no unique current registered source binding")
@@ -53,3 +54,27 @@ def admit_runtime_quick_ping(site, target: RuntimeCollectionTarget):
         target.device_id, target.address_id, target.role,
     )
     return request, _admit_under_held_pins(site, request, approved_address=target.address)
+
+def preview_runtime_target(site, device_id: int, address_id: int):
+    require_id(device_id)
+    require_id(address_id)
+    with closing(site._open("static")) as db:
+        row = db.execute(
+            """SELECT d.device_id,a.address_id,a.role,a.address,d.kind
+               FROM management_addresses a JOIN devices d USING(device_id)
+               WHERE d.device_id=? AND a.address_id=? AND d.retired=0""", (device_id,address_id),
+        ).fetchone()
+    if row is None:
+        raise PermissionError("selected management address is not current")
+    address = ip_address(row[3])
+    if str(address) != row[3] or address.is_unspecified or address.is_multicast:
+        raise PermissionError("selected address is not a usable canonical management address")
+    return RuntimeTargetPreview(*row)
+
+@dataclass(frozen=True, slots=True)
+class RuntimeTargetPreview:
+    device_id: int
+    address_id: int
+    role: str
+    address: str
+    kind: str

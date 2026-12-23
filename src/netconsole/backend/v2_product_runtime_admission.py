@@ -5,6 +5,7 @@ only integer resource selectors, never paths, credentials, source or grant IDs.
 The site-wide native guard stays exclusive; no parallel SQLite writer bypass.
 """
 from contextlib import ExitStack, closing, contextmanager
+from sqlite3 import DatabaseError
 from dataclasses import dataclass
 
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
@@ -19,11 +20,17 @@ from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
 from netconsole.application.rail_transit.v2_persistent_quick_ping_raw_provision import provision_persistent_quick_ping_raw
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
+from netconsole.backend.v2_product_local_source import (
+    LocalSourceIdentity, hold_profile, local_source_name, publish_first_profile,
+)
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
 from netconsole.repositories.v2_persistent_catalog import (
     TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment,
 )
-from netconsole.repositories.v2_product_runtime_targets import admit_runtime_quick_ping, resolve_runtime_target
+from netconsole.repositories.v2_product_runtime_targets import (admit_runtime_quick_ping, resolve_runtime_target, preview_runtime_target)
+from netconsole.repositories.v2_persistent_collector_source import (
+    read_local_source_identity, require_fresh_local_source_site, write_local_source_binding,
+)
 from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogReceipt, ApprovedCatalogSelection, _hex, read_approved_catalog_receipt,
 )
@@ -67,8 +74,12 @@ class ProductRuntimeAdmission:
             if len({root.file_id, directory_id, guard_id, raw_id, *ids}) != 8:
                 raise PermissionError("native runtime site identities alias")
             self.pins = RuntimeSitePins(ApprovedV2CollectorReservation(self.enrollment, guard_id), *ids, raw_id)
+        self._local_profile_id = None
         with self.hold_site():
             pass
+        with hold_profile(self) as (_, __, identity, file_id):
+            if identity is not None:
+                self._local_profile_id = file_id
 
     @staticmethod
     def _pin_index(root, path, held):
@@ -96,13 +107,13 @@ class ProductRuntimeAdmission:
         return (enrollment, launch_id) == (self.enrollment, self.launch_id)
 
     @contextmanager
-    def hold_site(self):
+    def hold_site(self, *, static_write=False):
         """Yield (site, root, held) with exact native indexes, root and guard pinned."""
         self._check_receipt()
         p = self.pins
         with (
             _reserve_persistent_v2_collector(p.reservation, approved_static_file_id=p.static_file_id,
-                                             approved_tasks_file_id=p.tasks_file_id) as site,
+                                             approved_tasks_file_id=p.tasks_file_id, native_static_write=static_write) as site,
             pin_persistent_windows_root(self.enrollment.root) as root,
             ExitStack() as held,
         ):
@@ -118,14 +129,68 @@ class ProductRuntimeAdmission:
             yield site, root, held
             self._check_receipt()
 
-    def resolve_target(self, device_id, address_id, operation="QUICK_PING"):
+    @contextmanager
+    def hold_local_source(self, site):
+        with hold_profile(self) as (_, __, identity, file_id):
+            if (identity is None or file_id != self._local_profile_id
+                    or not read_local_source_identity(site, identity.source_id, identity.generation_id, identity.name)):
+                raise PermissionError("current machine-local source provenance unavailable")
+            yield identity
+
+    def local_source_state(self):
+        """Non-mutating readiness; missing source is not automatic enrollment."""
+        try:
+            with self.hold_site() as (site, _, __), hold_profile(self) as (_, __, identity, file_id):
+                if identity is None:
+                    if self._local_profile_id is not None:
+                        return "BLOCKED"
+                    require_fresh_local_source_site(site)
+                    return "SETUP_REQUIRED"
+                if file_id == self._local_profile_id and read_local_source_identity(
+                    site, identity.source_id, identity.generation_id, identity.name,
+                ):
+                    return "READY"
+        except (OSError, ValueError, RuntimeError, TypeError, DatabaseError):
+            pass
+        return "BLOCKED"
+
+    def register_local_source(self, device_id, address_id):
+        """Explicit one-time selected-site setup, never invoked by task start."""
+        with self.hold_site(static_write=True) as (site, _, __), hold_profile(self) as (control, path, existing, file_id):
+            if existing is not None or self._local_profile_id is not None:
+                raise PermissionError("local source already registered; cannot overwrite")
+            require_fresh_local_source_site(site)
+            preview_runtime_target(site, device_id, address_id)
+            name = local_source_name()
+            binding = write_local_source_binding(site, source=None, source_name=name, device_id=device_id, address_id=address_id)
+            identity = LocalSourceIdentity(binding.source_id, binding.generation_id, name)
+            if not read_local_source_identity(site, identity.source_id, identity.generation_id, identity.name):
+                raise PermissionError("local source database identity not committed")
+            self._local_profile_id = publish_first_profile(self, control, path, identity)
+
+    def preview_target(self, device_id, address_id):
         with self.hold_site() as (site, _, __):
-            return resolve_runtime_target(site, device_id, address_id)
+            return preview_runtime_target(site, device_id, address_id)
+
+    def resolve_target(self, device_id, address_id, operation="QUICK_PING"):
+        with self.hold_site() as (site, _, __), self.hold_local_source(site) as identity:
+            return resolve_runtime_target(site, device_id, address_id,
+                                          source_id=identity.source_id, generation_id=identity.generation_id)
+
+    def allocate_target(self, device_id, address_id, operation="QUICK_PING"):
+        with self.hold_site(static_write=True) as (site, _, __), self.hold_local_source(site) as identity:
+            preview_runtime_target(site, device_id, address_id)
+            write_local_source_binding(site, source=(identity.source_id, identity.generation_id),
+                                       device_id=device_id, address_id=address_id)
+            return resolve_runtime_target(site, device_id, address_id,
+                                          source_id=identity.source_id, generation_id=identity.generation_id)
 
     def prepare_quick_ping(self, device_id, address_id):
         p = self.pins
-        with self.hold_site() as (site, _, __):
-            target = resolve_runtime_target(site, device_id, address_id)
+        self.allocate_target(device_id, address_id)
+        with self.hold_site() as (site, _, __), self.hold_local_source(site) as identity:
+            target = resolve_runtime_target(site, device_id, address_id,
+                                            source_id=identity.source_id, generation_id=identity.generation_id)
             _require_history_schema(site)
             request, admitted = admit_runtime_quick_ping(site, target)
         scope = TrustedQuickPingApproval(p.reservation, p.tasks_file_id, request)
@@ -143,7 +208,7 @@ class ProductRuntimeAdmission:
             raise
 
     @contextmanager
-    def hold_identity(self):
+    def hold_identity(self, *, verify_exit=True):
         """Keep indexes and Raw location pinned across the actual native owner.
 
         The owner itself takes the exclusive collector guard, so this context
@@ -159,7 +224,8 @@ class ProductRuntimeAdmission:
             if _pin_raw_object(root, directory / "raw", held, directory=True)[1] != self.pins.raw_layer_id:
                 raise PermissionError("native runtime Raw identity changed")
             yield
-            self._check_receipt()
+            if verify_exit:
+                self._check_receipt()
 
     def require_current(self):
         with self.hold_identity():

@@ -10,6 +10,7 @@ import sqlite3
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import (
     _FORMAL_QUICK_PING_SCHEMA, _FORMAL_SYSLOG_SCHEMA, _SCHEMA_VERSION, _STORES,
+    _AC_MESH_LINK_DDL, _MR_MESH_LINK_DDL,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 
@@ -62,7 +63,17 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
     ):
         raise ValueError("collector source registration requires a verified closed V2 store")
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-    if tables - {"sqlite_sequence"} != _expected_tables(domain):
+    optional = {}
+    if domain == "history":
+        optional = {"ac_mesh_link_observations": _AC_MESH_LINK_DDL, "mr_mesh_link_observations": _MR_MESH_LINK_DDL}
+    expected = _expected_tables(domain)
+    for table, ddl in optional.items():
+        if table in tables:
+            stored = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone()
+            if stored is None or re.sub(r"\s+", " ", stored[0].rstrip(";").strip()) != re.sub(r"\s+", " ", ddl.rstrip(";").strip()):
+                raise ValueError("collector source registration found unexpected Mesh schema")
+            expected.add(table)
+    if tables - {"sqlite_sequence"} != expected:
         raise ValueError("collector source registration found an unexpected store table")
 
 
@@ -83,8 +94,9 @@ def require_unused_peer_stores(directory: Path, site_id: int) -> None:
             db.execute("PRAGMA query_only=ON")
             db.execute("PRAGMA foreign_keys=ON")
             _validate(db, site_id, domain)
-            for table in _expected_tables(domain) - {"site_meta"}:
-                _empty(db, table)
+            for (table,) in db.execute("SELECT name FROM sqlite_schema WHERE type='table'"):
+                if table not in {"site_meta", "sqlite_sequence"}:
+                    _empty(db, table)
             if db.execute("SELECT 1 FROM sqlite_schema WHERE name='sqlite_sequence'").fetchone():
                 _empty(db, "sqlite_sequence")
 
@@ -261,3 +273,58 @@ def initialize_local_collector_binding(
     return ensure_local_collector_binding(
         db, site_id, source_id=source_id, generation_id=1, device_id=device_id, address_id=address_id,
     )
+
+
+def read_local_source_identity(site, source_id: int, generation_id: int, name: str) -> bool:
+    """Exact local provenance check; no fallback to source count/name matching."""
+    with closing(site._open("static")) as db:
+        row = db.execute(
+            """SELECT s.name,max(g.generation_id) FROM sources s
+               JOIN source_generations g USING(source_id) WHERE s.source_id=? GROUP BY s.source_id""",
+            (require_id(source_id),),
+        ).fetchone()
+    return row == (name, require_id(generation_id))
+
+
+def require_fresh_local_source_site(site) -> None:
+    """First-use safety check under native site guard; never inspect another site."""
+    with closing(site._open("static")) as db:
+        for table in _SOURCE_TABLES:
+            _empty(db, table)
+        if db.execute("SELECT 1 FROM sqlite_sequence WHERE name='sources'").fetchone():
+            raise PermissionError("local source identity was already allocated")
+    require_unused_peer_stores(site.directory, site.site_id)
+    for layer in ("raw", "facts", "derived", "archive"):
+        if next((site.directory / layer).iterdir(), None) is not None:
+            raise PermissionError("local source initialization requires unused data layers")
+
+
+def write_local_source_binding(site, *, source, device_id, address_id, source_name=None):
+    """Atomic source mapping mutation under caller-held native guard/index pin.
+
+    The mapping tables are local provenance, deliberately excluded from the
+    public Static snapshot projection. Device and address records are unchanged.
+    """
+    path = site.directory / "static.sqlite3"
+    _no_live_journals(path)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            _validate(db, site.site_id, "static")
+            if source is None:
+                result = initialize_local_collector_binding(
+                    db, site.site_id, trusted_source_name=source_name, device_id=device_id, address_id=address_id,
+                )
+            else:
+                result = ensure_local_collector_binding(
+                    db, site.site_id, source_id=source[0], generation_id=source[1], device_id=device_id, address_id=address_id,
+                )
+            db.execute("COMMIT")
+            return result
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise

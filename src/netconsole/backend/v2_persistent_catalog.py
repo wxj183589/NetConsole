@@ -324,7 +324,7 @@ def open_v2_persistent_catalog(
         raise ValueError("Catalog write owner does not match the authenticated launch")
     # Stay on the ordinary pinned read-only contract by default. Only an
     # independently verified writer owner uses the explicit nonholding probe.
-    pin_options = {} if catalog_write_owner is None else {"hold_files": False}
+    pin_options = {} if catalog_write_owner is None and runtime_admission is None else {"hold_files": False}
     if live_static_enrollment is None:
         lease = open_pinned_catalog_scope(enrollment, **pin_options)
     else:
@@ -344,6 +344,8 @@ def open_v2_persistent_catalog(
         lease = open_pinned_live_static_catalog_scope(live_static_enrollment, **pin_options)
     finite_owners = (fit_ap_optical_owner, switch_lldp_owner, switch_port_owner, ac_resource_owner, mr_mesh_owner, ac_mesh_owner)
     with lease as site, (
+        runtime_admission.hold_identity(verify_exit=False) if runtime_admission is not None else nullcontext()
+    ), (
         catalog_write_owner.open() if catalog_write_owner is not None else nullcontext()
     ) as write_session, (
         open_catalog_collection_scheduler() if runtime_admission is not None or any(owner is not None for owner in finite_owners) else nullcontext()
@@ -645,11 +647,16 @@ def open_v2_persistent_catalog(
                 raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
             response.headers.update(_NO_STORE)
             write_enabled = write_session is not None and write_session.is_available(site.active)
+            source_state = runtime_admission.local_source_state() if runtime_admission is not None else None
             return {
                 **binding, "status": "ready", "profile": "persistent-readonly",
                 "write_enabled": write_enabled,
                 "address_correction_enabled": write_enabled and address_correction_scope,
-                **({"quick_ping_runtime_admission": True} if runtime_admission is not None else {}),
+                **({
+                    "enrolled_history_read": True,
+                    "quick_ping_runtime_admission": source_state == "READY",
+                    "quick_ping_local_source_setup": source_state == "SETUP_REQUIRED",
+                } if runtime_admission is not None else {}),
             }
 
         def scope(site_id: str, response: Response) -> IntegerCatalog:
@@ -857,7 +864,7 @@ def open_v2_persistent_catalog(
                 if device_id is None or address_id is None:
                     raise HTTPException(400, "device and address are required", headers=_NO_STORE)
                 try:
-                    target = runtime_admission.resolve_target(_optional_id(device_id), _optional_id(address_id))
+                    target = runtime_admission.preview_target(_optional_id(device_id), _optional_id(address_id))
                 except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
                     raise HTTPException(403, "selected Quick Ping target is unavailable", headers=_NO_STORE) from None
                 return {**binding, "device_id": encode_id(target.device_id), "address_id": encode_id(target.address_id),
@@ -876,6 +883,29 @@ def open_v2_persistent_catalog(
                 "address": reader.approval.start.approved_address,
                 "configuration": quick_ping_configuration(),
             }
+
+        @app.post("/api/v2/integer/runtime/local-source")
+        def initialize_local_source(response: Response, site_id: str, launch_id: str, payload: object = Body(...)):
+            scope(site_id, response)
+            if launch_id != binding["launch_id"]:
+                raise HTTPException(409, "persistent V2 launch scope changed", headers=_NO_STORE)
+            if runtime_admission is None:
+                raise HTTPException(403, "native local source setup unavailable", headers=_NO_STORE)
+            if type(payload) is not dict or set(payload) != {"device_id", "address_id"} or not all(
+                type(payload[key]) is str for key in payload
+            ):
+                raise HTTPException(400, "select a device and management address", headers=_NO_STORE)
+            device_id, address_id = _optional_id(payload["device_id"]), _optional_id(payload["address_id"])
+            def register():
+                try:
+                    runtime_admission.register_local_source(device_id, address_id)
+                except (OSError, ValueError, RuntimeError, TypeError, LookupError, sqlite3.DatabaseError):
+                    raise HTTPException(409, "local source setup blocked; existing identity preserved", headers=_NO_STORE) from None
+                return {**binding, "status": "registered"}
+            return run_catalog_collection(
+                collection_scheduler, operation="LOCAL_SOURCE_ENROLLMENT", site_id=site.site_id, device_id=device_id,
+                lease_active=lambda: site.active() and not quick_ping_stopping.is_set(), run=register,
+            )
 
         @app.post("/api/v2/integer/quick-ping/start")
         def start_quick_ping(response: Response, site_id: str, launch_id: str, payload: object = Body(None)) -> dict:

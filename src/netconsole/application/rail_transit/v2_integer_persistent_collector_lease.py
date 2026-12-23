@@ -49,7 +49,7 @@ class ApprovedV2CollectorReservation:
 @contextmanager
 def _reserve_persistent_v2_collector(
     approval: ApprovedV2CollectorReservation, *, approved_tasks_file_id: str | None = None,
-    approved_static_file_id: str | None = None,
+    approved_static_file_id: str | None = None, native_static_write: bool = False,
 ) -> Iterator[_ReadOnlySite]:
     """Hold one site's pre-provisioned guard and verified read-only Static.
 
@@ -102,7 +102,18 @@ def _reserve_persistent_v2_collector(
             raise ValueError("collector guard is not the independently approved empty file")
 
         static = directory / "static.sqlite3"
-        static_handle, static_id = pin(static)
+        if native_static_write:
+            if approved_static_file_id is None:
+                raise PermissionError("native Static write reservation needs exact independent file identity")
+            static_handle, identity = root.api.open_checked(
+                static, held, directory=False, read_control=True, pinned_index=True,
+            )
+            root.acl.check(static_handle, protected=False)
+            if f"{int(identity.volume):016x}" != root.volume_id:
+                raise PermissionError("native Static write reservation crossed volume")
+            static_id = bytes(identity.file_id).hex()
+        else:
+            static_handle, static_id = pin(static)
         if approved_static_file_id is not None and static_id != approved_static_file_id:
             raise ValueError("Static file differs from the independently approved identity")
         _no_live_journals(static)
