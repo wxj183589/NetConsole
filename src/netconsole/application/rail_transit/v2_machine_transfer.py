@@ -1744,6 +1744,112 @@ def verify_imported_ac_mesh_evidence(site,root,held,item):
     return _verify_imported_mesh_evidence(site,root,held,item,operation="AC_MESH_LINK")
 
 
+def verify_imported_resource_history(site,root,held,item):
+    """Bound exact peer Raw with either stored immutable Facts or receipt reparsing.
+
+    LLDP/optical only persist replaceable Current, so historical rows are
+    explicitly reprojected from the original receipt, never claimed as stored
+    immutable observations. Base operations verify actual immutable Fact rows.
+    """
+    from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+    from netconsole.repositories.v2_persistent_collection_tasks import _read_completed_raw_binding
+    operation=item.operation
+    if operation not in _BASE_RETURN_OPERATIONS | _LLDP_RETURN_OPERATIONS | _OPTICAL_RETURN_OPERATIONS:
+        raise PermissionError("unsupported resource return History")
+    bound=_read_completed_raw_binding(site,operation=operation,locator=item.raw_locator,source_id=item.source_id,
+        generation_id=item.generation_id,device_id=item.device_id,address_id=item.address_id,role=item.role,
+        fact_count=item.fact_count,receipt_sha256=item.raw_receipt_sha256)
+    match=re.fullmatch(r"machine-transfer/([a-f0-9]{16})-([1-9][0-9]{0,18})\.raw",bound.raw_locator or "")
+    if match is None or bound!=item: raise PermissionError("exact resource peer return required")
+    prefix,remote=match[1],require_id(int(match[2]))
+    folder=site.directory/"raw"/"machine-transfer"
+    _pin_raw_object(root,folder,held,directory=True)
+    raw_handle,_=_pin_raw_object(root,site.directory/"raw"/bound.raw_locator,held)
+    receipt_handle,_=_pin_raw_object(root,(site.directory/"raw"/bound.raw_locator).with_suffix(".receipt"),held)
+    payload=root.api.read_snapshot(raw_handle,root.api.snapshot_length(raw_handle,MAX_RAW_BYTES))
+    body=root.api.read_snapshot(receipt_handle,root.api.snapshot_length(receipt_handle,4096))
+    digest=sha256(body).hexdigest()
+    metadata=json.loads(body)
+    if (type(metadata) is not dict or metadata.get("kind")!=_RETURN_OPERATIONS[operation][4]
+            or metadata.get("remote_task_id")!=remote or digest!=bound.raw_receipt_sha256
+            or metadata.get("raw_sha256")!=sha256(payload).hexdigest()
+            or (bound.raw_file_id,bound.receipt_file_id)!=(sha256(bound.raw_locator.encode()).hexdigest()[:32],sha256(digest.encode()).hexdigest()[:32])):
+        raise ValueError("imported resource Raw receipt differs")
+    fact={"operation":operation,"remote_task_id":remote,"raw_sha256":metadata["raw_sha256"]}
+    with site.transaction_guard(),closing(site._open("static")) as static:
+        local=static.execute("SELECT 1 FROM source_device_bindings WHERE source_id=? AND generation_id=? AND device_id=? LIMIT 1",
+            (bound.source_id,bound.generation_id,bound.device_id)).fetchone()
+        address=static.execute("SELECT device_id,role,address FROM management_addresses WHERE address_id=?",(bound.address_id,)).fetchone()
+        source=static.execute("SELECT name FROM sources WHERE source_id=?",(bound.source_id,)).fetchone()
+    if local!=(1,) or address is None or address[:2]!=(bound.device_id,bound.role) or source is None:
+        raise PermissionError("imported resource source/address mapping differs")
+    if operation in _BASE_RETURN_OPERATIONS:
+        table,device_column,field,_,_=_RETURN_OPERATIONS[operation]
+        with site.transaction_guard(),closing(site._open("history")) as db:
+            row=db.execute(f"SELECT session_id,site_id,{device_column},address_id,source_id,generation_id,observed_at_ns,evidence,{field} FROM {table} WHERE task_id=?",
+                (bound.task_id,)).fetchone()
+        if row is None or row[:8]!=(bound.session_id,site.site_id,bound.device_id,bound.address_id,bound.source_id,
+            bound.generation_id,bound.observed_at_ns,fact["raw_sha256"]):
+            raise ValueError("imported immutable resource Facts identity differs")
+        items=json.loads(row[8])
+        if operation=="SWITCH_PORT_INVENTORY":
+            from netconsole.repositories.v2_persistent_switch_ports import _ports_json as canonical
+        else:
+            from netconsole.repositories.v2_persistent_fit_ap_resources import _resources_json as canonical
+        if canonical(items)!=row[8]:
+            raise ValueError("imported immutable resource Facts serialization differs")
+        evidence="COMMITTED_IMMUTABLE_FACTS_AND_RAW"
+        observed_at=bound.observed_at_ns
+    else:
+        original=metadata["source_receipt"].encode("ascii")
+        original_fields=json.loads(original)
+        if (sha256(original).hexdigest()!=metadata.get("source_receipt_sha256")
+                or metadata.get("remote_terminal_at_ns")!=bound.observed_at_ns
+                or original_fields.get("address")!=address[2]):
+            raise PermissionError("imported resource original receipt/address differs")
+        if operation=="SWITCH_LLDP":
+            from netconsole.application.rail_transit.v2_integer_trackside_switch import _verified_lldp_list_reply
+            items=list(_verified_lldp_list_reply(payload.decode("utf-8")))
+            sender_device=original_fields["request"]["device_id"]
+            sender_session=original_fields["session_id"]
+            verify=_verified_return_lldp
+        else:
+            items=_optical_return_rows(payload)
+            sender_device=original_fields["capture"]["target"]["fit_ap_id"]
+            sender_session=original_fields["capture"]["session_id"]
+            verify=_verified_return_optical
+        observed_at=original_fields["observed_at_ns"]
+        fact.update(source_receipt=metadata["source_receipt"],source_receipt_sha256=metadata["source_receipt_sha256"],
+            terminal_at_ns=bound.observed_at_ns,observed_at_ns=observed_at,remote_session_id=sender_session,
+            device_local_id=sender_device,role=bound.role,address=address[2],items=items)
+        request,items=verify(fact,payload,site_id=site.site_id,source_id=bound.source_id,generation_id=bound.generation_id)
+        with site.transaction_guard(),closing(site._open("static")) as static:
+            mapping=static.execute("SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=?",
+                (bound.source_id,bound.generation_id,sender_device)).fetchone()
+            if mapping!=(bound.device_id,): raise PermissionError("imported resource original sender mapping differs")
+            if operation=="FIT_AP_OPTICAL":
+                # The historical AC mapping remains useful even after a later
+                # AP re-parenting; do not substitute the current controller.
+                controller=static.execute("SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=?",
+                    (bound.source_id,bound.generation_id,request.ac_id)).fetchone()
+                if controller is None: raise PermissionError("imported optical original AC mapping differs")
+        evidence="ORIGINAL_RECEIPT_REPARSED_AND_TASK_INDEX"
+    if type(items) is not list or len(items)!=bound.fact_count:
+        raise ValueError("imported resource Fact count differs")
+    ledger_handle,_=_pin_raw_object(root,folder/"import-ledger.json",held)
+    ledger=root.api.read_snapshot(ledger_handle,root.api.snapshot_length(ledger_handle,MAX_TRANSFER_BYTES))
+    value=json.loads(ledger)
+    if type(value) is not dict or value.keys()!={"schema","packages"} or value["schema"]!=1 or type(value["packages"]) is not list or _canonical(value)!=ledger:
+        raise ValueError("imported resource package ledger invalid")
+    matches=[entry for entry in value["packages"] if type(entry) is dict and type(entry.get("package_id")) is str
+        and _HEX64.fullmatch(entry["package_id"]) and entry["package_id"].startswith(prefix)
+        and (entry.get("source_id"),entry.get("generation_id"))==(bound.source_id,bound.generation_id)
+        and type(entry.get("task_bindings")) is list and [remote,bound.task_id] in entry["task_bindings"]]
+    if len(matches)!=1 or _returned_raw_evidence(matches[0]["package_id"],fact,payload)!=(bound.raw_locator,body) or not site.active():
+        raise PermissionError("imported resource package not durably reconciled")
+    return payload,body,items,evidence,source[0],observed_at
+
+
 def _quick_ping_host_rows(host,fact,payload,*,task,session,target,address_id,source_id,generation_id):
     _t,_a,source_rows,_proof,_records=_verified_return_quick_ping(fact,payload,site_id=host.site_id,source_id=source_id,generation_id=generation_id)
     return tuple((session,row[1],host.site_id,task,source_id,generation_id,target,address_id,row[8],*row[9:]) for row in source_rows)

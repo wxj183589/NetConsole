@@ -434,3 +434,66 @@ def install_persistent_history_index_route(
             raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
         return Response(payload,media_type="application/octet-stream",headers={**_NO_STORE,
             "X-NetConsole-Raw-Receipt-SHA256":item.raw_receipt_sha256,"X-NetConsole-Raw-Payload-SHA256":sha256(payload).hexdigest()})
+
+    @app.get(f"{_PATH}/resource-return")
+    def resource_return_page(request: Request,response: Response,site_id: str,requested_launch_id: str,operation: str,
+                             device_id: str,address_id: str,after_observed_at_ns: str,before_observed_at_ns: str,
+                             after_task_id: str|None=None,source_id: str|None=None):
+        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history
+        from netconsole.application.rail_transit.v2_machine_transfer import verify_imported_resource_history
+        from netconsole.backend.v2_persistent_catalog import _wire_collection_history_item
+        _mr_return_scope(request,site_id,requested_launch_id,{"site_id","requested_launch_id","operation","device_id","address_id",
+            "after_observed_at_ns","before_observed_at_ns","after_task_id","source_id"})
+        if operation not in {"AC_FIT_AP_RESOURCES","SWITCH_PORT_INVENTORY","SWITCH_LLDP","FIT_AP_OPTICAL"}:
+            raise HTTPException(400,"unsupported resource return operation",headers=_NO_STORE)
+        try:
+            target,address=_id(device_id),_id(address_id)
+            lower,upper=_id(after_observed_at_ns,zero=True),_id(before_observed_at_ns)
+            if not 0<=lower<upper or upper-lower>86_400*10**9: raise ValueError("bounded History window required")
+            cursor=None if after_task_id is None else _id(after_task_id)
+            source=None if source_id is None else _id(source_id)
+        except (TypeError,ValueError):
+            raise HTTPException(400,"invalid returned resource scope",headers=_NO_STORE) from None
+        try:
+            with runtime_admission.hold_site(exclusive=True) as (site,root,held):
+                page=read_collection_history(site,operation=operation,device_id=target,address_id=address,
+                    after_observed_at_ns=lower,before_observed_at_ns=upper,after_task_id=cursor,limit=16)
+                items=[];sources={}
+                for item in page:
+                    if not item.raw_locator or not item.raw_locator.startswith("machine-transfer/"): continue
+                    _,_,facts,evidence,name,observed_at=verify_imported_resource_history(site,root,held,item)
+                    sources[str(item.source_id)]=name
+                    if source is not None and source!=item.source_id: continue
+                    wire=_wire_collection_history_item(item)
+                    for key in ("task_id","session_id","site_id","source_id","generation_id","device_id","address_id"):
+                        wire[key]=str(wire[key]) if wire[key] is not None else None
+                    items.append({**wire,"source_name":name,"capture_at_ns":str(observed_at),"resource_evidence":evidence,
+                                  "observations":facts})
+        except (OSError,RuntimeError,TypeError,ValueError,DatabaseError,KeyError):
+            raise HTTPException(503,"returned resource evidence unavailable",headers=_NO_STORE) from None
+        if not lease_active(): raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
+        response.headers.update(_NO_STORE)
+        return {"site_id":site_id,"launch_id":launch_id,"operation":operation,"device_id":device_id,"address_id":address_id,
+            "evidence":"MACHINE_RESOURCE_RETURN_RECONCILED","items":items,"sources":[{"source_id":key,"name":name} for key,name in sources.items()],
+            "next_cursor":None if len(page)<16 else {"observed_at_ns":str(page[-1].observed_at_ns),"task_id":str(page[-1].task_id)}}
+
+    @app.get(f"{_PATH}/resource-return/{{task_id}}/raw")
+    def resource_return_raw(request: Request,task_id: str,site_id: str,requested_launch_id: str,operation: str,device_id: str,address_id: str):
+        from hashlib import sha256
+        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+        from netconsole.application.rail_transit.v2_machine_transfer import verify_imported_resource_history
+        _mr_return_scope(request,site_id,requested_launch_id,{"site_id","requested_launch_id","operation","device_id","address_id"})
+        if operation not in {"AC_FIT_AP_RESOURCES","SWITCH_PORT_INVENTORY","SWITCH_LLDP","FIT_AP_OPTICAL"}:
+            raise HTTPException(400,"unsupported resource return operation",headers=_NO_STORE)
+        try:
+            task,target,address=_id(task_id),_id(device_id),_id(address_id)
+            with runtime_admission.hold_site(exclusive=True) as (site,root,held):
+                item=read_collection_history_task(site,task)
+                if item is None or (item.operation,item.device_id,item.address_id)!=(operation,target,address):
+                    raise PermissionError("returned resource target differs")
+                payload,*_=verify_imported_resource_history(site,root,held,item)
+        except (OSError,RuntimeError,TypeError,ValueError,DatabaseError,KeyError):
+            raise HTTPException(503,"returned resource evidence unavailable",headers=_NO_STORE) from None
+        if not lease_active(): raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
+        return Response(payload,media_type="application/octet-stream",headers={**_NO_STORE,
+            "X-NetConsole-Raw-Receipt-SHA256":item.raw_receipt_sha256,"X-NetConsole-Raw-Payload-SHA256":sha256(payload).hexdigest()})

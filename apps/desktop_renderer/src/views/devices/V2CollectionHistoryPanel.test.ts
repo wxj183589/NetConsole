@@ -3,7 +3,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 
-const mocks = vi.hoisted(() => ({ getV2CollectionHistory: vi.fn(), getV2CollectionHistoryRaw: vi.fn(), getV2CollectionHistoryRawEvidence:vi.fn(), getV2ImportedMrMeshHistory:vi.fn() }))
+const mocks = vi.hoisted(() => ({ getV2CollectionHistory: vi.fn(), getV2CollectionHistoryRaw: vi.fn(), getV2CollectionHistoryRawEvidence:vi.fn(), getV2ImportedMrMeshHistory:vi.fn(),getV2ImportedResourceHistory:vi.fn() }))
 vi.mock('../../api/v2CollectionHistory', () => mocks)
 import Panel from './V2CollectionHistoryPanel.vue'
 
@@ -81,5 +81,33 @@ it('reads only reconciled imported AC in the selected time range and clears evid
   await wrapper.setProps({deviceId:'123'})
   expect(wrapper.find('[data-testid="collection-history-raw"]').exists()).toBe(false)
   expect(wrapper.text()).not.toContain('real AC response')
+  wrapper.unmount()
+})
+
+it('shows exact resource returned source and Raw-derived optical evidence without treating it as immutable Facts',async()=>{
+  const row={task_id:'12',session_id:'13',site_id:props.siteId,operation:'FIT_AP_OPTICAL',source_id:'2',generation_id:'1',
+    device_id:props.deviceId,address_id:props.addressId,role:'BACKUP',observed_at_ns:'1797897600000000000',capture_at_ns:'1797897600000000000',
+    outcome:'OBSERVED',fact_count:1,raw_receipt_sha256:'a'.repeat(64),raw_locator:'machine-transfer/abcdef0123456789-9.raw',
+    source_name:'现场电脑',resource_evidence:'ORIGINAL_RECEIPT_REPARSED_AND_TASK_INDEX',observations:[{interface:'GE1',rx_dbm:-8.2,tx_dbm:-6.1}]}
+  const page={site_id:props.siteId,launch_id:props.launchId,operation:'FIT_AP_OPTICAL',device_id:props.deviceId,address_id:props.addressId,
+    evidence:'MACHINE_RESOURCE_RETURN_RECONCILED',items:[row],sources:[{source_id:'2',name:'现场电脑'}],next_cursor:null}
+  mocks.getV2ImportedResourceHistory.mockResolvedValue(page)
+  const wrapper=mount(Panel,{props})
+  await wrapper.get('input[aria-label="回传历史开始"]').setValue('2026-12-22T00:00')
+  await wrapper.get('input[aria-label="回传历史结束"]').setValue('2026-12-22T00:01')
+  await wrapper.get('[data-testid="imported-resource-history"]').trigger('click');await flushPromises()
+  expect(wrapper.text()).toContain('现场电脑')
+  expect(wrapper.text()).toContain('原始回显重新解析（非历史事实表）')
+  expect(wrapper.text()).toContain('接收光功率(dBm)')
+  expect(wrapper.text()).toContain('-8.2')
+  await wrapper.get('select').setValue('2');await flushPromises()
+  expect(mocks.getV2ImportedResourceHistory).toHaveBeenLastCalledWith(expect.objectContaining({operation:'FIT_AP_OPTICAL'}),expect.objectContaining({sourceId:'2'}))
+  mocks.getV2CollectionHistoryRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('verified optical peer raw'))
+  await wrapper.findAll('button').find(button=>button.text()==='回放 Raw')!.trigger('click');await flushPromises()
+  expect(mocks.getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith({siteId:props.siteId,launchId:props.launchId},'12',row.raw_receipt_sha256,undefined,
+    {deviceId:props.deviceId,addressId:props.addressId,operation:'FIT_AP_OPTICAL'})
+  expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('verified optical peer raw')
+  await wrapper.setProps({launchId:'b'.repeat(32)})
+  expect(wrapper.text()).not.toContain('现场电脑')
   wrapper.unmount()
 })

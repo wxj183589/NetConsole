@@ -94,14 +94,14 @@ export async function getV2CollectionHistoryRaw(
 /** Verified evidence binds the returned payload hash to the authenticated backend's committed receipt. */
 export async function getV2CollectionHistoryRawEvidence(
   scope: { siteId: string; launchId: string }, taskId: string, receiptDigest: string, signal?: AbortSignal,
-  importedMr?: {deviceId: string; addressId: string; operation?: "AC_MESH_LINK" | "MR_MESH_LINK"},
+  importedMr?: {deviceId: string; addressId: string; operation?: V2CollectionHistoryOperation},
 ): Promise<Uint8Array> {
   if (!/^[0-9a-f]{64}$/.test(receiptDigest)) throw new Error('未登记 Raw 收据摘要，不读取该证据。')
   const runtime = getRuntimeConfig()
   const response = await fetch(resolveApiUrl(
-    `/api/v2/integer/${importedMr ? (importedMr.operation === 'AC_MESH_LINK' ? 'history-index/ac-mesh-return' : 'history-index/mr-mesh-return') : 'collection-history'}/${encodeURIComponent(taskId)}/raw?${new URLSearchParams({
+    `/api/v2/integer/${importedMr ? (importedMr.operation === 'AC_MESH_LINK' ? 'history-index/ac-mesh-return' : importedMr.operation === 'MR_MESH_LINK' || !importedMr.operation ? 'history-index/mr-mesh-return' : 'history-index/resource-return') : 'collection-history'}/${encodeURIComponent(taskId)}/raw?${new URLSearchParams({
       site_id: scope.siteId, requested_launch_id: scope.launchId,
-      ...(importedMr ? {device_id:importedMr.deviceId,address_id:importedMr.addressId} : {}),
+      ...(importedMr ? {device_id:importedMr.deviceId,address_id:importedMr.addressId,...(importedMr.operation && !["AC_MESH_LINK","MR_MESH_LINK"].includes(importedMr.operation) ? {operation:importedMr.operation} : {})} : {}),
     })}`,
   ), {
     signal, redirect: 'error',
@@ -136,4 +136,27 @@ export function getV2ImportedMrMeshHistory(
     device_id:scope.deviceId,address_id:scope.addressId,after_observed_at_ns:range.afterObservedAtNs,before_observed_at_ns:range.beforeObservedAtNs})
   if (range.afterTaskId) params.set('after_task_id',range.afterTaskId)
   return apiRequest<V2ImportedMrMeshPage>(`/api/v2/integer/history-index/${scope.operation === "AC_MESH_LINK" ? "ac" : "mr"}-mesh-return?${params}`,{signal:range.signal,coalesce:false})
+}
+
+export interface V2ImportedResourceHistoryItem extends V2CollectionHistoryItem {
+  source_name: string
+  capture_at_ns: string
+  resource_evidence: 'COMMITTED_IMMUTABLE_FACTS_AND_RAW' | 'ORIGINAL_RECEIPT_REPARSED_AND_TASK_INDEX'
+  observations: Array<Record<string, unknown>>
+}
+export interface V2ImportedResourceHistoryPage extends Omit<V2CollectionHistoryPage,'evidence'|'items'> {
+  evidence: 'MACHINE_RESOURCE_RETURN_RECONCILED'
+  items: V2ImportedResourceHistoryItem[]
+  sources: Array<{source_id:string;name:string}>
+  next_cursor: {observed_at_ns:string;task_id:string}|null
+}
+export function getV2ImportedResourceHistory(
+  scope:{siteId:string;launchId:string;deviceId:string;addressId:string;operation:V2CollectionHistoryOperation},
+  range:{afterObservedAtNs:string;beforeObservedAtNs:string;afterTaskId?:string;sourceId?:string;signal?:AbortSignal},
+):Promise<V2ImportedResourceHistoryPage> {
+  const params=new URLSearchParams({site_id:scope.siteId,requested_launch_id:scope.launchId,device_id:scope.deviceId,
+    address_id:scope.addressId,operation:scope.operation,after_observed_at_ns:range.afterObservedAtNs,before_observed_at_ns:range.beforeObservedAtNs})
+  if(range.afterTaskId)params.set('after_task_id',range.afterTaskId)
+  if(range.sourceId)params.set('source_id',range.sourceId)
+  return apiRequest<V2ImportedResourceHistoryPage>(`/api/v2/integer/history-index/resource-return?${params}`,{signal:range.signal,coalesce:false})
 }

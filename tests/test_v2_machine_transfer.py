@@ -1539,6 +1539,8 @@ def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,e
         result=client.get(url,params=params,headers={"x-netconsole-session":token})
         assert result.status_code==200,result.text
         assert result.json()["items"]==current["items"] and result.json()["observed_at_ns"]=="100"
+        _assert_resource_peer_history(client,host,target,address,"SWITCH_LLDP",100,110,payload,"ORIGINAL_RECEIPT_REPARSED_AND_TASK_INDEX",source)
+
 
 
 def test_private_runtime_optical_return_reopens_peer_current(monkeypatch,tmp_path,enrolled):
@@ -1652,6 +1654,8 @@ def test_private_runtime_optical_return_reopens_peer_current(monkeypatch,tmp_pat
         result=client.get(url,params=params,headers={"x-netconsole-session":token})
         assert result.status_code==200,result.text
         assert len(result.json()["items"])==1 and result.json()["items"][0]["rx_dbm"]==-7.55
+        _assert_resource_peer_history(client,host,target,address,"FIT_AP_OPTICAL",100,110,payload,"ORIGINAL_RECEIPT_REPARSED_AND_TASK_INDEX",source)
+
 
 def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,enrolled):
     from io import StringIO
@@ -1729,3 +1733,37 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
             result=client.get(url,params=params,headers={"x-netconsole-session":token})
             assert result.status_code==200,result.text
             assert result.json()["status"]=="observed" and len(result.json()["items"])==1
+
+        _assert_resource_peer_history(client,host,host_ac,ac_addr,"AC_FIT_AP_RESOURCES",100,100,ac_raw,"COMMITTED_IMMUTABLE_FACTS_AND_RAW",source)
+        _assert_resource_peer_history(client,host,host_sw,sw_addr,"SWITCH_PORT_INVENTORY",110,110,sw_raw,"COMMITTED_IMMUTABLE_FACTS_AND_RAW",source)
+
+
+def _assert_resource_peer_history(client,host,device,address,operation,capture_at,terminal_at,payload,evidence,source):
+    url="/api/v2/integer/history-index/resource-return"
+    params={"site_id":str(host.enrollment.site_id),"requested_launch_id":host.launch_id,"operation":operation,
+        "device_id":str(device),"address_id":str(address)}
+    window={"after_observed_at_ns":str(terminal_at-1),"before_observed_at_ns":str(terminal_at+1)}
+    headers={"x-netconsole-session":"a"*32}
+    assert client.get(url,params=params|window).status_code==401
+    page=client.get(url,params=params|window,headers=headers)
+    assert page.status_code==200,page.text
+    result=page.json()
+    assert result["evidence"]=="MACHINE_RESOURCE_RETURN_RECONCILED"
+    assert result["sources"]==[{"source_id":str(source),"name":"sender"}]
+    item,=result["items"]
+    assert item["resource_evidence"]==evidence and item["capture_at_ns"]==str(capture_at) and len(item["observations"])==1
+    page=client.get(url,params=params|window|{"source_id":str(source)},headers=headers)
+    assert page.status_code==200 and page.json()["items"]==result["items"]
+    page=client.get(url,params=params|window|{"source_id":"123456"},headers=headers)
+    assert page.status_code==200 and page.json()["items"]==[]
+    raw=client.get(f"{url}/{item['task_id']}/raw",params=params,headers=headers)
+    assert raw.status_code==200 and raw.content==payload
+    assert raw.headers["x-netconsole-raw-payload-sha256"]==sha256(payload).hexdigest()
+    wrong=client.get(f"{url}/{item['task_id']}/raw",params=params|{"device_id":"99999"},headers=headers)
+    assert wrong.status_code==503
+    path=host.enrollment.root/str(host.enrollment.site_id)/"raw"/item["raw_locator"]
+    path.write_bytes(payload+b"tampered")
+    try:
+        assert client.get(f"{url}/{item['task_id']}/raw",params=params,headers=headers).status_code==503
+    finally:
+        path.write_bytes(payload)
