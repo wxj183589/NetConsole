@@ -69,7 +69,7 @@ function aggregateSnapshot() {
     owners: {
       quick_ping: activeOwner, heartbeat: activeOwner,
       syslog: failed ? { ...activeOwner, drain: 'FINALIZATION_FAILED' } : activeOwner,
-      fit_ap_optical: readyOwner, switch_lldp: readyOwner, switch_port_inventory: readyOwner, ac_fit_ap_resources: readyOwner, mr_mesh_link: readyOwner,
+      fit_ap_optical: readyOwner, switch_lldp: readyOwner, switch_port_inventory: readyOwner, ac_fit_ap_resources: readyOwner, mr_mesh_link: readyOwner, ac_mesh_link: readyOwner,
     } }
 }
 function installTransport() {
@@ -113,7 +113,8 @@ function installTransport() {
       case 'quick-ping/status': return response({ ...binding, status: 'ready' })
       case 'quick-ping/start': return response({ ...binding, status: 'completed', task_id: 8, session_id: 9, completion_witness: 'PERSISTED' })
       case 'quick-ping/history': return response({ ...binding, task_id: 8, session_id: 9,
-        facts: [{ probe_sequence: 0, received_at: '2026-12-22T05:00:00Z', outcome: 'REPLY', rtt_ms: 4 }] })
+        target: { device_id: 4, address_id: 5, role: 'PRIMARY', approved_address: '192.0.2.10' }, has_more: false, next_cursor: null,
+        facts: [0, 1, 2].map(probe_sequence => ({ probe_sequence, received_at: '2026-12-22T05:00:00Z', outcome: 'REPLY', rtt_ms: 4 })) })
       case 'catalog/devices': return response({ ...binding, items: [device], has_more: false, next_cursor: null })
       case 'catalog/devices/4': return response({ ...binding, device, controller_id: null, ports: { items: [], has_more: false, next_cursor: null },
         addresses: { items: [{ address_id: 5, role: 'PRIMARY', address: '192.0.2.10' }], has_more: false, next_cursor: null } })

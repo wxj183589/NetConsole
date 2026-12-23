@@ -62,7 +62,7 @@ def native_ac(tmp_path, monkeypatch):
     raw.touch()
     receipt.touch()
     history = site.directory / "history.sqlite3"
-    identities = {folder: b"s"*16, raw: b"r"*16, receipt: b"i"*16, history: b"h"*16}
+    identities = {folder: b"s"*16, raw: b"r"*16, receipt: b"i"*16, history: b"h"*16, site.directory / "tasks.sqlite3": bytes.fromhex("7"*32)}
 
     class Api:
         def open_checked(self, path, _stack, **options):
@@ -616,3 +616,70 @@ def test_ac_collect_route_only_exact_separate_owner_and_shared_scheduler(formal_
     assert len(host.calls)==1 and raw.read_bytes()==_RESPONSE.encode()
     view.closed.set()
     scheduler.shutdown()
+
+
+def test_product_ac_mesh_host_child_catalog_and_aggregate_ninth_owner(formal_ac_owner, monkeypatch):
+    from io import StringIO
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_product_ac_mesh_approval as approvals
+    from netconsole.backend import v2_persistent_catalog as product
+    from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
+    from netconsole.backend.v2_persistent_catalog_child import _fit_ap_credential_command
+    site,slot,raw,receipt_file,events,host,bind=formal_ac_owner
+    # Extract protected selection through the test's existing exact binding.
+    existing=bind()
+    selection, receipt=existing._selection,existing._receipt
+    with approvals._hold_ac_grant(selection,receipt,"b"*32) as binding:
+        pending=approvals.PendingAcMeshCredential(binding)
+    budget=ResourceBudget()
+    provider=ProductCollectorApprovalProvider(ac_mesh_credential_provider=pending,ac_mesh_budget=budget,
+        ac_mesh_sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+    host_approval, live_catalog=provider.bind(selection,receipt,"b"*32)
+    owner=host_approval.ac_mesh_owner
+    assert owner is not None and host_approval.mr_mesh_owner is None and host_approval.ac_resource_owner is None
+    request_id="d"*32
+    output=StringIO()
+    command={"command":"provide-ac-mesh-link-credential","request_id":request_id,
+             "scope":{**pending.scope,"device_id":"999"},"port":22,"username":"fixture","password":"synthetic-secret"}
+    assert _fit_ap_credential_command(command,pending=pending,owner=owner,selection=selection,receipt=receipt,
+        launch_id="b"*32,running=lambda:True,output=output,operation="ac-mesh-link")
+    assert command=={} and not pending.ready
+    command={"command":"provide-ac-mesh-link-credential","request_id":request_id,
+             "scope":pending.scope,"port":22,"username":"fixture","password":"synthetic-secret"}
+    assert _fit_ap_credential_command(command,pending=pending,owner=owner,selection=selection,receipt=receipt,
+        launch_id="b"*32,running=lambda:True,output=output,operation="ac-mesh-link")
+    assert command=={} and pending.ready and "synthetic-secret" not in output.getvalue()
+    @contextmanager
+    def native_open(actual,*,credential_provider,budget,sample,stop):
+        assert actual==slot and credential_provider(actual).slot==slot
+        yield host
+        events.append("session-closed")
+    monkeypatch.setattr(approvals,"open_native_ac_mesh_ssh_session",native_open)
+    @contextmanager
+    def live_scope(enrollment,**kwargs):
+        view=_ReadOnlySite(site.directory,site.site_id,Event())
+        try: yield view
+        finally: view.closed.set()
+    monkeypatch.setattr(product,"open_pinned_live_static_catalog_scope",live_scope)
+    token="synthetic-ac-mesh-desktop-session"
+    with product.open_v2_persistent_catalog(slot.reservation.enrollment,session_token=token,launch_id="b"*32,
+        live_static_enrollment=live_catalog,ac_mesh_owner=owner) as app:
+        client=TestClient(app)
+        scope={"site_id":"8","launch_id":"b"*32}
+        headers={"x-netconsole-session":token}
+        q={"site_id":"8","requested_launch_id":"b"*32,"device_id":str(slot.target.ac_id),"address_id":str(slot.target.address_id)}
+        path="/api/v2/integer/catalog/ac-mesh-link"
+        status=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
+        assert len(status["owners"])==9 and status["owners"]["ac_mesh_link"]["configured"]
+        assert not status["owners"]["mr_mesh_link"]["configured"]
+        assert client.get(path+"/observations",params=q,headers=headers).json()["task_state"]=="ADMITTED"
+        result=client.post(path+"/collect",params=q,headers={**headers,"x-netconsole-ac-mesh-request":request_id})
+        assert result.status_code==200 and result.json()["status"]=="observed"
+        facts=client.get(path+"/observations",params=q,headers=headers)
+        assert facts.status_code==200 and facts.json()["task_state"]=="COMPLETED"
+        assert facts.json()["items"][0]["peer_name"]=="MR-02" and facts.json()["items"][0]["rx_packets"]=="123"
+        tasks=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()["other_runs"]
+        assert tasks[0]["owner"]=="ac_mesh_link" and tasks[0]["tasks"][0]["state"]=="COMPLETED"
+        stopped=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
+        assert stopped.status_code==200 and stopped.json()["owners"]["ac_mesh_link"]["drain"]=="DRAINED"
+    assert events==["1.raw","1.receipt","session-closed"]

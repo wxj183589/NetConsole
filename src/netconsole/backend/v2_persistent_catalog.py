@@ -27,6 +27,8 @@ from netconsole.backend.v2_persistent_ac_resources import install_persistent_ac_
 from netconsole.backend.v2_persistent_mr_mesh_link import install_persistent_mr_mesh_collect_route
 from netconsole.backend.v2_product_mr_mesh_approval import ProductMrMeshOwner
 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+from netconsole.backend.v2_product_ac_mesh_approval import ProductAcMeshOwner
+from netconsole.backend.v2_persistent_ac_mesh_link import install_persistent_ac_mesh_collect_route
 from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourceOwner
 from netconsole.backend.v2_product_fit_ap_optical_approval import ProductFitApOpticalOwner
 from netconsole.backend.v2_product_switch_lldp_approval import ProductSwitchLldpOwner
@@ -225,6 +227,7 @@ def open_v2_persistent_catalog(
     switch_port_owner: ProductSwitchPortOwner | None = None,
     ac_resource_owner: ProductAcResourceOwner | None = None,
     mr_mesh_owner: ProductMrMeshOwner | None = None,
+    ac_mesh_owner: ProductAcMeshOwner | None = None,
     catalog_write_owner: PersistentCatalogWriteOwner | None = None,
     runtime_admission: ProductRuntimeAdmission | None = None,
 ) -> Iterator[FastAPI]:
@@ -296,6 +299,12 @@ def open_v2_persistent_catalog(
         or mr_mesh_owner.live_static_enrollment != live_static_enrollment
     ):
         raise ValueError("MR Mesh-Link owner requires its exact independently approved live Static Catalog")
+    if ac_mesh_owner is not None and (
+        type(ac_mesh_owner) is not ProductAcMeshOwner
+        or not ac_mesh_owner.matches(enrollment, launch_id)
+        or ac_mesh_owner.live_static_enrollment != live_static_enrollment
+    ):
+        raise ValueError("AC Mesh-Link owner requires its exact independently approved live Static Catalog")
     if heartbeat_history_reader is not None and (
         type(heartbeat_history_reader) is not TrustedProductHeartbeatHistoryReader
         or (heartbeat_history_reader.approval.enrollment, heartbeat_history_reader.approval.audience_launch_id)
@@ -326,14 +335,14 @@ def open_v2_persistent_catalog(
                 runtime_admission is not None or callable(quick_ping_application_factory) or heartbeat_application_factory is not None
                 or type(syslog_application_factory) is ProductSyslogFactory
                 or fit_ap_optical_owner is not None or switch_lldp_owner is not None
-                or switch_port_owner is not None or ac_resource_owner is not None or mr_mesh_owner is not None
+                or switch_port_owner is not None or ac_resource_owner is not None or mr_mesh_owner is not None or ac_mesh_owner is not None
             )
         ):
             raise ValueError("live Static scope requires an exact independently approved collector owner")
         # Do not hold read-only Windows handles on the peer writer's
         # independently pinned Tasks and History objects.
         lease = open_pinned_live_static_catalog_scope(live_static_enrollment, **pin_options)
-    finite_owners = (fit_ap_optical_owner, switch_lldp_owner, switch_port_owner, ac_resource_owner, mr_mesh_owner)
+    finite_owners = (fit_ap_optical_owner, switch_lldp_owner, switch_port_owner, ac_resource_owner, mr_mesh_owner, ac_mesh_owner)
     with lease as site, (
         catalog_write_owner.open() if catalog_write_owner is not None else nullcontext()
     ) as write_session, (
@@ -366,12 +375,13 @@ def open_v2_persistent_catalog(
         )
         install_persistent_history_index_route(
             app, enrollment, launch_id, lease_active=site.active, reader=history_index_reader,
+            runtime_admission=runtime_admission,
         )
 
         def live_finite_task_evidence(task_id: int):
             if not site.active():
                 raise RuntimeError("persistent V2 lease ended")
-            exact_readers = (fit_ap_optical_owner, switch_lldp_owner, switch_port_owner, ac_resource_owner, mr_mesh_owner)
+            exact_readers = (fit_ap_optical_owner, switch_lldp_owner, switch_port_owner, ac_resource_owner, mr_mesh_owner, ac_mesh_owner)
             matches = [owner for owner in exact_readers if owner is not None and owner.last_task_id == task_id]
             if len(matches) != 1:
                 raise PermissionError("live collection readback requires an exact finite owner Task")
@@ -389,6 +399,7 @@ def open_v2_persistent_catalog(
                 ("SWITCH_PORT_INVENTORY", switch_port_owner, "device_id"),
                 ("AC_FIT_AP_RESOURCES", ac_resource_owner, "ac_id"),
                 ("MR_MESH_LINK", mr_mesh_owner, "device_id"),
+                ("AC_MESH_LINK", ac_mesh_owner, "ac_id"),
             )
             matches = [
                 owner for name, owner, field in bindings if name == operation and owner is not None
@@ -592,6 +603,8 @@ def open_v2_persistent_catalog(
                 ac_resource_owner.request_shutdown()
             if mr_mesh_owner is not None:
                 mr_mesh_owner.request_shutdown()
+            if ac_mesh_owner is not None:
+                ac_mesh_owner.request_shutdown()
             if collection_scheduler is not None:
                 collection_scheduler.shutdown(wait=False)
             owner = syslog_application
@@ -611,6 +624,7 @@ def open_v2_persistent_catalog(
         install_persistent_switch_lldp_route(app, site, launch_id, owner=switch_lldp_owner, scheduler=collection_scheduler)
         install_persistent_switch_ports_route(app, site, launch_id, owner=switch_port_owner, scheduler=collection_scheduler)
         install_persistent_mr_mesh_collect_route(app, site, launch_id, owner=mr_mesh_owner, scheduler=collection_scheduler)
+        install_persistent_ac_mesh_collect_route(app, site, launch_id, owner=ac_mesh_owner, scheduler=collection_scheduler)
         install_persistent_trackside_ap_route(app, site, launch_id)
         install_persistent_syslog_history_route(
             app, enrollment, launch_id, lease_active=site.active, reader=syslog_history_reader,
@@ -621,7 +635,7 @@ def open_v2_persistent_catalog(
         address_correction_scope = not any(owner is not None for owner in (
             live_static_enrollment, quick_ping_application_factory, syslog_application_factory,
             heartbeat_application_factory, fit_ap_optical_owner, switch_lldp_owner, switch_port_owner,
-            ac_resource_owner, mr_mesh_owner,
+            ac_resource_owner, mr_mesh_owner, ac_mesh_owner,
             quick_ping_history, quick_ping_prior_history, heartbeat_history_reader, syslog_history_reader,
         ))
 
@@ -1289,6 +1303,11 @@ def open_v2_persistent_catalog(
                     catalog_collection_job_id("MR_MESH_LINK", site.site_id, mr_mesh_owner.request.device_id),
                 ) not in {"QUEUED", "RUNNING"}) and mr_mesh_owner.shutdown_drained
             )
+            ac_mesh_closed = ac_mesh_owner is None or (
+                (collection_scheduler is None or collection_scheduler.job_state(
+                    catalog_collection_job_id("AC_MESH_LINK", site.site_id, ac_mesh_owner.request.ac_id),
+                ) not in {"QUEUED", "RUNNING"}) and ac_mesh_owner.shutdown_drained
+            )
             drain_observations.update(
                 quick_ping="DRAINED" if ping_closed else "UNCONFIRMED",
                 syslog="DRAINED" if syslog_closed else ("FINALIZATION_FAILED" if syslog_released else "UNCONFIRMED"),
@@ -1298,6 +1317,7 @@ def open_v2_persistent_catalog(
                 switch_port_inventory="DRAINED" if switch_port_closed else "UNCONFIRMED",
                 ac_fit_ap_resources="DRAINED" if ac_resource_closed else "UNCONFIRMED",
                 mr_mesh_link="DRAINED" if mr_mesh_closed else "UNCONFIRMED",
+                ac_mesh_link="DRAINED" if ac_mesh_closed else "UNCONFIRMED",
             )
             if not ping_closed:
                 shutdown_error = "Quick Ping owner exit remains unconfirmed"
@@ -1315,10 +1335,12 @@ def open_v2_persistent_catalog(
                 shutdown_error = "AC resource owner drain remains unconfirmed"
             elif not mr_mesh_closed:
                 shutdown_error = "MR Mesh-Link owner drain remains unconfirmed"
+            elif not ac_mesh_closed:
+                shutdown_error = "AC Mesh-Link owner drain remains unconfirmed"
             if collection_scheduler is not None and (collection_scheduler.active_count or collection_scheduler.pending_count):
                 shutdown_error = "finite collection scheduler drain remains unconfirmed"
                 return "pending"
-            if not mr_mesh_closed or not ping_closed or not (syslog_closed or syslog_released) or not heartbeat_closed or not optical_closed or not switch_closed or not switch_port_closed or not ac_resource_closed:
+            if not ac_mesh_closed or not mr_mesh_closed or not ping_closed or not (syslog_closed or syslog_released) or not heartbeat_closed or not optical_closed or not switch_closed or not switch_port_closed or not ac_resource_closed:
                 return "pending"
             shutdown_result = "closed" if syslog_closed else "failed"
             return shutdown_result
@@ -1341,6 +1363,7 @@ def open_v2_persistent_catalog(
             "switch_port_inventory": switch_port_owner is not None,
             "ac_fit_ap_resources": ac_resource_owner is not None,
             "mr_mesh_link": mr_mesh_owner is not None,
+            "ac_mesh_link": ac_mesh_owner is not None,
         }
 
         def finite_owner_state(owner, operation: str, device_id: int) -> str:
@@ -1397,6 +1420,8 @@ def open_v2_persistent_catalog(
                     if configured["ac_fit_ap_resources"] else "NOT_STARTED",
                 "mr_mesh_link": finite_owner_state(mr_mesh_owner, "MR_MESH_LINK", mr_mesh_owner.request.device_id)
                     if configured["mr_mesh_link"] else "NOT_STARTED",
+                "ac_mesh_link": finite_owner_state(ac_mesh_owner, "AC_MESH_LINK", ac_mesh_owner.request.ac_id)
+                    if configured["ac_mesh_link"] else "NOT_STARTED",
             }
             stopping = quick_ping_stopping.is_set()
             result = shutdown_result
@@ -1519,6 +1544,16 @@ def open_v2_persistent_catalog(
                     "session_id": mr_tasks["session_id"],
                     "tasks_binding": mr_tasks["status"],
                     "tasks": mr_tasks["tasks"],
+                })
+            if ac_mesh_owner is not None:
+                ac_tasks = ac_mesh_owner.task_snapshot()
+                runs.append({
+                    "owner": "ac_mesh_link",
+                    "identity_origin": "HOST_BOUND_SESSION",
+                    "run_id": None,
+                    "session_id": ac_tasks["session_id"],
+                    "tasks_binding": ac_tasks["status"],
+                    "tasks": ac_tasks["tasks"],
                 })
             return {
                 **observed,

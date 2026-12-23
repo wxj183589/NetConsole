@@ -1,0 +1,95 @@
+import { computed, ref, watch, onBeforeUnmount } from 'vue'
+import { apiRequest } from '../../api/client'
+import { getIntegerCatalogDevice, integerQuickPingIdText } from '../../api/v2IntegerCatalog'
+import { activeSiteContext, siteContextState } from '../../stores/siteContext'
+import { getRuntimeConfig, getPlatformRuntimeStatus, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
+
+interface Target { deviceId: string; addressId: string; name: string; address: string; role: string }
+interface Observation { received_ns: string; device_clock: string | null; local_ap_name: string; peer_name: string; peer_mac: string; local_mac: string; reported_state: string; rssi: number | null; rx_packets: string; tx_packets: string }
+export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () => boolean) {
+  const target = ref<Target>(), observations = ref<Observation[] | null>(null), error = ref(''), feedback = ref('')
+  const busy = ref(false), loading = ref(false), consumed = ref(false), runtimeRevision = ref(0)
+  let request: AbortController | undefined
+  let generation = 0
+  const scope = computed(() => {
+    if (!enabled()) return undefined
+    void runtimeRevision.value
+    const runtime = getRuntimeConfig()
+    const site = activeSiteContext.value
+    const binding = runtime.integerPersistentReadOnly
+    const approved = runtime.v2NativeCollectionScopes?.filter(row => row.operation === 'ac-mesh-link') || []
+    return getPlatformRuntimeStatus().state === 'ready' && binding && siteContextState.value === 'ready'
+      && site?.siteId === binding.siteId && site.revision === binding.launchId && approved.length === 1
+      ? { ...binding, deviceId: approved[0].deviceId, addressId: approved[0].addressId } : undefined
+  })
+  const same = (snapshot: NonNullable<typeof scope.value>, revision: number) => revision === generation
+    && scope.value?.siteId === snapshot.siteId && scope.value.launchId === snapshot.launchId
+    && scope.value.deviceId === snapshot.deviceId && scope.value.addressId === snapshot.addressId
+  function reset() {
+    generation++; request?.abort(); request = undefined
+    target.value = undefined; observations.value = null; error.value = ''; feedback.value = ''; busy.value = false; loading.value = false; consumed.value = false
+  }
+  async function loadTarget() {
+    reset()
+    const snapshot = scope.value
+    if (!snapshot) return
+    const revision = generation
+    const controller = request = new AbortController()
+    loading.value = true
+    try {
+      const detail = await getIntegerCatalogDevice(snapshot.siteId, snapshot.deviceId, { signal: controller.signal })
+      if (!same(snapshot, revision) || controller.signal.aborted) return
+      const item = detail.addresses.items.find(row => String(row.address_id) === snapshot.addressId)
+      if (String(detail.site_id) !== snapshot.siteId || detail.launch_id !== snapshot.launchId
+        || String(detail.device.device_id) !== snapshot.deviceId || detail.device.kind !== 'ac' || !item
+        || !['PRIMARY','BACKUP'].includes(item.role) || detail.addresses.has_more) throw new Error('AC 管理地址与已批准范围不一致')
+      target.value = { deviceId: snapshot.deviceId, addressId: snapshot.addressId, name: detail.device.name, address: item.address, role: item.role }
+      await loadObservations()
+    } catch (cause) { if (same(snapshot, revision) && !controller.signal.aborted) error.value = String(cause) }
+    finally { if (same(snapshot, revision)) loading.value = false }
+  }
+  async function loadObservations() {
+    const snapshot = scope.value, selected = target.value, revision = generation
+    if (!snapshot || !selected) return
+    const controller = request = new AbortController()
+    try {
+      const page = await apiRequest<{site_id: string; launch_id: string; device_id: string; address_id: string; source_mode: string; task_state: string; items: Observation[]}>(
+        '/api/v2/integer/catalog/ac-mesh-link/observations?' + new URLSearchParams({
+          site_id: snapshot.siteId, requested_launch_id: snapshot.launchId, device_id: selected.deviceId, address_id: selected.addressId,
+        }), { signal: controller.signal, coalesce: false })
+      if (!same(snapshot, revision) || controller.signal.aborted) return
+      if (String(page.site_id) !== snapshot.siteId || page.launch_id !== snapshot.launchId
+        || String(page.device_id) !== selected.deviceId || String(page.address_id) !== selected.addressId
+        || page.source_mode !== 'ac-mesh-link-verified-observations' || !['ADMITTED','DISPATCH_CLAIMED','RUNNING','COMPLETED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(page.task_state) || (page.task_state !== 'COMPLETED' && page.items?.length !== 0) || !Array.isArray(page.items) || page.items.length > 256
+        || page.items.some(row => integerQuickPingIdText(row.received_ns) === null
+          || ![row.local_ap_name,row.peer_name,row.peer_mac,row.local_mac,row.reported_state].every(value => typeof value === 'string')
+          || !(row.device_clock === null || typeof row.device_clock === 'string')
+          || !(row.rssi === null || Number.isSafeInteger(row.rssi))
+          || ![row.rx_packets,row.tx_packets].every(value => typeof value === 'string' && /^(0|[1-9][0-9]{0,18})$/.test(value)))) {
+        throw new Error('AC Mesh-Link 事实范围无效，未显示数据')
+      }
+      observations.value = page.items
+      consumed.value = page.task_state !== "ADMITTED"
+    } catch (cause) { if (same(snapshot, revision) && !controller.signal.aborted) error.value = String(cause) }
+  }
+  const canCollect = computed(() => !!target.value && !!scope.value && observations.value !== null && !error.value && !blocked() && !busy.value && !consumed.value
+    && canRequestV2NativeCollection('ac-mesh-link', target.value.deviceId, target.value.addressId))
+  async function collect() {
+    const snapshot = scope.value, selected = target.value, revision = generation
+    if (!snapshot || !selected || !canCollect.value) return
+    busy.value = true; error.value = ''; feedback.value = ''
+    try {
+      const result = await requestV2NativeCollection({ operation: 'ac-mesh-link', deviceId: selected.deviceId, addressId: selected.addressId })
+      if (!same(snapshot, revision)) return
+      consumed.value = true
+      feedback.value = result.status === 'observed' ? '已确认持久化观测' : result.status === 'raw_only' ? '仅保留原始数据，未确认解析' : '采集结果未确认，请核对任务中心'
+      await loadObservations()
+    } catch (cause) { if (same(snapshot, revision)) { consumed.value = true; error.value = String(cause) } }
+    finally { if (same(snapshot, revision)) busy.value = false }
+  }
+  watch(() => { const value = scope.value; return value ? [value.siteId,value.launchId,value.deviceId,value.addressId].join('/') : '' }, () => { void loadTarget() }, { immediate: true })
+  const remove = onPlatformRuntimeStatusChanged(() => { runtimeRevision.value++ })
+  onBeforeUnmount(() => { remove(); reset() })
+  return { target, observations, error, feedback, busy, loading, canCollect, collect, loadObservations }
+}

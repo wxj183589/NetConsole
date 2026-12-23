@@ -28,7 +28,7 @@ export function enforceV2ProductRoute(
   }
   if (String(to.name) === 'ground-unattended') {
     const tab = typeof to.query.tab === 'string' ? to.query.tab : ''
-    if (['quick-ping', 'heartbeat', 'syslog'].includes(tab)) return undefined
+    if (['quick-ping', 'heartbeat', 'syslog', 'ac-mesh-link'].includes(tab)) return undefined
     if (!tab) {
       return {
         name: 'ground-unattended',

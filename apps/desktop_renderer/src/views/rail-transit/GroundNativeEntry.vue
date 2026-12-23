@@ -13,6 +13,7 @@ import type { IntegerUnattendedStatus, IntegerUnattendedTasks } from '../../api/
 const props = defineProps<{ initialTab?: string }>()
 const QuickPing = defineAsyncComponent(() => import('./QuickPingPage.vue'))
 const Heartbeat = defineAsyncComponent(() => import('./HeartbeatPage.vue'))
+const AcMesh = defineAsyncComponent(() => import('./AcMeshLinkPage.vue'))
 const Syslog = defineAsyncComponent(() => import('./SyslogPage.vue'))
 const Unavailable = defineAsyncComponent(() => import('../V2ProductUnavailableView.vue'))
 const {
@@ -23,7 +24,7 @@ const {
 watch(() => props.initialTab, (tab) => { activeTab.value = tab || '' }, { immediate: true, flush: 'sync' })
 const active = computed(() => pageVisible.value && pageActivated.value)
 const route = useRoute(), router = useRouter()
-const nativeTabs = ['quick-ping', 'heartbeat', 'syslog'] as const
+const nativeTabs = ['quick-ping', 'heartbeat', 'syslog', 'ac-mesh-link'] as const
 const supportedTab = computed(() => nativeTabs.some(tab => tab === props.initialTab))
 const tabRevision = ref(0)
 const unattendedStatus = ref<IntegerUnattendedStatus>()
@@ -152,7 +153,7 @@ const unattendedTaskStateLabel = (value: string): string => ({
 const unattendedTaskOutcomeLabel = (value: string | null): string => ({
   OBSERVED: '事实已观测', RAW_ONLY: '仅保留原始数据', FAILED: '失败', CANCELLED: '已取消', DRAIN_UNCONFIRMED: '停止未确认',
 }[value || ''] || '未结束')
-const unattendedOwnerLabel = (value: 'heartbeat' | 'syslog' | 'mr_mesh_link'): string => ({ heartbeat: 'Heartbeat', syslog: 'Syslog', mr_mesh_link: 'MR Mesh-Link' } as const)[value]
+const unattendedOwnerLabel = (value: 'heartbeat' | 'syslog' | 'mr_mesh_link' | 'ac_mesh_link'): string => ({ heartbeat: 'Heartbeat', syslog: 'Syslog', mr_mesh_link: 'MR Mesh-Link', ac_mesh_link: 'AC Mesh-Link' } as const)[value]
 const unattendedHistoryTasks = computed(() => (unattendedTasks.value?.other_runs || []).flatMap(run => run.tasks.map(task => ({
   owner: unattendedOwnerLabel(run.owner),
   taskId: String(task.task_id),
@@ -233,6 +234,9 @@ async function changeTab(tab: string | number) {
     </el-tab-pane>
     <el-tab-pane name="syslog" :label="t('ground.syslog', 'Syslog 日志')">
       <Syslog v-if="props.initialTab === 'syslog'" native-only :native-start-blocked="unattendedStartBlocked" :active="active" />
+    </el-tab-pane>
+    <el-tab-pane name="ac-mesh-link" :label="t('ground.ac_mesh_link', 'AC-Mesh-Link')">
+      <AcMesh v-if="props.initialTab === 'ac-mesh-link'" native-only :native-start-blocked="unattendedStartBlocked" />
     </el-tab-pane>
   </el-tabs>
   <Unavailable v-else />

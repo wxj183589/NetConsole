@@ -121,7 +121,7 @@ function validateNativeCollectionScopes(
     throw new Error('Electron 返回了无效的 V2 原生采集范围')
   }
   return value.map(item => {
-    if (!item || !['fit-ap', 'switch-lldp', 'switch-port-inventory', 'ac-fit-ap-resources', 'mr-mesh-link'].includes(item.operation)
+    if (!item || !['fit-ap', 'switch-lldp', 'switch-port-inventory', 'ac-fit-ap-resources', 'mr-mesh-link', 'ac-mesh-link'].includes(item.operation)
       || !/^[1-9][0-9]{0,18}$/.test(item.deviceId) || !/^[1-9][0-9]{0,18}$/.test(item.addressId)) {
       throw new Error('Electron 返回了无效的 V2 原生采集范围')
     }

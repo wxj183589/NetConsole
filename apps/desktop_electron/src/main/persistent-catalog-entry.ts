@@ -41,7 +41,7 @@ type ProductOwnedPersistentCatalog = OwnedPersistentCatalog & {
 function validateNativeCollectionRequest(value: unknown): ProductNativeCollectionRequest {
   if (!value || typeof value !== 'object') throw new Error('Invalid V2 native collection request')
   const request = value as Record<string, unknown>
-  if (!['fit-ap', 'switch-lldp', 'switch-port-inventory', 'ac-fit-ap-resources', 'mr-mesh-link'].includes(request.operation as string)
+  if (!['fit-ap', 'switch-lldp', 'switch-port-inventory', 'ac-fit-ap-resources', 'mr-mesh-link', 'ac-mesh-link'].includes(request.operation as string)
     || typeof request.deviceId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.deviceId)
     || typeof request.addressId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.addressId)) {
     throw new Error('Invalid V2 native collection scope')
@@ -485,6 +485,8 @@ async function presentPersistentCatalog(
       operation: 'ac-fit-ap-resources' as const, label: 'AC/FIT-AP', task: 'AC/FIT-AP 资源', device: owned.acResourceCredentialScope?.ac_id },
     { scope: owned.mrMeshCredentialScope, provide: owned.provideMrMeshCredential, collect: owned.collectMrMesh,
       operation: 'mr-mesh-link' as const, label: 'MR Mesh-Link', task: 'MR Mesh-Link', device: owned.mrMeshCredentialScope?.device_id },
+    { scope: owned.acMeshCredentialScope, provide: owned.provideAcMeshCredential, collect: owned.collectAcMesh,
+      operation: 'ac-mesh-link' as const, label: 'AC Mesh-Link', task: 'AC Mesh-Link', device: owned.acMeshCredentialScope?.device_id },
   ] : []
   for (const collector of nativeCollectors) {
     const { scope, provide, collect, label, task, device } = collector
@@ -578,6 +580,11 @@ async function presentPersistentCatalog(
             operation: 'mr-mesh-link' as const,
             deviceId: String(owned.mrMeshCredentialScope.device_id),
             addressId: String(owned.mrMeshCredentialScope.address_id),
+          }] : []),
+          ...(owned.acMeshCredentialScope ? [{
+            operation: 'ac-mesh-link' as const,
+            deviceId: String(owned.acMeshCredentialScope.device_id),
+            addressId: String(owned.acMeshCredentialScope.address_id),
           }] : []),
         ],
       } : {}),

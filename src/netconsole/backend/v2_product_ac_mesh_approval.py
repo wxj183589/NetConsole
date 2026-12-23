@@ -9,7 +9,7 @@ from contextlib import ExitStack, contextmanager
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
     ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
 )
-from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import AcMeshAnalysisDeferred, AcMeshSlot, read_ac_mesh
+from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import AcMeshAnalysisDeferred, AcMeshProjection, AcMeshSlot, read_ac_mesh
 from netconsole.application.rail_transit.v2_ac_mesh_host_session import (
     HostAcMeshSshCredential, open_native_ac_mesh_ssh_session,
 )
@@ -21,6 +21,7 @@ from netconsole.core.v2_integer_identity import SourceDeviceKey, decode_id
 from netconsole.repositories.v2_persistent_catalog import (
     TrustedV2CatalogEnrollment, _no_live_journals, _rollback_header,
 )
+from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
 from netconsole.repositories.v2_persistent_ac_mesh_link import (
     IntegerAcMeshTarget, current_ac_mesh_scope, read_exact_ac_mesh_task,
 )
@@ -126,9 +127,44 @@ class ProductAcMeshOwner(_ProductMeshOwner):
     _pending_type = PendingAcMeshCredential
     _retained_errors = (AcMeshAnalysisDeferred, AcMeshDispatchUnconfirmed)
 
+    def read_current_observation(self):
+        """Only read the observation bound to this active Host grant and completed task."""
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("AC Mesh-Link owner busy")
+        try:
+            with self._hold_grant(self._selection, self._receipt, self._binding.launch_id) as binding:
+                if binding != self._binding:
+                    raise PermissionError("AC Mesh-Link grant changed")
+                slot = binding.slot
+                with self._reserve() as site:
+                    _, status = self._read_task(site, slot.target, slot.task_id, slot.session_id)
+                    if status.state != "COMPLETED" or status.outcome != "OBSERVED":
+                        return status.state, ()
+                    item = read_collection_history_task(site, slot.task_id)
+                    if item is None or (item.task_id, item.session_id, item.site_id, item.operation, item.source_id, item.generation_id,
+                        item.device_id, item.address_id, item.role, item.outcome, item.fact_count,
+                        item.raw_file_id, item.receipt_file_id, item.raw_locator) != (
+                        slot.task_id, slot.session_id, slot.target.site_id, self._operation,
+                        slot.target.source.source_id, slot.target.source.generation_id, slot.target.ac_id, slot.target.address_id, slot.target.role,
+                        "OBSERVED", status.fact_count, slot.raw_file_id, slot.receipt_file_id,
+                        f"ac_mesh_link/session-{slot.session_id}/{slot.sequence}.raw",
+                    ):
+                        raise PermissionError("AC Mesh-Link exact History index changed")
+                    projection = AcMeshProjection(slot, item.raw_receipt_sha256, item.observed_at_ns)
+                rows = read_ac_mesh(projection)
+                if len(rows) != status.fact_count:
+                    raise ValueError("AC Mesh-Link persisted fact count changed")
+                return status.state, rows
+        finally:
+            self._lock.release()
+
     @staticmethod
     def _hold_grant(*args):
         return _hold_ac_grant(*args)
+
+    @staticmethod
+    def _pin_readback_root(*args, **kwargs):
+        return pin_persistent_windows_root(*args, **kwargs)
 
     @staticmethod
     def _reserve_scope(slot):

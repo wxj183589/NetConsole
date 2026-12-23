@@ -46,6 +46,7 @@ from netconsole.backend.v2_product_switch_lldp_approval import _hold_native_gran
 from netconsole.backend.v2_product_ac_resources_approval import _hold_native_grant as _hold_ac_resource_grant
 from netconsole.backend.v2_product_switch_ports_approval import _hold_native_grant as _hold_switch_port_grant
 from netconsole.backend.v2_product_mr_mesh_approval import PendingMrMeshCredential, _hold_mr_grant
+from netconsole.backend.v2_product_ac_mesh_approval import PendingAcMeshCredential, _hold_ac_grant
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.backend.v2_product_native_launch import consume_product_native_launch, persist_product_native_launch_closed
 from netconsole.backend.v2_product_launch_rotation import rotate_stopped_product_native_launch
@@ -595,7 +596,8 @@ def _fit_ap_credential_command(message, *, pending, owner, selection, receipt, l
             _hold_native_grant if operation == "fit-ap" else
             _hold_switch_grant if operation == "switch-lldp" else
             _hold_switch_port_grant if operation == "switch-port-inventory" else
-            _hold_mr_grant if operation == "mr-mesh-link" else _hold_ac_resource_grant
+            _hold_mr_grant if operation == "mr-mesh-link" else
+            _hold_ac_grant if operation == "ac-mesh-link" else _hold_ac_resource_grant
         )
         with holder(selection, receipt, launch_id) as grant:
             if not owner.accepts_pending_credential(grant, pending):
@@ -626,6 +628,7 @@ def serve_from_parent(
     switch_port_prompt = None
     ac_resource_prompt = None
     mr_mesh_prompt = None
+    ac_mesh_prompt = None
     approved_launch = None
     shutdown_confirmed = False
     catalog_successor = None
@@ -838,6 +841,17 @@ def serve_from_parent(
                     )
                 except (OSError, ValueError, TypeError, RuntimeError):
                     mr_mesh_prompt = None
+            if allow_private_fit_ap_credential and approved_launch is not None and not renewed_identity:
+                try:
+                    with _hold_ac_grant(selection, receipt, approved_launch) as binding:
+                        ac_mesh_prompt = PendingAcMeshCredential(binding)
+                    native_providers.update(
+                        ac_mesh_credential_provider=ac_mesh_prompt,
+                        ac_mesh_budget=ResourceBudget(),
+                        ac_mesh_sample=lambda: ResourceSample(disk_usage(receipt.root).free),
+                    )
+                except (OSError, ValueError, TypeError, RuntimeError):
+                    ac_mesh_prompt = None
             if native_providers:
                 product_approval_provider = ProductCollectorApprovalProvider(**native_providers)
             host_approval, live_catalog = product_approval_provider.bind(
@@ -875,6 +889,9 @@ def serve_from_parent(
         if mr_mesh_prompt is not None and (host_approval is None or host_approval.mr_mesh_owner is None):
             mr_mesh_prompt.discard()
             mr_mesh_prompt = None
+        if ac_mesh_prompt is not None and (host_approval is None or host_approval.ac_mesh_owner is None):
+            ac_mesh_prompt.discard()
+            ac_mesh_prompt = None
         with ExitStack() as held:
             owner_kwargs = {"session_token": request["session_token"], "launch_id": request["launch_id"]}
             if live_catalog is not None:
@@ -908,6 +925,8 @@ def serve_from_parent(
                     owner_kwargs["ac_resource_owner"] = host_approval.ac_resource_owner
                 if host_approval.mr_mesh_owner is not None:
                     owner_kwargs["mr_mesh_owner"] = host_approval.mr_mesh_owner
+                if host_approval.ac_mesh_owner is not None:
+                    owner_kwargs["ac_mesh_owner"] = host_approval.ac_mesh_owner
                 if host_approval.catalog_write_owner is not None:
                     owner_kwargs["catalog_write_owner"] = host_approval.catalog_write_owner
             app = held.enter_context(app_owner(enrollment, **owner_kwargs))
@@ -1116,6 +1135,13 @@ def serve_from_parent(
                                 launch_id=request["launch_id"], running=lambda: server.started and not server.should_exit,
                                 output=output, operation="mr-mesh-link",
                             )
+                            or _fit_ap_credential_command(
+                                command, pending=ac_mesh_prompt,
+                                owner=host_approval.ac_mesh_owner if host_approval else None,
+                                selection=selection if is_fixed else None, receipt=receipt,
+                                launch_id=request["launch_id"], running=lambda: server.started and not server.should_exit,
+                                output=output, operation="ac-mesh-link",
+                            )
                             or _import_command(
                                 command, approval=import_approval, site_id=site_id,
                                 launch_id=request["launch_id"], apply=apply_import, output=output,
@@ -1173,7 +1199,8 @@ def serve_from_parent(
                 **({"switch_lldp_credential_scope": switch_prompt.scope} if switch_prompt is not None else {}),
                 **({"switch_port_inventory_credential_scope": switch_port_prompt.scope} if switch_port_prompt is not None else {}),
                 **({"ac_fit_ap_resources_credential_scope": ac_resource_prompt.scope} if ac_resource_prompt is not None else {}),
-                **({"mr_mesh_link_credential_scope": mr_mesh_prompt.scope} if mr_mesh_prompt is not None else {}))
+                **({"mr_mesh_link_credential_scope": mr_mesh_prompt.scope} if mr_mesh_prompt is not None else {}),
+                **({"ac_mesh_link_credential_scope": ac_mesh_prompt.scope} if ac_mesh_prompt is not None else {}))
             Thread(target=stop, name="v2-catalog-owned-control", daemon=True).start()
             failed = "shutdown-unconfirmed"
             try:
@@ -1242,6 +1269,8 @@ def serve_from_parent(
             ac_resource_prompt.discard()
         if mr_mesh_prompt is not None:
             mr_mesh_prompt.discard()
+        if ac_mesh_prompt is not None:
+            ac_mesh_prompt.discard()
 
 
 def main() -> int:

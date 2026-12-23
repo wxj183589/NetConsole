@@ -696,7 +696,7 @@ def test_catalog_eighth_owner_presents_exact_task_and_pending_stop_then_raw_only
     ) as app:
         client=TestClient(app)
         status=client.get(path+"/status",params=scope,headers=headers).json()
-        assert len(status["owners"]) == 8 and status["owners"]["mr_mesh_link"] == {
+        assert len(status["owners"]) == 9 and status["owners"]["mr_mesh_link"] == {
             "configured":True,"state":"NOT_STARTED","drain":"NOT_PROBED",
         }
         snapshot=client.get(path+"/tasks",params=scope,headers=headers).json()

@@ -104,7 +104,7 @@ const v2StateLabels: Record<IntegerUnattendedTasks['state'], string> = {
 }
 const v2OwnerLabels: Record<UnattendedOwner, string> = {
   quick_ping: 'Quick Ping', heartbeat: 'Heartbeat', syslog: 'Syslog', fit_ap_optical: '光衰', switch_lldp: '交换机邻居',
-  switch_port_inventory: '交换机端口', ac_fit_ap_resources: 'AC/FIT-AP 资源', mr_mesh_link: 'MR Mesh-Link',
+  switch_port_inventory: '交换机端口', ac_fit_ap_resources: 'AC/FIT-AP 资源', mr_mesh_link: 'MR Mesh-Link', ac_mesh_link: 'AC Mesh-Link',
 }
 const v2OwnerStateLabels: Record<string, string> = {
   NOT_CONFIGURED: '未配置', NOT_STARTED: '未启动', ATTEMPTED: '已请求', OWNED: '已接管', QUEUED: '等待调度（未启动）', BUSY: '处理中', UNKNOWN: '未知',
@@ -132,8 +132,8 @@ const v2TaskRows = computed<V2TaskRow[]>(() => {
   })
   for (const run of snapshot.other_runs) {
     for (const task of run.tasks) rows.push({
-      taskId: String(task.task_id), label: task.operation === 'MR_MESH_LINK' ? 'MR Mesh-Link' : task.operation === 'HEARTBEAT' ? 'Heartbeat' : 'Syslog',
-      state: task.state, result: task.outcome || 'NOT_COMPLETED', replayRaw: task.operation !== 'MR_MESH_LINK' || task.outcome === 'OBSERVED' || task.outcome === 'RAW_ONLY',
+      taskId: String(task.task_id), label: task.operation === 'AC_MESH_LINK' ? 'AC Mesh-Link' : task.operation === 'MR_MESH_LINK' ? 'MR Mesh-Link' : task.operation === 'HEARTBEAT' ? 'Heartbeat' : 'Syslog',
+      state: task.state, result: task.outcome || 'NOT_COMPLETED', replayRaw: !['MR_MESH_LINK', 'AC_MESH_LINK'].includes(task.operation) || task.outcome === 'OBSERVED' || task.outcome === 'RAW_ONLY',
     })
   }
   return rows

@@ -3,6 +3,8 @@ import NcFloatingWindow from '../../components/workspace/NcFloatingWindow.vue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Refresh } from '@element-plus/icons-vue'
 import { useGroundContext } from './useGroundUnattended'
+import { useNativeAcMeshObservation } from './nativeAcMeshObservation'
+import { wmeshReceivedUtc } from './nativeWmeshHistory'
 import { t } from '../../i18n/runtime'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import AcMeshRssiChart from '../../components/ground-unattended/AcMeshRssiChart.vue'
@@ -10,7 +12,8 @@ import { getAcMeshMrDetail, getAcMeshRawTail, getAcMeshSnapshot, listAcMeshPeerA
 import type { AcMeshAp, AcMeshLinkRecord, AcMeshLinkSummary, AcMeshMrDetail, AcMeshMrStatus, AcMeshRawTail, AcMeshSnapshot, AcMeshSnapshotDetail } from '../../types/acMeshLink'
 import type { VehicleMrController } from '../../types/vehicleMrOnline'
 const { acMeshQuery, acMeshTotals, loadAcMesh } = useGroundContext()
-const props = defineProps<{ summary: AcMeshLinkSummary | null; links: AcMeshLinkRecord[]; mrs: AcMeshMrStatus[]; snapshots: AcMeshSnapshot[]; rawTail: AcMeshRawTail | null; controllers: VehicleMrController[]; selectedControllerId: string; controllersLoading: boolean; controllersError: boolean; loading: boolean }>()
+const props = withDefaults(defineProps<{ nativeOnly?: boolean; nativeStartBlocked?: boolean; summary?: AcMeshLinkSummary | null; links?: AcMeshLinkRecord[]; mrs?: AcMeshMrStatus[]; snapshots?: AcMeshSnapshot[]; rawTail?: AcMeshRawTail | null; controllers?: VehicleMrController[]; selectedControllerId?: string; controllersLoading?: boolean; controllersError?: boolean; loading?: boolean }>(), { summary: null, links: () => [], mrs: () => [], snapshots: () => [], rawTail: null, controllers: () => [], selectedControllerId: "" })
+const native = useNativeAcMeshObservation(() => props.nativeOnly === true, () => props.nativeStartBlocked === true)
 const emit = defineEmits<{ (event: 'refresh'): void; (event: 'update:selectedControllerId', value: string): void }>()
 const view = ref('station'), expanded = ref<string[]>([]), detail = ref<AcMeshMrDetail | null>(null), drawer = ref(false), loadingDetail = ref(false), error = ref('')
 const aps = ref<AcMeshAp[]>([]), apTotal = ref(0), apPage = ref(1), selectedAp = ref<AcMeshAp | null>(null)
@@ -74,7 +77,23 @@ onBeforeUnmount(() => { generation++; request?.abort(); apRequest?.abort() })
 </script>
 
 <template>
-<section class="mesh-page">
+<section v-if="nativeOnly" class="mesh-page">
+  <div class="page-heading"><div><p class="eyebrow">AC / MESH-LINK</p><h2>{{ t('ground.acv.title', '车载 MR 连接监测') }}</h2></div>
+    <div class="controller-actions">
+      <span v-if="native.target.value">{{ native.target.value.name }} · {{ native.target.value.address }} ({{ native.target.value.role }})</span>
+      <el-button type="primary" :icon="Refresh" :loading="native.busy.value" :disabled="!native.canCollect.value" @click="native.collect">{{ t('ground.v2.refresh_mesh', '刷新 Mesh-Link') }}</el-button>
+      <el-button :disabled="!native.target.value || native.busy.value" @click="native.loadObservations">读取已确认观测</el-button>
+    </div>
+  </div>
+  <el-alert v-if="!native.target.value && !native.loading.value" title="当前局点没有独立批准的 AC Mesh-Link 目标" type="info" :closable="false" />
+  <el-alert v-if="native.error.value" :title="native.error.value" type="error" :closable="false" />
+  <el-alert v-if="native.feedback.value" :title="native.feedback.value" type="info" :closable="false" />
+  <div class="data-bar">实际 AC 命令观测 · {{ native.observations.value?.length ?? '—' }} 条 · 不推断车站、车辆、当前在线状态或未观测链路</div>
+  <el-empty v-if="!native.observations.value?.length" description="暂无已确认 AC 观测" />
+  <NcDataTable v-else table-id="ground-ac-v2-observations" route-key="ground-ac" :data="native.observations.value.map(row => ({ ...row, received_time: wmeshReceivedUtc(row.received_ns) }))"
+    :columns="[{key:'local_ap_name',label:'区间 AP',minWidth:160},{key:'peer_name',label:'MR / 对端',minWidth:150},{key:'peer_mac',label:'对端 MAC',minWidth:150},{key:'local_mac',label:'本端 MAC',minWidth:150},{key:'reported_state',label:'报告链路状态',minWidth:120},{key:'rssi',label:'RSSI',width:80},{key:'rx_packets',label:'Rx',width:80},{key:'tx_packets',label:'Tx',width:80},{key:'device_clock',label:'设备原始时间',minWidth:120},{key:'received_time',label:'接收时间',minWidth:200}]" compact />
+</section>
+<section v-else class="mesh-page">
   <div class="page-heading"><div><p class="eyebrow">AC / MESH-LINK</p><h2>{{ t('ground.acv.title', '车载 MR 连接监测') }}</h2></div><div class="controller-actions"><el-select :model-value="selectedControllerId" :placeholder="t('ground.v2.select_ac', '选择无线控制器 AC')" @update:model-value="emit('update:selectedControllerId', String($event || ''))"><el-option v-for="item in controllers" :key="item.controller_id" :label="`${item.name} (${item.primary_address})`" :value="item.controller_id" :disabled="!item.connection_ready" /></el-select><el-button type="primary" :icon="Refresh" :loading="loading" :disabled="!controllers.some(item => item.controller_id === selectedControllerId && item.connection_ready)" @click="emit('refresh')">{{ t('ground.v2.refresh_mesh', '刷新 Mesh-Link') }}</el-button></div></div>
   <el-alert v-if="controllersError" :title="t('ground.v2.ac_load_failed', '无线控制器 AC 加载失败，无法刷新 Mesh-Link')" type="error" :closable="false" />
   <el-alert v-else-if="!controllersLoading && !controllers.length" :title="t('ground.v2.no_ac', '未配置无线控制器 AC，无法刷新 Mesh-Link')" type="warning" :closable="false" />

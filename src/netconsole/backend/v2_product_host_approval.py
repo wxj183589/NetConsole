@@ -19,6 +19,9 @@ from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourc
 from netconsole.backend.v2_product_mr_mesh_approval import bind_product_mr_mesh_owner
 from netconsole.backend.v2_product_mr_mesh_dispatch import MrMeshHostSession
 from netconsole.application.rail_transit.v2_mr_mesh_host_session import HostMrMeshCredentialProvider
+from netconsole.backend.v2_product_ac_mesh_approval import bind_product_ac_mesh_owner
+from netconsole.backend.v2_product_ac_mesh_dispatch import AcMeshHostSession
+from netconsole.application.rail_transit.v2_ac_mesh_host_session import HostAcMeshCredentialProvider
 from netconsole.backend.v2_product_switch_lldp_approval import ProductSwitchLldpOwner
 from netconsole.backend.v2_product_switch_ports_approval import ProductSwitchPortOwner
 from netconsole.backend.v2_product_heartbeat_approval import bind_product_heartbeat_factory
@@ -155,6 +158,10 @@ class ProductCollectorApprovalProvider:
         mr_mesh_credential_provider: HostMrMeshCredentialProvider | None = None,
         mr_mesh_budget: ResourceBudget | None = None,
         mr_mesh_sample: Callable[[], ResourceSample] | None = None,
+        ac_mesh_session: AcMeshHostSession | None = None,
+        ac_mesh_credential_provider: HostAcMeshCredentialProvider | None = None,
+        ac_mesh_budget: ResourceBudget | None = None,
+        ac_mesh_sample: Callable[[], ResourceSample] | None = None,
         catalog_write_owner_factory: CatalogWriteOwnerFactory | None = None,
     ) -> None:
         if catalog_write_owner_factory is not None and not callable(catalog_write_owner_factory):
@@ -226,6 +233,14 @@ class ProductCollectorApprovalProvider:
         if not supplied and (mr_mesh_budget is not None or mr_mesh_sample is not None):
             raise TypeError("MR Mesh-Link resource evidence confers no Host source")
         self._mr_mesh = (mr_mesh_session, mr_mesh_credential_provider, mr_mesh_budget, mr_mesh_sample)
+        if ac_mesh_session is not None and ac_mesh_credential_provider is not None:
+            raise TypeError("AC Mesh-Link requires one trusted Host source")
+        supplied = ac_mesh_session is not None or ac_mesh_credential_provider is not None
+        if supplied and (type(ac_mesh_budget) is not ResourceBudget or not callable(ac_mesh_sample)):
+            raise TypeError("AC Mesh-Link requires Host resource evidence")
+        if not supplied and (ac_mesh_budget is not None or ac_mesh_sample is not None):
+            raise TypeError("AC Mesh-Link resource evidence confers no Host source")
+        self._ac_mesh = (ac_mesh_session, ac_mesh_credential_provider, ac_mesh_budget, ac_mesh_sample)
 
     def bind(
         self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str, *,
@@ -302,6 +317,13 @@ class ProductCollectorApprovalProvider:
                 selection, receipt, launch_id, session=session, credential_provider=credential_provider,
                 budget=budget, sample=sample,
             )
+        ac_mesh = None
+        session, credential_provider, budget, sample = self._ac_mesh
+        if allow_launch_bound and (session is not None or credential_provider is not None):
+            ac_mesh = bind_product_ac_mesh_owner(
+                selection, receipt, launch_id, session=session, credential_provider=credential_provider,
+                budget=budget, sample=sample,
+            )
         prior_history = None
         try:
             with _hold_product_quick_ping_history_approval(selection, receipt, launch_id) as approved_history:
@@ -344,13 +366,17 @@ class ProductCollectorApprovalProvider:
                 live_catalog = mr_mesh.live_static_enrollment
             if mr_mesh is not None and mr_mesh.live_static_enrollment != live_catalog:
                 mr_mesh = None
+            if live_catalog is None and ac_mesh is not None:
+                live_catalog = ac_mesh.live_static_enrollment
+            if ac_mesh is not None and ac_mesh.live_static_enrollment != live_catalog:
+                ac_mesh = None
             if syslog_live is not None and syslog_live != live_catalog:
                 syslog = None
                 syslog_factory = None
             if (
                 prior_history is None and syslog_history is None and heartbeat is None and heartbeat_history is None
                 and optical is None and switch is None and switch_ports is None and ac_resources is None
-                and mr_mesh is None and history_index is None
+                and mr_mesh is None and ac_mesh is None and history_index is None
             ):
                 return (CatalogHostApproval(catalog_write_owner=write_owner) if write_owner is not None else syslog), live_catalog
             return CatalogHostApproval(
@@ -365,6 +391,7 @@ class ProductCollectorApprovalProvider:
                 switch_port_owner=switch_ports,
                 ac_resource_owner=ac_resources,
                 mr_mesh_owner=mr_mesh,
+                ac_mesh_owner=ac_mesh,
                 catalog_write_owner=write_owner,
             ), live_catalog
 
@@ -402,6 +429,8 @@ class ProductCollectorApprovalProvider:
             ac_resources = None
         if mr_mesh is not None and mr_mesh.live_static_enrollment != live_catalog:
             mr_mesh = None
+        if ac_mesh is not None and ac_mesh.live_static_enrollment != live_catalog:
+            ac_mesh = None
         return CatalogHostApproval(
             quick_ping_application_factory=quick_ping_factory,
             syslog_application_factory=syslog_factory,
@@ -416,5 +445,6 @@ class ProductCollectorApprovalProvider:
             switch_port_owner=switch_ports,
             ac_resource_owner=ac_resources,
             mr_mesh_owner=mr_mesh,
+            ac_mesh_owner=ac_mesh,
             catalog_write_owner=write_owner,
         ), live_catalog

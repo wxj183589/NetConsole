@@ -8,7 +8,7 @@ import {
 import { secureWebPreferences } from './security'
 
 const channel = 'netconsole:v2-fit-ap:credential'
-type NativeCredentialOperation = 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources' | 'mr-mesh-link'
+type NativeCredentialOperation = 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources' | 'mr-mesh-link' | 'ac-mesh-link'
 
 export async function promptFitApCredential(
   parent: BrowserWindow, scope: FitApCredentialScope | SwitchCredentialScope | AcResourceCredentialScope, isCurrent: () => boolean,
@@ -22,8 +22,9 @@ export async function promptFitApCredential(
   const isSwitch = 'device_id' in scope
   const isAcResource = !isSwitch && !('fit_ap_id' in scope)
   const isMrMesh = operation === 'mr-mesh-link'
-  const name = isMrMesh ? 'MR Mesh-Link' : isSwitchPortInventory ? '交换机端口' : isSwitch ? '交换机 LLDP' : isAcResource ? 'AC/FIT-AP 资源' : 'FIT-AP 光衰'
-  const identity = isSwitch ? `${isMrMesh ? 'MR' : '交换机'} ${scope.device_id}`
+  const isAcMesh = operation === 'ac-mesh-link'
+  const name = isAcMesh ? 'AC Mesh-Link' : isMrMesh ? 'MR Mesh-Link' : isSwitchPortInventory ? '交换机端口' : isSwitch ? '交换机 LLDP' : isAcResource ? 'AC/FIT-AP 资源' : 'FIT-AP 光衰'
+  const identity = isSwitch ? `${isAcMesh ? 'AC' : isMrMesh ? 'MR' : '交换机'} ${scope.device_id}`
     : isAcResource ? `AC ${scope.ac_id}`
       : `AC ${scope.ac_id} · AP ${'fit_ap_id' in scope ? scope.fit_ap_id : '未知'}`
   const html = `<!doctype html><html lang="zh"><meta charset="utf-8">

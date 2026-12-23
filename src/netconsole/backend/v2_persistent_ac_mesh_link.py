@@ -105,3 +105,39 @@ def install_persistent_ac_mesh_collect_route(app: FastAPI, site, launch_id: str,
         operation="AC_MESH_LINK", route_name="ac-mesh-link", request_header="x-netconsole-ac-mesh-request",
         target_id=lambda target: target.ac_id,
     )
+
+
+    @app.get("/api/v2/integer/catalog/ac-mesh-link/observations")
+    def observations(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                     device_id: str, address_id: str):
+        response.headers.update(_NO_STORE)
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if (site_id, requested_launch_id) != (str(site.site_id), launch_id):
+            raise HTTPException(409, "AC Mesh-Link scope changed", headers=_NO_STORE)
+        if sorted(key for key, _ in request.query_params.multi_items()) != [
+            "address_id", "device_id", "requested_launch_id", "site_id",
+        ]:
+            raise HTTPException(400, "exact AC Mesh-Link identity required", headers=_NO_STORE)
+        if owner is None or (device_id, address_id) != (str(owner.request.ac_id), str(owner.request.address_id)):
+            raise HTTPException(403, "independent AC Mesh-Link approval required", headers=_NO_STORE)
+        if not site.active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        try:
+            state, rows = owner.read_current_observation()
+        except PermissionError:
+            raise HTTPException(403, "AC Mesh-Link current observation unavailable", headers=_NO_STORE) from None
+        except (OSError, RuntimeError, TypeError, ValueError, DatabaseError):
+            raise HTTPException(503, "AC Mesh-Link observation not confirmed", headers=_NO_STORE) from None
+        if not site.active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        return {
+            "site_id": site_id, "launch_id": launch_id, "device_id": device_id, "address_id": address_id,
+            "source_mode": "ac-mesh-link-verified-observations", "task_state": state,
+            "items": [
+                {"received_ns": str(row[7]), "device_clock": row[8], "local_ap_name": row[9], "peer_name": row[10],
+                 "peer_mac": row[11], "local_mac": row[12], "reported_state": row[13], "rssi": row[14],
+                 "rx_packets": str(row[15]), "tx_packets": str(row[16])}
+                for row in rows
+            ],
+        }

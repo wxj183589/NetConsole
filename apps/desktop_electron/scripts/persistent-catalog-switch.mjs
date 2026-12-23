@@ -69,6 +69,9 @@ export function catalogNativeLaunchPreparationMenu(showNotice, packaged = false)
   const mrMesh = packaged
     ? '.\\resources\\backend\\NetConsoleBackend.exe --v2-mr-mesh-prepare'
     : 'python -m netconsole.backend.v2_product_mr_mesh_prepare'
+  const acMesh = packaged
+    ? '.\\resources\\backend\\NetConsoleBackend.exe --v2-ac-mesh-prepare'
+    : 'python -m netconsole.backend.v2_product_ac_mesh_prepare'
   const consoleLocation = packaged ? '安装目录中的 Windows 本地交互控制台' : '受信任的 Windows 源码发行版的本地交互控制台'
   return {
     label: '原生启动',
@@ -89,6 +92,8 @@ export function catalogNativeLaunchPreparationMenu(showNotice, packaged = false)
           + `已有真实完成证明的历史运行，且当前读取启动身份另行准备后：\n${heartbeatHistory} --preview-history\n${heartbeatHistory} --confirm-history\n`
           + '核对原始运行、已封存槽及原始身份，明确键入 APPROVE HISTORY。不会启动采集或覆盖历史。\n'
           + `MR Mesh-Link 已登记采集源与一次性启动身份后：\n${mrMesh} --preview-run\n${mrMesh} --confirm-run\n`
+          + `AC Mesh-Link 独立批准：\n${acMesh} --preview-run\n${acMesh} --confirm-run\n`
+          + '核对 AC 与来源身份，键入 APPROVE AC MESH；不会启动采集。\n'
           + '核对原生 MR、管理地址与来源身份，键入 APPROVE MR。任务和会话 ID 由 Tasks 分配，重新打开产品后才可提供独立一次性 SSH 凭据。菜单不创建授权或自动采集。\n'
           + `MR 已确认正常退出、原始授权与关闭证明仍存在时，仅补投影原有 Raw：\n${mrMesh} --preview-recovery\n${mrMesh} --confirm-recovery\n`
           + '核对任务、会话和已验证记录后键入 PROJECT MR；不连接设备，不重新采集。',
