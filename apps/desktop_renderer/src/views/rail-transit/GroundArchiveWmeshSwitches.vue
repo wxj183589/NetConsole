@@ -78,6 +78,7 @@ const copyStatus = ref('')
 let catalogRequest: AbortController | null = null
 let nativeHistoryRequest: AbortController | null = null
 let mrMeshHistoryRequest: AbortController | null = null
+let mrMeshRawRequest: AbortController | null = null
 const currentAddress = computed(() => nativeAddresses.value.find(row => String(row.address_id) === nativeAddress.value))
 const nativeSelection = computed(() => {
   const target = currentAddress.value
@@ -94,8 +95,11 @@ const meshTarget=computed(()=>{
   return {...key,deviceId:selected.deviceId,addressId:selected.addressId,role:selected.role,
     from:new Date(selected.startTime).toISOString(),before:new Date(selected.endTime).toISOString()}
 })
+function cancelMrMeshRaw() {
+  mrMeshRawRequest?.abort(); mrMeshRawRequest=null
+}
 function clearMrMeshHistory() {
-  mrMeshHistoryRequest?.abort(); mrMeshHistoryRequest=null
+  mrMeshHistoryRequest?.abort(); mrMeshHistoryRequest=null; cancelMrMeshRaw()
   nativeMrMeshHistoryLoading.value=false; nativeMrMeshHistory.value=null; nativeMrMeshRaw.value=null; nativeMrMeshHistoryError.value=''
   importedMrMesh.value=false; importedMrMeshCursor.value=null
 }
@@ -281,6 +285,7 @@ async function readImportedMrMeshHistory(next = false) {
   const to=BigInt(Date.parse(selection.endTime))*1000000n
   meshMode.value=null
   if (!next) clearMrMeshHistory()
+  else cancelMrMeshRaw()
   nativeMrMeshHistoryLoading.value=true; nativeMrMeshHistoryError.value=''
   const signal=(mrMeshHistoryRequest=new AbortController()).signal
   try {
@@ -308,16 +313,22 @@ async function readNativeMrMeshRaw(row: V2CollectionHistoryItem) {
   const key = props.nativeScope; const selection = nativeSelection.value
   const taskId = row.task_id; const imported = importedMrMesh.value
   if (!key || !selection || !taskId || nativeMrMeshHistoryLoading.value || !nativeMrMeshHistory.value?.includes(row) || !currentBinding(key)) return
-  const current = () => currentBinding(key) && nativeSelection.value===selection
-    && importedMrMesh.value===imported && nativeMrMeshHistory.value?.includes(row)
+  cancelMrMeshRaw()
+  const request = mrMeshRawRequest = new AbortController()
+  nativeMrMeshRaw.value = null
+  nativeMrMeshHistoryError.value = ''
+  const current = () => mrMeshRawRequest===request && !request.signal.aborted && currentBinding(key)
+    && nativeSelection.value===selection && importedMrMesh.value===imported && nativeMrMeshHistory.value?.includes(row)
   try {
     const payload = await getV2CollectionHistoryRawEvidence(
-      { siteId: key.siteId, launchId: key.launchId }, taskId, row.raw_receipt_sha256?.toLowerCase() ?? '', undefined, imported ? {deviceId:selection.deviceId,addressId:selection.addressId} : undefined,
+      { siteId: key.siteId, launchId: key.launchId }, taskId, row.raw_receipt_sha256?.toLowerCase() ?? '', request.signal, imported ? {deviceId:selection.deviceId,addressId:selection.addressId} : undefined,
     )
     if (!current()) return
     nativeMrMeshRaw.value = { taskId, text: new TextDecoder().decode(payload), integrity: 'VERIFIED' }
   } catch (cause) {
     if (current()) nativeMrMeshHistoryError.value = cause instanceof Error ? cause.message : 'MR Mesh-Link Raw 证据不可读。'
+  } finally {
+    if (mrMeshRawRequest===request) mrMeshRawRequest=null
   }
 }
 async function copyNativeEvidence(row?: NativeWmeshRow) {
