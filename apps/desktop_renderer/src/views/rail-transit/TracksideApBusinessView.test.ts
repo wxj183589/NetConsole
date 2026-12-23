@@ -611,6 +611,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
       apiPath: `/api/rail-transit/trackside-ap-business/artifacts/${encodeURIComponent(artifactId)}/download`,
       suggestedName: artifactName,
     }))
+    platformMocks.downloadBackendResource.mockReset()
     platformMocks.downloadBackendResource.mockResolvedValue({ status: 'saved', capabilityId: 'cap-1' })
     platformMocks.openExternalUrl.mockReset()
     platformMocks.openExternalUrl.mockResolvedValue({ success: true })
