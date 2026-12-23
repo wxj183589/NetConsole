@@ -36,6 +36,7 @@ import { BackendDownloadManager } from './backend-download'
 import { GrantedPathRegistry } from './path-access'
 import { validatePersistentArtifactRequest } from './persistent-artifact-download'
 import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } from './security'
+import { runSwitchBatchInWaves } from './switch-batch'
 
 /** Both source and packaged launchers use the fixed per-user operator authority.
  *  The packaged launcher receives only the fixed package-owned Backend path. */
@@ -1210,19 +1211,9 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
         buttons: ['使用所选地址并采集', '取消'], defaultId: 1, cancelId: 1,
       })
       if (!isCurrent() || choice.response !== 0) return { status: 'failed', items: [] }
-      const items: V2SwitchBatchResult['items'][number][] = []
-      for (const target of targets) {
-        const result = await runOrdinaryNativeCollection({
-          operation, deviceId: target.device_id, addressId: target.address_id,
-        })
-        items.push({ ...target, status: result.status })
-        if (result.status === 'unconfirmed') return { status: 'unconfirmed', items }
-        if (result.status === 'failed') break
-      }
-      if (items.length === targets.length && items.every(item => item.status === 'observed' || item.status === 'raw_only')) {
-        return { status: 'completed', items }
-      }
-      return { status: items.some(item => item.status === 'observed' || item.status === 'raw_only') ? 'partial' : 'failed', items }
+      return runSwitchBatchInWaves(targets, target => runOrdinaryNativeCollection({
+        operation, deviceId: target.device_id, addressId: target.address_id,
+      }))
     })()
     fileActionPending = pending
     try { return await pending }
