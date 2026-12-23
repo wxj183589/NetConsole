@@ -1,0 +1,249 @@
+"""Ordinary authenticated product runtime MR/AC finite collection.
+
+A parent-owned runtime admission resolves native target identity, allocates
+Tasks and the original Raw pair and supplies a one-shot credential scope.
+No operator grant file, renderer-supplied source or caller-supplied task is
+accepted here. Existing finite owners retain the same durable claim, Raw-first
+dispatch, exact task completion and cancellation behaviour.
+"""
+from collections import OrderedDict
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from threading import RLock
+
+from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import AcMeshSlot
+from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import ApprovedMrMeshRawSlot
+from netconsole.backend.v2_product_ac_mesh_approval import PendingAcMeshCredential, ProductAcMeshOwner
+from netconsole.backend.v2_product_ac_mesh_dispatch import AcMeshDispatchBinding
+from netconsole.backend.v2_product_mr_mesh_approval import PendingMrMeshCredential, ProductMrMeshOwner
+from netconsole.backend.v2_product_mr_mesh_dispatch import MrMeshDispatchBinding
+from netconsole.core.v2_collection_resources import ResourceBudget
+from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id
+from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, _qualify as qualify_ac
+from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task, finish_collection_task
+from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget, _qualify as qualify_mr
+from netconsole.storage.v2_catalog_operator_receipt import _hex
+
+_TERMINAL = frozenset({"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"})
+_MAX_RETAINED = 64
+
+
+class _RuntimeMeshAuthority:
+    """An in-memory binding under the already authenticated, enrolled parent."""
+
+    def __init__(self, admission, binding, *, budget, sample):
+        self._runtime_admission, self._runtime_binding = admission, binding
+        pending = self._pending_type(binding)
+        super().__init__(admission._selection, admission._receipt, admission.launch_id,
+                         credential_provider=pending, budget=budget, sample=sample)
+
+    @contextmanager
+    def _hold_grant(self, selection, receipt, launch_id):
+        if (selection, receipt, launch_id) != (
+            self._runtime_admission._selection, self._runtime_admission._receipt, self._runtime_admission.launch_id,
+        ):
+            raise PermissionError("native runtime Mesh-Link launch changed")
+        self._runtime_admission.require_current()
+        yield self._runtime_binding
+
+    @property
+    def pending(self):
+        return self._credential_provider
+
+
+class RuntimeMrMeshOwner(_RuntimeMeshAuthority, ProductMrMeshOwner):
+    """MR-specific transport and Facts with ordinary Host-owned admission."""
+
+
+class RuntimeAcMeshOwner(_RuntimeMeshAuthority, ProductAcMeshOwner):
+    """AC-specific transport and Facts with ordinary Host-owned admission."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Prepared:
+    request_id: str
+    owner: RuntimeMrMeshOwner | RuntimeAcMeshOwner
+    device_id: int
+    address_id: int
+
+
+class ProductRuntimeMeshCoordinator:
+    """Bounded, independent operation owner for the trusted runtime's commands."""
+
+    def __init__(self, admission, operation: str, *, budget, sample):
+        from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+        if type(admission) is not ProductRuntimeAdmission or operation not in {"AC_MESH_LINK", "MR_MESH_LINK"}:
+            raise PermissionError("native runtime Mesh-Link owner requires exact parent admission")
+        if type(budget) is not ResourceBudget or not callable(sample):
+            raise ValueError("native runtime Mesh-Link requires shared resource evidence")
+        self._admission, self.operation = admission, operation
+        self._budget, self._sample = budget, sample
+        self._lock = RLock()
+        self._prepared: OrderedDict[str, _Prepared] = OrderedDict()
+        self._stopping = False
+        self._seen_requests: set[str] = set()
+
+    @property
+    def live_static_enrollment(self):
+        return self._admission.live_static_enrollment
+
+    def matches(self, enrollment, launch_id):
+        return self._admission.matches(enrollment, launch_id)
+
+    def _get(self, request_id: str, device_id=None, address_id=None) -> _Prepared:
+        if not _hex(request_id, 32):
+            raise PermissionError("runtime Mesh-Link requires exact private dispatch identity")
+        prepared = self._prepared.get(request_id)
+        if prepared is None or (device_id is not None and (device_id,address_id) != (prepared.device_id,prepared.address_id)):
+            raise PermissionError("runtime Mesh-Link selection differs from prepared task")
+        return prepared
+
+    def _make_owner(self, device_id: int, address_id: int):
+        from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
+        from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
+
+        ac = self.operation == "AC_MESH_LINK"
+        raw_domain = "ac_mesh_link" if ac else "mr_mesh_link"
+        p = self._admission.pins
+        with self._admission.hold_site() as (site, root, held):
+            selected = resolve_runtime_target(site, device_id, address_id)
+            if selected.kind != ("ac" if ac else "mr"):
+                raise PermissionError("runtime Mesh-Link target has the wrong native device kind")
+            with closing(site._open("history")) as db:
+                (qualify_ac if ac else qualify_mr)(db, site.site_id)
+            target = (IntegerAcMeshTarget if ac else IntegerMrMeshTarget)(
+                site.site_id, SourceDeviceKey(selected.source_id, selected.generation_id, selected.local_device_id),
+                selected.device_id, selected.address_id, selected.role,
+            )
+            admitted = admit_collection_task(
+                site, operation=self.operation, session_id=None, source_id=selected.source_id,
+                generation_id=selected.generation_id, device_id=selected.device_id, address_id=selected.address_id,
+                role=selected.role,
+            )
+            try:
+                directory_id, raw_file_id, receipt_file_id = provision_finite_raw(
+                    root, site, held, operation_directory=raw_domain, session_id=admitted.session_id,
+                )
+                slot = (AcMeshSlot if ac else ApprovedMrMeshRawSlot)(
+                    p.reservation, target, selected.address, admitted.task_id, admitted.session_id, 1,
+                    p.static_file_id, p.tasks_file_id, p.history_file_id, directory_id, raw_file_id, receipt_file_id,
+                )
+                binding = (AcMeshDispatchBinding if ac else MrMeshDispatchBinding)(slot, self._admission.launch_id)
+            except BaseException as exc:
+                # Allocated IDs and partial Raw are never reused or overwritten.
+                finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
+                raise
+        try:
+            return (RuntimeAcMeshOwner if ac else RuntimeMrMeshOwner)(
+                self._admission, binding, budget=self._budget, sample=self._sample,
+            )
+        except BaseException as exc:
+            with self._admission.hold_site() as (site, _, __):
+                finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
+            raise
+
+    def prepare(self, device_id: int, address_id: int, request_id: str) -> dict:
+        """Private parent-only prepare. No device connection or credential yet."""
+        require_id(device_id); require_id(address_id)
+        if not _hex(request_id, 32):
+            raise PermissionError("runtime Mesh-Link request ID invalid")
+        with self._lock:
+            if self._stopping or request_id in self._seen_requests:
+                raise PermissionError("runtime Mesh-Link owner stopping or duplicate private request")
+            previous = self._latest()
+            if previous is not None:
+                snapshot = previous.task_snapshot()
+                if (snapshot["status"] != "READ" or len(snapshot["tasks"]) != 1
+                    or snapshot["tasks"][0]["state"] not in _TERMINAL
+                    or previous.unattended_state in {"BUSY", "DRAIN_UNCONFIRMED", "NOT_STARTED"}):
+                    raise RuntimeError("runtime Mesh-Link prior command is not terminal")
+            # Retain replay tokens for the launch; a private parent request ID
+            # never becomes an internal business identity. Reserve its use
+            # before any allocation that might fail after consuming IDs.
+            self._seen_requests.add(request_id)
+            owner = self._make_owner(device_id, address_id)
+            if len(self._prepared) >= _MAX_RETAINED:
+                self._prepared.popitem(last=False)
+            self._prepared[request_id] = _Prepared(request_id, owner, device_id, address_id)
+            return owner.pending.scope
+
+    def provide(self, request_id, scope, port, username, password):
+        with self._lock:
+            if self._stopping:
+                raise PermissionError("runtime Mesh-Link owner stopping")
+            item = self._get(request_id)
+            self._admission.require_current()
+            if not item.owner.accepts_pending_credential(item.owner._runtime_binding, item.owner.pending):
+                raise PermissionError("runtime Mesh-Link credential scope changed")
+            item.owner.pending.supply(scope, port, username, password, request_id)
+
+    def run(self, device_id: int, address_id: int, *, dispatch_id: str) -> dict:
+        """Called only through the actual shared authenticated Catalog scheduler."""
+        require_id(device_id); require_id(address_id)
+        with self._lock:
+            if self._stopping:
+                raise PermissionError("runtime Mesh-Link owner stopping")
+            owner = self._get(dispatch_id, device_id, address_id).owner
+        return owner.run(dispatch_id=dispatch_id)
+
+    def cancel(self, request_id: str) -> bool:
+        with self._lock:
+            owner = self._get(request_id).owner
+        owner.request_shutdown()
+        return owner.shutdown_drained
+
+    def request_shutdown(self):
+        with self._lock:
+            self._stopping = True
+            for item in self._prepared.values():
+                item.owner.request_shutdown()
+
+    @property
+    def shutdown_drained(self):
+        with self._lock:
+            return self._stopping and all(item.owner.shutdown_drained for item in self._prepared.values())
+
+    @property
+    def unattended_state(self):
+        with self._lock:
+            states = [item.owner.unattended_state for item in self._prepared.values()]
+            if "BUSY" in states:
+                return "BUSY"
+            if "DRAIN_UNCONFIRMED" in states:
+                return "DRAIN_UNCONFIRMED"
+            return "ATTEMPTED" if states else "NOT_STARTED"
+
+    def _latest(self, device_id=None, address_id=None):
+        return next((item.owner for item in reversed(self._prepared.values()) if device_id is None
+                     or (item.device_id,item.address_id) == (device_id,address_id)), None)
+
+    def task_snapshot(self):
+        with self._lock:
+            latest = self._latest()
+        return latest.task_snapshot() if latest else None
+
+    def owns_task(self, task_id: int) -> bool:
+        with self._lock:
+            return any(item.owner.last_task_id == task_id for item in self._prepared.values())
+
+    def latest_task_id(self, device_id: int, address_id: int):
+        with self._lock:
+            owner = self._latest(device_id, address_id)
+        return owner.last_task_id if owner else None
+
+    def read_collection_evidence(self, task_id: int):
+        with self._lock:
+            matches = [item.owner for item in self._prepared.values() if item.owner.last_task_id == task_id]
+        if len(matches) != 1:
+            raise PermissionError("runtime Mesh-Link task is not current-launch owned")
+        return matches[0].read_collection_evidence(task_id)
+
+    def read_current_observation(self, device_id:int, address_id:int):
+        if self.operation != "AC_MESH_LINK":
+            raise PermissionError("not an AC Mesh-Link observation owner")
+        target = self._admission.resolve_target(device_id,address_id,self.operation)
+        if target.kind != "ac":
+            raise PermissionError("runtime AC Mesh-Link target kind changed")
+        with self._lock:
+            latest = self._latest(device_id,address_id)
+        return latest.read_current_observation() if latest else ("NOT_STARTED", ())
