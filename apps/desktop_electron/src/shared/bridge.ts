@@ -515,6 +515,7 @@ export interface NetConsoleDesktopBridge {
   requestV2NativeCollection?(request: V2NativeCollectionRequest): Promise<V2NativeCollectionResult>
   configureV2Ssh?(request: {deviceId:string,addressId:string}): Promise<{status:'accepted' | 'cancelled' | 'failed' | 'unconfirmed'}>
   requestV2NativeTerminal?(request: V2NativeTerminalRequest): Promise<V2NativeTerminalResult>
+  downloadV2NativeSftp?(request:{handle:string;remotePath:string}):Promise<{status:'saved'|'cancelled'|'exists'|'failed'}>
   getUiPreference?(key: UiPreferenceKey): Promise<unknown | null>
   setUiPreference?(key: UiPreferenceKey, value: unknown | null): Promise<void>
   openTaskWindow(context?: TaskWindowContext): Promise<NativeActionResult>

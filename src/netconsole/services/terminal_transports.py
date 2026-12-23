@@ -311,6 +311,7 @@ class NativeDirectSshInteractiveTransport(SshInteractiveTransport):
     def __init__(self, target: ConnectionTarget) -> None:
         self._init_shell(target)
         self._close_witness = None
+        self._sftp = None
 
     def connect(self, cols: int, rows: int) -> None:
         import paramiko
@@ -347,17 +348,34 @@ class NativeDirectSshInteractiveTransport(SshInteractiveTransport):
         finally:
             self.target = replace(self.target, username="", password="")
 
+    def open_sftp_channel(self):
+        if self._interrupted.is_set() or self._client is None:
+            raise RuntimeError("native selected SSH connection not available")
+        if self._sftp is None:
+            timer = threading.Timer(10, self.interrupt)
+            timer.daemon = True
+            timer.start()
+            try:
+                self._sftp = self._client.open_sftp()
+                self._sftp.get_channel().settimeout(10)
+            finally:
+                timer.cancel()
+                timer.join()
+        return self._sftp
+
     def close(self) -> None:
         # Retain witnesses even if cleanup throws; a later retry cannot falsely
         # claim DRAINED merely because the generic transport reset its fields.
         if self._close_witness is None:
             sock, client, channel, probe = self._direct_socket, self._client, self._channel, self._probe
             transport = client.get_transport() if client is not None else None
-            self._close_witness = (sock, client, channel, probe, transport)
-        sock, client, channel, probe, transport = self._close_witness
+            sftp = self._sftp
+            sftp_channel = sftp.get_channel() if sftp is not None else None
+            self._close_witness = (sock, client, channel, probe, transport, sftp, sftp_channel)
+        sock, client, channel, probe, transport, sftp, sftp_channel = self._close_witness
         # Independently retry each close, then verify OS/library terminal state.
         _interrupt_socket(sock)
-        for resource in (sock, channel, client, transport):
+        for resource in (sock, sftp, sftp_channel, channel, client, transport):
             if resource is not None:
                 try:
                     resource.close()
@@ -369,10 +387,10 @@ class NativeDirectSshInteractiveTransport(SshInteractiveTransport):
             probe.join(timeout=2)
         if (sock is not None and sock.fileno() != -1) or (channel is not None and not channel.closed) or (
             transport is not None and (transport.is_active() or transport.is_alive())
-        ) or (probe is not None and probe.is_alive()):
+        ) or (probe is not None and probe.is_alive()) or (sftp_channel is not None and not sftp_channel.closed):
             raise RuntimeError("native SSH close unconfirmed")
         self._stack.close()
-        self._channel = self._client = self._direct_socket = self._probe = None
+        self._channel = self._client = self._direct_socket = self._probe = self._sftp = None
         self._close_witness = None
 
 

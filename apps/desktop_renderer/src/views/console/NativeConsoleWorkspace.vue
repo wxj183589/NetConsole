@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, computed, watch } from 'vue'
 import TerminalPane from './TerminalPane.vue'
+import NativeSftpPanel from './NativeSftpPanel.vue'
 import { getRuntimeConfig } from '../../platform/runtime'
 import { activeSiteContext } from '../../stores/siteContext'
 import { listIntegerInventory, getIntegerInventoryDetail, type InventoryDevice, type InventoryDetail } from '../../api/v2DeviceInventory'
@@ -26,6 +27,8 @@ const opening=ref(false)
 const error=ref('')
 const tabs=ref<Array<{id:string;scope:NativeTerminalScope;session:NativeTerminalViewSession;closing:boolean}>>([])
 const activeTab=ref('')
+const sftpTab=ref('')
+const selectedSession=computed(()=>tabs.value.find(tab=>tab.id===activeTab.value))
 let request:AbortController|undefined
 let detailRequest:AbortController|undefined
 let disposed=false
@@ -99,6 +102,7 @@ async function closeTab(id:string) {
     }
     if(result!=='closed') {error.value='终端尚未释放，请再次尝试关闭';return}
     tabs.value=tabs.value.filter(item=>item.id!==id)
+    if(sftpTab.value===id)sftpTab.value=''
     if(activeTab.value===id) activeTab.value=tabs.value.at(-1)?.id||''
   } catch {error.value='终端关闭未确认'}
   finally {tab.closing=false}
@@ -106,7 +110,7 @@ async function closeTab(id:string) {
 function discard() {
   request?.abort();detailRequest?.abort()
   const previous=tabs.value
-  tabs.value=[];activeTab.value='';selected.value=undefined;selectedAddress.value='';devices.value=[];cursor.value=null
+  tabs.value=[];activeTab.value='';sftpTab.value='';selected.value=undefined;selectedAddress.value='';devices.value=[];cursor.value=null
   for(const tab of previous) void closeNativeTerminal(tab.scope,tab.id).catch(()=>undefined)
 }
 watch(()=>activeSiteContext.value?.revision,()=>{discard();void load()})
@@ -121,6 +125,7 @@ onBeforeUnmount(()=>{disposed=true;discard()})
       <span>SSH / Telnet</span>
       <span v-if="!available">当前局点未提供原生终端连接</span>
       <span v-else>当前 {{ tabs.length }} 个会话</span>
+      <button v-if="selectedSession?.session.protocol==='SSH'" @click="sftpTab=sftpTab===activeTab?'':activeTab">SFTP</button>
     </header>
     <div class="native-console-body">
       <aside class="native-console-sidebar">
@@ -152,9 +157,10 @@ onBeforeUnmount(()=>{disposed=true;discard()})
           </div>
         </div>
         <div v-if="!tabs.length" class="terminal-empty-state"><strong>选择设备连接控制台</strong><span>使用当前局点管理地址；连接凭据不保存。</span></div>
-        <div v-for="tab in tabs" v-show="activeTab===tab.id" :key="tab.id" class="terminal-grid__pane">
+        <div v-for="tab in tabs" v-show="activeTab===tab.id" :key="tab.id" class="terminal-grid__pane" :class="{'with-sftp':sftpTab===tab.id}">
           <div class="terminal-pane__header">{{tab.session.deviceName}} · {{tab.session.address}} · {{tab.session.protocol}}</div>
           <TerminalPane :session="tab.session" :native-scope="tab.scope" :active="activeTab===tab.id" :closing="tab.closing" :workspace-visible="props.workspaceVisible" @notice="error=$event"/>
+          <NativeSftpPanel v-if="sftpTab===tab.id && tab.session.protocol==='SSH'" :scope="tab.scope" :session="tab.session" @close="sftpTab=''"/>
         </div>
       </div>
     </div>
@@ -176,6 +182,8 @@ onBeforeUnmount(()=>{disposed=true;discard()})
 .terminal-tab.active {color:var(--nc-text-code); background:color-mix(in srgb,var(--nc-primary) 18%,var(--nc-bg-code-header)); box-shadow:inset 0 -3px 0 var(--nc-primary);}
 .terminal-tab__select,.terminal-tab__close {color:inherit; border:0; background:transparent; cursor:pointer;}
 .terminal-grid__pane {display:grid; grid-template-rows:28px minmax(0,1fr); min-width:0; min-height:0; overflow:hidden;}
+.terminal-grid__pane.with-sftp {grid-template-columns:minmax(0,1fr) minmax(0,430px);}
+.terminal-grid__pane.with-sftp .terminal-pane__header{grid-column:1/3}.terminal-grid__pane.with-sftp :deep(.sftp-panel){border-left:1px solid var(--nc-border);}
 .terminal-pane__header {display:flex; align-items:center; padding:0 10px; color:var(--nc-text-code-muted); background:var(--nc-bg-code-header);}
 .terminal-empty-state {display:grid; place-content:center; justify-items:center; gap:10px; color:var(--nc-text-code-muted); background:var(--nc-bg-code);}
 </style>

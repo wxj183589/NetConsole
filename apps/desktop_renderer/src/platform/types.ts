@@ -34,6 +34,7 @@ export interface PlatformAdapter {
   requestV2NativeCollection?(request: V2NativeCollectionRequest): Promise<V2NativeCollectionResult>
   configureV2Ssh?(request: {deviceId:string,addressId:string}): Promise<{status:'accepted' | 'cancelled' | 'failed' | 'unconfirmed'}>
   requestV2NativeTerminal?(request: V2NativeTerminalRequest): Promise<V2NativeTerminalResult>
+  downloadV2NativeSftp?(request:{handle:string;remotePath:string}):Promise<{status:'saved'|'cancelled'|'exists'|'failed'}>
   selectFile(options?: SelectFileOptions): Promise<SelectFileResult>
   selectDirectory(): Promise<SelectDirectoryResult>
   selectSettingsTool(toolId: SettingsToolId): Promise<SettingsPathResult>

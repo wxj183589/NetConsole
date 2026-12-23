@@ -19,6 +19,7 @@ import { runMachineReturnExport, runMachineTransferExport, runMachineTransferImp
 import { runTracksideApExcelExport } from '../../scripts/persistent-trackside-ap-export-action.mjs'
 import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, requestReturnFromStoppedCopy, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
 import { promptFitApCredential } from './fit-ap-credential-dialog'
+import { saveNativeSftpDownload } from '../../scripts/persistent-sftp-download.mjs'
 import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } from './security'
 
 /** Both source and packaged launchers use the fixed per-user operator authority.
@@ -31,6 +32,7 @@ const channel = 'netconsole:v2-catalog:runtime'
 const nativeCollectionChannel = 'netconsole:v2-catalog:native-collection'
 const localSshChannel = 'netconsole:v2-catalog:configure-ssh'
 const nativeTerminalChannel = 'netconsole:v2-catalog:native-terminal'
+const nativeSftpDownloadChannel = 'netconsole:v2-catalog:sftp-download'
 type ProductNativeCollectionOperation = V2NativeCollectionOperation | 'switch-port-inventory'
 type ProductNativeCollectionRequest = Omit<V2NativeCollectionRequest, 'operation'> & {
   readonly operation: ProductNativeCollectionOperation
@@ -831,6 +833,18 @@ async function presentPersistentCatalog(
     try { return await pending }
     finally { if (fileActionPending===pending) fileActionPending=undefined }
   })
+  ipcMain.handle(nativeSftpDownloadChannel,async(event,value:unknown)=>{
+    requireShell(event)
+    if (surface!=='product'||owned.copyReadonly||!owned.runtimeTerminalEnabled||fileActionPending) throw new Error('当前产品 SFTP 下载不可用')
+    const request=value as {handle:string;remotePath:string}
+    if (!request||typeof request!=='object'||Object.keys(request).length!==2||typeof request.handle!=='string'||typeof request.remotePath!=='string')
+      throw new Error('SFTP 下载选择无效')
+    const pending=saveNativeSftpDownload({owned,handle:request.handle,remotePath:request.remotePath,isCurrent,
+      choose:suggested=>dialog.showSaveDialog(window,{title:'保存远程文件',defaultPath:suggested})})
+    fileActionPending=pending
+    try{return {status:await pending}}
+    finally{if(fileActionPending===pending)fileActionPending=undefined}
+  })
   ipcMain.handle(DESKTOP_IPC.getAppInfo, event => {
     requireShell(event)
     return { version: app.getVersion(), platform: process.platform, isPackaged: app.isPackaged }
@@ -882,6 +896,7 @@ async function presentPersistentCatalog(
     ipcMain.removeHandler(nativeCollectionChannel)
     ipcMain.removeHandler(localSshChannel)
     ipcMain.removeHandler(nativeTerminalChannel)
+    ipcMain.removeHandler(nativeSftpDownloadChannel)
     for (const shellChannel of shellChannels) ipcMain.removeHandler(shellChannel)
     removeStatus()
     workspaceSnapshot = null

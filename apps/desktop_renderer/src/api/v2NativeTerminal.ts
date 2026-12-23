@@ -79,3 +79,35 @@ export async function closeNativeTerminal(scope:NativeTerminalScope,handle:numbe
   if (!['closed','drain_pending'].includes(result.status)) throw new Error('终端关闭状态未确认')
   return result.status
 }
+
+export async function listNativeSftp(scope:NativeTerminalScope,handle:number|string,remotePath:string,signal?:AbortSignal) {
+  const result=await apiRequest<NativeBound & {root_path:string;path:string;items:Array<{
+    name:string;remote_path:string;is_dir:boolean;file_type:string;size:number|null;modified_time:string|null;permissions:string
+  }> }>(path(scope,handle,'/sftp',{remote_path:remotePath}),{signal,coalesce:false})
+  verify(scope,result)
+  const validPath=(p:unknown):p is string=>typeof p==='string'&&p.startsWith('/')&&!p.startsWith('//')&&!/[\\\u0000-\u001f]/u.test(p)
+    && !p.split('/').some(part=>part==='.'||part==='..')
+  if (!validPath(result.root_path)||!validPath(result.path)
+    ||!(result.path===result.root_path||result.path.startsWith(result.root_path.replace(/\/$/,'')+'/'))
+    ||(remotePath!==''&&result.path!==remotePath)||!Array.isArray(result.items)||result.items.length>1000)throw new Error('远程目录响应范围无效')
+  const seen=new Set<string>()
+  for(const item of result.items){
+    if (!item||typeof item.name!=='string'||!item.name||item.name==='.'||item.name==='..'||/[\/\\\u0000-\u001f]/u.test(item.name)
+      ||item.remote_path!==result.path.replace(/\/$/,'')+'/'+item.name||seen.has(item.remote_path)
+      ||typeof item.is_dir!=='boolean'||item.is_dir!==(item.file_type==='directory')||!['file','directory','unsupported'].includes(item.file_type)
+      ||(item.file_type==='file'?(!Number.isSafeInteger(item.size)||Number(item.size)<0):item.size!==null))throw new Error('远程文件条目无效')
+    seen.add(item.remote_path)
+  }
+  return {...result,items:result.items.map(item=>({...item,category:item.file_type}))}
+}
+
+export async function downloadNativeSftp(scope:NativeTerminalScope,handle:number|string,remotePath:string) {
+  ensureScope(scope)
+  if(!validId(handle))throw new Error('终端连接无效')
+  const action=getPlatformAdapter().downloadV2NativeSftp
+  if(!action)throw new Error('原生SFTP保存不可用')
+  const result=await action({handle:String(handle),remotePath})
+  ensureScope(scope)
+  if(!['saved','cancelled','exists','failed'].includes(result.status))throw new Error('文件保存状态未确认')
+  return result.status
+}

@@ -75,3 +75,33 @@ it('uses mature xterm pane for integer selected backup Telnet, receives output, 
     expect(m.disposed).toBe(1)
   } finally {wrapper.unmount()}
 })
+
+it('opens the retained SFTP file browser only for an active native SSH session',async()=>{
+  setSiteContextMode('v2-product');setActiveSiteContext({site_id:m.site,display_name:'测试局点',revision:m.launch})
+  const binding={site_id:m.site,launch_id:m.launch}
+  const device={device_id:10,name:'Synthetic SSH',kind:'switch',org_id:null,retired:false,primary_address:'192.0.2.1',backup_address:null}
+  const empty={items:[],next_cursor:null,has_more:false}
+  m.open.mockResolvedValue({status:'opened',session:{session_handle:2,device_id:10,address_id:11,role:'PRIMARY',address:'192.0.2.1',protocol:'SSH',state:'OPEN'}})
+  m.api.mockImplementation(async(path:string)=>{
+    if(path.includes('/catalog/devices?'))return {...binding,items:[device],next_cursor:null,has_more:false}
+    if(path.includes('/catalog/devices/10'))return {...binding,device,addresses:{...empty,items:[{address_id:11,role:'PRIMARY',address:'192.0.2.1'}]},ports:empty,fit_aps:empty}
+    if(path.includes('/2/output?'))return {...binding,sequence:0,data:''}
+    if(path.includes('/2/sftp?'))return {...binding,root_path:'/home',path:'/home',items:[]}
+    if(path.includes('/terminal/sessions/2?'))return {...binding,status:'closed'}
+    throw new Error('unexpected '+path)
+  })
+  const wrapper=mount(ConsoleEntry,{global:{stubs:{'el-button':true,'el-input':true,'el-table':true,'el-table-column':true}}})
+  try{
+    await flushPromises()
+    expect(wrapper.findAll('button').some(button=>button.text()==='SFTP')).toBe(false)
+    await wrapper.get('.native-console-device').trigger('click')
+    await flushPromises()
+    await wrapper.findAll('button').find(button=>button.text()==='连接控制台')!.trigger('click')
+    await flushPromises()
+    await wrapper.findAll('button').find(button=>button.text()==='SFTP')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[aria-label="SFTP 远程文件"]').exists()).toBe(true)
+    expect(m.api.mock.calls.some(([path])=>path.includes('/2/sftp?'))).toBe(true)
+    expect(m.api.mock.calls.some(([path])=>path.includes('/api/terminal/'))).toBe(false)
+  }finally{wrapper.unmount()}
+})

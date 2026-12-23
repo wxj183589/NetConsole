@@ -55,6 +55,7 @@ class _Session:
     state: str = "CONNECTING"
     sequence: int = 0
     chunk: str = field(default="", repr=False)
+    sftp_browser: object | None = field(default=None, repr=False)
 
     def snapshot(self):
         return {
@@ -181,6 +182,39 @@ class ProductRuntimeTerminal:
         with session.lock:
             self._require_open(session)
             session.transport.resize(cols,rows)
+
+    def _sftp(self,session):
+        from netconsole.application.rail_transit.v2_native_sftp import NativeSftpBrowser
+        self._require_open(session)
+        if session.selection.protocol!="SSH" or not callable(getattr(session.transport,"open_sftp_channel",None)):
+            raise PermissionError("native SFTP requires this exact open SSH terminal")
+        if session.sftp_browser is None:
+            session.sftp_browser=NativeSftpBrowser(session.transport.open_sftp_channel())
+        return session.sftp_browser
+
+    def list_sftp(self,handle,path):
+        session=self._session(handle)
+        with session.lock:
+            if not decide_pressure(self._sample(),self._budget).may_start_capture:
+                raise RuntimeError("native SFTP resource budget unavailable")
+            try:
+                return self._sftp(session).list(path)
+            except (PermissionError,ValueError,OSError):
+                raise
+            except Exception:
+                raise RuntimeError("native SFTP listing unavailable") from None
+
+    def download_sftp(self,handle,path):
+        session=self._session(handle)
+        with session.lock:
+            if not decide_pressure(self._sample(),self._budget).may_start_capture:
+                raise RuntimeError("native SFTP resource budget unavailable")
+            try:
+                return self._sftp(session).download(path,session.stop)
+            except (PermissionError,ValueError,OSError):
+                raise
+            except Exception:
+                raise RuntimeError("native SFTP download unavailable") from None
 
     def _close_locked(self,session):
         session.stop.set()

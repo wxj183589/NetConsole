@@ -103,3 +103,16 @@ def install_persistent_terminal_routes(app:FastAPI,site,launch_id,*,owner:Produc
         if not closed:
             response.status_code=202
         return {**binding,"status":"closed" if closed else "drain_pending"}
+
+    @app.get(path+"/{handle}/sftp")
+    def sftp_directory(request:Request,response:Response,site_id:str,requested_launch_id:str,handle:str,remote_path:str):
+        check(request,response,site_id,requested_launch_id,("remote_path",))
+        return {**binding,**perform(lambda:owner.list_sftp(_id(handle),remote_path))}
+
+    @app.get(path+"/{handle}/sftp/download")
+    def sftp_download(request:Request,response:Response,site_id:str,requested_launch_id:str,handle:str,remote_path:str):
+        check(request,response,site_id,requested_launch_id,("remote_path",))
+        result=perform(lambda:owner.download_sftp(_id(handle),remote_path))
+        return Response(content=result.data,media_type="application/octet-stream",headers={
+            **_NO_STORE,"X-NetConsole-Content-Sha256":result.sha256,
+        })

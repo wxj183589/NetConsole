@@ -1,0 +1,96 @@
+"""Only localhost synthetic SSH/SFTP; no field devices or production paths."""
+from pathlib import Path
+from threading import Event, Thread
+import os
+import socket
+import time
+
+import paramiko
+import pytest
+
+from netconsole.application.rail_transit.v2_native_sftp import NativeSftpBrowser
+from netconsole.services.netmiko_connection import ConnectionTarget
+from netconsole.services.terminal_transports import NativeDirectSshInteractiveTransport
+from test_terminal_sftp import _LocalSftpInterface
+from test_terminal_transports import _SshServer
+from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
+from test_v2_product_runtime_optical import ordinary  # noqa: F401
+
+
+class LocalInterface(_LocalSftpInterface):
+    def canonicalize(self,path):
+        import posixpath
+        return posixpath.normpath("/home" if path=="." else path)
+
+    def open(self,path,flags,attr):
+        handle=super().open(path,flags,attr)
+        if isinstance(handle,paramiko.SFTPHandle):
+            handle.stat=lambda:paramiko.SFTPAttributes.from_stat(os.fstat(handle.readfile.fileno()))
+        return handle
+
+
+def test_native_sftp_real_ssh_sidecar_browse_download_and_close(tmp_path,ordinary):
+    root=tmp_path/"remote"; home=root/"home";home.mkdir(parents=True)
+    payload=b"synthetic remote file\x00\xff";(home/"fixture.bin").write_bytes(payload)
+    (home/"sub").mkdir();(root/"outside.txt").write_bytes(b"outside")
+    listener=socket.socket();listener.bind(("127.0.0.1",0));listener.listen(1)
+    port=listener.getsockname()[1]
+    errors=[];server=_SshServer()
+    def run():
+        transport=None
+        try:
+            client,_=listener.accept();transport=paramiko.Transport(client)
+            transport.add_server_key(paramiko.RSAKey.generate(1024))
+            transport.set_subsystem_handler("sftp",paramiko.SFTPServer,LocalInterface,root=root)
+            transport.start_server(server=server)
+            shell=transport.accept(4)
+            assert shell is not None and server.shell_requested.wait(3)
+            channels=[shell]
+            while transport.is_active():
+                channel=transport.accept(0.05)
+                if channel is not None:channels.append(channel)
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            if transport is not None:transport.close()
+            listener.close()
+    thread=Thread(target=run,daemon=True);thread.start()
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend.v2_product_runtime_terminal import ProductRuntimeTerminal, NativeTerminalCredential
+    from netconsole.backend.v2_persistent_terminal import install_persistent_terminal_routes
+    from netconsole.backend.desktop_session import DesktopSessionMiddleware,DESKTOP_SESSION_HEADER
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.core.v2_collection_resources import ResourceBudget,ResourceSample
+    site=ordinary.site
+    dev=site.register_device("Synthetic SFTP",kind="switch")
+    addr=site.register_management_address(dev,"PRIMARY","127.0.0.1")
+    budget=ResourceBudget()
+    owner=ProductRuntimeTerminal(ordinary.runtime,budget=budget,sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+    app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token="b"*32)
+    view=_ReadOnlySite(site.directory,site.site_id,Event(),domains=("static",))
+    install_persistent_terminal_routes(app,view,ordinary.launch,owner=owner)
+    params={"site_id":str(site.site_id),"requested_launch_id":ordinary.launch}
+    headers={DESKTOP_SESSION_HEADER:"b"*32}
+    path="/api/v2/integer/terminal/sessions/1/sftp"
+    try:
+        selected=owner.selection(dev,addr,"SSH")
+        assert owner.open(selected,NativeTerminalCredential(port,"operator","secret"))["state"]=="OPEN"
+        with TestClient(app) as client:
+            assert client.get(path,params=params|{"remote_path":""}).status_code==401
+            page=client.get(path,params=params|{"remote_path":""},headers=headers).json()
+            assert page["root_path"]=="/home" and {item["name"] for item in page["items"]}=={"fixture.bin","sub"}
+            assert client.get(path,params=params|{"remote_path":"/home/sub"},headers=headers).json()["items"]==[]
+            assert client.get(path,params=params|{"remote_path":"/home/../outside.txt"},headers=headers).status_code==400
+            assert client.get(path+"/download",params=params|{"remote_path":"/outside.txt"},headers=headers).status_code==403
+            downloaded=client.get(path+"/download",params=params|{"remote_path":"/home/fixture.bin"},headers=headers)
+            assert downloaded.content==payload
+            from hashlib import sha256
+            assert downloaded.headers["x-netconsole-content-sha256"]==sha256(payload).hexdigest()
+            assert client.delete("/api/v2/integer/terminal/sessions/1",params=params,headers=headers).json()["status"]=="closed"
+            assert client.get(path,params=params|{"remote_path":""},headers=headers).status_code==403
+    finally:
+        owner.request_shutdown()
+        assert owner.shutdown_drained
+        thread.join(4)
+    assert not thread.is_alive() and not errors
