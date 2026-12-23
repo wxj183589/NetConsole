@@ -1,4 +1,4 @@
-"""Read-only bounded metadata discovery for independently approved V2 History."""
+"""Read-only bounded History metadata under a trusted enrolled or closed-site lease."""
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager
@@ -9,7 +9,7 @@ from sqlite3 import DatabaseError
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.application.rail_transit.v2_persistent_history_index import (
-    TrustedHistoryIndexApproval, read_closed_history_index,
+    TrustedHistoryIndexApproval, read_closed_history_index, read_enrolled_history_index,
 )
 from netconsole.core.v2_history_index_scope import HistoryIndexCursor, HistoryIndexSelection, history_utc_millis
 from netconsole.core.v2_integer_identity import encode_id, require_id
@@ -72,7 +72,12 @@ def _wire_item(item, kind):
 def install_persistent_history_index_route(
     app: FastAPI, enrollment: TrustedV2CatalogEnrollment, launch_id: str, *,
     lease_active: Callable[[], bool], reader: TrustedProductHistoryIndexReader | None = None,
+    runtime_admission=None,
 ):
+    if runtime_admission is not None:
+        from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+        if type(runtime_admission) is not ProductRuntimeAdmission or not runtime_admission.matches(enrollment, launch_id):
+            raise ValueError("enrolled History runtime does not match active Catalog scope")
     if (
         type(enrollment) is not TrustedV2CatalogEnrollment or re.fullmatch("[a-f0-9]{32}", launch_id) is None
         or not callable(lease_active) or (reader is not None and (
@@ -128,7 +133,7 @@ def install_persistent_history_index_route(
             "received_from", "received_before", "after_received_utc", "after_collection_id", "after_sequence", "limit",
         }:
             raise HTTPException(400, "invalid History metadata query", headers=_NO_STORE)
-        if reader is None:
+        if reader is None and runtime_admission is None:
             raise HTTPException(403, "operator History metadata approval required", headers=_NO_STORE)
         try:
             selection = HistoryIndexSelection(kind, _id(device_id), _id(address_id), role,
@@ -143,14 +148,20 @@ def install_persistent_history_index_route(
                 cursor.validate(selection)
         except (TypeError, ValueError):
             raise HTTPException(400, "invalid History metadata scope or cursor", headers=_NO_STORE) from None
-        if not reader.approval.selection.contains(selection):
+        if runtime_admission is None and not reader.approval.selection.contains(selection):
             raise HTTPException(403, "History metadata is outside operator approved range", headers=_NO_STORE)
         if not lease_active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         try:
-            items, more = reader.read(selection, after=cursor, limit=limit)
+            if runtime_admission is not None:
+                with runtime_admission.hold_site() as (site, _root, _held):
+                    items, more = read_enrolled_history_index(site, selection, after=cursor, limit=limit)
+            else:
+                items, more = reader.read(selection, after=cursor, limit=limit)
         except PermissionError:
-            raise HTTPException(403, "operator History metadata approval required", headers=_NO_STORE) from None
+            message = ("enrolled History target or native lease not authorized" if runtime_admission is not None
+                       else "operator History metadata approval required")
+            raise HTTPException(403, message, headers=_NO_STORE) from None
         except HistoryIndexCursorInvalid:
             raise HTTPException(400, "invalid History metadata cursor", headers=_NO_STORE) from None
         except HistoryIndexUnavailable:

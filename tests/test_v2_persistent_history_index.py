@@ -372,3 +372,63 @@ def test_enrolled_history_reads_only_exact_registered_device_address_role(monkey
     with pytest.raises(PermissionError, match="pinned"):
         app.read_enrolled_history_index(site, selection)
     assert (f.directory / "history.sqlite3").read_bytes() == before
+
+
+def test_enrolled_history_route_requires_runtime_lease_not_per_query_grant(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+
+    f = _product_fixture(monkeypatch, tmp_path)
+    _seed(f.directory / "history.sqlite3", both=False)
+    enrollment = f.slot.reservation.enrollment
+    # Route boundary test: native pin custody tested separately by runtime
+    # admission. Only the admitted lease is substituted with isolated SQLite.
+    admission = object.__new__(ProductRuntimeAdmission)
+    admission.enrollment, admission.launch_id = enrollment, _LAUNCH
+    opened = []
+    active = True
+    guard_available = True
+
+    @contextmanager
+    def held(current):
+        assert current is admission
+        if not guard_available:
+            raise OSError("native guard busy")
+        site = _ReadOnlySite(f.directory, enrollment.site_id, Event(), ("static", "history"))
+        opened.append(site)
+        try:
+            yield site, None, None
+        finally:
+            site.closed.set()
+
+    monkeypatch.setattr(ProductRuntimeAdmission, "hold_site", held)
+    server = FastAPI()
+    server.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+    backend.install_persistent_history_index_route(
+        server, enrollment, _LAUNCH, lease_active=lambda: active, runtime_admission=admission,
+    )
+    params = dict(site_id="12", requested_launch_id=_LAUNCH, kind="HEARTBEAT", device_id="1",
+                  address_id="2", role="PRIMARY", received_from=_START, received_before=_END, limit=2)
+    original = (f.directory / "history.sqlite3").read_bytes()
+    with TestClient(server) as client:
+        assert not (f.control / host._FILENAME).exists()
+        assert client.get(_PATH, params=params).status_code == 401
+        assert client.get(_PATH, params=params | {"site_id":"13"}, headers=_HEADERS).status_code == 409
+        assert client.get(_PATH, params=params | {"requested_launch_id":"e"*32}, headers=_HEADERS).status_code == 409
+        assert client.get(_PATH, params=params | {"received_before":"2027-02-01T00:00:00.000Z"}, headers=_HEADERS).status_code == 400
+        assert not opened
+        response = client.get(_PATH, params=params, headers=_HEADERS)
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        first = response.json()
+        assert [item["run_id"] for item in first["items"]] == [9, 10]
+        cursor = {f"after_{key}":str(value) for key, value in first["next_cursor"].items()}
+        assert [item["sequence"] for item in client.get(_PATH, params=params | cursor, headers=_HEADERS).json()["items"]] == [3, 2]
+        for change in ({"device_id":"9999"}, {"address_id":"9999"}, {"role":"BACKUP"}):
+            assert client.get(_PATH, params=params | change, headers=_HEADERS).status_code == 403
+        assert opened and all(not site.active() for site in opened)
+        guard_available = False
+        assert client.get(_PATH, params=params, headers=_HEADERS).status_code == 503
+        active = False
+        assert client.get(_PATH, params=params, headers=_HEADERS).status_code == 503
+    assert (f.directory / "history.sqlite3").read_bytes() == original
+    assert not f.invoked
