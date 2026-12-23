@@ -62,7 +62,14 @@ function changeGroupPage(delta:number){
   if(!grouped.value||groupLoading.value||delta<0&&groupPage.value<=1||delta>0&&!grouped.value.more_groups)return
   groupAnchor.value=grouped.value.end_ms;groupPage.value+=delta;grouped.value=undefined;groupError.value='';void refreshGroups()
 }
-function liveGroups(){clearGroups();void refreshGroups()}
+function liveGroups(){
+  if(groupAnchor.value!==undefined)clearGroups()
+  void refreshGroups()
+}
+function liveTrend(){
+  if(anchorEnd.value!==undefined)setTrendQuery(selectedKey.value)
+  else void refresh()
+}
 function selectGroup(group:LiveLossGroups['groups'][number],kind:IntegerUnattendedLiveTarget['kind']){
   const match=props.targets.find(item=>liveLossGroupKey(item)===liveLossGroupKey(group)&&item.kind===kind)
   const end=grouped.value?.end_ms
@@ -98,7 +105,7 @@ const stamp=(value:number|null)=>value===null?'未观察到恢复':new Date(valu
         <el-option v-for="item in targets" :key="liveTargetKey(item)" :label="label(item)" :value="liveTargetKey(item)"/>
       </el-select>
       <el-select v-model="windowSeconds" aria-label="趋势时间范围"><el-option v-for="seconds in [60,180,300,600]" :key="seconds" :label="seconds/60+' 分钟'" :value="seconds"/></el-select>
-      <el-button :loading="loading && anchorEnd === undefined" :disabled="loading && anchorEnd === undefined" @click="setTrendQuery(selectedKey)">返回实时 / 刷新</el-button>
+      <el-button :loading="loading && anchorEnd === undefined" :disabled="loading && anchorEnd === undefined" @click="liveTrend">返回实时 / 刷新</el-button>
     </header>
     <p class="boundary">当前局点、本机采集来源及所选地址最近完整 5 秒桶的已提交事实；可能包含同地址先前运行。缺少样本表示未观察，不等同丢包。完整原始证据请通过历史回放查看。</p>
     <p v-if="anchorEnd!==undefined" data-testid="ground-live-pinned">固定时间范围 · 截至 {{stamp(anchorEnd)}} · 第 {{eventPage}} 页</p>
