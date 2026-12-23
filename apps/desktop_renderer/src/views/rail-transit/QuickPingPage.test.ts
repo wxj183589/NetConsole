@@ -175,7 +175,7 @@ describe('QuickPingPage', () => {
     nativeApi.target.mockImplementation((_site,_launch,_signal,selection)=>Promise.resolve(selection?.addressId==='33'?backup:nativeTarget))
     const item=(target:typeof nativeTarget,task:number,session:number)=>({
       device_id:target.device_id,address_id:target.address_id,role:target.role,address:target.address,state:'COMPLETED',
-      admission:'DURABLY_ADMITTED',task_id:task,session_id:session,persisted_state:'COMPLETED',facts:3,raw_records:4,reason:null,
+      admission:'DURABLY_ADMITTED',task_id:task,session_id:session,persisted_state:'COMPLETED',facts:3,raw_records:4,raw_receipt_sha256:`${task}`.padStart(64,'a'),reason:null,
     })
     const one=item(nativeTarget,101,201),two=item(backup,102,202)
     nativeApi.batchStart.mockResolvedValue({...base,status:'completed',batch_sequence:1,items:[one,two]})
@@ -196,7 +196,9 @@ describe('QuickPingPage', () => {
         {deviceId:'11',addressId:'22'},{deviceId:'11',addressId:'33'},
       ],expect.any(AbortSignal))
       expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('127.0.0.2')
-      expect(wrapper.get('[data-testid="native-batch-results"]').text()).not.toContain('102')
+      expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('Task 101')
+      expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('Session 202')
+      expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain(`Raw ${'102'.padStart(64,'a')}`)
       await vm.readNativeBatchHistory(two)
       expect(nativeApi.batchHistory).toHaveBeenCalledExactlyOnceWith(nativeScope.siteId,nativeScope.launchId,'102','202',expect.any(AbortSignal))
       expect(wrapper.get('[data-testid="native-batch-history-result"]').text()).toContain('第 3 次')
