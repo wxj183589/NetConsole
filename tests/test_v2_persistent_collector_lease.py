@@ -1705,10 +1705,10 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
     # A restarted real Catalog launch reopens the exact prior native run
     # without any staged prior-read grant or current-owner in-memory state.
     with catalog.open_v2_persistent_catalog(
-        enrollment, session_token=token, launch_id="b"*32, runtime_admission=reopened,
+        enrollment, session_token=token, launch_id=reopened.launch_id, runtime_admission=reopened,
         live_static_enrollment=reopened.live_static_enrollment,
     ) as app, TestClient(app) as client:
-        query = {**params, "launch_id":"b"*32, "prior_launch_id":launch,
+        query = {**params, "launch_id":reopened.launch_id, "prior_launch_id":launch,
                  "task_id":ids[0][0], "session_id":ids[0][1], "limit":3}
         assert client.get(base + "/history", params=query).status_code == 401
         response = client.get(base + "/history", params=query, headers=headers)

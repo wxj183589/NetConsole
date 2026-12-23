@@ -183,3 +183,71 @@ def verify_primary_anchor_successor(primary_selection, primary_receipt, additive
         primary_receipt.site_id, primary_receipt.root_volume_id, primary_receipt.root_file_id,
         original, primary_receipt.ready_marker_sha256, primary_receipt.static_snapshot_sha256,
     )
+
+
+def primary_dependent_ids(root, primary_site_id):
+    """Bounded root namespace for the existing writer's exclusive marker gate."""
+    import re
+    found = set()
+    for child in root.iterdir():
+        if re.fullmatch(r"\.[1-9][0-9]*\.netconsole-v2-persistent-.+", child.name):
+            raise PermissionError("unfinished additive publication prevents primary metadata mutation")
+        if child.name.isdecimal() and child.name != str(primary_site_id):
+            if re.fullmatch("[1-9][0-9]{0,18}", child.name) is None or not child.is_dir() or child.is_symlink():
+                raise PermissionError("unconfirmed dependent site path")
+            found.add(int(child.name))
+            if len(found) > 8:
+                raise PermissionError("dependent roster exceeds bounded selected-site inventory")
+    return frozenset(found)
+
+
+def validate_primary_dependents(primary_selection, primary_receipt):
+    """Authorize only known roster dependents before changing primary metadata.
+
+    Caller compares this exact ID set under its exclusive native primary
+    marker writer. Any new/unregistered/partially staged site blocks the edit.
+    The additive marker and receipt remain immutable; only the primary can
+    publish a new forward generation edge.
+    """
+    from netconsole.repositories.v2_persistent_catalog import _ready_marker, _MAX_MARKER, _ADDITIVE_MARKER
+    from netconsole.storage.v2_catalog_operator_receipt import read_fixed_catalog_roster
+    from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+
+    ids = primary_dependent_ids(primary_receipt.root, primary_receipt.site_id)
+    if not ids:
+        return ids
+    roster = read_fixed_catalog_roster(primary_selection.location.directory.parent, primary_receipt.site_id)
+    if ids != frozenset(roster):
+        raise PermissionError("primary dependent site differs from protected roster")
+    _read_receipt(primary_selection, primary_receipt)
+    with pin_persistent_windows_root(primary_receipt.root) as root, ExitStack() as held:
+        if (root.volume_id, root.file_id) != (primary_receipt.root_volume_id, primary_receipt.root_file_id):
+            raise PermissionError("primary dependent root changed")
+        primary_marker, primary_id = _pin_raw_object(root, primary_receipt.root / ".netconsole-v2-persistent", held)
+        primary_enrollment = enrollment_for_receipt(primary_receipt)
+        _ready_marker(primary_enrollment, root.api.read_snapshot(
+            primary_marker, root.api.snapshot_length(primary_marker, _MAX_MARKER),
+        ), root.volume_id, root.file_id)
+        native_ids = {root.file_id, primary_id}
+        for site_id in sorted(ids):
+            receipt = read_approved_catalog_receipt(
+                roster[site_id], expected_site_id=site_id,
+                expected_site_schema=primary_receipt.site_schema, additive=True,
+            )
+            proof = verify_primary_anchor_successor(primary_selection, primary_receipt, receipt)
+            enrollment = enrollment_for_receipt(receipt, verified_primary_anchor=proof)
+            directory = receipt.root / str(site_id)
+            _, directory_id = _pin_raw_object(root, directory, held, directory=True)
+            marker, marker_id = _pin_raw_object(root, directory / _ADDITIVE_MARKER, held)
+            ready, ready_id = _pin_raw_object(root, directory / "ready", held)
+            if len({directory_id, marker_id, ready_id}) != 3 or native_ids & {directory_id, marker_id, ready_id}:
+                raise PermissionError("dependent site aliases another native identity")
+            native_ids.update((directory_id, marker_id, ready_id))
+            if root.api.snapshot_length(ready, 0) != 0:
+                raise PermissionError("dependent site ready marker changed")
+            _ready_marker(enrollment, root.api.read_snapshot(marker, root.api.snapshot_length(marker, _MAX_MARKER)),
+                          root.volume_id, root.file_id)
+        if primary_dependent_ids(primary_receipt.root, primary_receipt.site_id) != ids:
+            raise PermissionError("primary dependent namespace changed during preflight")
+        _read_receipt(primary_selection, primary_receipt)
+    return ids

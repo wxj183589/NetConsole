@@ -263,3 +263,28 @@ def test_primary_metadata_successor_chain_preserves_additive_original_anchor(adm
     wrong=replace(secondary,root_file_id="f"*32)
     with pytest.raises(PermissionError):
         primary_anchor.verify_primary_anchor_successor(admitted.selection,current,wrong)
+
+    # Protected roster is a distinct authority. This fixture emulates only
+    # native receipt/roster IO while using actual selected marker and files.
+    location=controls.TrustedCatalogReceiptLocation(admitted.control.parent/"secondary-control",old.root_volume_id,"6"*32)
+    monkeypatch.setattr(controls,"read_fixed_catalog_roster",lambda *_:{})
+    with pytest.raises(PermissionError,match="roster"):
+        primary_anchor.validate_primary_dependents(admitted.selection,current)
+    monkeypatch.setattr(controls,"read_fixed_catalog_roster",lambda *_:{9:location})
+    read_receipt=primary_anchor.read_approved_catalog_receipt
+    def roster_receipt(candidate,**kwargs):
+        if candidate==location:
+            assert kwargs=={"expected_site_id":9,"expected_site_schema":3,"additive":True}
+            return secondary
+        return read_receipt(candidate,**kwargs)
+    monkeypatch.setattr(primary_anchor,"read_approved_catalog_receipt",roster_receipt)
+    assert primary_anchor.validate_primary_dependents(admitted.selection,current)==frozenset({9})
+    unknown=admitted.root/"10";unknown.mkdir()
+    with pytest.raises(PermissionError,match="roster"):
+        primary_anchor.validate_primary_dependents(admitted.selection,current)
+    unknown.rmdir()
+    stage=admitted.root/".10.netconsole-v2-persistent-interrupted";stage.mkdir()
+    with pytest.raises(PermissionError,match="unfinished"):
+        primary_anchor.validate_primary_dependents(admitted.selection,current)
+    stage.rmdir()
+    assert {p.relative_to(destination):p.read_bytes() for p in destination.rglob("*") if p.is_file()}==before
