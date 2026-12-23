@@ -178,6 +178,11 @@ class ProductRuntimeFiniteCoordinator:
                 return "DRAIN_UNCONFIRMED"
             return "ATTEMPTED" if states else "NOT_STARTED"
 
+    def current_target(self):
+        with self._lock:
+            latest = next(reversed(self._prepared.values()), None)
+            return (latest.device_id,latest.address_id) if latest else None
+
     def _latest(self, device_id=None, address_id=None):
         return next((item.owner for item in reversed(self._prepared.values()) if device_id is None
                      or (item.device_id,item.address_id) == (device_id,address_id)), None)

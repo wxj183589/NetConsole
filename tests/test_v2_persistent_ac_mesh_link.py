@@ -772,23 +772,33 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
     credential=private({"command":"provide-ac-mesh-link-credential","request_id":dispatch,
         "scope":scope,"port":22,"username":"fixture","password":"sensitive-fixture"})
     assert credential["status"]=="accepted" and "sensitive-fixture" not in output.getvalue()
-    app=FastAPI()
-    @app.middleware("http")
-    async def desktop(request,call_next):
-        request.state.desktop_session_authenticated=request.headers.get("x-test-session")=="approved"
-        return await call_next(request)
-    view=_ReadOnlySite(site.directory,site.site_id,Event())
-    scheduler=CollectionScheduler()
-    install_persistent_ac_mesh_collect_route(app,view,launch,scheduler=scheduler,runtime_owner=owner)
-    client=TestClient(app)
+    from netconsole.backend import v2_persistent_catalog as product
+    @contextmanager
+    def live_scope(enrollment,**kwargs):
+        view=_ReadOnlySite(site.directory,site.site_id,Event())
+        try: yield view
+        finally: view.closed.set()
+    monkeypatch.setattr(product,"open_pinned_live_static_catalog_scope",live_scope)
+    token="synthetic-runtime-ac-mesh-session"
     params={"site_id":"8","requested_launch_id":launch,"device_id":scope["device_id"],"address_id":scope["address_id"]}
     path="/api/v2/integer/catalog/ac-mesh-link"
-    try:
-        assert client.post(path+"/collect",params=params,headers={"x-test-session":"approved","x-netconsole-ac-mesh-request":"1"*32}).status_code==403
-        result=client.post(path+"/collect",params=params,headers={"x-test-session":"approved","x-netconsole-ac-mesh-request":dispatch})
+    headers={"x-netconsole-session":token}
+    with product.open_v2_persistent_catalog(old_enrollment,session_token=token,launch_id=launch,
+        live_static_enrollment=admission.live_static_enrollment,runtime_admission=admission,
+        runtime_finite_owners={"AC_MESH_LINK":owner}) as app:
+        client=TestClient(app)
+        assert client.post(path+"/collect",params=params,headers={**headers,"x-netconsole-ac-mesh-request":"1"*32}).status_code==403
+        result=client.post(path+"/collect",params=params,headers={**headers,"x-netconsole-ac-mesh-request":dispatch})
         assert result.status_code==200 and result.json()["status"]=="observed"
         assert str(result.json()["task_id"])!=str(old_slot.task_id)
-        assert client.get(path+"/observations",params=params,headers={"x-test-session":"approved"}).json()["items"][0]["peer_name"]=="MR-02"
+        assert client.get(path+"/observations",params=params,headers=headers).json()["items"][0]["peer_name"]=="MR-02"
+        task_id=str(result.json()["task_id"])
+        exact=client.get(f"/api/v2/integer/collection-tasks/{task_id}",params={"site_id":"8","requested_launch_id":launch},headers=headers)
+        assert exact.status_code==200 and exact.json()["state"]=="COMPLETED"
+        index=client.get("/api/v2/integer/collection-history",params={**params,"operation":"AC_MESH_LINK"},headers=headers)
+        assert index.status_code==200 and str(index.json()["items"][0]["task_id"])==task_id
+        replay=client.get(f"/api/v2/integer/collection-history/{task_id}/raw",params={"site_id":"8","requested_launch_id":launch},headers=headers)
+        assert replay.status_code==200 and replay.content==_RESPONSE.encode()
         assert len(host.calls)==1 and events==["1.raw","1.receipt","session-closed"]
         next_scope=owner.prepare(old_slot.target.ac_id,old_slot.target.address_id,"2"*32)
         assert next_scope==scope
@@ -798,8 +808,6 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
         assert owner.task_snapshot()["tasks"][0]["state"]=="CANCELLED"
         with pytest.raises(PermissionError):
             owner.prepare(old_slot.target.ac_id,old_slot.target.address_id,dispatch)
-    finally:
-        owner.request_shutdown()
-        assert owner.shutdown_drained
-        scheduler.shutdown()
-        view.closed.set()
+        stopped=client.post("/api/v2/integer/unattended/stop",params={"site_id":"8","launch_id":launch},headers=headers)
+        assert stopped.status_code==200 and stopped.json()["owners"]["ac_mesh_link"]["drain"]=="DRAINED"
+    assert owner.shutdown_drained

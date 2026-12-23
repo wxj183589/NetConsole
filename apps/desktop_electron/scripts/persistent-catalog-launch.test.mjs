@@ -853,3 +853,73 @@ test('AC Mesh-Link has a separate credential command, POST, Tasks, History and R
   assert.equal(new URL(calls[2].url).searchParams.get('address_id'), '6')
   assert.match(calls[3].url, /collection-history\/42\/raw/)
 })
+
+test('actual private child runtime finite prepare, credentials, numeric Tasks/Raw readback and cancel', {
+  skip: process.platform === 'win32' || /\s/u.test(process.execPath),
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'netconsole-v2-runtime-finite-'))
+  const executable = join(root, 'synthetic-runtime.mjs')
+  const digest='d'.repeat(64)
+  await writeFile(executable, `#!${process.execPath}
+import {createServer} from 'node:http'
+import {createInterface} from 'node:readline'
+const input=createInterface({input:process.stdin})
+const emit=value=>process.stdout.write(JSON.stringify(value)+'\\n')
+let initial,server,pending,count=0
+input.on('line',line=>{
+ const msg=JSON.parse(line)
+ if(!initial){
+   initial=msg
+   server=createServer((req,res)=>{
+    if(req.headers['x-netconsole-session']!==initial.session_token){res.writeHead(401).end();return}
+    const url=new URL(req.url,'http://localhost'),q=url.searchParams
+    res.setHeader('Cache-Control','no-store')
+    const data=value=>res.end(JSON.stringify(value))
+    if(url.pathname==='/api/v2/integer/ready')return data({model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',site_id:'8',launch_id:initial.launch_id})
+    if(!pending||q.get('site_id')!=='8'||q.get('requested_launch_id')!==initial.launch_id){res.writeHead(403).end();return}
+    const operation=pending.operation==='ac-mesh-link'?'AC_MESH_LINK':'MR_MESH_LINK'
+    const base={site_id:8,launch_id:initial.launch_id,task_id:40+count,session_id:60+count}
+    if(url.pathname==='/api/v2/integer/catalog/'+pending.operation+'/collect'){
+      const header=pending.operation==='ac-mesh-link'?'x-netconsole-ac-mesh-request':'x-netconsole-mr-mesh-request'
+      if(req.method!=='POST'||!pending.credential||req.headers[header]!==pending.id||q.get('device_id')!==pending.scope.device_id||q.get('address_id')!==pending.scope.address_id){res.writeHead(403).end();return}
+      return data({...base,device_id:Number(pending.scope.device_id),address_id:Number(pending.scope.address_id),status:'observed',count:1,raw_receipt_sha256:'${digest}'})
+    }
+    if(url.pathname==='/api/v2/integer/collection-tasks/'+base.task_id)return data({...base,operation,state:'COMPLETED',outcome:'OBSERVED',fact_count:1})
+    if(url.pathname==='/api/v2/integer/collection-history'&&q.get('operation')===operation)return data({evidence:'COMMITTED_RAW_AND_CURRENT_INDEX',items:[{...base,outcome:'OBSERVED',fact_count:1,raw_receipt_sha256:'${digest}'}]})
+    if(url.pathname==='/api/v2/integer/collection-history/'+base.task_id+'/raw'){res.setHeader('x-netconsole-raw-receipt-sha256','${digest}');return res.end('synthetic Raw')}
+    res.writeHead(404).end()
+   })
+   server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,runtime_collection_operations:['ac-mesh-link','mr-mesh-link']}))
+ }else if(msg.command==='prepare-runtime-collection'){
+   const valid=msg.site_id==='8'&&msg.launch_id===initial.launch_id&&['ac-mesh-link','mr-mesh-link'].includes(msg.operation)&&msg.device_id==='9'&&msg.address_id==='6'
+   if(!valid){emit({event:'runtime-collection-prepare',request_id:msg.request_id,status:'failed'});return}
+   count++;pending={id:msg.request_id,operation:msg.operation,scope:{site_id:'8',launch_id:initial.launch_id,device_id:msg.device_id,address_id:msg.address_id,source_id:'1',generation_id:'2',local_device_id:'10',role:'BACKUP',address:'192.0.2.1'}}
+   emit({event:'runtime-collection-prepare',request_id:msg.request_id,status:'prepared',scope:pending.scope})
+ }else if(msg.command==='provide-'+pending?.operation+'-credential'){
+   pending.credential=msg.request_id===pending.id&&JSON.stringify(msg.scope)===JSON.stringify(pending.scope)&&msg.username==='fixture'&&msg.password==='secret'&&msg.port===22
+   emit({event:pending.operation+'-credential',request_id:msg.request_id,status:pending.credential?'accepted':'failed'})
+ }else if(msg.command==='cancel-runtime-collection'){
+   emit({event:'runtime-collection-cancel',request_id:msg.request_id,status:msg.request_id===pending?.id?'cancelled':'failed'});pending=null
+ }else if(msg.command==='shutdown'){
+   input.close();server.close(()=>emit({event:'closed'}));server.closeAllConnections()
+ }
+})
+`,{mode:0o700})
+  let owned
+  try {
+    owned=await launchApprovedCatalog({operatorDirectory:join(root,'NetConsole-V2-Operator'),pythonExecutable:executable,backendSourceRoot:root},{surface:'product',timeoutMs:3000})
+    assert.deepEqual(owned.runtimeCollectionOperations,['ac-mesh-link','mr-mesh-link'])
+    assert.equal(await owned.prepareRuntimeCollection('switch-lldp','9','6'),'failed')
+    assert.equal(await owned.prepareRuntimeCollection('ac-mesh-link','999','6'),'failed')
+    const cancelled=await owned.prepareRuntimeCollection('ac-mesh-link','9','6')
+    assert.equal(await cancelled.cancel(),'cancelled')
+    for(const operation of ['mr-mesh-link','ac-mesh-link']){
+      const prepared=await owned.prepareRuntimeCollection(operation,'9','6')
+      assert.equal(prepared.scope.role,'BACKUP')
+      assert.equal(await prepared.provide({username:'fixture',password:'secret',port:22}),'accepted')
+      assert.equal(await prepared.collect(),'observed')
+      assert.equal(await prepared.collect(),'failed')
+    }
+    await owned.close(); owned=undefined
+  } finally {if(owned)await owned.close().catch(()=>undefined);await unlink(executable);await rmdir(root)}
+})

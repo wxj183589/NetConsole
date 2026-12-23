@@ -47,6 +47,7 @@ from netconsole.backend.v2_product_ac_resources_approval import _hold_native_gra
 from netconsole.backend.v2_product_switch_ports_approval import _hold_native_grant as _hold_switch_port_grant
 from netconsole.backend.v2_product_mr_mesh_approval import PendingMrMeshCredential, _hold_mr_grant
 from netconsole.backend.v2_product_ac_mesh_approval import PendingAcMeshCredential, _hold_ac_grant
+from netconsole.backend.v2_product_runtime_mesh import runtime_finite_private_command as _runtime_finite_command
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.backend.v2_product_native_launch import consume_product_native_launch, persist_product_native_launch_closed
 from netconsole.backend.v2_product_launch_rotation import rotate_stopped_product_native_launch
@@ -689,6 +690,7 @@ def serve_from_parent(
     ac_resource_prompt = None
     mr_mesh_prompt = None
     ac_mesh_prompt = None
+    runtime_finite_owners = {}
     approved_launch = None
     shutdown_confirmed = False
     catalog_successor = None
@@ -927,6 +929,21 @@ def serve_from_parent(
                         raise PermissionError("runtime Static identity conflicts with current owner")
                     runtime_admission = runtime
                     live_catalog = runtime.live_static_enrollment
+                    # Advertise a finite operation only when its exact native
+                    # History schema is already present in the owned site.
+                    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+                    from netconsole.repositories.v2_persistent_ac_mesh_link import _qualify as qualify_ac
+                    from netconsole.repositories.v2_persistent_mr_mesh_link import _qualify as qualify_mr
+                    for operation, qualify in (("AC_MESH_LINK", qualify_ac), ("MR_MESH_LINK", qualify_mr)):
+                        try:
+                            with runtime.hold_site() as (native_site, _, __), closing(native_site._open("history")) as db:
+                                qualify(db, native_site.site_id)
+                            runtime_finite_owners[operation] = ProductRuntimeMeshCoordinator(
+                                runtime, operation, budget=ResourceBudget(), sample=lambda: ResourceSample(disk_usage(receipt.root).free),
+                            )
+                        except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
+                            # No capability is announced for an unprovisioned operation.
+                            pass
                 except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
                     # Missing native guard or unconfirmed storage is a real
                     # prerequisite, never silently authorize a different site.
@@ -958,6 +975,8 @@ def serve_from_parent(
                 owner_kwargs["live_static_enrollment"] = live_catalog
             if runtime_admission is not None:
                 owner_kwargs["runtime_admission"] = runtime_admission
+                if runtime_finite_owners:
+                    owner_kwargs["runtime_finite_owners"] = runtime_finite_owners
             if host_approval is not None:
                 if host_approval.quick_ping_application_factory is not None:
                     owner_kwargs["quick_ping_application_factory"] = host_approval.quick_ping_application_factory
@@ -1185,6 +1204,11 @@ def serve_from_parent(
                                 command, destination=export_destination if can_export_trackside_ap else None,
                                 site_id=site_id, launch_id=request["launch_id"], capture=capture_ap, output=output,
                             )
+                            or _runtime_finite_command(
+                                command, coordinators=runtime_finite_owners, site_id=site_id,
+                                launch_id=request["launch_id"], running=lambda: server.started and not server.should_exit,
+                                output=output,
+                            )
                             or _fit_ap_credential_command(
                                 command, pending=prompt_credential,
                                 owner=host_approval.fit_ap_optical_owner if host_approval else None,
@@ -1291,7 +1315,11 @@ def serve_from_parent(
                 **({"switch_port_inventory_credential_scope": switch_port_prompt.scope} if switch_port_prompt is not None else {}),
                 **({"ac_fit_ap_resources_credential_scope": ac_resource_prompt.scope} if ac_resource_prompt is not None else {}),
                 **({"mr_mesh_link_credential_scope": mr_mesh_prompt.scope} if mr_mesh_prompt is not None else {}),
-                **({"ac_mesh_link_credential_scope": ac_mesh_prompt.scope} if ac_mesh_prompt is not None else {}))
+                **({"ac_mesh_link_credential_scope": ac_mesh_prompt.scope} if ac_mesh_prompt is not None else {}),
+                **({"runtime_collection_operations": [
+                    name for operation, name in (("AC_MESH_LINK", "ac-mesh-link"), ("MR_MESH_LINK", "mr-mesh-link"))
+                    if operation in runtime_finite_owners
+                ]} if runtime_finite_owners else {}))
             Thread(target=stop, name="v2-catalog-owned-control", daemon=True).start()
             failed = "shutdown-unconfirmed"
             try:
@@ -1362,6 +1390,8 @@ def serve_from_parent(
             mr_mesh_prompt.discard()
         if ac_mesh_prompt is not None:
             ac_mesh_prompt.discard()
+        for owner in runtime_finite_owners.values():
+            owner.request_shutdown()
 
 
 def main() -> int:
