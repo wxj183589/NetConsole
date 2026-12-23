@@ -1943,6 +1943,8 @@ def _plan_resource_address_additions(site,source_id,generation_id,resources):
 def _resource_bindings(site, source_id: int, generation_id: int, resources: list[dict[str, object]]) -> dict[int, int]:
     additions=_plan_resource_address_additions(site,source_id,generation_id,resources)
     result: dict[int, int] = {}
+    # Establish every source-to-host identity before resolving cross-resource
+    # FIT-AP controller links; package order is not a dependency contract.
     for item in resources:
         remote = item["local_id"]
         mapped = site.resolve_source_device(SourceDeviceKey(source_id, generation_id, remote))
@@ -1973,6 +1975,11 @@ def _resource_bindings(site, source_id: int, generation_id: int, resources: list
                 site.add_managed_device_addresses(mapped,current_name,kind=current_kind,org_id=current_org_id,
                     primary_address=item["primary_address"],backup_address=item["backup_address"],expected_roles=additions[remote])
         result[remote] = mapped
+    for item in resources:
+        if item["op"] == "retire":
+            continue
+        remote = item["local_id"]
+        mapped = result[remote]
         for port in item["ports"]:
             with closing(site._open("static")) as db:
                 exists = db.execute("SELECT 1 FROM ports WHERE device_id=? AND name=?", (mapped, port)).fetchone()

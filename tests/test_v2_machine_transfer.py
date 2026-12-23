@@ -71,9 +71,10 @@ def test_slave_return_creates_missing_fit_ap_maps_ids_persists_raw_facts_and_is_
     receiver.register_device("host-only", kind="switch")
     ac = 17
     ap = 29
+    # The package must not require the controller to precede its FIT-AP.
     resources = [
-        _resource(ac, "AC from slave", "ac", "192.0.2.51"),
         _resource(ap, "FIT-AP absent on host", "fit_ap", "192.0.2.52", controller=ac, ports=["radio-1"]),
+        _resource(ac, "AC from slave", "ac", "192.0.2.51"),
     ]
     payload = b"raw-fit-ap-resource-response\n"
     facts = [_fact(7001, ac, "AC_FIT_AP_RESOURCES", "192.0.2.51", [{"ap": "FIT-AP absent on host", "online": True}], "raw/7001.bin", payload, 10)]
