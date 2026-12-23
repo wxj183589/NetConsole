@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import socket
+from select import select
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -243,8 +244,8 @@ class IntegerSyslogIngress:
         self._shutdown_requested = Event()
         self._lock = Lock()
         self._lifecycle_lock = Lock()
-        # One in-flight frame per existing socket worker. There is no secondary
-        # queue; TCP backpressure and the existing UDP socket buffer still apply.
+        # Synchronous legacy/test receipt handoff; TCP backpressure and
+        # the existing UDP socket receive buffer still apply.
         self._handoff_lock = Lock()
         # Native-only group commit; existing socket workers remain the owners.
         # Bounded pending group plus a single active group, no background queue.
@@ -567,7 +568,41 @@ class IntegerSyslogIngress:
         sock = sock or self._socket
         if sock is None:
             return
-        run_udp_receive_loop(sock, self._stop, self._on_datagram, self._on_socket_error)
+        if callable(getattr(self._durable, "persist_batch", None)):
+            self._receive_native_udp(sock)
+        else:
+            run_udp_receive_loop(sock, self._stop, self._on_datagram, self._on_socket_error)
+
+    def _receive_native_udp(self, sock) -> None:
+        # Drain only datagrams already readable into a bounded group; no
+        # waiting for future traffic or introducing an unbounded receive queue.
+        while not self._stop.is_set():
+            try:
+                payload, source = sock.recvfrom(UDP_MAX_PAYLOAD)
+            except socket.timeout:
+                continue
+            except OSError as exc:
+                if not self._stop.is_set():
+                    self._on_socket_error(exc)
+                return
+            records = [(payload, *self._validate_source(source), IntegerSyslogTransport.UDP, time_ns())]
+            error = None
+            while len(records) < _GROUP_RECORDS and not self._stop.is_set():
+                try:
+                    if not select([sock], [], [], 0)[0]:
+                        break
+                    payload, source = sock.recvfrom(UDP_MAX_PAYLOAD)
+                    records.append((payload, *self._validate_source(source), IntegerSyslogTransport.UDP, time_ns()))
+                except socket.timeout:
+                    break
+                except OSError as exc:
+                    error = exc
+                    break
+            self._group_handoff_records(tuple(records))
+            if error is not None:
+                if not self._stop.is_set():
+                    self._on_socket_error(error)
+                return
 
     def _serve_tcp(self, server: TcpServer | None) -> None:
         if server is None:
@@ -627,27 +662,30 @@ class IntegerSyslogIngress:
             return self._ordered_handoff(payload, source_ip, source_port, transport_value, received_ns)
 
     def _group_handoff(self, payload, source_ip, source_port, transport, received_ns):
+        return self._group_handoff_records(((payload, source_ip, source_port, transport, received_ns),))[0]
+
+    def _group_handoff_records(self, records):
         condition = self._batch_condition
         with condition:
             # Existing bounded TCP/UDP workers wait here instead of accepting
             # more socket bytes. No additional message is admitted while full.
-            condition.wait_for(lambda: len(self._batch_pending) < _GROUP_RECORDS or self._batch_failed)
+            condition.wait_for(lambda: len(self._batch_pending) + len(records) <= _GROUP_RECORDS or self._batch_failed)
             with self._lock:
                 admission = self._admission
                 if self._batch_failed or self._stop.is_set() or admission is None or self._state not in {
                     IntegerSyslogIngressState.RUNNING, IntegerSyslogIngressState.PARTIAL,
                 }:
-                    self._rejected_before_admission = min(self._rejected_before_admission + 1, 2**63 - 1)
-                    return None
-                sequence = _positive_integer(self._sequence + 1, "sequence")
-                self._sequence = sequence
-            item = _BatchFrame(IntegerSyslogEnvelope(
+                    self._rejected_before_admission = min(self._rejected_before_admission + len(records), 2**63 - 1)
+                    return (None,) * len(records)
+                first = _positive_integer(self._sequence + 1, "sequence")
+                self._sequence = _positive_integer(self._sequence + len(records), "sequence")
+            items = tuple(_BatchFrame(IntegerSyslogEnvelope(
                 admission.site_id, admission.run_id, admission.session_id, admission.raw_stream_id,
-                sequence, payload, source_ip, source_port, transport, received_ns,
-            ))
-            self._batch_pending.append(item)
+                first + index, payload, source_ip, source_port, transport, received_ns,
+            )) for index, (payload, source_ip, source_port, transport, received_ns) in enumerate(records))
+            self._batch_pending.extend(items)
             condition.notify_all()
-            while not item.complete:
+            while not items[0].complete:
                 if not self._batch_active:
                     self._batch_active = True
                     # One existing receiver becomes the leader for this group;
@@ -660,7 +698,7 @@ class IntegerSyslogIngress:
                     break
                 condition.wait()
             else:
-                return item.receipt
+                return tuple(item.receipt for item in items)
 
         failed = False
         try:
@@ -701,7 +739,7 @@ class IntegerSyslogIngress:
                     self._batch_pending.clear()
                 self._batch_active = False
                 condition.notify_all()
-        return item.receipt
+        return tuple(item.receipt for item in items)
 
     def _ordered_handoff(
         self, payload: bytes, source_ip: str, source_port: int,

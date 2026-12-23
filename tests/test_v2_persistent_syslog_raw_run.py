@@ -676,3 +676,54 @@ def test_native_group_failed_receipt_preserves_both_transports_without_confirmat
         assert not (run / "run.closed").exists()
     finally:
         runtime.stop()
+
+
+def test_native_udp_burst_groups_ready_datagrams_with_exact_bytes_and_bounded_stop(monkeypatch, tmp_path):
+    import socket
+    from time import monotonic, sleep
+    from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
+    from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
+
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    approval, api, run, leased = _fixture(monkeypatch, tmp_path, with_history=True)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    config = SyslogListenerConfig("127.0.0.1", port, False, True)
+    revision = desktop.syslog_listener_revision(12, config)
+    approval = replace(approval, settings_revision=revision)
+    site = run.parents[2]
+    retained = []
+    handoff = desktop.NativeSyslogDesktopHandoff(
+        approval, _native_id(api, site / "static.sqlite3", native=False),
+        _native_id(api, site / "history.sqlite3", native=False), retained.append,
+        project_after_close=True,
+    )
+    runtime = desktop.IntegerSyslogDesktopRuntime(
+        desktop.TrustedIntegerSyslogDesktopApproval(12, 21, config, revision, handoff),
+    )
+    address = runtime.start()
+    payloads = [b""] + [b"UDP burst " + str(i).encode() + b"\x00\xff" for i in range(1, 40)]
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            for payload in payloads:
+                udp.sendto(payload, address)
+        deadline = monotonic() + 5
+        while runtime.storage_snapshot.get("sealed_records") != len(payloads) and monotonic() < deadline:
+            sleep(.01)
+        assert runtime.storage_snapshot["sealed_records"] == len(payloads)
+        assert runtime.stop() and not leased
+        counts = [batch.seal.count for batch in retained]
+        assert sum(counts) == len(payloads) and max(counts) <= 12 and len(counts) < len(payloads)
+        assert runtime.storage_snapshot["sealed_segments"] == len(counts)
+        assert runtime.storage_snapshot["message_payload_bytes"] == sum(map(len,payloads))
+        recovered = []
+        for batch in retained:
+            raw_data = (run/f"{batch.slot.segment_id}.raw").read_bytes()
+            receipt = (run/f"{batch.slot.segment_id}.receipt").read_bytes()
+            recovered.extend(item.payload for item, _ in segment._decode(batch.slot,batch.seal,raw_data,receipt))
+        assert recovered == payloads
+        assert [item["sequence"] for item in runtime.readback()] == list(range(1,41))
+        assert {item["transport"] for item in runtime.readback()} == {"UDP"}
+    finally:
+        runtime.stop()
