@@ -19,6 +19,8 @@ export interface FitApResourceCurrent {
   observed_at_ns: string | null
   evidence: string | null
   items: Record<string, unknown>[]
+  total_count: number
+  next_cursor: string | null
 }
 
 function exactId(value: unknown): string {
@@ -27,34 +29,56 @@ function exactId(value: unknown): string {
   throw new Error('AC FIT-AP 资源整数身份无效')
 }
 
-function scopeParams(scope: FitApResourceScope): URLSearchParams {
+function scopeParams(scope: FitApResourceScope, cursor?: string): URLSearchParams {
   if (!/^[a-f0-9]{32}$/.test(scope.launchId)) throw new Error('AC FIT-AP 资源启动范围无效')
-  return new URLSearchParams({
+  const params = new URLSearchParams({
     site_id: exactId(scope.siteId), requested_launch_id: scope.launchId,
     ac_id: exactId(scope.acId), address_id: exactId(scope.addressId), limit: '1000',
   })
+  if (cursor !== undefined) {
+    parseCursor(cursor)
+    params.set('cursor', cursor)
+  }
+  return params
 }
 
-export function fitApResourceCurrentPath(scope: FitApResourceScope): string {
-  return `/api/v2/integer/catalog/ac-fit-ap-resources?${scopeParams(scope)}`
+function parseCursor(cursor: string): { proof: string; offset: number } {
+  const parsed = /^([a-f0-9]{64}):([1-9][0-9]{0,8})$/.exec(cursor)
+  if (!parsed) throw new Error('AC FIT-AP 资源分页游标无效')
+  return { proof: parsed[1], offset: Number(parsed[2]) }
 }
 
-export function assertFitApResourceCurrent(scope: FitApResourceScope, value: FitApResourceCurrent): void {
+export function fitApResourceCurrentPath(scope: FitApResourceScope, cursor?: string): string {
+  return `/api/v2/integer/catalog/ac-fit-ap-resources?${scopeParams(scope, cursor)}`
+}
+
+export function assertFitApResourceCurrent(scope: FitApResourceScope, value: FitApResourceCurrent, cursor?: string): void {
+  const prior = cursor === undefined ? undefined : parseCursor(cursor)
+  const offset = prior?.offset ?? 0
   if (
-    String(value?.site_id) !== exactId(scope.siteId) || value.launch_id !== scope.launchId
-    || String(value.ac_id) !== exactId(scope.acId) || String(value.address_id) !== exactId(scope.addressId)
+    exactId(value?.site_id) !== exactId(scope.siteId) || value.launch_id !== scope.launchId
+    || exactId(value.ac_id) !== exactId(scope.acId) || exactId(value.address_id) !== exactId(scope.addressId)
     || !['absent', 'observed'].includes(value.status) || !Array.isArray(value.items) || value.items.length > 1000
+    || !Number.isSafeInteger(value.total_count) || value.total_count < offset + value.items.length
+    || (value.next_cursor === null ? offset + value.items.length !== value.total_count
+      : typeof value.next_cursor !== 'string' || !value.items.length || offset + value.items.length >= value.total_count)
     || (value.status === 'absent'
-      ? value.source_id !== null || value.generation_id !== null || value.observed_at_ns !== null || value.evidence !== null || value.items.length !== 0
+      ? value.source_id !== null || value.generation_id !== null || value.observed_at_ns !== null || value.evidence !== null || value.items.length !== 0 || value.total_count !== 0 || value.next_cursor !== null || prior !== undefined
       : !exactId(value.source_id) || !exactId(value.generation_id)
-        || typeof value.observed_at_ns !== 'string' || !/^[1-9][0-9]{0,18}$/.test(value.observed_at_ns)
+        || typeof value.observed_at_ns !== 'string' || !/^[1-9][0-9]{0,18}$/.test(value.observed_at_ns) || BigInt(value.observed_at_ns) > 9223372036854775807n
         || typeof value.evidence !== 'string' || !/^[a-f0-9]{64}$/.test(value.evidence)
         || value.items.some(item => !item || typeof item !== 'object' || Array.isArray(item)))
   ) throw new Error('AC FIT-AP 资源当前事实范围无效')
+  if (value.next_cursor !== null) {
+    const next = parseCursor(value.next_cursor)
+    if (next.offset !== offset + value.items.length || (prior && next.proof !== prior.proof)) {
+      throw new Error('AC FIT-AP 资源分页事实范围无效')
+    }
+  }
 }
 
-export async function getFitApResourceCurrent(scope: FitApResourceScope, signal?: AbortSignal): Promise<FitApResourceCurrent> {
-  const value = await apiRequest<FitApResourceCurrent>(fitApResourceCurrentPath(scope), { signal })
-  assertFitApResourceCurrent(scope, value)
+export async function getFitApResourceCurrent(scope: FitApResourceScope, signal?: AbortSignal, cursor?: string): Promise<FitApResourceCurrent> {
+  const value = await apiRequest<FitApResourceCurrent>(fitApResourceCurrentPath(scope, cursor), { signal, coalesce: false })
+  assertFitApResourceCurrent(scope, value, cursor)
   return value
 }

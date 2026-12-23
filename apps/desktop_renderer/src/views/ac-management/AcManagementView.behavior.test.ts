@@ -439,7 +439,7 @@ describe('AC Management optical detail behavior', () => {
     mocks.requestNativeCollection.mockReset()
     mocks.getNativeAcResourceCurrent.mockReset().mockResolvedValue({
       site_id: '9007199254740993', launch_id: 'a'.repeat(32), ac_id: '9007199254740994', address_id: '1',
-      status: 'absent', source_id: null, generation_id: null, observed_at_ns: null, evidence: null, items: [],
+      status: 'absent', source_id: null, generation_id: null, observed_at_ns: null, evidence: null, items: [], total_count: 0, next_cursor: null,
     })
     setSiteContextMode('legacy')
     clearSiteContext()
@@ -612,7 +612,7 @@ describe('AC Management optical detail behavior', () => {
 
 it('uses the mature AC route against exact native Catalog pages, with association details and no legacy polling', async () => {
   const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
-  const ac = { device_id: '9007199254740994', name: 'TEST AC', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.1', backup_address: null }
+  const ac = { device_id: '9007199254740994', name: 'TEST AC', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.1', backup_address: '192.0.2.9' }
   const ap = { device_id: '9007199254740995', name: 'TEST AP', kind: 'fit_ap', org_id: 3, retired: false, primary_address: '192.0.2.2', backup_address: '192.0.2.3' }
   const nextAp = { ...ap, device_id: '9007199254740996', name: '=TEST AP next', org_id: null, retired: true, primary_address: null, backup_address: '192.0.2.5' }
   const empty = { items: [], next_cursor: null, has_more: false }
@@ -620,9 +620,14 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
   mocks.nativeBinding = scope
   mocks.nativeCollectionScopes = [
     { operation: 'fit-ap', deviceId: ap.device_id, addressId: '2' },
-    { operation: 'ac-fit-ap-resources', deviceId: ac.device_id, addressId: '1' },
+    { operation: 'ac-fit-ap-resources', deviceId: ac.device_id, addressId: '99' },
   ]
   mocks.requestNativeCollection.mockReset().mockResolvedValue({ status: 'observed' })
+  mocks.getNativeAcResourceCurrent.mockReset().mockResolvedValue({
+    ...wired, ac_id: ac.device_id, address_id: '99', status: 'absent',
+    source_id: null, generation_id: null, observed_at_ns: null, evidence: null, items: [],
+    total_count: 0, next_cursor: null,
+  })
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId, display_name: 'TEST 局点' })
   mocks.listInventory.mockReset().mockResolvedValue({ ...wired, items: [ac], next_cursor: null, has_more: false })
@@ -635,7 +640,10 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
   }))
   mocks.getInventoryDetail.mockReset().mockImplementation(async (_site: string, id: string, options: { afterFitApId?: string; fitApOrganization?: string; fitApSearch?: string }) => id === ac.device_id
     ? { ...wired, device: ac, controller_id: null, controller_name: null,
-        addresses: { ...empty, items: [{ address_id: 1, role: 'PRIMARY', address: '192.0.2.1' }] }, ports: empty,
+        addresses: { ...empty, items: [
+          { address_id: 1, role: 'PRIMARY', address: '192.0.2.1' },
+          { address_id: 99, role: 'BACKUP', address: '192.0.2.9' },
+        ] }, ports: empty,
         fit_ap_summary: options.fitApOrganization === '4' ? { total: 0, retired: 0, unassigned: 0, segment_unrecorded: 0 } : { total: 2, retired: 1, unassigned: 0, segment_unrecorded: 1 },
         fit_aps: options.fitApOrganization === '4' ? empty : options.afterFitApId ? { items: [nextAp], next_cursor: null, has_more: false } : { items: [ap], next_cursor: ap.device_id, has_more: true } }
     : { ...wired, device: ap, controller_id: ac.device_id, controller_name: ac.name, ports: empty, fit_aps: empty,
@@ -668,29 +676,60 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     const refreshedResourceCurrent = {
       ...wired,
       ac_id: ac.device_id,
-      address_id: '1',
+      address_id: '99',
       status: 'observed',
       source_id: '1',
       generation_id: '1',
       observed_at_ns: '101',
       evidence: 'a'.repeat(64),
-      items: [{ ap_name: 'TEST AP', ap_mac: '00:11:22:33:44:55', online: true }],
+      items: [{ ap_name: 'TEST AP', ap_mac: '00:11:22:33:44:55', online: true }], total_count: 1, next_cursor: null,
     }
     const resourceReadsBeforeCollect = mocks.getNativeAcResourceCurrent.mock.calls.length
     mocks.getNativeAcResourceCurrent.mockResolvedValueOnce(refreshedResourceCurrent)
     await findButton('采集 AC/FIT-AP 资源').trigger('click')
     await flushPromises()
     expect(mocks.requestNativeCollection).toHaveBeenCalledWith({
-      operation: 'ac-fit-ap-resources', deviceId: ac.device_id, addressId: '1',
+      operation: 'ac-fit-ap-resources', deviceId: ac.device_id, addressId: '99',
     })
     expect(mocks.getNativeAcResourceCurrent).toHaveBeenCalledTimes(resourceReadsBeforeCollect + 1)
     expect(mocks.getNativeAcResourceCurrent).toHaveBeenLastCalledWith(
-      expect.objectContaining({ ...scope, acId: ac.device_id, addressId: 1 }),
+      expect.objectContaining({ ...scope, acId: ac.device_id, addressId: 99 }),
       expect.any(AbortSignal),
     )
     expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).toContain('最近完整 AC/FIT-AP 资源快照：1 条')
     expect(wrapper.get('[data-testid="native-ac-resource-snapshot"]').text()).toContain('TEST AP')
     expect(wrapper.get('[data-testid="native-ac-resource-snapshot"]').text()).toContain('00:11:22:33:44:55')
+    expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).toContain('备用 192.0.2.9')
+    const acAddressSelect = wrapper.find('select[data-native-select="选择 AC 资源管理地址"]')
+    expect((acAddressSelect.element as HTMLSelectElement).value).toBe('99')
+    mocks.getNativeAcResourceCurrent.mockRejectedValueOnce(new Error('primary scope not approved'))
+    await acAddressSelect.setValue('1')
+    await flushPromises()
+    expect(mocks.getNativeAcResourceCurrent).toHaveBeenLastCalledWith(
+      expect.objectContaining({ ...scope, acId: ac.device_id, addressId: 1 }), expect.any(AbortSignal),
+    )
+    expect(wrapper.findAll('button').some(button => button.text() === '采集 AC/FIT-AP 资源')).toBe(false)
+    expect(wrapper.find('[data-testid="native-ac-resource-snapshot"]').exists()).toBe(false)
+    const continuation = 'c'.repeat(64) + ':1'
+    mocks.getNativeAcResourceCurrent.mockResolvedValueOnce({
+      ...refreshedResourceCurrent, total_count: 2, next_cursor: continuation,
+    })
+    await acAddressSelect.setValue('99')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).toContain('本页 1 / 2 条')
+    expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).not.toContain('最近完整')
+    mocks.getNativeAcResourceCurrent.mockResolvedValueOnce({
+      ...refreshedResourceCurrent, total_count: 2, next_cursor: null,
+      items: [{ ap_name: 'Page two' }],
+    })
+    await findButton('下一页资源').trigger('click')
+    await flushPromises()
+    expect(mocks.getNativeAcResourceCurrent).toHaveBeenLastCalledWith(
+      expect.objectContaining({ ...scope, acId: ac.device_id, addressId: 99 }), expect.any(AbortSignal), continuation,
+    )
+    expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).toContain('第 2 页')
+    expect(wrapper.get('[data-testid="native-ac-resource-snapshot"]').text()).toContain('Page two')
+
     await findButton('详情').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('所属 AC：TEST AC')

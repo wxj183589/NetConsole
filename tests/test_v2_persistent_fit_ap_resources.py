@@ -388,6 +388,47 @@ def test_live_ac_current_requires_exact_idle_owner_and_pins_current_source_gener
     with TestClient(no_owner) as client:
         assert client.get(uri, params=params, headers=headers).status_code == 503
 
+
+def test_ac_resource_pagination_reports_total_and_never_mixes_replaced_snapshot(enrolled_fit_ap):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
+
+    site, approval, *_ = enrolled_fit_ap
+    ac_id = approval.request.ac_id
+    address = site.register_management_address(ac_id, "PRIMARY", "192.0.2.13")
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    items = [{"ap_name": f"AP-{i}"} for i in range(1001)]
+    first = dict(task_id=91, session_id=92, ac_id=ac_id, address_id=address,
+                 source_id=approval.request.target.source_id, generation_id=approval.request.target.generation_id,
+                 observed_at_ns=101, evidence="a"*64, resources=items)
+    publish_fit_ap_resource_snapshot(view, **first)
+    app = FastAPI()
+    token, launch = "e"*32, "f"*32
+    app.add_middleware(DesktopSessionMiddleware, token=token)
+    install_persistent_fit_ap_resources_route(app, view, launch)
+    params = {"site_id": str(site.site_id), "requested_launch_id": launch, "ac_id": str(ac_id), "address_id": str(address), "limit": "1000"}
+    headers = {DESKTOP_SESSION_HEADER: token}
+    uri = "/api/v2/integer/catalog/ac-fit-ap-resources"
+    with TestClient(app) as client:
+        first_page = client.get(uri, params=params, headers=headers).json()
+        assert first_page["total_count"] == 1001 and len(first_page["items"]) == 1000
+        assert first_page["next_cursor"].endswith(":1000")
+        continuation = params | {"cursor": first_page["next_cursor"]}
+        last_page = client.get(uri, params=continuation, headers=headers).json()
+        assert last_page["total_count"] == 1001 and last_page["items"] == items[-1:] and last_page["next_cursor"] is None
+        assert first_page["items"] + last_page["items"] == items
+        assert client.get(uri, params=params | {"cursor": "invalid"}, headers=headers).status_code == 400
+        assert client.get(uri, params=params | {"other_scope": "1"}, headers=headers).status_code == 400
+        publish_fit_ap_resource_snapshot(view, **(first | {
+            "task_id": 93, "session_id": 94, "observed_at_ns": 102, "evidence": "b"*64, "resources": [{"ap_name": "new"}],
+        }))
+        assert client.get(uri, params=continuation, headers=headers).status_code == 409
+        latest = client.get(uri, params=params, headers=headers).json()
+        assert latest["total_count"] == 1 and latest["next_cursor"] is None and latest["items"] == [{"ap_name": "new"}]
+
+
 def test_ac_resource_wrong_private_dispatch_never_consumes_credential_admits_or_calls_host(enrolled_fit_ap, monkeypatch, finite_catalog_scheduler):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient

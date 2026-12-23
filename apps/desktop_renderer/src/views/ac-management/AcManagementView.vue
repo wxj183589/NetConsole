@@ -191,7 +191,10 @@ const nativeHistoryLaunchId = computed(() => nativeScope.value?.launchId || '')
 const nativeControllers = ref<InventoryPage>()
 const nativeController = ref<InventoryDevice>()
 const nativeControllerDetail = ref<InventoryDetail>()
-const nativeAcResourceAddress = computed(() => nativeControllerDetail.value?.addresses.items.find(address => address.role === 'PRIMARY') || nativeControllerDetail.value?.addresses.items[0])
+const nativeAcResourceAddressId = ref('')
+const nativeAcResourceAddress = computed(() => nativeControllerDetail.value?.addresses.items.find(address => String(address.address_id) === nativeAcResourceAddressId.value))
+const nativeAcResourceCursors = ref<(string | undefined)[]>([undefined])
+const nativeAcResourceHistoryRevision = ref(0)
 const nativeAcResourceCurrent = ref<FitApResourceCurrent>()
 const nativeAcResourceRows = computed(() => (nativeAcResourceCurrent.value?.status === 'observed'
   ? nativeAcResourceCurrent.value.items
@@ -622,6 +625,8 @@ function resetNativeAp(): void {
   nativeAcResourceRequest?.abort()
   nativeAcResourceRequest = undefined
   nativeAcResourceCurrent.value = undefined
+  nativeAcResourceAddressId.value = ''
+  nativeAcResourceCursors.value = [undefined]
   nativeAcResourceBusy.value = false
   nativeAcResourceError.value = ''
   nativeAcResourceCollectionBusy.value = false
@@ -637,52 +642,71 @@ function resetNativeAp(): void {
   nativeApError.value = ''
   resetNativeApDetail()
 }
-async function readNativeAcResource(detail: InventoryDetail): Promise<void> {
+async function readNativeAcResource(detail: InventoryDetail, cursors: (string | undefined)[] = [undefined]): Promise<void> {
   const scope = nativeScope.value
   const controller = nativeController.value
-  const address = detail.addresses.items.find(item => item.role === 'PRIMARY') || detail.addresses.items[0]
+  const address = detail.addresses.items.find(item => String(item.address_id) === nativeAcResourceAddressId.value)
   if (!scope || !controller || !address || nativeId(detail.device.device_id) !== nativeId(controller.device_id)) return
   nativeAcResourceRequest?.abort()
   const request = nativeAcResourceRequest = new AbortController()
   const key = nativeKey.value
   nativeAcResourceBusy.value = true
+  nativeAcResourceCurrent.value = undefined
   nativeAcResourceError.value = ''
   try {
-    const result = await getFitApResourceCurrent({
-      ...scope, acId: detail.device.device_id, addressId: address.address_id,
-    }, request.signal)
-    if (request !== nativeAcResourceRequest || request.signal.aborted || key !== nativeKey.value) return
+    const target = { ...scope, acId: detail.device.device_id, addressId: address.address_id }
+    const cursor = cursors[cursors.length - 1]
+    const result = cursor === undefined
+      ? await getFitApResourceCurrent(target, request.signal)
+      : await getFitApResourceCurrent(target, request.signal, cursor)
+    if (request !== nativeAcResourceRequest || request.signal.aborted || key !== nativeKey.value
+      || nativeAcResourceAddressId.value !== String(address.address_id)) return
     nativeAcResourceCurrent.value = result
+    nativeAcResourceCursors.value = cursors
   } catch {
     if (request === nativeAcResourceRequest && !request.signal.aborted && key === nativeKey.value) {
-      nativeAcResourceError.value = 'AC/FIT-AP 资源快照暂不可读取；未知不代表没有资源。'
+      nativeAcResourceError.value = 'AC/FIT-AP 资源快照暂不可读取或观测已变化；未知不代表没有资源。请重新读取首页。'
+      nativeAcResourceCursors.value = [undefined]
     }
   } finally {
     if (request === nativeAcResourceRequest) { nativeAcResourceRequest = undefined; nativeAcResourceBusy.value = false }
   }
 }
+function selectNativeAcResourceAddress(addressId: string): void {
+  const detail = nativeControllerDetail.value
+  if (!detail || nativeAcResourceCollectionBusy.value || !detail.addresses.items.some(item => String(item.address_id) === addressId)) return
+  nativeAcResourceAddressId.value = addressId
+  nativeAcResourceCursors.value = [undefined]
+  nativeAcResourceCollectionError.value = ''
+  void readNativeAcResource(detail)
+}
 async function collectNativeAcFitApResources(addressId: IntegerWireId): Promise<void> {
   const scope = nativeScope.value
   const detail = nativeControllerDetail.value
-  if (!scope || !detail || detail.device.retired || !nativeController.value || nativeController.value.retired) return
+  if (!scope || !detail || detail.device.retired || !nativeController.value || nativeController.value.retired || nativeAcResourceCollectionBusy.value) return
   const deviceId = nativeId(detail.device.device_id)
   const targetAddressId = nativeId(addressId)
-  if (!canRequestV2NativeCollection('ac-fit-ap-resources', deviceId, targetAddressId)) {
+  if (nativeAcResourceAddressId.value !== targetAddressId || !canRequestV2NativeCollection('ac-fit-ap-resources', deviceId, targetAddressId)) {
     nativeAcResourceCollectionError.value = '当前 AC/地址不在已批准的一次资源采集范围内。'
     return
   }
+  const key = nativeKey.value
+  const stillCurrent = () => key === nativeKey.value && nativeController.value !== undefined
+    && nativeId(nativeController.value.device_id) === deviceId && nativeAcResourceAddressId.value === targetAddressId
   nativeAcResourceCollectionBusy.value = true
   nativeAcResourceCollectionError.value = ''
   try {
     const result = await requestV2NativeCollection({ operation: 'ac-fit-ap-resources', deviceId, addressId: targetAddressId })
+    if (!stillCurrent()) return
     if (result.status === 'observed') ElMessage.success('AC/FIT-AP 资源已采集并发布到 V2 当前事实；原始数据已保存。')
     else if (result.status === 'raw_only') ElMessage.warning('AC/FIT-AP 资源原始数据已保存，但当前事实尚未发布。')
     else throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : 'AC/FIT-AP 资源采集失败，未发布当前事实。')
+    nativeAcResourceHistoryRevision.value += 1
     await readNativeAcResource(detail)
   } catch (cause) {
-    nativeAcResourceCollectionError.value = cause instanceof Error ? cause.message : 'AC/FIT-AP 资源采集失败。'
+    if (stillCurrent()) nativeAcResourceCollectionError.value = cause instanceof Error ? cause.message : 'AC/FIT-AP 资源采集失败。'
   } finally {
-    nativeAcResourceCollectionBusy.value = false
+    if (stillCurrent()) nativeAcResourceCollectionBusy.value = false
   }
 }
 function invalidateNativeAc(): void {
@@ -720,6 +744,12 @@ async function loadNativeAp(row: InventoryDevice, cursors: (IntegerWireId | unde
   const scope = nativeScope.value
   if (!scope || !nativeControllers.value?.items.some(ac => ac.device_id === row.device_id)) return
   nativeApRequest?.abort()
+  nativeAcResourceRequest?.abort()
+  nativeAcResourceRequest = undefined
+  nativeAcResourceCurrent.value = undefined
+  nativeAcResourceBusy.value = false
+  nativeAcResourceError.value = ''
+  nativeAcResourceCursors.value = [undefined]
   resetNativeApDetail()
   nativeController.value = row
   nativeControllerDetail.value = undefined
@@ -742,6 +772,13 @@ async function loadNativeAp(row: InventoryDevice, cursors: (IntegerWireId | unde
     )) throw new Error('关联资源组织范围无效')
     nativeControllerDetail.value = result
     nativeApCursors.value = cursors
+    if (!result.addresses.items.some(item => String(item.address_id) === nativeAcResourceAddressId.value)) {
+      const approved = result.addresses.items.find(item =>
+        canRequestV2NativeCollection('ac-fit-ap-resources', nativeId(result.device.device_id), nativeId(item.address_id)))
+      const selected = approved || result.addresses.items.find(item => item.role === 'PRIMARY') || result.addresses.items[0]
+      nativeAcResourceAddressId.value = selected ? String(selected.address_id) : ''
+    }
+    nativeAcResourceCursors.value = [undefined]
     void readNativeAcResource(result)
   } catch {
     if (request === nativeApRequest && !request.signal.aborted && key === nativeKey.value) nativeApError.value = '该控制器关联资源暂不可读取；未知不代表无 AP。'
@@ -1407,6 +1444,13 @@ function formatBytes(value: number): string {
         <NcFloatingWindow v-if="nativeControllerDetail" v-model="nativeAcVisible" title="AC 详情" initial-position="right" window-id="ac-detail" route-key="/ac-management">
           <div class="ac-info-details"><p>{{ nativeControllerDetail.device.name }}</p>
             <p v-for="address in nativeControllerDetail.addresses.items" :key="String(address.address_id)">{{ address.role === 'PRIMARY' ? '主管理' : '备用' }} · {{ address.address }}</p>
+            <el-select :model-value="nativeAcResourceAddressId" placeholder="选择 AC 资源管理地址" :disabled="nativeAcResourceCollectionBusy"
+              @update:model-value="selectNativeAcResourceAddress">
+              <el-option v-for="address in nativeControllerDetail.addresses.items" :key="String(address.address_id)"
+                :value="String(address.address_id)" :label="`${address.role === 'PRIMARY' ? '主管理' : '备用'} · ${address.address}`" />
+            </el-select>
+            <el-button v-if="nativeAcResourceAddress" :disabled="nativeAcResourceBusy || nativeAcResourceCollectionBusy"
+              @click="readNativeAcResource(nativeControllerDetail)">重新读取 AC 资源首页</el-button>
             <el-button
               v-if="nativeAcResourceAddress && canRequestV2NativeCollection('ac-fit-ap-resources', nativeId(nativeControllerDetail.device.device_id), nativeId(nativeAcResourceAddress.address_id))"
               link type="primary" :loading="nativeAcResourceCollectionBusy" :disabled="nativeAcResourceCollectionBusy"
@@ -1416,6 +1460,7 @@ function formatBytes(value: number): string {
             <el-alert v-if="nativeAcResourceCollectionError" :title="nativeAcResourceCollectionError" type="warning" :closable="false" />
             <V2CollectionHistoryPanel
               v-if="nativeHistorySiteId && nativeAcResourceAddress"
+              :key="`ac-resource-${nativeAcResourceAddressId}-${nativeAcResourceHistoryRevision}`"
               :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="AC_FIT_AP_RESOURCES"
               :device-id="nativeControllerDetail.device.device_id" :address-id="nativeAcResourceAddress.address_id" />
             <V2CollectionHistoryPanel
@@ -1426,12 +1471,20 @@ function formatBytes(value: number): string {
         </NcFloatingWindow>
       </div>
       <el-alert v-if="nativeAcResourceError" :title="nativeAcResourceError" type="warning" :closable="false" />
-      <div v-if="nativeAcResourceCurrent" class="ac-info-details" data-testid="native-ac-resource-current">
+      <div v-if="nativeAcResourceCurrent || nativeAcResourceBusy" class="ac-info-details" data-testid="native-ac-resource-current">
         <span v-if="nativeAcResourceBusy">正在读取 AC 资源快照…</span>
-        <span v-else-if="nativeAcResourceCurrent.status === 'observed'">
-          最近完整 AC/FIT-AP 资源快照：{{ nativeAcResourceCurrent.items.length }} 条 ·
+        <template v-else-if="nativeAcResourceCurrent?.status === 'observed'">
+          <span v-if="nativeAcResourceCurrent.items.length === nativeAcResourceCurrent.total_count">
+            最近完整 AC/FIT-AP 资源快照：{{ nativeAcResourceCurrent.total_count }} 条 ·
+          </span>
+          <span v-else>当前 AC/FIT-AP 资源快照：本页 {{ nativeAcResourceCurrent.items.length }} / {{ nativeAcResourceCurrent.total_count }} 条 · 第 {{ nativeAcResourceCursors.length }} 页 · </span>
           {{ nativeObservationTime(nativeAcResourceCurrent.observed_at_ns || '') }}
-        </span>
+          <span v-if="nativeAcResourceAddress"> · {{ nativeAcResourceAddress.role === 'PRIMARY' ? '主管理' : '备用' }} {{ nativeAcResourceAddress.address }}</span>
+          <el-button v-if="nativeAcResourceCursors.length > 1" :disabled="nativeAcResourceCollectionBusy"
+            @click="nativeControllerDetail && readNativeAcResource(nativeControllerDetail, nativeAcResourceCursors.slice(0,-1))">上一页资源</el-button>
+          <el-button v-if="nativeAcResourceCurrent.next_cursor !== null" :disabled="nativeAcResourceCollectionBusy"
+            @click="nativeControllerDetail && nativeAcResourceCurrent.next_cursor !== null && readNativeAcResource(nativeControllerDetail, [...nativeAcResourceCursors, nativeAcResourceCurrent.next_cursor])">下一页资源</el-button>
+        </template>
         <span v-else>尚无完整 AC/FIT-AP 资源快照。</span>
       </div>
       <div v-if="nativeAcResourceRows.length" class="content-card" data-testid="native-ac-resource-snapshot">

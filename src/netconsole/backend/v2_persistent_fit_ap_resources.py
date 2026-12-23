@@ -1,5 +1,6 @@
 """Read the V2 AC FIT-AP resource snapshot through the authenticated Catalog."""
 
+from hashlib import sha256
 import re
 import sqlite3
 
@@ -34,12 +35,19 @@ def install_persistent_fit_ap_resources_route(
     def ac_fit_ap_resources(
         request: Request, response: Response, site_id: str, requested_launch_id: str,
         ac_id: str, address_id: str, limit: int = Query(100, ge=1, le=1000),
+        cursor: str | None = Query(None, max_length=74),
     ) -> dict:
         response.headers.update(_NO_STORE)
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
             raise HTTPException(401, "desktop session required", headers=_NO_STORE)
         if (site_id, requested_launch_id) != (str(site.site_id), launch_id):
             raise HTTPException(409, "persistent V2 AC resource scope changed", headers=_NO_STORE)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        if len(set(keys)) != len(keys) or set(keys) - {"site_id", "requested_launch_id", "ac_id", "address_id", "limit", "cursor"}:
+            raise HTTPException(400, "invalid AC resource page scope", headers=_NO_STORE)
+        requested = None if cursor is None else re.fullmatch(r"([a-f0-9]{64}):([1-9][0-9]{0,8})", cursor)
+        if cursor is not None and requested is None:
+            raise HTTPException(400, "invalid AC resource cursor", headers=_NO_STORE)
         # FastAPI has already validated the bounded limit; identity and site
         # checks remain explicit because this route is also exposed in copies.
         ac, address = _id(ac_id), _id(address_id)
@@ -56,6 +64,19 @@ def install_persistent_fit_ap_resources_route(
             raise HTTPException(404, "AC resource target is not enrolled", headers=_NO_STORE) from None
         except (OSError, sqlite3.DatabaseError, TypeError, ValueError, RuntimeError):
             raise HTTPException(503, "AC resource Current is unavailable", headers=_NO_STORE) from None
+        total = len(current["items"])
+        offset = 0 if requested is None else int(requested[2])
+        observation = None
+        if current["status"] == "observed":
+            # Bind continuation to the exact Current observation, not to an
+            # array index in whatever replacement happened during pagination.
+            observation = sha256(
+                f"{site.site_id}:{launch_id}:{ac}:{address}:{current['source_id']}:"
+                f"{current['generation_id']}:{current['observed_at_ns']}:{current['evidence']}".encode("ascii")
+            ).hexdigest()
+        if requested is not None and (requested[1] != observation or offset >= total):
+            raise HTTPException(409, "AC resource observation changed", headers=_NO_STORE)
+        end = min(offset + limit, total)
         return {
             "site_id": encode_id(site.site_id), "launch_id": launch_id,
             "ac_id": encode_id(ac), "address_id": encode_id(address),
@@ -63,5 +84,6 @@ def install_persistent_fit_ap_resources_route(
             "source_id": None if current.get("source_id") is None else encode_id(current["source_id"]),
             "generation_id": None if current.get("generation_id") is None else encode_id(current["generation_id"]),
             "observed_at_ns": None if current.get("observed_at_ns") is None else str(current["observed_at_ns"]),
-            "evidence": current.get("evidence"), "items": current["items"][:limit],
+            "evidence": current.get("evidence"), "items": current["items"][offset:end],
+            "total_count": total, "next_cursor": f"{observation}:{end}" if end < total else None,
         }
