@@ -813,7 +813,7 @@ function nativeAcBatchStatusLabel(status: AcResourceBatchStatus['status']): stri
 }
 
 function openNativeAcBatchHistory(item: AcResourceBatchStatus['items'][number]): void {
-  if ((item.state === 'observed' || item.state === 'raw_only') && item.task_id && item.session_id) {
+  if (['observed', 'raw_only', 'readback_unconfirmed'].includes(item.state) && item.task_id && item.session_id) {
     nativeAcBatchHistoryTarget.value = item
   }
 }
@@ -1785,7 +1785,7 @@ function formatBytes(value: number): string {
           <tbody><tr v-for="item in nativeAcBatchStatus.items" :key="item.ac_id">
             <td>{{ item.name || item.ac_id }}</td><td>{{ item.address }} · {{ item.role === 'PRIMARY' ? '主管理' : '备用' }}</td>
             <td>{{ nativeAcBatchStateLabel(item.state) }}</td><td>{{ item.task_id || '—' }}</td><td>{{ item.session_id || '—' }}</td><td>{{ item.fact_count ?? '—' }}</td><td>{{ item.raw_receipt_sha256 || '—' }}</td><td>{{ item.reason || '—' }}</td>
-            <td><button v-if="item.state === 'observed' || item.state === 'raw_only'" type="button" data-testid="native-ac-resource-batch-history" @click="openNativeAcBatchHistory(item)">读取 History / Raw</button><span v-else>—</span></td>
+            <td><button v-if="['observed', 'raw_only', 'readback_unconfirmed'].includes(item.state)" type="button" data-testid="native-ac-resource-batch-history" @click="openNativeAcBatchHistory(item)">读取 History / Raw</button><span v-else>—</span></td>
           </tr></tbody>
         </table>
         <V2CollectionHistoryPanel
