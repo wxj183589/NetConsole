@@ -50,8 +50,13 @@ function toggleChart(){
 let lanes:Lane[]=[]
 let controller:AbortController|undefined
 const loading=ref(false),failed=ref(false),cancelled=ref(false),page=ref(0),more=ref(false)
+const failedTargets=ref<string[]>([])
 const targetCount=computed(()=>new Set(props.targets.map(t=>t.deviceId+':'+t.addressId)).size)
 const focused=ref<string|null>(null)
+function targetLabel(target:Target){
+  const source=target.kind==='QUICK_PING'?'快速 Ping':target.kind==='HEARTBEAT'?'Heartbeat':target.kind==='SYSLOG'?'Syslog':target.kind==='MR_MESH_LINK'?'MR Mesh-Link':'AC Mesh-Link'
+  return `${source} · ${target.name} · ${target.address}${'peer' in target ? (target.peer ? ' · 其他电脑回传' : ' · 本机') : ''}`
+}
 function rowKey(row:Row){
   const t=row.target
   if(row.kind==='MESH')return [t.kind,row.target.peer?'PEER':'LOCAL',t.deviceId,t.addressId,row.item.received_ns,row.item.task_id].join(':')
@@ -86,7 +91,7 @@ function stop(){
   if(controller){controller.abort();controller=undefined;loading.value=false;cancelled.value=true}
 }
 function reset(from:number){
-  stop();focused.value=null;rows.value=[];page.value=0;failed.value=false;cancelled.value=false;more.value=props.targets.length>0
+  stop();focused.value=null;rows.value=[];page.value=0;failed.value=false;cancelled.value=false;failedTargets.value=[];more.value=props.targets.length>0
   playhead.value=from;const before=new Date(viewEnd.value).toISOString()
   lanes=props.targets.map(target=>({target:{...target,from:new Date(from).toISOString(),before},buffer:[],exhausted:false}))
   emit('clearDetail')
@@ -108,13 +113,15 @@ async function read(){
   // Clone only one bounded page per lane; failures/cancellation preserve the previous committed view and cursor.
   const draft=lanes.map(lane=>({...lane,buffer:[...lane.buffer]}))
   const nextRows:Row[]=[]
-  loading.value=true;failed.value=false;cancelled.value=false
+  let readingTarget:Target|undefined
+  loading.value=true;failed.value=false;cancelled.value=false;failedTargets.value=[]
   try{
     for(let i=0;i<32;i++){
       // At most one in-flight request; obtain each lane's next head before choosing the earliest actual observation.
       for(const lane of draft){
         if(lane.buffer.length||lane.exhausted)continue
         const target=lane.target
+        readingTarget=target
         if(target.kind==='SYSLOG'){
           const {role:_role,name:_name,address:_address,...selection}=target
           if(lane.after&&!('raw_stream_id' in lane.after))throw new Error('cursor')
@@ -147,7 +154,12 @@ async function read(){
     if(controller!==pending||pending.signal.aborted)return
     lanes=draft;focused.value=null;rows.value=nextRows;page.value+=1;more.value=draft.some(lane=>lane.buffer.length||!lane.exhausted)
     emit('clearDetail');if(chartEnabled.value)void loadChart()
-  }catch{if(controller===pending&&!pending.signal.aborted){failed.value=true;pause()}}
+  }catch{
+    if(controller===pending&&!pending.signal.aborted){
+      failed.value=true;pause()
+      failedTargets.value=readingTarget ? [targetLabel(readingTarget)] : []
+    }
+  }
   finally{if(controller===pending){loading.value=false;controller=undefined;lastTick=performance.now()}}
 }
 function restart(){
@@ -218,7 +230,10 @@ function show(row:Row,nearby=false){
     <p>每页最多32条，按真实接收时间合并各明确地址与所选来源的独立分页；探测索引保留来源/代次，已映射 Syslog 保留实际接收纳秒与原始证据类型。Syslog 无历史地址角色；MR/AC 命令仅是已核证状态观测，不是切换时刻。回传观测需停止采集后读取。不以当前角色推断历史位置或事件因果。没有记录不代表丢包。运行期间新事实可能变化；停止采集后导出完整获证范围，不以当前页为完整区间。</p>
     <el-button :disabled="loading" @click="restart()">从起始时间重新查询</el-button>
     <el-button v-if="loading" @click="stop">停止多地址查询</el-button>
-    <p v-if="failed" role="alert">所选地址有读取失败，未跳过任何地址。此前页面保持不变，可重试。</p>
+    <p v-if="failed" role="alert">读取失败，未跳过任何地址。此前页面保持不变，可重试。</p>
+    <div v-if="failedTargets.length" data-testid="ground-multi-history-failed-targets">
+      <p v-for="target in failedTargets" :key="target">{{ target }}</p>
+    </div>
     <p v-if="cancelled" role="status">查询已停止，此前页面保持不变。</p>
     <p v-if="page&&!rows.length&&!loading">没有已提交的匹配事实。</p>
     <HistoryV2TimeNavigator v-if="targets.length" :full-start="fullStart" :full-end="fullEnd" :viewport="viewport" :events="markers" :selected-time="cursorTime"
