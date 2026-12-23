@@ -137,7 +137,7 @@ const unattendedCanStop = computed(() => unattendedBusy.value === ''
 const aggregateScope = computed(() => unattendedScope())
 const unattendedStartBlocked = computed(() => {
   const status = unattendedStatus.value
-  return aggregatePending.value || unattendedBusy.value === 'stop' || status?.state !== 'OPEN'
+  return aggregatePending.value || !!status?.cycle?.active || unattendedBusy.value === 'stop' || status?.state !== 'OPEN'
     || unattendedStopRequestedFor.value === `${status.site_id}/${status.launch_id}`
 })
 const unattendedStateLabel = computed(() => {
@@ -149,6 +149,15 @@ const unattendedStateLabel = computed(() => {
   }
   return ({ EMPTY: '未配置', DRAIN_PENDING: '停止中', DRAINED: '已停止', DRAIN_FAILED: '停止失败' } as Record<string, string>)[status?.state || ''] || '未读取'
 })
+const cycleStateLabel = computed(() => ({
+  IDLE:'未启动',RUNNING:'本轮采集中',WAITING:'等候下一轮',STOPPING:'停止并排空中',STOPPED:'已停止',FAILED:'续轮暂停',
+}[unattendedStatus.value?.cycle?.state || 'IDLE']))
+const cycleResultLabel = (state:string) => ({COMPLETED:'轮次已完成',PARTIAL:'部分窗口已确认',CANCELLED:'已取消',UNCONFIRMED:'未确认'} as Record<string,string>)[state] || '未确认'
+const cycleFaultLabel = computed(() => ({
+  RESOURCE_HOLD:'磁盘资源不足',SOURCE_UNAVAILABLE:'当前采集来源不可用',LEASE_ENDED:'局点运行租约结束',
+  ROUND_UNCONFIRMED:'轮次未确认',HEARTBEAT_WINDOW_FAILED:'Heartbeat 窗口失败',
+  QUICK_PING_ROUND_INCOMPLETE:'快速 Ping 批次未完整结束',WORKER_START_FAILED:'续轮未启动',
+} as Record<string,string>)[unattendedStatus.value?.cycle?.fault || ''] || '请核对采集状态')
 const unattendedOwnerCount = computed(() => unattendedStatus.value ? Object.values(unattendedStatus.value.owners).filter(owner => owner.configured).length : 0)
 const unattendedTaskStateLabel = (value: string): string => ({
   ADMITTED: '已接纳', DISPATCH_CLAIMED: '已派发', RUNNING: '运行中', COMPLETED: '已完成',
@@ -231,15 +240,21 @@ async function changeTab(tab: string | number) {
       <span v-if="unattendedStatus?.state === 'DRAIN_FAILED'">排空或持久化终态未确认成功；不可重新启动此运行。</span>
       <button type="button" data-testid="v2-unattended-open-replay" @click="openHistoryReplay">打开 History / Raw 回放</button>
     </div>
-    <GroundNativeStartPlan v-if="unattendedStatus?.aggregate_start_available || aggregatePending"
+    <GroundNativeStartPlan v-if="unattendedStatus?.aggregate_start_available || aggregatePending || unattendedStatus?.cycle?.active"
       :scope="aggregateScope" :available="!!unattendedStatus?.aggregate_start_available && unattendedBusy !== 'stop'"
       @pending="aggregatePending=$event" @changed="refreshUnattended"/>
+    <div v-if="unattendedStatus?.cycle && unattendedStatus.cycle.state !== 'IDLE'" class="v2-unattended-owners" data-testid="v2-unattended-cycle" role="status">
+      <strong>持续监测 · {{ cycleStateLabel }}</strong>
+      <span>已尝试 {{ unattendedStatus.cycle.rounds_started }} 轮 · 已结束 {{ unattendedStatus.cycle.rounds_completed }} 轮 · 轮间等待 {{ unattendedStatus.cycle.period_seconds }} 秒</span>
+      <span v-for="item in unattendedStatus.cycle.last_results" :key="item.owner">{{unattendedOwnerLabel(item.owner)}} · {{cycleResultLabel(item.status)}}</span>
+      <span v-if="unattendedStatus.cycle.fault">停止新轮次：{{ cycleFaultLabel }}</span>
+    </div>
     <div v-if="ownerRows.length" class="v2-unattended-owners" data-testid="v2-unattended-owner-status" aria-label="当前各业务真实采集状态">
       <span v-for="owner in ownerRows" :key="owner.key" :data-owner="owner.key">
         {{ owner.label }} · {{ owner.state }}<template v-if="unattendedStatus?.terminal_for_launch"> · {{ owner.drain }}</template>
       </span>
     </div>
-    <p v-if="unattendedStatus?.state === 'OPEN' && !unattendedStatus.aggregate_start_available" class="v2-unattended-boundary">
+    <p v-if="unattendedStatus?.state === 'OPEN' && !unattendedStatus.aggregate_start_available && !unattendedStatus?.cycle?.active" class="v2-unattended-boundary">
       当前请在各业务页分别启动，尚不支持全部业务一次启动。采集资源占用、等待及失败按实际状态显示。
     </p>
     <div v-if="unattendedHistoryTasks.length" class="v2-unattended-history" data-testid="v2-unattended-history-feedback" aria-label="已持久化无人值守任务">

@@ -19,6 +19,9 @@ const pingTargets = ref<Selected[]>([]), heartbeat = ref<Selected>()
 const useSyslog = ref(false), listener = ref<IntegerSyslogSavedListener>(), error = ref(''), message = ref('')
 const result = ref<IntegerUnattendedStartResult['start_results']>([])
 const reviewRequired = ref(false)
+const repeat = ref(true), periodSeconds = ref(5)
+const finiteSelected = computed(() => pingTargets.value.length > 0 || !!heartbeat.value)
+const validPeriod = computed(() => Number.isInteger(periodSeconds.value) && periodSeconds.value>=1 && periodSeconds.value<=3600)
 let catalogRequest: AbortController | undefined, addressRequest: AbortController | undefined, startRequest: AbortController | undefined
 const scopeKey = computed(() => props.scope ? String(props.scope.siteId)+'/'+props.scope.launchId : '')
 const selected = computed<Selected | undefined>(() => {
@@ -28,7 +31,8 @@ const selected = computed<Selected | undefined>(() => {
 })
 const pingContains = computed(() => !!selected.value && pingTargets.value.some(row => row.device_id===selected.value!.device_id && row.address_id===selected.value!.address_id))
 const canStart = computed(() => props.available && !starting.value && !reviewRequired.value && !loading.value && !addressLoading.value
-  && (pingTargets.value.length > 0 || !!heartbeat.value || useSyslog.value) && (!useSyslog.value || !!listener.value))
+  && (finiteSelected.value || useSyslog.value) && (!useSyslog.value || !!listener.value)
+  && (!finiteSelected.value || !repeat.value || validPeriod.value))
 function matches(scope: IntegerUnattendedScope, response: {site_id:IntegerWireId;launch_id:string}) {
   return String(scope.siteId) === String(response.site_id) && scope.launchId === response.launch_id
     && scopeKey.value===String(scope.siteId)+'/'+scope.launchId
@@ -83,7 +87,7 @@ function reset() {
   catalogRequest=undefined;addressRequest=undefined;startRequest=undefined
   devices.value=[];next.value=null;deviceId.value='';addressId.value='';addresses.value=[]
   pingTargets.value=[];heartbeat.value=undefined;listener.value=undefined;useSyslog.value=false
-  result.value=[];error.value='';message.value='';open.value=false;loading.value=false;addressLoading.value=false;reviewRequired.value=false
+  result.value=[];error.value='';message.value='';open.value=false;loading.value=false;addressLoading.value=false;reviewRequired.value=false;repeat.value=true;periodSeconds.value=5
   starting.value=false;emit('pending',false)
 }
 watch(scopeKey,reset)
@@ -101,7 +105,8 @@ async function start() {
   try {
     const response=await startIntegerUnattended(scope,{quick_ping_targets:pingTargets.value.map(wire),
       heartbeat_target:heartbeat.value ? wire(heartbeat.value):null,syslog:useSyslog.value,
-      syslog_revision:useSyslog.value ? listener.value!.revision:null},request.signal)
+      syslog_revision:useSyslog.value ? listener.value!.revision:null,
+      ...(finiteSelected.value && repeat.value ? {period_seconds:periodSeconds.value}: {})},request.signal)
     if(startRequest!==request || !matches(scope,response)) return
     result.value=response.start_results
     message.value='已收到各业务结果；请以统一状态及实际持久化结果为准。'
@@ -117,7 +122,7 @@ async function start() {
 function showConfiguration() { open.value=!open.value;if(open.value) void loadDevices() }
 function newSelection(){pingTargets.value=[];heartbeat.value=undefined;useSyslog.value=false;result.value=[];message.value='';reviewRequired.value=false;void loadDevices()}
 const sourceNames={quick_ping:'快速 Ping',heartbeat:'Heartbeat',syslog:'Syslog'}
-const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部分启动或完成',CANCELLED:'已取消',NOT_STARTED:'未启动',UNCONFIRMED:'未确认，请核对状态'}
+const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部分启动或完成',CANCELLED:'已取消',NOT_STARTED:'未启动',UNCONFIRMED:'未确认，请核对状态',QUEUED:'已提交续轮，等候实际采集'}
 </script>
 
 <template>
@@ -147,6 +152,11 @@ const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部�
         <el-checkbox v-model="useSyslog" :disabled="starting || !listener">同时启动 Syslog</el-checkbox>
         <span v-if="listener">{{listener.address}}:{{listener.port}} · {{[listener.tcp_enabled?'TCP':'',listener.udp_enabled?'UDP':''].filter(Boolean).join(' / ')}}</span>
         <span v-else>尚未读取已保存的监听配置</span>
+      </div>
+      <div v-if="finiteSelected" class="ground-plan-row">
+        <el-checkbox v-model="repeat" :disabled="starting">持续监测</el-checkbox>
+        <label v-if="repeat">每轮结束后等待 <input v-model.number="periodSeconds" type="number" min="1" max="3600" step="1" :disabled="starting" data-testid="ground-plan-period"/> 秒</label>
+        <span>每轮执行独立的真实任务，等待上轮排空后才继续，不积压补跑。</span>
       </div>
       <el-button type="primary" :loading="starting" :disabled="!canStart" data-testid="ground-plan-start" @click="start">启动所选采集业务</el-button>
       <el-button v-if="reviewRequired && !starting" :disabled="!available" @click="newSelection">重新选择新任务</el-button>

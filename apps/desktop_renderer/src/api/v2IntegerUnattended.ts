@@ -31,6 +31,15 @@ export interface IntegerUnattendedStatus {
   availability: typeof AVAILABILITY[number]
   terminal_for_launch: boolean
   aggregate_start_available: boolean
+  cycle?: {
+    active: boolean
+    state: 'IDLE' | 'RUNNING' | 'WAITING' | 'STOPPING' | 'STOPPED' | 'FAILED'
+    period_seconds: number | null
+    rounds_started: number
+    rounds_completed: number
+    last_results: Array<{owner:'quick_ping'|'heartbeat';status:'COMPLETED'|'PARTIAL'|'CANCELLED'|'UNCONFIRMED'}>
+    fault: string | null
+  }
   owners: Record<UnattendedOwner, IntegerUnattendedOwnerStatus>
 }
 
@@ -73,6 +82,18 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     || (result.state === 'DRAIN_FAILED' && !UNATTENDED_OWNERS.some(name => result.owners[name].drain === 'FINALIZATION_FAILED'))) {
     throw new Error('Host 返回的无人值守终止状态不一致')
   }
+  const cycle = result.cycle
+  if (cycle !== undefined && (!cycle || typeof cycle.active !== 'boolean'
+    || !['IDLE','RUNNING','WAITING','STOPPING','STOPPED','FAILED'].includes(cycle.state)
+    || !(cycle.period_seconds === null || Number.isInteger(cycle.period_seconds) && cycle.period_seconds >= 1 && cycle.period_seconds <= 3600)
+    || !Number.isSafeInteger(cycle.rounds_started) || cycle.rounds_started < 0
+    || !Number.isSafeInteger(cycle.rounds_completed) || cycle.rounds_completed < 0 || cycle.rounds_completed > cycle.rounds_started
+    || !Array.isArray(cycle.last_results) || cycle.last_results.length > 2
+    || new Set(cycle.last_results.map(item => item.owner)).size !== cycle.last_results.length
+    || cycle.last_results.some(item => !['quick_ping','heartbeat'].includes(item.owner) || !['COMPLETED','PARTIAL','CANCELLED','UNCONFIRMED'].includes(item.status))
+    || !(cycle.fault === null || typeof cycle.fault === 'string')
+    || (cycle.active && cycle.period_seconds === null)
+    || (result.state === 'DRAINED' && cycle.active))) throw new Error('无人值守续轮状态未确认')
   return result
 }
 
@@ -170,11 +191,12 @@ export interface IntegerUnattendedSelection {
   heartbeat_target: { device_id: string; address_id: string } | null
   syslog: boolean
   syslog_revision: string | null
+  period_seconds?: number
 }
 export interface IntegerUnattendedStartResult extends IntegerUnattendedStatus {
   start_results: Array<{
     owner: 'quick_ping' | 'heartbeat' | 'syslog'
-    status: 'ACCEPTED' | 'PARTIAL' | 'CANCELLED' | 'NOT_STARTED' | 'UNCONFIRMED'
+    status: 'ACCEPTED' | 'PARTIAL' | 'CANCELLED' | 'NOT_STARTED' | 'UNCONFIRMED' | 'QUEUED'
   }>
 }
 export async function startIntegerUnattended(scope: IntegerUnattendedScope, selection: IntegerUnattendedSelection, signal?: AbortSignal) {
@@ -184,12 +206,14 @@ export async function startIntegerUnattended(scope: IntegerUnattendedScope, sele
     || new Set(targets.map(target => target.device_id+'/'+target.address_id)).size !== targets.length
     || (selection.heartbeat_target !== null && !targetValid(selection.heartbeat_target))
     || (selection.syslog ? !selection.syslog_revision || !/^[a-f0-9]{64}$/.test(selection.syslog_revision) : selection.syslog_revision !== null)
+    || (selection.period_seconds !== undefined && (!Number.isInteger(selection.period_seconds) || selection.period_seconds < 1
+      || selection.period_seconds > 3600 || (!targets.length && !selection.heartbeat_target)))
     || (!targets.length && selection.heartbeat_target === null && !selection.syslog)) throw new Error('请选择有效的无人值守业务及管理地址')
   const result = await apiRequest<IntegerUnattendedStartResult>(scopePath(scope, 'start'), {method:'POST', body:JSON.stringify(selection), signal, coalesce:false})
   validate(scope, result)
   const expected = new Set([...(targets.length ? ['quick_ping'] : []), ...(selection.heartbeat_target ? ['heartbeat'] : []), ...(selection.syslog ? ['syslog'] : [])])
   if (!Array.isArray(result.start_results) || result.start_results.length !== expected.size ||
-      result.start_results.some(item => !expected.delete(item.owner) || !['ACCEPTED','PARTIAL','CANCELLED','NOT_STARTED','UNCONFIRMED'].includes(item.status)) || expected.size)
+      result.start_results.some(item => !expected.delete(item.owner) || !['ACCEPTED','PARTIAL','CANCELLED','NOT_STARTED','UNCONFIRMED','QUEUED'].includes(item.status)) || expected.size)
     throw new Error('无人值守各业务启动结果未确认')
   return result
 }

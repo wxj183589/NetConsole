@@ -392,3 +392,137 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
     assert len(list((leaf/"raw"/"syslog").glob("run-*/*.raw"))) == 2
     if additive:
         assert {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} == primary_before
+
+
+@pytest.mark.parametrize("disk_hold", [True, False])
+def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(monkeypatch, tmp_path, enrolled, disk_hold):
+    """Two real native persisted rounds, one continuous Syslog socket owner."""
+    import json
+    from time import monotonic, sleep
+    from netconsole.application.rail_transit import (
+        v2_integer_persistent_collector_lease as collector,
+        v2_persistent_heartbeat_desktop as adapter,
+        v2_persistent_quick_ping_facts as qp_facts, v2_persistent_quick_ping_raw as qp_raw,
+        v2_persistent_quick_ping_runner as qp_runner, v2_persistent_quick_ping_raw_provision as qp_provision,
+        v2_persistent_quick_ping_native as qp_native,
+    )
+    from netconsole.backend import electron_integer_quick_ping as qp_desktop
+    from netconsole.backend import v2_product_runtime_admission as runtime
+    from test_v2_product_heartbeat_approval import _Child
+    from test_v2_persistent_heartbeat import _STAMP
+    from test_v2_persistent_collector_lease import _RAW_TIME
+
+    owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (raw,history,segment,qp_facts,qp_raw,qp_runner,qp_provision):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (raw,evidence,qp_raw,qp_provision):
+        monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    monkeypatch.setattr(segment,"_publish_approved_empty_pair",lambda *a,**kw:pair._publish_approved_empty_pair(
+        *a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
+    monkeypatch.setattr(evidence,"_protected_profile",protected)
+    monkeypatch.setattr(qp_desktop,"runtime_mode",lambda:qp_desktop.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(qp_native,"runtime_mode",lambda:qp_desktop.RuntimeMode.DESKTOP)
+    heartbeat_runs, ping_runs = [], []
+    def fping(**kwargs):
+        heartbeat_runs.append(kwargs["target"])
+        kwargs["process_observer"](_Child())
+        kwargs["persist_timed_output"](b'{"resp":{"host":"127.0.0.1","seq":1,"rtt":4.25}}',_STAMP,kwargs["timeout_ms"])
+        return iter(())
+    monkeypatch.setattr(adapter,"run_fping_v5_json",fping)
+    class QuickChild:
+        def __init__(self,target):self.target=target
+        def records(self):
+            for i in range(3):
+                yield (json.dumps({"resp":{"host":self.target,"seq":i,"size":72,"rtt":.1}})+"\n").encode(),_RAW_TIME,100
+            yield (json.dumps({"summary":{"host":self.target,"xmt":3,"rcv":3,"loss":0}})+"\n").encode(),"2026-12-21T00:01:01.123+08:00",100
+        def request_stop(self):pass
+        def finish(self):return 0
+    def spawn(target,count,elapsed):
+        ping_runs.append(target)
+        return QuickChild(target)
+    monkeypatch.setattr(qp_native,"_spawn_desktop",spawn)
+    pressure = False
+    from netconsole.backend import v2_persistent_collection_admission as resources
+    actual_disk = resources.catalog_disk_resource_status
+    def disk(root):
+        assert root == owned.enrollment.root
+        return {"action":"HOLD_NEW_CAPTURE","reasons":["simulated headroom"],"free_bytes":0} if pressure else actual_disk(root)
+    monkeypatch.setattr(resources,"catalog_disk_resource_status",disk)
+    token="a"*32
+    headers={"x-netconsole-session":token}
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    chosen={"device_id":"11","address_id":"22"}
+    url="/api/v2/integer/"
+    config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
+    external = collector.ApprovedV2CollectorReservation(owned.enrollment,owned.pins.reservation.guard_file_id)
+    completed=[]
+    heartbeat_ids=[]
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
+        runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app, TestClient(app) as client:
+        assert client.post(url+"runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
+        original=client.get(url+"syslog/config",params=scope,headers=headers).json()["saved_listener"]
+        saved=client.put(url+"syslog/config",params=scope,headers=headers,json={**config.as_settings(),"expected_revision":original["revision"]})
+        assert saved.status_code==200
+        selection={"quick_ping_targets":[chosen,{"device_id":"33","address_id":"23"}],"heartbeat_target":chosen,
+                   "syslog":True,"syslog_revision":saved.json()["saved_listener"]["revision"],"period_seconds":2}
+        endpoint=url+"unattended/start"
+        assert client.post(endpoint,params=scope,headers=headers,json=selection|{"period_seconds":0}).status_code==400
+        started=client.post(endpoint,params=scope,headers=headers,json=selection)
+        assert started.status_code==202,started.text
+        assert {row["owner"]:row["status"] for row in started.json()["start_results"]}=={
+            "heartbeat":"QUEUED","quick_ping":"QUEUED","syslog":"ACCEPTED"}
+        assert client.post(endpoint,params=scope,headers=headers,json=selection).status_code==409
+        def waiting_for(rounds):
+            deadline=monotonic()+10
+            while monotonic()<deadline:
+                observed=client.get(url+"unattended/status",params=scope,headers=headers).json()
+                if observed["cycle"]["state"]=="WAITING" and observed["cycle"]["rounds_completed"]==rounds:return observed
+                if observed["cycle"]["state"]=="FAILED":pytest.fail(str(observed["cycle"]))
+                sleep(.02)
+            pytest.fail("expected real completed continuous round")
+        for idx in (1,2):
+            observed=waiting_for(idx)
+            assert observed["cycle"]["rounds_started"]==idx and observed["cycle"]["active"]
+            assert observed["owners"]["syslog"]["state"]=="RUNNING"
+            assert {row["owner"]:row["status"] for row in observed["cycle"]["last_results"]}=={"heartbeat":"PARTIAL","quick_ping":"COMPLETED"}
+            batch=client.get(url+"quick-ping/batch/status",params=scope,headers=headers).json()
+            assert batch["status"]=="completed" and len(batch["items"])==2
+            completed.extend((item["task_id"],item["session_id"]) for item in batch["items"])
+            heartbeat=client.get(url+"heartbeat/facts",params=scope,headers=headers).json()
+            assert heartbeat["count"]==1
+            heartbeat_ids.append(heartbeat["run_id"])
+            with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+                udp.sendto(f"<34>Dec 22 12:00:00 host round-{idx}".encode(),("127.0.0.1",config.port))
+            with pytest.raises((PermissionError,OSError)):
+                with collector._reserve_persistent_v2_collector(external):pytest.fail("Syslog rolling owner released guard between finite rounds")
+        if disk_hold:
+            pressure=True
+            _wait(lambda: client.get(url+"unattended/status",params=scope,headers=headers).json()["cycle"]["state"]=="FAILED")
+            held=client.get(url+"unattended/status",params=scope,headers=headers).json()
+            assert held["cycle"]["fault"]=="RESOURCE_HOLD" and held["cycle"]["rounds_completed"]==2
+            assert held["owners"]["syslog"]["state"]=="RUNNING"
+            assert client.post(endpoint,params=scope,headers=headers,json=selection).status_code==503
+        else:
+            assert client.get(url+"unattended/status",params=scope,headers=headers).json()["cycle"]["state"]=="WAITING"
+        _wait(lambda: client.post(url+"unattended/stop",params=scope,headers=headers).status_code==200)
+        terminal=client.get(url+"unattended/status",params=scope,headers=headers).json()
+        assert terminal["state"]=="DRAINED" and not terminal["cycle"]["active"]
+        assert terminal["cycle"]["rounds_completed"]==2
+        if not disk_hold:
+            assert terminal["cycle"]["state"]=="STOPPED" and terminal["cycle"]["rounds_started"]==2
+        assert len(set(completed))==4 and len(set(heartbeat_ids))==2
+        assert heartbeat_runs==["127.0.0.1"]*2 and sorted(ping_runs)==["127.0.0.1"]*2+["192.0.2.3"]*2
+        with collector._reserve_persistent_v2_collector(external):pass
+        assert len(list(control.glob("syslog-runtime-*-closed.proof")))==1
+    # Cold read all four real previous native tasks from a fresh launch,
+    # independently verifying commit receipts and the original raw pairs.
+    pressure=False
+    reopened=runtime.ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
+    with catalog.open_v2_persistent_catalog(reopened.enrollment,session_token=token,launch_id=reopened.launch_id,
+        runtime_admission=reopened,live_static_enrollment=reopened.live_static_enrollment) as app, TestClient(app) as client:
+        for task,session in completed:
+            history_result=client.get(url+"quick-ping/history",params=scope|{"launch_id":reopened.launch_id,
+                "prior_launch_id":owned.launch_id,"task_id":task,"session_id":session,"limit":3},headers=headers)
+            assert history_result.status_code==200,history_result.text
+            assert len(history_result.json()["facts"])==3

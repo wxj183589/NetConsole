@@ -23,6 +23,7 @@ const runtime = vi.hoisted(() => ({
   aggregateAvailable: false,
   planBody: undefined as unknown,
   startGate: undefined as Promise<void> | undefined,
+  cycle: undefined as Record<string,unknown> | undefined,
 }))
 vi.mock('../../router/v2ProductGuard', () => ({ isV2ProductMode: () => runtime.product }))
 vi.mock('../../platform/runtime', async importOriginal => ({
@@ -68,7 +69,8 @@ function aggregateSnapshot() {
   const drained = state === 'DRAINED', failed = state === 'DRAIN_FAILED'
   const activeOwner = { configured: true, state: drained || failed ? 'STOPPED' : 'RUNNING', drain: drained || failed ? 'DRAINED' : 'UNCONFIRMED' }
   const readyOwner = { ...activeOwner, state: drained || failed ? 'STOPPED' : 'READY' }
-  return { ...binding, state, availability: 'ALL_CONFIGURED', terminal_for_launch: state !== 'OPEN', aggregate_start_available: runtime.aggregateAvailable && state === 'OPEN',
+  return { ...binding, state, availability: 'ALL_CONFIGURED', terminal_for_launch: state !== 'OPEN', aggregate_start_available: runtime.aggregateAvailable && state === 'OPEN' && !runtime.cycle?.active,
+    ...(runtime.cycle ? {cycle:runtime.cycle} : {}),
     owners: {
       quick_ping: activeOwner, heartbeat: activeOwner,
       syslog: failed ? { ...activeOwner, drain: 'FINALIZATION_FAILED' } : activeOwner,
@@ -95,8 +97,10 @@ function installTransport() {
       case 'unattended/start': {
         runtime.planBody = JSON.parse(String(options.body))
         await runtime.startGate
+        runtime.cycle={active:true,state:'WAITING',period_seconds:7,rounds_started:1,rounds_completed:1,
+          last_results:[{owner:'heartbeat',status:'PARTIAL'},{owner:'quick_ping',status:'COMPLETED'}],fault:null}
         return response({...aggregateSnapshot(),start_results:[
-          {owner:'heartbeat',status:'ACCEPTED'},{owner:'syslog',status:'PARTIAL'},{owner:'quick_ping',status:'ACCEPTED'},
+          {owner:'heartbeat',status:'QUEUED'},{owner:'syslog',status:'PARTIAL'},{owner:'quick_ping',status:'QUEUED'},
         ]},202)
       }
       case 'unattended/stop': {
@@ -168,7 +172,7 @@ beforeEach(() => {
   runtime.requests.length = 0
   runtime.taskRuns = []
   runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false
-  runtime.aggregateAvailable=false;runtime.planBody=undefined;runtime.startGate=undefined
+  runtime.aggregateAvailable=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined
   runtime.listeners.clear()
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: siteId, display_name: 'Synthetic site', revision: launchId })
@@ -233,15 +237,19 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       await plan.findAll('button').find(button=>button.text()==='设为 Heartbeat')!.trigger('click')
       await plan.get('input[type="checkbox"]').setValue(true)
       expect(plan.text()).toContain('已登记检测设备 · 主 192.0.2.10')
+      await plan.get('[data-testid="ground-plan-period"]').setValue('7')
       await plan.get('[data-testid="ground-plan-start"]').trigger('click')
       await vi.waitFor(()=>expect(runtime.planBody).toEqual({quick_ping_targets:[{device_id:'4',address_id:'5'}],
-        heartbeat_target:{device_id:'4',address_id:'5'},syslog:true,syslog_revision:listener.revision}))
+        heartbeat_target:{device_id:'4',address_id:'5'},syslog:true,syslog_revision:listener.revision,period_seconds:7}))
       expect(wrapper.get('[data-testid="v2-unattended-stop"]').attributes('disabled')).toBeUndefined()
       expect(countPath('/unattended/start')).toBe(1)
       expect(countPath('/heartbeat/start')).toBe(0)
       expect(countPath('/syslog/reopen')).toBe(0)
       release();await flushPromises()
       expect(plan.text()).toContain('Syslog · 部分启动或完成')
+      await vi.waitFor(()=>expect(wrapper.get('[data-testid="v2-unattended-cycle"]').text()).toContain('已结束 1 轮'))
+      expect(wrapper.get('[data-testid="v2-unattended-cycle"]').text()).toContain('快速 Ping · 轮次已完成')
+      expect(wrapper.get('[data-testid="v2-unattended-stop"]').attributes('disabled')).toBeUndefined()
       expect(plan.get('[data-testid="ground-plan-start"]').attributes('disabled')).toBeDefined()
       assertNoLegacy()
     } finally { release();wrapper.unmount() }

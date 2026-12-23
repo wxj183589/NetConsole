@@ -188,6 +188,9 @@ class ProductRuntimeSyslog:
         with self._lock:
             if self._stopping.is_set() or self._held is not None:
                 raise RuntimeError("Syslog prior run not confirmed stopped")
+            from netconsole.backend.v2_persistent_collection_admission import catalog_disk_resource_status
+            if catalog_disk_resource_status(self._runtime.enrollment.root)["action"] in {"STOP_CAPTURE", "HOLD_NEW_CAPTURE"}:
+                raise RuntimeError("new Syslog capture paused by disk safety budget")
             raw, owner = self._prepare()
             resources = ExitStack()
             try:

@@ -10,6 +10,7 @@ from fastapi import Body, FastAPI, HTTPException, Request, Response
 from netconsole.backend.v2_product_quick_ping_batch import parse_quick_ping_batch
 from netconsole.core.v2_integer_identity import require_id
 import re
+from threading import Event, Lock, Thread
 
 _PATH = "/api/v2/integer/unattended"
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -60,16 +61,17 @@ def install_persistent_unattended_routes(
         if start_plan is None:
             raise HTTPException(403, "ordinary enrolled unattended start required", headers=_NO_STORE)
         try:
-            targets, heartbeat, revision = parse_unattended_selection(payload)
+            targets, heartbeat, revision, period = parse_unattended_selection(payload)
         except (ValueError, TypeError):
             raise HTTPException(400, "select valid unattended businesses and addresses", headers=_NO_STORE) from None
-        results = start_plan(response, site_id, launch_id, targets, heartbeat, revision)
+        results = start_plan(response, site_id, launch_id, targets, heartbeat, revision, period)
         return {**binding, **snapshot(), "start_results": results}
 
 
 def parse_unattended_selection(payload):
     """Validate the entire operator selection before calling any collector."""
-    if type(payload) is not dict or set(payload) != {"quick_ping_targets", "heartbeat_target", "syslog", "syslog_revision"}:
+    required = {"quick_ping_targets", "heartbeat_target", "syslog", "syslog_revision"}
+    if type(payload) is not dict or set(payload) not in (required, required | {"period_seconds"}):
         raise ValueError("exact source selection required")
     raw_targets = payload["quick_ping_targets"]
     if type(raw_targets) is not list:
@@ -87,4 +89,88 @@ def parse_unattended_selection(payload):
         raise ValueError("explicit saved Syslog settings revision required")
     if not targets and heartbeat is None and not syslog:
         raise ValueError("at least one source must be selected")
-    return targets, heartbeat, revision
+    period = payload.get("period_seconds")
+    if period is not None and (type(period) is not int or not 1 <= period <= 3600 or not (targets or heartbeat is not None)):
+        raise ValueError("continued finite rounds require a bounded interval")
+    return targets, heartbeat, revision, period
+
+class UnattendedCycleOwner:
+    """One launch-bound bounded continuation, not another collection scheduler.
+
+    Each round calls existing admitted native owners. No backlog, retry storm,
+    synthesized task IDs or historical result cache: only the latest outcomes
+    and counters remain in memory; real Tasks/Raw/Facts are independently durable.
+    """
+    def __init__(self, stop: Event):
+        self._stop = stop
+        self._lock = Lock()
+        self._thread: Thread | None = None
+        self._state = "IDLE"
+        self._period = None
+        self._started = self._completed = 0
+        self._last = []
+        self._fault = None
+
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            active = self._thread is not None and self._thread.is_alive()
+            state = "STOPPING" if active and self._stop.is_set() else self._state
+            return {"active": active, "state": state, "period_seconds": self._period,
+                    "rounds_started": self._started, "rounds_completed": self._completed,
+                    "last_results": [dict(result) for result in self._last], "fault": self._fault}
+
+    def start(self, period: int, execute_round: Callable[[], tuple[list[dict], str | None]]) -> None:
+        if type(period) is not int or not 1 <= period <= 3600 or not callable(execute_round):
+            raise ValueError("invalid continuation bounds")
+        with self._lock:
+            if self._stop.is_set() or self._thread is not None and self._thread.is_alive():
+                raise RuntimeError("unattended continuation already active or stopping")
+            self._period = period
+            self._started = self._completed = 0
+            self._last = []
+            self._fault = None
+            self._state = "RUNNING"
+            thread = self._thread = Thread(target=self._run, args=(execute_round,), daemon=True,
+                                           name="native-unattended-continuation")
+            try:
+                thread.start()
+            except BaseException:
+                self._thread = None
+                self._state, self._fault = "FAILED", "WORKER_START_FAILED"
+                raise
+
+    def _run(self, execute_round):
+        try:
+            while not self._stop.is_set():
+                with self._lock:
+                    self._state = "RUNNING"
+                    self._started += 1
+                results, fault = execute_round()
+                with self._lock:
+                    self._last = [dict(result) for result in results]
+                    if self._stop.is_set():
+                        self._state = "STOPPED"
+                        return
+                    if fault is not None:
+                        self._state, self._fault = "FAILED", fault
+                        return
+                    self._completed += 1
+                    self._state = "WAITING"
+                # Delay after the prior verified window/batch completes.
+                # No catch-up jobs or overlap with a previous round.
+                if self._stop.wait(self._period):
+                    return
+        except Exception:
+            with self._lock:
+                self._state, self._fault = "FAILED", "ROUND_UNCONFIRMED"
+        finally:
+            with self._lock:
+                if self._stop.is_set():
+                    self._state = "STOPPED"
+                elif self._state != "FAILED":
+                    self._state, self._fault = "FAILED", "ROUND_UNCONFIRMED"

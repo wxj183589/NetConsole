@@ -109,7 +109,10 @@ class _HeartbeatProductOwner:
                 raise HTTPException(409, "Heartbeat prior window not drained", headers=_NO_STORE)
             try:
                 if self._runtime is not None:
+                    from netconsole.backend.v2_persistent_collection_admission import catalog_disk_resource_status
                     from netconsole.backend.v2_product_runtime_heartbeat import prepare_runtime_heartbeat
+                    if catalog_disk_resource_status(self._runtime.enrollment.root)["action"] in {"STOP_CAPTURE", "HOLD_NEW_CAPTURE"}:
+                        raise RuntimeError("new Heartbeat capture paused by disk safety budget")
                     fresh = prepare_runtime_heartbeat(self._runtime, *selection)
                     self._factory = fresh
                     self._application = None
