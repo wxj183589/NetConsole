@@ -1,10 +1,9 @@
 """Product Main-owned add-site and export with no per-operation grant files."""
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from hashlib import sha256
 from io import StringIO
 import json
 import os
-import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +13,8 @@ from netconsole.application.rail_transit import v2_static_catalog_selected as se
 from netconsole.application.rail_transit import v2_static_catalog_publish as publisher
 from netconsole.backend.v2_persistent_catalog_child import _SelectedStaticActions
 from netconsole.core.runtime_mode import RuntimeMode
-from netconsole.repositories.v2_integer_foundation import initialize_integer_site
+from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite, initialize_integer_site
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt
 
 
@@ -112,8 +112,9 @@ def test_selected_native_product_export_and_import_no_external_grant(session):
     assert session.command("import-selected-static",preview_id=review["preview_id"])["status"]=="imported"
     assert session.command("import-selected-static",preview_id=review["preview_id"])["status"]=="failed"
     assert session.command("preview-selected-static",path=str(incoming))["status"]=="exists"
-    with closing(sqlite3.connect(session.root/str(session.candidate)/"static.sqlite3")) as db:
-        assert db.execute("SELECT name FROM devices").fetchone()==(f"Switch {session.candidate}",)
+    imported = IntegerCatalog(PersistentIntegerSite(session.root, session.candidate)).list_devices()
+    assert [item.name for item in imported.items] == [f"Switch {session.candidate}"]
+    assert not imported.has_more
     assert all((session.root/path).read_bytes()==data for path,data in session.before.items())
     assert not list(session.operator.iterdir())  # No auto-generated CONTROL grant or enrollment.
     assert incoming.read_bytes()==session.incoming
