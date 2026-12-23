@@ -244,8 +244,19 @@ const nativeSelectionBusy = ref(false)
 const nativeSelectionChecked = ref(false)
 const nativeBatchBusy = ref(false)
 const nativeBatchStop = ref(false)
-const nativeBatchResults = ref<{ target: NativeApSelectionTarget; status: string }[]>([])
+type NativeBatchState = 'waiting' | 'running' | 'observed' | 'readback_unconfirmed' | 'raw_only' | 'unconfirmed' | 'failed' | 'not_submitted'
+const nativeBatchResults = ref<{ target: NativeApSelectionTarget; state: NativeBatchState; status: string }[]>([])
+const nativeBatchHistoryTarget = ref<NativeApSelectionTarget>()
 const nativeBatchNotice = ref('')
+const nativeBatchCounts = computed(() => {
+  const states = nativeBatchResults.value.map(result => result.state)
+  return {
+    total: states.length, observed: states.filter(state => state === 'observed').length,
+    unconfirmed: states.filter(state => ['raw_only', 'readback_unconfirmed', 'unconfirmed'].includes(state)).length,
+    failed: states.filter(state => state === 'failed').length,
+    pending: states.filter(state => state === 'waiting' || state === 'running' || state === 'not_submitted').length,
+  }
+})
 let nativeBatchRevision = 0
 const nativeRuntimeOptical = computed(() => {
   nativeRuntimeRevision.value
@@ -262,6 +273,7 @@ function invalidateNativeSelectionCheck(): void {
   nativeSelectionFailures.value = []
   if (!nativeBatchBusy.value) {
     nativeBatchResults.value = []
+    nativeBatchHistoryTarget.value = undefined
     nativeBatchNotice.value = ''
   }
 }
@@ -290,6 +302,7 @@ function clearNativeSelectedAp(): void {
   nativeBatchRevision += 1
   nativeBatchStop.value = true
   nativeBatchResults.value = []
+  nativeBatchHistoryTarget.value = undefined
   nativeBatchNotice.value = ''
   invalidateNativeSelectionCheck()
   nativeSelectedApRows.value = []
@@ -361,16 +374,22 @@ async function runNativeSelectedAp(): Promise<void> {
   nativeBatchBusy.value = true
   nativeCollectionBusy.value = true
   nativeBatchStop.value = false
-  nativeBatchResults.value = targets.map(target => ({ target, status: '等待采集' }))
+  nativeBatchHistoryTarget.value = undefined
+  nativeBatchResults.value = targets.map(target => ({ target, state: 'waiting' as const, status: '等待采集' }))
   nativeBatchNotice.value = '逐个提交所选目标，使用正常采集授权提示；停止将在当前目标结束后生效。'
   // A checked basket is single-use. Rechecking the latest Catalog is required
   // before another run, and every native prepare independently validates it.
   nativeSelectionChecked.value = false
   try {
     for (const [index, target] of targets.entries()) {
-      if (!current() || nativeBatchStop.value || !nativeRuntimeOptical.value) break
+      if (!current() || nativeBatchStop.value) break
+      if (!nativeRuntimeOptical.value) {
+        nativeBatchStop.value = true
+        break
+      }
       const entry = nativeBatchResults.value[index]
-      entry.status = '核对并采集…'
+      entry.state = 'running'
+      entry.status = '正在核对目标…'
       try {
         // Check displayed endpoint and relation before requesting any new
         // native prompt. The child rechecks the exact current native target.
@@ -380,15 +399,18 @@ async function runNativeSelectedAp(): Promise<void> {
         if (String(detail.site_id) !== scope.siteId || detail.launch_id !== scope.launchId
           || String(detail.device.device_id) !== target.deviceId || detail.device.kind !== 'fit_ap' || detail.device.retired
           || String(detail.controller_id) !== target.acId || address?.role !== target.role || address.address !== target.address) {
+          entry.state = 'not_submitted'
           entry.status = '目标已变化，未采集'
           nativeBatchStop.value = true
           break
         }
         if (!canRequestV2NativeCollection('fit-ap', target.deviceId, target.addressId)) {
+          entry.state = 'not_submitted'
           entry.status = '正式运行时采集入口不可用'
           nativeBatchStop.value = true
           break
         }
+        entry.status = '等待本次采集及原生授权结果…'
         const result = await requestV2NativeCollection({ operation: 'fit-ap', deviceId: target.deviceId, addressId: target.addressId })
         if (!current()) return
         if (result.status === 'observed') {
@@ -399,26 +421,33 @@ async function runNativeSelectedAp(): Promise<void> {
             if (String(page.site_id) !== scope.siteId || page.launch_id !== scope.launchId
               || String(page.fit_ap_id) !== target.deviceId || String(page.address_id) !== target.addressId
               || !page.items.length || page.items.some(item => String(item.ac_id) !== target.acId)) throw new Error('当前事实未核实')
+            entry.state = 'observed'
             entry.status = `已发布，当前光衰读回 ${page.items.length} 条（本页）`
           } catch {
             if (!current()) return
+            entry.state = 'readback_unconfirmed'
             entry.status = '已发布，但当前事实读回未确认'
             nativeBatchStop.value = true
           }
         } else {
+          entry.state = result.status === 'raw_only' ? 'raw_only' : result.status === 'unconfirmed' ? 'unconfirmed' : 'failed'
           entry.status = result.status === 'raw_only' ? '原始数据已保存，当前事实未确认'
             : result.status === 'unconfirmed' ? '结果未确认，请勿重复提交' : '采集未完成或未授权'
           nativeBatchStop.value = true
         }
       } catch {
         if (!current()) return
+        entry.state = 'unconfirmed'
         entry.status = '采集请求未确认，请核对任务记录'
         nativeBatchStop.value = true
       }
     }
     if (current()) {
       for (const entry of nativeBatchResults.value) {
-        if (entry.status === '等待采集' || entry.status === '核对并采集…') entry.status = '未提交'
+        if (entry.state === 'waiting' || entry.state === 'running') {
+          entry.state = 'not_submitted'
+          entry.status = '未提交'
+        }
       }
       nativeBatchNotice.value = nativeBatchStop.value ? '已停止继续提交，请核对各目标结果。' : '已处理所选目标；未选中的 AP 没有采集。'
       await refreshNativeBusinessAfterCollection()
@@ -429,6 +458,17 @@ async function runNativeSelectedAp(): Promise<void> {
   }
 }
 
+function stopNativeSelectedAp(): void {
+  if (!nativeBatchBusy.value || nativeBatchStop.value) return
+  nativeBatchStop.value = true
+  nativeBatchNotice.value = '已请求停止后续目标。本次正在执行的采集仍需确认保存与结束，不会启动下一目标。'
+}
+function openNativeBatchHistory(target: NativeApSelectionTarget): void {
+  if (nativeBatchBusy.value || !nativeScope.value || !nativeBatchResults.value.some(result =>
+    result.target.deviceId === target.deviceId && result.target.addressId === target.addressId
+    && ['observed', 'raw_only', 'readback_unconfirmed', 'unconfirmed'].includes(result.state))) return
+  nativeBatchHistoryTarget.value = target
+}
 const nativeLoading = ref(false)
 const nativeError = ref('')
 const nativeDraft = reactive({ apName: '', station: '' })
@@ -2369,7 +2409,7 @@ onBeforeUnmount(() => {
             <el-checkbox :model-value="nativeSelectedApIds.has(String(row.fit_ap_id))"
               :aria-label="`选择 ${row.ap_name}`"
               :disabled="nativeSelectionBusy || nativeBatchBusy || (!nativeSelectedApIds.has(String(row.fit_ap_id)) && nativeSelectedApRows.length >= NATIVE_AP_SELECTION_LIMIT)"
-              @update:model-value="checked => toggleNativeSelectedAp(row, checked === true)" />
+              @update:model-value="toggleNativeSelectedAp(row, $event === true)" />
             <el-button link type="primary" @click="openNativeDetail(row)">{{ row.ap_name }}</el-button>
           </template>
         </NcDataTable>
@@ -2395,9 +2435,24 @@ onBeforeUnmount(() => {
           <el-button v-if="nativeRuntimeOptical" type="primary"
             :disabled="nativeCollectionBusy || nativeSelectionFailures.length > 0 || !nativeSelectionTargets.length" @click="runNativeSelectedAp">采集所选光衰</el-button>
         </template>
-        <el-button v-if="nativeBatchBusy" :disabled="nativeBatchStop" @click="nativeBatchStop = true">当前目标结束后停止</el-button>
+        <el-button v-if="nativeBatchBusy" :disabled="nativeBatchStop" @click="stopNativeSelectedAp">当前目标结束后停止</el-button>
         <p v-if="nativeBatchNotice" role="status">{{ nativeBatchNotice }}</p>
-        <p v-for="entry in nativeBatchResults" :key="entry.target.deviceId">{{ entry.target.name }} · {{ entry.target.address }}：{{ entry.status }}</p>
+        <p v-if="nativeBatchResults.length" role="status" data-testid="native-ap-batch-counts">
+          共 {{ nativeBatchCounts.total }} 个 · 已完成读回 {{ nativeBatchCounts.observed }} · 待核对结果 {{ nativeBatchCounts.unconfirmed }}
+          · 未完成或未授权 {{ nativeBatchCounts.failed }} · 待处理或未提交 {{ nativeBatchCounts.pending }}
+        </p>
+        <div v-for="entry in nativeBatchResults" :key="entry.target.deviceId">
+          <span>{{ entry.target.name }} · {{ entry.target.address }}：{{ entry.status }}</span>
+          <el-button v-if="['observed', 'raw_only', 'readback_unconfirmed', 'unconfirmed'].includes(entry.state)"
+            link :disabled="nativeBatchBusy" @click="openNativeBatchHistory(entry.target)">查看该地址采集历史</el-button>
+        </div>
+        <section v-if="nativeBatchHistoryTarget && nativeScope" aria-label="所选 AP 地址采集历史">
+          <p>{{ nativeBatchHistoryTarget.name }} · {{ nativeBatchHistoryTarget.address }}（此地址已有历史，包含此前采集；按实际任务证据核对）</p>
+          <el-button link @click="nativeBatchHistoryTarget = undefined">关闭历史</el-button>
+          <V2CollectionHistoryPanel :key="`batch-history-${nativeBatchHistoryTarget.deviceId}-${nativeBatchHistoryTarget.addressId}`"
+            :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="FIT_AP_OPTICAL"
+            :device-id="nativeBatchHistoryTarget.deviceId" :address-id="nativeBatchHistoryTarget.addressId" />
+        </section>
       </section>
       <div class="pagination">
         <span>第 {{ nativeCursors.length }} 页 · 本页显示 {{ nativePage ? nativeVisibleRows.length : '—' }} / {{ nativePage?.items.length ?? '—' }} 条</span>

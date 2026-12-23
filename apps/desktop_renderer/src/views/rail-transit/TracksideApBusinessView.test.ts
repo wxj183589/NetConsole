@@ -860,7 +860,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
-  it('uses ordinary runtime selected AP collection sequentially, reads back exact Current and stops after Raw-only', async () => {
+  it.each(['raw-only', 'operator-stop', 'site-change'] as const)('uses ordinary runtime selected AP collection, exact readback and safe queue stop (%s)', async scenario => {
     const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const base: NativeRow = {
       fit_ap_id: '9007199254740995', ac_id: 3, planning_state: 'not_recorded', association_state: 'unavailable',
@@ -893,7 +893,12 @@ describe('TracksideApBusinessView mounted behavior', () => {
       .mockResolvedValueOnce({ status: 'raw_only' })
     setSiteContextMode('v2-product')
     setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
-    const wrapper = await mountView()
+    const HistoryStub = defineComponent({ props: { siteId: [String, Number], launchId: String, operation: String, deviceId: [String, Number], addressId: [String, Number] },
+      template: '<div data-testid="batch-history-stub">{{ siteId }} {{ launchId }} {{ operation }} {{ deviceId }} {{ addressId }}</div>' })
+    const wrapper = mount(TracksideApBusinessView, { global: { directives: { loading: () => undefined }, stubs: {
+      ...ElementStubs, NcDataTable: NcDataTableStub, NcMultiValueFilter: NcMultiValueFilterStub, V2CollectionHistoryPanel: HistoryStub,
+    } } })
+    await flushPromises()
     await buttons(wrapper, '选择本页 AP')[0].trigger('click')
     await buttons(wrapper, '核对采集目标')[0].trigger('click')
     await flushPromises()
@@ -901,17 +906,41 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await buttons(wrapper, '采集所选光衰')[0].trigger('click')
     await flushPromises()
     expect(platformMocks.requestV2NativeCollection).toHaveBeenCalledExactlyOnceWith({ operation: 'fit-ap', deviceId: base.fit_ap_id, addressId: '41' })
+    if (scenario === 'operator-stop') {
+      await buttons(wrapper, '当前目标结束后停止')[0].trigger('click')
+      expect(wrapper.text()).toContain('已请求停止后续目标')
+      expect(buttons(wrapper, '当前目标结束后停止')[0].attributes('disabled')).toBeDefined()
+    } else if (scenario === 'site-change') {
+      markSiteContextSwitching()
+      await flushPromises()
+    }
     finish({ status: 'observed' })
     await flushPromises()
-    expect(platformMocks.requestV2NativeCollection.mock.calls.map(call => call[0])).toEqual([
-      { operation: 'fit-ap', deviceId: rows[0].fit_ap_id, addressId: '41' },
-      { operation: 'fit-ap', deviceId: rows[1].fit_ap_id, addressId: '42' },
-    ])
+    const expected = [{ operation: 'fit-ap', deviceId: rows[0].fit_ap_id, addressId: '41' }]
+    if (scenario === 'raw-only') expected.push({ operation: 'fit-ap', deviceId: rows[1].fit_ap_id, addressId: '42' })
+    expect(platformMocks.requestV2NativeCollection.mock.calls.map(call => call[0])).toEqual(expected)
+    if (scenario === 'site-change') {
+      expect(wrapper.find('[aria-label="待采集 AP"]').exists()).toBe(false)
+      expect(nativeApi.getFitApOpticalPage).not.toHaveBeenCalled()
+      wrapper.unmount()
+      return
+    }
     const basket = wrapper.get('[aria-label="待采集 AP"]')
     expect(basket.text()).toContain('First AP · 192.0.2.11：已发布，当前光衰读回 1 条')
-    expect(basket.text()).toContain('Second AP · 192.0.2.12：原始数据已保存，当前事实未确认')
+    expect(basket.text()).toContain(scenario === 'raw-only'
+      ? 'Second AP · 192.0.2.12：原始数据已保存，当前事实未确认'
+      : 'Second AP · 192.0.2.12：未提交')
     expect(basket.text()).toContain('Third AP · 192.0.2.13：未提交')
     expect(basket.text()).toContain('已停止继续提交')
+    const counts = basket.get('[data-testid="native-ap-batch-counts"]').text()
+    expect(counts).toContain('已完成读回 1')
+    expect(counts).toContain(scenario === 'raw-only' ? '待核对结果 1' : '待核对结果 0')
+    expect(counts).toContain(scenario === 'raw-only' ? '待处理或未提交 1' : '待处理或未提交 2')
+    const historyButtons = buttons(wrapper, '查看该地址采集历史')
+    expect(historyButtons).toHaveLength(scenario === 'raw-only' ? 2 : 1)
+    await historyButtons[scenario === 'raw-only' ? 1 : 0].trigger('click')
+    const history = wrapper.get('[data-testid="batch-history-stub"]').text()
+    expect(history).toContain(`${scope.siteId} ${scope.launchId} FIT_AP_OPTICAL ${rows[scenario === 'raw-only' ? 1 : 0].fit_ap_id} ${scenario === 'raw-only' ? '42' : '41'}`)
     expect(api.startTracksideApUpdate).not.toHaveBeenCalled()
     wrapper.unmount()
   })
