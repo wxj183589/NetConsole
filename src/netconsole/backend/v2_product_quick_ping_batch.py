@@ -1,6 +1,6 @@
 """Bounded ordinary multi-target Quick Ping using the existing native owner.
 
-A bounded wave of independent device addresses enters the shared Catalog
+Independent device addresses refill bounded slots in the shared Catalog
 scheduler. This is not another pool. Device identity stays exclusive, while
 the trusted runtime owns one physical site guard for active native owners. A queued or
 unattempted selection is never represented as a persisted Task.
@@ -242,37 +242,37 @@ class ProductQuickPingBatch:
             self._rows = [_TargetOutcome(item.device_id,item.address_id) for item in targets]
         try:
             remaining = list(self._rows)
-            # A bounded wave can have only one selected address per device.
-            # Preserve selection order within each device without fabricating
-            # scheduler jobs for targets not yet submitted.
-            while remaining and not self._stop.is_set() and self._lease_active():
-                wave = []
-                devices = set()
-                for row in remaining:
-                    if row.device_id not in devices:
-                        devices.add(row.device_id)
-                        wave.append(row)
-                    if len(wave) >= self._scheduler.max_active:
-                        break
-                accepted = []
-                rejected = False
-                for row in wave:
-                    if self._stop.is_set() or not self._lease_active():
+            inflight = {}
+            wake = Event()
+            rejected = False
+            # One accepted ticket per device; completion of an independent
+            # device permits the next address without waiting for a slow peer.
+            while remaining or inflight:
+                wake.clear()
+                for device_id, ticket in tuple(inflight.items()):
+                    _, _, future, deadline = ticket
+                    if not future.done() and (future.running() or monotonic() < deadline):
+                        continue
+                    if not self._join_one(*ticket):
+                        rejected = True
+                    del inflight[device_id]
+                while (remaining and not rejected and not self._stop.is_set()
+                       and self._lease_active() and len(inflight) < self._scheduler.max_active):
+                    row = next((item for item in remaining if item.device_id not in inflight), None)
+                    if row is None:
                         break
                     remaining.remove(row)
                     ticket = self._submit_one(row)
                     if ticket is None:
                         rejected = True
                         break
-                    accepted.append(ticket)
-                # Even if a later submit failed, drain every accepted ticket
-                # and preserve its individual durable outcome first.
-                for ticket in accepted:
-                    if not self._join_one(*ticket):
-                        rejected = True
-                with self._lock:
-                    if self._active or rejected:
-                        break
+                    inflight[row.device_id] = ticket
+                    ticket[2].add_done_callback(lambda _: wake.set())
+                if not inflight:
+                    break
+                deadlines = [ticket[3] for ticket in inflight.values()
+                             if not ticket[2].running() and not ticket[2].done()]
+                wake.wait(max(0.0, min(deadlines) - monotonic()) if deadlines else None)
         finally:
             with self._lock:
                 for row in self._rows:

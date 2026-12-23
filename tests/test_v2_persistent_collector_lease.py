@@ -1633,6 +1633,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
     parallel_entered = Event()
     individual_mode,individual_release,individual_stopped=Event(),Event(),Event()
     overlap_qp, overlap_entered, overlap_release = Event(), Event(), Event()
+    rolling_mode,slow_entered,slow_release,refill_entered=Event(),Event(),Event(),Event()
     from threading import Lock
     active_targets, target_lock = set(), Lock()
 
@@ -1644,6 +1645,11 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         def records(self):
             for i in range(3):
                 yield (json.dumps({"resp": {"host": self.target, "seq": i, "size": 72, "rtt": .1}}) + "\n").encode(), _RAW_TIME, 100
+                if rolling_mode.is_set() and i == 0:
+                    if self.target=="127.0.0.2":
+                        slow_entered.set()
+                        assert slow_release.wait(5)
+                    elif self.target=="192.0.2.1":refill_entered.set()
                 if overlap_qp.is_set() and i == 0:
                     overlap_entered.set()
                     assert overlap_release.wait(4)
@@ -2746,13 +2752,39 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             final=client.post(cancel_path,params=cancel_scope,headers=headers)
             assert final.status_code==200 and final.json()["native_outcome"]=="FAILED" and final.json()["drain"]=="DRAINED"
             assert reopened.collector_guard_drained
+        # A slow independent peer may not block replenishing the completed
+        # device's alternate address; the same device still stays exclusive.
+        with catalog.open_v2_persistent_catalog(enrollment,session_token=token,launch_id=reopened.launch_id,
+                runtime_admission=reopened,live_static_enrollment=reopened.live_static_enrollment) as app, TestClient(app) as client:
+            rolling_mode.set()
+            replies=[]
+            worker=Thread(target=lambda:replies.append(client.post(base+"/batch/start",params=qp_query,headers=headers,
+                   json={"targets":[chosen,other,{"device_id":"11","address_id":"21"}]})))
+            worker.start()
+            try:
+                assert slow_entered.wait(3)
+                assert refill_entered.wait(2), "free finite slot remained idle behind slow independent device"
+                current=client.get(base+"/batch/status",params=qp_query,headers=headers).json()["items"]
+                assert current[0]["state"]=="COMPLETED" and current[1]["state"]=="RUNNING"
+            finally:
+                slow_release.set();worker.join(6);rolling_mode.clear()
+            assert replies[0].status_code==200,replies[0].text
+            rows=replies[0].json()["items"]
+            assert all(row["state"]=="COMPLETED" and row["facts"]==3 and row["raw_records"]==4 for row in rows)
+            for row in rows:
+                query={"site_id":qp_query["site_id"],"launch_id":reopened.launch_id,
+                       "task_id":row["task_id"],"session_id":row["session_id"]}
+                readback=client.get(base+"/batch/history",params=query,headers=headers)
+                assert readback.status_code==200,readback.text
+                assert len(readback.json()["facts"])==3
+            assert reopened.collector_guard_drained
     with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
         db.execute("INSERT INTO source_generations VALUES (?,2)", (local_source,))
     db.close()
     assert reopened.local_source_state() == "BLOCKED"
     with pytest.raises(PermissionError):
         reopened.allocate_target(11,22)
-    assert len(spawned) == (26 if mode == "fresh" else 3) and not exclusive
+    assert len(spawned) == (29 if mode == "fresh" else 3) and not exclusive
 
 
 def test_enrolled_quick_ping_completion_reopens_original_native_proof(facts_trial):
