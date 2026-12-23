@@ -450,6 +450,8 @@ def open_v2_persistent_catalog(
     ) as collection_scheduler:
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
         app.add_middleware(DesktopSessionMiddleware, token=session_token)
+        from netconsole.backend.v2_local_network_calculator import install_local_network_calculator
+        install_local_network_calculator(app)
         quick_ping_lock = Lock()
         quick_ping_stopping = Event()
         unattended_cycles = UnattendedCycleOwner(quick_ping_stopping)

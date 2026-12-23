@@ -7,7 +7,7 @@ import traffic from './TrafficTestView.vue?raw'
 
 describe('unified network tools view', () => {
   it('keeps toolbox, traffic and wireless as single owned surfaces', () => {
-    expect(page).toContain('<NetworkToolboxPanel />')
+    expect(page).toContain('<NetworkToolboxPanel :calculation-only=')
     expect(page).not.toContain('TrafficTestView')
     expect(page).not.toContain('WirelessScanPanel')
     expect(traffic).toContain('<TcpPortTestPanel />')

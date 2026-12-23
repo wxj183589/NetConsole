@@ -53,6 +53,11 @@ export function calculateWildcard(text: string): Promise<ToolboxResult> {
   return apiRequest<ToolboxResult>('/api/network-tools/toolbox/wildcard', { method: 'POST', body: JSON.stringify({ text }) })
 }
 
+/** V2 pure offline calculation, never calls legacy probe/task endpoints. */
+export function calculateV2Local(operation:'ipv4'|'ipv6'|'vlsm'|'subnets'|'summarize'|'wildcard',payload:Record<string,unknown>):Promise<ToolboxResult> {
+  return apiRequest<ToolboxResult>(`/api/v2/integer/local-calculator/${operation}`,{method:'POST',body:JSON.stringify(payload),coalesce:false})
+}
+
 export function startNetworkTask(value: NetworkTaskStartRequest): Promise<NetworkTaskResponse> {
   return apiRequest<NetworkTaskResponse>('/api/network-tools/tasks', { method: 'POST', body: JSON.stringify(value) })
 }

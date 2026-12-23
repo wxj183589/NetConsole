@@ -6,7 +6,7 @@ import { getRuntimeConfig } from '../platform/runtime'
 const V2_PRODUCT_ROUTES = new Set([
   'device-management', 'device-archives', 'ac-controllers', 'rail-transit-infrastructure', 'rail-trackside-ap-business', 'rail-transit-ap-design',
   'ground-unattended-replay', 'rail-history-v2', 'site-storage', 'tasks', 'system-settings',
-  'v2-product-unavailable',
+  'v2-product-unavailable', 'tools-connectivity',
 ])
 
 export function isV2ProductMode(): boolean {
