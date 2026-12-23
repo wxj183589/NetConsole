@@ -18,9 +18,9 @@ const end = 1_800_000_000_000
 const query = (url: string) => new URL(url, 'http://localhost').searchParams
 const calls = (operation: string) => request.mock.calls.filter(([url]) => url.includes(`/${operation}?`))
 
-function reply(url: string) {
+function reply(url: string, latestEnd = end) {
   const params = query(url)
-  const windowEnd = Number(params.get('anchor_end_ms') ?? end)
+  const windowEnd = Number(params.get('anchor_end_ms') ?? latestEnd)
   const start = windowEnd - 1000 * Number(params.get('window_seconds'))
   const base = {
     model: 'netconsole-v2-integer', schema_version: 1, site_id: Number(params.get('site_id')),
@@ -57,8 +57,8 @@ const open = () => mount(GroundNativeLiveSummary, {
 const button = (view: ReturnType<typeof open>, text: string) => view.findAll('button').find((item) => item.text() === text)!
 
 enableAutoUnmount(afterEach)
-beforeEach(() => request.mockReset().mockImplementation(async (url: string) => reply(url)))
-afterEach(() => vi.useRealTimers())
+beforeEach(() => { request.mockReset().mockImplementation(async (url: string) => reply(url)) })
+afterEach(() => { vi.useRealTimers() })
 
 it('下钻到另一个地址和业务时只发送同窗请求，明确返回实时后才解锁', async () => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
@@ -84,6 +84,65 @@ it('下钻到另一个地址和业务时只发送同窗请求，明确返回实�
   expect(calls('live-summary')).toHaveLength(2)
   expect(query(calls('live-summary')[1]![0]).has('anchor_end_ms')).toBe(false)
   expect(view.find('[data-testid="ground-live-pinned"]').exists()).toBe(false)
+})
+
+it('普通轮询失败时保留上一成功窗口，直到校验到新数据才清除告警', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  const view = open()
+  await flushPromises()
+  const trend = '[data-testid="ground-live-stale"]'
+  const groups = '[data-testid="ground-live-group-stale"]'
+  const count = '[data-testid="ground-live-count"]'
+  const group = '[data-testid="ground-live-address-group"]'
+  request.mockRejectedValueOnce(new Error('groups unavailable')).mockRejectedValueOnce(new Error('trend unavailable'))
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(view.findAll('[role="alert"]')).toHaveLength(2)
+  expect(view.get(trend).text()).toContain(new Date(end).toLocaleString())
+  expect(view.get(groups).text()).toContain(new Date(end).toLocaleString())
+  expect(view.get(count).text()).toContain('已观测 65 条')
+  expect(view.findAll(group)).toHaveLength(4)
+
+  const nextEnd = end + 10_000
+  const finish: (() => void)[] = []
+  for (let i = 0; i < 2; i++) {
+    request.mockImplementationOnce((url: string) => new Promise(resolve => {
+      finish.push(() => resolve(reply(url, nextEnd)))
+    }))
+  }
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(finish).toHaveLength(2)
+  expect(view.findAll('[role="alert"]')).toHaveLength(2)
+  expect(view.get(trend).text()).toContain(new Date(end).toLocaleString())
+  expect(view.get(groups).text()).toContain(new Date(end).toLocaleString())
+  finish.forEach(resolve => resolve())
+  await flushPromises()
+  expect(view.findAll('[role="alert"]')).toHaveLength(0)
+  expect(view.find(trend).exists()).toBe(false)
+  expect(view.find(groups).exists()).toBe(false)
+  await view.findAll(group)[1]!.get('button').trigger('click')
+  expect(query(calls('live-summary').at(-1)![0]).get('anchor_end_ms')).toBe(String(nextEnd))
+})
+
+it('更换局点时清除上一成功窗口，并不接纳旧局点的轮询结果', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  const view = open()
+  await flushPromises()
+  request.mockRejectedValueOnce(new Error('groups unavailable')).mockRejectedValueOnce(new Error('trend unavailable'))
+  await vi.advanceTimersByTimeAsync(5000)
+  let finish!: () => void
+  request.mockImplementationOnce(() => new Promise(() => {}))
+    .mockImplementationOnce((url: string) => new Promise(resolve => { finish = () => resolve(reply(url)) }))
+  await vi.advanceTimersByTimeAsync(5000)
+  const old = calls('live-summary').at(-1)![1].signal as AbortSignal
+  request.mockImplementation(() => new Promise(() => {}))
+  await view.setProps({ scope: { ...scope, siteId: '10' } })
+  expect(old.aborted).toBe(true)
+  finish()
+  await flushPromises()
+  expect(view.findAll('[role="alert"]')).toHaveLength(0)
+  expect(view.find('[data-testid="ground-live-count"]').exists()).toBe(false)
+  expect(view.find('[data-testid="ground-live-address-group"]').exists()).toBe(false)
+  expect(query(calls('live-summary').at(-1)![0]).get('site_id')).toBe('10')
 })
 
 it('趋势和分组第二页失败时不显示空数据，并能原样重试查询', async () => {
