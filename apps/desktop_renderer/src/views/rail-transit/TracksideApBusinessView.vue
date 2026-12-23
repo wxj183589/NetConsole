@@ -33,7 +33,7 @@ import { t } from '../../i18n/runtime'
 import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 import { useExternalTerminalLauncher } from '../../composables/useExternalTerminalLauncher'
 import { useDeviceConsoleTab } from '../../composables/useDeviceConsoleTab'
-import { getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { downloadBackendResource,getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, listIntegerCatalogOrganizations } from '../../api/v2IntegerCatalog'
@@ -45,7 +45,7 @@ import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
 import { getOpticalBatch, stopOpticalBatch, type OpticalBatchStatus } from '../../api/v2OpticalBatch'
 import { getTracksideApBusinessPage, getTracksideApInventorySummary, getTracksideApPlacement, getTracksideApSelection } from '../../api/v2TracksideAp'
-import { TRACKSIDE_AP_COLUMNS, TRACKSIDE_OPTICAL_EVIDENCE_LABELS, TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS, countTracksidePageEvidence, tracksideApDisplayValue, tracksideApId, tracksideApPageTsv, tracksideApOpticalFactTsv } from '../../api/v2TracksideApScope'
+import { TRACKSIDE_AP_COLUMNS, TRACKSIDE_OPTICAL_EVIDENCE_LABELS, TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS, countTracksidePageEvidence, tracksideApDisplayValue, tracksideApId, tracksideApPageTsv, tracksideApOpticalFactTsv,tracksideApWorkbookQuery } from '../../api/v2TracksideApScope'
 import type { TracksideApBusinessPage as NativeTracksidePage, TracksideApBusinessRow as NativeTracksideRow, TracksideApFilters, TracksideApInventorySummary, TracksideApOpticalFactExportRow, TracksideApPlacement, TracksideApOrganization, TracksideApSelection, TracksideApSelectionRole } from '../../api/v2TracksideApScope'
 import { getActiveSite } from '../../api/siteStorage'
 import type { NcDataTableContextMenuItem } from '../../components/table/NcDataTableContextMenu'
@@ -608,6 +608,26 @@ const nativeLoading = ref(false)
 const nativeError = ref('')
 const nativeDraft = reactive({ apName: '', station: '', includeDescendants: false })
 const nativeApplied = ref<TracksideApFilters>({ apName: '', station: '' })
+const nativeWorkbookBusy=ref(false)
+const nativeWorkbookAvailable=computed(()=>!!nativeScope.value&&getRuntimeConfig().v2LocalSshConfiguration===true)
+const nativeWorkbookFiltered=computed(()=>!!(nativeApplied.value.apName||nativeApplied.value.station||nativeApplied.value.stationId!==undefined||nativeApplied.value.organizationId!==undefined))
+async function exportNativeCurrentWorkbook(mode:'visible'|'selected'|'filtered'){
+  const scope=nativeScope.value,key=nativeScopeKey.value
+  if(!scope||!nativeWorkbookAvailable.value||nativeWorkbookBusy.value||nativeLoading.value)return
+  try{
+    const query=tracksideApWorkbookQuery(scope,mode==='filtered'?{filters:{...nativeApplied.value}}:
+      {ids:(mode==='visible'?nativeVisibleRows.value:nativeSelectedApRows.value).map(row=>row.fit_ap_id)})
+    nativeWorkbookBusy.value=true
+    const result=await downloadBackendResource({apiPath:'/api/v2/integer/catalog/trackside-ap/export',query,
+      suggestedName:'NetConsole-V2-轨旁AP-'+exportTimestamp()+'.xlsx',filters:[{name:'Excel 工作簿',extensions:['xlsx']}]})
+    if(key!==nativeScopeKey.value)return
+    if(result.status==='saved')ElMessage.success('已保存所选范围的当前轨旁 AP 事实；未核验字段保持未知。')
+    else if(result.status==='started')ElMessage.info('已请求下载轨旁 AP 工作簿。')
+    else if(result.status==='failed')ElMessage.error('未确认工作簿保存。若当前有采集任务，请先自行停止并确认排空后重试。')
+  }catch{if(key===nativeScopeKey.value)ElMessage.error('未能导出明确范围；请核对选择与当前采集状态。')}
+  finally{nativeWorkbookBusy.value=false}
+}
+
 const nativeGroupRole = ref<TracksideApSelectionRole>('PRIMARY')
 const nativeGroupPreview = ref<TracksideApSelection>()
 const nativeGroupBusy = ref(false)
@@ -2786,6 +2806,12 @@ onBeforeUnmount(() => {
         <div class="actions">
           <el-button :disabled="nativeLoading || nativeSelectionBusy || nativeBatchBusy || nativeOpticalReviewBusy || !nativeScope || !nativeVisibleRows.length" @click="selectNativeVisibleAp">选择本页 AP</el-button>
           <el-button :disabled="nativeLoading || !nativeScope || !nativeVisibleRows.length" @click="copyNativePage">{{ nativeOpticalFilter || nativeAssociationFilter ? '复制本页筛选结果' : '复制本页表格' }}</el-button>
+          <template v-if="nativeWorkbookAvailable">
+            <el-button :disabled="nativeLoading||nativeWorkbookBusy||!nativeVisibleRows.length" @click="exportNativeCurrentWorkbook('visible')">导出本页显示 Excel</el-button>
+            <el-button :disabled="nativeLoading||nativeWorkbookBusy||!nativeSelectedApRows.length||nativeSelectedApRows.length>64" @click="exportNativeCurrentWorkbook('selected')">导出已选 AP Excel（最多64）</el-button>
+            <el-button :disabled="nativeLoading||nativeWorkbookBusy||!nativeWorkbookFiltered" @click="exportNativeCurrentWorkbook('filtered')">导出名称/站点筛选 Excel（跨页）</el-button>
+          </template>
+
           <el-button :disabled="nativeLoading || !nativeScope || nativeCursors.length <= 1" @click="loadNativeRows(nativeCursors.slice(0, -1))">上一页</el-button>
           <el-button :disabled="nativeLoading || !nativeScope || nativePage?.next_cursor == null" @click="nativePage?.next_cursor != null && loadNativeRows([...nativeCursors, nativePage.next_cursor])">下一页</el-button>
         </div>

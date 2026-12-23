@@ -126,6 +126,7 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: /^\/api\/v2\/integer\/history-index\/mesh-observation-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format']) },
   { pattern: /^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/, query: new Set(['site_id','requested_launch_id']), required: new Set(['site_id','requested_launch_id']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/ac-fit-ap-resources\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','address_id','role','address','source_id','generation_id','observed_at_ns','evidence']), required: new Set(['site_id','requested_launch_id','ac_id','address_id','role','address','source_id','generation_id','observed_at_ns','evidence']) },
+  { pattern: /^\/api\/v2\/integer\/catalog\/trackside-ap\/export$/,query:new Set(['site_id','requested_launch_id','mode','selected_ids','ap_name','station','station_id','organization_id','include_descendants']),required:new Set(['site_id','requested_launch_id','mode']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/fit-ap-inventory\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','mode','search','org_id','unassigned','selected_ids']), required: new Set(['site_id','requested_launch_id','ac_id','mode']) },
   { pattern: /^\/api\/v2\/integer\/history-index\/wmesh-event-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','mac','mac_field','keyword','format']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','format']) },
   { pattern: /^\/api\/v2\/integer\/unattended\/history\/export$/, query: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format', 'device_id', 'address_id']), required: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format']) },
@@ -792,6 +793,7 @@ export function validateBackendDownloadRequest(value: unknown): BackendDownloadR
   validateArtifactEndpoint(apiPath, query ?? {})
   const artifactSuffix = validateArtifactFileName(saveOptions.suggestedName)
   if (/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath) && artifactSuffix!=='.raw') throw new TypeError('V2 Raw requires .raw file')
+  if(apiPath==='/api/v2/integer/catalog/trackside-ap/export'&&artifactSuffix!=='.xlsx')throw new TypeError('轨旁 AP 工作簿必须为 XLSX')
   if ((apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export'||apiPath === '/api/v2/integer/catalog/ac-fit-ap-resources/export') && artifactSuffix !== '.xlsx') throw new TypeError('V2 FIT-AP resource workbook requires XLSX')
   if (apiPath === '/api/v2/integer/catalog/device-archive/export' && artifactSuffix !== '.csv') {
     throw new TypeError('V2 device archive export must use a CSV Artifact')
@@ -1119,6 +1121,18 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
   if(rawTask&&(!/^[1-9][0-9]{0,18}$/.test(query.site_id)||BigInt(query.site_id)>9223372036854775807n
       ||BigInt(rawTask[1])>9223372036854775807n||!/^[a-f0-9]{32}$/.test(query.requested_launch_id)))
     throw new TypeError('invalid native Raw scope')
+  if(apiPath==='/api/v2/integer/catalog/trackside-ap/export'){
+    const validId=(value:string|undefined)=>Boolean(value&&/^[1-9][0-9]{0,18}$/.test(value)&&BigInt(value)<=9223372036854775807n)
+    const values=query.selected_ids?.split(',')??[],filters=['ap_name','station','station_id','organization_id','include_descendants'].filter(k=>k in query)
+    if(!validId(query.site_id)||!/^[a-f0-9]{32}$/.test(query.requested_launch_id)||!['selected','filtered'].includes(query.mode)
+        ||(query.mode==='selected'?(!values.length||values.length>64||new Set(values).size!==values.length||!values.every(validId)||filters.length>0)
+          :('selected_ids' in query||!filters.some(k=>k!=='include_descendants')))
+        ||('station_id' in query&&(!validId(query.station_id)||'station' in query))
+        ||('organization_id' in query&&(!validId(query.organization_id)||'station' in query||'station_id' in query))
+        ||('include_descendants' in query&&(!['0','1'].includes(query.include_descendants)||!('organization_id' in query)))
+        ||['ap_name','station'].some(k=>k in query&&(!query[k]||query[k].trim()!==query[k]||query[k].length>200||/[\x00-\x1f]/.test(query[k]))))
+      throw new TypeError('invalid exact trackside AP export scope')
+  }
   if(apiPath==='/api/v2/integer/catalog/ac-fit-ap-resources/export'){
     const validId=(value:string|undefined)=>Boolean(value&&/^[1-9][0-9]{0,18}$/.test(value)&&BigInt(value)<=9223372036854775807n)
     if(!['site_id','ac_id','address_id','source_id','generation_id','observed_at_ns'].every(key=>validId(query[key]))

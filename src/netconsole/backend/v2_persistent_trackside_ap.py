@@ -11,7 +11,7 @@ from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap
 _NO_STORE = {"Cache-Control": "no-store"}
 
 
-def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str) -> None:
+def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,runtime=None) -> None:
     # Private parent action only: never a renderer file path or download route.
     app.state.capture_trackside_ap_workbook = (
         lambda: build_trackside_ap_workbook(site, launch_id=launch_id)
@@ -93,14 +93,59 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str) ->
         except ValueError:
             raise HTTPException(400, "invalid trackside AP cursor", headers=_NO_STORE) from None
         try:
-            page = read_trackside_ap_business(
-                site, after_id=cursor, limit=limit, ap_name=ap_name, station=station, station_id=station_key,
-                organization_id=organization, include_descendants=descendants,
-            )
+            options=dict(after_id=cursor,limit=limit,ap_name=ap_name,station=station,station_id=station_key,
+                organization_id=organization,include_descendants=descendants)
+            if runtime is not None and "dynamic" not in site.domains:
+                try:
+                    with runtime.hold_site() as (native,_,__),native.transaction_guard():
+                        page=read_trackside_ap_business(native,**options)
+                except (OSError,ValueError,RuntimeError,sqlite3.DatabaseError):
+                    # Current cannot be inferred when the trusted read owner
+                    # is temporarily unavailable; explicitly Static-only.
+                    page=read_trackside_ap_business(site,**options)
+            else:page=read_trackside_ap_business(site,**options)
         except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
             raise HTTPException(503, "persistent V2 trackside AP data unavailable", headers=_NO_STORE) from None
         return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **page}
 
+
+    if runtime is not None:
+        if not runtime.matches(runtime.enrollment,launch_id) or runtime.enrollment.site_id!=site.site_id or runtime.enrollment.root/str(site.site_id)!=site.directory:
+            raise PermissionError("trackside export native owner differs from site")
+
+        @app.get("/api/v2/integer/catalog/trackside-ap/export")
+        def export_selected(request:Request,response:Response,site_id:str,requested_launch_id:str,mode:str,
+            selected_ids:str|None=Query(None,max_length=1280),ap_name:str|None=Query(None,max_length=200),
+            station:str|None=Query(None,max_length=200),station_id:str|None=None,organization_id:str|None=None,include_descendants:str|None=None):
+            allowed={"site_id","requested_launch_id","mode","selected_ids","ap_name","station","station_id","organization_id","include_descendants"}
+            require_scope(request,response,site_id,requested_launch_id,allowed)
+            selected=()
+            if mode=="selected":
+                if selected_ids is None or set(request.query_params.keys()) & {"ap_name","station","station_id","organization_id","include_descendants"}:
+                    raise HTTPException(400,"exact selected AP scope required",headers=_NO_STORE)
+                try:
+                    values=selected_ids.split(",")
+                    if not 1<=len(values)<=64 or len(set(values))!=len(values) or any(re.fullmatch("[1-9][0-9]{0,18}",v) is None for v in values):raise ValueError
+                    selected=tuple(require_id(int(v)) for v in values)
+                except ValueError:raise HTTPException(400,"invalid selected AP identities",headers=_NO_STORE) from None
+            elif mode!="filtered" or selected_ids is not None:
+                raise HTTPException(400,"invalid AP export scope",headers=_NO_STORE)
+            station_key=require_filters(ap_name,station,station_id)
+            organization,descendants=require_organization(station,station_id,organization_id,include_descendants)
+            if mode=="filtered" and all(v is None for v in (ap_name,station,station_key,organization)):
+                raise HTTPException(400,"explicit AP inventory filter required",headers=_NO_STORE)
+            try:
+                # A full multi-page Current report is a point-in-time read.
+                # Acquire exclusive native scope; never stop another owner.
+                if not runtime.collector_guard_drained:raise PermissionError("active native capture prevents consistent export")
+                with runtime.hold_site(exclusive=True) as (native,_,__),native.transaction_guard():
+                    workbook=build_trackside_ap_workbook(native,launch_id=launch_id,ap_name=ap_name,station=station,
+                        station_id=station_key,organization_id=organization,include_descendants=descendants,selected_ids=selected)
+                if not site.active():raise PermissionError("trackside AP export lease ended")
+            except (OSError,ValueError,RuntimeError,sqlite3.DatabaseError):
+                raise HTTPException(409,"trackside AP export requires consistent available Current data; stop active capture if needed",headers=_NO_STORE) from None
+            return Response(workbook.data,media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                headers={**_NO_STORE,"Content-Disposition":'attachment; filename="netconsole-v2-trackside-ap.xlsx"',"Content-Length":str(len(workbook.data))})
 
     @app.get("/api/v2/integer/catalog/trackside-ap/selection")
     def trackside_ap_selection(request: Request, response: Response, site_id: str, requested_launch_id: str,

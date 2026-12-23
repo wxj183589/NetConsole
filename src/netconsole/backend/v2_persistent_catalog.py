@@ -901,7 +901,7 @@ def open_v2_persistent_catalog(
         install_persistent_ac_mesh_collect_route(app, site, launch_id, owner=ac_mesh_owner, scheduler=collection_scheduler, runtime_owner=runtime_ac)
         from netconsole.backend.v2_persistent_config_snapshot import install_persistent_config_snapshot_routes
         install_persistent_config_snapshot_routes(app, site, launch_id, owner=runtime_config_snapshot, scheduler=collection_scheduler)
-        install_persistent_trackside_ap_route(app, site, launch_id)
+        install_persistent_trackside_ap_route(app, site, launch_id,runtime=runtime_admission)
         install_persistent_syslog_history_route(
             app, enrollment, launch_id, lease_active=site.active, reader=syslog_history_reader,
         )

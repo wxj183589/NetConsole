@@ -309,7 +309,7 @@ def read_trackside_ap_inventory_summary(
 def read_trackside_ap_business(
     site, *, after_id: int | None = None, limit: int = _MAX_PAGE,
     ap_name: str | None = None, station: str | None = None, station_id: int | None = None,
-    organization_id: int | None = None, include_descendants: bool = False,
+    organization_id: int | None = None, include_descendants: bool = False, selected_ids: tuple[int,...] = (),
 ) -> dict:
     """One exact site page. Static rows remain visible even if Dynamic is unavailable."""
     if after_id is not None:
@@ -317,6 +317,11 @@ def read_trackside_ap_business(
     if type(limit) is not int or not 1 <= limit <= _MAX_PAGE or not site.active():
         raise ValueError("invalid active trackside AP page scope")
     _validate_inventory_filters(ap_name, station, station_id, organization_id, include_descendants)
+    if type(selected_ids) is not tuple or len(selected_ids)>64 or len(set(selected_ids))!=len(selected_ids):
+        raise ValueError("invalid exact trackside AP selection")
+    for identity in selected_ids:require_id(identity)
+    selection_clause=" AND ap.device_id IN ("+",".join("?" for _ in selected_ids)+")" if selected_ids else ""
+
     with closing(site._open("static")) as static:
         static.execute("PRAGMA trusted_schema=OFF")
         static.execute("PRAGMA query_only=ON")
@@ -340,9 +345,9 @@ def read_trackside_ap_business(
                  AND (? IS NULL OR instr(lower(ap.name),lower(?))>0)
                  AND (? IS NULL OR org.name=?) AND (? IS NULL OR org.org_id=?)
                  AND (? IS NULL OR ap.org_id IN (SELECT org_id FROM selected_orgs))
-               ORDER BY ap.device_id LIMIT ?""",
+               """+selection_clause+" ORDER BY ap.device_id LIMIT ?",
             (organization_id, int(include_descendants), after_id or 0, ap_name, ap_name, station, station, station_id, station_id,
-             organization_id, limit + 1),
+             organization_id, *selected_ids, limit + 1),
         ).fetchall()
         page = rows[:limit]
         facts_available = "dynamic" in site.domains

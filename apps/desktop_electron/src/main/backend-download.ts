@@ -239,6 +239,9 @@ export class BackendDownloadManager {
         if(route==='v2_unattended_history'&&this.options.exclusivePublication&&(exactSize===undefined||exactSize>64*1024*1024
             ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='application/json'))
           throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','历史证据长度或格式未确认。')
+        if(route==='v2_trackside_ap'&&(!response.headers.has('content-length')||exactSize===undefined||exactSize>16*1024*1024
+          ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'))
+          throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','轨旁 AP 工作簿长度或格式未核实。')
         if(route==='v2_fit_ap_inventory' &&(!response.headers.has('content-length')||exactSize===undefined||exactSize>8*1024*1024
           ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'))
           throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','FIT-AP 工作簿长度或格式未核实。')
@@ -535,6 +538,7 @@ function downloadRouteCategory(apiPath: string): string {
   if (apiPath.startsWith('/api/config-collection/')) return 'config_collection'
   if (apiPath.startsWith('/api/rail-transit/mesh-analysis/')) return 'mesh_analysis'
   if (/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_collection_raw'
+  if (apiPath === '/api/v2/integer/catalog/trackside-ap/export') return 'v2_trackside_ap'
   if (apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export' || apiPath === '/api/v2/integer/catalog/ac-fit-ap-resources/export') return 'v2_fit_ap_inventory'
   if (apiPath === '/api/v2/integer/catalog/device-archive/export') return 'v2_device_archive'
   if (apiPath === '/api/v2/integer/unattended/history/export') return 'v2_unattended_history'

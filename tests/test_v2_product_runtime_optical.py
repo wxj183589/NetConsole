@@ -318,6 +318,35 @@ def test_runtime_optical_mounted_catalog_shared_scheduler_and_exact_task_evidenc
         assert history.status_code==200 and str(history.json()["items"][0]["task_id"])==task_id
         raw=client.get(f"/api/v2/integer/collection-history/{task_id}/raw",params=query,headers=headers)
         assert raw.status_code==200 and raw.content==f.payload
+        from openpyxl import load_workbook
+        from io import BytesIO
+        trackside="/api/v2/integer/catalog/trackside-ap"
+        page=client.get(trackside,params=query,headers=headers)
+        assert page.status_code==200,page.text
+        assert page.json()["facts_status"]=="available"
+        selected=next(row for row in page.json()["items"] if str(row["fit_ap_id"])==str(f.ap))
+        assert selected["ap_rx_power"]==-7.55 and selected["ap_optical_state"]=="observed"
+        report_query=query|{"mode":"selected","selected_ids":str(f.ap)}
+        report=client.get(trackside+"/export",params=report_query,headers=headers)
+        assert report.status_code==200,report.text[:100]
+        workbook=load_workbook(BytesIO(report.content),read_only=True)
+        rows=list(workbook["轨旁AP业务"].values)
+        assert len(rows)==2 and rows[1][9]==-7.55
+        evidence=list(workbook["观测证据"].values)
+        assert evidence[1][1]==str(f.ap) and evidence[1][7]==selected["ap_optical_observed_at_ns"]
+        workbook.close()
+        filter_query=query|{"mode":"filtered","ap_name":selected["ap_name"]}
+        filtered=client.get(trackside+"/export",params=filter_query,headers=headers)
+        assert filtered.status_code==200,filtered.text[:100]
+        filter_book=load_workbook(BytesIO(filtered.content),read_only=True)
+        assert all(selected["ap_name"].casefold() in row[6].casefold() for row in list(filter_book["轨旁AP业务"].values)[1:])
+        filter_book.close()
+        assert client.get(trackside+"/export",params=report_query|{"selected_ids":str(f.ap)+",99999"},headers=headers).status_code==409
+        assert client.get(trackside+"/export",params=report_query|{"station":"unexpected"},headers=headers).status_code==400
+        with f.runtime.hold_site():
+            refusal=client.get(trackside+"/export",params=report_query,headers=headers)
+            assert refusal.status_code==409
+            assert not f.runtime.collector_guard_drained
         stop=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
         assert stop.status_code==200 and stop.json()["owners"]["fit_ap_optical"]["drain"]=="DRAINED"
     assert f.coordinator.shutdown_drained

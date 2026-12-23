@@ -56,7 +56,8 @@ def _append_business(sheet, row):
     _append_literal(sheet, fields)
 
 
-def build_trackside_ap_workbook(site, *, launch_id: str) -> TracksideApWorkbook:
+def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=None, station_id=None,
+                               organization_id=None, include_descendants=False, selected_ids=()) -> TracksideApWorkbook:
     """Read all bounded pages only with a closed full native Catalog lease.
 
     The caller's read-only native share pins must remain held across all
@@ -70,6 +71,8 @@ def build_trackside_ap_workbook(site, *, launch_id: str) -> TracksideApWorkbook:
         or type(launch_id) is not str or re.fullmatch(r"[0-9a-f]{32}", launch_id) is None
     ):
         raise PermissionError("trackside AP workbook requires a closed exact site Catalog")
+    if selected_ids and any(value is not None for value in (ap_name,station,station_id,organization_id)):
+        raise ValueError("explicit AP selection cannot be widened by filters")
     workbook = Workbook()
     business = workbook.active
     business.title = "轨旁AP业务"
@@ -82,10 +85,12 @@ def build_trackside_ap_workbook(site, *, launch_id: str) -> TracksideApWorkbook:
     ])
     try:
         total, cursor, zero_count = 0, None, None
+        actual=set()
         while True:
             if not site.active():
                 raise PermissionError("trackside AP Catalog closed during export")
-            page = read_trackside_ap_business(site, after_id=cursor)
+            page = read_trackside_ap_business(site, after_id=cursor,ap_name=ap_name,station=station,station_id=station_id,
+                organization_id=organization_id,include_descendants=include_descendants,selected_ids=selected_ids)
             if page["facts_status"] != "available" or page["verified_zero_switch_observations"] is None:
                 raise ValueError("trackside AP Dynamic facts unavailable; workbook not exported")
             if zero_count is None:
@@ -97,6 +102,7 @@ def build_trackside_ap_workbook(site, *, launch_id: str) -> TracksideApWorkbook:
                 if cursor is not None and ap_id <= cursor:
                     raise ValueError("trackside AP workbook page order changed")
                 cursor = ap_id
+                actual.add(ap_id)
                 total += 1
                 if total > _MAX_ROWS:
                     raise ValueError("trackside AP full export exceeds bounded row limit")
@@ -111,11 +117,17 @@ def build_trackside_ap_workbook(site, *, launch_id: str) -> TracksideApWorkbook:
                 break
             if not page["items"] or decode_id(next_cursor) != cursor:
                 raise ValueError("trackside AP workbook page continuation changed")
+        if selected_ids and actual!=set(selected_ids):
+            raise PermissionError("selected trackside AP identity changed")
+        scope_description=("仅本次明确选中的有效 FIT-AP 资源" if selected_ids else
+            "当前局点已应用名称/站点/组织筛选；不含仅本页的光衰或LLDP状态筛选" if any(value is not None for value in (ap_name,station,station_id,organization_id))
+            else "当前局点有效 FIT-AP 资源及可核实当前事实；包括未登记区间资料的候选 AP。")
         _append_literal(notes, ["项目", "说明"])
         for key, value in (
             ("局点整数ID", str(site_id)), ("启动ID", launch_id), ("业务记录数", total),
             ("已验证零邻居交换机管理地址观测数", zero_count),
-            ("导出范围", "当前局点有效 FIT-AP 资源及可核实当前事实；包括未登记区间资料的候选 AP。"),
+            ("导出范围", scope_description),
+            ("AP名称筛选",ap_name),("站点名称筛选",station),("站点/组织整数编号",str(station_id or organization_id) if station_id or organization_id else None),
             ("未登记区间", "不代表已经确认轨旁归属，查阅观测证据表。"),
             ("未知", "未知文本标注为未知；未核实的光功率留空，不等于零、正常或离线。"),
             ("业务更新时间", "所显示已核实事实的 Unix ns 时间（精确文本），不是本次采集成功证明。"),
