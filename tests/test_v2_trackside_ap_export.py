@@ -146,8 +146,8 @@ def test_workbook_retains_native_switch_link_rx_and_independent_timestamp(invent
         row = list(workbook["轨旁AP业务"].values)[1]
         assert (row[4], row[7], row[8], row[11]) == ("UP", -2.1, "未知", "103")
         evidence = list(workbook["观测证据"].values)
-        assert evidence[0][-1] == "交换机端口观测时间（Unix ns）"
-        assert evidence[1][-3:] == ("100", "101", "103")
+        assert evidence[0][8] == "交换机端口观测时间（Unix ns）"
+        assert evidence[1][6:9] == ("100", "101", "103")
     finally:
         workbook.close()
 
@@ -237,3 +237,24 @@ print(json.dumps({"seconds":perf_counter()-start,"peak_rss_mib":resource.getrusa
             print(mode,"whole-xlsx",json.dumps(samples),"median seconds",statistics.median(s["seconds"] for s in samples))
     monkeypatch.setattr(reader,"_EXPORT_WINDOW_BYTES",1)
     assert list(reader.iter_trackside_ap_snapshot_pages(scope))==expected
+
+
+def test_workbook_uses_confirmed_vendor_shared_snapshot_and_independent_static_time(inventory):
+    from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+    from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_business
+    site,scope,*_=inventory
+    live=read_trackside_ap_business(scope)["items"][0]
+    proof=write_device_metadata(site,live["switch_device_id"],vendor="Confirmed vendor",model=None,serial=None,expected_updated_at_ns=None)
+    before={p:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+    exported=export.build_trackside_ap_workbook(scope,launch_id=_LAUNCH)
+    workbook=load_workbook(BytesIO(exported.data),data_only=False)
+    try:
+        rows=list(workbook["轨旁AP业务"].values)
+        assert rows[1][2]=="Confirmed vendor" and rows[1][11]==live["updated_at"]
+        assert rows[2][2]=="未知"
+        evidence=list(workbook["观测证据"].values)
+        assert evidence[1][-2:]==("USER_CONFIRMED",str(proof.updated_at_ns))
+        assert evidence[2][-2:]==(None,None)
+    finally:
+        workbook.close()
+    assert all(p.read_bytes()==raw for p,raw in before.items())
