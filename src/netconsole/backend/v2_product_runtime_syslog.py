@@ -1,6 +1,7 @@
 """Ordinary authenticated product Syslog over the existing rolling Raw owner."""
 from contextlib import ExitStack
 from dataclasses import replace
+import os
 import re
 import sqlite3
 from threading import Event, RLock
@@ -141,20 +142,26 @@ class ProductRuntimeSyslog:
             if config != self._config:
                 raise PermissionError("saved Syslog listener changed; refresh current configuration")
             proof_pattern = re.compile(rf"syslog-runtime-site-{site.site_id}-run-([1-9][0-9]*)-allocated\.proof")
-            for entry in control.canonical_root.iterdir():
-                match = proof_pattern.fullmatch(entry.name)
-                if match:
-                    high = max(high, require_id(int(match[1])))
+            # Every protected marker still participates in high-water
+            # recovery. Stream names so a long-lived CONTROL directory does
+            # not allocate a complete Path list before the first check.
+            with os.scandir(control.canonical_root) as entries:
+                for entry in entries:
+                    match = proof_pattern.fullmatch(entry.name)
+                    if match:
+                        high = max(high, require_id(int(match[1])))
             raw_folder = site.directory / "raw" / "syslog"
             try:
                 _pin_raw_object(root, raw_folder, held, directory=True)
             except FileNotFoundError:
                 pass
             else:
-                for entry in raw_folder.iterdir():
-                    match = re.fullmatch(r"run-([1-9][0-9]*)-session-([1-9][0-9]*)-stream-([1-9][0-9]*)", entry.name)
-                    if match:
-                        high = max(high, *(require_id(int(value)) for value in match.groups()))
+                raw_pattern = re.compile(r"run-([1-9][0-9]*)-session-([1-9][0-9]*)-stream-([1-9][0-9]*)")
+                with os.scandir(raw_folder) as entries:
+                    for entry in entries:
+                        match = raw_pattern.fullmatch(entry.name)
+                        if match:
+                            high = max(high, *(require_id(int(value)) for value in match.groups()))
             run_id = require_id(high + 1)
             with site.transaction_guard():
                 require_unused_native_syslog_scope(site, run_id, run_id, run_id)
