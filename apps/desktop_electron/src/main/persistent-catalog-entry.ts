@@ -5,6 +5,8 @@ import {
   type V2NativeCollectionRequest,
   type V2NativeCollectionResult,
   type V2NativeTerminalRequest, type V2NativeTerminalResult,
+  type V2OpticalBatchTarget,
+  type V2OpticalBatchResult,
   type WorkspaceWindowSnapshot,
 } from '../shared/bridge'
 import { validateRendererReadyReport, validateWorkspaceWindowSnapshot } from '../shared/validation'
@@ -30,6 +32,7 @@ export type PersistentCatalogSurface = 'catalog' | 'product'
 const operatorDirectory = (): string => join(app.getPath('appData'), 'NetConsole-V2-Operator')
 const channel = 'netconsole:v2-catalog:runtime'
 const nativeCollectionChannel = 'netconsole:v2-catalog:native-collection'
+const opticalBatchChannel = 'netconsole:v2-catalog:optical-batch'
 const localSshChannel = 'netconsole:v2-catalog:configure-ssh'
 const nativeTerminalChannel = 'netconsole:v2-catalog:native-terminal'
 const nativeSftpDownloadChannel = 'netconsole:v2-catalog:sftp-download'
@@ -631,6 +634,7 @@ async function presentPersistentCatalog(
       integerPersistentReadOnly: { siteId: owned.siteId, launchId: owned.launchId },
       ...(surface === 'product' ? {
         ...(owned.localSshStatus && owned.saveLocalSsh && owned.resetLocalSsh ? { v2LocalSshConfiguration: true } : {}),
+        ...(owned.startOpticalBatch ? { v2OpticalBatch: true as const } : {}),
         ...(owned.runtimeCollectionOperations?.length ? { v2RuntimeCollectionOperations: owned.runtimeCollectionOperations } : {}),
         ...(owned.runtimeTerminalEnabled ? { v2RuntimeTerminal: true } : {}),
         v2NativeCollectionScopes: [
@@ -724,6 +728,37 @@ async function presentPersistentCatalog(
     }
     return { status: await collector.collect() }
   }
+  ipcMain.handle(opticalBatchChannel, async (event,value:unknown): Promise<V2OpticalBatchResult> => {
+    requireShell(event)
+    if (surface !== 'product' || owned.copyReadonly || !owned.startOpticalBatch || fileActionPending
+      || !Array.isArray(value) || value.length < 1 || value.length > 1000) return {status:'failed'}
+    const validId = (id:unknown): id is string => typeof id === 'string' && /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
+    const targets: V2OpticalBatchTarget[] = []
+    const devices = new Set<string>()
+    for (const candidate of value) {
+      if (!candidate || typeof candidate !== 'object' || Object.keys(candidate).sort().join(',') !== 'ac_id,address,address_id,device_id,role'
+        || !validId(candidate.device_id) || !validId(candidate.address_id) || !validId(candidate.ac_id)
+        || devices.has(candidate.device_id) || !['PRIMARY','BACKUP'].includes(candidate.role)
+        || typeof candidate.address !== 'string' || candidate.address.length > 45 || !/^[0-9a-fA-F:.]+$/.test(candidate.address)) return {status:'failed'}
+      devices.add(candidate.device_id)
+      targets.push({device_id:candidate.device_id,address_id:candidate.address_id,ac_id:candidate.ac_id,role:candidate.role,address:candidate.address})
+    }
+    const pending = (async (): Promise<V2OpticalBatchResult> => {
+      const choice = await dialog.showMessageBox(window,{
+        type:'question', title:'轨旁 AP 批量光衰采集', message:`当前局点已选 ${targets.length} 个 AP 管理地址`,
+        detail:`仅使用这些地址各自已保存的本机加密 SSH 凭据；如任何地址、关系或凭据缺失，全部暂停在预检，不自动替换。
+${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管理' : '备用'}`).join('\n')}${targets.length>20 ? `\n另有 ${targets.length-20} 个已选择地址，详见页面完整范围。` : ''}`,
+        buttons:['使用所选地址保存的凭据并采集','取消'], defaultId:1,cancelId:1,
+      })
+      if (!isCurrent()) return {status:'unconfirmed'}
+      if (choice.response !== 0) return {status:'cancelled'}
+      const result = await owned.startOpticalBatch!(targets)
+      return typeof result === 'string' ? {status:result} : result
+    })()
+    fileActionPending = pending
+    try { return await pending }
+    finally { if (fileActionPending === pending) fileActionPending = undefined }
+  })
   ipcMain.handle(localSshChannel, async (event, value: unknown) => {
     requireShell(event)
     if (surface !== 'product' || owned.copyReadonly || !owned.localSshStatus || !owned.saveLocalSsh || !owned.resetLocalSsh
@@ -894,6 +929,7 @@ async function presentPersistentCatalog(
   } finally {
     ipcMain.removeHandler(channel)
     ipcMain.removeHandler(nativeCollectionChannel)
+    ipcMain.removeHandler(opticalBatchChannel)
     ipcMain.removeHandler(localSshChannel)
     ipcMain.removeHandler(nativeTerminalChannel)
     ipcMain.removeHandler(nativeSftpDownloadChannel)

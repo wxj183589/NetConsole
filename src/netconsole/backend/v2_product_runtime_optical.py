@@ -154,6 +154,44 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
 class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
     operations = frozenset({"FIT_AP_OPTICAL"})
 
+    batch = None
+
+    def attach_batch(self, scheduler, lease_active):
+        from netconsole.backend.v2_product_optical_batch import ProductOpticalBatch
+        if self.batch is not None:
+            raise RuntimeError("optical batch already attached")
+        self.batch = ProductOpticalBatch(self,scheduler,lease_active)
+
+    def start_batch(self, request_id, targets):
+        with self._lock:
+            if self.batch is None or self._stopping:
+                raise PermissionError("optical batch unavailable")
+            latest = self._latest()
+            if latest and latest.unattended_state in {"BUSY","DRAIN_UNCONFIRMED","NOT_STARTED"}:
+                raise RuntimeError("optical owner not drained")
+            self.batch.start(request_id,targets)
+
+    def prepare(self, device_id, address_id, request_id):
+        with self._lock:
+            if self.batch is not None and self.batch.busy:
+                raise RuntimeError("optical batch owns finite dispatch")
+            return super().prepare(device_id,address_id,request_id)
+
+    def prepare_batch_target(self, device_id,address_id,request_id):
+        with self._lock:
+            if self.batch is None or not self.batch.busy:
+                raise PermissionError("optical batch not active")
+            return super().prepare(device_id,address_id,request_id)
+
+    def request_shutdown(self):
+        if self.batch is not None:
+            self.batch.stop()
+        super().request_shutdown()
+
+    @property
+    def shutdown_drained(self):
+        return (self.batch is None or not self.batch.busy) and super().shutdown_drained
+
     @staticmethod
     def _controller_identity(site, ap):
         with closing(site._open("static")) as db:

@@ -1,0 +1,292 @@
+"""One explicitly selected FIT-AP group, using the existing finite Task and SSH owners."""
+from dataclasses import dataclass, asdict
+from concurrent.futures import CancelledError, TimeoutError
+from ipaddress import ip_address
+from sqlite3 import DatabaseError
+from threading import Event, RLock, Thread
+from time import monotonic
+from secrets import token_hex
+import json
+import re
+
+from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import NativeFitApOpticalDeferred
+from netconsole.backend.v2_persistent_collection_admission import _RAW_LIMIT, _QUEUE_START_SECONDS, catalog_collection_job_id
+from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
+from netconsole.core.v2_collection_scheduler import ScheduleAdmission
+from netconsole.core.v2_integer_identity import require_id
+from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+
+_MAX_TARGETS = 1000
+
+
+@dataclass(frozen=True, slots=True)
+class OpticalGroupTarget:
+    device_id: str
+    address_id: str
+    ac_id: str
+    role: str
+    address: str
+
+
+def parse_targets(items):
+    if type(items) is not list or not 1 <= len(items) <= _MAX_TARGETS:
+        raise ValueError("invalid optical batch target count")
+    result = []
+    for item in items:
+        if type(item) is not dict or set(item) != {"device_id", "address_id", "ac_id", "role", "address"}:
+            raise ValueError("invalid optical group target fields")
+        for key in ("device_id", "address_id", "ac_id"):
+            value = item[key]
+            if type(value) is not str or not re.fullmatch(r"[1-9][0-9]{0,18}", value):
+                raise ValueError("canonical optical group target required")
+            require_id(int(value))
+        if item["role"] not in ("PRIMARY", "BACKUP") or type(item["address"]) is not str or str(ip_address(item["address"])) != item["address"]:
+            raise ValueError("exact optical management address required")
+        result.append(OpticalGroupTarget(**item))
+    if len({item.device_id for item in result}) != len(result):
+        raise ValueError("duplicate optical device selection")
+    return tuple(result)
+
+
+class ProductOpticalBatch:
+    """One orchestration thread; all capture executes on the shared scheduler.
+
+    Unsubmitted targets are not persisted as fictitious Tasks. Once prepared,
+    the native owner must drain and provides exact committed Tasks/History/Raw.
+    """
+    def __init__(self, coordinator, scheduler, lease_active):
+        self.coordinator, self.scheduler, self.lease_active = coordinator, scheduler, lease_active
+        self.runtime = coordinator._admission
+        self._lock = RLock()
+        self._stop = Event()
+        self._active = False
+        self._seen = set()
+        self._group = None
+        self._status = "idle"
+        self._rows = []
+        self._pending = None
+        self._dispatch = None
+
+    @property
+    def busy(self):
+        with self._lock:
+            return self._active
+
+    def snapshot(self):
+        with self._lock:
+            return {"batch_id": self._group, "status": self._status, "items": [row.copy() for row in self._rows]}
+
+    def start(self, group, targets):
+        if type(group) is not str or not re.fullmatch("[0-9a-f]{32}", group):
+            raise ValueError("invalid private optical group identity")
+        with self._lock:
+            if self._active or self._status == "drain_unconfirmed" or group in self._seen or not self.lease_active():
+                raise PermissionError("optical group active, stopped or duplicate")
+            self._seen.add(group)
+            self._group, self._status, self._active = group, "preflight", True
+            self._stop.clear()
+            self._rows = [asdict(t) | {"state": "waiting", "reason": None, "task_id": None, "session_id": None,
+                                      "fact_count": None, "raw_receipt_sha256": None, "name": None} for t in targets]
+        try:
+            Thread(target=self._run, args=(targets,), name="v2-optical-batch", daemon=False).start()
+        except BaseException:
+            with self._lock:
+                self._active, self._status = False, "failed"
+            raise
+
+    def stop(self, group=None):
+        with self._lock:
+            if group is not None and self._group != group:
+                raise PermissionError("optical group scope changed")
+            self._stop.set()
+            pending, dispatch = self._pending, self._dispatch
+        if pending is not None:
+            self.scheduler.cancel_pending(*pending)
+        if dispatch is not None:
+            try:
+                self.coordinator.cancel(dispatch)
+            except (OSError, RuntimeError, ValueError, DatabaseError):
+                pass
+
+    @staticmethod
+    def _ids(row):
+        return int(row.device_id), int(row.address_id)
+
+    def _change(self, index, **fields):
+        with self._lock:
+            self._rows[index].update(fields)
+
+    def _validate_target(self, target):
+        # Same current registered relation and exact selected role/address.
+        with self.runtime.hold_site() as (site, _, __):
+            detail = IntegerCatalog(site).get_device(int(target.device_id), limit=500)
+            if (detail is None or detail.device.kind != "fit_ap" or detail.device.retired
+                or detail.controller_id != int(target.ac_id) or detail.addresses.has_more):
+                raise PermissionError("optical target relationship changed")
+            addresses = [a for a in detail.addresses.items if a.role == target.role]
+            if len(addresses) != 1 or (addresses[0].address_id, addresses[0].address) != (int(target.address_id),target.address):
+                raise PermissionError("optical target address changed")
+            return detail.device.name
+
+    def _credential_key(self, store, target):
+        name = self._validate_target(target)
+        status = store.status(*self._ids(target))
+        if (status["role"], status["address"], status["configured"], status["unreadable"]) != (target.role,target.address,True,False):
+            raise PermissionError("saved credential unavailable")
+        return status["scope_key"], name
+
+    def _run(self, targets):
+        store = ProductSshCredentialStore(self.runtime)
+        keys = []
+        try:
+            # All selected addresses must have usable saved credentials before
+            # any device command begins. Missing ones are reported, not skipped.
+            for index, target in enumerate(targets):
+                if self._stop.is_set() or not self.lease_active():
+                    return
+                try:
+                    key,name = self._credential_key(store,target)
+                    keys.append(key)
+                    self._change(index,state="ready",name=name)
+                except (OSError, RuntimeError, ValueError, DatabaseError):
+                    keys.append(None)
+                    self._change(index,state="blocked",reason="target_or_saved_credential_unavailable")
+            if any(key is None for key in keys):
+                return
+            with self._lock:
+                self._status = "running"
+            for index, target in enumerate(targets):
+                if self._stop.is_set() or not self.lease_active():
+                    break
+                if not self._submit(index,target,keys[index],store):
+                    break
+        except (OSError, RuntimeError, ValueError, DatabaseError):
+            pass
+        finally:
+            with self._lock:
+                for row in self._rows:
+                    if row["state"] in ("running", "preparing"):
+                        row.update(state="drain_unconfirmed",reason="group_execution_unconfirmed")
+                    elif row["state"] in ("waiting", "ready", "queued"):
+                        row.update(state="not_submitted",reason="stopped_before_admission" if self._stop.is_set() else "group_not_admitted")
+                if any(row["state"] == "drain_unconfirmed" for row in self._rows):
+                    self._status = "drain_unconfirmed"
+                elif all(row["state"] == "observed" for row in self._rows):
+                    self._status = "completed"
+                elif self._stop.is_set():
+                    self._status = "cancelled"
+                else:
+                    self._status = "partial"
+                self._pending = self._dispatch = None
+                self._active = False
+
+    def _submit(self, index, target, key, store):
+        device, address = self._ids(target)
+        job = catalog_collection_job_id("FIT_AP_OPTICAL",self.runtime.enrollment.site_id,device)
+        deadline = monotonic() + _QUEUE_START_SECONDS
+        def run(stop):
+            if stop.is_set() or self._stop.is_set() or monotonic() >= deadline or not self.lease_active():
+                return False
+            return self._capture(index,target,key,store)
+        self._change(index,state="queued")
+        admission, future = self.scheduler.submit(job, f"{self.runtime.enrollment.site_id}:{device}", run, estimated_raw_bytes=_RAW_LIMIT, exclusive=True)
+        if admission != ScheduleAdmission.ACCEPTED or future is None:
+            self._change(index,state="not_submitted",reason="scheduler_unavailable")
+            return False
+        with self._lock:
+            self._pending = (job,future)
+        if self._stop.is_set():
+            self.scheduler.cancel_pending(job,future)
+        try:
+            try:
+                return future.result(timeout=max(0,deadline-monotonic()))
+            except TimeoutError:
+                if self.scheduler.cancel_pending(job,future):
+                    self._change(index,state="not_submitted",reason="queue_expired")
+                    return False
+                return future.result()
+        except CancelledError:
+            self._change(index,state="not_submitted",reason="stopped_before_dispatch")
+            return False
+        finally:
+            with self._lock:
+                self._pending = None
+
+    def _capture(self,index,target,key,store):
+        dispatch = token_hex(16)
+        device,address = self._ids(target)
+        prepared = False
+        try:
+            if self._credential_key(store,target)[0] != key or self._stop.is_set():
+                raise PermissionError("optical selected credential changed")
+            self._change(index,state="preparing")
+            scope = self.coordinator.prepare_batch_target(device,address,dispatch)
+            prepared = True
+            with self._lock:
+                self._dispatch = dispatch
+            if (scope.get("fit_ap_id"),scope.get("address_id"),scope.get("ac_id"),scope.get("role"),scope.get("address")) != (
+                target.device_id,target.address_id,target.ac_id,target.role,target.address
+            ) or not self.lease_active():
+                raise PermissionError("prepared optical scope changed")
+            self._validate_target(target)
+            config = store.resolve(device,address,expected_scope=key)
+            if config is None or self._stop.is_set():
+                raise PermissionError("saved optical credential unavailable or operation stopped")
+            self.coordinator.provide(dispatch,scope,config.port,config.username,config.password)
+            del config
+            self._change(index,state="running")
+            try:
+                self.coordinator.run(device,address,dispatch_id=dispatch)
+            except NativeFitApOpticalDeferred:
+                pass
+            task = self.coordinator.latest_task_id(device,address)
+            proof = self.coordinator.read_collection_evidence(task)
+            item = proof.item
+            if item.outcome not in ("OBSERVED","RAW_ONLY") or (item.device_id,item.address_id,item.role) != (device,address,target.role):
+                raise PermissionError("optical exact terminal evidence differs")
+            self._change(index,state=item.outcome.lower(),task_id=str(task),session_id=str(item.session_id),
+                         fact_count=item.fact_count,raw_receipt_sha256=item.raw_receipt_sha256)
+            return item.outcome == "OBSERVED"
+        except (OSError, RuntimeError, ValueError, DatabaseError):
+            state, facts = "failed", {}
+            if prepared:
+                snapshot = self.coordinator.task_snapshot()
+                task = snapshot["tasks"][0] if snapshot and snapshot["status"] == "READ" and len(snapshot["tasks"]) == 1 else None
+                if task:
+                    facts = {"task_id":task["task_id"],"session_id":task["session_id"]}
+                # Discard any pending credential and close the admitted task.
+                try:
+                    drained = self.coordinator.cancel(dispatch)
+                except (OSError, RuntimeError, ValueError, DatabaseError):
+                    drained = False
+                if not drained or task is None:
+                    state = "drain_unconfirmed"
+                elif task["outcome"] in ("OBSERVED","RAW_ONLY"):
+                    state = "readback_unconfirmed"
+                elif self._stop.is_set():
+                    state = "cancelled"
+            self._change(index,state=state,reason="capture_or_verified_readback_failed",**facts)
+            return False
+        finally:
+            with self._lock:
+                self._dispatch = None
+
+
+def optical_batch_private_command(message, *, coordinator, site_id, launch_id, running, output):
+    if type(message) is not dict or message.get("command") != "start-fit-ap-batch":
+        return False
+    request = message.get("request_id")
+    result = {"event":"start-fit-ap-batch","request_id":request,"status":"failed"}
+    try:
+        if (coordinator is None or not running() or set(message) != {"command","request_id","site_id","launch_id","targets"}
+            or (message["site_id"],message["launch_id"]) != (str(site_id),launch_id)):
+            raise PermissionError("optical group private scope differs")
+        coordinator.start_batch(request,parse_targets(message["targets"]))
+        result["status"] = "accepted"
+    except (OSError, RuntimeError, TypeError, ValueError, DatabaseError):
+        pass
+    finally:
+        message.clear()
+    output.write(json.dumps(result,separators=(",",":"))+"\n")
+    output.flush()
+    return True

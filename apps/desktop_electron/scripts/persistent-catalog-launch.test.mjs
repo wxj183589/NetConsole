@@ -892,11 +892,17 @@ input.on('line',line=>{
     if(url.pathname==='/api/v2/integer/collection-history/'+base.task_id+'/raw'){res.setHeader('x-netconsole-raw-receipt-sha256','${digest}');return res.end('synthetic Raw')}
     res.writeHead(404).end()
    })
-   server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,export_directory:process.cwd(),machine_runtime_heartbeat_return:true,machine_runtime_quick_ping_return:true,local_ssh_configuration:true,runtime_terminal_enabled:true,runtime_collection_operations:['ac-mesh-link','mr-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory']}))
+   server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,export_directory:process.cwd(),machine_runtime_heartbeat_return:true,machine_runtime_quick_ping_return:true,local_ssh_configuration:true,runtime_terminal_enabled:true,runtime_collection_operations:['ac-mesh-link','mr-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory','fit-ap']}))
  }else if(['export-heartbeat-transfer','import-heartbeat-transfer','export-quick-ping-transfer','import-quick-ping-transfer'].includes(msg.command)){
    const valid=msg.site_id===8&&msg.launch_id===initial.launch_id&&['heartbeat.zip','quick.zip'].includes(msg.filename)&&Object.keys(msg).sort().join(',')==='command,filename,launch_id,request_id,site_id'
    const writing=msg.command.startsWith('export-')
    emit({event:writing?'machine-transfer-export':'machine-transfer-import',request_id:msg.request_id,status:valid?(writing?'saved':'imported'):'failed'})
+ }else if(msg.command==='start-fit-ap-batch'){
+   const valid=msg.site_id==='8'&&msg.launch_id===initial.launch_id&&msg.targets.length===2
+     && msg.targets[0].device_id==='9'&&msg.targets[1].device_id==='10'
+     && msg.targets.every(t=>Object.keys(t).sort().join(',')==='ac_id,address,address_id,device_id,role')
+     && !('password' in msg)&&Object.keys(msg).sort().join(',')==='command,launch_id,request_id,site_id,targets'
+   emit({event:msg.command,request_id:msg.request_id,status:valid?'accepted':'failed'})
  }else if(msg.command==='prepare-runtime-collection'){
    const valid=msg.site_id==='8'&&msg.launch_id===initial.launch_id&&['ac-mesh-link','mr-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory'].includes(msg.operation)&&msg.device_id==='9'&&msg.address_id==='6'
    if(!valid){emit({event:'runtime-collection-prepare',request_id:msg.request_id,status:'failed'});return}
@@ -943,7 +949,9 @@ input.on('line',line=>{
     assert.equal(await owned.exportMachineQuickPingReturn('quick.zip'),'saved')
     assert.equal(await owned.importMachineQuickPingReturn('quick.zip'),'imported')
     assert.equal(await owned.exportMachineHeartbeatReturn('wrong.zip'),'failed')
-    assert.deepEqual(owned.runtimeCollectionOperations,['ac-mesh-link','mr-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory'])
+    assert.deepEqual(owned.runtimeCollectionOperations,['ac-mesh-link','mr-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory','fit-ap'])
+    const batch=await owned.startOpticalBatch([{device_id:'9',address_id:'6',ac_id:'3',role:'PRIMARY',address:'192.0.2.1'},{device_id:'10',address_id:'7',ac_id:'3',role:'BACKUP',address:'192.0.2.2'}])
+    assert.equal(batch.status,'accepted');assert.match(batch.batchId,/^[0-9a-f]{32}$/)
     assert.equal(await owned.prepareRuntimeCollection('fit-ap','9','6'),'failed')
     assert.equal(await owned.prepareRuntimeCollection('ac-mesh-link','999','6'),'failed')
     const cancelled=await owned.prepareRuntimeCollection('ac-mesh-link','9','6')
