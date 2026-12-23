@@ -81,6 +81,27 @@ describe('history V2 chart foundation', () => {
     expect(visible).toContain(points[95_001])
     expect(visible).not.toContain(points[14_221])
     expect(visible).toContain(points[80_000 - 1])
+
+    const durations: number[] = []
+    const heapBefore = process.memoryUsage().heapUsed
+    for (let sample = 0; sample < 30; sample += 1) {
+      const started = performance.now()
+      const sampled = sampleHistoryV2Viewport(points, window, 1_200, new Set())
+      durations.push(performance.now() - started)
+      expect(sampled.length).toBeGreaterThan(0)
+    }
+    const heapDeltaMb = (process.memoryUsage().heapUsed - heapBefore) / (1024 * 1024)
+    durations.sort((left, right) => left - right)
+    const percentile = (value: number): number => durations[Math.ceil(value * durations.length) - 1] || 0
+    console.info('HISTORY_V2_VIEWPORT_100K_BENCH', JSON.stringify({
+      inputPoints: points.length,
+      outputPoints: visible.length,
+      samples: durations.length,
+      p50Ms: Number(percentile(0.5).toFixed(3)),
+      p95Ms: Number(percentile(0.95).toFixed(3)),
+      heapDeltaMb: Number(heapDeltaMb.toFixed(3)),
+      scope: 'renderer viewport sampler only; excludes API, SQLite, ECharts canvas and GC stabilization',
+    }))
   })
 
   it('keeps null gaps and assigns separate axes per unit', () => {
