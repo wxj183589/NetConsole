@@ -169,6 +169,7 @@ const neighborScope = ref<HistorySelection>()
 const neighborPage = ref<HistoryIndexPage>()
 const neighborLoading = ref(false)
 const neighborError = ref('')
+const neighborRetry = ref<{ index: number; after?: HistoryCursor }>()
 const neighborCursors = ref<(HistoryCursor | undefined)[]>([undefined])
 const neighborPageNumber = ref(0)
 let neighborRequest: AbortController | undefined
@@ -177,6 +178,7 @@ const nearbyLogScope = ref<SyslogReplaySelection>()
 const nearbyLogPage = ref<CopySyslogPage | LiveSyslogReplayPage>()
 const nearbyLogLoading = ref(false)
 const nearbyLogError = ref('')
+const nearbyLogRetry = ref<{ index: number; after?: CopySyslogCursor }>()
 const nearbyLogCursors = ref<(CopySyslogCursor | undefined)[]>([undefined])
 const nearbyLogPageNumber = ref(0)
 let nearbyLogRequest: AbortController | undefined
@@ -282,12 +284,12 @@ function clearFacts() {
 function clearNearbyLogs() {
   nearbyLogRequest?.abort(); nearbyLogRequest = undefined
   nearbyLogAnchor.value = undefined; nearbyLogScope.value = undefined; nearbyLogPage.value = undefined; nearbyLogLoading.value = false; nearbyLogError.value = ''
-  nearbyLogCursors.value = [undefined]; nearbyLogPageNumber.value = 0
+  nearbyLogCursors.value = [undefined]; nearbyLogPageNumber.value = 0; nearbyLogRetry.value = undefined
 }
 function clearNeighbors() {
   neighborRequest?.abort(); neighborRequest = undefined
   neighborAnchor.value = undefined; neighborScope.value = undefined; neighborPage.value = undefined; neighborLoading.value = false; neighborError.value = ''
-  neighborCursors.value = [undefined]; neighborPageNumber.value = 0
+  neighborCursors.value = [undefined]; neighborPageNumber.value = 0; neighborRetry.value = undefined
 }
 function clearHistory() {
   combined.value = false; multiQueryOpen.value=false; singleReplayOpen.value=false
@@ -514,14 +516,19 @@ async function readNearbyLogPage(index: number, after?: CopySyslogCursor) {
   if (!requested || !nearbyLogAnchor.value || (after && !pagedSyslog.value)) return
   nearbyLogRequest?.abort()
   const controller = nearbyLogRequest = new AbortController()
-  nearbyLogPage.value = undefined; nearbyLogError.value = ''; nearbyLogLoading.value = true
+  nearbyLogPage.value = undefined; nearbyLogError.value = ''; nearbyLogRetry.value = undefined; nearbyLogLoading.value = true
   try {
     const result = pagedSyslog.value ? await (stoppedCopy.value ? getCopySyslogHistory : getEnrolledSyslogHistory)(requested, { after, limit: 32, signal: controller.signal })
       : await getLiveSyslogReplay(requested, controller.signal)
     if (nearbyLogRequest !== controller || !current(requested, controller)) return
     nearbyLogPage.value = result; nearbyLogPageNumber.value = index
     nearbyLogCursors.value[index] = after; nearbyLogCursors.value.splice(index + 1)
-  } catch { if (nearbyLogRequest === controller && current(requested, controller)) nearbyLogError.value = '附近 Syslog 日志没有独立读取批准或当前不可读；不能据此判断有无日志。' }
+  } catch {
+    if (nearbyLogRequest === controller && current(requested, controller)) {
+      nearbyLogError.value = '附近 Syslog 日志没有独立读取批准或当前不可读；不能据此判断有无日志。'
+      nearbyLogRetry.value = { index, after }
+    }
+  }
   finally { if (nearbyLogRequest === controller) nearbyLogLoading.value = false }
 }
 function showNearbyLogs(row: HistoryIndexItem, exactSelection?: HistorySelection) {
@@ -539,13 +546,18 @@ async function readNeighborPage(index: number, after?: HistoryCursor) {
   if (!requested || !neighborAnchor.value) return
   neighborRequest?.abort()
   const controller = neighborRequest = new AbortController()
-  neighborPage.value = undefined; neighborError.value = ''; neighborLoading.value = true
+  neighborPage.value = undefined; neighborError.value = ''; neighborRetry.value = undefined; neighborLoading.value = true
   try {
     const result = await getIntegerHistoryIndex(requested, { after, limit: 32, signal: controller.signal })
     if (neighborRequest !== controller || !current(requested, controller)) return
     neighborPage.value = result; neighborPageNumber.value = index
     neighborCursors.value[index] = after; neighborCursors.value.splice(index + 1)
-  } catch { if (neighborRequest === controller && current(requested, controller)) neighborError.value = '相邻已提交索引暂不可读；未推断或补写任何采样。' }
+  } catch {
+    if (neighborRequest === controller && current(requested, controller)) {
+      neighborError.value = '相邻已提交索引暂不可读；未推断或补写任何采样。'
+      neighborRetry.value = { index, after }
+    }
+  }
   finally { if (neighborRequest === controller) neighborLoading.value = false }
 }
 function showNeighbors(row: HistoryIndexItem) {
@@ -859,6 +871,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-button @click="clearNearbyLogs">关闭附近日志</el-button>
       <p v-if="nearbyLogLoading" class="playback-boundary" role="status">正在读取独立批准的 Syslog 日志</p>
       <el-alert v-if="nearbyLogError" :title="nearbyLogError" type="warning" :closable="false" />
+      <el-button v-if="nearbyLogRetry" data-testid="nearby-syslog-retry" @click="readNearbyLogPage(nearbyLogRetry.index, nearbyLogRetry.after)">{{ t('common.retry', '重试') }}</el-button>
       <template v-if="nearbyLogPage">
         <p v-if="nearbyLogPage.evidence === 'MANIFEST_BOUND_COMMITTED_FACTS'" class="playback-boundary">整站副本已验证清单内已提交且有保存映射的日志；未重新核验源站 Raw，不覆盖未知映射。</p>
         <p v-else-if="nearbyLogPage.evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED'" class="playback-boundary">已核对原始日志、回执、停止证明、任务及已提交映射事实；不推断历史地址角色或因果。</p>
@@ -873,6 +886,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-button @click="clearNeighbors">关闭相邻采样</el-button>
       <p v-if="neighborLoading" class="playback-boundary" role="status">正在读取相邻索引</p>
       <el-alert v-if="neighborError" :title="neighborError" type="warning" :closable="false" />
+      <el-button v-if="neighborRetry" data-testid="neighbor-samples-retry" @click="readNeighborPage(neighborRetry.index, neighborRetry.after)">{{ t('common.retry', '重试') }}</el-button>
       <template v-if="neighborPage">
         <NcDataTable table-id="ground-native-history-neighbors" route-key="rail.ground-history-playback" :data="neighborPage.items" :columns="neighborColumns" :row-key="rowKey" max-height="260" empty-text="该范围没有已提交索引" auto-height />
         <div class="timeline-controls"><el-button :disabled="neighborLoading || neighborPageNumber === 0" @click="readNeighborPage(neighborPageNumber - 1, neighborCursors[neighborPageNumber - 1])">相邻上一页</el-button><span>相邻第 {{ neighborPageNumber + 1 }} 页</span><el-button :disabled="neighborLoading || !neighborPage.has_more || neighborPage.next_cursor === null" @click="readNeighborPage(neighborPageNumber + 1, neighborPage.next_cursor ?? undefined)">相邻下一页</el-button></div>

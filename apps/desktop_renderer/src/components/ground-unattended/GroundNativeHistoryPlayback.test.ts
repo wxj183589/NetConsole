@@ -402,6 +402,7 @@ it('queries neighboring actual metadata within the approved same-target scope an
   const cursor = {received_utc:row.received_utc,collection_id:8,sequence:0}
   mocks.index.mockResolvedValueOnce({items:[row],has_more:false,next_cursor:null})
     .mockResolvedValueOnce({items:[row],has_more:true,next_cursor:cursor})
+    .mockRejectedValueOnce(new Error('neighbor page temporarily unavailable'))
     .mockResolvedValueOnce({items:[],has_more:false,next_cursor:null})
   const wrapper = open(); await flushPromises()
   await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
@@ -409,8 +410,14 @@ it('queries neighboring actual metadata within the approved same-target scope an
   expect(mocks.index.mock.calls[1]?.[0]).toEqual({...approved,before:'2026-12-21T00:00:05.124Z'})
   expect(wrapper.text()).toContain('不代表因果关联或连续丢包')
   await wrapper.findAll('button').find(item => item.text() === '相邻下一页')!.trigger('click'); await flushPromises()
-  expect(mocks.index.mock.calls[2]?.[1]).toMatchObject({after:cursor,limit:32})
+  const retry = '[data-testid="neighbor-samples-retry"]'
+  expect(wrapper.text()).not.toContain('相邻第 1 页')
+  await wrapper.get(retry).trigger('click'); await flushPromises()
+  expect(mocks.index.mock.calls.slice(2).map(([scope, options]) => [scope, options.after, options.limit])).toEqual(
+    Array(2).fill([{...approved,before:'2026-12-21T00:00:05.124Z'},cursor,32]),
+  )
   expect(wrapper.text()).toContain('相邻第 2 页')
+  expect(wrapper.find(retry).exists()).toBe(false)
   siteContextState.value = 'switching'; await flushPromises()
   expect(wrapper.text()).not.toContain('同地址相邻采样')
   wrapper.unmount()
@@ -472,7 +479,9 @@ it('paginates nearby copied Syslog using the exact saved cursor without falling 
   mocks.ready.mockResolvedValue({ ...wire, status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,stopped_copy_readonly:true })
   const cursor = {received_ns:'1797811200123000000',session_id:8,raw_stream_id:1,sequence:2}
   mocks.syslog.mockResolvedValueOnce({items:[],has_more:true,next_cursor:cursor,evidence:'MANIFEST_BOUND_COMMITTED_FACTS'})
+    .mockRejectedValueOnce(new Error('log page temporarily unavailable'))
     .mockResolvedValueOnce({items:[],has_more:false,next_cursor:null,evidence:'MANIFEST_BOUND_COMMITTED_FACTS'})
+    .mockRejectedValueOnce(new Error('previous log page unavailable'))
   const wrapper = open(); await flushPromises()
   wrapper.findAllComponents({ name:'ElSelect' })[1]!.vm.$emit('update:modelValue','17'); await flushPromises()
   wrapper.findAllComponents({ name:'ElSelect' })[2]!.vm.$emit('update:modelValue','13')
@@ -481,9 +490,19 @@ it('paginates nearby copied Syslog using the exact saved cursor without falling 
   await wrapper.findAll('button').find(item => item.text() === '附近日志')!.trigger('click'); await flushPromises()
   expect(wrapper.text()).toContain('整站副本已验证清单内已提交')
   await wrapper.findAll('button').find(item => item.text() === '附近日志下一页')!.trigger('click'); await flushPromises()
-  expect(mocks.syslog.mock.calls[1]?.[1]).toMatchObject({after:cursor,limit:32})
+  const retry = '[data-testid="nearby-syslog-retry"]'
+  expect(wrapper.text()).not.toContain('附近日志第 1 页')
+  await wrapper.get(retry).trigger('click'); await flushPromises()
+  expect(mocks.syslog.mock.calls.slice(1).map(([scope, options]) => [scope, options.after, options.limit])).toEqual(
+    Array(2).fill([mocks.syslog.mock.calls[0]?.[0],cursor,32]),
+  )
   expect(mocks.liveSyslog).not.toHaveBeenCalled()
   expect(wrapper.text()).toContain('附近日志第 2 页')
+  expect(wrapper.find(retry).exists()).toBe(false)
+  await wrapper.findAll('button').find(item => item.text() === '附近日志上一页')!.trigger('click'); await flushPromises()
+  expect(wrapper.find(retry).exists()).toBe(true)
+  await wrapper.findAll('button').find(item => item.text() === '关闭附近日志')!.trigger('click'); await flushPromises()
+  expect(wrapper.find(retry).exists()).toBe(false)
   wrapper.unmount()
 })
 
