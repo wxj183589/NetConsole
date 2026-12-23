@@ -1,6 +1,8 @@
 """Authenticated product-only Heartbeat lifecycle under exact Catalog scope."""
 
 from collections.abc import Callable
+from concurrent.futures import Future, TimeoutError, CancelledError
+from time import monotonic
 import sqlite3
 from threading import Event, RLock
 
@@ -8,6 +10,8 @@ from fastapi import Body, FastAPI, HTTPException, Request, Response
 
 from netconsole.backend.electron_integer_heartbeat import IntegerHeartbeatDesktopApplication
 from netconsole.backend.v2_product_heartbeat_approval import ProductHeartbeatFactory
+from netconsole.backend.v2_persistent_collection_admission import _QUEUE_START_SECONDS, _RAW_LIMIT, catalog_collection_job_id
+from netconsole.core.v2_collection_scheduler import ScheduleAdmission, CollectionPrelaunchResourceBlocked
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
 
@@ -21,17 +25,25 @@ _FIELDS = ("role", "received_at", "outcome", "rtt_ms", "timeout_ms")
 class _HeartbeatProductOwner:
     """One explicit Host-approved application; never construct from status/GET."""
 
-    def __init__(self, factory: ProductHeartbeatFactory | None, runtime=None):
+    def __init__(self, factory: ProductHeartbeatFactory | None, runtime=None, scheduler=None):
         self._factory = factory if runtime is None else None
         self._runtime = runtime
+        self._scheduler = scheduler if runtime is not None else None
+        self._scheduled = None
         self._lock = RLock()
         self._stopping = Event()
         self._application: IntegerHeartbeatDesktopApplication | None = None
         self._used = False
 
+    def _cancel_scheduled(self):
+        ticket=self._scheduled
+        if ticket is not None:
+            self._scheduler.cancel_owned(ticket[0],ticket[2])
+
     def request_shutdown(self):
         self._stopping.set()
         # Do not wait behind a start/stop HTTP handler before signalling stop.
+        self._cancel_scheduled()
         owner = self._application
         if owner is not None:
             owner.request_shutdown()
@@ -41,15 +53,16 @@ class _HeartbeatProductOwner:
         if not self._lock.acquire(blocking=False):
             return False
         try:
-            if self._application is None:
-                return True
-            try:
-                return self._application.stop() is True and self._application.drained
-            except Exception:
-                # Never discard an owner with unresolved native ownership.
-                return False
+            if self._application is not None:
+                try:
+                    if self._application.stop() is not True or not self._application.drained:
+                        return False
+                except Exception:
+                    # Never discard an owner with unresolved native ownership.
+                    return False
         finally:
             self._lock.release()
+        return self._wait_schedule_release()
 
     def require_current_read(self) -> None:
         # While admitted, the same protected grant is pinned by the native
@@ -86,7 +99,10 @@ class _HeartbeatProductOwner:
     def _status_locked(self) -> dict:
         application = self._application
         state = self._owner_state()
-        drained = True if application is None else application.drained
+        drained = (application is None or application.drained) and self._scheduled is None
+        ticket=self._scheduled
+        if ticket is not None and self._scheduler.owns_parked_device(ticket[1],ticket[2]):
+            state="DRAIN_UNCONFIRMED"
         selected = self._factory.slots[0] if self._runtime is not None and self._factory is not None else None
         return {
             **({"target": {"device_id": encode_id(selected.device_id), "address_id": encode_id(selected.address_id),
@@ -97,8 +113,120 @@ class _HeartbeatProductOwner:
                if self._runtime is not None else {}),
         }
 
+    @staticmethod
+    def _terminal_evidence(application):
+        """Positive native drain plus a terminal outcome for every admitted sample."""
+        if application.state=="READY" and application.drained:
+            return True
+        try:
+            tasks=application.collection_tasks()
+            return bool(tasks) and all(task["outcome"] not in (None,"DRAIN_UNCONFIRMED") for task in tasks)
+        except Exception:
+            return False
+
+    def _schedule_release_after_native(self):
+        with self._lock:
+            ticket=self._scheduled
+            if ticket is None:
+                return True
+            job,key,token,prior=ticket
+            if self._scheduler.owns_job(job,token):
+                return False
+            if self._scheduler.owns_parked_device(key,token):
+                owner=self._application
+                if owner is None or owner is prior or not owner.drained or not self._terminal_evidence(owner):
+                    return False
+                if not self._scheduler.release_parked_device(key,token):
+                    return False
+            self._scheduled=None
+            return True
+
+    def _wait_schedule_release(self):
+        deadline=monotonic()+2
+        wake=Event()
+        while not self._schedule_release_after_native():
+            if monotonic()>=deadline:
+                return False
+            wake.wait(.02)
+        return True
+
     def start(self, selection=None) -> dict:
-        if not self._lock.acquire(blocking=self._runtime is None):
+        if self._scheduler is None:
+            return self._start_native(selection)
+        started=Future()
+        with self._lock:
+            if self._stopping.is_set():
+                raise HTTPException(503,"Heartbeat owner is stopping",headers=_NO_STORE)
+            if self._scheduled is not None or (self._application is not None and not self._application.drained):
+                raise HTTPException(409,"Heartbeat prior window not drained",headers=_NO_STORE)
+            key=f"{self._runtime.enrollment.site_id}:{selection[0]}"
+            job=catalog_collection_job_id("HEARTBEAT",self._runtime.enrollment.site_id,selection[0])
+            token=object()
+            prior=self._application
+            ticket=(job,key,token,prior)
+            self._scheduled=ticket
+
+            def dispatch(stop):
+                application=None
+                try:
+                    if stop.is_set() or self._stopping.is_set():
+                        raise RuntimeError("Heartbeat stopped before dispatch")
+                    result=self._start_native(selection)
+                    application=self._application
+                    started.set_result(result)
+                    deadline=monotonic()+45
+                    while not application.drained:
+                        if stop.is_set() or self._stopping.is_set() or monotonic()>=deadline:
+                            application.request_shutdown()
+                            application.stop()
+                            break
+                        stop.wait(.05)
+                except Exception as error:
+                    if not started.done():
+                        started.set_exception(error)
+                finally:
+                    with self._lock:
+                        if application is None and self._application is not prior:
+                            application=self._application
+                        if application is not None and (not application.drained or not self._terminal_evidence(application)):
+                            self._scheduler.park_device(key,token)
+
+            try:
+                admission,future=self._scheduler.submit(job,key,dispatch,estimated_raw_bytes=_RAW_LIMIT,owner_token=token)
+            except (OSError,RuntimeError,TypeError,ValueError):
+                self._scheduled=None
+                raise HTTPException(503,"Heartbeat scheduler unavailable",headers=_NO_STORE) from None
+            if admission!=ScheduleAdmission.ACCEPTED or future is None:
+                self._scheduled=None
+                raise HTTPException(503,str(admission),headers=_NO_STORE)
+            def complete(done):
+                if not started.done():
+                    try:
+                        done.result()
+                    except (CancelledError,CollectionPrelaunchResourceBlocked) as error:
+                        started.set_exception(error)
+                    except Exception as error:
+                        started.set_exception(error)
+                    else:
+                        started.set_exception(RuntimeError("Heartbeat not dispatched"))
+                with self._lock:
+                    if self._scheduled is ticket and not self._scheduler.owns_parked_device(key,token):
+                        self._scheduled=None
+            future.add_done_callback(complete)
+        try:
+            try:
+                return started.result(timeout=_QUEUE_START_SECONDS)
+            except TimeoutError:
+                if self._scheduler.cancel_pending(job,future):
+                    raise RuntimeError("Heartbeat queue start deadline")
+                return started.result()
+        except HTTPException:
+            raise
+        except (CancelledError,CollectionPrelaunchResourceBlocked,*_ERRORS):
+            raise HTTPException(503,"Heartbeat start unavailable",headers=_NO_STORE) from None
+
+    def _start_native(self, selection=None) -> dict:
+        if not self._lock.acquire(blocking=self._runtime is None or self._scheduler is not None):
             raise HTTPException(409, "Heartbeat command already in progress", headers=_NO_STORE)
         try:
             if self._stopping.is_set():
@@ -134,6 +262,7 @@ class _HeartbeatProductOwner:
             self._lock.release()
 
     def stop(self) -> dict:
+        self._cancel_scheduled()
         with self._lock:
             if self._application is not None:
                 try:
@@ -141,23 +270,31 @@ class _HeartbeatProductOwner:
                         raise RuntimeError("Heartbeat drain unconfirmed")
                 except _ERRORS:
                     raise HTTPException(503, "Heartbeat drain not confirmed", headers=_NO_STORE) from None
-            return self.status()
+        if not self._wait_schedule_release():
+            raise HTTPException(503,"Heartbeat scheduler drain not confirmed",headers=_NO_STORE)
+        return self.status()
 
     def stop_exact_run(self,run_id):
-        """A Heartbeat window is the native owner; its individual sample
-        tasks are immutable evidence, not separately stoppable processes."""
+        """Stop the current window only, never a sample or a queued replacement."""
         with self._lock:
-            if self._runtime is None or self._factory is None or self._factory.run_id!=run_id or self._application is None:
+            ticket=self._scheduled
+            if (self._runtime is None or self._factory is None or self._factory.run_id!=run_id
+                    or self._application is None or (ticket is not None and self._application is ticket[3])):
                 raise PermissionError("exact current Heartbeat window required")
             application=self._application
+            if ticket is not None:
+                self._scheduler.cancel_owned(ticket[0],ticket[2])
             if not application.drained:
                 try:
                     application.request_shutdown()
                     application.stop()
                 except _ERRORS:
                     pass
-            return {"run_id":encode_id(run_id),"drain":"DRAINED" if application.drained else "DRAIN_PENDING",
-                    "native_state":application.state}
+            drained=application.drained
+        if drained:
+            drained=self._wait_schedule_release()
+        return {"run_id":encode_id(run_id),"drain":"DRAINED" if drained else "DRAIN_PENDING",
+                "native_state":application.state}
 
     def readback(self) -> list[dict]:
         application = self._application
@@ -196,7 +333,7 @@ class _HeartbeatProductOwner:
             snapshot={"run_id":encode_id(self._factory.run_id),**self.task_snapshot()}
             if self._runtime is not None and self._application is not None:
                 target=self._factory.slots[0]
-                snapshot.update(individual_stop_available=not self._application.drained,
+                snapshot.update(individual_stop_available=not self._application.drained or (self._scheduled is not None and self._application is not self._scheduled[3]),
                     target={"address":target.target,"role":target.role})
             return snapshot
         finally:
@@ -221,7 +358,7 @@ class _HeartbeatProductOwner:
 
 def install_persistent_heartbeat_routes(
     app: FastAPI, enrollment: TrustedV2CatalogEnrollment, launch_id: str, *,
-    lease_active: Callable[[], bool], factory: ProductHeartbeatFactory | None, runtime_admission=None, start_available=lambda: True,
+    lease_active: Callable[[], bool], factory: ProductHeartbeatFactory | None, runtime_admission=None, start_available=lambda: True, scheduler=None,
 ) -> _HeartbeatProductOwner:
     if factory is not None and (
         type(factory) is not ProductHeartbeatFactory or not factory.matches(enrollment, launch_id)
@@ -231,7 +368,7 @@ def install_persistent_heartbeat_routes(
         from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
         if type(runtime_admission) is not ProductRuntimeAdmission or not runtime_admission.matches(enrollment, launch_id):
             raise ValueError("Heartbeat runtime differs from exact product Catalog lease")
-    owner = _HeartbeatProductOwner(factory, runtime_admission)
+    owner = _HeartbeatProductOwner(factory, runtime_admission, scheduler)
     binding = {
         "model": "netconsole-v2-integer", "site_id": encode_id(enrollment.site_id),
         "schema_version": 1, "launch_id": launch_id,

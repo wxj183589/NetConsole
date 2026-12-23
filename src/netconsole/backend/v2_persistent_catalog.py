@@ -517,7 +517,7 @@ def open_v2_persistent_catalog(
         )
         heartbeat_owner = install_persistent_heartbeat_routes(
             app, enrollment, launch_id, lease_active=site.active, factory=heartbeat_application_factory,
-            runtime_admission=runtime_admission,
+            runtime_admission=runtime_admission,scheduler=collection_scheduler,
             start_available=lambda: (runtime_heartbeat_batch is None or not runtime_heartbeat_batch.busy)
                 and not unattended_cycles.active and not aggregate_start_lock.locked(),
         )
@@ -2572,6 +2572,7 @@ def open_v2_persistent_catalog(
                     live_targets.clear()
                     live_targets.update(selected_live_targets)
 
+                heartbeat_collides = heartbeat is not None and any(target.device_id==heartbeat[0] for target in targets)
                 results = []
                 def attempt(name, action):
                     # A failure in a later owner never hides earlier admitted
@@ -2616,7 +2617,7 @@ def open_v2_persistent_catalog(
                         if runtime_admission.local_source_state() != "READY":
                             return outcomes, "SOURCE_UNAVAILABLE"
                         heartbeat_started = False
-                        if heartbeat is not None:
+                        if heartbeat is not None and not heartbeat_collides:
                             try:
                                 hb = heartbeat_owner.start(heartbeat)
                                 heartbeat_started = hb["state"] in {"RUNNING", "COMPLETED", "STOPPED"}
@@ -2640,6 +2641,16 @@ def open_v2_persistent_catalog(
                             except (HTTPException, OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                                 outcomes.append({"owner":"quick_ping","status":"UNCONFIRMED"})
                                 fault = fault or "QUICK_PING_ROUND_INCOMPLETE"
+                        if heartbeat_collides and not quick_ping_stopping.is_set():
+                            try:
+                                hb = heartbeat_owner.start(heartbeat)
+                                heartbeat_started = hb["state"] in {"RUNNING", "COMPLETED", "STOPPED"}
+                                if not heartbeat_started:
+                                    fault = "HEARTBEAT_WINDOW_FAILED"
+                            except (HTTPException, OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                                fault = "HEARTBEAT_WINDOW_FAILED"
+                            if not heartbeat_started:
+                                outcomes.append({"owner":"heartbeat","status":"UNCONFIRMED"})
                         if heartbeat_targets:
                             if quick_ping_stopping.is_set():
                                 outcomes.append({"owner":"heartbeat","status":"CANCELLED"})
@@ -2696,7 +2707,7 @@ def open_v2_persistent_catalog(
                         results.extend({"owner":name,"status":"UNCONFIRMED"} for name in names)
                     return results
 
-                if heartbeat is not None:
+                if heartbeat is not None and not heartbeat_collides:
                     attempt("heartbeat", lambda: heartbeat_owner.start(heartbeat))
                 if syslog_revision is not None:
                     attempt("syslog", start_saved_syslog)
@@ -2709,6 +2720,8 @@ def open_v2_persistent_catalog(
                             {"device_id": str(target.device_id), "address_id": str(target.address_id)} for target in targets
                         ]},
                     ))
+                if heartbeat_collides:
+                    attempt("heartbeat", lambda: heartbeat_owner.start(heartbeat))
                 if heartbeat_targets:
                     attempt("heartbeat",lambda:runtime_heartbeat_batch.run(heartbeat_targets))
                 return results

@@ -218,6 +218,37 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
         assert kwargs["stop_event"].wait(3)
         return iter(())
     monkeypatch.setattr(adapter, "run_fping_v5_json", fping)
+    # Different native devices may overlap; the other address of this device
+    # must not get a second worker while the direct Heartbeat owns its slot.
+    from netconsole.application.rail_transit import (
+        v2_persistent_quick_ping_facts as qp_facts,
+        v2_persistent_quick_ping_raw as qp_raw,
+        v2_persistent_quick_ping_runner as qp_runner,
+        v2_persistent_quick_ping_raw_provision as qp_provision,
+        v2_persistent_quick_ping_native as qp_native,
+    )
+    from netconsole.backend import electron_integer_quick_ping as qp_desktop
+    from test_v2_persistent_collector_lease import _RAW_TIME
+    # Runtime fixture provided the exact native handles; use them for the
+    # independent QP path as well, never a mocked result or a live device.
+    pin=runtime.pin_persistent_windows_root
+    for module in (qp_facts,qp_raw,qp_runner,qp_provision):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (qp_raw,qp_provision):
+        monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    monkeypatch.setattr(qp_desktop,"runtime_mode",lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(qp_native,"runtime_mode",lambda: RuntimeMode.DESKTOP)
+    class QuickChild:
+        def records(self):
+            for seq in range(3):
+                yield (json.dumps({"resp":{"host":"192.0.2.3","seq":seq,"size":72,"rtt":.1}})+"\n").encode(),_RAW_TIME,100
+            yield (json.dumps({"summary":{"host":"192.0.2.3","xmt":3,"rcv":3,"loss":0}})+"\n").encode(), "2026-12-21T00:01:01.123+08:00",100
+        def request_stop(self):pass
+        def finish(self):return 0
+    def spawn(target,count,elapsed):
+        assert target=="192.0.2.3" and count==4
+        return QuickChild()
+    monkeypatch.setattr(qp_native,"_spawn_desktop",spawn)
     with catalog.open_v2_persistent_catalog(enrollment, session_token=token, launch_id=launch,
             runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment) as app, TestClient(app) as client:
         assert client.get("/api/v2/integer/ready",headers=headers).json()["heartbeat_runtime_admission"] is False
@@ -239,6 +270,15 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
             assert body["target"]["role"]=="BACKUP"
             assert entered.wait(3)
             entered.clear()
+            budget=client.get("/api/v2/integer/ready",headers=headers).json()["collection_finite_budget"]
+            assert budget["dispatched_slots"]==1
+            quick="/api/v2/integer/quick-ping/start"
+            blocked=client.post(quick,params=params,headers=headers,json={"device_id":"11","address_id":"21"})
+            assert blocked.status_code in (409,503) and "ALREADY_ACTIVE" in blocked.text,blocked.text
+            other=client.post(quick,params=params,headers=headers,json={"device_id":"33","address_id":"23"})
+            assert other.status_code==200,other.text
+            assert other.json()["facts"]==3
+            assert client.get(base+"/status",params=params,headers=headers).json()["state"]=="RUNNING"
             assert client.post(base+"/start",params=params,headers=headers,json=chosen).status_code==409
             # Stop the exact current address window from the mature Tasks
             # scope, not an individual sample/aggregate owner. Old run IDs
@@ -255,6 +295,15 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
             if len(ids)==1:
                 assert stopped.status_code==202 and stopped.json()["drain"]=="DRAIN_PENDING"
                 assert not owned.collector_guard_drained
+                from time import monotonic,sleep
+                deadline=monotonic()+3
+                while monotonic()<deadline:
+                    budget=client.get("/api/v2/integer/ready",headers=headers).json()["collection_finite_budget"]
+                    if budget["parked_native_slots"]==1:break
+                    sleep(.02)
+                assert budget["parked_native_slots"]==1
+                blocked=client.post(quick,params=params,headers=headers,json={"device_id":"11","address_id":"21"})
+                assert blocked.status_code==503 and "DRAIN_UNCONFIRMED" in blocked.text,blocked.text
                 assert client.post(base+"/start",params=params,headers=headers,json=chosen).status_code==409
                 native_exit.set()
                 stopped=client.post(path,params=params,headers=headers)
@@ -691,3 +740,56 @@ def test_heartbeat_batch_refills_fast_device_while_slow_peer_still_running(monke
         assert db.execute("SELECT count(*) FROM collection_history_index WHERE outcome='OBSERVED'").fetchone()==(3,)
     assert len([p for p in (leaf/"raw").rglob("*.raw") if p.stat().st_size])==3
     assert len([p for p in (leaf/"raw").rglob("*.receipt") if p.stat().st_size])==3
+
+
+def test_direct_heartbeat_queued_stop_does_not_publish_false_admission(monkeypatch,tmp_path,enrolled):
+    from threading import Thread
+    from time import monotonic,sleep
+    import sqlite3
+    from netconsole.core.v2_collection_scheduler import ScheduleAdmission
+    owned,leaf,_,_,_=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    chosen={"device_id":"11","address_id":"22"}
+    scheduler_ref=[]
+    original=catalog.open_catalog_collection_scheduler
+    @contextmanager
+    def exposed(**kwargs):
+        with original(**kwargs) as scheduler:
+            scheduler_ref.append(scheduler)
+            yield scheduler
+    monkeypatch.setattr(catalog,"open_catalog_collection_scheduler",exposed)
+    monkeypatch.setattr(adapter,"run_fping_v5_json",lambda **_:pytest.fail("queued cancelled window must not launch"))
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,
+        runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app, TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
+        scheduler=scheduler_ref[0]; release=Event(); independent=[]
+        for i in range(scheduler.max_active):
+            admission,future=scheduler.submit(f"fixture-other-{i}",f"fixture-other-device-{i}",lambda _:release.wait(10))
+            assert admission==ScheduleAdmission.ACCEPTED
+            independent.append(future)
+        replies=[]
+        worker=Thread(target=lambda:replies.append(client.post("/api/v2/integer/heartbeat/start",params=scope,headers=headers,json=chosen)))
+        try:
+            deadline=monotonic()+4
+            while scheduler.active_count!=scheduler.max_active and monotonic()<deadline:sleep(.02)
+            assert scheduler.active_count==scheduler.max_active
+            worker.start()
+            deadline=monotonic()+4
+            while scheduler.pending_count!=1 and monotonic()<deadline:sleep(.02)
+            assert scheduler.pending_count==1
+            status=client.get("/api/v2/integer/heartbeat/status",params=scope,headers=headers).json()
+            assert status["run_id"] is None and not status["drained"]
+            stopped=client.post("/api/v2/integer/heartbeat/stop",params=scope,headers=headers)
+            assert stopped.status_code==200 and stopped.json()["drained"],stopped.text
+            worker.join(5)
+            assert replies and replies[0].status_code==503
+            assert scheduler.pending_count==0 and scheduler.active_count==scheduler.max_active
+            assert not any(future.done() for future in independent)
+        finally:
+            release.set()
+            if worker.ident is not None:worker.join(6)
+            for future in independent:future.result(timeout=4)
+    with sqlite3.connect(leaf/"tasks.sqlite3") as db:
+        assert db.execute("SELECT count(*) FROM collection_admissions").fetchone()==(0,)
+    assert owned.collector_guard_drained

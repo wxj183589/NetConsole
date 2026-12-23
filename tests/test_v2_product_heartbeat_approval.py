@@ -70,7 +70,7 @@ def _product_fixture(monkeypatch, tmp_path, *, native=False):
     def protected(path):
         assert path in profiles
         profile = SimpleNamespace(api=driver, acl=SimpleNamespace(check=lambda *_a, **_k: None),
-                                  volume_id=volume, file_id=profiles[path])
+                                  volume_id=volume, file_id=profiles[path],canonical_root=path)
         if path in active_profiles and not native:
             # The synthetic RunDriver allows one directory handle. Real
             # Windows permits the re-open under the same directory writer pin.

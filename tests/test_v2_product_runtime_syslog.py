@@ -263,7 +263,7 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
 @pytest.mark.parametrize("additive", [False, True])
 @pytest.mark.parametrize("cancel_batch", [False, True])
 def test_unattended_start_three_native_sources_share_only_current_launch_guard(monkeypatch, tmp_path, enrolled, additive, cancel_batch):
-    """Three independently admitted native owners really persist while all are active.
+    """Same-device QP and direct HB use sequential finite slots; Syslog persists throughout.
 
     Socket ingress and SQLite are real; Windows handle/child mechanics use the
     established controlled fixture. A non-runtime caller stays excluded by
@@ -372,9 +372,13 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(client.post,endpoint,params=scope,headers=headers,json=selection)
             try:
-                assert entered.wait(5) and qp_entered.wait(5), "actual native owners did not overlap"
+                assert qp_entered.wait(5), "two independent QP owners did not overlap"
+                # Direct Heartbeat targets the same device as one QP target,
+                # so the native owner must not consume a second slot/device.
+                assert not entered.is_set()
                 status = client.get(url+"unattended/status",params=scope,headers=headers).json()
-                assert status["owners"]["heartbeat"]["state"] == status["owners"]["syslog"]["state"] == "RUNNING"
+                assert status["owners"]["heartbeat"]["state"] == "READY"
+                assert status["owners"]["syslog"]["state"] == "RUNNING"
                 assert status["owners"]["quick_ping"]["state"] in {"RUNNING","BUSY"}
                 batch_live = client.get(url+"quick-ping/batch/status",params=scope,headers=headers).json()
                 assert sum(item["state"]=="RUNNING" for item in batch_live["items"]) == 2
@@ -391,20 +395,26 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
                     payload = client.get(url+"unattended/tasks",params=scope,headers=headers).json()
                     return {row["owner"]:row for row in payload["other_runs"]}
                 _wait(lambda: len(task_runs()["syslog"]["tasks"]) == 2)
-                next_probe.set()
-                assert second_probe.wait(3)
-                assert client.get(url+"heartbeat/status",params=scope,headers=headers).json()["state"] == "RUNNING"
-                assert client.get(url+"syslog/status",params=scope,headers=headers).json()["state"] == "RUNNING"
                 if cancel_batch:
                     first_stop=client.post(url+"unattended/stop",params=scope,headers=headers)
                     assert first_stop.status_code in {200,202}, first_stop.text
+                    assert not entered.is_set()
+                else:
+                    release_qp.set()
+                    assert entered.wait(5), "colliding Heartbeat was not admitted after QP completion"
+                    assert client.get(url+"quick-ping/batch/status",params=scope,headers=headers).json()["status"]=="completed"
+                    next_probe.set()
+                    assert second_probe.wait(3)
+                    assert client.get(url+"heartbeat/status",params=scope,headers=headers).json()["state"] == "RUNNING"
+                    assert client.get(url+"syslog/status",params=scope,headers=headers).json()["state"] == "RUNNING"
             finally:
                 next_probe.set()
                 release_qp.set()
             started = future.result(timeout=10)
         assert started.status_code == 202, started.text
         outcomes={item["owner"]:item["status"] for item in started.json()["start_results"]}
-        assert outcomes["heartbeat"]==outcomes["syslog"]=="ACCEPTED"
+        assert outcomes["syslog"]=="ACCEPTED"
+        assert outcomes["heartbeat"]==("NOT_STARTED" if cancel_batch else "ACCEPTED")
         assert outcomes["quick_ping"] == ("CANCELLED" if cancel_batch else "ACCEPTED")
         assert set(spawned) == {"127.0.0.1","192.0.2.3"}
         completed = client.get(url+"quick-ping/batch/status",params=scope,headers=headers).json()
@@ -416,14 +426,17 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
         # Both owners finalized real durable business records; no terminal
         # aggregate claim can be inferred merely from their child exit.
         runs = task_runs()
-        hb_tasks, syslog_tasks = runs["heartbeat"]["tasks"], runs["syslog"]["tasks"]
-        assert sum(task["outcome"] == "OBSERVED" and task["fact_count"] == 1 for task in hb_tasks) == 2
+        hb_tasks, syslog_tasks = runs.get("heartbeat",{}).get("tasks",[]), runs["syslog"]["tasks"]
+        assert sum(task["outcome"] == "OBSERVED" and task["fact_count"] == 1 for task in hb_tasks) == (0 if cancel_batch else 2)
         assert len(syslog_tasks) == 2 and all(task["outcome"] == "OBSERVED" for task in syslog_tasks)
         assert len({str(task["task_id"]) for task in hb_tasks + syslog_tasks}) == len(hb_tasks)+len(syslog_tasks)
         heartbeat_facts = client.get(url+"heartbeat/facts",params=scope,headers=headers)
-        assert heartbeat_facts.status_code == 200, heartbeat_facts.text
-        assert heartbeat_facts.json()["count"] == 2
-        assert {row["address_id"] for row in heartbeat_facts.json()["facts"]} == {22}
+        if cancel_batch:
+            assert heartbeat_facts.status_code==409,heartbeat_facts.text
+        else:
+            assert heartbeat_facts.status_code == 200, heartbeat_facts.text
+            assert heartbeat_facts.json()["count"] == 2
+            assert {row["address_id"] for row in heartbeat_facts.json()["facts"]} == {22}
         for item in completed["items"]:
             prior = client.get(url+"quick-ping/batch/history",params=scope|{"task_id":item["task_id"],"session_id":item["session_id"]},headers=headers)
             if cancel_batch:
@@ -450,9 +463,9 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
         assert client.post(url+"heartbeat/start",params=scope,headers=headers,json=chosen).status_code == 503
         with collector._reserve_persistent_v2_collector(physical_only) as quiescent:
             assert quiescent.active()
-        assert len(list(control.glob("heartbeat-runtime-*-slot-*.proof"))) == 2
+        assert len(list(control.glob("heartbeat-runtime-*-slot-*.proof"))) == (0 if cancel_batch else 2)
         assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 1
-    assert len(list((leaf/"raw"/"heartbeat").glob("run-*/*.raw"))) == 16
+    assert len(list((leaf/"raw"/"heartbeat").glob("run-*/*.raw"))) == (0 if cancel_batch else 16)
     assert len(list((leaf/"raw"/"syslog").glob("run-*/*.raw"))) == 2
     if additive:
         assert {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} == primary_before
