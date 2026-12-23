@@ -750,7 +750,7 @@ def _runtime_collection_transfer_command(message, *, runtime, destination, site_
                     else:
                         with native_machine_return_raw_reader(candidate,root_volume_id=root.volume_id,root_file_id=root.file_id) as read:
                             yield capture_machine_return_facts(site,source_id=identity.source_id,generation_id=identity.generation_id,
-                                exported_task_ids=previous,read_raw_pair=read,operations=allowed_operations)
+                                exported_task_ids=previous,read_raw_pair=read,operations=allowed_operations,require_native_base_projection=operation=="BASE_COLLECTION")
                 flag = "include_collection_results" if operation=="BASE_COLLECTION" else "include_optical_results" if operation=="FIT_AP_OPTICAL" else "include_lldp_results" if operation=="SWITCH_LLDP" else "include_ac_mesh_results" if operation=="AC_MESH_LINK" else "include_mr_mesh_results" if operation=="MR_MESH_LINK" else "include_syslog_results" if operation=="SYSLOG" else "include_quick_ping_results" if operation=="QUICK_PING" else "include_heartbeat_results"
                 forwarded = {**message,"command":"export-machine-transfer",flag:True}
                 buffered = StringIO()
@@ -789,7 +789,8 @@ def _runtime_collection_transfer_command(message, *, runtime, destination, site_
                                 raise PermissionError("selected peer generation is not currently enrolled")
                         import_machine_return(candidate,path,source_id=source,generation_id=generation,
                             allowed_operations=allowed_operations,expected_package_id=package,
-                            static_stage=lambda operation: session.mutate(operation,managed_transfer=True))
+                            static_stage=lambda operation: session.mutate(operation,managed_transfer=True),
+                            require_native_base_projection=operation=="BASE_COLLECTION")
         _event(output,event,request_id=request_id,status=status if export else "imported")
     except MachineMetadataUpgradeRequired:
         _event(output,event,request_id=request_id,status="metadata_upgrade_required")

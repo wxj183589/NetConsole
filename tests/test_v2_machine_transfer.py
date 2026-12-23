@@ -113,7 +113,7 @@ def test_machine_transfer_revision_conflict_and_switch_fact_return(isolated):
         import_machine_return(site, conflicting, source_id=source, generation_id=generation)
 
 
-def _native_collection_fixture(site, source, generation, device, operation, role, stamp, *, native_path_ids=False):
+def _native_collection_fixture(site, source, generation, device, operation, role, stamp, *, native_path_ids=False, native_projection=False):
     """Provision isolated, deterministic completed evidence, not actual Windows capture."""
     from threading import Event
     from netconsole.core.v2_integer_identity import SourceDeviceKey
@@ -136,6 +136,22 @@ def _native_collection_fixture(site, source, generation, device, operation, role
     )
     transition_collection_task(owner, admission, expected="ADMITTED", state="RUNNING")
     raw_payload = f"isolated evidence for {operation} at {stamp}\n".encode()
+    resource_items=[{"name":"observed AP","online":True}]
+    switch_items=[{"interface_name":"Gi1/0/1","status":"up"}]
+    if native_projection:
+        if operation=="AC_FIT_AP_RESOURCES":
+            from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import _raw_payload,_resource_rows
+            outputs={"display wlan ap all":"AP name APID State Model Serial ID Group name Online time\nAP-01 1 R/M WA6624X SN-01 default 1:00:00\n",
+                "display wlan ap all address":"AP name IP address MAC address\nAP-01 192.0.2.41 0011-2233-4455\n",
+                "display wlan ap all radio":"AP name RID State Channel BW Usage TxPower Clients\nAP-01 1 Up 149 40 27 17 0\n"}
+            raw_payload=_raw_payload(outputs)
+            resource_items=list(_resource_rows(outputs,device,stamp))
+        else:
+            from netconsole.application.rail_transit.v2_persistent_switch_ports import IntegerSwitchPortCapture,_raw_envelope,parse_switch_port_outputs
+            from test_v2_persistent_switch_ports import _INTERFACE,_LLDP,_OPTICAL
+            outputs={"display interface brief":_INTERFACE,"display lldp neighbor-information list":_LLDP,"display transceiver diagnosis interface":_OPTICAL}
+            raw_payload=_raw_envelope(IntegerSwitchPortCapture(site.site_id,source,generation,device,address_id,address),stamp,outputs)
+            switch_items=parse_switch_port_outputs(outputs)
     digest = sha256(raw_payload).hexdigest()
     capture = dict(
         site_id=site.site_id, source_id=source, generation_id=generation,
@@ -147,7 +163,7 @@ def _native_collection_fixture(site, source, generation, device, operation, role
         count = publish_fit_ap_resource_snapshot(
             owner, task_id=admission.task_id, session_id=admission.session_id, ac_id=device,
             address_id=address_id, source_id=source, generation_id=generation,
-            observed_at_ns=stamp, evidence=digest, resources=[{"name": "observed AP", "online": True}],
+            observed_at_ns=stamp, evidence=digest, resources=resource_items,
         )
     else:
         capture.update(device_id=device)
@@ -155,7 +171,7 @@ def _native_collection_fixture(site, source, generation, device, operation, role
         count = publish_switch_port_snapshot(
             owner, task_id=admission.task_id, session_id=admission.session_id, device_id=device,
             address_id=address_id, source_id=source, generation_id=generation,
-            observed_at_ns=stamp, evidence=digest, ports=[{"interface_name": "Gi1/0/1", "status": "up"}],
+            observed_at_ns=stamp, evidence=digest, ports=switch_items,
         )
     locator = f"{domain}/session-{admission.session_id}/1.raw"
     path = site.directory / "raw" / locator
@@ -1657,6 +1673,19 @@ def test_private_runtime_optical_return_reopens_peer_current(monkeypatch,tmp_pat
         _assert_resource_peer_history(client,host,target,address,"FIT_AP_OPTICAL",100,110,payload,"ORIGINAL_RECEIPT_REPARSED_AND_TASK_INDEX",source)
 
 
+def test_opaque_v2_resource_raw_is_not_reprojection_evidence():
+    from netconsole.application.rail_transit.v2_machine_transfer import _verify_native_base_return_projection
+    fact={"operation":"SWITCH_PORT_INVENTORY"}
+    for required in (False,True):
+        if required:
+            with pytest.raises(ValueError,match="native resource Raw command envelope"):
+                _verify_native_base_return_projection(fact,b"old opaque V2 receipt",site_id=8,source_id=1,generation_id=1,required=True)
+        else:
+            assert not _verify_native_base_return_projection(fact,b"old opaque V2 receipt",site_id=8,source_id=1,generation_id=1)
+    with pytest.raises(ValueError):
+        _verify_native_base_return_projection(fact,b'{"kind":"switch-port-inventory"}',site_id=8,source_id=1,generation_id=1)
+
+
 def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,enrolled):
     from io import StringIO
     from types import SimpleNamespace
@@ -1680,8 +1709,8 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
     sender.register_local_source(ac,sender_addr)
     selected=sender.resolve_target(ac,sender_addr)
     source,generation=selected.source_id,selected.generation_id
-    first,ac_raw,_=_native_collection_fixture(site,source,generation,ac,"AC_FIT_AP_RESOURCES","PRIMARY",100,native_path_ids=True)
-    second,sw_raw,_=_native_collection_fixture(site,source,generation,switch,"SWITCH_PORT_INVENTORY","BACKUP",110,native_path_ids=True)
+    first,ac_raw,_=_native_collection_fixture(site,source,generation,ac,"AC_FIT_AP_RESOURCES","PRIMARY",100,native_path_ids=True,native_projection=True)
+    second,sw_raw,_=_native_collection_fixture(site,source,generation,switch,"SWITCH_PORT_INVENTORY","BACKUP",110,native_path_ids=True,native_projection=True)
     exchange=tmp_path/"base-exchange";exchange.mkdir()
     with pin(sender.enrollment.root) as root:
         destination=SimpleNamespace(canonical_root=exchange,api=root.api,acl=root.acl,volume_id=root.volume_id,file_id="f"*32)
@@ -1692,6 +1721,10 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
         assert child._runtime_collection_transfer_command(message,runtime=owner,destination=destination,site_id=owner.enrollment.site_id,
             launch_id=owner.launch_id,running=lambda:True,output=out)
         return json.loads(out.getvalue())["status"]
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    with sender.hold_site(exclusive=True) as (view,root,held),transfer.native_machine_return_raw_reader(site,root_volume_id=root.volume_id,root_file_id=root.file_id) as reader:
+        facts,_,_=transfer.capture_machine_return_facts(view,source_id=source,generation_id=generation,exported_task_ids=[],read_raw_pair=reader,require_native_base_projection=True)
+        assert len(facts)==2
     assert action(sender,"export-base-collection-transfer")=="saved"
     assert action(sender,"export-base-collection-transfer","again.zip")=="unchanged"
     assert action(sender,"import-base-collection-transfer")=="failed"
@@ -1718,7 +1751,7 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
         for operation,device,address,expected in (("AC_FIT_AP_RESOURCES",host_ac,ac_addr,ac_raw),("SWITCH_PORT_INVENTORY",host_sw,sw_addr,sw_raw)):
             item,=read_collection_history(site,operation=operation,device_id=device,address_id=address)
             bound,data,_=read_collection_raw_evidence(site,item.task_id)
-            assert data==expected and bound.fact_count==1
+            assert data==expected and bound.fact_count==(1 if operation=="AC_FIT_AP_RESOURCES" else 2)
     budget=ResourceBudget()
     owners={"AC_FIT_AP_RESOURCES":ProductRuntimeAcResourceCoordinator(host,"AC_FIT_AP_RESOURCES",budget=budget,sample=lambda:ResourceSample(budget.disk_soft_bytes+1)),
             "SWITCH_PORT_INVENTORY":ProductRuntimeSwitchPortCoordinator(host,"SWITCH_PORT_INVENTORY",budget=budget,sample=lambda:ResourceSample(budget.disk_soft_bytes+1))}
@@ -1732,10 +1765,10 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
             assert client.get(url,params=params).status_code==401
             result=client.get(url,params=params,headers={"x-netconsole-session":token})
             assert result.status_code==200,result.text
-            assert result.json()["status"]=="observed" and len(result.json()["items"])==1
+            assert result.json()["status"]=="observed" and len(result.json()["items"])==(1 if route=="ac-fit-ap-resources" else 2)
 
-        _assert_resource_peer_history(client,host,host_ac,ac_addr,"AC_FIT_AP_RESOURCES",100,100,ac_raw,"COMMITTED_IMMUTABLE_FACTS_AND_RAW",source)
-        _assert_resource_peer_history(client,host,host_sw,sw_addr,"SWITCH_PORT_INVENTORY",110,110,sw_raw,"COMMITTED_IMMUTABLE_FACTS_AND_RAW",source)
+        _assert_resource_peer_history(client,host,host_ac,ac_addr,"AC_FIT_AP_RESOURCES",100,100,ac_raw,"COMMITTED_FACTS_NATIVE_RAW_REPARSED",source)
+        _assert_resource_peer_history(client,host,host_sw,sw_addr,"SWITCH_PORT_INVENTORY",110,110,sw_raw,"COMMITTED_FACTS_NATIVE_RAW_REPARSED",source)
 
 
 def _assert_resource_peer_history(client,host,device,address,operation,capture_at,terminal_at,payload,evidence,source):
@@ -1751,7 +1784,7 @@ def _assert_resource_peer_history(client,host,device,address,operation,capture_a
     assert result["evidence"]=="MACHINE_RESOURCE_RETURN_RECONCILED"
     assert result["sources"]==[{"source_id":str(source),"name":"sender"}]
     item,=result["items"]
-    assert item["resource_evidence"]==evidence and item["capture_at_ns"]==str(capture_at) and len(item["observations"])==1
+    assert item["resource_evidence"]==evidence and item["capture_at_ns"]==str(capture_at) and len(item["observations"])==(2 if operation=="SWITCH_PORT_INVENTORY" else 1)
     page=client.get(url,params=params|window|{"source_id":str(source)},headers=headers)
     assert page.status_code==200 and page.json()["items"]==result["items"]
     page=client.get(url,params=params|window|{"source_id":"123456"},headers=headers)
@@ -1767,3 +1800,15 @@ def _assert_resource_peer_history(client,host,device,address,operation,capture_a
         assert client.get(f"{url}/{item['task_id']}/raw",params=params,headers=headers).status_code==503
     finally:
         path.write_bytes(payload)
+    if evidence=="COMMITTED_FACTS_NATIVE_RAW_REPARSED":
+        site=foundation.PersistentIntegerSite(host.enrollment.root,host.enrollment.site_id)
+        table,field,key=("switch_port_facts","ports_json","status") if operation=="SWITCH_PORT_INVENTORY" else ("fit_ap_resource_facts","resources_json","ap_name")
+        with closing(site._open("history",writable=True)) as db,db:
+            original=db.execute(f"SELECT {field} FROM {table} WHERE task_id=?",(int(item["task_id"]),)).fetchone()[0]
+            changed=json.loads(original);changed[0][key]="tampered"
+            db.execute(f"UPDATE {table} SET {field}=? WHERE task_id=?",(json.dumps(changed,sort_keys=True,separators=(",",":")),int(item["task_id"])))
+        try:
+            assert client.get(url,params=params|window,headers=headers).status_code==503
+        finally:
+            with closing(site._open("history",writable=True)) as db,db:
+                db.execute(f"UPDATE {table} SET {field}=? WHERE task_id=?",(original,int(item["task_id"])))

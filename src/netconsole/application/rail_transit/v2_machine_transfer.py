@@ -559,9 +559,72 @@ def _ac_mesh_host_rows(host,fact,payload,*,session,target,address_id,source_id,g
                  for i,record in enumerate(records,1))
 
 
+def _verify_native_base_return_projection(fact,payload,*,site_id,source_id,generation_id,required=False):
+    """Re-use the actual native AC/switch command envelope and parser.
+
+    Older opaque V2 payloads are not claimed as reprojection evidence. A
+    claimed JSON native envelope must pass complete exact canonical scope,
+    command order/hash and the same business parser; never downgrade damage.
+    """
+    if fact["operation"] not in _BASE_RETURN_OPERATIONS:
+        return False
+    if not payload.lstrip().startswith(b"{"):
+        if required: raise ValueError("native resource Raw command envelope is required")
+        return False
+    def unique(pairs):
+        result={}
+        for key,value in pairs:
+            if key in result: raise ValueError("duplicate resource Raw envelope field")
+            result[key]=value
+        return result
+    envelope=json.loads(payload,object_pairs_hook=unique)
+    operation=fact["operation"]
+    if operation=="AC_FIT_AP_RESOURCES":
+        from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import FIT_AP_RESOURCE_COMMANDS,_raw_payload,_resource_rows
+        from netconsole.repositories.v2_persistent_fit_ap_resources import _resources_json as canonical
+        if type(envelope) is not dict or set(envelope)!=set(FIT_AP_RESOURCE_COMMANDS) or any(type(value) is not str for value in envelope.values()) or _raw_payload(envelope)!=payload:
+            raise ValueError("native AC resource Raw command envelope differs")
+        projected=_resource_rows(envelope,fact["device_local_id"],fact["observed_at_ns"])
+    else:
+        from netconsole.application.rail_transit.v2_persistent_switch_ports import IntegerSwitchPortCapture,_COMMANDS,_raw_envelope,_reject_cli_error,parse_switch_port_outputs
+        from netconsole.repositories.v2_persistent_switch_ports import _ports_json as canonical
+        try:
+            scope=IntegerSwitchPortCapture(**envelope["scope"])
+            commands=envelope["commands"]
+            if type(commands) is not list or [entry["command"] for entry in commands]!=list(_COMMANDS):
+                raise ValueError("native switch command sequence differs")
+            outputs={entry["command"]:entry["output"] for entry in commands}
+            if any(type(value) is not str for value in outputs.values()): raise ValueError("native switch Raw output invalid")
+        except (KeyError,TypeError,ValueError) as exc:
+            raise ValueError("native switch resource Raw envelope differs") from exc
+        if ((scope.site_id,scope.source_id,scope.generation_id,scope.device_id,scope.approved_address)
+                !=(site_id,source_id,generation_id,fact["device_local_id"],fact["address"])
+                or _raw_envelope(scope,fact["observed_at_ns"],outputs)!=payload):
+            raise ValueError("native switch Raw capture scope differs")
+        for command,value in outputs.items(): _reject_cli_error(command,value)
+        projected=parse_switch_port_outputs(outputs)
+    expected=fact["items"]
+    if operation=="AC_FIT_AP_RESOURCES":
+        # The reused legacy parser injects processing-wall-clock updated_at,
+        # which is not a command observation. Keep the original stored value,
+        # but do not call it a rederived business Fact or replace it on replay.
+        # Native receipt/History owns the actual capture timestamp.
+        def business(rows):
+            if type(rows) not in (tuple,list) or any(type(row) is not dict or type(row.get("updated_at")) is not str
+                    or not 1<=len(row["updated_at"])<=64 for row in rows):
+                raise ValueError("native AC processing metadata invalid")
+            return [{key:value for key,value in row.items() if key!="updated_at"} for row in rows]
+        actual_items,bound_items=business(projected),business(expected)
+    else:
+        actual_items,bound_items=list(projected),expected
+    if canonical(actual_items)!=canonical(bound_items):
+        raise ValueError("native resource Raw projection differs from committed business Facts")
+    return True
+
+
 def capture_machine_return_facts(
     site, *, source_id: int, generation_id: int, exported_task_ids: object,
-    read_raw_pair, operations: frozenset[str] = _BASE_RETURN_OPERATIONS,
+    read_raw_pair, operations: frozenset[str] = _BASE_RETURN_OPERATIONS, require_native_base_projection=False,
 ) -> tuple[list[dict[str, object]], dict[str, bytes], set[int]]:
     """Select bounded, unexported native AC/port results with exact terminal evidence.
 
@@ -801,6 +864,7 @@ def capture_machine_return_facts(
                 }:
                     raise ValueError("machine return Raw receipt capture scope differs")
                 returned = _normalize_fact({**base, "items": items})
+                _verify_native_base_return_projection(returned,payload,site_id=site.site_id,source_id=source_id,generation_id=generation_id,required=require_native_base_projection)
             new_bytes = len(payload) + len(_canonical(returned)) + 256
             # Reserve room for Static delta and ZIP metadata. Export may still
             # refuse a package whose resource delta exceeds its actual byte cap.
@@ -1798,7 +1862,21 @@ def verify_imported_resource_history(site,root,held,item):
             from netconsole.repositories.v2_persistent_fit_ap_resources import _resources_json as canonical
         if canonical(items)!=row[8]:
             raise ValueError("imported immutable resource Facts serialization differs")
-        evidence="COMMITTED_IMMUTABLE_FACTS_AND_RAW"
+        # Native switch Raw retains sender integer scope; AC Raw is its
+        # canonical command map and uses the retained exact task/address.
+        # The AC parser discards the synthetic ac identity field.
+        sender_device=bound.device_id
+        if operation=="SWITCH_PORT_INVENTORY" and payload.lstrip().startswith(b"{"):
+            envelope=json.loads(payload)
+            sender_device=require_id(envelope["scope"]["device_id"])
+            with site.transaction_guard(),closing(site._open("static")) as static:
+                mapping=static.execute("SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=?",
+                    (bound.source_id,bound.generation_id,sender_device)).fetchone()
+            if mapping!=(bound.device_id,): raise PermissionError("original switch sender mapping differs")
+        proved=_verify_native_base_return_projection({"operation":operation,"device_local_id":sender_device,
+            "observed_at_ns":bound.observed_at_ns,"address":address[2],"items":items},payload,
+            site_id=site.site_id,source_id=bound.source_id,generation_id=bound.generation_id)
+        evidence="COMMITTED_FACTS_NATIVE_RAW_REPARSED" if proved else "COMMITTED_FACTS_RAW_UNREPARSED"
         observed_at=bound.observed_at_ns
     else:
         original=metadata["source_receipt"].encode("ascii")
@@ -2212,7 +2290,7 @@ def _resume_unfinished_switch_return(site,host,publication,package_id,fact,paylo
 
 def import_machine_return(
     site, package_path: Path, *, source_id: int, generation_id: int, allowed_operations: frozenset[str] = _BASE_RETURN_OPERATIONS,
-    expected_package_id=None, static_stage=None,
+    expected_package_id=None, static_stage=None, require_native_base_projection=False,
 ) -> MachineImportReport:
     """Apply one slave return to a host with local integer IDs and idempotency."""
     if static_stage is not None and not callable(static_stage):
@@ -2226,6 +2304,9 @@ def import_machine_return(
         or any(fact["operation"] not in allowed_operations for fact in facts)
     ):
         raise PermissionError("machine transfer collection operation is not independently approved")
+    if require_native_base_projection:
+        for fact in facts:
+            _verify_native_base_return_projection(fact,raw[fact["raw_member"]],site_id=site.site_id,source_id=source_id,generation_id=generation_id,required=True)
     if manifest["site_id"] != _positive(site.site_id, "host site_id") or manifest["source_id"] != source_id or manifest["generation_id"] != generation_id:
         raise ValueError("machine transfer is outside the selected host/source scope")
     if any(fact["operation"] == "HEARTBEAT" for fact in facts):

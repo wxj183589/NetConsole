@@ -141,7 +141,7 @@ export function getV2ImportedMrMeshHistory(
 export interface V2ImportedResourceHistoryItem extends V2CollectionHistoryItem {
   source_name: string
   capture_at_ns: string
-  resource_evidence: 'COMMITTED_IMMUTABLE_FACTS_AND_RAW' | 'ORIGINAL_RECEIPT_REPARSED_AND_TASK_INDEX'
+  resource_evidence: 'COMMITTED_FACTS_NATIVE_RAW_REPARSED' | 'COMMITTED_FACTS_RAW_UNREPARSED' | 'ORIGINAL_RECEIPT_REPARSED_AND_TASK_INDEX'
   observations: Array<Record<string, unknown>>
 }
 export interface V2ImportedResourceHistoryPage extends Omit<V2CollectionHistoryPage,'evidence'|'items'> {

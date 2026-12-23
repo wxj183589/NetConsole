@@ -29,7 +29,7 @@ const labels:Record<string,string>={
   interface:'接口',interface_name:'接口',status:'状态',rx_dbm:'接收光功率(dBm)',tx_dbm:'发送光功率(dBm)',
   name:'名称',ap_name:'AP 名称',mac:'MAC',mac_address:'MAC',ip:'IP 地址',ip_address:'IP 地址',online:'在线',
   local_interface:'本端接口',neighbor_sysname:'邻居设备',neighbor_interface:'邻居接口',management_address:'邻居管理地址',
-  description:'描述',speed:'速率',duplex:'双工',model:'型号',serial_number:'序列号',
+  updated_at:'原处理时间（非设备回显）',collected_at:'采集时间',description:'描述',speed:'速率',duplex:'双工',model:'型号',serial_number:'序列号',
 }
 function displayField(field:string|number) { return labels[String(field)]??String(field) }
 function localTime(ms:number) {
@@ -113,7 +113,7 @@ async function loadImported(next=false) {
         !page.sources.some(source=>source.source_id===row.source_id&&source.name===row.source_name)||
         !/^[1-9][0-9]{0,18}$/.test(row.capture_at_ns)||
         (sourceChoice.value&&row.source_id!==sourceChoice.value)||
-        !['COMMITTED_IMMUTABLE_FACTS_AND_RAW','ORIGINAL_RECEIPT_REPARSED_AND_TASK_INDEX'].includes(row.resource_evidence)))
+        !['COMMITTED_FACTS_NATIVE_RAW_REPARSED','COMMITTED_FACTS_RAW_UNREPARSED','ORIGINAL_RECEIPT_REPARSED_AND_TASK_INDEX'].includes(row.resource_evidence)))
         throw new Error('回传事实证据不一致。')
       peerRows.value=page.items
     }
@@ -178,7 +178,7 @@ async function replay(item: V2CollectionHistoryItem) {
       </tbody>
     </table>
     <details v-for="row in peerRows" :key="`peer-${row.task_id}`">
-      <summary>{{ row.source_name }} · {{ row.resource_evidence === 'COMMITTED_IMMUTABLE_FACTS_AND_RAW' ? '已提交历史事实' : '原始回显重新解析（非历史事实表）' }} · {{ new Date(Number(BigInt(row.capture_at_ns)/1000000n)).toLocaleString() }}</summary>
+      <summary>{{ row.source_name }} · {{ row.resource_evidence === 'COMMITTED_FACTS_NATIVE_RAW_REPARSED' ? '已提交业务事实（原始回显重新解析一致）' : row.resource_evidence === 'COMMITTED_FACTS_RAW_UNREPARSED' ? '已提交历史事实（旧 V2 原始格式不可重新解析）' : '原始回显重新解析（非历史事实表）' }} · {{ new Date(Number(BigInt(row.capture_at_ns)/1000000n)).toLocaleString() }}</summary>
       <p v-if="!row.observations.length">原始回显确认零条观察。</p>
       <dl v-for="(observation,index) in row.observations" :key="index">
         <template v-for="(value,field) in observation" :key="field"><dt>{{ displayField(field) }}</dt><dd>{{ value === true ? '是' : value === false ? '否' : value ?? '未报告' }}</dd></template>
