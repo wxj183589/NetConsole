@@ -3358,6 +3358,64 @@ def test_catalog_child_import_reads_back_static_increment_before_four_store_publ
         ).fetchone() == (2,)
 
 
+def test_machine_transfer_fit_ap_ac_backup_increment_recovers_static_edges_on_repeat(isolated):
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 514)
+    source = site.register_source("peer")
+    generation = site.enroll_source_generation(source)
+    ac = _resource(10, "returned AC", "ac", "192.0.2.10")
+    ac["backup_address"] = "192.0.2.11"
+    fit_ap = _resource(20, "returned FIT-AP", "fit_ap", "192.0.2.20", controller=10, ports=["radio-1", "radio-2"])
+    fit_ap["backup_address"] = "192.0.2.21"
+    payload = b"ac-fit-ap-resource-with-backup"
+    fact = _fact(
+        8001, 10, "AC_FIT_AP_RESOURCES", "192.0.2.10", [{"ap": "FIT-AP-20", "online": True}],
+        "raw/8001.bin", payload, 30,
+    )
+    package = isolated / "exchange" / "fit-ap-ac-revision-one.zip"
+    export_machine_return(
+        package, site_id=514, source_id=source, generation_id=generation,
+        base_revision=0, revision=1, resources=[ac, fit_ap], facts=[fact],
+        raw={fact["raw_member"]: payload},
+    )
+    first = import_machine_return(site, package, source_id=source, generation_id=generation)
+    mapped_ac = dict(first.device_bindings)[10]
+    mapped_ap = dict(first.device_bindings)[20]
+    with closing(site._open("static")) as db:
+        assert db.execute("SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (mapped_ap,)).fetchone() == (mapped_ac,)
+        assert db.execute("SELECT name FROM ports WHERE device_id=? ORDER BY name", (mapped_ap,)).fetchall() == [("radio-1",), ("radio-2",)]
+        assert db.execute("SELECT role,address FROM management_addresses WHERE device_id=? ORDER BY address_id", (mapped_ap,)).fetchall() == [
+            ("PRIMARY", "192.0.2.20"), ("BACKUP", "192.0.2.21"),
+        ]
+    with closing(site._open("static", writable=True)) as db, db:
+        db.execute("DELETE FROM fit_ap_ac WHERE fit_ap_id=?", (mapped_ap,))
+        db.execute("DELETE FROM ports WHERE device_id=? AND name=?", (mapped_ap, "radio-2"))
+        db.execute("DELETE FROM management_addresses WHERE device_id=? AND role='BACKUP'", (mapped_ap,))
+
+    duplicate = import_machine_return(site, package, source_id=source, generation_id=generation)
+    assert not duplicate.imported and duplicate.device_bindings == first.device_bindings
+    with closing(site._open("static")) as db:
+        assert db.execute("SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (mapped_ap,)).fetchone() == (mapped_ac,)
+        assert db.execute("SELECT name FROM ports WHERE device_id=? ORDER BY name", (mapped_ap,)).fetchall() == [("radio-1",), ("radio-2",)]
+        assert db.execute("SELECT role,address FROM management_addresses WHERE device_id=? ORDER BY address_id", (mapped_ap,)).fetchall() == [
+            ("PRIMARY", "192.0.2.20"), ("BACKUP", "192.0.2.21"),
+        ]
+        static_before_conflict = db.execute("SELECT device_id,role,address FROM management_addresses ORDER BY address_id").fetchall()
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT COUNT(*) FROM fit_ap_resource_facts WHERE task_id=?", (dict(first.task_bindings)[8001],)).fetchone() == (1,)
+    stale = isolated / "exchange" / "fit-ap-ac-stale-revision.zip"
+    export_machine_return(
+        stale, site_id=514, source_id=source, generation_id=generation,
+        base_revision=1, revision=2, resources=[{**fit_ap, "expected_revision": 0, "name": "stale AP"}], facts=[], raw={},
+    )
+    with pytest.raises(ValueError, match="resource revision"):
+        import_machine_return(site, stale, source_id=source, generation_id=generation)
+    with closing(site._open("static")) as db:
+        assert db.execute("SELECT device_id,role,address FROM management_addresses ORDER BY address_id").fetchall() == static_before_conflict
+
+
 def test_retired_ac_keeps_machine_return_evidence_but_hides_dynamic_current(isolated):
     from threading import Event
     from types import SimpleNamespace
