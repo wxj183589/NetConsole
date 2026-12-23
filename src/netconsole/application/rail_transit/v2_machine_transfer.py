@@ -1745,11 +1745,19 @@ def _plan_resource_address_additions(site,source_id,generation_id,resources):
     with closing(site._open("static")) as db,db:
         db.execute("BEGIN")
         for item in resources:
-            if item["op"]!="upsert": continue
             remote=item["local_id"]
             binding=db.execute("SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=?",
                 (source_id,generation_id,remote)).fetchone()
             mapped=None if binding is None else require_id(binding[0])
+            if item["op"] == "retire":
+                if mapped is None:
+                    raise ValueError("cannot retire an unknown source resource")
+                if db.execute(
+                    "SELECT 1 FROM fit_ap_ac r JOIN devices d ON r.fit_ap_id=d.device_id "
+                    "WHERE r.ac_id=? AND d.retired=0 LIMIT 1", (mapped,),
+                ).fetchone() is not None:
+                    raise ValueError("current FIT-AP association must be reconciled before retiring AC")
+                continue
             proposed={role:address for role,address in (("PRIMARY",item["primary_address"]),("BACKUP",item["backup_address"])) if address is not None}
             if mapped is not None:
                 current=db.execute("SELECT kind,retired FROM devices WHERE device_id=?",(mapped,)).fetchone()
@@ -1827,7 +1835,7 @@ def _resource_bindings(site, source_id: int, generation_id: int, resources: list
                 site.enroll_fit_ap(mapped, controller_id)
     for item in resources:
         if item["op"] == "retire":
-            site.retire_device(result[item["local_id"]])
+            site.retire_managed_device(result[item["local_id"]])
     return result
 
 

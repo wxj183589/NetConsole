@@ -2940,6 +2940,39 @@ def test_existing_machine_binding_preserves_manual_static_resource_on_repeat(iso
         ).fetchone() == ("Operator name", organization)
 
 
+def test_machine_retire_rejects_active_fit_ap_controller_without_partial_static_write(isolated):
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 501)
+    source = site.register_source("peer")
+    generation = site.enroll_source_generation(source)
+    ac = site.save_device("AC", kind="ac", primary_address="192.0.2.10")
+    fit_ap = site.save_device("FIT-AP", kind="fit_ap", primary_address="192.0.2.11")
+    site.enroll_fit_ap(fit_ap, ac)
+    site.bind_source_device(SourceDeviceKey(source, generation, 10), ac)
+    site.bind_source_device(SourceDeviceKey(source, generation, 11), fit_ap)
+    package = isolated / "retire-ac.zip"
+    export_machine_return(
+        package, site_id=501, source_id=source, generation_id=generation,
+        base_revision=0, revision=1,
+        resources=[{
+            "op": "retire", "local_id": 10, "expected_revision": 0,
+            "name": None, "kind": None, "org_id": None,
+            "primary_address": None, "backup_address": None,
+            "controller_local_id": None, "ports": [],
+        }], facts=[], raw={},
+    )
+    with pytest.raises(ValueError, match="FIT-AP association"):
+        import_machine_return(site, package, source_id=source, generation_id=generation)
+    with closing(site._open("static")) as db:
+        assert db.execute("SELECT retired FROM devices WHERE device_id=?", (ac,)).fetchone() == (0,)
+        assert db.execute("SELECT fit_ap_id,ac_id FROM fit_ap_ac").fetchall() == [(fit_ap, ac)]
+        assert db.execute(
+            "SELECT retired FROM devices WHERE device_id=?", (fit_ap,),
+        ).fetchone() == (0,)
+
+
 @pytest.mark.parametrize("kind,operation",[("mr","MR_MESH_LINK"),("ac","AC_MESH_LINK")])
 def test_mesh_resource_increment_adds_both_missing_addresses_and_is_idempotent(isolated,kind,operation):
     from netconsole.core.v2_integer_identity import SourceDeviceKey
