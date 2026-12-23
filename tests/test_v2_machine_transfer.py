@@ -2973,6 +2973,62 @@ def test_machine_retire_rejects_active_fit_ap_controller_without_partial_static_
         ).fetchone() == (0,)
 
 
+@pytest.mark.parametrize("kind", ["mr", "ac", "fit_ap"])
+def test_machine_retire_is_idempotent_and_preserves_binding_without_orphan_evidence(isolated, kind):
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 501)
+    source = site.register_source("peer")
+    generation = site.enroll_source_generation(source)
+    controller = None
+    if kind == "fit_ap":
+        controller = site.save_device("AC", kind="ac", primary_address="192.0.2.10")
+        mapped = site.save_device("FIT-AP", kind=kind, primary_address="192.0.2.11")
+        site.enroll_fit_ap(mapped, controller)
+    else:
+        mapped = site.save_device(kind.upper(), kind=kind, primary_address="192.0.2.11")
+    display_name = "FIT-AP" if kind == "fit_ap" else kind.upper()
+    remote = 10
+    site.bind_source_device(SourceDeviceKey(source, generation, remote), mapped)
+    with closing(site._open("static")) as db:
+        address = db.execute(
+            "SELECT address_id,address FROM management_addresses WHERE device_id=? AND role='PRIMARY'", (mapped,),
+        ).fetchone()
+
+    package = isolated / f"retire-{kind}.zip"
+    export_machine_return(
+        package, site_id=501, source_id=source, generation_id=generation,
+        base_revision=0, revision=1,
+        resources=[{
+            "op": "retire", "local_id": remote, "expected_revision": 0,
+            "name": None, "kind": None, "org_id": None,
+            "primary_address": None, "backup_address": None,
+            "controller_local_id": None, "ports": [],
+        }], facts=[], raw={},
+    )
+    first = import_machine_return(site, package, source_id=source, generation_id=generation)
+    assert first.imported and dict(first.device_bindings) == {remote: mapped}
+    assert site.device(mapped) == (mapped, display_name, True)
+    assert site.resolve_source_device(SourceDeviceKey(source, generation, remote)) == mapped
+    with closing(site._open("static")) as db:
+        assert db.execute(
+            "SELECT address_id,address FROM management_addresses WHERE device_id=? AND role='PRIMARY'", (mapped,),
+        ).fetchone() == address
+        if controller is not None:
+            assert db.execute("SELECT fit_ap_id,ac_id FROM fit_ap_ac").fetchall() == [(mapped, controller)]
+        assert db.execute("SELECT COUNT(*) FROM source_device_bindings").fetchone() == (1,)
+    with closing(site._open("tasks")) as tasks, closing(site._open("history")) as history:
+        assert tasks.execute("SELECT COUNT(*) FROM tasks").fetchone() == (0,)
+        assert history.execute("SELECT COUNT(*) FROM collection_history_index").fetchone() == (0,)
+    assert not list((site.directory / "raw" / "machine-transfer").glob("*.raw"))
+
+    duplicate = import_machine_return(site, package, source_id=source, generation_id=generation)
+    assert not duplicate.imported and duplicate.device_bindings == first.device_bindings
+    assert site.device(mapped) == (mapped, display_name, True)
+    assert not list((site.directory / "raw" / "machine-transfer").glob("*.raw"))
+
+
 @pytest.mark.parametrize("kind,operation",[("mr","MR_MESH_LINK"),("ac","AC_MESH_LINK")])
 def test_mesh_resource_increment_adds_both_missing_addresses_and_is_idempotent(isolated,kind,operation):
     from netconsole.core.v2_integer_identity import SourceDeviceKey
