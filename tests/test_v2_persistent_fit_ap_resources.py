@@ -279,3 +279,111 @@ def test_ac_resource_capture_persists_raw_before_facts_and_reopens(enrolled_fit_
         )
     restarted = _ReadOnlySite(site.directory, site.site_id, Event())
     assert read_fit_ap_resource_current(restarted, ac_id=request.ac_id, address_id=request.address_id)["status"] == "observed"
+
+
+def test_live_ac_current_requires_exact_idle_owner_and_pins_current_source_generation(enrolled_fit_ap, monkeypatch):
+    from dataclasses import replace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_product_ac_resources_approval as owner_module
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+
+    site, approval, *_ = enrolled_fit_ap
+    ac_id = approval.request.ac_id
+    address = site.register_management_address(ac_id, "PRIMARY", "192.0.2.13")
+    source, generation = approval.request.target.source_id, approval.request.target.generation_id
+    enrollment = approval.reservation.enrollment
+    request = capture.IntegerAcResourceCapture(site.site_id, source, generation, ac_id, address, "PRIMARY", "192.0.2.13")
+    slot = ApprovedAcResourceSlot(approval.reservation, request, 12, "1"*32, "2"*32, "3"*32, "4"*32, "5"*32)
+    launch, token = "a"*32, "b"*32
+    grant = SimpleNamespace(slot=slot, launch=launch)
+    identity = slot.dynamic_file_id
+    pin_calls = []
+
+    @contextmanager
+    def hold(_selection, _receipt, requested_launch):
+        assert requested_launch == launch
+        yield grant
+
+    @contextmanager
+    def reserve(reservation, *, approved_static_file_id):
+        assert (reservation, approved_static_file_id) == (slot.reservation, slot.static_file_id)
+        scoped = _ReadOnlySite(site.directory, site.site_id, Event())
+        try:
+            yield scoped
+        finally:
+            scoped.closed.set()
+
+    class Driver:
+        def open_checked(self, path, _stack, **options):
+            assert path == site.directory / "dynamic.sqlite3"
+            assert options["snapshot_reader"] is True and options["raw_writer"] is False
+            pin_calls.append(path)
+            return path, SimpleNamespace(volume=int(enrollment.approved_root_volume_id, 16), file_id=bytes.fromhex(identity))
+
+    @contextmanager
+    def pin(root):
+        assert root == enrollment.root
+        yield SimpleNamespace(api=Driver(), acl=SimpleNamespace(check=lambda *_a, **_k: None),
+                              volume_id=enrollment.approved_root_volume_id, file_id=enrollment.approved_root_file_id)
+
+    monkeypatch.setattr(owner_module, "_hold_native_grant", hold)
+    monkeypatch.setattr(owner_module, "_reserve_persistent_v2_collector", reserve)
+    monkeypatch.setattr(owner_module, "pin_persistent_windows_root", pin)
+    owner = owner_module.ProductAcResourceOwner(
+        None, None, launch, credential_provider=lambda *_: None, budget=ResourceBudget(),
+        sample=lambda: ResourceSample(ResourceBudget().disk_soft_bytes + 1),
+    )
+    full = _ReadOnlySite(site.directory, site.site_id, Event())
+    static_only = replace(full, domains=("static",))
+    publish_fit_ap_resource_snapshot(
+        full, task_id=21, session_id=22, ac_id=ac_id, address_id=address, source_id=source,
+        generation_id=generation, observed_at_ns=101, evidence="a"*64, resources=[{"ap_name": "AP-01"}],
+    )
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=token)
+    install_persistent_fit_ap_resources_route(app, static_only, launch, owner=owner)
+    params = {"site_id": str(site.site_id), "requested_launch_id": launch,
+              "ac_id": str(ac_id), "address_id": str(address)}
+    headers = {DESKTOP_SESSION_HEADER: token}
+    uri = "/api/v2/integer/catalog/ac-fit-ap-resources"
+    with TestClient(app) as client:
+        assert client.get(uri, params=params).status_code == 401
+        assert client.get(uri, params=params | {"address_id": str(address + 1)}, headers=headers).status_code == 403
+        assert pin_calls == []
+        owner._lock.acquire()
+        try:
+            assert client.get(uri, params=params, headers=headers).status_code == 503
+        finally:
+            owner._lock.release()
+        assert not pin_calls
+        before = {path.name: path.read_bytes() for path in site.directory.glob("*.sqlite3")}
+        response = client.get(uri, params=params, headers=headers)
+        assert response.status_code == 200 and response.json()["items"] == [{"ap_name": "AP-01"}]
+        assert len(pin_calls) == 1
+        assert before == {path.name: path.read_bytes() for path in site.directory.glob("*.sqlite3")}
+        identity = "9"*32
+        assert client.get(uri, params=params, headers=headers).status_code == 403
+        identity = slot.dynamic_file_id
+        next_generation = site.enroll_source_generation(source)
+        site.bind_source_device(SourceDeviceKey(source, next_generation, 10), ac_id)
+        assert client.get(uri, params=params, headers=headers).json()["status"] == "absent"
+        stale_before = {path.name: path.read_bytes() for path in site.directory.glob("*.sqlite3")}
+        with pytest.raises(PermissionError, match="generation"):
+            publish_fit_ap_resource_snapshot(
+                full, task_id=23, session_id=24, ac_id=ac_id, address_id=address, source_id=source,
+                generation_id=generation, observed_at_ns=102, evidence="b"*64, resources=[{"ap_name": "stale"}],
+            )
+        assert stale_before == {path.name: path.read_bytes() for path in site.directory.glob("*.sqlite3")}
+        with closing(site._open("history")) as db:
+            assert db.execute("SELECT resources_json FROM fit_ap_resource_facts WHERE task_id=21").fetchone() == ('[{"ap_name":"AP-01"}]',)
+        owner.request_shutdown()
+        assert client.get(uri, params=params, headers=headers).status_code == 503
+
+    no_owner = FastAPI()
+    no_owner.add_middleware(DesktopSessionMiddleware, token=token)
+    install_persistent_fit_ap_resources_route(no_owner, static_only, launch)
+    with TestClient(no_owner) as client:
+        assert client.get(uri, params=params, headers=headers).status_code == 503

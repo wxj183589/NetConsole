@@ -511,7 +511,7 @@ def open_v2_persistent_catalog(
             "schema_version": 1, "launch_id": launch_id,
         }
         install_persistent_fit_ap_optical_route(app, site, launch_id, owner=fit_ap_optical_owner, scheduler=collection_scheduler)
-        install_persistent_fit_ap_resources_route(app, site, launch_id)
+        install_persistent_fit_ap_resources_route(app, site, launch_id, owner=ac_resource_owner)
         install_persistent_ac_resource_route(app, site, launch_id, owner=ac_resource_owner, scheduler=collection_scheduler)
         install_persistent_switch_lldp_route(app, site, launch_id, owner=switch_lldp_owner, scheduler=collection_scheduler)
         install_persistent_switch_ports_route(app, site, launch_id, owner=switch_port_owner, scheduler=collection_scheduler)

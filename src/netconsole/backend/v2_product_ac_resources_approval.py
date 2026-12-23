@@ -33,7 +33,9 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation, _hex, _protected_profile,
 )
+from netconsole.repositories.v2_persistent_fit_ap_resources import read_fit_ap_resource_current
 from netconsole.storage.v2_host_operator_approval import _hold_product_grant
+from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 from netconsole.backend.v2_product_fit_ap_credentials import PendingAcResourceCredential
 
 _FILENAME = "product-ac-fit-ap-resources-approval.json"
@@ -260,5 +262,33 @@ class ProductAcResourceOwner:
                             error_code="cancelled" if self._stop.is_set() else type(exc).__name__, observed_at_ns=time_ns(),
                         )
                     raise
+        finally:
+            self._lock.release()
+
+
+    def read_current(self, *, ac_id: int, address_id: int) -> dict:
+        """Read only the independently approved AC after its finite writer is idle."""
+        if (ac_id, address_id) != (self.request.ac_id, self.request.address_id):
+            raise PermissionError("AC resource live read requires the exact Host target")
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("AC resource owner is running")
+        try:
+            if self._stop.is_set():
+                raise RuntimeError("AC resource owner is stopping")
+            with _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant:
+                if grant != self._grant:
+                    raise PermissionError("AC resource independent approval changed")
+                slot = grant.slot
+                enrollment = slot.reservation.enrollment
+                with (
+                    _reserve_persistent_v2_collector(slot.reservation, approved_static_file_id=slot.static_file_id) as site,
+                    pin_persistent_windows_root(enrollment.root) as root, ExitStack() as held,
+                ):
+                    if (root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
+                        raise PermissionError("AC resource Current root differs from approval")
+                    _, identity = _pin_raw_object(root, site.directory / "dynamic.sqlite3", held)
+                    if identity != slot.dynamic_file_id:
+                        raise PermissionError("AC resource Current Dynamic differs from approval")
+                    return read_fit_ap_resource_current(site, ac_id=ac_id, address_id=address_id)
         finally:
             self._lock.release()

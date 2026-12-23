@@ -50,14 +50,30 @@ def _qualify(
         raise ValueError(f"FIT-AP resource {domain} schema is not independently provisioned")
 
 
-def _target(site, ac_id: int, address_id: int) -> None:
+def _require_target(static: sqlite3.Connection, ac_id: int, address_id: int) -> None:
+    if static.execute(
+        """SELECT 1 FROM devices d JOIN management_addresses a USING(device_id)
+           WHERE d.device_id=? AND d.kind='ac' AND d.retired=0 AND a.address_id=?""",
+        (require_id(ac_id), require_id(address_id)),
+    ).fetchone() is None:
+        raise LookupError("AC resource target is not enrolled")
+
+
+def _has_current_source(static: sqlite3.Connection, ac_id: int, source_id: int, generation_id: int) -> bool:
+    return static.execute(
+        """SELECT 1 FROM source_device_bindings b JOIN sources USING(source_id)
+           WHERE b.device_id=? AND b.source_id=? AND b.generation_id=?
+             AND b.generation_id=(SELECT max(generation_id) FROM source_generations WHERE source_id=b.source_id)
+           LIMIT 1""", (ac_id, require_id(source_id), require_id(generation_id)),
+    ).fetchone() is not None
+
+
+def _target(site, ac_id: int, address_id: int, source_id: int, generation_id: int) -> None:
     with closing(site._open("static")) as static:
-        if static.execute(
-            """SELECT 1 FROM devices d JOIN management_addresses a USING(device_id)
-               WHERE d.device_id=? AND d.kind='ac' AND d.retired=0 AND a.address_id=?""",
-            (require_id(ac_id), require_id(address_id)),
-        ).fetchone() is None:
-            raise LookupError("AC resource target is not enrolled")
+        static.execute("BEGIN")
+        _require_target(static, ac_id, address_id)
+        if not _has_current_source(static, ac_id, source_id, generation_id):
+            raise PermissionError("AC resource source generation is not current")
 
 
 def publish_fit_ap_resource_snapshot(
@@ -79,7 +95,7 @@ def publish_fit_ap_resource_snapshot(
     observed_at_ns = require_id(observed_at_ns)
     evidence = _evidence(evidence)
     payload = _resources_json(resources)
-    _target(site, ac_id, address_id)
+    _target(site, ac_id, address_id, source_id, generation_id)
     history_path = site.directory / "history.sqlite3"
     dynamic_path = site.directory / "dynamic.sqlite3"
     _no_live_journals(history_path)
@@ -149,20 +165,29 @@ def publish_fit_ap_resource_snapshot(
 
 
 def read_fit_ap_resource_current(site, *, ac_id: int, address_id: int) -> dict:
-    """Read the exact current snapshot after validating its JSON envelope."""
+    """Only a scoped, current-generation observation is a current AC snapshot."""
     ac_id, address_id = require_id(ac_id), require_id(address_id)
-    _target(site, ac_id, address_id)
-    path = site.directory / "dynamic.sqlite3"
-    _no_live_journals(path)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        db.execute("PRAGMA query_only=ON")
-        _qualify(db, site.site_id, "dynamic", "fit_ap_resource_current", _FIT_AP_RESOURCE_CURRENT_DDL)
-        row = db.execute(
-            "SELECT source_id,generation_id,observed_at_ns,evidence,resources_json "
-            "FROM fit_ap_resource_current WHERE ac_id=? AND address_id=?", (ac_id, address_id),
-        ).fetchone()
-    if row is None:
-        return {"status": "absent", "ac_id": ac_id, "address_id": address_id, "items": []}
+    if not site.active():
+        raise ValueError("FIT-AP resource Current lease ended")
+    with closing(site._open("static")) as static:
+        static.execute("PRAGMA trusted_schema=OFF")
+        static.execute("PRAGMA query_only=ON")
+        static.execute("BEGIN")
+        _require_target(static, ac_id, address_id)
+        with closing(site._open("dynamic")) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA query_only=ON")
+            _qualify(db, site.site_id, "dynamic", "fit_ap_resource_current", _FIT_AP_RESOURCE_CURRENT_DDL)
+            row = db.execute(
+                "SELECT source_id,generation_id,observed_at_ns,evidence,resources_json "
+                "FROM fit_ap_resource_current WHERE ac_id=? AND address_id=?", (ac_id, address_id),
+            ).fetchone()
+        if row is None or not _has_current_source(static, ac_id, row[0], row[1]):
+            return {"status": "absent", "ac_id": ac_id, "address_id": address_id, "items": []}
+    if not site.active():
+        raise ValueError("FIT-AP resource Current lease ended")
+    if type(row[4]) is not str or not 2 <= len(row[4].encode("utf-8")) <= _MAX_RESOURCES_BYTES:
+        raise ValueError("FIT-AP resource Current JSON exceeds its bounded size")
     try:
         items = json.loads(row[4])
     except json.JSONDecodeError:
@@ -171,6 +196,6 @@ def read_fit_ap_resource_current(site, *, ac_id: int, address_id: int) -> dict:
         raise ValueError("FIT-AP resource Current JSON envelope is invalid")
     return {
         "status": "observed", "ac_id": ac_id, "address_id": address_id,
-        "source_id": row[0], "generation_id": row[1], "observed_at_ns": row[2],
-        "evidence": row[3], "items": items,
+        "source_id": require_id(row[0]), "generation_id": require_id(row[1]),
+        "observed_at_ns": require_id(row[2]), "evidence": _evidence(row[3]), "items": items,
     }
