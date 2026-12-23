@@ -58,7 +58,7 @@ export const appRoutes: RouteRecordRaw[] = [
       { path: 'settings', name: 'system-settings', component: () => import('../views/settings/SystemSettingsView.vue'), meta: { navigationId: 'settings', featureId: 'module.system_settings', moduleId: 'settings', title: '系统设置', tabTitle: '系统设置', desktopOnly: true, preserveStartupRoute: true, workspace: { cache: false, allowDuplicate: false } } },
       { path: 'feature-flags', name: 'retired-feature-delivery', component: () => import('../views/settings/RetiredFeatureDeliveryView.vue'), meta: { moduleId: 'settings', title: '版本与功能交付', tabTitle: '版本与功能交付', desktopOnly: true, hiddenRoute: true, workspace: { cache: false, allowDuplicate: false } } },
       { path: 'command-reference', name: 'command-reference', redirect: (to) => ({ name: 'logs', query: { ...to.query, tab: 'command-reference' }, hash: to.hash }), meta: { moduleId: 'logs', title: '命令参考', desktopOnly: false, hiddenRoute: true } },
-      { path: 'logs', name: 'logs', component: () => import('../views/system/SystemMaintenanceView.vue'), meta: { navigationId: 'logs', featureId: 'module.logs', moduleId: 'logs', title: '软件说明与维护', tabTitle: '日志与维护', desktopOnly: false } },
+      { path: 'logs', name: 'logs', component: () => import('../views/system/SystemMaintenanceEntry.vue'), meta: { navigationId: 'logs', featureId: 'module.logs', moduleId: 'logs', title: '软件说明与维护', tabTitle: '日志与维护', desktopOnly: false } },
       { path: 'v2/unavailable', name: 'v2-product-unavailable', component: () => import('../views/V2ProductUnavailableView.vue'), meta: { moduleId: 'settings', title: '功能暂不可用', tabTitle: '功能暂不可用', desktopOnly: false, hiddenRoute: true, workspace: { cache: false, allowDuplicate: false } } },
     ],
   },

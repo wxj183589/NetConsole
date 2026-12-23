@@ -64,8 +64,8 @@ import { flattenNavigation, type NavigationItem } from '../navigation/registry'
 
 const statusBar = defineComponent({
   props: { backendOnline: Boolean },
-  setup(props) {
-    return () => h('output', { 'data-testid': 'backend-state' }, props.backendOnline ? 'online' : 'offline')
+  setup(props, { slots }) {
+    return () => h('div', [h('output', { 'data-testid': 'backend-state' }, props.backendOnline ? 'online' : 'offline'), slots.version?.()])
   },
 })
 const Empty = defineComponent({ template: '<div />' })
@@ -120,7 +120,10 @@ describe('AppLayout V2 product health integration', () => {
     expect(wrapper.get('[data-testid="backend-state"]').text()).toBe('online')
     expect(wrapper.get('[data-navigation="device-console"]').text()).toBe('控制台')
     expect(wrapper.get('[data-navigation="files.config-collection"]').text()).toBe('配置采集中心')
-    for (const id of ['tasks.backup', 'files.manager', 'logs', 'rail.online-mr']) {
+    expect(wrapper.get('[data-navigation="logs"]').text()).toBe('运行日志与关于')
+    await wrapper.get('.status-version').trigger('click')
+    expect(mocks.openOrActivateRoute).toHaveBeenCalledWith('/logs?tab=about')
+    for (const id of ['tasks.backup', 'files.manager', 'rail.online-mr']) {
       expect(wrapper.find(`[data-navigation="${id}"]`).exists()).toBe(false)
     }
     wrapper.unmount()

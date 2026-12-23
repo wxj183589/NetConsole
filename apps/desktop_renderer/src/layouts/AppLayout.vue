@@ -112,7 +112,7 @@ async function selectNavigation(path: string): Promise<void> {
 }
 
 async function openChangelog(): Promise<void> {
-  await workspace.openOrActivateRoute('/logs?tab=changelog')
+  await workspace.openOrActivateRoute(v2Product ? '/logs?tab=about' : '/logs?tab=changelog')
 }
 
 function updateViewport(): void {
@@ -270,7 +270,7 @@ onBeforeUnmount(() => {
     <GlobalTaskStatusBar :backend-online="backendOnline" :data-root="dataRoot" :unattended-status="unattendedStatus" :v2-product="v2Product">
       <template #site><CurrentSiteIndicator /></template>
       <template #version>
-        <button class="status-version" type="button" :title="t('shell.changelog', '打开更新日志')" @click="openChangelog">v{{ version || '--' }}</button>
+        <button class="status-version" type="button" :title="v2Product ? '关于当前运行版本' : t('shell.changelog', '打开更新日志')" @click="openChangelog">v{{ version || '--' }}</button>
       </template>
       <DesktopRuntimeStatus />
     </GlobalTaskStatusBar>

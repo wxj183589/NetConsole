@@ -10,13 +10,20 @@ describe('V2 product route guard', () => {
       'device-management', 'device-archives', 'device-console', 'config-collection', 'ac-controllers', 'rail-transit-infrastructure', 'rail-trackside-ap-business',
       'ground-unattended-replay', 'rail-history-v2', 'site-storage', 'tasks', 'system-settings', 'runtime-self-check',
     ]) expect(enforceV2ProductRoute(route(name), true)).toBeUndefined()
-    for (const name of ['device-detail', 'tasks-backup', 'device-file-manager', 'logs']) {
+    for (const name of ['device-detail', 'tasks-backup', 'device-file-manager']) {
       expect(enforceV2ProductRoute(route(name), true)).toEqual({
         name: 'v2-product-unavailable', query: { feature: '设备档案' },
       })
     }
   })
 
+  it('admits only native current diagnostic and about maintenance tabs',()=>{
+    expect(enforceV2ProductRoute(route('logs'),true)).toBeUndefined()
+    expect(enforceV2ProductRoute({...route('logs'),query:{tab:'about'}} as never,true)).toBeUndefined()
+    for(const tab of ['cleanup','task-logs','service-logs','changelog','command-reference','open-source']){
+      expect(enforceV2ProductRoute({...route('logs'),query:{tab}} as never,true)).toMatchObject({name:'v2-product-unavailable'})
+    }
+  })
   it('does not affect the mature non-V2 renderer', () => {
     expect(enforceV2ProductRoute(route('device-archives'), false)).toBeUndefined()
   })

@@ -42,6 +42,11 @@ export function enforceV2ProductRoute(
       hash: to.hash,
     }
   }
+  if (String(to.name) === 'logs') {
+    const tab = to.query.tab
+    if (tab === undefined || tab === 'logs' || tab === 'about') return undefined
+    return { name: 'v2-product-unavailable', query: { feature: '日志与维护 / 此页面尚未接管' }, hash: to.hash }
+  }
   if (V2_PRODUCT_ROUTES.has(String(to.name))) return undefined
   return {
     name: 'v2-product-unavailable',

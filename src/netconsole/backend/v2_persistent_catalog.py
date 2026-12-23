@@ -479,6 +479,9 @@ def open_v2_persistent_catalog(
     ) as collection_scheduler:
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
         app.add_middleware(DesktopSessionMiddleware, token=session_token)
+        if runtime_admission is not None:
+            from netconsole.backend.v2_runtime_diagnostics import install_runtime_request_diagnostics
+            install_runtime_request_diagnostics(app,site,launch_id)
         from netconsole.backend.v2_local_network_calculator import install_local_network_calculator
         install_local_network_calculator(app)
         from netconsole.backend.v2_local_tcp_diagnostic import install_local_tcp_diagnostic

@@ -65,6 +65,8 @@ describe('V2 product route integration', () => {
       ['/rail-transit/history-v2', 'rail-history-v2'],
       ['/storage-management', 'site-storage'],
       ['/runtime-self-check', 'runtime-self-check'],
+      ['/logs?tab=about', 'logs'],
+      ['/logs?tab=logs', 'logs'],
     ]) {
       await router.push(path)
       expect(router.currentRoute.value.name).toBe(name)
@@ -80,6 +82,8 @@ describe('V2 product route integration', () => {
     expect(router.currentRoute.value.name).toBe('v2-product-unavailable')
 
     await router.push('/tasks/backup')
+    expect(router.currentRoute.value.name).toBe('v2-product-unavailable')
+    await router.push('/logs?tab=cleanup')
     expect(router.currentRoute.value.name).toBe('v2-product-unavailable')
     await router.push('/file-manager')
     expect(router.currentRoute.value.name).toBe('v2-product-unavailable')
