@@ -353,3 +353,56 @@ def test_collection_transaction_rolls_back_if_lease_ends_after_admission_check(c
     assert read_collection_history(cold, operation="SWITCH_LLDP", device_id=4, address_id=5) == ()
     with closing(sqlite3.connect(collection_site.directory / "tasks.sqlite3")) as db:
         assert db.execute("SELECT state,outcome,completed_at_ns FROM tasks JOIN collection_admissions USING(task_id)").fetchone() == ("RUNNING", None, None)
+
+
+
+def test_static_only_collection_lease_cannot_read_or_modify_unadmitted_domains(collection_raw_pair):
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        read_collection_raw_evidence, read_collection_task, read_collection_history_task,
+    )
+    whole, admission, raw, receipt = collection_raw_pair
+    static = _ReadOnlySite(whole.directory, whole.site_id, Event(), domains=("static",))
+    tasks = _ReadOnlySite(whole.directory, whole.site_id, Event(), domains=("tasks",))
+    history = _ReadOnlySite(whole.directory, whole.site_id, Event(), domains=("history",))
+    before = tuple((whole.directory / f"{name}.sqlite3").read_bytes() for name in ("tasks", "history"))
+    for action in (
+        lambda: read_collection_task(static, admission.task_id),
+        lambda: read_collection_history(static, operation="SWITCH_LLDP", device_id=4, address_id=5),
+        lambda: read_collection_raw_evidence(static, admission.task_id),
+        lambda: read_collection_history_task(static, admission.task_id),
+        lambda: admit_collection_task(static, operation="SWITCH_LLDP", session_id=None, source_id=2,
+                                      generation_id=3, device_id=4, address_id=5, role="PRIMARY"),
+        lambda: transition_collection_task(static, admission, expected="RUNNING", state="FAILED"),
+        lambda: finish_collection_task(static, admission, outcome="OBSERVED", fact_count=1),
+        lambda: finish_collection_task(tasks, admission, outcome="OBSERVED", fact_count=1),
+        lambda: read_collection_task(history, admission.task_id),
+        lambda: read_collection_raw_evidence(tasks, admission.task_id),
+    ):
+        with pytest.raises(ValueError, match="domain is not admitted"):
+            action()
+    # A separately admitted domain (the real caller still must pin its native
+    # file identity) can read only its own persisted evidence, unchanged.
+    assert read_collection_task(tasks, admission.task_id).state == "COMPLETED"
+    indexed = read_collection_history(history, operation="SWITCH_LLDP", device_id=4, address_id=5)
+    assert indexed[0].task_id == admission.task_id
+    assert read_collection_history_task(history, admission.task_id) == indexed[0]
+    assert read_collection_history_task(history, 999) is None
+    assert read_collection_raw_evidence(history, admission.task_id) == (indexed[0], raw.read_bytes(), receipt.read_bytes())
+    assert tuple((whole.directory / f"{name}.sqlite3").read_bytes() for name in ("tasks", "history")) == before
+
+
+
+def test_exact_collection_history_read_includes_terminal_without_raw(collection_site):
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task, read_collection_raw_evidence
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+    )
+    assert read_collection_history_task(view, admission.task_id) is None
+    finish_collection_task(view, admission, outcome="FAILED", observed_at_ns=21)
+    item = read_collection_history_task(view, admission.task_id)
+    assert item.task_id == admission.task_id and item.session_id == admission.session_id
+    assert item.outcome == "FAILED" and item.raw_locator is None
+    with pytest.raises(LookupError, match="no committed Raw evidence"):
+        read_collection_raw_evidence(view, admission.task_id)

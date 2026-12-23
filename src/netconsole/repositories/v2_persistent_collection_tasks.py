@@ -82,12 +82,20 @@ def _positive(value: int, label: str) -> int:
         raise ValueError(f"{label} must be a positive integer") from None
 
 
+def _require_collection_domains(site: _ReadOnlySite, *domains: str) -> None:
+    if not isinstance(site, _ReadOnlySite) or not site.active():
+        raise ValueError("persistent collection lease is not active")
+    if not all(domain in site.domains for domain in domains):
+        # A live Static Catalog intentionally owns only Static. Never fall
+        # through to opening another domain directly by its filesystem path.
+        raise ValueError("persistent collection domain is not admitted by the active lease")
+
+
 def _validate_scope(
     site: _ReadOnlySite, operation: str, session_id: int | None, source_id: int | None, generation_id: int | None,
     device_id: int | None, address_id: int | None, role: str | None,
 ) -> tuple[int | None, ...]:
-    if not isinstance(site, _ReadOnlySite) or not site.active():
-        raise ValueError("persistent collection Tasks lease is not active")
+    _require_collection_domains(site, "tasks")
     if operation not in _OPERATIONS:
         raise ValueError("unsupported V2 collection operation")
     if operation == "SYSLOG":
@@ -109,8 +117,7 @@ def _validate_scope(
 
 @contextmanager
 def _tasks_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
-    if not site.active():
-        raise ValueError("persistent collection Tasks lease is not active")
+    _require_collection_domains(site, "tasks")
     path = site.directory / "tasks.sqlite3"
     _no_live_journals(path)
     with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
@@ -139,8 +146,7 @@ def _tasks_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
 @contextmanager
 def _tasks_history_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
     """Commit the shared Tasks/History terminal state as one SQLite unit."""
-    if not site.active():
-        raise ValueError("persistent collection Tasks lease is not active")
+    _require_collection_domains(site, "tasks", "history")
     tasks_path = site.directory / "tasks.sqlite3"
     history_path = site.directory / "history.sqlite3"
     _no_live_journals(tasks_path)
@@ -374,8 +380,7 @@ def finish_collection_task(
 
 
 def read_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskStatus | None:
-    if not isinstance(site, _ReadOnlySite) or not site.active():
-        raise ValueError("persistent collection Tasks lease is not active")
+    _require_collection_domains(site, "tasks")
     task_id = _positive(task_id, "task_id")
     path = site.directory / "tasks.sqlite3"
     _no_live_journals(path)
@@ -399,7 +404,8 @@ def read_collection_history(
     after_observed_at_ns: int = 0, before_observed_at_ns: int | None = None, limit: int = 100,
     after_task_id: int | None = None,
 ) -> tuple[CollectionHistoryItem, ...]:
-    if not isinstance(site, _ReadOnlySite) or not site.active() or operation not in _OPERATIONS:
+    _require_collection_domains(site, "history")
+    if operation not in _OPERATIONS:
         raise ValueError("invalid collection History scope")
     if operation == "SYSLOG":
         if device_id is not None or address_id is not None:
@@ -477,30 +483,33 @@ def _read_bounded(path: Path, limit: int) -> bytes:
     return data
 
 
-def read_collection_raw_evidence(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHistoryItem, bytes, bytes]:
-    """Read one indexed Raw payload and its digest-verified committed receipt."""
-    if not isinstance(site, _ReadOnlySite) or not site.active():
-        raise ValueError("persistent collection History lease is not active")
+def read_collection_history_task(site: _ReadOnlySite, task_id: int) -> CollectionHistoryItem | None:
+    """Read only the exact indexed task, including terminal rows without Raw."""
+    _require_collection_domains(site, "history")
     task_id = _positive(task_id, "task_id")
-    path = site.directory / "history.sqlite3"
-    _no_live_journals(path)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        db.execute("PRAGMA query_only=ON")
-        if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
-            (site.site_id, "history", _SCHEMA_VERSION),
-        ]:
-            raise ValueError("persistent collection History identity mismatch")
+    with closing(site._open("history")) as db:
+        db.execute("BEGIN")
         _verify_collection_schema(db, "history")
         row = db.execute(
             "SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,"
             "observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator "
             "FROM collection_history_index WHERE task_id=?", (task_id,),
         ).fetchone()
+    if not site.active():
+        raise ValueError("persistent collection History lease ended during query")
     if row is None:
-        raise LookupError("collection History task was not indexed")
+        return None
     item = CollectionHistoryItem(*row)
     if item.site_id != site.site_id:
         raise ValueError("collection History row differs from the active site")
+    return item
+
+
+def read_collection_raw_evidence(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHistoryItem, bytes, bytes]:
+    """Read one indexed Raw payload and its digest-verified committed receipt."""
+    item = read_collection_history_task(site, task_id)
+    if item is None:
+        raise LookupError("collection History task was not indexed")
     if item.raw_locator is None or item.raw_receipt_sha256 is None:
         raise LookupError("collection History has no committed Raw evidence")
     raw_root = site.directory.resolve() / "raw"
