@@ -230,6 +230,97 @@ const nativeEvidenceCounts = computed(() => countTracksidePageEvidence(nativePag
 const nativeVisibleRows = computed(() => (nativePage.value?.items || []).filter(row =>
   (!nativeOpticalFilter.value || row.ap_optical_state === nativeOpticalFilter.value)
   && (!nativeAssociationFilter.value || row.association_state === nativeAssociationFilter.value)))
+// Keep an explicit bounded basket across pages/station filters. The
+// normal runtime admission must receive only these exact checked identities;
+// selecting a station filter never silently authorizes every matching AP.
+const NATIVE_AP_SELECTION_LIMIT = 40
+const nativeSelectedApRows = ref<NativeTracksideRow[]>([])
+const nativeSelectionRole = ref<'PRIMARY' | 'BACKUP'>('PRIMARY')
+type NativeApSelectionTarget = { deviceId: string; addressId: string; name: string; address: string }
+type NativeApSelectionFailure = { name: string; reason: string }
+const nativeSelectionTargets = ref<NativeApSelectionTarget[]>([])
+const nativeSelectionFailures = ref<NativeApSelectionFailure[]>([])
+const nativeSelectionBusy = ref(false)
+const nativeSelectionChecked = ref(false)
+let nativeSelectionController: AbortController | undefined
+const nativeSelectedApIds = computed(() => new Set(nativeSelectedApRows.value.map(row => String(row.fit_ap_id))))
+function invalidateNativeSelectionCheck(): void {
+  nativeSelectionController?.abort()
+  nativeSelectionController = undefined
+  nativeSelectionBusy.value = false
+  nativeSelectionChecked.value = false
+  nativeSelectionTargets.value = []
+  nativeSelectionFailures.value = []
+}
+function toggleNativeSelectedAp(row: NativeTracksideRow, checked: boolean): void {
+  if (!nativeScope.value || nativeSelectionBusy.value) return
+  const id = tracksideApId(row.fit_ap_id)
+  const current = nativeVisibleRows.value.find(item => tracksideApId(item.fit_ap_id) === id)
+  if (!current) return
+  invalidateNativeSelectionCheck()
+  if (!checked) nativeSelectedApRows.value = nativeSelectedApRows.value.filter(item => tracksideApId(item.fit_ap_id) !== id)
+  else if (!nativeSelectedApIds.value.has(id) && nativeSelectedApRows.value.length < NATIVE_AP_SELECTION_LIMIT) {
+    nativeSelectedApRows.value = [...nativeSelectedApRows.value, current]
+  }
+}
+function clearNativeSelectedAp(): void {
+  invalidateNativeSelectionCheck()
+  nativeSelectedApRows.value = []
+}
+function removeNativeSelectedAp(id: string): void {
+  invalidateNativeSelectionCheck()
+  nativeSelectedApRows.value = nativeSelectedApRows.value.filter(item => String(item.fit_ap_id) !== id)
+}
+watch(nativeSelectionRole, invalidateNativeSelectionCheck, { flush: 'sync' })
+async function checkNativeSelectedAp(): Promise<void> {
+  const scope = nativeScope.value
+  const key = nativeScopeKey.value
+  if (!scope || nativeSelectionBusy.value || !nativeSelectedApRows.value.length || !pageActive.value) return
+  invalidateNativeSelectionCheck()
+  const controller = nativeSelectionController = new AbortController()
+  const rows = [...nativeSelectedApRows.value]
+  const role = nativeSelectionRole.value
+  nativeSelectionBusy.value = true
+  const targets: NativeApSelectionTarget[] = []
+  const failures: NativeApSelectionFailure[] = []
+  const current = () => controller === nativeSelectionController && !controller.signal.aborted && key === nativeScopeKey.value && pageActive.value
+  try {
+    // Deliberately bounded concurrency; one failed Catalog request cannot
+    // convert a missing address or stale AC into permission to collect.
+    for (let offset = 0; offset < rows.length; offset += 4) {
+      const results = await Promise.all(rows.slice(offset, offset + 4).map(async row => {
+        const name = row.ap_name
+        const id = tracksideApId(row.fit_ap_id)
+        try {
+          const detail = await getIntegerCatalogDevice(scope.siteId, id, { signal: controller.signal })
+          if (String(detail.site_id) !== scope.siteId || detail.launch_id !== scope.launchId || String(detail.device.device_id) !== id
+            || detail.device.kind !== 'fit_ap' || detail.device.retired || row.ac_id === null
+            || detail.controller_id === null || String(detail.controller_id) !== String(row.ac_id)) {
+            return { failure: { name, reason: '当前设备或 AC 关联未能核实' } }
+          }
+          const addresses = detail.addresses.items.filter(address => address.role === role && Boolean(address.address))
+          if (addresses.length !== 1 || detail.addresses.has_more) return { failure: { name, reason: '未能核实唯一所选管理地址' } }
+          const address = addresses[0]
+          return { target: { name: detail.device.name, deviceId: id, addressId: tracksideApId(address.address_id), address: address.address } }
+        } catch { return { failure: { name, reason: '当前基础资料不可读取' } } }
+      }))
+      if (!current()) return
+      for (const result of results) {
+        if (result.target) targets.push(result.target)
+        if (result.failure) failures.push(result.failure)
+      }
+    }
+    if (!current()) return
+    nativeSelectionTargets.value = targets
+    nativeSelectionFailures.value = failures
+    nativeSelectionChecked.value = true
+  } finally {
+    if (controller === nativeSelectionController) {
+      nativeSelectionController = undefined
+      nativeSelectionBusy.value = false
+    }
+  }
+}
 const nativeLoading = ref(false)
 const nativeError = ref('')
 const nativeDraft = reactive({ apName: '', station: '' })
@@ -696,6 +787,7 @@ async function refreshNativeBusinessAfterCollection(): Promise<void> {
 }
 
 function invalidateNative(clearFilters = false): void {
+  clearNativeSelectedAp()
   closeNativeDetail()
   nativeRevision += 1
   nativeRowsController?.abort()
@@ -2164,9 +2256,35 @@ onBeforeUnmount(() => {
       <div class="business-table-host">
         <NcDataTable v-loading="nativeLoading" :key="nativeScopeKey" table-id="trackside-ap-business" route-key="/rail-transit/trackside-ap-business"
           :data="nativeVisibleRows" :columns="nativeColumns" :row-key="nativeRowKey" class="business-table" height="100%" :empty-text="nativeLoading ? '正在查询…' : nativePage?.items.length ? '本页没有匹配当前事实筛选的 AP' : '当前范围暂无 AP 资源'">
-          <template #cell-ap_name="{ row }"><el-button link type="primary" @click="openNativeDetail(row)">{{ row.ap_name }}</el-button></template>
+          <template #cell-ap_name="{ row }">
+            <el-checkbox :model-value="nativeSelectedApIds.has(String(row.fit_ap_id))"
+              :aria-label="`选择 ${row.ap_name}`"
+              :disabled="nativeSelectionBusy || (!nativeSelectedApIds.has(String(row.fit_ap_id)) && nativeSelectedApRows.length >= NATIVE_AP_SELECTION_LIMIT)"
+              @update:model-value="checked => toggleNativeSelectedAp(row, checked === true)" />
+            <el-button link type="primary" @click="openNativeDetail(row)">{{ row.ap_name }}</el-button>
+          </template>
         </NcDataTable>
       </div>
+      <section v-if="nativeSelectedApRows.length" class="content-card" aria-label="待采集 AP">
+        <div class="actions">
+          <strong>已选择 {{ nativeSelectedApRows.length }} 个 AP（最多 {{ NATIVE_AP_SELECTION_LIMIT }} 个，可跨页及站点筛选选择）</strong>
+          <el-select v-model="nativeSelectionRole" placeholder="选择管理地址角色" :disabled="nativeSelectionBusy">
+            <el-option label="主管理地址" value="PRIMARY" />
+            <el-option label="备用管理地址" value="BACKUP" />
+          </el-select>
+          <el-button :loading="nativeSelectionBusy" :disabled="nativeLoading" @click="checkNativeSelectedAp">核对采集目标</el-button>
+          <el-button @click="clearNativeSelectedAp">清空选择</el-button>
+        </div>
+        <div v-for="row in nativeSelectedApRows" :key="String(row.fit_ap_id)">
+          {{ row.ap_name }} · {{ row.site || '未确认站点' }}
+          <el-button link :disabled="nativeSelectionBusy" @click="removeNativeSelectedAp(String(row.fit_ap_id))">移除</el-button>
+        </div>
+        <template v-if="nativeSelectionChecked">
+          <p role="status">已核实 {{ nativeSelectionTargets.length }} 个目标，{{ nativeSelectionFailures.length }} 个目标待核查。核对基础资料不代表已经批准采集。</p>
+          <p v-for="target in nativeSelectionTargets" :key="target.deviceId">{{ target.name }} · {{ target.address }}</p>
+          <p v-for="failure in nativeSelectionFailures" :key="`${failure.name}:${failure.reason}`">{{ failure.name }}：{{ failure.reason }}</p>
+        </template>
+      </section>
       <div class="pagination">
         <span>第 {{ nativeCursors.length }} 页 · 本页显示 {{ nativePage ? nativeVisibleRows.length : '—' }} / {{ nativePage?.items.length ?? '—' }} 条</span>
         <div class="actions">

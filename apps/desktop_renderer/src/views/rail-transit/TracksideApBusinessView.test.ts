@@ -806,6 +806,57 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
+  it('checks a bounded explicit cross-page AP selection with exact fresh Catalog addresses, never dispatching during selection', async () => {
+    const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+    const first: NativeRow = {
+      fit_ap_id: '9007199254740995', ac_id: 3, planning_state: 'not_recorded', association_state: 'unavailable',
+      ap_optical_state: 'unavailable', lldp_observed_at_ns: null, ap_optical_observed_at_ns: null,
+      site: 'TEST station A', device_name: null, switch_vendor: null, interface_name: null, link_status: null,
+      ap_mac: null, ap_name: 'First AP', switch_rx_power: null, switch_optical_status: null,
+      ap_rx_power: null, ap_optical_status: null, updated_at: null,
+    }
+    const second = { ...first, fit_ap_id: '9007199254740997', ap_name: 'Second AP', site: 'TEST station B' }
+    const unselected = { ...second, fit_ap_id: '9007199254740998', ap_name: 'Unselected AP' }
+    const page = { site_id: scope.siteId, launch_id: scope.launchId, items: [first], next_cursor: first.fit_ap_id,
+      facts_status: 'unavailable' as const, verified_zero_switch_observations: null }
+    nativeApi.getTracksideApBusinessPage.mockResolvedValueOnce(page)
+      .mockResolvedValue({ ...page, items: [second, unselected], next_cursor: null })
+    nativeApi.getIntegerCatalogDevice.mockImplementation(async (_site: string, id: string) => ({
+      site_id: scope.siteId, launch_id: scope.launchId, device: { device_id: id, name: id === first.fit_ap_id ? first.ap_name : second.ap_name, kind: 'fit_ap', retired: false, org_id: 1 },
+      controller_id: 3, addresses: { items: [
+        { address_id: id === first.fit_ap_id ? 41 : 42, role: 'PRIMARY', address: '192.0.2.11' },
+        ...(id === first.fit_ap_id ? [{ address_id: 43, role: 'BACKUP', address: '192.0.2.12' }] : []),
+      ], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null },
+    }))
+    nativeApi.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId, items: [], has_more: false })
+    platformMocks.hostType = 'electron'
+    platformMocks.runtimeBinding = scope
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
+    const wrapper = await mountView()
+    await wrapper.get('.table-row input[type="checkbox"]').setValue(true)
+    await buttons(wrapper, '下一页')[0].trigger('click')
+    await flushPromises()
+    await wrapper.findAll('.table-row input[type="checkbox"]')[0].setValue(true)
+    const basket = wrapper.get('[aria-label="待采集 AP"]')
+    expect(basket.text()).toContain('已选择 2 个 AP')
+    expect(basket.text()).toContain('TEST station A')
+    expect(basket.text()).toContain('TEST station B')
+    await basket.get('select').setValue('BACKUP')
+    await buttons(wrapper, '核对采集目标')[0].trigger('click')
+    await flushPromises()
+    expect(basket.text()).toContain('已核实 1 个目标，1 个目标待核查')
+    expect(basket.text()).toContain('First AP · 192.0.2.12')
+    expect(basket.text()).toContain('Second AP：未能核实唯一所选管理地址')
+    expect(nativeApi.getIntegerCatalogDevice.mock.calls.map(call => call[1])).toEqual([first.fit_ap_id, second.fit_ap_id])
+    expect(platformMocks.requestV2NativeCollection).not.toHaveBeenCalled()
+    expect(api.startTracksideApUpdate).not.toHaveBeenCalled()
+    markSiteContextSwitching()
+    await flushPromises()
+    expect(wrapper.find('[aria-label="待采集 AP"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('collects only the approved exact switch-port target in native AP detail and rereads current evidence', async () => {
     const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const row: NativeRow = {
