@@ -496,6 +496,9 @@ def open_v2_persistent_catalog(
             runtime_admission=runtime_admission,
         )
 
+        from netconsole.backend.v2_persistent_peer_source import install_peer_source_routes
+        install_peer_source_routes(app,site,launch_id,runtime_admission)
+
         if runtime_admission is not None:
             from netconsole.backend.v2_product_runtime_mr_history import install_runtime_mr_history
             install_runtime_mr_history(app, runtime_admission, lease_active=site.active)

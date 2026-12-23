@@ -13,9 +13,10 @@ import { useDeviceInventory } from './useDeviceInventory'
 import type { InventoryDevice } from '../../api/v2DeviceInventory'
 import { identity } from './deviceInventoryIdentity'
 import DeviceGroupPanel from './DeviceGroupPanel.vue'
+import PeerSourceEnrollmentPanel from './PeerSourceEnrollmentPanel.vue'
 import { getV2CollectionHistory, getV2CollectionHistoryRawEvidence, type V2CollectionHistoryItem, type V2CollectionHistoryOperation } from '../../api/v2CollectionHistory'
 
-const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string;archiveEditable?:boolean }>()
+const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string;archiveEditable?:boolean; peerSourceEnabled?:boolean }>()
 const {
   rows, tree, names, group, kind, size, page, next, loading, loaded, error, organizationError, selected, detail, detailLoading, detailError,
   load, loadOrganizations, searchDevices, searchInput, search, selectGroup, previousPage, nextPage, showDetail, closeDetail,
@@ -303,6 +304,9 @@ async function readRaw(item: V2CollectionHistoryItem) {
               <dt>组织归属</dt><dd>{{ detail.device.org_id === null ? '未分组' : names.get(identity(detail.device.org_id)) ?? '组织待核实' }}</dd>
               <dt>所属 AC</dt><dd>{{ detail.device.kind === 'fit_ap' ? detail.controller_name ?? '未登记' : '不适用' }}</dd>
             </dl></section>
+            <PeerSourceEnrollmentPanel v-if="peerSourceEnabled && !detail.device.retired && !detail.addresses.has_more"
+              :site-id="expectedSiteId" :launch-id="expectedLaunchId" :device-id="identity(detail.device.device_id)"
+              :name="detail.device.name" :kind="detail.device.kind" :addresses="detail.addresses.items" />
             <section aria-label="设备档案基础资料"><h3>基础档案资料</h3>
               <p v-if="archiveMetadataBusy">正在读取已确认设备资料…</p>
               <el-alert v-if="archiveMetadataError" :title="archiveMetadataError" type="error" :closable="false" />

@@ -29,7 +29,8 @@ from netconsole.repositories.v2_persistent_catalog import (
 )
 from netconsole.repositories.v2_product_runtime_targets import (admit_runtime_quick_ping, resolve_runtime_target, preview_runtime_target)
 from netconsole.repositories.v2_persistent_collector_source import (
-    read_local_source_identity, write_local_source_binding,
+    read_local_source_identity, write_local_source_binding, require_fresh_local_source_site,
+    issue_peer_source,review_peer_device,bind_reviewed_peer_device,
 )
 from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogReceipt, ApprovedCatalogSelection, _hex, read_approved_catalog_receipt,
@@ -172,10 +173,12 @@ class ProductRuntimeAdmission:
         except (OSError, ValueError, RuntimeError):
             return False
 
-    def register_local_source(self, device_id, address_id):
+    def register_local_source(self, device_id, address_id, *, issued=None):
         """Explicit distinct machine-local source registration; no peer adoption."""
         with self.hold_site(static_write=True) as (site, _, __), site.transaction_guard(), hold_profile(self) as (control, path, existing, file_id):
             if existing is not None:
+                if issued is not None and self._parse_peer_descriptor(issued,require_snapshot=True)!=(existing.name,existing.source_id,existing.generation_id):
+                    raise PermissionError("pending peer issued identity differs")
                 if (existing.state != "PENDING" or file_id != self._local_profile_id
                         or (device_id, address_id) != (existing.device_id, existing.address_id)
                         or not self._pending_source_matches(site, existing)):
@@ -185,7 +188,16 @@ class ProductRuntimeAdmission:
             if self._local_profile_id is not None:
                 raise PermissionError("local source provenance removed; cannot recreate")
             preview_runtime_target(site, device_id, address_id)
-            name = local_source_name()
+            issued_scope=None
+            if issued is not None:
+                # Field accepts only a user-selected host-issued descriptor
+                # before any source/task/history allocation, never renumbers
+                # an already collected site or adopts a return-package source.
+                name,source,generation=self._parse_peer_descriptor(issued,require_snapshot=True)
+                require_fresh_local_source_site(site)
+                issued_scope=(source,generation)
+            else:
+                name=local_source_name()
             pending = None
 
             def before_commit(binding):
@@ -195,10 +207,67 @@ class ProductRuntimeAdmission:
                 self._local_profile_id = begin_profile(self, control, path, pending)
 
             write_local_source_binding(site, source=None, source_name=name, device_id=device_id,
-                                       address_id=address_id, before_commit=before_commit)
+                                       address_id=address_id, before_commit=before_commit,issued_source=issued_scope)
             if pending is None or not self._pending_source_matches(site, pending):
                 raise PermissionError("local source database identity not committed")
             finish_profile(self, control, path, pending, self._local_profile_id)
+
+    @staticmethod
+    def _peer_integer(value):
+        import re
+        from netconsole.core.v2_integer_identity import require_id
+        if type(value) is not str or re.fullmatch(r"[1-9][0-9]{0,18}",value) is None:
+            raise ValueError("canonical peer integer required")
+        return require_id(int(value))
+
+    def _parse_peer_descriptor(self, value, *, require_snapshot):
+        if (type(value) is not dict or set(value)!={"kind","schema","site_id","source_id","generation_id","name","static_snapshot_sha256"}
+                or value["kind"]!="netconsole-v2-peer-source" or type(value["schema"]) is not int or value["schema"]!=1
+                or value["site_id"]!=str(self.enrollment.site_id) or not _hex(value["static_snapshot_sha256"],64)
+                or (require_snapshot and value["static_snapshot_sha256"]!=self.static_receipt.static_snapshot_sha256)
+                or type(value["name"]) is not str or not value["name"].startswith("local-collector:") or len(value["name"])>255 or not value["name"].isprintable()):
+            raise PermissionError("selected peer descriptor site or snapshot differs")
+        return value["name"],self._peer_integer(value["source_id"]),self._peer_integer(value["generation_id"])
+
+    def issue_peer_descriptor(self, display_name):
+        if type(display_name) is not str or not 1<=len(display_name.strip())<=200 or not display_name.strip().isprintable():
+            raise ValueError("explicit peer computer name required")
+        name="local-collector:"+display_name.strip()
+        with self.hold_site(static_write=True,exclusive=True) as (site,root,held),hold_profile(self) as (_,__,local,file_id):
+            if local is not None and (local.state!="COMMITTED" or file_id!=self._local_profile_id):
+                raise PermissionError("local source provenance unconfirmed")
+            source,generation=issue_peer_source(site,name,own_source_id=None if local is None else local.source_id)
+            return {"kind":"netconsole-v2-peer-source","schema":1,"site_id":str(site.site_id),"source_id":str(source),
+                "generation_id":str(generation),"name":name,"static_snapshot_sha256":self.static_receipt.static_snapshot_sha256}
+
+    def describe_peer_device(self,device_id):
+        # Field export describes the exact current selected resource ID used
+        # by machine return resources (not the collection-local number).
+        with self.hold_site() as (site,root,held),self.hold_local_source(site) as source:
+            review=review_peer_device(site,device_id)
+            return {"kind":"netconsole-v2-peer-device-review","schema":1,"site_id":str(site.site_id),
+                    "source_id":str(source.source_id),"generation_id":str(source.generation_id),"source_name":source.name,
+                    "remote_device_id":str(device_id),"review":review}
+
+    def confirm_peer_device(self,device_id,descriptor):
+        from ipaddress import ip_address
+        if (type(descriptor) is not dict or set(descriptor)!={"kind","schema","site_id","source_id","generation_id","source_name","remote_device_id","review"}
+                or descriptor["kind"]!="netconsole-v2-peer-device-review" or type(descriptor["schema"]) is not int or descriptor["schema"]!=1
+                or descriptor["site_id"]!=str(self.enrollment.site_id) or type(descriptor["source_name"]) is not str
+                or len(descriptor["source_name"])>255):
+            raise PermissionError("selected peer device descriptor differs")
+        review=descriptor["review"]
+        if (type(review) is not dict or set(review)!={"name","kind","addresses"} or type(review["name"]) is not str
+                or not 1<=len(review["name"])<=255 or review["kind"] not in {"switch","ac","fit_ap","mr","other"}
+                or type(review["addresses"]) is not dict or not review["addresses"] or set(review["addresses"])-{"PRIMARY","BACKUP"}
+                or any(type(address) is not str or str(ip_address(address))!=address for address in review["addresses"].values())):
+            raise ValueError("invalid independently reviewed peer device identity")
+        remote,source,generation=(self._peer_integer(descriptor[key]) for key in ("remote_device_id","source_id","generation_id"))
+        with self.hold_site(static_write=True,exclusive=True) as (site,root,held),hold_profile(self) as (_,__,local,file_id):
+            if local is not None and (file_id!=self._local_profile_id or local.state!="COMMITTED"):
+                raise PermissionError("local source provenance unconfirmed")
+            bind_reviewed_peer_device(site,source_id=source,generation_id=generation,source_name=descriptor["source_name"],
+                remote_device_id=remote,host_device_id=device_id,review=review,own_source_id=None if local is None else local.source_id)
 
     def preview_target(self, device_id, address_id):
         with self.hold_site() as (site, _, __):

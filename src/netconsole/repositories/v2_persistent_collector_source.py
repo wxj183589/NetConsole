@@ -10,7 +10,8 @@ import sqlite3
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import (
     _FORMAL_QUICK_PING_SCHEMA, _FORMAL_SYSLOG_SCHEMA, _SCHEMA_VERSION, _STORES,
-    _AC_MESH_LINK_DDL, _MR_MESH_LINK_DDL,
+    _AC_MESH_LINK_DDL, _MR_MESH_LINK_DDL, _CONFIG_SNAPSHOT_FACTS_DDL, _QUICK_PING_COMPLETION_EVIDENCE_DDL,
+    _DEVICE_METADATA_DDL,_ORGANIZATION_RETIREMENT_DDL,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 
@@ -65,13 +66,16 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
     optional = {}
     if domain == "history":
-        optional = {"ac_mesh_link_observations": _AC_MESH_LINK_DDL, "mr_mesh_link_observations": _MR_MESH_LINK_DDL}
+        optional = {"ac_mesh_link_observations": _AC_MESH_LINK_DDL, "mr_mesh_link_observations": _MR_MESH_LINK_DDL,
+            "config_snapshot_facts":_CONFIG_SNAPSHOT_FACTS_DDL,"quick_ping_completion_evidence":_QUICK_PING_COMPLETION_EVIDENCE_DDL}
+    elif domain=="static":
+        optional={"device_metadata":_DEVICE_METADATA_DDL,"organization_retirements":_ORGANIZATION_RETIREMENT_DDL}
     expected = _expected_tables(domain)
     for table, ddl in optional.items():
         if table in tables:
             stored = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone()
             if stored is None or re.sub(r"\s+", " ", stored[0].rstrip(";").strip()) != re.sub(r"\s+", " ", ddl.rstrip(";").strip()):
-                raise ValueError("collector source registration found unexpected Mesh schema")
+                raise ValueError("collector source registration found unexpected optional native schema")
             expected.add(table)
     if tables - {"sqlite_sequence"} != expected:
         raise ValueError("collector source registration found an unexpected store table")
@@ -299,7 +303,7 @@ def require_fresh_local_source_site(site) -> None:
             raise PermissionError("local source initialization requires unused data layers")
 
 
-def write_local_source_binding(site, *, source, device_id, address_id, source_name=None, before_commit=None):
+def write_local_source_binding(site, *, source, device_id, address_id, source_name=None, before_commit=None, issued_source=None):
     """Atomic source mapping mutation under caller-held native guard/index pin.
 
     The mapping tables are local provenance, deliberately excluded from the
@@ -321,10 +325,19 @@ def write_local_source_binding(site, *, source, device_id, address_id, source_na
                     raise ValueError("invalid trusted local source name")
                 if before_commit is None:
                     raise ValueError("new local source requires durable protected intent before commit")
-                new_source = require_id(db.execute("INSERT INTO sources(name) VALUES (?)", (source_name,)).lastrowid)
-                db.execute("INSERT INTO source_generations VALUES (?,1)", (new_source,))
+                if issued_source is None:
+                    new_source=require_id(db.execute("INSERT INTO sources(name) VALUES (?)",(source_name,)).lastrowid)
+                    generation=1
+                else:
+                    # Fresh field site checked by runtime under the same
+                    # exclusive guard, repeated exact no-source check here.
+                    new_source,generation=map(require_id,issued_source)
+                    if db.execute("SELECT 1 FROM sources LIMIT 1").fetchone() or db.execute("SELECT 1 FROM sqlite_sequence WHERE name='sources'").fetchone():
+                        raise PermissionError("issued peer source requires an unused source identity space")
+                    db.execute("INSERT INTO sources(source_id,name) VALUES (?,?)",(new_source,source_name))
+                db.execute("INSERT INTO source_generations VALUES (?,?)",(new_source,generation))
                 result = ensure_local_collector_binding(
-                    db, site.site_id, source_id=new_source, generation_id=1, device_id=device_id, address_id=address_id,
+                    db, site.site_id, source_id=new_source, generation_id=generation, device_id=device_id, address_id=address_id,
                 )
                 before_commit(result)
             else:
@@ -336,4 +349,75 @@ def write_local_source_binding(site, *, source, device_id, address_id, source_na
         except BaseException:
             if db.in_transaction:
                 db.execute("ROLLBACK")
+            raise
+
+
+def issue_peer_source(site, name, *, own_source_id=None):
+    """Allocate a host-reserved integer source and first generation atomically."""
+    if type(name) is not str or not name.startswith("local-collector:") or not 1<=len(name)<=255 or not name.isprintable():
+        raise ValueError("explicit peer machine name required")
+    path=site.directory/"static.sqlite3"
+    _no_live_journals(path)
+    with site.transaction_guard(),closing(sqlite3.connect(path.as_uri()+"?mode=rw",uri=True,isolation_level=None,timeout=0)) as db:
+        db.execute("PRAGMA trusted_schema=OFF");db.execute("PRAGMA foreign_keys=ON");db.execute("PRAGMA synchronous=FULL");db.execute("BEGIN IMMEDIATE")
+        try:
+            _validate(db,site.site_id,"static")
+            existing=db.execute("SELECT source_id FROM sources WHERE name=? LIMIT 2",(name,)).fetchall()
+            if existing:
+                if len(existing)!=1 or existing[0][0]==own_source_id:
+                    raise PermissionError("peer name is ambiguous or belongs to this machine")
+                source=existing[0][0]
+                generation=db.execute("SELECT max(generation_id) FROM source_generations WHERE source_id=?",(source,)).fetchone()[0]
+                if generation!=1 or db.execute("SELECT 1 FROM source_device_bindings WHERE source_id=? LIMIT 1",(source,)).fetchone():
+                    raise PermissionError("peer source already in use; independently reconcile its next generation")
+            else:
+                source=require_id(db.execute("INSERT INTO sources(name) VALUES (?)",(name,)).lastrowid)
+                generation=1
+                db.execute("INSERT INTO source_generations VALUES (?,?)",(source,generation))
+            db.execute("COMMIT")
+            return require_id(source),require_id(generation)
+        except BaseException:
+            if db.in_transaction:db.execute("ROLLBACK")
+            raise
+
+
+def review_peer_device(site,device_id):
+    """Exact human-readable identity review; no ID/address inference."""
+    with site.transaction_guard(),closing(site._open("static")) as db:
+        device=db.execute("SELECT name,kind FROM devices WHERE device_id=? AND retired=0",(require_id(device_id),)).fetchone()
+        addresses=db.execute("SELECT role,address FROM management_addresses WHERE device_id=? ORDER BY role,address",(device_id,)).fetchall()
+    if device is None or not addresses or len(addresses)>2 or len(dict(addresses))!=len(addresses):
+        raise PermissionError("peer mapping requires a current single-slot device identity")
+    return {"name":device[0],"kind":device[1],"addresses":dict(addresses)}
+
+
+def bind_reviewed_peer_device(site,*,source_id,generation_id,source_name,remote_device_id,host_device_id,review,own_source_id):
+    if source_id==own_source_id:
+        raise PermissionError("cannot enroll this machine as its own peer")
+    path=site.directory/"static.sqlite3"
+    _no_live_journals(path)
+    with site.transaction_guard(),closing(sqlite3.connect(path.as_uri()+"?mode=rw",uri=True,isolation_level=None,timeout=0)) as db:
+        db.execute("PRAGMA trusted_schema=OFF");db.execute("PRAGMA foreign_keys=ON");db.execute("PRAGMA synchronous=FULL");db.execute("BEGIN IMMEDIATE")
+        try:
+            _validate(db,site.site_id,"static")
+            enrolled=db.execute("SELECT name,max(generation_id) FROM sources JOIN source_generations USING(source_id) WHERE source_id=? GROUP BY source_id",(source_id,)).fetchone()
+            if enrolled!=(source_name,generation_id):raise PermissionError("peer source name or current generation differs")
+            device=db.execute("SELECT name,kind FROM devices WHERE device_id=? AND retired=0",(host_device_id,)).fetchone()
+            rows=db.execute("SELECT role,address FROM management_addresses WHERE device_id=?",(host_device_id,)).fetchall()
+            addresses=dict(rows)
+            # Explicit user-selected review, exact semantic name/type and at
+            # least one exact role/address. Never match automatically by IP.
+            if device!=(review["name"],review["kind"]) or not addresses or len(addresses)!=len(rows) or not any(addresses.get(role)==address for role,address in review["addresses"].items()) or any(role in addresses and addresses[role]!=address for role,address in review["addresses"].items()):
+                raise PermissionError("independently reviewed device identity or address role differs")
+            prior=db.execute("SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=?",
+                (source_id,generation_id,remote_device_id)).fetchone()
+            if prior is not None and prior!=(host_device_id,):
+                raise PermissionError("peer device identity already mapped; preserve prior history")
+            if prior is None:
+                if db.execute("SELECT 1 FROM source_device_bindings WHERE source_id=? AND generation_id=? AND device_id=? LIMIT 1",(source_id,generation_id,host_device_id)).fetchone():
+                    raise PermissionError("another peer resource already owns this local device mapping")
+                db.execute("INSERT INTO source_device_bindings VALUES (?,?,?,?)",(source_id,generation_id,remote_device_id,host_device_id))
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:db.execute("ROLLBACK")
             raise

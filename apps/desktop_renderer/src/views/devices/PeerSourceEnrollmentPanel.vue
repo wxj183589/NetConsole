@@ -1,0 +1,115 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { apiRequest } from '../../api/client'
+
+const props=defineProps<{siteId:string;launchId:string;deviceId:string;name:string;kind:string;
+  addresses: Array<{address_id:string|number;role:string;address:string}>}>()
+type Descriptor=Record<string,unknown>
+const mode=ref<'issue'|'accept'|'describe'|'bind'>('issue')
+const peerName=ref(''), selectedAddress=ref('')
+const descriptor=ref<Descriptor|null>(null)
+const confirmed=ref(false),busy=ref(false),message=ref(''),error=ref('')
+let epoch=0
+let controller:AbortController|null=null
+const scopeKey=computed(()=>[props.siteId,props.launchId,props.deviceId].join(':'))
+function clear() {
+  ++epoch;controller?.abort();descriptor.value=null;confirmed.value=false;busy.value=false;message.value='';error.value=''
+  selectedAddress.value='';peerName.value=''
+}
+watch(scopeKey,clear,{flush:'sync'})
+watch(mode,clear,{flush:'sync'})
+onBeforeUnmount(clear)
+const review=computed(()=>mode.value==='bind' && descriptor.value?.review && typeof descriptor.value.review==='object'
+  ? descriptor.value.review as {name?:string;kind?:string;addresses?:Record<string,string>} : null)
+const canRun=computed(()=>confirmed.value&&!busy.value&&(mode.value==='issue'?peerName.value.trim().length>0:
+  mode.value==='accept'?!!descriptor.value&&!!selectedAddress.value:mode.value==='bind'?!!review.value:true))
+async function choose(event:Event) {
+  const current=epoch
+  descriptor.value=null;confirmed.value=false;error.value=''
+  const file=(event.target as HTMLInputElement).files?.[0]
+  if(!file)return
+  try{
+    if(file.size>16384)throw new Error('请选择小型来源登记或设备配对文件，不是采集回传包。')
+    const value=JSON.parse(await file.text())
+    if(current!==epoch)return
+    const kind=mode.value==='accept'?'netconsole-v2-peer-source':'netconsole-v2-peer-device-review'
+    if(!value||typeof value!=='object'||value.kind!==kind||value.site_id!==props.siteId)throw new Error('文件用途或局点不一致。')
+    descriptor.value=value
+  }catch(cause){if(current===epoch)error.value=cause instanceof Error?cause.message:'文件读取失败。'}
+}
+function save(value:Descriptor,filename:string) {
+  const blob=new Blob([JSON.stringify(value,null,2)],{type:'application/json'})
+  const url=URL.createObjectURL(blob)
+  try{
+    const node=document.createElement('a');node.href=url;node.download=filename;document.body.appendChild(node);node.click();node.remove()
+  }finally{setTimeout(()=>URL.revokeObjectURL(url),1000)}
+}
+async function run() {
+  if(!canRun.value)return
+  const current=epoch,key=scopeKey.value,action=mode.value
+  const signal=(controller=new AbortController()).signal
+  const body={confirmed:true,action,...(action==='issue'?{name:peerName.value.trim()}:
+    action==='accept'?{descriptor:descriptor.value,device_id:props.deviceId,address_id:selectedAddress.value}:
+      action==='bind'?{descriptor:descriptor.value,device_id:props.deviceId}:{device_id:props.deviceId})}
+  busy.value=true;error.value='';message.value=''
+  try{
+    const params=new URLSearchParams({site_id:props.siteId,requested_launch_id:props.launchId})
+    const response=await apiRequest<{site_id:string;launch_id:string;result:Descriptor}>(`/api/v2/integer/runtime/peer-source?${params}`,
+      {method:'POST',body:JSON.stringify(body),signal,coalesce:false})
+    if(signal.aborted||current!==epoch||scopeKey.value!==key)return
+    if(String(response.site_id)!==props.siteId||response.launch_id!==props.launchId||!response.result)throw new Error('返回的局点或运行范围不一致。')
+    const result=response.result
+    if(action==='issue'||action==='describe'){
+      if(result.kind!==(action==='issue'?'netconsole-v2-peer-source':'netconsole-v2-peer-device-review'))throw new Error('登记文件用途不一致。')
+      save(result,action==='issue'?'NetConsole-V2-从机登记.json':'NetConsole-V2-设备配对.json')
+      message.value='登记文件已生成，请通过独立可信的电脑间传输交给对应设备。'
+    }else{
+      if(result.status!==(action==='accept'?'registered':'bound'))throw new Error('登记结果未确认。')
+      message.value=action==='accept'?'本机来源已登记；可以正常开始采集。':'所选设备配对已保存；已有历史和身份未改写。'
+    }
+    confirmed.value=false
+  }catch(cause){
+    if(!signal.aborted&&current===epoch)error.value='操作未完成。请核对真实来源、局点及所选设备；已登记来源或历史不会自动改编号。存在冲突时请使用独立整站 Data 分析。'
+  }finally{if(current===epoch)busy.value=false}
+}
+</script>
+<template>
+  <section class="peer-source-panel" aria-label="多电脑来源登记">
+    <h3>多电脑来源登记与设备配对</h3>
+    <p>主机先分配来源文件，尚未采集的新电脑接受该文件。已采集或身份冲突的电脑不能自动改编号。</p>
+    <label>操作
+      <select v-model="mode" :disabled="busy" aria-label="来源登记操作">
+        <option value="issue">主机：分配从机来源</option>
+        <option value="accept">从机：接受主机来源</option>
+        <option value="describe">从机：导出当前设备配对文件</option>
+        <option value="bind">主机：确认当前设备配对</option>
+      </select>
+    </label>
+    <label v-if="mode==='issue'">从机真实名称 <input v-model="peerName" maxlength="200" placeholder="例如 现场测试电脑" :disabled="busy" /></label>
+    <template v-if="mode==='accept'||mode==='bind'">
+      <label>选择已核实来源的登记文件 <input data-testid="peer-descriptor-file" type="file" accept=".json,application/json" :disabled="busy" @change="choose" /></label>
+      <p v-if="descriptor">文件来源：{{ descriptor.name ?? descriptor.source_name }}</p>
+    </template>
+    <label v-if="mode==='accept'">本机采集设备管理地址
+      <select v-model="selectedAddress" :disabled="busy"><option value="">请选择</option>
+        <option v-for="address in addresses" :key="String(address.address_id)" :value="String(address.address_id)">{{ address.role==='BACKUP'?'备用':'主' }} {{ address.address }}</option>
+      </select>
+    </label>
+    <div v-if="mode==='bind'&&review">
+      <p>现场设备：{{ review.name }} · {{ review.kind }}</p>
+      <p v-for="(address,role) in review.addresses" :key="role">{{ role==='BACKUP'?'备用':'主' }} {{ address }}</p>
+      <p>本机已选设备：{{ name }} · {{ kind }}</p>
+      <p v-for="address in addresses" :key="String(address.address_id)">{{ address.role==='BACKUP'?'备用':'主' }} {{ address.address }}</p>
+      <p>请独立确认确实是同一业务设备；不会按编号或 IP 自动推断。</p>
+    </div>
+    <label><input v-model="confirmed" type="checkbox" :disabled="busy" /> 我已核实真实电脑身份、文件来源和本次操作。</label>
+    <button type="button" :disabled="!canRun" data-testid="peer-source-confirm" @click="run">{{ busy?'处理中…':'确认执行' }}</button>
+    <p v-if="message" role="status">{{ message }}</p>
+    <p v-if="error" role="alert">{{ error }}</p>
+  </section>
+</template>
+<style scoped>
+.peer-source-panel { display:grid;gap:8px; }
+.peer-source-panel h3,.peer-source-panel p { margin:0; }
+.peer-source-panel label { display:flex;align-items:center;gap:8px;flex-wrap:wrap; }
+</style>

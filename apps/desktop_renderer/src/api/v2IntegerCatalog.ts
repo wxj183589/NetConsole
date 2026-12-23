@@ -10,6 +10,7 @@ export interface IntegerRuntimeReady {
   status: 'ready'
   profile?: 'persistent-readonly'
   write_enabled?: boolean
+  enrolled_history_read?: boolean
   /** Ordinary enrolled product can edit names and organization, not IDs/addresses/type. */
   metadata_edit_enabled?: boolean
   device_archive_metadata_edit_enabled?: boolean
