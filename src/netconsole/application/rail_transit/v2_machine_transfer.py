@@ -1715,7 +1715,11 @@ def _validate_import_bindings(site, source_id, generation_id, resources, saved, 
     if type(saved) is not list or any(type(row) is not list or len(row) != 2 for row in saved):
         raise ValueError("machine transfer completed Static bindings are invalid")
     bindings = {_positive(remote, "remote device"): _positive(local, "host device") for remote, local in saved}
-    if len(bindings) != len(saved) or set(bindings) != {item["local_id"] for item in resources}:
+    if (
+        len(bindings) != len(saved)
+        or len(set(bindings.values())) != len(bindings)
+        or set(bindings) != {item["local_id"] for item in resources}
+    ):
         raise ValueError("machine transfer completed Static resource scope differs")
     by_remote = {item["local_id"]: item for item in resources}
     for remote, local in bindings.items():
