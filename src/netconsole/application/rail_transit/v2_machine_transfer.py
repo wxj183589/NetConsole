@@ -2401,7 +2401,7 @@ def _resume_unfinished_exact_return(site,host,publication,package_id,fact,payloa
         return _resume_unfinished_syslog_return(site,host,package_id,fact,payload,record,source_id=source_id,generation_id=generation_id)
     if fact["operation"]=="QUICK_PING":
         return _resume_unfinished_quick_ping_return(site,host,package_id,fact,payload,record,source_id=source_id,generation_id=generation_id)
-    if fact["operation"] not in {"SWITCH_PORT_INVENTORY","HEARTBEAT","MR_MESH_LINK","AC_MESH_LINK"} or record[0]!=fact["remote_task_id"]:
+    if fact["operation"] not in {"SWITCH_PORT_INVENTORY","HEARTBEAT","MR_MESH_LINK","AC_MESH_LINK","AC_FIT_AP_RESOURCES","SWITCH_LLDP","FIT_AP_OPTICAL"} or record[0]!=fact["remote_task_id"]:
         raise ValueError("exact unfinished task recovery not available for this operation")
     remote,task,session=record
     target=site.resolve_source_device(SourceDeviceKey(source_id,generation_id,fact["device_local_id"]))
@@ -2449,6 +2449,31 @@ def _resume_unfinished_exact_return(site,host,publication,package_id,fact,payloa
         expected=_ac_mesh_host_rows(host,fact,payload,session=session,target=target,address_id=address_id,
             source_id=source_id,generation_id=generation_id,receipt_sha=receipt_sha)
         count=publish_ac_mesh_observations(host,expected)
+    elif fact["operation"]=="AC_FIT_AP_RESOURCES":
+        count=publish_fit_ap_resource_snapshot(publication,task_id=task,session_id=session,ac_id=target,address_id=address_id,source_id=source_id,generation_id=generation_id,observed_at_ns=fact["observed_at_ns"],evidence=fact["raw_sha256"],resources=fact["items"])
+    elif fact["operation"]=="SWITCH_LLDP":
+        _verified_return_lldp(fact,payload,site_id=site.site_id,source_id=source_id,generation_id=generation_id)
+        with closing(publication._open("dynamic")) as db:
+            _qualify_lldp(db,site.site_id)
+            prior=db.execute("SELECT source_id,generation_id,observed_at_ns,evidence,neighbors_json FROM switch_lldp_current WHERE device_id=? AND address_id=?",(target,address_id)).fetchone()
+        expected=(source_id,generation_id,fact["observed_at_ns"],receipt_sha,json.dumps(fact["items"],ensure_ascii=True,sort_keys=True,separators=(",",":")))
+        if prior is not None and prior[2]==fact["observed_at_ns"] and prior!=expected:
+            raise ValueError("unfinished LLDP same-time Current evidence conflicts")
+        count=_publish_return_lldp(publication,target=target,address_id=address_id,source_id=source_id,generation_id=generation_id,stamp=fact["observed_at_ns"],receipt_sha=receipt_sha,items=fact["items"])
+    elif fact["operation"]=="FIT_AP_OPTICAL":
+        from netconsole.repositories.v2_persistent_fit_ap_optical import _qualify,_READ
+        request,_=_verified_return_optical(fact,payload,site_id=site.site_id,source_id=source_id,generation_id=generation_id)
+        controller=site.resolve_source_device(SourceDeviceKey(source_id,generation_id,request.ac_id))
+        if controller is None:
+            raise ValueError("unfinished optical original controller mapping absent")
+        with closing(publication._open("dynamic")) as db:
+            _qualify(db,site.site_id)
+            for item in fact["items"]:
+                expected=(target,address_id,item["interface"],controller,source_id,generation_id,fact["observed_at_ns"],item["rx_dbm"],item["tx_dbm"],receipt_sha)
+                prior=db.execute(_READ,expected[:3]).fetchone()
+                if prior is not None and prior[6]==fact["observed_at_ns"] and prior!=expected:
+                    raise ValueError("unfinished optical same-time Current evidence conflicts")
+        count=_publish_return_optical(publication,target=target,controller=controller,address_id=address_id,source_id=source_id,generation_id=generation_id,stamp=fact["observed_at_ns"],receipt_sha=receipt_sha,items=fact["items"])
     else:
         count=publish_switch_port_snapshot(publication,task_id=task,session_id=session,device_id=target,address_id=address_id,
             source_id=source_id,generation_id=generation_id,observed_at_ns=fact["observed_at_ns"],evidence=fact["raw_sha256"],ports=fact["items"])
@@ -2456,6 +2481,37 @@ def _resume_unfinished_exact_return(site,host,publication,package_id,fact,payloa
         raw_file_id=sha256(locator.encode()).hexdigest()[:32],receipt_file_id=sha256(receipt_sha.encode()).hexdigest()[:32],
         raw_locator=locator,observed_at_ns=fact.get("terminal_at_ns",fact["observed_at_ns"]))
     _check_completed_return(site,host,package_id,fact,payload,record,source_id=source_id,generation_id=generation_id)
+
+
+def _reconcile_completed_package(site,package_id,manifest,resources,facts,raw,entry,*,source_id,generation_id):
+    if (type(entry) is not dict or entry.keys()!={"package_id","source_id","generation_id","revision","device_bindings","task_bindings"}
+            or (entry["package_id"],entry["source_id"],entry["generation_id"],entry["revision"])!=(package_id,source_id,generation_id,manifest["revision"])):
+        raise ValueError("completed machine transfer ledger scope differs")
+    bindings=_validate_import_bindings(site,source_id,generation_id,resources,entry["device_bindings"])
+    task_bindings=entry["task_bindings"]
+    if (type(task_bindings) is not list or len(task_bindings)!=len(facts) or any(type(pair) is not list or len(pair)!=2 for pair in task_bindings)):
+        raise ValueError("completed machine transfer ledger task scope differs")
+    for remote,task in task_bindings:
+        require_id(remote); require_id(task)
+    if ([pair[0] for pair in task_bindings]!=[fact["remote_task_id"] for fact in facts] or len({pair[1] for pair in task_bindings})!=len(task_bindings)):
+        raise ValueError("completed machine transfer ledger task binding differs")
+    host=_ReadOnlySite(site.directory,site.site_id,__import__("threading").Event())
+    with closing(host._open("tasks")) as db, closing(host._open("history")) as history:
+        _verify_collection_schema(db,"tasks")
+        records=[]
+        for fact,(remote,task) in zip(facts,task_bindings):
+            if fact["operation"]=="QUICK_PING":
+                sessions=history.execute("SELECT session_id FROM quick_ping_completion_evidence WHERE task_id=? LIMIT 2",(task,)).fetchall()
+            else:
+                sessions=db.execute("SELECT session_id FROM collection_admissions WHERE task_id=? LIMIT 2",(task,)).fetchall()
+            if len(sessions)!=1:
+                raise ValueError("completed machine transfer task has no exact persisted session proof")
+            records.append((remote,task,require_id(sessions[0][0])))
+    if len({row[2] for row in records})!=len(records):
+        raise ValueError("completed machine transfer sessions overlap")
+    for fact,record in zip(facts,records):
+        _check_completed_return(site,host,package_id,fact,raw[fact["raw_member"]],record,source_id=source_id,generation_id=generation_id)
+    return MachineImportReport(package_id,False,manifest["revision"],tuple(sorted(bindings.items())),tuple(tuple(pair) for pair in task_bindings))
 
 
 def import_machine_return(
@@ -2505,9 +2561,11 @@ def import_machine_return(
             _qualify(db,site.site_id)
     ledger_path = _ledger_path(site)
     ledger = _read_ledger(ledger_path)
-    same = next((item for item in ledger if item["package_id"] == package_id), None)
-    if same is not None:
-        return MachineImportReport(package_id, False, manifest["revision"], tuple(tuple(item) for item in same["device_bindings"]), tuple(tuple(item) for item in same["task_bindings"]))
+    same=[item for item in ledger if item["package_id"]==package_id]
+    if same:
+        if len(same)!=1:
+            raise ValueError("completed machine transfer ledger contains duplicate package identity")
+        return _reconcile_completed_package(site,package_id,manifest,resources,facts,raw,same[0],source_id=source_id,generation_id=generation_id)
     prior = [item for item in ledger if item["source_id"] == source_id and item["generation_id"] == generation_id]
     latest = max((item["revision"] for item in prior), default=0)
     if manifest["revision"] != latest + 1 or manifest["base_revision"] != latest:
