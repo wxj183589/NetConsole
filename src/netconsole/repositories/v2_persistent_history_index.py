@@ -147,7 +147,10 @@ def read_history_index(site, selection, *, after=None, limit=32):
         raise ValueError("exact typed History scope required")
     if type(limit) is not int or not 1 <= limit <= _MAX_PAGE:
         raise ValueError("bounded History page required")
-    with closing(site._open("history")) as db:
+    # Existing runtime readers and writers use the same short transaction
+    # gate. Acquire before opening the rollback-format file: a reader must
+    # not mistake a concurrent authorized writer journal for corruption.
+    with site.transaction_guard(), closing(site._open("history")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN")
         page = _read_page(db, site.site_id, selection, after, limit)

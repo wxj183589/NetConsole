@@ -541,3 +541,36 @@ def test_enrolled_heartbeat_fact_reconciles_terminal_tasks_original_receipt_and_
                                raw_locator=f"heartbeat/run-{slot.run_id}/{slot.sequence}.raw")
         assert client.get(endpoint, params=params, headers=_HEADERS).status_code == 403
     assert not f.invoked
+
+
+@pytest.mark.parametrize("kind",["HEARTBEAT","QUICK_PING"])
+def test_shared_short_history_read_waits_for_committed_writer(tmp_path,kind):
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+    from threading import RLock
+    folder=tmp_path/"12";folder.mkdir()
+    _build_integer_site(folder,12,include_formal_quick_ping=True,include_formal_heartbeat=True)
+    path=folder/"history.sqlite3";_seed(path)
+    gate=RLock()
+    site=_ReadOnlySite(folder,12,Event(),_transaction_gate=gate)
+    journal=folder/"history.sqlite3-journal"
+    entered=Event()
+    def query():
+        entered.set()
+        return read_history_index(site,_selection(kind),limit=100)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with gate, closing(sqlite3.connect(path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            if kind=="HEARTBEAT":
+                writer.execute("INSERT INTO heartbeat_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",_hb(20,1,"2026-12-22T00:30:00.000+00:00"))
+            else:
+                writer.execute("INSERT INTO quick_ping_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",_qp(20,0,"2026-12-22T00:30:00.000+00:00"))
+            assert journal.exists()
+            pending=pool.submit(query)
+            assert entered.wait(1)
+            with pytest.raises(TimeoutError):
+                pending.result(timeout=0.05)
+            writer.commit()
+        rows,more=pending.result(timeout=2)
+    assert not journal.exists() and not more
+    assert [row.collection_id for row in rows]==[9,10,10,10,20]
+    assert rows[-1].received_utc=="2026-12-22T00:30:00.000Z"
