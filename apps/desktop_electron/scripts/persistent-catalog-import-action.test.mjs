@@ -61,3 +61,24 @@ test('does not promote an untyped child result into a successful import', async 
     isCurrent: () => true, confirm: async () => true,
   }), 'unconfirmed')
 })
+
+test('ordinary chooser preview requires exact confirmation and current session; sends only one-use token', async () => {
+  const { runSelectedStaticImport } = await import('./persistent-catalog-import-action.mjs')
+  const calls = []
+  const path = 'D:\\Downloads\\Static.json'
+  const previewId = 'b'.repeat(32)
+  const owned = { siteChoices: ['1'], previewSelectedStatic: async selected => {
+    calls.push(selected); return { previewId, preview: summary }
+  }, importSelectedStatic: async token => { calls.push(token); return 'imported' } }
+  const choose = async () => ({ canceled: false, filePaths: [path] })
+  assert.equal(await runSelectedStaticImport({ owned, choose, isCurrent: () => true, confirm: async () => false }), 'cancelled')
+  assert.deepEqual(calls, [path])
+  assert.equal(await runSelectedStaticImport({ owned, choose, isCurrent: () => true, confirm: async preview => {
+    assert.deepEqual(preview, summary); return true
+  } }), 'imported')
+  assert.deepEqual(calls, [path, path, previewId])
+  let current = true
+  assert.equal(await runSelectedStaticImport({ owned, choose, isCurrent: () => current,
+    confirm: async () => { current = false; return true } }), 'unavailable')
+  assert.deepEqual(calls, [path, path, previewId, path])
+})

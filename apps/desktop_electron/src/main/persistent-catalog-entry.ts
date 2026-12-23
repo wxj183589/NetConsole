@@ -12,8 +12,8 @@ import { resolveDesktopBackgroundColor } from './config'
 import { existsSync, realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { launchApprovedCatalog, type ApprovedCatalogActivation, type OwnedPersistentCatalog } from '../../scripts/persistent-catalog-launch.mjs'
-import { runStaticCatalogImport } from '../../scripts/persistent-catalog-import-action.mjs'
-import { runStaticCatalogExport } from '../../scripts/persistent-catalog-export-action.mjs'
+import { runStaticCatalogImport, runSelectedStaticImport } from '../../scripts/persistent-catalog-import-action.mjs'
+import { runStaticCatalogExport, runSelectedStaticExport } from '../../scripts/persistent-catalog-export-action.mjs'
 import { runMachineReturnExport, runMachineTransferExport, runMachineTransferImport } from '../../scripts/persistent-machine-transfer-action.mjs'
 import { runTracksideApExcelExport } from '../../scripts/persistent-trackside-ap-export-action.mjs'
 import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, requestReturnFromStoppedCopy, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
@@ -182,14 +182,21 @@ async function presentPersistentCatalog(
   const menu: Electron.MenuItemConstructorOptions[] = []
   const isCurrent = () => !window.isDestroyed() && !isStopping() && nextSite === undefined
   const fileMenu: Electron.MenuItemConstructorOptions[] = []
-  if (owned.exportDirectory && owned.exportStaticSnapshot) {
+  if (owned.exportSelectedStatic || (owned.exportDirectory && owned.exportStaticSnapshot)) {
     fileMenu.push({
       label: '导出基础资料快照',
       click: () => {
         if (fileActionPending || !isCurrent()) return
         fileActionPending = (async () => {
-          const result = await runStaticCatalogExport({
+          const exportAction = owned.exportSelectedStatic ? runSelectedStaticExport : runStaticCatalogExport
+          const result = await exportAction({
             owned, isCurrent,
+            confirm: async path => (await dialog.showMessageBox(window, {
+              type: 'question', title: '导出基础资料快照',
+              message: '将当前局点的基础资料保存到选定文件？',
+              detail: path + '\n只导出 Static 基础资料，不包括原始日志、任务或历史。已有文件不会被覆盖。',
+              buttons: ['取消', '确认导出'], defaultId: 0, cancelId: 0,
+            })).response === 1,
             choose: defaultPath => dialog.showSaveDialog(window, {
               title: '导出基础资料快照',
               defaultPath,
@@ -201,9 +208,9 @@ async function presentPersistentCatalog(
           const messages = {
             saved: '已保存当前局点的基础资料快照。',
             exists: '目标文件已存在，没有覆盖。请另选文件名。',
-            outside: '只能保存到管理员预先批准的独立导出目录。',
+            outside: '请选择独立的本地文件夹及有效的 JSON 文件名。',
             failed: '未能导出基础资料快照。',
-            unconfirmed: '没有收到保存确认，请先检查已批准的导出目录，不要直接重试。',
+            unconfirmed: '没有收到保存确认，请先检查选定文件，不要直接重试。',
           }
           await dialog.showMessageBox(window, { message: messages[result], type: result === 'saved' ? 'info' : 'warning' })
         })().catch(() => undefined).finally(() => { fileActionPending = undefined })
@@ -238,14 +245,20 @@ async function presentPersistentCatalog(
       },
     })
   }
-  if (owned.importSiteId && owned.importPreview && owned.importStaticSnapshot) {
+  if ((owned.previewSelectedStatic && owned.importSelectedStatic) || (owned.importSiteId && owned.importPreview && owned.importStaticSnapshot)) {
     fileMenu.push({
       label: '导入 V2 轻量包（Static）',
       click: () => {
         if (fileActionPending || !isCurrent()) return
         fileActionPending = (async () => {
-          const result = await runStaticCatalogImport({
+          const importAction = owned.previewSelectedStatic && owned.importSelectedStatic ? runSelectedStaticImport : runStaticCatalogImport
+          const result = await importAction({
             owned, isCurrent,
+            choose: () => dialog.showOpenDialog(window, {
+              title: '选择 V2 基础资料轻量包',
+              filters: [{ name: 'NetConsole V2 Static Snapshot', extensions: ['json'] }],
+              properties: ['openFile', 'dontAddToRecent'],
+            }),
             confirm: async preview => (await dialog.showMessageBox(window, {
               type: 'question', title: '导入 V2 轻量包（Static）',
               message: `将已核验的 V2 轻量 Static 快照导入新局点 ${preview.display_name}？`,
@@ -253,7 +266,7 @@ async function presentPersistentCatalog(
                 + `组织 ${preview.organizations} · 设备 ${preview.devices} · 管理地址 ${preview.management_addresses} · 端口 ${preview.ports}\n`
                 + `AC/FIT-AP 关联 ${preview.fit_ap_ac} · 区间 ${preview.rail_segments} · AP 区间关联 ${preview.fit_ap_segments} · 车辆 ${preview.vehicles}\n`
                 + `Syslog 配置：${preview.has_syslog_settings ? '包含' : '不包含'}\nSHA-256：${preview.snapshot_sha256}\n`
-                + '使用授权的整数局点/资源身份；目标重复或冲突时拒绝，不覆盖现有局点。该切片不携带 Raw、Tasks 或 History，不会自动启用或切换到新局点。',
+                + '使用包内核验的整数局点/资源身份；目标重复或冲突时拒绝，不覆盖现有局点。该切片不携带 Raw、Tasks 或 History，不会自动启用或切换到新局点。',
               buttons: ['取消', '导入'], defaultId: 0, cancelId: 0, noLink: true,
             })).response === 1,
           }).catch(() => 'failed' as const)
@@ -452,7 +465,7 @@ async function presentPersistentCatalog(
       catalogCollectorSourcePreparationMenu(showPreparationNotice, app.isPackaged),
       catalogSyslogPreparationMenu(showPreparationNotice, app.isPackaged),
     )
-    menu.push(catalogStaticImportPreparationMenu(showPreparationNotice, app.isPackaged))
+    if (!owned.previewSelectedStatic) menu.push(catalogStaticImportPreparationMenu(showPreparationNotice, app.isPackaged))
     menu.push({
       label: '采集结果回传',
       submenu: [{

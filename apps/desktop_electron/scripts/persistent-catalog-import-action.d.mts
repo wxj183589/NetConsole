@@ -1,3 +1,4 @@
+import type { OwnedPersistentCatalog } from './persistent-catalog-launch.mjs'
 export type StaticCatalogImportStatus = 'imported' | 'exists' | 'failed' | 'unconfirmed'
 export interface StaticCatalogImportPreview {
   readonly site_id: string
@@ -24,4 +25,11 @@ export function runStaticCatalogImport(options: {
   }
   isCurrent(): boolean
   confirm(preview: StaticCatalogImportPreview): Promise<boolean>
+}): Promise<StaticCatalogImportStatus | 'unavailable' | 'cancelled'>
+
+export function runSelectedStaticImport(options: {
+  owned: OwnedPersistentCatalog
+  isCurrent: () => boolean
+  choose: () => Promise<{canceled: boolean; filePaths?: string[]}>
+  confirm: (preview: StaticCatalogImportPreview) => Promise<boolean>
 }): Promise<StaticCatalogImportStatus | 'unavailable' | 'cancelled'>

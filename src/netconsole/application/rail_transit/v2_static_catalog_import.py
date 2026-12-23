@@ -105,6 +105,10 @@ def preview_approved_static_snapshot(
         data_root, approval, inbox=inbox, inbox_volume_id=inbox_volume_id,
         inbox_file_id=inbox_file_id, filename=filename,
     )
+    return _snapshot_preview(raw, snapshot, filename)
+
+
+def _snapshot_preview(raw: bytes, snapshot: StaticSnapshotPreflight, filename: str) -> StaticCatalogImportPreview:
     records = snapshot.records
     # Snapshot labels are operator data, not UI markup or instructions. Strip
     # control/format characters (including bidi controls) in display only.

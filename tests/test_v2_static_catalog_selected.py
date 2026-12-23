@@ -1,0 +1,134 @@
+"""Product Main-owned add-site and export with no per-operation grant files."""
+from contextlib import closing, contextmanager
+from hashlib import sha256
+from io import StringIO
+import json
+import os
+import sqlite3
+from types import SimpleNamespace
+
+import pytest
+
+from netconsole.application.rail_transit import v2_integer_persistent_bootstrap as bootstrap
+from netconsole.application.rail_transit import v2_static_catalog_selected as selected
+from netconsole.application.rail_transit import v2_static_catalog_publish as publisher
+from netconsole.backend.v2_persistent_catalog_child import _SelectedStaticActions
+from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.repositories.v2_integer_foundation import initialize_integer_site
+from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt
+
+
+@pytest.fixture
+def session(tmp_path, monkeypatch):
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE","0")
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA",raising=False)
+    primary_id,candidate_id=9007199254740993,9007199254740994
+    operator,root,folder=(tmp_path/name for name in ("operator","business","Downloads"))
+    for path in (operator,root,folder): path.mkdir()
+    def snapshot(site_id):
+        seed=tmp_path/f"seed-{site_id}";seed.mkdir()
+        site=initialize_integer_site(seed,site_id)
+        line=site.register_organization("Synthetic line","line")
+        site.register_site_profile(f"Synthetic site {site_id}",line)
+        site.register_device(f"Switch {site_id}")
+        return site.export_static_snapshot(include_site_profile=True)
+    original, incoming=snapshot(primary_id),snapshot(candidate_id)
+    volume_id="12"*8
+    root_file_id="34"*16
+    primary=bootstrap.IntegerPersistentBootstrapPin(volume_id,root_file_id,str(primary_id),sha256(original).hexdigest())
+    marker=bootstrap._marker_bytes(primary,state="READY")
+    (root/bootstrap.PERSISTENT_MARKER_NAME).write_bytes(marker)
+    (root/str(primary_id)).mkdir()
+    bootstrap.foundation._build_integer_site(root/str(primary_id),primary_id,
+        snapshot=bootstrap.preflight_static_snapshot(original,expected_site_id=primary_id))
+    before={p.relative_to(root):p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    receipt=ApprovedCatalogReceipt(root,volume_id,root_file_id,primary_id,3,sha256(original).hexdigest(),sha256(marker).hexdigest())
+
+    class Native:
+        @staticmethod
+        def open_checked(path,_held,**permissions):
+            assert path.exists() and not path.is_symlink()
+            return path,SimpleNamespace(volume=int(volume_id,16),file_id=path.stat().st_ino.to_bytes(16,"little"))
+        @staticmethod
+        def create_empty_raw_slot(path,_held):
+            path.touch(exist_ok=False)
+            return path,SimpleNamespace(volume=int(volume_id,16),file_id=path.stat().st_ino.to_bytes(16,"little"))
+        @staticmethod
+        def snapshot_length(path,limit):
+            assert path.stat().st_size<=limit
+            return path.stat().st_size
+        @staticmethod
+        def read_snapshot(path,length):
+            data=path.read_bytes()
+            assert len(data)==length
+            return data
+
+    @contextmanager
+    def pin(path):
+        assert path.is_dir() and not path.is_symlink()
+        yield SimpleNamespace(canonical_root=path,volume_id=volume_id,file_id=path.stat().st_ino.to_bytes(16,"little").hex(),
+                              api=Native(),acl=SimpleNamespace(check=lambda *_a,**_kw:None))
+    @contextmanager
+    def data_pin(path,expected):
+        assert path==root and (expected.root_volume_id,expected.root_file_id)==(volume_id,root_file_id)
+        yield SimpleNamespace(canonical_root=root,volume_id=volume_id,file_id=root_file_id,api=Native(),
+                              acl=SimpleNamespace(check=lambda *_a,**_kw:None))
+    def no_clobber(a,b):
+        if b.exists(): raise FileExistsError(b)
+        if a.is_dir(): a.rename(b)
+        else: os.link(a,b);a.unlink()
+    monkeypatch.setattr(selected,"pin_selected_windows_directory",pin)
+    monkeypatch.setattr(bootstrap,"_open_persistent_root",data_pin)
+    monkeypatch.setattr(bootstrap,"_rename_no_replace",no_clobber)
+    monkeypatch.setattr(publisher,"_rename_no_replace",no_clobber)
+    monkeypatch.setattr(bootstrap,"runtime_mode",lambda:RuntimeMode.SERVER)
+    monkeypatch.setattr(bootstrap,"_write_marker_handle",lambda *_a:None)
+    ready={"active":True}
+    actions=_SelectedStaticActions(operator=operator,receipt=receipt,capture=lambda:original,
+                                   verify_owner=lambda:ready["active"])
+    def command(kind,**args):
+        output=StringIO()
+        req={"command":kind,"request_id":"1"*32,"site_id":str(primary_id),"launch_id":"2"*32}|args
+        assert actions.command(req,site_id=primary_id,launch_id="2"*32,output=output)
+        return json.loads(output.getvalue())
+    return SimpleNamespace(root=root,operator=operator,folder=folder,receipt=receipt,original=original,incoming=incoming,
+        before=before,candidate=candidate_id,command=command,ready=ready,actions=actions)
+
+
+def test_selected_native_product_export_and_import_no_external_grant(session):
+    path=session.folder/"Static.json"
+    assert session.command("export-selected-static",path=str(path))["status"]=="saved"
+    assert path.read_bytes()==session.original
+    assert session.command("export-selected-static",path=str(path))["status"]=="exists"
+    assert session.command("export-selected-static",path=str(session.root/"inside.json"))["status"]=="failed"
+    incoming=session.folder/"Other.json";incoming.write_bytes(session.incoming)
+    assert session.command("import-selected-static",preview_id="1"*32)["status"]=="failed"
+    expected=selected.preview_selected_static(incoming,operator=session.operator,primary=session.receipt)
+    assert expected.preview.site_id==session.candidate
+    review=session.command("preview-selected-static",path=str(incoming))
+    assert review["status"]=="preview" and review["preview"]["site_id"]==str(session.candidate)
+    assert not (session.root/str(session.candidate)).exists()
+    assert session.command("import-selected-static",preview_id=review["preview_id"])["status"]=="imported"
+    assert session.command("import-selected-static",preview_id=review["preview_id"])["status"]=="failed"
+    assert session.command("preview-selected-static",path=str(incoming))["status"]=="exists"
+    with closing(sqlite3.connect(session.root/str(session.candidate)/"static.sqlite3")) as db:
+        assert db.execute("SELECT name FROM devices").fetchone()==(f"Switch {session.candidate}",)
+    assert all((session.root/path).read_bytes()==data for path,data in session.before.items())
+    assert not list(session.operator.iterdir())  # No auto-generated CONTROL grant or enrollment.
+    assert incoming.read_bytes()==session.incoming
+
+
+def test_selected_import_rejects_changed_file_identity_or_unenrolled_session(session):
+    incoming=session.folder/"Other.json";incoming.write_bytes(session.incoming)
+    review=session.command("preview-selected-static",path=str(incoming))
+    assert review["status"]=="preview"
+    replacement=session.folder/"Replacement.json";replacement.write_bytes(session.incoming)
+    os.replace(replacement,incoming)  # Same bytes, different native file ID.
+    assert session.command("import-selected-static",preview_id=review["preview_id"])["status"]=="failed"
+    review=session.command("preview-selected-static",path=str(incoming))
+    session.ready["active"]=False
+    assert session.command("import-selected-static",preview_id=review["preview_id"])["status"]=="failed"
+    assert session.command("export-selected-static",path=str(session.folder/"No.json"))["status"]=="failed"
+    assert not (session.root/str(session.candidate)).exists()
+    assert not list(session.operator.iterdir())

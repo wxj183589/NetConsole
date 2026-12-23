@@ -38,3 +38,20 @@ test('cancel, outside parent, missing authority and switched site never send an 
     },
   }), 'unavailable')
 })
+
+test('ordinary selected export requires Main chooser and explicit confirmation, no grant directory', async () => {
+  const { runSelectedStaticExport } = await import('./persistent-catalog-export-action.mjs')
+  const calls = []
+  const owned = { siteId: '1', exportSelectedStatic: async path => { calls.push(path); return 'saved' } }
+  const path = 'D:\\Downloads\\Static.json'
+  const choose = async suggested => {
+    assert.equal(suggested, 'NetConsole-V2-Static-1.json')
+    return { canceled: false, filePath: path }
+  }
+  assert.equal(await runSelectedStaticExport({ owned, choose, isCurrent: () => true, confirm: async () => false }), 'cancelled')
+  assert.equal(await runSelectedStaticExport({ owned, choose, isCurrent: () => true, confirm: async selected => selected === path }), 'saved')
+  assert.deepEqual(calls, [path])
+  assert.equal(await runSelectedStaticExport({ owned, isCurrent: () => true,
+    choose: async () => ({ canceled: false, filePath: 'D:\\Downloads\\..\\Static.json' }),
+    confirm: async () => assert.fail('traversal opened dialog') }), 'outside')
+})

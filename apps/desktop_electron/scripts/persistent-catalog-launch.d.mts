@@ -81,6 +81,9 @@ export interface OwnedPersistentCatalog {
   readonly importSiteId?: string
   readonly importPreview?: StaticCatalogImportPreview
   readonly importStaticSnapshot?: () => Promise<StaticCatalogImportStatus>
+  readonly exportSelectedStatic?: (path: string) => Promise<StaticExportResult>
+  readonly previewSelectedStatic?: (path: string) => Promise<StaticCatalogImportStatus | Readonly<{ previewId: string; preview: StaticCatalogImportPreview }>>
+  readonly importSelectedStatic?: (previewId: string) => Promise<StaticCatalogImportStatus>
   readonly exportDirectory?: string
   readonly exportStaticSnapshot?: (filename: string) => Promise<StaticExportResult>
   readonly machineTransferDirectory?: string

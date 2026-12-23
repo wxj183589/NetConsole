@@ -139,6 +139,66 @@ def _export_command(message, *, destination, site_id, launch_id, capture, output
     return True
 
 
+class _SelectedStaticActions:
+    """Main-only selected path and one-use review state for the enrolled product."""
+
+    def __init__(self, *, operator, receipt, capture, verify_owner):
+        self.operator, self.receipt = operator, receipt
+        self.capture, self.verify_owner = capture, verify_owner
+        self.preview = None
+
+    def command(self, message, *, site_id, launch_id, output):
+        from netconsole.application.rail_transit.v2_static_catalog_selected import (
+            apply_selected_static, export_selected_static, preview_selected_static,
+        )
+        commands = {
+            "export-selected-static": "static-selected-export",
+            "preview-selected-static": "static-selected-preview",
+            "import-selected-static": "static-selected-import",
+        }
+        if type(message) is not dict or message.get("command") not in commands:
+            return False
+        command = message["command"]
+        request_id = message.get("request_id")
+        result, fields = "failed", {}
+        saved = None
+        if command == "import-selected-static":
+            saved, self.preview = self.preview, None
+        elif command == "preview-selected-static":
+            self.preview = None
+        try:
+            common = {"command", "request_id", "site_id", "launch_id"}
+            key = "preview_id" if command == "import-selected-static" else "path"
+            if (
+                message.keys() != common | {key} or not _hex(request_id, 32)
+                or decode_id(message["site_id"]) != site_id or message["launch_id"] != launch_id
+                or not self.verify_owner()
+            ):
+                raise PermissionError("Static selected owner scope declined")
+            if command == "import-selected-static":
+                if saved is None or message["preview_id"] != saved[0]:
+                    raise PermissionError("Static import confirmation is missing or stale")
+                apply_selected_static(saved[1], operator=self.operator, primary=self.receipt)
+                result = "imported"
+            else:
+                path = _path(message["path"])
+                if command == "export-selected-static":
+                    export_selected_static(path, operator=self.operator, data_root=self.receipt.root,
+                                           site_id=site_id, capture=self.capture)
+                    result = "saved"
+                else:
+                    selected = preview_selected_static(path, operator=self.operator, primary=self.receipt)
+                    self.preview = (request_id, selected)
+                    fields = {"preview_id": request_id, "preview": asdict(selected.preview) | {"site_id": str(selected.preview.site_id)}}
+                    result = "preview"
+        except FileExistsError:
+            result = "exists"
+        except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
+            result = "failed"
+        _event(output, commands[command], request_id=request_id, status=result, **fields)
+        return True
+
+
 def _trackside_ap_export_command(message, *, destination, site_id, launch_id, capture, output):
     """Handle one bounded workbook request from the native owner only."""
     if type(message) is not dict or message.get("command") != "export-trackside-ap":
@@ -980,6 +1040,31 @@ def serve_from_parent(
                     raise ValueError("Static export owner is not ready")
                 return app.state.capture_static_snapshot()
 
+            selected_static = None
+            if is_fixed and product_approval_provider is not None:
+                def verify_selected_static_owner():
+                    if not server.started or server.should_exit:
+                        return False
+                    current_selection = read_fixed_catalog_selection(operator)
+                    if current_selection != selection:
+                        return False
+                    if receipt.site_id == selection.site_id:
+                        location = selection.location
+                    else:
+                        location = read_fixed_catalog_roster(operator, selection.site_id).get(receipt.site_id)
+                        if location != roster.get(receipt.site_id):
+                            return False
+                    if location is None:
+                        return False
+                    return read_approved_catalog_receipt(
+                        location, expected_site_id=receipt.site_id, expected_site_schema=_SCHEMA_VERSION,
+                        additive=receipt.primary_site_id is not None,
+                    ) == receipt
+
+                selected_static = _SelectedStaticActions(
+                    operator=operator, receipt=receipt, capture=capture, verify_owner=verify_selected_static_owner,
+                )
+
             capture_trackside_ap = getattr(app.state, "capture_trackside_ap_workbook", None)
             can_export_trackside_ap = export_destination is not None and callable(capture_trackside_ap)
 
@@ -1142,6 +1227,9 @@ def serve_from_parent(
                                 launch_id=request["launch_id"], running=lambda: server.started and not server.should_exit,
                                 output=output, operation="ac-mesh-link",
                             )
+                            or (selected_static is not None and selected_static.command(
+                                command, site_id=site_id, launch_id=request["launch_id"], output=output,
+                            ))
                             or _import_command(
                                 command, approval=import_approval, site_id=site_id,
                                 launch_id=request["launch_id"], apply=apply_import, output=output,
@@ -1186,7 +1274,10 @@ def serve_from_parent(
             ), **(
                 {"import_site_id": str(import_approval.target_site_id), "import_preview": import_preview}
                 if import_approval is not None and import_preview is not None else {}
-            ), **({"copy_reader_scope": copy_reader_scope} if copy_reader_scope is not None else {}),
+            ), **({"selected_static_export": True,
+                    **({"selected_static_import": True} if receipt.primary_site_id is None else {})}
+                   if selected_static is not None else {}),
+                **({"copy_reader_scope": copy_reader_scope} if copy_reader_scope is not None else {}),
                 **({"machine_transfer_source_id": str(machine_source_id),
                    "machine_transfer_generation_id": str(machine_generation_id),
                    **({"machine_return_collection_results": True} if can_return_collection_results else {}),

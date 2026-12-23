@@ -61,7 +61,7 @@ def _require_role(root: Path, *, operator_profile: bool) -> None:
 
 @contextmanager
 def _pin_private_windows_directory(
-    directory: Path, *, operator_profile: bool,
+    directory: Path, *, operator_profile: bool, require_protected_acl: bool = True,
 ) -> Iterator[HeldPrivateWindowsDirectory]:
     _require_role(directory, operator_profile=operator_profile)
     if not operator_profile:
@@ -85,7 +85,7 @@ def _pin_private_windows_directory(
             if int(identity.volume) != volume:
                 raise ValueError("persistent V2 ancestry crossed a volume boundary")
             if path == canonical:
-                acl.check(handle, protected=True)
+                acl.check(handle, protected=require_protected_acl)
                 root_identity = identity
         if root_identity is None or volume is None:
             raise ValueError("persistent V2 native identity is unavailable")
@@ -112,4 +112,18 @@ def pin_persistent_windows_root(root: Path) -> Iterator[HeldPrivateWindowsDirect
 def pin_operator_private_windows_profile(directory: Path) -> Iterator[HeldPrivateWindowsDirectory]:
     """Hold a dedicated CONTROL profile outside data and TEST trees."""
     with _pin_private_windows_directory(directory, operator_profile=True) as admission:
+        yield admission
+
+
+@contextmanager
+def pin_selected_windows_directory(directory: Path) -> Iterator[HeldPrivateWindowsDirectory]:
+    """Private ordinary user-selected exchange folder, not persistent CONTROL.
+
+    Native ancestry and private SID checks are unchanged. Inherited private
+    directory ACLs are accepted for a single user-selected file action only;
+    this does not confer authority to read a protected operator record.
+    """
+    with _pin_private_windows_directory(
+        directory, operator_profile=True, require_protected_acl=False,
+    ) as admission:
         yield admission

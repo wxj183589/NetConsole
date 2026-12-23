@@ -38,3 +38,26 @@ export async function runStaticCatalogImport({ owned, isCurrent, confirm }) {
   try { return normalizeStaticImportResult(await importStaticSnapshot()) }
   catch { return 'unconfirmed' }
 }
+
+/** Native chooser → backend exact preview → explicit confirmation → one-use apply. */
+export async function runSelectedStaticImport({ owned, isCurrent, choose, confirm }) {
+  if (!owned.previewSelectedStatic || !owned.importSelectedStatic || !isCurrent()) return 'unavailable'
+  const selected = await choose()
+  if (selected.canceled || selected.filePaths?.length !== 1) return 'cancelled'
+  if (!isCurrent()) return 'unavailable'
+  const path = selected.filePaths[0]
+  if (typeof path !== 'string' || !/^[A-Za-z]:\\/.test(path) || path.includes('\0') || path.split('\\').includes('..')) return 'failed'
+  const reviewed = await owned.previewSelectedStatic(path)
+  if (typeof reviewed === 'string') return normalizeStaticImportResult(reviewed)
+  let preview
+  try {
+    if (!reviewed || !/^[0-9a-f]{32}$/.test(reviewed.previewId)) return 'failed'
+    preview = validateStaticImportPreview(reviewed.preview, reviewed.preview.site_id)
+    if (owned.siteChoices.includes(preview.site_id)) return 'exists'
+  } catch { return 'failed' }
+  if (!isCurrent()) return 'unavailable'
+  if (!await confirm(preview)) return 'cancelled'
+  if (!isCurrent()) return 'unavailable'
+  try { return normalizeStaticImportResult(await owned.importSelectedStatic(reviewed.previewId)) }
+  catch { return 'unconfirmed' }
+}

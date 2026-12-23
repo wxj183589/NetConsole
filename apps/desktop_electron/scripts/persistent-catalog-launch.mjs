@@ -379,6 +379,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let importPreview
   let machineTransferSourceId
   let machineTransferGenerationId
+  let selectedStaticExport = false
+  let selectedStaticImport = false
   let machineReturnCollectionResults = false
   let machineReturnLldpResults = false
   let machineReturnOpticalResults = false
@@ -477,6 +479,13 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
       })
     })
   }
+  const selectedPath = path => typeof path === 'string' && /^[A-Za-z]:\\/.test(path) && path.length <= 2048 && !path.includes('\0')
+  const exportSelectedStatic = path => selectedStaticExport && selectedPath(path)
+    ? runAction('export-selected-static', 'static-selected-export', { path }, 30000) : Promise.resolve('failed')
+  const previewSelectedStatic = path => selectedStaticImport && selectedPath(path)
+    ? runAction('preview-selected-static', 'static-selected-preview', { path }, 30000) : Promise.resolve('failed')
+  const importSelectedStatic = previewId => selectedStaticImport && /^[0-9a-f]{32}$/.test(previewId)
+    ? runAction('import-selected-static', 'static-selected-import', { preview_id: previewId }, 60000) : Promise.resolve('failed')
   const exportStaticSnapshot = filename => exportDirectory && typeof filename === 'string' && filename.length <= 101
     ? runAction('export-static', 'static-export', { filename }, 10000) : Promise.resolve('failed')
   const importStaticSnapshot = () => importSiteId && importPreview ? runAction('import-static', 'static-import', {}, 30000) : Promise.resolve('failed')
@@ -583,7 +592,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
                  || msg.ac_fit_ap_resources_credential_scope !== undefined
                  || msg.machine_transfer_source_id !== undefined
                  || msg.machine_transfer_generation_id !== undefined
-                 || msg.machine_return_collection_results !== undefined || msg.machine_return_lldp_results !== undefined || msg.machine_return_optical_results !== undefined) throw new Error('Invalid isolated copy reader surface')
+                 || msg.machine_return_collection_results !== undefined || msg.machine_return_lldp_results !== undefined || msg.machine_return_optical_results !== undefined || msg.selected_static_export !== undefined || msg.selected_static_import !== undefined) throw new Error('Invalid isolated copy reader surface')
           } else if (msg.stopped_copy_readonly !== undefined) {
             throw new Error('Unexpected stopped-copy selection')
           }
@@ -609,6 +618,14 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
                   || candidate.directory.length > 2048) throw new Error('Invalid independently approved copy reader')
               copyReaderScope = Object.freeze({ digest: candidate.digest, siteId: candidate.site_id, directory: candidate.directory,
                 originBinding: candidate.origin_binding })
+            }
+            if (msg.selected_static_export !== undefined) {
+              if (msg.selected_static_export !== true || surface !== 'product' || copyReadonly) throw new Error('Invalid selected Static product scope')
+              selectedStaticExport = true
+            }
+            if (msg.selected_static_import !== undefined) {
+              if (msg.selected_static_import !== true || !selectedStaticExport || surface !== 'product' || copyReadonly) throw new Error('Invalid selected Static import scope')
+              selectedStaticImport = true
             }
             if (msg.export_directory !== undefined) {
               if (typeof msg.export_directory !== 'string' || !isAbsolute(msg.export_directory)
@@ -692,11 +709,20 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               machineReturnOpticalResults = true
             }
           }
-        } else if (['static-export', 'trackside-ap-export', 'static-import', 'machine-transfer-export',
+        } else if (msg?.event === 'static-selected-preview') {
+          if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId) {
+            if (msg.status === 'preview' && msg.preview_id === actionPending.requestId && Object.keys(msg).length === 5) {
+              const preview = validateStaticImportPreview(msg.preview, msg.preview?.site_id)
+              if (siteChoices.includes(preview.site_id)) throw new Error('Selected import targets existing site')
+              settleAction(Object.freeze({ previewId: msg.preview_id, preview }))
+            } else if (['exists', 'failed'].includes(msg.status) && Object.keys(msg).length === 3) settleAction(msg.status)
+            else protocolFailure = true
+          } else if (!actionUncertain) protocolFailure = true
+        } else if (['static-export', 'static-selected-export', 'trackside-ap-export', 'static-import', 'static-selected-import', 'machine-transfer-export',
           'machine-transfer-import', 'fit-ap-credential', 'switch-lldp-credential',
           'switch-port-inventory-credential', 'ac-fit-ap-resources-credential', 'mr-mesh-link-credential', 'ac-mesh-link-credential'].includes(msg?.event)) {
-          const success = ['static-export', 'trackside-ap-export', 'machine-transfer-export'].includes(msg.event)
-            ? 'saved' : ['static-import', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
+          const success = ['static-export', 'static-selected-export', 'trackside-ap-export', 'machine-transfer-export'].includes(msg.event)
+            ? 'saved' : ['static-import', 'static-selected-import', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId
               && (msg.event.endsWith('-credential') ? [success, 'failed']
                 : [success, 'exists', ...(msg.event === 'machine-transfer-export' ? ['unchanged', 'recovered'] : []), 'failed']).includes(msg.status)) settleAction(msg.status)
@@ -753,6 +779,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             baseUrl, launchId, siteId, token, siteChoices: Object.freeze([...siteChoices]),
             getBackendStatus, onBackendStatusChanged, copyReadonly,
             ...(copyReaderScope ? { copyReaderScope } : {}),
+            ...(selectedStaticExport ? { exportSelectedStatic } : {}),
+            ...(selectedStaticImport ? { previewSelectedStatic, importSelectedStatic } : {}),
             ...(exportDirectory ? { exportDirectory, exportStaticSnapshot } : {}),
             ...(machineTransferSourceId && machineTransferGenerationId && exportDirectory ? {
               machineTransferDirectory: exportDirectory, machineTransferSourceId, machineTransferGenerationId,
