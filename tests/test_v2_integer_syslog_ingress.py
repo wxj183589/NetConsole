@@ -609,3 +609,61 @@ def test_native_tcp_single_connection_only_complete_frames_coalesce_and_reconnec
                    for env,receipt in published)
     finally:
         ingress.stop()
+
+
+def test_real_socket_pressure_limits_pending_native_group_and_drains_received_workers(monkeypatch):
+    from contextlib import ExitStack
+    from threading import Lock
+    from netconsole.services.ground_unattended import integer_syslog_ingress as module
+
+    class SlowBatch(MemoryIntegerRaw):
+        def __init__(self):
+            super().__init__()
+            self.entered=Event();self.release=Event();self.groups=[]
+        def persist_batch(self,envelopes):
+            self.groups.append(envelopes)
+            if len(self.groups)==1:
+                self.entered.set()
+                assert self.release.wait(5)
+            return tuple(self.persist(item) for item in envelopes)
+
+    durable=SlowBatch();published=[]
+    ingress=IntegerSyslogIngress(site_id=SITE_ID,run_id=RUN_ID,durable=durable,
+        publish=lambda env,receipt:published.append((env,receipt)))
+    seen=[];seen_lock=Lock()
+    observed_submit=ingress._submit_tcp_batch
+    def observe(frames,source):
+        with seen_lock:seen.extend(payload for payload,_ in frames)
+        return observed_submit(frames,source)
+    monkeypatch.setattr(ingress,"_submit_tcp_batch",observe)
+    address=ingress.start()
+    amount=25
+    payloads=[f"native-{i:02d}".encode() for i in range(amount)]
+    try:
+        with ExitStack() as sockets:
+            tcp=sockets.enter_context(socket.create_connection(address,timeout=2))
+            first=payloads[0];tcp.sendall(str(len(first)).encode()+b" "+first)
+            assert durable.entered.wait(2)
+            for payload in payloads[1:]:
+                peer=sockets.enter_context(socket.create_connection(address,timeout=2))
+                peer.sendall(str(len(payload)).encode()+b" "+payload)
+            _wait_for(lambda:len(seen)==amount,timeout=4)
+            _wait_for(lambda:len(ingress._batch_pending)==module._GROUP_RECORDS,timeout=4)
+            with ingress._batch_condition:
+                assert ingress._batch_active
+                assert len(ingress._batch_pending)==12
+            assert len(durable.groups)==1 and not published
+            assert not ingress.stop(timeout=.02)
+            assert ingress.loss_snapshot()["failure_code"]=="DRAIN_UNCONFIRMED"
+            durable.release.set()
+            assert ingress.stop(timeout=5)
+        assert ingress.state is IntegerSyslogIngressState.STOPPED
+        assert "failure_code" not in ingress.loss_snapshot()
+        assert ingress.loss_snapshot()["drain_timeout_count"]==1
+        assert not ingress._batch_pending and not ingress._batch_active
+        assert sum(map(len,durable.groups))==amount and max(map(len,durable.groups))<=12
+        assert {env.payload for env,_ in published}==set(payloads)
+        assert [receipt.sequence for _,receipt in published]==list(range(1,amount+1))
+    finally:
+        durable.release.set()
+        ingress.stop(timeout=5)
