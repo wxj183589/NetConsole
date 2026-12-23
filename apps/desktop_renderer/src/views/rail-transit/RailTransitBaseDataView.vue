@@ -6,6 +6,9 @@ import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { useConfirm } from '../../components/feedback/useConfirm'
 import NcMultiValueFilter from '../../components/table/NcMultiValueFilter.vue'
 import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
+import RailBaseDataNativeWorkspace from './RailBaseDataNativeWorkspace.vue'
+import { isV2ProductMode } from '../../router/v2ProductGuard'
+import { siteContextMode } from '../../stores/siteContext'
 import { downloadBackendResource } from '../../platform/runtime'
 import {
   getStationConflictPreview,
@@ -87,6 +90,7 @@ const props = withDefaults(defineProps<{
   contextNodeCode: '',
   contextNodeKind: '',
 })
+const nativeProduct=computed(()=>isV2ProductMode()||siteContextMode.value==="v2-product")
 const store = useRailTransitBaseDataStore()
 const route = useRoute()
 const router = useRouter()
@@ -705,6 +709,7 @@ watch(stationRows, async (rows) => {
   }
 })
 onMounted(() => {
+  if(nativeProduct.value)return
   window.addEventListener('beforeunload', beforeUnload)
   window.addEventListener(BEFORE_SITE_SWITCH_EVENT, handleBeforeSiteSwitch)
   void initializeEditing()
@@ -715,11 +720,13 @@ onMounted(() => {
   })
 })
 onBeforeUnmount(() => {
+  if(nativeProduct.value)return
   store.cancelRefreshes()
   window.removeEventListener('beforeunload', beforeUnload)
   window.removeEventListener(BEFORE_SITE_SWITCH_EVENT, handleBeforeSiteSwitch)
 })
 onBeforeRouteLeave(async () => {
+  if(nativeProduct.value)return true
   if (anySaving.value) return false
   return !anyDirty.value || resolveDirtyBeforeLeaving()
 })
@@ -776,7 +783,7 @@ async function refreshActiveTabData(): Promise<void> {
   else if (activeTab.value === 'trackside-ap-planning') await store.refreshTracksideApPlanningData()
 }
 
-watch(activeTab, () => { void refreshActiveTabData() }, { immediate: true })
+watch(activeTab, () => { if(!nativeProduct.value)void refreshActiveTabData() }, { immediate: true })
 
 function pageIsDirty(scope: EditableSubPage): boolean {
   const context = subPageEditContexts[scope]
@@ -3070,7 +3077,8 @@ function sectionSourceLabel(row: Section): string {
 </script>
 
 <template>
-  <section class="rail-base-data" :class="{ embedded }" v-loading="store.loading">
+  <RailBaseDataNativeWorkspace v-if="nativeProduct"/>
+  <section v-else class="rail-base-data" :class="{ embedded }" v-loading="store.loading">
     <div v-if="!embedded" class="page-toolbar">
       <div>
         <h2>{{ t('base_data.title', '轨道交通基础资料') }}</h2>
