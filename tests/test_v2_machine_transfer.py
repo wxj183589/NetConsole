@@ -844,6 +844,63 @@ def test_interrupted_return_resumes_exact_terminal_or_holds_unknown_phase(isolat
         assert marker.read_bytes()==before
 
 
+def test_checkpoint_before_admission_restarts_without_duplicate_task(isolated, monkeypatch):
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 512)
+    source = site.register_source("slave")
+    generation = site.enroll_source_generation(source)
+    payload = b"switch-port-response"
+    resource = _resource(91, "switch", "switch", "192.0.2.91")
+    fact = _fact(
+        101,
+        91,
+        "SWITCH_PORT_INVENTORY",
+        "192.0.2.91",
+        [{"interface_name": "Gi1/0/1", "status": "up"}],
+        "raw/101.bin",
+        payload,
+        20,
+    )
+    package = isolated / "exchange" / "before-admission.zip"
+    export_machine_return(
+        package,
+        site_id=512,
+        source_id=source,
+        generation_id=generation,
+        base_revision=0,
+        revision=1,
+        resources=[resource],
+        facts=[fact],
+        raw={fact["raw_member"]: payload},
+    )
+    real_admit = transfer.admit_collection_task
+
+    def fail_before_admission(*_args, **_kwargs):
+        raise OSError("interrupted before admission")
+
+    monkeypatch.setattr(transfer, "admit_collection_task", fail_before_admission)
+    with pytest.raises(OSError, match="before admission"):
+        import_machine_return(site, package, source_id=source, generation_id=generation)
+    marker = site.directory / "raw" / "machine-transfer" / "import-pending.json"
+    checkpoint = json.loads(marker.read_bytes())
+    assert checkpoint["inflight"] == [101, None, None]
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT count(*) FROM collection_admissions").fetchone() == (0,)
+
+    monkeypatch.setattr(transfer, "admit_collection_task", real_admit)
+    restarted = foundation.PersistentIntegerSite(isolated / "host", 512)
+    result = import_machine_return(restarted, package, source_id=source, generation_id=generation)
+    assert result.imported and result.task_bindings[0][0] == 101
+    assert not marker.exists()
+    with closing(restarted._open("tasks")) as db:
+        assert db.execute("SELECT count(*) FROM collection_admissions").fetchone() == (1,)
+        assert db.execute("SELECT state FROM tasks").fetchone() == ("COMPLETED",)
+    with closing(restarted._open("history")) as db:
+        assert db.execute("SELECT count(*) FROM collection_history_index").fetchone() == (1,)
+
+
 from test_v2_persistent_collector_lease import enrolled, quick_ping, facts_trial
 
 

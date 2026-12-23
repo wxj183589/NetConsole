@@ -1532,6 +1532,41 @@ def _hold_import_checkpoint(ledger_path: Path, ledger, manifest, package_id):
     marker.unlink()
 
 
+def _has_unconfirmed_machine_admission(site, fact, *, source_id, generation_id) -> bool:
+    """Return whether the pre-admission checkpoint already has a durable Tasks row."""
+    operation = fact["operation"]
+    if operation == "QUICK_PING":
+        # Quick Ping uses its own admission schema; without an exact admission
+        # identity it is not safe to infer that no local allocation happened.
+        return True
+    if operation == "SYSLOG":
+        scope = (operation, None, None, None, None, None, None, fact["observed_at_ns"])
+    else:
+        target = site.resolve_source_device(SourceDeviceKey(source_id, generation_id, fact["device_local_id"]))
+        if target is None:
+            raise ValueError("machine transfer checkpoint target is missing")
+        address_id = _address_id(site, target, fact["role"], fact["address"])
+        scope = (
+            operation, source_id, generation_id, target, address_id, fact["role"], fact["observed_at_ns"],
+        )
+    with closing(site._open("tasks")) as db:
+        if operation == "SYSLOG":
+            rows = db.execute(
+                "SELECT task_id FROM collection_admissions "
+                "WHERE operation=? AND source_id IS NULL AND generation_id IS NULL "
+                "AND device_id IS NULL AND address_id IS NULL AND role IS NULL AND admitted_at_ns=? LIMIT 2",
+                (scope[0], scope[7]),
+            ).fetchall()
+        else:
+            rows = db.execute(
+                "SELECT task_id FROM collection_admissions "
+                "WHERE operation=? AND source_id=? AND generation_id=? AND device_id=? "
+                "AND address_id=? AND role=? AND admitted_at_ns=? LIMIT 2",
+                scope,
+            ).fetchall()
+    return bool(rows)
+
+
 def _validate_import_bindings(site, source_id, generation_id, resources, saved):
     if type(saved) is not list or any(type(row) is not list or len(row) != 2 for row in saved):
         raise ValueError("machine transfer completed Static bindings are invalid")
@@ -2962,9 +2997,19 @@ def import_machine_return(
                                     source_id=source_id, generation_id=generation_id)
         inflight = checkpoint.record["inflight"]
         if inflight is not None:
-            if len(completed) >= len(facts) or type(inflight) is not list or len(inflight) != 3 or None in inflight:
+            if len(completed) >= len(facts) or type(inflight) is not list or len(inflight) != 3:
                 raise ValueError("machine transfer previous import is unconfirmed; unknown task admission")
             fact = facts[len(completed)]
+            if inflight[0] != fact["remote_task_id"]:
+                raise ValueError("machine transfer previous import is unconfirmed; checkpoint task differs")
+            if inflight[1] is None and inflight[2] is None:
+                if _has_unconfirmed_machine_admission(site, fact, source_id=source_id, generation_id=generation_id):
+                    raise ValueError("machine transfer previous import is unconfirmed; unknown task admission")
+                checkpoint.update(inflight=None)
+                inflight = None
+            elif None in inflight:
+                raise ValueError("machine transfer previous import is unconfirmed; unknown task admission")
+        if inflight is not None:
             try:
                 _check_completed_return(site, host, package_id, fact, raw[fact["raw_member"]], inflight,
                                         source_id=source_id, generation_id=generation_id)
