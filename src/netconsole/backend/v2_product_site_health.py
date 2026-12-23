@@ -1,5 +1,7 @@
 """Explicit stopped native site health; no mutation, collection stop or repair."""
 from contextlib import ExitStack
+from datetime import datetime,timezone
+from shutil import disk_usage
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.repositories.v2_persistent_site_health import _DOMAINS,require_quiescent_task_rows,inspect_site_database_health
 
@@ -18,4 +20,16 @@ def check_stopped_database_health(runtime, idle):
                 raise PermissionError("database identity changed")
             sizes[domain]=root.api.snapshot_length(handle,1<<50)
         require_quiescent_task_rows(site)
-        return inspect_site_database_health(site,sizes)
+        databases=inspect_site_database_health(site,sizes)
+        # Whole-volume capacity is a cheap observation of the held native
+        # DATA location, not an estimate of this site's tree. No Raw/Archive
+        # traversal, database allocation or maintenance write.
+        volume=None
+        try:
+            total,_,free=disk_usage(root.canonical_root)
+            if 0<=free<=total<=2**53-1 and total>0:
+                volume={"total_bytes":total,"free_bytes":free}
+        except OSError:
+            pass
+        return {"databases":databases,"volume":volume,
+                "checked_at":datetime.now(timezone.utc).isoformat(timespec="seconds")}
