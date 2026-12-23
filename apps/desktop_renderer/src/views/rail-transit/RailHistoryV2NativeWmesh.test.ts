@@ -262,31 +262,67 @@ it('reads ordinary enrolled WMESH histories by exact mapped address and bounded 
   const row={sequence:1,run_id:5,session_id:5,raw_stream_id:5,segment_id:1,device_id:21,address_id:23,received_ns:String(BigInt(from)+1n),
     mapping_state:'MAPPED',transport:'TCP',source_ip:'192.0.2.9',source_port:514,parse_state:'PARSED',format:'RFC3164',priority:13,message:'switch',reported_time_text:'source clock',device_time_with_offset:null,origin:'MACHINE_RETURN',
     radio_event:{family:'WMESH',event_type:'MESH_ACTIVELINK_SWITCH',state:'PARSED',peer_mac:'0200-0000-0002',previous_peer_mac:'0200-0000-0001'}}
-  api.mockImplementation(async path=>{
+  const continuations: string[] = []
+  let cancelledSignal: AbortSignal | undefined
+  let finishCancelled: (() => void) | undefined
+  api.mockImplementation(async (path, options)=>{
     if(path.startsWith('/api/v2/integer/catalog/devices?'))return {...token,items:[device],has_more:false,next_cursor:null}
     if(path.startsWith('/api/v2/integer/catalog/devices/21?'))return {...token,device,controller_id:null,addresses:{items:[address],has_more:false,next_cursor:null},ports:{items:[],has_more:false,next_cursor:null}}
     expect(path).toMatch(/^\/api\/v2\/integer\/history-index\/syslog-facts\?/)
     const q=new URL(path,'http://localhost').searchParams
     expect(q.get('device_id')).toBe('21');expect(q.get('address_id')).toBe('23');expect(q.get('limit')).toBe('32')
-    let items=q.has('after_received_ns')?[{...row,session_id:6,run_id:6,raw_stream_id:6,received_ns:String(BigInt(from)+100n)}]:
+    if(q.has('after_received_ns')){
+      continuations.push(path)
+      if(continuations.length===1)throw new Error('internal archive read detail')
+      if(continuations.length===2){
+        cancelledSignal=options?.signal ?? undefined
+        await new Promise<void>(resolve=>{ finishCancelled=resolve })
+      }
+    }
+    const items=q.has('after_received_ns')?[{...row,message:'second-page switch',session_id:6,run_id:6,raw_stream_id:6,received_ns:String(BigInt(from)+100n)}]:
       Array.from({length:32},(_,i)=>({...row,sequence:i+1,received_ns:String(BigInt(from)+BigInt(i+1)),radio_event:i===0?row.radio_event:{state:'UNSUPPORTED',family:null,event_type:null}}))
     const last=items.at(-1)!
     return {...token,model:'netconsole-v2-integer',schema_version:1,device_id:21,address_id:23,received_from_ns:from,received_before_ns:before,
       evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED',coverage:'MAPPED_COMMITTED_FACTS_ONLY',items,has_more:!q.has('after_received_ns'),
       next_cursor:q.has('after_received_ns')?null:{received_ns:last.received_ns,session_id:last.session_id,raw_stream_id:last.raw_stream_id,sequence:last.sequence}}
   })
-  const wrapper=shallowMount(GroundArchiveWmeshSwitches,{props:{nativeMode:true,nativeScope:binding,siteId:'41',mrId:'',startTime:'2026-12-22T00:00:00Z',endTime:'2026-12-22T00:01:00Z'}})
+  const wrapper=shallowMount(GroundArchiveWmeshSwitches,{
+    props:{nativeMode:true,nativeScope:binding,siteId:'41',mrId:'',startTime:'2026-12-22T00:00:00Z',endTime:'2026-12-22T00:01:00Z'},
+    global:{stubs:{ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot /></button>'}}},
+  })
   try{
     await flushPromises()
-    const vm=wrapper.vm as unknown as {nativeDevice:string;nativeAddress:string;readEnrolledEvents:(next?:boolean)=>Promise<void>}
+    const vm=wrapper.vm as unknown as {nativeDevice:string;nativeAddress:string}
     vm.nativeDevice='21';await flushPromises();vm.nativeAddress='23';await flushPromises()
     await wrapper.get('[data-testid="native-wmesh-enrolled"]').trigger('click');await flushPromises()
     expect(wrapper.findAll('details')).toHaveLength(1)
     expect(wrapper.get('details').text()).toContain('其他电脑回传')
     expect(wrapper.get('details').text()).toContain('192.0.2.9')
     expect(wrapper.text()).toContain('仅筛选本页')
-    await vm.readEnrolledEvents(true);await flushPromises()
+    const next=()=>wrapper.get('[data-testid="native-wmesh-next"]')
+    const original=wrapper.get('details').text()
+    await next().trigger('click');await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('已保留当前页，可重试')
+    expect(wrapper.text()).not.toContain('internal archive read detail')
+    expect(wrapper.get('details').text()).toBe(original)
+    expect(wrapper.text()).toContain('日志页 1')
+    expect(next().attributes('disabled')).toBeUndefined()
+
+    await next().trigger('click');await flushPromises()
+    expect(wrapper.get('details').text()).toBe(original)
+    expect(next().attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="native-wmesh-stop"]').trigger('click');await flushPromises()
+    expect(cancelledSignal?.aborted).toBe(true)
+    expect(wrapper.get('[role="alert"]').text()).toContain('当前页保持不变')
+    expect(wrapper.get('details').text()).toBe(original)
+    finishCancelled!();await flushPromises()
+    expect(wrapper.get('details').text()).toBe(original)
+
+    await next().trigger('click');await flushPromises()
+    expect(continuations).toEqual(Array(3).fill(continuations[0]))
     expect(wrapper.text()).toContain('日志页 2')
+    expect(wrapper.get('details').text()).toContain('second-page switch')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
     runtime.download.mockResolvedValueOnce({status:'saved'})
     await wrapper.get('[data-testid="native-wmesh-export-range"]').trigger('click');await flushPromises()
     expect(runtime.download).toHaveBeenCalledWith(expect.objectContaining({apiPath:'/api/v2/integer/history-index/wmesh-event-export',query:{site_id:'41',requested_launch_id:binding.launchId,device_id:'21',address_id:'23',role:'BACKUP',from_at:'2026-12-22T00:00:00.000Z',before_at:'2026-12-22T00:01:00.000Z',event_type:'MESH_ACTIVELINK_SWITCH',format:'json'}}))

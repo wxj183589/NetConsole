@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { apiRequest } from '../../api/client'
+import { t } from '../../i18n/runtime'
 import { getRuntimeConfig, getPlatformRuntimeStatus, getPlatformAdapter, downloadBackendResource } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, listIntegerCatalogDevices, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerWireId } from '../../api/v2IntegerCatalog'
@@ -172,15 +173,20 @@ async function readEnrolledEvents(next=false) {
   if(!key||!selected||loading.value||!currentBinding(key)||(next&&!after))return
   if(!next)resetNativeHistory()
   nativeHistoryRequest?.abort(); const signal=(nativeHistoryRequest=new AbortController()).signal
-  loading.value=true;nativeError.value='';copyStatus.value='';nativeRows.value=null;enrolledEventPage.value=true
+  loading.value=true;nativeError.value='';copyStatus.value='';enrolledEventPage.value=true
   try{
     const response=await getEnrolledSyslogHistory({...key,kind:'SYSLOG',deviceId:selected.deviceId,addressId:selected.addressId,
       from:new Date(selected.startTime).toISOString(),before:new Date(selected.endTime).toISOString()},{after:after ?? undefined,limit:32,signal})
     if(signal.aborted||!currentBinding(key)||nativeSelection.value!==selected)return
     nativeRows.value=filterNativeWmeshRows(selected,response.items,false)
     eventCursor.value=response.next_cursor;eventPageNumber.value=next?eventPageNumber.value+1:1
-  }catch(cause){if(!signal.aborted&&currentBinding(key))nativeError.value=cause instanceof Error?cause.message:'当前局点历史不可读。'}
-  finally{if(!signal.aborted&&currentBinding(key))loading.value=false}
+  }catch{
+    if(!signal.aborted&&currentBinding(key)&&nativeSelection.value===selected){
+      nativeError.value=next
+        ? t('ground.wmesh.next_failed', '下一批日志读取失败，已保留当前页，可重试。')
+        : t('ground.wmesh.read_failed', '当前局点历史不可读，请重试。')
+    }
+  }finally{if(nativeHistoryRequest?.signal===signal&&!signal.aborted)loading.value=false}
 }
 async function exportSelectedEvents() {
   const key=props.nativeScope, selected=nativeSelection.value
@@ -194,7 +200,11 @@ async function exportSelectedEvents() {
   }catch(cause){if(currentBinding(key)&&nativeSelection.value===selected)eventExportNotice.value=cause instanceof Error?cause.message:'事件导出未完成。'}
   finally{eventExporting.value=false}
 }
-function stopEventRead(){nativeHistoryRequest?.abort();loading.value=false;nativeError.value='已停止本页查询。'}
+function stopEventRead(){
+  nativeHistoryRequest?.abort();loading.value=false
+  nativeError.value=nativeRows.value===null?'已停止本页查询。'
+    : t('ground.wmesh.next_cancelled', '已停止读取下一批日志，当前页保持不变。')
+}
 function eventRowKey(row:NativeWmeshRow){return 'session_id' in row?`${row.session_id}:${row.raw_stream_id}:${row.sequence}`:String(row.sequence)}
 function validMrMeshHistory(page: unknown, key: NativeWmeshBinding, selection: NonNullable<typeof nativeSelection.value>, imported = false): V2CollectionHistoryItem[] {
   if (!page || typeof page !== 'object') throw new Error('MR Mesh-Link History 响应无效。')
@@ -402,9 +412,9 @@ async function readSwitches() {
       <p v-if="nativeError" role="alert">{{ nativeError }}</p>
       <p v-if="nativeScope && nativeSelection">完整范围导出只包含当前选定设备及管理地址已提交的匹配事件，并保留本机/回传来源与原始报文；需停止采集。单次最多扫描4096条日志、文件32 MiB；超限不保存部分结果。</p>
       <p v-if="eventExportNotice" role="status">{{eventExportNotice}}</p>
-      <el-button v-if="loading && enrolledEventPage" @click="stopEventRead">停止事件查询</el-button>
+      <el-button v-if="loading && enrolledEventPage" data-testid="native-wmesh-stop" @click="stopEventRead">停止事件查询</el-button>
       <div v-if="enrolledEventPage && nativeRows" role="status">当前已核证日志页 {{eventPageNumber}}；事件类型、MAC、关键字仅筛选本页，不代表全部时间区间。
-        <el-button :disabled="loading || !eventCursor" @click="readEnrolledEvents(true)">下一批已提交日志</el-button>
+        <el-button data-testid="native-wmesh-next" :disabled="loading || !eventCursor" @click="readEnrolledEvents(true)">下一批已提交日志</el-button>
       </div>
       <template v-if="nativeRows && nativeSelection">
         <el-button v-if="nativeRows.length" data-testid="native-wmesh-copy" :disabled="loading" @click="copyNativeEvidence()">复制当前 {{ nativeRows.length }} 条记录（CSV）</el-button>
