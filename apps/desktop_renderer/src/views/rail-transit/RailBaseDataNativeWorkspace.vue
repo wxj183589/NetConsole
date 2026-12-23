@@ -3,6 +3,8 @@ import { ref,shallowRef,onMounted,onBeforeUnmount,computed } from 'vue'
 import { getRuntimeConfig,onPlatformRuntimeStatusChanged,downloadBackendResource } from '../../platform/runtime'
 import { getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
 import { getRailBaseData,addRailVehicle,editRailVehicle,type RailBaseData } from '../../api/v2RailBaseData'
+import { renameIntegerCatalogOrganization,retireUnusedIntegerCatalogOrganization } from '../../api/v2OrganizationInventory'
+import { registerRailSegment } from '../../api/v2RailPlacement'
 import type { RailPlacementScope } from '../../api/v2RailPlacement'
 import { identity } from '../devices/deviceInventoryIdentity'
 import { useConfirm } from '../../components/feedback/useConfirm'
@@ -12,10 +14,13 @@ const {confirm}=useConfirm()
 const scope=shallowRef<RailPlacementScope>(),data=shallowRef<RailBaseData>()
 const error=ref(''),notice=ref(''),busy=ref(false),editable=ref(false),editAllowed=ref(false),fleetCode=ref(''),home=ref('')
 const editing=shallowRef<RailBaseData['vehicles'][number]>()
+const editingOrg=shallowRef<RailBaseData['stations'][number]|RailBaseData['homes'][number]>()
+const organizationName=ref(''),segmentFrom=ref(''),segmentTo=ref(''),segmentDirection=ref('UP')
+const organizationDialogOpen=computed({get:()=>Boolean(editingOrg.value),set:(open:boolean)=>{if(!open){editingOrg.value=undefined;organizationName.value=''}}})
 const exportBusy=ref(false);const exportStatus=ref('')
 let request:AbortController|undefined
 let unsubscribe:(()=>void)|undefined
-function clear(){request?.abort();scope.value=undefined;data.value=undefined;editable.value=false;editAllowed.value=false;editing.value=undefined;busy.value=false;notice.value='';exportStatus.value='';exportBusy.value=false;fleetCode.value='';home.value=''}
+function clear(){request?.abort();scope.value=undefined;data.value=undefined;editable.value=false;editAllowed.value=false;editing.value=undefined;editingOrg.value=undefined;busy.value=false;notice.value='';exportStatus.value='';exportBusy.value=false;fleetCode.value='';home.value='';organizationName.value='';segmentFrom.value='';segmentTo.value=''}
 function matches(s:RailPlacementScope){const r=getRuntimeConfig().integerPersistentReadOnly;return r?.siteId===s.siteId&&r.launchId===s.launchId}
 function verify(s:RailPlacementScope,d:RailBaseData){
   if(identity(d.site_id)!==s.siteId||d.launch_id!==s.launchId||![d.stations,d.segments,d.homes,d.vehicles].every(Array.isArray))throw Error('基础资料范围未核实')
@@ -41,13 +46,37 @@ const homeOptions=computed(()=>{
   return rows.map(r=>({row:r,valid:counts.get(r.name)===1}))
 })
 const vehicleColumns:NcTableColumn<RailBaseData['vehicles'][number]>[]=[{key:'fleet_code',label:'列车/车辆编号',valueType:'text'},{key:'home_name',label:'所属车辆段/停车场',valueType:'text',displayValue:r=>r.home_name??'未确认'},{key:'actions',label:'操作',valueType:'actions'}]
-const stationColumns:NcTableColumn<RailBaseData['stations'][number]>[]=[{key:'name',label:'已登记车站',valueType:'text'}]
+const stationColumns:NcTableColumn<RailBaseData['stations'][number]>[]=[{key:'name',label:'已登记车站',valueType:'text'},{key:'actions',label:'操作',valueType:'actions'}]
+const homeColumns:NcTableColumn<RailBaseData['homes'][number]>[]=[{key:'name',label:'名称',valueType:'text'},{key:'kind',label:'类型',valueType:'text'},{key:'actions',label:'操作',valueType:'actions'}]
 const segmentColumns:NcTableColumn<RailBaseData['segments'][number]>[]=[{key:'from_station',label:'起点站',valueType:'text'},{key:'to_station',label:'终点站',valueType:'text'},{key:'direction',label:'登记方向',valueType:'text'}]
 function beginEdit(row:RailBaseData['vehicles'][number]){
   if(!editAllowed.value||busy.value||!scope.value||!matches(scope.value))return
   editing.value={...row};fleetCode.value=row.fleet_code;home.value=identity(row.home_org_id)||'__unknown__';notice.value='';error.value=''
 }
 function cancelEdit(){editing.value=undefined;fleetCode.value='';home.value=''}
+function beginOrganizationEdit(row:RailBaseData['stations'][number]|RailBaseData['homes'][number]){if(!editable.value||busy.value)return;editingOrg.value=row;organizationName.value=row.name}
+async function saveOrganization(){
+  const current=scope.value,row=editingOrg.value,name=organizationName.value.trim()
+  if(!current||!matches(current)||!editable.value||busy.value||!row||!name||name===row.name)return
+  if(!await confirm({type:'WARNING',title:'修改基础组织名称',message:`按整数身份修改「${row.name}」为「${name}」，保留既有关联。`,confirmText:'确认修改'}))return
+  if(scope.value!==current||!matches(current)||editingOrg.value!==row)return
+  busy.value=true;error.value='';notice.value=''
+  try{await renameIntegerCatalogOrganization(current.siteId,identity(row.org_id),{name,expected_name:row.name,expected_kind:'kind' in row?row.kind:'station',expected_parent_id:'parent_org_id' in row?row.parent_org_id:null});if(scope.value!==current||!matches(current))return;const refreshed=await getRailBaseData(current);if(scope.value!==current||!matches(current))return;data.value=refreshed;editingOrg.value=undefined;organizationName.value='';notice.value='基础组织已修改并重新读取'}catch(cause){if(scope.value===current)error.value=String(cause)}finally{if(scope.value===current)busy.value=false}
+}
+async function retireOrganization(row:RailBaseData['stations'][number]|RailBaseData['homes'][number]){
+  const current=scope.value
+  if(!current||!matches(current)||!editable.value||busy.value)return
+  if(!await confirm({type:'WARNING',title:'安全退役基础组织',message:`仅在「${row.name}」无活动引用且站点没有采集证据时允许退役；线路/车辆/区间或设备引用会阻止退役。`,confirmText:'确认退役'}))return
+  if(scope.value!==current||!matches(current))return
+  busy.value=true;error.value='';notice.value=''
+  try{await retireUnusedIntegerCatalogOrganization(current.siteId,identity(row.org_id),{expected_name:row.name,expected_kind:'kind' in row?row.kind:'station',expected_parent_id:'parent_org_id' in row?row.parent_org_id:null});if(scope.value!==current||!matches(current))return;data.value=await getRailBaseData(current);notice.value='基础组织已安全退役并重新读取'}catch(cause){if(scope.value===current)error.value=String(cause)}finally{if(scope.value===current)busy.value=false}
+}
+async function addSegment(){
+ const current=scope.value,from=segmentFrom.value,to=segmentTo.value,direction=segmentDirection.value
+ if(!current||!matches(current)||!editable.value||busy.value||!from||!to||from===to)return
+ busy.value=true;error.value='';notice.value=''
+ try{const value=await registerRailSegment({siteId:current.siteId,launchId:current.launchId},from,to,direction);if(scope.value!==current||!matches(current))return;data.value=await getRailBaseData(current);segmentFrom.value='';segmentTo.value='';notice.value=`区间 ${identity(value.segment.segment_id)} 已登记并重新读取`}catch(cause){if(scope.value===current)error.value=String(cause)}finally{if(scope.value===current)busy.value=false}
+}
 async function add(){
   const s=scope.value,code=fleetCode.value.trim()
   const prior=editing.value
@@ -100,12 +129,15 @@ onBeforeUnmount(()=>{unsubscribe?.();clear()})
             <label>归属 <el-select v-model="home" data-testid="vehicle-home" :disabled="busy" placeholder="请选择"><el-option label="未确认" value="__unknown__"/><el-option v-for="o in homeOptions" :key="identity(o.row.org_id)" :label="o.row.name" :disabled="!o.valid" :value="identity(o.row.org_id)"/></el-select></label>
             <el-button data-testid="vehicle-register" :disabled="busy||!fleetCode.trim()||!home" type="primary" @click="add">{{editing?'保存修改':'登记车辆'}}</el-button><el-button v-if="editing" :disabled="busy" @click="cancelEdit">取消</el-button>
           </div>
+          <NcDataTable table-id="rail-base-native-homes" route-key="/rail-transit/base-data" :data="data.homes" :columns="homeColumns"><template #cell-actions="{row}"><el-button v-if="editable" link @click="beginOrganizationEdit(row)">修改名称</el-button><el-button v-if="editable" link type="danger" @click="retireOrganization(row)">安全退役</el-button></template></NcDataTable>
           <NcDataTable table-id="rail-base-native-vehicles" route-key="/rail-transit/base-data" :data="data.vehicles" :columns="vehicleColumns"><template #cell-actions="{row}"><el-button v-if="editAllowed" :disabled="busy" @click="beginEdit(row)">编辑</el-button></template></NcDataTable>
         </el-tab-pane>
         <el-tab-pane label="车站及区间">
           <el-button :disabled="busy||exportBusy||!data.stations.length" data-testid="rail-export-stations" @click="exportCategory('stations')">导出已登记车站</el-button><el-button :disabled="busy||exportBusy||!data.segments.length" data-testid="rail-export-segments" @click="exportCategory('segments')">导出方向区间</el-button>
           <p>只显示已登记真实站点及方向区间，列表顺序不表示线路站序；未确认里程/站序不推算。</p>
-          <NcDataTable table-id="rail-base-native-stations" route-key="/rail-transit/base-data" :data="data.stations" :columns="stationColumns"/>
+          <div v-if="editable" class="vehicle-editor"><el-input v-model="segmentFrom" placeholder="起点站整数 ID"/><el-input v-model="segmentTo" placeholder="终点站整数 ID"/><el-select v-model="segmentDirection"><el-option label="上行" value="UP"/><el-option label="下行" value="DOWN"/></el-select><el-button type="primary" :disabled="busy||!segmentFrom||!segmentTo||segmentFrom===segmentTo" @click="addSegment">登记区间</el-button></div>
+          <el-dialog v-model="organizationDialogOpen" title="修改基础组织名称" width="min(420px, 92vw)"><el-input v-model="organizationName" maxlength="120"/><template #footer><el-button :disabled="busy" @click="editingOrg=undefined">取消</el-button><el-button type="primary" :disabled="busy||!organizationName.trim()" @click="saveOrganization">保存名称</el-button></template></el-dialog>
+          <NcDataTable table-id="rail-base-native-stations" route-key="/rail-transit/base-data" :data="data.stations" :columns="stationColumns"><template #cell-actions="{row}"><el-button v-if="editable" link @click="beginOrganizationEdit(row)">修改名称</el-button><el-button v-if="editable" link type="danger" @click="retireOrganization(row)">安全退役</el-button></template></NcDataTable>
           <NcDataTable table-id="rail-base-native-segments" route-key="/rail-transit/base-data" :data="data.segments" :columns="segmentColumns"/>
           <RouterLink :to="{name:'rail-transit-ap-design'}">维护方向区间与AP工程关联</RouterLink>
         </el-tab-pane>
