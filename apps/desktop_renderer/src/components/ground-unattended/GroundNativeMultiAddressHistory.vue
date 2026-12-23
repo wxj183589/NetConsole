@@ -118,7 +118,7 @@ function compare(a:Row,b:Row){
   for(let i=0;i<x.length;i++){if(x[i]!==y[i])return x[i]!<y[i]!?-1:1}
   return 0
 }
-async function read():Promise<boolean>{
+async function read(resumePlayback=false):Promise<boolean>{
   if(loading.value||!more.value||!lanes.length||lanes.length>56 || targetCount.value>16 || lanes.filter(l=>l.target.kind==='MR_MESH_LINK'||l.target.kind==='AC_MESH_LINK').length>8)return false
   const pending=controller=new AbortController()
   // Clone only one bounded page per lane; failures/cancellation preserve the previous committed view and cursor.
@@ -165,6 +165,7 @@ async function read():Promise<boolean>{
     if(controller!==pending||pending.signal.aborted)return false
     lanes=draft;focused.value=null;rows.value=nextRows;page.value+=1;more.value=draft.some(lane=>lane.buffer.length||!lane.exhausted)
     emit('clearDetail');if(chartEnabled.value)void loadChart()
+    if(resumePlayback&&controller===pending&&!pending.signal.aborted&&!chartFailed.value)startPlayback()
     return true
   }catch{
     if(controller===pending&&!pending.signal.aborted){
@@ -175,8 +176,8 @@ async function read():Promise<boolean>{
   }
   finally{if(controller===pending){loading.value=false;controller=undefined;lastTick=performance.now()}}
 }
-function restart(){
-  if(Number.isFinite(viewStart.value)&&viewEnd.value>viewStart.value){reset(viewStart.value);void read()}
+function restart(resumePlayback=false){
+  if(Number.isFinite(viewStart.value)&&viewEnd.value>viewStart.value){reset(viewStart.value);void read(resumePlayback)}
 }
 function resetFull(){
   viewport.value=null
@@ -215,11 +216,14 @@ function tick(){
   playhead.value=proposed
   if(proposed>=viewEnd.value)pause()
 }
+function startPlayback(){
+  lastTick=performance.now();playing.value=true;timer=setInterval(tick,100)
+}
 function toggleReplay(){
   if(playing.value){pause();return}
   if(loading.value||failed.value||cancelled.value||playhead.value===null||!page.value||chartEnabled.value&&(chartLoading.value||chartFailed.value||chartCancelled.value))return
-  if(playhead.value>=viewEnd.value){restart();return}
-  lastTick=performance.now();playing.value=true;timer=setInterval(tick,100)
+  if(playhead.value>=viewEnd.value){restart(true);return}
+  startPlayback()
 }
 function updateSpeed(value:0.5|1|2|5){if([0.5,1,2,5].includes(value)){lastTick=performance.now();speed.value=value}}
 async function manualNext(){
