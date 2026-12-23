@@ -387,3 +387,69 @@ def test_live_ac_current_requires_exact_idle_owner_and_pins_current_source_gener
     install_persistent_fit_ap_resources_route(no_owner, static_only, launch)
     with TestClient(no_owner) as client:
         assert client.get(uri, params=params, headers=headers).status_code == 503
+
+def test_ac_resource_wrong_private_dispatch_never_consumes_credential_admits_or_calls_host(enrolled_fit_ap, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_product_ac_resources_approval as owner_module
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_ac_resources import install_persistent_ac_resource_route
+    from netconsole.backend.v2_product_fit_ap_credentials import PendingAcResourceCredential
+
+    site, approval, *_ = enrolled_fit_ap
+    ac_id = approval.request.ac_id
+    address = site.register_management_address(ac_id, "PRIMARY", "192.0.2.13")
+    request = capture.IntegerAcResourceCapture(
+        site.site_id, approval.request.target.source_id, approval.request.target.generation_id,
+        ac_id, address, "PRIMARY", "192.0.2.13",
+    )
+    slot = ApprovedAcResourceSlot(approval.reservation, request, 12, "1"*32, "2"*32, "3"*32, "4"*32, "5"*32)
+    launch, token, dispatch = "a"*32, "b"*32, "c"*32
+    grant = SimpleNamespace(slot=slot, launch=launch, location=SimpleNamespace(directory=site.directory))
+    calls = []
+
+    @contextmanager
+    def hold(*args):
+        calls.append("grant")
+        yield grant
+
+    @contextmanager
+    def profile(*_args):
+        calls.append("profile")
+        # The right dispatch reaches independent approval; the test deliberately
+        # stops before any real profile access, native admission or command.
+        raise PermissionError("synthetic protected-profile boundary")
+        yield
+
+    monkeypatch.setattr(owner_module, "_hold_native_grant", hold)
+    monkeypatch.setattr(owner_module, "_protected_profile", profile)
+    monkeypatch.setattr(owner_module, "_reserve_persistent_v2_collector", lambda *_a, **_k: pytest.fail("must not reserve in this test"))
+    monkeypatch.setattr(owner_module, "open_native_ac_resource_ssh_session", lambda *_a, **_k: pytest.fail("must not open a Host command session"))
+    pending = PendingAcResourceCredential(launch, slot)
+    pending.supply(pending.scope, 22, "synthetic-user", "synthetic-password", dispatch)
+    owner = owner_module.ProductAcResourceOwner(
+        None, None, launch, credential_provider=pending, budget=ResourceBudget(),
+        sample=lambda: ResourceSample(ResourceBudget().disk_soft_bytes + 1),
+    )
+    live = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=token)
+    install_persistent_ac_resource_route(app, live, launch, owner=owner)
+    params = {"site_id": str(site.site_id), "requested_launch_id": launch,
+              "ac_id": str(ac_id), "address_id": str(address)}
+    headers = {DESKTOP_SESSION_HEADER: token}
+    uri = "/api/v2/integer/catalog/ac-fit-ap-resources/collect"
+    before = {path.name: path.read_bytes() for path in site.directory.glob("*.sqlite3")}
+    with TestClient(app) as client:
+        for wrong in (None, "d"*32, "x", ""):
+            request_headers = headers if wrong is None else headers | {"x-netconsole-ac-resource-request": wrong}
+            response = client.post(uri, params=params, headers=request_headers)
+            assert response.status_code == 403
+            assert calls == ["grant"]  # constructor only
+            assert pending.ready and pending.authorized(dispatch)
+            assert owner.last_task_id is None and owner._used is False
+        response = client.post(uri, params=params, headers=headers | {"x-netconsole-ac-resource-request": dispatch})
+        assert response.status_code == 403  # synthetic protected-profile failure, not dispatch rejection
+        assert calls == ["grant", "grant", "profile"]
+        assert pending.ready and owner.last_task_id is None
+    assert before == {path.name: path.read_bytes() for path in site.directory.glob("*.sqlite3")}

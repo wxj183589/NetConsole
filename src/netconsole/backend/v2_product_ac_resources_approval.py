@@ -197,12 +197,14 @@ class ProductAcResourceOwner:
                 raise ValueError("AC resource consumption proof unconfirmed")
 
     def run(self, *, dispatch_id: str | None = None) -> dict:
-        del dispatch_id
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("AC resource owner already running")
         try:
-            if self._used or self._stop.is_set():
-                raise PermissionError("AC resource owner already used or stopping")
+            if self._used or self._stop.is_set() or (
+                type(self._credential_provider) is PendingAcResourceCredential
+                and not self._credential_provider.authorized(dispatch_id)
+            ):
+                raise PermissionError("AC resource owner already used, stopping, or dispatch unavailable")
             with (
                 _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant,
                 _protected_profile(self._grant.location.directory) as evidence,
