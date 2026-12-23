@@ -19,6 +19,7 @@ export interface DesktopRuntimeConfig {
   readonly v2ConfigBatch?: true
   readonly v2OpticalBatch?: true
   readonly v2AcResourceBatch?: true
+  readonly v2SwitchBatch?: true
   readonly v2RuntimeCollectionOperations?: readonly V2NativeCollectionOperation[]
   readonly v2RuntimeTerminal?: true
   apiBaseUrl: string
@@ -50,6 +51,25 @@ export interface V2NativeCollectionRequest {
 
 export interface V2NativeCollectionResult {
   readonly status: 'observed' | 'raw_only' | 'failed' | 'unconfirmed'
+}
+
+export type V2SwitchBatchOperation = 'switch-lldp' | 'switch-port-inventory'
+export interface V2SwitchBatchTarget {
+  readonly device_id: string
+  readonly address_id: string
+  readonly role: 'PRIMARY' | 'BACKUP'
+  readonly address: string
+}
+export interface V2SwitchBatchRequest {
+  readonly operation: V2SwitchBatchOperation
+  readonly targets: readonly V2SwitchBatchTarget[]
+}
+export interface V2SwitchBatchItemResult extends V2SwitchBatchTarget {
+  readonly status: V2NativeCollectionResult['status']
+}
+export type V2SwitchBatchResult = {
+  readonly status: 'completed' | 'partial' | 'failed' | 'unconfirmed'
+  readonly items: readonly V2SwitchBatchItemResult[]
 }
 
 export interface V2NativeTerminalRequest {
@@ -537,6 +557,7 @@ export interface NetConsoleDesktopBridge {
   startV2ConfigBatch?(targets: readonly V2ConfigBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2OpticalBatch?(targets: readonly V2OpticalBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2AcResourceBatch?(targets: readonly V2AcResourceBatchTarget[]): Promise<V2OpticalBatchResult>
+  startV2SwitchBatch?(request: V2SwitchBatchRequest): Promise<V2SwitchBatchResult>
   recoverV2NativeCollection?(request: V2NativeCollectionRequest): Promise<{status:"drained"|"unconfirmed"}>
   configureV2Ssh?(request: {deviceId:string,addressId:string}): Promise<{status:'accepted' | 'cancelled' | 'failed' | 'unconfirmed'}>
   requestV2NativeTerminal?(request: V2NativeTerminalRequest): Promise<V2NativeTerminalResult>

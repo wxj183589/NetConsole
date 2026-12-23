@@ -13,6 +13,7 @@ import V2IntegerSyslogView from './V2IntegerSyslogView.vue'
 import V2QuickPingHistorySummary from './V2QuickPingHistorySummary.vue'
 import { validateQuickPingHistoryFacts } from './v2QuickPingHistoryChart'
 import V2SwitchLldpPanel from './V2SwitchLldpPanel.vue'
+import V2SwitchBatchPanel from './V2SwitchBatchPanel.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
 import type { IntegerSyslogHistoryScope } from '../../api/v2IntegerSyslog'
@@ -808,6 +809,7 @@ onBeforeUnmount(() => {
       <span v-if="activeSearch">当前查询：{{ activeSearch.value }}</span>
       <span v-if="searchError" role="alert">{{ searchError }}</span>
     </form>
+    <V2SwitchBatchPanel v-if="productSurface" :site-id="expectedSiteId" :launch-id="expectedLaunchId" :rows="rows" />
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
     <div v-else v-loading="loading && loaded" class="table-host">
       <el-skeleton v-if="loading && !loaded" :rows="6" animated />

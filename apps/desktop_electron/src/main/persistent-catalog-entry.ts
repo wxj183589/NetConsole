@@ -9,6 +9,9 @@ import {
   type V2AcResourceBatchTarget,
   type V2ConfigBatchTarget,
   type V2OpticalBatchResult,
+  type V2SwitchBatchRequest,
+  type V2SwitchBatchResult,
+  type V2SwitchBatchTarget,
   type WorkspaceWindowSnapshot,
 } from '../shared/bridge'
 import { validateClipboardText, validateRendererReadyReport, validateWorkspaceWindowSnapshot } from '../shared/validation'
@@ -45,6 +48,7 @@ const nativeCollectionChannel = 'netconsole:v2-catalog:native-collection'
 const configBatchChannel = 'netconsole:v2-catalog:config-batch'
 const opticalBatchChannel = 'netconsole:v2-catalog:optical-batch'
 const acResourceBatchChannel = 'netconsole:v2-catalog:ac-resource-batch'
+const switchBatchChannel = 'netconsole:v2-catalog:switch-batch'
 const recoverNativeCollectionChannel = 'netconsole:v2-catalog:recover-collection'
 const localSshChannel = 'netconsole:v2-catalog:configure-ssh'
 const nativeTerminalChannel = 'netconsole:v2-catalog:native-terminal'
@@ -866,6 +870,8 @@ async function presentPersistentCatalog(
         ...(owned.startConfigBatch ? { v2ConfigBatch: true as const } : {}),
         ...(owned.startOpticalBatch ? { v2OpticalBatch: true as const } : {}),
         ...(owned.startAcResourceBatch ? { v2AcResourceBatch: true as const } : {}),
+        ...(owned.runtimeCollectionOperations?.includes('switch-lldp') && owned.runtimeCollectionOperations.includes('switch-port-inventory')
+          ? { v2SwitchBatch: true as const } : {}),
         ...(owned.runtimeCollectionOperations?.length ? { v2RuntimeCollectionOperations: owned.runtimeCollectionOperations } : {}),
         ...(owned.runtimeTerminalEnabled ? { v2RuntimeTerminal: true } : {}),
         v2NativeCollectionScopes: [
@@ -980,6 +986,19 @@ async function presentPersistentCatalog(
       return { status: credentialResult === 'unconfirmed' ? 'unconfirmed' : 'failed' }
     }
     return { status: await collector.collect() }
+  }
+  const runOrdinaryNativeCollection = async (request: ProductNativeCollectionRequest): Promise<V2NativeCollectionResult> => {
+    const admission = nativeCollectionScope.reserve(request.deviceId, { operation: request.operation, addressId: request.addressId })
+    let status: V2NativeCollectionResult['status'] = 'unconfirmed'
+    const pending = requestNativeCollection(request, recover => admission.captureStarted(recover))
+    admission.attach(pending)
+    try {
+      const result = await pending
+      status = result.status
+      return result
+    } finally {
+      admission.finish(status)
+    }
   }
   async function monitorOpticalBatchFence(batchId:string) {
     // A private accepted group outlives its start IPC. Keep file/copy/site
@@ -1142,6 +1161,68 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
         void monitorConfigBatchFence(result.batchId)
       } else if (result==='unconfirmed') configBatchFenced=true
       return typeof result === 'string' ? {status:result} : result
+    })()
+    fileActionPending = pending
+    try { return await pending }
+    finally { if (fileActionPending === pending) fileActionPending = undefined }
+  })
+  ipcMain.handle(switchBatchChannel, async (event, value: unknown): Promise<V2SwitchBatchResult> => {
+    requireShell(event)
+    if (surface !== 'product' || owned.copyReadonly || fileActionPending || !value || typeof value !== 'object') {
+      return { status: 'failed', items: [] }
+    }
+    const request = value as Record<string, unknown>
+    if (Object.keys(request).sort().join(',') !== 'operation,targets'
+      || (request.operation !== 'switch-lldp' && request.operation !== 'switch-port-inventory')
+      || !owned.runtimeCollectionOperations?.includes(request.operation)
+      || !Array.isArray(request.targets) || request.targets.length < 1 || request.targets.length > 64) {
+      return { status: 'failed', items: [] }
+    }
+    const validId = (id: unknown): id is string => typeof id === 'string'
+      && /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
+    const targets: V2SwitchBatchTarget[] = []
+    const devices = new Set<string>()
+    for (const candidate of request.targets) {
+      if (!candidate || typeof candidate !== 'object'
+        || Object.keys(candidate).sort().join(',') !== 'address,address_id,device_id,role'
+        || !validId(candidate.device_id) || !validId(candidate.address_id)
+        || devices.has(candidate.device_id) || !['PRIMARY', 'BACKUP'].includes(candidate.role as string)
+        || typeof candidate.address !== 'string' || candidate.address.length > 45
+        || !/^[0-9a-fA-F:.]+$/.test(candidate.address)) {
+        return { status: 'failed', items: [] }
+      }
+      devices.add(candidate.device_id as string)
+      targets.push({
+        device_id: candidate.device_id as string,
+        address_id: candidate.address_id as string,
+        role: candidate.role as V2SwitchBatchTarget['role'],
+        address: candidate.address as string,
+      })
+    }
+    const operation = request.operation as V2SwitchBatchRequest['operation']
+    const pending = (async (): Promise<V2SwitchBatchResult> => {
+      const choice = await dialog.showMessageBox(window, {
+        type: 'question', title: operation === 'switch-lldp' ? '交换机 LLDP 批量采集' : '交换机端口批量采集',
+        message: `当前局点已选 ${targets.length} 台交换机`,
+        detail: `Renderer 将一次提交这些目标；每个目标仍由现有正式 owner、Scheduler、Raw/Facts/Tasks/History 链路负责。
+仅使用各地址已保存的本机加密 SSH 凭据，不自动替换主备地址。
+${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PRIMARY' ? '主用' : '备用'}`).join('\n')}${targets.length > 20 ? `\n另有 ${targets.length - 20} 台交换机。` : ''}`,
+        buttons: ['使用所选地址并采集', '取消'], defaultId: 1, cancelId: 1,
+      })
+      if (!isCurrent() || choice.response !== 0) return { status: 'failed', items: [] }
+      const items: V2SwitchBatchResult['items'][number][] = []
+      for (const target of targets) {
+        const result = await runOrdinaryNativeCollection({
+          operation, deviceId: target.device_id, addressId: target.address_id,
+        })
+        items.push({ ...target, status: result.status })
+        if (result.status === 'unconfirmed') return { status: 'unconfirmed', items }
+        if (result.status === 'failed') break
+      }
+      if (items.length === targets.length && items.every(item => item.status === 'observed' || item.status === 'raw_only')) {
+        return { status: 'completed', items }
+      }
+      return { status: items.some(item => item.status === 'observed' || item.status === 'raw_only') ? 'partial' : 'failed', items }
     })()
     fileActionPending = pending
     try { return await pending }
@@ -1363,6 +1444,7 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
     ipcMain.removeHandler(channel)
     ipcMain.removeHandler(nativeCollectionChannel)
     ipcMain.removeHandler(opticalBatchChannel)
+    ipcMain.removeHandler(switchBatchChannel)
     ipcMain.removeHandler(configBatchChannel)
     ipcMain.removeHandler(recoverNativeCollectionChannel)
     ipcMain.removeHandler(localSshChannel)
