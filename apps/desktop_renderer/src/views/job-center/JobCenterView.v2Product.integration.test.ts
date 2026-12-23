@@ -276,7 +276,7 @@ describe('JobCenterView V2 product integration', () => {
   it('reads persisted history independently, filters and advances empty pages without stop authority', async () => {
     const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
     await flushPromises()
-    const page={site_id:scope.siteId,launch_id:scope.launchId,items:[],next_cursor:30}
+    const page={site_id:scope.siteId,launch_id:scope.launchId,items:[],next_cursor:30,unknown_time_count:0}
     mocks.apiRequest.mockResolvedValueOnce(page).mockResolvedValueOnce({...page,next_cursor:null,items:[{
       session_id:29,task_id:28,operation:'QUICK_PING',state:'COMPLETED',device_id:11,address_id:22,role:'BACKUP',
       device_name:'测试设备',current_address:'127.0.0.1',admitted_at_ns:null,completed_at_ns:null,outcome:null,fact_count:3,
@@ -303,6 +303,37 @@ describe('JobCenterView V2 product integration', () => {
     expect(history.text()).not.toContain('Facts 0')
     expect(history.text()).not.toContain('停止此任务')
     expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('accepts local calendar time with explicit task/probe semantics and preserves unknown counts', async () => {
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    const history=wrapper.get('[data-testid="v2-task-history"]')
+    await history.get('[data-testid="v2-task-history-time-kind"]').setValue('QUICK_PING_PROBE')
+    await history.get('[data-testid="v2-task-history-query"]').trigger('click')
+    await flushPromises()
+    expect(mocks.apiRequest).not.toHaveBeenCalled()
+    const from='2026-12-21T08:00',before='2026-12-21T09:00'
+    await history.get('[data-testid="v2-task-history-from"]').setValue(from)
+    await history.get('[data-testid="v2-task-history-before"]').setValue(before)
+    const empty={site_id:scope.siteId,launch_id:scope.launchId,items:[],next_cursor:30,unknown_time_count:2}
+    mocks.apiRequest.mockResolvedValueOnce(empty).mockResolvedValueOnce({...empty,next_cursor:null})
+    await history.get('[data-testid="v2-task-history-query"]').trigger('click')
+    await flushPromises()
+    const sent=new URL(mocks.apiRequest.mock.calls[0][0],'http://localhost').searchParams
+    expect(sent.get('time_kind')).toBe('QUICK_PING_PROBE')
+    expect(sent.get('from_at')).toBe(new Date(from).toISOString())
+    expect(sent.get('before_at')).toBe(new Date(before).toISOString())
+    expect(history.get('[data-testid="v2-task-history-unknown-time"]').text()).toContain('2 条记录')
+    await history.get('[data-testid="v2-task-history-next"]').trigger('click')
+    await flushPromises()
+    const next=new URL(mocks.apiRequest.mock.calls[1][0],'http://localhost').searchParams
+    expect(next.get('time_kind')).toBe('QUICK_PING_PROBE')
+    expect(next.get('from_at')).toBe(sent.get('from_at'))
+    expect(next.get('before_session_id')).toBe('30')
+    await history.get('[data-testid="v2-task-history-time-kind"]').setValue('ADMITTED')
+    expect(history.find('[data-testid="v2-task-history-unknown-time"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

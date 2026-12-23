@@ -1,12 +1,16 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onDeactivated, ref } from 'vue'
 import { apiErrorDetail } from '../../api/client'
-import { readPersistedTaskHistory, taskHistoryOperations, taskHistoryStates, type PersistedTaskRow } from '../../api/v2PersistentTaskHistory'
+import { readPersistedTaskHistory, taskHistoryOperations, taskHistoryStates, taskHistoryTimeKinds, type TaskHistoryTimeKind, type PersistedTaskRow } from '../../api/v2PersistentTaskHistory'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 
 const props = defineProps<{siteId: string; launchId: string}>()
 const operation = ref<keyof typeof taskHistoryOperations | ''>('')
 const state = ref<keyof typeof taskHistoryStates | ''>('')
+const timeKind = ref<TaskHistoryTimeKind | ''>('')
+const fromLocal = ref('')
+const beforeLocal = ref('')
+const unknownTimeCount = ref(0)
 const rows = ref<PersistedTaskRow[]>([])
 const next = ref<IntegerWireId | null>(null)
 const cursors = ref<(IntegerWireId | null)[]>([null])
@@ -18,7 +22,16 @@ function reset() {
   active?.abort()
   active = undefined
   rows.value = []; next.value = null; cursors.value = [null]
-  loading.value = false; loaded.value = false; error.value = ''
+  loading.value = false; loaded.value = false; error.value = ''; unknownTimeCount.value = 0
+}
+function selectedTime() {
+  if (!timeKind.value) return undefined
+  // A local calendar entry is explicitly interpreted using the workstation's
+  // local zone. Send an absolute UTC time, never an unqualified date string.
+  const from=new Date(fromLocal.value),before=new Date(beforeLocal.value)
+  if (!Number.isFinite(from.getTime()) || !Number.isFinite(before.getTime()) || from>=before)
+    throw Error('请选择有效的开始和结束时间，结束必须晚于开始。')
+  return {kind:timeKind.value,from:from.toISOString(),before:before.toISOString()}
 }
 async function query(cursor:IntegerWireId | null, direction:'first'|'next'|'previous') {
   active?.abort()
@@ -27,10 +40,11 @@ async function query(cursor:IntegerWireId | null, direction:'first'|'next'|'prev
   loading.value = true
   error.value = ''
   try {
-    const page = await readPersistedTaskHistory(props,{operation:operation.value,state:state.value,cursor,signal:controller.signal})
+    const page = await readPersistedTaskHistory(props,{operation:operation.value,state:state.value,cursor,signal:controller.signal,time:selectedTime()})
     if (active !== controller) return
     rows.value = page.items
     next.value = page.next_cursor
+    unknownTimeCount.value = page.unknown_time_count
     loaded.value = true
     if (direction === 'first') cursors.value = [null]
     else if (direction === 'next') cursors.value.push(cursor)
@@ -38,7 +52,8 @@ async function query(cursor:IntegerWireId | null, direction:'first'|'next'|'prev
   } catch (cause) {
     if (active === controller && !controller.signal.aborted) {
       rows.value = []; next.value = null; loaded.value = false
-      error.value = apiErrorDetail(cause).message || '历史任务读取失败，请重新查询。'
+      unknownTimeCount.value = 0
+      error.value = apiErrorDetail(cause).message || (cause instanceof Error ? cause.message : '历史任务读取失败，请重新查询。')
     }
   } finally {
     if (active === controller) loading.value = false
@@ -65,10 +80,19 @@ onDeactivated(reset)
       <label>持久状态 <select v-model="state" :disabled="loading" @change="reset">
         <option value="">全部</option><option v-for="(label,key) in taskHistoryStates" :key="key" :value="key">{{label}}</option>
       </select></label>
+      <label>时间依据 <select v-model="timeKind" data-testid="v2-task-history-time-kind" :disabled="loading" @change="reset">
+        <option value="">不限时间</option><option v-for="(label,key) in taskHistoryTimeKinds" :key="key" :value="key">{{label}}</option>
+      </select></label>
+      <template v-if="timeKind">
+        <label>开始（含）<input v-model="fromLocal" type="datetime-local" step="1" data-testid="v2-task-history-from" :disabled="loading" @input="reset"></label>
+        <label>结束（不含）<input v-model="beforeLocal" type="datetime-local" step="1" data-testid="v2-task-history-before" :disabled="loading" @input="reset"></label>
+      </template>
       <el-button data-testid="v2-task-history-query" :loading="loading" @click="query(null,'first')">查询</el-button>
       <el-button :disabled="loading || cursors.length===1" @click="query(cursors[cursors.length-2],'previous')">上一页</el-button>
       <el-button data-testid="v2-task-history-next" :disabled="loading || next===null" @click="query(next,'next')">下一页</el-button>
     </div>
+    <p v-if="timeKind">按电脑本地时间选择，结束不包含在范围内。未知时间不视为匹配；探测时间仅匹配已提交的 Quick Ping 实际探测。</p>
+    <p v-if="loaded && unknownTimeCount" data-testid="v2-task-history-unknown-time">本页 {{unknownTimeCount}} 条记录的所选时间未知，未列入结果。</p>
     <el-alert v-if="error" :title="error" type="warning" :closable="false" />
     <table v-if="rows.length" class="history-table">
       <thead><tr><th>采集业务</th><th>设备 / 地址</th><th>持久状态</th><th>提交结果</th><th>接纳时间</th><th>完成时间</th></tr></thead>
@@ -88,7 +112,7 @@ onDeactivated(reset)
 <style scoped>
 .persisted-task-history { margin-top: 24px; border-top: 1px solid var(--el-border-color); padding-top: 16px; }
 .history-controls { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin:12px 0; }
-.history-controls select { margin-left:5px; font:inherit; color:var(--el-text-color-primary); background:var(--el-fill-color-blank); border:1px solid var(--el-border-color); padding:4px; }
+.history-controls select,.history-controls input { margin-left:5px; font:inherit; color:var(--el-text-color-primary); background:var(--el-fill-color-blank); border:1px solid var(--el-border-color); padding:4px; }
 .history-table { width:100%; border-collapse:collapse; text-align:left; }
 .history-table small { display:block; }
 .history-table th,.history-table td { padding:8px; border-bottom:1px solid var(--el-border-color); }

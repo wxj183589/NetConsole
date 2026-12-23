@@ -11,6 +11,10 @@ export const taskHistoryStates = {
   RUNNING: '记录为运行中', COMPLETED: '已完成', RAW_ONLY: '仅原始数据', FAILED: '失败',
   CANCELLED: '已取消', DRAIN_UNCONFIRMED: '排空未确认',
 }
+export const taskHistoryTimeKinds = {
+  ADMITTED: '任务接纳时间', COMPLETED: '任务完成时间', QUICK_PING_PROBE: 'Quick Ping 原始探测接收时间',
+}
+export type TaskHistoryTimeKind = keyof typeof taskHistoryTimeKinds
 type Operation = keyof typeof taskHistoryOperations
 type State = keyof typeof taskHistoryStates
 export interface PersistedTaskRow {
@@ -22,19 +26,29 @@ export interface PersistedTaskRow {
   quick_ping_fact_evidence: 'COMMITTED_HISTORY' | 'UNAVAILABLE' | null
   first_probe_received_at: string | null; last_probe_received_at: string | null
 }
-interface Result { site_id: string; launch_id: string; items: PersistedTaskRow[]; next_cursor: IntegerWireId | null }
+interface Result { site_id: string; launch_id: string; items: PersistedTaskRow[]; next_cursor: IntegerWireId | null; unknown_time_count: number }
 export async function readPersistedTaskHistory(scope: {siteId: string; launchId: string}, options: {
   operation: Operation | ''; state: State | ''; cursor: IntegerWireId | null; signal: AbortSignal
+  time?: {kind:TaskHistoryTimeKind; from:string; before:string}
 }): Promise<Result> {
   if (!validIntegerId(scope.siteId) || !/^[a-f0-9]{32}$/.test(scope.launchId)) throw Error('局点范围无效')
   const params = new URLSearchParams({site_id:scope.siteId, requested_launch_id:scope.launchId, limit:'50'})
   if (options.operation) params.set('operation', options.operation)
   if (options.state) params.set('state', options.state)
   if (options.cursor !== null) params.set('before_session_id', String(options.cursor))
+  if (options.time) {
+    const {kind,from,before}=options.time
+    if (!Object.hasOwn(taskHistoryTimeKinds,kind) || !Number.isFinite(Date.parse(from)) ||
+        !Number.isFinite(Date.parse(before)) || Date.parse(from)>=Date.parse(before)) throw Error('请选择有效的开始和结束时间')
+    params.set('time_kind',kind);params.set('from_at',from);params.set('before_at',before)
+  }
   const page = await apiRequest<Result>('/api/v2/integer/tasks/history?' + params, {signal:options.signal, coalesce:false})
   options.signal.throwIfAborted()
   if (!page || page.site_id !== scope.siteId || page.launch_id !== scope.launchId || !Array.isArray(page.items) || page.items.length > 50)
     throw Error('历史任务局点或分页无效')
+  if (!Number.isInteger(page.unknown_time_count) || page.unknown_time_count < 0 ||
+      page.unknown_time_count+page.items.length>50 || !options.time && page.unknown_time_count!==0)
+    throw Error('历史任务未知时间统计无效')
   let previous = options.cursor === null ? null : BigInt(options.cursor)
   for (const row of page.items) {
     const id = integerQuickPingIdText(row.session_id)
@@ -57,6 +71,19 @@ export async function readPersistedTaskHistory(scope: {siteId: string; launchId:
         row.first_probe_received_at !== null || row.last_probe_received_at !== null) throw Error('Quick Ping 未知证据被错误填充')
     } else if (row.quick_ping_fact_evidence !== null || row.first_probe_received_at !== null || row.last_probe_received_at !== null)
       throw Error('任务证据类型不匹配')
+    if (options.time) {
+      const lower=BigInt(Date.parse(options.time.from))*1000000n, upper=BigInt(Date.parse(options.time.before))*1000000n
+      if (options.time.kind==='QUICK_PING_PROBE') {
+        // Backend matches individual probe receipt times; do not infer exact
+        // matches from an interval on the client.
+        if (row.operation!=='QUICK_PING' || row.quick_ping_fact_evidence!=='COMMITTED_HISTORY' ||
+            BigInt(Date.parse(row.first_probe_received_at!))*1000000n>=upper ||
+            BigInt(Date.parse(row.last_probe_received_at!))*1000000n<lower) throw Error('探测时间与查询范围不符')
+      } else {
+        const stamp=options.time.kind==='ADMITTED'?row.admitted_at_ns:row.completed_at_ns
+        if (stamp===null || BigInt(stamp)<lower || BigInt(stamp)>=upper) throw Error('任务时间与查询范围不符')
+      }
+    }
     previous = BigInt(id)
   }
   if (page.next_cursor !== null) {
