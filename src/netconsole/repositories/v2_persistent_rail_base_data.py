@@ -27,6 +27,7 @@ def read_rail_base_data(site):
 def add_registered_vehicle(site,fleet_code,home):
     code=_name(fleet_code)
     if len(code)>80 or any(ord(c)<32 or ord(c)==127 for c in code):raise ValueError("vehicle fleet code invalid")
+    read_rail_base_data(site)
     with closing(site._open("static")) as db:
         target=_validate_destination(db,home)
         if home is not None and home[2] not in ("depot","parking_yard"):raise ValueError("vehicle home must be a depot or parking yard")

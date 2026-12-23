@@ -1,0 +1,34 @@
+from contextlib import closing
+from fastapi.testclient import TestClient
+from netconsole.backend import v2_persistent_catalog as catalog
+from test_v2_runtime_metadata_write import admitted  # noqa:F401
+
+def test_vehicle_base_data_explicit_home_and_cold_read(admitted):
+    owner=admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as w:
+        first=w.mutate(lambda s:s.register_organization("A","station",admitted.line))
+        last=w.mutate(lambda s:s.register_organization("B","station",admitted.line))
+        depot=w.mutate(lambda s:s.register_organization("Depot","depot",admitted.line))
+        w.mutate(lambda s:s.register_rail_segment(first,last,"UP"))
+    path="/api/v2/integer/catalog/rail-base-data";scope={"site_id":"8","requested_launch_id":owner.launch_id};headers={"x-netconsole-session":"a"*32}
+    home={"org_id":str(depot),"name":"Depot","kind":"depot","parent_org_id":str(admitted.line)}
+    values={"fleet_code":"Train-A","home":home}
+    other={p:p.read_bytes() for p in admitted.site.directory.glob("*.sqlite3") if p.name!="static.sqlite3"}
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app,TestClient(app) as c:
+        assert c.get(path,params=scope).status_code==401
+        old=c.get(path,params=scope,headers=headers).json()
+        assert old["vehicles"]==[] and old["segments"][0]["direction"]=="UP"
+        assert c.post(path+"/vehicles",params=scope,headers=headers,json=values|{"home":home|{"name":"wrong"}}).status_code==409
+        assert c.post(path+"/vehicles",params=scope|{"requested_launch_id":"b"*32},headers=headers,json=values).status_code==409
+        result=c.post(path+"/vehicles",params=scope,headers=headers,json=values)
+        assert result.status_code==200,result.text
+        identity=result.json()["vehicle_id"]
+        assert c.post(path+"/vehicles",params=scope,headers=headers,json=values).status_code==409
+        unknown=c.post(path+"/vehicles",params=scope,headers=headers,json={"fleet_code":"Train-B","home":None})
+        assert unknown.status_code==200,unknown.text
+        assert unknown.json()["vehicles"][1]["home_org_id"] is None
+    restarted=admitted.admission()
+    with restarted.hold_site() as (s,_,__):
+        with closing(s._open("static")) as db:
+            assert db.execute("SELECT vehicle_id,fleet_code,home_org_id FROM vehicles ORDER BY vehicle_id").fetchall()[0]==(identity,"Train-A",depot)
+    assert all(p.read_bytes()==raw for p,raw in other.items())
