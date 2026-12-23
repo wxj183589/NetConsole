@@ -26,6 +26,12 @@ from netconsole.services.ground_unattended.integer_syslog_ingress import Integer
 _MAX_ROWS = 100
 _MAX_BYTES = 16 * 1024 * 1024
 _OPERATIONS = {"HEARTBEAT", "SYSLOG"}
+_ENROLLED_OPERATIONS = _OPERATIONS | {"QUICK_PING"}
+_QUICK_PING_FIELDS = (
+    "session_id", "probe_sequence", "site_id", "task_id", "source_id", "generation_id",
+    "device_id", "address_id", "role", "received_at", "outcome", "rtt_ms",
+    "receipt_sha256", "run_sha256", "launch_id",
+)
 _HEARTBEAT_FIELDS = (
     "run_id", "sequence", "site_id", "source_id", "generation_id", "device_id", "address_id",
     "role", "target", "received_at", "probe_sequence", "outcome", "rtt_ms", "timeout_ms", "receipt_sha256",
@@ -238,20 +244,21 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
     from netconsole.repositories.v2_persistent_syslog_facts import read_site_syslog_export_keys
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
     from netconsole.application.rail_transit.v2_persistent_history_index import read_enrolled_heartbeat_fact
+    from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import read_enrolled_quick_ping_completion
     from netconsole.backend.v2_product_runtime_syslog_history import _runtime_run_evidence, read_enrolled_syslog_segment
     from netconsole.storage.v2_catalog_operator_receipt import _protected_profile
 
     if type(runtime) is not ProductRuntimeAdmission:
         raise PermissionError("exact enrolled runtime export required")
-    if operation not in _OPERATIONS:
-        raise ValueError("当前 V2 无人值守导出仅支持 Heartbeat 和 Syslog")
+    if operation not in _ENROLLED_OPERATIONS:
+        raise ValueError("当前 V2 无人值守导出仅支持 Quick Ping、Heartbeat 和 Syslog")
     start_text, end_text = history_utc_millis(from_at), history_utc_millis(before_at)
     start, end = history_epoch_millis(start_text)*1_000_000, history_epoch_millis(end_text)*1_000_000
     if not 0 <= start < end <= (1<<63)-1 or end-start > 31*86_400*10**9:
         raise ValueError("导出时间范围必须为非空且不超过 31 天的半开区间")
     if operation == "SYSLOG" and (device_id is not None or address_id is not None):
         raise ValueError("Syslog V2 导出仅接受明确的整站范围，不接受设备或地址筛选")
-    if operation == "HEARTBEAT":
+    if operation in {"HEARTBEAT", "QUICK_PING"}:
         require_id(device_id)
         require_id(address_id)
 
@@ -263,10 +270,17 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
             raise ValueError("导出文件超出安全上限，请缩小时间范围")
         spool.write(fragment)
 
-    def emit(site, bound, rows, payload, receipt, fields):
+    def emit_item(item, row_count):
         nonlocal items, facts_count
-        if items >= _ENROLLED_MAX_ITEMS or facts_count+len(rows) > _ENROLLED_MAX_FACTS:
+        if items >= _ENROLLED_MAX_ITEMS or facts_count+row_count > _ENROLLED_MAX_FACTS:
             raise ValueError("导出记录超出安全上限，请缩小时间范围")
+        if items:
+            write(b",")
+        write(json.dumps(item,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode("utf-8"))
+        items += 1
+        facts_count += row_count
+
+    def emit(site, bound, rows, payload, receipt, fields):
         task = read_collection_task(site, bound.task_id)
         if (task is None or task.state != "COMPLETED" or task.outcome != "OBSERVED"
                 or task.completed_at_ns != bound.observed_at_ns or task.fact_count != len(rows)
@@ -280,11 +294,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                    "payload_base64":base64.b64encode(payload).decode("ascii"),
                    "receipt_base64":base64.b64encode(receipt).decode("ascii")},
         }
-        if items:
-            write(b",")
-        write(json.dumps(item,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode("utf-8"))
-        items += 1
-        facts_count += len(rows)
+        emit_item(item, len(rows))
 
     try:
         with runtime.hold_site() as (site, root, _held):
@@ -297,19 +307,59 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                 "device_id":device_id,"address_id":address_id,
             }
             write(json.dumps(header,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8")[:-1]+b',"items":[')
-            if operation == "HEARTBEAT":
+            if operation in {"HEARTBEAT", "QUICK_PING"}:
                 detail = IntegerCatalog(site).get_device(device_id, after_address_id=address_id-1 or None, limit=1)
                 if detail is None or len(detail.addresses.items) != 1 or detail.addresses.items[0].address_id != address_id:
-                    raise PermissionError("Heartbeat 设备和管理地址不属于当前局点")
+                    raise PermissionError("设备和管理地址不属于当前局点")
                 role = detail.addresses.items[0].role
-                selection = HistoryIndexSelection("HEARTBEAT",device_id,address_id,role,start_text,end_text)
-                other = HistoryIndexSelection("HEARTBEAT",device_id,address_id,"BACKUP" if role=="PRIMARY" else "PRIMARY",start_text,end_text)
+                selection = HistoryIndexSelection(operation,device_id,address_id,role,start_text,end_text)
+                other = HistoryIndexSelection(operation,device_id,address_id,"BACKUP" if role=="PRIMARY" else "PRIMARY",start_text,end_text)
                 if read_history_index(site,other,limit=1)[0]:
                     raise PermissionError("历史地址角色与当前登记不一致，拒绝不完整导出")
                 cursor = None
+                seen = set()
+                pending = set()
                 while True:
                     page, more = read_history_index(site,selection,after=cursor,limit=_ENROLLED_PAGE)
                     for row in page:
+                        if operation == "QUICK_PING":
+                            key = (row.task_id,row.collection_id,row.capture_launch_id)
+                            observation = (*key,row.sequence,row.source_id,row.generation_id,row.received_at)
+                            if key not in seen:
+                                with ExitStack() as pairs:
+                                    target, probes, address, rows, proof, originals = read_enrolled_quick_ping_completion(
+                                        site,root,pairs,task_id=row.task_id,session_id=row.collection_id,
+                                        capture_launch_id=row.capture_launch_id,include_raw=True,
+                                    )
+                                    if (target.site_id,target.device_id,target.address_id,target.role) != (
+                                            site.site_id,device_id,address_id,role):
+                                        raise PermissionError("Quick Ping 历史身份与当前选定设备地址不一致")
+                                    if any(not start_text <= history_utc_millis(stamp) < end_text
+                                           for _,stamp,_,_ in originals):
+                                        raise ValueError("所选时间范围截断 Quick Ping 原始完整运行，请扩大时间范围")
+                                    if any(not start_text <= history_utc_millis(fact[9]) < end_text for fact in rows):
+                                        raise ValueError("所选时间范围截断 Quick Ping 完整三探针")
+                                    emit_item({
+                                        "task":{"task_id":row.task_id,"session_id":row.collection_id,
+                                                "state":"COMPLETED","operation":"QUICK_PING",
+                                                "source_id":target.source_id,"generation_id":target.generation_id,
+                                                "capture_launch_id":row.capture_launch_id},
+                                        "target":{**asdict(target),"approved_address":address},
+                                        "facts":[dict(zip(_QUICK_PING_FIELDS,fact,strict=True)) for fact in rows],
+                                        "completion_proof":{"sha256":hashlib.sha256(proof).hexdigest(),
+                                                            "payload_base64":base64.b64encode(proof).decode("ascii")},
+                                        "raw":[{"sequence":seq,"received_at":stamp,
+                                                "sha256":hashlib.sha256(raw).hexdigest(),"size_bytes":len(raw),
+                                                "payload_base64":base64.b64encode(raw).decode("ascii"),
+                                                "receipt_base64":base64.b64encode(receipt).decode("ascii")}
+                                               for seq,stamp,raw,receipt in originals],
+                                    },len(probes))
+                                    pending.update((*key,fact[1],fact[4],fact[5],fact[9]) for fact in rows)
+                                seen.add(key)
+                            if observation not in pending:
+                                raise ValueError("Quick Ping 已提交索引与原始完成证明不一致")
+                            pending.remove(observation)
+                            continue
                         with ExitStack() as pair:
                             fact,bound,payload,receipt = read_enrolled_heartbeat_fact(
                                 site,root,pair,run_id=row.collection_id,sequence=row.sequence,
@@ -322,6 +372,8 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                     if not more:
                         break
                     cursor = page[-1].cursor()
+                if pending:
+                    raise ValueError("Quick Ping 三探针未全部出现在所选已提交范围")
             else:
                 location = runtime._selection.location
                 with _protected_profile(location.directory) as control:

@@ -1,6 +1,6 @@
 import type { BackendDownloadRequest } from '../../../desktop_electron/src/shared/bridge'
 
-export type V2UnattendedExportOperation = 'HEARTBEAT' | 'SYSLOG'
+export type V2UnattendedExportOperation = 'QUICK_PING' | 'HEARTBEAT' | 'SYSLOG'
 
 export interface V2UnattendedExportSelection {
   siteId: string
@@ -14,7 +14,7 @@ export interface V2UnattendedExportSelection {
 
 export function v2UnattendedHistoryDownloadRequest(selection: V2UnattendedExportSelection): BackendDownloadRequest {
   if (!selection.siteId || !selection.launchId || !selection.from || !selection.before) throw new Error('V2 导出缺少局点或时间范围')
-  if (selection.operation === 'HEARTBEAT' && (!selection.deviceId || !selection.addressId)) throw new Error('Heartbeat V2 导出缺少整数设备或地址')
+  if (selection.operation !== 'SYSLOG' && (!selection.deviceId || !selection.addressId)) throw new Error('V2 导出缺少整数设备或地址')
   if (selection.operation === 'SYSLOG' && (selection.deviceId || selection.addressId)) throw new Error('Syslog V2 导出不接受设备或地址筛选')
   const query = new URLSearchParams({
     site_id: selection.siteId,
@@ -24,7 +24,7 @@ export function v2UnattendedHistoryDownloadRequest(selection: V2UnattendedExport
     before_at: selection.before,
     format: 'json',
   })
-  if (selection.operation === 'HEARTBEAT') {
+  if (selection.operation !== 'SYSLOG') {
     query.set('device_id', selection.deviceId!)
     query.set('address_id', selection.addressId!)
   }

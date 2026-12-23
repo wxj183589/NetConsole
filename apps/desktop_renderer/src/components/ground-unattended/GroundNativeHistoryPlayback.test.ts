@@ -91,6 +91,23 @@ it('exports only the supported Heartbeat V2 range through the native download ca
   wrapper.unmount()
 })
 
+it('exports Quick Ping only from enrolled history with exact user-selected target and interval', async () => {
+  mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1, enrolled_history_read: true })
+  const wrapper = open(); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[2]!.vm.$emit('update:modelValue', '13')
+  wrapper.findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', [new Date('2026-12-21T00:00:00Z'), new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '导出 V2 Raw/Facts')!.trigger('click'); await flushPromises()
+  const request = mocks.download.mock.calls[0]?.[0]
+  expect(new URLSearchParams(request.apiPath.split('?')[1])).toEqual(new URLSearchParams({
+    site_id: '19', requested_launch_id: binding.launchId, operation: 'QUICK_PING',
+    from_at: '2026-12-21T00:00:00.000Z', before_at: '2026-12-22T00:00:00.000Z', format: 'json',
+    device_id: '17', address_id: '13',
+  }))
+  expect(wrapper.text()).toContain('V2 Raw/Facts 对账文件已保存')
+  wrapper.unmount()
+})
+
 it('requires explicit fresh confirmation before exporting site-wide Syslog instead of the selected device', async () => {
   const wrapper = open(); await flushPromises()
   wrapper.findAllComponents({ name: 'ElSelect' })[0]!.vm.$emit('update:modelValue', 'SYSLOG')

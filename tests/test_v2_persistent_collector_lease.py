@@ -1583,18 +1583,21 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
     spawned = []
 
     class Child:
+        def __init__(self, target):
+            self.target = target
+
         def records(self):
             for i in range(3):
-                yield (json.dumps({"resp": {"host": "127.0.0.1", "seq": i, "size": 72, "rtt": .1}}) + "\n").encode(), _RAW_TIME, 100
-            yield (json.dumps({"summary": {"host": "127.0.0.1", "xmt": 3, "rcv": 3, "loss": 0}}) + "\n").encode(), _RAW_TIME, 100
+                yield (json.dumps({"resp": {"host": self.target, "seq": i, "size": 72, "rtt": .1}}) + "\n").encode(), _RAW_TIME, 100
+            yield (json.dumps({"summary": {"host": self.target, "xmt": 3, "rcv": 3, "loss": 0}}) + "\n").encode(), "2026-12-21T00:01:01.123+08:00", 100
 
         def finish(self):
             return 0
 
     def spawn(target, count, elapsed):
-        assert target == "127.0.0.1" and count == 4 and guard in exclusive
+        assert target in {"127.0.0.1","192.0.2.1"} and count == 4 and guard in exclusive
         spawned.append(target)
-        return Child()
+        return Child(target)
 
     monkeypatch.setattr(native, "_spawn_desktop", spawn)
     token = "a"*32
@@ -1720,13 +1723,56 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         assert client.get(base + "/history", params=query | {"session_id":ids[1][1]}, headers=headers).status_code == 403
         assert client.get(base + "/history", params=query | {"prior_launch_id":"e"*32}, headers=headers).status_code in {403,503}
         assert len(spawned) == 2
+        # Distinct management address role is selected through the same
+        # ordinary user-facing product endpoint, not fabricated row fixtures.
+        primary = client.post(base + "/start", params=params | {"launch_id":reopened.launch_id},
+                              headers=headers, json={"device_id":"11","address_id":"21"})
+        assert primary.status_code == 200, primary.text
+    from netconsole.backend import v2_unattended_history_export as export
+    import base64
+    monkeypatch.setattr(export, "_ENROLLED_PAGE", 1)
+    def export_target(address_id, **kwargs):
+        selection = dict(operation="QUICK_PING",device_id=11,address_id=address_id,
+                         from_at="2026-12-20T16:01:00.000Z",before_at="2026-12-20T16:01:02.000Z")
+        selection.update(kwargs)
+        with export.build_enrolled_unattended_history_export(reopened, **selection) as spool:
+            return json.load(spool)
+    backup = export_target(22)
+    primary = export_target(21)
+    assert backup["summary"] == {"items":2,"facts":6,"complete_committed_range":True}
+    assert primary["summary"] == {"items":1,"facts":3,"complete_committed_range":True}
+    for document, role, address_id, literal in [(backup,"BACKUP",22,"127.0.0.1"),(primary,"PRIMARY",21,"192.0.2.1")]:
+        assert document["address_id"] == address_id
+        for run in document["items"]:
+            assert run["target"]["role"] == role and run["target"]["approved_address"] == literal
+            assert len(run["facts"]) == 3 and len(run["raw"]) == 4
+            assert all(fact["address_id"] == address_id and fact["role"] == role for fact in run["facts"])
+            for fact in run["facts"]:
+                assert fact["receipt_sha256"] in {hashlib.sha256(base64.b64decode(raw["receipt_base64"])).hexdigest()
+                                                   for raw in run["raw"]}
+            proof = base64.b64decode(run["completion_proof"]["payload_base64"])
+            assert hashlib.sha256(proof).hexdigest() == run["completion_proof"]["sha256"]
+    with pytest.raises(ValueError, match="截断 Quick Ping"):
+        export_target(22,before_at="2026-12-20T16:01:01.000Z")
+    with pytest.raises(PermissionError):
+        export_target(23)
+    native_raw = tasks.parent / "raw" / "quick_ping" / "task-2-session-2" / "1.raw"
+    kept = native_raw.read_bytes()
+    native_raw.write_bytes(kept+b"x")
+    try:
+        with pytest.raises(ValueError, match="receipt differs"):
+            export_target(22)
+    finally:
+        native_raw.write_bytes(kept)
+    assert export_target(22) == backup
+    assert len(spawned) == 3
     with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
         db.execute("INSERT INTO source_generations VALUES (?,2)", (local_source,))
     db.close()
     assert reopened.local_source_state() == "BLOCKED"
     with pytest.raises(PermissionError):
         reopened.allocate_target(11,22)
-    assert len(spawned) == 2 and not exclusive
+    assert len(spawned) == 3 and not exclusive
 
 
 def test_enrolled_quick_ping_completion_reopens_original_native_proof(facts_trial):

@@ -13,6 +13,14 @@ describe('v2UnattendedHistoryDownloadRequest', () => {
     expect(request.apiPath).toContain('address_id=13')
   })
 
+  it('requests the exact selected Quick Ping address, not all addresses', () => {
+    const request = v2UnattendedHistoryDownloadRequest({ ...base, operation: 'QUICK_PING', deviceId: '17', addressId: '14' })
+    expect(request.apiPath).toContain('operation=QUICK_PING')
+    expect(request.apiPath).toContain('device_id=17')
+    expect(request.apiPath).toContain('address_id=14')
+    expect(() => v2UnattendedHistoryDownloadRequest({ ...base, operation: 'QUICK_PING', deviceId: '17' })).toThrow('整数设备或地址')
+  })
+
   it('does not carry a device target into site-level Syslog export', () => {
     const request = v2UnattendedHistoryDownloadRequest({ ...base, operation: 'SYSLOG' })
     expect(request.apiPath).toContain('operation=SYSLOG')

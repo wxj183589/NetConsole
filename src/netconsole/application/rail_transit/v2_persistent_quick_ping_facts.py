@@ -239,7 +239,7 @@ def publish_verified_quick_ping_completion(
         return PublishedQuickPingCompletion(admitted, approval.launch_id, facts_digest, len(rows))
 
 
-def read_enrolled_quick_ping_completion(site, root, held, *, task_id, session_id, capture_launch_id):
+def read_enrolled_quick_ping_completion(site, root, held, *, task_id, session_id, capture_launch_id, include_raw=False):
     """Cold-reconcile an original completed run, not a new execution grant."""
     if not site.active() or not {"static", "tasks", "history"}.issubset(site.domains):
         raise PermissionError("enrolled Quick Ping replay requires native site and domain pins")
@@ -278,6 +278,7 @@ def read_enrolled_quick_ping_completion(site, root, held, *, task_id, session_id
         raise PermissionError("Quick Ping completion directory identity changed")
     records = []
     verified_receipts = []
+    raw_pairs = []
     for sequence, raw_id, receipt_id in slots:
         raw, actual_raw = _pin_raw_object(root, folder / f"{sequence}.raw", held)
         receipt, actual_receipt = _pin_raw_object(root, folder / f"{sequence}.receipt", held)
@@ -300,6 +301,8 @@ def read_enrolled_quick_ping_completion(site, root, held, *, task_id, session_id
             raise ValueError("Quick Ping receipt differs from persisted native completion proof")
         records.append((raw_body, stamp, timeout))
         verified_receipts.append(seal)
+        if include_raw:
+            raw_pairs.append((sequence, stamp, raw_body, receipt_body))
     # Reuse the exact existing projector without creating a trusted dispatch or
     # in-process owner proof. Exit status comes only from the durable native
     # owner evidence committed with the original Facts.
@@ -309,6 +312,8 @@ def read_enrolled_quick_ping_completion(site, root, held, *, task_id, session_id
     )
     if _facts_rows(SimpleNamespace(launch_id=capture_launch_id), projection, records, proof["exit_status"]) != rows or not site.active():
         raise ValueError("Quick Ping original Raw projection differs from committed Facts")
+    if include_raw:
+        return target, probes, str(address), rows, payload, tuple(raw_pairs)
     return target, probes, str(address)
 
 
