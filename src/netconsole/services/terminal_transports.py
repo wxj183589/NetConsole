@@ -123,6 +123,10 @@ class SshInteractiveTransport:
         self.site_name = site_name
         self.site_id = site_id
         self.managed_device = managed_device
+        self._init_shell(target)
+
+    def _init_shell(self, target: ConnectionTarget) -> None:
+        self.target = target
         self.encoding = target.encoding or "utf-8"
         self._decoder = codecs.getincrementaldecoder(self.encoding)(errors="replace")
         self._stack = ExitStack()
@@ -301,13 +305,83 @@ class SshInteractiveTransport:
             self._channel = self._client = self._relay_channel = self._direct_socket = self._probe = None
 
 
+class NativeDirectSshInteractiveTransport(SshInteractiveTransport):
+    """Selected native endpoint only; no legacy Device or path/trust store."""
+
+    def __init__(self, target: ConnectionTarget) -> None:
+        self._init_shell(target)
+        self._close_witness = None
+
+    def connect(self, cols: int, rows: int) -> None:
+        import paramiko
+        from dataclasses import replace
+
+        if self._interrupted.is_set():
+            raise InterruptedError("native SSH connection cancelled")
+        client = paramiko.SSHClient()
+        # Match the existing native password-only Netmiko direct transport:
+        # no legacy known_hosts lookup, no persistent trust file mutation,
+        # no agent/private key discovery, no relay or arbitrary local command.
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        self._client = client
+        try:
+            sock = socket.create_connection((self.target.host, int(self.target.port)), timeout=4)
+            self._direct_socket = sock
+            _enable_tcp_keepalive(sock)
+            if self._interrupted.is_set():
+                raise InterruptedError("native SSH connection cancelled")
+            client.connect(
+                hostname=self.target.host, port=int(self.target.port),
+                username=self.target.username, password=self.target.password,
+                timeout=10, banner_timeout=10, auth_timeout=10,
+                look_for_keys=False, allow_agent=False, sock=sock,
+            )
+            if self._interrupted.is_set():
+                raise InterruptedError("native SSH connection cancelled")
+            self._channel = self._open_shell(client, cols, rows)
+            self._channel.settimeout(0.0)
+            self._last_activity = time.monotonic()
+        except BaseException:
+            self.close()
+            raise
+        finally:
+            self.target = replace(self.target, username="", password="")
+
+    def close(self) -> None:
+        # Retain witnesses even if cleanup throws; a later retry cannot falsely
+        # claim DRAINED merely because the generic transport reset its fields.
+        if self._close_witness is None:
+            sock, client, channel, probe = self._direct_socket, self._client, self._channel, self._probe
+            transport = client.get_transport() if client is not None else None
+            self._close_witness = (sock, client, channel, probe, transport)
+        sock, client, channel, probe, transport = self._close_witness
+        # Independently retry each close, then verify OS/library terminal state.
+        for resource in (channel, client, sock, transport):
+            if resource is not None:
+                try:
+                    resource.close()
+                except Exception:
+                    pass
+        if transport is not None:
+            transport.join(timeout=2)
+        if probe is not None:
+            probe.join(timeout=2)
+        if (sock is not None and sock.fileno() != -1) or (channel is not None and not channel.closed) or (
+            transport is not None and (transport.is_active() or transport.is_alive())
+        ) or (probe is not None and probe.is_alive()):
+            raise RuntimeError("native SSH close unconfirmed")
+        self._stack.close()
+        self._channel = self._client = self._direct_socket = self._probe = None
+        self._close_witness = None
+
+
 class TelnetInteractiveTransport:
     IAC, DONT, DO, WONT, WILL, SB, SE = 255, 254, 253, 252, 251, 250, 240
     IS, SEND, ECHO, SGA, TTYPE, NAWS = 0, 1, 1, 3, 24, 31
 
     MAX_IAC_BUFFER = 65536
 
-    def __init__(self, paths: PathResolver, target: ConnectionTarget, *, site_id: str) -> None:
+    def __init__(self, paths: PathResolver | None, target: ConnectionTarget, *, site_id: str) -> None:
         self.paths = paths
         self.target = target
         self.site_id = site_id
@@ -514,6 +588,37 @@ class TelnetInteractiveTransport:
         if self._socket is None:
             raise RuntimeError("Telnet transport is not connected")
         return self._socket
+
+
+class NativeDirectTelnetInteractiveTransport(TelnetInteractiveTransport):
+    def __init__(self, target: ConnectionTarget) -> None:
+        super().__init__(None, target, site_id="")
+        self._close_socket_witness = None
+
+    def connect(self, cols: int, rows: int) -> None:
+        from dataclasses import replace
+        try:
+            super().connect(cols, rows)
+            if self._interrupted.is_set() or self._socket is None:
+                raise InterruptedError("native Telnet connection cancelled")
+        finally:
+            self.target = replace(self.target, username="", password="")
+
+    def close(self) -> None:
+        if self._close_socket_witness is None:
+            self._close_socket_witness = self._socket
+        sock = self._close_socket_witness
+        try:
+            super().close()
+        finally:
+            if sock is not None and sock.fileno() != -1:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                if sock.fileno() != -1:
+                    raise RuntimeError("native Telnet close unconfirmed")
+            self._close_socket_witness = None
 
 
 class SerialInteractiveTransport:

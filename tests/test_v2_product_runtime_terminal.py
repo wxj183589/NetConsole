@@ -1,0 +1,175 @@
+"""Native selected user terminal lifecycle; no real network or legacy UUID."""
+from types import SimpleNamespace
+
+import pytest
+
+from netconsole.backend.v2_product_runtime_terminal import NativeTerminalCredential, ProductRuntimeTerminal
+from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
+from test_v2_product_runtime_optical import ordinary  # noqa: F401
+
+
+class Transport:
+    def __init__(self, target, credential):
+        self.target=target
+        self.password_seen=credential.password=="synthetic"
+        self.connected=False
+        self.close_failure=False
+        self.calls=[]
+        self.outputs=["test prompt", "next"]
+
+    def connect(self,cols,rows):
+        self.connected=True
+        self.calls.append(("connect",cols,rows))
+
+    def read(self,maximum):
+        self.calls.append(("read",maximum))
+        return self.outputs.pop(0) if self.outputs else ""
+
+    def write_input(self,data,*,input_key):
+        self.calls.append(("input",data,input_key))
+
+    def resize(self,cols,rows):
+        self.calls.append(("resize",cols,rows))
+
+    def interrupt(self):
+        self.calls.append(("interrupt",))
+
+    def close(self):
+        if self.close_failure:
+            raise RuntimeError("synthetic unconfirmed close")
+        self.connected=False
+        self.calls.append(("close",))
+
+
+def test_native_terminal_integer_live_scope_replay_and_confirmed_cleanup(ordinary):
+    transports=[]
+    def factory(target,credential):
+        transport=Transport(target,credential);transports.append(transport)
+        return transport
+    budget=ResourceBudget()
+    terminal=ProductRuntimeTerminal(ordinary.runtime,budget=budget,
+        sample=lambda:ResourceSample(budget.disk_soft_bytes+1),factory=factory)
+    selected=terminal.selection(ordinary.ap,ordinary.backup,"SSH")
+    assert selected.role=="BACKUP"
+    credential=NativeTerminalCredential(22,"fixture","synthetic")
+    with pytest.raises((PermissionError,ValueError,LookupError)):
+        terminal.selection(ordinary.ap,ordinary.other_address,"SSH")
+    assert not transports
+    opened=terminal.open(selected,credential)
+    assert opened["session_handle"]==1 and opened["state"]=="OPEN"
+    assert "synthetic" not in repr(opened) and transports[0].password_seen
+    assert terminal.poll(1,0)=={"sequence":1,"data":"test prompt"}
+    assert terminal.poll(1,0)=={"sequence":1,"data":"test prompt"}
+    assert terminal.poll(1,1)=={"sequence":2,"data":"next"}
+    with pytest.raises(ValueError):
+        terminal.poll(1,0)
+    terminal.write(1,"show interface")
+    terminal.resize(1,80,24)
+    with pytest.raises(ValueError):
+        terminal.write(1,"x"*17000)
+    assert terminal.close(1) and terminal.list_sessions()==[]
+    with pytest.raises(PermissionError):
+        terminal.poll(1,2)
+    next_session=terminal.open(terminal.selection(ordinary.ap,ordinary.backup,"TELNET"),credential)
+    assert next_session["session_handle"]==2
+    transports[1].close_failure=True
+    terminal.request_shutdown()
+    assert terminal.shutdown_drained is False
+    assert terminal.list_sessions()[0]["state"]=="DRAIN_UNCONFIRMED"
+    with pytest.raises(RuntimeError):
+        terminal.open(selected,credential)
+    transports[1].close_failure=False
+    assert terminal.shutdown_drained is True
+    assert terminal.list_sessions()==[]
+
+
+@pytest.mark.parametrize("protocol",["SSH","TELNET"])
+def test_native_direct_transport_real_localhost_shell_and_release(protocol):
+    from netconsole.services.netmiko_connection import ConnectionTarget
+    from netconsole.services.terminal_transports import NativeDirectSshInteractiveTransport, NativeDirectTelnetInteractiveTransport
+    from test_terminal_transports import _start_ssh_server, _start_telnet_server, _wait_for_output
+    if protocol=="SSH":
+        port, server, received, thread=_start_ssh_server()
+        transport_type=NativeDirectSshInteractiveTransport
+        prompt="<LAB-SW>"
+    else:
+        port, received, thread=_start_telnet_server()
+        transport_type=NativeDirectTelnetInteractiveTransport
+        prompt="<LAB-TELNET>"
+    transport=transport_type(ConnectionTarget(protocol,"hp_comware","127.0.0.1",port,"operator","secret"))
+    try:
+        transport.connect(120,32)
+        assert transport.target.password=="" and transport.target.username==""
+        assert prompt in _wait_for_output(transport,prompt)
+        # The localhost server only echoes bytes; it never executes commands.
+        transport.write_input("system-view\r")
+        _wait_for_output(transport,"system-view")
+        transport.write_input("\x03")
+    finally:
+        transport.close()
+        thread.join(timeout=4)
+    assert not thread.is_alive()
+    assert b"system-view" in b"".join(received)
+
+
+def test_private_terminal_prepare_open_and_authenticated_live_io(ordinary):
+    from io import StringIO
+    import json
+    from threading import Event
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend.desktop_session import DesktopSessionMiddleware, DESKTOP_SESSION_HEADER
+    from netconsole.backend.v2_product_runtime_terminal import ProductTerminalPrivateRequests, runtime_terminal_private_command
+    from netconsole.backend.v2_persistent_terminal import install_persistent_terminal_routes
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    transports=[]
+    def factory(target,credential):
+        session=Transport(target,credential);transports.append(session);return session
+    budget=ResourceBudget()
+    owner=ProductRuntimeTerminal(ordinary.runtime,budget=budget,
+        sample=lambda:ResourceSample(budget.disk_soft_bytes+1),factory=factory)
+    requests=ProductTerminalPrivateRequests(owner)
+    output=StringIO()
+    scope={"site_id":str(ordinary.site.site_id),"launch_id":ordinary.launch}
+    def private(message):
+        assert runtime_terminal_private_command(message,requests=requests,site_id=ordinary.site.site_id,
+                                                launch_id=ordinary.launch,running=lambda:True,output=output)
+        assert message=={}
+        return json.loads(output.getvalue().splitlines()[-1])
+    def prepared(token):
+        return private({"command":"prepare-runtime-terminal","request_id":token,**scope,
+                        "device_id":str(ordinary.ap),"address_id":str(ordinary.backup),"protocol":"SSH"})
+    invalid=prepared("a"*32)
+    assert invalid["status"]=="prepared" and not transports
+    def provide(token,specified):
+        return private({"command":"provide-runtime-terminal-credential","request_id":token,"scope":specified,
+                        "port":22,"username":"fixture","password":"synthetic","cols":120,"rows":32})
+    assert provide("a"*32,invalid["scope"]|{"address":"192.0.2.99"})["status"]=="failed"
+    assert provide("a"*32,invalid["scope"])["status"]=="failed" and not transports
+    prepared_ok=prepared("b"*32)
+    opened=provide("b"*32,prepared_ok["scope"])
+    assert opened["status"]=="opened" and opened["session"]["session_handle"]==1
+    assert "synthetic" not in output.getvalue()
+    assert prepared("c"*32)["status"]=="prepared"
+    assert private({"command":"cancel-runtime-terminal","request_id":"c"*32,**scope})["status"]=="cancelled"
+    app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token="b"*32)
+    view=_ReadOnlySite(ordinary.site.directory,ordinary.site.site_id,Event(),domains=("static",))
+    install_persistent_terminal_routes(app,view,ordinary.launch,owner=owner)
+    path="/api/v2/integer/terminal/sessions"
+    params={"site_id":scope["site_id"],"requested_launch_id":ordinary.launch}
+    headers={DESKTOP_SESSION_HEADER:"b"*32}
+    with TestClient(app) as client:
+        assert client.get(path,params=params).status_code==401
+        assert client.post(path,params=params,headers=headers,json={"host":"192.0.2.99"}).status_code==405
+        assert client.get(path,params=params|{"site_id":"999"},headers=headers).status_code==409
+        assert client.get(path,params=params,headers=headers).json()["sessions"][0]["state"]=="OPEN"
+        response=client.get(path+"/1/output",params=params|{"after_sequence":0},headers=headers)
+        assert response.status_code==200 and response.headers["cache-control"]=="no-store"
+        assert response.json()["data"]=="test prompt"
+        assert client.post(path+"/1/input",params=params,headers=headers,json={"data":"echo","input_key":""}).json()["status"]=="accepted"
+        assert client.post(path+"/1/input",params=params,headers=headers,json={"data":"x","input_key":"","host":"other"}).status_code==400
+        assert client.post(path+"/1/resize",params=params,headers=headers,json={"cols":90,"rows":30}).json()["status"]=="accepted"
+        assert client.delete(path+"/1",params=params,headers=headers).json()["status"]=="closed"
+        assert client.get(path+"/1/output",params=params|{"after_sequence":1},headers=headers).status_code==403
+    assert owner.shutdown_drained
