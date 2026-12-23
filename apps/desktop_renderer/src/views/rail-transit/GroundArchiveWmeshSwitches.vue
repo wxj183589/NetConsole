@@ -202,12 +202,13 @@ async function exportSelectedEvents() {
   const key=props.nativeScope, selected=nativeSelection.value
   if(!key||!selected||eventExporting.value||!currentBinding(key))return
   eventExporting.value=true;eventExportNotice.value=''
+  const failed=()=>t('ground.history.export_failed', '导出未完成，可重试。')
   try{
     const result=await downloadBackendResource(wmeshEventDownloadRequest(key,selected))
     if(!currentBinding(key)||nativeSelection.value!==selected)return
     eventExportNotice.value=result.status==='saved'?'已保存全部选定范围内已提交并核证的匹配事件及其原始报文。':
-      result.status==='cancelled'?'已取消导出。':result.status==='started'?'已发起保存，尚未确认完成。':result.error||'事件导出未完成。'
-  }catch(cause){if(currentBinding(key)&&nativeSelection.value===selected)eventExportNotice.value=cause instanceof Error?cause.message:'事件导出未完成。'}
+      result.status==='cancelled'?'已取消导出。':result.status==='started'?'已发起保存，尚未确认完成。':failed()
+  }catch{if(currentBinding(key)&&nativeSelection.value===selected)eventExportNotice.value=failed()}
   finally{eventExporting.value=false}
 }
 function stopEventRead(){
@@ -435,7 +436,7 @@ async function readSwitches() {
       <p v-if="loading || nativeCatalogLoading" role="status">正在读取切换证据或设备目录…</p>
       <p v-if="nativeError" role="alert">{{ nativeError }}</p>
       <p v-if="nativeScope && nativeSelection">完整范围导出只包含当前选定设备及管理地址已提交的匹配事件，并保留本机/回传来源与原始报文；需停止采集。单次最多扫描4096条日志、文件32 MiB；超限不保存部分结果。</p>
-      <p v-if="eventExportNotice" role="status">{{eventExportNotice}}</p>
+      <p v-if="eventExporting || eventExportNotice" role="status" data-testid="native-wmesh-export-status">{{ eventExporting ? t('ground.history.export_pending', '导出仍在进行。如已打开保存对话框，请先完成或取消。') : eventExportNotice }}</p>
       <el-button v-if="loading && enrolledEventPage" data-testid="native-wmesh-stop" @click="stopEventRead">停止事件查询</el-button>
       <div v-if="enrolledEventPage && nativeRows" role="status">当前已核证日志页 {{eventPageNumber}}；事件类型、MAC、关键字仅筛选本页，不代表全部时间区间。
         <el-button data-testid="native-wmesh-next" :disabled="loading || !eventCursor" @click="readEnrolledEvents(true)">下一批已提交日志</el-button>
