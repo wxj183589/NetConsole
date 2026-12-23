@@ -28,6 +28,7 @@ const sourceChoice=ref("")
 const returnedSources=ref<Array<{source_id:string;name:string}>>([])
 const peerRows=ref<V2ImportedResourceHistoryItem[]>([])
 const importedCursor = ref<{observed_at_ns:string;task_id:string}|null>(null)
+const formalCursor = ref<{observed_at_ns:string;task_id:string}|null>(null)
 const labels:Record<string,string>={
   interface:'接口',interface_name:'接口',status:'状态',rx_dbm:'接收光功率(dBm)',tx_dbm:'发送光功率(dBm)',
   name:'名称',ap_name:'AP 名称',mac:'MAC',mac_address:'MAC',ip:'IP 地址',ip_address:'IP 地址',online:'在线',
@@ -35,6 +36,11 @@ const labels:Record<string,string>={
   updated_at:'原处理时间（非设备回显）',collected_at:'采集时间',description:'描述',speed:'速率',duplex:'双工',model:'型号',serial_number:'序列号',
 }
 function displayField(field:string|number) { return labels[String(field)]??String(field) }
+const operationLabels:Record<string,string>={
+  MR_MESH_LINK:'MR Mesh-Link',AC_MESH_LINK:'AC Mesh-Link',FIT_AP_OPTICAL:'FIT-AP 光衰',
+  SWITCH_LLDP:'交换机 LLDP',SWITCH_PORT_INVENTORY:'交换机端口',AC_FIT_AP_RESOURCES:'AC/FIT-AP 资源',
+}
+const operationLabel=computed(()=>operationLabels[props.operation]??props.operation)
 function localTime(ms:number) {
   const date=new Date(ms)
   return new Date(ms-date.getTimezoneOffset()*60000).toISOString().slice(0,16)
@@ -57,7 +63,7 @@ function reset(keepSources=false) {
   meshMode.value=null
   if(!keepSources){sourceChoice.value='';returnedSources.value=[]}
   peerRows.value=[]
-  ++epoch; controller?.abort(); imported.value=false; importedCursor.value=null; items.value=[]; rawPreview.value=undefined
+  ++epoch; controller?.abort(); imported.value=false; importedCursor.value=null; formalCursor.value=null; items.value=[]; rawPreview.value=undefined
   state.value='idle'; error.value=''; replaying.value=undefined
 }
 watch(()=>[props.siteId,props.launchId,props.operation,props.deviceId,props.addressId,props.addressRole],()=>reset(),{flush:'sync'})
@@ -72,15 +78,20 @@ function scope() {
   } as const
 }
 
-async function load() {
-  reset(); const current=epoch
+async function load(next=false) {
+  const cursor=next?formalCursor.value:null
+  if(next&&!cursor)return
+  reset(); formalCursor.value=cursor; const current=epoch
   state.value = 'loading'
   error.value = ''
   rawPreview.value = undefined
   try {
-    const page = await getV2CollectionHistory(scope(), { limit: 20 })
+    const page = await getV2CollectionHistory(scope(), {
+      ...(cursor?{afterObservedAtNs:cursor.observed_at_ns,afterTaskId:cursor.task_id}:{}), limit: 20,
+    })
     if(current!==epoch)return
     items.value = page.items
+    formalCursor.value = page.next_cursor ?? null
     state.value = 'ready'
   } catch (cause) {
     if(current!==epoch)return
@@ -165,7 +176,7 @@ async function replay(item: V2CollectionHistoryItem) {
 <template>
   <section class="collection-history" :aria-label="`${operation} 统一采集历史`">
     <h4>统一采集历史</h4>
-    <button type="button" :disabled="state === 'loading'" @click="load">
+    <button type="button" :disabled="state === 'loading'" @click="load()">
       {{ state === 'loading' ? '读取中…' : '读取 Tasks / History' }}
     </button>
     <div class="peer-history-controls">
@@ -182,16 +193,17 @@ async function replay(item: V2CollectionHistoryItem) {
       </template>
       <button type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'imported-ac-mesh-history' : operation === 'MR_MESH_LINK' ? 'imported-mr-mesh-history' : 'imported-resource-history'" :disabled="state === 'loading'" @click="loadImported()">读取其他电脑回传历史</button>
       <p v-if="imported && state === 'ready'">已核对回传原始命令回显及事实；每页检查 16 个历史任务，未枚举后续页不得当作完整范围。</p>
-      <button v-if="imported && importedCursor" type="button" @click="loadImported(true)">下一页</button>
+      <button v-if="imported && importedCursor" type="button" data-testid="collection-history-imported-next" @click="loadImported(true)">下一页</button>
+      <button v-if="!imported && formalCursor" type="button" data-testid="collection-history-next" :disabled="state === 'loading'" @click="load(true)">下一页</button>
     </div>
     <GroundNativeMrHistory v-if="meshMode && meshTarget" :key="meshMode" :target="meshTarget" :focused="null" :ac="operation === 'AC_MESH_LINK'" :peer="meshMode==='peer'" />
     <p v-if="state === 'error'" role="alert">{{ error }}</p>
     <p v-else-if="state === 'ready' && !items.length" role="status">{{ imported ? '本页暂无匹配来源的已核对回传任务。' : '暂无已索引的历史任务。' }}</p>
     <table v-else-if="items.length">
-      <thead><tr><th>Task</th><th>结果</th><th>Facts</th><th>观测时间</th><th>证据</th></tr></thead>
+      <thead><tr><th>语义</th><th>Task</th><th>Session</th><th>结果</th><th>Facts</th><th>Raw receipt SHA-256</th><th>观测时间</th><th>证据</th></tr></thead>
       <tbody>
         <tr v-for="item in items" :key="item.task_id">
-          <td>{{ item.task_id }}</td><td>{{ item.outcome }}</td><td>{{ item.fact_count ?? '—' }}</td><td>{{ item.observed_at_ns }}</td>
+          <td>{{ operationLabel }}</td><td>{{ item.task_id }}</td><td>{{ item.session_id }}</td><td>{{ item.outcome }}</td><td>{{ item.fact_count ?? '—' }}</td><td>{{ item.raw_receipt_sha256 ?? '—' }}</td><td>{{ item.observed_at_ns }}</td>
           <td><button type="button" :disabled="replaying === item.task_id" @click="replay(item)">{{ replaying === item.task_id ? '读取中…' : '回放 Raw' }}</button></td>
         </tr>
       </tbody>
