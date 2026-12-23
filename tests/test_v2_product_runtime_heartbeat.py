@@ -238,10 +238,13 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
         monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
     monkeypatch.setattr(qp_desktop,"runtime_mode",lambda: RuntimeMode.DESKTOP)
     monkeypatch.setattr(qp_native,"runtime_mode",lambda: RuntimeMode.DESKTOP)
+    from datetime import datetime, timezone, timedelta
+    qp_times=tuple((datetime.fromisoformat(_RAW_TIME)+timedelta(milliseconds=200*seq)).isoformat(timespec="milliseconds")
+                   for seq in range(3))
     class QuickChild:
         def records(self):
             for seq in range(3):
-                yield (json.dumps({"resp":{"host":"192.0.2.3","seq":seq,"size":72,"rtt":.1}})+"\n").encode(),_RAW_TIME,100
+                yield (json.dumps({"resp":{"host":"192.0.2.3","seq":seq,"size":72,"rtt":.1}})+"\n").encode(),qp_times[seq],100
             yield (json.dumps({"summary":{"host":"192.0.2.3","xmt":3,"rcv":3,"loss":0}})+"\n").encode(), "2026-12-21T00:01:01.123+08:00",100
         def request_stop(self):pass
         def finish(self):return 0
@@ -361,13 +364,12 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
         assert all(r["current_address"]=="127.0.0.1" for r in hb)
         assert all(r["state"]=="COMPLETED" and r["fact_count"]==3 and
                    r["quick_ping_fact_evidence"]=="COMMITTED_HISTORY" and r["first_probe_received_at"]==_RAW_TIME
-                   and r["last_probe_received_at"]==_RAW_TIME and r["admitted_at_ns"] is None
+                   and r["last_probe_received_at"]==qp_times[-1] and r["admitted_at_ns"] is None
                    and r["completed_at_ns"] is None for r in qp),qp
         filtered=client.get(path,params=query|{"operation":"QUICK_PING","state":"COMPLETED"},headers=headers).json()
         assert set(r["task_id"] for r in filtered["items"])==set(r["task_id"] for r in qp)
         # The actual QP probe clock is from the native test records, unlike
         # admission/completion clocks written by the Tasks owner.
-        from datetime import datetime, timezone, timedelta
         stamp=datetime.fromisoformat(_RAW_TIME)
         start=stamp.astimezone(timezone.utc).isoformat(timespec="milliseconds")
         end=(stamp+timedelta(milliseconds=1)).astimezone(timezone.utc).isoformat(timespec="milliseconds")
@@ -379,6 +381,16 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
         assert excluded["items"]==[] and excluded["unknown_time_count"]==2
         previous=(stamp-timedelta(milliseconds=1)).astimezone(timezone.utc).isoformat(timespec="milliseconds")
         assert client.get(path,params=selection|{"from_at":previous,"before_at":start},headers=headers).json()["items"]==[]
+        gap_start=(stamp+timedelta(milliseconds=1)).astimezone(timezone.utc).isoformat(timespec="milliseconds")
+        gap_end=(stamp+timedelta(milliseconds=199)).astimezone(timezone.utc).isoformat(timespec="milliseconds")
+        gap=client.get(path,params=selection|{"from_at":gap_start,"before_at":gap_end},headers=headers).json()
+        assert gap["items"]==[] and gap["unknown_time_count"]==0 # No probe within first/last interval gap.
+        following=datetime.fromisoformat(qp_times[1]).astimezone(timezone.utc)
+        middle=client.get(path,params=selection|{"from_at":following.isoformat(timespec="milliseconds"),
+                                                "before_at":(following+timedelta(milliseconds=1)).isoformat(timespec="milliseconds")},
+                          headers=headers).json()
+        assert len(middle["items"])==2
+
         assert client.get(path,params=selection|{"from_at":start,"before_at":start},headers=headers).status_code==409
         assert client.get(path,params=selection|{"from_at":"2026-12-21T00:01:00"},headers=headers).status_code==409
         # Session-key pagination advances even when the bounded page contains
@@ -399,6 +411,13 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
         admitted=client.get(path,params=query|{"operation":"HEARTBEAT","time_kind":"ADMITTED","from_at":lower,"before_at":upper},
                             headers=headers).json()
         assert known["session_id"] in {r["session_id"] for r in admitted["items"]}
+        finished=next(r for r in hb if r["completed_at_ns"] is not None)
+        instant=datetime(1970,1,1,tzinfo=timezone.utc)+timedelta(milliseconds=int(finished["completed_at_ns"])//1_000_000)
+        completed=client.get(path,params=query|{"operation":"HEARTBEAT","time_kind":"COMPLETED",
+                        "from_at":instant.isoformat(timespec="milliseconds"),
+                        "before_at":(instant+timedelta(milliseconds=1)).isoformat(timespec="milliseconds")},headers=headers).json()
+        assert finished["session_id"] in {r["session_id"] for r in completed["items"]}
+
         # Fault injection only in this fixture: one committed session loses a
         # probe fact. The page must not report a guessed count/time and must
         # preserve the independent valid session.
