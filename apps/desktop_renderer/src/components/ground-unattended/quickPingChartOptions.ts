@@ -91,7 +91,7 @@ export function quickPingChartOption(
     tooltip: {
       trigger: 'axis', appendToBody: false, confine: true,
       extraCssText: 'pointer-events:none;max-width:360px;max-height:220px;overflow:hidden',
-      formatter: (params: unknown) => pingTooltipFormatter(points, params),
+      formatter: (params: unknown) => pingTooltipFormatter(points, params, discreteSamples),
     },
     yAxis: [
       { type: 'value', name: metric.axisUnit, min: metric.axisMin, axisLabel: { formatter: (value: number) => formatTimelineMetricValue('ping_rtt', value) } },
@@ -105,7 +105,8 @@ export function quickPingChartOption(
         // A bounded persisted probe group is not a continuous time series.
         // Keep only real observed points, no interpolation, failure spans, or invented bucket statistics.
         return [
-          { id: `ping_rtt:${target}`, name: `RTT（ms）${suffix}`, type: 'scatter', symbolSize: 8, data: data.rtt.filter(([, value]) => value !== null), itemStyle: { color: PING_CHART_COLORS.rtt } },
+          { id: `ping_rtt:${target}`, name: `RTT（ms）${suffix}`, type: 'scatter', symbolSize: 8, data: data.rtt.filter(([, value]) => value !== null), itemStyle: { color: PING_CHART_COLORS.rtt },
+            ...(target===targetKeys[0]&&selectedTime&&Number.isFinite(Date.parse(selectedTime))?{markLine:{silent:true,symbol:'none',data:[{xAxis:Date.parse(selectedTime)}]}}:{}) },
           { id: `ping_success:${target}`, name: `收到回复${suffix}`, type: 'scatter', yAxisIndex: 1, symbolSize: 8, data: data.success.filter(([, value]) => value !== null), itemStyle: { color: PING_CHART_COLORS.success } },
           { id: `ping_failure:${target}`, name: `未收到回复${suffix}`, type: 'scatter', yAxisIndex: 1, symbolSize: 8, data: data.failure.filter(([, value]) => value !== null), itemStyle: { color: PING_CHART_COLORS.failure } },
         ]

@@ -161,11 +161,11 @@ function targetFromSeries(seriesName: string, targets: string[]): string {
   return targets.includes(suffix) ? suffix : targets[0] || ''
 }
 
-export function pingTooltipFormatter(points: PingChartPoint[], params: unknown): string {
+export function pingTooltipFormatter(points: PingChartPoint[], params: unknown, allAtTime = false): string {
   const rows = Array.isArray(params) ? params as Array<{ axisValue?: number | string; seriesName?: string }> : []
   const time = Number(rows[0]?.axisValue)
   const targets = [...new Set(points.map((point) => point.target))]
-  const atTime = targets.map((target) => points.find((point) => point.target === target && point.time === time)).filter((point): point is PingChartPoint => Boolean(point))
+  const atTime = allAtTime ? points.filter(point=>point.time===time) : targets.map((target) => points.find((point) => point.target === target && point.time === time)).filter((point): point is PingChartPoint => Boolean(point))
   const body = atTime.map((point) => [
     targets.length > 1 ? `目标：${escape(point.target)}` : '',
     `RTT：${point.rtt === null ? '无数据' : `${escape(point.rtt)} ms`}`,

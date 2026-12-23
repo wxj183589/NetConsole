@@ -257,6 +257,9 @@ export interface IntegerQuickPingHistory {
   task_id: IntegerWireId
   session_id: IntegerWireId
   prior_launch_id?: string
+  evidence?: 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' | 'ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED' | 'MANIFEST_BOUND_COMMITTED_FACTS'
+  source_id?: IntegerWireId
+  generation_id?: IntegerWireId
   has_more?: boolean
   next_cursor?: number | null
   target?: IntegerQuickPingHistoryTarget

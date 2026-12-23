@@ -491,6 +491,17 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
                 assert item["facts"]==3 and item["persisted_state"]=="COMPLETED"
                 assert prior.status_code==200,prior.text
                 assert len(prior.json()["facts"])==3
+                ordinary=client.get(url+"quick-ping/history",params=scope|{"task_id":item["task_id"],"session_id":item["session_id"],
+                    "received_from":"2026-12-20T16:01:00.000Z","received_before":"2026-12-20T16:01:02.000Z","limit":3},headers=headers)
+                assert ordinary.status_code==200,ordinary.text
+                dto=ordinary.json()
+                assert len(dto["facts"])==3 and dto["evidence"]=="ENROLLED_TASKS_RAW_FACTS_RECONCILED"
+                assert dto["source_id"]>0 and dto["generation_id"]>0
+                assert dto["target"]["device_id"]==int(item["device_id"]) and dto["target"]["address_id"]==int(item["address_id"])
+                other=next(row for row in completed["items"] if row["task_id"]!=item["task_id"])
+                wrong=client.get(url+"quick-ping/history",params=scope|{"task_id":item["task_id"],"session_id":other["session_id"]},headers=headers)
+                assert wrong.status_code in {403,503}
+
         # The terminal launch deliberately closes its live Syslog command
         # surface. Read the durable independent History instead of reopening
         # an owner just to get an in-memory view.
