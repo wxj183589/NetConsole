@@ -273,8 +273,8 @@ class ProductAcResourceOwner:
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("AC resource owner is running")
         try:
-            if self._stop.is_set():
-                raise RuntimeError("AC resource owner is stopping")
+            if self._stop.is_set() or self._close_unconfirmed:
+                raise RuntimeError("AC resource owner stopping or drain unconfirmed")
             with _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant:
                 if grant != self._grant:
                     raise PermissionError("AC resource independent approval changed")

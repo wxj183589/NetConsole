@@ -55,7 +55,12 @@ def install_persistent_switch_ports_route(
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         try:
-            current = read_switch_port_current(site, device_id=device, address_id=address)
+            if owner is not None and "dynamic" not in site.domains:
+                current = owner.read_current(device_id=device, address_id=address)
+            else:
+                current = read_switch_port_current(site, device_id=device, address_id=address)
+        except PermissionError:
+            raise HTTPException(403, "operator switch port read scope required", headers=_NO_STORE) from None
         except LookupError:
             raise HTTPException(404, "switch port target is not enrolled", headers=_NO_STORE) from None
         except (OSError, sqlite3.DatabaseError, ValueError, RuntimeError):

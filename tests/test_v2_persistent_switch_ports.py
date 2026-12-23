@@ -292,3 +292,99 @@ def test_switch_port_capture_keeps_all_raw_multi_neighbor_reports_without_last_w
         "display lldp neighbor-information list": _LLDP + _LLDP,
     })[0]
     assert duplicate["neighbor_mac"] == "0011.2233.4455"
+
+
+def test_live_switch_port_current_uses_only_exact_idle_owner_and_pinned_dynamic(switch_site, monkeypatch):
+    from contextlib import contextmanager
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import ApprovedV2CollectorReservation
+    from netconsole.application.rail_transit.v2_persistent_switch_port_capture import ApprovedSwitchPortSlot
+    from netconsole.backend import v2_product_switch_ports_approval as owner_module
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_switch_ports import install_persistent_switch_ports_route
+    from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
+
+    site, device_id, address_id, source_id, generation_id = switch_site
+    enrollment = TrustedV2CatalogEnrollment(site.directory.parent, site.site_id, "a"*64, "a"*16, "b"*32, "c"*64)
+    reservation = ApprovedV2CollectorReservation(enrollment, "d"*32)
+    slot = ApprovedSwitchPortSlot(reservation, _target(switch_site), 12, "1"*32, "2"*32, "3"*32, "4"*32, "5"*32)
+    launch, token = "a"*32, "b"*32
+    grant = SimpleNamespace(slot=slot, launch=launch)
+    identity = slot.dynamic_file_id
+    pins = []
+
+    @contextmanager
+    def hold(_selection, _receipt, requested_launch):
+        assert requested_launch == launch
+        yield grant
+
+    @contextmanager
+    def reserve(actual, *, approved_static_file_id):
+        assert (actual, approved_static_file_id) == (reservation, slot.static_file_id)
+        scoped = _ReadOnlySite(site.directory, site.site_id, Event())
+        try:
+            yield scoped
+        finally:
+            scoped.closed.set()
+
+    class Driver:
+        def open_checked(self, path, _stack, **options):
+            assert path == site.directory / "dynamic.sqlite3"
+            assert options["snapshot_reader"] is True and options["raw_writer"] is False
+            pins.append(path)
+            return path, SimpleNamespace(volume=int(enrollment.approved_root_volume_id, 16), file_id=bytes.fromhex(identity))
+
+    @contextmanager
+    def pin(root):
+        assert root == enrollment.root
+        yield SimpleNamespace(api=Driver(), acl=SimpleNamespace(check=lambda *_a, **_k: None),
+                              volume_id=enrollment.approved_root_volume_id, file_id=enrollment.approved_root_file_id)
+
+    monkeypatch.setattr(owner_module, "_hold_native_grant", hold)
+    monkeypatch.setattr(owner_module, "_reserve_persistent_v2_collector", reserve)
+    monkeypatch.setattr(owner_module, "pin_persistent_windows_root", pin)
+    owner = owner_module.ProductSwitchPortOwner(None, None, launch, credential_provider=lambda *_: None,
+                                                budget=ResourceBudget(), sample=_sample)
+    static_only = replace(site, domains=("static",))
+    publish_switch_port_snapshot(site, task_id=51, session_id=52, device_id=device_id, address_id=address_id,
+                                 source_id=source_id, generation_id=generation_id, observed_at_ns=101,
+                                 evidence="a"*64, ports=({"interface_name": "GE1/0/1", "link_status": "UP"},))
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=token)
+    install_persistent_switch_ports_route(app, static_only, launch, owner=owner)
+    params = {"site_id": str(site.site_id), "requested_launch_id": launch,
+              "device_id": str(device_id), "address_id": str(address_id)}
+    headers = {DESKTOP_SESSION_HEADER: token}
+    uri = "/api/v2/integer/catalog/switch-port-inventory"
+    before = {path.name: path.read_bytes() for path in site.directory.glob("*.sqlite3")}
+    with TestClient(app) as client:
+        assert client.get(uri, params=params).status_code == 401
+        assert client.get(uri, params=params | {"address_id": str(address_id + 1)}, headers=headers).status_code == 403
+        assert pins == []
+        owner._lock.acquire()
+        try:
+            assert client.get(uri, params=params, headers=headers).status_code == 503
+        finally:
+            owner._lock.release()
+        assert not pins
+        response = client.get(uri, params=params, headers=headers)
+        assert response.status_code == 200 and response.json()["items"][0]["link_status"] == "UP"
+        assert len(pins) == 1
+        identity = "9"*32
+        assert client.get(uri, params=params, headers=headers).status_code == 403
+        identity = slot.dynamic_file_id
+        owner._close_unconfirmed = True
+        assert client.get(uri, params=params, headers=headers).status_code == 503
+        owner._close_unconfirmed = False
+        owner.request_shutdown()
+        assert client.get(uri, params=params, headers=headers).status_code == 503
+    assert before == {path.name: path.read_bytes() for path in site.directory.glob("*.sqlite3")}
+
+    no_owner = FastAPI()
+    no_owner.add_middleware(DesktopSessionMiddleware, token=token)
+    install_persistent_switch_ports_route(no_owner, static_only, launch)
+    with TestClient(no_owner) as client:
+        assert client.get(uri, params=params, headers=headers).status_code == 503

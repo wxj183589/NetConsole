@@ -34,7 +34,9 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation, _hex, _protected_profile,
 )
+from netconsole.repositories.v2_persistent_switch_ports import read_switch_port_current
 from netconsole.storage.v2_host_operator_approval import _hold_product_grant
+from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
 
 _FILENAME = "product-switch-port-inventory-approval.json"
@@ -246,6 +248,34 @@ class ProductSwitchPortOwner:
                             error_code="cancelled" if self._stop.is_set() else type(exc).__name__, observed_at_ns=time_ns(),
                         )
                     raise
+        finally:
+            self._lock.release()
+
+
+    def read_current(self, *, device_id: int, address_id: int) -> dict:
+        """Read only the independently approved switch after its writer is idle."""
+        if (device_id, address_id) != (self.request.device_id, self.request.address_id):
+            raise PermissionError("switch port live read requires the exact Host target")
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("switch port owner is running")
+        try:
+            if self._stop.is_set() or self._close_unconfirmed:
+                raise RuntimeError("switch port owner stopping or drain unconfirmed")
+            with _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant:
+                if grant != self._grant:
+                    raise PermissionError("switch port independent approval changed")
+                slot = grant.slot
+                enrollment = slot.reservation.enrollment
+                with (
+                    _reserve_persistent_v2_collector(slot.reservation, approved_static_file_id=slot.static_file_id) as site,
+                    pin_persistent_windows_root(enrollment.root) as root, ExitStack() as held,
+                ):
+                    if (root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
+                        raise PermissionError("switch port Current root differs from approval")
+                    _, identity = _pin_raw_object(root, site.directory / "dynamic.sqlite3", held)
+                    if identity != slot.dynamic_file_id:
+                        raise PermissionError("switch port Current Dynamic differs from approval")
+                    return read_switch_port_current(site, device_id=device_id, address_id=address_id)
         finally:
             self._lock.release()
 
