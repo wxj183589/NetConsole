@@ -865,7 +865,7 @@ import {createServer} from 'node:http'
 import {createInterface} from 'node:readline'
 const input=createInterface({input:process.stdin})
 const emit=value=>process.stdout.write(JSON.stringify(value)+'\\n')
-let initial,server,pending,count=0
+let initial,server,pending,terminal,count=0
 input.on('line',line=>{
  const msg=JSON.parse(line)
  if(!initial){
@@ -892,7 +892,7 @@ input.on('line',line=>{
     if(url.pathname==='/api/v2/integer/collection-history/'+base.task_id+'/raw'){res.setHeader('x-netconsole-raw-receipt-sha256','${digest}');return res.end('synthetic Raw')}
     res.writeHead(404).end()
    })
-   server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,export_directory:process.cwd(),machine_runtime_heartbeat_return:true,local_ssh_configuration:true,runtime_collection_operations:['ac-mesh-link','mr-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory']}))
+   server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,export_directory:process.cwd(),machine_runtime_heartbeat_return:true,local_ssh_configuration:true,runtime_terminal_enabled:true,runtime_collection_operations:['ac-mesh-link','mr-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory']}))
  }else if(['export-heartbeat-transfer','import-heartbeat-transfer'].includes(msg.command)){
    const valid=msg.site_id===8&&msg.launch_id===initial.launch_id&&msg.filename==='heartbeat.zip'&&Object.keys(msg).sort().join(',')==='command,filename,launch_id,request_id,site_id'
    const writing=msg.command==='export-heartbeat-transfer'
@@ -912,6 +912,22 @@ input.on('line',line=>{
    emit({event:pending.operation+'-credential',request_id:msg.request_id,status:pending.credential?'accepted':'failed'})
  }else if(msg.command==='cancel-runtime-collection'){
    emit({event:'runtime-collection-cancel',request_id:msg.request_id,status:msg.request_id===pending?.id?'cancelled':'failed'});pending=null
+ }else if(msg.command==='prepare-runtime-terminal'){
+   const valid=msg.site_id==='8'&&msg.launch_id===initial.launch_id&&msg.device_id==='9'&&msg.address_id==='6'&&['SSH','TELNET'].includes(msg.protocol)
+   if(!valid){emit({event:'runtime-terminal-prepare',request_id:msg.request_id,status:'failed'});return}
+   terminal={id:msg.request_id,scope:{site_id:'8',launch_id:initial.launch_id,device_id:'9',address_id:'6',protocol:msg.protocol,address:'192.0.2.1',role:'BACKUP'}}
+   emit({event:'runtime-terminal-prepare',request_id:msg.request_id,status:'prepared',scope:terminal.scope})
+ }else if(msg.command==='provide-runtime-terminal-credential'){
+   const valid=terminal&&msg.request_id===terminal.id&&JSON.stringify(msg.scope)===JSON.stringify(terminal.scope)&&msg.username==='fixture'&&msg.password==='secret'
+   emit({event:'runtime-terminal-open',request_id:msg.request_id,status:valid?'opened':'failed',...(valid?{session:{session_handle:1,device_id:9,address_id:6,role:'BACKUP',address:'192.0.2.1',protocol:terminal.scope.protocol,state:'OPEN'}}:{})})
+   terminal=null
+ }else if(msg.command==='runtime-terminal-use-saved'){
+   const valid=terminal&&msg.request_id===terminal.id&&JSON.stringify(msg.scope)===JSON.stringify(terminal.scope)
+      &&msg.scope_key==='a'.repeat(64)&&terminal.scope.protocol==='SSH'
+   emit({event:'runtime-terminal-open',request_id:msg.request_id,status:valid?'opened':'failed',...(valid?{session:{session_handle:2,device_id:9,address_id:6,role:'BACKUP',address:'192.0.2.1',protocol:'SSH',state:'OPEN'}}:{})})
+   terminal=null
+ }else if(msg.command==='cancel-runtime-terminal'){
+   emit({event:'runtime-terminal-cancel',request_id:msg.request_id,status:msg.request_id===terminal?.id?'cancelled':'failed'});terminal=null
  }else if(msg.command==='shutdown'){
    input.close();server.close(()=>emit({event:'closed'}));server.closeAllConnections()
  }
@@ -941,6 +957,18 @@ input.on('line',line=>{
       assert.equal(await prepared.collect(),'observed')
       assert.equal(await prepared.collect(),'failed')
     }
+    assert.equal(owned.runtimeTerminalEnabled,true)
+    assert.equal(await owned.prepareRuntimeTerminal('999','6','SSH'),'failed')
+    const cancelledTerminal=await owned.prepareRuntimeTerminal('9','6','SSH')
+    assert.equal(await cancelledTerminal.cancel(),'cancelled')
+    const terminal=await owned.prepareRuntimeTerminal('9','6','TELNET')
+    assert.equal(terminal.scope.protocol,'TELNET')
+    assert.deepEqual(await terminal.provide({username:'fixture',password:'secret',port:23}),{
+      session_handle:1,device_id:9,address_id:6,role:'BACKUP',address:'192.0.2.1',protocol:'TELNET',state:'OPEN',
+    })
+    assert.equal(await terminal.provide({username:'fixture',password:'secret',port:23}),'failed')
+    const savedTerminal=await owned.prepareRuntimeTerminal('9','6','SSH')
+    assert.deepEqual(await savedTerminal.useSaved('a'.repeat(64)),{session_handle:2,device_id:9,address_id:6,role:'BACKUP',address:'192.0.2.1',protocol:'SSH',state:'OPEN'})
     await owned.close(); owned=undefined
   } finally {if(owned)await owned.close().catch(()=>undefined);await unlink(executable);await rmdir(root)}
 })

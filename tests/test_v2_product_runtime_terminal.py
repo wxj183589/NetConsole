@@ -113,15 +113,15 @@ def test_native_direct_transport_real_localhost_shell_and_release(protocol):
     assert b"system-view" in b"".join(received)
 
 
-def test_private_terminal_prepare_open_and_authenticated_live_io(ordinary):
+def test_private_terminal_prepare_open_and_authenticated_live_io(ordinary,monkeypatch):
     from io import StringIO
     import json
     from threading import Event
-    from fastapi import FastAPI
     from fastapi.testclient import TestClient
-    from netconsole.backend.desktop_session import DesktopSessionMiddleware, DESKTOP_SESSION_HEADER
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER
     from netconsole.backend.v2_product_runtime_terminal import ProductTerminalPrivateRequests, runtime_terminal_private_command
-    from netconsole.backend.v2_persistent_terminal import install_persistent_terminal_routes
+    from netconsole.backend import v2_persistent_catalog as product
+    from contextlib import contextmanager
     from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
     transports=[]
     def factory(target,credential):
@@ -153,23 +153,45 @@ def test_private_terminal_prepare_open_and_authenticated_live_io(ordinary):
     assert "synthetic" not in output.getvalue()
     assert prepared("c"*32)["status"]=="prepared"
     assert private({"command":"cancel-runtime-terminal","request_id":"c"*32,**scope})["status"]=="cancelled"
-    app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token="b"*32)
-    view=_ReadOnlySite(ordinary.site.directory,ordinary.site.site_id,Event(),domains=("static",))
-    install_persistent_terminal_routes(app,view,ordinary.launch,owner=owner)
-    path="/api/v2/integer/terminal/sessions"
-    params={"site_id":scope["site_id"],"requested_launch_id":ordinary.launch}
-    headers={DESKTOP_SESSION_HEADER:"b"*32}
-    with TestClient(app) as client:
-        assert client.get(path,params=params).status_code==401
-        assert client.post(path,params=params,headers=headers,json={"host":"192.0.2.99"}).status_code==405
-        assert client.get(path,params=params|{"site_id":"999"},headers=headers).status_code==409
-        assert client.get(path,params=params,headers=headers).json()["sessions"][0]["state"]=="OPEN"
-        response=client.get(path+"/1/output",params=params|{"after_sequence":0},headers=headers)
-        assert response.status_code==200 and response.headers["cache-control"]=="no-store"
-        assert response.json()["data"]=="test prompt"
-        assert client.post(path+"/1/input",params=params,headers=headers,json={"data":"echo","input_key":""}).json()["status"]=="accepted"
-        assert client.post(path+"/1/input",params=params,headers=headers,json={"data":"x","input_key":"","host":"other"}).status_code==400
-        assert client.post(path+"/1/resize",params=params,headers=headers,json={"cols":90,"rows":30}).json()["status"]=="accepted"
-        assert client.delete(path+"/1",params=params,headers=headers).json()["status"]=="closed"
-        assert client.get(path+"/1/output",params=params|{"after_sequence":1},headers=headers).status_code==403
+    @contextmanager
+    def live_scope(enrollment, **kwargs):
+        view=_ReadOnlySite(ordinary.site.directory,ordinary.site.site_id,Event(),domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+    monkeypatch.setattr(product,"open_pinned_live_static_catalog_scope",live_scope)
+    with product.open_v2_persistent_catalog(ordinary.runtime.enrollment,session_token="b"*32,launch_id=ordinary.launch,
+        live_static_enrollment=ordinary.runtime.live_static_enrollment,runtime_admission=ordinary.runtime,
+        runtime_terminal=owner) as app:
+        path="/api/v2/integer/terminal/sessions"
+        params={"site_id":scope["site_id"],"requested_launch_id":ordinary.launch}
+        headers={DESKTOP_SESSION_HEADER:"b"*32}
+        with TestClient(app) as client:
+            assert client.get(path,params=params).status_code==401
+            assert client.post(path,params=params,headers=headers,json={"host":"192.0.2.99"}).status_code==405
+            assert client.get(path,params=params|{"site_id":"999"},headers=headers).status_code==409
+            assert client.get(path,params=params,headers=headers).json()["sessions"][0]["state"]=="OPEN"
+            response=client.get(path+"/1/output",params=params|{"after_sequence":0},headers=headers)
+            assert response.status_code==200 and response.headers["cache-control"]=="no-store"
+            assert response.json()["data"]=="test prompt"
+            assert client.post(path+"/1/input",params=params,headers=headers,json={"data":"echo","input_key":""}).json()["status"]=="accepted"
+            assert client.post(path+"/1/input",params=params,headers=headers,json={"data":"x","input_key":"","host":"other"}).status_code==400
+            assert client.post(path+"/1/resize",params=params,headers=headers,json={"cols":90,"rows":30}).json()["status"]=="accepted"
+            assert client.delete(path+"/1",params=params,headers=headers).json()["status"]=="closed"
+            assert client.get(path+"/1/output",params=params|{"after_sequence":1},headers=headers).status_code==403
+        # Product close must drain a live terminal even after the unattended
+        # aggregate has already stopped (interactive sessions are not collectors).
+        assert prepared("d"*32)["status"]=="prepared"
+        opened_two=provide("d"*32,json.loads(output.getvalue().splitlines()[-1])["scope"])
+        assert opened_two["status"]=="opened"
+        with TestClient(app) as client:
+            aggregate=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
+            assert aggregate.status_code==200
+            assert owner.list_sessions()[0]["state"]=="OPEN"
+        transports[-1].close_failure=True
+        app.state.request_quick_ping_shutdown()
+        assert app.state.probe_owned_shutdown()=="pending"
+        transports[-1].close_failure=False
+        assert app.state.probe_owned_shutdown()=="closed"
     assert owner.shutdown_drained

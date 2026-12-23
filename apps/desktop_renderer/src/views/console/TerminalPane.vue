@@ -7,6 +7,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import '@xterm/xterm/css/xterm.css'
 
 import { getPlatformAdapter } from '../../platform/runtime'
+import { readNativeTerminal, sendNativeTerminal, resizeNativeTerminal, type NativeTerminalScope, type NativeTerminalViewSession } from '../../api/v2NativeTerminal'
 import { t } from '../../i18n/runtime'
 
 import {
@@ -32,7 +33,8 @@ import {
 type TerminalInputKey = '' | 'Backspace'
 
 const props = defineProps<{
-  session: TerminalSession
+  session: TerminalSession | NativeTerminalViewSession
+  nativeScope?: NativeTerminalScope
   ticket?: string
   active?: boolean
   focused?: boolean
@@ -59,6 +61,16 @@ let terminal: Terminal | null = null
 let fitAddon: FitAddon | null = null
 let searchAddon: SearchAddon | null = null
 let socket: WebSocket | null = null
+let nativePoll: AbortController | undefined
+let nativeWrite: Promise<void> = Promise.resolve()
+let queuedNativeWrites=0
+let nativeWriteFailed=false
+const isNative = () => !!props.nativeScope && 'session_handle' in props.session
+const legacySession = () => 'session_id' in props.session ? props.session : undefined
+const sessionId = () => isNative() && 'session_handle' in props.session ? String(props.session.session_handle) : legacySession()?.session_id || ''
+const activeChannel = () => isNative() ? nativePoll : socket
+const channelOpen = () => isNative() ? connected.value && !nativeWriteFailed : socket?.readyState===WebSocket.OPEN
+
 let resizeObserver: ResizeObserver | null = null
 let disposed = false
 let initialTicket = props.ticket || ''
@@ -72,7 +84,7 @@ const findVisible = ref(false)
 const findQuery = ref('')
 const findCaseSensitive = ref(false)
 const localHighlightRules = ref<TerminalHighlightRule[]>([])
-const terminalEnded = () => props.closing || ['CLOSING', 'CLOSED', 'FAILED', 'CANCELLED', 'DISCONNECTED'].includes(props.session.state)
+const terminalEnded = () => props.closing || ['CLOSING', 'CLOSED', 'FAILED', 'CANCELLED', 'DISCONNECTED', 'DRAIN_UNCONFIRMED'].includes(props.session.state)
 const mayFocus = () => props.focused !== false && props.active !== false && props.workspaceVisible !== false
 
 interface TerminalContextAction {
@@ -90,7 +102,7 @@ const contextActions = computed<TerminalContextAction[]>(() => [
   { id: 'copy-paste', label: t('console.context.copy_paste', '复制并粘贴'), needsSelection: true, needsConnection: true },
   { id: 'quoted-paste', label: t('console.context.quoted_paste', '粘贴为引用'), needsConnection: true },
   { id: 'open-url', label: t('console.context.open_url', '打开链接'), needsUrl: true },
-  { id: 'add-keyword', label: t('console.context.add_keyword', '添加关键词'), needsSelection: true },
+  ...(!isNative() ? [{ id: 'add-keyword', label: t('console.context.add_keyword', '添加关键词'), needsSelection: true }] : []),
   { id: 'find', label: t('console.context.find', '查找'), shortcut: 'Ctrl+F' },
   { id: 'select-all', label: t('console.context.select_all', '全选'), shortcut: 'Ctrl+Shift+A' },
   { id: 'print', label: t('console.context.print', '打印选中内容'), needsSelection: true },
@@ -148,7 +160,7 @@ let latestGeneration: number | undefined
 let latestConnectionState: string | undefined
 const usableTransport = () => !latestConnectionState || latestConnectionState === 'CONNECTED'
 const pasteTarget = computed(() => [
-  props.session.device_name, props.session.session_name || props.session.session_id,
+  "deviceName" in props.session ? props.session.deviceName : props.session.device_name, legacySession()?.session_name || "",
   props.session.address, props.session.protocol,
 ].filter(Boolean).join(' · '))
 
@@ -163,10 +175,10 @@ const pasteFailure = ref<{
 }>()
 
 async function deliverPaste(text: string, requireFocus: boolean, firstLineNumber = 1): Promise<void> {
-  if (!terminal || pasteSending || terminalEnded() || socket?.readyState !== WebSocket.OPEN || !usableTransport()) return
+  if (!terminal || pasteSending || terminalEnded() || !channelOpen() || !usableTransport()) return
   const target = terminal
-  const connection = socket
-  const sessionId = props.session.session_id
+  const connection = activeChannel()
+  const capturedId = sessionId()
   const generation = latestGeneration
   const pasteTaskId = ++pasteTaskSequence
   pasteSending = true
@@ -188,8 +200,8 @@ async function deliverPaste(text: string, requireFocus: boolean, firstLineNumber
   }
   const stateFailureReason = () => {
     if (disposed) return '终端已关闭，剩余命令未发送'
-    if (props.session.session_id !== sessionId) return '会话已切换，剩余命令未发送'
-    if (socket !== connection || !usableTransport() || terminalEnded()) return '终端连接已变化，剩余命令未发送'
+    if (sessionId() !== capturedId) return '会话已切换，剩余命令未发送'
+    if (activeChannel() !== connection || !usableTransport() || terminalEnded()) return '终端连接已变化，剩余命令未发送'
     if (generation !== latestGeneration) return '终端代次已变化，剩余命令未发送'
     if (requireFocus && !mayFocus()) return '终端焦点或目标已变化，剩余命令未发送'
     if (synchronized && !props.syncInput) return '同步目标已变化，剩余命令未发送'
@@ -203,8 +215,8 @@ async function deliverPaste(text: string, requireFocus: boolean, firstLineNumber
       pasteProgress.value = progress
     }
     for (const [index, line] of lines.entries()) {
-      if (disposed || socket !== connection || target !== terminal || generation !== latestGeneration
-        || props.session.session_id !== sessionId || !usableTransport() || terminalEnded()
+      if (disposed || activeChannel() !== connection || target !== terminal || generation !== latestGeneration
+        || sessionId() !== capturedId || !usableTransport() || terminalEnded()
         || (requireFocus && !mayFocus()) || (synchronized && !props.syncInput)) {
         fail(index, stateFailureReason())
         return
@@ -216,7 +228,8 @@ async function deliverPaste(text: string, requireFocus: boolean, firstLineNumber
       if (progress && pasteProgress.value) pasteProgress.value.currentLine = line.lineNumber
       receivingSynchronizedPaste = true
       try {
-        target.paste(line.payload)
+        if (isNative()) await queueNativeInput(line.payload, "")
+        else target.paste(line.payload)
       } catch (error) {
         fail(index, error instanceof Error ? `${error.message}；投递结果未知，重试可能重复` : '终端写入异常；投递结果未知，重试可能重复', 'DELIVERY_UNKNOWN')
         return
@@ -255,11 +268,11 @@ async function pasteText(text: string, quoted = false, firstLineNumber = 1): Pro
     emit('synchronizedPaste', quoted ? quotePastedLines(text) : text)
     return
   }
-  const id = props.session.session_id
-  const connection = socket
+  const id = sessionId()
+  const connection = activeChannel()
   const generation = latestGeneration
   const send = (edited: string) => {
-    if (disposed || props.session.session_id !== id || !mayFocus() || socket !== connection || generation !== latestGeneration) return
+    if (disposed || sessionId() !== id || !mayFocus() || activeChannel() !== connection || generation !== latestGeneration) return
     void deliverPaste(quoted ? quotePastedLines(edited) : edited, true, firstLineNumber)
     terminal?.focus()
   }
@@ -331,6 +344,7 @@ function printSelection(text: string): void {
 }
 
 async function addKeyword(text: string): Promise<void> {
+  if (isNative()) return
   try {
     const { value } = await ElMessageBox.prompt('输入要高亮的关键词', '添加终端关键词', {
       inputValue: text.trim().split(/\s+/).slice(0, 1)[0],
@@ -506,8 +520,9 @@ function createTerminal(): void {
   })
   terminal.onResize(({ cols, rows }) => {
     const dimensions = `${cols}:${rows}`
-    if (socket?.readyState === WebSocket.OPEN && dimensions !== lastDimensions && props.workspaceVisible !== false) {
-      socket.send(JSON.stringify({ type: 'resize', cols, rows }))
+    if (channelOpen() && dimensions !== lastDimensions && props.workspaceVisible !== false) {
+      if (isNative() && props.nativeScope) void resizeNativeTerminal(props.nativeScope, sessionId(), cols, rows).catch(()=>nativeFailure("终端窗口调整未确认"))
+      else socket?.send(JSON.stringify({ type: 'resize', cols, rows }))
       lastDimensions = dimensions
     }
   })
@@ -517,8 +532,9 @@ function createTerminal(): void {
 }
 
 function sendInput(data: string, inputKey: TerminalInputKey = ''): void {
-  if (terminalEnded() || !usableTransport() || socket?.readyState !== WebSocket.OPEN) return
-  socket.send(JSON.stringify({
+  if (terminalEnded() || !usableTransport() || !channelOpen()) return
+  if (isNative()) { void queueNativeInput(data,inputKey).catch(()=>undefined); return }
+  socket?.send(JSON.stringify({
     type: 'input',
     data,
     connection_generation: latestGeneration,
@@ -530,14 +546,64 @@ function receiveSynchronizedPaste(text: string): void {
   void deliverPaste(text, false)
 }
 
+function nativeFailure(message:string) {
+  nativeWriteFailed=true
+  connected.value=false
+  connectionMessage.value=message
+  nativePoll?.abort()
+  emit('notice',message)
+}
+
+function queueNativeInput(data:string,inputKey:string):Promise<void> {
+  const scope=props.nativeScope, handle=sessionId()
+  if (!scope || nativeWriteFailed || !connected.value || queuedNativeWrites>=64) {
+    nativeFailure('终端输入积压或连接不可用，未确认的输入不会自动重试')
+    return Promise.reject(new Error('终端输入不可用'))
+  }
+  queuedNativeWrites+=1
+  const task=nativeWrite.then(async()=>{
+    if (disposed || nativeWriteFailed || handle!==sessionId()) throw new Error('终端连接已变化')
+    await sendNativeTerminal(scope,handle,data,inputKey)
+  })
+  nativeWrite=task.catch(()=>{nativeFailure('终端输入投递未确认，请核对后再操作')}).finally(()=>{queuedNativeWrites-=1})
+  return task
+}
+
+async function openNativeChannel():Promise<void> {
+  const scope=props.nativeScope, handle=sessionId()
+  if (!scope || disposed || nativePoll) return
+  const control=nativePoll=new AbortController()
+  connected.value=true
+  connectionMessage.value='终端通道已连接'
+  fit()
+  if (mayFocus()) terminal?.focus()
+  let sequence=0
+  try {
+    while (!disposed && !terminalEnded() && !control.signal.aborted) {
+      const part=await readNativeTerminal(scope,handle,sequence,control.signal)
+      if (disposed || control.signal.aborted || handle!==sessionId()) return
+      if (part.data) terminal?.write(highlightOutput(part.data))
+      sequence=part.sequence
+      if (!part.data) await new Promise(resolve=>setTimeout(resolve,80))
+    }
+  } catch {
+    if (!control.signal.aborted && !disposed && !terminalEnded()) nativeFailure('终端连接已断开或输出未确认')
+  } finally {
+    if (nativePoll===control) { nativePoll=undefined; connected.value=false }
+  }
+}
+
 async function openSocket(): Promise<void> {
+  if (isNative()) { await openNativeChannel(); return }
   if (disposed || opening || terminalEnded() || socket?.readyState === WebSocket.OPEN || socket?.readyState === WebSocket.CONNECTING) return
   opening = true
   try {
-    const ticket = initialTicket || (await issueTerminalTicket(props.session.session_id)).ticket
+    const id = legacySession()?.session_id
+    if (!id) return
+    const ticket = initialTicket || (await issueTerminalTicket(id)).ticket
     initialTicket = ''
     if (disposed || terminalEnded()) return
-    const connection = new WebSocket(terminalWebSocketUrl(props.session.session_id, ticket))
+    const connection = new WebSocket(terminalWebSocketUrl(id, ticket))
     socket = connection
     connectionMessage.value = '正在建立终端通道…'
     connection.addEventListener('open', () => {
@@ -708,6 +774,7 @@ onBeforeUnmount(() => {
   host.value?.removeEventListener('paste', handleNativePaste, true)
   host.value?.removeEventListener('keydown', handleTerminalKeydown, true)
   resizeObserver?.disconnect()
+  nativePoll?.abort()
   socket?.close()
   terminal?.dispose()
   searchAddon = null
@@ -722,7 +789,7 @@ defineExpose({ clear, fit, focus, search, inspect, executeMenuFunction, sendInpu
 </script>
 
 <template>
-  <div class="terminal-pane" :data-session-id="session.session_id">
+  <div class="terminal-pane" :data-session-id="sessionId()">
     <div ref="host" class="terminal-host" />
     <div v-if="pasteProgress" class="terminal-paste-progress" @pointerdown.prevent>
       <span role="status">{{ t('console.paste.sending', '正在发送粘贴内容') }} · 已完成 {{ pasteProgress.sent }}/{{ pasteProgress.total }} · 第 {{ pasteProgress.currentLine }} 行</span>
@@ -761,9 +828,9 @@ defineExpose({ clear, fit, focus, search, inspect, executeMenuFunction, sendInpu
         <span>{{ action.label }}</span><kbd v-if="action.shortcut">{{ action.shortcut }}</kbd>
       </button>
     </NcContextMenu>
-    <div v-if="!connected || session.connection_state === 'RECONNECTING' || session.connection_state === 'AUTH_FAILED'" class="terminal-connection-overlay">
+    <div v-if="!connected || legacySession()?.connection_state === 'RECONNECTING' || legacySession()?.connection_state === 'AUTH_FAILED'" class="terminal-connection-overlay">
       <span class="terminal-connection-dot" />
-      {{ session.connection_state === 'RECONNECTING' ? '正在重新连接设备…' : session.error_message || connectionMessage }}
+      {{ legacySession()?.connection_state === 'RECONNECTING' ? '正在重新连接设备…' : legacySession()?.error_message || connectionMessage }}
     </div>
   </div>
 </template>

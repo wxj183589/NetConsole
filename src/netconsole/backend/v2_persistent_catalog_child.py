@@ -49,6 +49,7 @@ from netconsole.backend.v2_product_mr_mesh_approval import PendingMrMeshCredenti
 from netconsole.backend.v2_product_ac_mesh_approval import PendingAcMeshCredential, _hold_ac_grant
 from netconsole.backend.v2_product_runtime_mesh import runtime_finite_private_command as _runtime_finite_command
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore, local_ssh_private_command
+from netconsole.backend.v2_product_runtime_terminal import runtime_terminal_private_command
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.backend.v2_product_native_launch import consume_product_native_launch, persist_product_native_launch_closed
 from netconsole.backend.v2_product_launch_rotation import rotate_stopped_product_native_launch
@@ -760,6 +761,8 @@ def serve_from_parent(
     mr_mesh_prompt = None
     ac_mesh_prompt = None
     runtime_finite_owners = {}
+    runtime_terminal = None
+    runtime_terminal_requests = None
     approved_launch = None
     additive_runtime_launch = None
     additive_runtime_selection = None
@@ -1112,6 +1115,13 @@ def serve_from_parent(
             ac_mesh_prompt = None
         with ExitStack() as held:
             owner_kwargs = {"session_token": request["session_token"], "launch_id": request["launch_id"]}
+            if runtime_admission is not None:
+                from netconsole.backend.v2_product_runtime_terminal import ProductRuntimeTerminal, ProductTerminalPrivateRequests
+                runtime_terminal = ProductRuntimeTerminal(
+                    runtime_admission, budget=ResourceBudget(), sample=lambda: ResourceSample(disk_usage(receipt.root).free),
+                )
+                runtime_terminal_requests = ProductTerminalPrivateRequests(runtime_terminal)
+                owner_kwargs["runtime_terminal"] = runtime_terminal
             if live_catalog is not None:
                 owner_kwargs["live_static_enrollment"] = live_catalog
             if runtime_admission is not None:
@@ -1361,6 +1371,11 @@ def serve_from_parent(
                             )
                             or local_ssh_private_command(command,store=local_ssh,coordinators=runtime_finite_owners,site_id=site_id,
                                 launch_id=request["launch_id"],running=lambda: server.started and not server.should_exit,output=output)
+                            or (runtime_terminal_requests is not None and runtime_terminal_private_command(
+                                command, requests=runtime_terminal_requests, site_id=site_id, ssh_store=local_ssh,
+                                launch_id=request["launch_id"], running=lambda: server.started and not server.should_exit,
+                                output=output,
+                            ))
                             or _runtime_finite_command(
                                 command, coordinators=runtime_finite_owners, site_id=site_id,
                                 launch_id=request["launch_id"], running=lambda: server.started and not server.should_exit,
@@ -1479,6 +1494,7 @@ def serve_from_parent(
                 **({"mr_mesh_link_credential_scope": mr_mesh_prompt.scope} if mr_mesh_prompt is not None else {}),
                 **({"ac_mesh_link_credential_scope": ac_mesh_prompt.scope} if ac_mesh_prompt is not None else {}),
                 **({"local_ssh_configuration": True} if local_ssh is not None else {}),
+                **({"runtime_terminal_enabled": True} if runtime_terminal is not None else {}),
                 **({"runtime_collection_operations": [
                     name for operation, name in (("AC_MESH_LINK", "ac-mesh-link"), ("MR_MESH_LINK", "mr-mesh-link"), ("FIT_AP_OPTICAL", "fit-ap"), ("AC_FIT_AP_RESOURCES", "ac-fit-ap-resources"), ("SWITCH_LLDP", "switch-lldp"), ("SWITCH_PORT_INVENTORY", "switch-port-inventory"))
                     if operation in runtime_finite_owners
@@ -1560,6 +1576,10 @@ def serve_from_parent(
             mr_mesh_prompt.discard()
         if ac_mesh_prompt is not None:
             ac_mesh_prompt.discard()
+        if runtime_terminal_requests is not None:
+            runtime_terminal_requests.discard()
+        if runtime_terminal is not None:
+            runtime_terminal.request_shutdown()
         for owner in runtime_finite_owners.values():
             owner.request_shutdown()
 

@@ -1,0 +1,77 @@
+// @vitest-environment happy-dom
+import { mount, flushPromises } from '@vue/test-utils'
+import { vi, it, expect, afterEach } from 'vitest'
+import { setActiveSiteContext, setSiteContextMode, clearSiteContext } from '../../stores/siteContext'
+
+const m=vi.hoisted(()=>({
+  launch:'a'.repeat(32), site:'7', api:vi.fn(), open:vi.fn(), incoming:undefined as undefined|((data:string)=>void),
+  resize:undefined as undefined|((dimensions:{cols:number;rows:number})=>void), written:[] as string[], disposed:0,
+}))
+vi.mock('../../platform/runtime',()=>({
+  getRuntimeConfig:()=>({hostType:'electron',v2RuntimeTerminal:true,integerPersistentReadOnly:{siteId:m.site,launchId:m.launch}}),
+  getPlatformAdapter:()=>({requestV2NativeTerminal:m.open}),
+}))
+vi.mock('../../api/client',()=>({apiRequest:m.api}))
+vi.mock('../../api/terminal',()=>({
+  issueTerminalTicket:vi.fn(()=>{throw new Error('legacy terminal must not be called')}),
+  terminalWebSocketUrl:vi.fn(()=>{throw new Error('legacy terminal must not be called')}),
+  getTerminalHighlightRules:vi.fn(()=>{throw new Error('legacy terminal must not be called')}),
+  replaceTerminalHighlightRules:vi.fn(()=>{throw new Error('legacy terminal must not be called')}),
+}))
+vi.mock('./ConsoleWorkspaceView.vue',()=>({default:{template:'<div data-testid="legacy-terminal">legacy</div>'}}))
+vi.mock('@xterm/xterm',()=>({Terminal:class {
+  options={};cols=100;rows=32
+  loadAddon(){} open(){} focus(){} onKey(){}
+  onData(fn:(data:string)=>void){m.incoming=fn}
+  onResize(fn:(value:{cols:number;rows:number})=>void){m.resize=fn}
+  writeln(value:string){m.written.push(value)}
+  write(value:string){m.written.push(value)}
+  dispose(){m.disposed+=1}
+}}))
+vi.mock('@xterm/addon-fit',()=>({FitAddon:class {fit(){}}}))
+vi.mock('@xterm/addon-search',()=>({SearchAddon:class {}}))
+import ConsoleEntry from './ConsoleEntry.vue'
+afterEach(()=>{setSiteContextMode('legacy');clearSiteContext();vi.clearAllMocks()})
+
+it('uses mature xterm pane for integer selected backup Telnet, receives output, sends explicit input then closes',async()=>{
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({site_id:m.site,display_name:'测试局点',revision:m.launch})
+  m.written=[];m.disposed=0
+  const binding={site_id:m.site,launch_id:m.launch}
+  const device={device_id:'9007199254740994',name:'Synthetic switch',kind:'switch',org_id:null,retired:false,primary_address:'192.0.2.1',backup_address:'192.0.2.2'}
+  const empty={items:[],next_cursor:null,has_more:false}
+  m.open.mockResolvedValue({status:'opened',session:{session_handle:1,device_id:device.device_id,address_id:'12',role:'BACKUP',address:'192.0.2.2',protocol:'TELNET',state:'OPEN'}})
+  m.api.mockImplementation(async(path:string,options:RequestInit={})=>{
+    if(path.includes('/catalog/devices?'))return {...binding,items:[device],next_cursor:null,has_more:false}
+    if(path.includes('/catalog/devices/'+device.device_id))return {...binding,device,addresses:{...empty,items:[{address_id:11,role:'PRIMARY',address:'192.0.2.1'},{address_id:12,role:'BACKUP',address:'192.0.2.2'}]},ports:empty,fit_aps:empty}
+    if(path.includes('/1/output?'))return path.includes('after_sequence=0')?{...binding,sequence:1,data:'<synthetic>'}:{...binding,sequence:1,data:''}
+    if(path.includes('/1/input?')||path.includes('/1/resize?'))return {...binding,status:'accepted'}
+    if(path.includes('/terminal/sessions/1?')&&options.method==='DELETE')return {...binding,status:'closed'}
+    throw new Error('unexpected '+path)
+  })
+  const wrapper=mount(ConsoleEntry)
+  try {
+    await flushPromises()
+    expect(wrapper.find('[data-testid="legacy-terminal"]').exists()).toBe(false)
+    await wrapper.get('.native-console-device').trigger('click')
+    await flushPromises()
+    const fields=wrapper.findAll('select')
+    await fields[0]!.setValue('12')
+    await fields[1]!.setValue('TELNET')
+    await wrapper.findAll('button').find(button=>button.text()==='连接控制台')!.trigger('click')
+    await flushPromises()
+    expect(m.open).toHaveBeenCalledExactlyOnceWith({deviceId:device.device_id,addressId:'12',protocol:'TELNET'})
+    expect(wrapper.find('.terminal-host').exists()).toBe(true)
+    expect(m.written).toContain('<synthetic>')
+    m.incoming?.('show interface\r')
+    m.resize?.({cols:90,rows:24})
+    await flushPromises()
+    expect(m.api.mock.calls.some(([url,opts])=>url.includes('/1/input?')&&JSON.parse(opts.body).data==='show interface\r')).toBe(true)
+    expect(m.api.mock.calls.some(([url,opts])=>url.includes('/1/resize?')&&JSON.parse(opts.body).cols===90)).toBe(true)
+    await wrapper.get('[aria-label="关闭终端"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.terminal-host').exists()).toBe(false)
+    expect(m.api.mock.calls.some(([url,opts])=>url.includes('/terminal/sessions/1?')&&opts.method==='DELETE')).toBe(true)
+    expect(m.disposed).toBe(1)
+  } finally {wrapper.unmount()}
+})

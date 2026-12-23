@@ -10,6 +10,7 @@ import type {
   NativeActionResult,
   V2NativeCollectionRequest,
   V2NativeCollectionResult,
+  V2NativeTerminalRequest, V2NativeTerminalResult,
   SelectDirectoryResult,
   SelectFileOptions,
   SelectFileResult,
@@ -32,6 +33,7 @@ export interface PlatformAdapter {
   getRuntimeConfig(): Promise<DesktopRuntimeConfig>
   requestV2NativeCollection?(request: V2NativeCollectionRequest): Promise<V2NativeCollectionResult>
   configureV2Ssh?(request: {deviceId:string,addressId:string}): Promise<{status:'accepted' | 'cancelled' | 'failed' | 'unconfirmed'}>
+  requestV2NativeTerminal?(request: V2NativeTerminalRequest): Promise<V2NativeTerminalResult>
   selectFile(options?: SelectFileOptions): Promise<SelectFileResult>
   selectDirectory(): Promise<SelectDirectoryResult>
   selectSettingsTool(toolId: SettingsToolId): Promise<SettingsPathResult>

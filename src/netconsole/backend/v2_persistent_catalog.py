@@ -278,6 +278,7 @@ def open_v2_persistent_catalog(
     catalog_write_owner: PersistentCatalogWriteOwner | None = None,
     runtime_admission: ProductRuntimeAdmission | None = None,
     runtime_finite_owners: dict[str, ProductRuntimeFiniteCoordinator] | None = None,
+    runtime_terminal=None,
 ) -> Iterator[FastAPI]:
     """The authenticated backend capability, scoped to the parent-owned lease.
 
@@ -296,6 +297,10 @@ def open_v2_persistent_catalog(
         or runtime_admission.live_static_enrollment != live_static_enrollment
     ):
         raise ValueError("native runtime admission differs from parent site scope")
+    if runtime_terminal is not None:
+        from netconsole.backend.v2_product_runtime_terminal import ProductRuntimeTerminal
+        if type(runtime_terminal) is not ProductRuntimeTerminal or runtime_terminal.admission is not runtime_admission:
+            raise PermissionError("native terminal requires the exact product runtime admission")
     runtime_finite = dict(runtime_finite_owners or {})
     if runtime_finite and (runtime_admission is None or any(
         operation not in {"MR_MESH_LINK", "AC_MESH_LINK", "FIT_AP_OPTICAL", "AC_FIT_AP_RESOURCES", "SWITCH_LLDP", "SWITCH_PORT_INVENTORY"} or not isinstance(owner, ProductRuntimeFiniteCoordinator)
@@ -788,13 +793,21 @@ def open_v2_persistent_catalog(
             if type(owner) in {IntegerSyslogDesktopRuntime, ProductRuntimeSyslog}:
                 owner.request_shutdown()
 
-        app.state.request_quick_ping_shutdown = request_shutdown
+        def request_product_shutdown():
+            request_shutdown()
+            if runtime_terminal is not None:
+                runtime_terminal.request_shutdown()
+
+        app.state.request_quick_ping_shutdown = request_product_shutdown
         syslog_lock = Lock()
         syslog_application = None
         binding = {
             "model": "netconsole-v2-integer", "site_id": encode_id(site.site_id),
             "schema_version": 1, "launch_id": launch_id,
         }
+        if runtime_terminal is not None:
+            from netconsole.backend.v2_persistent_terminal import install_persistent_terminal_routes
+            install_persistent_terminal_routes(app, site, launch_id, owner=runtime_terminal)
         install_persistent_fit_ap_optical_route(app, site, launch_id, owner=fit_ap_optical_owner, scheduler=collection_scheduler, runtime_owner=runtime_optical)
         install_persistent_fit_ap_resources_route(app, site, launch_id, owner=ac_resource_owner, runtime_owner=runtime_ac_resources)
         install_persistent_ac_resource_route(app, site, launch_id, owner=ac_resource_owner, scheduler=collection_scheduler, runtime_owner=runtime_ac_resources)
@@ -2009,7 +2022,13 @@ def open_v2_persistent_catalog(
             app, binding, lease_active=site.active, snapshot=unattended_snapshot, drain=probe_shutdown,
             tasks_snapshot=unattended_tasks_snapshot,
         )
-        app.state.probe_owned_shutdown = probe_shutdown
+        def product_probe_shutdown():
+            result = probe_shutdown()
+            if runtime_terminal is not None and not runtime_terminal.shutdown_drained:
+                return "pending"
+            return result
+
+        app.state.probe_owned_shutdown = product_probe_shutdown
         if type(write_session) is PersistentCatalogWriteSession:
             def capture_catalog_successor():
                 # Private Host-only snapshot after the real collector drain.
@@ -2033,6 +2052,6 @@ def open_v2_persistent_catalog(
         try:
             yield app
         finally:
-            result = probe_shutdown()
+            result = product_probe_shutdown()
             if result != "closed":
-                raise RuntimeError(shutdown_error)
+                raise RuntimeError(shutdown_error or "native terminal shutdown unconfirmed")

@@ -197,7 +197,14 @@ class ProductRuntimeTerminal:
         return True
 
     def close(self,handle):
-        session=self._session(handle)
+        require_id(handle)
+        self.admission.require_current()
+        with self._lock:
+            session=self._sessions.get(handle)
+            if session is None:
+                if handle<self._next_handle:
+                    return True  # exact launch-local handle has already released
+                raise PermissionError("native terminal live handle unavailable")
         session.stop.set()
         try:
             session.transport.interrupt()
@@ -267,6 +274,22 @@ class ProductTerminalPrivateRequests:
             raise PermissionError("native terminal private request scope differs")
         return self.owner.open(selection,credential,cols=cols,rows=rows)
 
+    def provide_saved(self,request_id,scope,scope_key,store,cols,rows):
+        from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
+        with self._lock:
+            selection=self._pending.pop(request_id,None)
+        if (type(store) is not ProductSshCredentialStore or store._runtime is not self.owner.admission
+                or selection is None or selection.protocol!="SSH" or type(scope) is not dict or scope!=self._scope(selection)):
+            raise PermissionError("native terminal saved SSH scope differs")
+        status=store.status(selection.device_id,selection.address_id)
+        if (not status["configured"] or status["unreadable"] or status["scope_key"]!=scope_key
+                or any(status[key]!=scope[key] for key in ("site_id","device_id","address_id","role","address"))):
+            raise PermissionError("native terminal saved SSH target changed")
+        saved=store.resolve(selection.device_id,selection.address_id,expected_scope=scope_key)
+        if saved is None:
+            raise PermissionError("native terminal saved SSH unavailable")
+        return self.owner.open(selection,NativeTerminalCredential(saved.port,saved.username,saved.password),cols=cols,rows=rows)
+
     def cancel(self,request_id):
         with self._lock:
             return self._pending.pop(request_id,None) is not None
@@ -276,7 +299,7 @@ class ProductTerminalPrivateRequests:
             self._pending.clear()
 
 
-def runtime_terminal_private_command(message, *, requests, site_id, launch_id, running, output):
+def runtime_terminal_private_command(message, *, requests, site_id, launch_id, running, output, ssh_store=None):
     """Consume only explicit private commands; never echo credential data."""
     import json
     import re
@@ -285,7 +308,7 @@ def runtime_terminal_private_command(message, *, requests, site_id, launch_id, r
     if type(message) is not dict:
         return False
     command=message.get("command")
-    if command not in {"prepare-runtime-terminal","provide-runtime-terminal-credential","cancel-runtime-terminal"}:
+    if command not in {"prepare-runtime-terminal","provide-runtime-terminal-credential","cancel-runtime-terminal","runtime-terminal-use-saved"}:
         return False
     request_id=message.get("request_id")
     if type(request_id) is not str or re.fullmatch("[a-f0-9]{32}",request_id) is None:
@@ -293,7 +316,7 @@ def runtime_terminal_private_command(message, *, requests, site_id, launch_id, r
         return False
     event={"prepare-runtime-terminal":"runtime-terminal-prepare",
            "provide-runtime-terminal-credential":"runtime-terminal-open",
-           "cancel-runtime-terminal":"runtime-terminal-cancel"}[command]
+           "cancel-runtime-terminal":"runtime-terminal-cancel","runtime-terminal-use-saved":"runtime-terminal-open"}[command]
     result={"event":event,"request_id":request_id,"status":"failed"}
     try:
         if (type(requests) is not ProductTerminalPrivateRequests or not running()
@@ -304,6 +327,11 @@ def runtime_terminal_private_command(message, *, requests, site_id, launch_id, r
                 raise PermissionError("native terminal credential request shape differs")
             credential=NativeTerminalCredential(message["port"],message["username"],message["password"])
             result["session"]=requests.provide(request_id,message["scope"],credential,message["cols"],message["rows"])
+            result["status"]="opened"
+        elif command=="runtime-terminal-use-saved":
+            if message.keys()!={"command","request_id","scope","scope_key","cols","rows"} or type(message["scope_key"]) is not str or re.fullmatch("[a-f0-9]{64}",message["scope_key"]) is None:
+                raise PermissionError("native terminal saved SSH request shape differs")
+            result["session"]=requests.provide_saved(request_id,message["scope"],message["scope_key"],ssh_store,message["cols"],message["rows"])
             result["status"]="opened"
         else:
             common={"command","request_id","site_id","launch_id"}

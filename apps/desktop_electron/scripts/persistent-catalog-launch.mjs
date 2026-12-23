@@ -393,6 +393,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let acMeshCredentialScope
   let runtimeCollectionOperations = []
   let localSshConfiguration = false
+  let runtimeTerminalEnabled = false
   let siteId = fixedSelection ? undefined : validated.siteId
   const requestedLaunchId = randomBytes(16).toString('hex')
   let launchId = surface === 'catalog' ? requestedLaunchId : undefined
@@ -601,6 +602,64 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
       return Object.freeze(v)
     })
   }
+  async function prepareRuntimeTerminal(deviceId, addressId, protocol) {
+    if (!runtimeTerminalEnabled || !canonicalSite(deviceId) || !canonicalSite(addressId) || !['SSH','TELNET'].includes(protocol)) return 'failed'
+    const requestId = randomBytes(16).toString('hex')
+    const context = { request_id: requestId, site_id: siteId, launch_id: launchId }
+    const prepared = await runtimePrivateAction(JSON.stringify({
+      command: 'prepare-runtime-terminal', ...context, device_id: deviceId, address_id: addressId, protocol,
+    }) + '\n', 'runtime-terminal-prepare', requestId, 15000, msg => {
+      if (msg.status !== 'prepared') return msg.status
+      const scope = msg.scope
+      if (!scope || Object.keys(scope).length !== 7 || scope.site_id !== siteId || scope.launch_id !== launchId
+        || scope.device_id !== deviceId || scope.address_id !== addressId || scope.protocol !== protocol
+        || !['PRIMARY','BACKUP'].includes(scope.role) || typeof scope.address !== 'string' || !isIP(scope.address)) {
+        throw new Error('Invalid native terminal selection')
+      }
+      return Object.freeze({...scope})
+    })
+    if (typeof prepared === 'string') return prepared
+    let consumed = false
+    const validateOpen=msg=>{
+      if (msg.status!=='opened') return msg.status
+      const session=msg.session
+      if (!session || Object.keys(session).length!==7 || !canonicalSite(String(session.session_handle))
+        || String(session.device_id)!==deviceId || String(session.address_id)!==addressId || session.protocol!==protocol
+        || session.role!==prepared.role || session.address!==prepared.address || session.state!=='OPEN')
+        throw new Error('Native terminal open differs from exact selected target')
+      return Object.freeze({...session})
+    }
+    return {
+      scope: prepared,
+      provide: async credentials => {
+        if (consumed || !credentials || Object.keys(credentials).length !== 3
+          || !Number.isInteger(credentials.port) || credentials.port<1 || credentials.port>65535
+          || typeof credentials.username !== 'string' || credentials.username.length>255
+          || (protocol==='SSH' && !credentials.username.length) || credentials.username.includes('\0')
+          || typeof credentials.password !== 'string' || !credentials.password.length || credentials.password.length>1024
+          || credentials.password.includes('\0')) return 'failed'
+        consumed=true
+        let line=JSON.stringify({command:'provide-runtime-terminal-credential',request_id:requestId,scope:prepared,
+          port:credentials.port,username:credentials.username,password:credentials.password,cols:120,rows:32})+'\n'
+        const result=await runtimePrivateAction(line,'runtime-terminal-open',requestId,45000,validateOpen)
+        line=undefined
+        return result
+      },
+      useSaved: async scopeKey=>{
+        if (consumed || protocol!=='SSH' || !localSshConfiguration || typeof scopeKey!=='string' || !/^[a-f0-9]{64}$/.test(scopeKey)) return 'failed'
+        consumed=true
+        return runtimePrivateAction(JSON.stringify({command:'runtime-terminal-use-saved',request_id:requestId,
+          scope:prepared,scope_key:scopeKey,cols:120,rows:32})+'\n','runtime-terminal-open',requestId,45000,validateOpen)
+      },
+      cancel: async () => {
+        if (consumed) return 'unconfirmed'
+        consumed=true
+        return runtimePrivateAction(JSON.stringify({command:'cancel-runtime-terminal',...context})+'\n',
+          'runtime-terminal-cancel',requestId,15000,msg=>msg.status)
+      },
+    }
+  }
+
   async function prepareRuntimeCollection(operation, deviceId, addressId) {
     if (!runtimeCollectionOperations.includes(operation) || !canonicalSite(deviceId) || !canonicalSite(addressId)) return 'failed'
     const requestId = randomBytes(16).toString('hex')
@@ -775,6 +834,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               if (surface !== 'product' || copyReadonly || msg.local_ssh_configuration !== true) throw new Error('Invalid local SSH configuration capability')
               localSshConfiguration = true
             }
+            if (msg.runtime_terminal_enabled !== undefined) {
+              if (surface !== "product" || copyReadonly || msg.runtime_terminal_enabled !== true) throw new Error("Invalid native terminal capability")
+              runtimeTerminalEnabled = true
+            }
             if (msg.runtime_collection_operations !== undefined) {
               const operations = msg.runtime_collection_operations
               if (surface !== 'product' || copyReadonly || !Array.isArray(operations)
@@ -839,16 +902,18 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         } else if (['static-export', 'static-selected-export', 'trackside-ap-export', 'static-import', 'static-selected-import', 'machine-transfer-export',
           'machine-transfer-import', 'fit-ap-credential', 'switch-lldp-credential',
           'switch-port-inventory-credential', 'ac-fit-ap-resources-credential', 'mr-mesh-link-credential', 'ac-mesh-link-credential',
-          'runtime-collection-prepare', 'runtime-collection-cancel', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset', 'local-ssh-use-prepared'].includes(msg?.event)) {
+          'runtime-collection-prepare', 'runtime-collection-cancel', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared'].includes(msg?.event)) {
           const success = ['static-export', 'static-selected-export', 'trackside-ap-export', 'machine-transfer-export'].includes(msg.event)
             ? 'saved' : ['static-import', 'static-selected-import', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
-          const runtimeStatuses = msg.event === 'runtime-collection-prepare' ? ['prepared','failed']
-            : msg.event === 'runtime-collection-cancel' ? ['cancelled','unconfirmed','failed'] : null
+          const runtimeStatuses = ['runtime-collection-prepare','runtime-terminal-prepare'].includes(msg.event) ? ['prepared','failed']
+            : ['runtime-collection-cancel','runtime-terminal-cancel'].includes(msg.event) ? ['cancelled','unconfirmed','failed']
+              : msg.event === 'runtime-terminal-open' ? ['opened','failed'] : null
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId
               && (runtimeStatuses || (msg.event.endsWith('-credential') ? [success, 'failed']
                 : [success, 'exists', ...(msg.event === 'machine-transfer-export' ? ['unchanged', 'recovered'] : []), 'failed'])).includes(msg.status)) {
             if (actionPending.validate) {
-              const expectedKeys = (msg.event === 'runtime-collection-prepare' && msg.status === 'prepared' || msg.event === 'local-ssh-status' && msg.status === 'accepted') ? 4 : 3
+              const expectedKeys = (['runtime-collection-prepare','runtime-terminal-prepare'].includes(msg.event) && msg.status === 'prepared')
+                || (msg.event === 'runtime-terminal-open' && msg.status === 'opened') || (msg.event==='local-ssh-status' && msg.status==='accepted') ? 4 : 3
               if (Object.keys(msg).length !== expectedKeys) throw new Error('Unexpected private runtime response')
               settleAction(actionPending.validate(msg))
             } else settleAction(msg.status)
@@ -943,7 +1008,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
                 scope_key:scope.scope_key,replace_existing:scope.configured || scope.unreadable,port:credentials.port,username:credentials.username,password:credentials.password,
               }),
               resetLocalSsh: scope => localSshAction('local-ssh-reset',scope.device_id,scope.address_id,{scope_key:scope.scope_key}),
-            } : {}), close: shutdown.close,
+            } : {}),
+            ...(runtimeTerminalEnabled ? { runtimeTerminalEnabled, prepareRuntimeTerminal } : {}), close: shutdown.close,
           })
         } catch (error) {
           // Connection refusal may just be a not-yet-listening owned child.

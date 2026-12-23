@@ -79,6 +79,15 @@ export interface LocalSshCredentialScope {
   readonly unreadable: boolean
 }
 
+export interface NativeTerminalCredentialScope {
+  readonly site_id: string; readonly launch_id: string; readonly device_id: string; readonly address_id: string
+  readonly role: 'PRIMARY' | 'BACKUP'; readonly address: string; readonly protocol: 'SSH' | 'TELNET'
+}
+export interface NativeTerminalSession {
+  readonly session_handle: number | string; readonly device_id: number | string; readonly address_id: number | string
+  readonly role: 'PRIMARY' | 'BACKUP'; readonly address: string; readonly protocol: 'SSH' | 'TELNET'
+  readonly state: 'OPEN' | 'CONNECTING' | 'CLOSING' | 'DRAIN_UNCONFIRMED'
+}
 export interface OwnedPersistentCatalog {
   readonly baseUrl: string
   readonly launchId: string
@@ -128,6 +137,13 @@ export interface OwnedPersistentCatalog {
   readonly localSshStatus?: (deviceId:string,addressId:string) => Promise<LocalSshCredentialScope | 'failed' | 'unconfirmed'>
   readonly saveLocalSsh?: (scope:LocalSshCredentialScope,credentials:FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>
   readonly resetLocalSsh?: (scope:LocalSshCredentialScope) => Promise<'accepted' | 'failed' | 'unconfirmed'>
+  readonly runtimeTerminalEnabled?: true
+  readonly prepareRuntimeTerminal?: (deviceId:string,addressId:string,protocol:'SSH'|'TELNET') => Promise<'failed'|'unconfirmed'|{
+    scope:NativeTerminalCredentialScope
+    provide(credentials:FitApCredentials):Promise<NativeTerminalSession|'failed'|'unconfirmed'>
+    useSaved(scopeKey:string):Promise<NativeTerminalSession|'failed'|'unconfirmed'>
+    cancel():Promise<'cancelled'|'failed'|'unconfirmed'>
+  }>
   readonly runtimeCollectionOperations?: readonly V2NativeCollectionOperation[]
   readonly prepareRuntimeCollection?: (operation: V2NativeCollectionOperation, deviceId: string, addressId: string) => Promise<'failed' | 'unconfirmed' | {
     scope: FitApCredentialScope | SwitchCredentialScope | AcResourceCredentialScope

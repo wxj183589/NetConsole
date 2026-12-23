@@ -36,7 +36,7 @@ import { failedRoute, routeLoading } from '../router/routeLoading'
 import { t } from '../i18n/runtime'
 
 const workspace = useWorkspaceStore()
-const ConsoleWorkspaceView = defineAsyncComponent(() => import('../views/console/ConsoleWorkspaceView.vue'))
+const ConsoleWorkspaceView = defineAsyncComponent(() => import('../views/console/ConsoleEntry.vue'))
 const route = useRoute()
 const isConsoleRoute = computed(() => route.name === 'device-console')
 const consoleOpened = ref(isConsoleRoute.value)

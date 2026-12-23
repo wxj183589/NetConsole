@@ -17,6 +17,7 @@ export interface DesktopRuntimeConfig {
   readonly v2NativeCollectionScopes?: readonly V2NativeCollectionScope[]
   readonly v2LocalSshConfiguration?: true
   readonly v2RuntimeCollectionOperations?: readonly V2NativeCollectionOperation[]
+  readonly v2RuntimeTerminal?: true
   apiBaseUrl: string
   apiToken: string
   integerTest?: { siteId: string; launchId: string }
@@ -39,6 +40,23 @@ export interface V2NativeCollectionRequest {
 export interface V2NativeCollectionResult {
   readonly status: 'observed' | 'raw_only' | 'failed' | 'unconfirmed'
 }
+
+export interface V2NativeTerminalRequest {
+  readonly deviceId: string
+  readonly addressId: string
+  readonly protocol: 'SSH' | 'TELNET'
+}
+export interface V2NativeTerminalSession {
+  readonly session_handle: number | string
+  readonly device_id: number | string
+  readonly address_id: number | string
+  readonly role: 'PRIMARY' | 'BACKUP'
+  readonly address: string
+  readonly protocol: 'SSH' | 'TELNET'
+  readonly state: 'OPEN' | 'CONNECTING' | 'CLOSING' | 'DRAIN_UNCONFIRMED'
+}
+export type V2NativeTerminalResult = { readonly status: 'opened'; readonly session: V2NativeTerminalSession }
+  | { readonly status: 'failed' | 'unconfirmed' | 'cancelled' }
 
 export interface FileFilter {
   name: string
@@ -496,6 +514,7 @@ export interface NetConsoleDesktopBridge {
   getRuntimeConfig(): Promise<DesktopRuntimeConfig>
   requestV2NativeCollection?(request: V2NativeCollectionRequest): Promise<V2NativeCollectionResult>
   configureV2Ssh?(request: {deviceId:string,addressId:string}): Promise<{status:'accepted' | 'cancelled' | 'failed' | 'unconfirmed'}>
+  requestV2NativeTerminal?(request: V2NativeTerminalRequest): Promise<V2NativeTerminalResult>
   getUiPreference?(key: UiPreferenceKey): Promise<unknown | null>
   setUiPreference?(key: UiPreferenceKey, value: unknown | null): Promise<void>
   openTaskWindow(context?: TaskWindowContext): Promise<NativeActionResult>

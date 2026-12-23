@@ -4,6 +4,7 @@ import {
   type V2NativeCollectionOperation,
   type V2NativeCollectionRequest,
   type V2NativeCollectionResult,
+  type V2NativeTerminalRequest, type V2NativeTerminalResult,
   type WorkspaceWindowSnapshot,
 } from '../shared/bridge'
 import { validateRendererReadyReport, validateWorkspaceWindowSnapshot } from '../shared/validation'
@@ -29,6 +30,7 @@ const operatorDirectory = (): string => join(app.getPath('appData'), 'NetConsole
 const channel = 'netconsole:v2-catalog:runtime'
 const nativeCollectionChannel = 'netconsole:v2-catalog:native-collection'
 const localSshChannel = 'netconsole:v2-catalog:configure-ssh'
+const nativeTerminalChannel = 'netconsole:v2-catalog:native-terminal'
 type ProductNativeCollectionOperation = V2NativeCollectionOperation | 'switch-port-inventory'
 type ProductNativeCollectionRequest = Omit<V2NativeCollectionRequest, 'operation'> & {
   readonly operation: ProductNativeCollectionOperation
@@ -621,6 +623,7 @@ async function presentPersistentCatalog(
       ...(surface === 'product' ? {
         ...(owned.localSshStatus && owned.saveLocalSsh && owned.resetLocalSsh ? { v2LocalSshConfiguration: true } : {}),
         ...(owned.runtimeCollectionOperations?.length ? { v2RuntimeCollectionOperations: owned.runtimeCollectionOperations } : {}),
+        ...(owned.runtimeTerminalEnabled ? { v2RuntimeTerminal: true } : {}),
         v2NativeCollectionScopes: [
           ...(owned.fitApCredentialScope ? [{
             operation: 'fit-ap' as const,
@@ -748,6 +751,52 @@ async function presentPersistentCatalog(
       if (fileActionPending === pending) fileActionPending = undefined
     }
   })
+  ipcMain.handle(nativeTerminalChannel, async (event, value: unknown): Promise<V2NativeTerminalResult> => {
+    requireShell(event)
+    if (surface !== 'product' || owned.copyReadonly || !owned.runtimeTerminalEnabled || !owned.prepareRuntimeTerminal || fileActionPending)
+      throw new Error('当前产品终端连接不可用')
+    const request = value as V2NativeTerminalRequest
+    const id = (v: unknown): v is string => typeof v === 'string' && /^[1-9][0-9]{0,18}$/.test(v) && BigInt(v)<=9223372036854775807n
+    if (!request || typeof request !== 'object' || Object.keys(request).length!==3 || !id(request.deviceId) || !id(request.addressId)
+      || !['SSH','TELNET'].includes(request.protocol)) throw new Error('终端连接选择范围无效')
+    const pending = (async (): Promise<V2NativeTerminalResult> => {
+      const prepared = await owned.prepareRuntimeTerminal!(request.deviceId,request.addressId,request.protocol)
+      if (typeof prepared === 'string') return {status:prepared}
+      if (!isCurrent()) { await prepared.cancel(); return {status:'cancelled'} }
+      if (request.protocol==='SSH' && owned.localSshStatus) {
+        const saved=await owned.localSshStatus(request.deviceId,request.addressId)
+        if (!isCurrent()) { await prepared.cancel(); return {status:'cancelled'} }
+        if (typeof saved!=='string' && saved.configured && !saved.unreadable
+            && saved.site_id===prepared.scope.site_id && saved.device_id===prepared.scope.device_id
+            && saved.address_id===prepared.scope.address_id && saved.role===prepared.scope.role && saved.address===prepared.scope.address) {
+          const choice=await dialog.showMessageBox(window,{
+            type:'question',message:`连接 ${prepared.scope.address}（${prepared.scope.role==='PRIMARY'?'主用':'备用'}）`,
+            detail:'已保存本机 SSH 凭据，可直接使用或临时输入一次。凭据不会传回界面。',
+            buttons:['取消','使用已保存凭据','临时输入'],cancelId:0,defaultId:1,noLink:true,
+          })
+          if (!isCurrent() || choice.response===0) { await prepared.cancel(); return {status:'cancelled'} }
+          if (choice.response===1) {
+            const result=await prepared.useSaved(saved.scope_key)
+            if (typeof result==='string') return {status:result}
+            return isCurrent()?{status:'opened',session:result}:{status:'unconfirmed'}
+          }
+        }
+      }
+      let opened: V2NativeTerminalResult | undefined
+      const outcome = await promptFitApCredential(window,prepared.scope,isCurrent,async credential=>{
+        const result = await prepared.provide(credential)
+        if (typeof result==='string') return result
+        opened={status:'opened',session:result}
+        return 'accepted'
+      })
+      if (opened && isCurrent()) return opened
+      await prepared.cancel().catch(()=>undefined)
+      return {status:outcome==='cancelled'?'cancelled':outcome==='unconfirmed'?'unconfirmed':'failed'}
+    })()
+    fileActionPending=pending
+    try { return await pending }
+    finally { if (fileActionPending===pending) fileActionPending=undefined }
+  })
   ipcMain.handle(DESKTOP_IPC.getAppInfo, event => {
     requireShell(event)
     return { version: app.getVersion(), platform: process.platform, isPackaged: app.isPackaged }
@@ -798,6 +847,7 @@ async function presentPersistentCatalog(
     ipcMain.removeHandler(channel)
     ipcMain.removeHandler(nativeCollectionChannel)
     ipcMain.removeHandler(localSshChannel)
+    ipcMain.removeHandler(nativeTerminalChannel)
     for (const shellChannel of shellChannels) ipcMain.removeHandler(shellChannel)
     removeStatus()
     workspaceSnapshot = null

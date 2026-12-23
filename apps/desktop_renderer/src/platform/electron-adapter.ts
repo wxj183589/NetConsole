@@ -26,6 +26,10 @@ export function createElectronAdapter(bridge: NetConsoleDesktopBridge): Platform
       if (!bridge.configureV2Ssh) throw new Error('设备连接配置入口不可用')
       return bridge.configureV2Ssh(request)
     },
+    requestV2NativeTerminal: async request => {
+      if (!bridge.requestV2NativeTerminal) throw new Error("V2 原生终端未加载")
+      return bridge.requestV2NativeTerminal(request)
+    },
     selectFile: (options) => bridge.selectFile(options),
     selectDirectory: () => bridge.selectDirectory(),
     selectSettingsTool: (toolId) => bridge.selectSettingsTool(toolId),
@@ -95,6 +99,7 @@ export function validateRuntimeConfig(value: DesktopRuntimeConfig): DesktopRunti
   const persistent = value.integerPersistentReadOnly
   if (persistent !== undefined) {
     if (value.v2LocalSshConfiguration !== undefined && value.v2LocalSshConfiguration !== true) throw new Error('无效的 V2 SSH配置能力')
+    if (value.v2RuntimeTerminal !== undefined && value.v2RuntimeTerminal !== true) throw new Error("Electron 返回无效终端能力")
     const nativeScopes = validateNativeCollectionScopes(value.v2NativeCollectionScopes)
     const runtimeOperations = value.v2RuntimeCollectionOperations
     if (runtimeOperations !== undefined && (!Array.isArray(runtimeOperations) || new Set(runtimeOperations).size !== runtimeOperations.length
@@ -108,9 +113,9 @@ export function validateRuntimeConfig(value: DesktopRuntimeConfig): DesktopRunti
     }
     return { apiBaseUrl: url.origin, apiToken: value.apiToken, integerPersistentReadOnly: {
       siteId: persistent.siteId, launchId: persistent.launchId,
-    }, ...(value.v2LocalSshConfiguration ? { v2LocalSshConfiguration: true as const } : {}), ...(nativeScopes ? { v2NativeCollectionScopes: nativeScopes } : {}), ...(runtimeOperations ? { v2RuntimeCollectionOperations: runtimeOperations } : {}) }
+    }, ...(value.v2LocalSshConfiguration ? { v2LocalSshConfiguration: true as const } : {}), ...(nativeScopes ? { v2NativeCollectionScopes: nativeScopes } : {}), ...(runtimeOperations ? { v2RuntimeCollectionOperations: runtimeOperations } : {}), ...(value.v2RuntimeTerminal ? { v2RuntimeTerminal: true } : {}) }
   }
-  if (value.v2LocalSshConfiguration !== undefined || value.v2NativeCollectionScopes !== undefined || value.v2RuntimeCollectionOperations !== undefined) throw new Error('Electron 返回了无效的 V2 原生采集范围')
+  if (value.v2RuntimeTerminal !== undefined || value.v2LocalSshConfiguration !== undefined || value.v2NativeCollectionScopes !== undefined || value.v2RuntimeCollectionOperations !== undefined) throw new Error('Electron 返回了无效的 V2 原生采集范围')
   const scope = value.integerTest
   if (scope !== undefined) {
     if (
