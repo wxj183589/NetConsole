@@ -1991,7 +1991,7 @@ def test_mr_mesh_return_verifies_original_command_and_host_positive_observations
 from test_v2_persistent_ac_mesh_link import native_ac, _capture
 
 
-@pytest.mark.parametrize("stage", ["after_terminal", "before_raw", "after_facts"])
+@pytest.mark.parametrize("stage", ["after_terminal", "before_raw", "after_facts", "after_receipt"])
 def test_ac_mesh_return_verifies_original_command_and_host_positive_observations(tmp_path,monkeypatch,native_ac,stage):
     from contextlib import ExitStack
     from threading import Event
@@ -2039,7 +2039,7 @@ def test_ac_mesh_return_verifies_original_command_and_host_positive_observations
     finish=transfer.finish_collection_task
     write=transfer._write_raw
     def interrupt(*args,**kwargs):
-        if stage=="after_terminal": finish(*args,**kwargs)
+        if stage in {"after_terminal", "after_receipt"}: finish(*args,**kwargs)
         raise OSError("AC terminal interruption")
     def interrupt_raw(*args,**kwargs):
         raise OSError("AC terminal interruption before Raw")
@@ -2051,6 +2051,9 @@ def test_ac_mesh_return_verifies_original_command_and_host_positive_observations
     monkeypatch.setattr(transfer,"_write_raw",write)
     pending_path=host.directory/"raw"/"machine-transfer"/"import-pending.json"
     pending=json.loads(pending_path.read_bytes())
+    if stage=="after_receipt":
+        receipt_path=next(pending_path.parent.glob("*.receipt"))
+        receipt_path.unlink()
     host=foundation.PersistentIntegerSite(host_root,sender.site_id)
     if stage=="after_facts":
         returned=next(pending_path.parent.glob("*.raw")); saved=returned.read_bytes()
