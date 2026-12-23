@@ -138,7 +138,7 @@ function openTemplateEditor(template?: CommandReferenceTemplate): void {
 }
 
 async function saveTemplate(): Promise<void> {
-  if (!templateForm.id.trim() || !templateForm.command_template.trim() || templateSaving.value) return
+  if (!templateForm.id.trim() || !templateForm.module.trim() || !templateForm.device_scope.trim() || !templateForm.vendor.trim() || !templateForm.protocol.trim() || !templateForm.category.trim() || !templateForm.command_template.trim() || templateSaving.value) return
   templateSaving.value = true
   try {
     await saveUserCommandTemplate({ ...templateForm })
@@ -369,6 +369,35 @@ onUnmounted(() => {
     </el-card>
 
     <el-alert v-if="error" type="error" :title="error" show-icon :closable="false"><el-button @click="loadReferences">{{ t('retry') }}</el-button></el-alert>
+    <el-card shadow="never" class="user-template-card">
+      <template #header><div class="template-heading"><span>{{ t('userTemplates') }}</span><el-button text @click="refreshUserTemplates">{{ t('refresh') }}</el-button></div></template>
+      <el-empty v-if="!userTemplates.length" :description="t('empty')" :image-size="42" />
+      <div v-for="template in userTemplates" :key="template.id" class="user-template-row">
+        <code>{{ template.vendor }} / {{ template.device_scope }} · {{ template.command_template }}</code>
+        <span>{{ template.purpose || template.category }}</span>
+        <div><el-button text @click="openTemplateEditor(template)">{{ t('editTemplate') }}</el-button><el-button text type="danger" @click="removeTemplate(template)">{{ t('deleteTemplate') }}</el-button></div>
+      </div>
+    </el-card>
+
+    <el-dialog v-model="templateDialogOpen" :title="editingTemplateId ? t('editTemplate') : t('addTemplate')" width="min(680px, 92vw)" destroy-on-close>
+      <el-form label-position="top">
+        <div class="template-form-grid">
+          <el-form-item :label="t('templateId')"><el-input v-model="templateForm.id" :disabled="Boolean(editingTemplateId)" /></el-form-item>
+          <el-form-item :label="t('templateModule')"><el-input v-model="templateForm.module" /></el-form-item>
+          <el-form-item :label="t('templateDevice')"><el-input v-model="templateForm.device_scope" /></el-form-item>
+          <el-form-item :label="t('templateVendor')"><el-input v-model="templateForm.vendor" /></el-form-item>
+          <el-form-item :label="t('templateProtocol')"><el-input v-model="templateForm.protocol" /></el-form-item>
+          <el-form-item :label="t('templateCategory')"><el-input v-model="templateForm.category" /></el-form-item>
+        </div>
+        <el-form-item :label="t('templateCommand')"><el-input v-model="templateForm.command_template" type="textarea" :rows="3" /></el-form-item>
+        <el-form-item :label="t('templatePurpose')"><el-input v-model="templateForm.purpose" /></el-form-item>
+        <el-form-item :label="t('templateNotes')"><el-input v-model="templateForm.notes" /></el-form-item>
+        <el-form-item :label="t('riskLevel')"><el-select v-model="templateForm.risk_level"><el-option value="read_only" :label="riskText('read_only')" /><el-option value="config_write" :label="riskText('config_write')" /><el-option value="interactive" :label="riskText('interactive')" /><el-option value="unknown" :label="riskText('unknown')" /></el-select></el-form-item>
+        <el-alert type="info" :closable="false" :title="t('referenceOnly')" />
+      </el-form>
+      <template #footer><el-button @click="templateDialogOpen = false">{{ t('templateCancel') }}</el-button><el-button type="primary" :loading="templateSaving" @click="saveTemplate">{{ t('templateSave') }}</el-button></template>
+    </el-dialog>
+
     <div v-loading="loading" class="content">
       <el-empty v-if="!loading && !error && !page?.items.length" :description="t('empty')" />
       <template v-else-if="page?.items.length">

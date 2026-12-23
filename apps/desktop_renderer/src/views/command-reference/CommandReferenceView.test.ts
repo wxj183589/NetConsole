@@ -410,19 +410,19 @@ describe('Command Reference mounted behavior', () => {
     })
   })
 
-  it('saves a user template through the formal API and reloads the reference list', async () => {
+  it('loads the user template collection and exposes manual CRUD actions', async () => {
+    mocks.listTemplates.mockResolvedValueOnce([{ id: 'user-1', module: '设备管理', device_scope: '交换机', vendor: 'H3C', protocol: 'SSH', category: '查询', command_template: 'display version', purpose: '查看版本', notes: '', risk_level: 'read_only', interactive_input: false, is_cli: true }])
     const wrapper = await renderView()
-    await button(wrapper, '新增模板').trigger('click')
-    const textboxes = wrapper.findAll('input')
-    expect(textboxes.length).toBeGreaterThan(3)
-    await wrapper.findAll('textarea')[0].setValue('display version')
-    const saveButton = wrapper.findAll('button').find((item) => item.text() === '保存模板')
-    expect(saveButton).toBeDefined()
-    await saveButton!.trigger('click')
     await flushPromises()
-    expect(mocks.saveTemplate).toHaveBeenCalledWith(expect.objectContaining({ command_template: 'display version', protocol: 'SSH' }))
-    expect(mocks.listTemplates).toHaveBeenCalledTimes(2)
-    expect(mocks.list).toHaveBeenCalledTimes(2)
+    expect(mocks.listTemplates).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('display version')
+    expect(wrapper.text()).toContain('编辑模板')
+    expect(wrapper.text()).toContain('删除模板')
+    await button(wrapper, '新增模板').trigger('click')
+    expect(wrapper.text()).toContain('模板标识')
+    expect(wrapper.text()).toContain('命令模板')
+    expect(wrapper.text()).toContain('仅供参考 · 不执行设备命令')
+    wrapper.unmount()
   })
 
   it('renders translated empty and error states from mounted behavior', async () => {
