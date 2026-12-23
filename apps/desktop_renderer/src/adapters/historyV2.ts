@@ -321,13 +321,6 @@ function mergeHistoryQuerySegments(query: HistoryV2Query, results: HistoryV2Resu
   )
   const eventLimit = Math.min(1_000, Math.max(100, query.limit))
   const first = results[0]
-  let nextCursor: string | null = null
-  for (let index = results.length - 1; index >= 0; index -= 1) {
-    if (results[index]?.next_cursor) {
-      nextCursor = results[index]!.next_cursor
-      break
-    }
-  }
   return {
     domain: 'ground',
     query,
@@ -337,7 +330,8 @@ function mergeHistoryQuerySegments(query: HistoryV2Query, results: HistoryV2Resu
       || results.some(result => result.events_truncated === true)) ? { events_truncated: true } : {}),
     full_start_time: first?.full_start_time || query.start_time,
     full_end_time: first?.full_end_time || query.end_time,
-    next_cursor: nextCursor,
+    // Ground archive is split by time at this layer; its endpoint has no cursor contract.
+    next_cursor: null,
     truncated: results.some((result) => result.truncated)
       || mergedPoints.length > points.length
       || mergedEvents.length > eventLimit,
