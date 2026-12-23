@@ -69,11 +69,23 @@ class _HeartbeatProductOwner:
         with self._lock:
             return self._status_locked()
 
-    def _status_locked(self) -> dict:
+    @property
+    def unattended_state(self):
+        if not self._lock.acquire(blocking=False):
+            return "BUSY"
+        try:
+            return self._owner_state()
+        finally:
+            self._lock.release()
+
+    def _owner_state(self):
         application = self._application
         state = "READY" if application is None else application.state
-        if self._used and state == "READY":
-            state = "FAILED"  # explicit start attempted but preflight rejected
+        return "FAILED" if self._used and state == "READY" else state
+
+    def _status_locked(self) -> dict:
+        application = self._application
+        state = self._owner_state()
         drained = True if application is None else application.drained
         selected = self._factory.slots[0] if self._runtime is not None and self._factory is not None else None
         return {
@@ -155,6 +167,16 @@ class _HeartbeatProductOwner:
             if run_id is None:
                 raise HTTPException(409, "Heartbeat window not admitted", headers=_NO_STORE)
             return run_id, self.readback()
+
+    def run_snapshot(self):
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if self._factory is None:
+                return None
+            return {"run_id": encode_id(self._factory.run_id), **self.task_snapshot()}
+        finally:
+            self._lock.release()
 
     def task_snapshot(self) -> dict:
         application = self._application

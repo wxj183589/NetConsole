@@ -43,6 +43,7 @@ from netconsole.backend.v2_persistent_history_index import (
     TrustedProductHistoryIndexReader, install_persistent_history_index_route,
 )
 from netconsole.backend.v2_product_syslog_approval import ProductSyslogFactory
+from netconsole.backend.v2_product_runtime_syslog import ProductRuntimeSyslog, install_runtime_syslog_settings_route
 from netconsole.backend.v2_persistent_quick_ping_history import (
     TrustedQuickPingHistoryReader, TrustedQuickPingPriorRunReader, VerifiedQuickPingPriorHistory, page_verified_quick_ping_history,
     parse_quick_ping_history_range,
@@ -384,6 +385,7 @@ def open_v2_persistent_catalog(
 
         heartbeat_owner = install_persistent_heartbeat_routes(
             app, enrollment, launch_id, lease_active=site.active, factory=heartbeat_application_factory,
+            runtime_admission=runtime_admission,
         )
         install_persistent_heartbeat_history_route(
             app, enrollment, launch_id, lease_active=site.active, reader=heartbeat_history_reader,
@@ -630,7 +632,7 @@ def open_v2_persistent_catalog(
             if collection_scheduler is not None:
                 collection_scheduler.shutdown(wait=False)
             owner = syslog_application
-            if type(owner) is IntegerSyslogDesktopRuntime:
+            if type(owner) in {IntegerSyslogDesktopRuntime, ProductRuntimeSyslog}:
                 owner.request_shutdown()
 
         app.state.request_quick_ping_shutdown = request_shutdown
@@ -689,6 +691,8 @@ def open_v2_persistent_catalog(
                     "enrolled_history_read": True,
                     "quick_ping_runtime_admission": source_state == "READY",
                     "quick_ping_local_source_setup": source_state == "SETUP_REQUIRED",
+                    "heartbeat_runtime_admission": source_state == "READY",
+                    "syslog_runtime_admission": source_state == "READY",
                 } if runtime_admission is not None else {}),
             }
 
@@ -738,14 +742,15 @@ def open_v2_persistent_catalog(
         def syslog_application_for(response: Response, site_id: str, requested_launch_id: str):
             nonlocal syslog_application
             require_syslog_binding(response, site_id, requested_launch_id)
-            if syslog_application_factory is None:
+            if syslog_application_factory is None and runtime_admission is None:
                 raise HTTPException(403, "operator Syslog approval required", headers=_NO_STORE)
             with syslog_lock:
                 if syslog_stopping.is_set():
                     raise HTTPException(503, "integer Syslog owner is stopping", headers=_NO_STORE)
                 if syslog_application is None:
                     try:
-                        syslog_application = syslog_application_factory()
+                        syslog_application = (ProductRuntimeSyslog(runtime_admission) if runtime_admission is not None
+                                              else syslog_application_factory())
                     except PermissionError:
                         raise HTTPException(403, "operator Syslog approval required", headers=_NO_STORE) from None
                     except (OSError, RuntimeError, TypeError, ValueError):
@@ -784,6 +789,8 @@ def open_v2_persistent_catalog(
                 "tcp_address": _syslog_address(getattr(application, "tcp_address", None)),
                 "udp_address": _syslog_address(getattr(application, "udp_address", None)),
                 "loss": dict(loss),
+                **({"runtime_owner": True, "runtime_admission": application.runtime_admission}
+                   if type(application) is ProductRuntimeSyslog else {}),
             }
 
         def syslog_readback(application) -> list[dict[str, object]]:
@@ -808,10 +815,15 @@ def open_v2_persistent_catalog(
             saved_listener = _read_catalog(static_saved_listener)
             return {**binding, "saved_listener": saved_listener}
 
+        if runtime_admission is not None:
+            install_runtime_syslog_settings_route(app, application_for=syslog_application_for, binding=binding)
+
         @app.get("/api/v2/integer/syslog/status")
         def syslog_status_read(response: Response, site_id: str, launch_id: str) -> dict:
             with syslog_application_for(response, site_id, launch_id) as application:
                 try:
+                    if type(application) is ProductRuntimeSyslog:
+                        application.refresh_idle_config()
                     payload = syslog_status(application)
                 except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                     raise HTTPException(503, "integer Syslog status unavailable", headers=_NO_STORE) from None
@@ -1381,7 +1393,7 @@ def open_v2_persistent_catalog(
                         # A native run may have closed every owned resource but
                         # failed durable finalization. It must not report clean
                         # shutdown, nor keep an idle backend forever.
-                        if type(syslog_application) is IntegerSyslogDesktopRuntime:
+                        if type(syslog_application) in {IntegerSyslogDesktopRuntime, ProductRuntimeSyslog}:
                             syslog_released = syslog_application.shutdown_resources_released
                 finally:
                     syslog_lock.release()
@@ -1450,8 +1462,8 @@ def open_v2_persistent_catalog(
 
         configured = {
             "quick_ping": runtime_admission is not None or quick_ping_application_factory is not None,
-            "syslog": syslog_application_factory is not None,
-            "heartbeat": heartbeat_application_factory is not None,
+            "syslog": runtime_admission is not None or syslog_application_factory is not None,
+            "heartbeat": runtime_admission is not None or heartbeat_application_factory is not None,
             "fit_ap_optical": fit_ap_optical_owner is not None or runtime_optical is not None,
             "switch_lldp": switch_lldp_owner is not None,
             "switch_port_inventory": switch_port_owner is not None,
@@ -1516,7 +1528,7 @@ def open_v2_persistent_catalog(
                 syslog = "BUSY"
             states = {
                 "quick_ping": ping, "syslog": syslog,
-                "heartbeat": heartbeat_owner.status()["state"] if configured["heartbeat"] else "NOT_STARTED",
+                "heartbeat": heartbeat_owner.unattended_state if configured["heartbeat"] else "NOT_STARTED",
                 "fit_ap_optical": runtime_mesh_state(runtime_optical, fit_ap_optical_owner, "FIT_AP_OPTICAL",
                     fit_ap_optical_owner.request.fit_ap_id if fit_ap_optical_owner is not None else None),
                 "switch_lldp": finite_owner_state(switch_lldp_owner, "SWITCH_LLDP", switch_lldp_owner.request.device_id)
@@ -1606,42 +1618,44 @@ def open_v2_persistent_catalog(
             # Host-bound run identities remain distinct from Tasks primary
             # keys; attached shared task rows are returned separately.
             runs = []
-            if heartbeat_application_factory is not None:
-                heartbeat_tasks = heartbeat_owner.task_snapshot()
+            heartbeat_tasks = heartbeat_owner.run_snapshot() if configured["heartbeat"] else None
+            if heartbeat_tasks is not None:
                 runs.append({
                     "owner": "heartbeat",
                     "identity_origin": "HOST_BOUND_RUN",
-                    "run_id": encode_id(heartbeat_application_factory.run_id),
+                    "run_id": heartbeat_tasks["run_id"],
                     "session_id": None,
                     "tasks_binding": heartbeat_tasks["status"],
                     "tasks": heartbeat_tasks["tasks"],
                 })
-            if type(syslog_application_factory) is ProductSyslogFactory:
-                raw_scope = syslog_application_factory.grant.raw.scope
-                syslog_tasks = {"status": "NOT_STARTED", "tasks": []}
-                if syslog_application is not None:
-                    try:
-                        syslog_tasks = {
-                            "status": "READ",
-                            "tasks": [
-                                {
-                                    **row,
-                                    "task_id": encode_id(row["task_id"]),
-                                    "session_id": encode_id(row["session_id"]),
+            if syslog_lock.acquire(blocking=False):
+                try:
+                    raw_scope = (
+                        syslog_application.current_scope if type(syslog_application) is ProductRuntimeSyslog else
+                        syslog_application_factory.grant.raw.scope if runtime_admission is None
+                            and type(syslog_application_factory) is ProductSyslogFactory else None
+                    )
+                    if raw_scope is not None:
+                        syslog_tasks = {"status": "NOT_STARTED", "tasks": []}
+                        if syslog_application is not None:
+                            try:
+                                syslog_tasks = {
+                                    "status": "READ",
+                                    "tasks": [
+                                        {**row, "task_id": encode_id(row["task_id"]),
+                                         "session_id": encode_id(row["session_id"])}
+                                        for row in syslog_application.collection_tasks()
+                                    ],
                                 }
-                                for row in syslog_application.collection_tasks()
-                            ],
-                        }
-                    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-                        syslog_tasks = {"status": "UNAVAILABLE", "tasks": []}
-                runs.append({
-                    "owner": "syslog",
-                    "identity_origin": "HOST_BOUND_RUN",
-                    "run_id": encode_id(raw_scope.run_id),
-                    "session_id": encode_id(raw_scope.session_id),
-                    "tasks_binding": syslog_tasks["status"],
-                    "tasks": syslog_tasks["tasks"],
-                })
+                            except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+                                syslog_tasks = {"status": "UNAVAILABLE", "tasks": []}
+                        runs.append({
+                            "owner": "syslog", "identity_origin": "HOST_BOUND_RUN",
+                            "run_id": encode_id(raw_scope.run_id), "session_id": encode_id(raw_scope.session_id),
+                            "tasks_binding": syslog_tasks["status"], "tasks": syslog_tasks["tasks"],
+                        })
+                finally:
+                    syslog_lock.release()
             runtime_optical_tasks = runtime_optical.task_snapshot() if runtime_optical is not None else None
             if runtime_optical_tasks is not None:
                 runs.append({
