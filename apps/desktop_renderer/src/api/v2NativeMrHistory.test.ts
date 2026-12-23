@@ -9,7 +9,7 @@ const page={site_id:8,launch_id:target.launchId,device_id:11,address_id:22,role:
 const response=(value:unknown)=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}})
 afterEach(()=>vi.unstubAllGlobals())
 it('peer command original receipt and terminal remain independent, exact route and selected role',async()=>{
- const fetchMock=vi.fn(async()=>response(page));vi.stubGlobal('fetch',fetchMock)
+ const fetchMock=vi.fn(async(_input:RequestInfo|URL)=>response(page));vi.stubGlobal('fetch',fetchMock)
  expect((await getNativeMrHistory(target,{peer:true,signal:new AbortController().signal})).items).toEqual([item])
  const url=new URL(String(fetchMock.mock.calls[0]?.[0]),'http://localhost')
  expect(url.pathname).toContain('/mr-mesh-return/observations')
