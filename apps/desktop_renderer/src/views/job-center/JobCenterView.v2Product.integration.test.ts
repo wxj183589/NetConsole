@@ -256,6 +256,23 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it('stops only one selected Heartbeat batch address window',async()=>{
+    mocks.getIntegerUnattendedTasks.mockResolvedValue({...snapshot(),heartbeat_batch_windows:[
+      {run_id:'55',address:'192.0.2.55',role:'PRIMARY',state:'RUNNING',individual_stop_available:true},
+      {run_id:'56',address:'192.0.2.56',role:'BACKUP',state:'RUNNING',individual_stop_available:true},
+    ]})
+    mocks.stopIntegerHeartbeatWindow.mockResolvedValue({drain:'DRAIN_PENDING',native_state:'DRAIN_UNCONFIRMED'})
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    const controls=wrapper.findAll('[data-testid="v2-heartbeat-batch-window-stop"]')
+    expect(controls).toHaveLength(2)
+    await controls[1]!.trigger('click')
+    await flushPromises()
+    expect(mocks.stopIntegerHeartbeatWindow).toHaveBeenCalledExactlyOnceWith(scope,'56')
+    expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('stops through the trusted V2 drain contract without falling back to legacy tasks', async () => {
     const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })
     await flushPromises()

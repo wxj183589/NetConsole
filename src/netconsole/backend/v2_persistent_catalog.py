@@ -2190,7 +2190,11 @@ def open_v2_persistent_catalog(
                 selected=require_id(int(run_id))
             except ValueError:
                 raise HTTPException(400,"invalid Heartbeat window identity",headers=_NO_STORE) from None
-            try:result=heartbeat_owner.stop_exact_run(selected)
+            try:
+                try:result=heartbeat_owner.stop_exact_run(selected)
+                except PermissionError:
+                    if runtime_heartbeat_batch is None:raise
+                    result=runtime_heartbeat_batch.stop_exact_run(selected)
             except PermissionError:
                 raise HTTPException(403,"exact current Heartbeat window required",headers=_NO_STORE) from None
             response.status_code=200 if result["drain"]=="DRAINED" else 202
@@ -2392,6 +2396,7 @@ def open_v2_persistent_catalog(
                 "quick_ping_task": task_read,
                 "quick_ping_batch_tasks":direct_control+(runtime_quick_ping_batch.control_tasks() if runtime_quick_ping_batch is not None else []),
                 "optical_tasks":runtime_optical.control_tasks(collection_scheduler) if runtime_optical is not None else [],
+                "heartbeat_batch_windows":runtime_heartbeat_batch.control_windows() if runtime_heartbeat_batch is not None else [],
                 "other_runs": runs,
                 "coverage": "CURRENT_HOST_BOUND_ONLY",
             }

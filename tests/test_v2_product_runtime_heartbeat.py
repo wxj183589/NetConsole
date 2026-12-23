@@ -25,7 +25,7 @@ from test_v2_product_heartbeat_approval import _Child
 from test_v2_persistent_heartbeat import _STAMP, seed_runtime_heartbeat_catalog, assert_runtime_heartbeat_counts
 
 
-def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, writable_receipt=False):
+def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, writable_receipt=False, extra_devices=False):
     reservation, leaf, guard, _, exclusive = enrolled
     enrollment = reservation.enrollment
     if additive:
@@ -58,6 +58,11 @@ def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, wri
     for domain in ("static", "dynamic", "tasks", "history"):
         (leaf / f"{domain}.sqlite3").write_bytes((full / f"{domain}.sqlite3").read_bytes())
     seed_runtime_heartbeat_catalog(tasks.parent)
+    if extra_devices:
+        import sqlite3
+        with sqlite3.connect(tasks.parent/"static.sqlite3") as db:
+            db.execute("INSERT INTO devices(device_id,name,kind) VALUES(44,'third','switch')")
+            db.execute("INSERT INTO management_addresses VALUES(24,44,'PRIMARY','192.0.2.4')")
     task_file_id = (b"t"*16).hex()
     identities = {guard: reservation.guard_file_id, tasks: task_file_id}
     volume = int(enrollment.approved_root_volume_id, 16)
@@ -507,3 +512,74 @@ def test_private_runtime_heartbeat_transfer_selected_peer_roundtrip(monkeypatch,
             assert origin=="MACHINE_RETURN" and fact[12]==9.5 and fact[3]==peer
     assert host_site.enroll_source_generation(peer)>generation
     assert action(host,"import-heartbeat-transfer","first.zip")=="failed"
+
+
+def test_heartbeat_batch_individual_window_preserves_sibling_and_native_fence(monkeypatch,tmp_path,enrolled):
+    from threading import Thread,Lock
+    from time import monotonic,sleep
+    owned,leaf,control,_,_=runtime_site_fixture(monkeypatch,tmp_path,enrolled,extra_devices=True)
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    entered_both,release_sibling,original_exit=Event(),Event(),Event()
+    lock=Lock();entered=set();stopped_sibling=[]
+    class Child:
+        def __init__(self,target):self.target=target
+        def poll(self):return 0 if self.target!="127.0.0.1" or original_exit.is_set() else None
+    def fping(**kwargs):
+        target=kwargs["target"]
+        kwargs["process_observer"](Child(target))
+        kwargs["persist_timed_output"](json.dumps({"resp":{"host":target,"seq":1,"rtt":2.25}}).encode(),_STAMP,kwargs["timeout_ms"])
+        with lock:
+            entered.add(target)
+            if len(entered)==2:entered_both.set()
+        if target=="127.0.0.1":assert kwargs["stop_event"].wait(6)
+        else:
+            assert release_sibling.wait(6)
+            stopped_sibling.append(kwargs["stop_event"].is_set())
+        return iter(())
+    monkeypatch.setattr(adapter,"run_fping_v5_json",fping)
+    chosen={"device_id":"11","address_id":"22"}
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,
+        runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app, TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
+        replies=[]
+        worker=Thread(target=lambda:replies.append(client.post("/api/v2/integer/unattended/start",params=scope,headers=headers,
+            json={"quick_ping_targets":[],"heartbeat_targets":[chosen,{"device_id":"11","address_id":"21"},{"device_id":"33","address_id":"23"},{"device_id":"44","address_id":"24"}],"syslog":False,"syslog_revision":None})))
+        worker.start()
+        try:
+            assert entered_both.wait(5)
+            rows=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()["heartbeat_batch_windows"]
+            assert len(rows)==2 and all(row["individual_stop_available"] for row in rows)
+            selected=next(row for row in rows if row["address"]=="127.0.0.1")
+            path=f"/api/v2/integer/unattended/heartbeat-runs/{selected['run_id']}/stop"
+            result=client.post(path,params=scope,headers=headers)
+            assert result.status_code==202 and result.json()["drain"]=="DRAIN_PENDING",result.text
+            end=monotonic()+4
+            while monotonic()<end:
+                budget=client.get("/api/v2/integer/ready",headers=headers).json()["collection_finite_budget"]
+                if budget["parked_native_slots"]==1:break
+                sleep(.02)
+            assert budget["parked_native_slots"]==1 and not owned.collector_guard_drained
+            rejected=client.post("/api/v2/integer/quick-ping/start",params=scope,headers=headers,json=chosen)
+            assert rejected.status_code==503 and "DRAIN_UNCONFIRMED" in rejected.text,rejected.text
+            assert worker.is_alive()
+        finally:
+            release_sibling.set();worker.join(6)
+        assert replies[0].status_code in (200,202),replies[0].text
+        assert stopped_sibling==[False,False]
+        status=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["heartbeat_batch"]
+        assert status["items"][1]["state"]=="NOT_STARTED" and status["items"][1]["run_id"] is None
+        assert status["items"][2]["observed"]==1 and status["items"][2]["state"]=="PARTIAL"
+        assert status["items"][3]["observed"]==1 and status["items"][3]["state"]=="PARTIAL"
+        assert status["state"]=="DRAIN_UNCONFIRMED"
+        original_exit.set()
+        recovered=client.post(path,params=scope,headers=headers)
+        assert recovered.status_code==200 and recovered.json()["drain"]=="DRAINED",recovered.text
+        status=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["heartbeat_batch"]
+        assert status["items"][0]["state"]=="CANCELLED" and status["items"][0]["observed"]==1
+        assert status["items"][2]["state"]=="PARTIAL" and status["items"][3]["state"]=="PARTIAL"
+        assert owned.collector_guard_drained
+        assert client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["state"]=="OPEN"
+    import sqlite3
+    with sqlite3.connect(leaf/"history.sqlite3") as db:
+        assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone()==(3,)
