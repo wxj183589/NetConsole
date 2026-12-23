@@ -221,11 +221,13 @@ const nativeAcBatchAddresses = ref<Record<string, NativeAcBatchAddress[]>>({})
 const nativeAcBatchAddressByDevice = ref<Record<string, string>>({})
 const nativeAcBatchStatus = ref<AcResourceBatchStatus | null>(null)
 const nativeAcBatchHistoryTarget = ref<AcResourceBatchStatus['items'][number] | null>(null)
+const nativeAcBatchHistoryRevision = ref(0)
 const nativeAcBatchBusy = ref(false)
 const nativeAcBatchError = ref('')
 let nativeAcBatchRequest: AbortController | undefined
 let nativeAcBatchTimer: ReturnType<typeof setTimeout> | undefined
 let nativeAcBatchGeneration = 0
+let nativeAcBatchReadbackKey = ''
 const nativeAcOwnerKey = computed(() => nativeScope.value && nativeControllerDetail.value
   ? `${nativeScope.value.siteId}:${nativeScope.value.launchId}:${nativeId(nativeControllerDetail.value.device.device_id)}` : '')
 const nativeAcUncertainAddress = computed(() => nativeAcUncertain.value[nativeAcOwnerKey.value] || '')
@@ -736,8 +738,10 @@ function resetNativeAcBatch(): void {
   nativeAcBatchAddressByDevice.value = {}
   nativeAcBatchStatus.value = null
   nativeAcBatchHistoryTarget.value = null
+  nativeAcBatchHistoryRevision.value = 0
   nativeAcBatchBusy.value = false
   nativeAcBatchError.value = ''
+  nativeAcBatchReadbackKey = ''
 }
 
 function toggleNativeAcBatchSelection(row: InventoryDevice): void {
@@ -820,11 +824,22 @@ function openNativeAcBatchHistory(item: AcResourceBatchStatus['items'][number]):
 
 function refreshNativeAcCurrentAfterBatch(result: AcResourceBatchStatus): void {
   if (!['completed', 'cancelled', 'partial', 'failed'].includes(result.status)) return
+  const successful = result.items.filter(item => item.state === 'observed' || item.state === 'raw_only')
+  if (!successful.length) return
+  const readbackKey = `${result.batch_id || 'terminal'}:${result.status}:${successful.map(item => `${item.ac_id}:${item.address_id}:${item.state}`).join(',')}`
+  if (readbackKey === nativeAcBatchReadbackKey) return
+  nativeAcBatchReadbackKey = readbackKey
+  nativeAcBatchHistoryTarget.value = successful[0] || null
+  nativeAcBatchHistoryRevision.value += 1
   const detail = nativeControllerDetail.value
   const addressId = nativeAcResourceAddressId.value
-  if (!detail || !addressId || !result.items.some(item => String(item.ac_id) === nativeId(detail.device.device_id)
-    && String(item.address_id) === addressId)) return
-  void readNativeAcResource(detail)
+  const current = detail && addressId ? successful.find(item => item.state === 'observed'
+    && String(item.ac_id) === nativeId(detail.device.device_id)
+    && String(item.address_id) === addressId) : undefined
+  if (detail && addressId && current) {
+    nativeAcResourceHistoryRevision.value += 1
+    void readNativeAcResource(detail)
+  }
 }
 
 async function refreshNativeAcBatch(expectedBatchId?: string): Promise<void> {
@@ -860,6 +875,9 @@ async function startNativeAcResourceBatch(): Promise<void> {
     || nativeAcBatchActive.value || nativeAcBatchBusy.value) return
   nativeAcBatchBusy.value = true
   nativeAcBatchError.value = ''
+  nativeAcBatchHistoryTarget.value = null
+  nativeAcBatchHistoryRevision.value = 0
+  nativeAcBatchReadbackKey = ''
   nativeAcBatchGeneration++
   nativeAcBatchRequest?.abort()
   const request = nativeAcBatchRequest = new AbortController()
@@ -1800,10 +1818,10 @@ function formatBytes(value: number): string {
         </table>
         <V2CollectionHistoryPanel
           v-if="nativeAcBatchHistoryTarget && nativeHistorySiteId"
-          :key="`ac-batch-history-${nativeAcBatchHistoryTarget.ac_id}-${nativeAcBatchHistoryTarget.address_id}`"
           :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="AC_FIT_AP_RESOURCES"
           :device-id="nativeAcBatchHistoryTarget.ac_id" :address-id="nativeAcBatchHistoryTarget.address_id"
-          :address-role="nativeAcBatchHistoryTarget.role" />
+          :address-role="nativeAcBatchHistoryTarget.role" :key="`ac-batch-history-${nativeAcBatchHistoryTarget.ac_id}-${nativeAcBatchHistoryTarget.address_id}-${nativeAcBatchHistoryRevision}`"
+          :auto-load="nativeAcBatchHistoryRevision > 0" />
       </section>
       <el-alert v-if="!nativeScope" title="当前局点尚未就绪" type="warning" :closable="false" />
       <el-alert v-else-if="nativeAcError" :title="nativeAcError" type="error" :closable="false" />
@@ -1834,7 +1852,8 @@ function formatBytes(value: number): string {
               v-if="nativeHistorySiteId && nativeAcResourceAddress"
               :key="`ac-resource-${nativeAcResourceAddressId}-${nativeAcResourceHistoryRevision}`"
               :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="AC_FIT_AP_RESOURCES"
-              :device-id="nativeControllerDetail.device.device_id" :address-id="nativeAcResourceAddress.address_id" />
+              :device-id="nativeControllerDetail.device.device_id" :address-id="nativeAcResourceAddress.address_id"
+              :auto-load="nativeAcResourceHistoryRevision > 0" />
             <V2CollectionHistoryPanel
               v-if="nativeHistorySiteId && nativeAcResourceAddress"
               :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="AC_MESH_LINK"

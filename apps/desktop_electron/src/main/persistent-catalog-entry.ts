@@ -247,10 +247,15 @@ async function presentPersistentCatalog(
   let nextSite: string | undefined
   let fileActionPending: Promise<unknown> | undefined
   const nativeCollectionScope = createPersistentNativeCollectionScope()
+  type BatchAction = 'config' | 'optical' | 'ac-resource' | 'switch' | 'mesh'
+  // Independent collection businesses may overlap; file actions still see every active batch.
+  const batchActionPending = new Set<BatchAction>()
   let configBatchFenced = false
   let opticalBatchFenced = false
   let acResourceBatchFenced = false
-  const fileActionBusy = () => Boolean(fileActionPending) || nativeCollectionScope.busyForFile() || opticalBatchFenced || acResourceBatchFenced || configBatchFenced
+  const fileActionBusy = (exceptBatch?: BatchAction) => Boolean(fileActionPending) || nativeCollectionScope.busyForFile()
+    || opticalBatchFenced || acResourceBatchFenced || configBatchFenced
+    || [...batchActionPending].some(kind => kind !== exceptBatch)
   const menu: Electron.MenuItemConstructorOptions[] = []
   const isCurrent = () => !window.isDestroyed() && !isStopping() && nextSite === undefined
   const fileMenu: Electron.MenuItemConstructorOptions[] = []
@@ -1072,7 +1077,8 @@ async function presentPersistentCatalog(
   })
   ipcMain.handle(opticalBatchChannel, async (event,value:unknown): Promise<V2OpticalBatchResult> => {
     requireShell(event)
-    if (surface !== 'product' || owned.copyReadonly || !owned.startOpticalBatch || fileActionPending || opticalBatchFenced
+    if (surface !== 'product' || owned.copyReadonly || !owned.startOpticalBatch || fileActionPending
+      || batchActionPending.has('optical') || opticalBatchFenced
       || !Array.isArray(value) || value.length < 1 || value.length > 1000) return {status:'failed'}
     const validId = (id:unknown): id is string => typeof id === 'string' && /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
     const targets: V2OpticalBatchTarget[] = []
@@ -1085,6 +1091,7 @@ async function presentPersistentCatalog(
       devices.add(candidate.device_id)
       targets.push({device_id:candidate.device_id,address_id:candidate.address_id,ac_id:candidate.ac_id,role:candidate.role,address:candidate.address})
     }
+    batchActionPending.add('optical')
     const pending = (async (): Promise<V2OpticalBatchResult> => {
       const choice = await dialog.showMessageBox(window,{
         type:'question', title:'轨旁 AP 批量光衰采集', message:`当前局点已选 ${targets.length} 个 AP 管理地址`,
@@ -1101,13 +1108,15 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
       } else if (result==='unconfirmed') opticalBatchFenced=true
       return typeof result === 'string' ? {status:result} : result
     })()
-    fileActionPending = pending
     try { return await pending }
-    finally { if (fileActionPending === pending) fileActionPending = undefined }
+    finally {
+      batchActionPending.delete('optical')
+    }
   })
   ipcMain.handle(acResourceBatchChannel, async (event,value:unknown): Promise<V2OpticalBatchResult> => {
     requireShell(event)
-    if (surface !== 'product' || owned.copyReadonly || !owned.startAcResourceBatch || fileActionPending || acResourceBatchFenced
+    if (surface !== 'product' || owned.copyReadonly || !owned.startAcResourceBatch || fileActionPending
+      || batchActionPending.has('ac-resource') || acResourceBatchFenced
       || !Array.isArray(value) || value.length < 1 || value.length > 1000) return {status:'failed'}
     const validId = (id:unknown): id is string => typeof id === 'string' && /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
     const targets: V2AcResourceBatchTarget[] = []
@@ -1119,6 +1128,7 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
       devices.add(candidate.ac_id)
       targets.push({ac_id:candidate.ac_id,address_id:candidate.address_id,role:candidate.role,address:candidate.address})
     }
+    batchActionPending.add('ac-resource')
     const pending = (async (): Promise<V2OpticalBatchResult> => {
       const choice = await dialog.showMessageBox(window,{
         type:'question', title:'AC/FIT-AP 批量资源采集', message:`当前局点已选 ${targets.length} 个 AC 管理地址`,
@@ -1134,13 +1144,15 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
       } else if (result==='unconfirmed') acResourceBatchFenced=true
       return typeof result === 'string' ? {status:result} : result
     })()
-    fileActionPending = pending
     try { return await pending }
-    finally { if (fileActionPending === pending) fileActionPending = undefined }
+    finally {
+      batchActionPending.delete('ac-resource')
+    }
   })
   ipcMain.handle(configBatchChannel, async (event,value:unknown): Promise<V2OpticalBatchResult> => {
     requireShell(event)
-    if (surface !== 'product' || owned.copyReadonly || !owned.startConfigBatch || fileActionBusy()
+    if (surface !== 'product' || owned.copyReadonly || !owned.startConfigBatch || fileActionBusy('config')
+      || batchActionPending.has('config')
       || !Array.isArray(value) || value.length < 1 || value.length > 64) return {status:'failed'}
     const validId = (id:unknown): id is string => typeof id === 'string' && /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
     const targets: V2ConfigBatchTarget[] = []
@@ -1153,6 +1165,7 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
       devices.add(candidate.device_id+":"+candidate.address_id)
       targets.push({device_id:candidate.device_id,address_id:candidate.address_id,role:candidate.role,address:candidate.address})
     }
+    batchActionPending.add('config')
     const pending = (async (): Promise<V2OpticalBatchResult> => {
       const choice = await dialog.showMessageBox(window,{
         type:'question', title:'批量只读配置采集', message:`当前局点已选 ${targets.length} 个设备管理地址`,
@@ -1169,13 +1182,15 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
       } else if (result==='unconfirmed') configBatchFenced=true
       return typeof result === 'string' ? {status:result} : result
     })()
-    fileActionPending = pending
     try { return await pending }
-    finally { if (fileActionPending === pending) fileActionPending = undefined }
+    finally {
+      batchActionPending.delete('config')
+    }
   })
   ipcMain.handle(switchBatchChannel, async (event, value: unknown): Promise<V2SwitchBatchResult> => {
     requireShell(event)
-    if (surface !== 'product' || owned.copyReadonly || fileActionPending || !value || typeof value !== 'object') {
+    if (surface !== 'product' || owned.copyReadonly || fileActionPending || batchActionPending.has('switch')
+      || !value || typeof value !== 'object') {
       return { status: 'failed', items: [] }
     }
     const request = value as Record<string, unknown>
@@ -1207,6 +1222,7 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
       })
     }
     const operation = request.operation as V2SwitchBatchRequest['operation']
+    batchActionPending.add('switch')
     const pending = (async (): Promise<V2SwitchBatchResult> => {
       const choice = await dialog.showMessageBox(window, {
         type: 'question', title: operation === 'switch-lldp' ? '交换机 LLDP 批量采集' : '交换机端口批量采集',
@@ -1222,13 +1238,15 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
         operation, deviceId: target.device_id, addressId: target.address_id,
       }))
     })()
-    fileActionPending = pending
     try { return await pending }
-    finally { if (fileActionPending === pending) fileActionPending = undefined }
+    finally {
+      batchActionPending.delete('switch')
+    }
   })
   ipcMain.handle(meshBatchChannel, async (event, value: unknown): Promise<V2MeshBatchResult> => {
     requireShell(event)
-    if (surface !== 'product' || owned.copyReadonly || fileActionPending || !value || typeof value !== 'object') {
+    if (surface !== 'product' || owned.copyReadonly || fileActionPending || batchActionPending.has('mesh')
+      || !value || typeof value !== 'object') {
       return { status: 'failed', items: [] }
     }
     const request = value as Record<string, unknown>
@@ -1260,6 +1278,7 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
       })
     }
     const operation = request.operation as V2MeshBatchRequest['operation']
+    batchActionPending.add('mesh')
     const pending = (async (): Promise<V2MeshBatchResult> => {
       const choice = await dialog.showMessageBox(window, {
         type: 'question', title: operation === 'mr-mesh-link' ? 'MR Mesh-Link 批量采集' : 'AC Mesh-Link 批量采集',
@@ -1275,9 +1294,10 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
         operation, deviceId: target.device_id, addressId: target.address_id,
       }))
     })()
-    fileActionPending = pending
     try { return await pending }
-    finally { if (fileActionPending === pending) fileActionPending = undefined }
+    finally {
+      batchActionPending.delete('mesh')
+    }
   })
   ipcMain.handle(localSshChannel, async (event, value: unknown) => {
     requireShell(event)
