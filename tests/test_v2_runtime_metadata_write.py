@@ -1610,3 +1610,87 @@ def test_version_upgrade_confirmed_existing_device_archive_exact_base_and_histor
         db.execute("UPDATE devices SET retired=1 WHERE device_id=?",(admitted.device,))
     with pytest.raises(ValueError,match="active exact existing"):
         create_static_upgrade(base,writer._static_snapshot(source),site_id=8)
+
+
+@pytest.mark.parametrize("conflict",[False,True])
+def test_version_upgrade_first_confirmed_existing_ap_associations(admitted,monkeypatch,conflict):
+    from contextlib import closing
+    from io import StringIO
+    from netconsole.application.rail_transit.v2_static_catalog_upgrade import create_static_upgrade,apply_static_upgrade,_canonical
+    from netconsole.application.rail_transit import v2_static_catalog_selected as files
+    from netconsole.backend.v2_persistent_catalog_child import _SelectedStaticActions
+    owner=admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        ac=session.mutate(lambda site:site.save_device("Controller",kind="ac",org_id=admitted.line,primary_address="192.0.2.215"))
+        other=session.mutate(lambda site:site.save_device("Other controller",kind="ac",org_id=admitted.line,primary_address="192.0.2.216"))
+        ap=session.mutate(lambda site:site.save_device("Previously unmatched AP",kind="fit_ap",org_id=admitted.line))
+        first=session.mutate(lambda site:site.register_managed_organization("First","station",admitted.line))
+        second=session.mutate(lambda site:site.register_managed_organization("Second","station",admitted.line))
+        segment=session.mutate(lambda site:site.register_rail_segment(first,second,"UP"))
+        another=session.mutate(lambda site:site.register_rail_segment(second,first,"DOWN"))
+    with closing(admitted.site._open("history",writable=True)) as db,db:
+        db.execute("INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES (?,1,123,'prior')",(ap,))
+    raw_path=admitted.site.directory/"raw"/"former.raw";raw_path.write_bytes(b"original data")
+    retained={p:p.read_bytes() for p in [raw_path,*[admitted.site.directory/f"{domain}.sqlite3" for domain in ("dynamic","tasks","history")]]}
+    base=writer._static_snapshot(admitted.site)
+    source_root=admitted.root.parent/"first-association-source";source_root.mkdir()
+    source=foundation.initialize_integer_site_from_snapshot(source_root,8,base)
+    source.enroll_fit_ap(ap,ac)
+    source.assign_fit_ap_segment(ap,segment)
+    target=writer._static_snapshot(source)
+    package=create_static_upgrade(base,target,site_id=8)
+    assert json.loads(package)["schema"]==2
+    if conflict:
+        with owner.metadata_writer().open(runtime=owner) as session:
+            session.mutate(lambda site:site.enroll_fit_ap(ap,other))
+    else:
+        old=json.loads(package);old["schema"]=1
+        with owner.metadata_writer().open(runtime=owner) as session:
+            with pytest.raises(ValueError,match="no preceding association"):
+                session.mutate(lambda site:apply_static_upgrade(site,_canonical(old),expected_base=owner.static_receipt.static_snapshot_sha256),managed_transfer=True)
+    current=writer._static_snapshot(admitted.site);prior=owner.static_receipt
+    download=admitted.root.parent/"association-download";download.mkdir()
+    selected=download/"association-upgrade.json";selected.write_bytes(package)
+    @contextmanager
+    def selected_parent(path):
+        assert path==download
+        yield SimpleNamespace(canonical_root=path,volume_id=prior.root_volume_id,file_id=path.stat().st_ino.to_bytes(16,"little").hex(),
+                              api=admitted.Native(),acl=admitted.Acl())
+    monkeypatch.setattr(files,"pin_selected_windows_directory",selected_parent)
+    actions=_SelectedStaticActions(operator=admitted.control.parent,receipt=prior,
+        capture=lambda:writer._static_snapshot(foundation.PersistentIntegerSite(admitted.root,8)),verify_owner=lambda:True,runtime=owner)
+    def command(name,**fields):
+        output=StringIO()
+        message={"command":name,"request_id":"a"*32,"site_id":8,"launch_id":owner.launch_id,**fields}
+        assert actions.command(message,site_id=8,launch_id=owner.launch_id,output=output)
+        return json.loads(output.getvalue())
+    preview=command("preview-selected-static-upgrade",path=str(selected))
+    if conflict:
+        assert preview["status"]=="failed"
+        assert owner.static_receipt==prior and writer._static_snapshot(admitted.site)==current
+    else:
+        assert preview["status"]=="preview",preview
+        assert preview["preview"]["counts"]=={"fit_ap_ac_confirmations":1,"fit_ap_segment_confirmations":1}
+        assert preview["preview"]["review"]==[["fit_ap_ac_confirmations","Previously unmatched AP","Controller"],
+            ["fit_ap_segment_confirmations","Previously unmatched AP","First → Second UP"]]
+        assert command("apply-selected-static-upgrade",preview_id=preview["preview_id"])["status"]=="imported"
+        assert command("apply-selected-static-upgrade",preview_id=preview["preview_id"])["status"]=="failed"
+        assert owner.static_receipt.static_snapshot_sha256==sha256(target).hexdigest()
+        reopened=admitted.admission()
+        with reopened.hold_site() as (site,_,__):
+            with closing(site._open("static")) as db:
+                assert db.execute("SELECT fit_ap_id,ac_id FROM fit_ap_ac").fetchall()==[(ap,ac)]
+                assert db.execute("SELECT fit_ap_id,segment_id FROM fit_ap_segments").fetchall()==[(ap,segment)]
+    assert all(path.read_bytes()==value for path,value in retained.items())
+    source.assign_fit_ap_segment(ap,another)
+    with pytest.raises(ValueError,match="no preceding association"):
+        create_static_upgrade(target,writer._static_snapshot(source),site_id=8)
+    with closing(source._open("static",writable=True)) as db,db:
+        db.execute("UPDATE fit_ap_ac SET ac_id=? WHERE fit_ap_id=?",(other,ap))
+        db.execute("DELETE FROM fit_ap_segments WHERE segment_id=?",(another,))
+    with pytest.raises(ValueError,match="cannot modify"):
+        create_static_upgrade(target,writer._static_snapshot(source),site_id=8)
+    with closing(source._open("static",writable=True)) as db,db:
+        db.execute("UPDATE devices SET retired=1 WHERE device_id=?",(ap,))
+    with pytest.raises(ValueError,match="active existing"):
+        create_static_upgrade(base,writer._static_snapshot(source),site_id=8)

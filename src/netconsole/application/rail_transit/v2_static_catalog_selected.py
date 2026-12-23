@@ -139,16 +139,25 @@ def _read_selected_upgrade(path,*,operator,runtime,capture):
         base=capture()
         if sha256(base).hexdigest()!=base_digest or runtime.static_receipt.static_snapshot_sha256!=base_digest:
             raise ValueError("selected upgrade base does not match the current exact enrolled Static")
-        previous,_,delta=compare_static_upgrade(base,target,site_id=site_id,allow_existing=json.loads(raw)["schema"]==2)
+        previous,following,delta=compare_static_upgrade(base,target,site_id=site_id,allow_existing=json.loads(raw)["schema"]==2)
         old_orgs={row["org_id"]:row for row in previous.records["organizations"]}
         old_devices={row["device_id"]:row for row in previous.records["devices"]}
         old_archives={row["device_id"]:row for row in previous.records.get("device_metadata",())}
+        current_devices={row["device_id"]:row for row in following.records["devices"]}
+        current_orgs={row["org_id"]:row for row in following.records["organizations"]}
+        segments={row["segment_id"]:row for row in following.records.get("rail_segments",())}
         review=[]
-        for key in ("site_renames","device_metadata_confirmations","device_metadata_updates","organization_renames","device_renames","device_retirements","organization_retirements"):
+        for key in ("site_renames","fit_ap_ac_confirmations","fit_ap_segment_confirmations","device_metadata_confirmations","device_metadata_updates","organization_renames","device_renames","device_retirements","organization_retirements"):
             for after in delta.get(key,()):
                 if len(review)>=8:break
                 if key=="site_renames":
                     item=(key,previous.records["site_profile"][0]["display_name"],after["display_name"])
+                elif key=="fit_ap_ac_confirmations":
+                    item=(key,old_devices[after["fit_ap_id"]]["name"],current_devices[after["ac_id"]]["name"])
+                elif key=="fit_ap_segment_confirmations":
+                    segment=segments[after["segment_id"]]
+                    label=(current_orgs[segment["from_org_id"]]["name"]+" → "+current_orgs[segment["to_org_id"]]["name"]+" "+segment["direction"])
+                    item=(key,old_devices[after["fit_ap_id"]]["name"],label[:254]+("…" if len(label)>254 else ""))
                 elif key.startswith("device_metadata_"):
                     existing=old_archives.get(after["device_id"],{})
                     def sample(value):

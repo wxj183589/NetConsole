@@ -110,9 +110,21 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
         identities.add(key)
     if any(row["retired"] for row in delta.get("devices",())):
         raise ValueError("new device upgrade rows must be active")
-    for table in ("fit_ap_ac","fit_ap_segments"):
-        if any(row["fit_ap_id"] not in new_devices for row in delta.get(table,())):
-            raise ValueError("Static upgrade cannot change associations of an existing FIT-AP")
+    # Exact common base permits a first confirmed association for an
+    # existing active AP, but never a replacement or extension of an
+    # already published association. Schema 1 retains its original scope.
+    existing_devices={row["device_id"]:row for row in previous.records["devices"]}
+    final_devices={row["device_id"]:row for row in following.records["devices"]}
+    for table,confirmation in (("fit_ap_ac","fit_ap_ac_confirmations"),("fit_ap_segments","fit_ap_segment_confirmations")):
+        additions=[row for row in delta.get(table,()) if row["fit_ap_id"] not in new_devices]
+        prior_associated={row["fit_ap_id"] for row in previous.records.get(table,())}
+        if additions:
+            if not allow_existing or any(row["fit_ap_id"] in prior_associated
+                    or existing_devices[row["fit_ap_id"]]["retired"]
+                    or final_devices[row["fit_ap_id"]]["retired"] for row in additions):
+                raise ValueError("Static upgrade requires an active existing FIT-AP with no preceding association")
+            delta[confirmation]=additions
+            delta[table]=[row for row in delta[table] if row["fit_ap_id"] in new_devices]
     confirmations=[row for row in delta.get("device_metadata",()) if row["device_id"] not in new_devices]
     if confirmations and not allow_existing:
         raise ValueError("Static upgrade cannot add or rewrite an independent existing device confirmation")
@@ -121,8 +133,6 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
         delta["device_metadata"]=[row for row in delta["device_metadata"] if row["device_id"] in new_devices]
         if any(all(row[key] is None for key in ("vendor","model","serial")) for row in confirmations):
             raise ValueError("new existing device archive requires confirmed metadata")
-    existing_devices={row["device_id"]:row for row in previous.records["devices"]}
-    final_devices={row["device_id"]:row for row in following.records["devices"]}
     if any(row["source"]!="USER_CONFIRMED" or row["device_id"] not in existing_devices
            or existing_devices[row["device_id"]]["retired"] or final_devices[row["device_id"]]["retired"]
            for row in [*confirmations,*delta.get("device_metadata_updates",())]):
@@ -134,7 +144,7 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
             raise ValueError("Static upgrade requires unique management address roles")
         roles.add(key)
     retired_devices={row["device_id"] for row in delta.get("device_retirements",())}
-    if (any(final_devices[row["ac_id"]]["retired"] for row in delta.get("fit_ap_ac",()))
+    if (any(final_devices[row["ac_id"]]["retired"] for row in [*delta.get("fit_ap_ac",()),*delta.get("fit_ap_ac_confirmations",())])
         or any(final_devices[row["device_id"]]["retired"] for table in ("management_addresses","ports")
                for row in delta.get(table,()))):
         raise ValueError("Static upgrade cannot attach new resources to retired devices")
@@ -243,8 +253,10 @@ def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=Non
         highwater=dict(db.execute("SELECT name,seq FROM sqlite_sequence"))
         for table,columns,_ in _projections():
             rows=delta.get(table,())
-            if table=="device_metadata" and delta.get("device_metadata_confirmations"):
-                rows=[*rows,*delta["device_metadata_confirmations"]]
+            confirmations={"device_metadata":"device_metadata_confirmations",
+                           "fit_ap_ac":"fit_ap_ac_confirmations","fit_ap_segments":"fit_ap_segment_confirmations"}
+            if table in confirmations:
+                rows=[*rows,*delta.get(confirmations[table],())]
             if table in _ALLOCATED and any(row[columns[0]]<=highwater.get(table,0) for row in rows):
                 raise ValueError("Static upgrade would reuse a consumed integer ID")
             if rows:
