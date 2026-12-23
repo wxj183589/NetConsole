@@ -1471,9 +1471,9 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         (leaf / f"{domain}.sqlite3").write_bytes((full / f"{domain}.sqlite3").read_bytes())
     with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
         db.executescript("""
-            INSERT INTO devices(device_id,name,kind) VALUES (11,'synthetic switch','switch'),(33,'second','switch'),(44,'synthetic AC','ac');
+            INSERT INTO devices(device_id,name,kind) VALUES (11,'synthetic switch','switch'),(33,'second','switch'),(44,'synthetic AC','ac'),(55,'synthetic MR','mr');
             INSERT INTO management_addresses VALUES (21,11,'PRIMARY','192.0.2.1'),
-                (22,11,'BACKUP','127.0.0.1'),(23,33,'PRIMARY','127.0.0.2'),(24,44,'PRIMARY','127.0.0.3');
+                (22,11,'BACKUP','127.0.0.1'),(23,33,'PRIMARY','127.0.0.2'),(24,44,'PRIMARY','127.0.0.3'),(25,55,'PRIMARY','127.0.0.4');
         """)
         if mode == "peer":
             db.executescript("""
@@ -2442,6 +2442,108 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             assert reopened.collector_guard_drained
             again=client.post(base+"/start",params=qp_query,headers=headers,json=same_ac)
             assert again.status_code==200 and again.json()["facts"]==3,again.text
+            assert client.post("/api/v2/integer/unattended/stop",params=qp_query,headers=headers).json()["state"]=="DRAINED"
+        # Actual MR and AC Mesh-Link owners concurrently hold the same native
+        # physical guard, but each original private task has its own device,
+        # command response, Raw/receipt and projection. Close BEFORE Facts.
+        from netconsole.application.rail_transit import v2_persistent_ac_mesh_link as ac_mesh, v2_persistent_mr_mesh_link as mr_mesh
+        from netconsole.backend import v2_product_mr_mesh_dispatch as mr_dispatch
+        from netconsole.backend import v2_product_mr_mesh_approval as mr_approval, v2_product_ac_mesh_approval as ac_approval
+        from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+        from test_v2_persistent_ac_mesh_link import _RESPONSE as AC_RESPONSE
+        from test_v2_persistent_mr_mesh_link import _RESPONSE as MR_RESPONSE
+        for module in (ac_mesh,mr_mesh,mr_dispatch,mr_approval,ac_approval):
+            monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+        for module in (ac_mesh,mr_mesh):
+            monkeypatch.setattr(module,"runtime_mode",lambda:desktop.RuntimeMode.DESKTOP)
+        for module in (ac_mesh,mr_dispatch):
+            original=module._publish_approved_empty_pair
+            monkeypatch.setattr(module,"_publish_approved_empty_pair",lambda *a,fn=original,**kw:fn(*a,**kw,write_and_flush=lambda p,d:p.write_bytes(d)))
+        ac_mesh_entered,mr_mesh_entered,mesh_release,mr_close_pending,mr_closed,ac_mesh_close_pending,ac_mesh_closed=(Event() for _ in range(7))
+        class MeshHost:
+            def __init__(self,is_ac): self.host="127.0.0.3" if is_ac else "127.0.0.4";self.is_ac=is_ac
+            def send_command_timing(self,*args,**kwargs):
+                assert exclusive=={guard}
+                (ac_mesh_entered if self.is_ac else mr_mesh_entered).set()
+                assert mesh_release.wait(4)
+                return AC_RESPONSE if self.is_ac else MR_RESPONSE.decode()
+        @contextmanager
+        def open_mesh(slot,*,credential_provider,**kwargs):
+            assert credential_provider(slot).slot==slot
+            is_ac=slot.address=="127.0.0.3"
+            yield MeshHost(is_ac)
+            if (ac_mesh_close_pending if is_ac else mr_close_pending).is_set():
+                from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+                raise HostFitApSshCloseUnconfirmed("synthetic delayed Mesh transport exit",(ac_mesh_closed if is_ac else mr_closed).is_set)
+        monkeypatch.setattr(mr_approval,"open_native_mr_mesh_ssh_session",open_mesh)
+        monkeypatch.setattr(ac_approval,"open_native_ac_mesh_ssh_session",open_mesh)
+        mesh_owners={op:ProductRuntimeMeshCoordinator(reopened,op,budget=budget,sample=lambda:ResourceSample(budget.disk_soft_bytes+1)) for op in ("AC_MESH_LINK","MR_MESH_LINK")}
+        mesh_channel=StringIO()
+        def mesh_private(message):
+            assert runtime_finite_private_command(message,coordinators=mesh_owners,site_id=enrollment.site_id,
+                launch_id=reopened.launch_id,running=lambda:True,output=mesh_channel)
+            return json.loads(mesh_channel.getvalue().splitlines()[-1])
+        def prepare_mesh(name,request_id,device,address):
+            selected=mesh_private({"command":"prepare-runtime-collection","operation":name,"request_id":request_id,
+                "site_id":str(enrollment.site_id),"launch_id":reopened.launch_id,"device_id":device,"address_id":address})
+            assert selected["status"]=="prepared"
+            assert mesh_private({"command":"provide-"+name+"-credential","request_id":request_id,"scope":selected["scope"],
+                "port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+        prepare_mesh("ac-mesh-link","a"*32,"44","24");prepare_mesh("mr-mesh-link","b"*32,"55","25")
+        with catalog.open_v2_persistent_catalog(enrollment,session_token=token,launch_id=reopened.launch_id,
+                runtime_admission=reopened,live_static_enrollment=reopened.live_static_enrollment,
+                runtime_finite_owners=mesh_owners) as app, TestClient(app) as client:
+            ac_mesh_url="/api/v2/integer/catalog/ac-mesh-link/collect";mr_mesh_url="/api/v2/integer/catalog/mr-mesh-link/collect"
+            ac_params={"site_id":params["site_id"],"requested_launch_id":reopened.launch_id,"device_id":"44","address_id":"24"}
+            mr_params={**ac_params,"device_id":"55","address_id":"25"}
+            ac_h={**headers,"x-netconsole-ac-mesh-request":"a"*32};mr_h={**headers,"x-netconsole-mr-mesh-request":"b"*32}
+            mr_http=[];ac_http=[]
+            mr_thread=Thread(target=lambda:mr_http.append(client.post(mr_mesh_url,params=mr_params,headers=mr_h)))
+            ac_thread=Thread(target=lambda:ac_http.append(client.post(ac_mesh_url,params=ac_params,headers=ac_h)))
+            mr_thread.start()
+            try:
+                assert mr_mesh_entered.wait(3)
+                duplicate=client.post(mr_mesh_url,params=mr_params,headers=mr_h)
+                assert duplicate.status_code==503
+                ac_thread.start();assert ac_mesh_entered.wait(3)
+                assert client.get("/api/v2/integer/ready",headers=headers).json()["collection_finite_budget"]["dispatched_slots"]==2
+            finally:
+                mesh_release.set();mr_thread.join(4)
+                if ac_thread.ident is not None:ac_thread.join(4)
+            assert mr_http[0].status_code==200 and mr_http[0].json()["count"]==2,mr_http[0].text
+            assert ac_http[0].status_code==200 and ac_http[0].json()["count"]==1,ac_http[0].text
+            for op,res in (("MR_MESH_LINK",mr_http[0]),("AC_MESH_LINK",ac_http[0])):
+                proof=mesh_owners[op].read_collection_evidence(int(res.json()["task_id"]))
+                assert proof.task.state=="COMPLETED"
+            assert reopened.collector_guard_drained
+            prepare_mesh("mr-mesh-link","c"*32,"55","25");mr_close_pending.set()
+            mr_recovery={**headers,"x-netconsole-mr-mesh-request":"c"*32}
+            assert client.post(mr_mesh_url,params=mr_params,headers=mr_recovery).status_code==503
+            failed=mesh_owners["MR_MESH_LINK"].task_snapshot()["tasks"][0]
+            assert failed["state"]=="DRAIN_UNCONFIRMED" and not reopened.collector_guard_drained
+            with sqlite3.connect(leaf/"history.sqlite3") as db:
+                assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone()[0]==2
+            assert client.post(mr_mesh_url+"/recover",params=mr_params,headers=mr_recovery).json()["status"]=="unconfirmed"
+            mr_closed.set();mr_close_pending.clear()
+            assert client.post(mr_mesh_url+"/recover",params=mr_params,headers=mr_recovery).json()["status"]=="drained"
+            proof=mesh_owners["MR_MESH_LINK"].read_collection_evidence(int(failed["task_id"]))
+            assert proof.task.state=="FAILED" and proof.payload==MR_RESPONSE
+            assert reopened.collector_guard_drained
+            prepare_mesh("ac-mesh-link","d"*32,"44","24");ac_mesh_close_pending.set()
+            ac_recovery={**headers,"x-netconsole-ac-mesh-request":"d"*32}
+            assert client.post(ac_mesh_url,params=ac_params,headers=ac_recovery).status_code==503
+            failed_ac=mesh_owners["AC_MESH_LINK"].task_snapshot()["tasks"][0]
+            assert failed_ac["state"]=="DRAIN_UNCONFIRMED" and not reopened.collector_guard_drained
+            assert client.post(base+"/start",params=qp_query,headers=headers,json={"device_id":"44","address_id":"24"}).status_code==503
+            assert client.post(ac_mesh_url+"/recover",params={**ac_params,"address_id":"25"},headers=ac_recovery).status_code==403
+            assert client.post(ac_mesh_url+"/recover",params=ac_params,headers=ac_recovery).json()["status"]=="unconfirmed"
+            ac_mesh_closed.set();ac_mesh_close_pending.clear()
+            assert client.post(ac_mesh_url+"/recover",params=ac_params,headers=ac_recovery).json()["status"]=="drained"
+            proof=mesh_owners["AC_MESH_LINK"].read_collection_evidence(int(failed_ac["task_id"]))
+            assert proof.task.state=="FAILED" and proof.payload==AC_RESPONSE.encode()
+            with sqlite3.connect(leaf/"history.sqlite3") as db:
+                assert db.execute("SELECT count(*) FROM ac_mesh_link_observations").fetchone()[0]==1
+            assert reopened.collector_guard_drained
             assert client.post("/api/v2/integer/unattended/stop",params=qp_query,headers=headers).json()["state"]=="DRAINED"
     with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
         db.execute("INSERT INTO source_generations VALUES (?,2)", (local_source,))

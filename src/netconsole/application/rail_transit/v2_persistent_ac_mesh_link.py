@@ -224,13 +224,14 @@ def _verified_history(projection, *, write):
             raise ValueError("AC Mesh-Link Raw bytes or exact scope changed")
         history = site.directory / "history.sqlite3"
         handle, identity = root.api.open_checked(history, held, directory=False, read_control=True,
-                                                 pinned_index=write and state in {'DISPATCH_CLAIMED', 'RUNNING'},
-                                                 snapshot_reader=not write or state == 'COMPLETED')
+                                                 pinned_index=site.runtime_shared or write and state in {'DISPATCH_CLAIMED', 'RUNNING'},
+                                                 snapshot_reader=not site.runtime_shared and (not write or state == 'COMPLETED'))
         root.acl.check(handle, protected=False)
         if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != slot.history_file_id:
             raise PermissionError("AC Mesh-Link native History differs from approval")
-        _no_live_journals(history)
-        _rollback_header(next(root.api.snapshot_chunks(handle, root.api.snapshot_length(handle, 1 << 50)), b""))
+        with site.transaction_guard():
+            _no_live_journals(history)
+            _rollback_header(next(root.api.snapshot_chunks(handle, root.api.snapshot_length(handle, 1 << 50)), b""))
         yield site, _rows(projection, payload, stamp), state
 
 

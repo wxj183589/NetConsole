@@ -154,6 +154,7 @@ class _ProductMeshOwner:
         self._dispatch = None
         self._used = False
         self._terminal_unconfirmed = False
+        self._exit_probe = None
         self._cancelled_unstarted = False
         self._readback: ExactFiniteCollectionReadback | None = None
 
@@ -348,6 +349,7 @@ class _ProductMeshOwner:
                     self._used = True
                     self._terminal_unconfirmed = True
                     transition_collection_task(site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+                projection = None
                 try:
                     session_context = nullcontext(self._session) if self._session is not None else (
                         self._open_session(
@@ -362,10 +364,20 @@ class _ProductMeshOwner:
                         self._dispatch = dispatch
                         if self._stop.is_set():
                             dispatch.request_shutdown()
-                        outcome = dispatch.run()
-                except HostFitApSshCloseUnconfirmed:
-                    # A closure failure can follow already committed observations. Preserve
-                    # them and do not claim a terminal result / successful resource drain.
+                        projection = dispatch.run(capture_only=True)
+                    outcome = dispatch.complete_captured(projection)
+                except HostFitApSshCloseUnconfirmed as exc:
+                    self._exit_probe = exc.take_exit_probe()
+                    with self._reserve() as site:
+                        raw_fields = {} if projection is None else {
+                            "raw_receipt_sha256":projection.receipt_sha256,"raw_file_id":slot.raw_file_id,
+                            "receipt_file_id":slot.receipt_file_id,
+                            "raw_locator":f"{self._raw_domain}/session-{slot.session_id}/{slot.sequence}.raw",
+                            "observed_at_ns":projection.received_ns,
+                        }
+                        finish_collection_task(site,admission,outcome="DRAIN_UNCONFIRMED",error_code="HOST_CLOSE_UNCONFIRMED",**raw_fields)
+                    if projection is not None:
+                        self._remember_terminal_readback(admission,outcome="FAILED",count=None,receipt_sha256=projection.receipt_sha256)
                     raise
                 except self._retained_errors as exc:
                     # A publication/analysis failure cannot erase captured Raw.

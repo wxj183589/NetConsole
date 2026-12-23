@@ -781,14 +781,15 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         try { return await collectApprovedFitApOptical(`http://127.0.0.1:${announced}`, token, scope, requestId, fetch, operation) }
         catch { return 'unconfirmed' }
       },
-      ...(['fit-ap','switch-lldp','switch-port-inventory','ac-fit-ap-resources'].includes(operation) ? {recover:async()=>{
+      ...(['fit-ap','switch-lldp','switch-port-inventory','ac-fit-ap-resources','mr-mesh-link','ac-mesh-link'].includes(operation) ? {recover:async()=>{
         if(!requested||shutdown.requested()||childExited||protocolFailure)return false
         const optical=operation==='fit-ap'
         const acResources=operation==='ac-fit-ap-resources'
         const targetKey=optical?'fit_ap_id':acResources?'ac_id':'device_id'
         const port=operation==='switch-port-inventory'
-        const path=optical?'fit-ap-optical/recover':acResources?'ac-fit-ap-resources/collect/recover':port?'switch-port-inventory/collect/recover':'switch-lldp/collect/recover'
-        const requestHeader=optical?'X-NetConsole-Optical-Request':acResources?'X-NetConsole-AC-Resource-Request':port?'X-NetConsole-Switch-Port-Request':'X-NetConsole-Switch-Request'
+        const mesh=operation==='mr-mesh-link'||operation==='ac-mesh-link'
+        const path=mesh?`${operation}/collect/recover`:optical?'fit-ap-optical/recover':acResources?'ac-fit-ap-resources/collect/recover':port?'switch-port-inventory/collect/recover':'switch-lldp/collect/recover'
+        const requestHeader=mesh?(operation==='mr-mesh-link'?'X-NetConsole-MR-Mesh-Request':'X-NetConsole-AC-Mesh-Request'):optical?'X-NetConsole-Optical-Request':acResources?'X-NetConsole-AC-Resource-Request':port?'X-NetConsole-Switch-Port-Request':'X-NetConsole-Switch-Request'
         const query=new URLSearchParams({site_id:siteId,requested_launch_id:launchId,[targetKey]:deviceId,address_id:addressId})
         try {
           const response=await fetch(`http://127.0.0.1:${announced}/api/v2/integer/catalog/${path}?`+query,{

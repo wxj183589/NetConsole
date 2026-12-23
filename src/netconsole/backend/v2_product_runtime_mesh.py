@@ -15,6 +15,7 @@ from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import AcMes
 from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import ApprovedMrMeshRawSlot
 from netconsole.backend.v2_product_ac_mesh_approval import PendingAcMeshCredential, ProductAcMeshOwner
 from netconsole.backend.v2_product_ac_mesh_dispatch import AcMeshDispatchBinding
+from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator
 from netconsole.backend.v2_product_mr_mesh_approval import PendingMrMeshCredential, ProductMrMeshOwner
 from netconsole.backend.v2_product_mr_mesh_dispatch import MrMeshDispatchBinding
 from netconsole.core.v2_collection_resources import ResourceBudget
@@ -28,14 +29,31 @@ _TERMINAL = frozenset({"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"})
 _MAX_RETAINED = 64
 
 
-class _RuntimeMeshAuthority:
+class _RuntimeMeshAuthority(RuntimeFiniteSshDrainOwner):
     """An in-memory binding under the already authenticated, enrolled parent."""
 
     def __init__(self, admission, binding, *, budget, sample):
         self._runtime_admission, self._runtime_binding = admission, binding
+        self._initialize_runtime_drain()
         pending = self._pending_type(binding)
         super().__init__(admission._selection, admission._receipt, admission.launch_id,
                          credential_provider=pending, budget=budget, sample=sample)
+
+    @property
+    def _close_unconfirmed(self):
+        return self._terminal_unconfirmed
+
+    @_close_unconfirmed.setter
+    def _close_unconfirmed(self,value):
+        self._terminal_unconfirmed=value
+
+    def _drain_admission(self):
+        return self._admission()
+
+    def _drain_forbidden_ids(self):
+        slot=self._runtime_binding.slot
+        return (slot.reservation.enrollment.approved_root_file_id,slot.reservation.guard_file_id,
+                slot.static_file_id,slot.directory_id,slot.raw_file_id,slot.receipt_file_id)
 
     @contextmanager
     def _hold_grant(self, selection, receipt, launch_id):
@@ -225,7 +243,7 @@ class ProductRuntimeFiniteCoordinator:
             raise PermissionError("runtime Mesh-Link task is not current-launch owned")
         return matches[0].read_collection_evidence(task_id)
 
-class ProductRuntimeMeshCoordinator(ProductRuntimeFiniteCoordinator):
+class ProductRuntimeMeshCoordinator(RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
     """Concrete AC/MR intake; all other finite collectors use separate native policies."""
 
     operations = frozenset({"AC_MESH_LINK", "MR_MESH_LINK"})
@@ -246,7 +264,7 @@ class ProductRuntimeMeshCoordinator(ProductRuntimeFiniteCoordinator):
                                               generation_id=identity.generation_id)
             if selected != allocated or selected.kind != preview.kind:
                 raise PermissionError("runtime Mesh-Link target or local provenance changed after allocation")
-            with closing(site._open("history")) as db:
+            with site.transaction_guard(), closing(site._open("history")) as db:
                 (qualify_ac if ac else qualify_mr)(db, site.site_id)
             target = (IntegerAcMeshTarget if ac else IntegerMrMeshTarget)(
                 site.site_id, SourceDeviceKey(selected.source_id, selected.generation_id, selected.local_device_id),

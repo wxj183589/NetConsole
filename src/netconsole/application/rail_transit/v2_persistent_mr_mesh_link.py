@@ -129,12 +129,13 @@ def _held_verified_mr_observations(approval, *, publish, allow_raw_only=False):
         history = site.directory / "history.sqlite3"
         write = publish and task_state in {"DISPATCH_CLAIMED", "RUNNING", "RAW_ONLY"}
         handle, identity = root.api.open_checked(history, held, directory=False, read_control=True,
-                                                 pinned_index=write, snapshot_reader=not write)
+                                                 pinned_index=write or site.runtime_shared, snapshot_reader=not write and not site.runtime_shared)
         root.acl.check(handle, protected=False)
         if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != slot.history_file_id:
             raise PermissionError("MR Mesh-Link native History differs from approval")
-        _no_live_journals(history)
-        _rollback_header(next(root.api.snapshot_chunks(handle, root.api.snapshot_length(handle, 1 << 50)), b""))
+        with site.transaction_guard():
+            _no_live_journals(history)
+            _rollback_header(next(root.api.snapshot_chunks(handle, root.api.snapshot_length(handle, 1 << 50)), b""))
         # Only complete one-command table observations are accepted. The
         # captured command has no device clock field; no calendar or time zone
         # is inferred from received_ns and the parser never produces radio=1.

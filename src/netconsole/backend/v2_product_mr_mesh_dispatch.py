@@ -196,7 +196,7 @@ class HostMrMeshDispatch:
         self._lock.release()
         return True
 
-    def run(self) -> MrMeshDispatchOutcome:
+    def run(self, *, capture_only=False):
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("MR Mesh-Link dispatch already running")
         try:
@@ -208,23 +208,41 @@ class HostMrMeshDispatch:
                 self._binding.slot, session=self._session, budget=self._budget,
                 sample=self._sample, stop=self._stop,
             )
-            try:
-                if self._stop.is_set() or not decide_pressure(self._sample(), self._budget).may_start_analysis:
-                    raise MrMeshDispatchDeferred(projection)
-                self._require_binding()
-            except MrMeshDispatchDeferred:
-                raise
-            except (OSError, RuntimeError, TypeError, ValueError, DatabaseError) as cause:
-                raise MrMeshDispatchDeferred(projection) from cause
-            try:
-                count = project_mr_mesh(projection)
-            except (OSError, RuntimeError, TypeError, ValueError, DatabaseError) as cause:
-                raise MrMeshDispatchUnconfirmed(projection) from cause
-            outcome = MrMeshDispatchOutcome(projection, count)
-            self._outcome = outcome
-            return outcome
+            if capture_only:
+                self._captured = projection
+                return projection
+            return self._publish_captured(projection)
         finally:
             self._lock.release()
+
+    def complete_captured(self, projection):
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("Mesh-Link dispatch still busy")
+        try:
+            if projection is None or projection is not getattr(self, "_captured", None) or self._outcome is not None:
+                raise PermissionError("Mesh-Link retained projection differs from capture")
+            # Consume this exact projection once, only after native closure.
+            self._captured = None
+            return self._publish_captured(projection)
+        finally:
+            self._lock.release()
+
+    def _publish_captured(self, projection):
+        try:
+            if self._stop.is_set() or not decide_pressure(self._sample(), self._budget).may_start_analysis:
+                raise MrMeshDispatchDeferred(projection)
+            self._require_binding()
+        except MrMeshDispatchDeferred:
+            raise
+        except (OSError, RuntimeError, TypeError, ValueError, DatabaseError) as cause:
+            raise MrMeshDispatchDeferred(projection) from cause
+        try:
+            count = project_mr_mesh(projection)
+        except (OSError, RuntimeError, TypeError, ValueError, DatabaseError) as cause:
+            raise MrMeshDispatchUnconfirmed(projection) from cause
+        outcome = MrMeshDispatchOutcome(projection, count)
+        self._outcome = outcome
+        return outcome
 
     def verify_owner_completed(self, outcome: MrMeshDispatchOutcome) -> int:
         if not self._lock.acquire(blocking=False):

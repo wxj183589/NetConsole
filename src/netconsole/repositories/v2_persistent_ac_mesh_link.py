@@ -36,7 +36,7 @@ def current_ac_mesh_address(site: _ReadOnlySite, request: IntegerAcMeshTarget) -
     if type(site) is not _ReadOnlySite or not site.active() or request.site_id != site.site_id:
         raise PermissionError("AC Mesh-Link site scope is not active")
     key = request.source
-    with closing(site._open("static")) as db:
+    with site.transaction_guard(), closing(site._open("static")) as db:
         row = db.execute(
             """SELECT a.address FROM devices d JOIN management_addresses a ON a.device_id=d.device_id
                WHERE d.device_id=? AND d.kind='ac' AND d.retired=0 AND a.address_id=? AND a.role=?
@@ -56,7 +56,7 @@ def exact_ac_mesh_task_state(site: _ReadOnlySite, request: IntegerAcMeshTarget, 
     require_id(session_id)
     if type(site) is not _ReadOnlySite or not site.active() or site.site_id != request.site_id:
         raise PermissionError("AC Mesh-Link task scope is not active")
-    with closing(site._open("tasks")) as db:
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
         row = db.execute(
             """SELECT t.state FROM tasks AS t JOIN sessions AS s ON s.task_id=t.task_id
                JOIN collection_admissions ca ON ca.task_id=t.task_id AND ca.session_id=s.session_id
@@ -102,29 +102,30 @@ def _qualify(db, site_id):
 def publish_ac_mesh_observations(site, rows):
     if not site.active() or not 1 <= len(rows) <= 256 or any(row[:2] != rows[0][:2] for row in rows):
         raise ValueError("AC Mesh-Link publication requires a bounded verified response")
-    path = site.directory / "history.sqlite3"
-    _no_live_journals(path)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("PRAGMA synchronous=FULL")
-        if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
-            raise ValueError("AC Mesh-Link requires rollback-format History")
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            _qualify(db, site.site_id)
-            existing = tuple(db.execute(_READ, rows[0][:2]).fetchall())
-            if existing and existing != rows:
-                raise ValueError("AC Mesh-Link response identity conflicts with earlier observations")
-            if not existing:
-                db.executemany(f"INSERT INTO ac_mesh_link_observations ({_COLUMNS}) VALUES ({','.join('?' for _ in range(18))})", rows)
-            if not site.active():
-                raise PermissionError("AC Mesh-Link collector scope ended")
-            db.execute("COMMIT")
-        except BaseException:
-            if db.in_transaction:
-                db.execute("ROLLBACK")
-            raise
-    read_ac_mesh_observations(site, rows)
+    with site.transaction_guard():
+        path = site.directory / "history.sqlite3"
+        _no_live_journals(path)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+                raise ValueError("AC Mesh-Link requires rollback-format History")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                _qualify(db, site.site_id)
+                existing = tuple(db.execute(_READ, rows[0][:2]).fetchall())
+                if existing and existing != rows:
+                    raise ValueError("AC Mesh-Link response identity conflicts with earlier observations")
+                if not existing:
+                    db.executemany(f"INSERT INTO ac_mesh_link_observations ({_COLUMNS}) VALUES ({','.join('?' for _ in range(18))})", rows)
+                if not site.active():
+                    raise PermissionError("AC Mesh-Link collector scope ended")
+                db.execute("COMMIT")
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+        read_ac_mesh_observations(site, rows)
     return len(rows)
 
 
@@ -132,7 +133,7 @@ def read_ac_mesh_observations(site, expected):
     """Only the independently re-verified exact response may be returned."""
     if not expected or not site.active():
         raise PermissionError("AC Mesh-Link exact observation scope required")
-    with closing(site._open("history")) as db:
+    with site.transaction_guard(), closing(site._open("history")) as db:
         _qualify(db, site.site_id)
         rows = tuple(db.execute(_READ, expected[0][:2]).fetchall())
     if rows != expected:

@@ -99,7 +99,7 @@ class HostAcMeshDispatch:
         finally:
             self._lock.release()
 
-    def run(self) -> AcMeshDispatchOutcome:
+    def run(self, *, capture_only=False):
         """Called by the private dispatcher while holding its actual approval and claim."""
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("AC Mesh-Link dispatch already running")
@@ -113,25 +113,43 @@ class HostAcMeshDispatch:
             )
             # Do not discard a command's returned bytes when shutdown or
             # independent approval revocation races with acquisition.
-            try:
-                if self._stop.is_set() or not decide_pressure(self._sample(), self._budget).may_start_analysis:
-                    raise AcMeshAnalysisDeferred(projection)
-                self._require_binding()
-            except AcMeshAnalysisDeferred:
-                raise
-            except (OSError, RuntimeError, TypeError, ValueError, DatabaseError) as cause:
-                raise AcMeshAnalysisDeferred(projection) from cause
-            try:
-                count = publish_ac_mesh(projection, stop=self._stop)
-            except AcMeshAnalysisDeferred:
-                raise
-            except (OSError, RuntimeError, TypeError, ValueError, DatabaseError) as cause:
-                raise AcMeshDispatchUnconfirmed(projection) from cause
-            outcome = AcMeshDispatchOutcome(projection, count)
-            self._outcome = outcome
-            return outcome
+            if capture_only:
+                self._captured = projection
+                return projection
+            return self._publish_captured(projection)
         finally:
             self._lock.release()
+
+    def complete_captured(self, projection):
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("Mesh-Link dispatch still busy")
+        try:
+            if projection is None or projection is not getattr(self, "_captured", None) or self._outcome is not None:
+                raise PermissionError("Mesh-Link retained projection differs from capture")
+            # Consume this exact projection once, only after native closure.
+            self._captured = None
+            return self._publish_captured(projection)
+        finally:
+            self._lock.release()
+
+    def _publish_captured(self, projection):
+        try:
+            if self._stop.is_set() or not decide_pressure(self._sample(), self._budget).may_start_analysis:
+                raise AcMeshAnalysisDeferred(projection)
+            self._require_binding()
+        except AcMeshAnalysisDeferred:
+            raise
+        except (OSError, RuntimeError, TypeError, ValueError, DatabaseError) as cause:
+            raise AcMeshAnalysisDeferred(projection) from cause
+        try:
+            count = publish_ac_mesh(projection, stop=self._stop)
+        except AcMeshAnalysisDeferred:
+            raise
+        except (OSError, RuntimeError, TypeError, ValueError, DatabaseError) as cause:
+            raise AcMeshDispatchUnconfirmed(projection) from cause
+        outcome = AcMeshDispatchOutcome(projection, count)
+        self._outcome = outcome
+        return outcome
 
     def verify_owner_completed(self, outcome: AcMeshDispatchOutcome) -> int:
         """Only verify actual task lifecycle; do not transition to COMPLETED."""

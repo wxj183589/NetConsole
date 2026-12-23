@@ -98,7 +98,7 @@ def _install_mesh_collect_route(app: FastAPI, site, launch_id: str, *, owner, sc
     """Install the product-only finite command without accepting user-supplied task or grant parameters."""
     from netconsole.core.v2_integer_identity import require_id
     from netconsole.core.v2_collection_scheduler import CollectionScheduler
-    from netconsole.backend.v2_persistent_collection_admission import run_catalog_collection
+    from netconsole.backend.v2_product_runtime_ssh_drain import run_native_finite_ssh_collection
 
     if runtime_owner is not None:
         from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
@@ -145,17 +145,45 @@ def _install_mesh_collect_route(app: FastAPI, site, launch_id: str, *, owner, sc
             return {
                 "site_id": encode_id(site.site_id), "launch_id": launch_id,
                 "device_id": encode_id(device), "address_id": encode_id(address),
-                **run_catalog_collection(
-                    scheduler, operation=operation, site_id=site.site_id,
-                    device_id=device, lease_active=site.active,
-                    run=lambda: runtime_owner.run(device, address, dispatch_id=request.headers.get(request_header))
-                        if runtime_owner is not None else owner.run(dispatch_id=request.headers.get(request_header)),
-                ),
+                **run_native_finite_ssh_collection(scheduler,site=site,operation=operation,
+                    device_id=device,address_id=address,dispatch_id=request.headers.get(request_header),
+                    runtime_owner=runtime_owner,fixed_owner=owner if runtime_owner is None else None),
             }
         except PermissionError:
             raise HTTPException(403, "operator Mesh-Link approval unavailable", headers=_NO_STORE) from None
         except (OSError, RuntimeError, TypeError, ValueError, DatabaseError):
             raise HTTPException(503, "Mesh-Link did not confirm publication", headers=_NO_STORE) from None
+
+    @app.post(f"/api/v2/integer/catalog/{route_name}/collect/recover")
+    def recover_mesh(request: Request,response: Response,site_id: str,requested_launch_id: str,
+                     device_id: str,address_id: str) -> dict:
+        response.headers.update(_NO_STORE)
+        if getattr(request.state,"desktop_session_authenticated",False) is not True:
+            raise HTTPException(401,"desktop session required",headers=_NO_STORE)
+        if (site_id,requested_launch_id)!=(str(site.site_id),launch_id):
+            raise HTTPException(409,"persistent V2 Mesh-Link scope changed",headers=_NO_STORE)
+        if (sorted(k for k,_ in request.query_params.multi_items())!=["address_id","device_id","requested_launch_id","site_id"]
+                or request.headers.get("content-length") not in (None,"0") or "transfer-encoding" in request.headers):
+            raise HTTPException(400,"exact Mesh-Link recovery scope required",headers=_NO_STORE)
+        try:
+            if any(re.fullmatch(r"[1-9][0-9]{0,18}",value) is None for value in (device_id,address_id)):
+                raise ValueError("invalid identity")
+            device,address=require_id(int(device_id)),require_id(int(address_id))
+        except ValueError:
+            raise HTTPException(400,"invalid integer Mesh-Link identity",headers=_NO_STORE) from None
+        ticket=request.headers.get(request_header)
+        if runtime_owner is None or not runtime_owner.has_request(ticket):
+            raise HTTPException(403,"original Mesh-Link owner required",headers=_NO_STORE)
+        if not site.active():
+            raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
+        try:
+            confirmed=runtime_owner.recover_exact(device,address,ticket)
+        except PermissionError:
+            raise HTTPException(403,"original Mesh-Link recovery scope differs",headers=_NO_STORE) from None
+        except (OSError,RuntimeError,ValueError,DatabaseError):
+            confirmed=False
+        return {"site_id":encode_id(site.site_id),"launch_id":launch_id,"device_id":encode_id(device),
+                "address_id":encode_id(address),"status":"drained" if confirmed else "unconfirmed"}
 
 
 def install_persistent_mr_mesh_collect_route(app: FastAPI, site, launch_id: str, *, owner=None, scheduler=None, runtime_owner=None) -> None:

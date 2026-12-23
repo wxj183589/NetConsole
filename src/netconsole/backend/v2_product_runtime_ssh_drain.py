@@ -17,6 +17,12 @@ class RuntimeFiniteSshDrainOwner:
         self._parked_guard = None
         self._parked_scheduler = None
 
+    def _drain_admission(self):
+        return self._runtime_binding.admission
+
+    def _drain_forbidden_ids(self):
+        return self._runtime_binding.data_ids
+
     def run(self, *, dispatch_id=None):
         # Keep the same native physical guard from preflight until actual
         # SSH close, Raw, Current and terminal History are all known. A
@@ -60,7 +66,7 @@ class RuntimeFiniteSshDrainOwner:
                 if self._parked_scheduler is None or self._exit_probe is None or not self._exit_probe():
                     return False
                 try:
-                    item = self._runtime_binding.admission
+                    item = self._drain_admission()
                     with self._runtime_admission.hold_site() as (site, root, held):
                         confirm_collection_drain(site, item, confirmed_at_ns=time_ns())
                         task = read_collection_task(site,item.task_id)
@@ -70,7 +76,7 @@ class RuntimeFiniteSshDrainOwner:
                             return False
                         if self._readback is not None:
                             read_exact_finite_collection(root,site,held,proof=self._readback,
-                                forbidden_ids=self._runtime_binding.data_ids)
+                                forbidden_ids=self._drain_forbidden_ids())
                     scheduler,key = self._parked_scheduler
                     if not scheduler.owns_parked_device(key,self):
                         return False
@@ -99,7 +105,7 @@ class RuntimeFiniteSshDrainOwner:
         if not self._used and not self._cancelled_unstarted:
             try:
                 with self._runtime_admission.hold_site() as (site, _, __):
-                    item = self._runtime_binding.admission
+                    item = self._drain_admission()
                     status = read_collection_task(site, item.task_id)
                     if status is not None and status.state == "ADMITTED":
                         finish_collection_task(site, item, outcome="CANCELLED", error_code="owner_stopped_before_dispatch")

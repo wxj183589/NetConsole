@@ -903,10 +903,16 @@ input.on('line',line=>{
         ||q.get('ac_id')!==pending.scope.ac_id||q.get('address_id')!==pending.scope.address_id){res.writeHead(403).end();return}
       return data({site_id:'8',launch_id:initial.launch_id,ac_id:pending.scope.ac_id,address_id:pending.scope.address_id,status:'drained'})
     }
+    if(['mr-mesh-link','ac-mesh-link'].includes(pending.operation)&&url.pathname==='/api/v2/integer/catalog/'+pending.operation+'/collect/recover'){
+      const header=pending.operation==='mr-mesh-link'?'x-netconsole-mr-mesh-request':'x-netconsole-ac-mesh-request'
+      if(!pending.uncertain||req.method!=='POST'||req.headers[header]!==pending.id||q.get('device_id')!==pending.scope.device_id
+        ||q.get('address_id')!==pending.scope.address_id){res.writeHead(403).end();return}
+      return data({site_id:'8',launch_id:initial.launch_id,device_id:pending.scope.device_id,address_id:pending.scope.address_id,status:'drained'})
+    }
     if(url.pathname==='/api/v2/integer/catalog/'+pending.operation+'/collect'){
       const header=config?'x-netconsole-config-snapshot-request':acResources?'x-netconsole-ac-resource-request':lldp?'x-netconsole-switch-request':switchPorts?'x-netconsole-switch-port-request':pending.operation==='ac-mesh-link'?'x-netconsole-ac-mesh-request':'x-netconsole-mr-mesh-request'
       if(req.method!=='POST'||!pending.credential||req.headers[header]!==pending.id||q.get(acResources?'ac_id':'device_id')!==(acResources?pending.scope.ac_id:pending.scope.device_id)||q.get('address_id')!==pending.scope.address_id){res.writeHead(403).end();return}
-      if((switchPorts&&pending.credential&&!pending.saved)||(acResources&&pending.forceUncertain)){pending.uncertain=true;res.writeHead(503).end();return}
+      if((switchPorts&&pending.credential&&!pending.saved)||((acResources||['mr-mesh-link','ac-mesh-link'].includes(pending.operation))&&pending.forceUncertain)){pending.uncertain=true;res.writeHead(503).end();return}
       return data({...base,...(acResources?{ac_id:Number(pending.scope.ac_id)}:{device_id:Number(pending.scope.device_id)}),address_id:Number(pending.scope.address_id),status:'observed',count:config?2:1,raw_receipt_sha256:'${digest}'})
     }
     if(url.pathname==='/api/v2/integer/collection-tasks/'+base.task_id)return data({...base,operation,state:'COMPLETED',outcome:'OBSERVED',fact_count:config?2:1})
@@ -1005,6 +1011,14 @@ input.on('line',line=>{
     assert.equal(await failedAc.collect(),'failed')
     assert.equal(await failedAc.recover(),true)
     assert.equal(await failedAc.collect(),'failed')
+    for(const op of ['mr-mesh-link','ac-mesh-link']){
+      const failedMesh=await owned.prepareRuntimeCollection(op,'9','6')
+      assert.equal(await failedMesh.recover(),false)
+      assert.equal(await failedMesh.provide({username:'fixture-uncertain',password:'secret',port:22}),'accepted')
+      assert.equal(await failedMesh.collect(),'failed')
+      assert.equal(await failedMesh.recover(),true)
+      assert.equal(await failedMesh.collect(),'failed')
+    }
     const cancelled=await owned.prepareRuntimeCollection('ac-mesh-link','9','6')
     assert.equal(await cancelled.cancel(),'cancelled')
     for(const operation of ['mr-mesh-link','ac-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory','config-snapshot']){
