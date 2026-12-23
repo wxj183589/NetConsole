@@ -644,3 +644,50 @@ def test_enrolled_export_multi_address_and_native_drain(monkeypatch,tmp_path,enr
         finally:
             raw.write_bytes(original)
         assert client.get(export,params=selection,headers=headers).content==result.content
+
+
+def test_heartbeat_batch_refills_fast_device_while_slow_peer_still_running(monkeypatch,tmp_path,enrolled):
+    from threading import Thread
+    from time import monotonic
+    import sqlite3
+    owned,leaf,_,_,_=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    chosen={"device_id":"11","address_id":"22"}
+    slow_entered,slow_release,refill_entered=Event(),Event(),Event()
+    stamps={}
+    def fping(**kwargs):
+        target=kwargs["target"]
+        kwargs["process_observer"](_Child())
+        stamps[target]=monotonic()
+        kwargs["persist_timed_output"](json.dumps({"resp":{"host":target,"seq":1,"rtt":2.25}}).encode(),_STAMP,kwargs["timeout_ms"])
+        if target=="192.0.2.3":
+            slow_entered.set()
+            assert slow_release.wait(6)
+        elif target=="192.0.2.1":refill_entered.set()
+        return iter(())
+    monkeypatch.setattr(adapter,"run_fping_v5_json",fping)
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,
+        runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app, TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
+        replies=[]
+        worker=Thread(target=lambda:replies.append(client.post("/api/v2/integer/unattended/start",params=scope,headers=headers,
+            json={"quick_ping_targets":[],"heartbeat_targets":[chosen,{"device_id":"33","address_id":"23"},{"device_id":"11","address_id":"21"}],"syslog":False,"syslog_revision":None})))
+        worker.start()
+        try:
+            assert slow_entered.wait(4)
+            assert refill_entered.wait(2),"available finite slot stalled behind unrelated slow device"
+            current=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["heartbeat_batch"]["items"]
+            assert current[0]["state"]=="PARTIAL" and current[1]["state"]=="RUNNING"
+            assert stamps["192.0.2.1"]>=stamps["127.0.0.1"]
+        finally:
+            slow_release.set();worker.join(8)
+        assert replies[0].status_code in (200,202),replies[0].text
+        rows=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["heartbeat_batch"]["items"]
+        assert all(row["state"]=="PARTIAL" and row["observed"]==1 and row["pending"]==0 for row in rows),rows
+        assert owned.collector_guard_drained
+    with sqlite3.connect(leaf/"history.sqlite3") as db:
+        assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone()==(3,)
+        assert db.execute("SELECT count(*) FROM collection_history_index WHERE outcome='OBSERVED'").fetchone()==(3,)
+    assert len([p for p in (leaf/"raw").rglob("*.raw") if p.stat().st_size])==3
+    assert len([p for p in (leaf/"raw").rglob("*.receipt") if p.stat().st_size])==3

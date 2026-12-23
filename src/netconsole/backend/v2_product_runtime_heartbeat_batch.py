@@ -194,17 +194,45 @@ class ProductHeartbeatBatch:
                 preview=self._runtime.preview_target(target.device_id,target.address_id)
                 self._update(row,address=preview.address,role=preview.role)
             remaining=list(rows)
-            while remaining and not self._stop.is_set() and self._lease_active():
-                wave=[]; devices=set()
-                for row,target in remaining:
-                    if target.device_id not in devices:
-                        wave.append((row,target));devices.add(target.device_id)
-                    if len(wave)>=self._scheduler.max_active:break
-                accepted=[]
-                rejected=False
-                for row,target in wave:
-                    if self._stop.is_set():break
-                    remaining.remove((row,target))
+            inflight={}
+            wake=Event()
+            rejected=False
+            while remaining or inflight:
+                wake.clear()
+                for device_id,(row,job_id,future,deadline) in tuple(inflight.items()):
+                    if not future.done() and (future.running() or monotonic()<deadline):
+                        continue
+                    try:
+                        try:future.result(timeout=max(0,deadline-monotonic()))
+                        except TimeoutError:
+                            if self._scheduler.cancel_pending(job_id,future):
+                                self._update(row,state="NOT_STARTED",reason="QUEUE_START_DEADLINE")
+                                rejected=True;continue
+                            future.result()
+                    except (CollectionPrelaunchResourceBlocked,CancelledError):
+                        self._update(row,state="NOT_STARTED",reason="RESOURCE_OR_STOP_BEFORE_DISPATCH")
+                        rejected=True
+                    except Exception:
+                        self._update(row,state="UNCONFIRMED",reason="DISPATCH_FAILED")
+                        rejected=True
+                    finally:
+                        with self._lock:
+                            self._pending.pop(job_id,None)
+                            retained=any(key[0]==device_id for key in self._owners)
+                        del inflight[device_id]
+                        if retained:
+                            for item in tuple(remaining):
+                                next_row,next_target=item
+                                if next_target.device_id==device_id:
+                                    remaining.remove(item)
+                                    self._update(next_row,state="NOT_STARTED",reason="NATIVE_EXIT_UNCONFIRMED")
+                while (remaining and not rejected and not self._stop.is_set()
+                       and self._lease_active()
+                       and len(inflight)+self._scheduler.budget_snapshot()["parked_native_slots"]<self._scheduler.max_active):
+                    item=next((item for item in remaining if item[1].device_id not in inflight),None)
+                    if item is None:break
+                    row,target=item
+                    remaining.remove(item)
                     job_id=catalog_collection_job_id("HEARTBEAT",self._runtime.enrollment.site_id,target.device_id)
                     self._update(row,state="QUEUED")
                     try:
@@ -221,30 +249,11 @@ class ProductHeartbeatBatch:
                         self._pending[job_id]=future
                     if self._stop.is_set():
                         self._scheduler.cancel_pending(job_id,future)
-                    accepted.append((row,job_id,future,monotonic()+5))
-                for row,job_id,future,deadline in accepted:
-                    try:
-                        try:future.result(timeout=max(0,deadline-monotonic()))
-                        except TimeoutError:
-                            if self._scheduler.cancel_pending(job_id,future):
-                                self._update(row,state="NOT_STARTED",reason="QUEUE_START_DEADLINE")
-                                rejected=True;continue
-                            future.result()
-                    except (CollectionPrelaunchResourceBlocked,CancelledError):
-                        self._update(row,state="NOT_STARTED",reason="RESOURCE_OR_STOP_BEFORE_DISPATCH")
-                        rejected=True
-                    except Exception:
-                        self._update(row,state="UNCONFIRMED",reason="DISPATCH_FAILED")
-                        rejected=True
-                    finally:
-                        with self._lock:self._pending.pop(job_id,None)
-                with self._lock:parked_devices={key[0] for key in self._owners}
-                if parked_devices:
-                    for item in tuple(remaining):
-                        row,target=item
-                        if target.device_id in parked_devices:
-                            remaining.remove(item);self._update(row,state="NOT_STARTED",reason="NATIVE_EXIT_UNCONFIRMED")
-                if rejected:break
+                    inflight[target.device_id]=(row,job_id,future,monotonic()+5)
+                    future.add_done_callback(lambda _:wake.set())
+                if not inflight:break
+                deadlines=[ticket[3] for ticket in inflight.values() if not ticket[2].running() and not ticket[2].done()]
+                wake.wait(max(0,min(deadlines)-monotonic()) if deadlines else None)
         finally:
             with self._lock:
                 for row in self._rows:
