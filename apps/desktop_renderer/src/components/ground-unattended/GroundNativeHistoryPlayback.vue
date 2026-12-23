@@ -708,12 +708,14 @@ async function copyCurrentPage() {
       : historyPageClipboard([...commonHeaders, '接收时间（UTC+8）', '来源', '地址角色'],
         visibleHistoryItems.value.map(row => [device, catalogAddress, '仅已提交事实索引', format(row.received_at), requested.kind === 'QUICK_PING' ? '快速 Ping' : 'Heartbeat', addressLabel(row.role)]))
   } catch { copyNotice.value = '当前页无法完整复制，未改变剪贴板。'; return }
+  const ownsNotice = () => current(requested, controller) && queryScope.value === requested
+    && page.value === metadata && syslogPage.value === syslog && focusedObservationKey.value === focus
   copying.value = true; copyNotice.value = ''
   try {
     const result = await getPlatformAdapter().writeClipboardText(text)
-    if (current(requested, controller) && queryScope.value === requested && page.value === metadata && syslogPage.value === syslog && focusedObservationKey.value === focus)
+    if (ownsNotice())
       copyNotice.value = result.success ? (focus ? '已复制当前可见记录（控制字符已转义）' : '已复制当前页（仅当前可见结果，控制字符已转义）') : '复制当前页失败。'
-  } catch { if (current(requested, controller) && queryScope.value === requested) copyNotice.value = '复制当前页失败。' }
+  } catch { if (ownsNotice()) copyNotice.value = '复制当前页失败。' }
   finally { copying.value = false }
 }
 watch(kind, value => { if (value !== 'SYSLOG') unassociatedMode.value = false; else multiTargets.value=[] }, {flush:'sync'})
