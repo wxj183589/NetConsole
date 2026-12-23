@@ -1,5 +1,6 @@
 /** English labels for Ground V2. Chinese fallbacks live beside each control. */
 export const groundUnattendedEn: Record<string, string> = {
+  "ground.history.export_pending": "The export is still in progress. If a Save dialog is open, complete or cancel it first.",
   "ground.resident.title": "Resident Heartbeat",
   "ground.resident.note": "Monitoring follows Backend lifecycle independently of Ground tasks and pages.",
   "ground.resident.enabled": "Enable resident monitoring",

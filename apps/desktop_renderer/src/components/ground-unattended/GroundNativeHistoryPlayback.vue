@@ -4,6 +4,7 @@ import { Refresh } from '@element-plus/icons-vue'
 import NcDataTable from '../table/NcDataTable.vue'
 import type { NcTableColumn } from '../table/NcTableColumn'
 import { formatBusinessDateTime } from '../../utils/dateTime'
+import { t } from '../../i18n/runtime'
 import { downloadBackendResource, getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevices, getIntegerQuickPingHistory,
@@ -760,6 +761,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-button v-if="exportSelection" :disabled="catalogLoading || exporting || (exportSelection.operation === 'SYSLOG' && !syslogSiteExportConfirmed)" :loading="exporting" @click="exportV2History">{{ exportSelection.operation === 'SYSLOG' ? '导出整站 Syslog Raw/Facts' : '导出 V2 Raw/Facts' }}</el-button>
       <el-button v-if="canRestoreQueriedRange" :disabled="loading" @click="restoreQueriedRange">返回上次查询区间</el-button>
     </div>
+    <p v-if="exporting" class="playback-boundary" role="status" data-testid="ground-history-export-pending">{{ t('ground.history.export_pending', '导出仍在进行。如已打开保存对话框，请先完成或取消。') }}</p>
     <section v-if="multiEnabled" class="playback-boundary" aria-label="多地址连续时间范围导出">
       <el-button :disabled="!canAddMulti" @click="addMultiTarget">加入多地址范围</el-button>
       <el-button v-if="location" :disabled="locationAddressLoading" @click="loadLocationAddresses()">按工程范围选择管理地址</el-button>
