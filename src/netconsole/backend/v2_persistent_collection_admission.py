@@ -131,7 +131,10 @@ def run_catalog_collection(
             # deadline cannot be used as proof of a drained owner or lost Raw.
             return future.result()
     except CollectionPrelaunchResourceBlocked as blocked:
-        raise CatalogCollectionNotStarted(f"collection not started: {blocked.admission} ({','.join(blocked.reasons)})") from None
+        raise CatalogCollectionNotStarted(
+            f"collection not started: {blocked.admission} ({','.join(blocked.reasons)})",
+            admission=blocked.admission,
+        ) from None
     except CancelledError:
         if not future.cancelled():
             raise

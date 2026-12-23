@@ -265,6 +265,44 @@ def test_formal_disk_headroom_rejects_new_or_waiting_capture_without_interruptin
             release.set()
 
 
+def test_formal_collection_preserves_prelaunch_resource_admission(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from threading import Event, Thread
+    from time import monotonic, sleep
+    from netconsole.backend import v2_persistent_collection_admission as formal
+    from netconsole.backend.v2_persistent_collection_admission import CatalogCollectionNotStarted
+
+    free = {"bytes": 2 * 1024**3}
+    monkeypatch.setattr(formal, "disk_usage", lambda root: SimpleNamespace(free=free["bytes"]))
+    entered, release = Event(), Event()
+    with formal.open_catalog_collection_scheduler(runtime_shared=False, data_root=tmp_path) as scheduler:
+        _, first = scheduler.submit("blocker", "site:1", lambda stop: (entered.set(), release.wait(2)))
+        assert entered.wait(2)
+        errors = []
+        def invoke():
+            try:
+                formal.run_catalog_collection(
+                    scheduler, operation="QUICK_PING", site_id=1, device_id=2,
+                    lease_active=lambda: True, run=lambda: None,
+                )
+            except CatalogCollectionNotStarted as exc:
+                errors.append(exc)
+
+        worker = Thread(target=invoke)
+        worker.start()
+        deadline = monotonic() + 2
+        while scheduler.pending_count != 1 and monotonic() < deadline:
+            sleep(.01)
+        assert scheduler.pending_count == 1
+        free["bytes"] = formal._DISK_BUDGET.disk_reserve_bytes + formal._RAW_BUDGET
+        release.set()
+        worker.join(2)
+        assert not worker.is_alive()
+        assert len(errors) == 1
+        assert errors[0].admission == "RESOURCE_STOP"
+        assert first.result(timeout=2) is not None
+
+
 def test_formal_resource_probe_labels_observed_cpu_rss_and_soft_pressure(monkeypatch, tmp_path):
     from types import SimpleNamespace
     from netconsole.backend import v2_persistent_collection_admission as formal
