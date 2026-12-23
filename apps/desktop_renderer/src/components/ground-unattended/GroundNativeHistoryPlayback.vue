@@ -8,7 +8,7 @@ import { downloadBackendResource, getPlatformAdapter, getRuntimeConfig, onPlatfo
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevices, getIntegerQuickPingHistory,
   integerQuickPingIdText, quickPingHistoryTarget, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerQuickPingFact, type IntegerWireId } from '../../api/v2IntegerCatalog'
-import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, historyScopeMatches as scopeMatches, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
+import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, historyScopeMatches as scopeMatches, exactHistoryReceiptTime, historyReceiptUtc, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
 import { getIntegerHeartbeatFacts, integerHeartbeatIdText, type IntegerHeartbeatFact } from '../../api/v2IntegerHeartbeat'
 import { getCopySyslogHistory, type SyslogReplaySelection, type CopySyslogPage, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import { getLiveSyslogReplay, type LiveSyslogReplayPage } from '../../api/v2LiveSyslogReplay'
@@ -417,10 +417,14 @@ async function readFacts(row: HistoryIndexItem) {
       || result.prior_launch_id !== prior || !target || target.deviceId !== requested.deviceId || target.addressId !== requested.addressId || target.role !== requested.role
       || result.has_more !== false || result.next_cursor !== null || !Array.isArray(result.facts) || result.facts.length > 3
       || new Set(result.facts.map(fact => fact.probe_sequence)).size !== result.facts.length
-      || result.facts.some(fact => !(fact.probe_sequence === 0 || fact.probe_sequence === 1 || fact.probe_sequence === 2)
-        || typeof fact.received_at !== 'string' || !/(?:Z|[+-]\d{2}:\d{2})$/.test(fact.received_at) || fact.received_at.endsWith('-00:00') || !Number.isFinite(Date.parse(fact.received_at)) || new Date(fact.received_at).toISOString() < requested.from || new Date(fact.received_at).toISOString() >= requested.before
-        || (fact.outcome === 'REPLY' ? typeof fact.rtt_ms !== 'number' || !Number.isFinite(fact.rtt_ms) || fact.rtt_ms < 0 : fact.outcome !== 'NO_REPLY' || fact.rtt_ms !== null))
-      || !result.facts.some(fact => fact.probe_sequence === row.sequence && new Date(fact.received_at).toISOString() === row.received_utc)) throw new Error('历史事实范围不匹配')
+      || result.facts.some(fact => {
+        const utc = historyReceiptUtc(fact.received_at)
+        return !(fact.probe_sequence === 0 || fact.probe_sequence === 1 || fact.probe_sequence === 2)
+          || !utc || utc < requested.from || utc >= requested.before
+          || (fact.outcome === 'REPLY' ? typeof fact.rtt_ms !== 'number' || !Number.isFinite(fact.rtt_ms) || fact.rtt_ms < 0 : fact.outcome !== 'NO_REPLY' || fact.rtt_ms !== null)
+      })
+      || !result.facts.some(fact => fact.probe_sequence === row.sequence && fact.received_at === row.received_at
+        && exactHistoryReceiptTime(fact.received_at, row.received_utc))) throw new Error('历史事实范围不匹配')
     facts.value = result.facts; historicalAddress.value = target.approvedAddress
     factEvidence.value = evidence === 'MANIFEST_BOUND_COMMITTED_FACTS' ? 'copy' : 'independent'
   } catch { if (factRequest === controller && current(requested, controller)) factError.value = '历史采样事实需独立批准，当前不可读。' }
@@ -447,8 +451,8 @@ async function readHistoryFact(row: HistoryIndexItem) {
         || integerHeartbeatIdText(selected.device_id) !== requested.deviceId
         || integerHeartbeatIdText(selected.address_id) !== requested.addressId
         || selected.role !== requested.role
-        || typeof selected.received_at !== 'string' || !Number.isFinite(Date.parse(selected.received_at))
-        || new Date(selected.received_at).toISOString() !== row.received_utc) throw new Error('当前 Heartbeat Facts 与所选历史身份不匹配')
+        || selected.received_at !== row.received_at
+        || !exactHistoryReceiptTime(selected.received_at, row.received_utc)) throw new Error('当前 Heartbeat Facts 与所选历史身份不匹配')
       fact = { ...heartbeatDisplayFact(selected), evidence: 'independent' }
     }
     if (factRequest !== controller || !current(requested, controller)) return

@@ -53,14 +53,38 @@ export function historyScopeMatches(value: { site_id: IntegerWireId; launch_id: 
 }
 const launchPattern = /^[0-9a-f]{32}$/
 function canonicalUtc(value: unknown): value is string {
-  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)
+  return typeof value === 'string' && !value.startsWith('0000-') && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)
     && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value
+}
+/** Match the native History contract exactly: valid calendar date, explicit
+ * offset, at most millisecond resolution, and no normalization of invalid
+ * local calendar text or truncation of extra precision by Date.parse. */
+export function historyReceiptUtc(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?(Z|[+-]\d{2}:\d{2})$/.exec(value)
+  if (!match || match[3] === '-00:00') return undefined
+  const local = `${match[1]}.${(match[2] ?? '').padEnd(3, '0')}Z`
+  if (!canonicalUtc(local)) return undefined
+  const zone = match[3]!
+  let offsetMinutes = 0
+  if (zone !== 'Z') {
+    const hours = Number(zone.slice(1, 3)), minutes = Number(zone.slice(4, 6))
+    if (hours > 23 || minutes > 59) return undefined
+    offsetMinutes = (zone[0] === '+' ? 1 : -1) * (hours * 60 + minutes)
+  }
+  const utc = new Date(Date.parse(local) - offsetMinutes * 60_000).toISOString()
+  return canonicalUtc(utc) ? utc : undefined
+}
+export function exactHistoryReceiptTime(value: unknown, utc: unknown): boolean {
+  return canonicalUtc(utc) && historyReceiptUtc(value) === utc
 }
 /** Existing independently approved scope only; never creates approval. */
 export async function getIntegerHistoryIndexScope(binding: Pick<HistorySelection, 'siteId' | 'launchId'>, signal?: AbortSignal): Promise<HistorySelection | undefined> {
   if (!validIntegerId(binding.siteId) || !launchPattern.test(binding.launchId)) throw new Error('历史查询局点无效')
   const query = new URLSearchParams({ site_id: binding.siteId, requested_launch_id: binding.launchId })
+  signal?.throwIfAborted()
   const result = await apiRequest<Record<string, unknown>>(`/api/v2/integer/history-index/scope?${query}`, { signal, coalesce: false })
+  signal?.throwIfAborted()
   if (result && !Array.isArray(result) && typeof result === 'object' && Object.keys(result).length === 0) return undefined
   const deviceId = integerQuickPingIdText(result?.device_id), addressId = integerQuickPingIdText(result?.address_id)
   const { kind, role, received_from: from, received_before: before } = result || {}
@@ -107,7 +131,9 @@ export async function getIntegerHistoryIndex(selection: HistorySelection, option
     params.set('after_collection_id', String(after.collection_id))
     params.set('after_sequence', String(after.sequence))
   }
+  signal?.throwIfAborted()
   const page = await apiRequest<HistoryIndexPage>(`/api/v2/integer/history-index?${params}`, { signal, coalesce: false })
+  signal?.throwIfAborted()
   if (!page || integerQuickPingIdText(page.site_id) !== selection.siteId || page.launch_id !== selection.launchId
     || page.kind !== selection.kind || integerQuickPingIdText(page.device_id) !== selection.deviceId || integerQuickPingIdText(page.address_id) !== selection.addressId
     || page.role !== selection.role || page.received_from !== selection.from || page.received_before !== selection.before
@@ -117,7 +143,7 @@ export async function getIntegerHistoryIndex(selection: HistorySelection, option
     if (!item || integerQuickPingIdText(item.device_id) !== selection.deviceId || integerQuickPingIdText(item.address_id) !== selection.addressId
       || item.role !== selection.role || !integerQuickPingIdText(item.source_id) || !integerQuickPingIdText(item.generation_id)
       || (selection.kind === 'QUICK_PING' ? item.run_id !== null || !integerQuickPingIdText(item.task_id) || typeof item.capture_launch_id !== 'string' || !launchPattern.test(item.capture_launch_id) : item.session_id !== null || item.task_id !== null || item.capture_launch_id !== null)
-      || typeof item.received_at !== 'string' || !/(?:Z|[+-]\d{2}:\d{2})$/.test(item.received_at) || item.received_at.endsWith('-00:00') || !Number.isFinite(Date.parse(item.received_at)) || new Date(item.received_at).toISOString() !== item.received_utc) throw new Error('历史记录身份或时间无效')
+      || !exactHistoryReceiptTime(item.received_at, item.received_utc)) throw new Error('历史记录身份或时间无效')
     const current = checkedCursor(historyItemCursor(item, selection.kind), selection)
     if (previous && compare(previous, current) >= 0) throw new Error('历史记录顺序无效')
     previous = current
@@ -160,17 +186,19 @@ export async function getCopyHeartbeatFact(selection: HistorySelection, row: His
     device_id: integerQuickPingIdText(row.device_id), address_id: integerQuickPingIdText(row.address_id) }
   if (selection.kind !== 'HEARTBEAT' || !validIntegerId(selection.siteId) || !launchPattern.test(selection.launchId) || Object.values(ids).some(id => id === null)
     || ids.device_id !== selection.deviceId || ids.address_id !== selection.addressId || row.role !== selection.role || row.capture_launch_id !== null
-    || row.session_id !== null || row.task_id !== null || !canonicalUtc(row.received_utc) || row.received_utc < selection.from || row.received_utc >= selection.before) throw new Error('副本 Heartbeat 历史范围无效')
+    || row.session_id !== null || row.task_id !== null || !exactHistoryReceiptTime(row.received_at, row.received_utc) || row.received_utc < selection.from || row.received_utc >= selection.before) throw new Error('副本 Heartbeat 历史范围无效')
   const params = new URLSearchParams({ site_id: selection.siteId, requested_launch_id: selection.launchId,
     ...(ids as Record<string, string>), role: row.role, received_utc: row.received_utc })
+  signal?.throwIfAborted()
   const result = await apiRequest<CopyHeartbeatFactResponse>(`/api/v2/integer/history-index/heartbeat-fact?${params}`, { signal, coalesce: false })
+  signal?.throwIfAborted()
   const fact = result?.fact
   if (!result || result.model !== 'netconsole-v2-integer' || result.schema_version !== 1 || result.evidence !== 'MANIFEST_BOUND_COMMITTED_FACTS'
     || integerQuickPingIdText(result.site_id) !== selection.siteId || result.launch_id !== selection.launchId
     || Object.entries(ids).some(([key, value]) => integerQuickPingIdText(result[key as keyof typeof ids]) !== value)
-    || result.role !== row.role || result.received_utc !== row.received_utc || !fact || typeof fact.received_at !== 'string'
-    || !/(?:Z|[+-]\d{2}:\d{2})$/.test(fact.received_at) || fact.received_at.endsWith('-00:00') || !Number.isFinite(Date.parse(fact.received_at))
-    || new Date(fact.received_at).toISOString() !== row.received_utc || (fact.probe_sequence !== 0 && !integerQuickPingIdText(fact.probe_sequence))
+    || result.role !== row.role || result.received_utc !== row.received_utc || !fact
+    || fact.received_at !== row.received_at || !exactHistoryReceiptTime(fact.received_at, row.received_utc)
+    || (fact.probe_sequence !== 0 && !integerQuickPingIdText(fact.probe_sequence))
     || !Number.isInteger(fact.timeout_ms) || fact.timeout_ms < 1 || fact.timeout_ms > 60_000
     || typeof fact.observed_target !== 'string' || !fact.observed_target.length || fact.observed_target.length > 64 || /\s|[\x00-\x1f]/.test(fact.observed_target)
     || (fact.outcome === 'REPLY' ? typeof fact.rtt_ms !== 'number' || !Number.isFinite(fact.rtt_ms) || fact.rtt_ms < 0 || fact.rtt_ms > 60_000 : fact.outcome !== 'NO_REPLY' || fact.rtt_ms !== null)) throw new Error('副本 Heartbeat 事实身份或证据无效')

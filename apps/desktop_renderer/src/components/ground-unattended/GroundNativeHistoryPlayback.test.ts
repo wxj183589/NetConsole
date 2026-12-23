@@ -586,3 +586,36 @@ it('never offers unassociated copy action for ordinary source-side read scope', 
   expect(mocks.unassociated).not.toHaveBeenCalled()
   wrapper.unmount()
 })
+
+it('refuses selected Quick Ping facts whose original receipt text was changed or JavaScript would round away precision', async () => {
+  const approved = { ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
+  mocks.scope.mockResolvedValue(approved)
+  const response = await mocks.facts(); mocks.facts.mockClear()
+  mocks.facts.mockResolvedValue({ ...response, facts: [
+    { probe_sequence: 0, received_at: '2026-12-21T08:00:00.1234+08:00', outcome: 'REPLY', rtt_ms: 0 },
+    { probe_sequence: 1, received_at: '2026-12-21T08:00:01.123+08:00', outcome: 'REPLY', rtt_ms: 1 },
+    { probe_sequence: 2, received_at: '2026-12-21T08:00:02.123+08:00', outcome: 'REPLY', rtt_ms: 2 },
+  ] })
+  const wrapper = open(); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查看采样')!.trigger('click'); await flushPromises()
+  expect(wrapper.find('[data-testid="actual-probe-chart"]').exists()).toBe(false)
+  expect(wrapper.text()).toContain('历史采样事实需独立批准，当前不可读')
+  wrapper.unmount()
+})
+
+it('never restores a late main History page after the selected range changes in the same launch', async () => {
+  const approved = { ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
+  mocks.scope.mockResolvedValue(approved)
+  let resolve!: (value: unknown) => void
+  mocks.index.mockReturnValueOnce(new Promise(done => { resolve = done }))
+  const wrapper = open(); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
+  const request = mocks.index.mock.calls[0]![1]
+  wrapper.findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', [new Date('2026-12-21T01:00:00Z'), new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  expect(request.signal.aborted).toBe(true)
+  resolve({ items: [row], has_more: false, next_cursor: null }); await flushPromises()
+  expect(wrapper.findAll('button').some(item => item.text() === '查看采样')).toBe(false)
+  expect(wrapper.findAll('button.navigator-event')).toHaveLength(0)
+  wrapper.unmount()
+})

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, historyScopeMatches, type HistoryIndexItem, type HistoryIndexPage, type HistorySelection } from './v2IntegerHistoryIndex'
+import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, historyScopeMatches, exactHistoryReceiptTime, type HistoryIndexItem, type HistoryIndexPage, type HistorySelection } from './v2IntegerHistoryIndex'
 
 const selection: HistorySelection = { siteId: '9007199254740993', launchId: 'a'.repeat(32), kind: 'QUICK_PING',
   deviceId: '9007199254740995', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
@@ -87,4 +87,39 @@ it('discovers only the bound existing approval, and gracefully allows an empty g
 it('rejects scope discovery from another launch', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => json({...page, launch_id: 'c'.repeat(32)})))
   await expect(getIntegerHistoryIndexScope(selection)).rejects.toThrow('已登记历史范围无效')
+})
+
+
+it.each([
+  ['2026-12-21T08:00:00.123+08:00', '2026-12-21T00:00:00.123Z', true],
+  ['2026-12-20T19:00:00.1-05:00', '2026-12-21T00:00:00.100Z', true],
+  ['2026-12-21T00:00:00Z', '2026-12-21T00:00:00.000Z', true],
+  ['2026-02-30T00:00:00Z', '2026-03-02T00:00:00.000Z', false],
+  ['2026-12-21T00:00:00.1239Z', '2026-12-21T00:00:00.123Z', false],
+  ['2026-12-21T00:00:00-00:00', '2026-12-21T00:00:00.000Z', false],
+  ['2026-12-21T24:00:00Z', '2026-12-22T00:00:00.000Z', false],
+  ['0000-01-01T00:00:00Z', '0000-01-01T00:00:00.000Z', false],
+])('matches only exact native offset-aware millisecond timestamps', (original, utc, expected) => {
+  expect(exactHistoryReceiptTime(original, utc)).toBe(expected)
+})
+
+it('rejects a returned index row whose sub-millisecond text Date.parse would truncate', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => json({ ...page, items: [{ ...sample, received_at: '2026-12-21T08:00:00.1234+08:00' }] })))
+  await expect(getIntegerHistoryIndex(selection, { limit: 1 })).rejects.toThrow('历史记录身份或时间无效')
+})
+
+it('rejects a copied Heartbeat fact with an altered original receipt timezone even when the absolute instant matches', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => json({ ...heartbeatFactResponse, fact: { ...heartbeatFactResponse.fact, received_at: hbRow.received_utc } })))
+  await expect(getCopyHeartbeatFact(heartbeatSelection, hbRow)).rejects.toThrow('Heartbeat')
+})
+
+it('rejects a late index page even if the response transport ignores cancellation', async () => {
+  let resolve!: (value: Response) => void
+  const transport = new Promise<Response>(done => { resolve = done })
+  vi.stubGlobal('fetch', vi.fn(() => transport))
+  const controller = new AbortController()
+  const pending = getIntegerHistoryIndex(selection, { limit: 1, signal: controller.signal })
+  controller.abort()
+  resolve(json(page))
+  await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
 })
