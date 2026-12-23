@@ -57,3 +57,38 @@ export async function readHistoryLocationDevices(scope:Scope,location:HistoryLoc
  return result
 }
 export const historyLocationKey=(location:HistoryLocation)=>location.kind+'/'+location.id
+
+export type HistoryLocationAddressRole='PRIMARY'|'BACKUP'
+export interface HistoryLocationAddress {
+  address_id:IntegerWireId;device_id:IntegerWireId;name:string;kind:'switch'|'ac'|'fit_ap'|'mr'|'other';
+  retired:boolean;role:HistoryLocationAddressRole;address:string
+}
+interface AddressPage {
+  site_id:IntegerWireId;launch_id:string;evidence:'CURRENT_REGISTERED_ENGINEERING_ONLY';kind:HistoryLocationKind;location_id:IntegerWireId;
+  role:HistoryLocationAddressRole|null;items:HistoryLocationAddress[];has_more:boolean;next_cursor:IntegerWireId|null
+}
+export async function readHistoryLocationAddresses(scope:Scope,location:HistoryLocation,options:{afterId?:IntegerWireId;name?:string;role?:HistoryLocationAddressRole;signal:AbortSignal}):Promise<AddressPage>{
+  const params=query(scope)
+  if(!validIntegerId(location.id)||!['STATION','SEGMENT'].includes(location.kind)
+    ||options.afterId!==undefined&&!integerQuickPingIdText(options.afterId)
+    ||options.role!==undefined&&!['PRIMARY','BACKUP'].includes(options.role))throw Error('工程地址范围无效')
+  params.set('kind',location.kind);params.set('location_id',location.id);params.set('limit','32')
+  if(options.afterId!==undefined)params.set('after_id',String(options.afterId))
+  if(options.name)params.set('name',options.name)
+  if(options.role)params.set('role',options.role)
+  const result=await apiRequest<AddressPage>('/api/v2/integer/history-index/location-addresses?'+params,{signal:options.signal,coalesce:false})
+  options.signal.throwIfAborted();checked(scope,result)
+  if(result.kind!==location.kind||integerQuickPingIdText(result.location_id)!==location.id||result.role!==(options.role??null)
+    ||!Array.isArray(result.items)||result.items.length>32||typeof result.has_more!=='boolean')throw Error('工程地址范围不匹配')
+  let previous=options.afterId===undefined?0n:BigInt(options.afterId)
+  for(const row of result.items){
+    const id=integerQuickPingIdText(row.address_id)
+    if(!id||BigInt(id)<=previous||!integerQuickPingIdText(row.device_id)||typeof row.name!=='string'||!row.name
+      ||typeof row.retired!=='boolean'||!['switch','ac','fit_ap','mr','other'].includes(row.kind)||location.kind==='SEGMENT'&&row.kind!=='fit_ap'
+      ||!['PRIMARY','BACKUP'].includes(row.role)||options.role!==undefined&&row.role!==options.role
+      ||typeof row.address!=='string'||!row.address||row.address.length>45||/\s|[\x00-\x1f]/.test(row.address))throw Error('工程地址身份无效')
+    previous=BigInt(id)
+  }
+  if(result.has_more?result.items.length!==32||integerQuickPingIdText(result.next_cursor)!==String(previous):result.next_cursor!==null)throw Error('工程地址分页无效')
+  return result
+}

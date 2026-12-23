@@ -24,7 +24,7 @@ import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
 import { historyObservationKey, syslogObservationKey, observationPageMarkers, observationMarkerDomain, observedPageWindow, aroundObservedTime, sameReplayTarget, type ReplayTimeWindow } from './nativeHistoryPageNavigation'
 import { nearbyHistoryDisplay, nearbyHistorySelection, nearbySyslogSelection, nearbySyslogDelta } from './nativeHistoryNeighbors'
 import { v2UnattendedHistoryDownloadRequest } from '../../api/v2UnattendedExport'
-import {readHistoryLocations,readHistoryLocationDevices,historyLocationKey,type HistoryLocation} from '../../api/v2HistoryLocationScope'
+import {readHistoryLocations,readHistoryLocationDevices,readHistoryLocationAddresses,historyLocationKey,type HistoryLocation,type HistoryLocationAddress,type HistoryLocationAddressRole} from '../../api/v2HistoryLocationScope'
 
 type Scope = { siteId: string; launchId: string }
 const scope = ref<Scope>()
@@ -76,6 +76,41 @@ function addMultiTarget(){
   multiTargets.value=[...multiTargets.value,{deviceId:deviceId.value,addressId:addressId.value,name:d.name,address:a.address,role:a.role,deviceKind:d.kind}]
 }
 function removeMultiTarget(index:number){multiTargets.value=multiTargets.value.filter((_,i)=>i!==index)}
+const locationAddressOpen=ref(false),locationAddresses=ref<HistoryLocationAddress[]>([])
+const locationAddressRole=ref<HistoryLocationAddressRole|''>('')
+const locationAddressNext=ref<IntegerWireId|null>(null),locationAddressLoading=ref(false),locationAddressError=ref('')
+const locationAddressPage=ref(0),locationAddressCursors=ref<(IntegerWireId|undefined)[]>([undefined])
+let locationAddressRequest:AbortController|undefined
+function clearLocationAddresses(close=true){
+  locationAddressRequest?.abort();locationAddressRequest=undefined;locationAddresses.value=[];locationAddressNext.value=null
+  locationAddressLoading.value=false;locationAddressError.value='';locationAddressPage.value=0;locationAddressCursors.value=[undefined]
+  if(close){locationAddressOpen.value=false;locationAddressRole.value=''}
+}
+async function loadLocationAddresses(after?:IntegerWireId,index=0){
+  const binding=scope.value,expected=location.value,role=locationAddressRole.value||undefined,search=activeDeviceSearch.value||undefined
+  if(!binding||!expected||!multiEnabled.value)return
+  locationAddressRequest?.abort();const controller=locationAddressRequest=new AbortController()
+  locationAddressOpen.value=true;locationAddressLoading.value=true;locationAddresses.value=[];locationAddressError.value='';locationAddressNext.value=null
+  try{
+    const result=await readHistoryLocationAddresses(binding,expected,{afterId:after,name:search,role,signal:controller.signal})
+    if(locationAddressRequest!==controller||!current(binding,controller)||location.value!==expected||
+      (locationAddressRole.value||undefined)!==role||(activeDeviceSearch.value||undefined)!==search)return
+    locationAddresses.value=result.items;locationAddressNext.value=result.next_cursor;locationAddressPage.value=index
+    locationAddressCursors.value[index]=after;locationAddressCursors.value.splice(index+1)
+  }catch{if(locationAddressRequest===controller&&current(binding,controller))locationAddressError.value='工程地址页暂不可读，未扩大或追加任何选择。'}
+  finally{if(locationAddressRequest===controller)locationAddressLoading.value=false}
+}
+function hasLocationAddress(row:HistoryLocationAddress){
+  return multiTargets.value.some(t=>t.addressId===String(row.address_id)&&t.deviceId===String(row.device_id))
+}
+function toggleLocationAddress(row:HistoryLocationAddress){
+  if(locationAddressLoading.value||exporting.value||!location.value||!locationAddresses.value.includes(row)||!multiEnabled.value)return
+  const index=multiTargets.value.findIndex(t=>t.addressId===String(row.address_id)&&t.deviceId===String(row.device_id))
+  if(index>=0){removeMultiTarget(index);return}
+  if(multiTargets.value.length>=16)return
+  multiTargets.value=[...multiTargets.value,{deviceId:String(row.device_id),addressId:String(row.address_id),name:row.name,address:row.address,role:row.role,deviceKind:row.kind}]
+}
+
 const multiExportSelection = computed(() => {
   const binding=scope.value,[start,end]=range.value||[]
   if(!binding||!multiEnabled.value||!multiTargets.value.length||!(start instanceof Date)||!(end instanceof Date)
@@ -255,7 +290,7 @@ function clearHistory() {
   clearFacts()
 }
 function reset() {
-  multiTargets.value=[];multiOtherProbe.value=false;multiSyslog.value=false;multiMeshLocal.value=false;multiMeshPeer.value=false
+  clearLocationAddresses();multiTargets.value=[];multiOtherProbe.value=false;multiSyslog.value=false;multiMeshLocal.value=false;multiMeshPeer.value=false
   locationRequest?.abort();locationRequest=undefined;locationChoices.value=undefined;locationKey.value='';locationLoading.value=false;locationError.value=''
   priorQueriedRange.value = undefined
   catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; enrolledHistory.value = false; unassociatedMode.value = false; approvedPrefilled.value = false; range.value = []; if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
@@ -359,13 +394,13 @@ async function loadLocationChoices(){
     if(locationRequest!==controller||!current(expected,controller))return
     locationChoices.value=result
     if(locationKey.value&&!result.some(item=>historyLocationKey(item)===locationKey.value)){
-      locationError.value='原选工程登记已变化，请重新选择。';locationKey.value='';deviceId.value='';devices.value=[];clearHistory()
+      locationError.value='原选工程登记已变化，请重新选择。';clearLocationAddresses();multiTargets.value=[];locationKey.value='';deviceId.value='';devices.value=[];clearHistory()
     }
   }catch{if(locationRequest===controller&&current(expected,controller))locationError.value='工程登记暂不可读，未自动扩大到其他位置。'}
   finally{if(locationRequest===controller)locationLoading.value=false}
 }
 async function selectLocation(){
-  multiTargets.value=[]
+  clearLocationAddresses();multiTargets.value=[]
   const expected=scope.value
   if(!expected)return
   deviceId.value='';clearHistory();approvedPrefilled.value=false;deviceCursors.value=[undefined];devicePage.value=0
@@ -374,6 +409,7 @@ async function selectLocation(){
   await loadDevices(expected)
 }
 async function searchDevices() {
+  clearLocationAddresses();
   const binding = scope.value
   if (!binding) return
   deviceId.value = ''; activeDeviceSearch.value = deviceSearch.value.trim(); deviceCursors.value = [undefined]; devicePage.value = 0
@@ -713,6 +749,26 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     </div>
     <section v-if="multiEnabled" class="playback-boundary" aria-label="多地址连续时间范围导出">
       <el-button :disabled="!canAddMulti" @click="addMultiTarget">加入多地址范围</el-button>
+      <el-button v-if="location" :disabled="locationAddressLoading" @click="loadLocationAddresses()">按工程范围选择管理地址</el-button>
+      <section v-if="locationAddressOpen && location" aria-label="工程范围管理地址">
+        <p>{{location.label}} · 仅当前登记范围。逐项勾选，不会自动选中整站、区间或邻站；最多保留16个明确管理地址。</p>
+        <label>地址角色
+          <select v-model="locationAddressRole" @change="loadLocationAddresses()" :disabled="locationAddressLoading">
+            <option value="">主备均列出</option><option value="PRIMARY">仅主管理地址</option><option value="BACKUP">仅备用管理地址</option>
+          </select>
+        </label>
+        <el-button @click="clearLocationAddresses()">关闭地址候选</el-button>
+        <p v-if="locationAddressError" role="alert">{{locationAddressError}}</p>
+        <p v-if="locationAddressLoading">读取当前登记地址…</p>
+        <p v-if="!locationAddresses.length && !locationAddressLoading && !locationAddressError">当前筛选没有已登记管理地址。</p>
+        <div v-for="row in locationAddresses" :key="String(row.address_id)">
+          <label><input type="checkbox" :checked="hasLocationAddress(row)" :disabled="locationAddressLoading || exporting || (!hasLocationAddress(row) && multiTargets.length>=16)"
+            @change="toggleLocationAddress(row)"/> {{row.name}}{{row.retired?'（已退役）':''}} · {{addressLabel(row.role)}} · {{row.address}}</label>
+        </div>
+        <el-button :disabled="locationAddressLoading || locationAddressPage===0" @click="loadLocationAddresses(locationAddressCursors[locationAddressPage-1],locationAddressPage-1)">上一批工程地址</el-button>
+        <span>第 {{locationAddressPage+1}} 页</span>
+        <el-button :disabled="locationAddressLoading || locationAddressNext===null" @click="loadLocationAddresses(locationAddressNext??undefined,locationAddressPage+1)">下一批工程地址</el-button>
+      </section>
       <span> 已选 {{multiTargets.length}} / 16 个明确管理地址；按上方来源、共同接收时间窗导出，不包含其他地址。</span>
       <ul v-if="multiTargets.length">
         <li v-for="(target,index) in multiTargets" :key="target.deviceId+':'+target.addressId">
