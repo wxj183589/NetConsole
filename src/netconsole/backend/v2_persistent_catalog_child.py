@@ -581,7 +581,7 @@ def _recover_machine_export_state(
 def _machine_export_command(
     message, *, destination, site, site_id, launch_id, source_id, generation_id,
     output, capture_return=None, hold_return=None, capture_lldp_return=None, hold_lldp_return=None, capture_optical_return=None, hold_optical_return=None,
-    capture_heartbeat_return=None, hold_heartbeat_return=None, capture_quick_ping_return=None, hold_quick_ping_return=None, capture_syslog_return=None, hold_syslog_return=None, capture_mr_mesh_return=None, hold_mr_mesh_return=None, capture_ac_mesh_return=None, hold_ac_mesh_return=None,
+    capture_heartbeat_return=None, hold_heartbeat_return=None, capture_quick_ping_return=None, hold_quick_ping_return=None, capture_syslog_return=None, hold_syslog_return=None, capture_mr_mesh_return=None, hold_mr_mesh_return=None, capture_ac_mesh_return=None, hold_ac_mesh_return=None, require_facts=False,
 ):
     if type(message) is not dict or message.get("command") != "export-machine-transfer":
         return False
@@ -645,7 +645,7 @@ def _machine_export_command(
                 capture_lldp_return(previous_tasks) if include_lldp else
                 capture_return(previous_tasks) if include_results else nullcontext(([], {}, set()))
             ) as (facts, raw, selected_tasks):
-                if ((include_heartbeat or include_quick_ping or include_syslog or include_mr_mesh or include_ac_mesh) and not facts) or (not changes and not facts):
+                if ((require_facts or include_heartbeat or include_quick_ping or include_syslog or include_mr_mesh or include_ac_mesh) and not facts) or (not changes and not facts):
                     result = "unchanged"
                 else:
                     _publish_machine_delta(
@@ -717,10 +717,10 @@ def _machine_import_command(
 
 def _runtime_collection_transfer_command(message, *, runtime, destination, site_id, launch_id, running, output):
     """Private Main action, never a generic Renderer permission or external per-op grant."""
-    if type(message) is not dict or message.get("command") not in {"export-heartbeat-transfer","import-heartbeat-transfer","export-quick-ping-transfer","import-quick-ping-transfer","export-syslog-transfer","import-syslog-transfer","export-mr-mesh-transfer","import-mr-mesh-transfer","export-ac-mesh-transfer","import-ac-mesh-transfer"}:
+    if type(message) is not dict or message.get("command") not in {"export-heartbeat-transfer","import-heartbeat-transfer","export-quick-ping-transfer","import-quick-ping-transfer","export-syslog-transfer","import-syslog-transfer","export-mr-mesh-transfer","import-mr-mesh-transfer","export-ac-mesh-transfer","import-ac-mesh-transfer","export-lldp-transfer","import-lldp-transfer"}:
         return False
     export = message["command"].startswith("export-")
-    operation = "AC_MESH_LINK" if "ac-mesh" in message["command"] else "MR_MESH_LINK" if "mr-mesh" in message["command"] else "SYSLOG" if "syslog" in message["command"] else "QUICK_PING" if "quick-ping" in message["command"] else "HEARTBEAT"
+    operation = "SWITCH_LLDP" if "lldp" in message["command"] else "AC_MESH_LINK" if "ac-mesh" in message["command"] else "MR_MESH_LINK" if "mr-mesh" in message["command"] else "SYSLOG" if "syslog" in message["command"] else "QUICK_PING" if "quick-ping" in message["command"] else "HEARTBEAT"
     event = "machine-transfer-export" if export else "machine-transfer-import"
     request_id = message.get("request_id")
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
@@ -750,7 +750,7 @@ def _runtime_collection_transfer_command(message, *, runtime, destination, site_
                         with native_machine_return_raw_reader(candidate,root_volume_id=root.volume_id,root_file_id=root.file_id) as read:
                             yield capture_machine_return_facts(site,source_id=identity.source_id,generation_id=identity.generation_id,
                                 exported_task_ids=previous,read_raw_pair=read,operations=frozenset({operation}))
-                flag = "include_ac_mesh_results" if operation=="AC_MESH_LINK" else "include_mr_mesh_results" if operation=="MR_MESH_LINK" else "include_syslog_results" if operation=="SYSLOG" else "include_quick_ping_results" if operation=="QUICK_PING" else "include_heartbeat_results"
+                flag = "include_lldp_results" if operation=="SWITCH_LLDP" else "include_ac_mesh_results" if operation=="AC_MESH_LINK" else "include_mr_mesh_results" if operation=="MR_MESH_LINK" else "include_syslog_results" if operation=="SYSLOG" else "include_quick_ping_results" if operation=="QUICK_PING" else "include_heartbeat_results"
                 forwarded = {**message,"command":"export-machine-transfer",flag:True}
                 buffered = StringIO()
                 _machine_export_command(forwarded,destination=destination,site=candidate,site_id=site_id,launch_id=launch_id,
@@ -759,7 +759,8 @@ def _runtime_collection_transfer_command(message, *, runtime, destination, site_
                     capture_quick_ping_return=capture,hold_quick_ping_return=nullcontext,
                     capture_syslog_return=capture,hold_syslog_return=nullcontext,
                     capture_mr_mesh_return=capture,hold_mr_mesh_return=nullcontext,
-                    capture_ac_mesh_return=capture,hold_ac_mesh_return=nullcontext)
+                    capture_ac_mesh_return=capture,hold_ac_mesh_return=nullcontext,
+                    capture_lldp_return=capture,hold_lldp_return=nullcontext,require_facts=True)
                 status = json.loads(buffered.getvalue())["status"]
         else:
             path = destination.canonical_root/filename
@@ -1622,7 +1623,7 @@ def serve_from_parent(
                     **({"selected_static_import": True} if receipt.primary_site_id is None and runtime_admission is not None else {})}
                    if selected_static is not None else {}),
                 **({"copy_reader_scope": copy_reader_scope} if copy_reader_scope is not None else {}),
-                **({"machine_runtime_heartbeat_return": True, "machine_runtime_quick_ping_return": True, "machine_runtime_syslog_return": True, "machine_runtime_mr_mesh_return": True, "machine_runtime_ac_mesh_return": True} if runtime_admission is not None and export_destination is not None else {}),
+                **({"machine_runtime_heartbeat_return": True, "machine_runtime_quick_ping_return": True, "machine_runtime_syslog_return": True, "machine_runtime_mr_mesh_return": True, "machine_runtime_ac_mesh_return": True, "machine_runtime_lldp_return": True} if runtime_admission is not None and export_destination is not None else {}),
                 **({"machine_transfer_source_id": str(machine_source_id),
                    "machine_transfer_generation_id": str(machine_generation_id),
                    **({"machine_return_collection_results": True} if can_return_collection_results else {}),

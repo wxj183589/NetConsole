@@ -161,3 +161,18 @@ test('AcMesh return selects only the confirmed AcMesh action', async () => {
   assert.equal(await runMachineTransferImport({owned:logs,isCurrent:()=>true,choose:select,confirm,acMesh:true}),'imported')
   assert.deepEqual(calls,['acMesh.zip','acMesh.zip'])
 })
+
+test('RuntimeLldp return selects only the confirmed RuntimeLldp action', async () => {
+  const calls=[]
+  const qp={...owned, exportMachineQuickPingReturn:async()=>assert.fail('wrong exporter'),importMachineQuickPingReturn:async()=>assert.fail('wrong importer')}
+  const choose=async()=>({canceled:false,filePath:'D:\\exchange\\runtimeLldp.zip'})
+  const select=async()=>({canceled:false,filePaths:['D:\\exchange\\runtimeLldp.zip']})
+  const confirm=async()=>true
+  assert.equal(await runMachineReturnExport({owned:qp,isCurrent:()=>true,choose,confirm,runtimeLldp:true}),'unavailable')
+  const logs={...qp,exportMachineRuntimeLldpReturn:async name=>{calls.push(name);return 'saved'},importMachineRuntimeLldpReturn:async name=>{calls.push(name);return 'imported'}}
+  assert.equal(await runMachineReturnExport({owned:logs,isCurrent:()=>true,choose,confirm,runtimeLldp:true,quickPing:true}),'unavailable')
+  assert.equal(await runMachineReturnExport({owned:logs,isCurrent:()=>true,choose,confirm,runtimeLldp:true}),'saved')
+  assert.equal(await runMachineTransferImport({owned:logs,isCurrent:()=>true,choose:select,runtimeLldp:true}),'unavailable')
+  assert.equal(await runMachineTransferImport({owned:logs,isCurrent:()=>true,choose:select,confirm,runtimeLldp:true}),'imported')
+  assert.deepEqual(calls,['runtimeLldp.zip','runtimeLldp.zip'])
+})

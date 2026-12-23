@@ -16,6 +16,7 @@ export function runMachineTransferImport(options: {
   syslog?: boolean
   mrMesh?: boolean
   acMesh?: boolean
+  runtimeLldp?: boolean
 }): Promise<MachineTransferImportResult | 'unavailable' | 'cancelled' | 'outside'>
 
 export function runMachineReturnExport(options: {
@@ -30,4 +31,5 @@ export function runMachineReturnExport(options: {
   syslog?: boolean
   mrMesh?: boolean
   acMesh?: boolean
+  runtimeLldp?: boolean
 }): Promise<MachineTransferExportResult | 'cancelled' | 'unavailable' | 'outside'>

@@ -422,7 +422,7 @@ def test_recovery_of_return_requires_exact_package_and_independent_authority(iso
     assert child._machine_export_delta(destination, 506, 1, 1, resources) == ([], 2, {9001}, 2)
 
 
-def _native_lldp_return_fixture(site, source, generation, device, local_device, stamp, terminal, payload):
+def _native_lldp_return_fixture(site, source, generation, device, local_device, stamp, terminal, payload, *, native_path_ids=False):
     from threading import Event
     from netconsole.application.rail_transit.v2_integer_trackside_switch import (
         IntegerTracksideSwitchRequest, _verified_lldp_list_reply,
@@ -460,7 +460,8 @@ def _native_lldp_return_fixture(site, source, generation, device, local_device, 
     ))
     finish_collection_task(
         owner, admission, outcome="OBSERVED", fact_count=len(rows), raw_receipt_sha256=digest,
-        raw_file_id=f"{2*admission.task_id:032x}", receipt_file_id=f"{2*admission.task_id+1:032x}",
+        raw_file_id=sha256(str(path).encode()).hexdigest()[:32] if native_path_ids else f"{2*admission.task_id:032x}",
+        receipt_file_id=sha256(str(path.with_suffix(".receipt")).encode()).hexdigest()[:32] if native_path_ids else f"{2*admission.task_id+1:032x}",
         raw_locator=locator, observed_at_ns=terminal,
     )
     return admission, receipt
@@ -1453,3 +1454,87 @@ def test_ac_mesh_return_verifies_original_command_and_host_positive_observations
         result=client.get(f"{url}/{item.task_id}/raw",params=params,headers=headers)
         assert result.status_code==200,result.text
         assert result.content==payload and result.headers["x-netconsole-raw-payload-sha256"]==sha256(payload).hexdigest()
+
+
+def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,enrolled):
+    from io import StringIO
+    from types import SimpleNamespace
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.storage import v2_persistent_bootstrap as storage
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history,read_collection_raw_evidence
+    from netconsole.repositories.v2_persistent_switch_lldp import read_switch_lldp_current
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    from test_v2_product_runtime_heartbeat import runtime_site_fixture
+    from test_v2_persistent_collector_lease import enrolled as enrolled_fixture
+    sender,_leaf,_control,pin,_protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    site=foundation.PersistentIntegerSite(sender.enrollment.root,sender.enrollment.site_id)
+    new_device=site.save_device("new peer switch",kind="switch",primary_address="192.0.2.77",backup_address="192.0.2.78")
+    from netconsole.application.rail_transit.v2_machine_transfer import _address_id
+    sender_address=_address_id(site,new_device,"BACKUP","192.0.2.78")
+    sender.register_local_source(new_device,sender_address)
+    selected=sender.resolve_target(new_device,sender_address)
+    source,generation=selected.source_id,selected.generation_id
+    payload=(b"<TEST-SW>display lldp neighbor-information list\r\nLocal Interface    Neighbor Sysname    Neighbor Interface    Management Address\r\n"
+             b"GE1/0/1            NEIGHBOR            GE1/0/2               192.0.2.20\r\n<TEST-SW>\r\n")
+    fixture,receipt=_native_lldp_return_fixture(site,source,generation,new_device,new_device,100,110,payload,native_path_ids=True)
+    exchange=tmp_path/"lldp-exchange";exchange.mkdir()
+    with pin(sender.enrollment.root) as root:
+        destination=SimpleNamespace(canonical_root=exchange,api=root.api,acl=root.acl,volume_id=root.volume_id,file_id="f"*32)
+    monkeypatch.setattr(storage,"pin_persistent_windows_root",pin)
+    def action(owner,command,filename="lldp.zip"):
+        message={"command":command,"request_id":"4"*32,"site_id":owner.enrollment.site_id,"launch_id":owner.launch_id,"filename":filename}
+        out=StringIO()
+        assert child._runtime_collection_transfer_command(message,runtime=owner,destination=destination,site_id=owner.enrollment.site_id,
+            launch_id=owner.launch_id,running=lambda:True,output=out)
+        return json.loads(out.getvalue())["status"]
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    with sender.hold_site(exclusive=True) as (view,root,held), transfer.native_machine_return_raw_reader(site,root_volume_id=root.volume_id,root_file_id=root.file_id) as reader:
+        facts,_,_=transfer.capture_machine_return_facts(view,source_id=source,generation_id=generation,exported_task_ids=[],read_raw_pair=reader,operations=frozenset({"SWITCH_LLDP"}))
+        assert len(facts)==1
+    assert action(sender,"export-lldp-transfer")=="saved"
+    assert action(sender,"export-lldp-transfer","again.zip")=="unchanged"
+    assert action(sender,"import-lldp-transfer")=="failed"
+    receiver_tmp=tmp_path/"lldp-receiver";receiver_tmp.mkdir()
+    recipient_fixture=enrolled_fixture.__wrapped__(monkeypatch,receiver_tmp)
+    receiver,_leaf,_control,_pin,_protected=runtime_site_fixture(monkeypatch,receiver_tmp,recipient_fixture,writable_receipt=True)
+    recipient=foundation.PersistentIntegerSite(receiver.enrollment.root,receiver.enrollment.site_id)
+    assert recipient.register_source("sender")==source
+    assert recipient.enroll_source_generation(source)==generation
+    recipient.bind_source_device(SourceDeviceKey(source,generation,11),11)
+    recipient.bind_source_device(SourceDeviceKey(source,generation,33),33)
+    receiver.register_local_source(11,21)
+    assert receiver.resolve_target(11,21).source_id!=source
+    prior=receiver.static_receipt
+    assert action(receiver,"import-ac-mesh-transfer")=="failed"
+    assert action(receiver,"import-lldp-transfer")=="imported"
+    assert action(receiver,"import-lldp-transfer")=="imported"
+    assert receiver.static_receipt!=prior
+    host=ProductRuntimeAdmission(receiver._selection,receiver._receipt,"b"*32)
+    target=recipient.resolve_source_device(SourceDeviceKey(source,generation,new_device))
+    assert target is not None
+    with host.hold_site() as (site,root,held):
+        from netconsole.application.rail_transit.v2_machine_transfer import _address_id
+        address=_address_id(recipient,target,"BACKUP","192.0.2.78")
+        item,=read_collection_history(site,operation="SWITCH_LLDP",device_id=target,address_id=address)
+        bound,data,wrapper=read_collection_raw_evidence(site,item.task_id)
+        assert data==payload and json.loads(wrapper)["source_receipt"].encode()==receipt and bound.fact_count==1
+        current=read_switch_lldp_current(site,device_id=target,address_id=address,limit=100,cursor=None)
+        assert current["observed_at_ns"]=="100" and len(current["items"])==1
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_persistent_catalog as catalog
+    from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
+    from netconsole.core.v2_collection_resources import ResourceBudget,ResourceSample
+    budget=ResourceBudget()
+    coordinator=ProductRuntimeSwitchLldpCoordinator(host,"SWITCH_LLDP",budget=budget,
+        sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+    token="a"*32
+    with catalog.open_v2_persistent_catalog(host.enrollment,session_token=token,launch_id=host.launch_id,
+          runtime_admission=host,live_static_enrollment=host.live_static_enrollment,runtime_finite_owners={"SWITCH_LLDP":coordinator}) as app,TestClient(app) as client:
+        url="/api/v2/integer/catalog/switch-lldp"
+        params={"site_id":str(host.enrollment.site_id),"requested_launch_id":host.launch_id,
+                "device_id":str(target),"address_id":str(address)}
+        assert client.get(url,params=params).status_code==401
+        result=client.get(url,params=params,headers={"x-netconsole-session":token})
+        assert result.status_code==200,result.text
+        assert result.json()["items"]==current["items"] and result.json()["observed_at_ns"]=="100"
