@@ -9,18 +9,24 @@ import type { SharedConfigDiffModel } from '../../components/config-diff/configD
 import ConfigDiffViewer from '../../components/config-diff/ConfigDiffViewer.vue'
 import { configCollectionDiffModel } from './configDiffAdapter'
 import { activeSiteContext } from '../../stores/siteContext'
+import { currentAppLocale } from '../../i18n/runtime'
 import { getRuntimeConfig,getPlatformAdapter,onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { listIntegerInventory,getIntegerInventoryDetail,type InventoryDevice,type InventoryDetail } from '../../api/v2DeviceInventory'
 import { listNativeConfigHistory,readNativeConfigContent,compareNativeConfigs,exportNativeConfig,type ConfigTarget,type ConfigHistoryItem,type NativeConfigContent,type ConfigSnapshotChoice,readConfigBatch,previewConfigBatch,type ConfigBatchStatus } from '../../api/v2ConfigSnapshot'
 
-const context=()=> {
+function configuredScope() {
   const cfg=getRuntimeConfig()
-  const scope=cfg.integerPersistentReadOnly
-  if (!scope || cfg.v2RuntimeCollectionOperations?.includes('config-snapshot')!==true
-    || activeSiteContext.value?.siteId!==scope.siteId || activeSiteContext.value.revision!==scope.launchId) return
+  return cfg.v2RuntimeCollectionOperations?.includes('config-snapshot')===true ? cfg.integerPersistentReadOnly : undefined
+}
+function context(scope=configuredScope()) {
+  if (!scope || activeSiteContext.value?.siteId!==scope.siteId || activeSiteContext.value.revision!==scope.launchId) return
   return scope
 }
+const awaitingSite=ref(false)
+const rebindNotice=computed(()=>currentAppLocale()==='en_US'
+  ? 'Waiting for the site to reconnect. The device list will refresh automatically.'
+  : '正在等待局点重新绑定，确认后自动恢复设备列表。')
 const available=ref(false),loading=ref(false),busy=ref(false),exporting=ref(false),error=ref(''),message=ref('')
 const search=ref(''),kind=ref('switch')
 const devices=ref<InventoryDevice[]>([]),cursor=ref<string|number|null>(null),selected=ref<InventoryDetail>(),address=ref('')
@@ -130,7 +136,8 @@ function clearTarget() {
 }
 function scopeSame(scope:{siteId:string;launchId:string}) {const s=context();return !disposed&&s?.siteId===scope.siteId&&s?.launchId===scope.launchId}
 async function load(append=false) {
-  const scope=context();available.value=!!scope
+  const configured=configuredScope(),scope=context(configured)
+  available.value=!!scope;awaitingSite.value=!!configured&&!scope
   if (!scope) return
   if (!append) {clearTarget();groupSelection.value=[];devices.value=[];cursor.value=null}
   listRequest?.abort();const call=listRequest=new AbortController();loading.value=true
@@ -249,18 +256,19 @@ watch(()=>[comparisonKey(leftChoice.value),comparisonKey(rightChoice.value)],()=
 },{flush:'sync'})
 watch(address,()=>{void loadHistory()})
 function reloadForScopeChange() {
+  observedScope=configuredScope()
   generation++;busy.value=false;resetGroup();void refreshGroup()
-  leftChoice.value=rightChoice.value=undefined;listRequest?.abort();clearTarget();void load()
+  leftChoice.value=rightChoice.value=undefined;listRequest?.abort();clearTarget()
+  devices.value=[];cursor.value=null;void load()
 }
 watch(()=>[activeSiteContext.value?.siteId,activeSiteContext.value?.revision],reloadForScopeChange,{flush:'sync'})
 let unsubscribeRuntime:()=>void
 onMounted(()=>{
-  observedScope=context()&&{...context()!}
+  observedScope=configuredScope()
   unsubscribeRuntime=onPlatformRuntimeStatusChanged(status=>{
     if(status.state!=='ready')return
-    const current=context()
+    const current=configuredScope()
     if(current?.siteId===observedScope?.siteId&&current?.launchId===observedScope?.launchId)return
-    observedScope=current&&{...current}
     reloadForScopeChange()
   })
   void load();void refreshGroup()
@@ -272,7 +280,8 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
   <div class="page-header"><div><h1>配置采集中心</h1><p>采集并比较 H3C 运行配置和保存配置</p></div>
     <div class="heading-actions"><el-input v-model="search" placeholder="设备名称或管理地址" @keyup.enter="load()"/><el-select v-model="kind" @change="load()"><el-option label="交换机" value="switch"/><el-option label="无线控制器" value="ac"/></el-select><el-button :icon="Search" :disabled="busy" @click="load()">筛选</el-button><el-button :icon="Refresh" :disabled="busy" @click="load()">刷新</el-button><router-link :to="{name:'tasks'}">任务中心</router-link></div>
   </div>
-  <el-alert v-if="!available" title="当前局点尚未启用原生配置采集。请从“文件 → 启用配置采集中心”执行受控备份升级后重新打开局点。" type="info" :closable="false"/>
+  <el-alert v-if="awaitingSite" :title="rebindNotice" type="info" :closable="false"/>
+  <el-alert v-else-if="!available" title="当前局点尚未启用原生配置采集。请从“文件 → 启用配置采集中心”执行受控备份升级后重新打开局点。" type="info" :closable="false"/>
   <el-alert v-if="error" :title="error" type="error" :closable="false"/><el-alert v-if="message" :title="message" type="info" :closable="false"/>
   <div v-if="available" class="main-grid">
     <div class="content-card device-card">
