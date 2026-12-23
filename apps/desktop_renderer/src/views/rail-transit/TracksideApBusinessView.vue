@@ -274,6 +274,7 @@ type NativeBatchResult = {
   target: NativeApSelectionTarget
   state: NativeBatchState
   status: string
+  fact_count: number | null
   task_id: string | null
   session_id: string | null
   raw_receipt_sha256: string | null
@@ -529,13 +530,14 @@ function applyOpticalBatchStatus(result: OpticalBatchStatus, known: NativeApSele
     const name = row.name ?? known.find(t => t.deviceId === row.device_id)?.name ?? row.address
     return { target:{deviceId:row.device_id,addressId:row.address_id,acId:row.ac_id,role:row.role,address:row.address,name},
       state, status: row.state === 'observed' ? `${status} · ${row.fact_count} 条` : status,
+      fact_count: row.fact_count,
       task_id: row.task_id, session_id: row.session_id, raw_receipt_sha256: row.raw_receipt_sha256 }
   })
   nativeBatchBusy.value = ['preflight','running'].includes(result.status)
   nativeBatchUnconfirmed.value = result.status === 'drain_unconfirmed'
   nativeCollectionBusy.value = nativeBatchBusy.value || nativeBatchUnconfirmed.value
   nativeBatchNotice.value = result.status === 'preflight' ? '正在核对全部所选地址与本机凭据，尚未开始采集。'
-    : result.status === 'running' ? '不同 AC 最多两路并行，同一 AC 按序；已保存的事实不因停止而丢弃。'
+    : result.status === 'running' ? '不同 AP 由正式有界 Scheduler 负责跨设备并发；已保存的事实不因停止而丢弃。'
     : result.status === 'completed' ? '本组全部完成，已核证事实与原始数据。'
     : result.status === 'cancelled' ? '已请求并结束批次；请核对各目标的实际记录。'
     : result.status === 'drain_unconfirmed' ? '停止排空未确认，请勿重新发起采集。'
@@ -577,7 +579,7 @@ async function runNativeOpticalBatch(targets: NativeApSelectionTarget[]) {
   nativeBatchBusy.value = nativeCollectionBusy.value = true
   nativeBatchStop.value = false
   nativeBatchHistoryTarget.value = undefined
-  nativeBatchResults.value = targets.map(target => ({target,state:'waiting',status:'等待批量确认',task_id:null,session_id:null,raw_receipt_sha256:null}))
+  nativeBatchResults.value = targets.map(target => ({target,state:'waiting',status:'等待批量确认',fact_count:null,task_id:null,session_id:null,raw_receipt_sha256:null}))
   nativeBatchNotice.value = '请确认所选管理地址及使用本机保存凭据，不再逐台输入。'
   try {
     const result = await startOpticalBatch(targets.map(t => ({device_id:t.deviceId,address_id:t.addressId,ac_id:t.acId,role:t.role,address:t.address})))
@@ -2821,7 +2823,7 @@ onBeforeUnmount(() => {
           · 未完成或未授权 {{ nativeBatchCounts.failed }} · 待处理或未提交 {{ nativeBatchCounts.pending }}
         </p>
         <div v-for="entry in nativeBatchResults" :key="entry.target.deviceId">
-          <span>{{ entry.target.name }} · {{ entry.target.address }}：{{ entry.status }} · Task {{ entry.task_id || '—' }} · Session {{ entry.session_id || '—' }} · Raw {{ entry.raw_receipt_sha256 || '—' }}</span>
+          <span>{{ entry.target.name }} · {{ entry.target.address }}：{{ entry.status }} · Task {{ entry.task_id || '—' }} · Session {{ entry.session_id || '—' }} · Facts {{ entry.fact_count ?? '—' }} · Raw {{ entry.raw_receipt_sha256 || '—' }}</span>
           <el-button v-if="['observed', 'raw_only', 'readback_unconfirmed', 'unconfirmed'].includes(entry.state)"
             link :disabled="nativeBatchBusy" @click="openNativeBatchHistory(entry.target)">查看该地址采集历史</el-button>
         </div>
