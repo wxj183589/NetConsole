@@ -195,7 +195,11 @@ class ProductRuntimeSwitchPortCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
         if latest not in current:current.append(latest)
         result=[]
         for item in current:
-            try:result.append(self._control_status(item,scheduler))
+            try:
+                row=self._control_status(item,scheduler)
+                selected=item.owner._runtime_binding.host_slot
+                row.update(target={"address":selected.approved_address,"role":selected.request.role})
+                result.append(row)
             except (OSError,RuntimeError,ValueError,DatabaseError):continue
         return result
 

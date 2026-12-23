@@ -337,6 +337,27 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it('shows two exact switch port device jobs and cancels only the selected address',async()=>{
+    const snap=snapshot()
+    const latest=snap.other_runs.find(run=>run.owner==='switch_port_inventory')!
+    Object.assign(latest.tasks[0],{state:'RUNNING',outcome:null,fact_count:null})
+    mocks.getIntegerUnattendedTasks.mockResolvedValue({...snap,switch_port_tasks:[
+      {task_id:20,session_id:21,operation:'SWITCH_PORT_INVENTORY',state:'RUNNING',outcome:null,fact_count:null,individual_cancel_available:true,target:{address:'192.0.2.81',role:'PRIMARY'}},
+      {task_id:22,session_id:23,operation:'SWITCH_PORT_INVENTORY',state:'RUNNING',outcome:null,fact_count:null,individual_cancel_available:true,target:{address:'192.0.2.83',role:'BACKUP'}},
+    ]})
+    mocks.cancelIntegerFiniteTask.mockResolvedValue({drain:'DRAIN_PENDING',state:'RUNNING'})
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    const rows=wrapper.findAll('tr').filter(row=>row.text().includes('交换机端口 · '))
+    expect(rows).toHaveLength(2)
+    expect(rows[0].text()).toContain('192.0.2.81')
+    expect(rows[1].text()).toContain('192.0.2.83')
+    await rows[1].get('[data-testid="v2-finite-task-stop"]').trigger('click')
+    await flushPromises()
+    expect(mocks.cancelIntegerFiniteTask).toHaveBeenCalledExactlyOnceWith(scope,{taskId:'22',sessionId:'23',operation:'SWITCH_PORT_INVENTORY'})
+    wrapper.unmount()
+  })
+
   it('stops through the trusted V2 drain contract without falling back to legacy tasks', async () => {
     const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })
     await flushPromises()
