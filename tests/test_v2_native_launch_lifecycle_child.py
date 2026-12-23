@@ -64,7 +64,20 @@ def _serve_fixture(folder: Path, pending=False, expired=False):
         mp.setattr(managed, "read_fixed_catalog_selection", lambda _: f.selection)
         mp.setattr(managed, "read_approved_catalog_receipt", lambda *_a, **_k: f.receipt)
         mp.setattr(managed, "read_fixed_catalog_roster", lambda *_: {})
-        mp.setattr(storage, "pin_operator_private_windows_profile", lambda _: nullcontext())
+        # Legacy launch lifecycle fixture has no independently pinned
+        # ordinary runtime profile. Return a real refusal, not a fabricated
+        # successful context with a None native identity.
+        runtime_directory=folder/"catalog-runtime"
+        runtime_directory.mkdir(exist_ok=True)
+        @contextmanager
+        def synthetic_runtime_profile(path):
+            if path!=runtime_directory:
+                raise PermissionError("synthetic ordinary runtime authority unavailable")
+            with ExitStack() as held:
+                _, identity=f.driver.open_checked(path,held,directory=True,read_control=True)
+                yield SimpleNamespace(api=f.driver,acl=SimpleNamespace(check=lambda *_a,**_k:None),
+                                      canonical_root=path, volume_id=f.receipt.root_volume_id, file_id=identity.file_id.hex())
+        mp.setattr(storage, "pin_operator_private_windows_profile", synthetic_runtime_profile)
         mp.setattr(managed, "_mount_fixed_renderer", lambda _: None)
 
         def absent(*_args):
@@ -161,7 +174,20 @@ def _serve_reopened_fixture(folder: Path, active=False):
         mp.setattr(managed, "read_fixed_catalog_selection", lambda _: selection)
         mp.setattr(managed, "read_approved_catalog_receipt", lambda *_a, **_k: receipt)
         mp.setattr(managed, "read_fixed_catalog_roster", lambda *_: {})
-        mp.setattr(storage, "pin_operator_private_windows_profile", lambda _: nullcontext())
+        # Legacy launch lifecycle fixture has no independently pinned
+        # ordinary runtime profile. Return a real refusal, not a fabricated
+        # successful context with a None native identity.
+        runtime_directory=folder/"catalog-runtime"
+        runtime_directory.mkdir(exist_ok=True)
+        @contextmanager
+        def synthetic_runtime_profile(path):
+            if path!=runtime_directory:
+                raise PermissionError("synthetic ordinary runtime authority unavailable")
+            with ExitStack() as held:
+                _, identity=driver.open_checked(path,held,directory=True,read_control=True)
+                yield SimpleNamespace(api=driver,acl=SimpleNamespace(check=lambda *_a,**_k:None),
+                                      canonical_root=path, volume_id=volume, file_id=identity.file_id.hex())
+        mp.setattr(storage, "pin_operator_private_windows_profile", synthetic_runtime_profile)
         mp.setattr(managed, "_mount_fixed_renderer", lambda _: None)
         def absent(*_args):
             raise FileNotFoundError
