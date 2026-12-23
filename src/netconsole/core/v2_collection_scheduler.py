@@ -130,25 +130,31 @@ class CollectionScheduler:
             if queued is not None:
                 self._jobs.pop(job_id, None)
                 self._reserved_bytes -= job.estimated_bytes
-                job.future.cancel()
             self._condition.notify_all()
-            return True
+        # Future callbacks may re-enter the scheduler or wait for another
+        # job. Invoke them only after releasing the scheduler state lock.
+        if queued is not None:
+            job.future.cancel()
+        return True
 
     def shutdown(self, *, wait: bool = True) -> None:
+        """Close admission, cancel pending jobs and request cooperative drain."""
+        cancelled = []
         with self._condition:
-            if self._closed:
-                workers = tuple(self._workers)
-            else:
+            if not self._closed:
                 self._closed = True
+                for job in self._jobs.values():
+                    job.stop.set()
                 for queue in self._queues.values():
                     for job in queue:
-                        job.stop.set()
-                        job.future.cancel()
+                        cancelled.append(job.future)
                         self._jobs.pop(job.job_id, None)
                         self._reserved_bytes -= job.estimated_bytes
                 self._queues.clear()
                 self._condition.notify_all()
-                workers = tuple(self._workers)
+            workers = tuple(self._workers)
+        for future in cancelled:
+            future.cancel()
         if wait:
             for worker in workers:
                 worker.join()
@@ -202,16 +208,24 @@ class CollectionScheduler:
                 self._active_devices.add(job.device_key)
                 self._served += 1
                 self._last_served[job.device_key] = self._served
+            failure = None
             try:
                 if not job.future.set_running_or_notify_cancel():
                     continue
                 try:
-                    job.future.set_result(job.run(job.stop))
+                    result = job.run(job.stop)
                 except BaseException as exc:
-                    job.future.set_exception(exc)
+                    failure = exc
             finally:
                 with self._condition:
                     self._active_devices.discard(job.device_key)
                     self._jobs.pop(job.job_id, None)
                     self._reserved_bytes -= job.estimated_bytes
                     self._condition.notify_all()
+            # Publish terminal completion only after releasing reservations.
+            # Waiting callers and completion callbacks can then safely submit
+            # the next capture for this same device without a false BUSY.
+            if failure is not None:
+                job.future.set_exception(failure)
+            else:
+                job.future.set_result(result)

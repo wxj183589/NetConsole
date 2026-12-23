@@ -89,3 +89,67 @@ def test_scheduler_cancels_queued_and_running_jobs_cooperatively():
     finally:
         release.set()
         scheduler.shutdown()
+
+
+def test_scheduler_completion_releases_device_and_raw_budget_before_callback():
+    scheduler = CollectionEngine().create_scheduler(max_queue=2)
+    entered, release, callback = Event(), Event(), Event()
+    following = []
+
+    def run(_stop):
+        entered.set()
+        release.wait(2)
+        return "first"
+
+    def after_completion(_future):
+        following.append((scheduler.active_count, scheduler.submit(
+            "second", "same-device", lambda _stop: "second",
+            estimated_raw_bytes=scheduler.raw_budget_bytes,
+        )))
+        callback.set()
+
+    try:
+        first_admission, first = scheduler.submit(
+            "first", "same-device", run, estimated_raw_bytes=scheduler.raw_budget_bytes,
+        )
+        assert first_admission == ScheduleAdmission.ACCEPTED and first is not None
+        assert entered.wait(2)
+        first.add_done_callback(after_completion)
+        release.set()
+        assert first.result(timeout=2) == "first"
+        assert callback.wait(2)
+        active, (admission, second) = following[0]
+        assert active == 0
+        assert admission == ScheduleAdmission.ACCEPTED and second is not None
+        assert second.result(timeout=2) == "second"
+    finally:
+        release.set()
+        scheduler.shutdown()
+
+
+def test_scheduler_shutdown_stops_admission_and_waits_for_running_drain():
+    scheduler = CollectionEngine().create_scheduler(max_queue=2)
+    entered, drained, release = Event(), Event(), Event()
+
+    def run(stop):
+        entered.set()
+        if not stop.wait(2):
+            raise RuntimeError("shutdown did not request cooperative stop")
+        drained.set()
+        if not release.wait(2):
+            raise RuntimeError("synthetic drain deadline exceeded")
+        return "durable"
+
+    try:
+        _, active = scheduler.submit("first", "device-a", run)
+        assert entered.wait(2)
+        _, queued = scheduler.submit("queued", "device-b", lambda _stop: "must not execute")
+        scheduler.shutdown(wait=False)
+        assert queued.cancelled()
+        assert drained.wait(2) and not active.done()
+        assert scheduler.submit("late", "device-c", lambda _stop: None) == (ScheduleAdmission.STOPPED, None)
+        release.set()
+        assert active.result(timeout=2) == "durable"
+    finally:
+        release.set()
+        scheduler.shutdown()
