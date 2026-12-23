@@ -6,6 +6,7 @@ import type {
 } from '../../../desktop_electron/src/shared/bridge'
 
 import type { PlatformAdapter } from './types'
+import { startBrowserTextDownload } from './browser-adapter'
 import { requestTaskCenterOpen } from '../task-center/events'
 
 const TOKEN_RE = /^[A-Za-z0-9_-]{32,256}$/
@@ -69,6 +70,7 @@ export function createElectronAdapter(bridge: NetConsoleDesktopBridge): Platform
     refreshSiteContext: async () => { await bridge.refreshSiteContext?.() },
     chooseSavePath: (options) => bridge.chooseSavePath(options),
     downloadBackendResource: (request) => bridge.downloadBackendResource(request),
+    downloadTextFile: async (request) => startBrowserTextDownload(request),
     openTaskWindow: async (context) => {
       requestTaskCenterOpen(context)
       return { success: true }

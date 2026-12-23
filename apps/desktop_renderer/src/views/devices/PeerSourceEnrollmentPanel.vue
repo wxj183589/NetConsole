@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { apiRequest } from '../../api/client'
+import { downloadTextFile } from '../../platform/runtime'
 
 const props=defineProps<{siteId:string;launchId:string;deviceId:string;name:string;kind:string;
   addresses: Array<{address_id:string|number;role:string;address:string}>}>()
@@ -37,12 +38,9 @@ async function choose(event:Event) {
     descriptor.value=value
   }catch(cause){if(current===epoch)error.value=cause instanceof Error?cause.message:'文件读取失败。'}
 }
-function save(value:Descriptor,filename:string) {
-  const blob=new Blob([JSON.stringify(value,null,2)],{type:'application/json'})
-  const url=URL.createObjectURL(blob)
-  try{
-    const node=document.createElement('a');node.href=url;node.download=filename;document.body.appendChild(node);node.click();node.remove()
-  }finally{setTimeout(()=>URL.revokeObjectURL(url),1000)}
+async function save(value:Descriptor,filename:string) {
+  const result=await downloadTextFile({fileName:filename,text:JSON.stringify(value,null,2),mimeType:'application/json;charset=utf-8'})
+  if(result.status==='failed')throw new Error(result.error||'文件下载失败。')
 }
 async function run() {
   if(!canRun.value)return
@@ -61,7 +59,7 @@ async function run() {
     const result=response.result
     if(action==='issue'||action==='describe'){
       if(result.kind!==(action==='issue'?'netconsole-v2-peer-source':'netconsole-v2-peer-device-review'))throw new Error('登记文件用途不一致。')
-      save(result,action==='issue'?'NetConsole-V2-从机登记.json':'NetConsole-V2-设备配对.json')
+      await save(result,action==='issue'?'NetConsole-V2-从机登记.json':'NetConsole-V2-设备配对.json')
       message.value='登记文件已生成，请通过独立可信的电脑间传输交给对应设备。'
     }else{
       if(result.status!==(action==='accept'?'registered':'bound'))throw new Error('登记结果未确认。')

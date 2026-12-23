@@ -26,6 +26,17 @@ import type {
 
 export type HostType = 'browser' | 'electron'
 
+export interface TextDownloadRequest {
+  fileName: string
+  text: string
+  mimeType?: string
+}
+
+export interface TextDownloadResult {
+  status: 'started' | 'failed'
+  error?: string
+}
+
 export interface PlatformAdapter {
   prepareSftpDrag?(requests: BackendDownloadRequest[]): Promise<{ dragId: string }>
   startSftpDrag?(dragId: string): void
@@ -57,6 +68,7 @@ export interface PlatformAdapter {
   refreshSiteContext(): Promise<void>
   chooseSavePath(options: ChooseSavePathOptions): Promise<ChooseSavePathResult>
   downloadBackendResource(request: BackendDownloadRequest): Promise<BackendDownloadResult>
+  downloadTextFile(request: TextDownloadRequest): Promise<TextDownloadResult>
   openTaskWindow(context?: TaskWindowContext): Promise<NativeActionResult>
   showTaskNotification(payload: TaskNotificationPayload): Promise<NativeActionResult>
   setTaskTrayStatus(status: TaskTrayStatus): void

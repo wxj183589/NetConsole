@@ -109,6 +109,24 @@ describe('browser platform adapter', () => {
     expect(remove).toHaveBeenCalledOnce()
   })
 
+  it('starts a bounded local text download through the platform adapter', async () => {
+    const click = vi.fn()
+    const remove = vi.fn()
+    const append = vi.fn()
+    const anchor = { href: '', download: '', hidden: false, click, remove }
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:test'), revokeObjectURL: vi.fn() })
+    vi.stubGlobal('document', {
+      body: { append },
+      createElement: vi.fn(() => anchor),
+    })
+    await expect(createBrowserAdapter().downloadTextFile({
+      fileName: 'peer.json', text: '{"kind":"peer"}', mimeType: 'application/json',
+    })).resolves.toEqual({ status: 'started' })
+    expect(anchor.download).toBe('peer.json')
+    expect(click).toHaveBeenCalledOnce()
+    expect(remove).toHaveBeenCalledOnce()
+  })
+
   it('supports an explicitly configured root-relative browser API prefix', async () => {
     const anchor = { href: '', download: '', hidden: false, click: vi.fn(), remove: vi.fn() }
     vi.stubGlobal('document', {
