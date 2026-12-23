@@ -65,6 +65,7 @@ from netconsole.backend.v2_persistent_syslog_history import (
 )
 from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+from netconsole.repositories.v2_persistent_device_metadata import read_device_metadata, write_device_metadata, DeviceMetadataConflict
 from netconsole.repositories.v2_persistent_catalog import (
     TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment, open_pinned_catalog_scope,
     open_pinned_live_static_catalog_scope,
@@ -196,6 +197,19 @@ def _install_catalog_device_reads(app, scope, binding):
         return Response(payload, media_type="text/csv", headers={**_NO_STORE,
             "Content-Disposition": 'attachment; filename="netconsole-v2-device-archive.csv"',
             "Content-Length": str(len(payload))})
+
+    @app.get("/api/v2/integer/catalog/devices/{device_id}/archive-metadata")
+    def device_archive_metadata(request: Request,response: Response,site_id: str,requested_launch_id: str,device_id: str):
+        catalog=scope(site_id,response)
+        if requested_launch_id != binding["launch_id"] or sorted(key for key,_ in request.query_params.multi_items()) != ["requested_launch_id","site_id"]:
+            raise HTTPException(409,"device archive scope changed",headers=_NO_STORE)
+        identity=_optional_id(device_id)
+        try:
+            value=_read_catalog(lambda:read_device_metadata(catalog.site,identity))
+        except LookupError:
+            raise HTTPException(404,"device archive not registered",headers=_NO_STORE) from None
+        return {**binding,"device_id":encode_id(identity),"metadata":None if value is None else {
+            "vendor":value.vendor,"model":value.model,"serial":value.serial,"source":value.source,"updated_at_ns":str(value.updated_at_ns)}}
 
     @app.get("/api/v2/integer/catalog/devices/{device_id}")
     def device(response: Response, site_id: str, device_id: str,
@@ -870,6 +884,7 @@ def open_v2_persistent_catalog(
                 **binding, "status": "ready", "profile": "persistent-readonly",
                 "write_enabled": write_enabled,
                 "metadata_edit_enabled": write_enabled or ordinary_static_write,
+                "device_archive_metadata_edit_enabled": ordinary_static_write,
                 "device_create_enabled": ordinary_static_write,
                 "device_retire_enabled": ordinary_static_write,
                 "device_backup_add_enabled": ordinary_static_write,
@@ -1567,6 +1582,35 @@ def open_v2_persistent_catalog(
                 raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
             return {**binding, "device_id": encode_id(saved_id)}
 
+        @app.put("/api/v2/integer/catalog/devices/{device_id}/archive-metadata")
+        def update_device_archive_metadata(request: Request,response: Response,site_id: str,requested_launch_id: str,
+                                           device_id: str,payload: object=Body(...)) -> dict:
+            writer=write_scope(site_id,response,metadata=True)
+            if writer is not runtime_metadata:
+                raise HTTPException(403,"ordinary archive metadata writer unavailable",headers=_NO_STORE)
+            if requested_launch_id != binding["launch_id"] or sorted(key for key,_ in request.query_params.multi_items()) != ["requested_launch_id","site_id"]:
+                raise HTTPException(409,"device archive scope changed",headers=_NO_STORE)
+            if type(payload) is not dict or set(payload)!={"vendor","model","serial","expected_updated_at_ns"}:
+                raise HTTPException(422,"exact user-confirmed device metadata required",headers=_NO_STORE)
+            identity=_optional_id(device_id)
+            try:
+                revision=payload["expected_updated_at_ns"]
+                if revision is not None and type(revision) is not str:
+                    raise ValueError("exact archive version required")
+                expected=_optional_id(revision)
+                value=mutate(writer,lambda site:write_device_metadata(site,identity,vendor=payload["vendor"],
+                    model=payload["model"],serial=payload["serial"],expected_updated_at_ns=expected),device_metadata=True)
+            except DeviceMetadataConflict:
+                raise HTTPException(409,"device archive changed; refresh before editing",headers=_NO_STORE) from None
+            except LookupError:
+                raise HTTPException(404,"device archive not registered",headers=_NO_STORE) from None
+            except PermissionError:
+                raise HTTPException(403,"retired device archive cannot be edited",headers=_NO_STORE) from None
+            except ValueError as exc:
+                raise HTTPException(400,str(exc),headers=_NO_STORE) from exc
+            return {**binding,"device_id":encode_id(identity),"metadata":{
+                "vendor":value.vendor,"model":value.model,"serial":value.serial,"source":value.source,"updated_at_ns":str(value.updated_at_ns)}}
+
         @app.delete("/api/v2/integer/catalog/devices/{device_id}")
         def retire_device(response: Response, site_id: str, device_id: str) -> dict:
             writer = write_scope(site_id, response, metadata=True)
@@ -1646,6 +1690,7 @@ def open_v2_persistent_catalog(
             write_paths = {
                 "/api/v2/integer/catalog/devices",
                 "/api/v2/integer/catalog/devices/{device_id}",
+                "/api/v2/integer/catalog/devices/{device_id}/archive-metadata",
                 "/api/v2/integer/catalog/organizations",
                 "/api/v2/integer/catalog/organizations/{org_id}",
                 "/api/v2/integer/catalog/organizations/{org_id}/rename",
@@ -1658,6 +1703,7 @@ def open_v2_persistent_catalog(
                     and "DELETE" in route.methods)
                 or (runtime_metadata is not None and route.path in {
                     "/api/v2/integer/catalog/devices/{device_id}",
+                    "/api/v2/integer/catalog/devices/{device_id}/archive-metadata",
                     "/api/v2/integer/catalog/organizations/{org_id}/rename",
                 }
                     and "PUT" in route.methods)

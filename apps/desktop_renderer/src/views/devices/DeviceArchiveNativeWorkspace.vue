@@ -2,9 +2,10 @@
 // Integer-native body of the original archive workspace. Reuse its mature
 // layout, group tree, table, detail drawer and the same authenticated catalog
 // read path as device management; no legacy device/archive API.
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { Download, Refresh, Search, View } from '@element-plus/icons-vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { Download, Refresh, Search, View, Edit } from '@element-plus/icons-vue'
 import { downloadBackendResource } from '../../platform/runtime'
+import { getArchiveMetadata, putArchiveMetadata, type DeviceArchiveMetadata } from '../../api/v2DeviceArchiveMetadata'
 import ContextPanel from '../../components/workspace/ContextPanel.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
@@ -14,7 +15,7 @@ import { identity } from './deviceInventoryIdentity'
 import DeviceGroupPanel from './DeviceGroupPanel.vue'
 import { getV2CollectionHistory, getV2CollectionHistoryRawEvidence, type V2CollectionHistoryItem, type V2CollectionHistoryOperation } from '../../api/v2CollectionHistory'
 
-const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string }>()
+const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string;archiveEditable?:boolean }>()
 const {
   rows, tree, names, group, kind, size, page, next, loading, loaded, error, organizationError, selected, detail, detailLoading, detailError,
   load, loadOrganizations, searchDevices, searchInput, search, selectGroup, previousPage, nextPage, showDetail, closeDetail,
@@ -31,6 +32,79 @@ const archiveColumns: NcTableColumn<InventoryDevice>[] = [
   { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: ['查看档案'], width: 108, fixed: 'right' },
 ]
 
+const archiveMetadata = ref<DeviceArchiveMetadata|null>()
+const archiveMetadataBusy = ref(false)
+const archiveMetadataSaving = ref(false)
+const archiveMetadataError = ref('')
+const metadataEditor = ref(false)
+const metadataForm = reactive({vendor:'',model:'',serial:''})
+let archiveMetadataRead:AbortController|undefined
+let archiveMetadataRevision=0
+const archiveMetadataKey=computed(()=>[props.expectedSiteId,props.expectedLaunchId,selected.value].join(':'))
+const metadataScope=()=>({siteId:props.expectedSiteId,launchId:props.expectedLaunchId,deviceId:selected.value})
+function invalidateArchiveMetadata() {
+  archiveMetadataRevision++
+  archiveMetadataRead?.abort()
+  archiveMetadataRead=undefined;archiveMetadata.value=undefined;archiveMetadataError.value=''
+  archiveMetadataBusy.value=archiveMetadataSaving.value=metadataEditor.value=false
+}
+async function loadArchiveMetadata() {
+  if (!selected.value) return
+  invalidateArchiveMetadata()
+  const revision=archiveMetadataRevision, key=archiveMetadataKey.value, scope=metadataScope()
+  const request=archiveMetadataRead=new AbortController()
+  archiveMetadataBusy.value=true
+  try {
+    const result=await getArchiveMetadata(scope,request.signal)
+    if(!request.signal.aborted && revision===archiveMetadataRevision && key===archiveMetadataKey.value) archiveMetadata.value=result
+  } catch {
+    if(!request.signal.aborted && revision===archiveMetadataRevision) archiveMetadataError.value='设备资料未能核实，请重试。'
+  } finally { if(request===archiveMetadataRead) {archiveMetadataRead=undefined;archiveMetadataBusy.value=false} }
+}
+watch(archiveMetadataKey,()=>{void loadArchiveMetadata();if(!selected.value)invalidateArchiveMetadata()},{flush:'sync'})
+onBeforeUnmount(invalidateArchiveMetadata)
+const canEditArchiveMetadata=computed(()=>Boolean(props.archiveEditable && detail.value && !detail.value.device.retired
+  && identity(detail.value.device.device_id)===selected.value && archiveMetadata.value!==undefined && !archiveMetadataBusy.value && !archiveMetadataSaving.value))
+function openMetadataEditor(){
+  if(!canEditArchiveMetadata.value) return
+  metadataForm.vendor=archiveMetadata.value?.vendor??''
+  metadataForm.model=archiveMetadata.value?.model??''
+  metadataForm.serial=archiveMetadata.value?.serial??''
+  metadataEditor.value=true
+}
+const metadataDraft=computed(()=>({vendor:metadataForm.vendor.trim()||null,model:metadataForm.model.trim()||null,serial:metadataForm.serial.trim()||null}))
+const metadataChanged=computed(()=> ['vendor','model','serial'].some(key=>{
+  const field=key as 'vendor'|'model'|'serial'
+  return metadataDraft.value[field] !== (archiveMetadata.value?.[field]??null)
+}))
+async function saveMetadata() {
+  if(!canEditArchiveMetadata.value || !metadataEditor.value || !metadataChanged.value) return
+  const values=metadataDraft.value
+  if(Object.values(values).some(value=>value!==null&&(value.length>255||/[\x00-\x1f\x7f]/.test(value)))) {
+    archiveMetadataError.value='请填写不含控制字符、最多255字的真实资料。';return
+  }
+  const scope=metadataScope(), revision=archiveMetadataRevision, key=archiveMetadataKey.value
+  const payload={...values,expected_updated_at_ns:archiveMetadata.value?.updated_at_ns??null}
+  archiveMetadataSaving.value=true
+  archiveMetadataError.value=''
+  try {
+    const saved=await putArchiveMetadata(scope,payload)
+    if (revision!==archiveMetadataRevision||key!==archiveMetadataKey.value) return
+    const current=await getArchiveMetadata(scope)
+    if (revision!==archiveMetadataRevision||key!==archiveMetadataKey.value) return
+    if(!saved||!current||saved.updated_at_ns!==current.updated_at_ns||Object.entries(values).some(([k,v])=>current[k as keyof typeof values]!==v)) {
+      throw new Error('设备档案保存读回不一致')
+    }
+    archiveMetadata.value=current
+    metadataEditor.value=false
+  } catch {
+    if(revision===archiveMetadataRevision&&key===archiveMetadataKey.value) {
+      archiveMetadataError.value='设备资料保存未能确认；请重新读取，不要覆盖其他变更。'
+      metadataEditor.value=false
+      archiveMetadata.value=undefined
+    }
+  } finally { if(revision===archiveMetadataRevision&&key===archiveMetadataKey.value) archiveMetadataSaving.value=false }
+}
 const operations: Record<string, { value: V2CollectionHistoryOperation; label: string }[]> = {
   switch: [{ value: 'SWITCH_PORT_INVENTORY', label: '交换机端口' }, { value: 'SWITCH_LLDP', label: 'LLDP 邻居' }],
   ac: [{ value: 'AC_FIT_AP_RESOURCES', label: 'AC/FIT-AP 资源' }, { value: 'AC_MESH_LINK', label: 'AC Mesh-Link' }],
@@ -196,7 +270,7 @@ async function readRaw(item: V2CollectionHistoryItem) {
         </form>
         <small>CSV 导出已登记基础资料（当前全部筛选范围，最多 5000 台，不含凭据及采集历史）。</small>
         <p v-if="exportMessage" role="status">{{ exportMessage }}</p>
-        <small>档案不推断在线状态；未进入 V2 持久库的型号、序列号等资料尚不可核实。</small>
+        <small>档案不推断在线状态；厂商、型号及序列号仅显示 V2 已确认资料，未登记保持缺失。</small>
       </div>
       <el-alert v-if="error" type="error" :title="error" :closable="false" class="archive-alert" />
       <section class="content-card archive-table-card">
@@ -229,6 +303,28 @@ async function readRaw(item: V2CollectionHistoryItem) {
               <dt>组织归属</dt><dd>{{ detail.device.org_id === null ? '未分组' : names.get(identity(detail.device.org_id)) ?? '组织待核实' }}</dd>
               <dt>所属 AC</dt><dd>{{ detail.device.kind === 'fit_ap' ? detail.controller_name ?? '未登记' : '不适用' }}</dd>
             </dl></section>
+            <section aria-label="设备档案基础资料"><h3>基础档案资料</h3>
+              <p v-if="archiveMetadataBusy">正在读取已确认设备资料…</p>
+              <el-alert v-if="archiveMetadataError" :title="archiveMetadataError" type="error" :closable="false" />
+              <el-button v-if="archiveMetadataError && !archiveMetadataSaving" link @click="loadArchiveMetadata">重新读取</el-button>
+              <template v-if="archiveMetadata !== undefined">
+                <dl><dt>厂商</dt><dd>{{ archiveMetadata?.vendor ?? '未登记' }}</dd>
+                  <dt>型号</dt><dd>{{ archiveMetadata?.model ?? '未登记' }}</dd>
+                  <dt>序列号</dt><dd>{{ archiveMetadata?.serial ?? '未登记' }}</dd>
+                  <dt>资料来源</dt><dd>{{ archiveMetadata ? '用户确认' : '尚未确认' }}</dd>
+                  <dt v-if="archiveMetadata">最近确认时间</dt><dd v-if="archiveMetadata">{{ time(archiveMetadata.updated_at_ns) }}</dd>
+                </dl>
+                <el-button v-if="canEditArchiveMetadata && !metadataEditor" :icon="Edit" @click="openMetadataEditor">维护基础档案</el-button>
+              </template>
+              <form v-if="metadataEditor" @submit.prevent="saveMetadata">
+                <label>厂商<el-input v-model="metadataForm.vendor" :maxlength="255" aria-label="档案厂商" :disabled="archiveMetadataSaving"/></label>
+                <label>型号<el-input v-model="metadataForm.model" :maxlength="255" aria-label="档案型号" :disabled="archiveMetadataSaving"/></label>
+                <label>序列号<el-input v-model="metadataForm.serial" :maxlength="255" aria-label="档案序列号" :disabled="archiveMetadataSaving"/></label>
+                <p>仅填写已核实的设备铭牌或工程资料；空项表示未登记。保存即确认上述真实基础资料，不执行采集或改变身份。</p>
+                <el-button :disabled="archiveMetadataSaving" @click="metadataEditor=false">取消</el-button>
+                <el-button type="primary" native-type="submit" :loading="archiveMetadataSaving" :disabled="!metadataChanged">确认并保存</el-button>
+              </form>
+            </section>
             <section><h3>管理地址</h3><p v-if="!detail.addresses.items.length">暂无已登记管理地址</p>
               <dl><template v-for="address in detail.addresses.items" :key="identity(address.address_id)">
                 <dt>{{ address.role === 'PRIMARY' ? '主管理' : '备用' }}</dt><dd>{{ address.address }}</dd>

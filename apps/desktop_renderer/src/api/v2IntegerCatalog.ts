@@ -12,6 +12,7 @@ export interface IntegerRuntimeReady {
   write_enabled?: boolean
   /** Ordinary enrolled product can edit names and organization, not IDs/addresses/type. */
   metadata_edit_enabled?: boolean
+  device_archive_metadata_edit_enabled?: boolean
   /** Ordinary product may allocate a new device with a primary address. */
   device_create_enabled?: boolean
   /** Ordinary protected retirement preserves historical identity. */
