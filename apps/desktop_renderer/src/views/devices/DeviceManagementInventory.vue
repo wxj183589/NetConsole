@@ -58,7 +58,7 @@ watch([()=>props.expectedSiteId,()=>props.expectedLaunchId,()=>detail.value?.dev
 const labels: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', fit_ap: 'FIT-AP', mr: 'MR', other: '其他' }
 const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(String(row.org_id)) ?? '组织待核实'
 const writer = useDeviceInventoryWrite(props, () => load(true))
-const { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary } = writer
+const { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary } = writer
 // Keep user-selected immutable identity snapshots across ordinary keyset pages
 // and filters, never across an owner/launch switch. Only current-page events
 // may add or remove current-page rows.
@@ -421,7 +421,7 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
                 <p v-if="!detail.ports.items.length">暂无端口资料</p>
                 <ul class="inventory-related-list"><li v-for="port in detail.ports.items" :key="String(port.port_id)">{{ port.name }}</li></ul>
                 <el-button v-if="detail.ports.has_more" link :disabled="detailLoading" @click="moreDetail('ports')">加载更多端口</el-button>
-                <DevicePortRegistration :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :disabled="busy||detailLoading" @created="()=>detail&&showDetail(detail.device)"/>
+                <DevicePortRegistration v-if="portCreateAllowed" :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :disabled="busy||detailLoading" @created="()=>detail&&showDetail(detail.device)"/>
               </section>
               <section v-if="detail.device.kind === 'ac'" class="device-detail-section"><h3>关联 FIT-AP</h3>
                 <p v-if="!detail.fit_aps.items.length">暂无关联 FIT-AP</p>

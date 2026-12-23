@@ -17,7 +17,7 @@ import DeviceGroupPanel from './DeviceGroupPanel.vue'
 import PeerSourceEnrollmentPanel from './PeerSourceEnrollmentPanel.vue'
 import { getV2CollectionHistory, getV2CollectionHistoryRawEvidence, type V2CollectionHistoryItem, type V2CollectionHistoryOperation } from '../../api/v2CollectionHistory'
 
-const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string;archiveEditable?:boolean; peerSourceEnabled?:boolean }>()
+const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string;archiveEditable?:boolean; peerSourceEnabled?:boolean;portCreateEnabled?:boolean }>()
 const {
   rows, tree, names, group, kind, size, page, next, loading, loaded, error, organizationError, selected, detail, detailLoading, detailError,
   load, loadOrganizations, searchDevices, searchInput, search, selectGroup, previousPage, nextPage, showDetail, closeDetail,
@@ -339,7 +339,7 @@ async function readRaw(item: V2CollectionHistoryItem) {
             <section><h3>已登记端口及接口</h3><p v-if="!detail.ports.items.length">暂无已登记端口</p>
               <ul><li v-for="port in detail.ports.items" :key="identity(port.port_id)">{{ port.name }}</li></ul>
               <el-button v-if="detail.ports.has_more" :disabled="detailLoading" link @click="showDetail(detail.device, 'ports')">读取更多端口</el-button>
-              <DevicePortRegistration :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :disabled="detailLoading" @created="()=>detail&&showDetail(detail.device)"/>
+              <DevicePortRegistration v-if="portCreateEnabled" :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :disabled="detailLoading" @created="()=>detail&&showDetail(detail.device)"/>
             </section>
             <section v-if="detail.device.kind === 'ac'"><h3>所属 FIT-AP 资源</h3><p v-if="!detail.fit_aps.items.length">暂无已登记关联</p>
               <ul><li v-for="ap in detail.fit_aps.items" :key="identity(ap.device_id)">{{ ap.name }} · {{ ap.primary_address ?? '未登记主管理地址' }} · {{ ap.retired ? '已退役' : '在库' }}</li></ul>
