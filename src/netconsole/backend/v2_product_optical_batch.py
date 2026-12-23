@@ -12,7 +12,7 @@ import re
 from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import NativeFitApOpticalDeferred
 from netconsole.backend.v2_persistent_collection_admission import _RAW_LIMIT, _QUEUE_START_SECONDS, catalog_collection_job_id
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
-from netconsole.core.v2_collection_scheduler import ScheduleAdmission
+from netconsole.core.v2_collection_scheduler import ScheduleAdmission, CollectionPrelaunchResourceBlocked
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 
@@ -72,9 +72,12 @@ class ProductOpticalBatch:
         with self._lock:
             return self._active
 
-    def snapshot(self):
+    def snapshot(self, *, summary=False):
         with self._lock:
-            return {"batch_id": self._group, "status": self._status, "items": [row.copy() for row in self._rows]}
+            result={"batch_id":self._group,"status":self._status}
+            if not summary:
+                result["items"]=[row.copy() for row in self._rows]
+            return result
 
     def start(self, group, targets):
         if type(group) is not str or not re.fullmatch("[0-9a-f]{32}", group):
@@ -140,23 +143,26 @@ class ProductOpticalBatch:
         store = ProductSshCredentialStore(self.runtime)
         keys = []
         try:
-            # All selected addresses must have usable saved credentials before
-            # any device command begins. Missing ones are reported, not skipped.
-            for index, target in enumerate(targets):
-                if self._stop.is_set() or not self.lease_active():
+            # A physical parent reservation spans all selected tasks and
+            # gaps between them, without holding the short SQLite gate.
+            with self.runtime.hold_site():
+                # All selected addresses must have usable saved credentials before
+                # any device command begins. Missing ones are reported, not skipped.
+                for index, target in enumerate(targets):
+                    if self._stop.is_set() or not self.lease_active():
+                        return
+                    try:
+                        key,name = self._credential_key(store,target)
+                        keys.append(key)
+                        self._change(index,state="ready",name=name)
+                    except (OSError, RuntimeError, ValueError, DatabaseError):
+                        keys.append(None)
+                        self._change(index,state="blocked",reason="target_or_saved_credential_unavailable")
+                if any(key is None for key in keys):
                     return
-                try:
-                    key,name = self._credential_key(store,target)
-                    keys.append(key)
-                    self._change(index,state="ready",name=name)
-                except (OSError, RuntimeError, ValueError, DatabaseError):
-                    keys.append(None)
-                    self._change(index,state="blocked",reason="target_or_saved_credential_unavailable")
-            if any(key is None for key in keys):
-                return
-            with self._lock:
-                self._status = "running"
-            self._run_waves(targets,keys,store)
+                with self._lock:
+                    self._status = "running"
+                self._run_waves(targets,keys,store)
         except (OSError, RuntimeError, ValueError, DatabaseError):
             pass
         finally:
@@ -215,6 +221,9 @@ class ProductOpticalBatch:
                             halted=True
                     except CancelledError:
                         self._change(index,state="not_submitted",reason="stopped_or_expired_before_dispatch")
+                        halted=True
+                    except CollectionPrelaunchResourceBlocked:
+                        self._change(index,state="not_submitted",reason="resource_prelaunch_blocked")
                         halted=True
                     except (OSError,RuntimeError,ValueError,DatabaseError):
                         # Scheduler resource rejection before command is not

@@ -55,11 +55,12 @@ def install_persistent_fit_ap_optical_route(
                 raise HTTPException(409, "optical batch scope changed", headers=_NO_STORE)
 
         @app.get("/api/v2/integer/catalog/fit-ap-optical/batch/status")
-        def optical_batch_status(request: Request,response: Response,site_id: str,requested_launch_id: str):
+        def optical_batch_status(request: Request,response: Response,site_id: str,requested_launch_id: str,summary: str | None = None):
             batch_scope(request,response,site_id,requested_launch_id)
-            if sorted(key for key,_ in request.query_params.multi_items()) != ["requested_launch_id","site_id"]:
+            expected = ["requested_launch_id","site_id"] if summary is None else ["requested_launch_id","site_id","summary"]
+            if sorted(key for key,_ in request.query_params.multi_items()) != expected or summary not in (None,"1"):
                 raise HTTPException(400,"invalid optical batch status scope",headers=_NO_STORE)
-            return {"site_id":site_id,"launch_id":launch_id,**runtime_owner.batch.snapshot()}
+            return {"site_id":site_id,"launch_id":launch_id,**runtime_owner.batch.snapshot(summary=summary=="1")}
 
         @app.post("/api/v2/integer/catalog/fit-ap-optical/batch/stop")
         def optical_batch_stop(request: Request,response: Response,site_id: str,requested_launch_id: str,batch_id: str):

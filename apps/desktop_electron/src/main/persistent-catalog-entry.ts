@@ -190,7 +190,8 @@ async function presentPersistentCatalog(
   let nextSite: string | undefined
   let fileActionPending: Promise<unknown> | undefined
   const nativeCollectionScope = createPersistentNativeCollectionScope()
-  const fileActionBusy = () => Boolean(fileActionPending) || nativeCollectionScope.busyForFile()
+  let opticalBatchFenced = false
+  const fileActionBusy = () => Boolean(fileActionPending) || nativeCollectionScope.busyForFile() || opticalBatchFenced
   const menu: Electron.MenuItemConstructorOptions[] = []
   const isCurrent = () => !window.isDestroyed() && !isStopping() && nextSite === undefined
   const fileMenu: Electron.MenuItemConstructorOptions[] = []
@@ -728,9 +729,27 @@ async function presentPersistentCatalog(
     }
     return { status: await collector.collect() }
   }
+  async function monitorOpticalBatchFence(batchId:string) {
+    // A private accepted group outlives its start IPC. Keep file/copy/site
+    // actions fenced until the exact native group reports terminal drain.
+    const query=new URLSearchParams({site_id:owned.siteId,requested_launch_id:owned.launchId,summary:'1'})
+    while (isCurrent() && opticalBatchFenced) {
+      try {
+        const response=await fetch(owned.baseUrl+'/api/v2/integer/catalog/fit-ap-optical/batch/status?'+query,{
+          headers:{'X-NetConsole-Session':owned.token},redirect:'error',signal:AbortSignal.timeout(3000),
+        })
+        if (!response.ok || response.headers.get('cache-control')!=='no-store') return
+        const value=await response.json()
+        if (value?.site_id!==owned.siteId || value?.launch_id!==owned.launchId || value?.batch_id!==batchId) return
+        if (['completed','cancelled','partial','failed'].includes(value.status)) { opticalBatchFenced=false;return }
+        if (!['running','preflight'].includes(value.status)) return
+      } catch { return } // Unconfirmed ownership remains fenced until close.
+      await new Promise(resolve => setTimeout(resolve,1000))
+    }
+  }
   ipcMain.handle(opticalBatchChannel, async (event,value:unknown): Promise<V2OpticalBatchResult> => {
     requireShell(event)
-    if (surface !== 'product' || owned.copyReadonly || !owned.startOpticalBatch || fileActionPending
+    if (surface !== 'product' || owned.copyReadonly || !owned.startOpticalBatch || fileActionPending || opticalBatchFenced
       || !Array.isArray(value) || value.length < 1 || value.length > 1000) return {status:'failed'}
     const validId = (id:unknown): id is string => typeof id === 'string' && /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
     const targets: V2OpticalBatchTarget[] = []
@@ -753,6 +772,10 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
       if (!isCurrent()) return {status:'unconfirmed'}
       if (choice.response !== 0) return {status:'cancelled'}
       const result = await owned.startOpticalBatch!(targets)
+      if (typeof result !== 'string') {
+        opticalBatchFenced=true
+        void monitorOpticalBatchFence(result.batchId)
+      } else if (result==='unconfirmed') opticalBatchFenced=true
       return typeof result === 'string' ? {status:result} : result
     })()
     fileActionPending = pending

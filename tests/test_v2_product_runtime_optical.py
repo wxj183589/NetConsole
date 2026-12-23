@@ -380,6 +380,9 @@ def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw
             pytest.fail("optical batch not drained")
         with TestClient(app) as client:
             assert client.get(path,params=scope).status_code==401
+            assert client.get(path,params=scope|{"summary":"1"},headers=headers).json()=={
+                "site_id":scope["site_id"],"launch_id":f.launch,"batch_id":None,"status":"idle"}
+            assert client.get(path,params=scope|{"summary":"0"},headers=headers).status_code==400
             assert start("d"*32)=="accepted"
             rejected=wait(client)
             assert rejected["status"]=="partial" and [r["state"] for r in rejected["items"]]==["not_submitted","blocked"]

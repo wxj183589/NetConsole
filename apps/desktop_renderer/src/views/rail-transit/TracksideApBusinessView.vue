@@ -501,7 +501,7 @@ function applyOpticalBatchStatus(result: OpticalBatchStatus, known: NativeApSele
   nativeBatchBusy.value = ['preflight','running'].includes(result.status)
   nativeCollectionBusy.value = nativeBatchBusy.value
   nativeBatchNotice.value = result.status === 'preflight' ? '正在核对全部所选地址与本机凭据，尚未开始采集。'
-    : result.status === 'running' ? '按原生任务逐项采集；已保存的事实不因停止而丢弃。'
+    : result.status === 'running' ? '不同 AC 最多两路并行，同一 AC 按序；已保存的事实不因停止而丢弃。'
     : result.status === 'completed' ? '本组全部完成，已核证事实与原始数据。'
     : result.status === 'cancelled' ? '已请求并结束批次；请核对各目标的实际记录。'
     : result.status === 'drain_unconfirmed' ? '停止排空未确认，请勿重新发起采集。'
