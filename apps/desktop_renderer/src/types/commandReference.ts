@@ -26,6 +26,21 @@ export interface CommandReference {
   notes: string
 }
 
+export interface CommandReferenceTemplate {
+  id: string
+  module: string
+  device_scope: string
+  vendor: string
+  protocol: string
+  category: string
+  command_template: string
+  purpose: string
+  notes: string
+  risk_level: string
+  interactive_input: boolean
+  is_cli: boolean
+}
+
 export interface CommandReferencePage {
   items: CommandReference[]
   filters: {
@@ -51,15 +66,8 @@ export interface CommandReferenceQuery {
 
 export interface CommandReferenceExportTask {
   id: string
-  type: string
-  name: string
   status: string
-  progress: number
-  stage: string
-  current: number
-  total: number
-  message: string
-  error_message: string
   cancellable: boolean
+  message: string
   result: Record<string, unknown>
 }
