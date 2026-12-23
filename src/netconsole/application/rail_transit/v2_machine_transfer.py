@@ -1538,9 +1538,26 @@ def _validate_import_bindings(site, source_id, generation_id, resources, saved):
     bindings = {_positive(remote, "remote device"): _positive(local, "host device") for remote, local in saved}
     if len(bindings) != len(saved) or set(bindings) != {item["local_id"] for item in resources}:
         raise ValueError("machine transfer completed Static resource scope differs")
+    by_remote = {item["local_id"]: item for item in resources}
     for remote, local in bindings.items():
         if site.resolve_source_device(SourceDeviceKey(source_id, generation_id, remote)) != local or site.device(local) is None:
             raise ValueError("machine transfer completed Static identity changed; no replay")
+    with closing(site._open("static")) as db:
+        for remote, local in bindings.items():
+            item = by_remote[remote]
+            if item["op"] == "retire":
+                continue
+            expected = {
+                role: address
+                for role, address in (("PRIMARY", item["primary_address"]), ("BACKUP", item["backup_address"]))
+                if address is not None
+            }
+            actual_rows = db.execute(
+                "SELECT role,address FROM management_addresses WHERE device_id=? ORDER BY address_id",
+                (local,),
+            ).fetchall()
+            if len(actual_rows) != len(set(actual_rows)) or dict(actual_rows) != expected or len(actual_rows) != len(expected):
+                raise ValueError("machine transfer completed Static address binding differs")
     return bindings
 
 

@@ -2588,3 +2588,40 @@ def test_peer_missing_primary_addition_preserves_existing_backup_identity(isolat
     assert _address_id(site,mapped,"BACKUP","192.0.2.2")==backup
     assert _address_id(site,mapped,"PRIMARY","192.0.2.1")!=backup
     assert not import_machine_return(site,next_package,source_id=source,generation_id=generation).imported
+
+
+def test_completed_resource_import_rejects_primary_backup_address_drift(isolated):
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 501)
+    source = site.register_source("peer")
+    generation = site.enroll_source_generation(source)
+    resource = _resource(10, "returned AC", "ac", "192.0.2.1")
+    resource["backup_address"] = "192.0.2.2"
+    package = isolated / "address-pair.zip"
+    export_machine_return(
+        package,
+        site_id=501,
+        source_id=source,
+        generation_id=generation,
+        base_revision=0,
+        revision=1,
+        resources=[resource],
+        facts=[],
+        raw={},
+    )
+    first = import_machine_return(site, package, source_id=source, generation_id=generation)
+    mapped = dict(first.device_bindings)[10]
+    assert site.resolve_source_device(SourceDeviceKey(source, generation, 10)) == mapped
+    with closing(site._open("static", writable=True)) as db:
+        assert db.execute(
+            "SELECT role,address FROM management_addresses WHERE device_id=? ORDER BY address_id", (mapped,),
+        ).fetchall() == [("PRIMARY", "192.0.2.1"), ("BACKUP", "192.0.2.2")]
+        db.execute(
+            "UPDATE management_addresses SET address=? WHERE device_id=? AND role='BACKUP'",
+            ("192.0.2.99", mapped),
+        )
+        db.commit()
+    with pytest.raises(ValueError, match="address binding differs"):
+        import_machine_return(site, package, source_id=source, generation_id=generation)
