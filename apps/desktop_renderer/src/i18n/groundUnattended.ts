@@ -1,6 +1,7 @@
 /** English labels for Ground V2. Chinese fallbacks live beside each control. */
 export const groundUnattendedEn: Record<string, string> = {
   "ground.quick.batch_history_failed": "Test results for this address could not be verified.",
+  "ground.live.previous_window": "Showing the last successful window, ending at:",
   "ground.heartbeat_auto_refresh_off": "Auto refresh is off",
   "ground.wmesh.next_failed": "Could not load the next batch. The current page is unchanged; you can retry.",
   "ground.wmesh.read_failed": "Could not read history for the current site. Please retry.",
