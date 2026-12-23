@@ -128,6 +128,28 @@ def clean_config_for_diff(text: str) -> str:
     return extract_h3c_configuration_body(text)
 
 
+def extract_config_center_body(raw_text: str) -> str:
+    """Extract the configuration-center body without changing shared consumers.
+
+    Configuration-center comparisons use the command's ``display version``
+    boundary and the final standalone ``#``. AC and rail snapshot consumers
+    keep using ``extract_h3c_configuration_body`` with its legacy ``#`` to
+    ``return`` semantics.
+    """
+    lines = clean_h3c_device_text(raw_text).splitlines()
+    start_index = next(
+        (index for index, line in enumerate(lines) if line.strip().casefold() == "display version"),
+        None,
+    )
+    end_index = next(
+        (index for index in range(len(lines) - 1, -1, -1) if lines[index].strip() == "#"),
+        None,
+    )
+    if start_index is not None and end_index is not None and start_index <= end_index:
+        return "\n".join(line.rstrip() for line in lines[start_index : end_index + 1])
+    return _fallback_clean_config_output(lines)
+
+
 def has_complete_config_body(raw_text: str) -> bool:
     lines = clean_h3c_device_text(raw_text).splitlines()
     has_start = False

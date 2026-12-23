@@ -48,7 +48,7 @@ from netconsole.services.config_collection_job_handlers import (
 from netconsole.services.config_lifecycle_service import (
     ConfigLifecycleService,
     build_side_by_side_rows,
-    clean_config_for_diff,
+    extract_config_center_body,
     compare_named_config_text,
     safe_artifact_display_name,
     safe_device_name,
@@ -938,10 +938,12 @@ class ConfigCollectionApplicationService:
             right_text = service.snapshot_text(right)
             left_label = service.snapshot_label(left)
             right_label = service.snapshot_label(right)
-            diff = compare_named_config_text(left_text, right_text, left_label, right_label)
+            center_left_text = extract_config_center_body(left_text)
+            center_right_text = extract_config_center_body(right_text)
+            diff = compare_named_config_text(center_left_text, center_right_text, left_label, right_label)
             rows, added, removed, modified = build_side_by_side_rows(
-                clean_config_for_diff(left_text).splitlines(),
-                clean_config_for_diff(right_text).splitlines(),
+                center_left_text.splitlines(),
+                center_right_text.splitlines(),
             )
         except (FileNotFoundError, KeyError, OSError, TypeError, UnicodeError, ValueError) as exc:
             app_logger.log_warning(
