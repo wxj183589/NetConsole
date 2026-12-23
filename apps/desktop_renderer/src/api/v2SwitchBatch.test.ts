@@ -26,6 +26,7 @@ it('submits all switch targets through one Electron batch bridge call', async ()
     status: 'partial',
     items: request.targets.map((target, index) => ({
       ...target, status: 'observed' as const, task_id: String(index + 101), session_id: String(index + 201),
+      fact_count: index + 1, raw_receipt_sha256: `${index + 1}`.repeat(64).slice(0, 64),
     })),
   })
 
@@ -41,6 +42,15 @@ it('rejects malformed task or session identities from the Electron bridge', asyn
   mocks.start.mockResolvedValue({
     status: 'completed',
     items: [{ ...request.targets[0], status: 'observed' as const, task_id: {}, session_id: '201' }],
+  })
+
+  await expect(startSwitchBatch(request)).rejects.toThrow('交换机批量采集返回无效结果')
+})
+
+it('rejects observed results without durable Facts and Raw evidence', async () => {
+  mocks.start.mockResolvedValue({
+    status: 'completed',
+    items: [{ ...request.targets[0], status: 'observed' as const, task_id: '201', session_id: '301' }],
   })
 
   await expect(startSwitchBatch(request)).rejects.toThrow('交换机批量采集返回无效结果')

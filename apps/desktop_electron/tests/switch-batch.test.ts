@@ -26,6 +26,8 @@ describe('switch batch Electron admission waves', () => {
         status: target.device_id === '11' ? 'observed' as const : 'raw_only' as const,
         task_id: target.device_id === '11' ? '101' : '102',
         session_id: target.device_id === '11' ? '201' : '202',
+        count: target.device_id === '11' ? 4 : null,
+        raw_receipt_sha256: target.device_id === '11' ? 'a'.repeat(64) : 'b'.repeat(64),
       }
     })
 
@@ -35,8 +37,8 @@ describe('switch batch Electron admission waves', () => {
     expect(entered).toEqual(['11', '12'])
     expect(runTarget).toHaveBeenCalledTimes(2)
     expect(result).toMatchObject({ status: 'completed', items: [
-      { device_id: '11', status: 'observed', task_id: '101', session_id: '201' },
-      { device_id: '12', status: 'raw_only', task_id: '102', session_id: '202' },
+      { device_id: '11', status: 'observed', task_id: '101', session_id: '201', fact_count: 4, raw_receipt_sha256: 'a'.repeat(64) },
+      { device_id: '12', status: 'raw_only', task_id: '102', session_id: '202', fact_count: null, raw_receipt_sha256: 'b'.repeat(64) },
     ] })
   })
 

@@ -5,11 +5,11 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
-  getDetail: vi.fn(), start: vi.fn(), config: { v2SwitchBatch: true as true } as { v2SwitchBatch?: true },
+  getDetail: vi.fn(), start: vi.fn(), recover: vi.fn(), config: { v2SwitchBatch: true as true } as { v2SwitchBatch?: true },
 }))
 vi.mock('../../api/v2IntegerCatalog', () => ({ getIntegerCatalogDevice: mocks.getDetail }))
 vi.mock('../../api/v2SwitchBatch', () => ({ startSwitchBatch: mocks.start }))
-vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: () => mocks.config }))
+vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: () => mocks.config, getPlatformAdapter: () => ({ recoverV2NativeCollection: mocks.recover }) }))
 
 import Panel from './V2SwitchBatchPanel.vue'
 
@@ -37,6 +37,7 @@ function detail(deviceId: string, addressId: string, role: 'PRIMARY' | 'BACKUP',
 afterEach(() => {
   mocks.getDetail.mockReset()
   mocks.start.mockReset()
+  mocks.recover.mockReset()
   mocks.config = { v2SwitchBatch: true }
 })
 
@@ -88,6 +89,27 @@ it('maps LLDP batch results to the exact target History and Raw entry', async ()
 
   expect(wrapper.text()).toContain('Task 301 · Session 401')
   expect(wrapper.get('[data-testid="history-stub"]').text()).toContain('9 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa SWITCH_LLDP 11 21 PRIMARY')
+})
+
+it('confirms an unconfirmed target drain without retrying it', async () => {
+  mocks.getDetail.mockResolvedValue(detail('11', '21', 'PRIMARY', '192.0.2.11'))
+  mocks.start.mockResolvedValue({
+    status: 'unconfirmed',
+    items: [{ device_id: '11', address_id: '21', role: 'PRIMARY', address: '192.0.2.11', status: 'unconfirmed' }],
+  })
+  mocks.recover.mockResolvedValue({ status: 'drained' })
+  const wrapper = mount(Panel, { props, global: { stubs: { V2CollectionHistoryPanel: HistoryStub } } })
+
+  await wrapper.get('select[aria-label="选择交换机"]').setValue(['11'])
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  await wrapper.get('[data-testid="native-switch-batch-recover"]').trigger('click')
+  await flushPromises()
+
+  expect(mocks.recover).toHaveBeenCalledExactlyOnceWith({ operation: 'switch-port-inventory', deviceId: '11', addressId: '21' })
+  expect(mocks.start).toHaveBeenCalledOnce()
+  expect(wrapper.text()).toContain('已确认上次采集排空')
+  expect(wrapper.text()).toContain('失败')
 })
 
 it('keeps the formal entry unavailable when Electron did not advertise switch batch', async () => {
