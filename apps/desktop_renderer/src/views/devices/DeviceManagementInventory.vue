@@ -20,10 +20,16 @@ const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string }>(
 const inventory = useDeviceInventory(props)
 const router = inject(routerKey, undefined)
 const {
-  rows, tree, names, searchInput, group, kind, size, page, next, loading, loaded, error, organizationError,
+  rows, tree, organizations, names, searchInput, group, kind, size, page, next, loading, loaded, error, organizationError,
   selected, detail, detailLoading, detailError, load, loadOrganizations, searchDevices, selectGroup,
   previousPage, nextPage, showDetail, closeDetail, presentVerifiedDetail,
 } = inventory
+const assignableTree = computed(() => {
+  const disabled = new Set(organizations.value.filter(item=>item.retired).map(item=>String(item.org_id)))
+  const filter = (nodes: typeof tree.value): typeof tree.value => nodes.filter(node=>!disabled.has(node.id))
+    .map(node=>({...node,children:filter(node.children)}))
+  return filter(tree.value)
+})
 const sshConfigBusy = ref(false)
 const sshConfigStatus = ref('')
 const sshConfigAvailable = computed(() => {
@@ -407,7 +413,7 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
         <div class="form-grid">
           <section class="form-section"><h3>基础信息</h3>
             <el-form-item label="设备名称 *"><el-input v-model="form.name" data-testid="inventory-device-name" maxlength="255" /></el-form-item>
-            <el-form-item label="组织归属"><el-tree-select v-model="form.organization" :data="tree" node-key="id"
+            <el-form-item label="组织归属"><el-tree-select v-model="form.organization" :data="assignableTree" node-key="id"
               :props="{ value: 'id', label: 'label', children: 'children' }" check-strictly clearable filterable
               placeholder="未分组" style="width:100%" /></el-form-item>
             <el-form-item label="设备类型"><el-select v-model="form.kind" :disabled="mode === 'edit' && metadataOnly" style="width:100%">

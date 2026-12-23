@@ -4,7 +4,7 @@ export interface StaticCatalogImportPreview {
   readonly site_id: string
   readonly display_name: string
   readonly filename: string
-  readonly snapshot_schema: 3 | 4 | 5
+  readonly snapshot_schema: 3 | 4 | 5 | 6
   readonly snapshot_sha256: string
   readonly has_syslog_settings: boolean
   readonly organizations: number
@@ -16,6 +16,7 @@ export interface StaticCatalogImportPreview {
   readonly fit_ap_segments: number
   readonly vehicles: number
   readonly device_metadata?: number
+  readonly organization_retirements?: number
 }
 export function validateStaticImportPreview(value: unknown, siteId: string): StaticCatalogImportPreview
 export function runStaticCatalogImport(options: {

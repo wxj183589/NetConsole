@@ -38,6 +38,45 @@ _DEVICE_METADATA_DDL = """CREATE TABLE device_metadata (
     source TEXT NOT NULL CHECK(source='USER_CONFIRMED'),
     updated_at_ns INTEGER NOT NULL CHECK(updated_at_ns>0)
 ) STRICT"""
+_ORGANIZATION_RETIREMENT_DDL = """CREATE TABLE organization_retirements (
+    org_id INTEGER PRIMARY KEY REFERENCES organizations(org_id),
+    retired_at_ns INTEGER NOT NULL CHECK(retired_at_ns>0)
+) STRICT"""
+_STATIC_ORG_RETIREMENT_PROJECTIONS = (
+    ("organization_retirements",("org_id","retired_at_ns"),(0,1)),
+)
+# Native constraints protect every writer, including imports and new direct
+# rail engineering commands, not only the user-facing organization endpoint.
+_ORGANIZATION_RETIREMENT_REFERENCES = {
+    "organizations":("parent_org_id",), "devices":("org_id",),
+    "rail_segments":("from_org_id","to_org_id"), "vehicles":("home_org_id",),
+    "site_profile":("line_org_id",),
+}
+def _organization_retirement_triggers():
+    yield "org_retire_guard_identity_update", ("CREATE TRIGGER org_retire_guard_identity_update BEFORE UPDATE ON organizations "
+        "WHEN EXISTS(SELECT 1 FROM organization_retirements WHERE org_id=OLD.org_id) "
+        "BEGIN SELECT RAISE(ABORT,'retired organization identity cannot change'); END")
+    for table, columns in _ORGANIZATION_RETIREMENT_REFERENCES.items():
+        condition=" OR ".join(f"org_id=NEW.{column}" for column in columns)
+        for event in ("INSERT","UPDATE"):
+            name=f"org_retire_guard_{table}_{event.lower()}"
+            yield name, (f"CREATE TRIGGER {name} BEFORE {event} ON {table} "
+                f"WHEN EXISTS(SELECT 1 FROM organization_retirements WHERE {condition}) "
+                "BEGIN SELECT RAISE(ABORT,'retired organization cannot receive a new association'); END")
+
+def _verify_org_retirement_schema(db):
+    _verify_exact_table(db,"organization_retirements",_ORGANIZATION_RETIREMENT_DDL,"Static organization retirement")
+    for name, ddl in _organization_retirement_triggers():
+        row=db.execute("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?",(name,)).fetchone()
+        if row != (ddl,):
+            raise ValueError("Static organization retirement guard differs")
+
+def _create_org_retirement_schema(db):
+    db.execute(_ORGANIZATION_RETIREMENT_DDL)
+    for _, ddl in _organization_retirement_triggers():
+        db.execute(ddl)
+    _verify_org_retirement_schema(db)
+
 _STATIC_METADATA_PROJECTIONS = (
     ("device_metadata",("device_id","vendor","model","serial","source","updated_at_ns"),(0,5)),
 )
@@ -779,7 +818,7 @@ class IntegerSite:
 
     def export_static_snapshot(
         self, *, include_rail: bool = False, include_site_profile: bool = False, include_collection_config: bool = False,
-        include_device_metadata: bool = False,
+        include_device_metadata: bool = False, include_organization_retirement: bool = False,
     ) -> bytes:
         """Export a single Static transaction; include_rail selects the versioned rail extension.
 
@@ -787,12 +826,13 @@ class IntegerSite:
         The original five-table endpoint remains unchanged. The rail extension
         preserves explicit station and FIT-AP associations without inference.
         """
-        if any(type(flag) is not bool for flag in (include_rail, include_site_profile, include_collection_config, include_device_metadata)):
+        if any(type(flag) is not bool for flag in (include_rail, include_site_profile, include_collection_config, include_device_metadata, include_organization_retirement)):
             raise ValueError("snapshot feature flags must be booleans")
+        include_device_metadata = include_device_metadata or include_organization_retirement
         include_collection_config = include_collection_config or include_device_metadata
         include_site_profile = include_site_profile or include_collection_config
         include_rail = include_rail or include_site_profile
-        schema = 5 if include_device_metadata else (4 if include_collection_config else (3 if include_site_profile else (2 if include_rail else 1)))
+        schema = 6 if include_organization_retirement else 5 if include_device_metadata else (4 if include_collection_config else (3 if include_site_profile else (2 if include_rail else 1)))
         projections = _STATIC_EXPORT_PROJECTIONS + (_STATIC_RAIL_PROJECTIONS if include_rail else ())
         if include_site_profile:
             projections += _STATIC_SITE_PROJECTIONS
@@ -800,6 +840,8 @@ class IntegerSite:
             projections += _STATIC_COLLECTION_PROJECTIONS
         if include_device_metadata:
             projections += _STATIC_METADATA_PROJECTIONS
+        if include_organization_retirement:
+            projections += _STATIC_ORG_RETIREMENT_PROJECTIONS
         # Writer approval digests bind canonical bytes, not an in-memory
         # record graph.  Emit exact sorted-key JSON in bounded row chunks,
         # retaining the one Static read transaction and all size/ID checks.
@@ -840,6 +882,11 @@ class IntegerSite:
                 raise ValueError("Static device metadata extension requires exact schema-5 export scope")
             if metadata_present:
                 _verify_exact_table(db,"device_metadata",_DEVICE_METADATA_DDL,"Static device metadata")
+            retire_present=db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='organization_retirements'").fetchone() is not None
+            if retire_present != include_organization_retirement:
+                raise ValueError("Static organization retirement requires exact schema-6 export scope")
+            if retire_present:
+                _verify_org_retirement_schema(db)
             for table_index, (table, columns, integer_ids) in enumerate(sorted(projections)):
                 if table_index:
                     append(b",")
@@ -991,6 +1038,8 @@ class IntegerSite:
                 (name, kind, parent_id, parent_id),
             ).fetchone()
             if existing is not None:
+                if connection.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='organization_retirements'").fetchone() and connection.execute("SELECT 1 FROM organization_retirements WHERE org_id=?",(existing[0],)).fetchone():
+                    raise ValueError("retired organization identity cannot be reused")
                 if _ordinary_create:
                     raise ValueError("duplicate organization under selected parent")
                 return require_id(existing[0])
@@ -1061,6 +1110,8 @@ class IntegerSite:
             row = connection.execute(
                 "SELECT name,kind,parent_org_id FROM organizations WHERE org_id=?", (org_id,),
             ).fetchone()
+            if connection.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='organization_retirements'").fetchone() and connection.execute("SELECT 1 FROM organization_retirements WHERE org_id=?",(org_id,)).fetchone():
+                raise ValueError("retired organization cannot be renamed")
             if row != (expected_name, expected_kind, expected_parent_id):
                 raise ValueError("organization metadata changed; refresh before rename")
             if name == expected_name:
@@ -1075,10 +1126,10 @@ class IntegerSite:
             connection.execute("UPDATE organizations SET name=? WHERE org_id=?", (name, org_id))
         return org_id
 
-    def remove_unused_organization(
+    def retire_unused_organization(
         self, org_id: int, *, expected_name: str, expected_kind: str, expected_parent_id: int,
     ) -> int:
-        """Remove only a provably unused non-root node without reducing exported ID high-water."""
+        """Retain a provably unused organization identity, preventing future references."""
         org_id, expected_parent_id = require_id(org_id), require_id(expected_parent_id)
         if expected_name != _name(expected_name) or expected_kind not in {"station", "depot", "parking_yard", "other"}:
             raise ValueError("invalid organization removal expectation")
@@ -1087,12 +1138,10 @@ class IntegerSite:
             row = db.execute("SELECT name,kind,parent_org_id FROM organizations WHERE org_id=?", (org_id,)).fetchone()
             if row != (expected_name, expected_kind, expected_parent_id):
                 raise ValueError("organization metadata changed; refresh before removal")
-            # Existing full snapshots encode rows, not sqlite_sequence. Retain
-            # the greatest allocated live number so another new computer
-            # importing that snapshot cannot ever reuse the removed identity.
-            maximum = db.execute("SELECT max(org_id) FROM organizations").fetchone()[0]
-            if org_id >= maximum:
-                raise ValueError("latest organization identity must be retained to preserve exported ID high-water")
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='organization_retirements'").fetchone():
+                _verify_org_retirement_schema(db)
+                if db.execute("SELECT 1 FROM organization_retirements WHERE org_id=?",(org_id,)).fetchone():
+                    raise ValueError("organization is already retired")
             for query, params in (
                 ("SELECT 1 FROM organizations WHERE parent_org_id=? LIMIT 1", (org_id,)),
                 ("SELECT 1 FROM devices WHERE org_id=? LIMIT 1", (org_id,)),
@@ -1106,7 +1155,13 @@ class IntegerSite:
                 self._hold_no_collection_evidence(held)
             except ValueError as exc:
                 raise ValueError("organization removal requires a site without prior collection evidence") from exc
-            db.execute("DELETE FROM organizations WHERE org_id=?", (org_id,))
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_metadata'").fetchone() is None:
+                db.execute(_DEVICE_METADATA_DDL)
+            _verify_exact_table(db,"device_metadata",_DEVICE_METADATA_DDL,"Static device metadata")
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='organization_retirements'").fetchone() is None:
+                _create_org_retirement_schema(db)
+            from time import time_ns
+            db.execute("INSERT INTO organization_retirements VALUES(?,?)",(org_id,require_id(time_ns())))
         return org_id
 
     def register_device(self, name: str, *, kind: str = "other", org_id: int | None = None) -> int:
@@ -1648,9 +1703,11 @@ def _build_integer_site(
                 connection.execute("PRAGMA defer_foreign_keys=ON")
                 if "device_metadata" in snapshot.records:
                     connection.execute(_DEVICE_METADATA_DDL)
+                if "organization_retirements" in snapshot.records:
+                    _create_org_retirement_schema(connection)
                 projections = (
                     _STATIC_EXPORT_PROJECTIONS + _STATIC_RAIL_PROJECTIONS
-                    + _STATIC_SITE_PROJECTIONS + _STATIC_COLLECTION_PROJECTIONS + _STATIC_METADATA_PROJECTIONS
+                    + _STATIC_SITE_PROJECTIONS + _STATIC_COLLECTION_PROJECTIONS + _STATIC_METADATA_PROJECTIONS + _STATIC_ORG_RETIREMENT_PROJECTIONS
                 )
                 for table, columns, _integer_ids in projections:
                     if table not in snapshot.records:

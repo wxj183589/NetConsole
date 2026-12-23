@@ -858,7 +858,7 @@ def test_ordinary_unused_organization_removal_keeps_exportable_highwater(admitte
     path="/api/v2/integer/catalog/organizations"
     with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
             runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app, TestClient(app) as client:
-        assert client.get("/api/v2/integer/ready",headers=headers).json()["organization_remove_unused_enabled"]
+        assert client.get("/api/v2/integer/ready",headers=headers).json()["organization_retire_unused_enabled"]
         def add(name,parent=1):
             response=client.post(path,params=params,headers=headers,json={"name":name,"kind":"station","parent_id":parent})
             assert response.status_code==200,response.text
@@ -867,23 +867,46 @@ def test_ordinary_unused_organization_removal_keeps_exportable_highwater(admitte
         with owner.metadata_writer().open(runtime=owner) as session:
             session.mutate(lambda site:site.save_device("owned device",kind="switch",org_id=linked,primary_address="192.0.2.88"))
         def remove(identity,name,parent=1,site=site_id):
-            return client.request("DELETE",f"{path}/{identity}/unused",params={"site_id":str(site)},headers=headers,
+            return client.request("DELETE",f"{path}/{identity}/retire",params={"site_id":str(site)},headers=headers,
                 json={"expected_name":name,"expected_kind":"station","expected_parent_id":parent})
         assert remove(unused,"wrong").status_code==400
         assert remove(unused,"unused",site=8 if additive else 9).status_code==409
         assert remove(parent,"parent").status_code==400
         assert remove(linked,"linked").status_code==400
-        assert remove(highest,"child",parent).status_code==400
+        assert remove(highest,"child",parent).status_code==200
         result=remove(unused,"unused")
         assert result.status_code==200,result.text
-        assert result.json()["removed"]
+        assert result.json()["retired"]
         assert add("new")>highest
+        rows=client.get(path,params=params,headers=headers).json()["items"]
+        assert next(row for row in rows if row["org_id"]==unused)["retired"] is True
+        assert client.post(path,params=params,headers=headers,json={"name":"forbidden","kind":"station","parent_id":unused}).status_code in (400,409)
+        assert client.put(f"{path}/{unused}/rename",params=params,headers=headers,
+            json={"name":"revive","expected_name":"unused","expected_kind":"station","expected_parent_id":1}).status_code==400
     restarted=(runtime.ProductRuntimeAdmission(f.selection,owner.static_receipt,"b"*32,verified_primary_anchor=f.proof)
         if additive else admitted.admission())
     with restarted.hold_site() as (site,_,__):
         with site._open("static") as db:
-            assert db.execute("SELECT org_id FROM organizations WHERE org_id=?",(unused,)).fetchone() is None
+            assert db.execute("SELECT org_id FROM organizations WHERE org_id=?",(unused,)).fetchone()==(unused,)
+            assert db.execute("SELECT org_id FROM organization_retirements ORDER BY org_id").fetchall()==[(unused,),(highest,)]
             assert db.execute("SELECT seq FROM sqlite_sequence WHERE name='organizations'").fetchone()[0]>highest
+    original=foundation.PersistentIntegerSite(restarted.enrollment.root,site_id)
+    payload=writer._static_snapshot(original)
+    assert json.loads(payload)["schema"]==6
+    target=admitted.root.parent/f"soft-retirement-roundtrip-{site_id}"
+    target.mkdir()
+    copy=foundation.initialize_integer_site_from_snapshot(target,site_id,payload)
+    assert writer._static_snapshot(copy)==payload
+    with pytest.raises((ValueError,__import__("sqlite3").IntegrityError)):
+        copy.save_device("unallowed",kind="switch",org_id=unused,primary_address="192.0.2.101")
+    with pytest.raises((ValueError,__import__("sqlite3").IntegrityError)):
+        copy.register_organization("unallowed","station",unused)
+    from netconsole.repositories.v2_static_resource_pack import _resource_rows
+    with pytest.raises(ValueError,match="organization retirement"):
+        _resource_rows(payload,site_id=site_id)
+    from netconsole.backend.v2_persistent_catalog_child import _machine_resources
+    with pytest.raises(ValueError,match="organization retirement"):
+        _machine_resources(copy)
 
 
 @pytest.mark.parametrize("raw_failure",[False,True,"tampered_raw","after_raw"])

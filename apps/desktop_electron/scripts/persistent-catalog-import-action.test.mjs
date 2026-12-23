@@ -91,3 +91,12 @@ test('schema-5 full Static preview explicitly counts confirmed device metadata; 
   assert.throws(()=>validateStaticImportPreview({...summary,device_metadata:3},summary.site_id))
   assert.equal(validateStaticImportPreview(summary,summary.site_id).snapshot_schema,4)
 })
+
+test('schema-6 full Static preview explicitly retains organization retirement count and exact fields',()=>{
+  const complete={...summary,snapshot_schema:6,device_metadata:2,organization_retirements:1}
+  assert.equal(validateStaticImportPreview(complete,summary.site_id).organization_retirements,1)
+  assert.throws(()=>validateStaticImportPreview({...complete,organization_retirements:summary.organizations+1},summary.site_id))
+  const {organization_retirements,...missing}=complete
+  assert.throws(()=>validateStaticImportPreview(missing,summary.site_id))
+  assert.throws(()=>validateStaticImportPreview({...complete,snapshot_schema:5},summary.site_id))
+})

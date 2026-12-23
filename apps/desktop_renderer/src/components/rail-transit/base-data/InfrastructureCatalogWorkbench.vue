@@ -88,14 +88,15 @@ const { removeAuthorized, removeUnused, canCreate, canEdit, renameOnly, mode: or
 // The native device writer already protects stable IDs and management
 // addresses. Reuse its real edit/readback path; the organization workspace
 // device operation only exposes the organization's member assignment.
-const parentTree = computed(() => {
-  if (organizationMode.value !== 'edit') return tree.value
-  const excluded = editingId.value
+function activeOrganizationTree(excluded = '') {
+  const inactive = new Set(organizations.value.filter(item => item.retired).map(item => identity(item.org_id)))
   const prune = (items: typeof tree.value): typeof tree.value => items
-    .filter(item => item.id !== excluded)
+    .filter(item => item.id !== excluded && !inactive.has(item.id))
     .map(item => ({ ...item, children: prune(item.children) }))
   return prune(tree.value)
-})
+}
+const assignableTree = computed(() => activeOrganizationTree())
+const parentTree = computed(() => activeOrganizationTree(organizationMode.value === 'edit' ? editingId.value : ''))
 const moveWriter = useDeviceInventoryWrite(props, () => load(true))
 const { capability: moveCapability, busy: moveBusy, visible: moveVisible, form: moveForm,
   permitted: movePermitted, state: moveState } = moveWriter
@@ -244,10 +245,10 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
           </div>
         </section>
         <section v-if="activeTab === 'node-info'" class="tab-workspace detail-workspace" aria-label="节点信息">
-          <header class="tab-heading"><div><h3>{{ locationName }}</h3><p>已持久化的静态组织资料</p></div><el-button :disabled="!node || !canEdit || createBusy || moveVisible || moveChecking"
-            @click="node && openEditOrganization(identity(node.org_id))">编辑节点</el-button><el-button v-if="removeAuthorized" type="danger" plain :disabled="!node || node.kind === 'line' || node.parent_org_id === null || children.length > 0 || createBusy || createVisible || moveVisible || moveChecking" @click="node && removeUnused(node)">移除空组织</el-button></header>
+          <header class="tab-heading"><div><h3>{{ locationName }}</h3><p>已持久化的静态组织资料</p></div><el-button :disabled="!node || node.retired || !canEdit || createBusy || moveVisible || moveChecking"
+            @click="node && openEditOrganization(identity(node.org_id))">编辑节点</el-button><el-button v-if="removeAuthorized" type="danger" plain :disabled="!node || node.retired || node.kind === 'line' || node.parent_org_id === null || children.length > 0 || createBusy || createVisible || moveVisible || moveChecking" @click="node && removeUnused(node)">退役空组织</el-button></header>
           <dl v-if="node" class="node-info-grid">
-            <div><dt>节点名称</dt><dd>{{ node.name }}</dd></div>
+            <div><dt>节点名称</dt><dd>{{ node.name }}{{ node.retired ? '（已退役）' : '' }}</dd></div>
             <div><dt>节点类别</dt><dd>{{ label(node.kind) }}</dd></div>
             <div><dt>上级组织</dt><dd>{{ node.parent_org_id === null ? '无' : names.get(identity(node.parent_org_id)) ?? '组织待核实' }}</dd></div>
             <div><dt>直接下级</dt><dd>{{ children.length }}</dd></div>
@@ -292,7 +293,7 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
         <el-form-item label="设备">{{ moveFrom.name }}</el-form-item>
         <el-form-item label="当前归属">{{ organizationPath(moveFrom.organization) }}</el-form-item>
         <el-form-item label="目标组织">
-          <el-tree-select v-model="moveTarget" :data="tree" node-key="id" :props="{ value: 'id', label: 'label', children: 'children' }"
+          <el-tree-select v-model="moveTarget" :data="assignableTree" node-key="id" :props="{ value: 'id', label: 'label', children: 'children' }"
             check-strictly filterable clearable :value-on-clear="''" placeholder="未分组" aria-label="目标组织" />
           <small>{{ organizationPath(moveTarget) }}</small>
         </el-form-item>

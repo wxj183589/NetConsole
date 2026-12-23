@@ -21,6 +21,7 @@ _RAIL_SCHEMA = 2
 _SITE_PROFILE_SCHEMA = 3
 _COLLECTION_SCHEMA = 4
 _DEVICE_METADATA_SCHEMA = 5
+_ORGANIZATION_RETIREMENT_SCHEMA = 6
 _TABLE_FIELDS = {
     "organizations": ("org_id", "parent_org_id", "kind", "name"),
     "devices": ("device_id", "name", "kind", "org_id", "retired"),
@@ -42,7 +43,9 @@ _COLLECTION_TABLE_FIELDS = {
 _DEVICE_METADATA_TABLE_FIELDS = {
     "device_metadata": ("device_id","vendor","model","serial","source","updated_at_ns"),
 }
+_ORG_RETIREMENT_TABLE_FIELDS = {"organization_retirements": ("org_id","retired_at_ns")}
 _TABLE_ID_FIELD = {
+    "organization_retirements": "org_id",
     "device_metadata": "device_id",
     "organizations": "org_id",
     "devices": "device_id",
@@ -158,6 +161,8 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
             "org_id": _nullable_id(row["org_id"], "devices.org_id"),
             "retired": row["retired"],
         }
+    if table == "organization_retirements":
+        return {key:_id(row[key],"organization_retirements."+key) for key in ("org_id","retired_at_ns")}
     if table == "device_metadata":
         result = {"device_id": _id(row["device_id"],"device_metadata.device_id"),
                   "source": _enum(row["source"],{"USER_CONFIRMED"},"device_metadata.source"),
@@ -233,6 +238,8 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
         tables.update(_COLLECTION_TABLE_FIELDS)
     if schema >= _DEVICE_METADATA_SCHEMA:
         tables.update(_DEVICE_METADATA_TABLE_FIELDS)
+    if schema >= _ORGANIZATION_RETIREMENT_SCHEMA:
+        tables.update(_ORG_RETIREMENT_TABLE_FIELDS)
     if set(records) != set(tables):
         raise ValueError("Static snapshot must contain exactly the tables approved for its version")
     parsed: dict[str, tuple[dict[str, object], ...]] = {}
@@ -281,6 +288,21 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
             current = parents[current]
         validated.update(chain)
 
+    retired_orgs = {row["org_id"] for row in records.get("organization_retirements",())}
+    for org in retired_orgs:
+        row = organizations.get(org)
+        if row is None or row["kind"] == "line" or row["parent_org_id"] is None:
+            raise ValueError("retired organization must retain exact non-root entity")
+    if any(parent in retired_orgs for parent in parents.values()):
+        raise ValueError("retired organization retains a child reference")
+    if any(row["org_id"] in retired_orgs for row in records["devices"]):
+        raise ValueError("retired organization retains a device reference")
+    if any(row["from_org_id"] in retired_orgs or row["to_org_id"] in retired_orgs for row in records.get("rail_segments",())):
+        raise ValueError("retired organization retains a rail endpoint reference")
+    if any(row["home_org_id"] in retired_orgs for row in records.get("vehicles",())):
+        raise ValueError("retired organization retains a vehicle reference")
+    if any(row["line_org_id"] in retired_orgs for row in records.get("site_profile",())):
+        raise ValueError("retired organization retains a site profile reference")
     devices = {row["device_id"]: row for row in records["devices"]}
     for row in records["devices"]:
         org_id = row["org_id"]
@@ -391,7 +413,7 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
     root = _keys(body, {"kind", "schema", "site_id", "records"}, "Static snapshot")
     if (
         root["kind"] != _KIND or type(root["schema"]) is not int
-        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA, _DEVICE_METADATA_SCHEMA)
+        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA, _DEVICE_METADATA_SCHEMA, _ORGANIZATION_RETIREMENT_SCHEMA)
     ):
         raise ValueError("unrecognized Static snapshot contract")
     site_id = _id(root["site_id"], "site_id")

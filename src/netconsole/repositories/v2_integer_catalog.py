@@ -38,6 +38,7 @@ class OrganizationCatalogEntry:
     parent_org_id: int | None
     kind: str
     name: str
+    retired: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +177,7 @@ def _organization(row: tuple[object, ...]) -> OrganizationCatalogEntry:
         parent_org_id=None if row[1] is None else require_id(row[1]),
         kind=str(row[2]),
         name=str(row[3]),
+        retired=None if len(row)==4 else bool(row[4]),
     )
 
 
@@ -485,9 +487,16 @@ class IntegerCatalog:
         with closing(self.site._open("static")) as connection, connection:
             connection.execute("PRAGMA query_only = ON").close()
             connection.execute("BEGIN").close()
+            retirement_enabled=bool(connection.execute("PRAGMA table_list('organization_retirements')").fetchall())
+            if retirement_enabled:
+                from netconsole.repositories.v2_integer_foundation import _verify_org_retirement_schema
+                _verify_org_retirement_schema(connection)
+            extra = (", EXISTS(SELECT 1 FROM organization_retirements r WHERE r.org_id=o.org_id), "
+                     "EXISTS(SELECT 1 FROM organization_retirements r WHERE r.org_id=p.org_id) "
+                     if retirement_enabled else " ")
             with closing(connection.execute(
                 "SELECT o.org_id, o.parent_org_id, o.kind, o.name, "
-                "p.org_id, p.parent_org_id, p.kind, p.name "
+                 "p.org_id, p.parent_org_id, p.kind, p.name" + extra +
                 "FROM organizations AS o "
                 "LEFT JOIN organizations AS p ON p.org_id = o.parent_org_id "
                 "WHERE o.org_id = ?",
@@ -496,15 +505,17 @@ class IntegerCatalog:
                 row = cursor.fetchone()
             if row is None:
                 return None
-            organization = _organization(row)
+            organization = _organization((*row[:4],row[8]) if retirement_enabled else row[:4])
             if organization.parent_org_id is not None and row[4] is None:
                 raise ValueError("Catalog organization parent is missing")
-            parent = None if row[4] is None else _organization(row[4:8])
+            parent = None if row[4] is None else _organization((*row[4:8],row[9]) if retirement_enabled else row[4:8])
             children = _relation_page(
                 connection,
                 table="organizations",
                 key_column="org_id",
-                columns="org_id, parent_org_id, kind, name",
+                columns="org_id, parent_org_id, kind, name" + (
+                    ", EXISTS(SELECT 1 FROM organization_retirements r WHERE r.org_id=organizations.org_id)" if retirement_enabled else ""
+                ),
                 where="parent_org_id = ?",
                 params=(org_id,),
                 after_id=after_child_id,
@@ -525,17 +536,18 @@ class IntegerCatalog:
         return OrganizationCatalogDetail(organization, parent, children, devices)
 
     def list_organizations(
-        self, *, after_id: int | None = None, limit: int = 100
+        self, *, after_id: int | None = None, limit: int = 100,
     ) -> IntegerCatalogPage[OrganizationCatalogEntry]:
-        return _read_page(
-            self.site,
-            table="organizations",
-            key_column="org_id",
-            columns="org_id, parent_org_id, kind, name",
-            after_id=after_id,
-            limit=limit,
-            convert=_organization,
-        )
+        with closing(self.site._open("static")) as connection, connection:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+            columns="org_id, parent_org_id, kind, name"
+            if connection.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='organization_retirements'").fetchone():
+                from netconsole.repositories.v2_integer_foundation import _verify_org_retirement_schema
+                _verify_org_retirement_schema(connection)
+                columns += ", EXISTS(SELECT 1 FROM organization_retirements r WHERE r.org_id=organizations.org_id)"
+            return _relation_page(connection,table="organizations",key_column="org_id",columns=columns,
+                where="1=1",params=(),after_id=after_id,limit=limit,convert=_organization)
 
 
 __all__ = [

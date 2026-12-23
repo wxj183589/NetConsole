@@ -14,7 +14,7 @@ export function organizationTree(items: IntegerCatalogOrganization[]): Organizat
   for (const item of items) {
     const id = identity(item.org_id)
     if (byId.has(id)) throw new Error('组织结构身份重复')
-    byId.set(id, { id, label: item.name, children: [] })
+    byId.set(id, { id, label: item.retired ? item.name + "（已退役）" : item.name, children: [] })
     parents.set(id, identity(item.parent_org_id))
   }
   const root: OrganizationTreeItem[] = []
@@ -83,5 +83,5 @@ export function inventoryPrimaryAddReady(value: unknown, site: string, launch: s
 
 
 export function inventoryOrganizationRemoveReady(value: unknown, site: string, launch: string): boolean {
-  return inventoryScopedReady(value, site, launch) && value.organization_remove_unused_enabled === true
+  return inventoryScopedReady(value, site, launch) && value.organization_retire_unused_enabled === true
 }

@@ -272,6 +272,8 @@ def _machine_resources(site: PersistentIntegerSite) -> list[dict[str, object]]:
     metadata = {}
     with closing(site._open("static")) as db:
         db.execute("BEGIN")
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='organization_retirements'").fetchone():
+            raise UnsupportedStaticMetadataTransfer("machine resource delta cannot represent organization retirement; use full Static snapshot")
         if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_metadata'").fetchone():
             _verify_exact_table(db,"device_metadata",_DEVICE_METADATA_DDL,"Static device archive metadata")
             for row in db.execute("SELECT m.device_id,m.vendor,m.model,m.serial,m.source,m.updated_at_ns,d.retired FROM device_metadata m JOIN devices d ON d.device_id=m.device_id"):

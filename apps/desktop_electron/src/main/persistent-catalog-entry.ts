@@ -279,7 +279,8 @@ async function presentPersistentCatalog(
               detail: `文件：${preview.filename}（V2 格式 ${preview.snapshot_schema}）\n`
                 + `组织 ${preview.organizations} · 设备 ${preview.devices} · 管理地址 ${preview.management_addresses} · 端口 ${preview.ports}\n`
                 + `AC/FIT-AP 关联 ${preview.fit_ap_ac} · 区间 ${preview.rail_segments} · AP 区间关联 ${preview.fit_ap_segments} · 车辆 ${preview.vehicles}\n`
-                + (preview.snapshot_schema === 5 ? `已确认设备档案属性 ${preview.device_metadata} 条\n` : '未包含设备档案扩展属性\n')
+                + (preview.snapshot_schema >= 5 ? `已确认设备档案属性 ${preview.device_metadata} 条\n` : '未包含设备档案扩展属性\n')
+                + (preview.snapshot_schema === 6 ? `已退役组织 ${preview.organization_retirements} 条\n` : '')
                 + `Syslog 配置：${preview.has_syslog_settings ? '包含' : '不包含'}\nSHA-256：${preview.snapshot_sha256}\n`
                 + '使用包内核验的整数局点/资源身份；目标重复或冲突时拒绝，不覆盖现有局点。该切片不携带 Raw、Tasks 或 History，不会自动启用或切换到新局点。',
               buttons: ['取消', '导入'], defaultId: 0, cancelId: 0, noLink: true,
@@ -319,7 +320,7 @@ async function presentPersistentCatalog(
           const messages = {
             saved: '已导出主机资源交换包。该包只包含整数 Static 资源，接收端会建立本地 ID 映射。',
             exists: '目标文件已存在，没有覆盖。请另选文件名。',
-            unsupported_static_extension: '当前增量格式无法完整表示已退役或缺失的设备档案，请使用完整 Static 快照；未导出任何数据。',
+            unsupported_static_extension: '当前增量格式无法完整表示组织退役或已退役/缺失的设备档案，请使用完整 Static 快照；未导出任何数据。',
             unchanged: '当前 Static 资源没有变化，没有生成新的增量交换包。',
             recovered: '已核对并恢复上次交换包的修订记录。此次未生成新交换包。',
             outside: '只能保存到管理员预先批准的交换目录。',
@@ -353,7 +354,7 @@ async function presentPersistentCatalog(
           const messages = {
             saved: '已保存增量回传包。若还有待回传的结果，可继续导出到另一个文件。',
             exists: '目标文件已存在，没有覆盖。请另选文件名。',
-            unsupported_static_extension: '当前增量格式无法完整表示已退役或缺失的设备档案；未导出回传包。',
+            unsupported_static_extension: '当前增量格式无法完整表示组织退役或已退役/缺失的设备档案；未导出回传包。',
             unchanged: '没有新增的已核实采集结果或 Static 资源变更。',
             recovered: '已核对并恢复上次回传包的修订记录。此次未生成新包，可继续另行导出。',
             outside: '只能保存到管理员预先批准的交换目录。',
@@ -417,7 +418,7 @@ async function presentPersistentCatalog(
               filters: [{ name: `NetConsole V2 ${label}`, extensions: ['zip'] }], properties: ['dontAddToRecent'] }),
           }).catch(() => 'failed' as const)
           if (!isCurrent() || result === 'cancelled' || result === 'unavailable') return
-          const messages = { unsupported_static_extension: '当前增量格式无法完整表示已退役或缺失的设备档案；未导出回传包。', saved: `${label} 增量回传包已保存。`, unchanged: `没有新的完整 ${label} 记录。`,
+          const messages = { unsupported_static_extension: '当前增量格式无法完整表示组织退役或已退役/缺失的设备档案；未导出回传包。', saved: `${label} 增量回传包已保存。`, unchanged: `没有新的完整 ${label} 记录。`,
             recovered: '已恢复上一包的修订记录，此次没有重复导出。', exists: '文件已存在，未覆盖。',
             outside: '请选择已登记交换目录。', failed: '导出失败，请检查采集是否停止、来源和证据是否完整。',
             unconfirmed: '未收到确认，请先检查交换目录及已保存文件。' }

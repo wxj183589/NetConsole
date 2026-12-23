@@ -102,7 +102,7 @@ def _optional_id(value: str | None) -> int | None:
 def _wire_item(row) -> dict:
     return {
         key: encode_id(value) if value is not None and key.endswith("_id") else value
-        for key, value in asdict(row).items()
+        for key, value in asdict(row).items() if not (key == "retired" and value is None)
     }
 
 
@@ -910,7 +910,7 @@ def open_v2_persistent_catalog(
                 "device_primary_add_enabled": ordinary_static_write,
                 "organization_rename_enabled": ordinary_static_write,
                 "organization_create_enabled": ordinary_static_write,
-                "organization_remove_unused_enabled": ordinary_static_write,
+                "organization_retire_unused_enabled": ordinary_static_write,
                 "address_correction_enabled": write_enabled and address_correction_scope,
                 **({
                     "enrolled_history_read": True,
@@ -943,14 +943,14 @@ def open_v2_persistent_catalog(
                 raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
             return write_session
 
-        def mutate(write_session, operation, *, device_metadata=False):
-            if device_metadata and write_session is not runtime_metadata:
+        def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False):
+            if (device_metadata or organization_retirement) and write_session is not runtime_metadata:
                 raise HTTPException(403,"device metadata requires ordinary native runtime writer",headers=_NO_STORE)
             try:
                 if write_session is runtime_metadata:
                     owner = runtime_metadata.metadata_writer()
                     with owner.open(runtime=runtime_metadata) as session:
-                        return session.mutate(operation,device_metadata=device_metadata)
+                        return session.mutate(operation,device_metadata=device_metadata,organization_retirement=organization_retirement)
                 return write_session.mutate(operation)
             except (PersistentCatalogWriteBlocked, OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(
@@ -1769,8 +1769,8 @@ def open_v2_persistent_catalog(
                 raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
             return {**binding, "org_id": encode_id(saved)}
 
-        @app.delete("/api/v2/integer/catalog/organizations/{org_id}/unused")
-        def remove_unused_organization(response: Response, site_id: str, org_id: str,
+        @app.delete("/api/v2/integer/catalog/organizations/{org_id}/retire")
+        def retire_unused_organization(response: Response, site_id: str, org_id: str,
                                        payload: object = Body(...)) -> dict:
             writer = write_scope(site_id, response, metadata=True)
             if writer is not runtime_metadata:
@@ -1778,13 +1778,13 @@ def open_v2_persistent_catalog(
             if type(payload) is not dict or set(payload) != {"expected_name", "expected_kind", "expected_parent_id"}:
                 raise HTTPException(422, "exact organization removal expectation required", headers=_NO_STORE)
             try:
-                saved = mutate(writer, lambda site: site.remove_unused_organization(
+                saved = mutate(writer, lambda site: site.retire_unused_organization(
                     require_id(_optional_id(org_id)), expected_name=payload["expected_name"],
                     expected_kind=payload["expected_kind"], expected_parent_id=decode_id(payload["expected_parent_id"]),
-                ))
+                ),organization_retirement=True)
             except (ValueError, TypeError) as exc:
                 raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
-            return {**binding, "org_id": encode_id(saved), "removed": True}
+            return {**binding, "org_id": encode_id(saved), "retired": True}
 
         if write_session is None:
             # Keep an unapproved persistent Catalog genuinely read-only: do not
@@ -1796,14 +1796,14 @@ def open_v2_persistent_catalog(
                 "/api/v2/integer/catalog/organizations",
                 "/api/v2/integer/catalog/organizations/{org_id}",
                 "/api/v2/integer/catalog/organizations/{org_id}/rename",
-                "/api/v2/integer/catalog/organizations/{org_id}/unused",
+                "/api/v2/integer/catalog/organizations/{org_id}/retire",
             }
             app.router.routes = [
                 route for route in app.router.routes if route.path not in write_paths
                 or (runtime_metadata is not None and route.path in {"/api/v2/integer/catalog/devices", "/api/v2/integer/catalog/organizations"}
                     and "POST" in route.methods)
                 or (runtime_metadata is not None and route.path in {"/api/v2/integer/catalog/devices/{device_id}",
-                        "/api/v2/integer/catalog/organizations/{org_id}/unused"}
+                        "/api/v2/integer/catalog/organizations/{org_id}/retire"}
                     and "DELETE" in route.methods)
                 or (runtime_metadata is not None and route.path in {
                     "/api/v2/integer/catalog/devices/{device_id}",
