@@ -157,7 +157,7 @@ async function exportMultiHistory(combinedProbes=false){
     const result=await downloadBackendResource(v2UnattendedHistoryDownloadRequest(combinedProbes?{...requested,operation:'PROBE_COMBINED'}:requested))
     if(stillCurrent())exportNotice.value=result.status==='saved'?(combinedProbes?'Quick Ping + Heartbeat 联合 Raw/Facts 对账文件已保存。':'多地址 V2 Raw/Facts 对账文件已保存。'):
       result.status==='cancelled'?'已取消多地址导出。':result.status==='started'?'已发起保存，尚未确认完成。':result.error||'多地址导出未完成。'
-  }catch(cause){if(stillCurrent())exportNotice.value=cause instanceof Error?cause.message:String(cause)}
+  }catch{if(stillCurrent())exportNotice.value='多地址导出失败，可重试。' }
   finally{exporting.value=false}
 }
 const rangeReview = ref<HistoryReviewResult>()
@@ -388,8 +388,8 @@ async function exportV2History(): Promise<void> {
       : result.status === 'cancelled' ? '已取消 V2 导出。'
       : result.status === 'started' ? '已发起 V2 文件保存，尚未确认完成。'
       : result.error || 'V2 导出未完成。'
-  } catch (cause) {
-    if (exportStillCurrent(requested, generation)) exportNotice.value = cause instanceof Error ? cause.message : String(cause)
+  } catch {
+    if (exportStillCurrent(requested, generation)) exportNotice.value = 'V2 导出失败，可重试。'
   } finally { exporting.value = false }
 }
 async function loadLocationChoices(){
