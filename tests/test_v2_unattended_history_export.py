@@ -209,7 +209,8 @@ def test_enrolled_syslog_export_refuses_cut_original_segment_without_attachment(
     runtime._selection = SimpleNamespace(location=SimpleNamespace(directory=site.directory.parent,volume_id="v",file_id="f"))
 
     @contextmanager
-    def held(_runtime):
+    def held(_runtime, *, exclusive=False):
+        assert exclusive
         yield site,None,None
 
     @contextmanager
@@ -219,6 +220,7 @@ def test_enrolled_syslog_export_refuses_cut_original_segment_without_attachment(
     # Isolate the segment boundary policy; the supplied row sequence was
     # actually decoded from the original persisted fixture Raw/receipt above.
     monkeypatch.setattr(ProductRuntimeAdmission,"hold_site",held)
+    monkeypatch.setattr(ProductRuntimeAdmission,"collector_guard_drained",property(lambda _: True))
     monkeypatch.setattr(controls,"_protected_profile",protected)
     monkeypatch.setattr(native_replay,"_runtime_run_evidence",lambda *_: (None,None))
     monkeypatch.setattr(native_replay,"read_enrolled_syslog_segment",lambda *_: (bound,rows,payload,receipt))

@@ -227,7 +227,7 @@ def iter_enrolled_export(spool):
         spool.close()
 
 
-def build_enrolled_unattended_history_export(runtime, *, operation, from_at, before_at, device_id, address_id):
+def build_enrolled_unattended_history_export(runtime, *, operation, from_at, before_at, device_id=None, address_id=None, targets=None):
     """Build an atomic-to-caller receipt-time export in a temporary disk spool.
 
     Only committed Facts in the exact half-open interval are enumerated. The
@@ -256,14 +256,28 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
     start, end = history_epoch_millis(start_text)*1_000_000, history_epoch_millis(end_text)*1_000_000
     if not 0 <= start < end <= (1<<63)-1 or end-start > 31*86_400*10**9:
         raise ValueError("导出时间范围必须为非空且不超过 31 天的半开区间")
-    if operation == "SYSLOG" and (device_id is not None or address_id is not None):
+    if operation == "SYSLOG" and (device_id is not None or address_id is not None or targets is not None):
         raise ValueError("Syslog V2 导出仅接受明确的整站范围，不接受设备或地址筛选")
-    if operation in {"HEARTBEAT", "QUICK_PING"}:
-        require_id(device_id)
-        require_id(address_id)
+    if targets is not None:
+        if (device_id is not None or address_id is not None or type(targets) is not tuple
+                or not 1<=len(targets)<=16 or any(type(pair) is not tuple or len(pair)!=2 for pair in targets)):
+            raise ValueError("完整多目标导出要求1至16个明确设备及管理地址，不允许混用单目标")
+        for pair in targets:
+            for value in pair: require_id(value)
+        if len(set(targets))!=len(targets):
+            raise ValueError("完整多目标导出不允许重复设备地址")
+        selections_requested=tuple(sorted(targets))
+    elif operation in {"HEARTBEAT","QUICK_PING"}:
+        require_id(device_id);require_id(address_id)
+        selections_requested=((device_id,address_id),)
+    else:
+        selections_requested=()
+    if not runtime.collector_guard_drained:
+        raise ValueError("当前局点采集或读取仍在进行，完整范围导出需停止采集并等待数据排空后重试")
 
     spool = TemporaryFile(mode="w+b")  # Never under the user's persistent DATA root.
     items = facts_count = 0
+    target_counts={pair:0 for pair in selections_requested}
 
     def write(fragment):
         if spool.tell()+len(fragment) > _ENROLLED_MAX_BYTES:
@@ -300,7 +314,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
         emit_item(item, len(rows))
 
     try:
-        with runtime.hold_site() as (site, root, _held):
+        with runtime.hold_site(exclusive=True) as (site, root, _held):
             header = {
                 "model":"netconsole-v2-unattended-history-export","schema_version":1,
                 "evidence":"V2_TASKS_HISTORY_RAW_FACTS_RECONCILED","authority":"NATIVE_ENROLLED_RUNTIME",
@@ -309,74 +323,86 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                 "interval":{"from":start_text,"before":end_text,"end_inclusive":False,"time_basis":"RECEIVED_AT"},
                 "device_id":device_id,"address_id":address_id,
             }
+            selections=[]
+            if selections_requested:
+                catalog=IntegerCatalog(site)
+                for selected_device,selected_address in selections_requested:
+                    detail=catalog.get_device(selected_device,after_address_id=selected_address-1 or None,limit=1)
+                    if detail is None or len(detail.addresses.items)!=1 or detail.addresses.items[0].address_id!=selected_address:
+                        raise PermissionError("设备和管理地址不属于当前局点")
+                    role=detail.addresses.items[0].role
+                    selection=HistoryIndexSelection(operation,selected_device,selected_address,role,start_text,end_text)
+                    other=HistoryIndexSelection(operation,selected_device,selected_address,"BACKUP" if role=="PRIMARY" else "PRIMARY",start_text,end_text)
+                    if read_history_index(site,other,limit=1)[0]:
+                        raise PermissionError("历史地址角色与当前登记不一致，拒绝不完整导出")
+                    selections.append(selection)
+                if targets is not None:
+                    header["targets"]=[{"device_id":scope.device_id,"address_id":scope.address_id,"role":scope.role} for scope in selections]
             write(json.dumps(header,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8")[:-1]+b',"items":[')
             if operation in {"HEARTBEAT", "QUICK_PING"}:
-                detail = IntegerCatalog(site).get_device(device_id, after_address_id=address_id-1 or None, limit=1)
-                if detail is None or len(detail.addresses.items) != 1 or detail.addresses.items[0].address_id != address_id:
-                    raise PermissionError("设备和管理地址不属于当前局点")
-                role = detail.addresses.items[0].role
-                selection = HistoryIndexSelection(operation,device_id,address_id,role,start_text,end_text)
-                other = HistoryIndexSelection(operation,device_id,address_id,"BACKUP" if role=="PRIMARY" else "PRIMARY",start_text,end_text)
-                if read_history_index(site,other,limit=1)[0]:
-                    raise PermissionError("历史地址角色与当前登记不一致，拒绝不完整导出")
-                cursor = None
-                seen = set()
-                pending = set()
-                while True:
-                    page, more = read_history_index(site,selection,after=cursor,limit=_ENROLLED_PAGE)
-                    for row in page:
-                        if operation == "QUICK_PING":
-                            key = (row.task_id,row.collection_id,row.capture_launch_id)
-                            observation = (*key,row.sequence,row.source_id,row.generation_id,row.received_at)
-                            if key not in seen:
-                                with ExitStack() as pairs:
-                                    verified,origin = read_enrolled_quick_ping_completion(
-                                        site,root,pairs,task_id=row.task_id,session_id=row.collection_id,
-                                        capture_launch_id=row.capture_launch_id,include_raw=True,include_origin=True,
-                                    )
-                                    target,probes,address,rows,proof,originals=verified
-                                    if (target.site_id,target.device_id,target.address_id,target.role) != (
-                                            site.site_id,device_id,address_id,role):
-                                        raise PermissionError("Quick Ping 历史身份与当前选定设备地址不一致")
-                                    if any(not start_text <= history_utc_millis(stamp) < end_text
-                                           for _,stamp,_,_ in originals):
-                                        raise ValueError("所选时间范围截断 Quick Ping 原始完整运行，请扩大时间范围")
-                                    if any(not start_text <= history_utc_millis(fact[9]) < end_text for fact in rows):
-                                        raise ValueError("所选时间范围截断 Quick Ping 完整三探针")
-                                    emit_item({
-                                        "task":{"task_id":row.task_id,"session_id":row.collection_id,
-                                                "state":"COMPLETED","operation":"QUICK_PING",
-                                                "source_id":target.source_id,"generation_id":target.generation_id,
-                                                "capture_launch_id":row.capture_launch_id},
-                                        "target":{**asdict(target),"approved_address":address},
-                                        "facts":[dict(zip(_QUICK_PING_FIELDS,fact,strict=True)) for fact in rows],
-                                        "origin":origin,
-                                        "completion_proof":{"sha256":hashlib.sha256(proof).hexdigest(),
-                                                            "payload_base64":base64.b64encode(proof).decode("ascii")},
-                                        "raw":[{"sequence":seq,"received_at":stamp,
-                                                "sha256":hashlib.sha256(raw).hexdigest(),"size_bytes":len(raw),
-                                                "payload_base64":base64.b64encode(raw).decode("ascii"),
-                                                "receipt_base64":base64.b64encode(receipt).decode("ascii")}
-                                               for seq,stamp,raw,receipt in originals],
-                                    },len(probes))
-                                    pending.update((*key,fact[1],fact[4],fact[5],fact[9]) for fact in rows)
-                                seen.add(key)
-                            if observation not in pending:
-                                raise ValueError("Quick Ping 已提交索引与原始完成证明不一致")
-                            pending.remove(observation)
-                            continue
-                        with ExitStack() as pair:
-                            fact,bound,payload,receipt = read_enrolled_heartbeat_fact(
-                                site,root,pair,run_id=row.collection_id,sequence=row.sequence,
-                                source_id=row.source_id,generation_id=row.generation_id,device_id=device_id,
-                                address_id=address_id,role=role,received_utc=row.received_utc,include_raw=True,
-                            )
-                            if fact[9] != row.received_at:
-                                raise ValueError("Heartbeat 原始接收时间与选定索引不一致")
-                            emit(site,bound,(fact,),payload,receipt,_HEARTBEAT_FIELDS)
-                    if not more:
-                        break
-                    cursor = page[-1].cursor()
+                from heapq import merge
+                def pages(scope):
+                    cursor=None
+                    while True:
+                        page,more=read_history_index(site,scope,after=cursor,limit=_ENROLLED_PAGE)
+                        yield from page
+                        if not more: break
+                        cursor=page[-1].cursor()
+                seen=set()
+                pending=set()
+                for row in merge(*(pages(scope) for scope in selections),key=lambda row:(row.received_utc,row.collection_id,row.sequence,row.device_id,row.address_id)):
+                    device_id,address_id,role=row.device_id,row.address_id,row.role
+                    if operation == "QUICK_PING":
+                        key = (row.task_id,row.collection_id,row.capture_launch_id)
+                        observation = (*key,row.sequence,row.source_id,row.generation_id,row.device_id,row.address_id,row.role,row.received_at)
+                        if key not in seen:
+                            with ExitStack() as pairs:
+                                verified,origin = read_enrolled_quick_ping_completion(
+                                    site,root,pairs,task_id=row.task_id,session_id=row.collection_id,
+                                    capture_launch_id=row.capture_launch_id,include_raw=True,include_origin=True,
+                                )
+                                target,probes,address,rows,proof,originals=verified
+                                if (target.site_id,target.device_id,target.address_id,target.role) != (
+                                        site.site_id,device_id,address_id,role):
+                                    raise PermissionError("Quick Ping 历史身份与当前选定设备地址不一致")
+                                if any(not start_text <= history_utc_millis(stamp) < end_text
+                                       for _,stamp,_,_ in originals):
+                                    raise ValueError("所选时间范围截断 Quick Ping 原始完整运行，请扩大时间范围")
+                                if any(not start_text <= history_utc_millis(fact[9]) < end_text for fact in rows):
+                                    raise ValueError("所选时间范围截断 Quick Ping 完整三探针")
+                                emit_item({
+                                    "task":{"task_id":row.task_id,"session_id":row.collection_id,
+                                            "state":"COMPLETED","operation":"QUICK_PING",
+                                            "source_id":target.source_id,"generation_id":target.generation_id,
+                                            "capture_launch_id":row.capture_launch_id},
+                                    "target":{**asdict(target),"approved_address":address},
+                                    "facts":[dict(zip(_QUICK_PING_FIELDS,fact,strict=True)) for fact in rows],
+                                    "origin":origin,
+                                    "completion_proof":{"sha256":hashlib.sha256(proof).hexdigest(),
+                                                        "payload_base64":base64.b64encode(proof).decode("ascii")},
+                                    "raw":[{"sequence":seq,"received_at":stamp,
+                                            "sha256":hashlib.sha256(raw).hexdigest(),"size_bytes":len(raw),
+                                            "payload_base64":base64.b64encode(raw).decode("ascii"),
+                                            "receipt_base64":base64.b64encode(receipt).decode("ascii")}
+                                           for seq,stamp,raw,receipt in originals],
+                                },len(probes))
+                                target_counts[(device_id,address_id)]+=len(probes)
+                                pending.update((*key,fact[1],fact[4],fact[5],fact[6],fact[7],fact[8],fact[9]) for fact in rows)
+                            seen.add(key)
+                        if observation not in pending:
+                            raise ValueError("Quick Ping 已提交索引与原始完成证明不一致")
+                        pending.remove(observation)
+                        continue
+                    with ExitStack() as pair:
+                        fact,bound,payload,receipt = read_enrolled_heartbeat_fact(
+                            site,root,pair,run_id=row.collection_id,sequence=row.sequence,
+                            source_id=row.source_id,generation_id=row.generation_id,device_id=device_id,
+                            address_id=address_id,role=role,received_utc=row.received_utc,include_raw=True,
+                        )
+                        if fact[9] != row.received_at:
+                            raise ValueError("Heartbeat 原始接收时间与选定索引不一致")
+                        emit(site,bound,(fact,),payload,receipt,_HEARTBEAT_FIELDS)
+                        target_counts[(device_id,address_id)]+=1
                 if pending:
                     raise ValueError("Quick Ping 三探针未全部出现在所选已提交范围")
             else:
@@ -423,7 +449,10 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                 raise LookupError("所选范围没有已提交 V2 History")
             if not site.active():
                 raise PermissionError("导出期间局点租约已结束")
-            write(b'],"summary":'+json.dumps({"items":items,"facts":facts_count,"complete_committed_range":True},
+            summary={"items":items,"facts":facts_count,"complete_committed_range":True}
+            if targets is not None:
+                summary["targets"]=[{"device_id":device,"address_id":address,"facts":count} for (device,address),count in target_counts.items()]
+            write(b'],"summary":'+json.dumps(summary,
                                              separators=(",",":")).encode("ascii")+b"}")
         # hold_site revalidates the native enrollment on exit. A failed
         # verification destroys the spool before opening the HTTP attachment.

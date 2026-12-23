@@ -583,3 +583,64 @@ def test_heartbeat_batch_individual_window_preserves_sibling_and_native_fence(mo
     import sqlite3
     with sqlite3.connect(leaf/"history.sqlite3") as db:
         assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone()==(3,)
+
+
+def test_enrolled_export_multi_address_and_native_drain(monkeypatch,tmp_path,enrolled):
+    from netconsole.backend import v2_unattended_history_export as export_impl
+    owned, leaf, _, _, _ = runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    enrollment,launch=owned.enrollment,owned.launch_id
+    token="a"*32; headers={"x-netconsole-session":token}
+    params={"site_id":str(enrollment.site_id),"launch_id":launch}
+    export="/api/v2/integer/unattended/history/export"
+    selection={"site_id":params["site_id"],"requested_launch_id":launch,"operation":"HEARTBEAT",
+               "from_at":"2026-01-01T04:00:00.000Z","before_at":"2026-01-01T04:00:01.000Z",
+               "targets":json.dumps([["11","22"],["11","21"]])}
+    entered=Event()
+    def fping(**kwargs):
+        address=kwargs["target"]
+        kwargs["process_observer"](_Child())
+        for seq in (1,2):
+            data=json.dumps({"resp":{"host":address,"seq":seq,"rtt":12.25}}).encode()
+            kwargs["persist_timed_output"](data,_STAMP,kwargs["timeout_ms"])
+        entered.set()
+        assert kwargs["stop_event"].wait(3)
+        return iter(())
+    monkeypatch.setattr(adapter,"run_fping_v5_json",fping)
+    monkeypatch.setattr(export_impl,"_ENROLLED_PAGE",1)
+    with catalog.open_v2_persistent_catalog(enrollment,session_token=token,launch_id=launch,
+            runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        for address_id in ("22","21"):
+            chosen={"device_id":"11","address_id":address_id}
+            if address_id=="22":
+                assert client.post("/api/v2/integer/runtime/local-source",params=params,headers=headers,json=chosen).status_code==200
+            started=client.post("/api/v2/integer/heartbeat/start",params=params,headers=headers,json=chosen)
+            assert started.status_code==202,started.text
+            assert entered.wait(3)
+            entered.clear()
+            refused=client.get(export,params=selection,headers=headers)
+            assert refused.status_code==409 and "等待数据排空" in refused.text and "content-disposition" not in refused.headers
+            assert not owned.collector_guard_drained
+            stopped=client.post(f"/api/v2/integer/unattended/heartbeat-runs/{started.json()['run_id']}/stop",params=params,headers=headers)
+            assert stopped.status_code==200,stopped.text
+        result=client.get(export,params=selection,headers=headers)
+        assert result.status_code==200,result.text
+        assert int(result.headers["content-length"])==len(result.content)
+        document=result.json()
+        assert [item["facts"][0]["address_id"] for item in document["items"]]==[22,22,21,21]
+        assert [item["facts"][0]["role"] for item in document["items"]]==["BACKUP","BACKUP","PRIMARY","PRIMARY"]
+        assert document["summary"]=={"items":4,"facts":4,"complete_committed_range":True,
+            "targets":[{"device_id":11,"address_id":21,"facts":2},{"device_id":11,"address_id":22,"facts":2}]}
+        for target_list in ([["11","22"],["11","22"]],[["11","999"]],[["11",str(i+1)] for i in range(17)]):
+            rejected=client.get(export,params=selection|{"targets":json.dumps(target_list)},headers=headers)
+            assert rejected.status_code in {400,403,409} and "content-disposition" not in rejected.headers
+        rejected=client.get(export,params=selection|{"device_id":"11","address_id":"22"},headers=headers)
+        assert rejected.status_code==400 and "content-disposition" not in rejected.headers
+        raw=sorted((leaf/"raw"/"heartbeat").glob("run-*/2.raw"))[-1]
+        original=raw.read_bytes()
+        raw.write_bytes(original+b"corrupt")
+        try:
+            rejected=client.get(export,params=selection,headers=headers)
+            assert rejected.status_code>=400 and "content-disposition" not in rejected.headers
+        finally:
+            raw.write_bytes(original)
+        assert client.get(export,params=selection,headers=headers).content==result.content
