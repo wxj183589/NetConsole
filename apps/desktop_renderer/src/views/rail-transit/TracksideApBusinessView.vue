@@ -277,6 +277,23 @@ const nativeLldpLoading = ref(false)
 const nativeLldpError = ref('')
 const nativeCollectionBusy = ref(false)
 const nativeCollectionError = ref('')
+const nativeCollectionStatus = ref('')
+const nativeOpticalHistoryRevision = ref(0)
+const nativeApprovedOpticalTargets = computed(() => {
+  nativeRuntimeRevision.value
+  if (!nativeScope.value) return []
+  const scopes = getRuntimeConfig().v2NativeCollectionScopes || []
+  return nativeVisibleRows.value.flatMap(row => scopes
+    .filter(scope => scope.operation === 'fit-ap' && scope.deviceId === String(row.fit_ap_id))
+    .map(scope => ({ row, addressId: scope.addressId })))
+})
+function openApprovedOpticalTarget(): void {
+  const targets = nativeApprovedOpticalTargets.value
+  if (nativeCollectionBusy.value || targets.length !== 1) return
+  const { row, addressId } = targets[0]
+  if (!canRequestV2NativeCollection('fit-ap', String(row.fit_ap_id), addressId)) return
+  openNativeDetail(row, addressId)
+}
 const nativeLldpHistoryRevision = ref(0)
 const nativeSwitchPortHistoryRevision = ref(0)
 const nativeHistorySiteId = computed(() => nativeScope.value?.siteId || '')
@@ -452,6 +469,8 @@ function nativeLldpRowKey(row: NativeLldpDisplayRow): string {
   return String(row.rowIndex)
 }
 function closeNativeDetail(): void {
+  nativeCollectionStatus.value = ''
+  nativeCollectionError.value = ''
   nativeLldpOpened.value = false
   invalidateNativeLldp()
   nativeDetailController?.abort()
@@ -502,8 +521,13 @@ async function loadNativeOptical(after?: string): Promise<void> {
 }
 async function collectNativeFitApOptical(): Promise<void> {
   const row = nativeDetailRow.value
+  const key = nativeScopeKey.value
   const addressId = nativeOpticalAddress.value
-  if (!row || !addressId) return
+  if (nativeCollectionBusy.value || !key || !row || !addressId || !nativeDetail.value
+    || !nativeOpticalAddresses.value.some(address => String(address.address_id) === addressId)
+    || nativeDetail.value.controller_id === null || String(nativeDetail.value.controller_id) !== String(row.ac_id)) return
+  const isCurrent = () => key === nativeScopeKey.value && pageActive.value && nativeDetailVisible.value
+    && String(nativeDetailRow.value?.fit_ap_id) === String(row.fit_ap_id) && nativeOpticalAddress.value === addressId
   const deviceId = String(row.fit_ap_id)
   if (!canRequestV2NativeCollection('fit-ap', deviceId, addressId)) {
     nativeCollectionError.value = '当前 AP/地址不在已批准的一次采集范围内。'
@@ -511,24 +535,41 @@ async function collectNativeFitApOptical(): Promise<void> {
   }
   nativeCollectionBusy.value = true
   nativeCollectionError.value = ''
+  nativeCollectionStatus.value = '正在采集已批准的 AP 地址…'
   try {
     const result = await requestV2NativeCollection({ operation: 'fit-ap', deviceId, addressId })
+    if (!isCurrent()) return
+    nativeOpticalHistoryRevision.value += 1
+    nativeCollectionStatus.value = result.status === 'observed' ? '原始数据已保存，当前事实已发布；正在重新读取。'
+      : result.status === 'raw_only' ? '仅原始数据已保存，当前事实尚未发布。' : ''
+
     if (result.status === 'observed') ElMessage.success('AP 光衰已采集并发布到 V2 当前事实；原始数据已保存。')
     else if (result.status === 'raw_only') ElMessage.warning('AP 光衰原始数据已保存，但当前事实尚未发布。')
     else throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : 'AP 光衰采集失败，未发布当前事实。')
     await loadNativeOptical()
+    if (!isCurrent()) return
+    const readback = nativeOpticalPage.value
+    nativeCollectionStatus.value = result.status === 'observed'
+      ? (readback?.items.length ? '已重新读取当前光衰事实；历史记录可独立核对。' : '当前光衰事实未能读回，请核对历史记录；不要重复采集。')
+      : '仅原始数据已保存，当前事实尚未发布。'
     await refreshNativeBusinessAfterCollection()
   } catch (cause) {
-    nativeCollectionError.value = cause instanceof Error ? cause.message : 'AP 光衰采集失败。'
+    if (isCurrent()) {
+      nativeCollectionStatus.value = ''
+      nativeCollectionError.value = cause instanceof Error ? cause.message : 'AP 光衰采集失败。'
+    }
   } finally {
     nativeCollectionBusy.value = false
   }
 }
 async function collectNativeSwitchLldp(): Promise<void> {
   const row = nativeDetailRow.value
-  if (!row || row.switch_device_id == null || row.switch_address_id == null) return
+  const key = nativeScopeKey.value
+  if (nativeCollectionBusy.value || !key || !row || row.switch_device_id == null || row.switch_address_id == null) return
   const deviceId = String(row.switch_device_id)
   const addressId = String(row.switch_address_id)
+  const isCurrent = () => key === nativeScopeKey.value && pageActive.value && nativeDetailVisible.value
+    && String(nativeDetailRow.value?.switch_device_id) === deviceId && String(nativeDetailRow.value?.switch_address_id) === addressId
   if (!canRequestV2NativeCollection('switch-lldp', deviceId, addressId)) {
     nativeCollectionError.value = '当前交换机/地址不在已批准的一次采集范围内。'
     return
@@ -537,14 +578,15 @@ async function collectNativeSwitchLldp(): Promise<void> {
   nativeCollectionError.value = ''
   try {
     const result = await requestV2NativeCollection({ operation: 'switch-lldp', deviceId, addressId })
+    if (!isCurrent()) return
     if (result.status === 'observed') ElMessage.success('交换机 LLDP 已采集并发布到 V2 当前事实；原始数据已保存。')
     else if (result.status === 'raw_only') ElMessage.warning('交换机 LLDP 原始数据已保存，但当前事实尚未发布。')
     else throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : '交换机 LLDP 采集失败，未发布当前事实。')
     nativeLldpHistoryRevision.value += 1
     await loadNativeLldp()
-    await refreshNativeBusinessAfterCollection()
+    if (isCurrent()) await refreshNativeBusinessAfterCollection()
   } catch (cause) {
-    nativeCollectionError.value = cause instanceof Error ? cause.message : '交换机 LLDP 采集失败。'
+    if (isCurrent()) nativeCollectionError.value = cause instanceof Error ? cause.message : '交换机 LLDP 采集失败。'
   } finally {
     nativeCollectionBusy.value = false
   }
@@ -600,9 +642,11 @@ async function readNativeDetail(preferredAddress = ''): Promise<void> {
     }
     nativeDetail.value = detail
     const addresses = nativeOpticalAddresses.value
-    const selected = addresses.find((address) => String(address.address_id) === preferredAddress)
-      || (addresses.length === 1 ? addresses[0] : undefined)
+    const selected = preferredAddress
+      ? addresses.find((address) => String(address.address_id) === preferredAddress)
+      : (addresses.length === 1 ? addresses[0] : undefined)
     nativeOpticalAddress.value = selected ? String(selected.address_id) : ''
+    if (preferredAddress && !selected) nativeOpticalError.value = '指定管理地址不在当前已核实资料中，请核对目标；未自动改用其他地址。'
     if (selected && detail.controller_id !== null) void loadNativeOptical()
   } catch {
     if (!current.signal.aborted && nativeDetailController === current && key === nativeScopeKey.value) {
@@ -616,14 +660,16 @@ async function readNativeDetail(preferredAddress = ''): Promise<void> {
     }
   }
 }
-function openNativeDetail(row: NativeTracksideRow): void {
+function openNativeDetail(row: NativeTracksideRow, preferredAddress = ''): void {
   if (!nativeScope.value || !nativeVisibleRows.value.some((item) => String(item.fit_ap_id) === String(row.fit_ap_id))) return
   closeNativeDetail()
   nativeDetailRow.value = row
   nativeDetailVisible.value = true
-  void readNativeDetail()
+  void readNativeDetail(preferredAddress)
 }
 function selectNativeOpticalAddress(): void {
+  nativeCollectionStatus.value = ''
+  nativeCollectionError.value = ''
   invalidateNativeOptical()
   if (nativeOpticalAddress.value) void loadNativeOptical()
 }
@@ -2069,6 +2115,8 @@ onBeforeUnmount(() => {
       <div class="actions">
         <el-button :loading="nativeLoading" :disabled="!nativeScope" @click="refreshNativeAfterMenu">刷新</el-button>
         <el-button type="primary" disabled title="轨旁 AP 光衰批量更新尚未接管">更新全部光衰</el-button>
+        <el-button v-if="nativeApprovedOpticalTargets.length === 1" type="primary"
+          :disabled="nativeLoading || nativeCollectionBusy" @click="openApprovedOpticalTarget">定位本页已批准光衰目标</el-button>
       </div>
     </header>
     <section class="scope-summary">
@@ -2190,6 +2238,7 @@ onBeforeUnmount(() => {
           <p v-if="!nativeOpticalAddresses.length">没有可用管理地址。</p>
           <el-alert v-if="nativeOpticalError" :title="nativeOpticalError" type="warning" :closable="false" />
           <el-alert v-if="nativeCollectionError" :title="nativeCollectionError" type="warning" :closable="false" />
+          <p v-if="nativeCollectionStatus" role="status">{{ nativeCollectionStatus }}</p>
           <p v-if="nativeOpticalLoading">正在读取已保存的当前光衰…</p>
           <NcDataTable v-if="nativeOpticalPage" table-id="trackside-native-ap-optical" route-key="/rail-transit/trackside-ap-business" :data="nativeOpticalPage.items" :columns="nativeOpticalColumns" :row-key="nativeOpticalRowKey" :show-column-settings="false" :height="240" empty-text="本页无已验证的当前光衰记录" />
           <div v-if="nativeOpticalPage" class="actions">
@@ -2198,6 +2247,7 @@ onBeforeUnmount(() => {
           </div>
           <V2CollectionHistoryPanel
             v-if="nativeHistorySiteId && nativeOpticalAddress"
+            :key="`trackside-optical-${nativeOpticalAddress}-${nativeOpticalHistoryRevision}`"
             :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="FIT_AP_OPTICAL"
             :device-id="nativeDetailRow.fit_ap_id" :address-id="nativeOpticalAddress" />
         </template>

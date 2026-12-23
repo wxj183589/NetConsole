@@ -854,6 +854,79 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
+  it('locates only the visible approved AP address and reads persisted facts after explicit collection', async () => {
+    const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+    const row: NativeRow = {
+      fit_ap_id: '9007199254740995', ac_id: 3, planning_state: 'not_recorded',
+      switch_device_id: null, switch_address_id: null, association_state: 'unavailable', ap_optical_state: 'unavailable',
+      lldp_observed_at_ns: null, ap_optical_observed_at_ns: null, site: 'TEST station', device_name: null,
+      switch_vendor: null, interface_name: null, link_status: null, ap_mac: null, ap_name: 'Approved AP',
+      switch_rx_power: null, switch_optical_status: null, ap_rx_power: null, ap_optical_status: null, updated_at: null,
+    }
+    const other = { ...row, fit_ap_id: '9007199254740997', ap_name: 'Other AP' }
+    nativeApi.getTracksideApBusinessPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
+      items: [row, other], next_cursor: null, facts_status: 'unavailable', verified_zero_switch_observations: 0 })
+    const primary = { address_id: '9007199254740998', role: 'PRIMARY', address: '192.0.2.12' }
+    const backup = { address_id: '9007199254740999', role: 'BACKUP', address: '192.0.2.13' }
+    nativeApi.getIntegerCatalogDevice.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
+      device: { device_id: row.fit_ap_id, name: row.ap_name, kind: 'fit_ap', retired: false, org_id: 1 },
+      controller_id: 3, addresses: { items: [primary, backup], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null } })
+    nativeApi.getFitApOpticalPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
+      fit_ap_id: row.fit_ap_id, address_id: backup.address_id, next_cursor: null,
+      items: [{ interface: 'GE1/0/1', ac_id: 3, source_id: 4, generation_id: 1, observed_at_ns: '101', rx_dbm: 0, tx_dbm: null }] })
+    nativeApi.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId, items: [], has_more: false })
+    platformMocks.v2NativeCollectionScopes = [{ operation: 'fit-ap', deviceId: String(row.fit_ap_id), addressId: backup.address_id }]
+    platformMocks.hostType = 'electron'
+    platformMocks.runtimeBinding = scope
+    platformMocks.requestV2NativeCollection.mockResolvedValue({ status: 'observed' })
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
+    const wrapper = mount(TracksideApBusinessView, { global: { directives: { loading: () => undefined }, stubs: {
+      ...ElementStubs, NcDataTable: NcDataTableStub, NcMultiValueFilter: NcMultiValueFilterStub,
+      V2CollectionHistoryPanel: defineComponent({ template: '<div>History</div>' }),
+      NcFloatingWindow: defineComponent({ props: { modelValue: Boolean, title: String }, template: '<div v-if="modelValue"><h2>{{ title }}</h2><slot /></div>' }),
+    } } })
+    await flushPromises()
+    expect(buttons(wrapper, '更新全部光衰')[0].attributes('disabled')).toBeDefined()
+    nativeApi.getIntegerCatalogDevice.mockResolvedValueOnce({ site_id: scope.siteId, launch_id: scope.launchId,
+      device: { device_id: row.fit_ap_id, name: row.ap_name, kind: 'fit_ap', retired: false, org_id: 1 },
+      controller_id: 3, addresses: { items: [primary], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null } })
+    await buttons(wrapper, '定位本页已批准光衰目标')[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('未自动改用其他地址')
+    expect(buttons(wrapper, '采集当前光衰')).toHaveLength(0)
+    expect(nativeApi.getFitApOpticalPage).not.toHaveBeenCalled()
+    await buttons(wrapper, '定位本页已批准光衰目标')[0].trigger('click')
+    await flushPromises()
+    expect(platformMocks.requestV2NativeCollection).not.toHaveBeenCalled()
+    expect(nativeApi.getFitApOpticalPage.mock.calls[0][0]).toEqual({ ...scope, fitApId: row.fit_ap_id, addressId: backup.address_id })
+    expect(buttons(wrapper, '采集当前光衰')).toHaveLength(1)
+    await buttons(wrapper, '采集当前光衰')[0].trigger('click')
+    await flushPromises()
+    expect(platformMocks.requestV2NativeCollection).toHaveBeenCalledExactlyOnceWith({
+      operation: 'fit-ap', deviceId: row.fit_ap_id, addressId: backup.address_id,
+    })
+    expect(wrapper.text()).toContain('已重新读取当前光衰事实')
+    expect(nativeApi.getTracksideApBusinessPage).toHaveBeenCalledTimes(2)
+    expect(api.startTracksideApUpdate).not.toHaveBeenCalled()
+    // A pending response from the prior launch must not produce readback or
+    // success state in the next site.
+    let finish!: (value: { status: string }) => void
+    platformMocks.requestV2NativeCollection.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    await buttons(wrapper, '采集当前光衰')[0].trigger('click')
+    await flushPromises()
+    markSiteContextSwitching()
+    await flushPromises()
+    const beforeRows = nativeApi.getTracksideApBusinessPage.mock.calls.length
+    const beforeOptical = nativeApi.getFitApOpticalPage.mock.calls.length
+    finish({ status: 'observed' })
+    await flushPromises()
+    expect(nativeApi.getTracksideApBusinessPage.mock.calls.length).toBe(beforeRows)
+    expect(nativeApi.getFitApOpticalPage.mock.calls.length).toBe(beforeOptical)
+    expect(wrapper.text()).not.toContain('已重新读取当前光衰事实')
+    wrapper.unmount()
+  })
+
   it('opens native AP business detail and re-reads persisted optical and LLDP evidence when returning from the native menus', async () => {
     const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const row: NativeRow = {
