@@ -958,3 +958,67 @@ def test_runtime_syslog_high_water_streams_all_reserved_native_names(monkeypatch
         assert (parent/"run-9501-session-9501-stream-9501").is_dir()
         assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code==200
     assert marker.read_bytes()==b"interrupted fixture allocation" and incomplete.is_dir()
+
+
+def test_runtime_syslog_bounded_preview_retains_every_fact_for_cold_paging(monkeypatch,tmp_path,enrolled):
+    from netconsole.backend import v2_product_runtime_syslog_history as replay
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
+    from netconsole.services.local_network_services.syslog_facts_parser import _payload_fields
+
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (raw,history,segment):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (raw,evidence):
+        monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    for module in (evidence,replay):
+        monkeypatch.setattr(module,"_protected_profile",protected)
+    monkeypatch.setattr(segment,"_publish_approved_empty_pair",lambda *a,**kw:
+        pair._publish_approved_empty_pair(*a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
+    token="a"*32
+    headers={"x-netconsole-session":token}
+    endpoint="/api/v2/integer/syslog"
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    config=SyslogListenerConfig("127.0.0.1",_port(),False,True)
+    amount=desktop._READBACK_PREVIEW_LIMIT+32
+    payloads=[f"<34>Dec 22 12:00:00 host sample-{i}".encode() for i in range(amount)]
+    messages=[_payload_fields(payload)["message"] for payload in payloads]
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
+            runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
+        expected=client.get(endpoint+"/config",params=scope,headers=headers).json()["saved_listener"]["revision"]
+        assert client.put(endpoint+"/config",params=scope,headers=headers,json={**config.as_settings(),"expected_revision":expected}).status_code==200
+        assert client.post(endpoint+"/reopen",params=scope,headers=headers).status_code==200
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+            for payload in payloads:
+                udp.sendto(payload,("127.0.0.1",config.port))
+        status=lambda:client.get(endpoint+"/status",params=scope,headers=headers).json()
+        _wait(lambda:status()["storage"]["sealed_records"]==amount)
+        stopped=client.post(endpoint+"/stop",params=scope,headers=headers)
+        assert stopped.status_code==200,stopped.text
+        assert stopped.json()["confirmed_facts"]==amount
+        data=client.get(endpoint+"/readback",params=scope,headers=headers).json()
+        assert data["coverage"]=="LATEST_COMMITTED_PREVIEW" and data["has_more"]
+        assert data["count"]==desktop._READBACK_PREVIEW_LIMIT and data["total_count"]==amount
+        assert [row["message"] for row in data["readback"]]==messages[-desktop._READBACK_PREVIEW_LIMIT:]
+        facts=client.get(endpoint+"/facts",params=scope,headers=headers).json()
+        assert facts["facts"]==data["readback"] and facts["total_count"]==amount and facts["has_more"]
+    reopened=ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
+    low,high=runtime_syslog_test_receive_bounds(leaf)
+    scope={"site_id":str(reopened.enrollment.site_id),"requested_launch_id":reopened.launch_id,
+           "device_id":"11","address_id":"22","received_from_ns":str(low),
+           "received_before_ns":str(high+1),"limit":32}
+    with catalog.open_v2_persistent_catalog(reopened.enrollment,session_token=token,launch_id=reopened.launch_id,
+            runtime_admission=reopened,live_static_enrollment=reopened.live_static_enrollment) as app,TestClient(app) as client:
+        rows=[]
+        cursor={}
+        while True:
+            page=client.get("/api/v2/integer/history-index/syslog-facts",params=scope|cursor,headers=headers)
+            assert page.status_code==200,page.text
+            body=page.json();rows.extend(body["items"])
+            assert len(rows)<=amount
+            if not body["has_more"]:break
+            cursor={f"after_{key}":str(value) for key,value in body["next_cursor"].items()}
+        assert [row["message"] for row in rows]==messages
+        assert [int(row["sequence"]) for row in rows]==list(range(1,amount+1))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 import hashlib
@@ -33,6 +34,9 @@ from netconsole.services.ground_unattended.integer_syslog_runtime import Integer
 from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
 
 _REVISION_LENGTH = 64
+# Historical Facts stay in SQLite. Current-run readback is an explicitly
+# bounded diagnostic preview, never the full persisted History.
+_READBACK_PREVIEW_LIMIT = 128
 
 
 def syslog_listener_revision(site_id: int, config: SyslogListenerConfig) -> str:
@@ -98,7 +102,8 @@ class _NativeRunHandoff:
         self._collection_tasks: dict[int, dict[str, object]] = {}
         self._collection_entries = {}
         self._collection_index_ids = None
-        self._facts: list[dict[str, object]] = []
+        self._facts_preview: deque[PublishedSyslogFact] = deque(maxlen=_READBACK_PREVIEW_LIMIT)
+        self._facts_total = 0
         self._terminal_storage: dict[str, int | bool] = {}
 
     def begin(self):
@@ -170,7 +175,8 @@ class _NativeRunHandoff:
                     facts = self.history(segment, publish=True)
                     observed = self._promote_collection_task(admission, segment, len(facts))
                     self._collection_entries[admission.task_id] = (observed, admission, segment)
-                    self._facts.extend(asdict(item) for item in facts)
+                    self._facts_preview.extend(facts)
+                    self._facts_total += len(facts)
                     self._collection_tasks[admission.task_id].update(
                         state="COMPLETED", outcome="OBSERVED", fact_count=len(facts),
                     )
@@ -246,8 +252,15 @@ class _NativeRunHandoff:
             return self.writer.collection_tasks()
         return tuple(dict(row) for row in self._collection_tasks.values())
 
+    def readback_summary(self):
+        return tuple(asdict(item) for item in self._facts_preview), self._facts_total
+
     def readback(self):
-        return tuple(dict(item) for item in self._facts)
+        return self.readback_summary()[0]
+
+    @property
+    def confirmed_fact_count(self):
+        return self._facts_total
 
 
 @dataclass(frozen=True, slots=True)
@@ -408,13 +421,21 @@ class IntegerSyslogDesktopRuntime:
                 raise RuntimeError("integer Syslog Desktop drain is unconfirmed")
             return self.start()
 
-    def readback(self) -> tuple[dict[str, object], ...]:
+    def readback_summary(self) -> tuple[tuple[dict[str, object], ...], int]:
         with self._lock:
             if self._native is not None:
                 if not self._native.approval.project_after_close:
                     raise RuntimeError("native History requires independently retained segment evidence")
-                return self._native.readback()
-            return tuple(dict(item) for item in self._approval.durable.read_facts())
+                return self._native.readback_summary()
+            rows = tuple(dict(item) for item in self._approval.durable.read_facts())
+            return rows, len(rows)
+
+    def readback(self) -> tuple[dict[str, object], ...]:
+        return self.readback_summary()[0]
+
+    @property
+    def confirmed_fact_count(self):
+        return self._native.confirmed_fact_count if self._native is not None else len(self.readback())
 
     def collection_tasks(self) -> tuple[dict[str, object], ...]:
         with self._lock:
