@@ -661,6 +661,18 @@ def open_v2_persistent_catalog(
             quick_ping_history, quick_ping_prior_history, heartbeat_history_reader, syslog_history_reader,
         ))
 
+        runtime_metadata = runtime_admission if write_session is None and runtime_admission is not None and enrollment.primary_site_id is None else None
+
+        def metadata_ready():
+            if runtime_metadata is None or not site.active():
+                return False
+            try:
+                with runtime_metadata.hold_site():
+                    runtime_metadata.metadata_writer()
+                    return True
+            except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+                return False
+
         @app.get("/api/v2/integer/ready")
         def ready(response: Response) -> dict:
             if not site.active():
@@ -671,6 +683,7 @@ def open_v2_persistent_catalog(
             return {
                 **binding, "status": "ready", "profile": "persistent-readonly",
                 "write_enabled": write_enabled,
+                "metadata_edit_enabled": write_enabled or metadata_ready(),
                 "address_correction_enabled": write_enabled and address_correction_scope,
                 **({
                     "enrolled_history_read": True,
@@ -685,8 +698,12 @@ def open_v2_persistent_catalog(
             response.headers.update(_NO_STORE)
             return IntegerCatalog(site)
 
-        def write_scope(site_id: str, response: Response):
+        def write_scope(site_id: str, response: Response, *, metadata=False):
             scope(site_id, response)
+            if metadata and runtime_metadata is not None:
+                if not site.active():
+                    raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+                return runtime_metadata
             if write_session is None:
                 raise HTTPException(403, "operator Catalog write approval required", headers=_NO_STORE)
             if not site.active():
@@ -695,6 +712,10 @@ def open_v2_persistent_catalog(
 
         def mutate(write_session, operation):
             try:
+                if write_session is runtime_metadata:
+                    owner = runtime_metadata.metadata_writer()
+                    with owner.open(runtime=runtime_metadata) as session:
+                        return session.mutate(operation)
                 return write_session.mutate(operation)
             except (PersistentCatalogWriteBlocked, OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(
@@ -1211,14 +1232,14 @@ def open_v2_persistent_catalog(
 
         @app.put("/api/v2/integer/catalog/devices/{device_id}")
         def update_device(response: Response, site_id: str, device_id: str, payload: object = Body(...)) -> dict:
-            writer = write_scope(site_id, response)
+            writer = write_scope(site_id, response, metadata=True)
             if type(payload) is not dict or set(payload) not in (
                 {"name", "kind", "org_id"},
                 {"name", "kind", "org_id", "primary_address", "backup_address"},
             ):
                 raise HTTPException(422, "device edits require native V2 metadata and optional address pair", headers=_NO_STORE)
             correcting_address = "primary_address" in payload
-            if correcting_address and not address_correction_scope:
+            if correcting_address and (writer is runtime_metadata or not address_correction_scope):
                 raise HTTPException(403, "management address correction requires a catalog-only owner with no approved collection or history read", headers=_NO_STORE)
             try:
                 identity = _optional_id(device_id)
@@ -1231,9 +1252,14 @@ def open_v2_persistent_catalog(
                 if not correcting_address:
                     values.pop("primary_address")
                     values.pop("backup_address")
-                saved_id = mutate(writer, lambda site: site.save_device(
-                    **values, device_id=identity,
-                ))
+                def edit_device(site):
+                    if writer is runtime_metadata:
+                        current = IntegerCatalog(site).get_device(identity, limit=1)
+                        if current is None or current.device.kind != values["kind"] or current.device.retired:
+                            raise ValueError("ordinary metadata edits cannot change device type or retired identity")
+                    return site.save_device(**values, device_id=identity)
+
+                saved_id = mutate(writer, edit_device)
             except (OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(409, "persistent V2 Catalog write could not be committed", headers=_NO_STORE) from exc
             except ValueError as exc:
@@ -1299,7 +1325,11 @@ def open_v2_persistent_catalog(
                 "/api/v2/integer/catalog/organizations",
                 "/api/v2/integer/catalog/organizations/{org_id}",
             }
-            app.router.routes = [route for route in app.router.routes if route.path not in write_paths]
+            app.router.routes = [
+                route for route in app.router.routes if route.path not in write_paths
+                or (runtime_metadata is not None and route.path == "/api/v2/integer/catalog/devices/{device_id}"
+                    and "PUT" in route.methods)
+            ]
 
         _install_catalog_device_reads(app, scope, binding)
 
@@ -1664,6 +1694,16 @@ def open_v2_persistent_catalog(
                 return write_session.receipt if write_session.receipt != catalog_write_owner.receipt else None
 
             app.state.capture_catalog_successor = capture_catalog_successor
+        elif runtime_metadata is not None:
+            original_runtime_receipt = runtime_metadata.static_receipt
+            def capture_runtime_catalog_successor():
+                if shutdown_result != "closed" or runtime_metadata.static_receipt == original_runtime_receipt:
+                    return None
+                with runtime_metadata.hold_site():
+                    return runtime_metadata.static_receipt
+
+            app.state.capture_catalog_successor = capture_runtime_catalog_successor
+            app.state.catalog_successor_is_runtime = True
         try:
             yield app
         finally:

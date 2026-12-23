@@ -1,0 +1,168 @@
+"""Actual SQLite metadata edits through the enrolled product runtime; native handles emulated."""
+from contextlib import contextmanager
+from dataclasses import replace
+from hashlib import sha256
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from netconsole.application.rail_transit import v2_integer_persistent_bootstrap as bootstrap
+from netconsole.application.rail_transit import v2_integer_persistent_collector_lease as collector
+from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.backend import v2_persistent_catalog_writer as writer
+from netconsole.backend import v2_product_runtime_admission as runtime
+from netconsole.backend import v2_product_local_source as local_source
+from netconsole.repositories import v2_integer_foundation as foundation
+from netconsole.repositories import v2_persistent_catalog as repo_catalog
+from netconsole.storage import v2_catalog_operator_receipt as controls
+
+
+@pytest.fixture
+def admitted(tmp_path,monkeypatch):
+    root=tmp_path/"data";root.mkdir()
+    control=tmp_path/"control";control.mkdir()
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE","0")
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA",raising=False)
+    site=foundation.initialize_integer_site(root,8)
+    line=site.register_organization("line","line")
+    site.register_site_profile("test primary",line)
+    site.set_syslog_settings()
+    device=site.save_device("before",kind="switch",org_id=line,primary_address="192.0.2.1")
+    guard=site.directory/collector._GUARD;guard.touch()
+    persistent=foundation.PersistentIntegerSite(root,8)
+    digest=sha256(writer._static_snapshot(persistent)).hexdigest()
+    volume="17"*8
+    root_id="31"*16
+    control_id="51"*16
+    pin=bootstrap.IntegerPersistentBootstrapPin(volume,root_id,8,digest)
+    marker=root/".netconsole-v2-persistent";marker.write_bytes(bootstrap._marker_bytes(pin,state="READY"))
+    receipt_path=control/"catalog-enrollment.json"
+    receipt_path.write_bytes(json.dumps({
+        "kind":"netconsole-v2-catalog-enrollment","schema":1,"site_id":8,"state":"READY","root":str(root),
+        "site_schema":foundation._SCHEMA_VERSION,"root_volume_id":volume,"root_file_id":root_id,
+        "static_snapshot_sha256":digest,"ready_marker_sha256":sha256(marker.read_bytes()).hexdigest(),
+    },sort_keys=True,separators=(",",":")).encode())
+    monkeypatch.setattr(controls,"_BOUNDARY_NAMES",frozenset())
+    location=controls.TrustedCatalogReceiptLocation(control,volume,control_id)
+    selection=controls.ApprovedCatalogSelection(location,8)
+    locks={}
+    class Native:
+        def open_checked(self,path,stack,*,directory,read_control,raw_writer=False,snapshot_reader=False,pinned_index=False):
+            if not path.exists(): raise FileNotFoundError(path)
+            assert not path.is_symlink() and path.is_dir()==directory
+            kind="write" if raw_writer else "read" if snapshot_reader else "pin"
+            active=locks.setdefault(path,[])
+            if kind=="write" and any(v in ("read","write") for v in active) or kind=="read" and "write" in active:
+                raise PermissionError("native sharing violation")
+            active.append(kind)
+            stack.callback(active.remove,kind)
+            return path,SimpleNamespace(volume=int(volume,16),file_id=path.stat().st_ino.to_bytes(16,"little"))
+        def snapshot_length(self,path,limit):
+            size=path.stat().st_size
+            if size>limit: raise ValueError("native snapshot limit")
+            return size
+        def read_snapshot(self,path,length): return path.read_bytes()[:length]
+        def snapshot_chunks(self,path,length): yield self.read_snapshot(path,length)
+        def rewind(self,path): pass
+    class Acl:
+        def check(self,*_a,**_kw): pass
+    @contextmanager
+    def root_pin(path):
+        assert path==root
+        yield SimpleNamespace(canonical_root=root,volume_id=volume,file_id=root_id,api=Native(),acl=Acl())
+    @contextmanager
+    def control_pin(path):
+        assert path==control
+        yield SimpleNamespace(canonical_root=control,volume_id=volume,file_id=control_id,api=Native(),acl=Acl())
+    for module in (writer,runtime,collector):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",root_pin)
+    from netconsole.storage import v2_persistent_bootstrap as storage_bootstrap
+    monkeypatch.setattr(storage_bootstrap,"pin_persistent_windows_root",root_pin)
+    for module in (writer,controls,local_source):
+        monkeypatch.setattr(module,"_protected_profile",control_pin)
+    for module in (writer,controls,repo_catalog):
+        monkeypatch.setattr(module,"_Win32",Native)
+        monkeypatch.setattr(module,"_PrivateCaptureAcl",Acl)
+    # Keep canonical parser, substitute only the isolated test path that the
+    # real product rightly refuses as a production data-root candidate.
+    actual_parse=controls._parse
+    def parse(raw,location,expected_site_id,expected_site_schema,**kw):
+        value=json.loads(raw)
+        assert value["root"]==str(root)
+        value["root"]=str(Path(root.anchor)/"synthetic-data-root")
+        fake=json.dumps(value,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()
+        return replace(actual_parse(fake,location,expected_site_id,expected_site_schema,**kw),root=root)
+    monkeypatch.setattr(controls,"_parse",parse)
+    monkeypatch.setattr(writer,"_parse",parse)
+    monkeypatch.setattr(writer,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    def admission():
+        receipt=controls.read_approved_catalog_receipt(location,expected_site_id=8,expected_site_schema=foundation._SCHEMA_VERSION)
+        return runtime.ProductRuntimeAdmission(selection,receipt,"a"*32)
+    runtime_owner=admission()
+    return SimpleNamespace(root=root,control=control,site=site,device=device,line=line,marker=marker,
+        receipt_path=receipt_path,owner=runtime_owner,admission=admission,guard=guard,locks=locks)
+
+
+def test_enrolled_product_metadata_edit_no_grant_and_restart_preserves_ids(admitted):
+    owner=admitted.owner
+    headers={"x-netconsole-session":"a"*32}
+    base="/api/v2/integer/catalog/devices"
+    params={"site_id":"8"}
+    initial=owner.static_receipt
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
+        runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app, TestClient(app) as client:
+        caps=client.get("/api/v2/integer/ready",headers=headers).json()
+        assert caps["metadata_edit_enabled"] and not caps["write_enabled"] and not caps["address_correction_enabled"]
+        payload={"name":"updated","kind":"switch","org_id":admitted.line}
+        path=f"{base}/{admitted.device}"
+        assert client.put(path,params=params,json=payload).status_code==401
+        assert client.post(base,params=params,headers=headers,json={**payload,"primary_address":None,"backup_address":None}).status_code==405
+        assert client.delete(path,params=params,headers=headers).status_code==405
+        assert client.put(path,params=params,headers=headers,json={**payload,"kind":"mr"}).status_code==400
+        assert client.put(path,params=params,headers=headers,json={**payload,"primary_address":"192.0.2.2","backup_address":None}).status_code==403
+        response=client.put(path,params=params,headers=headers,json=payload)
+        assert response.status_code==200,response.text
+        assert owner.static_receipt != initial
+        assert client.get("/api/v2/integer/ready",headers=headers).json()["metadata_edit_enabled"]
+        assert client.put(path,params=params,headers=headers,json={**payload,"name":"again"}).status_code==200
+        assert client.get(path,params=params,headers=headers).status_code==200
+    assert not (admitted.control/"product-catalog-write-approval.json").exists()
+    restarted=admitted.admission()
+    assert restarted.static_receipt==owner.static_receipt
+    with restarted.hold_site() as (site,_,__):
+        with site._open("static") as db:
+            assert db.execute("SELECT device_id,name,kind,org_id FROM devices").fetchall()==[(admitted.device,"again","switch",admitted.line)]
+            assert db.execute("SELECT address_id,address FROM management_addresses").fetchall()==[(1,"192.0.2.1")]
+
+
+@pytest.mark.parametrize("failure",["receipt","successor"])
+def test_enrolled_metadata_refuses_additive_and_uncertain_publication(admitted,monkeypatch,failure):
+    owner=admitted.owner
+    headers={"x-netconsole-session":"a"*32}
+    base=f"/api/v2/integer/catalog/devices/{admitted.device}"
+    payload={"name":"must preserve","kind":"switch","org_id":admitted.line}
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
+        runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app, TestClient(app) as client:
+        extra=admitted.root/"9";extra.mkdir()
+        assert not client.get("/api/v2/integer/ready",headers=headers).json()["metadata_edit_enabled"]
+        assert client.put(base,params={"site_id":"8"},headers=headers,json=payload).status_code==409
+        assert admitted.site.device(admitted.device)[1]=="before"
+        extra.rmdir()
+        def fail(path,data):
+            if path==admitted.receipt_path: raise OSError("simulated receipt publication failure")
+            path.write_bytes(data)
+        if failure=="receipt":
+            monkeypatch.setattr(writer,"_write_marker_handle",fail)
+        else:
+            monkeypatch.setattr(runtime.ProductRuntimeAdmission,"accept_static_successor",
+                                lambda *_: (_ for _ in ()).throw(PermissionError("successor readback unconfirmed")))
+        assert client.put(base,params={"site_id":"8"},headers=headers,json=payload).status_code==409
+        assert json.loads(admitted.marker.read_bytes())["state"]=="INCOMPLETE"
+        assert not client.get("/api/v2/integer/ready",headers=headers).json()["metadata_edit_enabled"]
+        assert admitted.site.device(admitted.device)[1]=="must preserve"
+    with pytest.raises((ValueError,PermissionError)):
+        admitted.admission()

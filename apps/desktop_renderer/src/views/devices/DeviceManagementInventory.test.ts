@@ -310,6 +310,25 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
+  it('ordinary enrolled metadata edit allows rename without create, retire or address correction', async () => {
+    m.ready.mockResolvedValue({ ...ready, write_enabled: false, metadata_edit_enabled: true })
+    const wrapper = open(); await flushPromises()
+    expect(wrapper.get('[data-testid="inventory-create"]').attributes("disabled")).toBeDefined()
+    await clickText(wrapper, '编辑'); await flushPromises()
+    const name = wrapper.get('[data-testid="inventory-device-name"]')
+    await name.setValue('Normal metadata edit')
+    const previous = await m.detail.mock.results[0].value
+    m.update.mockResolvedValueOnce({site_id:8,launch_id:launch,device_id:highId})
+    m.detail.mockResolvedValueOnce({...previous,device:{...device,name:'Normal metadata edit'}})
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click')
+    await flushPromises()
+    expect(m.update).toHaveBeenCalledWith('8',highId,{name:'Normal metadata edit',kind:'switch',org_id:2})
+    expect(m.create).not.toHaveBeenCalled()
+    expect(m.retire).not.toHaveBeenCalled()
+    expect(m.success).toHaveBeenCalledWith('设备已保存')
+    wrapper.unmount()
+  })
+
   it('corrects exactly one existing same-IP role through explicit native capability, preserving both address IDs', async () => {
     m.ready.mockResolvedValue({ ...ready, address_correction_enabled: true })
     const base = await m.detail('8', highId, {})

@@ -27,7 +27,7 @@ const {
 const labels: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', fit_ap: 'FIT-AP', mr: 'MR', other: '其他' }
 const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(String(row.org_id)) ?? '组织待核实'
 const writer = useDeviceInventoryWrite(props, () => load(true))
-const { capability, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, canCorrectAddress } = writer
+const { capability, metadataOnly, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, canCorrectAddress } = writer
 // Keep user-selected immutable identity snapshots across ordinary keyset pages
 // and filters, never across an owner/launch switch. Only current-page events
 // may add or remove current-page rows.
@@ -387,7 +387,7 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
             <el-form-item label="组织归属"><el-tree-select v-model="form.organization" :data="tree" node-key="id"
               :props="{ value: 'id', label: 'label', children: 'children' }" check-strictly clearable filterable
               placeholder="未分组" style="width:100%" /></el-form-item>
-            <el-form-item label="设备类型"><el-select v-model="form.kind" style="width:100%">
+            <el-form-item label="设备类型"><el-select v-model="form.kind" :disabled="metadataOnly" style="width:100%">
               <el-option v-for="(label,value) in labels" :key="value" :label="label" :value="value" />
             </el-select></el-form-item>
           </section>

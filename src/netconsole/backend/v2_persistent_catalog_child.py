@@ -177,7 +177,7 @@ class _SelectedStaticActions:
             ):
                 raise PermissionError("Static selected owner scope declined")
             if command == "import-selected-static":
-                if saved is None or message["preview_id"] != saved[0]:
+                if saved is None or message["preview_id"] != saved[0] or saved[2] != self.receipt:
                     raise PermissionError("Static import confirmation is missing or stale")
                 apply_selected_static(saved[1], operator=self.operator, primary=self.receipt)
                 result = "imported"
@@ -189,7 +189,7 @@ class _SelectedStaticActions:
                     result = "saved"
                 else:
                     selected = preview_selected_static(path, operator=self.operator, primary=self.receipt)
-                    self.preview = (request_id, selected)
+                    self.preview = (request_id, selected, self.receipt)
                     fields = {"preview_id": request_id, "preview": asdict(selected.preview) | {"site_id": str(selected.preview.site_id)}}
                     result = "preview"
         except FileExistsError:
@@ -1114,10 +1114,17 @@ def serve_from_parent(
                             return False
                     if location is None:
                         return False
-                    return read_approved_catalog_receipt(
+                    current = read_approved_catalog_receipt(
                         location, expected_site_id=receipt.site_id, expected_site_schema=_SCHEMA_VERSION,
                         additive=receipt.primary_site_id is not None,
-                    ) == receipt
+                    )
+                    expected = runtime_admission.static_receipt if runtime_admission is not None else receipt
+                    if current != expected:
+                        return False
+                    if selected_static.receipt != current:
+                        selected_static.preview = None
+                        selected_static.receipt = current
+                    return True
 
                 selected_static = _SelectedStaticActions(
                     operator=operator, receipt=receipt, capture=capture, verify_owner=verify_selected_static_owner,

@@ -39,6 +39,8 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
   const baselineAddressRows = ref<{ id: string; role: string; address: string }[]>([])
   const baselineComplete = ref(false)
   const addressCorrectionAuthorized = ref(false)
+  const metadataOnly = ref(false)
+  const baselineKind = ref('')
   const form = reactive({ name: '', kind: 'other', organization: '', primary: '', backup: '' })
   const { confirm } = useConfirm()
   let statusRequest: AbortController | undefined
@@ -62,15 +64,18 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     statusRequest?.abort()
     capability.value = disabled()
     addressCorrectionAuthorized.value = false
+    metadataOnly.value = false
     const request = statusRequest = new AbortController()
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
     if (!active(site, launch, stamp)) return false
     try {
       const result = await getIntegerRuntimeReady(request.signal)
       if (request.signal.aborted || statusRequest !== request || !active(site, launch, stamp)) return false
-      if (!inventoryWriteReady(result, site, launch)) return false
-      capability.value = { create: true, update: true, retire: true }
-      addressCorrectionAuthorized.value = result.address_correction_enabled === true
+      if (!inventoryWriteReady(result, site, launch, true)) return false
+      const full = result.write_enabled === true
+      metadataOnly.value = !full
+      capability.value = { create: full, update: true, retire: full }
+      addressCorrectionAuthorized.value = full && result.address_correction_enabled === true
       return true
     } catch { return false }
   }
@@ -91,7 +96,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
   }
   function clearAddressBaseline() {
     baselineAddresses.value = ''; baselineAddressIds.value = ''; baselineAddressRows.value = []
-    baselineComplete.value = false
+    baselineComplete.value = false; baselineKind.value = ''
   }
   function oldRoleAddress(role: 'PRIMARY' | 'BACKUP') {
     return baselineAddressRows.value.find(item => item.role === role)?.address ?? null
@@ -117,6 +122,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       if (!active(site, launch, stamp) || request.signal.aborted) return
       verifyBinding(actual, site, launch)
       if (identity(actual.device.device_id) !== editing.value || actual.device.retired) throw new Error('设备编辑身份已变化')
+      baselineKind.value = actual.device.kind
       baselineAddresses.value = addressSignature(actual)
       baselineAddressIds.value = addressIdSignature(actual)
       baselineAddressRows.value = actual.addresses.items.map(item => ({ id: identity(item.address_id), role: item.role, address: item.address }))
@@ -160,6 +166,9 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     let dispatched = false
     try {
       if (!await refreshCapability() || !active(site, launch, stamp) || !capability.value[action]) throw new Error('当前运行范围未授权写入')
+      if (action === 'update' && metadataOnly.value && payload.kind !== baselineKind.value) {
+        throw new Error('普通基础资料编辑不得改变设备类型')
+      }
       if (correction) {
         if (!addressCorrectionAuthorized.value) throw new Error('当前局点未获管理地址校正授权')
         const request = readbackRequest = new AbortController()
@@ -333,10 +342,10 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
 
   function reset() {
     generation++; statusRequest?.abort(); readbackRequest?.abort()
-    capability.value = disabled(); visible.value = false; editing.value = ''; busy.value = false; editorLoading.value = false; clearAddressBaseline(); addressCorrectionAuthorized.value = false; state.value = ''; batchRetireSummary.value = ''
+    capability.value = disabled(); visible.value = false; editing.value = ''; busy.value = false; editorLoading.value = false; clearAddressBaseline(); addressCorrectionAuthorized.value = false; metadataOnly.value = false; state.value = ''; batchRetireSummary.value = ''
   }
   watch(() => [scope.expectedSiteId, scope.expectedLaunchId], () => { reset(); void refreshCapability() }, { immediate: true })
   onBeforeUnmount(() => { mounted = false; reset() })
 
-  return { capability, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, canCorrectAddress }
+  return { capability, metadataOnly, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, canCorrectAddress }
 }

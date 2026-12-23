@@ -269,6 +269,79 @@ class ProductRuntimeAdmission:
         return approval
 
 
+    @contextmanager
+    def hold_static_mutation(self):
+        """Primary-only exact native writer reservation without pinning READY read-only.
+
+        The normal collector reservation pins READY against writes, so it
+        cannot publish a Static generation. Keep the same exact index/root
+        identity checks and exclusive native guard, but let the catalog
+        writer hold the marker's own exclusive writable handle.
+        """
+        if self._receipt.primary_site_id is not None or self._selection.additive:
+            raise PermissionError("ordinary metadata mutation requires the enrolled primary")
+        with self.hold_identity(verify_exit=False), pin_persistent_windows_root(self.enrollment.root) as root, ExitStack() as held:
+            self._check_root(root)
+            directory = self.enrollment.root / str(self.enrollment.site_id)
+            _pin_raw_object(root, directory, held, directory=True)
+            guard, identity = root.api.open_checked(
+                directory / _GUARD, held, directory=False, read_control=True, raw_writer=True,
+            )
+            root.acl.check(guard, protected=False)
+            if (f"{int(identity.volume):016x}", bytes(identity.file_id).hex()) != (
+                root.volume_id, self.pins.reservation.guard_file_id,
+            ) or root.api.snapshot_length(guard, 0) != 0:
+                raise PermissionError("ordinary metadata mutation guard changed")
+            self._check_receipt()
+            yield
+
+    def accept_static_successor(self, previous, successor):
+        """Renew only a fully published and independently re-read primary generation."""
+        from dataclasses import replace
+        from hashlib import sha256
+        from netconsole.backend.v2_persistent_catalog_writer import _static_snapshot
+        from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
+        from netconsole.repositories.v2_persistent_catalog import _ready_marker, _MAX_MARKER
+
+        if (
+            previous != self._receipt or type(successor) is not ApprovedCatalogReceipt
+            or (successor.root, successor.root_volume_id, successor.root_file_id, successor.site_id,
+                successor.site_schema, successor.primary_site_id) != (
+                previous.root, previous.root_volume_id, previous.root_file_id, previous.site_id,
+                previous.site_schema, None)
+            or read_approved_catalog_receipt(
+                self._selection.location, expected_site_id=previous.site_id, expected_site_schema=_SCHEMA_VERSION,
+            ) != successor
+        ):
+            raise PermissionError("ordinary metadata successor enrollment differs")
+        renewed = TrustedV2CatalogEnrollment(
+            successor.root, successor.site_id, successor.ready_marker_sha256, successor.root_volume_id,
+            successor.root_file_id, successor.static_snapshot_sha256,
+        )
+        with pin_persistent_windows_root(successor.root) as root, ExitStack() as held:
+            self._check_root(root)
+            marker, _ = _pin_raw_object(root, successor.root / ".netconsole-v2-persistent", held)
+            raw = root.api.read_snapshot(marker, root.api.snapshot_length(marker, _MAX_MARKER))
+            _ready_marker(renewed, raw, root.volume_id, root.file_id)
+            if sha256(_static_snapshot(PersistentIntegerSite(successor.root, successor.site_id))).hexdigest() != successor.static_snapshot_sha256:
+                raise PermissionError("ordinary metadata successor Static digest differs")
+        self._receipt = successor
+        self.enrollment = renewed
+        self.pins = replace(self.pins, reservation=ApprovedV2CollectorReservation(renewed, self.pins.reservation.guard_file_id))
+
+    def metadata_writer(self):
+        from netconsole.backend.v2_persistent_catalog_writer import PersistentCatalogWriteOwner, _require_no_additive_successor
+
+        if self._receipt.primary_site_id is not None or self._selection.additive:
+            raise PermissionError("ordinary metadata mutation requires enrolled primary")
+        _require_no_additive_successor(self.enrollment.root, self.enrollment.site_id)
+        return PersistentCatalogWriteOwner(self.enrollment, self._selection, self._receipt, self.launch_id)
+
+    @property
+    def static_receipt(self):
+        return self._receipt
+
+
 def provision_finite_raw(root, site, held, *, operation_directory, session_id):
     """Create a bounded unique Raw pair under caller-held native site/Raw pins."""
     from netconsole.core.v2_integer_identity import require_id
