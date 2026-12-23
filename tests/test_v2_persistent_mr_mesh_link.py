@@ -3,6 +3,7 @@
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
 import os
 from threading import Event
 from types import SimpleNamespace
@@ -60,15 +61,19 @@ def native_mr(tmp_path, monkeypatch):
     raw.touch()
     receipt.touch()
     history = site.directory / "history.sqlite3"
-    identities = {
-        folder: b"s"*16, raw: b"r"*16, receipt: b"i"*16, history: b"h"*16,
-        site.directory / "tasks.sqlite3": bytes.fromhex("7"*32),
-    }
+    identities = {folder: b"s"*16, raw: b"r"*16, receipt: b"i"*16, history: b"h"*16,
+                  site.directory / "static.sqlite3": bytes.fromhex("e"*32),
+                  site.directory / "tasks.sqlite3": bytes.fromhex("7"*32)}
 
     class Api:
         def open_checked(self, path, _stack, **options):
             assert options["read_control"]
-            return path, SimpleNamespace(volume=int(enrollment.approved_root_volume_id, 16), file_id=identities.get(path,b"f"*16))
+            return path, SimpleNamespace(volume=int(enrollment.approved_root_volume_id, 16), file_id=identities.setdefault(path,sha256(str(path).encode()).digest()[:16]))
+
+        def create_empty_raw_slot(self, path, _stack):
+            with path.open("xb"):
+                pass
+            return self.open_checked(path, _stack, read_control=True)
 
         def snapshot_length(self, path, limit):
             n = path.stat().st_size
@@ -1029,3 +1034,87 @@ def test_live_static_catalog_mr_exact_owner_readback_is_not_broad_history_grant(
         assert client.get(raw_url, params=scope, headers=headers).content == response_payload
         assert client.post(collect, params=target, headers=headers).status_code != 200
         assert host.calls == 1
+
+
+def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(native_mr, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_product_runtime_admission as runtime
+    from netconsole.backend import v2_product_mr_mesh_approval as approvals
+    from netconsole.backend import v2_product_mr_mesh_dispatch as dispatch
+    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+    from netconsole.backend.v2_persistent_mr_mesh_link import install_persistent_mr_mesh_collect_route
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+    from netconsole.core.v2_collection_scheduler import CollectionScheduler
+    from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
+    from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation
+
+    site,old_slot,old_raw,old_receipt,events,_=native_mr
+    enrollment=old_slot.reservation.enrollment
+    receipt=ApprovedCatalogReceipt(enrollment.root,enrollment.approved_root_volume_id,enrollment.approved_root_file_id,
+        site.site_id,_SCHEMA_VERSION,enrollment.approved_snapshot_sha256,enrollment.approved_ready_marker_sha256)
+    selection=ApprovedCatalogSelection(TrustedCatalogReceiptLocation(Path("/isolated-runtime-control"),"a"*16,"9"*32),site.site_id)
+    @contextmanager
+    def reserve(approved,*,approved_static_file_id,approved_tasks_file_id):
+        assert approved.enrollment==enrollment and approved_static_file_id==old_slot.static_file_id
+        assert approved_tasks_file_id==old_slot.tasks_file_id
+        view=_ReadOnlySite(site.directory,site.site_id,Event())
+        try: yield view
+        finally: view.closed.set()
+    guard=site.directory/runtime._GUARD
+    if not guard.exists(): guard.touch()
+    monkeypatch.setattr(runtime,"read_approved_catalog_receipt",lambda *args,**kwargs:receipt)
+    monkeypatch.setattr(runtime,"pin_persistent_windows_root",mesh.pin_persistent_windows_root)
+    monkeypatch.setattr(runtime,"_reserve_persistent_v2_collector",reserve)
+    monkeypatch.setattr(runtime,"_write_marker_handle",lambda handle,payload:handle.write_bytes(payload))
+    for module in (mesh, approvals, dispatch):
+        monkeypatch.setattr(module,"_reserve_persistent_v2_collector",reserve)
+    monkeypatch.setattr(approvals,"pin_persistent_windows_root",mesh.pin_persistent_windows_root)
+    monkeypatch.setattr(dispatch,"pin_persistent_windows_root",mesh.pin_persistent_windows_root)
+    def flush(path,payload):
+        events.append(path.name)
+        with path.open("rb+") as stream:
+            stream.write(payload);stream.flush();os.fsync(stream.fileno())
+    monkeypatch.setattr(dispatch,"_publish_approved_empty_pair",lambda root,folder,**kwargs:
+        _publish_approved_empty_pair(root,folder,write_and_flush=flush,**kwargs))
+    @contextmanager
+    def denied(*args,**kwargs):
+        pytest.fail("ordinary runtime must not open a fixed MR grant")
+        yield
+    monkeypatch.setattr(approvals,"_hold_mr_grant",denied)
+    class Host:
+        host=old_slot.address
+        calls=0
+        def send_command_timing(self,*args,**kwargs):
+            self.calls+=1
+            return _RESPONSE.decode()
+    host=Host()
+    @contextmanager
+    def open_session(slot,*,credential_provider,budget,sample,stop):
+        assert credential_provider(slot).slot==slot
+        yield host
+    monkeypatch.setattr(approvals,"open_native_mr_mesh_ssh_session",open_session)
+    launch='c'*32; dispatch_id='d'*32
+    admission=runtime.ProductRuntimeAdmission(selection,receipt,launch)
+    budget=ResourceBudget()
+    owner=ProductRuntimeMeshCoordinator(admission,"MR_MESH_LINK",budget=budget,sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+    scope=owner.prepare(old_slot.target.device_id,old_slot.target.address_id,dispatch_id)
+    assert scope["role"]=="BACKUP" and host.calls==0
+    owner.provide(dispatch_id,scope,22,"fixture","secret")
+    app=FastAPI()
+    @app.middleware("http")
+    async def desktop(request,call_next):
+        request.state.desktop_session_authenticated=True
+        return await call_next(request)
+    view=_ReadOnlySite(site.directory,site.site_id,Event());scheduler=CollectionScheduler()
+    install_persistent_mr_mesh_collect_route(app,view,launch,scheduler=scheduler,runtime_owner=owner)
+    try:
+        params={"site_id":"8","requested_launch_id":launch,"device_id":scope["device_id"],"address_id":scope["address_id"]}
+        result=TestClient(app).post("/api/v2/integer/catalog/mr-mesh-link/collect",params=params,
+            headers={"x-netconsole-mr-mesh-request":dispatch_id})
+        assert result.status_code==200 and result.json()["status"]=="observed" and result.json()["count"]==2
+        assert result.json()["task_id"]!=old_slot.task_id and host.calls==1 and events==["1.raw","1.receipt"]
+        assert old_raw.read_bytes()==old_receipt.read_bytes()==b""
+        assert owner.task_snapshot()["tasks"][0]["state"]=="COMPLETED"
+    finally:
+        owner.request_shutdown();assert owner.shutdown_drained;scheduler.shutdown();view.closed.set()
