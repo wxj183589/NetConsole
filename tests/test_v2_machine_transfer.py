@@ -651,6 +651,7 @@ def test_optical_return_native_receipts_map_ap_and_ac_and_preserve_newer_current
     from io import StringIO
     from threading import Event
     from types import SimpleNamespace
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
     from zipfile import ZipFile
     from netconsole.application.rail_transit import v2_machine_transfer as transfer
     from netconsole.application.rail_transit.v2_persistent_fit_ap import FitApOpticalCapture
@@ -3062,6 +3063,64 @@ def test_machine_transfer_rejects_stale_resource_revision_without_static_or_ledg
     assert site.device(mapped) == (mapped, "initial", False)
     assert (site.directory / "raw" / "machine-transfer" / "import-ledger.json").read_bytes() == before_ledger
     assert not (site.directory / "raw" / "machine-transfer" / "import-pending.json").exists()
+
+
+def test_retired_ac_keeps_machine_return_evidence_but_hides_dynamic_current(isolated):
+    from threading import Event
+    from types import SimpleNamespace
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history, read_collection_raw_evidence
+
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 501)
+    source = site.register_source("peer")
+    generation = site.enroll_source_generation(source)
+    ac = site.save_device("AC", kind="ac", primary_address="192.0.2.10")
+    site.bind_source_device(SourceDeviceKey(source, generation, 10), ac)
+    with closing(site._open("static")) as db:
+        address_id = db.execute(
+            "SELECT address_id FROM management_addresses WHERE device_id=? AND role='PRIMARY'", (ac,),
+        ).fetchone()[0]
+    payload = b"native ac resource return"
+    fact = _fact(
+        7001, 10, "AC_FIT_AP_RESOURCES", "192.0.2.10",
+        [{"ap": "AP-01", "online": True}], "raw/7001.bin", payload, 100,
+    )
+    first_package = isolated / "ac-facts.zip"
+    export_machine_return(
+        first_package, site_id=501, source_id=source, generation_id=generation,
+        base_revision=0, revision=1, resources=[_resource(10, "AC", "ac", "192.0.2.10")],
+        facts=[fact], raw={"raw/7001.bin": payload},
+    )
+    first = import_machine_return(site, first_package, source_id=source, generation_id=generation)
+    task_id = dict(first.task_bindings)[7001]
+    retire_package = isolated / "ac-retire-after-facts.zip"
+    export_machine_return(
+        retire_package, site_id=501, source_id=source, generation_id=generation,
+        base_revision=1, revision=2, resources=[{
+            "op": "retire", "local_id": 10, "expected_revision": 1,
+            "name": None, "kind": None, "org_id": None,
+            "primary_address": None, "backup_address": None,
+            "controller_local_id": None, "ports": [],
+        }], facts=[], raw={},
+    )
+    retired = import_machine_return(site, retire_package, source_id=source, generation_id=generation)
+    assert retired.imported
+    assert site.device(ac) == (ac, "AC", True)
+    current_site = SimpleNamespace(active=lambda: True, site_id=site.site_id, directory=site.directory, _open=site._open)
+    with pytest.raises(LookupError, match="not enrolled"):
+        read_fit_ap_resource_current(current_site, ac_id=ac, address_id=address_id)
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    item, raw_payload, _receipt = read_collection_raw_evidence(view, task_id)
+    assert item.device_id == ac and item.address_id == address_id and raw_payload == payload
+    assert read_collection_task(view, task_id).state == "COMPLETED"
+    assert len(read_collection_history(view, operation="AC_FIT_AP_RESOURCES", device_id=ac, address_id=address_id)) == 1
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT COUNT(*) FROM fit_ap_resource_facts WHERE task_id=?", (task_id,)).fetchone() == (1,)
+    assert (site.directory / "raw" / item.raw_locator).is_file()
+    duplicate = import_machine_return(site, retire_package, source_id=source, generation_id=generation)
+    assert not duplicate.imported
 
 
 @pytest.mark.parametrize("kind,operation",[("mr","MR_MESH_LINK"),("ac","AC_MESH_LINK")])
