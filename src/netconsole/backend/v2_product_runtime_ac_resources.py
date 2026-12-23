@@ -239,6 +239,16 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
         super().request_shutdown()
 
     @property
+    def unattended_state(self):
+        if self.batch is not None:
+            status = self.batch.snapshot(summary=True)["status"]
+            if status in {"preflight", "running"}:
+                return "BUSY"
+            if status == "drain_unconfirmed":
+                return "DRAIN_UNCONFIRMED"
+        return super().unattended_state
+
+    @property
     def shutdown_drained(self):
         if self._stopping and self.batch is not None and not self.batch.busy:
             self.batch.recover()
