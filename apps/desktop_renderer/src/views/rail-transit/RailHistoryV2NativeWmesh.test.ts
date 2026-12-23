@@ -222,6 +222,7 @@ it('reads reconciled peer MR history in the selected visible window and verifies
   const cursor={observed_at_ns:row.observed_at_ns,task_id:row.task_id}
   const nextRow={...row,task_id:'9007199254740999',observed_at_ns:String(BigInt(row.observed_at_ns)+100n)}
   const continuations:string[]=[]
+  const firstPageOther={...row,task_id:'9007199254740991',observed_at_ns:String(BigInt(row.observed_at_ns)-100n)}
   api.mockImplementation(async path => {
     if (path.startsWith('/api/v2/integer/catalog/devices?')) return { ...token, items: [device], has_more: false, next_cursor: null }
     if (path.startsWith('/api/v2/integer/catalog/devices/21?')) return { ...token, device, controller_id: null, addresses: { items: [address], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null } }
@@ -237,7 +238,7 @@ it('reads reconciled peer MR history in the selected visible window and verifies
       expect(query.get('after_observed_at_ns')).toBe(cursor.observed_at_ns)
       if(continuations.length===1) throw new Error('transient archive error')
     }
-    return {...token,operation:'MR_MESH_LINK',device_id:'21',address_id:'23',evidence:'MACHINE_RETURN_RECONCILED',items:[more?nextRow:row],next_cursor:more?null:cursor}
+    return {...token,operation:'MR_MESH_LINK',device_id:'21',address_id:'23',evidence:'MACHINE_RETURN_RECONCILED',items:more?[nextRow]:[firstPageOther,row],next_cursor:more?null:cursor}
   })
   const wrapper=shallowMount(GroundArchiveWmeshSwitches,{props:{nativeMode:true,nativeScope:binding,siteId:'41',mrId:'',startTime:'2026-12-22T00:00:00Z',endTime:'2026-12-22T00:01:00Z'}})
   try {
@@ -247,24 +248,38 @@ it('reads reconciled peer MR history in the selected visible window and verifies
     await wrapper.get('[data-testid="imported-mr-mesh-history"]').trigger('click');await flushPromises()
     expect(wrapper.text()).toContain('其他电脑回传 MR 事实与原始证据已核对')
     expect(wrapper.get('[data-testid="native-mr-mesh-history-source"]').text()).toContain('其他电脑回传（MACHINE_RETURN_RECONCILED）')
-    expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain('Task ID：9007199254740993')
+    expect(wrapper.text()).toContain('Task ID：9007199254740993')
     expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain('Session ID：4')
     expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain('Facts：2')
     expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain(`Raw receipt SHA-256：${row.raw_receipt_sha256}`)
-    const rawFetch=vi.fn(async (_input:RequestInfo|URL)=>new Response('verified mr mesh raw',{status:200,headers:{
+    const rawResponse=()=>new Response('verified mr mesh raw',{status:200,headers:{
       'cache-control':'no-store','x-netconsole-raw-receipt-sha256':row.raw_receipt_sha256,
-      'x-netconsole-raw-payload-sha256':'58cbf88e24c2a314a45dd2fe5e730496420c90c33fed00c6d8458c2026817161'}}))
+      'x-netconsole-raw-payload-sha256':'58cbf88e24c2a314a45dd2fe5e730496420c90c33fed00c6d8458c2026817161'}})
+    const rawFetch=vi.fn(async (_input:RequestInfo|URL,_init?:RequestInit)=>rawResponse())
+    let finishOld!:(response:Response)=>void
+    rawFetch.mockImplementationOnce(()=>new Promise(resolve=>{finishOld=resolve}))
     vi.stubGlobal('fetch',rawFetch)
-    await wrapper.get('[data-testid="native-mr-mesh-raw"]').trigger('click');await flushPromises()
-    expect(String(rawFetch.mock.calls[0]?.[0])).toContain('/history-index/mr-mesh-return/9007199254740993/raw?')
-    await vi.waitFor(()=>expect(wrapper.text()).toContain('verified mr mesh raw'))
+    const rawActions=()=>wrapper.findAll('[data-testid="native-mr-mesh-raw"]')
+    await rawActions()[0]!.trigger('click')
+    await rawActions()[1]!.trigger('click')
+    expect(rawFetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true)
+    expect(String(rawFetch.mock.calls[1]?.[0])).toContain('/history-index/mr-mesh-return/9007199254740993/raw?')
+    await vi.waitFor(()=>expect(wrapper.findAll('details')[1]!.get('pre').text()).toBe('verified mr mesh raw'))
+    finishOld(rawResponse());await flushPromises()
+    expect(wrapper.findAll('details')[0]!.find('pre').exists()).toBe(false)
+    expect(wrapper.findAll('details')[1]!.get('pre').text()).toBe('verified mr mesh raw')
     const next='[data-testid="imported-mr-mesh-next"]'
     await wrapper.get(next).trigger('click');await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toContain('已保留当前页，可重试')
     expect(wrapper.text()).not.toContain('transient archive error')
-    expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain(`Task ID：${row.task_id}`)
+    expect(wrapper.text()).toContain(`Task ID：${row.task_id}`)
     expect(wrapper.text()).toContain('verified mr mesh raw')
+    rawFetch.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
+    await rawActions()[0]!.trigger('click')
+    const pageSignal = rawFetch.mock.calls.at(-1)?.[1]?.signal
     await wrapper.get(next).trigger('click');await flushPromises()
+    expect(pageSignal?.aborted).toBe(true)
+    finishOld(rawResponse());await flushPromises()
     expect(continuations).toEqual([continuations[0],continuations[0]])
     expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain(`Task ID：${nextRow.task_id}`)
     expect(wrapper.find(next).exists()).toBe(false)
@@ -272,7 +287,14 @@ it('reads reconciled peer MR history in the selected visible window and verifies
     expect(wrapper.text()).not.toContain('verified mr mesh raw')
     await wrapper.get('[data-testid="imported-mr-mesh-history"]').trigger('click');await flushPromises()
     expect(wrapper.find(next).exists()).toBe(true)
+    let rejectOld!:(error:Error)=>void
+    rawFetch.mockImplementationOnce(()=>new Promise((_resolve,reject)=>{rejectOld=reject}))
+    await rawActions()[0]!.trigger('click')
+    const staleSignal=rawFetch.mock.calls.at(-1)?.[1]?.signal
     await wrapper.setProps({nativeScope:undefined});await flushPromises()
+    expect(staleSignal?.aborted).toBe(true)
+    rejectOld(new Error('late raw failure'));await flushPromises()
+    expect(wrapper.text()).not.toContain('late raw failure')
     expect(wrapper.find(next).exists()).toBe(false)
     expect(wrapper.find('[data-testid="native-mr-mesh-history-evidence"]').exists()).toBe(false)
   } finally {wrapper.unmount()}
