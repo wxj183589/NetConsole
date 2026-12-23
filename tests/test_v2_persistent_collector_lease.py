@@ -1575,12 +1575,17 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
     # stopped maintenance are excluded until the last owner leaves.
     from concurrent.futures import ThreadPoolExecutor
     with owned.hold_site() as (first, _, __):
-        entered, release = Event(), Event()
+        entered, release, reading, read_done = Event(), Event(), Event(), Event()
         def second_owner():
             with owned.hold_site() as (second, _, __):
                 assert second.runtime_shared and first._transaction_gate is second._transaction_gate
                 entered.set()
                 assert release.wait(5)
+                reading.set()
+                from contextlib import closing
+                with second.transaction_guard(), closing(second._open("tasks")) as db:
+                    assert db.execute("SELECT version FROM site_meta").fetchall() == [(3,)]
+                read_done.set()
         with ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(second_owner)
             try:
@@ -1595,9 +1600,19 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
                 with pytest.raises(PermissionError):
                     with owned.hold_site(static_write=True):
                         pass
+                # Exercise actual rollback-journal work under the same gate;
+                # the already-pinned peer may not read a partial transaction.
+                from netconsole.repositories.v2_persistent_quick_ping_admission import _admission_transaction
+                with _admission_transaction(first) as db:
+                    db.execute("UPDATE site_meta SET version=version+1")
+                    release.set()
+                    assert reading.wait(5)
+                    assert not read_done.is_set()
+                    db.execute("UPDATE site_meta SET version=version-1")
             finally:
                 release.set()
             future.result(timeout=5)
+            assert read_done.is_set()
         assert exclusive == {guard} and not owned.collector_guard_drained
     assert not exclusive and owned.collector_guard_drained
     with owned.hold_site(exclusive=True):
