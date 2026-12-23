@@ -80,12 +80,12 @@ def test_runtime_config_exact_private_prepare_raw_facts_and_rejected_capture(ord
         assert runtime_finite_private_command(message,coordinators={"CONFIG_SNAPSHOT":owner},site_id=site.site_id,
             launch_id=f.launch,running=lambda:True,output=output)
         return json.loads(output.getvalue().splitlines()[-1])
-    def prepare(token):
+    def prepare(token,selected_device=device,selected_address=backup,role="BACKUP"):
         result=private({"command":"prepare-runtime-collection","operation":"config-snapshot","request_id":token,
-            "site_id":str(site.site_id),"launch_id":f.launch,"device_id":str(device),"address_id":str(backup)})
+            "site_id":str(site.site_id),"launch_id":f.launch,"device_id":str(selected_device),"address_id":str(selected_address)})
         assert result["status"]=="prepared"
         scope=result["scope"]
-        assert scope["address"]=="192.0.2.82" and scope["role"]=="BACKUP"
+        assert scope["address"]=="192.0.2.82" and scope["role"]==role
         assert private({"command":"provide-config-snapshot-credential","request_id":token,"scope":scope,
             "port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
     prepare("b"*32)
@@ -133,10 +133,42 @@ def test_runtime_config_exact_private_prepare_raw_facts_and_rejected_capture(ord
         evidence=owner.read_collection_evidence(int(second["task_id"]))
         assert [record["output"] for record in json.loads(evidence.payload)["commands"]]==results
         assert owner.read_collection_evidence(int(first["task_id"])).task.state=="COMPLETED"
+        results[:]=[_RUNNING.replace("SYNTHETIC","LATER_VERSION"),_SAVED.replace("SAVED","LATER_SAVED")]
+        prepare("d"*32)
+        response=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-config-snapshot-request":"d"*32})
+        assert response.status_code==200,response.text
+        third=response.json()
+        assert third["status"]=="observed"
+        comparison=params|{"task_id":first["task_id"],"config_type":"running",
+            "right_device_id":str(device),"right_address_id":str(backup),"right_task_id":third["task_id"],"right_config_type":"running"}
+        diff=client.get(path+"/compare",params=comparison,headers=headers)
+        assert diff.status_code==200,diff.text
+        assert "SYNTHETIC" in diff.json()["left"]["content"] and "LATER_VERSION" in diff.json()["right"]["content"]
+        assert diff.json()["comparison"]["summary"]["modified"]==1
+        assert client.get(path+"/compare",params=comparison|{"right_task_id":second["task_id"]},headers=headers).status_code==503
+        assert client.get(path+"/compare",params=comparison|{"right_address_id":str(primary)},headers=headers).status_code==503
+        assert client.get(path+"/compare",params=comparison|{"right_task_id":first["task_id"]},headers=headers).status_code==400
+        assert client.get(path+"/compare",params=comparison|{"requested_launch_id":"9"*32},headers=headers).status_code==409
+        # A separately enrolled AC sharing the test IP remains a different
+        # integer target; cross-device comparison cannot infer identity by IP.
+        other=site.register_device("Other Config AC",kind="ac")
+        other_addr=site.register_management_address(other,"PRIMARY","192.0.2.82")
+        results[:]=[_RUNNING.replace("SYNTHETIC","OTHER_AC"),_SAVED]
+        prepare("e"*32,other,other_addr,"PRIMARY")
+        response=client.post(path+"/collect",params=params|{"device_id":str(other),"address_id":str(other_addr)},
+            headers=headers|{"x-netconsole-config-snapshot-request":"e"*32})
+        assert response.status_code==200,response.text
+        fourth=response.json()
+        cross=client.get(path+"/compare",params=comparison|{"right_device_id":str(other),"right_address_id":str(other_addr),
+            "right_task_id":fourth["task_id"]},headers=headers)
+        assert cross.status_code==200,cross.text
+        assert cross.json()["left"]["device_id"]!=cross.json()["right"]["device_id"] and "OTHER_AC" in cross.json()["right"]["content"]
 
-    assert sessions==["open","closed","open","closed"] and commands==[cmd for _,cmd in capture.CONFIG_COMMANDS]*2
+
+
+    assert sessions==["open","closed"]*4 and commands==[cmd for _,cmd in capture.CONFIG_COMMANDS]*4
     with closing(site._open("history")) as db:
-        assert db.execute("SELECT config_type FROM config_snapshot_facts ORDER BY config_type").fetchall()==[("running",),("saved",)]
+        assert db.execute("SELECT config_type FROM config_snapshot_facts ORDER BY config_type").fetchall()==[("running",)]*3+[("saved",)]*3
     assert "synthetic" not in output.getvalue()
     owner.request_shutdown()
     assert owner.shutdown_drained
@@ -158,3 +190,13 @@ def test_runtime_config_exact_private_prepare_raw_facts_and_rejected_capture(ord
         assert {row["outcome"] for row in history.json()["items"]}=={"OBSERVED","RAW_ONLY"}
         payload=client.get(path+"/"+first["task_id"],params=reopened_params,headers=reopened_headers)
         assert payload.status_code==200 and payload.json()["running"]==body["running"]
+
+        cold_diff=client.get(path+"/compare",params=comparison|{"requested_launch_id":cold_launch},headers=reopened_headers)
+        assert cold_diff.status_code==200 and cold_diff.json()["comparison"]["summary"]["modified"]==1
+
+
+def test_config_comparison_never_reports_missing_or_over_budget_as_equal():
+    from netconsole.backend.v2_persistent_config_snapshot import _bounded_diff
+    assert _bounded_diff("sysname A","sysname A")["summary"]=={"added":0,"removed":0,"modified":0}
+    too_large="\n".join("line "+str(i) for i in range(4000))
+    assert _bounded_diff(too_large,too_large) is None

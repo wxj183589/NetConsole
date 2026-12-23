@@ -5,13 +5,14 @@ import { computed, ref, watch, onBeforeUnmount, onMounted } from 'vue'
 import { Refresh, Search, View } from '@element-plus/icons-vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
+import type { SharedConfigDiffModel } from '../../components/config-diff/configDiffTypes'
 import ConfigDiffViewer from '../../components/config-diff/ConfigDiffViewer.vue'
 import { configCollectionDiffModel } from './configDiffAdapter'
 import { activeSiteContext } from '../../stores/siteContext'
 import { getRuntimeConfig } from '../../platform/runtime'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { listIntegerInventory,getIntegerInventoryDetail,type InventoryDevice,type InventoryDetail } from '../../api/v2DeviceInventory'
-import { listNativeConfigHistory,readNativeConfigContent,type ConfigTarget,type ConfigHistoryItem,type NativeConfigContent } from '../../api/v2ConfigSnapshot'
+import { listNativeConfigHistory,readNativeConfigContent,compareNativeConfigs,type ConfigTarget,type ConfigHistoryItem,type NativeConfigContent,type ConfigSnapshotChoice } from '../../api/v2ConfigSnapshot'
 
 const context=()=> {
   const cfg=getRuntimeConfig()
@@ -23,6 +24,17 @@ const available=ref(false),loading=ref(false),busy=ref(false),error=ref(''),mess
 const search=ref(''),kind=ref('switch')
 const devices=ref<InventoryDevice[]>([]),cursor=ref<string|number|null>(null),selected=ref<InventoryDetail>(),address=ref('')
 const histories=ref<ConfigHistoryItem[]>([]),content=ref<NativeConfigContent>(),resultKind=ref<'running'|'saved'|'compare'>('running')
+type SnapshotChoice=ConfigSnapshotChoice & {name:string;addressLabel:string;stamp:string}
+const snapshotType=ref<'running'|'saved'>('running')
+const leftChoice=ref<SnapshotChoice>(),rightChoice=ref<SnapshotChoice>()
+const crossModel=ref<SharedConfigDiffModel>(),comparing=ref(false)
+let comparisonRequest:AbortController|undefined
+const comparisonKey=(choice:SnapshotChoice|undefined)=>choice?[choice.siteId,choice.launchId,choice.deviceId,choice.addressId,choice.taskId,choice.configType].join(':'):''
+const canCompare=computed(()=>!!leftChoice.value&&!!rightChoice.value&&comparisonKey(leftChoice.value)!==comparisonKey(rightChoice.value)&&!comparing.value)
+function label(choice:SnapshotChoice|undefined){
+  if(!choice)return '尚未选择'
+  return `${choice.name} · ${choice.addressLabel} · ${choice.configType==='running'?'运行配置':'保存配置'} · ${new Date(Number(BigInt(choice.stamp)/1000000n)).toLocaleString()}`
+}
 let generation=0,disposed=false
 let listRequest:AbortController|undefined,detailRequest:AbortController|undefined,historyRequest:AbortController|undefined,contentRequest:AbortController|undefined
 const addresses=computed(()=>selected.value?.addresses.items.filter(a=>a.role==='PRIMARY'||a.role==='BACKUP')??[])
@@ -42,13 +54,14 @@ const tableColumns:NcTableColumn<InventoryDevice>[]=[
 const historyColumns:NcTableColumn<ConfigHistoryItem>[]=[
   {key:'observed_at_ns',label:'采集时间',valueType:'text',displayValue:row=>new Date(Number(BigInt(row.observed_at_ns)/1000000n)).toLocaleString()},
   {key:'outcome',label:'状态',valueType:'text',displayValue:row=>({OBSERVED:'运行配置 + 保存配置',RAW_ONLY:'仅原始结果已保存',FAILED:'失败',CANCELLED:'取消',DRAIN_UNCONFIRMED:'未确认结束'})[row.outcome]},
-  {key:'actions',label:'操作',valueType:'actions',cellKind:'actions',actionLabels:['查看'],minWidth:90},
+  {key:'actions',label:'操作',valueType:'actions',cellKind:'actions',actionLabels:['查看','设为左侧','设为右侧'],minWidth:180},
 ]
 const model=computed(()=> content.value?.comparison ? configCollectionDiffModel({comparisonId:content.value.task_id,
   originalLabel:'保存配置 (saved)',modifiedLabel:'运行配置 (running)',originalText:content.value.saved,modifiedText:content.value.running,
   summary:content.value.comparison.summary,rows:content.value.comparison.rows,rawDiff:''}) : undefined)
 function clearEvidence() {
-  historyRequest?.abort();contentRequest?.abort();histories.value=[];content.value=undefined;error.value='';message.value=''
+  historyRequest?.abort();contentRequest?.abort();comparisonRequest?.abort();histories.value=[];content.value=undefined
+  crossModel.value=undefined;comparing.value=false;error.value='';message.value=''
 }
 function clearTarget() {
   detailRequest?.abort();selected.value=undefined;address.value='';clearEvidence()
@@ -108,19 +121,50 @@ async function collect() {
   finally{if(current===generation)busy.value=false}
 }
 async function view(row:ConfigHistoryItem) {
-  const scope=target()
+  const scope=target(),chosenType=snapshotType.value
   if(!scope||row.outcome!=='OBSERVED')return
   contentRequest?.abort();const call=contentRequest=new AbortController()
-  content.value=undefined
+  content.value=undefined;crossModel.value=undefined;comparisonRequest?.abort()
   try{
     const value=await readNativeConfigContent(scope,row.task_id,call.signal)
-    if(!disposed&&same(scope)&&!call.signal.aborted&&contentRequest===call){content.value=value;resultKind.value='running'}
+    if(!disposed&&same(scope)&&!call.signal.aborted&&contentRequest===call){content.value=value;resultKind.value=chosenType}
   }catch{if(!disposed&&same(scope)&&!call.signal.aborted)error.value='快照完整性未确认，正文未显示'}
 }
+function chooseSnapshot(row:ConfigHistoryItem,side:'left'|'right'){
+  const scope=target(),device=selected.value?.device
+  const management=addresses.value.find(item=>String(item.address_id)===address.value)
+  if(!scope||!device||!management||row.outcome!=='OBSERVED')return
+  const choice:SnapshotChoice={...scope,taskId:row.task_id,configType:snapshotType.value,
+    name:device.name,addressLabel:`${management.role==='PRIMARY'?'主':'备'} ${management.address}`,stamp:row.observed_at_ns}
+  if(side==='left')leftChoice.value=choice
+  else rightChoice.value=choice
+}
+async function compareSelected(){
+  const left=leftChoice.value,right=rightChoice.value,scope=context()
+  if(!left||!right||!scope||!canCompare.value||left.siteId!==scope.siteId||left.launchId!==scope.launchId
+    ||right.siteId!==scope.siteId||right.launchId!==scope.launchId)return
+  comparisonRequest?.abort();contentRequest?.abort();content.value=undefined;crossModel.value=undefined
+  const call=comparisonRequest=new AbortController()
+  comparing.value=true;error.value='';message.value=''
+  try{
+    const result=await compareNativeConfigs(left,right,call.signal)
+    if(!scopeSame(scope)||call.signal.aborted||comparisonRequest!==call
+      ||comparisonKey(left)!==comparisonKey(leftChoice.value)||comparisonKey(right)!==comparisonKey(rightChoice.value))return
+    if(!result.comparison){message.value='两个完整快照已核验，但配置规模超出差异计算上限。可分别查看正文。';return}
+    crossModel.value=configCollectionDiffModel({comparisonId:comparisonKey(left)+'|'+comparisonKey(right),
+      originalLabel:label(left),modifiedLabel:label(right),originalText:result.left.content,modifiedText:result.right.content,
+      summary:result.comparison.summary,rows:result.comparison.rows,rawDiff:''})
+    resultKind.value='compare'
+  }catch{if(scopeSame(scope)&&!call.signal.aborted)error.value='两个快照的范围或完整性未确认，未显示差异'}
+  finally{if(comparisonRequest===call)comparing.value=false}
+}
+watch(()=>[comparisonKey(leftChoice.value),comparisonKey(rightChoice.value)],()=>{
+  comparisonRequest?.abort();crossModel.value=undefined;comparing.value=false
+},{flush:'sync'})
 watch(address,()=>{void loadHistory()})
-watch(()=>[activeSiteContext.value?.siteId,activeSiteContext.value?.revision],()=>{generation++;busy.value=false;listRequest?.abort();clearTarget();void load()},{flush:'sync'})
+watch(()=>[activeSiteContext.value?.siteId,activeSiteContext.value?.revision],()=>{generation++;busy.value=false;leftChoice.value=rightChoice.value=undefined;listRequest?.abort();clearTarget();void load()},{flush:'sync'})
 onMounted(()=>{void load()})
-onBeforeUnmount(()=>{disposed=true;generation++;listRequest?.abort();detailRequest?.abort();historyRequest?.abort();contentRequest?.abort()})
+onBeforeUnmount(()=>{disposed=true;generation++;listRequest?.abort();detailRequest?.abort();historyRequest?.abort();contentRequest?.abort();comparisonRequest?.abort()})
 </script>
 <template>
 <section class="config-collection">
@@ -140,19 +184,25 @@ onBeforeUnmount(()=>{disposed=true;generation++;listRequest?.abort();detailReque
       <el-button v-if="cursor!==null" :disabled="loading||busy" @click="load(true)">加载更多设备</el-button>
     </div>
     <div class="content-card snapshot-card">
-      <div class="card-heading"><div><h2>快照历史</h2><p>{{selected?.device.name||'请选择设备'}} · 最近 100 次采集</p></div><el-button :disabled="!selected||busy" @click="loadHistory">刷新历史</el-button></div>
+      <div class="card-heading"><div><h2>快照历史</h2><p>{{selected?.device.name||'请选择设备'}} · 最近 100 次采集</p></div><div class="heading-actions"><el-select v-model="snapshotType" aria-label="配置快照类型" data-testid="config-snapshot-type"><el-option label="运行配置" value="running"/><el-option label="保存配置" value="saved"/></el-select><el-button :disabled="!selected||busy" @click="loadHistory">刷新历史</el-button></div></div>
+      <div class="comparison-basket" aria-label="配置快照左右选择篮">
+        <div class="snapshot-choice" data-testid="left-snapshot-choice"><span>左侧快照</span><strong>{{label(leftChoice)}}</strong><el-button link :disabled="!leftChoice" @click="leftChoice=undefined">清除</el-button></div>
+        <div class="snapshot-choice" data-testid="right-snapshot-choice"><span>右侧快照</span><strong>{{label(rightChoice)}}</strong><el-button link :disabled="!rightChoice" @click="rightChoice=undefined">清除</el-button></div>
+        <el-button type="primary" :loading="comparing" :disabled="!canCompare" @click="compareSelected">比较左右快照</el-button>
+      </div>
       <NcDataTable :data="histories" :columns="historyColumns" table-id="config-snapshots" route-key="/config-collection" row-key="task_id" height="100%">
-        <template #cell-actions="{row}"><el-button link type="primary" :icon="View" :disabled="row.outcome!=='OBSERVED'" @click="view(row)">查看</el-button></template>
+        <template #cell-actions="{row}"><el-button link :disabled="row.outcome!=='OBSERVED'" @click="chooseSnapshot(row,'left')">设为左侧</el-button><el-button link :disabled="row.outcome!=='OBSERVED'" @click="chooseSnapshot(row,'right')">设为右侧</el-button><el-button link type="primary" :icon="View" :disabled="row.outcome!=='OBSERVED'" @click="view(row)">查看</el-button></template>
       </NcDataTable>
     </div>
   </div>
-  <div v-if="content" class="content-card result-card">
+  <div v-if="content||crossModel" class="content-card result-card">
     <div class="card-heading"><div><h2>配置结果</h2><p>已核验的原始配置快照</p></div><div class="heading-actions">
-      <el-button @click="resultKind='running'">运行配置</el-button><el-button @click="resultKind='saved'">保存配置</el-button><el-button :disabled="!model" @click="resultKind='compare'">对比差异</el-button><el-button @click="content=undefined">清空</el-button>
+      <template v-if="content"><el-button @click="resultKind='running'">运行配置</el-button><el-button @click="resultKind='saved'">保存配置</el-button><el-button :disabled="!model" @click="resultKind='compare'">对比差异</el-button></template><el-button @click="content=undefined;crossModel=undefined">清空</el-button>
     </div></div>
-    <el-alert v-if="!model" title="配置过大：正文可独立查看，暂不生成差异明细。" type="info" :closable="false"/>
-    <ConfigDiffViewer v-if="resultKind==='compare'&&model" :model="model"/>
-    <pre v-else class="code-panel">{{resultKind==='saved'?content.saved:content.running}}</pre>
+    <el-alert v-if="content&&!model" title="配置过大：正文可独立查看，暂不生成差异明细。" type="info" :closable="false"/>
+    <ConfigDiffViewer v-if="crossModel" :model="crossModel"/>
+    <ConfigDiffViewer v-else-if="resultKind==='compare'&&model" :model="model"/>
+    <pre v-else-if="content" class="code-panel">{{resultKind==='saved'?content.saved:content.running}}</pre>
   </div>
 </section>
 </template>
@@ -164,5 +214,6 @@ onBeforeUnmount(()=>{disposed=true;generation++;listRequest?.abort();detailReque
 .content-card{border:1px solid var(--el-border-color);border-radius:6px;padding:12px;display:flex;flex-direction:column;gap:10px;min-width:0;min-height:0}
 .device-card,.snapshot-card{min-height:350px}.result-card{min-height:320px}.code-panel{max-height:520px;overflow:auto;white-space:pre-wrap;margin:0;background:var(--el-fill-color-light);padding:12px}
 .heading-actions .el-input,.heading-actions .el-select{width:180px}
+.comparison-basket{display:grid;grid-template-columns:1fr 1fr auto;gap:8px;align-items:center}.snapshot-choice{display:flex;min-width:0;flex-direction:column;border:1px solid var(--el-border-color-light);padding:8px}.snapshot-choice strong{overflow:hidden;text-overflow:ellipsis}.snapshot-choice span{color:var(--el-text-color-secondary)}
 @media(max-width:1200px){.main-grid{grid-template-columns:1fr;min-height:0}}
 </style>

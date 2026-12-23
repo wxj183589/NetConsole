@@ -23,7 +23,15 @@ it('selects a registered device backup address, runs ordinary native collection 
   m.api.mockImplementation(async(path:string)=>{
     if(path.includes('/catalog/devices?'))return {...scope,items:[device],next_cursor:null,has_more:false}
     if(path.includes('/catalog/devices/'+device.device_id))return {...scope,device,addresses:{...empty,items:[{address_id:11,role:'PRIMARY',address:'192.0.2.1'},{address_id:12,role:'BACKUP',address:'192.0.2.2'}]},ports:empty,fit_aps:empty}
-    if(path.includes('/config-snapshot?'))return {...scope,address_id:new URL(path,'http://localhost').searchParams.get('address_id'),items:captured?[{task_id:'13',session_id:'14',observed_at_ns:'1000000000000',outcome:'OBSERVED',fact_count:2}]:[]}
+    if(path.includes('/config-snapshot?'))return {...scope,address_id:new URL(path,'http://localhost').searchParams.get('address_id'),items:captured?[{task_id:'13',session_id:'14',observed_at_ns:'1000000000000',outcome:'OBSERVED',fact_count:2},{task_id:'15',session_id:'16',observed_at_ns:'2000000000000',outcome:'OBSERVED',fact_count:2}]:[]}
+    if(path.includes('/config-snapshot/compare?')){
+      const query=new URL(path,'http://localhost').searchParams
+      expect(query.get('task_id')).toBe('13');expect(query.get('config_type')).toBe('running')
+      expect(query.get('right_task_id')).toBe('15');expect(query.get('right_config_type')).toBe('saved')
+      return {...scope,left:{...scope,task_id:'13',config_type:'running',observed_at_ns:'1000000000000',content:'sysname B'},
+        right:{...scope,task_id:'15',config_type:'saved',observed_at_ns:'2000000000000',content:'sysname C'},
+        comparison:{rows:[{left_line:1,left_text:'sysname B',right_line:1,right_text:'sysname C',status:'~'}],summary:{added:0,removed:0,modified:1}}}
+    }
     if(path.includes('/config-snapshot/13?'))return {...scope,task_id:'13',observed_at_ns:'1000000000000',saved:'sysname A',running:'sysname B',comparison:{rows:[{left_line:1,left_text:'sysname A',right_line:1,right_text:'sysname B',status:'~'}],summary:{added:0,removed:0,modified:1}}}
     throw new Error('unexpected '+path)
   })
@@ -50,5 +58,14 @@ it('selects a registered device backup address, runs ordinary native collection 
     expect(wrapper.text()).toContain('sysname B')
     await wrapper.findAll('button').find(b=>b.text()==='对比差异')!.trigger('click')
     expect(wrapper.get('[data-testid="config-diff"]').text()).toContain('sysname A → sysname B')
+    await wrapper.findAll('button').filter(b=>b.text()==='设为左侧')[0]!.trigger('click')
+    await wrapper.get('[data-testid="config-snapshot-type"]').setValue('saved')
+    await wrapper.findAll('button').filter(b=>b.text()==='设为右侧')[1]!.trigger('click')
+    expect(wrapper.get('[data-testid="left-snapshot-choice"]').text()).toContain('运行配置')
+    expect(wrapper.get('[data-testid="right-snapshot-choice"]').text()).toContain('保存配置')
+    await wrapper.findAll('button').find(b=>b.text()==='比较左右快照')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="config-diff"]').text()).toContain('sysname B → sysname C')
+
   }finally{wrapper.unmount()}
 })
