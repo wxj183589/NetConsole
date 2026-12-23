@@ -120,6 +120,10 @@ class _PersistentSyslogRawRun:
         self._state = "READY"
         self._segments = 0
         self._records = 0
+        self._payload_bytes = 0
+        self._raw_file_bytes = 0
+        self._receipt_file_bytes = 0
+        self._close_marker_bytes = 0
         self._chain = _INITIAL_CHAIN
         self._tail: tuple[TrustedPersistentSyslogSegment, PersistentSyslogSeal] | None = None
         self._closed: ClosedSyslogRawRun | None = None
@@ -196,6 +200,9 @@ class _PersistentSyslogRawRun:
                 raise
             self._segments = next_segment
             self._records += len(envelopes)
+            self._payload_bytes += sum(receipt.raw_byte_length for receipt in receipts)
+            self._raw_file_bytes += len(raw)
+            self._receipt_file_bytes += len(receipt)
             self._tail = slot, seal
             self._chain = chain
             if admission is not None:
@@ -233,6 +240,7 @@ class _PersistentSyslogRawRun:
                         handle, self._root.api.snapshot_length(handle, _CLOSE_LIMIT),
                     ) != payload:
                         raise ValueError("Syslog closed run marker changed after native flush")
+                self._close_marker_bytes = len(payload)
                 for admission, slot, seal, count in self._collection_entries:
                     self._finish_collection_entry(
                         admission, outcome="RAW_ONLY", fact_count=count,
@@ -249,6 +257,23 @@ class _PersistentSyslogRawRun:
             )
             self._state = "CLOSED"
             return self._closed
+
+    def storage_snapshot(self) -> dict[str, int | bool]:
+        """Logical bytes of the verified native run prefix, not volume allocation.
+
+        Failed/unverified files are preserved but not counted. No directory scans,
+        and no assumption of successful stop or complete site retention.
+        """
+        with self._lock:
+            return {
+                "sealed_segments": self._segments,
+                "sealed_records": self._records,
+                "message_payload_bytes": self._payload_bytes,
+                "raw_file_bytes": self._raw_file_bytes,
+                "receipt_file_bytes": self._receipt_file_bytes,
+                "close_marker_bytes": self._close_marker_bytes,
+                "closed": self._closed is not None,
+            }
 
     @property
     def collection_index_ids(self):

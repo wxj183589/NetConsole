@@ -84,6 +84,10 @@ class ProductRuntimeSyslog:
         return self._owner.loss_snapshot if self._owner is not None else {}
 
     @property
+    def storage_snapshot(self):
+        return self._owner.storage_snapshot if self._owner is not None else {}
+
+    @property
     def shutdown_resources_released(self):
         return self._held is None and (self._owner is None or self._owner.shutdown_resources_released)
 

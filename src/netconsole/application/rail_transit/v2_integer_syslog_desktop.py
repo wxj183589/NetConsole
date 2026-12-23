@@ -99,6 +99,7 @@ class _NativeRunHandoff:
         self._collection_entries = {}
         self._collection_index_ids = None
         self._facts: list[dict[str, object]] = []
+        self._terminal_storage: dict[str, int | bool] = {}
 
     def begin(self):
         if self.used:
@@ -155,6 +156,7 @@ class _NativeRunHandoff:
             self.stop_failed = True
             raise
         finally:
+            self._terminal_storage = self.writer.storage_snapshot()
             self.writer = None
             self.release_uncertain = True
             self.resources.close()
@@ -231,6 +233,10 @@ class _NativeRunHandoff:
         )
         project = publish_closed_syslog_history if publish else read_closed_syslog_history
         return project(approval)
+
+    def storage_snapshot(self):
+        writer = self.writer
+        return writer.storage_snapshot() if writer is not None else dict(self._terminal_storage)
 
     def collection_tasks(self):
         if self.writer is not None:
@@ -335,6 +341,10 @@ class IntegerSyslogDesktopRuntime:
         if self._native is not None and self._native.stop_failed:
             loss.setdefault("failure_code", "RAW_STOP_UNCONFIRMED")
         return loss
+
+    @property
+    def storage_snapshot(self) -> dict[str, int | bool]:
+        return self._native.storage_snapshot() if self._native is not None else {}
 
     def start(self) -> tuple[str, int]:
         with self._lock:

@@ -72,6 +72,7 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         assert client.get(url+"/status",params=scope).status_code == 401
         initial = client.get(url+"/status",params=scope,headers=headers).json()
         assert initial["runtime_owner"] and not initial["runtime_admission"] and initial["state"]=="READY"
+        assert initial["storage"] == {}
         assert not list(control.glob("syslog-runtime*"))
         assert client.post("/api/v2/integer/runtime/local-source", params=scope,headers=headers,
                            json={"device_id":"11","address_id":"22"}).status_code == 200
@@ -92,12 +93,16 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             assert saved.status_code==200,saved.text
             assert client.post(url+"/reopen",params=scope,headers=headers,json={"port":514}).status_code==400
             assert client.post(url+"/reopen",params={**scope,"port":"514"},headers=headers).status_code==400
+            previous_runs = set((leaf / "raw" / "syslog").glob("run-*"))
             started=client.post(url+"/reopen",params=scope,headers=headers)
             assert started.status_code==200,started.text
             state=started.json()
             address=("127.0.0.1",config.port)
             assert state["tcp_address"]==state["udp_address"]=={"host":"127.0.0.1","port":config.port}
             assert not state["runtime_admission"]
+            assert state["storage"] == {"sealed_segments": 0, "sealed_records": 0,
+                "message_payload_bytes": 0, "raw_file_bytes": 0, "receipt_file_bytes": 0,
+                "close_marker_bytes": 0, "closed": False}
             assert client.put(url+"/config",params=scope,headers=headers,json={**payload,"expected_revision":saved.json()["saved_listener"]["revision"]}).status_code==409
             with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
                 udp.sendto(datagrams[idx],address)
@@ -108,6 +113,16 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
                 rows=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()["other_runs"]
                 return next(row for row in rows if row["owner"]=="syslog")
             _wait(lambda: len(task_run()["tasks"])==2)
+            def storage_now():
+                return client.get(url+"/status",params=scope,headers=headers).json()["storage"]
+            _wait(lambda: storage_now()["sealed_records"] == 2)
+            active_storage = storage_now()
+            (run_directory,) = set((leaf / "raw" / "syslog").glob("run-*")) - previous_runs
+            assert active_storage == {"sealed_segments": 2, "sealed_records": 2,
+                "message_payload_bytes": len(datagrams[idx]) + len(streams[idx]),
+                "raw_file_bytes": sum(p.stat().st_size for p in run_directory.glob("*.raw")),
+                "receipt_file_bytes": sum(p.stat().st_size for p in run_directory.glob("*.receipt")),
+                "close_marker_bytes": 0, "closed": False}
             current=task_run()
             assert current["individual_stop_available"] is True
             stop_path=f"/api/v2/integer/unattended/syslog-runs/{current['run_id']}/stop"
@@ -130,6 +145,9 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             assert stopped.json()["drain"]=="DRAINED" and stopped.json()["archive_confirmed"] is True
             status=client.get(url+"/status",params=scope,headers=headers).json()
             assert status["runtime_admission"] and status["state"]=="STOPPED"
+            assert status["storage"] == {**active_storage, "closed": True,
+                "close_marker_bytes": (run_directory / "run.closed").stat().st_size}
+            assert status["loss"] == {"capacity_rejections": 0, "rejected_before_admission": 0}
             assert client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["state"]=="OPEN"
             rows=client.get(url+"/readback",params=scope,headers=headers).json()["readback"]
             assert {row["transport"] for row in rows}=={"UDP","TCP"}

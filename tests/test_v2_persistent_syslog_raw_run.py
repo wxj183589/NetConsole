@@ -221,6 +221,8 @@ def test_uncertain_allocation_flush_or_drift_refuses_stop_receipt_and_preserves_
         writer.admit(site_id=12, run_id=21)
         writer.persist(_env(1))
         original = (run / "1.raw").read_bytes()
+        sealed = writer.storage_snapshot()
+        assert sealed["sealed_records"] == 1
         if failure == "occupied":
             (run / "2.receipt").write_bytes(b"independent evidence")
             with pytest.raises(FileExistsError):
@@ -247,6 +249,7 @@ def test_uncertain_allocation_flush_or_drift_refuses_stop_receipt_and_preserves_
                 writer.persist(_env(2))
             assert not (run / "2.raw").exists()
         assert (run / "1.raw").read_bytes() == original
+        assert writer.storage_snapshot() == sealed
         with pytest.raises(ValueError, match="uncertain"):
             writer.close()
         if failure != "marker":

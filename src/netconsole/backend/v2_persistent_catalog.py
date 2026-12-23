@@ -1256,7 +1256,8 @@ def open_v2_persistent_catalog(
                 "tcp_address": _syslog_address(getattr(application, "tcp_address", None)),
                 "udp_address": _syslog_address(getattr(application, "udp_address", None)),
                 "loss": dict(loss),
-                **({"runtime_owner": True, "runtime_admission": application.runtime_admission}
+                **({"runtime_owner": True, "runtime_admission": application.runtime_admission,
+                    "storage": application.storage_snapshot}
                    if type(application) is ProductRuntimeSyslog else {}),
             }
 
