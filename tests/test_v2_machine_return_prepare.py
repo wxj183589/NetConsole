@@ -57,17 +57,18 @@ def authority(tmp_path, monkeypatch):
         yield target
     ticket = operator / "catalog-machine-return-approval.json"
     lldp_ticket = operator / "catalog-machine-return-lldp-approval.json"
+    optical_ticket = operator / "catalog-machine-return-optical-approval.json"
     def pin(scope, path, _held):
-        assert path in (ticket, lldp_ticket, operator / "catalog-selection.json", directory / "catalog-enrollment.json")
-        return path, {ticket: "8"*32, lldp_ticket: "a"*32, operator / "catalog-selection.json": "9"*32,
+        assert path in (ticket, lldp_ticket, optical_ticket, operator / "catalog-selection.json", directory / "catalog-enrollment.json")
+        return path, {ticket: "8"*32, lldp_ticket: "a"*32, optical_ticket: "b"*32, operator / "catalog-selection.json": "9"*32,
                       directory / "catalog-enrollment.json": "0"*32}[path]
     def require_absent(scope, path):
-        assert path in (ticket, lldp_ticket)
+        assert path in (ticket, lldp_ticket, optical_ticket)
         if path.exists():
             raise FileExistsError("existing protected collection grant")
     def create(scope, path, held, forbidden):
-        assert path in (ticket, lldp_ticket)
-        identity = "a"*32 if path == lldp_ticket else "8"*32
+        assert path in (ticket, lldp_ticket, optical_ticket)
+        identity = "b"*32 if path == optical_ticket else "a"*32 if path == lldp_ticket else "8"*32
         assert identity not in forbidden
         with path.open("xb"):
             pass
@@ -138,3 +139,15 @@ def test_lldp_grant_is_new_and_does_not_expand_previously_issued_approval(author
     assert result["operations"] == ["SWITCH_LLDP"]
     assert ticket.read_bytes() == original and json.loads(lldp_ticket.read_bytes()) == result
     assert writes == ["CREATE_NEW","CREATE_NEW"]
+
+def test_optical_grant_requires_separate_exact_operator_confirmation(authority):
+    operator, ticket, _, writes = authority
+    original = prepare.prepare_fixed_machine_return_approval(operator, review=lambda _: None, confirm=lambda: True, lldp=True)
+    path=operator/"catalog-machine-return-optical-approval.json"
+    with pytest.raises(PermissionError,match="explicit"):
+        prepare.prepare_fixed_machine_return_approval(operator, review=lambda _: None, confirm=lambda: False,optical=True)
+    assert not path.exists()
+    record=prepare.prepare_fixed_machine_return_approval(operator,review=lambda _: None,confirm=lambda: True,optical=True)
+    assert record["operations"]==["FIT_AP_OPTICAL"] and json.loads(path.read_bytes())==record
+    assert original["operations"]==["SWITCH_LLDP"] and not ticket.exists()
+    assert writes==["CREATE_NEW","CREATE_NEW"]

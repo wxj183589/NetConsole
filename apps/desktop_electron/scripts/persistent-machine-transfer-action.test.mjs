@@ -66,3 +66,16 @@ test('LLDP requires its own independently announced native return action', async
   assert.equal(await runMachineReturnExport({ owned: lldp, isCurrent: () => true, choose, confirm, lldp: true }), 'saved')
   assert.deepEqual(calls, ['D:\\exchange\\NetConsole-V2-LLDP-Return-501.zip', 'lldp.zip'])
 })
+
+test('optical return uses independent action, not prior LLDP grant', async () => {
+  const calls = []
+  const base = { siteId: '501', machineTransferDirectory: 'D:\\exchange',
+    exportMachineLldpReturn: async () => { throw new Error('wrong authority') } }
+  const choose = async suggested => { calls.push(suggested); return { canceled: false, filePath: 'D:\\exchange\\optical.zip' } }
+  const confirm = async () => true
+  assert.equal(await runMachineReturnExport({ owned: base, isCurrent: () => true, choose, confirm, optical: true }), 'unavailable')
+  const owned = { ...base, exportMachineOpticalReturn: async name => { calls.push(name); return 'saved' } }
+  assert.equal(await runMachineReturnExport({ owned, isCurrent: () => true, choose, confirm, optical: true, lldp: true }), 'unavailable')
+  assert.equal(await runMachineReturnExport({ owned, isCurrent: () => true, choose, confirm, optical: true }), 'saved')
+  assert.deepEqual(calls, ['D:\\exchange\\NetConsole-V2-Optical-Return-501.zip', 'optical.zip'])
+})

@@ -12,7 +12,7 @@ import sqlite3
 import sys
 
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
-from netconsole.application.rail_transit.v2_machine_return_approval import _approval_bytes, _RETURN_GRANT, _LLDP_RETURN_GRANT
+from netconsole.application.rail_transit.v2_machine_return_approval import _approval_bytes, _RETURN_GRANT, _LLDP_RETURN_GRANT, _OPTICAL_RETURN_GRANT
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
 from netconsole.application.rail_transit.v2_static_catalog_publish import open_static_export_destination
@@ -26,6 +26,7 @@ from netconsole.storage.v2_catalog_operator_receipt import (
 
 _COMMAND = "--v2-machine-return-prepare"
 _MODE = "--confirm-return-approval"
+_OPTICAL_MODE = "--confirm-optical-return-approval"
 _LLDP_MODE = "--confirm-lldp-return-approval"
 _LIMIT = 4096
 
@@ -40,7 +41,7 @@ def _single_source(site):
     return scopes[0]
 
 
-def prepare_fixed_machine_return_approval(operator: Path, *, review, confirm, lldp: bool = False) -> dict:
+def prepare_fixed_machine_return_approval(operator: Path, *, review, confirm, lldp: bool = False, optical: bool = False) -> dict:
     if operator.name != "NetConsole-V2-Operator":
         raise PermissionError("fixed native operator profile required")
     with _protected_profile(operator) as authority, ExitStack() as held:
@@ -66,9 +67,9 @@ def prepare_fixed_machine_return_approval(operator: Path, *, review, confirm, ll
             )
             with open_pinned_catalog_scope(enrollment) as site, open_static_export_destination(operator, receipt.root) as destination:
                 source_id, generation_id = _single_source(site)
-                ticket = operator / (_LLDP_RETURN_GRANT if lldp else _RETURN_GRANT)
+                ticket = operator / (_OPTICAL_RETURN_GRANT if optical else _LLDP_RETURN_GRANT if lldp else _RETURN_GRANT)
                 _require_absent(authority, ticket)
-                raw = _approval_bytes(destination, enrollment, source_id, generation_id, lldp=lldp)
+                raw = _approval_bytes(destination, enrollment, source_id, generation_id, lldp=lldp, optical=optical)
                 if len(raw) > _LIMIT:
                     raise ValueError("machine return grant exceeds its bounded size")
                 record = json.loads(raw)
@@ -98,19 +99,20 @@ def prepare_fixed_machine_return_approval(operator: Path, *, review, confirm, ll
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    if args not in ([_MODE], [_LLDP_MODE]) or not _local_console(packaged=False):
+    if args not in ([_MODE], [_LLDP_MODE], [_OPTICAL_MODE]) or not _local_console(packaged=False):
         print("NETCONSOLE_V2_MACHINE_RETURN_REQUIRES_LOCAL_OPERATOR", file=sys.stderr)
         return 1
     try:
         lldp = args == [_LLDP_MODE]
-        scope = "switch LLDP result return and verified receipt-bound import" if lldp else "AC/FIT-AP and switch-port result return"
-        word = "APPROVE LLDP RETURN" if lldp else "APPROVE RETURN"
+        optical = args == [_OPTICAL_MODE]
+        scope = "FIT-AP optical result return and verified receipt-bound import" if optical else "switch LLDP result return and verified receipt-bound import" if lldp else "AC/FIT-AP and switch-port result return"
+        word = "APPROVE OPTICAL RETURN" if optical else "APPROVE LLDP RETURN" if lldp else "APPROVE RETURN"
         print(f"Stop/drain collectors and close NetConsole. This grants only completed {scope}.")
         record = prepare_fixed_machine_return_approval(
             _windows_operator_directory(),
             review=lambda scope: print(json.dumps(scope, ensure_ascii=True, sort_keys=True)),
             confirm=lambda: input(f"Approve this exact site, source and destination? Type {word}: ") == word,
-            lldp=lldp,
+            lldp=lldp, optical=optical,
         )
     except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError, EOFError):
         print("NETCONSOLE_V2_MACHINE_RETURN_APPROVAL_UNCONFIRMED; retain existing evidence.", file=sys.stderr)
@@ -121,7 +123,7 @@ def main(argv: list[str] | None = None) -> int:
 
 def packaged_main() -> int:
     args = sys.argv[1:]
-    if args not in ([_COMMAND, _MODE], [_COMMAND, _LLDP_MODE]) or not _local_console(packaged=True):
+    if args not in ([_COMMAND, _MODE], [_COMMAND, _LLDP_MODE], [_COMMAND, _OPTICAL_MODE]) or not _local_console(packaged=True):
         print("NETCONSOLE_V2_MACHINE_RETURN_REQUIRES_LOCAL_OPERATOR", file=sys.stderr)
         return 1
     from netconsole.backend.v2_persistent_product_child import _packaged_renderer_root

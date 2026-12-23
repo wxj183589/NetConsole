@@ -573,3 +573,123 @@ def test_lldp_return_replays_exact_native_raw_not_current_and_preserves_newer_ho
         export_machine_return(folder / "tampered.zip", site_id=507, source_id=source, generation_id=generation,
             base_revision=3, revision=4, resources=[], facts=[{**facts[0], "items": []}],
             raw={facts[0]["raw_member"]:one})
+
+
+def test_optical_return_native_receipts_map_ap_and_ac_and_preserve_newer_current(isolated):
+    from contextlib import contextmanager
+    from io import StringIO
+    from threading import Event
+    from types import SimpleNamespace
+    from zipfile import ZipFile
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    from netconsole.application.rail_transit.v2_persistent_fit_ap import FitApOpticalCapture
+    from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import _fit_ap_optical_receipt
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task, transition_collection_task, finish_collection_task, read_collection_raw
+    from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest
+    from netconsole.repositories.v2_persistent_fit_ap_optical import _publish_verified_fit_ap_optical
+
+    payload = (b"GigabitEthernet1/0/2 transceiver diagnostic information:\r\n"
+               b"Current diagnostic parameters:\r\n"
+               b"Temp.(C) Voltage(V) Bias(mA) RX power(dBm) TX power(dBm)\r\n"
+               b"43       3.31       6.10     -7.55         -6.09\r\n")
+    (isolated / "sender").mkdir()
+    (isolated / "receiver").mkdir()
+    sender = foundation.initialize_integer_site(isolated / "sender", 509)
+    receiver = foundation.initialize_integer_site(isolated / "receiver", 509)
+    source = sender.register_source("slave")
+    generation = sender.enroll_source_generation(source)
+    assert source == receiver.register_source("slave")
+    assert generation == receiver.enroll_source_generation(source)
+    receiver.register_device("host-only", kind="switch")
+    ac = sender.save_device("AC", kind="ac", primary_address="192.0.2.3")
+    ap = sender.save_device("AP", kind="fit_ap", primary_address="192.0.2.4", backup_address="192.0.2.5")
+    sender.enroll_fit_ap(ap, ac)
+    sender.bind_source_device(SourceDeviceKey(source, generation, 78), ac)
+    sender.bind_source_device(SourceDeviceKey(source, generation, 79), ap)
+
+    def observe(site, ac_id, ap_id, local_ac, local_ap, stamp, terminal, data):
+        owner = _ReadOnlySite(site.directory, site.site_id, Event())
+        with closing(site._open("static")) as db:
+            address_id, address = db.execute(
+                "SELECT address_id,address FROM management_addresses WHERE device_id=? AND role='BACKUP'", (ap_id,)
+            ).fetchone()
+        admission = admit_collection_task(owner, operation="FIT_AP_OPTICAL", session_id=None, source_id=source,
+            generation_id=generation, device_id=ap_id, address_id=address_id, role="BACKUP", admitted_at_ns=stamp)
+        transition_collection_task(owner, admission, expected="ADMITTED", state="RUNNING")
+        request = IntegerFitApRequest(site.site_id, SourceDeviceKey(source,generation,local_ac),
+            SourceDeviceKey(source,generation,local_ap), ac_id, ap_id, address_id, "BACKUP")
+        capture = FitApOpticalCapture(request, admission.session_id, 1)
+        receipt = _fit_ap_optical_receipt(capture,address,data,stamp)
+        locator=f"fit_ap_optical/session-{admission.session_id}/1.raw"
+        path=site.directory/"raw"/locator
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_bytes(data)
+        path.with_suffix(".receipt").write_bytes(receipt)
+        rows=transfer._optical_return_rows(data)
+        digest=sha256(receipt).hexdigest()
+        _publish_verified_fit_ap_optical(owner,tuple((ap_id,address_id,row["interface"],ac_id,source,generation,
+            stamp,row["rx_dbm"],row["tx_dbm"],digest) for row in rows))
+        finish_collection_task(owner,admission,outcome="OBSERVED",fact_count=len(rows),raw_receipt_sha256=digest,
+            raw_file_id=f"{2*admission.task_id:032x}",receipt_file_id=f"{2*admission.task_id+1:032x}",
+            raw_locator=locator,observed_at_ns=terminal)
+        return admission,receipt
+
+    old,receipt=observe(sender,ac,ap,78,79,100,110,payload)
+    folder=isolated/"exports";folder.mkdir()
+    destination=SimpleNamespace(canonical_root=folder)
+    reads=[]
+    def read_pair(item):
+        reads.append(item.task_id)
+        path=sender.directory/"raw"/item.raw_locator
+        return path.read_bytes(),path.with_suffix(".receipt").read_bytes()
+    @contextmanager
+    def capture(previous):
+        yield transfer.capture_machine_return_facts(sender,source_id=source,generation_id=generation,
+            exported_task_ids=previous,read_raw_pair=read_pair,operations=frozenset({"FIT_AP_OPTICAL"}))
+    def command(filename, mode=None, approved=False):
+        output=StringIO()
+        message={"command":"export-machine-transfer","request_id":"1"*32,"site_id":509,
+                 "launch_id":"launch","filename":filename}
+        if mode: message[mode]=True
+        assert child._machine_export_command(message,destination=destination,site=sender,site_id=509,
+            launch_id="launch",source_id=source,generation_id=generation,output=output,
+            capture_optical_return=capture if approved else None)
+        return json.loads(output.getvalue())["status"]
+    assert command("static.zip")=="saved" and not reads
+    initial=import_machine_return(receiver,folder/"static.zip",source_id=source,generation_id=generation)
+    mapping=dict(initial.device_bindings)
+    assert mapping[ac]!=ac and mapping[ap]!=ap
+    host,_=observe(receiver,mapping[ac],mapping[ap],ac,ap,200,222,payload.replace(b"-7.55",b"-8.55"))
+    assert command("denied.zip","include_optical_results")=="failed" and not reads
+    assert command("optical.zip","include_optical_results",True)=="saved"
+    assert reads==[old.task_id]
+    with ZipFile(folder/"optical.zip") as package:
+        fact=json.loads(package.read("facts.json"))[0]
+    assert fact["source_receipt"].encode()==receipt
+    assert fact["terminal_at_ns"]==110 and fact["observed_at_ns"]==100
+    with pytest.raises(PermissionError,match="not independently approved"):
+        import_machine_return(receiver,folder/"optical.zip",source_id=source,generation_id=generation,
+                              allowed_operations=frozenset({"SWITCH_LLDP"}))
+    scope=frozenset({"FIT_AP_OPTICAL"})
+    result=import_machine_return(receiver,folder/"optical.zip",source_id=source,generation_id=generation,allowed_operations=scope)
+    local=result.task_bindings[0][1]
+    owner=_ReadOnlySite(receiver.directory,receiver.site_id,Event())
+    item,data=read_collection_raw(owner,local)
+    assert data==payload and item.device_id==mapping[ap] and item.observed_at_ns==110
+    with closing(receiver._open("dynamic")) as db:
+        assert db.execute("SELECT fit_ap_id,ac_id,observed_at_ns,rx_dbm FROM fit_ap_optical_current").fetchall()==[
+            (mapping[ap],mapping[ac],200,-8.55)]
+    assert not import_machine_return(receiver,folder/"optical.zip",source_id=source,generation_id=generation,allowed_operations=scope).imported
+    new,_=observe(sender,ac,ap,78,79,300,330,payload.replace(b"-7.55",b"-9.55"))
+    assert command("new.zip","include_optical_results",True)=="saved"
+    assert reads==[old.task_id,new.task_id]
+    assert import_machine_return(receiver,folder/"new.zip",source_id=source,generation_id=generation,allowed_operations=scope).imported
+    with closing(receiver._open("dynamic")) as db:
+        assert db.execute("SELECT fit_ap_id,ac_id,observed_at_ns,rx_dbm FROM fit_ap_optical_current").fetchall()==[
+            (mapping[ap],mapping[ac],300,-9.55)]
+    with pytest.raises(ValueError,match="facts differ"):
+        export_machine_return(folder/"tamper.zip",site_id=509,source_id=source,generation_id=generation,
+            base_revision=3,revision=4,resources=[],facts=[{**fact,"items":[]}],raw={fact["raw_member"]:payload})

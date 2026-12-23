@@ -37,11 +37,14 @@ _HEX32 = re.compile(r"[0-9a-f]{32}\Z")
 _KINDS = frozenset({"switch", "ac", "fit_ap", "mr", "other"})
 _BASE_RETURN_OPERATIONS = frozenset({"AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY"})
 _LLDP_RETURN_OPERATIONS = frozenset({"SWITCH_LLDP"})
-_OPERATIONS = _BASE_RETURN_OPERATIONS | _LLDP_RETURN_OPERATIONS
+_OPTICAL_RETURN_OPERATIONS = frozenset({"FIT_AP_OPTICAL"})
+_RECEIPT_RETURN_OPERATIONS = _LLDP_RETURN_OPERATIONS | _OPTICAL_RETURN_OPERATIONS
+_OPERATIONS = _BASE_RETURN_OPERATIONS | _RECEIPT_RETURN_OPERATIONS
 _RETURN_OPERATIONS = {
     "AC_FIT_AP_RESOURCES": ("fit_ap_resource_facts", "ac_id", "resources_json", "ac_fit_ap_resources", "ac-fit-ap-resources"),
     "SWITCH_PORT_INVENTORY": ("switch_port_facts", "device_id", "ports_json", "switch_port_inventory", "switch-port-inventory"),
     "SWITCH_LLDP": (None, "device_id", None, "switch_lldp", "switch-lldp"),
+    "FIT_AP_OPTICAL": (None, "device_id", None, "fit_ap_optical", "fit-ap-optical"),
 }
 _MAX_EXPORT_TASK_LEDGER = 100_000
 _MANIFEST_KEYS = frozenset({
@@ -150,8 +153,8 @@ def _normalize_resource(item: object) -> dict[str, object]:
 def _normalize_fact(item: object) -> dict[str, object]:
     if type(item) is not dict:
         raise ValueError("invalid V2 machine collection result")
-    lldp = item.get("operation") == "SWITCH_LLDP"
-    extra = {"source_receipt", "source_receipt_sha256", "terminal_at_ns"} if lldp else set()
+    receipt_bound = item.get("operation") in _RECEIPT_RETURN_OPERATIONS
+    extra = {"source_receipt", "source_receipt_sha256", "terminal_at_ns"} if receipt_bound else set()
     if item.keys() != _FACT_KEYS | extra:
         raise ValueError("invalid V2 machine collection result")
     _reject_uuid_fields(item)
@@ -170,14 +173,14 @@ def _normalize_fact(item: object) -> dict[str, object]:
     items = item["items"]
     if type(items) is not list or len(items) > MAX_RESOURCES or any(type(row) is not dict for row in items):
         raise ValueError("returned facts must be a bounded list of objects")
-    if lldp and (
+    if receipt_bound and (
         type(item["source_receipt"]) is not str or not 1 <= len(item["source_receipt"].encode("ascii")) <= 4096
         or sha256(item["source_receipt"].encode("ascii")).hexdigest() != item["source_receipt_sha256"]
         or not _HEX64.fullmatch(item["source_receipt_sha256"] or "")
     ):
-        raise ValueError("returned LLDP requires exact source receipt")
-    if lldp:
-        _positive(item["terminal_at_ns"], "LLDP terminal timestamp")
+        raise ValueError("returned collection requires exact source receipt")
+    if receipt_bound:
+        _positive(item["terminal_at_ns"], "collection terminal timestamp")
     return {
         **item,
         "remote_task_id": _positive(item["remote_task_id"], "remote task_id"),
@@ -265,6 +268,78 @@ def _verified_return_lldp(fact, payload: bytes, *, site_id: int, source_id: int,
     return request, rows
 
 
+def _optical_return_rows(payload):
+    from netconsole.application.rail_transit.v2_persistent_fit_ap import _fit_ap_optical_rows
+    from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import _power
+
+    rows = [{"interface": row["optical_interface_normalized"], "rx_dbm": _power(row["rx_power"]),
+             "tx_dbm": _power(row["tx_power"])} for row in _fit_ap_optical_rows(payload)]
+    if len(rows) > 128 or any(not 1 <= len(row["interface"]) <= 80 for row in rows):
+        raise ValueError("returned FIT-AP optical facts exceed native bounds")
+    return rows
+
+
+def _verified_return_optical(fact, payload, *, site_id, source_id, generation_id):
+    from netconsole.application.rail_transit.v2_persistent_fit_ap import FitApOpticalCapture
+    from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import _fit_ap_optical_receipt
+    from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest
+
+    receipt = fact["source_receipt"].encode("ascii")
+    try:
+        metadata = json.loads(receipt)
+        capture_meta = dict(metadata["capture"])
+        request_meta = dict(capture_meta.pop("target"))
+        for key in ("controller", "target"):
+            request_meta[key] = SourceDeviceKey(**request_meta[key])
+        request = IntegerFitApRequest(**request_meta)
+        capture = FitApOpticalCapture(target=request, **capture_meta)
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("returned optical source receipt has invalid scope") from None
+    if (
+        request.site_id != site_id or (request.target.source_id, request.target.generation_id) != (source_id, generation_id)
+        or request.fit_ap_id != fact["device_local_id"] or request.role != fact["role"]
+        or capture.session_id != fact["remote_session_id"]
+        or sha256(payload).hexdigest() != fact["raw_sha256"]
+        or receipt != _fit_ap_optical_receipt(capture, fact["address"], payload, fact["observed_at_ns"])
+    ):
+        raise ValueError("returned optical receipt does not bind exact Raw and integer scope")
+    rows = _optical_return_rows(payload)
+    if rows != fact["items"]:
+        raise ValueError("returned optical facts differ from verified Raw")
+    return request, rows
+
+
+def _publish_return_optical(site, *, target, controller, address_id, source_id, generation_id, stamp, receipt_sha, items):
+    from netconsole.repositories.v2_persistent_fit_ap_optical import _publish_verified_fit_ap_optical, _qualify, _READ
+
+    with closing(site._open("static")) as db:
+        identity = db.execute(
+            "SELECT kind,retired FROM devices WHERE device_id=?", (target,),
+        ).fetchone()
+        ac = db.execute("SELECT kind,retired FROM devices WHERE device_id=?", (controller,)).fetchone()
+        relation = db.execute("SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (target,)).fetchone()
+        generation = db.execute("SELECT max(generation_id) FROM source_generations WHERE source_id=?", (source_id,)).fetchone()
+    if identity is None or identity[0] != "fit_ap" or ac is None or ac[0] != "ac":
+        raise ValueError("returned optical host AP/controller identities differ")
+    if identity[1] or ac[1] or relation != (controller,) or generation != (generation_id,):
+        return len(items)  # History remains valid after retirement or parent/generation change.
+    current = []
+    with closing(site._open("dynamic")) as db:
+        _qualify(db, site.site_id)
+        for item in items:
+            row = (target, address_id, item["interface"], controller, source_id, generation_id,
+                   stamp, item["rx_dbm"], item["tx_dbm"], receipt_sha)
+            prior = db.execute(_READ, row[:3]).fetchone()
+            if prior is not None and (prior[6] >= stamp or (prior[4] == source_id and prior[5] > generation_id)):
+                if not _HEX64.fullmatch(prior[9] or ""):
+                    raise ValueError("existing optical Current evidence is invalid")
+                continue
+            current.append(row)
+    if current:
+        _publish_verified_fit_ap_optical(site, tuple(current))
+    return len(items)
+
+
 def _publish_return_lldp(site, *, target, address_id, source_id, generation_id, stamp, receipt_sha, items):
     """Retain older immutable History and Raw without overwriting newer Current."""
     with closing(site._open("static")) as db:
@@ -312,7 +387,7 @@ def capture_machine_return_facts(
     """
     source_id, generation_id = _positive(source_id, "source_id"), _positive(generation_id, "generation_id")
     seen = _return_task_ids(exported_task_ids)
-    if not callable(read_raw_pair) or operations not in (_BASE_RETURN_OPERATIONS, _LLDP_RETURN_OPERATIONS):
+    if not callable(read_raw_pair) or operations not in (_BASE_RETURN_OPERATIONS, _LLDP_RETURN_OPERATIONS, _OPTICAL_RETURN_OPERATIONS):
         raise ValueError("machine return requires an exact Raw reader and separately approved operation scope")
     facts: list[dict[str, object]] = []
     raw: dict[str, bytes] = {}
@@ -357,6 +432,13 @@ def capture_machine_return_facts(
                 break
             table, device_column, field, raw_domain, kind = _RETURN_OPERATIONS[item.operation]
             expected_locator = f"{raw_domain}/session-{item.session_id}/1.raw"
+            if item.operation == "FIT_AP_OPTICAL":
+                # Independently approved optical grants may use any positive
+                # sequence; check its exact receipt-bound locator below.
+                match = re.fullmatch(rf"{raw_domain}/session-{item.session_id}/([1-9][0-9]{{0,18}})\.raw", item.raw_locator or "")
+                if match is None:
+                    raise ValueError("machine return optical Raw locator differs")
+                expected_locator = item.raw_locator
             if (
                 item.site_id != site.site_id or item.raw_locator != expected_locator
                 or not _HEX64.fullmatch(item.raw_receipt_sha256 or "")
@@ -380,7 +462,7 @@ def capture_machine_return_facts(
             address = static.execute(
                 "SELECT address FROM management_addresses a JOIN devices d USING(device_id) "
                 "WHERE a.address_id=? AND a.device_id=? AND a.role=? AND d.retired=0 AND d.kind=?",
-                (item.address_id,item.device_id,item.role,"ac" if item.operation == "AC_FIT_AP_RESOURCES" else "switch"),
+                (item.address_id,item.device_id,item.role,"ac" if item.operation == "AC_FIT_AP_RESOURCES" else "fit_ap" if item.operation == "FIT_AP_OPTICAL" else "switch"),
             ).fetchone()
             if address is None:
                 raise ValueError("machine return observed device/address cannot be exactly represented")
@@ -423,6 +505,29 @@ def capture_machine_return_facts(
                     or request.address_id != item.address_id
                 ):
                     raise ValueError("machine return LLDP Facts or local source binding differs")
+            elif item.operation == "FIT_AP_OPTICAL":
+                metadata = json.loads(receipt)
+                if type(metadata) is not dict:
+                    raise ValueError("returned optical source receipt is invalid")
+                returned = _normalize_fact({
+                    **base, "observed_at_ns": metadata.get("observed_at_ns"),
+                    "terminal_at_ns": item.observed_at_ns, "source_receipt": receipt.decode("ascii"),
+                    "source_receipt_sha256": item.raw_receipt_sha256, "items": _optical_return_rows(payload),
+                })
+                request, rows = _verified_return_optical(
+                    returned, payload, site_id=site.site_id, source_id=source_id, generation_id=generation_id,
+                )
+                for key, device in ((request.controller, request.ac_id), (request.target, item.device_id)):
+                    if static.execute(
+                        "SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=?",
+                        (source_id, generation_id, key.local_device_id),
+                    ).fetchone() != (device,):
+                        raise ValueError("machine return optical local source binding differs")
+                if (
+                    len(rows) != item.fact_count or request.address_id != item.address_id
+                    or item.raw_locator != f"fit_ap_optical/session-{item.session_id}/{json.loads(receipt)['capture']['sequence']}.raw"
+                ):
+                    raise ValueError("machine return optical Facts or address binding differs")
             else:
                 fact = history.execute(
                     f"SELECT session_id,site_id,{device_column},address_id,source_id,generation_id,observed_at_ns,evidence,{field} "
@@ -520,6 +625,8 @@ def _planned_machine_return(*, site_id, source_id, generation_id, base_revision,
             raise ValueError("returned Raw payload does not match its fact")
         if fact["operation"] == "SWITCH_LLDP":
             _verified_return_lldp(fact, payload, site_id=site_id, source_id=source_id, generation_id=generation_id)
+        if fact["operation"] == "FIT_AP_OPTICAL":
+            _verified_return_optical(fact, payload, site_id=site_id, source_id=source_id, generation_id=generation_id)
         raw_items.append((member, payload))
     if len({name for name, _ in raw_items}) != len(raw_items):
         raise ValueError("returned Raw members must be unique")
@@ -630,6 +737,8 @@ def _read_package(path: Path) -> tuple[str, dict, list[dict], list[dict], dict[s
                     fact, payload, site_id=manifest["site_id"], source_id=manifest["source_id"],
                     generation_id=manifest["generation_id"],
                 )
+            if fact["operation"] == "FIT_AP_OPTICAL":
+                _verified_return_optical(fact, payload, site_id=manifest["site_id"], source_id=manifest["source_id"], generation_id=manifest["generation_id"])
             raw[name] = payload
         if set(names) != required | set(raw):
             raise ValueError("machine transfer contains unreferenced Raw")
@@ -822,7 +931,7 @@ def _write_raw(site, package_id: str, fact: dict[str, object], payload: bytes) -
     receipt_path = raw_path.with_suffix(".receipt")
     kind = _RETURN_OPERATIONS[fact["operation"]][4]
     metadata = {"kind": kind, "raw_sha256": sha256(payload).hexdigest(), "remote_task_id": fact["remote_task_id"]}
-    if fact["operation"] == "SWITCH_LLDP":
+    if fact["operation"] in _RECEIPT_RETURN_OPERATIONS:
         metadata.update(source_receipt=fact["source_receipt"], source_receipt_sha256=fact["source_receipt_sha256"],
                         remote_terminal_at_ns=fact["terminal_at_ns"])
     receipt = _canonical(metadata)
@@ -880,6 +989,12 @@ def import_machine_return(
             if address is None:
                 raise ValueError("returned fact requires an exact management address")
             address_id = _address_id(site, target, fact["role"], address)
+            controller = None
+            if fact["operation"] == "FIT_AP_OPTICAL":
+                request, _ = _verified_return_optical(fact, raw[fact["raw_member"]], site_id=site.site_id, source_id=source_id, generation_id=generation_id)
+                controller = bindings.get(request.ac_id) or site.resolve_source_device(SourceDeviceKey(source_id, generation_id, request.ac_id))
+                if controller is None:
+                    raise ValueError("returned optical references an unknown source controller")
             admission = admit_collection_task(
                 host, operation=fact["operation"], session_id=None, source_id=source_id, generation_id=generation_id,
                 device_id=target, address_id=address_id, role=fact["role"], admitted_at_ns=fact["observed_at_ns"],
@@ -896,6 +1011,11 @@ def import_machine_return(
             elif fact["operation"] == "SWITCH_LLDP":
                 count = _publish_return_lldp(
                     publication, target=target, address_id=address_id, source_id=source_id,
+                    generation_id=generation_id, stamp=fact["observed_at_ns"], receipt_sha=receipt_sha, items=fact["items"],
+                )
+            elif fact["operation"] == "FIT_AP_OPTICAL":
+                count = _publish_return_optical(
+                    publication, target=target, controller=controller, address_id=address_id, source_id=source_id,
                     generation_id=generation_id, stamp=fact["observed_at_ns"], receipt_sha=receipt_sha, items=fact["items"],
                 )
             else:

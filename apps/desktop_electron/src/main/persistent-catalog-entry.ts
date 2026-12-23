@@ -301,21 +301,21 @@ async function presentPersistentCatalog(
         })().catch(() => undefined).finally(() => { fileActionPending = undefined })
       },
     })
-    for (const lldp of [false, true]) if (lldp ? owned.exportMachineLldpReturn : owned.exportMachineReturn) fileMenu.push({
-      label: lldp ? '导出 V2 交换机 LLDP 回传包' : '导出 V2 采集结果回传包（AC/FIT-AP、交换机端口）',
+    for (const kind of ['base', 'lldp', 'optical']) if (kind === 'optical' ? owned.exportMachineOpticalReturn : kind === 'lldp' ? owned.exportMachineLldpReturn : owned.exportMachineReturn) fileMenu.push({
+      label: kind === 'optical' ? '导出 V2 FIT-AP 光衰回传包' : kind === 'lldp' ? '导出 V2 交换机 LLDP 回传包' : '导出 V2 采集结果回传包（AC/FIT-AP、交换机端口）',
       click: () => {
         if (fileActionPending || !isCurrent()) return
         fileActionPending = (async () => {
           const result = await runMachineReturnExport({
-            owned, isCurrent, lldp,
+            owned, isCurrent, lldp: kind === 'lldp', optical: kind === 'optical',
             confirm: async () => (await dialog.showMessageBox(window, {
               type: 'question',
-              message: lldp ? '导出已完成的交换机 LLDP 采集结果？' : '导出已完成的 AC/FIT-AP 资源及交换机端口采集结果？',
+              message: kind === 'optical' ? '导出已完成的 FIT-AP 光衰采集结果？' : kind === 'lldp' ? '导出已完成的交换机 LLDP 采集结果？' : '导出已完成的 AC/FIT-AP 资源及交换机端口采集结果？',
               detail: '回传包包含获准来源的原始响应、事实及任务关联。仅保存到管理员单独批准的交换目录；不包含其他采集类型。每次导出有大小上限，可继续导出剩余结果。',
               buttons: ['取消', '确认导出'], defaultId: 0, cancelId: 0,
             })).response === 1,
             choose: defaultPath => dialog.showSaveDialog(window, {
-              title: lldp ? '导出 V2 交换机 LLDP 回传包' : '导出 V2 采集结果回传包', defaultPath,
+              title: kind === 'optical' ? '导出 V2 FIT-AP 光衰回传包' : kind === 'lldp' ? '导出 V2 交换机 LLDP 回传包' : '导出 V2 采集结果回传包', defaultPath,
               filters: [{ name: 'NetConsole V2 Machine Return', extensions: ['zip'] }],
               properties: ['dontAddToRecent'],
             }),
@@ -467,6 +467,7 @@ async function presentPersistentCatalog(
             + '\n核对控制台自动读取的已登记局点、采集来源及批准目录，明确键入 APPROVE RETURN。'
             + '现有授权不会覆盖；该授权只允许已完成的 AC/FIT-AP 资源和交换机端口采集结果回传。'
             + '\n若另需 LLDP 回传，单独执行上述命令但使用 --confirm-lldp-return-approval，明确键入 APPROVE LLDP RETURN。原授权不自动扩大；接收端也应按相同步骤独立批准 LLDP 回传。'
+            + '\nFIT-AP 光衰使用 --confirm-optical-return-approval，明确键入 APPROVE OPTICAL RETURN；接收端同样独立批准。'
             + '重新打开产品后，只有独立授权有效才会出现对应导出菜单。',
         }),
       }],
