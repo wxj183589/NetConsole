@@ -96,14 +96,14 @@ def install_ac_mesh_history_route(
         }
 
 
-def install_persistent_ac_mesh_collect_route(app: FastAPI, site, launch_id: str, *, owner=None, scheduler=None) -> None:
+def install_persistent_ac_mesh_collect_route(app: FastAPI, site, launch_id: str, *, owner=None, scheduler=None, runtime_owner=None) -> None:
     """Independent AC grant route; never accepts internal task or credential data."""
     from netconsole.backend.v2_product_ac_mesh_approval import ProductAcMeshOwner
     from netconsole.backend.v2_persistent_mr_mesh_link import _install_mesh_collect_route
     _install_mesh_collect_route(
         app, site, launch_id, owner=owner, scheduler=scheduler, owner_type=ProductAcMeshOwner,
         operation="AC_MESH_LINK", route_name="ac-mesh-link", request_header="x-netconsole-ac-mesh-request",
-        target_id=lambda target: target.ac_id,
+        target_id=lambda target: target.ac_id, runtime_owner=runtime_owner,
     )
 
 
@@ -119,12 +119,19 @@ def install_persistent_ac_mesh_collect_route(app: FastAPI, site, launch_id: str,
             "address_id", "device_id", "requested_launch_id", "site_id",
         ]:
             raise HTTPException(400, "exact AC Mesh-Link identity required", headers=_NO_STORE)
-        if owner is None or (device_id, address_id) != (str(owner.request.ac_id), str(owner.request.address_id)):
+        from netconsole.core.v2_integer_identity import require_id
+        try:
+            if any(re.fullmatch(r"[1-9][0-9]{0,18}", value) is None for value in (device_id, address_id)):
+                raise ValueError("invalid identity")
+            device, address = require_id(int(device_id)), require_id(int(address_id))
+        except ValueError:
+            raise HTTPException(400, "invalid integer AC Mesh-Link identity", headers=_NO_STORE) from None
+        if runtime_owner is None and (owner is None or (device_id, address_id) != (str(owner.request.ac_id), str(owner.request.address_id))):
             raise HTTPException(403, "independent AC Mesh-Link approval required", headers=_NO_STORE)
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         try:
-            state, rows = owner.read_current_observation()
+            state, rows = runtime_owner.read_current_observation(device, address) if runtime_owner is not None else owner.read_current_observation()
         except PermissionError:
             raise HTTPException(403, "AC Mesh-Link current observation unavailable", headers=_NO_STORE) from None
         except (OSError, RuntimeError, TypeError, ValueError, DatabaseError):
