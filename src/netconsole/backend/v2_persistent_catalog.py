@@ -253,7 +253,7 @@ def open_v2_persistent_catalog(
         raise ValueError("native runtime admission differs from parent site scope")
     runtime_finite = dict(runtime_finite_owners or {})
     if runtime_finite and (runtime_admission is None or any(
-        operation not in {"MR_MESH_LINK", "AC_MESH_LINK", "FIT_AP_OPTICAL", "AC_FIT_AP_RESOURCES"} or not isinstance(owner, ProductRuntimeFiniteCoordinator)
+        operation not in {"MR_MESH_LINK", "AC_MESH_LINK", "FIT_AP_OPTICAL", "AC_FIT_AP_RESOURCES", "SWITCH_LLDP"} or not isinstance(owner, ProductRuntimeFiniteCoordinator)
         or owner.operation != operation or not owner.matches(enrollment, launch_id)
         or owner.live_static_enrollment != live_static_enrollment
         for operation, owner in runtime_finite.items()
@@ -263,6 +263,7 @@ def open_v2_persistent_catalog(
     runtime_ac = runtime_finite.get("AC_MESH_LINK")
     runtime_optical = runtime_finite.get("FIT_AP_OPTICAL")
     runtime_ac_resources = runtime_finite.get("AC_FIT_AP_RESOURCES")
+    runtime_switch_lldp = runtime_finite.get("SWITCH_LLDP")
     if quick_ping_history is not None and (
         type(quick_ping_history) is not TrustedQuickPingHistoryReader
         or not quick_ping_history.matches(enrollment, launch_id)
@@ -689,7 +690,7 @@ def open_v2_persistent_catalog(
         install_persistent_fit_ap_optical_route(app, site, launch_id, owner=fit_ap_optical_owner, scheduler=collection_scheduler, runtime_owner=runtime_optical)
         install_persistent_fit_ap_resources_route(app, site, launch_id, owner=ac_resource_owner, runtime_owner=runtime_ac_resources)
         install_persistent_ac_resource_route(app, site, launch_id, owner=ac_resource_owner, scheduler=collection_scheduler, runtime_owner=runtime_ac_resources)
-        install_persistent_switch_lldp_route(app, site, launch_id, owner=switch_lldp_owner, scheduler=collection_scheduler)
+        install_persistent_switch_lldp_route(app, site, launch_id, owner=switch_lldp_owner, scheduler=collection_scheduler, runtime_owner=runtime_switch_lldp)
         install_persistent_switch_ports_route(app, site, launch_id, owner=switch_port_owner, scheduler=collection_scheduler)
         install_persistent_mr_mesh_collect_route(app, site, launch_id, owner=mr_mesh_owner, scheduler=collection_scheduler, runtime_owner=runtime_mr)
         install_persistent_ac_mesh_collect_route(app, site, launch_id, owner=ac_mesh_owner, scheduler=collection_scheduler, runtime_owner=runtime_ac)
@@ -1490,7 +1491,7 @@ def open_v2_persistent_catalog(
                     syslog_lock.release()
             heartbeat_closed = heartbeat_owner.close()
             optical_closed = (fit_ap_optical_owner is None or fit_ap_optical_owner.shutdown_drained) and (runtime_optical is None or runtime_optical.shutdown_drained)
-            switch_closed = switch_lldp_owner is None or switch_lldp_owner.shutdown_drained
+            switch_closed = (switch_lldp_owner is None or switch_lldp_owner.shutdown_drained) and (runtime_switch_lldp is None or runtime_switch_lldp.shutdown_drained)
             switch_port_closed = switch_port_owner is None or switch_port_owner.shutdown_drained
             ac_resource_closed = (ac_resource_owner is None or ac_resource_owner.shutdown_drained) and (runtime_ac_resources is None or runtime_ac_resources.shutdown_drained)
             mr_mesh_closed = mr_mesh_owner is None or (
@@ -1556,7 +1557,7 @@ def open_v2_persistent_catalog(
             "syslog": runtime_admission is not None or syslog_application_factory is not None,
             "heartbeat": runtime_admission is not None or heartbeat_application_factory is not None,
             "fit_ap_optical": fit_ap_optical_owner is not None or runtime_optical is not None,
-            "switch_lldp": switch_lldp_owner is not None,
+            "switch_lldp": switch_lldp_owner is not None or runtime_switch_lldp is not None,
             "switch_port_inventory": switch_port_owner is not None,
             "ac_fit_ap_resources": ac_resource_owner is not None or runtime_ac_resources is not None,
             "mr_mesh_link": mr_mesh_owner is not None or runtime_mr is not None,
@@ -1622,8 +1623,8 @@ def open_v2_persistent_catalog(
                 "heartbeat": heartbeat_owner.unattended_state if configured["heartbeat"] else "NOT_STARTED",
                 "fit_ap_optical": runtime_mesh_state(runtime_optical, fit_ap_optical_owner, "FIT_AP_OPTICAL",
                     fit_ap_optical_owner.request.fit_ap_id if fit_ap_optical_owner is not None else None),
-                "switch_lldp": finite_owner_state(switch_lldp_owner, "SWITCH_LLDP", switch_lldp_owner.request.device_id)
-                    if configured["switch_lldp"] else "NOT_STARTED",
+                "switch_lldp": runtime_mesh_state(runtime_switch_lldp, switch_lldp_owner, "SWITCH_LLDP",
+                    switch_lldp_owner.request.device_id if switch_lldp_owner is not None else None),
                 "switch_port_inventory": finite_owner_state(switch_port_owner, "SWITCH_PORT_INVENTORY", switch_port_owner.request.device_id)
                     if configured["switch_port_inventory"] else "NOT_STARTED",
                 "ac_fit_ap_resources": runtime_mesh_state(runtime_ac_resources, ac_resource_owner, "AC_FIT_AP_RESOURCES",
@@ -1756,6 +1757,16 @@ def open_v2_persistent_catalog(
                     "session_id": runtime_optical_tasks["session_id"],
                     "tasks_binding": runtime_optical_tasks["status"],
                     "tasks": runtime_optical_tasks["tasks"],
+                })
+            runtime_switch_tasks = runtime_switch_lldp.task_snapshot() if runtime_switch_lldp is not None else None
+            if runtime_switch_tasks is not None:
+                runs.append({
+                    "owner": "switch_lldp",
+                    "identity_origin": "HOST_BOUND_SESSION",
+                    "run_id": None,
+                    "session_id": runtime_switch_tasks["session_id"],
+                    "tasks_binding": runtime_switch_tasks["status"],
+                    "tasks": runtime_switch_tasks["tasks"],
                 })
             runtime_ac_resource_tasks = runtime_ac_resources.task_snapshot() if runtime_ac_resources is not None else None
             if runtime_ac_resource_tasks is not None:

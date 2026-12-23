@@ -106,7 +106,7 @@ export interface IntegerUnattendedTasks extends IntegerUnattendedStatus {
     task: IntegerUnattendedTaskEvidence | null
   }
   other_runs: Array<{
-    owner: 'heartbeat' | 'syslog' | 'mr_mesh_link' | 'ac_mesh_link' | 'fit_ap_optical' | 'ac_fit_ap_resources'
+    owner: 'heartbeat' | 'syslog' | 'mr_mesh_link' | 'ac_mesh_link' | 'fit_ap_optical' | 'ac_fit_ap_resources' | 'switch_lldp'
     identity_origin: 'HOST_BOUND_RUN' | 'HOST_BOUND_SESSION'
     run_id: IntegerWireId | null
     session_id: IntegerWireId | null
@@ -114,7 +114,7 @@ export interface IntegerUnattendedTasks extends IntegerUnattendedStatus {
     tasks: Array<{
       task_id: IntegerWireId
       session_id: IntegerWireId
-      operation: 'HEARTBEAT' | 'SYSLOG' | 'MR_MESH_LINK' | 'AC_MESH_LINK' | 'FIT_AP_OPTICAL' | 'AC_FIT_AP_RESOURCES'
+      operation: 'HEARTBEAT' | 'SYSLOG' | 'MR_MESH_LINK' | 'AC_MESH_LINK' | 'FIT_AP_OPTICAL' | 'AC_FIT_AP_RESOURCES' | 'SWITCH_LLDP'
       state: 'ADMITTED' | 'DISPATCH_CLAIMED' | 'RUNNING' | 'COMPLETED' | 'RAW_ONLY' | 'FAILED' | 'CANCELLED' | 'DRAIN_UNCONFIRMED'
       outcome: 'OBSERVED' | 'RAW_ONLY' | 'FAILED' | 'CANCELLED' | 'DRAIN_UNCONFIRMED' | null
       fact_count: number | null
@@ -131,7 +131,7 @@ export async function getIntegerUnattendedTasks(
   if (result.coverage !== 'CURRENT_HOST_BOUND_ONLY' || !evidence
     || !['NOT_BOUND', 'NOT_AUTHORIZED', 'BUSY', 'UNAVAILABLE', 'READ'].includes(evidence.status)
     || (evidence.status === 'READ') !== (evidence.task !== null) || !Array.isArray(result.other_runs)
-    || result.other_runs.length > 6) {
+    || result.other_runs.length > 7) {
     throw new Error('Host 返回的当前任务证据无效')
   }
   const task = evidence.task
@@ -145,16 +145,16 @@ export async function getIntegerUnattendedTasks(
   }
   const owners = new Set<string>()
   for (const run of result.other_runs) {
-    if (!run || !['heartbeat', 'syslog', 'mr_mesh_link', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources'].includes(run.owner) || owners.has(run.owner)
-      || !result.owners[run.owner].configured || run.identity_origin !== (['mr_mesh_link', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources'].includes(run.owner) ? 'HOST_BOUND_SESSION' : 'HOST_BOUND_RUN')
+    if (!run || !['heartbeat', 'syslog', 'mr_mesh_link', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources', 'switch_lldp'].includes(run.owner) || owners.has(run.owner)
+      || !result.owners[run.owner].configured || run.identity_origin !== (['mr_mesh_link', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources', 'switch_lldp'].includes(run.owner) ? 'HOST_BOUND_SESSION' : 'HOST_BOUND_RUN')
       || !['NOT_STARTED', 'READ', 'UNAVAILABLE'].includes(run.tasks_binding)
       || !Array.isArray(run.tasks) || (run.tasks_binding !== 'READ' && run.tasks.length !== 0)
-      || (['mr_mesh_link', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources'].includes(run.owner) ? run.run_id !== null || run.tasks.length !== (run.tasks_binding === 'READ' ? 1 : 0) : integerQuickPingIdText(run.run_id) === null)
+      || (['mr_mesh_link', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources', 'switch_lldp'].includes(run.owner) ? run.run_id !== null || run.tasks.length !== (run.tasks_binding === 'READ' ? 1 : 0) : integerQuickPingIdText(run.run_id) === null)
       || (run.owner === 'heartbeat' ? run.session_id !== null : integerQuickPingIdText(run.session_id) === null)
       || run.tasks.some(task => integerQuickPingIdText(task.task_id) === null
         || integerQuickPingIdText(task.session_id) === null
-        || task.operation !== ({ heartbeat: 'HEARTBEAT', syslog: 'SYSLOG', mr_mesh_link: 'MR_MESH_LINK', ac_mesh_link: 'AC_MESH_LINK', fit_ap_optical: 'FIT_AP_OPTICAL', ac_fit_ap_resources: 'AC_FIT_AP_RESOURCES' } as const)[run.owner]
-        || (['mr_mesh_link', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources'].includes(run.owner) && integerQuickPingIdText(task.session_id) !== integerQuickPingIdText(run.session_id))
+        || task.operation !== ({ heartbeat: 'HEARTBEAT', syslog: 'SYSLOG', mr_mesh_link: 'MR_MESH_LINK', ac_mesh_link: 'AC_MESH_LINK', fit_ap_optical: 'FIT_AP_OPTICAL', ac_fit_ap_resources: 'AC_FIT_AP_RESOURCES', switch_lldp: 'SWITCH_LLDP' } as const)[run.owner]
+        || (['mr_mesh_link', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources', 'switch_lldp'].includes(run.owner) && integerQuickPingIdText(task.session_id) !== integerQuickPingIdText(run.session_id))
         || !['ADMITTED', 'DISPATCH_CLAIMED', 'RUNNING', 'COMPLETED', 'RAW_ONLY', 'FAILED', 'CANCELLED', 'DRAIN_UNCONFIRMED'].includes(task.state)
         || !(task.outcome === null || ['OBSERVED', 'RAW_ONLY', 'FAILED', 'CANCELLED', 'DRAIN_UNCONFIRMED'].includes(task.outcome))
         || !(task.fact_count === null || Number.isSafeInteger(task.fact_count) && task.fact_count >= 0))) {

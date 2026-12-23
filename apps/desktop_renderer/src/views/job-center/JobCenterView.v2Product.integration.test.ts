@@ -51,7 +51,7 @@ function snapshot() {
       heartbeat: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' },
       syslog: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
       fit_ap_optical: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
-      switch_lldp: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+      switch_lldp: { configured: true, state: 'ATTEMPTED', drain: 'NOT_PROBED' },
       switch_port_inventory: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
       ac_fit_ap_resources: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
       mr_mesh_link: { configured: true, state: 'ATTEMPTED', drain: 'NOT_PROBED' },
@@ -68,6 +68,8 @@ function snapshot() {
       { task_id: '14', session_id: '15', operation: 'MR_MESH_LINK', state: 'RAW_ONLY', outcome: 'RAW_ONLY', fact_count: null },
     ] }, { owner: 'ac_fit_ap_resources', identity_origin: 'HOST_BOUND_SESSION', run_id: null, session_id: '17', tasks_binding: 'READ', tasks: [
       { task_id: '16', session_id: '17', operation: 'AC_FIT_AP_RESOURCES', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1 },
+    ] }, { owner: 'switch_lldp', identity_origin: 'HOST_BOUND_SESSION', run_id: null, session_id: '19', tasks_binding: 'READ', tasks: [
+      { task_id: '18', session_id: '19', operation: 'SWITCH_LLDP', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1 },
     ] }],
   }
 }

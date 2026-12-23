@@ -940,6 +940,8 @@ def serve_from_parent(
                     # History schema is already present in the owned site.
                     from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
                     from netconsole.backend.v2_product_runtime_optical import ProductRuntimeOpticalCoordinator
+                    from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
+                    from netconsole.repositories.v2_persistent_switch_lldp import _qualify as qualify_switch_lldp
                     from netconsole.repositories.v2_persistent_ac_mesh_link import _qualify as qualify_ac
                     from netconsole.repositories.v2_persistent_mr_mesh_link import _qualify as qualify_mr
                     from netconsole.repositories.v2_persistent_fit_ap_optical import _qualify as qualify_optical
@@ -947,6 +949,7 @@ def serve_from_parent(
                         ("AC_MESH_LINK", "history", qualify_ac, ProductRuntimeMeshCoordinator),
                         ("MR_MESH_LINK", "history", qualify_mr, ProductRuntimeMeshCoordinator),
                         ("FIT_AP_OPTICAL", "dynamic", qualify_optical, ProductRuntimeOpticalCoordinator),
+                        ("SWITCH_LLDP", "dynamic", qualify_switch_lldp, ProductRuntimeSwitchLldpCoordinator),
                     ):
                         try:
                             with runtime.hold_site() as (native_site, _, __), closing(native_site._open(domain)) as db:
@@ -1379,7 +1382,7 @@ def serve_from_parent(
                 **({"mr_mesh_link_credential_scope": mr_mesh_prompt.scope} if mr_mesh_prompt is not None else {}),
                 **({"ac_mesh_link_credential_scope": ac_mesh_prompt.scope} if ac_mesh_prompt is not None else {}),
                 **({"runtime_collection_operations": [
-                    name for operation, name in (("AC_MESH_LINK", "ac-mesh-link"), ("MR_MESH_LINK", "mr-mesh-link"), ("FIT_AP_OPTICAL", "fit-ap"), ("AC_FIT_AP_RESOURCES", "ac-fit-ap-resources"))
+                    name for operation, name in (("AC_MESH_LINK", "ac-mesh-link"), ("MR_MESH_LINK", "mr-mesh-link"), ("FIT_AP_OPTICAL", "fit-ap"), ("AC_FIT_AP_RESOURCES", "ac-fit-ap-resources"), ("SWITCH_LLDP", "switch-lldp"))
                     if operation in runtime_finite_owners
                 ]} if runtime_finite_owners else {}))
             Thread(target=stop, name="v2-catalog-owned-control", daemon=True).start()
