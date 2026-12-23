@@ -19,7 +19,7 @@ from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_integer_foundation import _build_integer_site
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
-from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation
+from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation, _parse as _CANONICAL_RECEIPT_PARSE
 from test_v2_persistent_collector_lease import enrolled
 from test_v2_product_heartbeat_approval import _Child
 from test_v2_persistent_heartbeat import _STAMP, seed_runtime_heartbeat_catalog, assert_runtime_heartbeat_counts
@@ -160,7 +160,7 @@ def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, wri
             monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
         for module in (writer,controls,primary_anchor):
             monkeypatch.setattr(module,"_protected_profile",protected)
-        actual_parse=controls._parse
+        actual_parse=_CANONICAL_RECEIPT_PARSE
         def parse(raw,location,expected_site_id,expected_site_schema,**kw):
             value=json.loads(raw)
             assert value["root"]==str(enrollment.root)

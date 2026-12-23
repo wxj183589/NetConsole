@@ -1586,7 +1586,48 @@ def _apply_machine_metadata(site, bindings, resources, *, verify_only=False):
                 raise ValueError("machine device archive readback differs")
 
 
+def _plan_resource_address_additions(site,source_id,generation_id,resources):
+    """Only add missing roles to a proven mapped device; never overwrite or remove one.
+
+    Preflight all incoming claims before beginning resource publication so an
+    independent conflicting address cannot leave partly changed Static.
+    """
+    claims={}; additions={}
+    with closing(site._open("static")) as db:
+        for item in resources:
+            if item["op"]!="upsert": continue
+            remote=item["local_id"]
+            mapped=site.resolve_source_device(SourceDeviceKey(source_id,generation_id,remote))
+            proposed={role:address for role,address in (("PRIMARY",item["primary_address"]),("BACKUP",item["backup_address"])) if address is not None}
+            if mapped is not None:
+                current=db.execute("SELECT kind,retired FROM devices WHERE device_id=?",(mapped,)).fetchone()
+                rows=db.execute("SELECT role,address FROM management_addresses WHERE device_id=?",(mapped,)).fetchall()
+                existing=dict(rows)
+                missing=set(proposed)-set(existing)
+                if (current!=(item["kind"],0) or len(rows)!=len(existing)
+                        or any(proposed.get(role)!=address for role,address in existing.items())
+                        or len(missing)>1 or missing and "PRIMARY" not in proposed):
+                    raise ValueError("source resource conflicts with the bound host device; existing address roles immutable")
+                if missing: additions[remote]=next(iter(missing))
+            for role,address in proposed.items():
+                if mapped is not None and role in existing:
+                    continue  # Exact already-bound role is unchanged.
+                # Distinct slots/roles and devices cannot claim the same new
+                # management address during the same import. Historical
+                # already-bound addresses are never silently repurposed.
+                previous=claims.get(address)
+                key=(mapped if mapped is not None else ("new",remote),role)
+                if previous is not None and previous!=key:
+                    raise ValueError("incoming resource address claims conflict")
+                claims[address]=key
+                rows=db.execute("SELECT device_id,role FROM management_addresses WHERE address=? LIMIT 2",(address,)).fetchall()
+                if rows:
+                    raise ValueError("incoming resource address conflicts with an existing host address role")
+    return additions
+
+
 def _resource_bindings(site, source_id: int, generation_id: int, resources: list[dict[str, object]]) -> dict[int, int]:
+    additions=_plan_resource_address_additions(site,source_id,generation_id,resources)
     result: dict[int, int] = {}
     for item in resources:
         remote = item["local_id"]
@@ -1607,17 +1648,11 @@ def _resource_bindings(site, source_id: int, generation_id: int, resources: list
             )
             site.bind_source_device(SourceDeviceKey(source_id, generation_id, remote), mapped)
         else:
-            with closing(site._open("static")) as db:
-                current = db.execute("SELECT kind,retired FROM devices WHERE device_id=?", (mapped,)).fetchone()
-                addresses = dict(db.execute(
-                    "SELECT role,address FROM management_addresses WHERE device_id=?", (mapped,),
-                ).fetchall())
-            if current != (item["kind"], 0) or addresses != {
-                role: address for role,address in (("PRIMARY",item["primary_address"]),("BACKUP",item["backup_address"]))
-                if address is not None
-            }:
-                raise ValueError("source resource conflicts with the bound host device")
-            site.save_device(item["name"], kind=item["kind"], org_id=item["org_id"], device_id=mapped)
+            if remote in additions:
+                site.add_managed_device_address(mapped,item["name"],kind=item["kind"],org_id=item["org_id"],
+                    primary_address=item["primary_address"],backup_address=item["backup_address"],expected_role=additions[remote])
+            else:
+                site.save_device(item["name"],kind=item["kind"],org_id=item["org_id"],device_id=mapped)
         result[remote] = mapped
         for port in item["ports"]:
             with closing(site._open("static")) as db:
@@ -2353,14 +2388,16 @@ def import_machine_return(
     if manifest["revision"] != latest + 1 or manifest["base_revision"] != latest:
         raise ValueError("machine transfer revision is stale, duplicated, or has a missing base")
     with closing(site._open("static")) as db:
-        if db.execute("SELECT 1 FROM source_generations WHERE source_id=? AND generation_id=?", (source_id, generation_id)).fetchone() is None:
-            raise ValueError("machine transfer source generation is not enrolled on the host")
+        if db.execute("SELECT max(generation_id) FROM source_generations WHERE source_id=?", (source_id,)).fetchone() != (generation_id,):
+            raise ValueError("machine transfer source generation is not currently enrolled on the host")
     already_returned = {
         binding[0] for entry in prior for binding in entry["task_bindings"]
     }
     if any(fact["remote_task_id"] in already_returned for fact in facts):
         raise ValueError("machine transfer task was already returned in an earlier revision")
     _preflight_machine_metadata(site, source_id, generation_id, resources)
+    if not (ledger_path.parent/"import-pending.json").exists():
+        _plan_resource_address_additions(site,source_id,generation_id,resources)
     with _hold_import_checkpoint(ledger_path, ledger, manifest, package_id) as checkpoint:
         if checkpoint.record["bindings"] is None:
             def publish_resources(candidate):

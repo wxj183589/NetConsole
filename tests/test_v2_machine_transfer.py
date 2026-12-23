@@ -1853,3 +1853,160 @@ def _assert_resource_peer_history(client,host,device,address,operation,capture_a
         finally:
             with closing(site._open("history",writable=True)) as db,db:
                 db.execute(f"UPDATE {table} SET {field}=? WHERE task_id=?",(original,int(item["task_id"])))
+
+
+def test_peer_incremental_new_fitap_and_added_backup_preserve_old_history(monkeypatch,tmp_path,enrolled):
+    """Two genuine protected Static successors and independent optical Raw histories."""
+    from io import StringIO
+    from types import SimpleNamespace
+    from threading import Event
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.storage import v2_persistent_bootstrap as storage
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    from netconsole.application.rail_transit.v2_persistent_fit_ap import FitApOpticalCapture
+    from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import _fit_ap_optical_receipt
+    from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest
+    from netconsole.repositories.v2_persistent_fit_ap_optical import _publish_verified_fit_ap_optical
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task,transition_collection_task,finish_collection_task,read_collection_history
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    from test_v2_product_runtime_heartbeat import runtime_site_fixture
+    from test_v2_persistent_collector_lease import enrolled as enrolled_fixture
+    sender,_leaf,_control,pin,_protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
+    def first_static(site):
+        ac=site.save_device("AC new",kind="ac",primary_address="192.0.2.77")
+        ap=site.save_device("AP primary only",kind="fit_ap",primary_address="192.0.2.78")
+        site.enroll_fit_ap(ap,ac)
+        return ac,ap
+    with sender.metadata_writer().open(runtime=sender) as session:
+        ac,ap=session.mutate(first_static)
+    site=foundation.PersistentIntegerSite(sender.enrollment.root,sender.enrollment.site_id)
+    ac_addr=transfer._address_id(site,ac,"PRIMARY","192.0.2.77")
+    sender.register_local_source(ac,ac_addr)
+    selected=sender.resolve_target(ac,ac_addr)
+    source,generation=selected.source_id,selected.generation_id
+    site.bind_source_device(SourceDeviceKey(source,generation,ap),ap)
+    base_payload=(b"GigabitEthernet1/0/2 transceiver diagnostic information:\r\nCurrent diagnostic parameters:\r\n"
+                  b"Temp.(C) Voltage(V) Bias(mA) RX power(dBm) TX power(dBm)\r\n43       3.31       6.10     -7.55         -6.09\r\n")
+    def capture(ap_id,role,ip,stamp,payload):
+        address=transfer._address_id(site,ap_id,role,ip)
+        with sender.hold_site(exclusive=True) as (view,root,held):
+            task=admit_collection_task(view,operation="FIT_AP_OPTICAL",session_id=None,source_id=source,generation_id=generation,
+                device_id=ap_id,address_id=address,role=role,admitted_at_ns=stamp)
+            transition_collection_task(view,task,expected="ADMITTED",state="RUNNING")
+            request=IntegerFitApRequest(site.site_id,SourceDeviceKey(source,generation,selected.local_device_id),
+                SourceDeviceKey(source,generation,ap_id),ac,ap_id,address,role)
+            receipt=_fit_ap_optical_receipt(FitApOpticalCapture(request,task.session_id,1),ip,payload,stamp)
+            locator=f"fit_ap_optical/session-{task.session_id}/1.raw"
+            path=site.directory/"raw"/locator;path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_bytes(payload);path.with_suffix(".receipt").write_bytes(receipt)
+            digest=sha256(receipt).hexdigest()
+            observations=transfer._optical_return_rows(payload)
+            _publish_verified_fit_ap_optical(view,tuple((ap_id,address,row["interface"],ac,source,generation,stamp,row["rx_dbm"],row["tx_dbm"],digest) for row in observations))
+            finish_collection_task(view,task,outcome="OBSERVED",fact_count=len(observations),raw_receipt_sha256=digest,
+                raw_file_id=sha256(str(path).encode()).hexdigest()[:32],receipt_file_id=sha256(str(path.with_suffix(".receipt")).encode()).hexdigest()[:32],
+                raw_locator=locator,observed_at_ns=stamp+1)
+        return task
+    old=capture(ap,"PRIMARY","192.0.2.78",100,base_payload)
+    exchange=tmp_path/"incremental-exchange";exchange.mkdir()
+    with pin(sender.enrollment.root) as root:
+        destination=SimpleNamespace(canonical_root=exchange,api=root.api,acl=root.acl,volume_id=root.volume_id,file_id="f"*32)
+    monkeypatch.setattr(storage,"pin_persistent_windows_root",pin)
+    def action(owner,command,name):
+        message={"command":command,"request_id":"4"*32,"site_id":owner.enrollment.site_id,"launch_id":owner.launch_id,"filename":name}
+        out=StringIO()
+        assert child._runtime_collection_transfer_command(message,runtime=owner,destination=destination,site_id=owner.enrollment.site_id,
+            launch_id=owner.launch_id,running=lambda:True,output=out)
+        return json.loads(out.getvalue())["status"]
+    assert action(sender,"export-optical-transfer","first.zip")=="saved"
+    def add_static(site):
+        site.add_managed_device_address(ap,"AP primary and backup",kind="fit_ap",org_id=None,
+            primary_address="192.0.2.78",backup_address="192.0.2.79",expected_role="BACKUP")
+        ap2=site.save_device("newly discovered FIT-AP",kind="fit_ap",primary_address="192.0.2.80")
+        site.enroll_fit_ap(ap2,ac)
+        return ap2
+    with sender.metadata_writer().open(runtime=sender) as session:
+        ap2=session.mutate(add_static)
+    site.bind_source_device(SourceDeviceKey(source,generation,ap2),ap2)
+    backup_payload=base_payload.replace(b"-7.55",b"-8.55")
+    new_payload=base_payload.replace(b"-7.55",b"-9.55")
+    capture(ap,"BACKUP","192.0.2.79",200,backup_payload)
+    capture(ap2,"PRIMARY","192.0.2.80",300,new_payload)
+    assert action(sender,"export-optical-transfer","second.zip")=="saved"
+    receiver_tmp=tmp_path/"incremental-host";receiver_tmp.mkdir()
+    recipient_fixture=enrolled_fixture.__wrapped__(monkeypatch,receiver_tmp)
+    receiver,_leaf,_control,_pin,_protected=runtime_site_fixture(monkeypatch,receiver_tmp,recipient_fixture,writable_receipt=True)
+    recipient=foundation.PersistentIntegerSite(receiver.enrollment.root,receiver.enrollment.site_id)
+    assert recipient.register_source("sender")==source
+    assert recipient.enroll_source_generation(source)==generation
+    recipient.bind_source_device(SourceDeviceKey(source,generation,11),11)
+    recipient.bind_source_device(SourceDeviceKey(source,generation,33),33)
+    receiver.register_local_source(11,21)
+    assert action(receiver,"import-optical-transfer","second.zip")=="failed"
+    assert action(receiver,"import-optical-transfer","first.zip")=="imported"
+    first_ac=recipient.resolve_source_device(SourceDeviceKey(source,generation,ac))
+    first_ap=recipient.resolve_source_device(SourceDeviceKey(source,generation,ap))
+    address_before=transfer._address_id(recipient,first_ap,"PRIMARY","192.0.2.78")
+    with receiver.hold_site() as (view,root,held):
+        item,=read_collection_history(view,operation="FIT_AP_OPTICAL",device_id=first_ap,address_id=address_before)
+        evidence_before=transfer.verify_imported_resource_history(view,root,held,item)
+        assert evidence_before[0]==base_payload
+    assert action(receiver,"import-optical-transfer","second.zip")=="imported"
+    assert action(receiver,"import-optical-transfer","second.zip")=="imported"
+    assert recipient.resolve_source_device(SourceDeviceKey(source,generation,ac))==first_ac
+    assert recipient.resolve_source_device(SourceDeviceKey(source,generation,ap))==first_ap
+    assert transfer._address_id(recipient,first_ap,"PRIMARY","192.0.2.78")==address_before
+    new_host=recipient.resolve_source_device(SourceDeviceKey(source,generation,ap2))
+    assert new_host not in {None,first_ac,first_ap}
+    assert transfer._address_id(recipient,first_ap,"BACKUP","192.0.2.79")!=address_before
+    reopened=ProductRuntimeAdmission(receiver._selection,receiver._receipt,"b"*32)
+    with reopened.hold_site() as (view,root,held):
+        for device,role,ip,payload in ((first_ap,"PRIMARY","192.0.2.78",base_payload),(first_ap,"BACKUP","192.0.2.79",backup_payload),(new_host,"PRIMARY","192.0.2.80",new_payload)):
+            address=transfer._address_id(recipient,device,role,ip)
+            item,=read_collection_history(view,operation="FIT_AP_OPTICAL",device_id=device,address_id=address)
+            assert transfer.verify_imported_resource_history(view,root,held,item)[0]==payload
+        assert transfer.verify_imported_resource_history(view,root,held,read_collection_history(view,operation="FIT_AP_OPTICAL",
+            device_id=first_ap,address_id=address_before)[0])==evidence_before
+    assert recipient.enroll_source_generation(source)>generation
+    assert action(receiver,"import-optical-transfer","second.zip")=="failed"
+
+
+@pytest.mark.parametrize("conflict",["primary_change","backup_collision","missing_current_role","duplicate_claim"])
+def test_peer_address_preflight_never_changes_existing_roles_or_partial_resources(isolated,conflict):
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    from netconsole.backend.v2_persistent_catalog_writer import _static_snapshot
+    (isolated/"host").mkdir()
+    site=foundation.initialize_integer_site(isolated/"host",501)
+    line=site.register_organization("line","line")
+    site.register_site_profile("host",line);site.set_syslog_settings()
+    source=site.register_source("peer")
+    generation=site.enroll_source_generation(source)
+    # Initial port-free resources are independent local IDs.
+    first=_resource(10,"first","switch","192.0.2.1")
+    first["backup_address"]="192.0.2.2"
+    second=_resource(20,"second","switch","192.0.2.3")
+    package=isolated/"initial.zip"
+    export_machine_return(package,site_id=501,source_id=source,generation_id=generation,base_revision=0,revision=1,
+        resources=[first,second],facts=[],raw={})
+    import_machine_return(site,package,source_id=source,generation_id=generation)
+    mapped=site.resolve_source_device(SourceDeviceKey(source,generation,10))
+    before=_static_snapshot(site)
+    # First resource rename must not partially publish before later conflict.
+    update1={**first,"name":"rename before conflicting item","expected_revision":1}
+    update2={**second,"expected_revision":1}
+    if conflict=="primary_change": update2["primary_address"]="192.0.2.4"
+    elif conflict=="backup_collision": update2["backup_address"]="192.0.2.2"
+    elif conflict=="missing_current_role": update1["backup_address"]=None
+    else:
+        update2["backup_address"]="192.0.2.4"
+        update3=_resource(30,"third","switch","192.0.2.4")
+    resources=[update1,update2]+([update3] if conflict=="duplicate_claim" else [])
+    rejected=isolated/"conflict.zip"
+    export_machine_return(rejected,site_id=501,source_id=source,generation_id=generation,base_revision=1,revision=2,
+        resources=resources,facts=[],raw={})
+    with pytest.raises(ValueError,match="conflict|immutable"):
+        import_machine_return(site,rejected,source_id=source,generation_id=generation)
+    assert _static_snapshot(site)==before
+    assert site.device(mapped)==(mapped,"first",False)
+    assert not (site.directory/"raw"/"machine-transfer"/"import-pending.json").exists()
