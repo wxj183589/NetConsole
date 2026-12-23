@@ -33,6 +33,7 @@ vi.mock('../../stores/workspace', () => ({ useWorkspaceStore: () => workspace })
 const adapter = {
   hostType: 'electron' as const,
   selectDataRootDirectory: vi.fn(async () => ({ cancelled: true })),
+  writeClipboardText: vi.fn(async (_text:string) => ({ success:true })),
   selectSitePackage: vi.fn(async () => ({ cancelled: true })),
   selectSiteExportDestination: vi.fn(async () => ({ cancelled: true })),
   restartBackend: vi.fn(async (): Promise<{ success: boolean; error?: string }> => ({ success: true })),
@@ -1514,7 +1515,7 @@ describe('mature site storage in V2 product', () => {
     })
     vi.spyOn(ElMessageBox,'confirm').mockResolvedValueOnce('confirm' as never)
     vi.mocked(integer.checkIntegerSiteDatabaseHealth).mockResolvedValue({site_id:siteA,launch_id:launchA,
-      scope:'SQLITE_STRUCTURE_AND_LOCAL_FOREIGN_KEYS_ONLY',databases:[
+      scope:'SQLITE_STRUCTURE_AND_LOCAL_FOREIGN_KEYS_ONLY',checked_at:'2026-12-23T05:10:00Z',volume:{total_bytes:1048576,free_bytes:524288},databases:[
         {domain:'static',bytes:4096,status:'OK'},{domain:'dynamic',bytes:4096,status:'OK'},
         {domain:'tasks',bytes:8192,status:'ISSUES'},{domain:'history',bytes:8192,status:'TIMEOUT'},
       ]})
@@ -1528,6 +1529,21 @@ describe('mature site storage in V2 product', () => {
     expect(report).toContain('发现结构或外键问题（未修复）')
     expect(report).toContain('检查超时（未验收）')
     expect(report).toContain('不是 Raw 或整站历史完整性验收')
+    expect(report).toContain('四库主文件合计：24.0 KB')
+    expect(report).toContain('整个卷，不是局点总占用')
+    expect(adapter.writeClipboardText).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="copy-product-db-health"]').trigger('click')
+    await flushPromises()
+    const saved=JSON.parse(adapter.writeClipboardText.mock.lastCall![0])
+    expect(saved.site_name).toBe('杭州9号线')
+    expect(saved.database_main_file_bytes).toBe(24576)
+    expect(saved.volume).toEqual({total_bytes:1048576,free_bytes:524288})
+    expect(saved.databases.map((row:{status:string})=>row.status)).toEqual(['OK','OK','ISSUES','TIMEOUT'])
+    expect(saved.site_id).toBeUndefined()
+    expect(saved.launch_id).toBeUndefined()
+    emitRuntimeState('starting')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="copy-product-db-health"]').exists()).toBe(false)
     expect(api.auditSite).not.toHaveBeenCalled()
   })
   it('disables refresh while rebinding and drops an old delayed profile even if its previous binding still exists', async () => {

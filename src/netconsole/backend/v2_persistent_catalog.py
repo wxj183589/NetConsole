@@ -2220,10 +2220,10 @@ def open_v2_persistent_catalog(
                 return (not any(budget.get(key,0) for key in ("dispatched_slots","pending_tickets","parked_native_slots"))
                         and not unattended_cycles.active and site.active())
             try:
-                databases=check_stopped_database_health(runtime_admission,idle)
+                report=check_stopped_database_health(runtime_admission,idle)
             except (OSError,ValueError,RuntimeError,sqlite3.DatabaseError) as exc:
                 raise HTTPException(409,"database health scope not confirmed; stop and drain collection first",headers=_NO_STORE) from exc
-            return {**binding,"scope":"SQLITE_STRUCTURE_AND_LOCAL_FOREIGN_KEYS_ONLY","databases":databases}
+            return {**binding,"scope":"SQLITE_STRUCTURE_AND_LOCAL_FOREIGN_KEYS_ONLY",**report}
 
         @app.put("/api/v2/integer/catalog/site-profile/rename")
         def rename_product_site_profile(request: Request,response: Response,site_id: str,requested_launch_id: str,

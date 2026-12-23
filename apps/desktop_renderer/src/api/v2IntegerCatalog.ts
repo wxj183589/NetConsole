@@ -493,6 +493,8 @@ export interface IntegerSiteDatabaseHealthResult {
   site_id:IntegerWireId
   launch_id:string
   scope:'SQLITE_STRUCTURE_AND_LOCAL_FOREIGN_KEYS_ONLY'
+  checked_at:string
+  volume:{total_bytes:number;free_bytes:number}|null
   databases:Array<{domain:'static'|'dynamic'|'tasks'|'history';bytes:number;status:'OK'|'ISSUES'|'TIMEOUT'|'UNCONFIRMED'}>
 }
 export function checkIntegerSiteDatabaseHealth(site:string,launch:string):Promise<IntegerSiteDatabaseHealthResult> {

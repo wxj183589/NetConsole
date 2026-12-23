@@ -234,7 +234,7 @@ const selectedRetentionBytes = computed(() => selectedRetentionCandidates.value.
 const productMode = ref(Boolean(getRuntimeConfig().integerPersistentReadOnly)
   || siteContextMode.value === 'v2-product')
 const productSite = ref<{ siteId: string; launchId: string; displayName: string; canCreate:boolean; canRename:boolean; canHealthCheck:boolean }>()
-const productHealth=ref<IntegerSiteDatabaseHealthResult['databases']>()
+const productHealth=ref<IntegerSiteDatabaseHealthResult>()
 const productRuntimeReady = ref(getPlatformRuntimeStatus().state === 'ready')
 let productRead: AbortController | undefined
 let stopRuntimeStatus: (() => void) | undefined
@@ -376,9 +376,11 @@ async function checkProductDatabases():Promise<void>{
     if(identity(result.site_id)!==previous.siteId||result.launch_id!==previous.launchId||
       result.scope!=='SQLITE_STRUCTURE_AND_LOCAL_FOREIGN_KEYS_ONLY'||!Array.isArray(result.databases)||
       result.databases.map(row=>row.domain).join(',')!=='static,dynamic,tasks,history'||
+      !Number.isFinite(Date.parse(result.checked_at))||
+      (result.volume!==null&&(!result.volume||!Number.isSafeInteger(result.volume.total_bytes)||!Number.isSafeInteger(result.volume.free_bytes)||result.volume.total_bytes<=0||result.volume.free_bytes<0||result.volume.free_bytes>result.volume.total_bytes))||
       result.databases.some(row=>!Number.isSafeInteger(row.bytes)||row.bytes<=0||!['OK','ISSUES','TIMEOUT','UNCONFIRMED'].includes(row.status)))
       throw new Error('健康检查回执未确认')
-    productHealth.value=result.databases
+    productHealth.value=result
   }catch{
     const current=getRuntimeConfig().integerPersistentReadOnly
     if(current?.siteId===previous.siteId&&current.launchId===previous.launchId)
@@ -387,6 +389,23 @@ async function checkProductDatabases():Promise<void>{
 }
 const healthStatusLabels={OK:'结构与本地外键正常',ISSUES:'发现结构或外键问题（未修复）',TIMEOUT:'检查超时（未验收）',UNCONFIRMED:'检查未确认'}
 const healthDomainLabels={static:'Static 静态库',dynamic:'Dynamic 动态库',tasks:'Tasks 任务库',history:'History 历史库'}
+const productHealthBytes=computed(()=>productHealth.value?.databases.reduce((sum,row)=>sum+row.bytes,0)??0)
+async function copyProductHealth():Promise<void>{
+  const report=productHealth.value,site=productSite.value
+  const current=getRuntimeConfig().integerPersistentReadOnly
+  if(!report||!site||!productRuntimeReady.value||busy.value||current?.siteId!==site.siteId||current.launchId!==site.launchId||
+    identity(report.site_id)!==site.siteId||report.launch_id!==site.launchId)return
+  const text=JSON.stringify({kind:'netconsole-v2-site-health-report',schema:1,site_name:site.displayName,
+    checked_at:report.checked_at,scope:report.scope,database_main_file_bytes:productHealthBytes.value,
+    databases:report.databases,volume:report.volume,
+    note:'四库主文件大小，不含 WAL/SHM、Raw、History归档及其他文件。卷容量与剩余属于整个磁盘，不是局点总占用。仅 SQLite 结构与本地外键检查，不代表整站历史完整，也未修复数据。'},null,2)
+  try{
+    const result=await getPlatformAdapter().writeClipboardText(text)
+    if(result.success)ElMessage.success('已复制检查报告，可粘贴保存。')
+    else ElMessage.warning('复制报告失败。')
+  }catch{ElMessage.warning('复制报告失败。')}
+}
+
 
 async function renameProductSite():Promise<void>{
   const previous=productSite.value
@@ -1402,7 +1421,12 @@ function displayValue(value: unknown): string { if (value === null || value === 
     />
     <section v-if="productHealth" class="site-facts" data-testid="product-db-health">
       <p>仅限 SQLite 结构及本地外键；不是 Raw 或整站历史完整性验收。</p>
-      <p v-for="row in productHealth" :key="row.domain">{{ healthDomainLabels[row.domain] }} · {{ formatBytes(row.bytes) }} · {{ healthStatusLabels[row.status] }}</p>
+      <p>检查时间：{{ new Date(productHealth.checked_at).toLocaleString() }}</p>
+      <p>四库主文件合计：{{ formatBytes(productHealthBytes) }}（不含 WAL/SHM、Raw 与归档）</p>
+      <p v-if="productHealth.volume">数据所在卷：剩余 {{ formatBytes(productHealth.volume.free_bytes) }} / 总容量 {{ formatBytes(productHealth.volume.total_bytes) }}（整个卷，不是局点总占用）</p>
+      <p v-else>数据所在卷容量未确认</p>
+      <p v-for="row in productHealth.databases" :key="row.domain">{{ healthDomainLabels[row.domain] }} · {{ formatBytes(row.bytes) }} · {{ healthStatusLabels[row.status] }}</p>
+      <el-button data-testid="copy-product-db-health" :disabled="busy || !productRuntimeReady" @click="copyProductHealth">复制检查报告</el-button>
     </section>
     <p class="product-storage-note">基础资料导入、导出及停止后复制整站 Data，请使用窗口顶部“文件”菜单中已开放的操作。</p>
   </section>

@@ -1678,6 +1678,12 @@ def test_native_database_health_only_stopped_exact_scope_readonly_with_visible_i
         response=client.post(path,params=params,headers=headers,json={"confirmed":True})
         assert response.status_code==200,response.text
         assert response.json()["scope"]=="SQLITE_STRUCTURE_AND_LOCAL_FOREIGN_KEYS_ONLY"
+        from datetime import datetime
+        from shutil import disk_usage
+        observed=response.json()
+        assert datetime.fromisoformat(observed["checked_at"]).utcoffset().total_seconds()==0
+        assert observed["volume"]["total_bytes"]==disk_usage(admitted.root).total
+        assert 0<=observed["volume"]["free_bytes"]<=observed["volume"]["total_bytes"]
         assert response.json()["databases"]==[{"domain":domain,"bytes":(admitted.site.directory/f"{domain}.sqlite3").stat().st_size,"status":"OK"}
             for domain in ("static","dynamic","tasks","history")]
         assert all(p.read_bytes()==data for p,data in before.items())
@@ -1700,6 +1706,12 @@ def test_native_database_health_only_stopped_exact_scope_readonly_with_visible_i
         response=client.post(path,params=params,headers=headers,json={"confirmed":True})
         assert response.status_code==200
         assert all(row["status"]=="TIMEOUT" for row in response.json()["databases"])
+        from netconsole.backend import v2_product_site_health
+        def unavailable(_path):
+            raise OSError("volume query unavailable")
+        monkeypatch.setattr(v2_product_site_health,"disk_usage",unavailable)
+        response=client.post(path,params=params,headers=headers,json={"confirmed":True})
+        assert response.status_code==200 and response.json()["volume"] is None
 
 
 def test_version_upgrade_site_display_name_requires_exact_sibling_guard(admitted,monkeypatch):
