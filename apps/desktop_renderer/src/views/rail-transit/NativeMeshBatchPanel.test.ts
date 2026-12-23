@@ -8,6 +8,7 @@ import NativeMeshBatchPanel from './NativeMeshBatchPanel.vue'
 const mocks = vi.hoisted(() => ({
   getDetail: vi.fn(),
   start: vi.fn(),
+  cancel: vi.fn(),
   recover: vi.fn(),
 }))
 vi.mock('../../api/v2IntegerCatalog', async original => ({
@@ -17,6 +18,7 @@ vi.mock('../../api/v2IntegerCatalog', async original => ({
 vi.mock('../../api/v2MeshBatch', async original => ({
   ...await original<typeof import('../../api/v2MeshBatch')>(),
   startMeshBatch: mocks.start,
+  cancelMeshBatch: mocks.cancel,
 }))
 vi.mock('../../platform/runtime', async original => ({
   ...await original<typeof import('../../platform/runtime')>(),
@@ -68,6 +70,38 @@ it('shows operator cancellation separately from a failed MESH batch', async () =
 
     expect(wrapper.text()).toContain('已取消，未提交任何 MESH 采集目标。')
     expect(wrapper.text()).not.toContain('批量已返回逐目标结果')
+  } finally { wrapper.unmount() }
+})
+
+it('stops later targets through the formal bridge and keeps completed evidence', async () => {
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: '41', revision: 'a'.repeat(32), display_name: 'fixture' })
+  mocks.getDetail.mockImplementation(async (_site: string, id: string) => ({
+    site_id: '41', launch_id: 'a'.repeat(32),
+    device: { device_id: id, name: `MR-${id}`, kind: 'mr', retired: false },
+    addresses: { items: [{ address_id: `${Number(id) + 20}`, role: 'PRIMARY', address: `192.0.2.${id}` }], has_more: false, next_cursor: null },
+  }))
+  let resolveBatch!: (value: unknown) => void
+  mocks.start.mockReturnValue(new Promise(resolve => { resolveBatch = resolve }))
+  mocks.cancel.mockResolvedValue({ status: 'requested' })
+  const wrapper = shallowMount(NativeMeshBatchPanel, {
+    props: { operation: 'mr-mesh-link', kind: 'mr', runtimeMode: true,
+      devices: [{ device_id: '41', name: 'MR-41', kind: 'mr', org_id: null, retired: false }, { device_id: '42', name: 'MR-42', kind: 'mr', org_id: null, retired: false }] },
+    global: { stubs: { ElSelect, ElButton, ElOption, ElAlert, ElTag, V2CollectionHistoryPanel: HistoryStub } },
+  })
+  try {
+    await wrapper.findAllComponents(ElSelect)[0]!.vm.$emit('update:modelValue', ['41', '42'])
+    await flushPromises()
+    await wrapper.find('[data-testid="native-mesh-batch-start"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="native-mesh-batch-cancel"]').trigger('click')
+    await flushPromises()
+    expect(mocks.cancel).toHaveBeenCalledExactlyOnceWith()
+    expect(wrapper.text()).toContain('已请求停止后续目标')
+
+    resolveBatch({ status: 'cancelled', items: [{ device_id: '41', address_id: '61', role: 'PRIMARY', address: '192.0.2.41', status: 'observed', task_id: '71', session_id: '81', fact_count: 1, raw_receipt_sha256: 'a'.repeat(64) }] })
+    await flushPromises()
+    expect(wrapper.text()).toContain('已完成 1 个目标，保留其 Raw / Facts / Tasks / History 证据。')
   } finally { wrapper.unmount() }
 })
 

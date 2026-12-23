@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { getIntegerCatalogDevice, validIntegerId, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail } from '../../api/v2IntegerCatalog'
-import { startMeshBatch, type V2MeshBatchItemResult, type V2MeshBatchOperation, type V2MeshBatchResult } from '../../api/v2MeshBatch'
+import { cancelMeshBatch, startMeshBatch, type V2MeshBatchItemResult, type V2MeshBatchOperation, type V2MeshBatchResult } from '../../api/v2MeshBatch'
 import { activeSiteContext } from '../../stores/siteContext'
 import { getPlatformAdapter, getRuntimeConfig } from '../../platform/runtime'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
@@ -151,7 +151,9 @@ async function collect() {
     feedback.value = result.status === 'completed'
       ? '批量采集完成；每个目标的 Raw / Facts / Tasks / History 由正式 owner 独立保留'
       : result.status === 'cancelled'
-        ? '已取消，未提交任何 MESH 采集目标。'
+        ? result.items.length
+          ? `已停止后续目标；已完成 ${result.items.length} 个目标，保留其 Raw / Facts / Tasks / History 证据。`
+          : '已取消，未提交任何 MESH 采集目标。'
       : result.status === 'unconfirmed'
         ? '批量存在未确认目标；已保留各目标 Raw / Tasks / History 证据，未自动重试'
         : '批量已返回逐目标结果；请按目标核对 Raw / Facts / Tasks / History'
@@ -159,6 +161,18 @@ async function collect() {
     error.value = String(cause)
   } finally {
     busy.value = false
+  }
+}
+
+async function cancel(): Promise<void> {
+  if (!busy.value) return
+  try {
+    const result = await cancelMeshBatch()
+    feedback.value = result.status === 'requested'
+      ? '已请求停止后续目标；当前正在执行的目标完成后返回已落地证据。'
+      : '当前批次已进入收尾，未发现可停止的后续目标。'
+  } catch (cause) {
+    error.value = String(cause)
   }
 }
 
@@ -173,7 +187,10 @@ watch(() => props.devices, () => {
   <section v-if="runtimeMode" class="mesh-batch-panel" data-testid="native-mesh-batch-panel">
     <div class="mesh-batch-heading">
       <div><strong>{{ operation === 'mr-mesh-link' ? 'MR Mesh-Link' : 'AC Mesh-Link' }} 多目标采集</strong><span>一次提交多个目标；由正式有界 Scheduler 负责跨设备并发，复用 native owner</span></div>
-      <el-button type="primary" :loading="busy" :disabled="!canStart" data-testid="native-mesh-batch-start" @click="collect">提交批量采集</el-button>
+      <div class="mesh-batch-actions">
+        <el-button type="primary" :loading="busy" :disabled="!canStart" data-testid="native-mesh-batch-start" @click="collect">提交批量采集</el-button>
+        <el-button v-if="busy" data-testid="native-mesh-batch-cancel" @click="cancel">停止后续目标</el-button>
+      </div>
     </div>
     <div class="mesh-batch-controls">
       <el-select v-model="selectedIds" multiple collapse-tags collapse-tags-tooltip :disabled="disabled || busy || resolving" placeholder="选择多个目标" data-testid="native-mesh-batch-devices">
@@ -214,6 +231,6 @@ watch(() => props.devices, () => {
 <style scoped>
 .mesh-batch-panel{display:flex;flex-direction:column;gap:10px;padding:12px;border:1px solid var(--el-border-color-lighter);border-radius:8px;background:var(--el-fill-color-lighter)}
 .mesh-batch-heading,.mesh-batch-controls,.mesh-batch-target,.mesh-batch-result{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-.mesh-batch-heading{justify-content:space-between}.mesh-batch-heading strong{display:block}.mesh-batch-heading span,.mesh-batch-controls>span{font-size:12px;color:var(--el-text-color-secondary)}
+.mesh-batch-heading{justify-content:space-between}.mesh-batch-actions{display:flex;gap:8px}.mesh-batch-heading strong{display:block}.mesh-batch-heading span,.mesh-batch-controls>span{font-size:12px;color:var(--el-text-color-secondary)}
 .mesh-batch-controls .el-select{min-width:320px}.mesh-batch-targets,.mesh-batch-results{display:flex;flex-direction:column;gap:8px}.mesh-batch-target{justify-content:space-between;padding:8px;background:var(--el-bg-color);border-radius:6px}.mesh-batch-target .el-select{min-width:260px}.mesh-batch-result{justify-content:space-between;padding:8px;background:var(--el-bg-color);border-radius:6px}.mesh-batch-result-title{font-size:12px;color:var(--el-text-color-secondary)}
 </style>

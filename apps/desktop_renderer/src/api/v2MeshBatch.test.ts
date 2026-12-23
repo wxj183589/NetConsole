@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({ start: vi.fn(), adapter: {} as Record<string, unknown> }))
 vi.mock('../platform/runtime', () => ({ getPlatformAdapter: () => mocks.adapter }))
 
-import { startMeshBatch } from './v2MeshBatch'
+import { cancelMeshBatch, startMeshBatch } from './v2MeshBatch'
 
 const request = {
   operation: 'mr-mesh-link' as const,
@@ -62,4 +62,12 @@ it('preserves an operator cancellation returned by the desktop bridge', async ()
 it('does not emulate a batch when the formal bridge is absent', async () => {
   mocks.adapter = {}
   await expect(startMeshBatch(request)).rejects.toThrow('当前桌面未提供正式 MESH 批量采集入口')
+})
+
+it('forwards a formal batch cancellation request to Electron', async () => {
+  const cancel = vi.fn().mockResolvedValue({ status: 'requested' })
+  mocks.adapter = { startV2MeshBatch: mocks.start, cancelV2MeshBatch: cancel }
+
+  await expect(cancelMeshBatch()).resolves.toEqual({ status: 'requested' })
+  expect(cancel).toHaveBeenCalledExactlyOnceWith()
 })
