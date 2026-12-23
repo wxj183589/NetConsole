@@ -88,6 +88,30 @@ def _hold_mr_grant(selection, receipt, launch_id):
         yield _decode(selection, receipt, record, launch_id)
 
 
+@contextmanager
+def reserve_mr_mesh_scope(slot):
+    enrollment = slot.reservation.enrollment
+    with (
+        _reserve_persistent_v2_collector(
+            slot.reservation, approved_static_file_id=slot.static_file_id, approved_tasks_file_id=slot.tasks_file_id,
+        ) as site,
+        pin_persistent_windows_root(enrollment.root) as root,
+        ExitStack() as held,
+    ):
+        if (root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
+            raise PermissionError("MR Mesh-Link owner DATA root changed")
+        history = site.directory / "history.sqlite3"
+        handle, identity = root.api.open_checked(
+            history, held, directory=False, read_control=True, pinned_index=True,
+        )
+        root.acl.check(handle, protected=False)
+        if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != slot.history_file_id:
+            raise PermissionError("MR Mesh-Link owner History differs from approval")
+        _no_live_journals(history)
+        _rollback_header(next(root.api.snapshot_chunks(handle, root.api.snapshot_length(handle, 1 << 50)), b""))
+        yield site
+
+
 class PendingMrMeshCredential(_PendingCollectorCredential):
     """Private parent supplies one secret to the exact independently held slot."""
 
@@ -238,29 +262,8 @@ class ProductMrMeshOwner:
         except (OSError, RuntimeError, TypeError, ValueError):
             return None
 
-    @contextmanager
     def _reserve(self):
-        slot = self._binding.slot
-        enrollment = slot.reservation.enrollment
-        with (
-            _reserve_persistent_v2_collector(
-                slot.reservation, approved_static_file_id=slot.static_file_id, approved_tasks_file_id=slot.tasks_file_id,
-            ) as site,
-            pin_persistent_windows_root(enrollment.root) as root,
-            ExitStack() as held,
-        ):
-            if (root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
-                raise PermissionError("MR Mesh-Link owner DATA root changed")
-            history = site.directory / "history.sqlite3"
-            handle, identity = root.api.open_checked(
-                history, held, directory=False, read_control=True, pinned_index=True,
-            )
-            root.acl.check(handle, protected=False)
-            if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != slot.history_file_id:
-                raise PermissionError("MR Mesh-Link owner History differs from approval")
-            _no_live_journals(history)
-            _rollback_header(next(root.api.snapshot_chunks(handle, root.api.snapshot_length(handle, 1 << 50)), b""))
-            yield site
+        return reserve_mr_mesh_scope(self._binding.slot)
 
     def _admission(self) -> CollectionAdmission:
         slot = self._binding.slot

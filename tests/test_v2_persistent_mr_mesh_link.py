@@ -849,3 +849,60 @@ def test_raw_only_exact_index_recovery_promotes_without_recapture_and_is_idempot
     with closing(site._open("history")) as db:
         assert db.execute("SELECT outcome,fact_count FROM collection_history_index WHERE task_id=11").fetchone()==("OBSERVED",2)
         assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone()==(2,)
+
+
+def test_local_recovery_requires_exact_original_positive_close_and_confirmation(formal_mr_owner, monkeypatch):
+    from netconsole.backend import v2_product_mr_mesh_prepare as prep
+
+    site, slot, raw, receipt_file, events, record, host, bind = formal_mr_owner
+    owner=bind()
+    def stop_after_command(*args,**kwargs):
+        owner.request_shutdown()
+        return _RESPONSE.decode()
+    host.send_command_timing=stop_after_command
+    assert owner.run()["status"]=="raw_only"
+    selection, receipt = bind.selection, bind.receipt
+    ticket={"launch_id":"a"*32,"static_snapshot_sha256":receipt.static_snapshot_sha256}
+    control=SimpleNamespace(api=SimpleNamespace(
+        snapshot_length=lambda path, limit: path.stat().st_size,
+        read_snapshot=lambda path, size: path.read_bytes()[:size],
+    ))
+    @contextmanager
+    def primary(operator):
+        yield selection,receipt,control,{"9"*32},lambda: None
+    @contextmanager
+    def hold(selection_arg,receipt_arg,**kwargs):
+        assert selection_arg is selection and receipt_arg is receipt
+        assert kwargs["filename"]==prep.launch._FILENAME
+        yield ticket,control
+    def pin(_root,path,_stack,**kwargs):
+        if not path.exists():
+            raise FileNotFoundError(path)
+        return path,sha256(str(path).encode()).hexdigest()[:32]
+    monkeypatch.setattr(prep,"_primary_control",primary)
+    monkeypatch.setattr(prep,"_hold_product_grant",hold)
+    monkeypatch.setattr(prep,"_pin_raw_object",pin)
+    operator=selection.location.directory
+    consumed=prep.launch._consumed_bytes(receipt,ticket["launch_id"],ticket)
+    closed=prep.launch._closed_bytes(receipt,ticket["launch_id"],ticket,consumed)
+    (operator/f"product-native-launch-{ticket['launch_id']}-consumed.proof").write_bytes(consumed)
+    close_path=operator/f"product-native-launch-{ticket['launch_id']}-closed.proof"
+    reports=[]
+    with pytest.raises(FileNotFoundError):
+        prep.recover_fixed_product_mr_mesh(operator,review=reports.append)
+    close_path.write_bytes(closed+b" ")
+    with pytest.raises(PermissionError,match="positive launch closure"):
+        prep.recover_fixed_product_mr_mesh(operator,review=reports.append)
+    close_path.write_bytes(closed)
+    assert prep.recover_fixed_product_mr_mesh(operator,review=reports.append)==("RAW_ONLY",2)
+    with pytest.raises(PermissionError,match="explicit MR"):
+        prep.recover_fixed_product_mr_mesh(operator,review=reports.append,confirm=lambda:False)
+    def tampered():
+        close_path.write_bytes(b"changed")
+        return True
+    with pytest.raises(PermissionError,match="positive launch closure"):
+        prep.recover_fixed_product_mr_mesh(operator,review=reports.append,confirm=tampered)
+    close_path.write_bytes(closed)
+    assert prep.recover_fixed_product_mr_mesh(operator,review=reports.append,confirm=lambda:True)==("COMPLETED",2)
+    assert prep.recover_fixed_product_mr_mesh(operator,review=reports.append,confirm=lambda:True)==("COMPLETED",2)
+    assert events==["1.raw","1.receipt"] and raw.read_bytes()==_RESPONSE
