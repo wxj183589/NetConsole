@@ -32,7 +32,7 @@ let request: AbortController | undefined
 let historyRequest: AbortController | undefined
 
 const canStart = computed(() => !busy.value && statusCurrent.value
-  && status.value?.state === 'READY' && status.value.drained)
+  && status.value?.state === 'READY' && status.value.drained && status.value.runtime_selection_required !== true)
 const canStop = computed(() => mayNeedStop.value && busy.value !== 'start' && busy.value !== 'stop')
 const canReadback = computed(() => !busy.value && statusCurrent.value && Boolean(runId.value))
 const missed = computed(() => facts.value.filter(fact => fact.outcome === 'NO_REPLY').length)
@@ -207,7 +207,14 @@ async function perform(operation: Operation): Promise<void> {
           ? await stopIntegerHeartbeat(scope, current.signal)
           : await getIntegerHeartbeatStatus(scope, current.signal)
       if (!active()) return
-      pinRun(result.run_id)
+      if (result.runtime_selection_required === true) {
+        // Ordinary acquisition belongs to the mature selector. This
+        // diagnostic view only follows the actual admitted native run.
+        const next = result.run_id === null ? '' : integerHeartbeatIdText(result.run_id)
+        if (next === null) throw new Error('Host 返回的 Heartbeat run ID 不匹配')
+        if (next !== runId.value) { runId.value = next; facts.value = []; hasReadback.value = false }
+      } else if (result.run_id !== null) pinRun(result.run_id)
+      else throw new Error('Host 返回的 Heartbeat run ID 不匹配')
       status.value = result
       statusCurrent.value = true
       // Display both drain flags as returned; never infer successful drain from state alone.

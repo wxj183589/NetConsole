@@ -87,7 +87,7 @@ describe('persisted heartbeat UI', () => {
     nativeApi.device.mockResolvedValue({...binding,device,addresses:{items:[{address_id:'5',role:'BACKUP',address:'127.0.0.2'}]}})
     nativeApi.start.mockResolvedValue(completed)
     nativeApi.readback.mockResolvedValue({...binding,run_id:'7',count:1,readback:[{...binding,run_id:'7',device_id:'4',address_id:'5',role:'BACKUP',sequence:'1',source_id:'2',generation_id:'3',received_at:'2026-12-22T05:00:00Z',probe_sequence:0,outcome:'REPLY',rtt_ms:4,timeout_ms:1000}]})
-    const wrapper = shallowMount(HeartbeatPage, {props,global})
+    const wrapper = shallowMount(HeartbeatPage, {props:props as never,global})
     try {
       await flushPromises()
       const vm = wrapper.vm as unknown as {nativeCanStart:boolean;nativeFacts:unknown[];selectNativeDevice:(id:string)=>Promise<void>;selectNativeAddress:(id:string)=>void;performNative:(operation:'start')=>Promise<void>}
