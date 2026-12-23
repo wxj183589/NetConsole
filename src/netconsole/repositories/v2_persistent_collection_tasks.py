@@ -127,6 +127,8 @@ def _tasks_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
         try:
             _verify_collection_schema(db, "tasks")
             yield db
+            if not site.active():
+                raise ValueError("persistent collection Tasks lease ended before commit")
             db.execute("COMMIT")
         except BaseException:
             if db.in_transaction:
@@ -166,6 +168,8 @@ def _tasks_history_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connecti
             try:
                 _verify_collection_schema(db, "tasks")
                 yield db
+                if not site.active():
+                    raise ValueError("persistent collection Tasks/History lease ended before commit")
                 db.execute("COMMIT")
             except BaseException:
                 if db.in_transaction:

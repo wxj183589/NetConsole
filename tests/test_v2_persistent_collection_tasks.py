@@ -323,3 +323,33 @@ def test_collection_history_cursor_preserves_equal_timestamp_tasks_without_dupli
             read_collection_history(view, **scope, after_observed_at_ns=stamp, after_task_id=task)
     with pytest.raises(ValueError, match="requires an observed timestamp"):
         read_collection_history(view, **scope, after_task_id=tasks[0].task_id)
+
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_collection_transaction_rolls_back_if_lease_ends_after_admission_check(collection_site, monkeypatch, terminal):
+    from netconsole.repositories import v2_persistent_collection_tasks as collection
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+    real_require = collection._require_committed_admission
+
+    def end_lease_after_scope_check(db, candidate):
+        real_require(db, candidate)
+        view.closed.set()
+
+    monkeypatch.setattr(collection, "_require_committed_admission", end_lease_after_scope_check)
+    with pytest.raises(ValueError, match="lease ended before commit"):
+        if terminal:
+            finish_collection_task(view, admission, outcome="OBSERVED", fact_count=1, observed_at_ns=21)
+        else:
+            transition_collection_task(view, admission, expected="RUNNING", state="CANCELLED")
+    # Both writable domains must retain the same pre-attempt state. No lower
+    # runtime permission or new Root lease is used to continue the attempt.
+    cold = _ReadOnlySite(collection_site.directory, 1, Event())
+    assert read_collection_history(cold, operation="SWITCH_LLDP", device_id=4, address_id=5) == ()
+    with closing(sqlite3.connect(collection_site.directory / "tasks.sqlite3")) as db:
+        assert db.execute("SELECT state,outcome,completed_at_ns FROM tasks JOIN collection_admissions USING(task_id)").fetchone() == ("RUNNING", None, None)
