@@ -182,10 +182,11 @@ it('rejects ambiguous, oversized, or widened native multi-address history scopes
     from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-22T00:00:00.000Z',format:'json'}
   const request=(query:Record<string,string>)=>({apiPath:'/api/v2/integer/unattended/history/export',query:{...base,...query},suggestedName:'history.json'})
   expect(validatePersistentArtifactRequest(request({targets:'[["17","13"],["17","14"]]'}),scope).query?.targets).toBe('[["17","13"],["17","14"]]')
-  for(const query of [
+  const malformed:Record<string,string>[]=[
     {targets:'[["17","13"],["17","13"]]'}, {targets:'[[17,13]]'}, {targets:'[]'},
     {targets:JSON.stringify(Array.from({length:17},(_,i)=>['17',String(i+1)]))},
     {targets:'[["17","13"]]',device_id:'17'}, {targets:'[["17","13"]]',operation:'SYSLOG'},
     {targets:'[["17","9223372036854775808"]]'},
-  ]) expect(()=>validatePersistentArtifactRequest(request(query as Record<string,string>),scope)).toThrow('invalid native V2 unattended export scope')
+  ]
+  for(const query of malformed) expect(()=>validatePersistentArtifactRequest(request(query),scope)).toThrow('invalid native V2 unattended export scope')
 })
