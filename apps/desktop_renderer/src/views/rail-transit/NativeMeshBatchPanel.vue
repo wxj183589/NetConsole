@@ -165,7 +165,7 @@ watch(() => props.devices, () => {
     <div v-if="items.length" class="mesh-batch-results" data-testid="native-mesh-batch-results">
       <div class="mesh-batch-result-title">逐目标结果（Raw / Facts / Tasks / History 保持目标隔离）</div>
       <div v-for="item in items" :key="`${item.device_id}/${item.address_id}`" class="mesh-batch-result">
-        <span>{{ deviceName(item.device_id) }} · {{ item.address }} · {{ item.role }} · Task {{ item.task_id ?? '—' }} · Session {{ item.session_id ?? '—' }}</span>
+        <span>{{ deviceName(item.device_id) }} · {{ item.address }} · {{ item.role }} · Task {{ item.task_id ?? '—' }} · Session {{ item.session_id ?? '—' }} · Raw {{ item.raw_receipt_sha256 ?? '—' }}</span>
         <el-tag :type="item.status === 'observed' ? 'success' : item.status === 'raw_only' ? 'warning' : 'danger'">{{ item.status }}</el-tag>
         <el-button v-if="item.status === 'observed' || item.status === 'raw_only'" link size="small" data-testid="native-mesh-batch-history" @click="openHistory(item)">读取该目标 History / Raw</el-button>
       </div>

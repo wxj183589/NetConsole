@@ -837,12 +837,12 @@ async function presentPersistentCatalog(
           collectionRequested = true
           const action = windowMenu.getMenuItemById(actionId)
           if (action) action.enabled = false
-          const result = await collect() as V2NativeCollectionResult['status']
+          const result = await collect()
           if (!isCurrent()) return
           await dialog.showMessageBox(window, {
-            type: result === 'observed' ? 'info' : 'warning',
+            type: result.status === 'observed' ? 'info' : 'warning',
             message: { observed: `本次 ${task} 结果已持久化并发布。`, raw_only: '已保留原始数据，但未发布当前结果。',
-              failed: '采集失败，未发布有效当前结果。', unconfirmed: '采集结果尚未确认，请勿自动重试。' }[result],
+              failed: '采集失败，未发布有效当前结果。', unconfirmed: '采集结果尚未确认，请勿自动重试。' }[result.status],
           })
         })().catch(() => undefined).finally(() => { fileActionPending = undefined })
       },
@@ -973,10 +973,10 @@ async function presentPersistentCatalog(
       }
       const capture = prepared.collect()
       captureStarted?.(prepared.recover ? () => prepared.recover!() : undefined)
-      const status = await capture
+      const result = await capture
       // A non-success HTTP after dispatch does not prove that the native
       // owner never admitted a task or has already drained its resources.
-      return { status: status === 'failed' ? 'unconfirmed' : status }
+      return result.status === 'failed' ? { ...result, status: 'unconfirmed' } : result
     }
     const collector = nativeCollectors.find(item => item.operation === request.operation)
     if (!collector?.scope || !collector.provide || !collector.collect) throw new Error('V2 原生采集未获批准')
@@ -992,7 +992,7 @@ async function presentPersistentCatalog(
     if (credentialResult !== 'accepted') {
       return { status: credentialResult === 'unconfirmed' ? 'unconfirmed' : 'failed' }
     }
-    return { status: await collector.collect() }
+    return await collector.collect()
   }
   const runOrdinaryNativeCollection = async (request: ProductNativeCollectionRequest): Promise<V2NativeCollectionResult> => {
     const admission = nativeCollectionScope.reserve(request.deviceId, { operation: request.operation, addressId: request.addressId })

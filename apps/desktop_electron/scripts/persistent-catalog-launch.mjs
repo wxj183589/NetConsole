@@ -245,7 +245,7 @@ export async function collectApprovedFitApOptical(baseUrl, token, scope, dispatc
     method: 'POST', redirect: 'error', headers: { 'X-NetConsole-Session': token, [requestHeader]: dispatchId },
     signal: AbortSignal.timeout(isConfig ? 150000 : 75000),
   })
-  if (!response.ok || response.headers.get('cache-control') !== 'no-store') return 'failed'
+  if (!response.ok || response.headers.get('cache-control') !== 'no-store') return { status: 'failed' }
   const result = await readBoundBody(response)
   if (String(result?.site_id) !== scope.site_id || result?.launch_id !== scope.launch_id
       || ((isSwitch || isSwitchPortInventory || isAcResource || isMesh || isConfig) && (
@@ -258,7 +258,7 @@ export async function collectApprovedFitApOptical(baseUrl, token, scope, dispatc
     throw new Error('Unconfirmed owned collection')
   }
   await confirmCollectionPersistence(baseUrl, token, checked, result, operation, fetchImpl)
-  return result.status
+  return result
 }
 
 export async function confirmCatalogReadiness({ port, token, launchId, siteId, signal, copyReadonly = false }) {
@@ -941,7 +941,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         if (!accepted || requested || cancelled || shutdown.requested() || childExited || protocolFailure || actionPending || actionUncertain) return 'failed'
         requested = true
         try { return await collectApprovedFitApOptical(`http://127.0.0.1:${announced}`, token, scope, requestId, fetch, operation) }
-        catch { return 'unconfirmed' }
+        catch { return { status: 'unconfirmed' } }
       },
       ...(['fit-ap','switch-lldp','switch-port-inventory','ac-fit-ap-resources','mr-mesh-link','ac-mesh-link'].includes(operation) ? {recover:async()=>{
         if(!requested||shutdown.requested()||childExited||protocolFailure)return false

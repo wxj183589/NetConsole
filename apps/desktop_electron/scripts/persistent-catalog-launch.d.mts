@@ -1,4 +1,4 @@
-import type { BackendStatus, V2NativeCollectionOperation, V2OpticalBatchTarget, V2ConfigBatchTarget } from '../src/shared/bridge'
+import type { BackendStatus, V2NativeCollectionOperation, V2NativeCollectionResult, V2OpticalBatchTarget, V2ConfigBatchTarget } from '../src/shared/bridge'
 import type { StaticCatalogImportPreview, StaticCatalogImportStatus } from './persistent-catalog-import-action.mjs'
 
 interface DirectApprovedCatalogActivation {
@@ -153,19 +153,19 @@ export interface OwnedPersistentCatalog {
   readonly configSchemaUpgradeConfirmed?: boolean
   readonly fitApCredentialScope?: FitApCredentialScope
   readonly provideFitApCredential?: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>
-  readonly collectFitApOptical?: () => Promise<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>
+  readonly collectFitApOptical?: () => Promise<V2NativeCollectionResult>
   readonly switchCredentialScope?: SwitchCredentialScope
   readonly provideSwitchCredential?: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>
-  readonly collectSwitchLldp?: () => Promise<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>
+  readonly collectSwitchLldp?: () => Promise<V2NativeCollectionResult>
   readonly acResourceCredentialScope?: AcResourceCredentialScope
   readonly provideAcResourceCredential?: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>
-  readonly collectAcResource?: () => Promise<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>
+  readonly collectAcResource?: () => Promise<V2NativeCollectionResult>
   readonly mrMeshCredentialScope?: SwitchCredentialScope
   readonly provideMrMeshCredential?: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>
-  readonly collectMrMesh?: () => Promise<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>
+  readonly collectMrMesh?: () => Promise<V2NativeCollectionResult>
   readonly acMeshCredentialScope?: SwitchCredentialScope
   readonly provideAcMeshCredential?: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>
-  readonly collectAcMesh?: () => Promise<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>
+  readonly collectAcMesh?: () => Promise<V2NativeCollectionResult>
   readonly localSshStatus?: (deviceId:string,addressId:string) => Promise<LocalSshCredentialScope | 'failed' | 'unconfirmed'>
   readonly saveLocalSsh?: (scope:LocalSshCredentialScope,credentials:FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>
   readonly resetLocalSsh?: (scope:LocalSshCredentialScope) => Promise<'accepted' | 'failed' | 'unconfirmed'>
@@ -187,7 +187,7 @@ export interface OwnedPersistentCatalog {
     scope: FitApCredentialScope | SwitchCredentialScope | AcResourceCredentialScope
     provide(credentials: FitApCredentials): Promise<'accepted' | 'failed' | 'unconfirmed'>
     provideSaved(saved: LocalSshCredentialScope): Promise<'accepted' | 'failed' | 'unconfirmed'>
-    collect(): Promise<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>
+    collect(): Promise<V2NativeCollectionResult>
     recover?(): Promise<boolean>
     cancel(): Promise<'cancelled' | 'failed' | 'unconfirmed'>
   }>
