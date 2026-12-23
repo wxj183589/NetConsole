@@ -1,0 +1,153 @@
+"""Real first-run bootstrap, protected receipt and native launch with Linux Win32 seams."""
+from contextlib import ExitStack,contextmanager,closing
+from dataclasses import replace
+from hashlib import sha256
+from io import StringIO
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import pytest
+
+from netconsole.application.rail_transit import v2_integer_persistent_bootstrap as bootstrap
+from netconsole.application.rail_transit import v2_static_catalog_selected as selected_files
+from netconsole.backend import (v2_product_first_run as first,v2_product_native_launch_prepare as prepare,
+    v2_product_native_launch as native,v2_product_site_create as creation,v2_product_runtime_admission as runtime,
+    v2_product_local_source as local_source,v2_persistent_catalog_writer as writer)
+from netconsole.repositories import v2_integer_foundation as foundation
+from netconsole.storage import v2_catalog_operator_receipt as controls
+from netconsole.application.rail_transit import v2_integer_persistent_collector_lease as collector
+
+
+@pytest.mark.parametrize("schema6",[False,True])
+def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch(tmp_path,monkeypatch,schema6):
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE","0")
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA",raising=False)
+    monkeypatch.setattr(foundation,"test_data_root_base",lambda:tmp_path)
+    # Test-data roots are under pytest's isolated fixture harness.
+    source_root=tmp_path/"_runs"/"first-import"/"source";source_root.mkdir(parents=True)
+    source=foundation.initialize_integer_site(source_root,55)
+    line=source.register_organization("first line","line")
+    source.register_site_profile("First imported line",line)
+    source.register_organization("Station","station",line)
+    device=source.save_device("Switch",kind="switch",org_id=line,primary_address="192.0.2.55")
+    if schema6:
+        source.set_syslog_settings()
+        blank=source.register_organization("Retired node","other",line)
+        source.retire_unused_organization(blank,expected_name="Retired node",expected_kind="other",expected_parent_id=line)
+        with closing(source._open("static",writable=True)) as db,db:
+            db.execute("INSERT INTO device_metadata VALUES(?,?,?,?,?,?)",(device,"Company","Model","Serial","USER_CONFIRMED",101))
+        raw=writer._static_snapshot(source)
+    else:
+        raw=source.export_static_snapshot(include_site_profile=True)
+    downloads=tmp_path/"Downloads";downloads.mkdir()
+    package=downloads/"Static.json";package.write_bytes(raw)
+    appdata=tmp_path/"AppData";appdata.mkdir()
+    destination=tmp_path/"Business";destination.mkdir()
+    operator=appdata/"NetConsole-V2-Operator"
+    target=destination/"NetConsoleData-v2"
+    volume="17"*8
+    locks={}
+    class Native:
+        def open_checked(self,path,stack,*,directory,read_control,raw_writer=False,snapshot_reader=False,pinned_index=False):
+            if not path.exists(): raise FileNotFoundError(path)
+            assert directory==path.is_dir() and not path.is_symlink()
+            state=locks.setdefault(path,[])
+            kind="write" if raw_writer else "read" if snapshot_reader else "pin"
+            if (kind=="write" and any(x in ("read","write") for x in state)) or (kind=="read" and "write" in state):
+                raise PermissionError("native fixture sharing violation")
+            state.append(kind);stack.callback(state.remove,kind)
+            return path,SimpleNamespace(volume=int(volume,16),file_id=path.stat().st_ino.to_bytes(16,"little"))
+        def create_empty_raw_slot(self,path,stack):
+            path.touch(exist_ok=False)
+            return self.open_checked(path,stack,directory=False,read_control=True,raw_writer=True)
+        def snapshot_length(self,path,limit):
+            if path.stat().st_size>limit: raise ValueError("length bound")
+            return path.stat().st_size
+        def read_snapshot(self,path,length):return path.read_bytes()[:length]
+        def snapshot_chunks(self,path,length):yield self.read_snapshot(path,length)
+        def rewind(self,path):pass
+    class Acl:
+        _owner="S-1-5-21-1"
+        def check(self,*a,**k):pass
+    @contextmanager
+    def pin(path):
+        assert path.is_dir() and not path.is_symlink()
+        with ExitStack() as held:
+            yield SimpleNamespace(canonical_root=path,volume_id=volume,file_id=path.stat().st_ino.to_bytes(16,"little").hex(),api=Native(),acl=Acl(),held=held)
+    for module in (first,selected_files):
+        monkeypatch.setattr(module,"pin_selected_windows_directory",pin)
+    from netconsole.storage import v2_host_operator_approval as host_approval
+    for module in (first,controls,prepare,native,writer,local_source,host_approval):
+        monkeypatch.setattr(module,"_protected_profile",pin)
+    for module in (first,bootstrap,runtime,collector,writer):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (bootstrap,creation,prepare,native):
+        monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    monkeypatch.setattr(first,"_create_native_directory",lambda path,owner:path.mkdir())
+    monkeypatch.setattr(first,"token_hex",lambda n:"a"*32)
+    monkeypatch.setattr(bootstrap.IntegerPersistentBootstrapOperator,"_reject_test_promotion",staticmethod(lambda:None))
+    monkeypatch.setattr(bootstrap,"_rename_no_replace",lambda a,b:a.rename(b) if not b.exists() else (_ for _ in ()).throw(FileExistsError(b)))
+    monkeypatch.setattr(controls,"_Win32",Native);monkeypatch.setattr(controls,"_PrivateCaptureAcl",Acl)
+    monkeypatch.setattr(controls,"_BOUNDARY_NAMES",frozenset())
+    # Native production parser correctly rejects pytest TEST roots; preserve
+    # every other receipt field and use the test-only root lexical seam.
+    original_parse=controls._parse
+    def parse(raw,location,expected_site_id,expected_site_schema,**kwargs):
+        body=json.loads(raw)
+        assert body["root"]==str(target)
+        body["root"]=str(Path(target.anchor)/"synthetic-first-run-data")
+        return replace(original_parse(first._canonical(body),location,expected_site_id,expected_site_schema,**kwargs),root=target)
+    monkeypatch.setattr(controls,"_parse",parse)
+    def command(follow):
+        request={"command":"preview-first-import","data_parent":str(destination),"package":str(package)}
+        control=StringIO(json.dumps(request)+"\n"+json.dumps(follow)+"\n");out=StringIO()
+        result=first.serve_first_run(control,out,operator=operator)
+        return result,[json.loads(row) for row in out.getvalue().splitlines()]
+    status,events=command({"command":"cancel-first-import","preview_id":"a"*32})
+    assert status==0 and [e["event"] for e in events]==["preview","cancelled"]
+    assert not operator.exists() and not target.exists()
+    status,events=command({"command":"confirm-first-import","preview_id":"a"*32})
+    assert status==0,events
+    assert [e["event"] for e in events]==["preview","created"]
+    assert events[0]["preview"]["source_snapshot_sha256"]==sha256(raw).hexdigest()
+    assert (events[0]["preview"]["installed_snapshot_sha256"]==sha256(raw).hexdigest()) is schema6
+    assert package.read_bytes()==raw
+    assert json.loads((operator/"first-run-pending.json").read_bytes())["state"]=="COMMITTED"
+    selection=controls.read_fixed_catalog_selection(operator)
+    receipt=controls.read_approved_catalog_receipt(selection.location,expected_site_id=55,expected_site_schema=3)
+    first.verify_first_run_completion(operator,receipt)
+    launch=native.consume_product_native_launch(selection,receipt)
+    reopened=runtime.ProductRuntimeAdmission(selection,receipt,launch)
+    with reopened.hold_site() as (site,_,__):
+        with closing(site._open("static")) as db:
+            assert db.execute("SELECT display_name FROM site_profile").fetchone()==("First imported line",)
+            assert db.execute("SELECT name FROM devices").fetchall()==[("Switch",)]
+            if schema6:
+                assert db.execute("SELECT source FROM device_metadata").fetchall()==[("USER_CONFIRMED",)]
+                assert db.execute("SELECT org_id FROM organization_retirements").fetchall()==[(blank,)]
+        for domain in ("dynamic","tasks","history"):
+            with closing(site._open(domain)):pass
+    before={path:path.read_bytes() for path in target.rglob("*") if path.is_file()}
+    status,events=command({"command":"confirm-first-import","preview_id":"a"*32})
+    assert status!=0 and [e["event"] for e in events]==["failed"]
+    assert all(path.read_bytes()==data for path,data in before.items())
+    # Failure after actual DATA/CONTROL creation but before launch ticket is
+    # committed leaves independent pending evidence. A later wizard cannot
+    # overwrite or reinitialize either partially admitted directory.
+    appdata2=tmp_path/"AppData2";appdata2.mkdir()
+    destination=tmp_path/"Business2";destination.mkdir()
+    operator=appdata2/"NetConsole-V2-Operator";target=destination/"NetConsoleData-v2"
+    monkeypatch.setattr(first,"stage_fixed_product_native_launch",lambda *_a,**_kw: (_ for _ in ()).throw(OSError("injected ticket failure")))
+    status,events=command({"command":"confirm-first-import","preview_id":"a"*32})
+    assert status!=0 and [e["event"] for e in events]==["preview","failed"]
+    assert json.loads((operator/"first-run-pending.json").read_bytes())["state"]=="PENDING"
+    assert (target/"55"/"static.sqlite3").exists()
+    selection=controls.read_fixed_catalog_selection(operator)
+    receipt=controls.read_approved_catalog_receipt(selection.location,expected_site_id=55,expected_site_schema=3)
+    with pytest.raises(PermissionError,match="completion"):
+        first.verify_first_run_completion(operator,receipt)
+    retained={path:path.read_bytes() for path in target.rglob("*") if path.is_file()}
+    status,events=command({"command":"confirm-first-import","preview_id":"a"*32})
+    assert status!=0 and [e["event"] for e in events]==["failed"]
+    assert all(path.read_bytes()==data for path,data in retained.items())

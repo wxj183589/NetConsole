@@ -521,6 +521,10 @@ def main() -> int:
         from netconsole.backend.v2_static_catalog_import_prepare import packaged_main
 
         return packaged_main()
+    if sys.argv[1:] == ["--v2-product-first-run"]:
+        from netconsole.backend.v2_product_first_run import main
+        return main(packaged=True)
+
     if len(sys.argv) >= 2 and sys.argv[1] == "--v2-product-child":
         from netconsole.backend.v2_persistent_product_child import packaged_main
 

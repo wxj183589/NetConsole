@@ -54,3 +54,7 @@ Static 快照 schema 4 可显式纳入该局点的 Syslog 监听配置：一个 
 ### 现有局点版本化新增资料升级
 
 普通完整 Static 首导包不是升级授权。显式导出升级包需要选中本局点经核验的上一版完整快照，且当前源端真实已登记 Static 必须保留上一版逐字段资料。独立 `netconsole-v2-static-upgrade` schema 1 记录局点整数身份、前一/后一 canonical SHA-256 与完整目标快照。接收端只允许在原生选中已登记局点、当前精确 Static 摘要等于前一版并显式确认新增计数时写入；原有记录、关系、主备地址、档案与退役状态不能被删除/改写，新增ID必须高于对应 SQLite 已消耗高水位，新组织/设备不得重复既有业务身份。现有 FIT-AP 关系及设备确认属性不在本切片自动修改范围内。事务中逐表确认原记录、写入新增行、外键和完整性及所有目标行，再读 canonical 整体摘要，由正式普通 writer 发布新代次。源映射、Raw、Facts、Tasks、History 不修改。普通旧版本完整包、跨局点、重复/过时基线、冲突或缺少新资源均拒绝。该内容版本链不是默认信任任意外部源或通用双向历史同步。
+
+### 完全空白新机首次导入
+
+固定 Windows 产品仅在当前用户 OS 已知 RoamingAppData 的 NetConsole-V2-Operator 根确实不存在时提供首次导入。Native Main 让用户选择完整 V2 Static 轻量包及独立本地 DATA 父目录，并展示名称、资源数量、新目录以及旧 schema 3 补齐默认监听配置提示；私有固定后端 pipe 双阶段核验/显式确认。仅在确认后以 Windows owner/SYSTEM/Administrators 专属 ACL 创建新 CONTROL 和 NetConsoleData-v2 子目录，原有文件和目录不可采用/覆盖。完整 DATA bootstrap 与原生身份、独立 enrollment、固定 selection 和单次产品启动 ticket 均须核验；全部成功才把独立 first-run-pending.json 标记 COMMITTED。随后应用正常重启使用正式 catalog-runtime profile；PENDING、破损或未确认证据阻止正常产品启动，不自动重建设备资料或开启采集。用户选择合法 schema 4–6 按原字节落地；schema 3 单次补齐默认 Syslog，分别记录源包及安装后摘要。首次无包新建空主局点尚不在此切片。

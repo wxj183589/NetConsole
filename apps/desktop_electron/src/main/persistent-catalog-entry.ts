@@ -13,9 +13,10 @@ import {
 import { validateRendererReadyReport, validateWorkspaceWindowSnapshot } from '../shared/validation'
 import { createPersistentShellScope, createPersistentNativeCollectionScope } from '../../scripts/persistent-shell-scope.mjs'
 import { resolveDesktopBackgroundColor } from './config'
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { launchApprovedCatalog, type ApprovedCatalogActivation, type OwnedPersistentCatalog } from '../../scripts/persistent-catalog-launch.mjs'
+import { runPersistentFirstImport } from '../../scripts/persistent-first-run.mjs'
 import { runStaticCatalogImport, runSelectedStaticImport } from '../../scripts/persistent-catalog-import-action.mjs'
 import { runStaticCatalogExport, runSelectedStaticExport } from '../../scripts/persistent-catalog-export-action.mjs'
 import { runMachineReturnExport, runMachineTransferExport, runMachineTransferImport } from '../../scripts/persistent-machine-transfer-action.mjs'
@@ -103,6 +104,36 @@ export async function startSelectedPersistentCatalog(
     app.setName(surface === 'product' ? 'NetConsole V2' : 'NetConsole V2 Catalog')
     const approved = await loadApproved()
     if (!approved || !('operatorDirectory' in approved)) throw new Error('Catalog activation unavailable')
+    // First run means the OS-known operator profile does not exist at all.
+    // Existing/partial native authority is never removed or re-provisioned.
+    let firstRun=false
+    try { lstatSync(approved.operatorDirectory) }
+    catch (cause) { if ((cause as NodeJS.ErrnoException).code==='ENOENT') firstRun=true; else throw cause }
+    if (surface==='product' && firstRun) {
+      if (!app.isReady()) app.setPath('userData',join(app.getPath('appData'),'NetConsole-V2-FirstRun'))
+      await app.whenReady()
+      const proceed=await dialog.showMessageBox({type:'question',title:'NetConsole V2 首次使用',
+        message:'尚未建立 V2 局点。是否导入一个完整 V2 基础资料轻量包？',
+        detail:'请选择合法轻量包及独立本地数据存储父目录。软件会创建专用新目录，不覆盖现有数据，也不会自动开始采集。',buttons:['取消','开始导入'],defaultId:0,cancelId:0})
+      if (proceed.response!==1) {app.exit(0);return}
+      const status=await runPersistentFirstImport(approved,{
+        choosePackage:()=>dialog.showOpenDialog({title:'选择 V2 完整基础资料包',filters:[{name:'NetConsole V2 Static',extensions:['json']}],properties:['openFile','dontAddToRecent']}),
+        chooseParent:()=>dialog.showOpenDialog({title:'选择用于创建全新 V2 数据目录的父目录',properties:['openDirectory','dontAddToRecent']}),
+        confirm: async preview => (await dialog.showMessageBox({type:'question',title:'确认首次导入并打开局点',
+          message:`创建并打开「${preview.display_name}」？`,detail:`组织 ${preview.organizations} · 设备 ${preview.devices}\n新数据目录：${preview.target}\n`
+            + (preview.source_snapshot_sha256!==preview.installed_snapshot_sha256?'旧 V2 包将补齐默认 Syslog 设置，不启动采集。\n':'')
+            + '仅导入已核验的基础数据，创建新原生保护目录，不覆盖已有 DATA 或权限。',buttons:['取消','确认创建并打开'],defaultId:0,cancelId:0})).response===1,
+      })
+      if (status!=='created') {
+        if (status!=='cancelled') await dialog.showMessageBox({type:'warning',message:'首次局点初始化未确认。',detail:'不会重新初始化、覆盖已有文件或自动恢复。请保留可能已创建的目录和证据，检查后再处理。'})
+        app.exit(status==='cancelled'?0:78);return
+      }
+      // Launch normal product ownership afresh so Chromium uses the newly
+      // enrolled protected catalog-runtime profile, never first-run storage.
+      app.relaunch()
+      app.exit(0)
+      return
+    }
     await runCatalogSiteWindows({
       launch: async (requestedSiteId, context) => {
         if (requestedSiteId?.startsWith('copy:')) {

@@ -970,6 +970,9 @@ def serve_from_parent(
                 selection.location, expected_site_id=site_id, expected_site_schema=_SCHEMA_VERSION,
                 additive=selection.additive,
             )
+            if product_approval_provider is not None and not selection.additive:
+                from netconsole.backend.v2_product_first_run import verify_first_run_completion
+                verify_first_run_completion(operator,receipt)
             if selection.additive:
                 additive_runtime_selection = selection
             roster = {}
