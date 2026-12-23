@@ -35,6 +35,8 @@ it('retains all equal-time observations across bounded lane pages and does not a
   expect(wrapper.findAll('li').every(r=>r.text().includes('10.0.0.3'))).toBe(true)
   await next().trigger('click');await flushPromises()
   expect(wrapper.text()).toContain('未跳过任何地址')
+  expect(wrapper.get('[data-testid="ground-multi-history-failed-targets"]').text()).toContain('Heartbeat · A · 10.0.0.3')
+  expect(wrapper.text()).not.toContain('read failed')
   expect(wrapper.text()).toContain('第 1 页')
   expect(wrapper.findAll('li')).toHaveLength(32)
   fail=false
