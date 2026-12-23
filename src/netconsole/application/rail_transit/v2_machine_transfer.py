@@ -1800,11 +1800,16 @@ def _resource_bindings(site, source_id: int, generation_id: int, resources: list
             )
             site.bind_source_device(SourceDeviceKey(source_id, generation_id, remote), mapped)
         else:
+            with closing(site._open("static")) as db:
+                current = db.execute(
+                    "SELECT name,kind,org_id FROM devices WHERE device_id=? AND retired=0", (mapped,),
+                ).fetchone()
+            if current is None:
+                raise ValueError("source binding points to a missing current host device")
+            current_name, current_kind, current_org_id = current
             if remote in additions:
-                site.add_managed_device_addresses(mapped,item["name"],kind=item["kind"],org_id=item["org_id"],
+                site.add_managed_device_addresses(mapped,current_name,kind=current_kind,org_id=current_org_id,
                     primary_address=item["primary_address"],backup_address=item["backup_address"],expected_roles=additions[remote])
-            else:
-                site.save_device(item["name"],kind=item["kind"],org_id=item["org_id"],device_id=mapped)
         result[remote] = mapped
         for port in item["ports"]:
             with closing(site._open("static")) as db:

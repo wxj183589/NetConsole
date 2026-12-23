@@ -2897,6 +2897,49 @@ def test_peer_missing_primary_addition_preserves_existing_backup_identity(isolat
     assert not import_machine_return(site,next_package,source_id=source,generation_id=generation).imported
 
 
+def test_existing_machine_binding_preserves_manual_static_resource_on_repeat(isolated):
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 501)
+    organization = site.register_organization("manual", "other")
+    source = site.register_source("peer")
+    generation = site.enroll_source_generation(source)
+    mapped = site.save_device(
+        "Operator name", kind="switch", org_id=organization,
+        primary_address="192.0.2.1",
+    )
+    site.bind_source_device(SourceDeviceKey(source, generation, 10), mapped)
+    with closing(site._open("static")) as db:
+        address_id = db.execute(
+            "SELECT address_id FROM management_addresses WHERE device_id=? AND role='PRIMARY'", (mapped,),
+        ).fetchone()[0]
+
+    package = isolated / "manual-resource.zip"
+    export_machine_return(
+        package, site_id=501, source_id=source, generation_id=generation,
+        base_revision=0, revision=1,
+        resources=[_resource(10, "remote name", "switch", "192.0.2.1")],
+        facts=[], raw={},
+    )
+    first = import_machine_return(site, package, source_id=source, generation_id=generation)
+    assert first.imported and dict(first.device_bindings) == {10: mapped}
+    with closing(site._open("static")) as db:
+        assert db.execute(
+            "SELECT name,kind,org_id FROM devices WHERE device_id=?", (mapped,),
+        ).fetchone() == ("Operator name", "switch", organization)
+        assert db.execute(
+            "SELECT address_id,address FROM management_addresses WHERE device_id=? AND role='PRIMARY'", (mapped,),
+        ).fetchone() == (address_id, "192.0.2.1")
+
+    duplicate = import_machine_return(site, package, source_id=source, generation_id=generation)
+    assert not duplicate.imported and duplicate.device_bindings == first.device_bindings
+    with closing(site._open("static")) as db:
+        assert db.execute(
+            "SELECT name,org_id FROM devices WHERE device_id=?", (mapped,),
+        ).fetchone() == ("Operator name", organization)
+
+
 @pytest.mark.parametrize("kind,operation",[("mr","MR_MESH_LINK"),("ac","AC_MESH_LINK")])
 def test_mesh_resource_increment_adds_both_missing_addresses_and_is_idempotent(isolated,kind,operation):
     from netconsole.core.v2_integer_identity import SourceDeviceKey
