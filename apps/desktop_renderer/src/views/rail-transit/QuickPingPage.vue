@@ -1243,7 +1243,7 @@ onBeforeUnmount(() => {
         <h3>{{ batchName(batchHistory.item) }} · {{ batchHistory.address }}</h3>
         <QuickPingChart v-if="batchChart" :rows="batchChart.rows" :interval-ms="0" :active="active" :start="batchChart.start" :end="batchChart.end" discrete-samples />
         <table><thead><tr><th>探测次数</th><th>接收时间</th><th>结果</th><th>RTT (ms)</th></tr></thead>
-          <tbody><tr v-for="fact in batchHistory.facts" :key="fact.probe_sequence"><td>第 {{ fact.probe_sequence+1 }} 次</td><td>{{ fact.received_at }}</td><td>{{ nativeOutcomeLabel(fact.outcome) }}</td><td>{{ fact.rtt_ms ?? '—' }}</td></tr></tbody>
+          <tbody><tr v-for="fact in batchHistory.facts" :key="fact.probe_sequence"><td>第 {{ Number(fact.probe_sequence) + 1 }} 次</td><td>{{ fact.received_at }}</td><td>{{ nativeOutcomeLabel(fact.outcome) }}</td><td>{{ fact.rtt_ms ?? '—' }}</td></tr></tbody>
         </table>
       </div>
     </div>
