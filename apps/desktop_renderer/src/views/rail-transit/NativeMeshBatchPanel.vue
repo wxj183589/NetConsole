@@ -142,7 +142,7 @@ watch(() => props.devices, () => {
 <template>
   <section v-if="runtimeMode" class="mesh-batch-panel" data-testid="native-mesh-batch-panel">
     <div class="mesh-batch-heading">
-      <div><strong>{{ operation === 'mr-mesh-link' ? 'MR Mesh-Link' : 'AC Mesh-Link' }} 多目标采集</strong><span>一次提交多个目标；每波最多 2 个，复用正式 native owner / Scheduler</span></div>
+      <div><strong>{{ operation === 'mr-mesh-link' ? 'MR Mesh-Link' : 'AC Mesh-Link' }} 多目标采集</strong><span>一次提交多个目标；由正式有界 Scheduler 负责跨设备并发，复用 native owner</span></div>
       <el-button type="primary" :loading="busy" :disabled="!canStart" data-testid="native-mesh-batch-start" @click="collect">提交批量采集</el-button>
     </div>
     <div class="mesh-batch-controls">
