@@ -11,6 +11,7 @@ import pageSource from './QuickPingPage.vue?raw'
 const api = vi.hoisted(() => ({ list: vi.fn(), get: vi.fn(), start: vi.fn(), stop: vi.fn(), stopTarget: vi.fn(), samples: vi.fn() }))
 const nativeApi = vi.hoisted(() => ({
   ready: vi.fn(), setup: vi.fn(), target: vi.fn(), devices: vi.fn(), device: vi.fn(), status: vi.fn(), start: vi.fn(), stop: vi.fn(), history: vi.fn(),
+  batchStart: vi.fn(), batchStatus: vi.fn(), batchStop: vi.fn(), batchHistory: vi.fn(),
 }))
 const runtime = vi.hoisted(() => ({
   config: {} as { integerPersistentReadOnly?: { siteId: string; launchId: string } },
@@ -32,6 +33,8 @@ vi.mock('../../api/v2IntegerCatalog', async original => ({
   startIntegerQuickPing: nativeApi.start,
   stopIntegerQuickPing: nativeApi.stop,
   getIntegerQuickPingHistory: nativeApi.history,
+  startIntegerQuickPingBatch:nativeApi.batchStart, getIntegerQuickPingBatchStatus:nativeApi.batchStatus,
+  stopIntegerQuickPingBatch:nativeApi.batchStop, getIntegerQuickPingBatchHistory:nativeApi.batchHistory,
 }))
 vi.mock('../../platform/runtime', () => ({
   getRuntimeConfig: () => runtime.config,
@@ -161,6 +164,68 @@ describe('QuickPingPage', () => {
       expect(vm.nativeCanStart).toBe(false)
       expect(api.start).not.toHaveBeenCalled()
     } finally { wrapper.unmount() }
+  })
+
+  it('runs two mature selected addresses in native batch and reads exact per-item results',async()=>{
+    enableNative()
+    nativeApi.ready.mockResolvedValue({...nativeTarget,status:'ready',quick_ping_runtime_admission:true,quick_ping_batch_supported:true,quick_ping_batch_admission:true})
+    const base={model:'netconsole-v2-integer',schema_version:1,site_id:nativeScope.siteId,launch_id:nativeScope.launchId,drain_unconfirmed:false}
+    nativeApi.batchStatus.mockResolvedValue({...base,status:'ready',batch_sequence:0,items:[]})
+    const backup={...nativeTarget,address_id:33,role:'BACKUP',address:'127.0.0.2'}
+    nativeApi.target.mockImplementation((_site,_launch,_signal,selection)=>Promise.resolve(selection?.addressId==='33'?backup:nativeTarget))
+    const item=(target:typeof nativeTarget,task:number,session:number)=>({
+      device_id:target.device_id,address_id:target.address_id,role:target.role,address:target.address,state:'COMPLETED',
+      admission:'DURABLY_ADMITTED',task_id:task,session_id:session,persisted_state:'COMPLETED',facts:3,raw_records:4,reason:null,
+    })
+    const one=item(nativeTarget,101,201),two=item(backup,102,202)
+    nativeApi.batchStart.mockResolvedValue({...base,status:'completed',batch_sequence:1,items:[one,two]})
+    nativeApi.batchHistory.mockResolvedValue({...nativeVerifiedHistory(),task_id:102,session_id:202,
+      target:{device_id:11,address_id:33,role:'BACKUP',approved_address:'127.0.0.2'}})
+    const wrapper=shallowMount(QuickPingPage,{props:{trains:[],active:true}})
+    try {
+      await flushPromises()
+      const vm=wrapper.vm as unknown as {nativeAddressId:string;loadNativeDevice:(id:string)=>Promise<void>;
+        addNativeBatchTarget:()=>void;startNativeBatch:()=>Promise<void>;readNativeBatchHistory:(row:unknown)=>Promise<void>;
+        batchSelections:unknown[];batchCanStart:boolean}
+      await vm.loadNativeDevice('11')
+      vm.nativeAddressId='22';await flushPromises();vm.addNativeBatchTarget();vm.addNativeBatchTarget()
+      vm.nativeAddressId='33';await flushPromises();vm.addNativeBatchTarget()
+      expect(vm.batchSelections).toHaveLength(2);expect(vm.batchCanStart).toBe(true)
+      await vm.startNativeBatch()
+      expect(nativeApi.batchStart).toHaveBeenCalledExactlyOnceWith(nativeScope.siteId,nativeScope.launchId,[
+        {deviceId:'11',addressId:'22'},{deviceId:'11',addressId:'33'},
+      ],expect.any(AbortSignal))
+      expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('127.0.0.2')
+      expect(wrapper.get('[data-testid="native-batch-results"]').text()).not.toContain('102')
+      await vm.readNativeBatchHistory(two)
+      expect(nativeApi.batchHistory).toHaveBeenCalledExactlyOnceWith(nativeScope.siteId,nativeScope.launchId,'102','202',expect.any(AbortSignal))
+      expect(wrapper.get('[data-testid="native-batch-history-result"]').text()).toContain('第 3 次')
+      expect(api.start).not.toHaveBeenCalled();expect(nativeApi.start).not.toHaveBeenCalled()
+    }finally{wrapper.unmount()}
+  })
+
+  it('restores an active batch and stops that actual owned batch without single/legacy stop',async()=>{
+    enableNative()
+    nativeApi.ready.mockResolvedValue({...nativeTarget,status:'ready',quick_ping_runtime_admission:false,quick_ping_batch_supported:true,quick_ping_batch_admission:false})
+    const base={model:'netconsole-v2-integer',schema_version:1,site_id:nativeScope.siteId,launch_id:nativeScope.launchId,batch_sequence:1,drain_unconfirmed:false}
+    const active={device_id:11,address_id:22,role:'PRIMARY',address:'127.0.0.1',state:'RUNNING',admission:'DURABLY_ADMITTED',
+      task_id:101,session_id:201,persisted_state:null,facts:null,raw_records:null,reason:null}
+    const later={device_id:11,address_id:33,role:null,address:null,state:'NOT_STARTED',admission:'NOT_SUBMITTED',
+      task_id:null,session_id:null,persisted_state:null,facts:null,raw_records:null,reason:null}
+    nativeApi.batchStatus.mockResolvedValue({...base,status:'running',items:[active,later]})
+    nativeApi.batchStop.mockResolvedValue({...base,status:'cancelled',items:[
+      {...active,state:'CANCELLED',persisted_state:'DISPATCH_CLAIMED',raw_records:1,reason:'OWNER_STOPPED'},later,
+    ]})
+    const wrapper=shallowMount(QuickPingPage,{props:{trains:[],active:true}})
+    try{
+      await flushPromises()
+      const vm=wrapper.vm as unknown as {batchCanStop:boolean;stopNativeBatch:()=>Promise<void>}
+      expect(vm.batchCanStop).toBe(true);await vm.stopNativeBatch()
+      expect(nativeApi.batchStop).toHaveBeenCalledWith(nativeScope.siteId,nativeScope.launchId)
+      expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('已取消')
+      expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('未启动')
+      expect(nativeApi.stop).not.toHaveBeenCalled();expect(api.stop).not.toHaveBeenCalled()
+    }finally{wrapper.unmount()}
   })
 
   it('initializes genuinely unused local provenance with explicit confirmation and fresh ready, without a collection', async () => {

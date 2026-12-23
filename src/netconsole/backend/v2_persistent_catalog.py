@@ -20,6 +20,7 @@ from netconsole.application.rail_transit.v2_integer_syslog_desktop import (
 )
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
+from netconsole.backend.v2_product_quick_ping_batch import ProductQuickPingBatch
 from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import QuickPingStopped
 from netconsole.backend.v2_persistent_collection_admission import (
     catalog_collection_job_id, open_catalog_collection_scheduler, run_catalog_collection,
@@ -385,6 +386,11 @@ def open_v2_persistent_catalog(
         runtime_quick_ping_history = None
         runtime_quick_ping_request = Lock()
         runtime_quick_ping_cancel = Event()
+        runtime_quick_ping_batch = (
+            ProductQuickPingBatch(runtime_admission, collection_scheduler,
+                                  lease_active=lambda: site.active() and not quick_ping_stopping.is_set())
+            if runtime_admission is not None else None
+        )
         quick_ping_state = "READY"
         quick_ping_raw_records = 0
         quick_ping_facts = 0
@@ -710,6 +716,13 @@ def open_v2_persistent_catalog(
         def request_shutdown() -> None:
             owner = quick_ping_application
             quick_ping_stopping.set()
+            if runtime_quick_ping_batch is not None:
+                try:
+                    runtime_quick_ping_batch.request_shutdown()
+                except Exception:
+                    # Continue stopping other owned collectors; probe the
+                    # actual batch owner again before confirming shutdown.
+                    pass
             syslog_stopping.set()
             heartbeat_owner.request_shutdown()
             if owner is not None:
@@ -796,6 +809,8 @@ def open_v2_persistent_catalog(
                 **({
                     "enrolled_history_read": True,
                     "quick_ping_runtime_admission": source_state == "READY",
+                    "quick_ping_batch_supported": runtime_quick_ping_batch is not None,
+                    "quick_ping_batch_admission": source_state == "READY",
                     "quick_ping_local_source_setup": source_state == "SETUP_REQUIRED",
                     "heartbeat_runtime_admission": source_state == "READY",
                     "syslog_runtime_admission": source_state == "READY",
@@ -1093,7 +1108,7 @@ def open_v2_persistent_catalog(
                 ):
                     raise HTTPException(400, "select a device and management address", headers=_NO_STORE)
                 device_id, address_id = _optional_id(payload["device_id"]), _optional_id(payload["address_id"])
-                if not runtime_quick_ping_request.acquire(blocking=False):
+                if runtime_quick_ping_batch.busy or not runtime_quick_ping_request.acquire(blocking=False):
                     raise HTTPException(409, "Quick Ping request is already admitted", headers=_NO_STORE)
                 def run_selected():
                     try:
@@ -1263,6 +1278,65 @@ def open_v2_persistent_catalog(
                     raise HTTPException(503, "Quick Ping drain is not confirmed", headers=_NO_STORE)
             response.headers.update(_NO_STORE)
             return quick_ping_status_payload()
+
+        def batch_scope(site_id, requested_launch, response):
+            scope(site_id,response)
+            if requested_launch != binding["launch_id"]:
+                raise HTTPException(409,"persistent V2 launch scope changed",headers=_NO_STORE)
+            if runtime_quick_ping_batch is None or not site.active():
+                raise HTTPException(403,"native Quick Ping batch unavailable",headers=_NO_STORE)
+            return runtime_quick_ping_batch
+
+        @app.post("/api/v2/integer/quick-ping/batch/start")
+        def start_quick_ping_batch(response: Response, site_id: str, launch_id: str, payload: object = Body(...)):
+            batch = batch_scope(site_id,launch_id,response)
+            if batch.busy or not runtime_quick_ping_request.acquire(blocking=False):
+                raise HTTPException(409,"Quick Ping request already admitted",headers=_NO_STORE)
+            try:
+                with quick_ping_lock:
+                    if quick_ping_application is not None or quick_ping_stopping.is_set():
+                        raise HTTPException(409,"Quick Ping drain remains unconfirmed",headers=_NO_STORE)
+                try:
+                    return {**binding,**batch.start(payload)}
+                except ValueError:
+                    raise HTTPException(400,"select valid distinct management addresses",headers=_NO_STORE) from None
+                except RuntimeError:
+                    raise HTTPException(409,"Quick Ping batch unavailable",headers=_NO_STORE) from None
+            finally:
+                runtime_quick_ping_request.release()
+
+        @app.get("/api/v2/integer/quick-ping/batch/status")
+        def quick_ping_batch_status(response: Response, site_id: str, launch_id: str):
+            batch = batch_scope(site_id,launch_id,response)
+            return {**binding,**batch.snapshot()}
+
+        @app.post("/api/v2/integer/quick-ping/batch/stop")
+        def stop_quick_ping_batch(response: Response, site_id: str, launch_id: str):
+            batch = batch_scope(site_id,launch_id,response)
+            try:
+                batch.request_stop()
+                if batch.snapshot()["drain_unconfirmed"]:
+                    batch.shutdown_drained()
+            except (OSError, RuntimeError, ValueError):
+                raise HTTPException(503,"Quick Ping batch stop unconfirmed",headers=_NO_STORE) from None
+            return {**binding,**batch.snapshot()}
+
+        @app.get("/api/v2/integer/quick-ping/batch/history")
+        def quick_ping_batch_history(response: Response, site_id: str, launch_id: str, task_id: str, session_id: str):
+            batch = batch_scope(site_id,launch_id,response)
+            task, session = _optional_id(task_id), _optional_id(session_id)
+            try:
+                target, probes, address = batch.read_completed(task,session)
+            except PermissionError:
+                raise HTTPException(403,"batch item completion not confirmed",headers=_NO_STORE) from None
+            except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError):
+                raise HTTPException(503,"batch item History unavailable",headers=_NO_STORE) from None
+            return {**binding,"task_id":encode_id(task),"session_id":encode_id(session),
+                    "target":{"device_id":encode_id(target.device_id),"address_id":encode_id(target.address_id),
+                              "role":target.role,"approved_address":address},
+                    "has_more":False,"next_cursor":None,
+                    "facts":[{"probe_sequence":p.probe_sequence,"received_at":p.received_at,
+                              "outcome":p.outcome,"rtt_ms":p.rtt_ms} for p in probes]}
 
         @app.get("/api/v2/integer/quick-ping/history")
         def quick_ping_history_read(
@@ -1534,6 +1608,9 @@ def open_v2_persistent_catalog(
                 finally:
                     quick_ping_lock.release()
 
+            if runtime_quick_ping_batch is not None:
+                ping_closed = runtime_quick_ping_batch.shutdown_drained() and ping_closed
+
             syslog_closed = False
             syslog_released = False
             if syslog_lock.acquire(blocking=False):
@@ -1668,6 +1745,14 @@ def open_v2_persistent_catalog(
                     quick_ping_lock.release()
             else:
                 ping = "BUSY"
+            if runtime_quick_ping_batch is not None:
+                batch_status = runtime_quick_ping_batch.snapshot()
+                if batch_status["drain_unconfirmed"]:
+                    ping = "DRAIN_UNCONFIRMED"
+                elif runtime_quick_ping_batch.busy:
+                    ping = "BUSY"
+                elif batch_status["batch_sequence"]:
+                    ping = "ATTEMPTED"
             if syslog_lock.acquire(blocking=False):
                 try:
                     if syslog_application is None:

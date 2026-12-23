@@ -24,6 +24,8 @@ export interface IntegerRuntimeReady {
   address_correction_enabled?: boolean
   /** Enrolled product runtime can admit a user-selected native Quick Ping. */
   quick_ping_runtime_admission?: boolean
+  quick_ping_batch_supported?: boolean
+  quick_ping_batch_admission?: boolean
   /** Backend proved an unused enrolled site is eligible for initial local provenance setup. */
   quick_ping_local_source_setup?: boolean
 }
@@ -352,6 +354,53 @@ export function stopIntegerQuickPing(
     `/api/v2/integer/quick-ping/stop?${params}`,
     { method: 'POST', ...(signal ? { signal } : {}), coalesce: false },
   )
+}
+
+export interface IntegerQuickPingBatchItem {
+  device_id: IntegerWireId
+  address_id: IntegerWireId
+  role: 'PRIMARY' | 'BACKUP' | null
+  address: string | null
+  state: 'NOT_STARTED' | 'QUEUED' | 'PREPARING' | 'ADMITTING' | 'RUNNING' | 'COMPLETED' | 'CANCELLED' | 'FAILED_UNCONFIRMED' | 'DRAIN_UNCONFIRMED'
+  admission: string
+  task_id: IntegerWireId | null
+  session_id: IntegerWireId | null
+  persisted_state: string | null
+  facts: number | null
+  raw_records: number | null
+  reason: string | null
+}
+export interface IntegerQuickPingBatch {
+  model: 'netconsole-v2-integer'
+  schema_version: 1
+  site_id: IntegerWireId
+  launch_id: string
+  status: 'ready' | 'running' | 'completed' | 'partial' | 'cancelled' | 'drain_unconfirmed' | 'failed'
+  batch_sequence: number
+  drain_unconfirmed: boolean
+  items: IntegerQuickPingBatchItem[]
+}
+export function startIntegerQuickPingBatch(siteId:string,launchId:string,selection:IntegerQuickPingSelection[],signal?:AbortSignal):Promise<IntegerQuickPingBatch> {
+  if (!Array.isArray(selection) || selection.length < 1 || selection.length > 64) throw new Error('请选择 1 至 64 个管理地址')
+  const targets = selection.map(quickPingSelectedTarget)
+  if (new Set(targets.map(t => `${t.device_id}:${t.address_id}`)).size !== targets.length) throw new Error('管理地址选择重复')
+  const params = new URLSearchParams({site_id:siteId,launch_id:launchId})
+  return apiRequest(`/api/v2/integer/quick-ping/batch/start?${params}`,{
+    method:'POST',body:JSON.stringify({targets}),...(signal?{signal}:{}),coalesce:false,
+  })
+}
+export function getIntegerQuickPingBatchStatus(siteId:string,launchId:string,signal?:AbortSignal):Promise<IntegerQuickPingBatch> {
+  const params = new URLSearchParams({site_id:siteId,launch_id:launchId})
+  return apiRequest(`/api/v2/integer/quick-ping/batch/status?${params}`,{...(signal?{signal}:{}),coalesce:false})
+}
+export function stopIntegerQuickPingBatch(siteId:string,launchId:string,signal?:AbortSignal):Promise<IntegerQuickPingBatch> {
+  const params = new URLSearchParams({site_id:siteId,launch_id:launchId})
+  return apiRequest(`/api/v2/integer/quick-ping/batch/stop?${params}`,{method:'POST',...(signal?{signal}:{}),coalesce:false})
+}
+export function getIntegerQuickPingBatchHistory(siteId:string,launchId:string,taskId:string,sessionId:string,signal?:AbortSignal):Promise<IntegerQuickPingHistory> {
+  if (!validIntegerId(taskId) || !validIntegerId(sessionId)) throw new Error('选择已完成的检测结果')
+  const params = new URLSearchParams({site_id:siteId,launch_id:launchId,task_id:taskId,session_id:sessionId})
+  return apiRequest(`/api/v2/integer/quick-ping/batch/history?${params}`,{...(signal?{signal}:{}),coalesce:false})
 }
 
 export function getIntegerQuickPingApprovedTarget(

@@ -1473,7 +1473,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         db.executescript("""
             INSERT INTO devices(device_id,name,kind) VALUES (11,'synthetic switch','switch'),(33,'second','switch');
             INSERT INTO management_addresses VALUES (21,11,'PRIMARY','192.0.2.1'),
-                (22,11,'BACKUP','127.0.0.1'),(23,33,'PRIMARY','192.0.2.3');
+                (22,11,'BACKUP','127.0.0.1'),(23,33,'PRIMARY','127.0.0.2');
         """)
         if mode == "peer":
             db.executescript("""
@@ -1581,6 +1581,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
 
     monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", live)
     spawned = []
+    block_capture,child_entered,child_stopped,unconfirmed_exit=Event(),Event(),Event(),Event()
 
     class Child:
         def __init__(self, target):
@@ -1589,13 +1590,19 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         def records(self):
             for i in range(3):
                 yield (json.dumps({"resp": {"host": self.target, "seq": i, "size": 72, "rtt": .1}}) + "\n").encode(), _RAW_TIME, 100
+                if block_capture.is_set():
+                    child_entered.set()
+                    assert child_stopped.wait(2)
+                    return
             yield (json.dumps({"summary": {"host": self.target, "xmt": 3, "rcv": 3, "loss": 0}}) + "\n").encode(), "2026-12-21T00:01:01.123+08:00", 100
 
+        def request_stop(self):
+            child_stopped.set()
         def finish(self):
-            return 0
+            return None if unconfirmed_exit.is_set() else 0
 
     def spawn(target, count, elapsed):
-        assert target in {"127.0.0.1","192.0.2.1"} and count == 4 and guard in exclusive
+        assert target in {"127.0.0.1","192.0.2.1","127.0.0.2"} and count == 4 and guard in exclusive
         spawned.append(target)
         return Child(target)
 
@@ -1787,13 +1794,167 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         native_raw.write_bytes(kept)
     assert export_target(22) == backup
     assert len(spawned) == 3
+    if mode == "fresh":
+        with catalog.open_v2_persistent_catalog(
+            enrollment, session_token=token, launch_id=reopened.launch_id, runtime_admission=reopened,
+            live_static_enrollment=reopened.live_static_enrollment,
+        ) as app, TestClient(app) as client:
+            from threading import Thread
+            batch_params={**params,"launch_id":reopened.launch_id}
+            batch_path=base+"/batch"
+            q={"device_id":"11","address_id":"22"};other_q={"device_id":"33","address_id":"23"}
+            assert client.post(batch_path+"/start",params=batch_params,json={"targets":[q,other_q]}).status_code==401
+            response=client.post(batch_path+"/start",params=batch_params,headers=headers,json={"targets":[q,other_q]})
+            assert response.status_code==200,response.text
+            result=response.json()
+            assert result["status"]=="completed" and [r["task_id"] for r in result["items"]]==[4,5]
+            assert client.get(batch_path+"/status",params=batch_params,headers=headers).json()==result
+            for item in result["items"]:
+                read=client.get(batch_path+"/history",params={**batch_params,"task_id":item["task_id"],"session_id":item["session_id"]},headers=headers)
+                assert read.status_code==200,read.text
+                assert len(read.json()["facts"])==3 and read.json()["target"]["device_id"]==item["device_id"]
+            block_capture.set()
+            final_http=[]
+            running=Thread(target=lambda:final_http.append(client.post(batch_path+"/start",params=batch_params,headers=headers,json={"targets":[q,other_q]})))
+            running.start()
+            try:
+                assert child_entered.wait(2)
+                running_status=client.get(batch_path+"/status",params=batch_params,headers=headers).json()
+                assert running_status["items"][0]["state"]=="RUNNING"
+                assert client.post(base+"/start",params=batch_params,headers=headers,json=q).status_code==409
+                assert client.post(batch_path+"/stop",params=batch_params,headers=headers).status_code==200
+                running.join(2)
+                assert not running.is_alive()
+                stopped=final_http[0].json()
+                assert stopped["status"]=="cancelled" and stopped["items"][0]["task_id"]==6
+                assert stopped["items"][1]["task_id"] is None
+            finally:
+                child_stopped.set()
+                running.join(2)
+                block_capture.clear();child_entered.clear();child_stopped.clear()
+    if mode == "fresh":
+        from threading import Thread
+        from time import monotonic, sleep
+        from netconsole.backend.v2_product_quick_ping_batch import ProductQuickPingBatch
+        from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
+        chosen={"device_id":"11","address_id":"22"}
+        other={"device_id":"33","address_id":"23"}
+        invalid={"device_id":"11","address_id":"23"}
+        with open_catalog_collection_scheduler() as scheduler:
+            batch=ProductQuickPingBatch(reopened,scheduler,lease_active=lambda:True)
+            with pytest.raises(ValueError,match="duplicate"):
+                batch.start({"targets":[chosen,chosen]})
+            # Actual shared scheduler/native owner completes both targets,
+            # independent Task/Session IDs, actual persisted Facts proof.
+            result=batch.start({"targets":[chosen,other]})
+            assert result["status"]=="completed",result
+            assert [r["task_id"] for r in result["items"]]==[7,8]
+            for item in result["items"]:
+                assert item["state"]=="COMPLETED" and item["persisted_state"]=="COMPLETED" and item["facts"]==3
+                target,probes,address=batch.read_completed(item["task_id"],item["session_id"])
+                assert (target.device_id,target.address_id)==(item["device_id"],item["address_id"])
+                assert len(probes)==3 and address in ("127.0.0.1","127.0.0.2")
+            with pytest.raises(PermissionError):
+                batch.read_completed(7,8)
+            result=batch.start({"targets":[chosen,invalid]})
+            assert result["status"]=="partial"
+            assert result["items"][0]["state"]=="COMPLETED" and result["items"][0]["task_id"]==9
+            assert result["items"][1]["state"]=="NOT_STARTED" and result["items"][1]["reason"]=="TARGET_REJECTED" and result["items"][1]["task_id"] is None
+            # Hold the sole shared worker with unrelated native work, cancel
+            # the exact pending ticket; no hidden task is ever admitted.
+            block_active,unblock=Event(),Event()
+            def blocker(stop):
+                block_active.set()
+                assert unblock.wait(3)
+            _,block_future=scheduler.submit("other-collector","other-site/device",blocker)
+            assert block_active.wait(2)
+            final=[]
+            thread=Thread(target=lambda:final.append(batch.start({"targets":[chosen,other]})))
+            thread.start()
+            try:
+                deadline=monotonic()+2
+                while monotonic()<deadline and not (
+                    scheduler.pending_count==1 and batch.snapshot()["items"][0]["state"]=="QUEUED"
+                ):
+                    sleep(.005)
+                assert scheduler.pending_count==1
+                batch.request_stop()
+                thread.join(2)
+                assert not thread.is_alive()
+                assert final[0]["status"]=="cancelled",final
+                assert [r["state"] for r in final[0]["items"]]==["NOT_STARTED","NOT_STARTED"]
+                assert all(r["task_id"] is None for r in final[0]["items"])
+            finally:
+                unblock.set()
+                thread.join(2)
+                block_future.result(2)
+            assert batch.shutdown_drained() and not batch.busy
+            # Cancellation after scheduler dispatch but before native Task
+            # admission must still avoid consuming any integer identity.
+            preview_entered,preview_release=Event(),Event()
+            original_preview=reopened.preview_target
+            def delayed_preview(*args):
+                target=original_preview(*args)
+                preview_entered.set()
+                assert preview_release.wait(2)
+                return target
+            monkeypatch.setattr(reopened,"preview_target",delayed_preview)
+            final=[]
+            dispatch_thread=Thread(target=lambda:final.append(batch.start({"targets":[chosen,other]})))
+            dispatch_thread.start()
+            try:
+                assert preview_entered.wait(2)
+                batch.request_stop()
+                preview_release.set()
+                dispatch_thread.join(2)
+                assert not dispatch_thread.is_alive()
+                assert final[0]["items"][0]["reason"]=="STOPPED_BEFORE_DURABLE_ADMISSION"
+                assert all(r["task_id"] is None for r in final[0]["items"])
+            finally:
+                preview_release.set()
+                dispatch_thread.join(2)
+                monkeypatch.setattr(reopened,"preview_target",original_preview)
+            # Cancel an actual in-flight native probe after first Raw receipt;
+            # later target remains unsubmitted, admitted task is not erased.
+            block_capture.set()
+            final=[]
+            active_thread=Thread(target=lambda:final.append(batch.start({"targets":[chosen,other]})))
+            active_thread.start()
+            try:
+                assert child_entered.wait(2)
+                batch.request_stop()
+                active_thread.join(2)
+                assert not active_thread.is_alive()
+                assert final[0]["status"]=="cancelled"
+                first,later=final[0]["items"]
+                assert (first["state"],first["task_id"],first["persisted_state"],first["raw_records"])==("CANCELLED",10,"DISPATCH_CLAIMED",1)
+                assert later["state"]=="NOT_STARTED" and later["task_id"] is None
+            finally:
+                child_stopped.set()
+                active_thread.join(2)
+                block_capture.clear()
+            # Failed native exit stays fenced and prevents another batch;
+            # release only after the actual child confirms exit.
+            unconfirmed_exit.set()
+            final=batch.start({"targets":[chosen,other]})
+            assert final["status"]=="drain_unconfirmed" and batch.busy
+            assert final["items"][0]["task_id"]==11 and final["items"][1]["task_id"] is None
+            assert not batch.shutdown_drained()
+            with pytest.raises(RuntimeError,match="already owns"):
+                batch.start({"targets":[chosen]})
+            unconfirmed_exit.clear()
+            assert batch.shutdown_drained() and not batch.busy
+        with sqlite3.connect(tasks) as db:
+            assert db.execute("SELECT task_id,state FROM tasks ORDER BY task_id").fetchall()==[
+                *[(i,"COMPLETED") for i in range(1,6)],(6,"DISPATCH_CLAIMED"),(7,"COMPLETED"),(8,"COMPLETED"),(9,"COMPLETED"),(10,"DISPATCH_CLAIMED"),(11,"DISPATCH_CLAIMED")]
+        assert len(spawned)==11 and spawned.count("127.0.0.2")==2
     with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
         db.execute("INSERT INTO source_generations VALUES (?,2)", (local_source,))
     db.close()
     assert reopened.local_source_state() == "BLOCKED"
     with pytest.raises(PermissionError):
         reopened.allocate_target(11,22)
-    assert len(spawned) == 3 and not exclusive
+    assert len(spawned) == (11 if mode == "fresh" else 3) and not exclusive
 
 
 def test_enrolled_quick_ping_completion_reopens_original_native_proof(facts_trial):

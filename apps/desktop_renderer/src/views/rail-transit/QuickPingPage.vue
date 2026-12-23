@@ -14,6 +14,8 @@ import {
   getIntegerCatalogDevice, getIntegerQuickPingApprovedTarget, getIntegerQuickPingHistory, getIntegerQuickPingStatus, getIntegerRuntimeReady,
   listIntegerCatalogDevices, registerIntegerQuickPingLocalSource, startIntegerQuickPing, stopIntegerQuickPing, quickPingHistoryTarget, integerQuickPingIdText, type IntegerCatalogDevicePage, type IntegerWireId, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail,
   type IntegerQuickPingApprovedTarget, type IntegerQuickPingFact, type IntegerQuickPingStatus,
+  startIntegerQuickPingBatch, getIntegerQuickPingBatchStatus, stopIntegerQuickPingBatch, getIntegerQuickPingBatchHistory,
+  type IntegerQuickPingBatch, type IntegerQuickPingBatchItem,
 } from '../../api/v2IntegerCatalog'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
@@ -61,10 +63,31 @@ let removeNativeRuntimeListener: (() => void) | undefined
 
 const nativeAddresses = computed(() => nativeDevice.value?.addresses.items || [])
 const nativeSelectedAddress = computed(() => nativeAddresses.value.find((item) => String(item.address_id) === nativeAddressId.value))
+const batchSupported = ref(false)
+const batchAdmission = ref(false)
+const batchSelections = ref<{ target: IntegerQuickPingApprovedTarget; name: string }[]>([])
+const batchResult = ref<IntegerQuickPingBatch>()
+const batchSubmitting = ref(false)
+const batchUnknown = ref(false)
+const batchHistory = ref<{ item:IntegerQuickPingBatchItem; facts:IntegerQuickPingFact[]; address:string; role:'PRIMARY'|'BACKUP' }>()
+const batchHistoryLoading = ref(false)
+const batchMinimumSequence = ref(0)
+let batchController:AbortController|undefined
+let batchPollController:AbortController|undefined
+let batchHistoryController:AbortController|undefined
+let batchPollTimer:ReturnType<typeof setTimeout>|undefined
+const batchBusy = computed(() => batchSubmitting.value || batchUnknown.value || ['running','drain_unconfirmed'].includes(batchResult.value?.status || ''))
+const batchCanStop = computed(() => !!batchResult.value && ['running','drain_unconfirmed'].includes(batchResult.value.status)
+  && batchResult.value.batch_sequence >= batchMinimumSequence.value)
+const batchCanStart = computed(() => batchAdmission.value && !batchBusy.value && !nativeLoading.value
+  && !props.nativeStartBlocked && nativeState.value === '未开始' && batchSelections.value.length > 0)
+const batchChart = computed(() => batchHistory.value ? completeQuickPingProbeChart(batchHistory.value.facts,
+  batchHistory.value.role === 'PRIMARY' ? '主用' : '备用',batchHistory.value.address) : undefined)
+
 const nativeCanStart = computed(() => {
   const approved = nativeRuntimeAdmission.value ? nativeRuntimePreview.value : nativeApprovedTarget.value
   const address = nativeSelectedAddress.value
-  return Boolean(!props.nativeStartBlocked && !nativePreviewLoading.value && nativeStartReady.value && nativeState.value === '未开始' && nativeScope.value && approved && nativeDeviceId.value === String(approved.device_id)
+  return Boolean(!batchBusy.value && !props.nativeStartBlocked && !nativePreviewLoading.value && nativeStartReady.value && nativeState.value === '未开始' && nativeScope.value && approved && nativeDeviceId.value === String(approved.device_id)
     && address && nativeAddressId.value === String(approved.address_id)
     && address.role === approved.role && address.address === approved.address)
 })
@@ -72,8 +95,8 @@ const nativeCanSetup = computed(() => Boolean(nativeLocalSourceSetup.value && !n
   && nativeState.value === '未开始' && !nativeLoading.value && !nativePreviewLoading.value && nativeRuntimePreview.value
   && nativeScope.value && targetMatchesSelection(nativeRuntimePreview.value)))
 const nativeCanStop = computed(() => Boolean(nativeScope.value && ['检测中', '停止未确认'].includes(nativeState.value)))
-const nativeSelectionLocked = computed(() => nativeState.value !== '未开始')
-const nativeCanPrepareNext = computed(() => nativeRuntimeAdmission.value && !props.nativeStartBlocked && !nativeLoading.value
+const nativeSelectionLocked = computed(() => batchBusy.value || nativeState.value !== '未开始')
+const nativeCanPrepareNext = computed(() => !batchBusy.value && nativeRuntimeAdmission.value && !props.nativeStartBlocked && !nativeLoading.value
   && ['已完成', '已完成，结果待确认', '已取消', '失败'].includes(nativeState.value))
 const nativeProbeChart = computed(() => nativeHistoryState.value === 'verified' && nativeApprovedTarget.value
   ? completeQuickPingProbeChart(nativeFacts.value, nativeApprovedTarget.value.role === 'PRIMARY' ? '主用' : '备用', nativeApprovedTarget.value.address)
@@ -86,7 +109,15 @@ function nativeErrorText(cause: unknown, fallback: string): string {
   return fallback
 }
 
+function resetBatch(): void {
+  batchController?.abort();batchPollController?.abort();batchHistoryController?.abort()
+  if(batchPollTimer) clearTimeout(batchPollTimer)
+  batchController=undefined;batchPollController=undefined;batchHistoryController=undefined;batchPollTimer=undefined
+  batchSupported.value=false;batchAdmission.value=false;batchSelections.value=[];batchResult.value=undefined
+  batchSubmitting.value=false;batchUnknown.value=false;batchHistory.value=undefined;batchHistoryLoading.value=false;batchMinimumSequence.value=0
+}
 function resetNative(message = ''): void {
+  resetBatch()
   nativeGeneration += 1
   nativeDeviceRequest += 1
   nativeHistoryRequest += 1
@@ -271,6 +302,7 @@ async function initializeNative(): Promise<void> {
     return
   }
   const generation = ++nativeGeneration
+  resetBatch()
   nativeController?.abort()
   const controller = nativeController = new AbortController()
   nativeStopController?.abort(); nativeStopController = undefined
@@ -309,8 +341,17 @@ async function initializeNative(): Promise<void> {
       || ready.model !== 'netconsole-v2-integer' || ready.schema_version !== 1) throw new Error('当前局点运行时不匹配')
     nativeScope.value = scope
     nativeRuntimeAdmission.value = ready.quick_ping_runtime_admission === true
+    batchSupported.value = ready.quick_ping_batch_supported === true
+    batchAdmission.value = ready.quick_ping_batch_admission === true
     nativeLocalSourceSetup.value = !nativeRuntimeAdmission.value && ready.quick_ping_local_source_setup === true
     appendNativeDevices(page, scope)
+    if (batchSupported.value) {
+      const batch = await getIntegerQuickPingBatchStatus(scope.siteId,scope.launchId,controller.signal)
+      if (!current()) return
+      assertBatch(batch,scope)
+      batchResult.value=batch
+      if (batchBusy.value) { scheduleBatchPoll(scope,generation); return }
+    }
     if (nativeLocalSourceSetup.value) return // no collection admission until backend registers local provenance
     let status: IntegerQuickPingStatus | undefined
     if (nativeRuntimeAdmission.value) {
@@ -528,6 +569,141 @@ async function prepareNextNative(): Promise<void> {
     if (current()) nativeError.value = nativeErrorText(cause, '尚未确认上一项检测排空，请重新核对后再开始下一项。')
   } finally {
     if (nativeController === controller) nativeLoading.value = false
+  }
+}
+
+const batchKey = (deviceId:unknown,addressId:unknown) => `${String(deviceId)}:${String(addressId)}`
+function assertBatch(result:IntegerQuickPingBatch,scope:{siteId:string;launchId:string}):void {
+  if (result.model!=='netconsole-v2-integer' || result.schema_version!==1 || String(result.site_id)!==scope.siteId
+      || result.launch_id!==scope.launchId || !Number.isSafeInteger(result.batch_sequence) || result.batch_sequence<0
+      || !['ready','running','completed','partial','cancelled','drain_unconfirmed','failed'].includes(result.status)
+      || typeof result.drain_unconfirmed!=='boolean' || !Array.isArray(result.items) || result.items.length>64
+      || new Set(result.items.map(r=>batchKey(r.device_id,r.address_id))).size!==result.items.length
+      || result.items.some(r=>!integerQuickPingIdText(r.device_id)||!integerQuickPingIdText(r.address_id)
+        || !['NOT_STARTED','QUEUED','PREPARING','ADMITTING','RUNNING','COMPLETED','CANCELLED','FAILED_UNCONFIRMED','DRAIN_UNCONFIRMED'].includes(r.state)
+        || r.state==='NOT_STARTED' && (r.task_id!==null||r.session_id!==null)
+        || r.state==='COMPLETED' && (!integerQuickPingIdText(r.task_id)||!integerQuickPingIdText(r.session_id)||r.persisted_state!=='COMPLETED'||r.facts!==3
+          || !r.address || !['PRIMARY','BACKUP'].includes(r.role||'')))) throw new Error('批量检测结果范围或证据无效')
+}
+function addNativeBatchTarget():void {
+  const target=nativeRuntimePreview.value
+  if(!batchAdmission.value||batchBusy.value||!target||!targetMatchesSelection(target)||batchSelections.value.length>=64) return
+  const key=batchKey(target.device_id,target.address_id)
+  if(batchSelections.value.some(r=>batchKey(r.target.device_id,r.target.address_id)===key)) return
+  batchSelections.value=[...batchSelections.value,{target,name:nativeDevice.value!.device.name}]
+}
+function batchName(item:IntegerQuickPingBatchItem):string {
+  return batchSelections.value.find(r=>batchKey(r.target.device_id,r.target.address_id)===batchKey(item.device_id,item.address_id))?.name
+    || nativeDevices.value.find(d=>String(d.device_id)===String(item.device_id))?.name || '已选设备'
+}
+function batchAddress(item:IntegerQuickPingBatchItem):string {
+  const selected=batchSelections.value.find(r=>batchKey(r.target.device_id,r.target.address_id)===batchKey(item.device_id,item.address_id))
+  return item.address || selected?.target.address || '尚未核对'
+}
+function batchStateLabel(state:string):string {
+  const labels:Record<string,string>={NOT_STARTED:'未启动',QUEUED:'等待调度',PREPARING:'准备检测',ADMITTING:'建立任务',RUNNING:'检测中',COMPLETED:'已完成',CANCELLED:'已取消',FAILED_UNCONFIRMED:'失败，待核对',DRAIN_UNCONFIRMED:'停止未确认'}
+  return labels[state]||'状态待确认'
+}
+function scheduleBatchPoll(scope:{siteId:string;launchId:string},generation:number):void {
+  if(batchPollTimer) clearTimeout(batchPollTimer)
+  batchPollTimer=setTimeout(async()=>{
+    if(generation!==nativeGeneration||!exactNativeScope(scope)) return
+    batchPollController?.abort()
+    const controller=batchPollController=new AbortController()
+    try {
+      const status=await getIntegerQuickPingBatchStatus(scope.siteId,scope.launchId,controller.signal)
+      if(generation!==nativeGeneration||batchPollController!==controller||controller.signal.aborted||!exactNativeScope(scope)) return
+      assertBatch(status,scope)
+      if(status.batch_sequence>=batchMinimumSequence.value) {
+        batchResult.value=status;batchUnknown.value=false
+        if(!['running','drain_unconfirmed'].includes(status.status)&&!batchAdmission.value) {
+          const ready=await getIntegerRuntimeReady(controller.signal)
+          if(generation===nativeGeneration&&exactNativeScope(scope)&&String(ready.site_id)===scope.siteId&&ready.launch_id===scope.launchId) {
+            batchAdmission.value=ready.quick_ping_batch_admission===true
+            nativeRuntimeAdmission.value=ready.quick_ping_runtime_admission===true
+            nativeStartReady.value=nativeRuntimeAdmission.value
+          }
+        }
+      }
+    } catch {
+      if(generation===nativeGeneration&&exactNativeScope(scope)) nativeError.value='批量检测状态暂未确认，请勿重复启动。'
+    } finally {
+      if(batchPollController===controller) batchPollController=undefined
+      if(generation===nativeGeneration&&exactNativeScope(scope)&&batchBusy.value) scheduleBatchPoll(scope,generation)
+    }
+  },300)
+}
+async function startNativeBatch():Promise<void> {
+  const scope=nativeScope.value
+  if(!scope||!exactNativeScope(scope)||!batchCanStart.value) return
+  const generation=nativeGeneration
+  batchController?.abort()
+  const controller=batchController=new AbortController()
+  batchHistory.value=undefined;nativeError.value='';batchUnknown.value=false
+  batchMinimumSequence.value=(batchResult.value?.batch_sequence||0)+1
+  batchSubmitting.value=true
+  scheduleBatchPoll(scope,generation)
+  const current=()=>generation===nativeGeneration&&batchController===controller&&!controller.signal.aborted&&exactNativeScope(scope)
+  try {
+    const result=await startIntegerQuickPingBatch(scope.siteId,scope.launchId,batchSelections.value.map(r=>({
+      deviceId:String(r.target.device_id),addressId:String(r.target.address_id),
+    })),controller.signal)
+    if(!current()) return
+    assertBatch(result,scope)
+    if(result.batch_sequence<batchMinimumSequence.value) throw new Error('批量响应不是当前检测')
+    batchResult.value=result
+  } catch {
+    if(current()) {
+      batchUnknown.value=true
+      nativeError.value='批量操作结果待核对，请刷新状态，勿重复启动。'
+      try {
+        const status=await getIntegerQuickPingBatchStatus(scope.siteId,scope.launchId,controller.signal)
+        if(current()) { assertBatch(status,scope); if(status.batch_sequence>=batchMinimumSequence.value) { batchResult.value=status;batchUnknown.value=false } }
+      }catch { /* retain unknown presentation, never assume cancellation */ }
+    }
+  } finally {
+    if(current()) {
+      batchSubmitting.value=false
+      if(batchBusy.value) scheduleBatchPoll(scope,generation)
+    }
+  }
+}
+async function stopNativeBatch():Promise<void> {
+  const scope=nativeScope.value,generation=nativeGeneration
+  if(!scope||!exactNativeScope(scope)||!batchCanStop.value) return
+  try {
+    const status=await stopIntegerQuickPingBatch(scope.siteId,scope.launchId)
+    if(generation!==nativeGeneration||!exactNativeScope(scope)) return
+    assertBatch(status,scope)
+    if(status.batch_sequence>=batchMinimumSequence.value) batchResult.value=status
+    if(batchBusy.value) scheduleBatchPoll(scope,generation)
+  }catch {
+    if(generation===nativeGeneration&&exactNativeScope(scope)) nativeError.value='批量停止尚未确认，请继续核对实际状态。'
+  }
+}
+async function readNativeBatchHistory(item:IntegerQuickPingBatchItem):Promise<void> {
+  const scope=nativeScope.value,generation=nativeGeneration
+  if(!scope||!exactNativeScope(scope)||batchBusy.value||item.state!=='COMPLETED'||!item.task_id||!item.session_id) return
+  batchHistoryController?.abort()
+  const request=batchHistoryController=new AbortController()
+  const sequence=batchResult.value?.batch_sequence
+  batchHistoryLoading.value=true;batchHistory.value=undefined;nativeError.value=''
+  try {
+    const history=await getIntegerQuickPingBatchHistory(scope.siteId,scope.launchId,String(item.task_id),String(item.session_id),request.signal)
+    if(generation!==nativeGeneration||batchHistoryController!==request||request.signal.aborted||!exactNativeScope(scope)||sequence!==batchResult.value?.batch_sequence) return
+    const target=quickPingHistoryTarget(history.target)
+    if(history.model!=='netconsole-v2-integer'||history.schema_version!==1||String(history.site_id)!==scope.siteId
+       ||history.launch_id!==scope.launchId||String(history.task_id)!==String(item.task_id)||String(history.session_id)!==String(item.session_id)
+       ||!target||target.deviceId!==String(item.device_id)||target.addressId!==String(item.address_id)
+       ||target.role!==item.role||target.approvedAddress!==item.address||!target.approvedAddress
+       ||history.has_more!==false||history.next_cursor!==null||!Array.isArray(history.facts)||history.facts.length!==3
+       ||history.facts.some((fact,index)=>fact.probe_sequence!==index||!historyReceiptUtc(fact.received_at)
+         ||(fact.outcome==='REPLY'?typeof fact.rtt_ms!=='number'||!Number.isFinite(fact.rtt_ms)||fact.rtt_ms<0:fact.outcome!=='NO_REPLY'||fact.rtt_ms!==null))) throw new Error('检测事实未确认')
+    batchHistory.value={item,facts:history.facts,role:target.role,address:target.approvedAddress}
+  }catch {
+    if(generation===nativeGeneration&&batchHistoryController===request&&exactNativeScope(scope)) nativeError.value='所选批量检测历史暂未确认。'
+  }finally {
+    if(batchHistoryController===request) { batchHistoryController=undefined;batchHistoryLoading.value=false }
   }
 }
 
@@ -1036,6 +1212,9 @@ onBeforeUnmount(() => {
         </el-select>
         <el-button v-if="nativeLocalSourceSetup" type="primary" :disabled="!nativeCanSetup" :loading="nativeLoading" data-testid="native-quick-ping-source-setup" @click="setupNativeLocalSource">初始化本机采集身份</el-button>
         <el-button v-else type="primary" :loading="nativeLoading" :disabled="!nativeCanStart" @click="startNative">开始检测</el-button>
+        <el-button v-if="batchAdmission" :disabled="!!nativeLocalSourceSetup || !nativeRuntimePreview || nativeSelectionLocked || nativeLoading" data-testid="native-batch-add" @click="addNativeBatchTarget">加入批量</el-button>
+        <el-button v-if="batchAdmission" type="primary" :disabled="!batchCanStart" :loading="batchSubmitting" data-testid="native-batch-start" @click="startNativeBatch">开始批量检测</el-button>
+        <el-button v-if="batchSupported" type="danger" plain :disabled="!batchCanStop" data-testid="native-batch-stop" @click="stopNativeBatch">停止批量</el-button>
         <el-button v-if="nativeCanPrepareNext" data-testid="native-quick-ping-next" @click="prepareNextNative">开始下一次检测</el-button>
         <el-button type="danger" plain :loading="nativeState === '正在停止'" :disabled="!nativeCanStop" @click="stopNative">停止检测</el-button>
       </div>
@@ -1048,6 +1227,25 @@ onBeforeUnmount(() => {
       </div>
       <el-alert v-if="nativeLocalSourceSetup" type="info" title="此全新局点尚未登记本机采集来源。完成一次初始化后即可正常发起检测；不会修改设备身份或提交采集任务。" :closable="false" />
       <el-alert v-if="nativeError" :title="nativeError" type="error" :closable="false" />
+    </div>
+    <div v-if="batchSupported && (batchSelections.length || batchResult?.items.length)" class="detail native-batch-detail" data-testid="native-batch-workspace">
+      <div class="toolbar"><span>批量管理地址 · {{ batchSelections.length }} 项待检测</span><span class="muted">按设备顺序有界调度，保留各项实际结果。</span>
+        <el-button v-if="batchSelections.length" text :disabled="batchBusy" @click="batchSelections=[]">清空批量选择</el-button>
+      </div>
+      <div class="selected-targets"><el-tag v-for="(selected,i) in batchSelections" :key="batchKey(selected.target.device_id,selected.target.address_id)" :closable="!batchBusy" @close="batchSelections.splice(i,1)">{{ selected.name }} · {{ selected.target.role==='PRIMARY'?'主用':'备用' }} · {{ selected.target.address }}</el-tag></div>
+      <table v-if="batchResult?.items.length" data-testid="native-batch-results"><thead><tr><th>设备</th><th>管理地址</th><th>检测状态</th><th>已确认样本</th><th>操作</th></tr></thead>
+        <tbody><tr v-for="item in batchResult.items" :key="batchKey(item.device_id,item.address_id)">
+          <td>{{ batchName(item) }}</td><td>{{ batchAddress(item) }}</td><td>{{ batchStateLabel(item.state) }}</td><td>{{ item.state==='COMPLETED' ? item.facts : '—' }}</td>
+          <td><el-button text :disabled="batchBusy || item.state!=='COMPLETED' || batchHistoryLoading" data-testid="native-batch-history" @click="readNativeBatchHistory(item)">查看结果</el-button></td>
+        </tr></tbody>
+      </table>
+      <div v-if="batchHistory" data-testid="native-batch-history-result">
+        <h3>{{ batchName(batchHistory.item) }} · {{ batchHistory.address }}</h3>
+        <QuickPingChart v-if="batchChart" :rows="batchChart.rows" :interval-ms="0" :active="active" :start="batchChart.start" :end="batchChart.end" discrete-samples />
+        <table><thead><tr><th>探测次数</th><th>接收时间</th><th>结果</th><th>RTT (ms)</th></tr></thead>
+          <tbody><tr v-for="fact in batchHistory.facts" :key="fact.probe_sequence"><td>第 {{ fact.probe_sequence+1 }} 次</td><td>{{ fact.received_at }}</td><td>{{ nativeOutcomeLabel(fact.outcome) }}</td><td>{{ fact.rtt_ms ?? '—' }}</td></tr></tbody>
+        </table>
+      </div>
     </div>
     <div v-if="nativeTaskId" class="detail">
       <div class="metrics"><span>有效样本 <b>{{ nativeHistoryState === 'verified' ? nativeFacts.length : '—' }}</b></span><span>成功 <b>{{ nativeHistoryState === 'verified' ? nativeFacts.filter((fact) => fact.outcome === 'REPLY').length : '—' }}</b></span><span>丢包 <b>{{ nativeHistoryState === 'verified' ? nativeFacts.filter((fact) => fact.outcome === 'NO_REPLY').length : '—' }}</b></span><span>最新 RTT <b>{{ nativeFacts.at(-1)?.rtt_ms ?? '—' }} ms</b></span></div>
