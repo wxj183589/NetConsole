@@ -5,7 +5,7 @@ import type {
   V2NativeCollectionResult,
 } from '../shared/bridge'
 
-type RunMeshTarget = (target: V2MeshBatchTarget) => Promise<Pick<V2NativeCollectionResult, 'status' | 'task_id' | 'session_id'>>
+type RunMeshTarget = (target: V2MeshBatchTarget) => Promise<Pick<V2NativeCollectionResult, 'status' | 'task_id' | 'session_id' | 'raw_receipt_sha256'>>
 
 function terminalStatus(items: readonly V2MeshBatchItemResult[], total: number): V2MeshBatchResult['status'] {
   if (items.some(item => item.status === 'unconfirmed')) return 'unconfirmed'

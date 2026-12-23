@@ -10,7 +10,8 @@ function assertMeshBatchResult(value: V2MeshBatchResult): V2MeshBatchResult {
       || !['PRIMARY', 'BACKUP'].includes(item.role) || typeof item.address !== 'string'
       || !['observed', 'raw_only', 'failed', 'unconfirmed'].includes(item.status)
       || (item.task_id !== undefined && !(typeof item.task_id === 'string' || Number.isSafeInteger(item.task_id)))
-      || (item.session_id !== undefined && !(typeof item.session_id === 'string' || Number.isSafeInteger(item.session_id))))) {
+      || (item.session_id !== undefined && !(typeof item.session_id === 'string' || Number.isSafeInteger(item.session_id)))
+      || (item.raw_receipt_sha256 !== undefined && !/^[0-9a-f]{64}$/.test(item.raw_receipt_sha256)))) {
     throw new Error('MESH 批量采集返回无效结果')
   }
   return value

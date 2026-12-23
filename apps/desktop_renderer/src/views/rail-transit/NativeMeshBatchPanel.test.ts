@@ -52,8 +52,8 @@ it('resolves selected AC targets in bounded waves and submits one batch with per
     addresses: { items: [{ address_id: `${Number(id) + 20}`, role: 'PRIMARY', address: `192.0.2.${id}` }], has_more: false, next_cursor: null },
   }))
   mocks.start.mockResolvedValue({ status: 'partial', items: [
-    { device_id: '1', address_id: '21', role: 'PRIMARY', address: '192.0.2.1', status: 'observed' },
-    { device_id: '2', address_id: '22', role: 'PRIMARY', address: '192.0.2.2', status: 'raw_only' },
+    { device_id: '1', address_id: '21', role: 'PRIMARY', address: '192.0.2.1', status: 'observed', raw_receipt_sha256: 'a'.repeat(64) },
+    { device_id: '2', address_id: '22', role: 'PRIMARY', address: '192.0.2.2', status: 'raw_only', raw_receipt_sha256: 'b'.repeat(64) },
   ] })
   const wrapper = shallowMount(NativeMeshBatchPanel, {
     props: {
@@ -76,6 +76,7 @@ it('resolves selected AC targets in bounded waves and submits one batch with per
     ] })
     expect(wrapper.text()).toContain('observed')
     expect(wrapper.text()).toContain('raw_only')
+    expect(wrapper.text()).toContain(`Raw ${'a'.repeat(64)}`)
     await wrapper.findAll('[data-testid="native-mesh-batch-history"]')[0]!.trigger('click')
     expect(wrapper.get('[data-testid="history-stub"]').text()).toContain('AC_MESH_LINK 1 21 PRIMARY')
   } finally { wrapper.unmount() }

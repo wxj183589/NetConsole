@@ -17,7 +17,7 @@ beforeEach(() => { mocks.start.mockReset(); mocks.adapter = { startV2MeshBatch: 
 afterEach(() => { mocks.start.mockReset(); mocks.adapter = {} })
 
 it('submits AC/MR targets through one formal desktop bridge call', async () => {
-  mocks.start.mockResolvedValue({ status: 'partial', items: request.targets.map(target => ({ ...target, status: 'observed' as const })) })
+  mocks.start.mockResolvedValue({ status: 'partial', items: request.targets.map(target => ({ ...target, status: 'observed' as const, raw_receipt_sha256: 'a'.repeat(64) })) })
 
   const result = await startMeshBatch(request)
 

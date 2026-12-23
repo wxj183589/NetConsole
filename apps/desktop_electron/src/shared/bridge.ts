@@ -53,6 +53,7 @@ export interface V2NativeCollectionResult {
   readonly status: 'observed' | 'raw_only' | 'failed' | 'unconfirmed'
   readonly task_id?: string | number
   readonly session_id?: string | number
+  readonly raw_receipt_sha256?: string
 }
 
 export type V2SwitchBatchOperation = 'switch-lldp' | 'switch-port-inventory'
@@ -91,6 +92,7 @@ export interface V2MeshBatchItemResult extends V2MeshBatchTarget {
   readonly status: V2NativeCollectionResult['status']
   readonly task_id?: V2NativeCollectionResult['task_id']
   readonly session_id?: V2NativeCollectionResult['session_id']
+  readonly raw_receipt_sha256?: V2NativeCollectionResult['raw_receipt_sha256']
 }
 export type V2MeshBatchResult = {
   readonly status: 'completed' | 'partial' | 'failed' | 'unconfirmed'
