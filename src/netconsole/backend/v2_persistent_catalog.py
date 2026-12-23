@@ -414,12 +414,15 @@ def open_v2_persistent_catalog(
                 from netconsole.backend.v2_product_runtime_syslog_history import read_fixed_syslog_collection_evidence
                 results = []
                 for observed, admission, retained in entries:
-                    evidence = read_fixed_syslog_collection_evidence(
-                        syslog_application_factory, tasks_file_id=tasks_file_id,
-                        admission=admission, retained=retained,
-                    )
-                    if evidence.item.observed_at_ns != observed:
-                        raise ValueError("Syslog current owner's verified History time changed")
+                    try:
+                        evidence = read_fixed_syslog_collection_evidence(
+                            syslog_application_factory, tasks_file_id=tasks_file_id,
+                            admission=admission, retained=retained,
+                        )
+                        if evidence.item.observed_at_ns != observed:
+                            raise ValueError("Syslog current owner's verified History time changed")
+                    except (ValueError, sqlite3.DatabaseError):
+                        raise RuntimeError("fixed Syslog native collection evidence unavailable") from None
                     results.append(evidence)
                 return tuple(results)
             finally:

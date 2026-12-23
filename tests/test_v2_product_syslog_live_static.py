@@ -142,6 +142,15 @@ def _exercise(selection, receipt, config, ids, proof_volume, proof_id):
             params={"site_id": params["site_id"], "requested_launch_id": params["launch_id"]}, headers=_HEADERS,
         )
         assert raw_response.status_code == 200 and raw_response.content.startswith(b"NCSYSLOG\x01")
+        page_params = {"site_id":params["site_id"], "requested_launch_id":params["launch_id"], "operation":"SYSLOG", "limit":1}
+        page = client.get("/api/v2/integer/collection-history", params=page_params, headers=_HEADERS)
+        assert page.status_code == 200 and len(page.json()["items"]) == 1
+        first = page.json()["items"][0]
+        page_params.update(after_observed_at_ns=str(first["observed_at_ns"]), after_task_id=str(first["task_id"]))
+        next_page = client.get("/api/v2/integer/collection-history", params=page_params, headers=_HEADERS)
+        assert next_page.status_code == 200 and next_page.json()["items"][0]["task_id"] == history_items[1]["task_id"]
+        assert client.get("/api/v2/integer/collection-history", params={**page_params,"after_task_id":"999999"},headers=_HEADERS).status_code == 403
+        assert client.get("/api/v2/integer/collection-history/999999/raw", params={"site_id":params["site_id"],"requested_launch_id":params["launch_id"]},headers=_HEADERS).status_code == 403
         assert client.post("/api/v2/integer/syslog/reopen", params=params, headers=_HEADERS).status_code == 503
         assert (run / "run.closed").is_file()
         retainer = evidence.ProtectedSyslogSegmentEvidence(factory.grant.raw, factory.grant.proof, _LAUNCH)
