@@ -424,7 +424,7 @@ async function readSwitches() {
         </details>
       </template>
       <section class="mr-mesh-history" aria-label="V2 MR Mesh-Link 历史">
-        <h4>V2 MR Mesh-Link 历史</h4>
+        <h4>V2 MR Mesh-Link 历史索引</h4>
         <el-button v-if="meshTarget" data-testid="mr-complete-local-history" @click="openMeshMode('local')">本机选定接收时间窗观测</el-button>
         <el-button v-if="meshTarget" data-testid="mr-complete-peer-history" @click="openMeshMode('peer')">回传选定接收时间窗观测</el-button>
         <GroundNativeMrHistory v-if="meshMode && meshTarget" :key="meshMode" :target="meshTarget" :focused="null" :peer="meshMode==='peer'" />
