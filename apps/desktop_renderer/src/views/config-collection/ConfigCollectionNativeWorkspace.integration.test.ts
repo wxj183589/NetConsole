@@ -112,16 +112,27 @@ it('selects a registered device backup address, runs ordinary native collection 
     expect(batchStopped).toBe(true)
     expect(wrapper.get('[data-testid="config-batch"]').text()).toContain('已取消')
 
+    m.api.mockClear()
     m.launch='b'.repeat(32)
     scope.launch_id=m.launch
     for(const listener of m.listeners)listener({state:'ready'})
     await flushPromises()
-    expect(wrapper.text()).toContain('当前局点尚未启用原生配置采集')
+    expect(wrapper.text()).toContain('正在等待局点重新绑定')
+    expect(wrapper.text()).not.toContain('执行受控备份升级')
     expect(wrapper.find('[data-testid="config-address"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('sysname B')
     expect(wrapper.find('[data-testid="config-diff"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="left-snapshot-choice"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="right-snapshot-choice"]').exists()).toBe(false)
-    expect(m.api.mock.calls.some(([path])=>String(path).includes('/catalog/devices?'))).toBe(true)
-  }finally{wrapper.unmount()}
+    expect(m.api).not.toHaveBeenCalled()
+
+    setActiveSiteContext({site_id:m.site,display_name:'测试局点',revision:m.launch})
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('正在等待局点重新绑定')
+    expect(wrapper.text()).toContain('Synthetic switch')
+    expect(wrapper.get('[data-testid="left-snapshot-choice"]').text()).toContain('尚未选择')
+    expect(wrapper.get('[data-testid="right-snapshot-choice"]').text()).toContain('尚未选择')
+    expect(m.api.mock.calls.filter(([path])=>String(path).includes('/catalog/devices?'))).toHaveLength(1)
+    expect(m.api.mock.calls.filter(([path])=>String(path).includes('/config-snapshot/batch?'))).toHaveLength(1)
+  }finally{wrapper.unmount();m.launch='a'.repeat(32)}
 })
