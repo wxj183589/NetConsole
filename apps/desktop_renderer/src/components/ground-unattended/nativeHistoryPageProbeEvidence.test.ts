@@ -1,5 +1,5 @@
 import {expect,it,vi} from 'vitest'
-import {verifyPageProbeChart} from './nativeHistoryPageProbeChart'
+import {verifyPageProbeChart} from './nativeHistoryPageProbeEvidence'
 const quick=vi.hoisted(()=>vi.fn())
 const heartbeat=vi.hoisted(()=>vi.fn())
 vi.mock('../../api/v2IntegerCatalog',async original=>({...await original<typeof import('../../api/v2IntegerCatalog')>(),getIntegerQuickPingHistory:quick}))

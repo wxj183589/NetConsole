@@ -9,7 +9,7 @@ import { observationPageMarkers } from './nativeHistoryPageNavigation'
 import {getNativeMrHistory,type MrCommand,type MrHistoryCursor} from '../../api/v2NativeMrHistory'
 import type {HistoryV2Event,HistoryV2Viewport} from '../../types/historyV2'
 import QuickPingChart from './QuickPingChart.vue'
-import {verifyPageProbeChart} from './nativeHistoryPageProbeChart'
+import {verifyPageProbeChart} from './nativeHistoryPageProbeEvidence'
 
 type ProbeTarget = HistorySelection & {name:string;address:string}
 type LogTarget = Omit<ProbeTarget,'kind'> & {kind:'SYSLOG'}
