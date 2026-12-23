@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { registerDesktopIpc } from '../src/main/ipc'
 import { GrantedPathRegistry } from '../src/main/path-access'
 import { createDesktopBridge, type IpcRendererLike } from '../src/preload/bridge'
-import { DESKTOP_IPC } from '../src/shared/bridge'
+import { DESKTOP_IPC, type BackendDownloadRequest } from '../src/shared/bridge'
 
 class FakeIpcMain {
   readonly handlers = new Map<string, (event: { sender: unknown }, value?: unknown) => unknown>()
@@ -32,24 +32,28 @@ afterEach(async () => {
 })
 
 describe('artifact save bridge integration', () => {
-  it('writes and verifies a real file through Preload bridge, Main IPC and download manager', async () => {
-    const content = Buffer.from('\uFEFF名称,厂商\r\nAC-1,H3C\r\nSW-1,ZTE\r\n', 'utf8')
+  it.each(['legacy CSV', 'native V2 JSON'] as const)('writes and verifies a real file through Preload bridge, Main IPC and download manager (%s)', async (variant) => {
+    const native = variant === 'native V2 JSON'
+    const content = Buffer.from(native ? JSON.stringify({coverage:'COMMITTED_FACTS_ONLY_RAW_ONLY_OR_MISSING_NOT_ENUMERATED', facts:['原始回采']})
+      : '\uFEFF名称,厂商\r\nAC-1,H3C\r\nSW-1,ZTE\r\n', 'utf8')
     const sha256 = createHash('sha256').update(content).digest('hex')
-    const server = await loopbackServer((_request, response) => {
+    let requestedUrl = ''
+    const server = await loopbackServer((request, response) => {
+      requestedUrl = request.url || ''
       response.writeHead(200, {
-        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Type': native ? 'application/json' : 'text/csv; charset=utf-8',
         'Content-Length': String(content.byteLength),
       })
       response.end(content)
     })
     cleanup.push(server.close)
 
-    const configuredTarget = process.env.NETCONSOLE_ARTIFACT_ACCEPTANCE_PATH?.trim()
+    const configuredTarget = native ? undefined : process.env.NETCONSOLE_ARTIFACT_ACCEPTANCE_PATH?.trim()
     const testDirectory = configuredTarget
       ? dirname(configuredTarget)
       : await mkdtemp(resolve(tmpdir(), 'netconsole-artifact-save-integration-'))
     if (!configuredTarget) cleanup.push(() => rm(testDirectory, { recursive: true, force: true }))
-    const target = configuredTarget || resolve(testDirectory, '设备表.csv')
+    const target = configuredTarget || resolve(testDirectory, native ? '用户选择历史.json' : '设备表.csv')
     if (!isAbsolute(target)) throw new Error('NETCONSOLE_ARTIFACT_ACCEPTANCE_PATH must be absolute')
     await mkdir(dirname(target), { recursive: true })
 
@@ -102,13 +106,19 @@ describe('artifact save bridge integration', () => {
     }
     const bridge = createDesktopBridge(ipcRenderer)
 
-    const result = await bridge.downloadBackendResource({
-      apiPath: '/api/device-management/exports/integration-task/download',
-      query: { artifact_id: 'integration-artifact' },
-      suggestedName: basename(target),
-      expectedSizeBytes: content.byteLength,
-      expectedSha256: sha256,
-    })
+    const request: BackendDownloadRequest = native ? {
+      apiPath: '/api/v2/integer/unattended/history/export',
+      query: { site_id:'19',requested_launch_id:'a'.repeat(32),operation:'SYSLOG',from_at:'2026-12-21T00:00:00.000Z',
+        before_at:'2026-12-22T00:00:00.000Z',format:'json' },
+      suggestedName:'netconsole-v2-unattended-syslog.json',
+    } : {
+      apiPath:'/api/device-management/exports/integration-task/download',query:{artifact_id:'integration-artifact'},
+      suggestedName:basename(target),expectedSizeBytes:content.byteLength,expectedSha256:sha256,
+    }
+    const result = await bridge.downloadBackendResource(request)
+    const received = new URL(requestedUrl, server.origin)
+    expect(received.pathname).toBe(request.apiPath)
+    expect(Object.fromEntries(received.searchParams)).toEqual(request.query)
 
     expect(result).toMatchObject({
       status: 'saved',

@@ -122,6 +122,7 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: new RegExp(`^/api/ac-management/fit-aps/artifacts/${DOWNLOAD_SEGMENT}/download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: new RegExp(`^/api/rail-transit/mesh-analysis/sessions/${DOWNLOAD_SEGMENT}/artifacts/${DOWNLOAD_SEGMENT}/download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: new RegExp(`^/api/rail-transit/trackside-ap-business/artifacts/${DOWNLOAD_SEGMENT}/download$`), query: new Set<string>(), required: new Set<string>() },
+  { pattern: /^\/api\/v2\/integer\/unattended\/history\/export$/, query: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format', 'device_id', 'address_id']), required: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format']) },
   { pattern: new RegExp(`^/api/rail-transit/ground-unattended/artifacts/${GROUND_ARCHIVE_ID}/download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: new RegExp(`^/api/rail-transit/ground-unattended/artifacts/${GROUND_ARCHIVE_ID}/summary-download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: /^\/api\/rail-transit\/base-data\/station-template$/, query: new Set(['site_id']), required: new Set<string>() },
@@ -783,7 +784,10 @@ export function validateBackendDownloadRequest(value: unknown): BackendDownloadR
     throw new TypeError('download integrity metadata must include size and SHA-256')
   }
   validateArtifactEndpoint(apiPath, query ?? {})
-  validateArtifactFileName(saveOptions.suggestedName)
+  const artifactSuffix = validateArtifactFileName(saveOptions.suggestedName)
+  if (apiPath === '/api/v2/integer/unattended/history/export' && artifactSuffix !== '.json') {
+    throw new TypeError('V2 unattended export must use a JSON Artifact')
+  }
   return {
     apiPath,
     ...(query === undefined ? {} : { query }),
@@ -1099,6 +1103,27 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
     || [...(endpoint?.required ?? [])].some((key) => !query[key])
   ) {
     throw new TypeError('apiPath must be an approved Artifact download endpoint')
+  }
+  if (apiPath === '/api/v2/integer/unattended/history/export') {
+    validateNativeUnattendedExportScope(query)
+  }
+}
+
+function validateNativeUnattendedExportScope(query: Record<string, string>): void {
+  const validId = (value: string | undefined): boolean => Boolean(value && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n)
+  const exactUtc = (value: string): number => {
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return NaN
+    const millis = Date.parse(value)
+    return Number.isFinite(millis) && new Date(millis).toISOString() === value ? millis : NaN
+  }
+  const from = exactUtc(query.from_at), before = exactUtc(query.before_at)
+  if (!validId(query.site_id) || !/^[a-f0-9]{32}$/.test(query.requested_launch_id)
+    || query.format !== 'json' || !Number.isFinite(from) || !Number.isFinite(before)
+    || from < 0 || before > 9223372036854 || before <= from || before - from > 31 * 86_400_000
+    || (query.operation === 'HEARTBEAT'
+      ? !validId(query.device_id) || !validId(query.address_id)
+      : query.operation !== 'SYSLOG' || 'device_id' in query || 'address_id' in query)) {
+    throw new TypeError('invalid native V2 unattended export scope')
   }
 }
 

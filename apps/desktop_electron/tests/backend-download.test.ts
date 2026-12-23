@@ -101,6 +101,124 @@ describe('backend download manager', () => {
     expect(window.loadURL).not.toHaveBeenCalled()
   })
 
+  const nativeExport = {
+    apiPath: '/api/v2/integer/unattended/history/export',
+    query: { site_id: '19', requested_launch_id: 'a'.repeat(32), operation: 'HEARTBEAT',
+      from_at: '2026-12-21T00:00:00.000Z', before_at: '2026-12-22T00:00:00.000Z', format: 'json',
+      device_id: '17', address_id: '13' },
+    suggestedName: 'netconsole-v2-unattended-heartbeat.json',
+  }
+  it('saves a real enrolled V2 export to the chosen destination using the server byte length', async () => {
+    const payload = Buffer.from(JSON.stringify({facts: ['原始回采','历史记录']}))
+    let requestedUrl = '', encoding = ''
+    const server = await loopbackServer((request,response) => {
+      requestedUrl = request.url || ''
+      encoding = String(request.headers['accept-encoding'] || '')
+      response.writeHead(200, {'Content-Type':'application/json','Content-Length':payload.length})
+      response.end(payload)
+    })
+    const directory = await tempDirectory()
+    const target = resolve(directory,'用户选择.json')
+    await writeFile(target,'old','utf8')
+    const manager=downloadManager(server.origin,'f'.repeat(48),target)
+    const result=await manager.download(nativeExport)
+    expect(result).toMatchObject({status:'saved',sizeBytes:payload.length,sha256:createHash('sha256').update(payload).digest('hex')})
+    expect(await readFile(target)).toEqual(payload)
+    const url=new URL(requestedUrl,server.origin)
+    expect(url.pathname).toBe(nativeExport.apiPath)
+    expect(Object.fromEntries(url.searchParams)).toEqual(nativeExport.query)
+    expect(encoding).toBe('identity')
+    expect(await readdir(directory)).toEqual(['用户选择.json'])
+  })
+
+  it.each([
+    ['truncated', '9', ['abc']],
+    ['overflow', '3', ['abc','d']],
+    ['zero overflow', '0', ['x']],
+    ['malformed length', '3e0', ['abc']],
+    ['duplicate length', '3, 3', ['abc']],
+    ['unsafe length', '9007199254740992', ['abc']],
+  ] as const)('does not publish a %s native export without renderer-provided size', async (_label, declared, chunks) => {
+    const directory=await tempDirectory()
+    const target=resolve(directory,'existing.json')
+    await writeFile(target,'original','utf8')
+    const fetchImpl=vi.fn(async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk))
+        controller.close()
+      },
+    }),{headers:{'Content-Length':declared}}))
+    const manager=new BackendDownloadManager({
+      backend:{getRuntimeInfo:()=>({baseUrl:'http://127.0.0.1:18199',apiToken:'i'.repeat(48)})},
+      dialog:{showSaveDialog:vi.fn(async()=>({canceled:false,filePath:target}))},window:{},
+      pathRegistry:new GrantedPathRegistry(),fetchImpl,createTempId:()=> 'test-download',
+    })
+    expect(await manager.download(nativeExport)).toMatchObject({status:'failed',errorCode:'FILE_INTEGRITY_MISMATCH'})
+    expect(await readFile(target,'utf8')).toBe('original')
+    expect(await readdir(directory)).toEqual(['existing.json'])
+  })
+
+  it('preserves the old user artifact on an interrupted real V2 response', async () => {
+    const server=await loopbackServer((_request,response)=>{
+      response.writeHead(200,{'Content-Length':'1000'})
+      response.write('partial')
+      setTimeout(()=>response.destroy(),10)
+    })
+    const directory=await tempDirectory()
+    const target=resolve(directory,'existing.json')
+    await writeFile(target,'original','utf8')
+    const manager=downloadManager(server.origin,'i'.repeat(48),target)
+    expect(await manager.download(nativeExport)).toMatchObject({status:'failed'})
+    expect(await readFile(target,'utf8')).toBe('original')
+    expect(await readdir(directory)).toEqual(['existing.json'])
+  })
+
+  it('rejects encoded transport bytes and leaves a pre-existing unowned temp file alone', async () => {
+    const directory=await tempDirectory()
+    const target=resolve(directory,'existing.json')
+    const temp=resolve(directory,'.existing.json.test-download.part')
+    await writeFile(target,'original','utf8')
+    await writeFile(temp,'unowned','utf8')
+    const fetchImpl=vi.fn(async()=>new Response('new',{headers:{'Content-Length':'3','Content-Encoding':'gzip'}}))
+    const manager=new BackendDownloadManager({
+      backend:{getRuntimeInfo:()=>({baseUrl:'http://127.0.0.1:18199',apiToken:'i'.repeat(48)})},
+      dialog:{showSaveDialog:vi.fn(async()=>({canceled:false,filePath:target}))},window:{},
+      pathRegistry:new GrantedPathRegistry(),fetchImpl,createTempId:()=> 'test-download',
+    })
+    expect(await manager.download(nativeExport)).toMatchObject({status:'failed',errorCode:'FILE_INTEGRITY_MISMATCH'})
+    fetchImpl.mockResolvedValueOnce(new Response('new',{status:206,headers:{'Content-Length':'3','Content-Range':'bytes 0-2/100'}}))
+    expect(await manager.download(nativeExport)).toMatchObject({status:'failed',errorCode:'FILE_INTEGRITY_MISMATCH'})
+    fetchImpl.mockResolvedValueOnce(new Response('new',{headers:{'Content-Length':'3'}}))
+    expect(await manager.download(nativeExport)).toMatchObject({status:'failed'})
+    expect(await readFile(target,'utf8')).toBe('original')
+    expect(await readFile(temp,'utf8')).toBe('unowned')
+    expect((await readdir(directory)).sort()).toEqual(['.existing.json.test-download.part','existing.json'])
+  })
+
+  it('rejects widened or malformed V2 export requests before the native save dialog', async () => {
+    const directory=await tempDirectory()
+    const dialog={showSaveDialog:vi.fn(async()=>({canceled:false,filePath:resolve(directory,'never.json')}))}
+    const fetchImpl=vi.fn(async()=>new Response('unused'))
+    const manager=new BackendDownloadManager({
+      backend:{getRuntimeInfo:()=>({baseUrl:'http://127.0.0.1:18199',apiToken:'i'.repeat(48)})},
+      dialog,window:{},pathRegistry:new GrantedPathRegistry(),fetchImpl,
+    })
+    for (const query of [
+      {...nativeExport.query,operation:'SYSLOG'}, // cannot silently widen a selected target
+      {...nativeExport.query,site_id:'019'},
+      {...nativeExport.query,requested_launch_id:'unknown'},
+      {...nativeExport.query,device_id:'9223372036854775808'},
+      {...nativeExport.query,from_at:'2026-02-30T00:00:00.000Z'},
+      {...nativeExport.query,before_at:'2026-12-20T00:00:00.000Z'},
+      {...nativeExport.query,before_at:'2027-02-01T00:00:00.000Z'},
+      {...nativeExport.query,path:'C:/forbidden'},
+    ]) await expect(manager.download({...nativeExport,query})).rejects.toThrow()
+    await expect(manager.download({...nativeExport,suggestedName:'output.zip'})).rejects.toThrow()
+    await expect(manager.download({...nativeExport,apiPath:nativeExport.apiPath+'?site_id=19'})).rejects.toThrow()
+    expect(dialog.showSaveDialog).not.toHaveBeenCalled()
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
   it('saves an allowed remote binary while withholding open and reveal actions', async () => {
     const server = await loopbackServer((_request, response) => {
       response.writeHead(200, { 'Content-Type': 'application/octet-stream' })

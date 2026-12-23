@@ -16,20 +16,21 @@ export function v2UnattendedHistoryDownloadRequest(selection: V2UnattendedExport
   if (!selection.siteId || !selection.launchId || !selection.from || !selection.before) throw new Error('V2 导出缺少局点或时间范围')
   if (selection.operation !== 'SYSLOG' && (!selection.deviceId || !selection.addressId)) throw new Error('V2 导出缺少整数设备或地址')
   if (selection.operation === 'SYSLOG' && (selection.deviceId || selection.addressId)) throw new Error('Syslog V2 导出不接受设备或地址筛选')
-  const query = new URLSearchParams({
+  const query: Record<string, string> = {
     site_id: selection.siteId,
     requested_launch_id: selection.launchId,
     operation: selection.operation,
     from_at: selection.from,
     before_at: selection.before,
     format: 'json',
-  })
+  }
   if (selection.operation !== 'SYSLOG') {
-    query.set('device_id', selection.deviceId!)
-    query.set('address_id', selection.addressId!)
+    query.device_id = selection.deviceId!
+    query.address_id = selection.addressId!
   }
   return {
-    apiPath: `/api/v2/integer/unattended/history/export?${query.toString()}`,
+    apiPath: '/api/v2/integer/unattended/history/export',
+    query,
     suggestedName: `netconsole-v2-unattended-${selection.operation.toLowerCase()}.json`,
     filters: [{ name: 'V2 无人值守 JSON', extensions: ['json'] }],
   }

@@ -192,6 +192,7 @@ export class BackendDownloadManager {
   ): Promise<BackendDownloadResult> {
     const route = downloadRouteCategory(request.apiPath)
     let finalPathCommitted = false
+    let tempCreated = false
     let backupCreated = false
     const backupPath = resolve(
       dirname(finalPath),
@@ -202,7 +203,7 @@ export class BackendDownloadManager {
       const runtime = this.options.backend.getRuntimeInfo()
       const url = managedBackendUrl(runtime, request)
       const response = await this.fetchImpl(url, {
-        headers: { [DESKTOP_SESSION_HEADER]: runtime.apiToken },
+        headers: { [DESKTOP_SESSION_HEADER]: runtime.apiToken, "Accept-Encoding": "identity" },
         redirect: 'error',
         signal: controller.signal,
       })
@@ -218,9 +219,15 @@ export class BackendDownloadManager {
       if (!response.body) {
         throw new DownloadFailure('BACKEND_DOWNLOAD_FAILED', '下载服务未返回文件内容。')
       }
-      validateContentLength(response, request.expectedSizeBytes)
+      let exactSize: number | undefined
+      try {
+        exactSize = resolveContentLength(response, request.expectedSizeBytes)
+      } catch (cause) {
+        await response.body.cancel().catch(() => undefined)
+        throw cause
+      }
       this.logger('ARTIFACT_DOWNLOAD_STARTED', `route=${route} file=${basename(finalPath)}`)
-      const downloaded = await streamResponseToFile(response.body, tempPath)
+      const downloaded = await streamResponseToFile(response.body, tempPath, exactSize, () => { tempCreated = true })
       validateDownloadedFile(downloaded, request)
       this.logger('ARTIFACT_DOWNLOAD_VERIFIED', `route=${route} file=${basename(finalPath)} size=${downloaded.sizeBytes}`)
       await assertSaveTargetUnchanged(finalPath, expectedTarget)
@@ -229,6 +236,7 @@ export class BackendDownloadManager {
         backupCreated = true
       }
       await rename(tempPath, finalPath)
+      tempCreated = false
       finalPathCommitted = true
       await verifyCommittedFile(finalPath, downloaded, this.options.statImpl ?? stat)
       if (backupCreated) {
@@ -249,7 +257,8 @@ export class BackendDownloadManager {
         sha256: downloaded.sha256,
       }
     } catch (cause) {
-      await rm(tempPath, { force: true }).catch(() => undefined)
+      // Never remove an unrelated pre-existing path if CREATE_NEW failed.
+      if (tempCreated) await rm(tempPath, { force: true }).catch(() => undefined)
       if (finalPathCommitted) await rm(finalPath, { force: true }).catch(() => undefined)
       if (backupCreated) {
         await rename(backupPath, finalPath).catch(() => undefined)
@@ -353,20 +362,31 @@ function windowStateLabel(value: unknown): string {
 async function streamResponseToFile(
   body: ReadableStream<Uint8Array>,
   tempPath: string,
+  exactSize: number | undefined,
+  onTempCreated: () => void,
 ): Promise<DownloadedFileIntegrity> {
-  const handle = await open(tempPath, 'wx')
   const reader = body.getReader()
   const digest = createHash('sha256')
+  let handle: Awaited<ReturnType<typeof open>> | undefined
   let sizeBytes = 0
   try {
+    handle = await open(tempPath, 'wx')
+    onTempCreated()
     while (true) {
       const chunk = await reader.read()
       if (chunk.done) break
       if (chunk.value.byteLength) {
+        const nextSize = sizeBytes + chunk.value.byteLength
+        if (!Number.isSafeInteger(nextSize) || (exactSize !== undefined && nextSize > exactSize)) {
+          throw new DownloadFailure('FILE_INTEGRITY_MISMATCH', '文件完整性校验失败，请重新下载。')
+        }
         await handle.writeFile(chunk.value)
         digest.update(chunk.value)
-        sizeBytes += chunk.value.byteLength
+        sizeBytes = nextSize
       }
+    }
+    if (exactSize !== undefined && sizeBytes !== exactSize) {
+      throw new DownloadFailure('FILE_INTEGRITY_MISMATCH', '文件完整性校验失败，请重新下载。')
     }
     await handle.sync()
     return { sizeBytes, sha256: digest.digest('hex') }
@@ -375,7 +395,7 @@ async function streamResponseToFile(
     throw cause
   } finally {
     reader.releaseLock()
-    await handle.close()
+    await handle?.close()
   }
 }
 
@@ -390,14 +410,23 @@ async function verifyCommittedFile(
   }
 }
 
-function validateContentLength(response: Response, expectedSizeBytes?: number): void {
-  if (expectedSizeBytes === undefined) return
-  const header = response.headers.get('content-length')
-  if (header === null) return
-  const contentLength = Number(header)
-  if (!Number.isSafeInteger(contentLength) || contentLength < 0 || contentLength !== expectedSizeBytes) {
+function resolveContentLength(response: Response, expectedSizeBytes?: number): number | undefined {
+  // Fetch may decode a transport Content-Encoding before returning body
+  // chunks. The managed download requested identity bytes, so do not claim an
+  // encoded Content-Length matches the different decoded stream.
+  const encoding = response.headers.get('content-encoding')
+  if (response.status === 206 || response.headers.has('content-range')
+    || (encoding !== null && encoding.toLowerCase() !== 'identity')) {
     throw new DownloadFailure('FILE_INTEGRITY_MISMATCH', '文件完整性校验失败，请重新下载。')
   }
+  const header = response.headers.get('content-length')
+  if (header === null) return expectedSizeBytes
+  const declaredSize = Number(header)
+  if (!/^[0-9]+$/.test(header) || !Number.isSafeInteger(declaredSize) || declaredSize < 0
+    || (expectedSizeBytes !== undefined && declaredSize !== expectedSizeBytes)) {
+    throw new DownloadFailure('FILE_INTEGRITY_MISMATCH', '文件完整性校验失败，请重新下载。')
+  }
+  return declaredSize
 }
 
 function validateDownloadedFile(
@@ -464,6 +493,7 @@ function downloadRouteCategory(apiPath: string): string {
   if (apiPath.startsWith('/api/file-management/')) return 'file_management'
   if (apiPath.startsWith('/api/config-collection/')) return 'config_collection'
   if (apiPath.startsWith('/api/rail-transit/mesh-analysis/')) return 'mesh_analysis'
+  if (apiPath === '/api/v2/integer/unattended/history/export') return 'v2_unattended_history'
   return 'api'
 }
 

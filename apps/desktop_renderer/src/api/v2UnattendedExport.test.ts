@@ -6,11 +6,9 @@ const base = { siteId: '19', launchId: 'a'.repeat(32), from: '2026-12-21T00:00:0
 describe('v2UnattendedHistoryDownloadRequest', () => {
   it('creates a bounded Heartbeat V2 export request with integer target identity', () => {
     const request = v2UnattendedHistoryDownloadRequest({ ...base, operation: 'HEARTBEAT', deviceId: '17', addressId: '13' })
-    expect(request.apiPath).toContain('/api/v2/integer/unattended/history/export?')
-    expect(request.apiPath).toContain('operation=HEARTBEAT')
-    expect(request.apiPath).toContain('from_at=2026-12-21T00%3A00%3A00.000Z')
-    expect(request.apiPath).toContain('device_id=17')
-    expect(request.apiPath).toContain('address_id=13')
+    expect(request.apiPath).toBe('/api/v2/integer/unattended/history/export')
+    expect(request.query).toEqual({site_id:'19',requested_launch_id:base.launchId,operation:'HEARTBEAT',
+      from_at:base.from,before_at:base.before,format:'json',device_id:'17',address_id:'13'})
   })
 
   it('requests the exact selected Quick Ping address, not all addresses', () => {
@@ -23,9 +21,9 @@ describe('v2UnattendedHistoryDownloadRequest', () => {
 
   it('does not carry a device target into site-level Syslog export', () => {
     const request = v2UnattendedHistoryDownloadRequest({ ...base, operation: 'SYSLOG' })
-    expect(request.apiPath).toContain('operation=SYSLOG')
-    expect(request.apiPath).not.toContain('device_id=')
-    expect(request.apiPath).not.toContain('address_id=')
+    expect(request.query?.operation).toBe('SYSLOG')
+    expect(request.query).not.toHaveProperty('device_id')
+    expect(request.query).not.toHaveProperty('address_id')
   })
 
   it('rejects incomplete export scopes before invoking the platform download', () => {
