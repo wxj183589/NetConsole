@@ -742,7 +742,8 @@ def _machine_export_command(
 
 
 def _machine_import_command(
-    message, *, destination, write_owner, site_id, launch_id, source_id, generation_id, output, hold_lldp_return=None, hold_optical_return=None,
+    message, *, destination, write_owner, site_id, launch_id, source_id, generation_id, output,
+    hold_return=None, hold_lldp_return=None, hold_optical_return=None,
 ):
     if type(message) is not dict or message.get("command") != "import-machine-transfer":
         return False
@@ -761,6 +762,12 @@ def _machine_import_command(
         path = destination.canonical_root / filename
         with ExitStack() as held:
             operations = frozenset({"AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY"})
+            if callable(hold_return):
+                try:
+                    held.enter_context(hold_return())
+                    operations |= frozenset({"MR_MESH_LINK", "AC_MESH_LINK"})
+                except (OSError, ValueError, RuntimeError, TypeError):
+                    pass  # Keep base imports available; MESH remains explicitly denied.
             if callable(hold_lldp_return):
                 try:
                     held.enter_context(hold_lldp_return())
@@ -1756,6 +1763,7 @@ def serve_from_parent(
                                 command, destination=export_destination, write_owner=machine_write_owner,
                                 site_id=site_id, launch_id=request["launch_id"],
                                 source_id=machine_source_id, generation_id=machine_generation_id, output=output,
+                                hold_return=(lambda: hold_machine_results()) if can_return_collection_results else None,
                                 hold_optical_return=(lambda: hold_machine_results(optical=True)) if can_return_optical_results else None,
                                 hold_lldp_return=(lambda: hold_machine_results(lldp=True)) if can_return_lldp_results else None,
                             )

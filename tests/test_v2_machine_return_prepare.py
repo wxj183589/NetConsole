@@ -1,5 +1,6 @@
 """Isolated operator workflow; no actual Windows grant or business data touched."""
 from contextlib import contextmanager
+from io import StringIO
 import json
 from types import SimpleNamespace
 
@@ -154,3 +155,45 @@ def test_optical_grant_requires_separate_exact_operator_confirmation(authority):
     assert record["operations"]==["FIT_AP_OPTICAL"] and json.loads(path.read_bytes())==record
     assert original["operations"]==["SWITCH_LLDP"] and not ticket.exists()
     assert writes==["CREATE_NEW","CREATE_NEW"]
+
+
+def test_catalog_child_machine_import_adds_only_registered_mesh_operations_with_grant(monkeypatch, tmp_path):
+    from netconsole.backend import v2_persistent_catalog_child as child
+
+    destination = SimpleNamespace(canonical_root=tmp_path)
+    captured = {}
+
+    class Session:
+        def mutate(self, operation):
+            operation(SimpleNamespace())
+
+    @contextmanager
+    def writer():
+        yield Session()
+
+    @contextmanager
+    def mesh_grant():
+        yield
+
+    monkeypatch.setattr(child, "_machine_filename", lambda value: value)
+    monkeypatch.setattr(child, "_read_package", lambda _path: (
+        "a" * 64,
+        {"site_id": 503, "source_id": 7, "generation_id": 8, "revision": 1},
+        [], [{"operation": "MR_MESH_LINK"}], {},
+    ))
+
+    def imported(_site, _path, **kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(child, "import_machine_return", imported)
+    message = {"command": "import-machine-transfer", "request_id": "b" * 32,
+               "site_id": 503, "launch_id": "c" * 32, "filename": "mesh.zip"}
+    assert child._machine_import_command(
+        message, destination=destination, write_owner=SimpleNamespace(open=writer),
+        site_id=503, launch_id="c" * 32, source_id=7, generation_id=8,
+        output=StringIO(), hold_return=mesh_grant,
+    )
+    assert captured["allowed_operations"] == frozenset({
+        "AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY", "MR_MESH_LINK", "AC_MESH_LINK",
+    })
+    assert "UNKNOWN_OPERATION" not in captured["allowed_operations"]
