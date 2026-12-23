@@ -9,7 +9,7 @@ import type { SharedConfigDiffModel } from '../../components/config-diff/configD
 import ConfigDiffViewer from '../../components/config-diff/ConfigDiffViewer.vue'
 import { configCollectionDiffModel } from './configDiffAdapter'
 import { activeSiteContext } from '../../stores/siteContext'
-import { getRuntimeConfig,getPlatformAdapter } from '../../platform/runtime'
+import { getRuntimeConfig,getPlatformAdapter,onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { listIntegerInventory,getIntegerInventoryDetail,type InventoryDevice,type InventoryDetail } from '../../api/v2DeviceInventory'
 import { listNativeConfigHistory,readNativeConfigContent,compareNativeConfigs,exportNativeConfig,type ConfigTarget,type ConfigHistoryItem,type NativeConfigContent,type ConfigSnapshotChoice,readConfigBatch,previewConfigBatch,type ConfigBatchStatus } from '../../api/v2ConfigSnapshot'
@@ -17,7 +17,8 @@ import { listNativeConfigHistory,readNativeConfigContent,compareNativeConfigs,ex
 const context=()=> {
   const cfg=getRuntimeConfig()
   const scope=cfg.integerPersistentReadOnly
-  if (!scope || cfg.v2RuntimeCollectionOperations?.includes('config-snapshot')!==true || activeSiteContext.value?.siteId!==scope.siteId) return
+  if (!scope || cfg.v2RuntimeCollectionOperations?.includes('config-snapshot')!==true
+    || activeSiteContext.value?.siteId!==scope.siteId || activeSiteContext.value.revision!==scope.launchId) return
   return scope
 }
 const available=ref(false),loading=ref(false),busy=ref(false),exporting=ref(false),error=ref(''),message=ref('')
@@ -36,6 +37,7 @@ function label(choice:SnapshotChoice|undefined){
   return `${choice.name} · ${choice.addressLabel} · ${choice.configType==='running'?'运行配置':'保存配置'} · ${new Date(Number(BigInt(choice.stamp)/1000000n)).toLocaleString()}`
 }
 let generation=0,disposed=false
+let observedScope:{siteId:string;launchId:string}|undefined
 let listRequest:AbortController|undefined,detailRequest:AbortController|undefined,historyRequest:AbortController|undefined,contentRequest:AbortController|undefined
 const addresses=computed(()=>selected.value?.addresses.items.filter(a=>a.role==='PRIMARY'||a.role==='BACKUP')??[])
 function target():ConfigTarget|undefined {
@@ -246,9 +248,24 @@ watch(()=>[comparisonKey(leftChoice.value),comparisonKey(rightChoice.value)],()=
   comparisonRequest?.abort();crossModel.value=undefined;comparing.value=false
 },{flush:'sync'})
 watch(address,()=>{void loadHistory()})
-watch(()=>[activeSiteContext.value?.siteId,activeSiteContext.value?.revision],()=>{generation++;busy.value=false;resetGroup();void refreshGroup();leftChoice.value=rightChoice.value=undefined;listRequest?.abort();clearTarget();void load()},{flush:'sync'})
-onMounted(()=>{void load();void refreshGroup()})
-onBeforeUnmount(()=>{disposed=true;resetGroup();generation++;listRequest?.abort();detailRequest?.abort();historyRequest?.abort();contentRequest?.abort();comparisonRequest?.abort()})
+function reloadForScopeChange() {
+  generation++;busy.value=false;resetGroup();void refreshGroup()
+  leftChoice.value=rightChoice.value=undefined;listRequest?.abort();clearTarget();void load()
+}
+watch(()=>[activeSiteContext.value?.siteId,activeSiteContext.value?.revision],reloadForScopeChange,{flush:'sync'})
+let unsubscribeRuntime:()=>void
+onMounted(()=>{
+  observedScope=context()&&{...context()!}
+  unsubscribeRuntime=onPlatformRuntimeStatusChanged(status=>{
+    if(status.state!=='ready')return
+    const current=context()
+    if(current?.siteId===observedScope?.siteId&&current?.launchId===observedScope?.launchId)return
+    observedScope=current&&{...current}
+    reloadForScopeChange()
+  })
+  void load();void refreshGroup()
+})
+onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generation++;listRequest?.abort();detailRequest?.abort();historyRequest?.abort();contentRequest?.abort();comparisonRequest?.abort()})
 </script>
 <template>
 <section class="config-collection">
