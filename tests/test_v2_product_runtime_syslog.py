@@ -830,3 +830,83 @@ def test_runtime_syslog_failed_group_restart_keeps_uncertain_raw_and_reserves_ne
     assert (fresh_run/"run.closed").exists()
     assert len(list(control.glob("syslog-runtime-*-allocated.proof"))) == 2
     assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 1
+
+
+@pytest.mark.parametrize("case",["complete","partial","damage"])
+def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeypatch,tmp_path,enrolled,case):
+    from contextlib import closing
+    import sqlite3
+    from netconsole.backend import v2_product_runtime_syslog_history as replay
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
+    from netconsole.repositories import v2_persistent_syslog_facts as facts_repo
+
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (raw,history,segment):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (raw,evidence):
+        monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    for module in (evidence,replay):
+        monkeypatch.setattr(module,"_protected_profile",protected)
+    monkeypatch.setattr(segment,"_publish_approved_empty_pair",lambda *a,**kw:
+        pair._publish_approved_empty_pair(*a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
+    real_promote=desktop._NativeRunHandoff._promote_collection_task
+    def fail_promotion(*_a,**_kw):
+        raise OSError("simulated exit after Facts publication and before terminal task")
+    token="a"*32
+    headers={"x-netconsole-session":token}
+    endpoint="/api/v2/integer/syslog"
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
+    with pytest.raises(RuntimeError,match="Syslog owner drain remains unconfirmed"), catalog.open_v2_persistent_catalog(
+            owned.enrollment,session_token=token,launch_id=owned.launch_id,runtime_admission=owned,
+            live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
+        expected=client.get(endpoint+"/config",params=scope,headers=headers).json()["saved_listener"]["revision"]
+        assert client.put(endpoint+"/config",params=scope,headers=headers,json={**config.as_settings(),"expected_revision":expected}).status_code==200
+        assert client.post(endpoint+"/reopen",params=scope,headers=headers).status_code==200
+        status=lambda:client.get(endpoint+"/status",params=scope,headers=headers).json()
+        with socket.create_connection(("127.0.0.1",config.port),timeout=2) as tcp:
+            tcp.sendall(b"9 preserved")
+            _wait(lambda:status()["storage"]["sealed_records"]==1)
+            if case=="partial":
+                tcp.sendall(b"7 missing")
+                _wait(lambda:status()["storage"]["sealed_records"]==2)
+        monkeypatch.setattr(desktop._NativeRunHandoff,"_promote_collection_task",fail_promotion)
+        assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code==503
+        assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code==503
+        assert owned.collector_guard_drained
+    monkeypatch.setattr(desktop._NativeRunHandoff,"_promote_collection_task",real_promote)
+    old_run,=(leaf/"raw"/"syslog").glob("run-*")
+    assert (old_run/"run.closed").exists()
+    assert len(list(control.glob("syslog-runtime-*-closed.proof")))==1
+    with closing(sqlite3.connect(leaf/"history.sqlite3")) as db:
+        old_rows=db.execute("SELECT * FROM syslog_facts ORDER BY sequence").fetchall()
+        before=db.execute("SELECT outcome,raw_locator FROM collection_history_index WHERE operation='SYSLOG' ORDER BY task_id").fetchall()
+    assert len(old_rows)==1 and all(row[0]=="RAW_ONLY" for row in before)
+    if case=="damage":
+        receipt=old_run/"1.receipt"
+        receipt.write_bytes(receipt.read_bytes()+b"tamper")
+    original={path.name:path.read_bytes() for path in old_run.iterdir()}
+    restarted=ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
+    scope={"site_id":str(restarted.enrollment.site_id),"launch_id":restarted.launch_id}
+    with catalog.open_v2_persistent_catalog(restarted.enrollment,session_token=token,launch_id=restarted.launch_id,
+            runtime_admission=restarted,live_static_enrollment=restarted.live_static_enrollment) as app,TestClient(app) as client:
+        status=lambda:client.get(endpoint+"/status",params=scope,headers=headers).json()
+        if not status()["runtime_admission"]:
+            assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
+        with monkeypatch.context() as patch:
+            # Recovery can never ask today's Static to infer old identity.
+            patch.setattr(facts_repo,"_map_approved_static",lambda *_:pytest.fail("recovery remapped original Facts"))
+            started=client.post(endpoint+"/reopen",params=scope,headers=headers)
+            assert started.status_code==200,started.text
+        expected_recovery={"complete":"RECOVERED","partial":"PARTIAL","damage":"UNCONFIRMED"}[case]
+        assert started.json()["finalization_recovery"]["state"]==expected_recovery
+        assert started.json()["finalization_recovery"]["promoted_segments"]==(0 if case=="damage" else 1)
+        with closing(sqlite3.connect(leaf/"history.sqlite3")) as db:
+            assert db.execute("SELECT * FROM syslog_facts ORDER BY sequence").fetchall()==old_rows
+            after=db.execute("SELECT outcome,raw_locator FROM collection_history_index WHERE operation='SYSLOG' ORDER BY task_id").fetchall()
+        assert after==([("OBSERVED",before[0][1]),*before[1:]] if case!="damage" else before)
+        assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code==200
+    assert {path.name:path.read_bytes() for path in old_run.iterdir()}==original

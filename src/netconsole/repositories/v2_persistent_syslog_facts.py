@@ -69,12 +69,12 @@ def _map_approved_static(site, base) -> tuple[tuple, ...]:
     return tuple(result)
 
 
-def _read_verified_syslog_facts(site, base: tuple[tuple, ...]) -> tuple[tuple, ...]:
+def _read_verified_syslog_facts(site, base: tuple[tuple, ...], *, required=True) -> tuple[tuple, ...]:
     key = _check_scope(base)
     with closing(site._open("history")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         _verify_formal_syslog_schema(db, "history")
-        return _read_exact(db, key, base, required=True)
+        return _read_exact(db, key, base, required=required)
 
 
 def _publish_verified_syslog_facts(site, history, base: tuple[tuple, ...], *, mapped_rows=None) -> tuple[tuple, ...]:

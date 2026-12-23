@@ -1,16 +1,22 @@
 """Ordinary enrolled Syslog replay using automatically retained native stop proofs."""
 from contextlib import ExitStack
+from hashlib import sha256
 import json
 import re
+import sqlite3
 
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_persistent_syslog_history import (
     TrustedPersistentSyslogHistory, read_held_closed_syslog_rows,
 )
-from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import TrustedPersistentSyslogRawRun
+from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import TrustedPersistentSyslogRawRun, _INITIAL_CHAIN
+from netconsole.application.rail_transit.v2_persistent_syslog_segment import _canonical
 from netconsole.backend.v2_product_syslog_evidence import ProtectedSyslogSegmentEvidence
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.repositories.v2_persistent_collection_tasks import read_completed_syslog_raw_binding
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    CollectionAdmission, finish_collection_task, read_completed_syslog_raw_binding,
+    read_latest_native_syslog_raw_only_run, read_syslog_finalization_binding,
+)
 from netconsole.repositories.v2_persistent_syslog_facts import read_stopped_copy_syslog_facts
 from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogRawAdmission
 from netconsole.storage.v2_catalog_operator_receipt import _protected_profile
@@ -50,6 +56,78 @@ def _runtime_run_evidence(runtime, control, held, site, run_id, session_id, stre
     evidence.verify_binding(raw, value["launch_id"])
     result=(evidence,evidence.read_close(static_file_id=pins.static_file_id,history_file_id=pins.history_file_id))
     return (*result,(value["source_id"],value["generation_id"])) if include_source else result
+
+
+def recover_latest_closed_syslog_finalization(runtime):
+    """Promote only existing immutable Facts after a verified interrupted close.
+
+    Recovery never republishes absent Facts from current Static. The complete
+    original close chain, every Raw pair and every persisted task/fact binding
+    must reconcile before any terminal status changes.
+    """
+    with runtime.hold_site() as (site, _, __):
+        run_id = read_latest_native_syslog_raw_only_run(site)
+    if run_id is None:
+        return {"state":"NONE", "promoted_segments":0}
+
+    with runtime.hold_site(exclusive=True) as (site, root, _), _protected_profile(runtime._selection.location.directory) as control, ExitStack() as proof_pins:
+        location = runtime._selection.location
+        if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
+            raise PermissionError("Syslog recovery CONTROL profile identity changed")
+        evidence, closed = _runtime_run_evidence(runtime, control, proof_pins, site, run_id, run_id, run_id)
+        # Finite recovery per user start; an oversized historical run remains
+        # unconfirmed rather than blocking a new capture indefinitely.
+        if not 1 <= closed.segments <= 4096:
+            raise ValueError("Syslog recovery exceeds bounded run verification")
+        plans = []
+        chain = _INITIAL_CHAIN
+        count = 0
+        missing = 0
+        for segment_id in range(1, closed.segments + 1):
+            retained = evidence.read(segment_id)
+            slot, seal = retained.slot, retained.seal
+            if slot.first_sequence != count + 1:
+                raise ValueError("Syslog recovered segment sequence differs")
+            chain = sha256(_canonical([chain, str(slot.segment_id), str(slot.first_sequence), seal.count,
+                slot.raw_file_id, slot.receipt_file_id, seal.raw_sha256, seal.receipt_sha256])).hexdigest()
+            count += seal.count
+            locator = f"syslog/run-{run_id}-session-{run_id}-stream-{run_id}/{segment_id}.raw"
+            binding = read_syslog_finalization_binding(site,locator=locator,fact_count=seal.count,receipt_sha256=seal.receipt_sha256)
+            if (binding.raw_file_id,binding.receipt_file_id)!=(slot.raw_file_id,slot.receipt_file_id):
+                raise PermissionError("Syslog recovery Raw file identity differs from Tasks/History")
+            approval = TrustedPersistentSyslogHistory(slot, seal, closed, runtime.pins.static_file_id,runtime.pins.history_file_id)
+            with ExitStack() as pins:
+                # Cold read only. Absence or different Raw-derived fields must
+                # fail; do not recompute the original association from Static.
+                rows = read_held_closed_syslog_rows(site,root,pins,approval,allow_missing_facts=binding.outcome=="RAW_ONLY")
+                if not rows and binding.outcome=="RAW_ONLY":
+                    missing += 1
+                elif len(rows)!=seal.count:
+                    raise ValueError("Syslog recovery lacks committed Facts")
+            if binding.outcome=="RAW_ONLY" and rows:
+                plans.append((binding,approval))
+        if chain!=closed.chain_sha256 or count!=closed.records:
+            raise ValueError("Syslog original close chain differs")
+        promoted = 0
+        try:
+            for binding, approval in plans:
+                with ExitStack() as pins:
+                    # Keep exact Raw pair pins while advancing its terminal state.
+                    rows = read_held_closed_syslog_rows(site,root,pins,approval)
+                    if len(rows)!=binding.fact_count:
+                        raise ValueError("Syslog committed Facts changed before finalization")
+                    admission = CollectionAdmission(site.site_id,binding.task_id,binding.session_id,"SYSLOG",None,None,None,None,None)
+                    finish_collection_task(site,admission,outcome="OBSERVED",fact_count=binding.fact_count,
+                        raw_receipt_sha256=binding.raw_receipt_sha256,raw_file_id=binding.raw_file_id,
+                        receipt_file_id=binding.receipt_file_id,raw_locator=binding.raw_locator,
+                        observed_at_ns=binding.observed_at_ns)
+                    promoted += 1
+        except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError):
+            if not promoted:
+                raise
+            return {"state":"PARTIAL","promoted_segments":promoted,"missing_facts_segments":missing}
+        return {"state":"PARTIAL" if missing and promoted else "UNCONFIRMED" if missing else "RECOVERED",
+                "promoted_segments":promoted,"missing_facts_segments":missing}
 
 
 def read_enrolled_syslog_page(runtime, *, device_id=None, address_id=None, source_ip=None, mapping_state=None, received_from_ns, received_before_ns,

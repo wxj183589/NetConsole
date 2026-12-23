@@ -646,7 +646,46 @@ def read_completed_syslog_raw_binding(site, *, run_id, session_id, raw_stream_id
     )
 
 
-def _read_completed_raw_binding(site, *, operation, locator, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256):
+def read_syslog_finalization_binding(site, *, locator, fact_count, receipt_sha256):
+    """Exact native Syslog slot, including already durable RAW_ONLY history."""
+    _require_collection_read_domains(site, "tasks", "history")
+    if (type(locator) is not str or re.fullmatch(r"syslog/run-[1-9][0-9]{0,18}-session-[1-9][0-9]{0,18}-stream-[1-9][0-9]{0,18}/[1-9][0-9]{0,18}\.raw", locator) is None
+            or type(fact_count) is not int or not 1 <= fact_count <= 64
+            or type(receipt_sha256) is not str or not _HEX64.fullmatch(receipt_sha256)):
+        raise ValueError("exact native Syslog finalization binding required")
+    return _read_completed_raw_binding(
+        site, operation="SYSLOG", locator=locator, source_id=None, generation_id=None,
+        device_id=None, address_id=None, role=None, fact_count=fact_count,
+        receipt_sha256=receipt_sha256, allow_raw_only=True,
+    )
+
+
+def read_latest_native_syslog_raw_only_run(site):
+    """Bounded candidate discovery, never a recovery or grant by filename."""
+    _require_collection_read_domains(site, "history")
+    with site.transaction_guard(), closing(site._open("history")) as db:
+        _verify_collection_schema(db, "history")
+        work = 0
+        def bounded():
+            nonlocal work
+            work += 1
+            return int(work > 2000 or not site.active())
+        db.set_progress_handler(bounded, 1000)
+        try:
+            rows = db.execute("SELECT raw_locator FROM collection_history_index WHERE operation='SYSLOG' "
+                "AND device_id IS NULL AND address_id IS NULL AND outcome='RAW_ONLY' "
+                "AND raw_locator LIKE 'syslog/run-%' ORDER BY observed_at_ns DESC,task_id DESC LIMIT 1").fetchall()
+        finally:
+            db.set_progress_handler(None, 0)
+    if not rows:
+        return None
+    match = re.fullmatch(r"syslog/run-([1-9][0-9]{0,18})-session-([1-9][0-9]{0,18})-stream-([1-9][0-9]{0,18})/[1-9][0-9]{0,18}\.raw", rows[0][0] or "")
+    if match is None or len(set(match.groups())) != 1:
+        raise ValueError("native Syslog recovery candidate differs from runtime identity")
+    return require_id(int(match[1]))
+
+
+def _read_completed_raw_binding(site, *, operation, locator, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256, allow_raw_only=False):
     with site.transaction_guard(), closing(site._open("history")) as db:
         db.execute("BEGIN")
         _verify_collection_schema(db, "history")
@@ -691,8 +730,9 @@ def _read_completed_raw_binding(site, *, operation, locator, source_id, generati
     item = CollectionHistoryItem(*rows[0])
     if (
         (item.site_id, item.operation, item.source_id, item.generation_id, item.device_id, item.address_id,
-         item.role, item.outcome, item.fact_count, item.raw_receipt_sha256)
-        != (site.site_id, operation, source_id, generation_id, device_id, address_id, role, "OBSERVED", fact_count, receipt_sha256)
+         item.role, item.fact_count, item.raw_receipt_sha256)
+        != (site.site_id, operation, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256)
+        or item.outcome not in ({"OBSERVED","RAW_ONLY"} if allow_raw_only else {"OBSERVED"})
         or any(type(value) is not str or not _HEX32.fullmatch(value) for value in (item.raw_file_id, item.receipt_file_id))
         or item.raw_file_id == item.receipt_file_id
     ):
@@ -708,8 +748,8 @@ def _read_completed_raw_binding(site, *, operation, locator, source_id, generati
         ).fetchall()
     if task != [(
         item.session_id,item.operation,item.source_id,item.generation_id,item.device_id,item.address_id,item.role,
-        "COMPLETED",item.observed_at_ns,item.outcome,item.fact_count,item.raw_receipt_sha256,item.raw_file_id,
-        item.receipt_file_id,item.raw_locator,
+        "RAW_ONLY" if item.outcome=="RAW_ONLY" else "COMPLETED",item.observed_at_ns,item.outcome,item.fact_count,
+        item.raw_receipt_sha256,item.raw_file_id,item.receipt_file_id,item.raw_locator,
     )] or not site.active():
         raise PermissionError("committed Tasks and History binding differs")
     return item

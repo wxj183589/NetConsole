@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 from dataclasses import replace
 import re
+import sqlite3
 from threading import Event, RLock
 
 from netconsole.application.rail_transit.v2_integer_syslog_desktop import (
@@ -44,6 +45,7 @@ class ProductRuntimeSyslog:
         self._owner = None
         self._held = None
         self._run = None
+        self._finalization_recovery = {"state":"NOT_CHECKED", "promoted_segments":0}
         with runtime.hold_site() as (site, _, __):
             with site.transaction_guard():
                 self._config = _listener(site)
@@ -82,6 +84,10 @@ class ProductRuntimeSyslog:
     @property
     def loss_snapshot(self):
         return self._owner.loss_snapshot if self._owner is not None else {}
+
+    @property
+    def finalization_recovery(self):
+        return dict(self._finalization_recovery)
 
     @property
     def storage_snapshot(self):
@@ -195,6 +201,13 @@ class ProductRuntimeSyslog:
             from netconsole.backend.v2_persistent_collection_admission import catalog_disk_resource_status
             if catalog_disk_resource_status(self._runtime.enrollment.root)["action"] in {"STOP_CAPTURE", "HOLD_NEW_CAPTURE"}:
                 raise RuntimeError("new Syslog capture paused by disk safety budget")
+            from netconsole.backend.v2_product_runtime_syslog_history import recover_latest_closed_syslog_finalization
+            try:
+                self._finalization_recovery = recover_latest_closed_syslog_finalization(self._runtime)
+            except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError):
+                # New independently allocated capture can continue even if
+                # prior historical finalization is blocked or lacks evidence.
+                self._finalization_recovery = {"state":"UNCONFIRMED", "promoted_segments":0}
             raw, owner = self._prepare()
             resources = ExitStack()
             try:
