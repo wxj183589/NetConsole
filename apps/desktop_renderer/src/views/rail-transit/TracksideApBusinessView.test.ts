@@ -67,7 +67,7 @@ const platformMocks = vi.hoisted(() => ({
   v2RuntimeCollectionOperations: [] as Array<'fit-ap'>,
   v2LocalSshConfiguration:false,
   requestV2NativeCollection: vi.fn(),
-  v2OpticalBatch: false, startV2OpticalBatch: vi.fn(), getOpticalBatch: vi.fn(), stopOpticalBatch: vi.fn(),
+  v2OpticalBatch: false, startV2OpticalBatch: vi.fn(), startOpticalBatch: vi.fn(), getOpticalBatch: vi.fn(), stopOpticalBatch: vi.fn(),
 }))
 const confirmMocks = vi.hoisted(() => ({
   confirm: vi.fn(async () => true),
@@ -91,7 +91,7 @@ const consoleMocks = vi.hoisted(() => ({
 
 vi.mock('../../api/tracksideApBusiness', () => api)
 vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: nativeApi.getTracksideApBusinessPage, getTracksideApInventorySummary: nativeApi.getTracksideApInventorySummary, getTracksideApPlacement: nativeApi.getTracksideApPlacement, getTracksideApSelection: nativeApi.getTracksideApSelection }))
-vi.mock('../../api/v2OpticalBatch', () => ({getOpticalBatch:platformMocks.getOpticalBatch,stopOpticalBatch:platformMocks.stopOpticalBatch}))
+vi.mock('../../api/v2OpticalBatch', () => ({getOpticalBatch:platformMocks.getOpticalBatch,startOpticalBatch:platformMocks.startOpticalBatch,stopOpticalBatch:platformMocks.stopOpticalBatch}))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: nativeApi.getSwitchLldpPage }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: nativeApi.getFitApOpticalPage }))
 vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({
@@ -629,6 +629,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     platformMocks.v2LocalSshConfiguration=false
     platformMocks.v2OpticalBatch = false
     platformMocks.startV2OpticalBatch.mockReset()
+    platformMocks.startOpticalBatch.mockReset()
     platformMocks.getOpticalBatch.mockReset()
     platformMocks.stopOpticalBatch.mockReset()
     platformMocks.requestV2NativeCollection.mockReset()
@@ -1088,7 +1089,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     const targets = rows.map((row,index) => ({device_id:String(row.fit_ap_id),address_id:String(41+index),
       ac_id:'3',role:'PRIMARY',address:`192.0.2.${11+index}`}))
     let finish!: (result: unknown) => void
-    platformMocks.startV2OpticalBatch.mockResolvedValue({status:'accepted',batchId})
+    platformMocks.startOpticalBatch.mockResolvedValue({status:'accepted',batchId})
     platformMocks.getOpticalBatch.mockResolvedValueOnce({site_id:scope.siteId,launch_id:scope.launchId,batch_id:null,status:'idle',items:[]})
       .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
     platformMocks.stopOpticalBatch.mockResolvedValue({status:'running'})
@@ -1106,7 +1107,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(platformMocks.requestV2NativeCollection).not.toHaveBeenCalled()
     await buttons(wrapper, '采集所选光衰')[0].trigger('click')
     await flushPromises()
-    expect(platformMocks.startV2OpticalBatch).toHaveBeenCalledExactlyOnceWith(targets)
+    expect(platformMocks.startOpticalBatch).toHaveBeenCalledExactlyOnceWith(targets)
     expect(platformMocks.requestV2NativeCollection).not.toHaveBeenCalled()
     if (scenario === 'operator-stop') {
       await buttons(wrapper, '停止批量采集并排空')[0].trigger('click')
@@ -1135,7 +1136,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
       await buttons(wrapper,'重新确认原任务排空')[0].trigger('click'); await flushPromises()
       expect(platformMocks.stopOpticalBatch).toHaveBeenCalledWith(scope,batchId)
       expect(wrapper.text()).toContain('Second AP · 192.0.2.12：采集失败')
-      expect(platformMocks.startV2OpticalBatch).toHaveBeenCalledTimes(1)
+      expect(platformMocks.startOpticalBatch).toHaveBeenCalledTimes(1)
       expect(platformMocks.requestV2NativeCollection).not.toHaveBeenCalled()
       wrapper.unmount()
       return
