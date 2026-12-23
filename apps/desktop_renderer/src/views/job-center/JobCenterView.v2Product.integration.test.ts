@@ -185,6 +185,22 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it('renders only persisted Quick Ping batch tasks with separate exact target stop',async()=>{
+    mocks.getIntegerUnattendedTasks.mockResolvedValue({...snapshot(),quick_ping_batch_tasks:[
+      {task_id:'22',session_id:'23',operation:'QUICK_PING',state:'DISPATCH_CLAIMED',native_outcome:'RUNNING',individual_cancel_available:true},
+      {task_id:'24',session_id:'25',operation:'QUICK_PING',state:'COMPLETED',native_outcome:'COMPLETED',individual_cancel_available:false},
+    ]})
+    mocks.cancelIntegerFiniteTask.mockResolvedValue({drain:'DRAINED',state:'DISPATCH_CLAIMED'})
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="v2-finite-task-stop"]')).toHaveLength(1)
+    await wrapper.get('[data-testid="v2-finite-task-stop"]').trigger('click')
+    await flushPromises()
+    expect(mocks.cancelIntegerFiniteTask).toHaveBeenCalledExactlyOnceWith(scope,{taskId:'22',sessionId:'23',operation:'QUICK_PING'})
+    expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('stops through the trusted V2 drain contract without falling back to legacy tasks', async () => {
     const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })
     await flushPromises()

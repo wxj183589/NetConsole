@@ -2115,12 +2115,13 @@ def open_v2_persistent_catalog(
             except ValueError:
                 raise HTTPException(400,"invalid finite task identity",headers=_NO_STORE) from None
             coordinator=runtime_finite.get(operation)
-            if not isinstance(coordinator,RuntimeFiniteSshDrainCoordinator):
+            is_quick_ping=operation=="QUICK_PING" and runtime_quick_ping_batch is not None
+            if not is_quick_ping and not isinstance(coordinator,RuntimeFiniteSshDrainCoordinator):
                 raise HTTPException(403,"individual cancellation unavailable for this owner",headers=_NO_STORE)
             if not site.active():
                 raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
             try:
-                result=coordinator.cancel_exact_task(collection_scheduler,task,session)
+                result=runtime_quick_ping_batch.cancel_exact_task(task,session) if is_quick_ping else coordinator.cancel_exact_task(collection_scheduler,task,session)
             except PermissionError:
                 raise HTTPException(403,"exact current-launch task unavailable",headers=_NO_STORE) from None
             except (OSError,RuntimeError,ValueError,sqlite3.DatabaseError):
@@ -2284,6 +2285,7 @@ def open_v2_persistent_catalog(
             return {
                 **observed,
                 "quick_ping_task": task_read,
+                "quick_ping_batch_tasks":runtime_quick_ping_batch.control_tasks() if runtime_quick_ping_batch is not None else [],
                 "other_runs": runs,
                 "coverage": "CURRENT_HOST_BOUND_ONLY",
             }

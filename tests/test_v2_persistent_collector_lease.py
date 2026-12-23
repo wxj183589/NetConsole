@@ -1631,6 +1631,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
     spawned = []
     block_capture,child_entered,child_stopped,unconfirmed_exit=Event(),Event(),Event(),Event()
     parallel_entered = Event()
+    individual_mode,individual_release,individual_stopped=Event(),Event(),Event()
     overlap_qp, overlap_entered, overlap_release = Event(), Event(), Event()
     from threading import Lock
     active_targets, target_lock = set(), Lock()
@@ -1638,6 +1639,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
     class Child:
         def __init__(self, target):
             self.target = target
+            self.own_stop=Event()
 
         def records(self):
             for i in range(3):
@@ -1645,6 +1647,14 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
                 if overlap_qp.is_set() and i == 0:
                     overlap_entered.set()
                     assert overlap_release.wait(4)
+                if individual_mode.is_set() and i==0:
+                    with target_lock:
+                        active_targets.add(self.target)
+                        if len(active_targets)==2:parallel_entered.set()
+                    if self.target=="127.0.0.1":
+                        assert self.own_stop.wait(4);individual_stopped.set();return
+                    assert individual_release.wait(4)
+                    assert not self.own_stop.is_set()
                 if block_capture.is_set():
                     child_entered.set()
                     with target_lock:
@@ -1656,7 +1666,8 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             yield (json.dumps({"summary": {"host": self.target, "xmt": 3, "rcv": 3, "loss": 0}}) + "\n").encode(), "2026-12-21T00:01:01.123+08:00", 100
 
         def request_stop(self):
-            child_stopped.set()
+            self.own_stop.set()
+            if not individual_mode.is_set():child_stopped.set()
         def finish(self):
             return None if unconfirmed_exit.is_set() else 0
 
@@ -2573,13 +2584,61 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
                 assert db.execute("SELECT count(*) FROM ac_mesh_link_observations").fetchone()[0]==1
             assert reopened.collector_guard_drained
             assert client.post("/api/v2/integer/unattended/stop",params=qp_query,headers=headers).json()["state"]=="DRAINED"
+        # Actual Quick Ping batch target cancellation from Job Center: the
+        # other independently running child must retain its own stop signal.
+        with catalog.open_v2_persistent_catalog(enrollment,session_token=token,launch_id=reopened.launch_id,
+                runtime_admission=reopened,live_static_enrollment=reopened.live_static_enrollment) as app, TestClient(app) as client:
+            individual_mode.set();individual_release.clear();individual_stopped.clear();parallel_entered.clear();active_targets.clear()
+            replies=[]
+            worker=Thread(target=lambda:replies.append(client.post(base+"/batch/start",params=qp_query,headers=headers,json={"targets":[chosen,other]})))
+            worker.start()
+            try:
+                assert parallel_entered.wait(3)
+                snapshot=client.get("/api/v2/integer/unattended/tasks",params=qp_query,headers=headers).json()["quick_ping_batch_tasks"]
+                assert len(snapshot)==2 and all(row["individual_cancel_available"] for row in snapshot)
+                current=client.get(base+"/batch/status",params=qp_query,headers=headers).json()["items"]
+                target=next(row for row in current if str(row["device_id"])=="11")
+                selected=next(row for row in snapshot if row["task_id"]==target["task_id"])
+                cancel_path=f"/api/v2/integer/unattended/tasks/{selected['task_id']}/cancel"
+                cancel_scope={**qp_query,"session_id":str(selected["session_id"]),"operation":"QUICK_PING"}
+                assert client.post(cancel_path,params={**cancel_scope,"session_id":"9999"},headers=headers).status_code==403
+                stopped=client.post(cancel_path,params=cancel_scope,headers=headers)
+                assert stopped.status_code in (200,202),stopped.text
+                assert individual_stopped.wait(3) and worker.is_alive()
+                assert client.get("/api/v2/integer/ready",headers=headers).json()["collection_finite_budget"]["admission_closed"] is False
+            finally:
+                individual_release.set();worker.join(4);individual_mode.clear();active_targets.clear();parallel_entered.clear()
+            assert replies[0].status_code==200,replies[0].text
+            result=replies[0].json()
+            assert result["status"]=="partial" and [row["state"] for row in result["items"]]==["CANCELLED","COMPLETED"],result
+            assert result["items"][0]["raw_records"]==1 and result["items"][0]["persisted_state"]=="DISPATCH_CLAIMED"
+            assert result["items"][1]["facts"]==3
+            closed=client.post(cancel_path,params=cancel_scope,headers=headers)
+            assert closed.status_code==200 and closed.json()["drain"]=="DRAINED" and closed.json()["state"]=="DISPATCH_CLAIMED"
+            assert reopened.collector_guard_drained
+            unconfirmed_exit.set()
+            try:
+                failed=client.post(base+"/batch/start",params=qp_query,headers=headers,json={"targets":[chosen]}).json()
+                assert failed["status"]=="drain_unconfirmed"
+                item=failed["items"][0]
+                assert item["state"]=="DRAIN_UNCONFIRMED" and not reopened.collector_guard_drained
+                cancel_path=f"/api/v2/integer/unattended/tasks/{item['task_id']}/cancel"
+                cancel_scope={**qp_query,"session_id":str(item["session_id"]),"operation":"QUICK_PING"}
+                pending=client.post(cancel_path,params=cancel_scope,headers=headers)
+                assert pending.status_code==202 and pending.json()["drain"]=="DRAIN_PENDING"
+                assert client.get("/api/v2/integer/ready",headers=headers).json()["collection_finite_budget"]["parked_native_slots"]==1
+                assert not reopened.collector_guard_drained
+            finally:unconfirmed_exit.clear()
+            confirmed=client.post(cancel_path,params=cancel_scope,headers=headers)
+            assert confirmed.status_code==200 and confirmed.json()["drain"]=="DRAINED"
+            assert confirmed.json()["native_outcome"]=="FAILED_UNCONFIRMED" and reopened.collector_guard_drained
     with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
         db.execute("INSERT INTO source_generations VALUES (?,2)", (local_source,))
     db.close()
     assert reopened.local_source_state() == "BLOCKED"
     with pytest.raises(PermissionError):
         reopened.allocate_target(11,22)
-    assert len(spawned) == (21 if mode == "fresh" else 3) and not exclusive
+    assert len(spawned) == (24 if mode == "fresh" else 3) and not exclusive
 
 
 def test_enrolled_quick_ping_completion_reopens_original_native_proof(facts_trial):

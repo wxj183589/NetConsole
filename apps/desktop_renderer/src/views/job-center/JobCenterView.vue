@@ -143,6 +143,7 @@ const v2TaskRows = computed<V2TaskRow[]>(() => {
     result: quickPing.fact_evidence === 'VERIFIED' ? '结果已验证' : quickPing.fact_evidence === 'UNCONFIRMED' ? '结果未确认' : '尚未完成',
     replayRaw: false,
   })
+  for(const task of snapshot.quick_ping_batch_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:"Quick Ping",state:task.state,result:task.native_outcome,replayRaw:false,cancelable:task.individual_cancel_available})
   for (const run of snapshot.other_runs) {
     for (const task of run.tasks) rows.push({
       taskId: String(task.task_id),sessionId:String(task.session_id),operation:task.operation,cancelable:task.individual_cancel_available===true, label: task.operation === 'FIT_AP_OPTICAL' ? 'FIT-AP 光衰' : task.operation === 'AC_MESH_LINK' ? 'AC Mesh-Link' : task.operation === 'MR_MESH_LINK' ? 'MR Mesh-Link' : task.operation === 'HEARTBEAT' ? 'Heartbeat' : task.operation==='SWITCH_LLDP'?'交换机 LLDP':task.operation==='SWITCH_PORT_INVENTORY'?'交换机端口':task.operation==='AC_FIT_AP_RESOURCES'?'AC/FIT-AP 资源':task.operation==='CONFIG_SNAPSHOT'?'配置采集':'Syslog',

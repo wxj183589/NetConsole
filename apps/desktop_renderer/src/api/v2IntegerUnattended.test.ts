@@ -198,3 +198,11 @@ it('cancels exact current finite task and rejects a mismatched or optimistic dra
   await expect(cancelIntegerFiniteTask(scope,{...task,operation:'SYSLOG'})).rejects.toThrow('无效')
   expect(fetchMock).toHaveBeenCalledTimes(3)
 })
+
+
+it('Quick Ping native exit does not imply completed persisted task',async()=>{
+  const task={taskId:'22',sessionId:'23',operation:'QUICK_PING'}
+  const drained={site_id:scope.siteId,launch_id:scope.launchId,task_id:22,session_id:23,operation:'QUICK_PING',state:'DISPATCH_CLAIMED',native_outcome:'CANCELLED',drain:'DRAINED'}
+  vi.stubGlobal('fetch',vi.fn(async()=>json(drained)))
+  expect(await cancelIntegerFiniteTask(scope,task)).toEqual(drained)
+})

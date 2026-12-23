@@ -106,6 +106,63 @@ class ProductQuickPingBatch:
                 "items": [row.wire() for row in self._rows],
             }
 
+    def _control_row(self,row,application):
+        if application is not None:
+            approval=self._runtime.revalidate_quick_ping(application.approval)
+            state=read_persisted_quick_ping_task_state(approval)
+        else:
+            state=row.persisted_state
+        if state not in {"ADMITTED","DISPATCH_CLAIMED","COMPLETED","PREPARATION_ABANDONED"}:
+            raise PermissionError("Quick Ping persisted task unavailable")
+        job=catalog_collection_job_id("QUICK_PING",self._runtime.enrollment.site_id,row.device_id)
+        return {"task_id":encode_id(row.task_id),"session_id":encode_id(row.session_id),"operation":"QUICK_PING",
+                "state":state,"native_outcome":row.state,"individual_cancel_available":application is not None or self._scheduler.owns_job(job,row)}
+
+    def control_tasks(self):
+        with self._lock:
+            rows=[(row,self._active.get((row.device_id,row.address_id))) for row in self._rows if row.task_id is not None and row.session_id is not None]
+        result=[]
+        for row,pair in rows:
+            application=pair[0] if pair is not None and pair[1] is row else None
+            try:
+                result.append(self._control_row(row,application))
+            except (OSError,RuntimeError,ValueError,TypeError,DatabaseError):
+                continue
+        return result
+
+    def cancel_exact_task(self,task_id,session_id):
+        with self._lock:
+            matches=[row for row in self._rows if (row.task_id,row.session_id)==(task_id,session_id)]
+            if len(matches)!=1:raise PermissionError("exact current Quick Ping task required")
+            row=matches[0]
+            key=(row.device_id,row.address_id)
+            pair=self._active.get(key)
+            application=pair[0] if pair is not None and pair[1] is row else None
+        job=catalog_collection_job_id("QUICK_PING",self._runtime.enrollment.site_id,row.device_id)
+        if application is not None:
+            try:application.request_stop()
+            except Exception:self._update(row,reason="STOP_REQUEST_UNCONFIRMED")
+            self._scheduler.cancel_owned(job,row)
+            # Only a parked exact application, whose scheduled worker has
+            # returned, may be released outside its ordinary capture finally.
+            if not self._scheduler.owns_job(job,row) and self._drain_lock.acquire(blocking=False):
+                try:
+                    device_key=f"{self._runtime.enrollment.site_id}:{row.device_id}"
+                    if self._scheduler.owns_parked_device(device_key,application) and application.release_after_confirmed_exit():
+                        persisted=self._record_persisted(application,row)
+                        if persisted is not None and self._scheduler.release_parked_device(device_key,application):
+                            with self._lock:
+                                if self._active.get(key)==(application,row):self._active.pop(key,None)
+                                row.state,row.reason="FAILED_UNCONFIRMED","DRAIN_CONFIRMED_AFTER_FAILURE"
+                                if not self._active and not self._running and self._state=="DRAIN_UNCONFIRMED":self._state="PARTIAL"
+                finally:self._drain_lock.release()
+        with self._lock:
+            current=self._active.get(key)
+            if current is None or current[1] is not row:application=None
+            else:application=current[0]
+        result=self._control_row(row,application)
+        return {**result,"drain":"DRAINED" if not result["individual_cancel_available"] else "DRAIN_PENDING"}
+
     def read_completed(self, task_id: int, session_id: int):
         """Exact latest batch item, re-read independently from committed proof."""
         require_id(task_id)
@@ -247,7 +304,7 @@ class ProductQuickPingBatch:
         self._update(row,state="QUEUED",admission="SUBMITTING")
         try:
             admission, future = self._scheduler.submit(
-                job_id,f"{self._runtime.enrollment.site_id}:{row.device_id}",dispatch,estimated_raw_bytes=_RAW_LIMIT,
+                job_id,f"{self._runtime.enrollment.site_id}:{row.device_id}",dispatch,estimated_raw_bytes=_RAW_LIMIT,owner_token=row,
             )
         except (OSError, RuntimeError, TypeError, ValueError):
             self._update(row,state="NOT_STARTED",admission="SUBMISSION_FAILED",reason="ADMISSION_REJECTED")
