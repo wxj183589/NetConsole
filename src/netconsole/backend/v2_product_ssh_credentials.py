@@ -7,8 +7,10 @@ remain held. Passwords never enter Static, the renderer, exchange or logs.
 from base64 import b64decode, b64encode
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from hashlib import sha256
 from ipaddress import ip_address
 import json
+import re
 
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
@@ -102,29 +104,48 @@ class ProductSshCredentialStore:
         except (ValueError, TypeError, RuntimeError, OSError, UnicodeError):
             raise PermissionError("local SSH configuration unreadable") from None
 
-    def resolve(self, device_id, address_id):
-        """Private use only; this is not a network connection or admission grant."""
-        with self._hold(device_id, address_id) as (control, path, scope), ExitStack() as held:
+    @staticmethod
+    def _scope_key(scope):
+        return sha256(_wire(scope)).hexdigest()
+
+    def _read_configuration(self, control, path, scope):
+        with ExitStack() as held:
             try:
                 handle, _ = _pin_raw_object(control, path, held)
             except FileNotFoundError:
                 return None
             return self._decode(self._read(control, handle), scope)
 
+    def resolve(self, device_id, address_id, *, expected_scope=None):
+        """Private use only; this is not a network connection or admission grant."""
+        with self._hold(device_id, address_id) as (control, path, scope):
+            if expected_scope is not None and self._scope_key(scope) != expected_scope:
+                raise PermissionError("local SSH target scope changed")
+            return self._read_configuration(control, path, scope)
+
+    def status(self, device_id, address_id):
+        with self._hold(device_id, address_id) as (control, path, scope):
+            return {key: scope[key] for key in ("site_id", "device_id", "address_id", "role", "address")} | {
+                "scope_key": self._scope_key(scope),
+                "configured": self._read_configuration(control, path, scope) is not None,
+            }
+
     def configured(self, device_id, address_id):
         return self.resolve(device_id, address_id) is not None
 
-    def save(self, device_id, address_id, configuration, *, replace_existing=False):
+    def save(self, device_id, address_id, configuration, *, replace_existing=False, expected_scope=None):
         if type(configuration) is not SshConfiguration or type(replace_existing) is not bool:
             raise ValueError("explicit valid SSH configuration required")
-        self._write(device_id, address_id, configuration, replace_existing=replace_existing)
+        self._write(device_id, address_id, configuration, replace_existing=replace_existing, expected_scope=expected_scope)
 
-    def reset(self, device_id, address_id):
+    def reset(self, device_id, address_id, *, expected_scope=None):
         """Explicitly discard the encrypted payload; do not delete a protected path."""
-        self._write(device_id, address_id, None, replace_existing=True)
+        self._write(device_id, address_id, None, replace_existing=True, expected_scope=expected_scope)
 
-    def _write(self, device_id, address_id, config, *, replace_existing):
+    def _write(self, device_id, address_id, config, *, replace_existing, expected_scope):
         with self._hold(device_id, address_id) as (control, path, scope):
+            if expected_scope is not None and expected_scope != self._scope_key(scope):
+                raise PermissionError("local SSH target scope changed")
             cipher = None if config is None else b64encode(
                 protect_windows_data(_encode_config(config), _wire(scope))).decode("ascii")
             raw = _wire({"scope": scope, "ciphertext": cipher})
@@ -148,3 +169,51 @@ class ProductSshCredentialStore:
                     raise PermissionError("local SSH configuration write readback unconfirmed")
                 if self._decode(raw, scope) != config:
                     raise PermissionError("local SSH configuration write readback unconfirmed")
+
+
+def local_ssh_private_command(message, *, store, site_id, launch_id, running, output):
+    """Private parent stream only. No plaintext in status, errors or return events."""
+    operations = {
+        "local-ssh-status": "status", "local-ssh-save": "save", "local-ssh-reset": "reset",
+    }
+    if type(message) is not dict or type(message.get("command")) is not str:
+        return False
+    command = message["command"]
+    if command not in operations:
+        return False
+    request_id = message.get("request_id")
+    result = {"event": command, "request_id": request_id, "status": "failed"}
+    try:
+        if type(request_id) is not str or re.fullmatch(r"[0-9a-f]{32}",request_id) is None:
+            return True
+        common = {"command", "request_id", "site_id", "launch_id", "device_id", "address_id"}
+        op = operations[command]
+        extras = set() if op == "status" else {"scope_key"}
+        if op == "save":
+            extras |= {"port","username","password","replace_existing"}
+        if (store is None or not running() or message.keys() != common | extras
+                or (message["site_id"],message["launch_id"]) != (str(site_id),launch_id)):
+            raise PermissionError("local SSH private scope changed")
+        ids = (message["device_id"],message["address_id"])
+        if any(type(v) is not str or re.fullmatch(r"[1-9][0-9]{0,18}",v) is None for v in ids):
+            raise ValueError("current native integer selectors required")
+        target = tuple(require_id(int(v)) for v in ids)
+        if op == "status":
+            result["credential"] = store.status(*target)
+        else:
+            key = message["scope_key"]
+            if type(key) is not str or re.fullmatch(r"[0-9a-f]{64}",key) is None:
+                raise ValueError("exact confirmed credential scope required")
+            if op == "save":
+                value = SshConfiguration(message["port"],message["username"],message["password"])
+                store.save(*target,value,replace_existing=message["replace_existing"],expected_scope=key)
+            else:
+                store.reset(*target,expected_scope=key)
+        result["status"] = "accepted"
+    except (OSError, ValueError, RuntimeError, TypeError):
+        pass
+    finally:
+        message.clear()
+    output.write(json.dumps(result,separators=(",",":"))+"\n")
+    output.flush()
+    return True

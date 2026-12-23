@@ -94,3 +94,27 @@ def test_copy_to_other_role_cannot_resolve_and_retirement_denies(admitted, confi
         writer.mutate(lambda site:site.retire_managed_device(admitted.device))
     with pytest.raises(PermissionError,match="target"):
         store.resolve(admitted.device,1)
+
+
+def test_private_command_scope_status_and_receipt_do_not_echo_secret(admitted, configured_store):
+    from io import StringIO
+    import json
+    common={"site_id":"8","launch_id":admitted.owner.launch_id,"device_id":str(admitted.device),
+            "address_id":"1","request_id":"a"*32}
+    def call(command,**kwargs):
+        out=StringIO()
+        msg={**common,**kwargs,"command":command}
+        assert credentials.local_ssh_private_command(msg,store=configured_store,site_id=8,
+            launch_id=admitted.owner.launch_id,running=lambda:True,output=out)
+        assert not msg
+        assert "private-user" not in out.getvalue() and "private-password" not in out.getvalue()
+        return json.loads(out.getvalue())
+    status=call("local-ssh-status")
+    assert status["status"]=="accepted" and not status["credential"]["configured"]
+    fields={"port":22,"username":"private-user","password":"private-password","replace_existing":False}
+    assert call("local-ssh-save",scope_key="0"*64,**fields)["status"]=="failed"
+    assert call("local-ssh-save",scope_key=status["credential"]["scope_key"],**fields)["status"]=="accepted"
+    current=call("local-ssh-status")
+    assert current["credential"]["configured"]
+    assert call("local-ssh-reset",scope_key=current["credential"]["scope_key"])["status"]=="accepted"
+    assert not call("local-ssh-status")["credential"]["configured"]
