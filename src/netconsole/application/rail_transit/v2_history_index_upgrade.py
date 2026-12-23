@@ -20,7 +20,7 @@ from netconsole.repositories.v2_integer_site_copy_source import (
 from netconsole.repositories.v2_persistent_catalog import _hex, _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_history_index_upgrade import (
     _add_mr_mesh_history, _selected_tables, _upgrade_history_indexes, read_history_logical_snapshot,
-    read_mr_mesh_maintenance_snapshot,
+    read_mr_mesh_maintenance_snapshot, _add_quick_ping_proof_history, read_quick_ping_proof_maintenance_snapshot,
 )
 
 
@@ -54,6 +54,23 @@ class TrustedMrMeshHistoryMaintenanceApproval:
     def __post_init__(self):
         if type(self.capability) is not str or self.capability != "MR_MESH_LINK_HISTORY_V1":
             raise ValueError("explicit MR-only History maintenance capability required")
+        _require_maintenance_scope(self)
+
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedQuickPingProofMaintenanceApproval:
+    """Explicit empty proof-table upgrade; never backfill historical evidence."""
+    reservation: ApprovedV2CollectorReservation
+    source: TrustedStoppedSiteCopySource
+    backup: TrustedStoppedSiteCopyEnrollment
+    static_file_id: str
+    history_file_id: str
+    capability: str
+
+    def __post_init__(self):
+        if self.capability != "QUICK_PING_COMPLETION_PROOF_V1":
+            raise ValueError("exact Quick Ping completion proof maintenance capability required")
         _require_maintenance_scope(self)
 
 
@@ -116,6 +133,19 @@ def upgrade_approved_mr_mesh_history(
                                    verify_source_raw=True) as held:
         site, path, backup, original_matches_backup = held
         return _add_mr_mesh_history(
+            site, path, backup=backup, require_original_backup_bytes=original_matches_backup,
+        )
+
+
+
+def upgrade_approved_quick_ping_proof_history(
+    approval: TrustedQuickPingProofMaintenanceApproval, manifest: bytes, owner: RegisteredStoppedSiteWriter,
+):
+    if type(approval) is not TrustedQuickPingProofMaintenanceApproval or owner is None:
+        raise PermissionError("Quick Ping completion proof needs independent stopped maintenance approval")
+    with _hold_history_maintenance(approval, manifest, owner, read_quick_ping_proof_maintenance_snapshot) as held:
+        site, path, backup, original_matches_backup = held
+        return _add_quick_ping_proof_history(
             site, path, backup=backup, require_original_backup_bytes=original_matches_backup,
         )
 

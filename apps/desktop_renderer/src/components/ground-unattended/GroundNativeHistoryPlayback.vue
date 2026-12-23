@@ -79,7 +79,7 @@ let nearbyLogRequest: AbortController | undefined
 
 const facts = ref<IntegerQuickPingFact[]>([])
 const historicalAddress = ref<string | null>(null)
-const factEvidence = ref<'independent' | 'copy'>('independent')
+const factEvidence = ref<'independent' | 'copy' | 'enrolled'>('independent')
 const stoppedCopy = ref(false)
 const enrolledHistory = ref(false)
 const unassociatedMode = ref(false)
@@ -413,7 +413,7 @@ async function readFacts(row: HistoryIndexItem) {
     if (factRequest !== controller || !current(requested, controller)) return
     const target = quickPingHistoryTarget(result.target)
     const evidence = (result as typeof result & { evidence?: unknown }).evidence
-    if (evidence !== undefined && evidence !== 'MANIFEST_BOUND_COMMITTED_FACTS') throw new Error('历史事实证据无效')
+    if (evidence !== undefined && evidence !== 'MANIFEST_BOUND_COMMITTED_FACTS' && evidence !== 'ENROLLED_TASKS_RAW_FACTS_RECONCILED') throw new Error('历史事实证据无效')
     if (!scopeMatches(result, requested) || result.model !== 'netconsole-v2-integer' || result.schema_version !== 1
       || integerQuickPingIdText(result.task_id) !== String(row.task_id) || integerQuickPingIdText(result.session_id) !== String(row.session_id)
       || result.prior_launch_id !== prior || !target || target.deviceId !== requested.deviceId || target.addressId !== requested.addressId || target.role !== requested.role
@@ -428,7 +428,7 @@ async function readFacts(row: HistoryIndexItem) {
       || !result.facts.some(fact => fact.probe_sequence === row.sequence && fact.received_at === row.received_at
         && exactHistoryReceiptTime(fact.received_at, row.received_utc))) throw new Error('历史事实范围不匹配')
     facts.value = result.facts; historicalAddress.value = target.approvedAddress
-    factEvidence.value = evidence === 'MANIFEST_BOUND_COMMITTED_FACTS' ? 'copy' : 'independent'
+    factEvidence.value = evidence === 'MANIFEST_BOUND_COMMITTED_FACTS' ? 'copy' : evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' ? 'enrolled' : 'independent'
   } catch { if (factRequest === controller && current(requested, controller)) factError.value = '历史采样事实需独立批准，当前不可读。' }
   finally { if (factRequest === controller) factLoading.value = false }
 }
@@ -672,7 +672,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-descriptions :column="2" border><el-descriptions-item label="接收时间">{{ format(heartbeatFact.received_at) }}</el-descriptions-item><el-descriptions-item label="实际探测地址">{{ heartbeatFact.observed_target || 'Current Facts 未记录' }}</el-descriptions-item><el-descriptions-item label="探测结果">{{ heartbeatFact.outcome === 'REPLY' ? '收到回复' : '未收到回复' }}</el-descriptions-item><el-descriptions-item label="RTT (ms)">{{ heartbeatFact.rtt_ms ?? '未知' }}</el-descriptions-item><el-descriptions-item label="超时设置 (ms)">{{ heartbeatFact.timeout_ms }}</el-descriptions-item></el-descriptions>
     </section>
     <section v-if="facts.length" class="track" aria-label="快速 Ping 采样明细">
-      <h3>快速 Ping 采样明细</h3><p class="playback-boundary">历史地址：{{ historicalAddress ?? '未保留字面 IP' }}；{{ factEvidence === 'copy' ? '整站副本已验证清单内的已提交事实，未重新验证源站 Raw。' : '仅显示独立核验的样本。' }}</p>
+      <h3>快速 Ping 采样明细</h3><p class="playback-boundary">历史地址：{{ historicalAddress ?? '未保留字面 IP' }}；{{ factEvidence === 'copy' ? '整站副本已验证清单内的已提交事实，未重新验证源站 Raw。' : factEvidence === 'enrolled' ? '已核对原始日志、回执、任务及已提交事实。' : '仅显示独立核验的样本。' }}</p>
       <el-table :data="facts" size="small"><el-table-column label="接收时间"><template #default="{ row }">{{ format(row.received_at) }}</template></el-table-column><el-table-column label="探测结果"><template #default="{ row }">{{ row.outcome === 'REPLY' ? '收到回复' : '未收到回复' }}</template></el-table-column><el-table-column label="RTT (ms)"><template #default="{ row }">{{ row.rtt_ms ?? '未知' }}</template></el-table-column></el-table>
     </section>
   </section>

@@ -8,7 +8,9 @@ import json
 import re
 import sqlite3
 
-from netconsole.repositories.v2_integer_foundation import _verify_formal_quick_ping_schema
+from netconsole.repositories.v2_integer_foundation import (
+    _verify_formal_quick_ping_schema, _verify_exact_table, _QUICK_PING_COMPLETION_EVIDENCE_DDL,
+)
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_quick_ping_admission import (
     AdmittedQuickPing, ClaimedQuickPingDispatch, QuickPingAdmission, _admission_transaction, _exact_task_state, _require_task_site,
@@ -27,7 +29,15 @@ def _facts_content_sha256(rows: tuple[tuple, ...]) -> str:
     return sha256(data).hexdigest()
 
 
-def _publish_verified_facts(site, history, session_id: int, rows: tuple[tuple, ...]) -> None:
+def _has_completion_evidence(db):
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='quick_ping_completion_evidence'").fetchone() is None:
+        return False
+    _verify_exact_table(db, "quick_ping_completion_evidence", _QUICK_PING_COMPLETION_EVIDENCE_DDL,
+                        "Quick Ping completion evidence")
+    return True
+
+
+def _publish_verified_facts(site, history, session_id: int, rows: tuple[tuple, ...], *, proof: bytes | None = None) -> None:
     _no_live_journals(history)
     with closing(sqlite3.connect(history.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
@@ -46,6 +56,19 @@ def _publish_verified_facts(site, history, session_id: int, rows: tuple[tuple, .
                 raise ValueError("Quick Ping History already has conflicting session facts")
             if not saved:
                 db.executemany(_SQL_FIELDS, rows)
+            if _has_completion_evidence(db):
+                if type(proof) is not bytes or not 1 <= len(proof) <= 16384:
+                    raise ValueError("complete Quick Ping proof required for provisioned History")
+                evidence = (session_id, rows[0][3], rows[0][-1], _facts_content_sha256(rows), sha256(proof).hexdigest(), proof)
+                previous = db.execute(
+                    "SELECT * FROM quick_ping_completion_evidence WHERE session_id=?", (session_id,),
+                ).fetchone()
+                if previous is None:
+                    if saved:
+                        raise ValueError("existing Quick Ping facts lack original completion evidence")
+                    db.execute("INSERT INTO quick_ping_completion_evidence VALUES (?,?,?,?,?,?)", evidence)
+                elif previous != evidence:
+                    raise ValueError("Quick Ping completion evidence conflicts")
             db.execute("COMMIT")
         except BaseException:
             if db.in_transaction:
@@ -54,6 +77,10 @@ def _publish_verified_facts(site, history, session_id: int, rows: tuple[tuple, .
     with closing(site._open("history")) as db:
         if tuple(db.execute(_SELECT, (session_id,)).fetchall()) != rows:
             raise ValueError("Quick Ping Facts cold History readback did not verify")
+        if _has_completion_evidence(db) and db.execute(
+            "SELECT * FROM quick_ping_completion_evidence WHERE session_id=?", (session_id,),
+        ).fetchone() != (session_id, rows[0][3], rows[0][-1], _facts_content_sha256(rows), sha256(proof).hexdigest(), proof):
+            raise ValueError("Quick Ping completion evidence cold readback did not verify")
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,13 +132,12 @@ def _read_published_facts(
     return tuple(results)
 
 
-def read_stopped_copy_quick_ping_facts(
+def read_completed_quick_ping_facts(
     site, *, task_id: int, session_id: int, prior_launch_id: str,
 ) -> tuple[QuickPingAdmission, tuple[PublishedQuickPingFact, ...]]:
-    """Match copied Tasks and committed History; the caller holds the approved byte manifest.
+    """Read exact terminal Tasks and committed Facts under a held read lease.
 
-    This is not a source-run approval or a fresh Raw verification. It must not
-    resolve the original site, consult mutable Static, or enable a collector.
+    The caller must establish independent Raw or stopped-copy authority.
     """
     if not site.active():
         raise PermissionError("stopped-copy lease ended")
@@ -134,6 +160,31 @@ def read_stopped_copy_quick_ping_facts(
     if not site.active():
         raise PermissionError("stopped-copy lease ended")
     return target, probes
+
+
+
+def read_stopped_copy_quick_ping_facts(site, **selection):
+    """Manifest-bound copied Facts; no source Raw verification claimed."""
+    return read_completed_quick_ping_facts(site, **selection)
+
+
+def read_quick_ping_completion_evidence(site, *, task_id, session_id, launch_id):
+    target, probes = read_completed_quick_ping_facts(site, task_id=task_id, session_id=session_id, prior_launch_id=launch_id)
+    with closing(site._open("history")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN")
+        if not _has_completion_evidence(db):
+            raise PermissionError("original Quick Ping completion evidence not provisioned")
+        evidence = db.execute(
+            "SELECT * FROM quick_ping_completion_evidence WHERE session_id=?", (session_id,),
+        ).fetchone()
+        rows = tuple(db.execute(_SELECT, (session_id,)).fetchall())
+    if evidence is None or evidence[:4] != (session_id, task_id, launch_id, _facts_content_sha256(rows)):
+        raise PermissionError("original Quick Ping completion evidence differs from committed Facts")
+    if (type(evidence[5]) is not bytes or not 1 <= len(evidence[5]) <= 16384
+            or evidence[4] != sha256(evidence[5]).hexdigest() or not site.active()):
+        raise PermissionError("original Quick Ping completion evidence invalid")
+    return target, probes, rows, evidence[5]
 
 
 def _mark_quick_ping_complete(site, claim: ClaimedQuickPingDispatch) -> None:

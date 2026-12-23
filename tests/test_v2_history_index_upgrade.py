@@ -122,6 +122,7 @@ def trial(monkeypatch, tmp_path):
         db.execute("DROP INDEX heartbeat_history_range")
         db.execute("DROP INDEX quick_ping_history_range")
         db.execute("DROP INDEX collection_history_raw_locator")
+        db.execute("DROP TABLE quick_ping_completion_evidence")
         db.executemany("INSERT INTO collection_history_index VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
             (i, i, 12, "HEARTBEAT", 3, 4, device, 2, "PRIMARY", 100, "OBSERVED", 1,
              "a"*64, "b"*32, "c"*32, locator)
@@ -619,3 +620,23 @@ def test_raw_locator_index_seeks_deep_equal_time_collection_without_prefix_scan(
         plan = str(db.execute("EXPLAIN QUERY PLAN " + new, (locator,)).fetchall())
         assert "SEARCH" in plan and "collection_history_raw_locator" in plan and "TEMP B-TREE" not in plan
         assert old_steps >= 500 and new_steps <= 2
+
+
+def test_quick_ping_stopped_proof_table_upgrade_does_not_backfill_old_runs(trial):
+    from netconsole.repositories.v2_integer_foundation import _QUICK_PING_COMPLETION_EVIDENCE_DDL
+    q = trial.approval
+    approval = maintenance.TrustedQuickPingProofMaintenanceApproval(
+        q.reservation, q.source, q.backup, q.static_file_id, q.history_file_id, "QUICK_PING_COMPLETION_PROOF_V1",
+    )
+    before = _fingerprints(trial.site, exclude_history=True)
+    backup = _fingerprints(trial.backup)
+    result = maintenance.upgrade_approved_quick_ping_proof_history(approval, trial.manifest, trial.owner)
+    assert result.created and result.schema_version_after - result.schema_version_before == 1
+    with closing(sqlite3.connect(trial.history)) as db:
+        assert db.execute("SELECT sql FROM sqlite_schema WHERE name='quick_ping_completion_evidence'").fetchone() == (_QUICK_PING_COMPLETION_EVIDENCE_DDL,)
+        assert db.execute("SELECT count(*) FROM quick_ping_completion_evidence").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM quick_ping_facts").fetchone()[0] > 0
+    after = trial.history.read_bytes()
+    repeated = maintenance.upgrade_approved_quick_ping_proof_history(approval, trial.manifest, trial.owner)
+    assert not repeated.created and trial.history.read_bytes() == after
+    assert _fingerprints(trial.site, exclude_history=True) == before and _fingerprints(trial.backup) == backup

@@ -10,7 +10,7 @@ from threading import Event, Lock
 from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.application.rail_transit.v2_integer_syslog_desktop import IntegerSyslogDesktopRuntime
-from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import PublishedQuickPingCompletion
+from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (PublishedQuickPingCompletion, read_enrolled_quick_ping_completion)
 from netconsole.application.rail_transit.v2_persistent_quick_ping_native import quick_ping_configuration
 from netconsole.application.rail_transit.v2_integer_syslog_desktop import (
     SyslogListenerConfig, syslog_listener_revision,
@@ -1130,7 +1130,7 @@ def open_v2_persistent_catalog(
                 admitted = reader.approval.start.approved_admission
                 if (requested_task, requested_session) != (admitted.task_id, admitted.session_id):
                     raise HTTPException(409, "Quick Ping History task scope changed", headers=_NO_STORE)
-            elif quick_ping_prior_history is None or requested_task is None or requested_session is None:
+            elif (quick_ping_prior_history is None and runtime_admission is None) or requested_task is None or requested_session is None:
                 raise HTTPException(403, "operator Quick Ping History approval required", headers=_NO_STORE)
             if not site.active():
                 raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
@@ -1139,11 +1139,21 @@ def open_v2_persistent_catalog(
             except ValueError:
                 raise HTTPException(400, "invalid Quick Ping History receive range", headers=_NO_STORE) from None
             page_meta = {}
+            evidence_meta = {}
             try:
                 if prior_launch_id is None:
                     probes = reader.read()
                     target = reader.approval.start.scope.approved_request
                     approved_address = reader.approval.start.approved_address
+                elif runtime_admission is not None and quick_ping_prior_history is None:
+                    if re.fullmatch("[a-f0-9]{32}", prior_launch_id) is None or prior_launch_id == launch_id:
+                        raise ValueError("invalid prior Quick Ping capture launch")
+                    with runtime_admission.hold_site() as (read_site, root, held):
+                        target, probes, approved_address = read_enrolled_quick_ping_completion(
+                            read_site, root, held, task_id=requested_task, session_id=requested_session,
+                            capture_launch_id=prior_launch_id,
+                        )
+                    evidence_meta = {"evidence": "ENROLLED_TASKS_RAW_FACTS_RECONCILED"}
                 else:
                     verified = quick_ping_prior_history.read_proof(prior_launch_id, requested_task, requested_session)
                     if type(verified) is not VerifiedQuickPingPriorHistory or encode_id(verified.target.site_id) != binding["site_id"]:
@@ -1163,8 +1173,10 @@ def open_v2_persistent_catalog(
                 raise HTTPException(403, "operator Quick Ping History approval required", headers=_NO_STORE) from None
             except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                 raise HTTPException(503, "Quick Ping History unavailable", headers=_NO_STORE) from None
+            if not site.active():
+                raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
             return {
-                **binding, **page_meta, "task_id": encode_id(requested_task), "session_id": encode_id(requested_session),
+                **binding, **page_meta, **evidence_meta, "task_id": encode_id(requested_task), "session_id": encode_id(requested_session),
                 **({"prior_launch_id": prior_launch_id} if prior_launch_id is not None else {}),
                 "target": {"device_id": encode_id(target.device_id), "address_id": encode_id(target.address_id),
                            "role": target.role, "approved_address": approved_address},

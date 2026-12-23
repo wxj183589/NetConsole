@@ -638,3 +638,21 @@ it('uses enrolled native Heartbeat replay instead of current-run or copy-only da
   expect(wrapper.text()).toContain('已核对原始日志、回执、任务及已提交事实')
   wrapper.unmount()
 })
+
+it('displays verified enrolled Quick Ping historical facts with original probe address', async () => {
+  mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1, enrolled_history_read: true })
+  mocks.facts.mockResolvedValue({ ...wire, model:'netconsole-v2-integer', schema_version:1, task_id:6, session_id:8,
+    prior_launch_id:row.capture_launch_id, has_more:false, next_cursor:null, evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED',
+    target: { device_id:17, address_id:13, role:'BACKUP', approved_address:'10.0.0.4' },
+    facts:[{ probe_sequence:0, received_at:row.received_at, outcome:'REPLY', rtt_ms:3 }] })
+  const wrapper = open(); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[2]!.vm.$emit('update:modelValue', '13')
+  wrapper.findComponent({ name:'ElDatePicker' }).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查看采样')!.trigger('click'); await flushPromises()
+  expect(wrapper.text()).toContain('历史地址：10.0.0.4')
+  expect(wrapper.text()).toContain('已核对原始日志、回执、任务及已提交事实')
+  expect(wrapper.text()).not.toContain('未重新验证源站 Raw')
+  wrapper.unmount()
+})

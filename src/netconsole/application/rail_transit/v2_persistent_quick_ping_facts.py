@@ -1,11 +1,12 @@
 """Controlled Quick Ping admission, completed-probe projection and readback."""
 
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 from ipaddress import ip_address
 import json
 from math import isfinite
+from types import SimpleNamespace
 import re
 
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
@@ -13,7 +14,8 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
     _reserve_persistent_v2_collector,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import (
-    PersistentQuickPingRawReceipt, TrustedQuickPingRawSlot, _cold_verified_slot,
+    PersistentQuickPingRawReceipt, TrustedQuickPingRawSlot, _cold_verified_slot, canonical_quick_ping_receipt,
+    FPING_OUTPUT_LIMIT, _MAX_RECEIPT,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import (
     BoundedQuickPingRawRun, _owner_confirmed_exit_status,
@@ -29,6 +31,8 @@ from netconsole.repositories.v2_persistent_quick_ping_facts import (
     _read_published_facts,
 )
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.repositories.v2_persistent_quick_ping_facts import read_quick_ping_completion_evidence
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,13 +222,94 @@ def publish_verified_quick_ping_completion(
             if record is not None:
                 records.append(record)
         rows = _facts_rows(approval, run, records, exit_status)
-        _publish_verified_facts(site, history, run.claim.admitted.session_id, rows)
+        proof = json.dumps({
+            "kind": "netconsole-v2-quick-ping-native-completion", "schema": 1,
+            "admitted": asdict(run.claim.admitted), "target": asdict(run.claim.approved_target),
+            "address": run.claim.address, "launch_id": approval.launch_id, "exit_status": exit_status,
+            "directory_id": approval.slots[0].directory_id,
+            "slots": [[slot.sequence, slot.raw_file_id, slot.receipt_file_id] for slot in approval.slots],
+            "receipts": [asdict(item) for item in run.receipts],
+        }, sort_keys=True, separators=(",", ":")).encode("ascii")
+        _publish_verified_facts(site, history, run.claim.admitted.session_id, rows, proof=proof)
         _mark_quick_ping_complete(site, run.claim)
         admitted, target = run.claim.admitted, run.claim.approved_target
         facts_digest = _facts_content_sha256(rows)
         _require_completed_facts_scope(site, target, admitted)
         _read_published_facts(site, admitted, target, approval.launch_id, expected_facts_sha256=facts_digest)
         return PublishedQuickPingCompletion(admitted, approval.launch_id, facts_digest, len(rows))
+
+
+def read_enrolled_quick_ping_completion(site, root, held, *, task_id, session_id, capture_launch_id):
+    """Cold-reconcile an original completed run, not a new execution grant."""
+    if not site.active() or not {"static", "tasks", "history"}.issubset(site.domains):
+        raise PermissionError("enrolled Quick Ping replay requires native site and domain pins")
+    target, probes, rows, payload = read_quick_ping_completion_evidence(
+        site, task_id=task_id, session_id=session_id, launch_id=capture_launch_id,
+    )
+    admitted = AdmittedQuickPing(site.site_id, target.admission_id, task_id, session_id)
+    proof = json.loads(payload, object_pairs_hook=_unique)
+    keys = {"kind","schema","admitted","target","address","launch_id","exit_status","directory_id","slots","receipts"}
+    if (type(proof) is not dict or set(proof) != keys
+            or json.dumps(proof, sort_keys=True, separators=(",", ":")).encode("ascii") != payload
+            or proof["kind"] != "netconsole-v2-quick-ping-native-completion" or type(proof["schema"]) is not int
+            or proof["schema"] != 1 or proof["admitted"] != asdict(admitted) or proof["target"] != asdict(target)
+            or proof["launch_id"] != capture_launch_id or type(proof["exit_status"]) is not int
+            or proof["exit_status"] not in {0,1}):
+        raise PermissionError("Quick Ping persisted completion proof scope differs")
+    address = ip_address(proof["address"])
+    if str(address) != proof["address"] or address.is_unspecified or address.is_multicast:
+        raise ValueError("Quick Ping completion proof address invalid")
+    slots, receipts = proof["slots"], proof["receipts"]
+    if type(slots) is not list or type(receipts) is not list or not 4 <= len(receipts) <= len(slots) <= 8:
+        raise ValueError("bounded Quick Ping completion proof required")
+    ids = [proof["directory_id"], root.file_id]
+    for i, slot in enumerate(slots, 1):
+        if type(slot) is not list or len(slot) != 3 or type(slot[0]) is not int or slot[0] != i:
+            raise ValueError("invalid Quick Ping completion slot sequence")
+        ids.extend(slot[1:])
+    if any(type(identity) is not str or not re.fullmatch("[a-f0-9]{32}", identity) for identity in ids) or len(set(ids)) != len(ids):
+        raise ValueError("Quick Ping completion native identities alias")
+    # Runtime already pins the Raw layer; pin the exact captured directory and
+    # each original pair, including the unused tail. Never infer probe data.
+    capture = site.directory / "raw" / "quick_ping"
+    folder = capture / f"task-{task_id}-session-{session_id}"
+    _pin_raw_object(root, capture, held, directory=True)
+    if _pin_raw_object(root, folder, held, directory=True)[1] != proof["directory_id"]:
+        raise PermissionError("Quick Ping completion directory identity changed")
+    records = []
+    verified_receipts = []
+    for sequence, raw_id, receipt_id in slots:
+        raw, actual_raw = _pin_raw_object(root, folder / f"{sequence}.raw", held)
+        receipt, actual_receipt = _pin_raw_object(root, folder / f"{sequence}.receipt", held)
+        if (actual_raw, actual_receipt) != (raw_id, receipt_id):
+            raise PermissionError("Quick Ping completion Raw pair identity changed")
+        size = root.api.snapshot_length(raw, FPING_OUTPUT_LIMIT)
+        receipt_size = root.api.snapshot_length(receipt, _MAX_RECEIPT)
+        if sequence > len(receipts):
+            if size or receipt_size:
+                raise ValueError("Quick Ping unconfirmed Raw tail")
+            continue
+        raw_body = root.api.read_snapshot(raw, size)
+        receipt_body = root.api.read_snapshot(receipt, receipt_size)
+        meta = json.loads(receipt_body, object_pairs_hook=_unique)
+        if type(meta) is not dict:
+            raise ValueError("invalid original Quick Ping receipt")
+        stamp, timeout = meta.get("received_at"), meta.get("timeout_ms")
+        canonical, seal = canonical_quick_ping_receipt(sequence, admitted, target, str(address), raw_body, stamp, timeout)
+        if canonical != receipt_body or asdict(seal) != receipts[sequence-1]:
+            raise ValueError("Quick Ping receipt differs from persisted native completion proof")
+        records.append((raw_body, stamp, timeout))
+        verified_receipts.append(seal)
+    # Reuse the exact existing projector without creating a trusted dispatch or
+    # in-process owner proof. Exit status comes only from the durable native
+    # owner evidence committed with the original Facts.
+    projection = SimpleNamespace(
+        claim=SimpleNamespace(admitted=admitted, approved_target=target, address=str(address)),
+        receipts=tuple(verified_receipts),
+    )
+    if _facts_rows(SimpleNamespace(launch_id=capture_launch_id), projection, records, proof["exit_status"]) != rows or not site.active():
+        raise ValueError("Quick Ping original Raw projection differs from committed Facts")
+    return target, probes, str(address)
 
 
 @contextmanager

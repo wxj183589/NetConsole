@@ -49,6 +49,14 @@ _QUICK_PING_FACTS_DDL = """CREATE TABLE quick_ping_facts (
        OR (outcome='NO_REPLY' AND rtt_ms IS NULL)),
     PRIMARY KEY(session_id, probe_sequence)
 ) STRICT, WITHOUT ROWID"""
+_QUICK_PING_COMPLETION_EVIDENCE_DDL = """CREATE TABLE quick_ping_completion_evidence (
+    session_id INTEGER PRIMARY KEY CHECK(session_id > 0),
+    task_id INTEGER NOT NULL UNIQUE CHECK(task_id > 0),
+    launch_id TEXT NOT NULL CHECK(length(launch_id) = 32),
+    facts_sha256 TEXT NOT NULL CHECK(length(facts_sha256) = 64),
+    proof_sha256 TEXT NOT NULL CHECK(length(proof_sha256) = 64),
+    proof BLOB NOT NULL CHECK(length(proof) BETWEEN 1 AND 16384)
+) STRICT"""
 # The original receipt retains its offset; this separate deterministic
 # expression orders only metadata by absolute UTC milliseconds.
 # Exact integer milliseconds from offset-aware, millisecond-resolution stamps.
@@ -1370,6 +1378,7 @@ def _build_integer_site(
                 connection.execute(_FORMAL_QUICK_PING_SCHEMA[domain][1])
                 if domain == "history":
                     connection.execute(_QUICK_PING_HISTORY_RANGE_DDL)
+                    connection.execute(_QUICK_PING_COMPLETION_EVIDENCE_DDL)
             if include_formal_syslog and domain in _FORMAL_SYSLOG_SCHEMA:
                 for _kind, _name, _table, ddl in _FORMAL_SYSLOG_SCHEMA[domain]:
                     connection.execute(ddl)

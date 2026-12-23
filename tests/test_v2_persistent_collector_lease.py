@@ -1191,8 +1191,8 @@ def test_scope_drift_between_history_and_tasks_commit_cannot_publish_completion(
     run = proof()
     original = facts._publish_verified_facts
 
-    def change_tasks_after_history(*args):
-        original(*args)
+    def change_tasks_after_history(*args, **kwargs):
+        original(*args, **kwargs)
         with sqlite3.connect(tasks) as db:
             db.execute("UPDATE sessions SET source_id=99")
         db.close()
@@ -1702,6 +1702,24 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         reopened = runtime.ProductRuntimeAdmission(selection, receipt, "b"*32)
     assert reopened.local_source_state() == "READY"
     assert reopened.resolve_target(33,23).source_id == local_source
+    # A restarted real Catalog launch reopens the exact prior native run
+    # without any staged prior-read grant or current-owner in-memory state.
+    with catalog.open_v2_persistent_catalog(
+        enrollment, session_token=token, launch_id="b"*32, runtime_admission=reopened,
+        live_static_enrollment=reopened.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        query = {**params, "launch_id":"b"*32, "prior_launch_id":launch,
+                 "task_id":ids[0][0], "session_id":ids[0][1], "limit":3}
+        assert client.get(base + "/history", params=query).status_code == 401
+        response = client.get(base + "/history", params=query, headers=headers)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["evidence"] == "ENROLLED_TASKS_RAW_FACTS_RECONCILED"
+        assert body["prior_launch_id"] == launch and body["target"]["approved_address"] == "127.0.0.1"
+        assert len(body["facts"]) == 3 and not body["has_more"]
+        assert client.get(base + "/history", params=query | {"session_id":ids[1][1]}, headers=headers).status_code == 403
+        assert client.get(base + "/history", params=query | {"prior_launch_id":"e"*32}, headers=headers).status_code in {403,503}
+        assert len(spawned) == 2
     with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
         db.execute("INSERT INTO source_generations VALUES (?,2)", (local_source,))
     db.close()
@@ -1709,3 +1727,91 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
     with pytest.raises(PermissionError):
         reopened.allocate_target(11,22)
     assert len(spawned) == 2 and not exclusive
+
+
+def test_enrolled_quick_ping_completion_reopens_original_native_proof(facts_trial):
+    from contextlib import ExitStack
+    from hashlib import sha256
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from threading import Event
+
+    facts, authority, tasks, history, paths, proof = facts_trial
+    run = proof(losses=(1,), sequences=(2,0,1))
+    assert facts.publish_completed_quick_ping_facts(authority, run, current_launch_id=authority.launch_id) == 3
+    request = authority.start.scope.approved_request
+    admitted = authority.start.approved_admission
+
+    def reopen():
+        with facts.pin_persistent_windows_root(authority.start.scope.reservation.enrollment.root) as root, ExitStack() as held:
+            # Isolated native driver fixture; actual sqlite reload, no live
+            # owner or previously supplied completion witness is consulted.
+            site = _ReadOnlySite(tasks.parent, admitted.site_id, Event())
+            return facts.read_enrolled_quick_ping_completion(site, root, held, task_id=admitted.task_id,
+                    session_id=admitted.session_id, capture_launch_id=authority.launch_id)
+
+    target, probes, address = reopen()
+    assert target == request and address == "127.0.0.1"
+    assert [p.outcome for p in probes] == ["REPLY","NO_REPLY","REPLY"]
+    assert probes[1].rtt_ms is None
+    with sqlite3.connect(history) as db:
+        original, digest = db.execute("SELECT proof,proof_sha256 FROM quick_ping_completion_evidence").fetchone()
+        assert digest == sha256(original).hexdigest()
+        modified = json.loads(original)
+        modified["exit_status"] = 1
+        changed = json.dumps(modified, sort_keys=True, separators=(",",":")).encode("ascii")
+        db.execute("UPDATE quick_ping_completion_evidence SET proof=?", (changed,))
+    with pytest.raises(PermissionError, match="evidence invalid"):
+        reopen()
+    # Even a coherently re-hashed wrong exit witness fails the existing
+    # strict three-probe parser; no invented all-loss result.
+    with sqlite3.connect(history) as db:
+        db.execute("UPDATE quick_ping_completion_evidence SET proof_sha256=?", (sha256(changed).hexdigest(),))
+    with pytest.raises(ValueError, match="matching probe"):
+        reopen()
+    with sqlite3.connect(history) as db:
+        db.execute("UPDATE quick_ping_completion_evidence SET proof=?,proof_sha256=?", (original,digest))
+    assert reopen()[1] == probes
+    changed_identity = json.loads(original)
+    changed_identity["slots"][0][1] = "f"*32
+    changed = json.dumps(changed_identity, sort_keys=True, separators=(",",":")).encode("ascii")
+    with sqlite3.connect(history) as db:
+        db.execute("UPDATE quick_ping_completion_evidence SET proof=?,proof_sha256=?", (changed,sha256(changed).hexdigest()))
+    with pytest.raises(PermissionError, match="Raw pair identity changed"):
+        reopen()
+    with sqlite3.connect(history) as db:
+        db.execute("UPDATE quick_ping_completion_evidence SET proof=?,proof_sha256=?", (original,digest))
+    raw = paths[1]
+    original_raw = raw.read_bytes()
+    raw.write_bytes(original_raw + b"x")
+    with pytest.raises(ValueError, match="receipt differs"):
+        reopen()
+    raw.write_bytes(original_raw)
+    paths[-1].write_bytes(b"unexpected")
+    with pytest.raises(ValueError, match="unconfirmed Raw tail"):
+        reopen()
+    paths[-1].write_bytes(b"")
+    with sqlite3.connect(history) as db:
+        db.execute("DELETE FROM quick_ping_completion_evidence")
+    with pytest.raises(PermissionError, match="completion evidence differs"):
+        reopen()
+
+
+def test_existing_quick_ping_site_without_completion_table_keeps_old_read_proof(facts_trial):
+    from contextlib import ExitStack
+    from threading import Event
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+
+    facts, authority, tasks, history, _paths, proof = facts_trial
+    with sqlite3.connect(history) as db:
+        db.execute("DROP TABLE quick_ping_completion_evidence")
+    run = proof()
+    assert facts.publish_completed_quick_ping_facts(authority, run, current_launch_id=authority.launch_id) == 3
+    assert len(facts.read_published_quick_ping_facts(authority)) == 3
+    before = history.read_bytes()
+    admitted = authority.start.approved_admission
+    with facts.pin_persistent_windows_root(authority.start.scope.reservation.enrollment.root) as root, ExitStack() as held:
+        site = _ReadOnlySite(tasks.parent, admitted.site_id, Event())
+        with pytest.raises(PermissionError, match="not provisioned"):
+            facts.read_enrolled_quick_ping_completion(site, root, held, task_id=admitted.task_id,
+                   session_id=admitted.session_id, capture_launch_id=authority.launch_id)
+    assert history.read_bytes() == before

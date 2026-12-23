@@ -110,17 +110,23 @@ def _timed_receipt(
         or type(payload) is not bytes or not 1 <= len(payload) <= FPING_OUTPUT_LIMIT
     ):
         raise ValueError("Quick Ping Raw requires the independently approved bounded output slot")
+    return canonical_quick_ping_receipt(slot.sequence, claim.admitted, claim.approved_target,
+                                        claim.address, payload, received_at, timeout_ms)
+
+
+def canonical_quick_ping_receipt(sequence, admitted, target, address, payload, received_at, timeout_ms):
+    """Pure canonical receipt codec shared by verified writer and cold replay."""
+    if type(sequence) is not int or not 1 <= sequence <= _MAX_SEQUENCE or type(payload) is not bytes or not 1 <= len(payload) <= FPING_OUTPUT_LIMIT:
+        raise ValueError("invalid bounded Quick Ping receipt input")
     validate_timed_parser_inputs(received_at, timeout_ms)
     raw_digest = sha256(payload).hexdigest()
     receipt = json.dumps({
-        "schema": 1, "kind": "quick-ping-timed-output", "sequence": slot.sequence,
-        "admitted": asdict(claim.admitted), "target": asdict(claim.approved_target),
-        "address": claim.address, "size": len(payload), "raw_sha256": raw_digest,
+        "schema": 1, "kind": "quick-ping-timed-output", "sequence": sequence,
+        "admitted": asdict(admitted), "target": asdict(target),
+        "address": address, "size": len(payload), "raw_sha256": raw_digest,
         "received_at": received_at, "timeout_ms": timeout_ms,
     }, sort_keys=True, separators=(",", ":")).encode("ascii")
-    return receipt, PersistentQuickPingRawReceipt(
-        slot.sequence, len(payload), raw_digest, sha256(receipt).hexdigest(),
-    )
+    return receipt, PersistentQuickPingRawReceipt(sequence, len(payload), raw_digest, sha256(receipt).hexdigest())
 
 
 def _cold_verified_slot(root, slot, directory, held, claim, receipt):
