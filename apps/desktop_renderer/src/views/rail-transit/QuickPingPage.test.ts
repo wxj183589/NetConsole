@@ -231,6 +231,34 @@ describe('QuickPingPage', () => {
     wrapper.unmount()
   })
 
+  it.each(['PERSISTED', 'UNCONFIRMED'])('retries only the approved History without manufacturing completion evidence (%s)', async completion_witness => {
+    enableNative()
+    nativeApi.status.mockResolvedValue({
+      site_id: nativeScope.siteId, launch_id: nativeScope.launchId, status: 'completed', task_id: 101, session_id: 202, completion_witness,
+    })
+    nativeApi.history.mockRejectedValueOnce(new Error('temporary readback failure')).mockResolvedValue(nativeVerifiedHistory())
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true },
+      global: { stubs: { ElButton: { props: ['disabled'], emits: ['click'], template: `<button :disabled="disabled" @click="$emit('click')"><slot /></button>` } } } })
+    try {
+      await flushPromises()
+      const vm = wrapper.vm as unknown as { nativeState: string; nativeFacts: unknown[]; nativeHistoryState: string; retryNativeHistory: () => Promise<void> }
+      expect(vm.nativeState).toBe('已完成，结果待确认')
+      const retry = wrapper.get('[data-testid="native-quick-ping-history-retry"]')
+      expect(retry.text()).toContain('重试读取结果')
+      await retry.trigger('click'); await flushPromises()
+      expect(vm.nativeHistoryState).toBe('verified')
+      expect(vm.nativeFacts).toHaveLength(3)
+      expect(vm.nativeState).toBe(completion_witness === 'PERSISTED' ? '已完成' : '已完成，结果待确认')
+      expect(nativeApi.history).toHaveBeenCalledTimes(2)
+      expect(nativeApi.start).not.toHaveBeenCalled()
+      expect(nativeApi.stop).not.toHaveBeenCalled()
+      runtime.config = { integerPersistentReadOnly: { ...nativeScope, launchId: 'c'.repeat(32) } }
+      await vm.retryNativeHistory()
+      expect(nativeApi.history).toHaveBeenCalledTimes(2)
+      expect(api.start).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
   it('stops through the native owner and keeps the start request alive until cancellation is confirmed', async () => {
     enableNative()
     let resolveStart!: (value: unknown) => void

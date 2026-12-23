@@ -35,6 +35,7 @@ const nativeError = ref('')
 const nativeLoading = ref(false)
 const nativeHistoryRange = ref<Date[] | null>([])
 const nativeHistoryState = ref<'idle' | 'loading' | 'verified' | 'failed'>('idle')
+const nativeCompletionWitness = ref<IntegerQuickPingStatus['completion_witness']>()
 const nativeTaskId = ref('')
 const nativeSessionId = ref('')
 const nativeConfiguration = computed(() => nativeApprovedTarget.value?.configuration)
@@ -88,7 +89,7 @@ function resetNative(message = ''): void {
   nativeDevice.value = undefined
   nativeDeviceId.value = ''
   nativeAddressId.value = ''
-  nativeFacts.value = []; nativeHistoryState.value = 'idle'
+  nativeFacts.value = []; nativeHistoryState.value = 'idle'; nativeCompletionWitness.value = undefined
   nativeTaskId.value = ''
   nativeSessionId.value = ''
   nativeHistoryRange.value = []
@@ -134,7 +135,7 @@ async function loadNativeDevice(deviceId: string): Promise<void> {
   nativeError.value = ''
   nativeDevice.value = undefined
   nativeAddressId.value = ''
-  nativeFacts.value = []; nativeHistoryState.value = 'idle'
+  nativeFacts.value = []; nativeHistoryState.value = 'idle'; nativeCompletionWitness.value = undefined
   nativeTaskId.value = ''
   nativeSessionId.value = ''
   try {
@@ -177,7 +178,7 @@ async function initializeNative(): Promise<void> {
   nativeDevice.value = undefined
   nativeDeviceId.value = ''
   nativeAddressId.value = ''
-  nativeFacts.value = []; nativeHistoryState.value = 'idle'
+  nativeFacts.value = []; nativeHistoryState.value = 'idle'; nativeCompletionWitness.value = undefined
   nativeTaskId.value = ''
   nativeSessionId.value = ''
   nativeHistoryRange.value = []
@@ -209,6 +210,7 @@ async function initializeNative(): Promise<void> {
       throw new Error('Quick Ping 状态与当前局点不匹配')
     }
     nativeState.value = nativeStatusLabel(status)
+    if (status.status === 'completed') nativeCompletionWitness.value = status.completion_witness
     if (status.task_id !== undefined) nativeTaskId.value = String(status.task_id)
     if (status.session_id !== undefined) nativeSessionId.value = String(status.session_id)
     if (status.status === 'completed' && nativeTaskId.value && nativeSessionId.value) {
@@ -279,6 +281,8 @@ async function readNativeHistory(taskId: string, sessionId: string, parentSignal
       previous = fact.probe_sequence
     }
     nativeFacts.value = history.facts; nativeHistoryState.value = 'verified'
+    // Readback can recover presentation, not create a completion witness.
+    if (nativeState.value.startsWith('已完成') && nativeCompletionWitness.value === 'PERSISTED') nativeState.value = '已完成'
     return true
   } catch (cause) {
     if (generation === nativeGeneration && request === nativeHistoryRequest && !signal.aborted && exactNativeScope(scope)) {
@@ -292,6 +296,12 @@ async function readNativeHistory(taskId: string, sessionId: string, parentSignal
   }
 }
 
+async function retryNativeHistory(): Promise<void> {
+  const scope = nativeScope.value
+  if (!scope || !exactNativeScope(scope) || nativeLoading.value || !nativeState.value.startsWith('已完成')
+    || !nativeTaskId.value || !nativeSessionId.value) return
+  await readNativeHistory(nativeTaskId.value, nativeSessionId.value)
+}
 async function startNative(): Promise<void> {
   const scope = nativeScope.value
   if (!scope || !exactNativeScope(scope) || !nativeCanStart.value || nativeLoading.value) {
@@ -304,7 +314,7 @@ async function startNative(): Promise<void> {
   nativeLoading.value = true
   nativeError.value = ''
   nativeState.value = '检测中'
-  nativeFacts.value = []; nativeHistoryState.value = 'idle'
+  nativeFacts.value = []; nativeHistoryState.value = 'idle'; nativeCompletionWitness.value = undefined
   nativeTaskId.value = ''
   nativeSessionId.value = ''
   const controller = nativeController = new AbortController()
@@ -330,6 +340,7 @@ async function startNative(): Promise<void> {
     }
     if (started.status !== 'completed') throw new Error('Quick Ping 未完成')
     nativeState.value = '已完成，结果待确认'
+    nativeCompletionWitness.value = started.completion_witness
     if (!started.task_id || !started.session_id) {
       nativeError.value = '已完成的 Quick Ping 未取得任务或历史证据。'
       return
@@ -374,6 +385,7 @@ async function stopNative(): Promise<void> {
       nativeError.value = '检测已取消，已保留已经确认的原始证据。'
     } else if (stopped.status === 'completed') {
       nativeState.value = '已完成，结果待确认'
+      nativeCompletionWitness.value = stopped.completion_witness
       if (stopped.task_id !== undefined) nativeTaskId.value = String(stopped.task_id)
       if (stopped.session_id !== undefined) nativeSessionId.value = String(stopped.session_id)
       if (!nativeTaskId.value || !nativeSessionId.value) {
@@ -774,7 +786,7 @@ onBeforeUnmount(() => {
     </div>
     <div v-if="nativeTaskId" class="detail">
       <div class="metrics"><span>有效样本 <b>{{ nativeHistoryState === 'verified' ? nativeFacts.length : '—' }}</b></span><span>成功 <b>{{ nativeHistoryState === 'verified' ? nativeFacts.filter((fact) => fact.outcome === 'REPLY').length : '—' }}</b></span><span>丢包 <b>{{ nativeHistoryState === 'verified' ? nativeFacts.filter((fact) => fact.outcome === 'NO_REPLY').length : '—' }}</b></span><span>最新 RTT <b>{{ nativeFacts.at(-1)?.rtt_ms ?? '—' }} ms</b></span></div>
-      <div class="toolbar"><el-date-picker v-model="nativeHistoryRange" type="datetimerange" :disabled="!nativeState.startsWith('已完成')" start-placeholder="历史开始时间" end-placeholder="历史结束时间" /><span class="muted">按所选接收时间读取已确认事实（结束不含）</span></div>
+      <div class="toolbar"><el-date-picker v-model="nativeHistoryRange" type="datetimerange" :disabled="!nativeState.startsWith('已完成')" start-placeholder="历史开始时间" end-placeholder="历史结束时间" /><el-button v-if="nativeState.startsWith('已完成')" :disabled="!nativeSessionId || nativeLoading" :loading="nativeHistoryState === 'loading'" data-testid="native-quick-ping-history-retry" @click="retryNativeHistory">{{ nativeHistoryState === 'failed' ? '重试读取结果' : '刷新检测结果' }}</el-button><span class="muted">按所选接收时间读取已确认事实（结束不含）</span></div>
       <QuickPingChart v-if="nativeProbeChart" :rows="nativeProbeChart.rows" :interval-ms="0" :active="active" :start="nativeProbeChart.start" :end="nativeProbeChart.end" discrete-samples />
       <p v-else-if="nativeHistoryState === 'verified' && nativeFacts.length" class="muted">仅显示本范围已确认事实；未构成完整可区分的三点，不绘制推测曲线。</p>
       <table v-if="nativeFacts.length" data-testid="native-quick-ping-facts">
