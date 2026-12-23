@@ -127,6 +127,7 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: /^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/, query: new Set(['site_id','requested_launch_id']), required: new Set(['site_id','requested_launch_id']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/ac-fit-ap-resources\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','address_id','role','address','source_id','generation_id','observed_at_ns','evidence']), required: new Set(['site_id','requested_launch_id','ac_id','address_id','role','address','source_id','generation_id','observed_at_ns','evidence']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/trackside-ap\/export$/,query:new Set(['site_id','requested_launch_id','mode','selected_ids','ap_name','station','station_id','organization_id','include_descendants']),required:new Set(['site_id','requested_launch_id','mode']) },
+  { pattern: /^\/api\/v2\/integer\/catalog\/rail-base-data\/export$/, query: new Set(['site_id','requested_launch_id','category']), required: new Set(['site_id','requested_launch_id','category']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/fit-ap-inventory\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','mode','search','org_id','unassigned','selected_ids']), required: new Set(['site_id','requested_launch_id','ac_id','mode']) },
   { pattern: /^\/api\/v2\/integer\/history-index\/wmesh-event-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','mac','mac_field','keyword','format']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','format']) },
   { pattern: /^\/api\/v2\/integer\/unattended\/history\/export$/, query: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format', 'device_id', 'address_id', 'targets']), required: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format']) },
@@ -795,7 +796,7 @@ export function validateBackendDownloadRequest(value: unknown): BackendDownloadR
   if (/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath) && artifactSuffix!=='.raw') throw new TypeError('V2 Raw requires .raw file')
   if(apiPath==='/api/v2/integer/catalog/trackside-ap/export'&&artifactSuffix!=='.xlsx')throw new TypeError('轨旁 AP 工作簿必须为 XLSX')
   if ((apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export'||apiPath === '/api/v2/integer/catalog/ac-fit-ap-resources/export') && artifactSuffix !== '.xlsx') throw new TypeError('V2 FIT-AP resource workbook requires XLSX')
-  if (apiPath === '/api/v2/integer/catalog/device-archive/export' && artifactSuffix !== '.csv') {
+  if (['/api/v2/integer/catalog/device-archive/export','/api/v2/integer/catalog/rail-base-data/export'].includes(apiPath) && artifactSuffix !== '.csv') {
     throw new TypeError('V2 device archive export must use a CSV Artifact')
   }
   if ((apiPath === '/api/v2/integer/unattended/history/export' || apiPath === '/api/v2/integer/history-index/wmesh-event-export' || apiPath === '/api/v2/integer/history-index/mesh-observation-export') && artifactSuffix !== '.json') {
@@ -1151,6 +1152,11 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
         ||('unassigned' in query&&(query.unassigned!=='true'||'org_id' in query))
         ||('search' in query&&(!query.search||query.search.length>100||query.search.trim()!==query.search||/[\x00-\x1f]/.test(query.search))))
       throw new TypeError('invalid native FIT-AP workbook scope')
+  }
+  if (apiPath === '/api/v2/integer/catalog/rail-base-data/export') {
+    if (!/^[1-9][0-9]{0,18}$/.test(query.site_id)||BigInt(query.site_id)>9223372036854775807n
+      ||!/^[a-f0-9]{32}$/.test(query.requested_launch_id)||!['stations','segments','vehicles'].includes(query.category))
+      throw new TypeError('invalid native rail base-data export scope')
   }
   if (apiPath === '/api/v2/integer/catalog/device-archive/export') {
     const validId = (value: string | undefined): boolean => Boolean(value && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n)

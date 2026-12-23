@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref,shallowRef,onMounted,onBeforeUnmount,computed } from 'vue'
-import { getRuntimeConfig,onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { getRuntimeConfig,onPlatformRuntimeStatusChanged,downloadBackendResource } from '../../platform/runtime'
 import { getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
 import { getRailBaseData,addRailVehicle,editRailVehicle,type RailBaseData } from '../../api/v2RailBaseData'
 import type { RailPlacementScope } from '../../api/v2RailPlacement'
@@ -12,9 +12,10 @@ const {confirm}=useConfirm()
 const scope=shallowRef<RailPlacementScope>(),data=shallowRef<RailBaseData>()
 const error=ref(''),notice=ref(''),busy=ref(false),editable=ref(false),editAllowed=ref(false),fleetCode=ref(''),home=ref('')
 const editing=shallowRef<RailBaseData['vehicles'][number]>()
+const exportBusy=ref(false);const exportStatus=ref('')
 let request:AbortController|undefined
 let unsubscribe:(()=>void)|undefined
-function clear(){request?.abort();scope.value=undefined;data.value=undefined;editable.value=false;editAllowed.value=false;editing.value=undefined;busy.value=false;notice.value='';fleetCode.value='';home.value=''}
+function clear(){request?.abort();scope.value=undefined;data.value=undefined;editable.value=false;editAllowed.value=false;editing.value=undefined;busy.value=false;notice.value='';exportStatus.value='';exportBusy.value=false;fleetCode.value='';home.value=''}
 function matches(s:RailPlacementScope){const r=getRuntimeConfig().integerPersistentReadOnly;return r?.siteId===s.siteId&&r.launchId===s.launchId}
 function verify(s:RailPlacementScope,d:RailBaseData){
   if(identity(d.site_id)!==s.siteId||d.launch_id!==s.launchId||![d.stations,d.segments,d.homes,d.vehicles].every(Array.isArray))throw Error('基础资料范围未核实')
@@ -66,6 +67,21 @@ async function add(){
   }catch(cause){if(scope.value===s)error.value=String(cause)}
   finally{if(scope.value===s)busy.value=false}
 }
+async function exportCategory(category:'stations'|'segments'|'vehicles'){
+  const current=scope.value
+  if(!current||!data.value||!matches(current)||busy.value||exportBusy.value)return
+  const labels={stations:'登记车站（非站序）',segments:'方向区间',vehicles:'车辆基础信息'}
+  exportBusy.value=true;exportStatus.value=''
+  try{
+    const result=await downloadBackendResource({apiPath:'/api/v2/integer/catalog/rail-base-data/export',
+      query:{site_id:current.siteId,requested_launch_id:current.launchId,category},
+      suggestedName:`NetConsole-V2-${labels[category]}.csv`,filters:[{name:'CSV 文件',extensions:['csv']}]})
+    if(scope.value!==current||!matches(current))return
+    if(result.status==='saved')exportStatus.value=`已保存当前局点${labels[category]}。`
+    else if(result.status==='failed')exportStatus.value='导出失败，未确认保存。'
+  }catch{if(scope.value===current)exportStatus.value='导出未确认。'}
+  finally{if(scope.value===current)exportBusy.value=false}
+}
 onMounted(()=>{unsubscribe=onPlatformRuntimeStatusChanged(status=>{if(status.state==='ready')void load();else clear()});void load()})
 onBeforeUnmount(()=>{unsubscribe?.();clear()})
 </script>
@@ -73,9 +89,11 @@ onBeforeUnmount(()=>{unsubscribe?.();clear()})
   <section class="rail-native-base">
     <header><h2>轨道交通 · 基础资料</h2><el-button :disabled="busy" @click="load">刷新</el-button></header>
     <el-alert v-if="error" :title="error" type="error" :closable="false"/><el-alert v-if="notice" :title="notice" type="success" :closable="false"/>
+    <p v-if="exportStatus" role="status">{{exportStatus}}</p>
     <template v-if="data">
       <el-tabs>
         <el-tab-pane label="车辆基础信息">
+          <el-button :disabled="busy||exportBusy||!data.vehicles.length" data-testid="rail-export-vehicles" @click="exportCategory('vehicles')">导出已登记车辆</el-button>
           <p>仅显示已登记车辆编号和确认的归属；未确认归属留空。不推测车辆通信质量、MR映射或运行历史。</p>
           <div v-if="editable||editing" class="vehicle-editor">
             <label>车辆编号 <el-input v-model="fleetCode" :maxlength="80" :disabled="busy"/></label>
@@ -85,6 +103,7 @@ onBeforeUnmount(()=>{unsubscribe?.();clear()})
           <NcDataTable table-id="rail-base-native-vehicles" route-key="/rail-transit/base-data" :data="data.vehicles" :columns="vehicleColumns"><template #cell-actions="{row}"><el-button v-if="editAllowed" :disabled="busy" @click="beginEdit(row)">编辑</el-button></template></NcDataTable>
         </el-tab-pane>
         <el-tab-pane label="车站及区间">
+          <el-button :disabled="busy||exportBusy||!data.stations.length" data-testid="rail-export-stations" @click="exportCategory('stations')">导出已登记车站</el-button><el-button :disabled="busy||exportBusy||!data.segments.length" data-testid="rail-export-segments" @click="exportCategory('segments')">导出方向区间</el-button>
           <p>只显示已登记真实站点及方向区间，列表顺序不表示线路站序；未确认里程/站序不推算。</p>
           <NcDataTable table-id="rail-base-native-stations" route-key="/rail-transit/base-data" :data="data.stations" :columns="stationColumns"/>
           <NcDataTable table-id="rail-base-native-segments" route-key="/rail-transit/base-data" :data="data.segments" :columns="segmentColumns"/>
