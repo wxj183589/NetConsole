@@ -384,10 +384,10 @@ async function presentPersistentCatalog(
           const destination=await dialog.showSaveDialog(window,{title:'保存基础资料升级包',defaultPath:'NetConsole-V2-Static-Upgrade.json',filters:[{name:'V2 Static Upgrade',extensions:['json']}],properties:['dontAddToRecent']})
           if (!isCurrent() || destination.canceled || !destination.filePath) return
           if ((await dialog.showMessageBox(window,{type:'question',title:'确认导出基础资料升级',message:'对照选定的上一版资料，导出当前局点已核验的数据变更？',
-            detail:'只允许新增、改名称、已确认档案字段更新和安全软退役；不修改已有地址、身份和关联。不导出历史、Raw 或任务，不覆盖已有文件。',buttons:['取消','导出'],defaultId:0,cancelId:0})).response!==1 || !isCurrent()) return
+            detail:'只允许新增、首次确认既有 AP 缺失关联、改名称、已确认档案字段更新和安全软退役；不修改已有地址、身份和关联。不导出历史、Raw 或任务，不覆盖已有文件。',buttons:['取消','导出'],defaultId:0,cancelId:0})).response!==1 || !isCurrent()) return
           const result=await owned.exportSelectedStaticUpgrade!(base.filePaths[0],destination.filePath)
           if (isCurrent()) await dialog.showMessageBox(window,{type:result==='saved'?'info':'warning',
-            message:result==='saved'?'已保存带前一版摘要的 V2 基础资料升级包。':result==='exists'?'目标文件已存在，未覆盖。':result==='unconfirmed'?'导出结果未确认，请先检查目标文件。':'不能导出升级包：前一版必须是同局点完整资料，只允许新增、明确改名、已确认档案字段更新及安全软退役，不能改变已有身份或引用。'})
+            message:result==='saved'?'已保存带前一版摘要的 V2 基础资料升级包。':result==='exists'?'目标文件已存在，未覆盖。':result==='unconfirmed'?'导出结果未确认，请先检查目标文件。':'不能导出升级包：前一版必须是同局点完整资料，只允许新增、首次确认 AP 关联、明确改名、已确认档案字段更新及安全软退役，不能改变已有身份或引用。'})
         })().catch(()=>undefined).finally(()=>{fileActionPending=undefined})
       },
     },{
@@ -416,7 +416,7 @@ async function presentPersistentCatalog(
             detail:detail+'\n'+reviewDetail+'\n已有整数身份、地址及历史事实不会更改。请先停止采集，写入成功后会保存新的基础资料版本。',buttons:['取消','确认升级'],defaultId:0,cancelId:0})).response!==1 || !isCurrent()) return
           const applied=await owned.applySelectedStaticUpgrade!(result.previewId)
           if (isCurrent()) await dialog.showMessageBox(window,{type:applied==='imported'?'info':'warning',
-            message:applied==='imported'?'基础资料已更新。请刷新相关业务页面或重启软件，历史不受影响。':applied==='unconfirmed'?'升级结果未确认，请核对当前资料，不要重复提交。':'升级被拒绝或未完成，请检查采集停止状态、版本及已有资料冲突。'})
+            message:applied==='imported'?'基础资料已更新。请刷新相关业务页面或重启软件，历史不受影响。':applied==='unconfirmed'?'升级结果未确认，已提交数据可能存在。请停止操作，保留当前数据及证据，不要重复提交。':'升级被拒绝或未完成，请检查采集停止状态、版本及已有资料冲突。'})
         })().catch(()=>undefined).finally(()=>{fileActionPending=undefined})
       },
     })

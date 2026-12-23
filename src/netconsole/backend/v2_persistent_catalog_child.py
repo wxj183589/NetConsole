@@ -184,6 +184,8 @@ class _SelectedStaticActions:
         from netconsole.application.rail_transit.v2_static_catalog_selected import (
             apply_selected_upgrade,export_selected_upgrade,preview_selected_upgrade,
         )
+        from netconsole.backend.v2_persistent_catalog_writer import PersistentCatalogWriteBlocked
+        from netconsole.application.rail_transit.v2_static_catalog_publish import StaticExportPublicationUnconfirmed
         events={"export-selected-static-upgrade":"static-upgrade-export",
             "preview-selected-static-upgrade":"static-upgrade-preview","apply-selected-static-upgrade":"static-upgrade-apply"}
         if type(message) is not dict or message.get("command") not in events:
@@ -219,6 +221,8 @@ class _SelectedStaticActions:
                 if previous[1].new_site_label is not None:
                     _event(output,"site-label-updated",site_id=str(site_id),launch_id=launch_id,name=previous[1].new_site_label)
 
+        except (PersistentCatalogWriteBlocked,StaticExportPublicationUnconfirmed):
+            result="unconfirmed"
         except FileExistsError:
             result="exists"
         except (OSError,ValueError,RuntimeError,TypeError,sqlite3.DatabaseError):
@@ -232,6 +236,7 @@ class _SelectedStaticActions:
         from netconsole.application.rail_transit.v2_static_catalog_selected import (
             apply_selected_static, export_selected_static, preview_selected_static,
         )
+        from netconsole.application.rail_transit.v2_static_catalog_publish import StaticExportPublicationUnconfirmed
         commands = {
             "export-selected-static": "static-selected-export",
             "preview-selected-static": "static-selected-preview",
@@ -276,6 +281,8 @@ class _SelectedStaticActions:
                     self.preview = (request_id, selected, self.receipt)
                     fields = {"preview_id": request_id, "preview": {key:value for key,value in asdict(selected.preview).items() if value is not None} | {"site_id": str(selected.preview.site_id)}}
                     result = "preview"
+        except StaticExportPublicationUnconfirmed:
+            result = "unconfirmed"
         except FileExistsError:
             result = "exists"
         except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):

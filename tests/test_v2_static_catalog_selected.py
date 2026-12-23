@@ -155,3 +155,23 @@ def test_selected_static_export_rejects_unconfirmed_capture_before_publication(s
     assert sorted(p.name for p in session.folder.iterdir())==["Existing.json"]
     assert previously.read_bytes()==b"do not touch"
     assert all((session.root/path).read_bytes()==data for path,data in session.before.items())
+
+
+def test_selected_static_export_readback_uncertainty_preserves_published_file(session,monkeypatch):
+    path=session.folder/"Published.json"
+    real=publisher.verify_published_static_export
+    def cannot_read(held,name,data):
+        assert path.read_bytes()==data
+        original=held.api.read_snapshot
+        def fail_after_publish(file,length):
+            if file==path:
+                raise OSError("injected final read failure")
+            return original(file,length)
+        with monkeypatch.context() as patch:
+            patch.setattr(held.api,"read_snapshot",fail_after_publish)
+            real(held,name,data)
+    monkeypatch.setattr(publisher,"verify_published_static_export",cannot_read)
+    assert session.command("export-selected-static",path=str(path))["status"]=="unconfirmed"
+    assert path.read_bytes()==session.original
+    assert session.command("export-selected-static",path=str(path))["status"]=="exists"
+    assert path.read_bytes()==session.original

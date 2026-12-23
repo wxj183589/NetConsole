@@ -1260,6 +1260,24 @@ def test_exact_full_static_version_upgrade_adds_resources_and_keeps_real_history
     output_path=download/"exported.json"
     assert command("export-selected-static-upgrade",base_path=str(base_path),path=str(output_path))["status"]=="saved"
     assert output_path.read_bytes()==package
+    # Real publication succeeded but independent readback failed: preserve
+    # the exact bytes and classify distinctly from a refused export.
+    uncertain_path=download/"uncertain.json"
+    readback=publisher.verify_published_static_export
+    def fail_final(held,name,raw):
+        assert uncertain_path.read_bytes()==raw
+        original=held.api.read_snapshot
+        def fail(path,length):
+            if path==uncertain_path:
+                raise OSError("injected upgrade file readback failure")
+            return original(path,length)
+        with monkeypatch.context() as patch:
+            patch.setattr(held.api,"read_snapshot",fail)
+            readback(held,name,raw)
+    with monkeypatch.context() as patch:
+        patch.setattr(publisher,"verify_published_static_export",fail_final)
+        assert command("export-selected-static-upgrade",base_path=str(base_path),path=str(uncertain_path))["status"]=="unconfirmed"
+    assert uncertain_path.read_bytes()==package
     assert owner.static_receipt.static_snapshot_sha256==sha256(target).hexdigest()
     reopened=admitted.admission()
     with reopened.hold_site() as (site,_,__):
@@ -1750,3 +1768,45 @@ def test_version_upgrade_fills_missing_management_roles_without_reuse_or_history
         db.execute("UPDATE management_addresses SET address='192.0.2.99' WHERE address_id=1")
     with pytest.raises(ValueError,match="cannot modify"):
         create_static_upgrade(target,writer._static_snapshot(source),site_id=8)
+
+
+def test_version_upgrade_committed_native_publication_failure_is_unconfirmed_not_retryable(admitted,monkeypatch):
+    from io import StringIO
+    from netconsole.application.rail_transit.v2_static_catalog_upgrade import create_static_upgrade
+    from netconsole.application.rail_transit import v2_static_catalog_selected as files
+    from netconsole.backend.v2_persistent_catalog_child import _SelectedStaticActions
+    owner=admitted.owner
+    prior=owner.static_receipt
+    base=writer._static_snapshot(admitted.site)
+    source_root=admitted.root.parent/"unconfirmed-upgrade-source";source_root.mkdir()
+    source=foundation.initialize_integer_site_from_snapshot(source_root,8,base)
+    source.register_managed_organization("Actually committed","station",admitted.line)
+    target=writer._static_snapshot(source)
+    package=create_static_upgrade(base,target,site_id=8)
+    download=admitted.root.parent/"uncertain-download";download.mkdir()
+    selected=download/"upgrade.json";selected.write_bytes(package)
+    @contextmanager
+    def selected_parent(path):
+        assert path==download
+        yield SimpleNamespace(canonical_root=path,volume_id=prior.root_volume_id,file_id=path.stat().st_ino.to_bytes(16,"little").hex(),
+                              api=admitted.Native(),acl=admitted.Acl())
+    monkeypatch.setattr(files,"pin_selected_windows_directory",selected_parent)
+    actions=_SelectedStaticActions(operator=admitted.control.parent,receipt=prior,
+        capture=lambda:writer._static_snapshot(foundation.PersistentIntegerSite(admitted.root,8)),verify_owner=lambda:True,runtime=owner)
+    def command(name,**fields):
+        output=StringIO()
+        assert actions.command({"command":name,"request_id":"a"*32,"site_id":8,"launch_id":owner.launch_id,**fields},
+                               site_id=8,launch_id=owner.launch_id,output=output)
+        return json.loads(output.getvalue())
+    preview=command("preview-selected-static-upgrade",path=str(selected))
+    assert preview["status"]=="preview"
+    def fail(*args):
+        assert writer._static_snapshot(admitted.site)==target  # DB really committed.
+        raise OSError("injected marker publication failure")
+    monkeypatch.setattr(writer.PersistentCatalogWriteSession,"_publish_generation",fail)
+    assert command("apply-selected-static-upgrade",preview_id=preview["preview_id"])["status"]=="unconfirmed"
+    assert writer._static_snapshot(admitted.site)==target
+    assert json.loads(admitted.marker.read_bytes())["state"]=="INCOMPLETE"
+    assert owner.static_receipt==prior
+    assert command("apply-selected-static-upgrade",preview_id=preview["preview_id"])["status"]=="failed"
+    assert selected.read_bytes()==package

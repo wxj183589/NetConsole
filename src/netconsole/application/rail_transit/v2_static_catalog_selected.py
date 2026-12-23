@@ -204,7 +204,7 @@ def apply_selected_upgrade(preview,*,operator,runtime,capture,site_label_guard=N
 
 def export_selected_upgrade(base_path,path,*,operator,runtime,capture):
     from netconsole.application.rail_transit.v2_static_catalog_upgrade import create_static_upgrade,read_static_upgrade
-    from netconsole.application.rail_transit.v2_static_catalog_publish import _publish_approved_export_bytes
+    from netconsole.application.rail_transit.v2_static_catalog_publish import _publish_approved_export_bytes,verify_published_static_export
     if path==base_path:
         raise FileExistsError("upgrade output cannot overwrite its base")
     with _read_selected(base_path,operator=operator,data_root=runtime.enrollment.root) as (selected,base):
@@ -217,8 +217,4 @@ def export_selected_upgrade(base_path,path,*,operator,runtime,capture):
         read_static_upgrade(raw,site_id=runtime.enrollment.site_id)
         with _selected_parent(path,operator=operator,data_root=runtime.enrollment.root) as (folder,filename):
             _publish_approved_export_bytes(folder,filename,raw,site_id=runtime.enrollment.site_id)
-            with ExitStack() as held:
-                handle,native=folder.api.open_checked(folder.canonical_root/filename,held,directory=False,read_control=True,snapshot_reader=True)
-                folder.acl.check(handle,protected=False)
-                if f"{int(native.volume):016x}"!=folder.volume_id or folder.api.snapshot_length(handle,len(raw))!=len(raw) or folder.api.read_snapshot(handle,len(raw))!=raw:
-                    raise PermissionError("Static upgrade publication readback differs")
+            verify_published_static_export(folder,filename,raw)

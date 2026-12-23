@@ -52,6 +52,10 @@ def open_static_export_destination(operator: Path, data_root: Path):
             yield export
 
 
+class StaticExportPublicationUnconfirmed(OSError):
+    """A complete export may already exist; do not delete or blindly retry."""
+
+
 def publish_static_catalog_export(
     held: HeldPrivateWindowsDirectory, filename: str, data: bytes, *, site_id: int,
 ) -> None:
@@ -63,17 +67,25 @@ def publish_static_catalog_export(
     # Report "saved" only after a new native snapshot reader verifies the
     # final published file under the same independently pinned parent.
     # Do not delete or overwrite a published path if readback cannot prove it.
-    with ExitStack() as readback:
-        handle, identity = held.api.open_checked(
-            held.canonical_root / filename, readback, directory=False, read_control=True, snapshot_reader=True,
-        )
-        held.acl.check(handle, protected=False)
-        if f"{int(identity.volume):016x}" != held.volume_id:
-            raise ValueError("published Static snapshot crossed the approved volume")
-        if held.api.snapshot_length(handle, len(data)) != len(data):
-            raise ValueError("published Static snapshot length differs from the approved bytes")
-        if held.api.read_snapshot(handle, len(data)) != data:
-            raise ValueError("published Static snapshot readback differs from the approved bytes")
+    verify_published_static_export(held,filename,data)
+
+
+def verify_published_static_export(held,filename,data):
+    """Only called after successful no-clobber publication; preserve evidence."""
+    try:
+        with ExitStack() as readback:
+            handle, identity = held.api.open_checked(
+                held.canonical_root / filename, readback, directory=False, read_control=True, snapshot_reader=True,
+            )
+            held.acl.check(handle, protected=False)
+            if f"{int(identity.volume):016x}" != held.volume_id:
+                raise ValueError("published Static snapshot crossed the approved volume")
+            if held.api.snapshot_length(handle, len(data)) != len(data):
+                raise ValueError("published Static snapshot length differs from the approved bytes")
+            if held.api.read_snapshot(handle, len(data)) != data:
+                raise ValueError("published Static snapshot readback differs from the approved bytes")
+    except (OSError,ValueError,RuntimeError,TypeError) as exc:
+        raise StaticExportPublicationUnconfirmed("published Static export not independently confirmed") from exc
 
 
 def _publish_approved_export_bytes(
@@ -85,6 +97,7 @@ def _publish_approved_export_bytes(
     work = _new_stage(held.canonical_root, site_id)
     staged = work / "snapshot.part"
     identity = None
+    published = False
     try:
         with ExitStack() as stage_lease:
             handle, native_id = held.api.open_checked(work, stage_lease, directory=True, read_control=True)
@@ -98,13 +111,23 @@ def _publish_approved_export_bytes(
                 output.flush()
                 os.fsync(output.fileno())
             _rename_no_replace(staged, held.canonical_root / filename)
+            published = True
+    except OSError as exc:
+        if published:
+            raise StaticExportPublicationUnconfirmed("published Static export stage release not confirmed") from exc
+        raise
     finally:
         # Never recursively remove, or unlink any path not opened by this action.
         try:
-            found = staged.lstat()
-        except FileNotFoundError:
-            pass
-        else:
-            if identity is not None and (found.st_dev, found.st_ino) == identity:
-                staged.unlink()
-        work.rmdir()
+            try:
+                found = staged.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if identity is not None and (found.st_dev, found.st_ino) == identity:
+                    staged.unlink()
+            work.rmdir()
+        except OSError as exc:
+            if published:
+                raise StaticExportPublicationUnconfirmed("published Static export cleanup not confirmed") from exc
+            raise

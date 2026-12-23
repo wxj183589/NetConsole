@@ -871,7 +871,7 @@ import {createServer} from 'node:http'
 import {createInterface} from 'node:readline'
 const input=createInterface({input:process.stdin})
 const emit=value=>process.stdout.write(JSON.stringify(value)+'\\n')
-let initial,server,pending,terminal,count=0
+let initial,server,pending,terminal,uncertainUpgrade=false,count=0
 input.on('line',line=>{
  const msg=JSON.parse(line)
  if(!initial){
@@ -927,13 +927,16 @@ input.on('line',line=>{
     res.writeHead(404).end()
    })
    server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,export_directory:process.cwd(),selected_static_export:true,selected_static_upgrade:true,machine_runtime_heartbeat_return:true,machine_runtime_quick_ping_return:true,machine_runtime_syslog_return:true,machine_runtime_mr_mesh_return:true,machine_runtime_ac_mesh_return:true,machine_runtime_lldp_return:true,machine_runtime_optical_return:true,machine_runtime_base_return:true,local_ssh_configuration:true,runtime_terminal_enabled:true,runtime_collection_operations:['ac-mesh-link','mr-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory','fit-ap','config-snapshot']}))
+ }else if(msg.command==='export-selected-static'){
+   emit({event:'static-selected-export',request_id:msg.request_id,status:'unconfirmed'})
  }else if(msg.command==='export-selected-static-upgrade'){
-   emit({event:'static-upgrade-export',request_id:msg.request_id,status:msg.base_path&&msg.path?'saved':'failed'})
+   emit({event:'static-upgrade-export',request_id:msg.request_id,status:msg.path.includes('uncertain')?'unconfirmed':msg.base_path&&msg.path?'saved':'failed'})
  }else if(msg.command==='preview-selected-static-upgrade'){
+   uncertainUpgrade=msg.path.includes('uncertain')
    emit({event:'static-upgrade-preview',request_id:msg.request_id,status:'preview',preview_id:msg.request_id,preview:{site_id:'8',base_snapshot_sha256:'1'.repeat(64),target_snapshot_sha256:'2'.repeat(64),counts:{devices:1,ports:2,device_renames:1,site_renames:1,device_metadata_updates:1,fit_ap_ac_confirmations:1,fit_ap_segment_confirmations:1},review:[['site_renames','Site A','Site B'],['device_renames','old','new'],['device_metadata_updates','Switch','厂商: A → B'],['fit_ap_ac_confirmations','AP','AC'],['fit_ap_segment_confirmations','AP','A → B UP']]}})
  }else if(msg.command==='apply-selected-static-upgrade'){
-   if(msg.preview_id)emit({event:'site-label-updated',site_id:'8',launch_id:initial.launch_id,name:'Site B'})
-   emit({event:'static-upgrade-apply',request_id:msg.request_id,status:msg.preview_id?'imported':'failed'})
+   if(msg.preview_id&&!uncertainUpgrade)emit({event:'site-label-updated',site_id:'8',launch_id:initial.launch_id,name:'Site B'})
+   emit({event:'static-upgrade-apply',request_id:msg.request_id,status:uncertainUpgrade?'unconfirmed':msg.preview_id?'imported':'failed'})
  }else if(['export-heartbeat-transfer','import-heartbeat-transfer','export-quick-ping-transfer','import-quick-ping-transfer','export-syslog-transfer','import-syslog-transfer','export-mr-mesh-transfer','import-mr-mesh-transfer','export-ac-mesh-transfer','import-ac-mesh-transfer','export-lldp-transfer','import-lldp-transfer','export-optical-transfer','import-optical-transfer','export-base-collection-transfer','import-base-collection-transfer'].includes(msg.command)){
    const valid=msg.site_id===8&&msg.launch_id===initial.launch_id&&['heartbeat.zip','quick.zip','syslog.zip','mr-mesh.zip','ac-mesh.zip','lldp.zip','optical.zip','base.zip','archive.zip','upgrade.zip','conflict.zip'].includes(msg.filename)&&Object.keys(msg).sort().join(',')==='command,filename,launch_id,request_id,site_id'
    const writing=msg.command.startsWith('export-')
@@ -1007,6 +1010,11 @@ input.on('line',line=>{
     assert.deepEqual(staticUpgrade.preview.review,[['site_renames','Site A','Site B'],['device_renames','old','new'],['device_metadata_updates','Switch','厂商: A → B'],['fit_ap_ac_confirmations','AP','AC'],['fit_ap_segment_confirmations','AP','A → B UP']])
     assert.equal(await owned.applySelectedStaticUpgrade(staticUpgrade.previewId),'imported')
     assert.equal(owned.siteLabels['8'],'Site B')
+    assert.equal(await owned.exportSelectedStatic('D:\\uncertain.json'),'unconfirmed')
+    assert.equal(await owned.exportSelectedStaticUpgrade('D:\\base.json','D:\\uncertain.json'),'unconfirmed')
+    const uncertainUpgrade=await owned.previewSelectedStaticUpgrade('D:\\uncertain.json')
+    assert.equal(await owned.applySelectedStaticUpgrade(uncertainUpgrade.previewId),'unconfirmed')
+
     assert.equal(await owned.exportMachineHeartbeatReturn('heartbeat.zip'),'saved')
     assert.equal(await owned.importMachineHeartbeatReturn('heartbeat.zip'),'imported')
     assert.equal(await owned.exportMachineQuickPingReturn('quick.zip'),'saved')
