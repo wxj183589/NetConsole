@@ -1012,6 +1012,33 @@ def test_private_runtime_quick_ping_transfer_selected_peer(monkeypatch,tmp_path,
             result,origin=facts_owner.read_enrolled_quick_ping_completion(site,root,held,task_id=i,session_id=i,
                 capture_launch_id=sender.launch_id,include_origin=True)
             assert origin=="MACHINE_RETURN" and result[2]==address and len(result[1])==3
+    if stage=="normal":
+        from datetime import datetime,timedelta
+        from netconsole.core.v2_history_index_scope import history_utc_millis
+        from netconsole.backend import v2_unattended_history_export as export
+        monkeypatch.setattr(export,"_ENROLLED_PAGE",1)
+        start=history_utc_millis(_RAW_TIME);before=history_utc_millis((datetime.fromisoformat(start.replace("Z","+00:00"))+timedelta(seconds=1)).isoformat(timespec="milliseconds"))
+        request={"site_id":str(reopened.enrollment.site_id),"requested_launch_id":reopened.launch_id,"operation":"QUICK_PING",
+                 "from_at":start,"before_at":before,"targets":json.dumps([["11","22"],["11","21"]])}
+        endpoint="/api/v2/integer/unattended/history/export"
+        for module in (facts_owner,runner,provision,raw):
+            monkeypatch.setattr(module,"pin_persistent_windows_root",_pin)
+        with catalog.open_v2_persistent_catalog(reopened.enrollment,session_token=token,launch_id=reopened.launch_id,
+                runtime_admission=reopened,live_static_enrollment=reopened.live_static_enrollment) as app,TestClient(app) as client:
+            response=client.get(endpoint,params=request,headers=headers)
+            assert response.status_code==200,response.text
+            assert response.json()["summary"]["facts"]==6
+            assert [item["origin"] for item in response.json()["items"]]==["MACHINE_RETURN","MACHINE_RETURN"]
+            started=client.post("/api/v2/integer/quick-ping/start",params={"site_id":request["site_id"],"launch_id":reopened.launch_id},
+                                headers=headers,json={"device_id":"11","address_id":"21"})
+            assert started.status_code==200,started.text
+            response=client.get(endpoint,params=request,headers=headers)
+            assert response.status_code==200,response.text
+            items=response.json()["items"]
+            assert response.json()["summary"]["facts"]==9
+            assert [item["origin"] for item in items]==["MACHINE_RETURN","MACHINE_RETURN","NATIVE_CAPTURE"]
+            assert items[-1]["task"]["source_id"]!=items[0]["task"]["source_id"]
+            assert all(len(item["raw"])==4 for item in items)
 
 
 @pytest.mark.parametrize("stage", ["after_terminal", "after_facts", "before_facts"])
