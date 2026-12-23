@@ -175,10 +175,11 @@ class ProductSshCredentialStore:
                     raise PermissionError("local SSH configuration write readback unconfirmed")
 
 
-def local_ssh_private_command(message, *, store, site_id, launch_id, running, output):
+def local_ssh_private_command(message, *, store, site_id, launch_id, running, output, coordinators=None):
     """Private parent stream only. No plaintext in status, errors or return events."""
     operations = {
         "local-ssh-status": "status", "local-ssh-save": "save", "local-ssh-reset": "reset",
+        "local-ssh-use-prepared": "use",
     }
     if type(message) is not dict or type(message.get("command")) is not str:
         return False
@@ -195,6 +196,8 @@ def local_ssh_private_command(message, *, store, site_id, launch_id, running, ou
         extras = set() if op == "status" else {"scope_key"}
         if op == "save":
             extras |= {"port","username","password","replace_existing"}
+        elif op == "use":
+            extras |= {"operation","scope"}
         if (store is None or not running() or message.keys() != common | extras
                 or (message["site_id"],message["launch_id"]) != (str(site_id),launch_id)):
             raise PermissionError("local SSH private scope changed")
@@ -211,8 +214,32 @@ def local_ssh_private_command(message, *, store, site_id, launch_id, running, ou
             if op == "save":
                 value = SshConfiguration(message["port"],message["username"],message["password"])
                 store.save(*target,value,replace_existing=message["replace_existing"],expected_scope=key)
-            else:
+            elif op == "reset":
                 store.reset(*target,expected_scope=key)
+            else:
+                operation = {
+                    "fit-ap":"FIT_AP_OPTICAL", "switch-lldp":"SWITCH_LLDP",
+                    "switch-port-inventory":"SWITCH_PORT_INVENTORY",
+                    "ac-fit-ap-resources":"AC_FIT_AP_RESOURCES",
+                    "mr-mesh-link":"MR_MESH_LINK", "ac-mesh-link":"AC_MESH_LINK",
+                }.get(message["operation"])
+                coordinator = (coordinators or {}).get(operation)
+                scope = message["scope"]
+                if (coordinator is None or not coordinator.has_request(request_id)
+                        or type(scope) is not dict
+                        or (scope.get("site_id"),scope.get("launch_id"),scope.get("address_id")) !=
+                            (str(site_id),launch_id,str(target[1]))
+                        or (scope.get("fit_ap_id") if operation=="FIT_AP_OPTICAL" else
+                            scope.get("ac_id") if operation=="AC_FIT_AP_RESOURCES" else scope.get("device_id")) != str(target[0])):
+                    raise PermissionError("saved credential requires exact prepared native target")
+                current = store.status(*target)
+                if (current["scope_key"],current["role"],current["address"],current["configured"]) != (
+                        key,scope.get("role"),scope.get("address"),True):
+                    raise PermissionError("saved credential scope changed")
+                value = store.resolve(*target,expected_scope=key)
+                if value is None:
+                    raise PermissionError("saved credential unavailable")
+                coordinator.provide(request_id,scope,value.port,value.username,value.password)
         result["status"] = "accepted"
     except (OSError, ValueError, RuntimeError, TypeError, DatabaseError):
         pass

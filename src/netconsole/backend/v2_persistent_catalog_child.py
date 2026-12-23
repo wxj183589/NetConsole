@@ -1359,7 +1359,7 @@ def serve_from_parent(
                                 command, destination=export_destination if can_export_trackside_ap else None,
                                 site_id=site_id, launch_id=request["launch_id"], capture=capture_ap, output=output,
                             )
-                            or local_ssh_private_command(command,store=local_ssh,site_id=site_id,
+                            or local_ssh_private_command(command,store=local_ssh,coordinators=runtime_finite_owners,site_id=site_id,
                                 launch_id=request["launch_id"],running=lambda: server.started and not server.should_exit,output=output)
                             or _runtime_finite_command(
                                 command, coordinators=runtime_finite_owners, site_id=site_id,

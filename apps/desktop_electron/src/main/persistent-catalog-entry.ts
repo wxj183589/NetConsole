@@ -670,7 +670,21 @@ async function presentPersistentCatalog(
       const prepared = await owned.prepareRuntimeCollection(request.operation, request.deviceId, request.addressId)
       if (typeof prepared === 'string') return { status: prepared }
       if (!isCurrent()) { await prepared.cancel(); return { status: 'unconfirmed' } }
-      const credentials = await promptFitApCredential(window, prepared.scope, isCurrent, prepared.provide, request.operation)
+      let credentials: 'accepted' | 'failed' | 'unconfirmed' | 'cancelled'
+      const saved = owned.localSshStatus ? await owned.localSshStatus(request.deviceId,request.addressId) : 'failed'
+      if (!isCurrent()) { await prepared.cancel(); return { status:'unconfirmed' } }
+      if (typeof saved !== 'string' && saved.configured) {
+        const choice = await dialog.showMessageBox(window,{
+          type:'question', title:'采集登录凭据', message:`${prepared.scope.address} · ${prepared.scope.role === 'PRIMARY' ? '主管理地址' : '备用管理地址'}`,
+          detail:'此地址已有本机加密凭据。明确选择用于本次采集，不改变已保存配置。',
+          buttons:['使用已配置凭据','本次单独输入','取消'], defaultId:2,cancelId:2,
+        })
+        credentials = !isCurrent() ? 'cancelled' : choice.response === 0 ? await prepared.provideSaved(saved)
+          : choice.response === 1 ? await promptFitApCredential(window,prepared.scope,isCurrent,prepared.provide,request.operation)
+          : 'cancelled'
+      } else {
+        credentials = await promptFitApCredential(window,prepared.scope,isCurrent,prepared.provide,request.operation)
+      }
       if (!isCurrent() || credentials !== 'accepted') {
         const cancelled = await prepared.cancel()
         return { status: cancelled === 'cancelled' && credentials !== 'unconfirmed' ? 'failed' : 'unconfirmed' }

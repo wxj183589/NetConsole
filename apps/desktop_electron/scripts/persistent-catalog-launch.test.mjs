@@ -892,7 +892,7 @@ input.on('line',line=>{
     if(url.pathname==='/api/v2/integer/collection-history/'+base.task_id+'/raw'){res.setHeader('x-netconsole-raw-receipt-sha256','${digest}');return res.end('synthetic Raw')}
     res.writeHead(404).end()
    })
-   server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,export_directory:process.cwd(),machine_runtime_heartbeat_return:true,runtime_collection_operations:['ac-mesh-link','mr-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory']}))
+   server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,export_directory:process.cwd(),machine_runtime_heartbeat_return:true,local_ssh_configuration:true,runtime_collection_operations:['ac-mesh-link','mr-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory']}))
  }else if(['export-heartbeat-transfer','import-heartbeat-transfer'].includes(msg.command)){
    const valid=msg.site_id===8&&msg.launch_id===initial.launch_id&&msg.filename==='heartbeat.zip'&&Object.keys(msg).sort().join(',')==='command,filename,launch_id,request_id,site_id'
    const writing=msg.command==='export-heartbeat-transfer'
@@ -902,6 +902,11 @@ input.on('line',line=>{
    if(!valid){emit({event:'runtime-collection-prepare',request_id:msg.request_id,status:'failed'});return}
    count++;pending={id:msg.request_id,operation:msg.operation,scope:{site_id:'8',launch_id:initial.launch_id,...(msg.operation==='ac-fit-ap-resources'?{ac_id:msg.device_id}:{device_id:msg.device_id,local_device_id:'10'}),address_id:msg.address_id,source_id:'1',generation_id:'2',role:'BACKUP',address:'192.0.2.1'}}
    emit({event:'runtime-collection-prepare',request_id:msg.request_id,status:'prepared',scope:pending.scope})
+ }else if(msg.command==='local-ssh-status'){
+   emit({event:msg.command,request_id:msg.request_id,status:'accepted',credential:{site_id:'8',device_id:msg.device_id,address_id:msg.address_id,configured:true,unreadable:false,role:'BACKUP',address:'192.0.2.1',scope_key:'a'.repeat(64)}})
+ }else if(msg.command==='local-ssh-use-prepared'){
+   pending.credential=msg.request_id===pending.id&&msg.operation===pending.operation&&JSON.stringify(msg.scope)===JSON.stringify(pending.scope)&&msg.scope_key==='a'.repeat(64)&&!('password' in msg)
+   emit({event:msg.command,request_id:msg.request_id,status:pending.credential?'accepted':'failed'})
  }else if(msg.command==='provide-'+pending?.operation+'-credential'){
    pending.credential=msg.request_id===pending.id&&JSON.stringify(msg.scope)===JSON.stringify(pending.scope)&&msg.username==='fixture'&&msg.password==='secret'&&msg.port===22
    emit({event:pending.operation+'-credential',request_id:msg.request_id,status:pending.credential?'accepted':'failed'})
@@ -928,7 +933,11 @@ input.on('line',line=>{
     for(const operation of ['mr-mesh-link','ac-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory']){
       const prepared=await owned.prepareRuntimeCollection(operation,'9','6')
       assert.equal(prepared.scope.role,'BACKUP')
-      assert.equal(await prepared.provide({username:'fixture',password:'secret',port:22}),'accepted')
+      if(operation==='switch-port-inventory'){
+        const saved=await owned.localSshStatus('9','6')
+        assert.equal(await prepared.provideSaved({...saved,address_id:'5'}),'failed')
+        assert.equal(await prepared.provideSaved(saved),'accepted')
+      }else assert.equal(await prepared.provide({username:'fixture',password:'secret',port:22}),'accepted')
       assert.equal(await prepared.collect(),'observed')
       assert.equal(await prepared.collect(),'failed')
     }

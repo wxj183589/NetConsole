@@ -630,6 +630,18 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         accepted = status === 'accepted'
         return status
       },
+      provideSaved: async saved => {
+        if (!localSshConfiguration || provided || cancelled || saved.configured !== true
+            || saved.device_id !== deviceId || saved.address_id !== addressId || saved.site_id !== siteId
+            || saved.role !== scope.role || saved.address !== scope.address) return 'failed'
+        provided = true
+        const status = await runtimePrivateAction(JSON.stringify({
+          command:'local-ssh-use-prepared',request_id:requestId,site_id:siteId,launch_id:launchId,
+          device_id:deviceId,address_id:addressId,scope_key:saved.scope_key,operation,scope,
+        })+'\n','local-ssh-use-prepared',requestId,10000,msg=>msg.status)
+        accepted = status === 'accepted'
+        return status
+      },
       collect: async () => {
         if (!accepted || requested || cancelled || shutdown.requested() || childExited || protocolFailure || actionPending || actionUncertain) return 'failed'
         requested = true
@@ -827,7 +839,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         } else if (['static-export', 'static-selected-export', 'trackside-ap-export', 'static-import', 'static-selected-import', 'machine-transfer-export',
           'machine-transfer-import', 'fit-ap-credential', 'switch-lldp-credential',
           'switch-port-inventory-credential', 'ac-fit-ap-resources-credential', 'mr-mesh-link-credential', 'ac-mesh-link-credential',
-          'runtime-collection-prepare', 'runtime-collection-cancel', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset'].includes(msg?.event)) {
+          'runtime-collection-prepare', 'runtime-collection-cancel', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset', 'local-ssh-use-prepared'].includes(msg?.event)) {
           const success = ['static-export', 'static-selected-export', 'trackside-ap-export', 'machine-transfer-export'].includes(msg.event)
             ? 'saved' : ['static-import', 'static-selected-import', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
           const runtimeStatuses = msg.event === 'runtime-collection-prepare' ? ['prepared','failed']

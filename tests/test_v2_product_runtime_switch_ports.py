@@ -23,7 +23,8 @@ from test_v2_product_runtime_optical import ordinary  # noqa: F401
 from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL
 
 
-def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(ordinary, monkeypatch):
+@pytest.mark.parametrize("use_saved", [False, True])
+def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(ordinary, monkeypatch, use_saved):
     f = ordinary
     site = f.site
     device = site.register_device("Ordinary switch", kind="switch")
@@ -72,8 +73,36 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
     assert prepare("b"*32)["status"]=="prepared"
     scope=json.loads(output.getvalue().splitlines()[-1])["scope"]
     assert scope["role"]=="BACKUP" and scope["address"]==host.host
-    assert private({"command":"provide-switch-port-inventory-credential","request_id":"b"*32,
-        "scope":scope,"port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+    if use_saved:
+        from netconsole.backend import v2_product_ssh_credentials as local_ssh
+        from netconsole.backend import v2_product_local_source as profile
+        from hashlib import sha256
+        vault={}
+        def protect(payload,entropy):
+            cipher=sha256(payload+entropy).digest(); vault[(cipher,entropy)]=payload
+            return cipher
+        def unprotect(cipher,entropy): return vault[(cipher,entropy)]
+        monkeypatch.setattr(local_ssh,"protect_windows_data",protect)
+        monkeypatch.setattr(local_ssh,"unprotect_windows_data",unprotect)
+        monkeypatch.setattr(local_ssh,"_protected_profile",profile._protected_profile)
+        monkeypatch.setattr(local_ssh,"_write_marker_handle",lambda p,b:p.write_bytes(b))
+        store=local_ssh.ProductSshCredentialStore(f.runtime)
+        store.save(device,backup,local_ssh.SshConfiguration(22,"fixture","synthetic"))
+        selected=store.status(device,backup)
+        def saved(**fields):
+            message={"command":"local-ssh-use-prepared","operation":"switch-port-inventory",
+                "request_id":"b"*32,"scope":scope,"scope_key":selected["scope_key"],
+                "site_id":str(site.site_id),"launch_id":f.launch,"device_id":str(device),"address_id":str(backup),**fields}
+            assert local_ssh.local_ssh_private_command(message,store=store,coordinators={"SWITCH_PORT_INVENTORY":owner},
+                site_id=site.site_id,launch_id=f.launch,running=lambda:True,output=output)
+            return json.loads(output.getvalue().splitlines()[-1])
+        assert saved(scope_key="0"*64)["status"]=="failed"
+        assert saved(address_id=str(primary))["status"]=="failed"
+        assert saved()["status"]=="accepted"
+        assert saved()["status"]=="failed"
+    else:
+        assert private({"command":"provide-switch-port-inventory-credential","request_id":"b"*32,
+            "scope":scope,"port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
     assert not calls and "synthetic" not in output.getvalue()
     @contextmanager
     def live_scope(enrollment, **kwargs):

@@ -132,6 +132,7 @@ export interface OwnedPersistentCatalog {
   readonly prepareRuntimeCollection?: (operation: V2NativeCollectionOperation, deviceId: string, addressId: string) => Promise<'failed' | 'unconfirmed' | {
     scope: FitApCredentialScope | SwitchCredentialScope | AcResourceCredentialScope
     provide(credentials: FitApCredentials): Promise<'accepted' | 'failed' | 'unconfirmed'>
+    provideSaved(saved: LocalSshCredentialScope): Promise<'accepted' | 'failed' | 'unconfirmed'>
     collect(): Promise<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>
     cancel(): Promise<'cancelled' | 'failed' | 'unconfirmed'>
   }>
