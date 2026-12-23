@@ -12,3 +12,10 @@ export function runMachineTransferImport(options: {
   choose: (options: { defaultPath: string; filters: Array<{ name: string; extensions: string[] }> }) => Promise<{ canceled: boolean; filePaths?: string[] }>
   confirm?: (filename: string) => Promise<boolean>
 }): Promise<MachineTransferImportResult | 'unavailable' | 'cancelled' | 'outside'>
+
+export function runMachineReturnExport(options: {
+  owned: OwnedPersistentCatalog
+  isCurrent: () => boolean
+  choose: (suggested: string) => Promise<{ canceled: boolean; filePath?: string }>
+  confirm: () => Promise<boolean>
+}): Promise<MachineTransferExportResult | 'cancelled' | 'unavailable' | 'outside'>

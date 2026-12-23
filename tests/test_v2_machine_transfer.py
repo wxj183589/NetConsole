@@ -111,3 +111,253 @@ def test_machine_transfer_revision_conflict_and_switch_fact_return(isolated):
                           resources=[_resource(91, "different", "switch", "192.0.2.91")], facts=[], raw={})
     with pytest.raises(ValueError, match="revision"):
         import_machine_return(site, conflicting, source_id=source, generation_id=generation)
+
+
+def _native_collection_fixture(site, source, generation, device, operation, role, stamp):
+    """Provision isolated, deterministic completed evidence, not actual Windows capture."""
+    from threading import Event
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        admit_collection_task, finish_collection_task, transition_collection_task,
+    )
+    from netconsole.repositories.v2_persistent_fit_ap_resources import publish_fit_ap_resource_snapshot
+    from netconsole.repositories.v2_persistent_switch_ports import publish_switch_port_snapshot
+
+    site.bind_source_device(SourceDeviceKey(source, generation, device), device)
+    with closing(site._open("static")) as db:
+        address_id, address = db.execute(
+            "SELECT address_id,address FROM management_addresses WHERE device_id=? AND role=?", (device, role)
+        ).fetchone()
+    owner = _ReadOnlySite(site.directory, site.site_id, Event())
+    admission = admit_collection_task(
+        owner, operation=operation, session_id=None, source_id=source, generation_id=generation,
+        device_id=device, address_id=address_id, role=role, admitted_at_ns=stamp,
+    )
+    transition_collection_task(owner, admission, expected="ADMITTED", state="RUNNING")
+    raw_payload = f"isolated evidence for {operation} at {stamp}\n".encode()
+    digest = sha256(raw_payload).hexdigest()
+    capture = dict(
+        site_id=site.site_id, source_id=source, generation_id=generation,
+        address_id=address_id, approved_address=address,
+    )
+    if operation == "AC_FIT_AP_RESOURCES":
+        capture.update(ac_id=device, role=role)
+        kind, domain = "ac-fit-ap-resources", "ac_fit_ap_resources"
+        count = publish_fit_ap_resource_snapshot(
+            owner, task_id=admission.task_id, session_id=admission.session_id, ac_id=device,
+            address_id=address_id, source_id=source, generation_id=generation,
+            observed_at_ns=stamp, evidence=digest, resources=[{"name": "observed AP", "online": True}],
+        )
+    else:
+        capture.update(device_id=device)
+        kind, domain = "switch-port-inventory", "switch_port_inventory"
+        count = publish_switch_port_snapshot(
+            owner, task_id=admission.task_id, session_id=admission.session_id, device_id=device,
+            address_id=address_id, source_id=source, generation_id=generation,
+            observed_at_ns=stamp, evidence=digest, ports=[{"interface_name": "Gi1/0/1", "status": "up"}],
+        )
+    locator = f"{domain}/session-{admission.session_id}/1.raw"
+    path = site.directory / "raw" / locator
+    path.parent.mkdir(parents=True, exist_ok=True)
+    receipt = json.dumps({
+        "kind": kind, "schema": 1, "capture": capture, "session_id": admission.session_id,
+        "observed_at_ns": stamp, "size": len(raw_payload), "raw_sha256": digest,
+    }, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
+    path.write_bytes(raw_payload)
+    path.with_suffix(".receipt").write_bytes(receipt)
+    finish_collection_task(
+        owner, admission, outcome="OBSERVED", fact_count=count, raw_receipt_sha256=sha256(receipt).hexdigest(),
+        raw_file_id=f"{2*admission.task_id:032x}", receipt_file_id=f"{2*admission.task_id+1:032x}",
+        raw_locator=locator, observed_at_ns=stamp,
+    )
+    return admission, raw_payload, path
+
+
+def test_product_exchange_returns_native_completed_facts_in_fact_only_revision(isolated):
+    from contextlib import contextmanager
+    from io import StringIO
+    from types import SimpleNamespace
+    from zipfile import ZipFile
+    from netconsole.application.rail_transit.v2_machine_transfer import capture_machine_return_facts
+    from netconsole.backend import v2_persistent_catalog_child as child
+
+    (isolated / "sender").mkdir()
+    (isolated / "receiver").mkdir()
+    sender = foundation.initialize_integer_site(isolated / "sender", 503)
+    receiver = foundation.initialize_integer_site(isolated / "receiver", 503)
+    source = sender.register_source("local-slave")
+    generation = sender.enroll_source_generation(source)
+    assert source == receiver.register_source("local-slave")
+    assert generation == receiver.enroll_source_generation(source)
+    receiver.register_device("unrelated host device", kind="switch")
+    ac = sender.save_device("ac", kind="ac", primary_address="192.0.2.1")
+    switch = sender.save_device("switch", kind="switch", primary_address="192.0.2.3", backup_address="192.0.2.4")
+    ac_task, ac_payload, ac_raw_path = _native_collection_fixture(
+        sender, source, generation, ac, "AC_FIT_AP_RESOURCES", "PRIMARY", 100,
+    )
+    sw_task, sw_payload, sw_raw_path = _native_collection_fixture(
+        sender, source, generation, switch, "SWITCH_PORT_INVENTORY", "BACKUP", 110,
+    )
+
+    folder = isolated / "exports"
+    folder.mkdir()
+    destination = SimpleNamespace(canonical_root=folder)
+    calls = []
+    def read_raw_pair(item):
+        calls.append(item.task_id)
+        path = sender.directory / "raw" / item.raw_locator
+        return path.read_bytes(), path.with_suffix(".receipt").read_bytes()
+
+    @contextmanager
+    def capture(previous):
+        yield capture_machine_return_facts(
+            sender, source_id=source, generation_id=generation,
+            exported_task_ids=previous, read_raw_pair=read_raw_pair,
+        )
+
+    def command(filename, *, return_results=False, authorized=True):
+        result = StringIO()
+        body = {"command": "export-machine-transfer", "request_id": "1" * 32,
+                "site_id": 503, "launch_id": "launch", "filename": filename}
+        if return_results:
+            body["include_collection_results"] = True
+        assert child._machine_export_command(
+            body, destination=destination, site=sender, site_id=503, launch_id="launch",
+            source_id=source, generation_id=generation, output=result,
+            capture_return=capture if authorized else None,
+        )
+        return json.loads(result.getvalue())["status"]
+
+    assert command("no-grant.zip", return_results=True, authorized=False) == "failed"
+    assert not calls and not list(folder.iterdir())
+    assert command("static.zip") == "saved"
+    assert not calls
+    with ZipFile(folder / "static.zip") as archive:
+        assert json.loads(archive.read("facts.json")) == []
+    first = import_machine_return(receiver, folder / "static.zip", source_id=source, generation_id=generation)
+
+    assert command("return.zip", return_results=True) == "saved"
+    assert calls == [ac_task.task_id, sw_task.task_id]
+    with ZipFile(folder / "return.zip") as archive:
+        assert json.loads(archive.read("resources.json")) == []
+        manifest = json.loads(archive.read("manifest.json"))
+        returned = json.loads(archive.read("facts.json"))
+        assert manifest["revision"] == 2 and manifest["fact_count"] == 2
+        assert [entry["role"] for entry in returned] == ["PRIMARY", "BACKUP"]
+        assert [archive.read(entry["raw_member"]) for entry in returned] == [ac_payload, sw_payload]
+    second = import_machine_return(receiver, folder / "return.zip", source_id=source, generation_id=generation)
+    assert second.imported
+    assert dict(second.task_bindings).keys() == {ac_task.task_id, sw_task.task_id}
+    with closing(receiver._open("history")) as db:
+        rows = db.execute("SELECT device_id, role, outcome FROM collection_history_index ORDER BY observed_at_ns").fetchall()
+        assert rows == [(dict(first.device_bindings)[ac], "PRIMARY", "OBSERVED"),
+                        (dict(first.device_bindings)[switch], "BACKUP", "OBSERVED")]
+    assert not import_machine_return(receiver, folder / "return.zip", source_id=source, generation_id=generation).imported
+    calls.clear()
+    assert command("repeat.zip", return_results=True) == "unchanged"
+    assert not calls and not (folder / "repeat.zip").exists()
+    assert command("return.zip", return_results=True) == "exists"
+    assert not calls and ac_raw_path.read_bytes() == ac_payload and sw_raw_path.read_bytes() == sw_payload
+
+    # Host-imported collection Raw must not be echoed as a new native return.
+    assert capture_machine_return_facts(
+        receiver, source_id=source, generation_id=generation,
+        exported_task_ids=set(), read_raw_pair=lambda _: pytest.fail("re-export of imported Raw"),
+    ) == ([], {}, set())
+
+    # A subsequent corrupt native Raw result fails closed, leaving the export
+    # revision/task checkpoint unchanged (not a fabricated success).
+    _, _, damaged = _native_collection_fixture(
+        sender, source, generation, switch, "SWITCH_PORT_INVENTORY", "BACKUP", 120,
+    )
+    damaged.write_bytes(b"not the original payload")
+    state = (folder / "machine-transfer-export-state.json").read_bytes()
+    assert command("corrupt.zip", return_results=True) == "failed"
+    assert not (folder / "corrupt.zip").exists()
+    assert (folder / "machine-transfer-export-state.json").read_bytes() == state
+
+
+def test_machine_return_approval_is_distinct_from_static_grant_and_pins_scope(isolated, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from netconsole.application.rail_transit import v2_machine_return_approval as approval
+
+    operator = isolated / "operator"
+    dest = SimpleNamespace(canonical_root=isolated / "exports", volume_id="0"*15+"2", file_id="3"*32)
+    enrollment = SimpleNamespace(site_id=503, approved_root_volume_id="0"*15+"4", approved_root_file_id="5"*32)
+    record = {
+        "kind": "netconsole-v2-machine-return-approval", "schema": 1,
+        "site_id": 503, "root_volume_id": enrollment.approved_root_volume_id,
+        "root_file_id": enrollment.approved_root_file_id, "source_id": 1, "generation_id": 2,
+        "directory": str(dest.canonical_root), "volume_id": dest.volume_id, "file_id": dest.file_id,
+        "operations": ["AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY"],
+    }
+    class Native:
+        def open_checked(self, path, held, **flags):
+            assert path == operator / "catalog-machine-return-approval.json"
+            assert flags["snapshot_reader"]
+            return object(), SimpleNamespace(volume=1)
+        def snapshot_length(self, handle, cap):
+            assert cap == 4096
+            return len(json.dumps(record))
+        def read_snapshot(self, handle, size):
+            return json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+
+    @contextmanager
+    def pin(path):
+        assert path == operator
+        yield SimpleNamespace(api=Native(), volume_id="0"*15+"1", acl=SimpleNamespace(check=lambda *a, **kw: None))
+
+    monkeypatch.setattr(approval, "pin_operator_private_windows_profile", pin)
+    with approval.hold_machine_return_approval(operator, dest, enrollment, source_id=1, generation_id=2):
+        pass
+    for key, value in (("kind", "netconsole-v2-static-export-target"), ("site_id", "504"),
+                       ("source_id", "3"), ("operations", ["HEARTBEAT"]), ("file_id", "9"*32)):
+        old = record[key]
+        record[key] = value
+        with pytest.raises(ValueError, match="scope differs"):
+            with approval.hold_machine_return_approval(operator, dest, enrollment, source_id=1, generation_id=2):
+                pytest.fail("broader grant accepted")
+        record[key] = old
+
+
+def test_partial_import_preserves_pending_checkpoint_not_a_second_write(isolated, monkeypatch):
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 504)
+    source = site.register_source("slave")
+    generation = site.enroll_source_generation(source)
+    package = isolated / "exchange" / "candidate.zip"
+    export_machine_return(package, site_id=504, source_id=source, generation_id=generation,
+        base_revision=0, revision=1, resources=[_resource(91, "switch", "switch", "192.0.2.91")], facts=[], raw={})
+    original = transfer._write_ledger
+    monkeypatch.setattr(transfer, "_write_ledger", lambda *a: (_ for _ in ()).throw(OSError("simulated interruption")))
+    with pytest.raises(OSError, match="interruption"):
+        import_machine_return(site, package, source_id=source, generation_id=generation)
+    before = (site.directory / "raw" / "machine-transfer" / "import-pending.json").read_bytes()
+    monkeypatch.setattr(transfer, "_write_ledger", original)
+    with pytest.raises(ValueError, match="previous import is unconfirmed"):
+        import_machine_return(site, package, source_id=source, generation_id=generation)
+    assert (site.directory / "raw" / "machine-transfer" / "import-pending.json").read_bytes() == before
+
+
+def test_export_after_unconfirmed_package_does_not_reuse_revision(isolated, monkeypatch):
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from types import SimpleNamespace
+    (isolated / "sender").mkdir()
+    site = foundation.initialize_integer_site(isolated / "sender", 505)
+    source = site.register_source("slave")
+    generation = site.enroll_source_generation(source)
+    folder = isolated / "export"
+    folder.mkdir()
+    destination = SimpleNamespace(canonical_root=folder)
+    resources = [_resource(91, "switch", "switch", "192.0.2.91")]
+    monkeypatch.setattr(child, "_write_machine_export_state", lambda *a: (_ for _ in ()).throw(OSError("simulated interruption")))
+    with pytest.raises(OSError, match="interruption"):
+        child._publish_machine_delta(destination, folder / "one.zip", site_id=505, source_id=source, generation_id=generation,
+            base_revision=0, resources=resources, changes=resources, facts=[], raw={}, exported_task_ids=set(), schema=2)
+    assert (folder / "one.zip").is_file()
+    assert (folder / "machine-transfer-export-pending.json").is_file()
+    with pytest.raises(ValueError, match="previous publication is unconfirmed"):
+        child._machine_export_delta(destination, 505, source, generation, resources)

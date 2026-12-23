@@ -1,7 +1,7 @@
 """Managed loopback child for the optional persistent V2 Catalog."""
 from __future__ import annotations
 
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict
 import json
 import os
@@ -11,6 +11,7 @@ from shutil import disk_usage
 from pathlib import Path
 import socket
 import sys
+from tempfile import NamedTemporaryFile
 from threading import Thread
 from time import sleep
 from typing import TextIO
@@ -20,7 +21,11 @@ from fastapi.responses import FileResponse
 from starlette.staticfiles import StaticFiles
 
 from netconsole.application.rail_transit.v2_static_catalog_import_approval import read_static_catalog_import_approval
-from netconsole.application.rail_transit.v2_machine_transfer import export_machine_return, import_machine_return
+from netconsole.application.rail_transit.v2_machine_transfer import (
+    capture_machine_return_facts, export_machine_return, import_machine_return,
+    native_machine_return_raw_reader, _return_task_ids, _normalize_resource,
+)
+from netconsole.application.rail_transit.v2_machine_return_approval import hold_machine_return_approval
 from netconsole.application.rail_transit.v2_static_catalog_publish import (
     open_static_export_destination, publish_static_catalog_export,
 )
@@ -193,9 +198,14 @@ def _machine_resources(site: PersistentIntegerSite) -> list[dict[str, object]]:
         devices = db.execute(
             "SELECT device_id,name,kind,org_id,retired FROM devices WHERE retired=0 ORDER BY device_id",
         ).fetchall()
-        addresses = dict(db.execute(
-            "SELECT device_id,address FROM management_addresses WHERE role='PRIMARY' ORDER BY address_id",
-        ).fetchall())
+        addresses = {}
+        for device_id, role, address in db.execute(
+            "SELECT device_id,role,address FROM management_addresses ORDER BY address_id",
+        ):
+            key = (device_id, role)
+            if key in addresses:
+                raise ValueError("machine transfer cannot represent multiple addresses for the same role")
+            addresses[key] = address
         controllers = dict(db.execute("SELECT fit_ap_id,ac_id FROM fit_ap_ac").fetchall())
         ports = {}
         for device_id, name in db.execute("SELECT device_id,name FROM ports ORDER BY port_id"):
@@ -205,32 +215,54 @@ def _machine_resources(site: PersistentIntegerSite) -> list[dict[str, object]]:
         resources.append({
             "op": "upsert", "local_id": device_id, "expected_revision": 0,
             "name": name, "kind": kind, "org_id": org_id,
-            "primary_address": addresses.get(device_id), "backup_address": None,
+            "primary_address": addresses.get((device_id, "PRIMARY")), "backup_address": addresses.get((device_id, "BACKUP")),
             "controller_local_id": controllers.get(device_id), "ports": ports.get(device_id, []),
         })
     return resources
 
 
-def _machine_export_delta(destination, source_id: int, generation_id: int, current: list[dict[str, object]]):
+def _machine_export_delta(destination, site_id: int, source_id: int, generation_id: int, current: list[dict[str, object]]):
+    """Read previous published delta state; no fabricated task high-watermark."""
     state_path = destination.canonical_root / "machine-transfer-export-state.json"
+    pending = destination.canonical_root / "machine-transfer-export-pending.json"
+    if pending.exists() or pending.is_symlink():
+        raise ValueError("machine transfer previous publication is unconfirmed; reconcile before export")
     previous_revision = 0
+    previous_tasks = set()
+    prior_schema = 2
     previous: dict[int, dict[str, object]] = {}
     if state_path.exists():
+        if safe_path(state_path) != state_path or state_path.stat().st_size > 16 * 1024 * 1024:
+            raise ValueError("machine transfer export state is outside its bound")
         raw = state_path.read_bytes()
         try:
             state = json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
             raise ValueError("machine transfer export state is invalid") from exc
+        base_fields = {"schema", "source_id", "generation_id", "revision", "resources"}
         if (
-            type(state) is not dict or set(state) != {"schema", "source_id", "generation_id", "revision", "resources"}
-            or state["schema"] != 1 or state["source_id"] != source_id
-            or state["generation_id"] != generation_id or type(state["revision"]) is not int
+            type(state) is not dict
+            or not (
+                state.get("schema") == 1 and state.keys() == base_fields
+                or state.get("schema") == 2 and state.keys() == base_fields | {"site_id", "exported_task_ids"}
+                and state["site_id"] == site_id
+            )
+            or type(state["source_id"]) is not int or state["source_id"] != source_id
+            or type(state["generation_id"]) is not int or state["generation_id"] != generation_id
+            or type(state["revision"]) is not int
             or state["revision"] < 0 or type(state["resources"]) is not list
             or json.dumps(state, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode() != raw
         ):
             raise ValueError("machine transfer export state scope is invalid")
-        previous_revision = state["revision"]
-        previous = {item["local_id"]: item for item in state["resources"] if type(item) is dict and "local_id" in item}
+        previous_revision, prior_schema = state["revision"], state["schema"]
+        previous_tasks = _return_task_ids(state.get("exported_task_ids", []))
+        normalized = [_normalize_resource(item) for item in state["resources"]]
+        previous = {item["local_id"]: item for item in normalized}
+        if (
+            normalized != state["resources"] or len(previous) != len(normalized)
+            or any(item["op"] != "upsert" or item["expected_revision"] != 0 for item in normalized)
+        ):
+            raise ValueError("machine transfer export checkpoint resources differ")
     current_by_id = {item["local_id"]: {**item, "expected_revision": 0} for item in current}
     changes = []
     for local_id in sorted(set(previous) | set(current_by_id)):
@@ -245,32 +277,91 @@ def _machine_export_delta(destination, source_id: int, generation_id: int, curre
             })
         else:
             changes.append({**new, "expected_revision": 0 if old is None else previous_revision})
-    if not changes:
-        return None, previous_revision
-    return changes, previous_revision
+    return changes, previous_revision, previous_tasks, prior_schema
 
 
-def _write_machine_export_state(destination, source_id: int, generation_id: int, revision: int, resources):
+def _write_machine_export_state(destination, site_id: int, source_id: int, generation_id: int, revision: int, resources, exported_task_ids, schema):
     path = destination.canonical_root / "machine-transfer-export-state.json"
-    staging = path.with_name(path.name + f".{os.getpid()}.tmp")
-    body = {"schema": 1, "source_id": source_id, "generation_id": generation_id,
+    body = {"schema": schema, "source_id": source_id, "generation_id": generation_id,
             "revision": revision, "resources": [{**item, "expected_revision": 0} for item in resources]}
+    if schema == 2:
+        body.update(site_id=site_id, exported_task_ids=sorted(_return_task_ids(exported_task_ids)))
+    elif exported_task_ids:
+        raise ValueError("unscoped V2 export state may not acknowledge collection results")
+    encoded = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    if len(encoded) > 16 * 1024 * 1024:
+        raise ValueError("machine transfer export state exceeds bound")
+    if path.exists() and safe_path(path) != path:
+        raise ValueError("machine transfer export state path is not canonical")
+    staging = None
     try:
-        staging.write_bytes(json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode())
+        with NamedTemporaryFile(prefix=".machine-state-", suffix=".part", dir=path.parent, delete=False) as stream:
+            staging = Path(stream.name)
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(staging, path)
     finally:
-        staging.unlink(missing_ok=True)
+        if staging is not None:
+            staging.unlink(missing_ok=True)
 
 
-def _machine_export_command(message, *, destination, site, site_id, launch_id, source_id, generation_id, output):
+def _publish_machine_delta(
+    destination, path, *, site_id, source_id, generation_id, base_revision,
+    resources, changes, facts, raw, exported_task_ids, schema,
+):
+    # A crash after ZIP publication but before the revision checkpoint must
+    # never release a second different package with the same revision.
+    pending = destination.canonical_root / "machine-transfer-export-pending.json"
+    identity = None
+    published = False
+    try:
+        with pending.open("xb") as stream:
+            stat = os.fstat(stream.fileno())
+            identity = stat.st_dev, stat.st_ino
+            stream.write(json.dumps({
+                "site_id": site_id, "source_id": source_id, "generation_id": generation_id,
+                "revision": base_revision + 1, "filename": path.name,
+            }, sort_keys=True, separators=(",", ":")).encode())
+            stream.flush()
+            os.fsync(stream.fileno())
+        export_machine_return(
+            path, site_id=site_id, source_id=source_id, generation_id=generation_id,
+            base_revision=base_revision, revision=base_revision + 1, resources=changes, facts=facts, raw=raw,
+        )
+        _write_machine_export_state(
+            destination, site_id, source_id, generation_id, base_revision + 1,
+            resources, exported_task_ids, schema,
+        )
+        published = True
+    finally:
+        # A missing final package permits retry. An uncertain published package
+        # retains the marker until independently reconciled. Never erase a
+        # marker that was not created by this exact action.
+        if identity is not None and (published or not path.exists()):
+            try:
+                found = pending.lstat()
+                if (found.st_dev, found.st_ino) == identity:
+                    pending.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def _machine_export_command(
+    message, *, destination, site, site_id, launch_id, source_id, generation_id,
+    output, capture_return=None,
+):
     if type(message) is not dict or message.get("command") != "export-machine-transfer":
         return False
     request_id = message.get("request_id")
     result = "failed"
     try:
         filename = _machine_filename(message.get("filename"))
+        fields = {"command", "request_id", "site_id", "launch_id", "filename"}
+        include_results = message.get("include_collection_results", False)
         if (
-            message.keys() != {"command", "request_id", "site_id", "launch_id", "filename"}
+            message.keys() not in (fields, fields | {"include_collection_results"})
+            or type(include_results) is not bool or (include_results and not callable(capture_return))
             or not _hex(request_id, 32) or destination is None or site is None
             or source_id is None or generation_id is None
             or decode_id(message["site_id"]) != site_id or message["launch_id"] != launch_id
@@ -278,18 +369,24 @@ def _machine_export_command(message, *, destination, site, site_id, launch_id, s
             raise ValueError("machine transfer export owner scope declined")
         path = destination.canonical_root / filename
         resources = _machine_resources(site)
-        changes, base_revision = _machine_export_delta(destination, source_id, generation_id, resources)
-        if changes is None:
-            result = "unchanged"
-        elif path.exists():
+        changes, base_revision, previous_tasks, prior_schema = _machine_export_delta(destination, site_id, source_id, generation_id, resources)
+        if include_results and prior_schema != 2:
+            raise ValueError("previous V2 Static export state lacks an independently bound site; reconcile before returning History")
+        if path.exists():
             result = "exists"
         else:
-            export_machine_return(
-                path, site_id=site_id, source_id=source_id, generation_id=generation_id,
-                base_revision=base_revision, revision=base_revision + 1, resources=changes, facts=[], raw={},
-            )
-            _write_machine_export_state(destination, source_id, generation_id, base_revision + 1, resources)
-            result = "saved"
+            with (
+                capture_return(previous_tasks) if include_results else nullcontext(([], {}, set()))
+            ) as (facts, raw, selected_tasks):
+                if not changes and not facts:
+                    result = "unchanged"
+                else:
+                    _publish_machine_delta(
+                        destination, path, site_id=site_id, source_id=source_id, generation_id=generation_id,
+                        base_revision=base_revision, resources=resources, changes=changes, facts=facts, raw=raw,
+                        exported_task_ids=previous_tasks | selected_tasks, schema=prior_schema,
+                    )
+                    result = "saved"
     except FileExistsError:
         result = "exists"
     except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
@@ -713,6 +810,33 @@ def serve_from_parent(
                     machine_site = None
                     machine_source_id = machine_generation_id = None
 
+            can_return_collection_results = False
+            if machine_site is not None and approved_launch is not None and product_approval_provider is not None:
+                try:
+                    with hold_machine_return_approval(
+                        operator, export_destination, enrollment,
+                        source_id=machine_source_id, generation_id=machine_generation_id,
+                    ):
+                        can_return_collection_results = True
+                except (OSError, ValueError, RuntimeError, TypeError):
+                    pass
+
+            @contextmanager
+            def capture_machine_results(previous_tasks):
+                if not can_return_collection_results or not server.started or server.should_exit:
+                    raise ValueError("approved machine collection return is not available")
+                with hold_machine_return_approval(
+                    operator, export_destination, enrollment,
+                    source_id=machine_source_id, generation_id=machine_generation_id,
+                ), native_machine_return_raw_reader(
+                    machine_site, root_volume_id=enrollment.approved_root_volume_id,
+                    root_file_id=enrollment.approved_root_file_id,
+                ) as read_raw:
+                    yield capture_machine_return_facts(
+                        machine_site, source_id=machine_source_id, generation_id=machine_generation_id,
+                        exported_task_ids=previous_tasks, read_raw_pair=read_raw,
+                    )
+
             if approved_launch is not None and product_approval_provider is not None:
                 try:
                     copy_action = preview_stopped_product_copy(selection, receipt, approved_launch)
@@ -783,6 +907,7 @@ def serve_from_parent(
                                 command, destination=export_destination, site=machine_site,
                                 site_id=site_id, launch_id=request["launch_id"],
                                 source_id=machine_source_id, generation_id=machine_generation_id, output=output,
+                                capture_return=capture_machine_results if can_return_collection_results else None,
                             )
                             or _machine_import_command(
                                 command, destination=export_destination, write_owner=machine_write_owner,
@@ -813,7 +938,8 @@ def serve_from_parent(
                 if import_approval is not None and import_preview is not None else {}
             ), **({"copy_reader_scope": copy_reader_scope} if copy_reader_scope is not None else {}),
                 **({"machine_transfer_source_id": str(machine_source_id),
-                   "machine_transfer_generation_id": str(machine_generation_id)}
+                   "machine_transfer_generation_id": str(machine_generation_id),
+                   **({"machine_return_collection_results": True} if can_return_collection_results else {})}
                    if machine_source_id is not None and machine_generation_id is not None
                    and machine_write_owner is not None else {}),
                 **({"stopped_site_copy_target": copy_action.target} if copy_action is not None else {}),

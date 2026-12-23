@@ -14,7 +14,7 @@ import { join, resolve } from 'node:path'
 import { launchApprovedCatalog, type ApprovedCatalogActivation, type OwnedPersistentCatalog } from '../../scripts/persistent-catalog-launch.mjs'
 import { runStaticCatalogImport } from '../../scripts/persistent-catalog-import-action.mjs'
 import { runStaticCatalogExport } from '../../scripts/persistent-catalog-export-action.mjs'
-import { runMachineTransferExport, runMachineTransferImport } from '../../scripts/persistent-machine-transfer-action.mjs'
+import { runMachineReturnExport, runMachineTransferExport, runMachineTransferImport } from '../../scripts/persistent-machine-transfer-action.mjs'
 import { runTracksideApExcelExport } from '../../scripts/persistent-trackside-ap-export-action.mjs'
 import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, requestReturnFromStoppedCopy, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
 import { promptFitApCredential } from './fit-ap-credential-dialog'
@@ -297,6 +297,39 @@ async function presentPersistentCatalog(
             unconfirmed: '没有收到导出确认，请先检查交换目录，不要直接重试。',
           }
           await dialog.showMessageBox(window, { message: messages[result], type: result === 'saved' ? 'info' : 'warning' })
+        })().catch(() => undefined).finally(() => { fileActionPending = undefined })
+      },
+    })
+    if (owned.exportMachineReturn) fileMenu.push({
+      label: '导出 V2 采集结果回传包（AC/FIT-AP、交换机端口）',
+      click: () => {
+        if (fileActionPending || !isCurrent()) return
+        fileActionPending = (async () => {
+          const result = await runMachineReturnExport({
+            owned, isCurrent,
+            confirm: async () => (await dialog.showMessageBox(window, {
+              type: 'question',
+              message: '导出已完成的 AC/FIT-AP 资源及交换机端口采集结果？',
+              detail: '回传包包含获准来源的原始响应、事实及任务关联。仅保存到管理员单独批准的交换目录；不包含其他采集类型。每次导出有大小上限，可继续导出剩余结果。',
+              buttons: ['取消', '确认导出'], defaultId: 0, cancelId: 0,
+            })).response === 1,
+            choose: defaultPath => dialog.showSaveDialog(window, {
+              title: '导出 V2 采集结果回传包', defaultPath,
+              filters: [{ name: 'NetConsole V2 Machine Return', extensions: ['zip'] }],
+              properties: ['dontAddToRecent'],
+            }),
+          }).catch(() => 'failed' as const)
+          if (!isCurrent() || result === 'cancelled' || result === 'unavailable') return
+          const messages = {
+            saved: '已保存增量回传包。若还有待回传的结果，可继续导出到另一个文件。',
+            exists: '目标文件已存在，没有覆盖。请另选文件名。',
+            unchanged: '没有新增的已核实采集结果或 Static 资源变更。',
+            outside: '只能保存到管理员预先批准的交换目录。',
+            failed: '未能验证或导出回传包。请检查批准范围、数据完整性及现有交换状态。',
+            unconfirmed: '没有收到导出确认，请先检查交换目录，不要直接重试。',
+          }
+          await dialog.showMessageBox(window, { message: messages[result],
+            type: result === 'saved' ? 'info' : 'warning' })
         })().catch(() => undefined).finally(() => { fileActionPending = undefined })
       },
     })

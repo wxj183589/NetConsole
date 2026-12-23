@@ -87,6 +87,7 @@ export interface OwnedPersistentCatalog {
   readonly machineTransferSourceId?: string
   readonly machineTransferGenerationId?: string
   readonly exportMachineTransfer?: (filename: string) => Promise<MachineTransferExportResult>
+  readonly exportMachineReturn?: (filename: string) => Promise<MachineTransferExportResult>
   readonly importMachineTransfer?: (filename: string) => Promise<MachineTransferImportResult>
   readonly exportTracksideApWorkbook?: (filename: string) => Promise<StaticExportResult>
   readonly stoppedSiteCopyTarget?: string

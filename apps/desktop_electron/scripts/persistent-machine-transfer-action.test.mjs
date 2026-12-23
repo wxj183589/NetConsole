@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { runMachineTransferExport, runMachineTransferImport } from './persistent-machine-transfer-action.mjs'
+import { runMachineReturnExport, runMachineTransferExport, runMachineTransferImport } from './persistent-machine-transfer-action.mjs'
 
 const owned = {
   siteId: '501', machineTransferDirectory: 'D:\\exchange',
@@ -33,4 +33,21 @@ test('machine import confirms only a basename from the approved directory', asyn
     confirm: async name => { confirmed = name; return true },
   }), 'imported:slave-return.zip')
   assert.equal(confirmed, 'slave-return.zip')
+})
+
+test('return history requires a separate approved capability and explicit confirmation', async () => {
+  const calls = []
+  const choose = async () => ({ canceled: false, filePath: 'D:\\exchange\\return.zip' })
+  const confirm = async () => { calls.push('confirm'); return true }
+  assert.equal(await runMachineReturnExport({ owned, isCurrent: () => true, choose, confirm }), 'unavailable')
+  assert.deepEqual(calls, [])
+  const returning = { ...owned, exportMachineReturn: async name => { calls.push(name); return 'saved' } }
+  assert.equal(await runMachineReturnExport({ owned: returning, isCurrent: () => true, choose,
+    confirm: async () => false }), 'cancelled')
+  assert.deepEqual(calls, [])
+  assert.equal(await runMachineReturnExport({ owned: returning, isCurrent: () => true, choose, confirm }), 'saved')
+  assert.deepEqual(calls, ['confirm', 'return.zip'])
+  assert.equal(await runMachineReturnExport({ owned: returning, isCurrent: () => true, confirm,
+    choose: async () => ({ canceled: false, filePath: 'D:\\other\\return.zip' }) }), 'outside')
+  assert.deepEqual(calls, ['confirm', 'return.zip', 'confirm'])
 })

@@ -8,20 +8,22 @@ source-generation binding for every incoming local device number.
 
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+from tempfile import NamedTemporaryFile
 from zipfile import ZIP_STORED, ZipFile, ZipInfo
 
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    admit_collection_task, finish_collection_task, transition_collection_task,
+    CollectionHistoryItem, admit_collection_task, finish_collection_task, transition_collection_task,
 )
+from netconsole.repositories.v2_integer_foundation import _verify_collection_schema
 from netconsole.repositories.v2_persistent_fit_ap_resources import publish_fit_ap_resource_snapshot
 from netconsole.repositories.v2_persistent_switch_ports import publish_switch_port_snapshot
 
@@ -33,6 +35,11 @@ _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _HEX32 = re.compile(r"[0-9a-f]{32}\Z")
 _KINDS = frozenset({"switch", "ac", "fit_ap", "mr", "other"})
 _OPERATIONS = frozenset({"AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY"})
+_RETURN_OPERATIONS = {
+    "AC_FIT_AP_RESOURCES": ("fit_ap_resource_facts", "ac_id", "resources_json", "ac_fit_ap_resources", "ac-fit-ap-resources"),
+    "SWITCH_PORT_INVENTORY": ("switch_port_facts", "device_id", "ports_json", "switch_port_inventory", "switch-port-inventory"),
+}
+_MAX_EXPORT_TASK_LEDGER = 100_000
 _MANIFEST_KEYS = frozenset({
     "kind", "schema", "site_id", "source_id", "generation_id", "base_revision", "revision",
     "resource_count", "fact_count",
@@ -168,6 +175,179 @@ def _normalize_fact(item: object) -> dict[str, object]:
     }
 
 
+def _return_task_ids(task_ids: object) -> set[int]:
+    if type(task_ids) not in (list, set, tuple) or len(task_ids) > _MAX_EXPORT_TASK_LEDGER:
+        raise ValueError("machine return exported task ledger exceeds bound")
+    result = {_positive(value, "exported task_id") for value in task_ids}
+    if len(result) != len(task_ids):
+        raise ValueError("machine return exported tasks contain duplicate identities")
+    return result
+
+
+@contextmanager
+def native_machine_return_raw_reader(site, *, root_volume_id: str, root_file_id: str):
+    """Read each exact native Raw pair under the independently enrolled root."""
+    from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+    from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+
+    with pin_persistent_windows_root(site.root) as root:
+        if (root.volume_id, root.file_id) != (root_volume_id, root_file_id):
+            raise ValueError("machine return root differs from approved Catalog root")
+
+        def read(item: CollectionHistoryItem) -> tuple[bytes, bytes]:
+            path = site.directory / "raw" / item.raw_locator
+            receipt = path.with_suffix(".receipt")
+            with ExitStack() as held:
+                for folder in (site.directory, path.parent.parent.parent, path.parent.parent, path.parent):
+                    _pin_raw_object(root, folder, held, directory=True)
+                raw_handle, raw_id = _pin_raw_object(root, path, held)
+                receipt_handle, receipt_id = _pin_raw_object(root, receipt, held)
+                if (raw_id, receipt_id) != (item.raw_file_id, item.receipt_file_id):
+                    raise ValueError("machine return Raw native identity differs")
+                return (
+                    root.api.read_snapshot(raw_handle, root.api.snapshot_length(raw_handle, MAX_RAW_BYTES)),
+                    root.api.read_snapshot(receipt_handle, root.api.snapshot_length(receipt_handle, 4096)),
+                )
+
+        yield read
+
+
+def capture_machine_return_facts(
+    site, *, source_id: int, generation_id: int, exported_task_ids: object,
+    read_raw_pair,
+) -> tuple[list[dict[str, object]], dict[str, bytes], set[int]]:
+    """Select bounded, unexported native AC/port results with exact terminal evidence.
+
+    The caller holds independent source/destination authority and supplies its
+    native Raw reader. No query starts collection, edits data, or falls back to
+    a Current snapshot. Imported machine-transfer Raw is not exported again.
+    """
+    source_id, generation_id = _positive(source_id, "source_id"), _positive(generation_id, "generation_id")
+    seen = _return_task_ids(exported_task_ids)
+    if not callable(read_raw_pair):
+        raise ValueError("machine return requires an exact Raw reader")
+    facts: list[dict[str, object]] = []
+    raw: dict[str, bytes] = {}
+    selected: set[int] = set()
+    # Bounded transferred bytes, not an unbounded History list. Leave later
+    # terminal results pending; a later invocation has its own explicit grant.
+    package_bytes = 0
+    with closing(site._open("static")) as static, closing(site._open("history")) as history, closing(site._open("tasks")) as tasks:
+        if static.execute(
+            "SELECT 1 FROM source_generations WHERE source_id=? AND generation_id=? "
+            "AND generation_id=(SELECT max(generation_id) FROM source_generations WHERE source_id=?)",
+            (source_id, generation_id, source_id),
+        ).fetchone() is None:
+            raise ValueError("machine return source generation is not current")
+        _verify_collection_schema(history, "history")
+        _verify_collection_schema(tasks, "tasks")
+        rows = history.execute(
+            "SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,"
+            "observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator "
+            "FROM collection_history_index WHERE source_id=? AND generation_id=? "
+            "AND operation IN ('AC_FIT_AP_RESOURCES','SWITCH_PORT_INVENTORY') AND outcome='OBSERVED' "
+            "ORDER BY observed_at_ns,task_id",
+            (source_id, generation_id),
+        )
+        pending = []
+        try:
+            for row in rows:
+                item = CollectionHistoryItem(*row)
+                if item.task_id in seen:
+                    continue
+                if item.raw_locator and item.raw_locator.startswith("machine-transfer/"):
+                    continue  # Provenance is another machine; never echo it back.
+                pending.append(item)
+                if len(pending) >= MAX_FACTS:
+                    break
+        finally:
+            rows.close()
+        for item in pending:
+            if len(seen) + len(selected) == _MAX_EXPORT_TASK_LEDGER:
+                if not facts:
+                    raise ValueError("machine return exported task ledger is full")
+                break
+            table, device_column, field, raw_domain, kind = _RETURN_OPERATIONS[item.operation]
+            expected_locator = f"{raw_domain}/session-{item.session_id}/1.raw"
+            if (
+                item.site_id != site.site_id or item.raw_locator != expected_locator
+                or not _HEX64.fullmatch(item.raw_receipt_sha256 or "")
+                or not _HEX32.fullmatch(item.raw_file_id or "")
+                or not _HEX32.fullmatch(item.receipt_file_id or "")
+            ):
+                raise ValueError("machine return native terminal Raw scope differs")
+            terminal = tasks.execute(
+                "SELECT c.session_id,c.operation,c.source_id,c.generation_id,c.device_id,c.address_id,c.role,"
+                "c.completed_at_ns,c.outcome,c.fact_count,c.raw_receipt_sha256,c.raw_file_id,c.receipt_file_id,c.raw_locator,"
+                "t.state,s.source_id,s.generation_id "
+                "FROM collection_admissions c JOIN tasks t USING(task_id) JOIN sessions s "
+                "ON s.session_id=c.session_id AND s.task_id=c.task_id WHERE c.task_id=?", (item.task_id,),
+            ).fetchone()
+            if terminal != (
+                item.session_id,item.operation,source_id,generation_id,item.device_id,item.address_id,item.role,
+                item.observed_at_ns,item.outcome,item.fact_count,item.raw_receipt_sha256,item.raw_file_id,
+                item.receipt_file_id,item.raw_locator,"COMPLETED",source_id,generation_id,
+            ):
+                raise ValueError("machine return Tasks and History terminal evidence differ")
+            address = static.execute(
+                "SELECT address FROM management_addresses a JOIN devices d USING(device_id) "
+                "WHERE a.address_id=? AND a.device_id=? AND a.role=? AND d.retired=0 AND d.kind=?",
+                (item.address_id,item.device_id,item.role,"ac" if item.operation == "AC_FIT_AP_RESOURCES" else "switch"),
+            ).fetchone()
+            if address is None:
+                raise ValueError("machine return observed device/address cannot be exactly represented")
+            fact = history.execute(
+                f"SELECT session_id,site_id,{device_column},address_id,source_id,generation_id,observed_at_ns,evidence,{field} "
+                f"FROM {table} WHERE task_id=?",
+                (item.task_id,),
+            ).fetchone()
+            if fact is None or fact[:7] != (
+                item.session_id,site.site_id,item.device_id,item.address_id,source_id,generation_id,item.observed_at_ns,
+            ):
+                raise ValueError("machine return immutable Fact binding differs")
+            items = json.loads(fact[8])
+            if type(items) is not list or len(items) != item.fact_count:
+                raise ValueError("machine return immutable Fact count differs")
+            payload, receipt = read_raw_pair(item)
+            if (
+                type(payload) is not bytes or not 1 <= len(payload) <= MAX_RAW_BYTES
+                or type(receipt) is not bytes or not 1 <= len(receipt) <= 4096
+                or sha256(receipt).hexdigest() != item.raw_receipt_sha256
+                or sha256(payload).hexdigest() != fact[7]
+            ):
+                raise ValueError("machine return Raw and Fact evidence differ")
+            capture = {
+                "site_id": site.site_id, "source_id": source_id, "generation_id": generation_id,
+                device_column: item.device_id, "address_id": item.address_id, "approved_address": address[0],
+            }
+            if item.operation == "AC_FIT_AP_RESOURCES":
+                capture["role"] = item.role
+            if json.loads(receipt) != {
+                "kind": kind, "schema": 1, "capture": capture, "session_id": item.session_id,
+                "observed_at_ns": item.observed_at_ns, "size": len(payload), "raw_sha256": fact[7],
+            }:
+                raise ValueError("machine return Raw receipt capture scope differs")
+            member = f"raw/{item.task_id}.bin"
+            returned = _normalize_fact({
+                "remote_task_id": item.task_id, "remote_session_id": item.session_id,
+                "operation": item.operation, "device_local_id": item.device_id, "address": address[0],
+                "role": item.role, "observed_at_ns": item.observed_at_ns, "items": items,
+                "raw_member": member, "raw_sha256": fact[7],
+            })
+            new_bytes = len(payload) + len(_canonical(returned)) + 256
+            # Reserve room for Static delta and ZIP metadata. Export may still
+            # refuse a package whose resource delta exceeds its actual byte cap.
+            if package_bytes + new_bytes > MAX_TRANSFER_BYTES - MAX_RAW_BYTES:
+                if not facts:
+                    raise ValueError("machine return one observation exceeds transfer budget")
+                break
+            package_bytes += new_bytes
+            facts.append(returned)
+            raw[member] = payload
+            selected.add(item.task_id)
+    return facts, raw, selected
+
+
 def _package_digest(manifest: bytes, resources: bytes, facts: bytes, raw: list[tuple[str, bytes]]) -> str:
     digest = sha256()
     for value in (manifest, resources, facts):
@@ -212,12 +392,17 @@ def export_machine_return(
     ))
     if type(base_revision) is not int or base_revision < 0 or type(revision) is not int or revision != base_revision + 1:
         raise ValueError("machine transfer revision must follow its base")
-    if type(resources) is not list or not 0 < len(resources) <= MAX_RESOURCES:
-        raise ValueError("machine transfer requires a bounded resource delta")
-    if type(facts) is not list or len(facts) > MAX_FACTS:
-        raise ValueError("machine transfer facts exceed their bound")
+    if type(resources) is not list or len(resources) > MAX_RESOURCES:
+        raise ValueError("machine transfer resource delta exceeds its bound")
+    if type(facts) is not list or len(facts) > MAX_FACTS or not (resources or facts):
+        raise ValueError("machine transfer requires a bounded resource or Fact delta")
     normalized_resources = [_normalize_resource(item) for item in resources]
     normalized_facts = [_normalize_fact(item) for item in facts]
+    if (
+        len({item["remote_task_id"] for item in normalized_facts}) != len(normalized_facts)
+        or len({item["remote_session_id"] for item in normalized_facts}) != len(normalized_facts)
+    ):
+        raise ValueError("machine transfer contains duplicate task/session identities")
     raw_items: list[tuple[str, bytes]] = []
     for fact in normalized_facts:
         member = fact["raw_member"]
@@ -227,6 +412,9 @@ def export_machine_return(
         raw_items.append((member, payload))
     if len({name for name, _ in raw_items}) != len(raw_items):
         raise ValueError("returned Raw members must be unique")
+    if type(raw) is not dict or set(raw) != {name for name, _ in raw_items}:
+        raise ValueError("machine transfer contains unreferenced Raw")
+    raw_items.sort()
     manifest = _canonical({
         "kind": "netconsole-v2-machine-transfer", "schema": 1, "site_id": site_id,
         "source_id": source_id, "generation_id": generation_id, "base_revision": base_revision,
@@ -235,7 +423,8 @@ def export_machine_return(
     resource_bytes, fact_bytes = _canonical(normalized_resources), _canonical(normalized_facts)
     package_id = _package_digest(manifest, resource_bytes, fact_bytes, raw_items)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    staging = destination.with_name(destination.name + f".{os.getpid()}.tmp")
+    with NamedTemporaryFile(prefix=".machine-transfer-", suffix=".part", dir=destination.parent, delete=False) as staged:
+        staging = Path(staged.name)
     try:
         with ZipFile(staging, "w", compression=ZIP_STORED, allowZip64=False) as archive:
             archive.writestr(_zip_info("manifest.json"), manifest)
@@ -245,7 +434,15 @@ def export_machine_return(
                 archive.writestr(_zip_info(name), payload)
         if staging.stat().st_size > MAX_TRANSFER_BYTES:
             raise ValueError("machine transfer exceeds its byte limit")
-        os.replace(staging, destination)
+        with staging.open("r+b") as stream:
+            os.fsync(stream.fileno())
+        if os.name == "nt":
+            from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _rename_no_replace
+            _rename_no_replace(staging, destination)
+        else:
+            os.link(staging, destination)  # Atomic no-clobber for isolated POSIX tests.
+        if _read_package(destination)[0] != package_id:
+            raise ValueError("published machine transfer failed exact readback")
     finally:
         staging.unlink(missing_ok=True)
     return MachineTransferReport(destination, package_id, revision, len(normalized_resources), len(normalized_facts))
@@ -255,6 +452,13 @@ def _read_package(path: Path) -> tuple[str, dict, list[dict], list[dict], dict[s
     if not isinstance(path, Path) or not path.is_file() or path.stat().st_size > MAX_TRANSFER_BYTES:
         raise ValueError("machine transfer package is missing or too large")
     with ZipFile(path) as archive:
+        members = archive.infolist()
+        if (
+            any(member.compress_type != ZIP_STORED or member.file_size != member.compress_size for member in members)
+            or sum(member.file_size for member in members) > MAX_TRANSFER_BYTES
+            or len(members) > MAX_FACTS + 3
+        ):
+            raise ValueError("machine transfer exceeds bounded stored member envelope")
         names = archive.namelist()
         if len(names) != len(set(names)):
             raise ValueError("machine transfer contains duplicate members")
@@ -277,12 +481,17 @@ def _read_package(path: Path) -> tuple[str, dict, list[dict], list[dict], dict[s
                     "generation_id": _positive(manifest["generation_id"], "manifest generation_id")}
         if type(manifest["base_revision"]) is not int or manifest["base_revision"] < 0 or type(manifest["revision"]) is not int or manifest["revision"] != manifest["base_revision"] + 1:
             raise ValueError("invalid machine transfer manifest revision")
-        if type(resources) is not list or len(resources) != manifest["resource_count"] or not 0 < len(resources) <= MAX_RESOURCES:
+        if type(resources) is not list or len(resources) != manifest["resource_count"] or len(resources) > MAX_RESOURCES:
             raise ValueError("machine transfer resource count is invalid")
-        if type(facts) is not list or len(facts) != manifest["fact_count"] or len(facts) > MAX_FACTS:
+        if type(facts) is not list or len(facts) != manifest["fact_count"] or len(facts) > MAX_FACTS or not (resources or facts):
             raise ValueError("machine transfer fact count is invalid")
         resources = [_normalize_resource(item) for item in resources]
         facts = [_normalize_fact(item) for item in facts]
+        if (
+            len({item["remote_task_id"] for item in facts}) != len(facts)
+            or len({item["remote_session_id"] for item in facts}) != len(facts)
+        ):
+            raise ValueError("machine transfer contains duplicate task/session identities")
         raw = {}
         for fact in facts:
             name = fact["raw_member"]
@@ -292,6 +501,8 @@ def _read_package(path: Path) -> tuple[str, dict, list[dict], list[dict], dict[s
             if len(payload) > MAX_RAW_BYTES or sha256(payload).hexdigest() != fact["raw_sha256"]:
                 raise ValueError("machine transfer Raw digest mismatch")
             raw[name] = payload
+        if set(names) != required | set(raw):
+            raise ValueError("machine transfer contains unreferenced Raw")
     if _canonical(manifest) != manifest_raw or _canonical(resources) != resources_raw or _canonical(facts) != facts_raw:
         raise ValueError("machine transfer members must be canonical")
     return _package_digest(manifest_raw, resources_raw, facts_raw, sorted(raw.items())), manifest, resources, facts, raw
@@ -319,7 +530,12 @@ def _read_ledger(path: Path) -> list[dict[str, object]]:
     if not path.exists():
         return []
     try:
-        value = json.loads(path.read_bytes())
+        if path.is_symlink() or path.stat().st_size > MAX_TRANSFER_BYTES:
+            raise ValueError("machine transfer import ledger exceeds bound")
+        encoded = path.read_bytes()
+        value = json.loads(encoded)
+        if encoded != _canonical(value):
+            raise ValueError("machine transfer import ledger is not canonical")
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError("machine transfer import ledger is invalid") from exc
     if type(value) is not dict or set(value) != {"schema", "packages"} or value["schema"] != 1 or type(value["packages"]) is not list:
@@ -328,12 +544,70 @@ def _read_ledger(path: Path) -> list[dict[str, object]]:
 
 
 def _write_ledger(path: Path, packages: list[dict[str, object]]) -> None:
-    staging = path.with_name(path.name + f".{os.getpid()}.tmp")
+    encoded = _canonical({"schema": 1, "packages": packages})
+    if len(encoded) > MAX_TRANSFER_BYTES:
+        raise ValueError("machine transfer import ledger exceeds bound")
+    staging = None
     try:
-        staging.write_bytes(_canonical({"schema": 1, "packages": packages}))
+        with NamedTemporaryFile(prefix=".machine-import-", suffix=".part", dir=path.parent, delete=False) as stream:
+            staging = Path(stream.name)
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(staging, path)
+        if path.read_bytes() != encoded:
+            raise ValueError("machine transfer import ledger readback differs")
     finally:
-        staging.unlink(missing_ok=True)
+        if staging is not None:
+            staging.unlink(missing_ok=True)
+
+
+@contextmanager
+def _hold_import_checkpoint(ledger_path: Path, ledger, manifest, package_id):
+    """Refuse a second mutation if an earlier partial import is unconfirmed.
+
+    Existing mutable four-domain writes cannot be rolled back as a whole.
+    Until automatic per-stage resume exists, retain the exact package
+    checkpoint and require independent reconciliation instead of duplicating
+    tasks or overwriting valid history.
+    """
+    marker = ledger_path.with_name("import-pending.json")
+    if marker.exists() or marker.is_symlink():
+        if marker.is_symlink() or marker.stat().st_size > 4096:
+            raise ValueError("machine transfer pending import checkpoint is invalid")
+        observed = marker.read_bytes()
+        try:
+            record = json.loads(observed)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ValueError("machine transfer pending import checkpoint is invalid") from None
+        if (
+            type(record) is not dict or observed != _canonical(record)
+            or not any(record == {
+                "site_id": manifest["site_id"], "source_id": entry["source_id"],
+                "generation_id": entry["generation_id"], "revision": entry["revision"], "package_id": entry["package_id"],
+            } for entry in ledger)
+        ):
+            raise ValueError("machine transfer previous import is unconfirmed; reconcile before retry")
+        marker.unlink()  # Ledger proves this exact pending package committed.
+    record = _canonical({
+        "site_id": manifest["site_id"], "source_id": manifest["source_id"],
+        "generation_id": manifest["generation_id"], "revision": manifest["revision"], "package_id": package_id,
+    })
+    with marker.open("xb") as stream:
+        identity = os.fstat(stream.fileno())
+        stream.write(record)
+        stream.flush()
+        os.fsync(stream.fileno())
+    try:
+        yield
+    except BaseException:
+        # Preserve durable pending evidence: some domain writes may have committed.
+        raise
+    else:
+        found = marker.lstat()
+        if (found.st_dev, found.st_ino) != (identity.st_dev, identity.st_ino) or marker.read_bytes() != record:
+            raise ValueError("machine transfer pending import checkpoint changed")
+        marker.unlink()
 
 
 def _address_id(site, device_id: int, role: str, address: str) -> int:
@@ -377,8 +651,15 @@ def _resource_bindings(site, source_id: int, generation_id: int, resources: list
             )
             site.bind_source_device(SourceDeviceKey(source_id, generation_id, remote), mapped)
         else:
-            current = site.device(mapped)
-            if current is None or current[2] or current[1] != item["kind"]:
+            with closing(site._open("static")) as db:
+                current = db.execute("SELECT kind,retired FROM devices WHERE device_id=?", (mapped,)).fetchone()
+                addresses = dict(db.execute(
+                    "SELECT role,address FROM management_addresses WHERE device_id=?", (mapped,),
+                ).fetchall())
+            if current != (item["kind"], 0) or addresses != {
+                role: address for role,address in (("PRIMARY",item["primary_address"]),("BACKUP",item["backup_address"]))
+                if address is not None
+            }:
                 raise ValueError("source resource conflicts with the bound host device")
             site.save_device(item["name"], kind=item["kind"], org_id=item["org_id"], device_id=mapped)
         result[remote] = mapped
@@ -438,50 +719,56 @@ def import_machine_return(site, package_path: Path, *, source_id: int, generatio
     with closing(site._open("static")) as db:
         if db.execute("SELECT 1 FROM source_generations WHERE source_id=? AND generation_id=?", (source_id, generation_id)).fetchone() is None:
             raise ValueError("machine transfer source generation is not enrolled on the host")
-    bindings = _resource_bindings(site, source_id, generation_id, resources)
-    publication = _IntegerPublicationSite(site)
-    host = _ReadOnlySite(site.directory, site.site_id, __import__("threading").Event())
-    task_bindings: list[tuple[int, int]] = []
-    for fact in facts:
-        target = bindings.get(fact["device_local_id"]) or site.resolve_source_device(SourceDeviceKey(source_id, generation_id, fact["device_local_id"]))
-        if target is None:
-            raise ValueError("returned fact references an unknown source device")
-        address = fact["address"]
-        if address is None:
-            raise ValueError("returned fact requires an exact management address")
-        address_id = _address_id(site, target, fact["role"], address)
-        admission = admit_collection_task(
-            host, operation=fact["operation"], session_id=None, source_id=source_id, generation_id=generation_id,
-            device_id=target, address_id=address_id, role=fact["role"], admitted_at_ns=fact["observed_at_ns"],
-        )
-        transition_collection_task(host, admission, expected="ADMITTED", state="RUNNING")
-        locator, receipt_sha = _write_raw(site, package_id, fact, raw[fact["raw_member"]])
-        evidence = fact["raw_sha256"]
-        if fact["operation"] == "AC_FIT_AP_RESOURCES":
-            count = publish_fit_ap_resource_snapshot(
-                publication, task_id=admission.task_id, session_id=admission.session_id, ac_id=target,
-                address_id=address_id, source_id=source_id, generation_id=generation_id,
-                observed_at_ns=fact["observed_at_ns"], evidence=evidence, resources=fact["items"],
+    already_returned = {
+        binding[0] for entry in prior for binding in entry["task_bindings"]
+    }
+    if any(fact["remote_task_id"] in already_returned for fact in facts):
+        raise ValueError("machine transfer task was already returned in an earlier revision")
+    with _hold_import_checkpoint(ledger_path, ledger, manifest, package_id):
+        bindings = _resource_bindings(site, source_id, generation_id, resources)
+        publication = _IntegerPublicationSite(site)
+        host = _ReadOnlySite(site.directory, site.site_id, __import__("threading").Event())
+        task_bindings: list[tuple[int, int]] = []
+        for fact in facts:
+            target = bindings.get(fact["device_local_id"]) or site.resolve_source_device(SourceDeviceKey(source_id, generation_id, fact["device_local_id"]))
+            if target is None:
+                raise ValueError("returned fact references an unknown source device")
+            address = fact["address"]
+            if address is None:
+                raise ValueError("returned fact requires an exact management address")
+            address_id = _address_id(site, target, fact["role"], address)
+            admission = admit_collection_task(
+                host, operation=fact["operation"], session_id=None, source_id=source_id, generation_id=generation_id,
+                device_id=target, address_id=address_id, role=fact["role"], admitted_at_ns=fact["observed_at_ns"],
             )
-        else:
-            count = publish_switch_port_snapshot(
-                publication, task_id=admission.task_id, session_id=admission.session_id, device_id=target,
-                address_id=address_id, source_id=source_id, generation_id=generation_id,
-                observed_at_ns=fact["observed_at_ns"], evidence=evidence, ports=fact["items"],
+            transition_collection_task(host, admission, expected="ADMITTED", state="RUNNING")
+            locator, receipt_sha = _write_raw(site, package_id, fact, raw[fact["raw_member"]])
+            evidence = fact["raw_sha256"]
+            if fact["operation"] == "AC_FIT_AP_RESOURCES":
+                count = publish_fit_ap_resource_snapshot(
+                    publication, task_id=admission.task_id, session_id=admission.session_id, ac_id=target,
+                    address_id=address_id, source_id=source_id, generation_id=generation_id,
+                    observed_at_ns=fact["observed_at_ns"], evidence=evidence, resources=fact["items"],
+                )
+            else:
+                count = publish_switch_port_snapshot(
+                    publication, task_id=admission.task_id, session_id=admission.session_id, device_id=target,
+                    address_id=address_id, source_id=source_id, generation_id=generation_id,
+                    observed_at_ns=fact["observed_at_ns"], evidence=evidence, ports=fact["items"],
+                )
+            finish_collection_task(
+                host, admission, outcome="OBSERVED", fact_count=count, raw_receipt_sha256=receipt_sha,
+                raw_file_id=sha256(locator.encode()).hexdigest()[:32], receipt_file_id=sha256(receipt_sha.encode()).hexdigest()[:32],
+                raw_locator=locator, observed_at_ns=fact["observed_at_ns"],
             )
-        finish_collection_task(
-            host, admission, outcome="OBSERVED", fact_count=count, raw_receipt_sha256=receipt_sha,
-            raw_file_id=sha256(locator.encode()).hexdigest()[:32], receipt_file_id=sha256(receipt_sha.encode()).hexdigest()[:32],
-            raw_locator=locator, observed_at_ns=fact["observed_at_ns"],
-        )
-        task_bindings.append((fact["remote_task_id"], admission.task_id))
-    ledger.append({
-        "package_id": package_id, "source_id": source_id, "generation_id": generation_id,
-        "revision": manifest["revision"], "device_bindings": [[remote, local] for remote, local in sorted(bindings.items())],
-        "task_bindings": [[remote, local] for remote, local in task_bindings],
-    })
-    _write_ledger(ledger_path, ledger)
-    return MachineImportReport(package_id, True, manifest["revision"], tuple(sorted(bindings.items())), tuple(task_bindings))
+            task_bindings.append((fact["remote_task_id"], admission.task_id))
+        ledger.append({
+            "package_id": package_id, "source_id": source_id, "generation_id": generation_id,
+            "revision": manifest["revision"], "device_bindings": [[remote, local] for remote, local in sorted(bindings.items())],
+            "task_bindings": [[remote, local] for remote, local in task_bindings],
+        })
+        _write_ledger(ledger_path, ledger)
+        return MachineImportReport(package_id, True, manifest["revision"], tuple(sorted(bindings.items())), tuple(task_bindings))
 
 
 __all__ = ["MachineImportReport", "MachineTransferReport", "export_machine_return", "import_machine_return"]

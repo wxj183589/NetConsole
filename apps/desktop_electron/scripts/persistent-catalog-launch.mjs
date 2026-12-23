@@ -369,6 +369,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let importPreview
   let machineTransferSourceId
   let machineTransferGenerationId
+  let machineReturnCollectionResults = false
   let fitApCredentialScope
   let switchCredentialScope
   let switchPortInventoryCredentialScope
@@ -468,6 +469,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   const exportMachineTransfer = filename => machineTransferSourceId && machineTransferGenerationId
     && exportDirectory && typeof filename === 'string' && filename.length <= 101
     ? runAction('export-machine-transfer', 'machine-transfer-export', { filename }, 30000) : Promise.resolve('failed')
+  const exportMachineReturn = filename => machineReturnCollectionResults && machineTransferSourceId
+    && machineTransferGenerationId && exportDirectory && typeof filename === 'string' && filename.length <= 101
+    ? runAction('export-machine-transfer', 'machine-transfer-export', { filename, include_collection_results: true }, 30000)
+    : Promise.resolve('failed')
   const importMachineTransfer = filename => machineTransferSourceId && machineTransferGenerationId
     && exportDirectory && typeof filename === 'string' && filename.length <= 101
     ? runAction('import-machine-transfer', 'machine-transfer-import', { filename }, 60000) : Promise.resolve('failed')
@@ -553,7 +558,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
                  || msg.switch_port_inventory_credential_scope !== undefined
                  || msg.ac_fit_ap_resources_credential_scope !== undefined
                  || msg.machine_transfer_source_id !== undefined
-                 || msg.machine_transfer_generation_id !== undefined) throw new Error('Invalid isolated copy reader surface')
+                 || msg.machine_transfer_generation_id !== undefined
+                 || msg.machine_return_collection_results !== undefined) throw new Error('Invalid isolated copy reader surface')
           } else if (msg.stopped_copy_readonly !== undefined) {
             throw new Error('Unexpected stopped-copy selection')
           }
@@ -632,6 +638,13 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               machineTransferSourceId = msg.machine_transfer_source_id
               machineTransferGenerationId = msg.machine_transfer_generation_id
             }
+            if (msg.machine_return_collection_results !== undefined) {
+              if (msg.machine_return_collection_results !== true || !machineTransferSourceId
+                  || !machineTransferGenerationId || !exportDirectory || surface !== 'product') {
+                throw new Error('Invalid independently approved machine return scope')
+              }
+              machineReturnCollectionResults = true
+            }
           }
         } else if (['static-export', 'trackside-ap-export', 'static-import', 'machine-transfer-export',
           'machine-transfer-import', 'fit-ap-credential', 'switch-lldp-credential',
@@ -698,6 +711,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             ...(machineTransferSourceId && machineTransferGenerationId && exportDirectory ? {
               machineTransferDirectory: exportDirectory, machineTransferSourceId, machineTransferGenerationId,
               exportMachineTransfer, importMachineTransfer,
+              ...(machineReturnCollectionResults ? { exportMachineReturn } : {}),
             } : {}),
             ...(tracksideApExport ? { exportTracksideApWorkbook } : {}),
             ...(stoppedSiteCopyTarget ? { stoppedSiteCopyTarget, copyStoppedSite } : {}),
