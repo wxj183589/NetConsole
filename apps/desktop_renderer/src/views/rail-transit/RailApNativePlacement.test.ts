@@ -73,6 +73,39 @@ describe('native AP engineering workspace',()=>{
     expect(wrapper.text()).toContain('AP 与区间资源已保留')
     wrapper.unmount()
   })
+  it('does not remove an association when the same site starts a new launch while confirmation is open',async()=>{
+    const oldLaunch=mocks.binding.launchId
+    const data={site_id:8,stations:[{org_id:1,name:'站A'},{org_id:2,name:'站B'}],segments:[{segment_id:3,from_org_id:1,to_org_id:2,direction:'UP'}],placements:[{device_id:4,segment_id:3}]}
+    mocks.request.mockClear()
+    mocks.status.mockClear()
+    let approve!: (approved:boolean)=>void
+    mocks.confirm.mockReturnValueOnce(new Promise<boolean>(resolve=>{approve=resolve}))
+    mocks.request.mockImplementation(async(path:string)=>{
+      const launch_id=mocks.binding.launchId
+      if(path.includes('/ready'))return {status:'ready',site_id:8,launch_id,rail_placement_edit_enabled:true}
+      return {...data,launch_id,aps:[{device_id:4,name:launch_id===oldLaunch?'旧实例 AP':'新实例 AP'}]}
+    })
+    const wrapper=mount(RailApNativePlacement,{global:{stubs:{ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},ElAlert:{props:['title'],template:'<p>{{title}}</p>'}}}})
+    try{
+      await flushPromises()
+      expect(wrapper.text()).toContain('旧实例 AP · 站A → 站B · 上行')
+      await wrapper.findAll('button').find(button=>button.text()==='移除关联')!.trigger('click')
+      mocks.binding.launchId='b'.repeat(32)
+      const notify=mocks.status.mock.calls[0][0] as (status:{state:string})=>void
+      notify({state:'ready'})
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('旧实例 AP')
+      expect(wrapper.text()).toContain('新实例 AP · 站A → 站B · 上行')
+      approve(true)
+      await flushPromises()
+      expect(mocks.request.mock.calls.some(([,opts])=>opts?.method==='DELETE')).toBe(false)
+      expect(wrapper.text()).toContain('新实例 AP · 站A → 站B · 上行')
+      expect(wrapper.findAll('button').find(button=>button.text()==='移除关联')!.element.disabled).toBe(false)
+    }finally{
+      wrapper.unmount()
+      mocks.binding.launchId=oldLaunch
+    }
+  })
   it('registers an explicit directed pair without inventing station identities',async()=>{
     const data={site_id:8,launch_id:mocks.binding.launchId,stations:[{org_id:1,name:'站A'},{org_id:2,name:'站B'}],segments:[],aps:[{device_id:4,name:'AP-1'}],placements:[]}
     mocks.request.mockImplementation(async(path:string,options?:{method?:string})=>path.includes('/ready')?{status:'ready',site_id:8,launch_id:mocks.binding.launchId,rail_placement_edit_enabled:true}:options?.method==='POST'?{...data,segment_id:3,segments:[{segment_id:3,from_org_id:1,to_org_id:2,direction:'UP'}]}:data)
