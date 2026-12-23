@@ -14,7 +14,7 @@ import socket
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Lock, Thread
 from time import monotonic, time_ns
 from typing import Protocol
 
@@ -33,6 +33,9 @@ from netconsole.services.local_network_services.syslog_listener_config import (
 
 _LOOPBACK_HOST = "127.0.0.1"
 _RECEIVE_TIMEOUT_SECONDS = 0.1
+# Twelve maximum-length frames fit below the native 1 MiB Raw segment cap.
+_GROUP_RECORDS = 12
+_GROUP_WAIT_SECONDS = 0.005
 
 
 def validate_integer_syslog_test_config(config: SyslogListenerConfig) -> None:
@@ -207,6 +210,13 @@ class IntegerSyslogRawHandoff(Protocol):
     # ingress can continue the admitted Raw sequence after a process restart.
 
 
+@dataclass(slots=True)
+class _BatchFrame:
+    envelope: IntegerSyslogEnvelope
+    complete: bool = False
+    receipt: IntegerSyslogDurableReceipt | None = None
+
+
 class IntegerSyslogIngress:
     """Receive UDP and accept complete TCP frames through one durable handoff.
 
@@ -236,6 +246,13 @@ class IntegerSyslogIngress:
         # One in-flight frame per existing socket worker. There is no secondary
         # queue; TCP backpressure and the existing UDP socket buffer still apply.
         self._handoff_lock = Lock()
+        # Native-only group commit; existing socket workers remain the owners.
+        # Bounded pending group plus a single active group, no background queue.
+        self._batch_condition = Condition()
+        self._batch_pending: list[_BatchFrame] = []
+        self._batch_active = False
+        self._batch_failed = False
+        self._unconfirmed_records = 0
         self._failure_code: str | None = None
         self._capacity_rejections = 0
         self._rejected_before_admission = 0
@@ -273,6 +290,7 @@ class IntegerSyslogIngress:
                 "capacity_rejections": self._capacity_rejections,
                 "rejected_before_admission": self._rejected_before_admission,
                 **({"failure_code": self._failure_code} if self._failure_code else {}),
+                **({"unconfirmed_records": self._unconfirmed_records} if self._unconfirmed_records else {}),
             }
 
     @property
@@ -603,8 +621,87 @@ class IntegerSyslogIngress:
             raise ValueError("transport must be explicitly UDP or TCP") from exc
 
         received_ns = time_ns()
+        if callable(getattr(self._durable, "persist_batch", None)):
+            return self._group_handoff(payload, source_ip, source_port, transport_value, received_ns)
         with self._handoff_lock:
             return self._ordered_handoff(payload, source_ip, source_port, transport_value, received_ns)
+
+    def _group_handoff(self, payload, source_ip, source_port, transport, received_ns):
+        condition = self._batch_condition
+        with condition:
+            # Existing bounded TCP/UDP workers wait here instead of accepting
+            # more socket bytes. No additional message is admitted while full.
+            condition.wait_for(lambda: len(self._batch_pending) < _GROUP_RECORDS or self._batch_failed)
+            with self._lock:
+                admission = self._admission
+                if self._batch_failed or self._stop.is_set() or admission is None or self._state not in {
+                    IntegerSyslogIngressState.RUNNING, IntegerSyslogIngressState.PARTIAL,
+                }:
+                    self._rejected_before_admission = min(self._rejected_before_admission + 1, 2**63 - 1)
+                    return None
+                sequence = _positive_integer(self._sequence + 1, "sequence")
+                self._sequence = sequence
+            item = _BatchFrame(IntegerSyslogEnvelope(
+                admission.site_id, admission.run_id, admission.session_id, admission.raw_stream_id,
+                sequence, payload, source_ip, source_port, transport, received_ns,
+            ))
+            self._batch_pending.append(item)
+            condition.notify_all()
+            while not item.complete:
+                if not self._batch_active:
+                    self._batch_active = True
+                    # One existing receiver becomes the leader for this group;
+                    # only a short bounded wait permits peers to join.
+                    condition.wait_for(lambda: len(self._batch_pending) >= _GROUP_RECORDS,
+                                       timeout=_GROUP_WAIT_SECONDS)
+                    group = tuple(self._batch_pending)
+                    self._batch_pending.clear()
+                    condition.notify_all()
+                    break
+                condition.wait()
+            else:
+                return item.receipt
+
+        failed = False
+        try:
+            envelopes = tuple(frame.envelope for frame in group)
+            returned = self._durable.persist_batch(envelopes)
+            if type(returned) is not tuple or len(returned) != len(group):
+                raise ValueError("integer Raw batch did not return every durable receipt")
+            receipts = tuple(self._validate_receipt(env, receipt)
+                             for env, receipt in zip(envelopes, returned))
+        except Exception as exc:
+            failed = True
+            with self._lock:
+                self._unconfirmed_records += len(group)
+            self._fail_closed(f"INTEGER_SYSLOG_DURABILITY_UNCONFIRMED: {type(exc).__name__}: {exc}",
+                              code="DURABILITY_UNCONFIRMED")
+        else:
+            try:
+                for frame, receipt in zip(group, receipts):
+                    self._publish(frame.envelope, receipt)
+                    frame.receipt = receipt
+            except Exception as exc:
+                failed = True
+                self._fail_closed(f"integer Syslog publication failed: {type(exc).__name__}: {exc}",
+                                  code="PUBLICATION_FAILED")
+        finally:
+            with condition:
+                for frame in group:
+                    frame.complete = True
+                if failed or any(frame.receipt is None for frame in group):
+                    self._batch_failed = True
+                    # These pending entries were admitted but never persisted.
+                    # Preserve their uncertainty explicitly; never retry under
+                    # guessed sequence identity or report success.
+                    with self._lock:
+                        self._unconfirmed_records += len(self._batch_pending)
+                    for frame in self._batch_pending:
+                        frame.complete = True
+                    self._batch_pending.clear()
+                self._batch_active = False
+                condition.notify_all()
+        return item.receipt
 
     def _ordered_handoff(
         self, payload: bytes, source_ip: str, source_port: int,

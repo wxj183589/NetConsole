@@ -31,6 +31,8 @@ def _port():
 @pytest.mark.parametrize("additive", [False, True])
 def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch, tmp_path, enrolled, additive):
     from pathlib import Path
+    from netconsole.services.ground_unattended import integer_syslog_ingress
+    monkeypatch.setattr(integer_syslog_ingress, "_GROUP_WAIT_SECONDS", 0.075)
     from netconsole.services.local_network_services.syslog_facts_parser import _payload_fields
     fixtures=(Path(__file__).parent/"fixtures"/"ground_unattended"/"h3c_mr_syslog_3cd.txt").read_bytes().splitlines()
     datagrams=(fixtures[1],fixtures[3])
@@ -104,21 +106,19 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
                 "message_payload_bytes": 0, "raw_file_bytes": 0, "receipt_file_bytes": 0,
                 "close_marker_bytes": 0, "closed": False}
             assert client.put(url+"/config",params=scope,headers=headers,json={**payload,"expected_revision":saved.json()["saved_listener"]["revision"]}).status_code==409
-            with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+            with socket.create_connection(address,timeout=2) as tcp, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
                 udp.sendto(datagrams[idx],address)
-            with socket.create_connection(address,timeout=2) as tcp:
                 data=streams[idx]
                 tcp.sendall(str(len(data)).encode()+b" "+data)
             def task_run():
                 rows=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()["other_runs"]
                 return next(row for row in rows if row["owner"]=="syslog")
-            _wait(lambda: len(task_run()["tasks"])==2)
             def storage_now():
                 return client.get(url+"/status",params=scope,headers=headers).json()["storage"]
             _wait(lambda: storage_now()["sealed_records"] == 2)
             active_storage = storage_now()
             (run_directory,) = set((leaf / "raw" / "syslog").glob("run-*")) - previous_runs
-            assert active_storage == {"sealed_segments": 2, "sealed_records": 2,
+            assert active_storage == {"sealed_segments": 1, "sealed_records": 2,
                 "message_payload_bytes": len(datagrams[idx]) + len(streams[idx]),
                 "raw_file_bytes": sum(p.stat().st_size for p in run_directory.glob("*.raw")),
                 "receipt_file_bytes": sum(p.stat().st_size for p in run_directory.glob("*.receipt")),
@@ -155,7 +155,8 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             current=task_run()
             run_ids.append(current["run_id"])
             assert current["tasks_binding"]=="READ"
-            assert all(task["outcome"]=="OBSERVED" and task["fact_count"]==1 for task in current["tasks"])
+            assert len(current["tasks"]) == 1
+            assert all(task["outcome"]=="OBSERVED" and task["fact_count"]==2 for task in current["tasks"])
         assert run_ids[1]>run_ids[0]
         assert client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200
     assert_runtime_syslog_counts(leaf)
@@ -246,8 +247,8 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             patch.setattr(export,"_ENROLLED_PAGE",1)
             spool = export.build_enrolled_unattended_history_export(reopened,**selection)
         document = json.loads(b"".join(export.iter_enrolled_export(spool)))
-        assert spool.closed and document["summary"] == {"items":4,"facts":4,"complete_committed_range":True}
-        assert {item["facts"][0]["message"] for item in document["items"]} == expected_messages
+        assert spool.closed and document["summary"] == {"items":2,"facts":4,"complete_committed_range":True}
+        assert {fact["message"] for item in document["items"] for fact in item["facts"]} == expected_messages
         assert all(base64.b64decode(item["raw"]["payload_base64"]).startswith(b"NCSYSLOG\x01") for item in document["items"])
         assert document["interval"]["time_basis"] == "RECEIVED_AT"
         assert "RAW_ONLY_OR_MISSING_NOT_ENUMERATED" in document["coverage"]
@@ -412,7 +413,7 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
                 def task_runs():
                     payload = client.get(url+"unattended/tasks",params=scope,headers=headers).json()
                     return {row["owner"]:row for row in payload["other_runs"]}
-                _wait(lambda: len(task_runs()["syslog"]["tasks"]) == 2)
+                _wait(lambda: client.get(url+"syslog/status",params=scope,headers=headers).json()["storage"]["sealed_records"] == 2)
                 if cancel_batch:
                     first_stop=client.post(url+"unattended/stop",params=scope,headers=headers)
                     assert first_stop.status_code in {200,202}, first_stop.text
@@ -446,7 +447,7 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
         runs = task_runs()
         hb_tasks, syslog_tasks = runs.get("heartbeat",{}).get("tasks",[]), runs["syslog"]["tasks"]
         assert sum(task["outcome"] == "OBSERVED" and task["fact_count"] == 1 for task in hb_tasks) == (0 if cancel_batch else 2)
-        assert len(syslog_tasks) == 2 and all(task["outcome"] == "OBSERVED" for task in syslog_tasks)
+        assert sum(task["fact_count"] for task in syslog_tasks) == 2 and all(task["outcome"] == "OBSERVED" for task in syslog_tasks)
         assert len({str(task["task_id"]) for task in hb_tasks + syslog_tasks}) == len(hb_tasks)+len(syslog_tasks)
         heartbeat_facts = client.get(url+"heartbeat/facts",params=scope,headers=headers)
         if cancel_batch:
@@ -509,7 +510,7 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
         assert len(list(control.glob("heartbeat-runtime-*-slot-*.proof"))) == (0 if cancel_batch else 2)
         assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 1
     assert len(list((leaf/"raw"/"heartbeat").glob("run-*/*.raw"))) == (0 if cancel_batch else 16)
-    assert len(list((leaf/"raw"/"syslog").glob("run-*/*.raw"))) == 2
+    assert 1 <= len(list((leaf/"raw"/"syslog").glob("run-*/*.raw"))) <= 2
     if additive:
         assert {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} == primary_before
 

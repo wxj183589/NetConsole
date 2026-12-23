@@ -127,9 +127,12 @@ class _NativeRunHandoff:
         return self.writer.admit(site_id=site_id, run_id=run_id)
 
     def persist(self, envelope):
-        batch = self.writer.persist_batch((envelope,))
+        return self.persist_batch((envelope,))[0]
+
+    def persist_batch(self, envelopes):
+        batch = self.writer.persist_batch(envelopes)
         self.approval.retain(batch)
-        return batch.receipts[0]
+        return batch.receipts
 
     def finish(self, *, clean: bool):
         if self.writer is None:

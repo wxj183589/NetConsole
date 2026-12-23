@@ -160,7 +160,7 @@ def assert_runtime_syslog_counts(directory):
     """Independent cold commit assertions after two test dual-protocol runs."""
     with closing(sqlite3.connect(directory / "history.sqlite3")) as db:
         assert db.execute("SELECT count(*) FROM syslog_facts").fetchone() == (4,)
-        assert db.execute("SELECT count(*) FROM collection_history_index WHERE operation='SYSLOG' AND outcome='OBSERVED'").fetchone() == (4,)
+        assert db.execute("SELECT sum(fact_count) FROM collection_history_index WHERE operation='SYSLOG' AND outcome='OBSERVED'").fetchone() == (4,)
 
 
 def runtime_syslog_test_receive_bounds(directory):
@@ -625,3 +625,54 @@ def test_native_stop_projects_many_segments_in_order(monkeypatch, tmp_path):
         assert db.execute("SELECT count(*) FROM syslog_facts").fetchone() == (24,)
         rows = db.execute("SELECT task_id,outcome,fact_count,raw_receipt_sha256 FROM collection_history_index ORDER BY task_id").fetchall()
     assert rows == [(row["task_id"], "OBSERVED", 1, batch.seal.receipt_sha256) for row, batch in zip(tasks, batches)]
+
+
+def test_native_group_failed_receipt_preserves_both_transports_without_confirmation(monkeypatch, tmp_path):
+    import socket
+    from time import monotonic, sleep
+    from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
+    from netconsole.services.ground_unattended import integer_syslog_ingress
+    from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
+
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    monkeypatch.setattr(integer_syslog_ingress, "_GROUP_WAIT_SECONDS", 0.075)
+    approval, api, run, leased = _fixture(monkeypatch, tmp_path, with_history=True)
+    with socket.socket() as tcp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        tcp.bind(("127.0.0.1", 0))
+        port = tcp.getsockname()[1]
+        udp.bind(("127.0.0.1", port))
+    config = SyslogListenerConfig("127.0.0.1", port)
+    revision = desktop.syslog_listener_revision(12, config)
+    approval = replace(approval, settings_revision=revision)
+    site = run.parents[2]
+    retained = []
+    handoff = desktop.NativeSyslogDesktopHandoff(
+        approval, _native_id(api, site / "static.sqlite3", native=False),
+        _native_id(api, site / "history.sqlite3", native=False), retained.append,
+        project_after_close=True,
+    )
+    runtime = desktop.IntegerSyslogDesktopRuntime(
+        desktop.TrustedIntegerSyslogDesktopApproval(12, 21, config, revision, handoff),
+    )
+    api.fail_flush = "1.receipt"
+    address = runtime.start()
+    try:
+        with socket.create_connection(address, timeout=2) as tcp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.sendto(b"raw UDP\xff", address)
+            payload = b"raw TCP\x00"
+            tcp.sendall(str(len(payload)).encode() + b" " + payload)
+        deadline = monotonic() + 3
+        while runtime.loss_snapshot.get("failure_code") is None and monotonic() < deadline:
+            sleep(.01)
+        assert runtime.loss_snapshot["failure_code"] == "DURABILITY_UNCONFIRMED"
+        assert runtime.loss_snapshot["unconfirmed_records"] == 2
+        assert not runtime.stop()
+        assert runtime.shutdown_resources_released and not leased
+        assert runtime.storage_snapshot["sealed_records"] == 0
+        assert runtime.closed_raw_witness() is None and not retained
+        assert (run / "1.receipt").stat().st_size == 0
+        raw = (run / "1.raw").read_bytes()
+        assert b"raw UDP\xff" in raw and b"raw TCP\x00" in raw
+        assert not (run / "run.closed").exists()
+    finally:
+        runtime.stop()
