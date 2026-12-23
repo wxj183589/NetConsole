@@ -92,3 +92,6 @@ export function inventoryDeviceBatchOrganizationReady(value:unknown,site:string,
 export function inventoryDeviceBatchRetireReady(value:unknown,site:string,launch:string):boolean {
   return inventoryScopedReady(value,site,launch)&&value.device_batch_retire_enabled===true
 }
+export function inventoryDeviceBatchCreateReady(value:unknown,site:string,launch:string):boolean {
+  return inventoryScopedReady(value,site,launch)&&value.device_batch_create_enabled===true
+}

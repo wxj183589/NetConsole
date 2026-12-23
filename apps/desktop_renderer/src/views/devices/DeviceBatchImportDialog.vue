@@ -1,0 +1,78 @@
+<script setup lang="ts">
+import { computed,ref,shallowRef,watch,onBeforeUnmount } from 'vue'
+import { ElMessage } from 'element-plus'
+import { ApiRequestError } from '../../api/client'
+import { createDeviceBatchImport,previewDeviceBatchImport,type DeviceBatchDestination,type DeviceImportPreview } from '../../api/v2DeviceInventory'
+import { getIntegerRuntimeReady,type IntegerCatalogOrganization } from '../../api/v2IntegerCatalog'
+import { getRuntimeConfig } from '../../platform/runtime'
+import { identity,inventoryDeviceBatchCreateReady } from './deviceInventoryIdentity'
+import { useConfirm } from '../../components/feedback/useConfirm'
+const props=defineProps<{modelValue:boolean;expectedSiteId:string;expectedLaunchId:string;destinations:{row:IntegerCatalogOrganization;label:string;valid:boolean}[]}>()
+const emit=defineEmits<{'update:modelValue':[boolean];created:[number]}>()
+const {confirm}=useConfirm()
+const text=ref('名称\t类型\t主地址\t备用地址\n'),destination=ref('')
+const result=shallowRef<DeviceImportPreview>(),busy=ref(false),error=ref(''),notice=ref('')
+const snapshot=shallowRef<{site:string;launch:string;text:string;destination:DeviceBatchDestination|null;label:string;digest:string}>()
+let generation=0
+function active(site:string,launch:string,stamp:number){const r=getRuntimeConfig().integerPersistentReadOnly;return props.modelValue&&generation===stamp&&props.expectedSiteId===site&&props.expectedLaunchId===launch&&r?.siteId===site&&r.launchId===launch}
+function reset(){generation++;busy.value=false;result.value=undefined;snapshot.value=undefined;text.value='名称\t类型\t主地址\t备用地址\n';destination.value='';error.value='';notice.value=''}
+watch(()=>[props.modelValue,props.expectedSiteId,props.expectedLaunchId],reset)
+watch([text,destination],()=>{result.value=undefined;snapshot.value=undefined;error.value='';notice.value=''})
+onBeforeUnmount(()=>generation++)
+function chosen(){
+  if(destination.value==='__ungrouped__')return {row:null,label:'未分组'}
+  const item=props.destinations.find(i=>i.valid&&identity(i.row.org_id)===destination.value)
+  return item?{row:{org_id:identity(item.row.org_id),name:item.row.name,kind:item.row.kind,parent_org_id:identity(item.row.parent_org_id)||null},label:item.label}:undefined
+}
+const canConfirm=computed(()=>Boolean(snapshot.value&&result.value?.rows.length&&!result.value.errors.length&&!busy.value))
+async function preview(){
+  const d=chosen(),site=props.expectedSiteId,launch=props.expectedLaunchId,stamp=generation,value=text.value
+  if(!d||busy.value||!active(site,launch,stamp))return
+  if(new TextEncoder().encode(value).length>65536){error.value='表格超过64 KiB，请分批';return}
+  busy.value=true;error.value='';notice.value='';result.value=undefined;snapshot.value=undefined
+  try{
+    const data=await previewDeviceBatchImport(site,launch,value,d.row)
+    if(!active(site,launch,stamp))return
+    if(identity(data.site_id)!==site||data.launch_id!==launch||!Array.isArray(data.rows)||!Array.isArray(data.errors)||data.rows.length>100)throw Error('导入预览范围未核实')
+    result.value=data
+    if(!data.errors.length&&data.rows.length&&typeof data.preview_digest==='string'&&/^[0-9a-f]{64}$/.test(data.preview_digest))
+      snapshot.value={site,launch,text:value,destination:d.row,label:d.label,digest:data.preview_digest}
+  }catch(cause){if(active(site,launch,stamp))error.value=String(cause)}
+  finally{if(active(site,launch,stamp))busy.value=false}
+}
+async function submit(){
+  const saved=snapshot.value,prior=result.value,stamp=generation
+  if(!saved||!prior||!canConfirm.value||!active(saved.site,saved.launch,stamp))return
+  busy.value=true;error.value='';let dispatched=false
+  try{
+    if(!await confirm({type:'WARNING',title:'确认批量新建设备',message:`将预览的 ${prior.rows.length} 台全新设备一次性登记至「${saved.label}」？任何错误整批不写入、不覆盖。`+prior.rows.map(r=>`\n${r.name}（${r.primary_address}）`).join(''),confirmText:'确认新建'}))return
+    if(!active(saved.site,saved.launch,stamp)||snapshot.value!==saved)return
+    const ready=await getIntegerRuntimeReady()
+    if(!active(saved.site,saved.launch,stamp)||!inventoryDeviceBatchCreateReady(ready,saved.site,saved.launch))throw Error('导入能力失效')
+    dispatched=true
+    const receipt=await createDeviceBatchImport(saved.site,saved.launch,saved.text,saved.destination,saved.digest)
+    if(!active(saved.site,saved.launch,stamp))return
+    if(identity(receipt.site_id)!==saved.site||receipt.launch_id!==saved.launch||receipt.rows.length!==prior.rows.length||new Set(receipt.rows.map(r=>identity(r.device_id))).size!==prior.rows.length||receipt.rows.some((r,i)=>r.line!==prior.rows[i].line||r.name!==prior.rows[i].name||r.kind!==prior.rows[i].kind||r.primary_address!==prior.rows[i].primary_address||r.backup_address!==prior.rows[i].backup_address))throw Error('新增设备回执未核实')
+    notice.value=`已独立读回 ${receipt.rows.length} 台新建设备，未覆盖既有设备。`;snapshot.value=undefined;result.value=undefined;ElMessage.success(notice.value);emit('created',receipt.rows.length)
+  }catch(cause){if(active(saved.site,saved.launch,stamp)){
+    if(cause instanceof ApiRequestError&&cause.code==='DEVICE_IMPORT_REJECTED'&&Array.isArray(cause.details.errors)){
+      error.value='表格或局点资料变化，整批未写入，请重新预览。'
+      result.value={...prior,errors:cause.details.errors.filter((item):item is {line:number;message:string}=>Boolean(item&&typeof item==='object'&&typeof item.line==='number'&&typeof item.message==='string')),preview_digest:null}
+    }else error.value=(dispatched?'新增结果未确认，刷新核对后重新预览，不要重复提交。':'未执行新建。')+' '+String(cause)
+    if(dispatched)snapshot.value=undefined
+  }}finally{if(active(saved.site,saved.launch,stamp))busy.value=false}
+}
+</script>
+<template>
+  <el-dialog :model-value="modelValue" title="设备基础资料表格导入" width="min(960px,95vw)" :close-on-click-modal="false" :close-on-press-escape="false" :show-close="!busy" @update:model-value="(v:boolean)=>!busy&&emit('update:modelValue',v)">
+    <p>粘贴电子表格四列（Tab 分隔，保留表头）：名称、类型、主地址、备用地址。支持交换机、AC、FIT-AP、MR、其他；主地址必填，备用可空。每批最多100条，只新增。</p>
+    <label>导入组织 <el-select v-model="destination" data-testid="batch-import-destination" :disabled="busy"><el-option label="未分组" value="__ungrouped__"/><el-option v-for="o in destinations" :key="identity(o.row.org_id)" :label="o.label" :disabled="!o.valid" :value="identity(o.row.org_id)"/></el-select></label>
+    <el-input v-model="text" data-testid="batch-import-text" type="textarea" :maxlength="65536" :rows="8" :disabled="busy"/>
+    <el-alert v-if="error" :title="error" type="error" :closable="false"/><el-alert v-if="notice" :title="notice" type="success" :closable="false"/>
+    <template v-if="result"><p>可新增 {{result.rows.length}} 条；错误 {{result.errors.length}} 条。</p>
+      <ul><li v-for="(e,i) in result.errors" :key="i">第 {{e.line}} 行：{{e.message}}</li></ul>
+      <el-table v-if="result.rows.length" :data="result.rows" max-height="320"><el-table-column prop="line" label="来源行"/><el-table-column prop="name" label="名称"/><el-table-column prop="kind" label="类型"/><el-table-column prop="primary_address" label="主地址"/><el-table-column prop="backup_address" label="备用地址"/></el-table>
+    </template>
+    <template #footer><el-button :disabled="busy" @click="emit('update:modelValue',false)">关闭</el-button><el-button data-testid="batch-import-preview" :disabled="busy||!destination" @click="preview">预览校验</el-button><el-button data-testid="batch-import-confirm" :disabled="!canConfirm" type="primary" @click="submit">确认新建</el-button></template>
+  </el-dialog>
+</template>

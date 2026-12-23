@@ -67,3 +67,14 @@ export function retireDeviceSelection(siteId:string,launchId:string,targets:Devi
   const params=new URLSearchParams({site_id:siteId,requested_launch_id:launchId})
   return apiRequest<{site_id:IntegerWireId;launch_id:string;device_ids:IntegerWireId[];retired:boolean}>(`/api/v2/integer/catalog/devices/batch-retire?${params}`,{method:'POST',body:JSON.stringify({targets}),coalesce:false})
 }
+
+export interface DeviceImportRow {line:number;name:string;kind:string;primary_address:string;backup_address:string|null}
+export interface DeviceImportPreview {site_id:IntegerWireId;launch_id:string;rows:DeviceImportRow[];errors:{line:number;message:string}[];preview_digest:string|null}
+export function previewDeviceBatchImport(siteId:string,launchId:string,text:string,destination:DeviceBatchDestination|null) {
+  const params=new URLSearchParams({site_id:siteId,requested_launch_id:launchId})
+  return apiRequest<DeviceImportPreview>(`/api/v2/integer/catalog/devices/batch-create/preview?${params}`,{method:'POST',body:JSON.stringify({text,destination}),coalesce:false})
+}
+export function createDeviceBatchImport(siteId:string,launchId:string,text:string,destination:DeviceBatchDestination|null,previewDigest:string) {
+  const params=new URLSearchParams({site_id:siteId,requested_launch_id:launchId})
+  return apiRequest<{site_id:IntegerWireId;launch_id:string;rows:(DeviceImportRow&{device_id:IntegerWireId})[]}>(`/api/v2/integer/catalog/devices/batch-create?${params}`,{method:'POST',body:JSON.stringify({text,destination,preview_digest:previewDigest}),coalesce:false})
+}

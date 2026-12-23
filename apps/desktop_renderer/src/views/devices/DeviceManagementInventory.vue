@@ -7,6 +7,7 @@ import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
 import DeviceGroupPanel from './DeviceGroupPanel.vue'
 import DevicePaneDivider from './DevicePaneDivider.vue'
+import DeviceBatchImportDialog from './DeviceBatchImportDialog.vue'
 import DeviceInventoryFacts from './DeviceInventoryFacts.vue'
 import { deviceDensityOptions, deviceLayoutKey, devicePaneLimits, readDeviceLayout } from './deviceLayout'
 import { loadUiPreference, readUiPreference, saveUiPreference } from '../../platform/uiPreferences'
@@ -56,13 +57,15 @@ watch([()=>props.expectedSiteId,()=>props.expectedLaunchId,()=>detail.value?.dev
 const labels: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', fit_ap: 'FIT-AP', mr: 'MR', other: '其他' }
 const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(String(row.org_id)) ?? '组织待核实'
 const writer = useDeviceInventoryWrite(props, () => load(true))
-const { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary } = writer
+const { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary } = writer
 // Keep user-selected immutable identity snapshots across ordinary keyset pages
 // and filters, never across an owner/launch switch. Only current-page events
 // may add or remove current-page rows.
 const selection = ref<InventoryDevice[]>([])
 const selectionNotice = ref('')
 const batchDestination=ref('')
+const importOpen=ref(false)
+watch([()=>props.expectedSiteId,()=>props.expectedLaunchId],()=>importOpen.value=false)
 watch([()=>props.expectedSiteId,()=>props.expectedLaunchId],()=>batchDestination.value='')
 const batchDestinationOptions=computed(()=>{
   const all=new Map(organizations.value.map(r=>[identity(r.org_id),r]))
@@ -297,6 +300,7 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
 
 <template>
   <section class="device-management" :data-density="layout.density" aria-label="设备管理">
+    <DeviceBatchImportDialog v-if="importOpen" v-model="importOpen" :expected-site-id="expectedSiteId" :expected-launch-id="expectedLaunchId" :destinations="batchDestinationOptions" @created="refresh"/>
     <div ref="workspaceElement" class="device-workspace" :class="{ 'is-narrow': narrowWorkspace }"
       :style="{ '--device-group-width': groupWidth + 'px', '--device-context-width': contextWidth + 'px' }">
       <DeviceGroupPanel id="device-group-pane" :groups="[]" :counts="[]" :organization-tree="tree"
@@ -315,7 +319,7 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
           <div class="action-bar">
             <el-button data-testid="inventory-create" type="primary" :icon="Plus" :disabled="!capability.create || busy" @click="openCreate(group)">新建设备</el-button>
             <el-button :icon="Refresh" :loading="loading" @click="refresh">刷新</el-button>
-            <el-button disabled title="当前运行范围未授权导入">导入</el-button>
+            <el-button data-testid="inventory-batch-import" :disabled="!batchCreateAllowed||busy" @click="importOpen=true">导入</el-button>
             <el-button disabled title="当前运行范围未授权导出">导出</el-button>
             <el-dropdown trigger="click">
               <el-button :icon="MoreFilled">更多操作</el-button>

@@ -5,7 +5,7 @@ import { getIntegerInventoryDetail, moveDeviceOrganizations, retireDeviceSelecti
 import { apiErrorDetail } from '../../api/client'
 import { getRuntimeConfig } from '../../platform/runtime'
 import { useConfirm } from '../../components/feedback/useConfirm'
-import { identity, inventoryWriteReady, inventoryDeviceCreateReady, inventoryDeviceRetireReady, inventoryBackupAddReady, inventoryPrimaryAddReady,inventoryDeviceBatchOrganizationReady,inventoryDeviceBatchRetireReady } from './deviceInventoryIdentity'
+import { identity, inventoryWriteReady, inventoryDeviceCreateReady, inventoryDeviceRetireReady, inventoryBackupAddReady, inventoryPrimaryAddReady,inventoryDeviceBatchOrganizationReady,inventoryDeviceBatchRetireReady,inventoryDeviceBatchCreateReady } from './deviceInventoryIdentity'
 import type { InventoryScope } from './useDeviceInventory'
 
 type Permission = 'create' | 'update' | 'retire'
@@ -31,6 +31,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
   const state = ref('')
   const batchRetireSummary = ref('')
   const batchOrganizationAllowed=ref(false)
+  const batchCreateAllowed=ref(false)
   const batchRetireAtomicAllowed=ref(false)
   const batchOrganizationSummary=ref('')
   const visible = ref(false)
@@ -74,7 +75,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     primaryAddAuthorized.value = false
     metadataOnly.value = false
     ordinaryCreate.value = false
-    batchOrganizationAllowed.value=false;batchRetireAtomicAllowed.value=false
+    batchOrganizationAllowed.value=false;batchRetireAtomicAllowed.value=false;batchCreateAllowed.value=false
     const request = statusRequest = new AbortController()
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
     if (!active(site, launch, stamp)) return false
@@ -87,6 +88,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       const retire = full || inventoryDeviceRetireReady(result, site, launch)
       batchOrganizationAllowed.value=inventoryDeviceBatchOrganizationReady(result,site,launch)
       batchRetireAtomicAllowed.value=inventoryDeviceBatchRetireReady(result,site,launch)
+      batchCreateAllowed.value=inventoryDeviceBatchCreateReady(result,site,launch)
       if (!update && !ordinaryCreate.value && !retire) return false
       metadataOnly.value = !full
       capability.value = { create: full || ordinaryCreate.value, update, retire }
@@ -451,10 +453,10 @@ ${r.name}（${r.primary_address??r.backup_address??"无管理地址"}）`).join(
 
   function reset() {
     generation++; statusRequest?.abort(); readbackRequest?.abort()
-    capability.value = disabled(); visible.value = false; editing.value = ''; busy.value = false; editorLoading.value = false; clearAddressBaseline(); addressCorrectionAuthorized.value = false; metadataOnly.value = false; ordinaryCreate.value = false; state.value = ''; batchRetireSummary.value = '';batchOrganizationAllowed.value=false;batchRetireAtomicAllowed.value=false;batchOrganizationSummary.value=''
+    capability.value = disabled(); visible.value = false; editing.value = ''; busy.value = false; editorLoading.value = false; clearAddressBaseline(); addressCorrectionAuthorized.value = false; metadataOnly.value = false; ordinaryCreate.value = false; state.value = ''; batchRetireSummary.value = '';batchOrganizationAllowed.value=false;batchRetireAtomicAllowed.value=false;batchOrganizationSummary.value='';batchCreateAllowed.value=false
   }
   watch(() => [scope.expectedSiteId, scope.expectedLaunchId], () => { reset(); void refreshCapability() }, { immediate: true })
   onBeforeUnmount(() => { mounted = false; reset() })
 
-  return { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary }
+  return { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary }
 }
