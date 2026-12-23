@@ -39,13 +39,15 @@ _KINDS = frozenset({"switch", "ac", "fit_ap", "mr", "other"})
 _BASE_RETURN_OPERATIONS = frozenset({"AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY"})
 _LLDP_RETURN_OPERATIONS = frozenset({"SWITCH_LLDP"})
 _OPTICAL_RETURN_OPERATIONS = frozenset({"FIT_AP_OPTICAL"})
-_RECEIPT_RETURN_OPERATIONS = _LLDP_RETURN_OPERATIONS | _OPTICAL_RETURN_OPERATIONS
+_HEARTBEAT_RETURN_OPERATIONS = frozenset({"HEARTBEAT"})
+_RECEIPT_RETURN_OPERATIONS = _LLDP_RETURN_OPERATIONS | _OPTICAL_RETURN_OPERATIONS | _HEARTBEAT_RETURN_OPERATIONS
 _OPERATIONS = _BASE_RETURN_OPERATIONS | _RECEIPT_RETURN_OPERATIONS
 _RETURN_OPERATIONS = {
     "AC_FIT_AP_RESOURCES": ("fit_ap_resource_facts", "ac_id", "resources_json", "ac_fit_ap_resources", "ac-fit-ap-resources"),
     "SWITCH_PORT_INVENTORY": ("switch_port_facts", "device_id", "ports_json", "switch_port_inventory", "switch-port-inventory"),
     "SWITCH_LLDP": (None, "device_id", None, "switch_lldp", "switch-lldp"),
     "FIT_AP_OPTICAL": (None, "device_id", None, "fit_ap_optical", "fit-ap-optical"),
+    "HEARTBEAT": (None, "device_id", None, "heartbeat", "heartbeat-timed-output"),
 }
 _MAX_EXPORT_TASK_LEDGER = 100_000
 _MANIFEST_KEYS = frozenset({
@@ -376,6 +378,67 @@ def _publish_return_lldp(site, *, target, address_id, source_id, generation_id, 
     return len(items)
 
 
+def _verified_return_heartbeat(fact, payload, *, site_id, source_id, generation_id):
+    """Reproject the original immutable, time-stamped source receipt."""
+    from types import SimpleNamespace
+    from netconsole.application.rail_transit.v2_persistent_heartbeat import _receipt, _project
+    from netconsole.core.v2_history_index_scope import history_epoch_millis
+    receipt = fact["source_receipt"].encode("ascii")
+    metadata = json.loads(receipt)
+    if type(metadata) is not dict or type(metadata.get("scope")) is not list or len(metadata["scope"]) != 9:
+        raise ValueError("returned Heartbeat source receipt has invalid scope")
+    scope = tuple(metadata["scope"])
+    for key in scope[:7]:
+        require_id(key)
+    if (scope[2:6] != (site_id,source_id,generation_id,fact["device_local_id"])
+            or scope[7:] != (fact["role"],fact["address"])):
+        raise ValueError("returned Heartbeat source identity differs")
+    stamp, timeout = metadata.get("received_at"), metadata.get("timeout_ms")
+    if history_epoch_millis(stamp)*1_000_000 != fact["observed_at_ns"] or fact["terminal_at_ns"] < fact["observed_at_ns"]:
+        raise ValueError("returned Heartbeat receive/terminal clock differs")
+    slot = SimpleNamespace(scope=lambda:scope,target=scope[8])
+    canonical, seal = _receipt(slot,payload,stamp,timeout)
+    if canonical != receipt or seal.raw_sha256 != fact["raw_sha256"]:
+        raise ValueError("returned Heartbeat receipt does not bind exact original Raw")
+    row = _project(slot,payload,stamp,timeout,seal)
+    if row is None or fact["items"] != [_heartbeat_return_item(row)]:
+        raise ValueError("returned Heartbeat Facts differ from verified Raw")
+    return row
+
+
+def _heartbeat_return_item(row):
+    return dict(zip(("received_at","probe_sequence","outcome","rtt_ms","timeout_ms"),row[9:14],strict=True))
+
+
+def _next_heartbeat_return_session(host):
+    """Allocate an unused local session/run identity above both durable ranges."""
+    from netconsole.repositories.v2_persistent_heartbeat_facts import read_native_heartbeat_high_water
+    high = read_native_heartbeat_high_water(host)
+    with closing(host._open("tasks")) as db:
+        high = max(high,db.execute("SELECT COALESCE(MAX(session_id),0) FROM sessions").fetchone()[0])
+        previous = db.execute("SELECT seq FROM sqlite_sequence WHERE name='sessions'").fetchone()
+        if previous is not None:
+            high = max(high, previous[0])
+    capture = host.directory/"raw"/"heartbeat"
+    if capture.exists():
+        if capture.resolve() != capture.absolute() or not capture.is_dir():
+            raise ValueError("Heartbeat native Raw range is redirected")
+        for path in capture.iterdir():
+            match = re.fullmatch(r"run-([1-9][0-9]*)",path.name)
+            if match:
+                high = max(high,require_id(int(match[1])))
+    return require_id(high+1)
+
+
+def _host_heartbeat_row(host, fact, payload, *, session, target, address_id, source_id, generation_id, receipt_sha):
+    source = _verified_return_heartbeat(fact,payload,site_id=host.site_id,source_id=source_id,generation_id=generation_id)
+    # Imported run identity is local, sequence=1 for this one returned
+    # independently terminal slot. Source run/slot and address identity stay
+    # intact in the original receipt; never claim these were captured here.
+    return (session,1,host.site_id,source_id,generation_id,target,address_id, source[7],source[8],
+            *source[9:14],receipt_sha)
+
+
 def capture_machine_return_facts(
     site, *, source_id: int, generation_id: int, exported_task_ids: object,
     read_raw_pair, operations: frozenset[str] = _BASE_RETURN_OPERATIONS,
@@ -388,7 +451,7 @@ def capture_machine_return_facts(
     """
     source_id, generation_id = _positive(source_id, "source_id"), _positive(generation_id, "generation_id")
     seen = _return_task_ids(exported_task_ids)
-    if not callable(read_raw_pair) or operations not in (_BASE_RETURN_OPERATIONS, _LLDP_RETURN_OPERATIONS, _OPTICAL_RETURN_OPERATIONS):
+    if not callable(read_raw_pair) or operations not in (_BASE_RETURN_OPERATIONS, _LLDP_RETURN_OPERATIONS, _OPTICAL_RETURN_OPERATIONS, _HEARTBEAT_RETURN_OPERATIONS):
         raise ValueError("machine return requires an exact Raw reader and separately approved operation scope")
     facts: list[dict[str, object]] = []
     raw: dict[str, bytes] = {}
@@ -433,6 +496,10 @@ def capture_machine_return_facts(
                 break
             table, device_column, field, raw_domain, kind = _RETURN_OPERATIONS[item.operation]
             expected_locator = f"{raw_domain}/session-{item.session_id}/1.raw"
+            if item.operation == "HEARTBEAT":
+                if re.fullmatch(r"heartbeat/run-[1-9][0-9]{0,18}/[1-9][0-9]{0,18}\.raw", item.raw_locator or "") is None:
+                    raise ValueError("machine return Heartbeat Raw locator differs")
+                expected_locator = item.raw_locator
             if item.operation == "FIT_AP_OPTICAL":
                 # Independently approved optical grants may use any positive
                 # sequence; check its exact receipt-bound locator below.
@@ -460,10 +527,11 @@ def capture_machine_return_facts(
                 item.receipt_file_id,item.raw_locator,"COMPLETED",source_id,generation_id,
             ):
                 raise ValueError("machine return Tasks and History terminal evidence differ")
+            expected_kind = {"AC_FIT_AP_RESOURCES":"ac","FIT_AP_OPTICAL":"fit_ap","HEARTBEAT":None}.get(item.operation,"switch")
             address = static.execute(
                 "SELECT address FROM management_addresses a JOIN devices d USING(device_id) "
-                "WHERE a.address_id=? AND a.device_id=? AND a.role=? AND d.retired=0 AND d.kind=?",
-                (item.address_id,item.device_id,item.role,"ac" if item.operation == "AC_FIT_AP_RESOURCES" else "fit_ap" if item.operation == "FIT_AP_OPTICAL" else "switch"),
+                "WHERE a.address_id=? AND a.device_id=? AND a.role=? AND d.retired=0 AND (? IS NULL OR d.kind=?)",
+                (item.address_id,item.device_id,item.role,expected_kind,expected_kind),
             ).fetchone()
             if address is None:
                 raise ValueError("machine return observed device/address cannot be exactly represented")
@@ -481,7 +549,32 @@ def capture_machine_return_facts(
                 "role": item.role, "observed_at_ns": item.observed_at_ns,
                 "raw_member": member, "raw_sha256": sha256(payload).hexdigest(),
             }
-            if item.operation == "SWITCH_LLDP":
+            if item.operation == "HEARTBEAT":
+                from netconsole.application.rail_transit.v2_persistent_heartbeat import _receipt, _project
+                from netconsole.repositories.v2_persistent_heartbeat_facts import read_native_heartbeat_fact
+                from netconsole.core.v2_history_index_scope import history_epoch_millis
+                from types import SimpleNamespace
+                metadata = json.loads(receipt)
+                scope = metadata.get("scope") if type(metadata) is dict else None
+                if type(scope) is not list or len(scope) != 9:
+                    raise ValueError("machine return Heartbeat original scope invalid")
+                slot = SimpleNamespace(scope=lambda:tuple(scope),target=scope[8])
+                canonical, seal = _receipt(slot,payload,metadata.get("received_at"),metadata.get("timeout_ms"))
+                row = _project(slot,payload,metadata["received_at"],metadata["timeout_ms"],seal)
+                if (canonical != receipt or row is None or item.fact_count != 1
+                        or tuple(scope[2:]) != (site.site_id,source_id,generation_id,item.device_id,item.address_id,item.role,address[0])
+                        or item.raw_locator != f"heartbeat/run-{scope[0]}/{scope[1]}.raw"
+                        or static.execute("SELECT 1 FROM source_device_bindings WHERE source_id=? AND generation_id=? AND device_id=? LIMIT 1",
+                                          (source_id,generation_id,item.device_id)).fetchone() is None):
+                    raise ValueError("machine return Heartbeat terminal scope differs")
+                read_native_heartbeat_fact(site,row[:2],row)
+                returned = _normalize_fact({
+                    **base,"observed_at_ns":history_epoch_millis(row[9])*1_000_000,
+                    "terminal_at_ns":item.observed_at_ns,"source_receipt":receipt.decode("ascii"),
+                    "source_receipt_sha256":item.raw_receipt_sha256,"items":[_heartbeat_return_item(row)],
+                })
+                _verified_return_heartbeat(returned,payload,site_id=site.site_id,source_id=source_id,generation_id=generation_id)
+            elif item.operation == "SWITCH_LLDP":
                 from netconsole.application.rail_transit.v2_integer_trackside_switch import _verified_lldp_list_reply
                 # Native LLDP History indexes terminal completion, not the
                 # capture clock. Retain both clocks and reconstruct from Raw,
@@ -628,6 +721,8 @@ def _planned_machine_return(*, site_id, source_id, generation_id, base_revision,
             _verified_return_lldp(fact, payload, site_id=site_id, source_id=source_id, generation_id=generation_id)
         if fact["operation"] == "FIT_AP_OPTICAL":
             _verified_return_optical(fact, payload, site_id=site_id, source_id=source_id, generation_id=generation_id)
+        if fact["operation"] == "HEARTBEAT":
+            _verified_return_heartbeat(fact,payload,site_id=site_id,source_id=source_id,generation_id=generation_id)
         raw_items.append((member, payload))
     if len({name for name, _ in raw_items}) != len(raw_items):
         raise ValueError("returned Raw members must be unique")
@@ -740,6 +835,8 @@ def _read_package(path: Path) -> tuple[str, dict, list[dict], list[dict], dict[s
                 )
             if fact["operation"] == "FIT_AP_OPTICAL":
                 _verified_return_optical(fact, payload, site_id=manifest["site_id"], source_id=manifest["source_id"], generation_id=manifest["generation_id"])
+            if fact["operation"] == "HEARTBEAT":
+                _verified_return_heartbeat(fact,payload,site_id=manifest["site_id"],source_id=manifest["source_id"],generation_id=manifest["generation_id"])
             raw[name] = payload
         if set(names) != required | set(raw):
             raise ValueError("machine transfer contains unreferenced Raw")
@@ -1037,6 +1134,11 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
         raise ValueError("machine transfer completed Tasks and History identities differ; no replay")
     # Verify the immutable structured table for operation types which have one.
     table, device_column, field, _, _ = _RETURN_OPERATIONS[fact["operation"]]
+    if fact["operation"] == "HEARTBEAT":
+        from netconsole.repositories.v2_persistent_heartbeat_facts import read_native_heartbeat_fact
+        expected = _host_heartbeat_row(host,fact,payload,session=session,target=target,address_id=address_id,
+                                       source_id=source_id,generation_id=generation_id,receipt_sha=item.raw_receipt_sha256)
+        read_native_heartbeat_fact(host,expected[:2],expected)
     if table is not None:
         if fact["operation"] == "SWITCH_PORT_INVENTORY":
             from netconsole.repositories.v2_persistent_switch_ports import _ports_json
@@ -1066,6 +1168,10 @@ def import_machine_return(
         raise PermissionError("machine transfer collection operation is not independently approved")
     if manifest["site_id"] != _positive(site.site_id, "host site_id") or manifest["source_id"] != source_id or manifest["generation_id"] != generation_id:
         raise ValueError("machine transfer is outside the selected host/source scope")
+    if any(fact["operation"] == "HEARTBEAT" for fact in facts):
+        from netconsole.repositories.v2_integer_foundation import _verify_formal_heartbeat_schema
+        with closing(site._open("history")) as db:
+            _verify_formal_heartbeat_schema(db)
     ledger_path = _ledger_path(site)
     ledger = _read_ledger(ledger_path)
     same = next((item for item in ledger if item["package_id"] == package_id), None)
@@ -1132,7 +1238,7 @@ def import_machine_return(
                     raise ValueError("returned optical references an unknown source controller")
             checkpoint.update(inflight=[fact["remote_task_id"], None, None])
             admission = admit_collection_task(
-                host, operation=fact["operation"], session_id=None, source_id=source_id, generation_id=generation_id,
+                host, operation=fact["operation"], session_id=_next_heartbeat_return_session(host) if fact["operation"]=="HEARTBEAT" else None, source_id=source_id, generation_id=generation_id,
                 device_id=target, address_id=address_id, role=fact["role"], admitted_at_ns=fact["observed_at_ns"],
             )
             exact = [fact["remote_task_id"], admission.task_id, admission.session_id]
@@ -1146,6 +1252,11 @@ def import_machine_return(
                     address_id=address_id, source_id=source_id, generation_id=generation_id,
                     observed_at_ns=fact["observed_at_ns"], evidence=evidence, resources=fact["items"],
                 )
+            elif fact["operation"] == "HEARTBEAT":
+                from netconsole.repositories.v2_persistent_heartbeat_facts import publish_native_heartbeat_fact
+                expected = _host_heartbeat_row(host,fact,raw[fact["raw_member"]],session=admission.session_id,target=target,
+                                               address_id=address_id,source_id=source_id,generation_id=generation_id,receipt_sha=receipt_sha)
+                count = len(publish_native_heartbeat_fact(host,host.directory/"history.sqlite3",expected[:2],expected))
             elif fact["operation"] == "SWITCH_LLDP":
                 count = _publish_return_lldp(
                     publication, target=target, address_id=address_id, source_id=source_id,

@@ -217,3 +217,94 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
     assert len(list((leaf/"raw"/"heartbeat").glob("run-*/1.raw")))==2
     if additive:
         assert {path.name: path.read_bytes() for path in primary.glob("*.sqlite3")} == primary_before
+
+
+@pytest.mark.parametrize("additive", [False, True])
+def test_heartbeat_machine_return_reconciles_native_capture_and_host_ids(monkeypatch,tmp_path,enrolled,additive):
+    from contextlib import ExitStack
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+    from netconsole.repositories.v2_persistent_heartbeat_facts import read_committed_heartbeat_fact
+    from netconsole.core.v2_history_index_scope import history_utc_millis
+
+    owned,leaf,control,_,_ = runtime_site_fixture(monkeypatch,tmp_path,enrolled,additive=additive)
+    enrollment,launch=owned.enrollment,owned.launch_id
+    token="a"*32
+    headers={"x-netconsole-session":token}
+    params={"site_id":str(enrollment.site_id),"launch_id":launch}
+    chosen={"device_id":"11","address_id":"22"}
+    entered=Event()
+    payload=b'{"timeout":{"host":"127.0.0.1","seq":1}}'
+    def fping(**kwargs):
+        kwargs["process_observer"](_Child())
+        kwargs["persist_timed_output"](payload,_STAMP,kwargs["timeout_ms"])
+        entered.set()
+        assert kwargs["stop_event"].wait(3)
+        return iter(())
+    monkeypatch.setattr(adapter,"run_fping_v5_json",fping)
+    with catalog.open_v2_persistent_catalog(enrollment,session_token=token,launch_id=launch,
+            runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app, TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=params,headers=headers,json=chosen).status_code==200
+        assert client.post("/api/v2/integer/heartbeat/start",params=params,headers=headers,json=chosen).status_code==202
+        assert entered.wait(3)
+        assert client.post("/api/v2/integer/heartbeat/stop",params=params,headers=headers).status_code==200
+    target=owned.resolve_target(11,22)
+    operation=frozenset({"HEARTBEAT"})
+    with owned.hold_site() as (sender,root,held):
+        def read_native(item):
+            with ExitStack() as opened:
+                raw_path=leaf/"raw"/item.raw_locator
+                raw,raw_id=pair._pin_raw_object(root,raw_path,opened)
+                receipt,receipt_id=pair._pin_raw_object(root,raw_path.with_suffix(".receipt"),opened)
+                assert (raw_id,receipt_id)==(item.raw_file_id,item.receipt_file_id)
+                return root.api.read_snapshot(raw,root.api.snapshot_length(raw,4096)),root.api.read_snapshot(receipt,root.api.snapshot_length(receipt,4096))
+        values=transfer.capture_machine_return_facts(sender,source_id=target.source_id,generation_id=target.generation_id,
+                                    exported_task_ids=[],read_raw_pair=read_native,operations=operation)
+        facts,raw,selected=values
+        assert len(facts)==len(raw)==len(selected)==1
+        assert facts[0]["items"][0]["outcome"]=="NO_REPLY" and facts[0]["items"][0]["rtt_ms"] is None
+        assert transfer.capture_machine_return_facts(sender,source_id=target.source_id,generation_id=target.generation_id,
+                                                    exported_task_ids=selected,read_raw_pair=read_native,operations=operation)==([],{},set())
+    receiver_root=tmp_path/"host"
+    receiver_root.mkdir()
+    receiver=PersistentIntegerSite(receiver_root,enrollment.site_id)
+    receiver.directory.mkdir()
+    _build_integer_site(receiver.directory,enrollment.site_id,include_formal_heartbeat=True)
+    host_source=receiver.register_source("sender")
+    assert host_source==target.source_id
+    assert receiver.enroll_source_generation(host_source)==target.generation_id
+    receiver.save_device("host-owned",kind="switch")
+    resources=[{"op":"upsert","local_id":11,"expected_revision":0,"name":"sender-device","kind":"switch",
+                "org_id":None,"primary_address":"192.0.2.1","backup_address":"127.0.0.1","controller_local_id":None,"ports":[]}]
+    pack=tmp_path/"heartbeat-return.zip"
+    report=transfer.export_machine_return(pack,site_id=enrollment.site_id,source_id=target.source_id,
+              generation_id=target.generation_id,base_revision=0,revision=1,resources=resources,facts=facts,raw=raw)
+    with pytest.raises(PermissionError):
+        transfer.import_machine_return(receiver,pack,source_id=target.source_id,generation_id=target.generation_id)
+    if additive:
+        finished=transfer.finish_collection_task
+        def interrupt_after_terminal(*args,**kwargs):
+            finished(*args,**kwargs)
+            raise OSError("simulated interrupted after complete commit")
+        monkeypatch.setattr(transfer,"finish_collection_task",interrupt_after_terminal)
+        with pytest.raises(OSError,match="complete commit"):
+            transfer.import_machine_return(receiver,pack,source_id=target.source_id,generation_id=target.generation_id,allowed_operations=operation)
+        monkeypatch.setattr(transfer,"finish_collection_task",finished)
+    result=transfer.import_machine_return(receiver,pack,source_id=target.source_id,generation_id=target.generation_id,allowed_operations=operation)
+    assert result.imported and result.package_id==report.package_id
+    mapped=dict(result.device_bindings)[11]
+    assert mapped!=11
+    host=_ReadOnlySite(receiver.directory,enrollment.site_id,Event())
+    bound,body,receipt=read_collection_raw_evidence(host,result.task_bindings[0][1])
+    assert body==payload and json.loads(receipt)["source_receipt"]==facts[0]["source_receipt"]
+    row=read_committed_heartbeat_fact(host,run_id=bound.session_id,sequence=1,source_id=target.source_id,
+              generation_id=target.generation_id,device_id=mapped,address_id=bound.address_id,role="BACKUP",
+              received_utc=history_utc_millis(_STAMP))
+    assert row[11]=="NO_REPLY" and row[12] is None and row[-1]==hashlib.sha256(receipt).hexdigest()
+    second=transfer.import_machine_return(receiver,pack,source_id=target.source_id,generation_id=target.generation_id,allowed_operations=operation)
+    assert not second.imported and second.task_bindings==result.task_bindings
+    bad=[{**facts[0],"items":[{**facts[0]["items"][0],"outcome":"REPLY","rtt_ms":0.1}]}]
+    with pytest.raises(ValueError,match="Facts differ"):
+        transfer.export_machine_return(tmp_path/"bad-heartbeat.zip",site_id=enrollment.site_id,source_id=target.source_id,
+           generation_id=target.generation_id,base_revision=1,revision=2,resources=[],facts=bad,raw=raw)
