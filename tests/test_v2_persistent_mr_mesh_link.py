@@ -450,6 +450,7 @@ def formal_mr_owner(native_mr, monkeypatch, tmp_path):
             selection, receipt, "a"*32, session=host, budget=budget,
             sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
         )
+    bind.selection, bind.receipt, bind.budget = selection, receipt, budget
     return site, slot, raw, receipt_file, events, record, host, bind
 
 
@@ -501,9 +502,8 @@ def test_formal_mr_owner_raw_only_preserves_failed_parse_and_rejects_changed_gra
     assert host.calls == 0
     record["launch_id"] = "a"*32
     host.response = f"<MR>{MR_MESH_COMMAND}\n% Unrecognized command\n<MR>\n".encode()
-    from netconsole.backend.v2_product_mr_mesh_dispatch import MrMeshDispatchUnconfirmed
-    with pytest.raises(MrMeshDispatchUnconfirmed):
-        owner.run()
+    result=owner.run()
+    assert result["status"] == "raw_only" and result["count"] is None
     assert raw.read_bytes() == host.response and events == ["1.raw", "1.receipt"]
     with closing(site._open("tasks")) as db:
         assert db.execute("SELECT state FROM tasks WHERE task_id=11").fetchone() == ("RAW_ONLY",)
@@ -518,7 +518,6 @@ def test_formal_mr_owner_raw_only_preserves_failed_parse_and_rejects_changed_gra
 
 def test_formal_mr_stop_during_command_keeps_verified_raw_and_drains(formal_mr_owner):
     import json
-    from netconsole.backend.v2_product_mr_mesh_dispatch import MrMeshDispatchDeferred
     site, slot, raw, receipt, events, record, host, bind = formal_mr_owner
     owner = bind()
     def stop_after_accepting_command(*args, **kwargs):
@@ -526,8 +525,7 @@ def test_formal_mr_stop_during_command_keeps_verified_raw_and_drains(formal_mr_o
         assert not owner.shutdown_drained
         return _RESPONSE.decode()
     host.send_command_timing = stop_after_accepting_command
-    with pytest.raises(MrMeshDispatchDeferred):
-        owner.run()
+    assert owner.run()["status"] == "raw_only"
     assert raw.read_bytes() == _RESPONSE and events == ["1.raw", "1.receipt"]
     assert owner.shutdown_drained
     with closing(site._open("history")) as db:
@@ -535,3 +533,60 @@ def test_formal_mr_stop_during_command_keeps_verified_raw_and_drains(formal_mr_o
             "RAW_ONLY", json.loads(receipt.read_bytes())["received_ns"],
         )
         assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone() == (0,)
+
+
+def test_formal_product_provider_private_credential_calls_exact_mr_host(formal_mr_owner, monkeypatch):
+    from io import StringIO
+    from netconsole.backend import v2_product_host_approval as host_module
+    from netconsole.backend import v2_product_mr_mesh_approval as owner_module
+    from netconsole.backend.v2_persistent_catalog_child import _fit_ap_credential_command
+    from netconsole.core.v2_collection_resources import ResourceSample
+    site, slot, raw, receipt, events, record, host, bind = formal_mr_owner
+    previous=bind()
+    pending=owner_module.PendingMrMeshCredential(previous._binding)
+    for name in ("bind_product_syslog_history", "bind_product_heartbeat_factory",
+                 "bind_product_heartbeat_history", "bind_product_history_index"):
+        monkeypatch.setattr(host_module, name, lambda *_args: None)
+    monkeypatch.setattr(host_module.ProductSyslogApprovalProvider, "bind", lambda *_args: None)
+    def absent(*_args, **_kwargs):
+        raise PermissionError("different independent grant unavailable")
+    monkeypatch.setattr(host_module, "_hold_product_quick_ping_history_approval", absent)
+    monkeypatch.setattr(host_module, "read_product_quick_ping_approval", absent)
+    provider=host_module.ProductCollectorApprovalProvider(
+        mr_mesh_credential_provider=pending, mr_mesh_budget=bind.budget,
+        mr_mesh_sample=lambda: ResourceSample(bind.budget.disk_soft_bytes + 1),
+    )
+    approval, live=provider.bind(bind.selection, bind.receipt, "a"*32)
+    owner=approval.mr_mesh_owner
+    assert owner is not None and owner.live_static_enrollment == live
+    assert approval.fit_ap_optical_owner is None and approval.ac_resource_owner is None
+    scope=pending.scope
+    wrong_id="b"*32
+    request_id="c"*32
+    with pytest.raises(PermissionError, match="private credential"):
+        owner.run(dispatch_id=wrong_id)
+    output=StringIO()
+    command={"command":"provide-mr-mesh-link-credential","request_id":request_id,
+             "scope":{**scope,"address_id":"999"},"port":22,"username":"fixture","password":"synthetic-secret"}
+    assert _fit_ap_credential_command(command,pending=pending,owner=owner,selection=bind.selection,receipt=bind.receipt,
+        launch_id="a"*32,running=lambda:True,output=output,operation="mr-mesh-link")
+    assert command == {} and '"status":"failed"' in output.getvalue() and not pending.ready
+    command={"command":"provide-mr-mesh-link-credential","request_id":request_id,
+             "scope":scope,"port":22,"username":"fixture","password":"synthetic-secret"}
+    assert _fit_ap_credential_command(command,pending=pending,owner=owner,selection=bind.selection,receipt=bind.receipt,
+        launch_id="a"*32,running=lambda:True,output=output,operation="mr-mesh-link")
+    assert command == {} and '"status":"accepted"' in output.getvalue() and pending.ready
+    assert "synthetic-secret" not in output.getvalue()
+    @contextmanager
+    def native_open(actual, *, credential_provider, budget, sample, stop):
+        assert actual == slot
+        credential=credential_provider(actual)
+        assert credential.slot == slot and credential.username == "fixture"
+        yield host
+        events.append("session-closed")
+    monkeypatch.setattr(owner_module,"open_native_mr_mesh_ssh_session",native_open)
+    assert owner.run(dispatch_id=request_id)["status"] == "observed"
+    assert events == ["1.raw","1.receipt","session-closed"] and not pending.ready
+    assert raw.read_bytes() == _RESPONSE
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT state FROM tasks WHERE task_id=11").fetchone() == ("COMPLETED",)

@@ -93,10 +93,15 @@ def install_mr_mesh_history_route(
         }
 
 
-def install_persistent_mr_mesh_collect_route(app: FastAPI, site, launch_id: str, *, owner=None) -> None:
+def install_persistent_mr_mesh_collect_route(app: FastAPI, site, launch_id: str, *, owner=None, scheduler=None) -> None:
     """Install the product-only finite command without accepting user-supplied task or grant parameters."""
     from netconsole.backend.v2_product_mr_mesh_approval import ProductMrMeshOwner
     from netconsole.core.v2_integer_identity import require_id
+    from netconsole.core.v2_collection_scheduler import CollectionScheduler
+    from netconsole.backend.v2_persistent_collection_admission import run_catalog_collection
+
+    if owner is not None and type(scheduler) is not CollectionScheduler:
+        raise ValueError("Host MR Mesh-Link owner requires the shared Catalog scheduler")
 
     if owner is not None and (
         type(owner) is not ProductMrMeshOwner or owner.request.site_id != site.site_id
@@ -133,7 +138,12 @@ def install_persistent_mr_mesh_collect_route(app: FastAPI, site, launch_id: str,
         try:
             return {
                 "site_id": encode_id(site.site_id), "launch_id": launch_id,
-                "device_id": encode_id(device), "address_id": encode_id(address), **owner.run(),
+                "device_id": encode_id(device), "address_id": encode_id(address),
+                **run_catalog_collection(
+                    scheduler, operation="MR_MESH_LINK", site_id=site.site_id,
+                    device_id=device, lease_active=site.active,
+                    run=lambda: owner.run(dispatch_id=request.headers.get("x-netconsole-mr-mesh-request")),
+                ),
             }
         except PermissionError:
             raise HTTPException(403, "operator MR Mesh-Link approval unavailable", headers=_NO_STORE) from None

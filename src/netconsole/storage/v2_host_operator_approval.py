@@ -40,6 +40,7 @@ class CatalogHostApproval:
     switch_lldp_owner: object | None = None
     switch_port_owner: object | None = None
     ac_resource_owner: object | None = None
+    mr_mesh_owner: object | None = None
     history_index_reader: object | None = None
     catalog_write_owner: object | None = None
 

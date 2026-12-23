@@ -41,7 +41,7 @@ type ProductOwnedPersistentCatalog = OwnedPersistentCatalog & {
 function validateNativeCollectionRequest(value: unknown): ProductNativeCollectionRequest {
   if (!value || typeof value !== 'object') throw new Error('Invalid V2 native collection request')
   const request = value as Record<string, unknown>
-  if (!['fit-ap', 'switch-lldp', 'switch-port-inventory', 'ac-fit-ap-resources'].includes(request.operation as string)
+  if (!['fit-ap', 'switch-lldp', 'switch-port-inventory', 'ac-fit-ap-resources', 'mr-mesh-link'].includes(request.operation as string)
     || typeof request.deviceId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.deviceId)
     || typeof request.addressId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.addressId)) {
     throw new Error('Invalid V2 native collection scope')
@@ -479,6 +479,8 @@ async function presentPersistentCatalog(
       label: '交换机端口', task: '交换机端口', device: owned.switchPortInventoryCredentialScope?.device_id },
     { scope: owned.acResourceCredentialScope, provide: owned.provideAcResourceCredential, collect: owned.collectAcResource,
       operation: 'ac-fit-ap-resources' as const, label: 'AC/FIT-AP', task: 'AC/FIT-AP 资源', device: owned.acResourceCredentialScope?.ac_id },
+    { scope: owned.mrMeshCredentialScope, provide: owned.provideMrMeshCredential, collect: owned.collectMrMesh,
+      operation: 'mr-mesh-link' as const, label: 'MR Mesh-Link', task: 'MR Mesh-Link', device: owned.mrMeshCredentialScope?.device_id },
   ] : []
   for (const collector of nativeCollectors) {
     const { scope, provide, collect, label, task, device } = collector
@@ -567,6 +569,11 @@ async function presentPersistentCatalog(
             operation: 'ac-fit-ap-resources' as const,
             deviceId: String(owned.acResourceCredentialScope.ac_id),
             addressId: String(owned.acResourceCredentialScope.address_id),
+          }] : []),
+          ...(owned.mrMeshCredentialScope ? [{
+            operation: 'mr-mesh-link' as const,
+            deviceId: String(owned.mrMeshCredentialScope.device_id),
+            addressId: String(owned.mrMeshCredentialScope.address_id),
           }] : []),
         ],
       } : {}),

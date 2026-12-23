@@ -2,6 +2,7 @@
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
+from hashlib import sha256
 import re
 import sqlite3
 from threading import Event, Lock
@@ -23,6 +24,8 @@ from netconsole.backend.v2_persistent_collection_admission import (
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
 from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
 from netconsole.backend.v2_persistent_ac_resources import install_persistent_ac_resource_route
+from netconsole.backend.v2_persistent_mr_mesh_link import install_persistent_mr_mesh_collect_route
+from netconsole.backend.v2_product_mr_mesh_approval import ProductMrMeshOwner
 from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourceOwner
 from netconsole.backend.v2_product_fit_ap_optical_approval import ProductFitApOpticalOwner
 from netconsole.backend.v2_product_switch_lldp_approval import ProductSwitchLldpOwner
@@ -220,6 +223,7 @@ def open_v2_persistent_catalog(
     switch_lldp_owner: ProductSwitchLldpOwner | None = None,
     switch_port_owner: ProductSwitchPortOwner | None = None,
     ac_resource_owner: ProductAcResourceOwner | None = None,
+    mr_mesh_owner: ProductMrMeshOwner | None = None,
     catalog_write_owner: PersistentCatalogWriteOwner | None = None,
 ) -> Iterator[FastAPI]:
     """The authenticated backend capability, scoped to the parent-owned lease.
@@ -279,6 +283,12 @@ def open_v2_persistent_catalog(
         or ac_resource_owner.live_static_enrollment != live_static_enrollment
     ):
         raise ValueError("AC resource owner requires its exact independently approved live Static Catalog")
+    if mr_mesh_owner is not None and (
+        type(mr_mesh_owner) is not ProductMrMeshOwner
+        or not mr_mesh_owner.matches(enrollment, launch_id)
+        or mr_mesh_owner.live_static_enrollment != live_static_enrollment
+    ):
+        raise ValueError("MR Mesh-Link owner requires its exact independently approved live Static Catalog")
     if heartbeat_history_reader is not None and (
         type(heartbeat_history_reader) is not TrustedProductHeartbeatHistoryReader
         or (heartbeat_history_reader.approval.enrollment, heartbeat_history_reader.approval.audience_launch_id)
@@ -309,14 +319,14 @@ def open_v2_persistent_catalog(
                 callable(quick_ping_application_factory) or heartbeat_application_factory is not None
                 or type(syslog_application_factory) is ProductSyslogFactory
                 or fit_ap_optical_owner is not None or switch_lldp_owner is not None
-                or switch_port_owner is not None or ac_resource_owner is not None
+                or switch_port_owner is not None or ac_resource_owner is not None or mr_mesh_owner is not None
             )
         ):
             raise ValueError("live Static scope requires an exact independently approved collector owner")
         # Do not hold read-only Windows handles on the peer writer's
         # independently pinned Tasks and History objects.
         lease = open_pinned_live_static_catalog_scope(live_static_enrollment, **pin_options)
-    finite_owners = (fit_ap_optical_owner, switch_lldp_owner, switch_port_owner, ac_resource_owner)
+    finite_owners = (fit_ap_optical_owner, switch_lldp_owner, switch_port_owner, ac_resource_owner, mr_mesh_owner)
     with lease as site, (
         catalog_write_owner.open() if catalog_write_owner is not None else nullcontext()
     ) as write_session, (
@@ -434,12 +444,18 @@ def open_v2_persistent_catalog(
             if task is None:
                 raise HTTPException(400, "invalid collection Raw task identity", headers=_NO_STORE)
             try:
-                _item, payload = read_collection_raw(site, task)
+                item, payload = read_collection_raw(site, task)
             except LookupError:
                 raise HTTPException(404, "collection Raw evidence not found", headers=_NO_STORE) from None
             except (OSError, sqlite3.DatabaseError, TypeError, ValueError):
                 raise HTTPException(503, "collection Raw evidence unavailable", headers=_NO_STORE) from None
-            return Response(content=payload, media_type="text/plain", headers=_NO_STORE)
+            headers = dict(_NO_STORE)
+            if item.raw_receipt_sha256 is not None:
+                headers.update({
+                    "X-NetConsole-Raw-Receipt-SHA256": item.raw_receipt_sha256,
+                    "X-NetConsole-Raw-Payload-SHA256": sha256(payload).hexdigest(),
+                })
+            return Response(content=payload, media_type="text/plain", headers=headers)
 
         @app.get("/api/v2/integer/unattended/history/export")
         def unattended_history_export(
@@ -497,6 +513,8 @@ def open_v2_persistent_catalog(
                 switch_port_owner.request_shutdown()
             if ac_resource_owner is not None:
                 ac_resource_owner.request_shutdown()
+            if mr_mesh_owner is not None:
+                mr_mesh_owner.request_shutdown()
             if collection_scheduler is not None:
                 collection_scheduler.shutdown(wait=False)
             owner = syslog_application
@@ -515,6 +533,7 @@ def open_v2_persistent_catalog(
         install_persistent_ac_resource_route(app, site, launch_id, owner=ac_resource_owner, scheduler=collection_scheduler)
         install_persistent_switch_lldp_route(app, site, launch_id, owner=switch_lldp_owner, scheduler=collection_scheduler)
         install_persistent_switch_ports_route(app, site, launch_id, owner=switch_port_owner, scheduler=collection_scheduler)
+        install_persistent_mr_mesh_collect_route(app, site, launch_id, owner=mr_mesh_owner, scheduler=collection_scheduler)
         install_persistent_trackside_ap_route(app, site, launch_id)
         install_persistent_syslog_history_route(
             app, enrollment, launch_id, lease_active=site.active, reader=syslog_history_reader,
@@ -525,7 +544,7 @@ def open_v2_persistent_catalog(
         address_correction_scope = not any(owner is not None for owner in (
             live_static_enrollment, quick_ping_application_factory, syslog_application_factory,
             heartbeat_application_factory, fit_ap_optical_owner, switch_lldp_owner, switch_port_owner,
-            ac_resource_owner,
+            ac_resource_owner, mr_mesh_owner,
             quick_ping_history, quick_ping_prior_history, heartbeat_history_reader, syslog_history_reader,
         ))
 
@@ -1134,6 +1153,7 @@ def open_v2_persistent_catalog(
             switch_closed = switch_lldp_owner is None or switch_lldp_owner.shutdown_drained
             switch_port_closed = switch_port_owner is None or switch_port_owner.shutdown_drained
             ac_resource_closed = ac_resource_owner is None or ac_resource_owner.shutdown_drained
+            mr_mesh_closed = mr_mesh_owner is None or mr_mesh_owner.shutdown_drained
             drain_observations.update(
                 quick_ping="DRAINED" if ping_closed else "UNCONFIRMED",
                 syslog="DRAINED" if syslog_closed else ("FINALIZATION_FAILED" if syslog_released else "UNCONFIRMED"),
@@ -1157,10 +1177,12 @@ def open_v2_persistent_catalog(
                 shutdown_error = "switch port owner drain remains unconfirmed"
             elif not ac_resource_closed:
                 shutdown_error = "AC resource owner drain remains unconfirmed"
+            elif not mr_mesh_closed:
+                shutdown_error = "MR Mesh-Link owner drain remains unconfirmed"
             if collection_scheduler is not None and (collection_scheduler.active_count or collection_scheduler.pending_count):
                 shutdown_error = "finite collection scheduler drain remains unconfirmed"
                 return "pending"
-            if not ping_closed or not (syslog_closed or syslog_released) or not heartbeat_closed or not optical_closed or not switch_closed or not switch_port_closed or not ac_resource_closed:
+            if not mr_mesh_closed or not ping_closed or not (syslog_closed or syslog_released) or not heartbeat_closed or not optical_closed or not switch_closed or not switch_port_closed or not ac_resource_closed:
                 return "pending"
             shutdown_result = "closed" if syslog_closed else "failed"
             return shutdown_result

@@ -89,3 +89,33 @@ export async function getV2CollectionHistoryRaw(
   if (!response.ok) throw new Error(`Raw 历史证据读取失败 (${response.status})`)
   return new Uint8Array(await response.arrayBuffer())
 }
+
+/** Verified evidence binds the returned payload hash to the authenticated backend's committed receipt. */
+export async function getV2CollectionHistoryRawEvidence(
+  scope: { siteId: string; launchId: string }, taskId: string, receiptDigest: string, signal?: AbortSignal,
+): Promise<Uint8Array> {
+  if (!/^[0-9a-f]{64}$/.test(receiptDigest)) throw new Error('未登记 Raw 收据摘要，不读取该证据。')
+  const runtime = getRuntimeConfig()
+  const response = await fetch(resolveApiUrl(
+    `/api/v2/integer/collection-history/${encodeURIComponent(taskId)}/raw?${new URLSearchParams({
+      site_id: scope.siteId, requested_launch_id: scope.launchId,
+    })}`,
+  ), {
+    signal, redirect: 'error',
+    credentials: runtime.hostType === 'electron' ? 'include' : 'same-origin',
+    headers: runtime.apiToken ? { [DESKTOP_SESSION_HEADER]: runtime.apiToken } : undefined,
+  })
+  if (!response.ok) throw new Error(`Raw 历史证据读取失败 (${response.status})`)
+  const payloadHash = response.headers.get('x-netconsole-raw-payload-sha256')
+  if (response.headers.get('cache-control') !== 'no-store'
+    || response.headers.get('x-netconsole-raw-receipt-sha256') !== receiptDigest
+    || !payloadHash || !/^[0-9a-f]{64}$/.test(payloadHash)) {
+    throw new Error('Raw 收据绑定或 SHA-256 校验不匹配，未显示证据。')
+  }
+  const payload = await response.arrayBuffer()
+  if (payload.byteLength < 1 || payload.byteLength > 4 * 1024 * 1024) throw new Error('Raw 历史证据长度无效。')
+  const digest = await crypto.subtle.digest('SHA-256', payload)
+  const actual = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('')
+  if (actual !== payloadHash) throw new Error('Raw SHA-256 校验不匹配，未显示证据。')
+  return new Uint8Array(payload)
+}

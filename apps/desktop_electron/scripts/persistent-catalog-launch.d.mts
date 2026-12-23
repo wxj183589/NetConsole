@@ -101,6 +101,9 @@ export interface OwnedPersistentCatalog {
   readonly acResourceCredentialScope?: AcResourceCredentialScope
   readonly provideAcResourceCredential?: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>
   readonly collectAcResource?: () => Promise<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>
+  readonly mrMeshCredentialScope?: SwitchCredentialScope
+  readonly provideMrMeshCredential?: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>
+  readonly collectMrMesh?: () => Promise<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>
   close(): Promise<void>
 }
 

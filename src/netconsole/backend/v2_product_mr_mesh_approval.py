@@ -5,13 +5,18 @@ Host remains responsible for acquiring and closing the exact endpoint session.
 """
 
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from threading import Event, Lock
 
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
     ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
 )
 from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import ApprovedMrMeshRawSlot
+from netconsole.application.rail_transit.v2_mr_mesh_host_session import (
+    HostMrMeshCredentialProvider, HostMrMeshSshCredential, open_native_mr_mesh_ssh_session,
+)
+from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+from netconsole.backend.v2_product_fit_ap_credentials import _PendingCollectorCredential
 from netconsole.backend.v2_product_mr_mesh_dispatch import (
     HostMrMeshDispatch, MrMeshDispatchBinding, MrMeshDispatchUnconfirmed, MrMeshHostSession,
 )
@@ -80,22 +85,41 @@ def _hold_mr_grant(selection, receipt, launch_id):
         yield _decode(selection, receipt, record, launch_id)
 
 
+class PendingMrMeshCredential(_PendingCollectorCredential):
+    """Private parent supplies one secret to the exact independently held slot."""
+
+    def __init__(self, binding: MrMeshDispatchBinding):
+        slot = binding.slot
+        target = slot.target
+        super().__init__(slot, {
+            "launch_id": binding.launch_id, "site_id": str(target.site_id), "device_id": str(target.device_id),
+            "address_id": str(target.address_id), "role": target.role, "address": slot.address,
+            "source_id": str(target.source.source_id), "generation_id": str(target.source.generation_id),
+            "local_device_id": str(target.source.local_device_id),
+        }, HostMrMeshSshCredential)
+
+
 class ProductMrMeshOwner:
     """One formal MR command, using an independently supplied, exact Host session."""
 
-    def __init__(self, selection, receipt, launch_id, *, session: MrMeshHostSession,
+    def __init__(self, selection, receipt, launch_id, *, session: MrMeshHostSession | None = None,
+                 credential_provider: HostMrMeshCredentialProvider | None = None,
                  budget: ResourceBudget, sample: Callable[[], ResourceSample]):
+        if (session is None) == (credential_provider is None) or (
+            credential_provider is not None and not callable(credential_provider)
+        ):
+            raise ValueError("MR Mesh-Link requires exactly one trusted Host session source")
         if type(budget) is not ResourceBudget or not callable(sample):
             raise ValueError("MR Mesh-Link owner needs typed resource evidence")
         with _hold_mr_grant(selection, receipt, launch_id) as binding:
-            if (
+            if session is not None and (
                 getattr(session, "host", None) != binding.slot.address
                 or not callable(getattr(session, "send_command_timing", None))
             ):
                 raise PermissionError("MR Mesh-Link owner session differs from approved endpoint")
             self._binding = binding
         self._selection, self._receipt = selection, receipt
-        self._session, self._budget, self._sample = session, budget, sample
+        self._session, self._credential_provider, self._budget, self._sample = session, credential_provider, budget, sample
         self._stop, self._lock = Event(), Lock()
         self._dispatch = None
         self._used = False
@@ -119,9 +143,17 @@ class ProductMrMeshOwner:
 
     def request_shutdown(self):
         self._stop.set()
+        if type(self._credential_provider) is PendingMrMeshCredential:
+            self._credential_provider.discard()
         dispatch = self._dispatch
         if dispatch is not None:
             dispatch.request_shutdown()
+
+    def accepts_pending_credential(self, binding, pending):
+        return (
+            binding == self._binding and pending is self._credential_provider
+            and not self._used and not self._stop.is_set()
+        )
 
     @property
     def shutdown_drained(self):
@@ -182,12 +214,14 @@ class ProductMrMeshOwner:
             key.source_id, key.generation_id, slot.target.device_id, slot.target.address_id, slot.target.role,
         )
 
-    def run(self) -> dict:
+    def run(self, *, dispatch_id: str | None = None) -> dict:
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("MR Mesh-Link product owner already running")
         try:
             if self._used or self._stop.is_set():
                 raise PermissionError("MR Mesh-Link product owner already attempted or stopping")
+            if type(self._credential_provider) is PendingMrMeshCredential and not self._credential_provider.authorized(dispatch_id):
+                raise PermissionError("MR Mesh-Link requires exact private credential dispatch")
             with _hold_mr_grant(self._selection, self._receipt, self._binding.launch_id) as current:
                 if current != self._binding:
                     raise PermissionError("MR Mesh-Link product approval changed")
@@ -204,14 +238,25 @@ class ProductMrMeshOwner:
                     self._used = True
                     self._terminal_unconfirmed = True
                     transition_collection_task(site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
-                dispatch = HostMrMeshDispatch(
-                    current, session=self._session, revalidate=self._revalidate, budget=self._budget, sample=self._sample,
-                )
-                self._dispatch = dispatch
-                if self._stop.is_set():
-                    dispatch.request_shutdown()
                 try:
-                    outcome = dispatch.run()
+                    session_context = nullcontext(self._session) if self._session is not None else (
+                        open_native_mr_mesh_ssh_session(
+                            slot, credential_provider=self._credential_provider, budget=self._budget,
+                            sample=self._sample, stop=self._stop,
+                        )
+                    )
+                    with session_context as session:
+                        dispatch = HostMrMeshDispatch(
+                            current, session=session, revalidate=self._revalidate, budget=self._budget, sample=self._sample,
+                        )
+                        self._dispatch = dispatch
+                        if self._stop.is_set():
+                            dispatch.request_shutdown()
+                        outcome = dispatch.run()
+                except HostFitApSshCloseUnconfirmed:
+                    # A closure failure can follow already committed observations. Preserve
+                    # them and do not claim a terminal result / successful resource drain.
+                    raise
                 except MrMeshDispatchUnconfirmed as exc:
                     # A publication/analysis failure cannot erase captured Raw.
                     # Do not overwrite earlier OBSERVED evidence if publication partly completed.
@@ -224,7 +269,11 @@ class ProductMrMeshOwner:
                             error_code=type(exc).__name__, observed_at_ns=exc.projection.received_ns,
                         )
                     self._terminal_unconfirmed = False
-                    raise
+                    return {
+                        "status": "raw_only", "task_id": encode_id(slot.task_id),
+                        "session_id": encode_id(slot.session_id), "count": None,
+                        "raw_receipt_sha256": exc.projection.receipt_sha256,
+                    }
                 except BaseException as exc:
                     with self._reserve() as site:
                         finish_collection_task(
@@ -252,11 +301,14 @@ class ProductMrMeshOwner:
             self._lock.release()
 
 
-def bind_product_mr_mesh_owner(selection, receipt, launch_id, *, session, budget, sample):
+def bind_product_mr_mesh_owner(selection, receipt, launch_id, *, session=None, credential_provider=None, budget, sample):
     """No protected grant or no independent Host session means no collection owner."""
-    if session is None:
+    if session is None and credential_provider is None:
         return None
     try:
-        return ProductMrMeshOwner(selection, receipt, launch_id, session=session, budget=budget, sample=sample)
+        return ProductMrMeshOwner(
+            selection, receipt, launch_id, session=session, credential_provider=credential_provider,
+            budget=budget, sample=sample,
+        )
     except (OSError, RuntimeError, TypeError, ValueError):
         return None
