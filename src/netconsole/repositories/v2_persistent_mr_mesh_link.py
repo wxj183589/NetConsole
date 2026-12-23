@@ -30,12 +30,8 @@ class IntegerMrMeshTarget:
             raise ValueError("MR Mesh-Link requires exact integer MR identity and address role")
 
 
-def current_mr_mesh_scope(
-    site: _ReadOnlySite, target: IntegerMrMeshTarget, task_id: int, session_id: int, *, preclaim: bool = False,
-) -> tuple[str, str]:
-    """Check active native Static and Tasks under the caller-held site guard."""
-    require_id(task_id)
-    require_id(session_id)
+def current_mr_mesh_address(site: _ReadOnlySite, target: IntegerMrMeshTarget) -> str:
+    """Resolve the enrolled native MR address without opening or creating Tasks."""
     if type(site) is not _ReadOnlySite or type(target) is not IntegerMrMeshTarget or not site.active() or target.site_id != site.site_id:
         raise PermissionError("MR Mesh-Link site scope is not active")
     key = target.source
@@ -49,6 +45,19 @@ def current_mr_mesh_scope(
             (target.device_id, target.address_id, target.role, key.generation_id, key.source_id,
              key.source_id, key.generation_id, key.local_device_id),
         ).fetchone()
+    if address is None:
+        raise PermissionError("MR Mesh-Link approved address or source scope changed")
+    return address[0]
+
+
+def current_mr_mesh_scope(
+    site: _ReadOnlySite, target: IntegerMrMeshTarget, task_id: int, session_id: int, *, preclaim: bool = False,
+) -> tuple[str, str]:
+    """Check active native Static and Tasks under the caller-held site guard."""
+    require_id(task_id)
+    require_id(session_id)
+    address = current_mr_mesh_address(site, target)
+    key = target.source
     with closing(site._open("tasks")) as db:
         task = db.execute(
             """SELECT t.state FROM tasks t JOIN sessions s ON s.task_id=t.task_id
@@ -59,9 +68,9 @@ def current_mr_mesh_scope(
             (task_id, session_id, key.source_id, key.generation_id, target.device_id, target.address_id, target.role),
         ).fetchone()
     allowed = {"ADMITTED"} if preclaim else {"DISPATCH_CLAIMED", "RUNNING", "COMPLETED"}
-    if address is None or task is None or task[0] not in allowed:
+    if task is None or task[0] not in allowed:
         raise PermissionError("MR Mesh-Link approved address, generation or task/session scope changed")
-    return address[0], task[0]
+    return address, task[0]
 
 
 def _qualify(db, site_id):

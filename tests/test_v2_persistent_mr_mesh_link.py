@@ -590,3 +590,71 @@ def test_formal_product_provider_private_credential_calls_exact_mr_host(formal_m
     assert raw.read_bytes() == _RESPONSE
     with closing(site._open("tasks")) as db:
         assert db.execute("SELECT state FROM tasks WHERE task_id=11").fetchone() == ("COMPLETED",)
+
+
+def test_operator_preparation_allocates_task_and_empty_pair_only_after_confirmation(formal_mr_owner, monkeypatch, tmp_path):
+    import json
+    from netconsole.backend import v2_product_mr_mesh_prepare as prep
+    site, slot, raw, receipt_file, events, record, host, bind = formal_mr_owner
+    control_dir=tmp_path/"operator-control"
+    control_dir.mkdir()
+    control=SimpleNamespace(canonical_root=control_dir)
+    root=SimpleNamespace(api=SimpleNamespace(
+        snapshot_length=lambda path, limit: path.stat().st_size,
+        read_snapshot=lambda path, size: path.read_bytes()[:size],
+    ))
+    control.api=root.api
+    # Source and original grant fields came from the exact fixture Native approval.
+    base={key:value for key,value in record.items() if key not in {
+        "task_id","session_id","raw_directory_id","raw_file_id","receipt_file_id",
+    }}
+    rechecks=[]
+    def recheck():
+        rechecks.append(True)
+        if (control_dir/prep.approval._FILENAME).exists():
+            raise FileExistsError("fixed grant occupied")
+    @contextmanager
+    def scope(operator, target):
+        assert target == slot.target
+        view=_ReadOnlySite(site.directory,site.site_id,Event())
+        try:
+            recheck()
+            yield control,root,view,site.directory/"raw",dict(base),set(),recheck
+        finally:
+            view.closed.set()
+    def file_id(path):
+        return sha256(str(path).encode()).hexdigest()[:32]
+    def pin(_root,path,_stack,**kwargs):
+        assert path.exists()
+        return path,file_id(path)
+    def create(_root,path,_stack,forbidden):
+        with path.open("xb"):
+            pass
+        assert file_id(path) not in forbidden
+        return path,file_id(path)
+    monkeypatch.setattr(prep,"_scope",scope)
+    monkeypatch.setattr(prep,"_pin_raw_object",pin)
+    monkeypatch.setattr(prep,"_create_file",create)
+    monkeypatch.setattr(prep,"_write_marker_handle",lambda handle,payload: handle.write_bytes(payload))
+    review=[]
+    with pytest.raises(PermissionError,match="explicit operator"):
+        prep.confirm_fixed_product_mr_mesh(control_dir,slot.target,review=review.append,confirm=lambda:False)
+    assert not (control_dir/prep.approval._FILENAME).exists()
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT count(*) FROM tasks").fetchone() == (1,)
+    assert prep.confirm_fixed_product_mr_mesh(control_dir,slot.target,review=review.append,confirm=lambda:True) == "a"*32
+    issued=json.loads((control_dir/prep.approval._FILENAME).read_bytes())
+    assert issued["task_id"] != slot.task_id and issued["session_id"] != slot.session_id
+    folder=site.directory/"raw"/"mr_mesh_link"/f"session-{issued['session_id']}"
+    assert (folder/"1.raw").read_bytes() == (folder/"1.receipt").read_bytes() == b""
+    assert file_id(folder) == issued["raw_directory_id"]
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT state FROM tasks WHERE task_id=?", (issued["task_id"],)).fetchone() == ("ADMITTED",)
+        assert db.execute("SELECT operation,device_id,address_id,role FROM collection_admissions WHERE task_id=?", (issued["task_id"],)).fetchone() == (
+            "MR_MESH_LINK",slot.target.device_id,slot.target.address_id,slot.target.role,
+        )
+    assert host.calls == 0
+    with pytest.raises(FileExistsError, match="fixed grant occupied"):
+        prep.confirm_fixed_product_mr_mesh(control_dir,slot.target,review=review.append,confirm=lambda:True)
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT count(*) FROM tasks").fetchone() == (2,)
