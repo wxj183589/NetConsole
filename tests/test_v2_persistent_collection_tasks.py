@@ -294,3 +294,32 @@ def test_collection_history_and_raw_reject_row_with_wrong_site(collection_raw_pa
         read_collection_history(view, operation="SWITCH_LLDP", device_id=4, address_id=5)
     with pytest.raises(ValueError, match="differs from the active site"):
         read_collection_raw(view, admission.task_id)
+
+
+
+def test_collection_history_cursor_preserves_equal_timestamp_tasks_without_duplicates(collection_site):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    tasks = []
+    for stamp, device in [(21, 4), (21, 4), (22, 4), (21, 4), (21, 99), (23, 4)]:
+        admission = admit_collection_task(
+            view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+            device_id=device, address_id=5, role="PRIMARY", admitted_at_ns=20,
+        )
+        transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+        finish_collection_task(view, admission, outcome="OBSERVED", fact_count=1, observed_at_ns=stamp)
+        tasks.append(admission)
+    scope = dict(operation="SWITCH_LLDP", device_id=4, address_id=5, before_observed_at_ns=23, limit=2)
+    first = read_collection_history(view, **scope, after_observed_at_ns=21)
+    assert [item.task_id for item in first] == [tasks[0].task_id, tasks[1].task_id]
+    second = read_collection_history(view, **scope, after_observed_at_ns=first[-1].observed_at_ns, after_task_id=first[-1].task_id)
+    assert [item.task_id for item in second] == [tasks[3].task_id, tasks[2].task_id]
+    assert read_collection_history(view, **scope, after_observed_at_ns=second[-1].observed_at_ns,
+                                   after_task_id=second[-1].task_id) == ()
+    # Initial-page contract is still inclusive; no silent behavior change for
+    # the existing time-range export and collection callers without cursors.
+    assert read_collection_history(view, **scope, after_observed_at_ns=21) == first
+    for stamp, task in [(21, tasks[4].task_id), (22, tasks[1].task_id), (21, 999)]:
+        with pytest.raises(ValueError, match="cursor is outside"):
+            read_collection_history(view, **scope, after_observed_at_ns=stamp, after_task_id=task)
+    with pytest.raises(ValueError, match="requires an observed timestamp"):
+        read_collection_history(view, **scope, after_task_id=tasks[0].task_id)

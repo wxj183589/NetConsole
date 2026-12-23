@@ -393,6 +393,7 @@ def read_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskSta
 def read_collection_history(
     site: _ReadOnlySite, *, operation: str, device_id: int | None, address_id: int | None,
     after_observed_at_ns: int = 0, before_observed_at_ns: int | None = None, limit: int = 100,
+    after_task_id: int | None = None,
 ) -> tuple[CollectionHistoryItem, ...]:
     if not isinstance(site, _ReadOnlySite) or not site.active() or operation not in _OPERATIONS:
         raise ValueError("invalid collection History scope")
@@ -403,7 +404,13 @@ def read_collection_history(
         raise ValueError("device History requires an integer device target")
     else:
         device_id, address_id = _positive(device_id, "device_id"), _positive(address_id, "address_id")
+    if type(after_observed_at_ns) is not int:
+        raise ValueError("after_observed_at_ns must be an integer timestamp")
     after_observed_at_ns = _positive(after_observed_at_ns, "after_observed_at_ns") if after_observed_at_ns else 0
+    if after_task_id is not None:
+        after_task_id = _positive(after_task_id, "after_task_id")
+        if not after_observed_at_ns:
+            raise ValueError("collection History cursor requires an observed timestamp")
     before = None if before_observed_at_ns is None else _positive(before_observed_at_ns, "before_observed_at_ns")
     if before is not None and before <= after_observed_at_ns:
         raise ValueError("invalid collection History time window")
@@ -413,6 +420,7 @@ def read_collection_history(
     _no_live_journals(path)
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
         if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
             (site.site_id, "history", _SCHEMA_VERSION),
         ]:
@@ -428,12 +436,26 @@ def read_collection_history(
         if before is not None:
             clauses.append("observed_at_ns<?")
             args.append(before)
+        if after_task_id is not None:
+            # Preserve the existing inclusive lower time bound for the initial
+            # page. An exact previously committed row is required for a
+            # continuation; seek strictly after its composite index key.
+            cursor = (after_observed_at_ns, after_task_id)
+            if db.execute(
+                "SELECT site_id FROM collection_history_index WHERE " + " AND ".join(clauses)
+                + " AND (observed_at_ns,task_id)=(?,?) LIMIT 2", (*args, *cursor),
+            ).fetchall() != [(site.site_id,)]:
+                raise ValueError("collection History cursor is outside the committed selected scope")
+            clauses.append("(observed_at_ns,task_id)>(?,?)")
+            args.extend(cursor)
         rows = db.execute(
             "SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,"
             "observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator "
             "FROM collection_history_index WHERE " + " AND ".join(clauses)
             + " ORDER BY observed_at_ns,task_id LIMIT ?", (*args, limit),
         ).fetchall()
+    if not site.active():
+        raise ValueError("persistent collection History lease ended during query")
     items = tuple(CollectionHistoryItem(*row) for row in rows)
     if any(item.site_id != site.site_id for item in items):
         raise ValueError("collection History row differs from the active site")
