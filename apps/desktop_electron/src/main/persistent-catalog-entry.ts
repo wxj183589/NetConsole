@@ -439,21 +439,21 @@ async function presentPersistentCatalog(
         })().catch(() => undefined).finally(() => { fileActionPending = undefined })
       },
     })
-    for (const kind of ['base', 'lldp', 'optical']) if (kind === 'optical' ? owned.exportMachineOpticalReturn : kind === 'lldp' ? owned.exportMachineLldpReturn : owned.exportMachineReturn) fileMenu.push({
-      label: kind === 'optical' ? '导出 V2 FIT-AP 光衰回传包' : kind === 'lldp' ? '导出 V2 交换机 LLDP 回传包' : '导出 V2 采集结果回传包（AC/FIT-AP、交换机端口）',
+    for (const kind of ['base', 'lldp', 'optical', 'mrMesh', 'acMesh']) if (kind === 'optical' ? owned.exportMachineOpticalReturn : kind === 'lldp' ? owned.exportMachineLldpReturn : kind === 'mrMesh' ? owned.exportMachineMrMeshReturn : kind === 'acMesh' ? owned.exportMachineAcMeshReturn : owned.exportMachineReturn) fileMenu.push({
+      label: kind === 'optical' ? '导出 V2 FIT-AP 光衰回传包' : kind === 'lldp' ? '导出 V2 交换机 LLDP 回传包' : kind === 'mrMesh' ? '导出 V2 MR Mesh-Link 回传包' : kind === 'acMesh' ? '导出 V2 AC Mesh-Link 回传包' : '导出 V2 采集结果回传包（AC/FIT-AP、交换机端口）',
       click: () => {
         if (fileActionBusy() || !isCurrent()) return
         fileActionPending = (async () => {
           const result = await runMachineReturnExport({
-            owned, isCurrent, lldp: kind === 'lldp', optical: kind === 'optical',
+            owned, isCurrent, lldp: kind === 'lldp', optical: kind === 'optical', mrMesh: kind === 'mrMesh', acMesh: kind === 'acMesh',
             confirm: async () => (await dialog.showMessageBox(window, {
               type: 'question',
-              message: kind === 'optical' ? '导出已完成的 FIT-AP 光衰采集结果？' : kind === 'lldp' ? '导出已完成的交换机 LLDP 采集结果？' : '导出已完成的 AC/FIT-AP 资源及交换机端口采集结果？',
+              message: kind === 'optical' ? '导出已完成的 FIT-AP 光衰采集结果？' : kind === 'lldp' ? '导出已完成的交换机 LLDP 采集结果？' : kind === 'mrMesh' ? '导出已完成的 MR Mesh-Link 采集结果？' : kind === 'acMesh' ? '导出已完成的 AC Mesh-Link 采集结果？' : '导出已完成的 AC/FIT-AP 资源及交换机端口采集结果？',
               detail: '回传包包含获准来源的原始响应、事实及任务关联。仅保存到管理员单独批准的交换目录；不包含其他采集类型。每次导出有大小上限，可继续导出剩余结果。',
               buttons: ['取消', '确认导出'], defaultId: 0, cancelId: 0,
             })).response === 1,
             choose: defaultPath => dialog.showSaveDialog(window, {
-              title: kind === 'optical' ? '导出 V2 FIT-AP 光衰回传包' : kind === 'lldp' ? '导出 V2 交换机 LLDP 回传包' : '导出 V2 采集结果回传包', defaultPath,
+              title: kind === 'optical' ? '导出 V2 FIT-AP 光衰回传包' : kind === 'lldp' ? '导出 V2 交换机 LLDP 回传包' : kind === 'mrMesh' ? '导出 V2 MR Mesh-Link 回传包' : kind === 'acMesh' ? '导出 V2 AC Mesh-Link 回传包' : '导出 V2 采集结果回传包', defaultPath,
               filters: [{ name: 'NetConsole V2 Machine Return', extensions: ['zip'] }],
               properties: ['dontAddToRecent'],
             }),
@@ -506,6 +506,7 @@ async function presentPersistentCatalog(
   for (const kind of ['heartbeat','quickPing','syslog','mrMesh','acMesh','runtimeLldp','runtimeOptical','runtimeBase'] as const) {
     const quickPing = kind === 'quickPing', syslog = kind === 'syslog', mrMesh = kind === 'mrMesh', acMesh = kind === 'acMesh', runtimeLldp = kind === 'runtimeLldp', runtimeOptical = kind === 'runtimeOptical', runtimeBase = kind === 'runtimeBase'
     const label = runtimeBase ? 'AC/FIT-AP 资源及交换机端口' : runtimeOptical ? 'FIT-AP 光衰' : runtimeLldp ? '交换机 LLDP' : acMesh ? 'AC Mesh-Link' : mrMesh ? 'MR Mesh-Link' : syslog ? 'Syslog' : quickPing ? '快速 Ping' : 'Heartbeat'
+    if ((mrMesh || acMesh) && surface === 'product' && owned.machineTransferDirectory && owned.exportMachineTransfer && owned.importMachineTransfer) continue
     if (surface !== 'product' || !owned.machineTransferDirectory ||
         !(runtimeBase ? owned.exportMachineRuntimeBaseReturn && owned.importMachineRuntimeBaseReturn : runtimeOptical ? owned.exportMachineRuntimeOpticalReturn && owned.importMachineRuntimeOpticalReturn : runtimeLldp ? owned.exportMachineRuntimeLldpReturn && owned.importMachineRuntimeLldpReturn : acMesh ? owned.exportMachineAcMeshReturn && owned.importMachineAcMeshReturn : mrMesh ? owned.exportMachineMrMeshReturn && owned.importMachineMrMeshReturn : syslog ? owned.exportMachineSyslogReturn && owned.importMachineSyslogReturn : quickPing ? owned.exportMachineQuickPingReturn && owned.importMachineQuickPingReturn :
                       owned.exportMachineHeartbeatReturn && owned.importMachineHeartbeatReturn)) continue
