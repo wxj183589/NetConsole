@@ -14,7 +14,7 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
 )
 from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import ApprovedMrMeshRawSlot
 from netconsole.application.rail_transit.v2_mr_mesh_host_session import (
-    HostMrMeshCredentialProvider, HostMrMeshSshCredential, open_native_mr_mesh_ssh_session,
+    HostMrMeshSshCredential, open_native_mr_mesh_ssh_session,
 )
 from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
 from netconsole.backend.v2_product_fit_ap_credentials import _PendingCollectorCredential
@@ -22,7 +22,7 @@ from netconsole.backend.v2_product_finite_collection_readback import (
     ExactFiniteCollectionReadback, read_exact_finite_collection,
 )
 from netconsole.backend.v2_product_mr_mesh_dispatch import (
-    HostMrMeshDispatch, MrMeshDispatchBinding, MrMeshDispatchUnconfirmed, MrMeshHostSession,
+    HostMrMeshDispatch, MrMeshDispatchBinding, MrMeshDispatchUnconfirmed,
 )
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.v2_integer_identity import SourceDeviceKey, decode_id, encode_id
