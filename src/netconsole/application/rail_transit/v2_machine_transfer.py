@@ -1593,11 +1593,14 @@ def _plan_resource_address_additions(site,source_id,generation_id,resources):
     independent conflicting address cannot leave partly changed Static.
     """
     claims={}; additions={}
-    with closing(site._open("static")) as db:
+    with closing(site._open("static")) as db,db:
+        db.execute("BEGIN")
         for item in resources:
             if item["op"]!="upsert": continue
             remote=item["local_id"]
-            mapped=site.resolve_source_device(SourceDeviceKey(source_id,generation_id,remote))
+            binding=db.execute("SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=?",
+                (source_id,generation_id,remote)).fetchone()
+            mapped=None if binding is None else require_id(binding[0])
             proposed={role:address for role,address in (("PRIMARY",item["primary_address"]),("BACKUP",item["backup_address"])) if address is not None}
             if mapped is not None:
                 current=db.execute("SELECT kind,retired FROM devices WHERE device_id=?",(mapped,)).fetchone()

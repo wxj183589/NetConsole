@@ -2010,3 +2010,28 @@ def test_peer_address_preflight_never_changes_existing_roles_or_partial_resource
     assert _static_snapshot(site)==before
     assert site.device(mapped)==(mapped,"first",False)
     assert not (site.directory/"raw"/"machine-transfer"/"import-pending.json").exists()
+
+
+def test_peer_missing_primary_addition_preserves_existing_backup_identity(isolated):
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    (isolated/"host").mkdir()
+    site=foundation.initialize_integer_site(isolated/"host",501)
+    source=site.register_source("peer")
+    generation=site.enroll_source_generation(source)
+    old=_resource(10,"backup only","switch",None);old["backup_address"]="192.0.2.2"
+    package=isolated/"old.zip"
+    export_machine_return(package,site_id=501,source_id=source,generation_id=generation,base_revision=0,revision=1,
+        resources=[old],facts=[],raw={})
+    import_machine_return(site,package,source_id=source,generation_id=generation)
+    mapped=site.resolve_source_device(SourceDeviceKey(source,generation,10))
+    from netconsole.application.rail_transit.v2_machine_transfer import _address_id
+    backup=_address_id(site,mapped,"BACKUP","192.0.2.2")
+    updated={**old,"expected_revision":1,"primary_address":"192.0.2.1"}
+    next_package=isolated/"next.zip"
+    export_machine_return(next_package,site_id=501,source_id=source,generation_id=generation,base_revision=1,revision=2,
+        resources=[updated],facts=[],raw={})
+    result=import_machine_return(site,next_package,source_id=source,generation_id=generation)
+    assert dict(result.device_bindings)=={10:mapped}
+    assert _address_id(site,mapped,"BACKUP","192.0.2.2")==backup
+    assert _address_id(site,mapped,"PRIMARY","192.0.2.1")!=backup
+    assert not import_machine_return(site,next_package,source_id=source,generation_id=generation).imported
