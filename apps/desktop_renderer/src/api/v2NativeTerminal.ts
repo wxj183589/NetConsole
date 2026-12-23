@@ -80,6 +80,13 @@ export async function closeNativeTerminal(scope:NativeTerminalScope,handle:numbe
   return result.status
 }
 
+export async function releaseNativeSftp(scope:NativeTerminalScope,handle:number|string) {
+  const result=await apiRequest<NativeBound & {status:string}>(path(scope,handle,'/sftp'),{method:'DELETE',coalesce:false})
+  verify(scope,result)
+  if(!['closed','busy','unconfirmed'].includes(result.status))throw new Error('SFTP 通道释放状态未确认')
+  return result.status
+}
+
 export async function listNativeSftp(scope:NativeTerminalScope,handle:number|string,remotePath:string,signal?:AbortSignal) {
   const result=await apiRequest<NativeBound & {root_path:string;path:string;items:Array<{
     name:string;remote_path:string;is_dir:boolean;file_type:string;size:number|null;modified_time:string|null;permissions:string

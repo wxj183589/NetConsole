@@ -87,6 +87,34 @@ def test_native_sftp_real_ssh_sidecar_browse_download_and_close(tmp_path,ordinar
             assert downloaded.content==payload
             from hashlib import sha256
             assert downloaded.headers["x-netconsole-content-sha256"]==sha256(payload).hexdigest()
+            # Release the real idle SFTP subsystem, not the interactive shell.
+            transport=owner._sessions[1].transport
+            old_sftp=transport._sftp
+            old_channel=old_sftp.get_channel()
+            shell_channel=transport._channel
+            assert not old_channel.closed and not shell_channel.closed
+            assert client.delete(path,params=params).status_code==401
+            assert client.delete(path,params=params|{"requested_launch_id":"e"*32},headers=headers).status_code==409
+            with owner._sessions[1].lock:
+                busy=client.delete(path,params=params,headers=headers)
+                assert busy.status_code==202 and busy.json()["status"]=="busy"
+            assert not old_channel.closed
+            close_channel=transport.close_sftp_channel
+            transport.close_sftp_channel=lambda:False
+            try:
+                unconfirmed=client.delete(path,params=params,headers=headers)
+                assert unconfirmed.status_code==202 and unconfirmed.json()["status"]=="unconfirmed"
+                assert not old_channel.closed and not shell_channel.closed
+                assert client.get(path,params=params|{"remote_path":""},headers=headers).status_code==503
+            finally:
+                transport.close_sftp_channel=close_channel
+            assert client.delete(path,params=params,headers=headers).json()["status"]=="closed"
+            assert old_channel.closed and transport._sftp is None and not shell_channel.closed
+            assert owner.list_sessions()[0]["state"]=="OPEN"
+            assert client.delete(path,params=params,headers=headers).json()["status"]=="closed"
+            assert client.get(path,params=params|{"remote_path":""},headers=headers).status_code==200
+            assert transport._sftp is not old_sftp and not transport._sftp.get_channel().closed
+            assert transport._channel is shell_channel and not shell_channel.closed
             # Upload is a distinct explicitly prepared private Main action;
             # only a synthetic localhost SFTP target is written.
             from io import StringIO
@@ -106,11 +134,21 @@ def test_native_sftp_real_ssh_sidecar_browse_download_and_close(tmp_path,ordinar
             assert prepare("b"*32,"new.bin","/outside")["status"]=="failed"
             approval=prepare("c"*32)
             assert approval["status"]=="prepared" and approval["scope"]["target"]=="/home/new.bin"
+            assert client.delete(path,params=params,headers=headers).json()["status"]=="busy"
+            assert not transport._sftp.get_channel().closed
+
             result=client.post(upload_path,params=params,headers=upload_headers|{"x-netconsole-sftp-request":"c"*32},content=data)
             assert result.status_code==200,result.text
             assert result.json()["status"]=="uploaded" and result.json()["sha256"]==sha256(data).hexdigest()
             assert (home/"new.bin").read_bytes()==data and (home/"fixture.bin").read_bytes()==payload
             assert client.post(upload_path,params=params,headers=upload_headers|{"x-netconsole-sftp-request":"c"*32},content=data).status_code==403
+            assert prepare("f"*32,"claim.bin")["status"]=="prepared"
+            claimed=owner.claim_sftp_upload("f"*32,1,len(data))
+            try:
+                assert client.delete(path,params=params,headers=headers).json()["status"]=="busy"
+                assert not transport._sftp.get_channel().closed
+            finally:
+                owner.release_sftp_upload(claimed)
             assert prepare("d"*32,"other.bin")["status"]=="prepared"
             bad=client.post(upload_path,params=params,headers=upload_headers|{"x-netconsole-sftp-request":"d"*32},content=b"x"*len(data))
             assert bad.status_code==403 and not (home/"other.bin").exists()
@@ -146,6 +184,8 @@ def test_native_sftp_real_ssh_sidecar_browse_download_and_close(tmp_path,ordinar
             assert not (home/"wrong-session").exists()
 
 
+            assert client.delete(path,params=params,headers=headers).json()["status"]=="closed"
+            assert transport._sftp is None and not shell_channel.closed
             assert client.delete("/api/v2/integer/terminal/sessions/1",params=params,headers=headers).json()["status"]=="closed"
             assert client.get(path,params=params|{"remote_path":""},headers=headers).status_code==403
     finally:

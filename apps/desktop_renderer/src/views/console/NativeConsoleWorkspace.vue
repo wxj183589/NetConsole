@@ -5,7 +5,7 @@ import NativeSftpPanel from './NativeSftpPanel.vue'
 import { getRuntimeConfig } from '../../platform/runtime'
 import { activeSiteContext } from '../../stores/siteContext'
 import { listIntegerInventory, getIntegerInventoryDetail, type InventoryDevice, type InventoryDetail } from '../../api/v2DeviceInventory'
-import { openNativeTerminal, closeNativeTerminal, type NativeTerminalScope, type NativeTerminalViewSession } from '../../api/v2NativeTerminal'
+import { openNativeTerminal, closeNativeTerminal, releaseNativeSftp, type NativeTerminalScope, type NativeTerminalViewSession } from '../../api/v2NativeTerminal'
 
 const props=withDefaults(defineProps<{workspaceVisible?:boolean}>(),{workspaceVisible:true})
 const runtime=()=>getRuntimeConfig()
@@ -28,6 +28,8 @@ const error=ref('')
 const tabs=ref<Array<{id:string;scope:NativeTerminalScope;session:NativeTerminalViewSession;closing:boolean}>>([])
 const activeTab=ref('')
 const sftpTab=ref('')
+const sftpBusy=ref(false),sftpClosing=ref(false)
+let sftpCloseGeneration=0
 const selectedSession=computed(()=>tabs.value.find(tab=>tab.id===activeTab.value))
 let request:AbortController|undefined
 let detailRequest:AbortController|undefined
@@ -89,6 +91,25 @@ async function connect() {
   } catch { if (same(current)) error.value='设备连接未确认' }
   finally { opening.value=false }
 }
+async function selectSftp(next:string) {
+  if(sftpBusy.value||sftpClosing.value||disposed)return
+  const previous=sftpTab.value
+  if(previous===next)return
+  if(!previous){sftpTab.value=next;return}
+  const tab=tabs.value.find(value=>value.id===previous)
+  if(!tab||!same(tab.scope))return
+  const closing=++sftpCloseGeneration
+  sftpClosing.value=true
+  try{
+    const result=await releaseNativeSftp(tab.scope,tab.id)
+    if(disposed||closing!==sftpCloseGeneration||sftpTab.value!==previous||!same(tab.scope))return
+    if(result!=='closed'){error.value=result==='busy'?'SFTP 正在处理请求，请稍后关闭':'SFTP 通道释放未确认，请再次尝试关闭';return}
+    error.value=''
+    sftpTab.value=next&&activeTab.value===next?next:''
+    sftpBusy.value=false
+  }catch{if(closing===sftpCloseGeneration&&sftpTab.value===previous&&same(tab.scope))error.value='SFTP 通道释放未确认，请再次尝试关闭'}
+  finally{if(closing===sftpCloseGeneration)sftpClosing.value=false}
+}
 async function closeTab(id:string) {
   const tab=tabs.value.find(item=>item.id===id)
   if (!tab || tab.closing) return
@@ -102,15 +123,16 @@ async function closeTab(id:string) {
     }
     if(result!=='closed') {error.value='终端尚未释放，请再次尝试关闭';return}
     tabs.value=tabs.value.filter(item=>item.id!==id)
-    if(sftpTab.value===id)sftpTab.value=''
+    if(sftpTab.value===id){sftpCloseGeneration++;sftpTab.value='';sftpBusy.value=false;sftpClosing.value=false}
     if(activeTab.value===id) activeTab.value=tabs.value.at(-1)?.id||''
   } catch {error.value='终端关闭未确认'}
   finally {tab.closing=false}
 }
 function discard() {
   request?.abort();detailRequest?.abort()
+  sftpCloseGeneration++
   const previous=tabs.value
-  tabs.value=[];activeTab.value='';sftpTab.value='';selected.value=undefined;selectedAddress.value='';devices.value=[];cursor.value=null
+  tabs.value=[];activeTab.value='';sftpTab.value='';sftpBusy.value=false;sftpClosing.value=false;selected.value=undefined;selectedAddress.value='';devices.value=[];cursor.value=null
   for(const tab of previous) void closeNativeTerminal(tab.scope,tab.id).catch(()=>undefined)
 }
 watch(()=>activeSiteContext.value?.revision,()=>{discard();void load()})
@@ -125,7 +147,7 @@ onBeforeUnmount(()=>{disposed=true;discard()})
       <span>SSH / Telnet</span>
       <span v-if="!available">当前局点未提供原生终端连接</span>
       <span v-else>当前 {{ tabs.length }} 个会话</span>
-      <button v-if="selectedSession?.session.protocol==='SSH'" @click="sftpTab=sftpTab===activeTab?'':activeTab">SFTP</button>
+      <button v-if="selectedSession?.session.protocol==='SSH'" :disabled="sftpBusy||sftpClosing" @click="selectSftp(sftpTab===activeTab?'':activeTab)">SFTP</button>
     </header>
     <div class="native-console-body">
       <aside class="native-console-sidebar">
@@ -160,7 +182,7 @@ onBeforeUnmount(()=>{disposed=true;discard()})
         <div v-for="tab in tabs" v-show="activeTab===tab.id" :key="tab.id" class="terminal-grid__pane" :class="{'with-sftp':sftpTab===tab.id}">
           <div class="terminal-pane__header">{{tab.session.deviceName}} · {{tab.session.address}} · {{tab.session.protocol}}</div>
           <TerminalPane :session="tab.session" :native-scope="tab.scope" :active="activeTab===tab.id" :closing="tab.closing" :workspace-visible="props.workspaceVisible" @notice="error=$event"/>
-          <NativeSftpPanel v-if="sftpTab===tab.id && tab.session.protocol==='SSH'" :scope="tab.scope" :session="tab.session" @close="sftpTab=''"/>
+          <NativeSftpPanel v-if="sftpTab===tab.id && tab.session.protocol==='SSH'" :scope="tab.scope" :session="tab.session" :closing="sftpClosing" @busy="sftpBusy=$event" @close="selectSftp('')"/>
         </div>
       </div>
     </div>

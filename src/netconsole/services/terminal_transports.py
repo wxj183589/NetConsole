@@ -363,6 +363,21 @@ class NativeDirectSshInteractiveTransport(SshInteractiveTransport):
                 timer.join()
         return self._sftp
 
+    def close_sftp_channel(self):
+        """Close only the idle file subsystem, preserving the interactive SSH shell."""
+        sftp = self._sftp
+        if sftp is None:
+            return True
+        channel = sftp.get_channel()
+        try:
+            sftp.close()
+        except Exception:
+            pass
+        if not channel.closed:
+            return False
+        self._sftp = None
+        return True
+
     def close(self) -> None:
         # Retain witnesses even if cleanup throws; a later retry cannot falsely
         # claim DRAINED merely because the generic transport reset its fields.

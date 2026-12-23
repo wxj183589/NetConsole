@@ -84,11 +84,12 @@ it('opens the retained SFTP file browser only for an active native SSH session',
   const device={device_id:10,name:'Synthetic SSH',kind:'switch',org_id:null,retired:false,primary_address:'192.0.2.1',backup_address:null}
   const empty={items:[],next_cursor:null,has_more:false}
   m.open.mockResolvedValue({status:'opened',session:{session_handle:2,device_id:10,address_id:11,role:'PRIMARY',address:'192.0.2.1',protocol:'SSH',state:'OPEN'}})
-  m.api.mockImplementation(async(path:string)=>{
+  let closeStatus='busy'
+  m.api.mockImplementation(async(path:string,options:RequestInit={})=>{
     if(path.includes('/catalog/devices?'))return {...binding,items:[device],next_cursor:null,has_more:false}
     if(path.includes('/catalog/devices/10'))return {...binding,device,addresses:{...empty,items:[{address_id:11,role:'PRIMARY',address:'192.0.2.1'}]},ports:empty,fit_aps:empty}
     if(path.includes('/2/output?'))return {...binding,sequence:0,data:''}
-    if(path.includes('/2/sftp?'))return {...binding,root_path:'/home',path:'/home',items:[]}
+    if(path.includes('/2/sftp?'))return options.method==='DELETE'?{...binding,status:closeStatus}:{...binding,root_path:'/home',path:'/home',items:[]}
     if(path.includes('/terminal/sessions/2?'))return {...binding,status:'closed'}
     throw new Error('unexpected '+path)
   })
@@ -104,6 +105,21 @@ it('opens the retained SFTP file browser only for an active native SSH session',
     await flushPromises()
     expect(wrapper.find('[aria-label="SFTP 远程文件"]').exists()).toBe(true)
     expect(m.api.mock.calls.some(([path])=>path.includes('/2/sftp?'))).toBe(true)
+    const toggle=()=>wrapper.findAll('button').find(button=>button.text()==='SFTP')!
+    await toggle().trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[aria-label="SFTP 远程文件"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('SFTP 正在处理请求')
+    closeStatus='closed'
+    await toggle().trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[aria-label="SFTP 远程文件"]').exists()).toBe(false)
+    expect(wrapper.find('.terminal-host').exists()).toBe(true)
+    expect(m.api.mock.calls.filter(([path,options])=>path.includes('/2/sftp?')&&options?.method==='DELETE')).toHaveLength(2)
+    expect(m.api.mock.calls.filter(([path,options])=>path.includes('/terminal/sessions/2?')&&options?.method==='DELETE')).toHaveLength(0)
+    await toggle().trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[aria-label="SFTP 远程文件"]').exists()).toBe(true)
     expect(m.api.mock.calls.some(([path])=>path.includes('/api/terminal/'))).toBe(false)
   }finally{wrapper.unmount()}
 })

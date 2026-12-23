@@ -109,6 +109,16 @@ def install_persistent_terminal_routes(app:FastAPI,site,launch_id,*,owner:Produc
         check(request,response,site_id,requested_launch_id,("remote_path",))
         return {**binding,**perform(lambda:owner.list_sftp(_id(handle),remote_path))}
 
+    @app.delete(path+"/{handle}/sftp")
+    def release_sftp(request:Request,response:Response,site_id:str,requested_launch_id:str,handle:str):
+        check(request,response,site_id,requested_launch_id)
+        if request.headers.get("content-length") not in (None,"0") or "transfer-encoding" in request.headers:
+            raise HTTPException(400,"SFTP release takes no body",headers=_NO_STORE)
+        result=perform(lambda:owner.release_sftp(_id(handle)))
+        if result!="closed":
+            response.status_code=202
+        return {**binding,"status":result}
+
     @app.get(path+"/{handle}/sftp/download")
     def sftp_download(request:Request,response:Response,site_id:str,requested_launch_id:str,handle:str,remote_path:str):
         check(request,response,site_id,requested_launch_id,("remote_path",))
@@ -139,12 +149,15 @@ def install_persistent_terminal_routes(app:FastAPI,site,launch_id,*,owner:Produc
             raise HTTPException(413,"SFTP upload exceeds bound",headers=_NO_STORE)
         live_handle=_id(handle)
         prepared=perform(lambda:owner.claim_sftp_upload(request.headers.get("x-netconsole-sftp-request"),live_handle,length))
-        payload=bytearray()
-        async for chunk in request.stream():
-            if len(payload)+len(chunk)>length:
-                raise HTTPException(413,"SFTP upload exceeds prepared length",headers=_NO_STORE)
-            payload.extend(chunk)
-        if len(payload)!=length:
-            raise HTTPException(400,"SFTP upload body differs from prepared length",headers=_NO_STORE)
-        result=await run_in_threadpool(lambda:perform(lambda:owner.upload_sftp(live_handle,prepared,bytes(payload))))
-        return {**binding,**result}
+        try:
+            payload=bytearray()
+            async for chunk in request.stream():
+                if len(payload)+len(chunk)>length:
+                    raise HTTPException(413,"SFTP upload exceeds prepared length",headers=_NO_STORE)
+                payload.extend(chunk)
+            if len(payload)!=length:
+                raise HTTPException(400,"SFTP upload body differs from prepared length",headers=_NO_STORE)
+            result=await run_in_threadpool(lambda:perform(lambda:owner.upload_sftp(live_handle,prepared,bytes(payload))))
+            return {**binding,**result}
+        finally:
+            owner.release_sftp_upload(prepared)

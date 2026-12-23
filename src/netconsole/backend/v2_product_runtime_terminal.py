@@ -58,6 +58,7 @@ class _Session:
     sequence: int = 0
     chunk: str = field(default="", repr=False)
     sftp_browser: object | None = field(default=None, repr=False)
+    sftp_release_unconfirmed: bool = False
 
     def snapshot(self):
         return {
@@ -82,6 +83,7 @@ class ProductRuntimeTerminal:
         self._stopping = False
         self._sftp_uploads = {}
         self._sftp_upload_seen = set()
+        self._sftp_write_active = {}
         self._sftp_directories={}
         self._sftp_directory_seen=set()
 
@@ -194,9 +196,45 @@ class ProductRuntimeTerminal:
         self._require_open(session)
         if session.selection.protocol!="SSH" or not callable(getattr(session.transport,"open_sftp_channel",None)):
             raise PermissionError("native SFTP requires this exact open SSH terminal")
+        if session.sftp_release_unconfirmed:
+            raise RuntimeError("SFTP channel closure unconfirmed")
         if session.sftp_browser is None:
-            session.sftp_browser=NativeSftpBrowser(session.transport.open_sftp_channel())
+            try:
+                session.sftp_browser=NativeSftpBrowser(session.transport.open_sftp_channel())
+            except BaseException:
+                # Transport may already own the new channel if normalization failed.
+                session.sftp_release_unconfirmed=True
+                try:
+                    session.sftp_release_unconfirmed=session.transport.close_sftp_channel() is not True
+                except Exception:
+                    pass
+                raise
         return session.sftp_browser
+
+    def release_sftp(self,handle):
+        """Do not interrupt native work, pending private writes, or the SSH shell."""
+        session=self._session(handle)
+        if not session.lock.acquire(blocking=False):
+            return "busy"
+        try:
+            self._require_open(session)
+            if session.selection.protocol!="SSH":
+                raise PermissionError("SFTP release requires exact SSH terminal")
+            with self._lock:
+                now=monotonic()
+                if (any(item[1]==handle and item[0]>now for item in self._sftp_uploads.values())
+                        or handle in self._sftp_write_active.values()
+                        or any(item[1]==handle and item[0]>now for item in self._sftp_directories.values())):
+                    return "busy"
+            close=getattr(session.transport,"close_sftp_channel",None)
+            session.sftp_release_unconfirmed=True
+            if not callable(close) or close() is not True:
+                return "unconfirmed"
+            session.sftp_release_unconfirmed=False
+            session.sftp_browser=None
+            return "closed"
+        finally:
+            session.lock.release()
 
     def list_sftp(self,handle,path):
         session=self._session(handle)
@@ -247,9 +285,15 @@ class ProductRuntimeTerminal:
         """Exact one-use private approval; reject before allocating HTTP payload."""
         with self._lock:
             prepared=self._sftp_uploads.pop(request_id,None)
-        if (prepared is None or prepared[0]<=monotonic() or prepared[1]!=handle or prepared[6]!=length):
-            raise PermissionError("private SFTP upload approval unavailable or expired")
+            if (prepared is None or prepared[0]<=monotonic() or prepared[1]!=handle or prepared[6]!=length):
+                raise PermissionError("private SFTP upload approval unavailable or expired")
+            # Retain exact active write until HTTP body and native operation finish.
+            self._sftp_write_active[id(prepared)]=handle
         return prepared
+
+    def release_sftp_upload(self,prepared):
+        with self._lock:
+            self._sftp_write_active.pop(id(prepared),None)
 
     def upload_sftp(self,handle,prepared,data):
         from netconsole.application.rail_transit.v2_native_sftp import NativeSftpUploadUnconfirmed
@@ -293,21 +337,26 @@ class ProductRuntimeTerminal:
         from netconsole.application.rail_transit.v2_native_sftp import NativeSftpDirectoryUnconfirmed
         if type(request_id) is not str or re.fullmatch("[a-f0-9]{32}",request_id) is None:
             raise PermissionError("private SFTP directory approval required")
-        with self._lock:prepared=self._sftp_directories.pop(request_id,None)
-        if prepared is None or prepared[0]<=monotonic() or prepared[1]!=handle:
-            raise PermissionError("private SFTP directory approval unavailable or expired")
-        session=self._session(handle)
-        with session.lock:
-            if (not decide_pressure(self._sample(),self._budget).may_start_capture or prepared[2]!=session.selection
-                or self.selection(session.selection.device_id,session.selection.address_id,session.selection.protocol)!=session.selection):
-                raise PermissionError("native SFTP directory exact session changed")
-            try:
-                browser=self._sftp(session)
-                if browser.upload_target(prepared[3],prepared[4])!=prepared[5]:
-                    raise PermissionError("native SFTP directory target changed")
-                return browser.create_directory(prepared[3],prepared[4],session.stop)
-            except FileExistsError:return {"status":"exists"}
-            except NativeSftpDirectoryUnconfirmed:return {"status":"unconfirmed"}
+        with self._lock:
+            prepared=self._sftp_directories.pop(request_id,None)
+            if prepared is None or prepared[0]<=monotonic() or prepared[1]!=handle:
+                raise PermissionError("private SFTP directory approval unavailable or expired")
+            self._sftp_write_active[id(prepared)]=handle
+        try:
+            session=self._session(handle)
+            with session.lock:
+                if (not decide_pressure(self._sample(),self._budget).may_start_capture or prepared[2]!=session.selection
+                    or self.selection(session.selection.device_id,session.selection.address_id,session.selection.protocol)!=session.selection):
+                    raise PermissionError("native SFTP directory exact session changed")
+                try:
+                    browser=self._sftp(session)
+                    if browser.upload_target(prepared[3],prepared[4])!=prepared[5]:
+                        raise PermissionError("native SFTP directory target changed")
+                    return browser.create_directory(prepared[3],prepared[4],session.stop)
+                except FileExistsError:return {"status":"exists"}
+                except NativeSftpDirectoryUnconfirmed:return {"status":"unconfirmed"}
+        finally:
+            with self._lock:self._sftp_write_active.pop(id(prepared),None)
 
     def _close_locked(self,session):
         session.stop.set()

@@ -1,23 +1,26 @@
 <script setup lang="ts">
-import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
+import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { Back, Download, Refresh, Close, Upload, FolderAdd } from '@element-plus/icons-vue'
 import { ElMessageBox } from 'element-plus'
 import SftpFileTable from './SftpFileTable.vue'
 import type { TerminalSftpEntry } from '../../api/terminal'
 import {listNativeSftp,downloadNativeSftp,uploadNativeSftp,mkdirNativeSftp,type NativeTerminalScope,type NativeTerminalViewSession} from '../../api/v2NativeTerminal'
-const props=defineProps<{scope:NativeTerminalScope;session:NativeTerminalViewSession}>()
-const emit=defineEmits<{close:[]}>()
+const props=defineProps<{scope:NativeTerminalScope;session:NativeTerminalViewSession;closing?:boolean}>()
+const emit=defineEmits<{close:[];busy:[value:boolean]}>()
 const root=ref(''),path=ref(''),pathInput=ref('')
 const entries=ref<TerminalSftpEntry[]>([]),selected=ref<string[]>([])
 const search=ref(''),fileType=ref('all'),showHidden=ref(false),loading=ref(false),saving=ref(false),uploading=ref(false),creating=ref(false),error=ref(''),notice=ref('')
 let request:AbortController|undefined
 let disposed=false
+const busy=computed(()=>loading.value||saving.value||uploading.value||creating.value)
+watch(busy,value=>emit('busy',value),{flush:'sync'})
 const filtered=computed(()=>entries.value.filter(item=>(showHidden.value||!item.name.startsWith('.'))
   &&(fileType.value==='all'||item.file_type===fileType.value)&&item.name.toLowerCase().includes(search.value.trim().toLowerCase())))
 const selectedFile=computed(()=>entries.value.find(item=>selected.value.length===1&&selected.value[0]===item.remote_path&&item.file_type==='file'))
 const eligible=computed(()=>selectedFile.value!==undefined&&Number(selectedFile.value.size)<=16*1024*1024)
 function formatBytes(size:number){return size>=1024*1024?`${(size/1024/1024).toFixed(1)} MiB`:size>=1024?`${(size/1024).toFixed(1)} KiB`:`${size} B`}
 async function refresh(target=pathInput.value){
+  if(props.closing||saving.value||uploading.value)return
   request?.abort()
   const call=request=new AbortController()
   loading.value=true;error.value=''
@@ -28,12 +31,12 @@ async function refresh(target=pathInput.value){
   }catch{if(!call.signal.aborted)error.value='远程目录读取失败、超出范围或超过数量限制'}
   finally{if(request===call)loading.value=false}
 }
-function parent(){if(!creating.value&&path.value!==root.value){const next=path.value.slice(0,path.value.lastIndexOf('/'))||'/';void refresh(next)}}
+function parent(){if(!busy.value&&!props.closing&&path.value!==root.value){const next=path.value.slice(0,path.value.lastIndexOf('/'))||'/';void refresh(next)}}
 function toggle(row:TerminalSftpEntry,checked:boolean){selected.value=checked?[row.remote_path]:[]}
-function open(row:TerminalSftpEntry){if(row.is_dir&&!creating.value)void refresh(row.remote_path)}
+function open(row:TerminalSftpEntry){if(row.is_dir&&!busy.value&&!props.closing)void refresh(row.remote_path)}
 async function download(){
   const file=selectedFile.value
-  if(!file||!eligible.value||saving.value)return
+  if(!file||!eligible.value||busy.value||props.closing)return
   saving.value=true;notice.value='';error.value=''
   try{
     const result=await downloadNativeSftp(props.scope,props.session.session_handle,file.remote_path)
@@ -45,7 +48,7 @@ async function download(){
   finally{saving.value=false}
 }
 async function upload(){
-  if(!path.value||loading.value||saving.value||uploading.value||creating.value)return
+  if(!path.value||busy.value||props.closing)return
   uploading.value=true;notice.value='';error.value=''
   const directory=path.value
   try {
@@ -61,7 +64,7 @@ async function upload(){
   finally{uploading.value=false}
 }
 async function mkdir(){
-  if(!path.value||loading.value||saving.value||uploading.value||creating.value)return
+  if(!path.value||busy.value||props.closing)return
   const directory=path.value,scope={...props.scope},handle=props.session.session_handle
   creating.value=true;notice.value='';error.value=''
   try{
@@ -84,9 +87,9 @@ onBeforeUnmount(()=>{disposed=true;request?.abort()})
 </script>
 <template>
   <section class="sftp-panel" aria-label="SFTP 远程文件">
-    <header class="sftp-header"><strong>SFTP · {{session.deviceName}} · {{session.address}}</strong><el-button link aria-label="关闭文件面板" @click="emit('close')"><Close/></el-button></header>
-    <div class="sftp-toolbar"><el-button title="上级目录" :disabled="path===root||loading||creating" @click="parent"><Back/></el-button><el-input v-model="pathInput" aria-label="远程路径" :disabled="creating" @keyup.enter="refresh()"/><el-button title="刷新" :disabled="creating" @click="refresh()"><Refresh/></el-button></div>
-    <div class="sftp-actions"><el-button :loading="saving" :disabled="!eligible||uploading||creating" @click="download"><Download/>下载选中文件</el-button><el-button :loading="uploading" :disabled="!path||loading||saving||creating" @click="upload"><Upload/>上传新文件</el-button><el-button :loading="creating" :disabled="!path||loading||saving||uploading" @click="mkdir"><FolderAdd/>新建目录</el-button><small>单文件读写 ≤16 MiB；上传及新建目录需明确确认，禁止覆盖。改名和删除尚未接管。</small></div>
+    <header class="sftp-header"><strong>SFTP · {{session.deviceName}} · {{session.address}}</strong><el-button link aria-label="关闭文件面板" :disabled="busy||closing" @click="emit('close')"><Close/></el-button></header>
+    <div class="sftp-toolbar"><el-button title="上级目录" :disabled="path===root||busy||closing" @click="parent"><Back/></el-button><el-input v-model="pathInput" aria-label="远程路径"  :disabled="busy||closing" @keyup.enter="refresh()"/><el-button title="刷新"  :disabled="busy||closing" @click="refresh()"><Refresh/></el-button></div>
+    <div class="sftp-actions"><el-button :loading="saving" :disabled="!eligible||busy||closing" @click="download"><Download/>下载选中文件</el-button><el-button :loading="uploading" :disabled="!path||busy||closing" @click="upload"><Upload/>上传新文件</el-button><el-button :loading="creating" :disabled="!path||busy||closing" @click="mkdir"><FolderAdd/>新建目录</el-button><small>单文件读写 ≤16 MiB；上传及新建目录需明确确认，禁止覆盖。改名和删除尚未接管。</small></div>
     <div class="sftp-toolbar"><el-input v-model="search" placeholder="文件名搜索" clearable/><select v-model="fileType" aria-label="文件类型"><option value="all">全部</option><option value="directory">目录</option><option value="file">文件</option></select><label><input v-model="showHidden" type="checkbox"/>隐藏文件</label></div>
     <SftpFileTable :entries="filtered" :selected="selected" :loading="loading" :format-bytes="formatBytes" @select="toggle" @open="open" />
     <small>{{filtered.length}} 项</small><p v-if="error" role="alert">{{error}}</p><p v-if="notice" role="status">{{notice}}</p>
