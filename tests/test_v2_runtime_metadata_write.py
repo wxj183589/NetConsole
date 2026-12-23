@@ -1011,3 +1011,34 @@ def test_peer_static_unconfirmed_checkpoint_blocks_exact_marker_after_actual_res
     assert json.loads(pending.read_bytes())["bindings"] is None
     with pytest.raises((PermissionError,ValueError)):
         admitted.admission()
+
+
+def test_organization_retirement_rejects_existing_engineering_and_unverified_history_before_any_upgrade(admitted):
+    from contextlib import closing
+    owner=admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        def fixtures(site):
+            first=site.register_managed_organization("first","station",admitted.line)
+            second=site.register_managed_organization("second","station",admitted.line)
+            empty=site.register_managed_organization("empty","station",admitted.line)
+            site.register_rail_segment(first,second,"UP")
+            return first,second,empty
+        first,second,empty=session.mutate(fixtures)
+    before=owner.static_receipt
+    with owner.metadata_writer().open(runtime=owner) as session:
+        with pytest.raises(ValueError,match="referenced"):
+            session.mutate(lambda site:site.retire_unused_organization(first,expected_name="first",
+                expected_kind="station",expected_parent_id=admitted.line),organization_retirement=True)
+    # Known business layer evidence means absence of org usage cannot be
+    # independently proved; do not manufacture an historical relation.
+    marker=admitted.site.directory/"raw"/"synthetic-existing-evidence"
+    marker.write_bytes(b"existing observation, not a production sample")
+    with owner.metadata_writer().open(runtime=owner) as session:
+        with pytest.raises(ValueError,match="prior collection evidence"):
+            session.mutate(lambda site:site.retire_unused_organization(empty,expected_name="empty",
+                expected_kind="station",expected_parent_id=admitted.line),organization_retirement=True)
+    assert owner.static_receipt==before
+    assert marker.read_bytes()==b"existing observation, not a production sample"
+    with closing(admitted.site._open("static")) as db:
+        assert db.execute("SELECT 1 FROM sqlite_schema WHERE name='organization_retirements'").fetchone() is None
+    assert list(admitted.control.glob("organization-retirement-before-*.sqlite3"))
