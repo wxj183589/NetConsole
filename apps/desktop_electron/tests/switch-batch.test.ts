@@ -1,0 +1,48 @@
+import { describe, expect, it, vi } from 'vitest'
+
+import { runSwitchBatchInWaves } from '../src/main/switch-batch'
+
+const targets = [
+  { device_id: '11', address_id: '21', role: 'PRIMARY' as const, address: '192.0.2.11' },
+  { device_id: '12', address_id: '22', role: 'PRIMARY' as const, address: '192.0.2.12' },
+  { device_id: '13', address_id: '23', role: 'PRIMARY' as const, address: '192.0.2.13' },
+]
+
+describe('switch batch Electron admission waves', () => {
+  it('enters two targets concurrently and preserves each owner result', async () => {
+    let active = 0
+    let maximumActive = 0
+    const entered: string[] = []
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const runTarget = vi.fn(async target => {
+      entered.push(target.device_id)
+      active += 1
+      maximumActive = Math.max(maximumActive, active)
+      if (entered.length === 2) release()
+      await gate
+      active -= 1
+      return { status: target.device_id === '11' ? 'observed' as const : 'raw_only' as const }
+    })
+
+    const result = await runSwitchBatchInWaves(targets.slice(0, 2), runTarget)
+
+    expect(maximumActive).toBe(2)
+    expect(entered).toEqual(['11', '12'])
+    expect(runTarget).toHaveBeenCalledTimes(2)
+    expect(result).toMatchObject({ status: 'completed', items: [
+      { device_id: '11', status: 'observed' },
+      { device_id: '12', status: 'raw_only' },
+    ] })
+  })
+
+  it('does not retry or enter the next wave after an unconfirmed target', async () => {
+    const runTarget = vi.fn(async target => ({ status: target.device_id === '11' ? 'unconfirmed' as const : 'observed' as const }))
+
+    const result = await runSwitchBatchInWaves(targets, runTarget)
+
+    expect(runTarget).toHaveBeenCalledTimes(2)
+    expect(result.status).toBe('unconfirmed')
+    expect(result.items.map(item => item.status)).toEqual(['unconfirmed', 'observed'])
+  })
+})
