@@ -387,7 +387,7 @@ class IntegerSyslogDesktopRuntime:
                     self._native.writer is None and not self._native.release_uncertain
                 )
             return self._shutdown_resources_released and (
-                clean if active else self._native.closed is not None or not self._native.used
+                clean if active else not self._native.used or (clean and self._native.closed is not None)
             )
 
     @property

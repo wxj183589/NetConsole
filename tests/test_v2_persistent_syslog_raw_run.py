@@ -785,3 +785,38 @@ def test_native_tcp_coalesced_frames_hold_original_bytes_across_reconnect(monkey
         assert {item["transport"] for item in runtime.readback()} == {"TCP"}
     finally:
         runtime.stop()
+
+
+def test_failed_native_facts_promotion_keeps_repeated_stop_unconfirmed(monkeypatch,tmp_path):
+    from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
+    from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
+
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    approval,api,run,leased=_fixture(monkeypatch,tmp_path,with_history=True)
+    config=SyslogListenerConfig("127.0.0.1",15140)
+    revision=desktop.syslog_listener_revision(12,config)
+    approval=replace(approval,settings_revision=revision)
+    site=run.parents[2]
+    handoff=desktop.NativeSyslogDesktopHandoff(
+        approval,_native_id(api,site/"static.sqlite3",native=False),
+        _native_id(api,site/"history.sqlite3",native=False),lambda _:None,
+        project_after_close=True,
+    )
+    runtime=desktop.IntegerSyslogDesktopRuntime(desktop.TrustedIntegerSyslogDesktopApproval(12,21,config,revision,handoff))
+    runtime._native.begin()
+    runtime._native.admit(site_id=12,run_id=21)
+    runtime._native.persist(_env(1,b"original fact"))
+    monkeypatch.setattr(runtime._ingress,"stop",lambda **_:True)
+    def fail(*_args,**_kwargs):
+        raise OSError("test Facts committed before terminal promotion interrupted")
+    monkeypatch.setattr(runtime._native,"_promote_collection_task",fail)
+    with pytest.raises(OSError,match="terminal promotion interrupted"):
+        runtime.stop()
+    assert runtime.shutdown_resources_released and not leased
+    assert runtime.closed_raw_witness() is not None
+    assert not runtime.stop()
+    assert not runtime.stop()
+    assert runtime.state=="UNAVAILABLE" and runtime.loss_snapshot["failure_code"]=="RAW_STOP_UNCONFIRMED"
+    with closing(sqlite3.connect(site/"history.sqlite3")) as db:
+        assert db.execute("SELECT count(*) FROM syslog_facts").fetchone()==(1,)
+        assert db.execute("SELECT outcome FROM collection_history_index").fetchone()==("RAW_ONLY",)
