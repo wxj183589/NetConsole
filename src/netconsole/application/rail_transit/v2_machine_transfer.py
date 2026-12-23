@@ -2345,7 +2345,7 @@ def _resume_unfinished_exact_return(site,host,publication,package_id,fact,payloa
     from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission, read_collection_history_task, _read_bounded
     if fact["operation"]=="QUICK_PING":
         return _resume_unfinished_quick_ping_return(site,host,package_id,fact,payload,record,source_id=source_id,generation_id=generation_id)
-    if fact["operation"] not in {"SWITCH_PORT_INVENTORY","HEARTBEAT"} or record[0]!=fact["remote_task_id"]:
+    if fact["operation"] not in {"SWITCH_PORT_INVENTORY","HEARTBEAT","MR_MESH_LINK","AC_MESH_LINK"} or record[0]!=fact["remote_task_id"]:
         raise ValueError("exact unfinished task recovery not available for this operation")
     remote,task,session=record
     target=site.resolve_source_device(SourceDeviceKey(source_id,generation_id,fact["device_local_id"]))
@@ -2383,6 +2383,16 @@ def _resume_unfinished_exact_return(site,host,publication,package_id,fact,payloa
         expected=_host_heartbeat_row(host,fact,payload,session=session,target=target,address_id=address_id,
             source_id=source_id,generation_id=generation_id,receipt_sha=receipt_sha)
         count=len(publish_native_heartbeat_fact(host,host.directory/"history.sqlite3",expected[:2],expected))
+    elif fact["operation"]=="MR_MESH_LINK":
+        from netconsole.repositories.v2_persistent_mr_mesh_link import publish_mr_mesh_observations
+        expected=_mr_mesh_host_rows(host,fact,payload,session=session,target=target,address_id=address_id,
+            source_id=source_id,generation_id=generation_id,receipt_sha=receipt_sha)
+        count=publish_mr_mesh_observations(host,expected)
+    elif fact["operation"]=="AC_MESH_LINK":
+        from netconsole.repositories.v2_persistent_ac_mesh_link import publish_ac_mesh_observations
+        expected=_ac_mesh_host_rows(host,fact,payload,session=session,target=target,address_id=address_id,
+            source_id=source_id,generation_id=generation_id,receipt_sha=receipt_sha)
+        count=publish_ac_mesh_observations(host,expected)
     else:
         count=publish_switch_port_snapshot(publication,task_id=task,session_id=session,device_id=target,address_id=address_id,
             source_id=source_id,generation_id=generation_id,observed_at_ns=fact["observed_at_ns"],evidence=fact["raw_sha256"],ports=fact["items"])

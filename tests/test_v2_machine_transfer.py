@@ -1294,7 +1294,8 @@ def test_retired_archive_metadata_export_refusal_is_explicit_and_has_no_checkpoi
 from test_v2_persistent_mr_mesh_link import native_mr
 
 
-def test_mr_mesh_return_verifies_original_command_and_host_positive_observations(tmp_path,monkeypatch,native_mr):
+@pytest.mark.parametrize("stage", ["after_terminal", "before_raw", "after_facts"])
+def test_mr_mesh_return_verifies_original_command_and_host_positive_observations(tmp_path,monkeypatch,native_mr,stage):
     from contextlib import ExitStack
     from threading import Event
     from netconsole.application.rail_transit import v2_machine_transfer as transfer,v2_persistent_mr_mesh_link as mesh
@@ -1339,13 +1340,31 @@ def test_mr_mesh_return_verifies_original_command_and_host_positive_observations
     with pytest.raises(PermissionError):
         transfer.import_machine_return(host,package,source_id=source,generation_id=generation)
     finish=transfer.finish_collection_task
+    write=transfer._write_raw
     def interrupt(*args,**kwargs):
-        finish(*args,**kwargs);raise OSError("MR terminal interruption")
-    monkeypatch.setattr(transfer,"finish_collection_task",interrupt)
+        if stage=="after_terminal": finish(*args,**kwargs)
+        raise OSError("MR terminal interruption")
+    def interrupt_raw(*args,**kwargs):
+        raise OSError("MR terminal interruption before Raw")
+    monkeypatch.setattr(transfer,"finish_collection_task",interrupt if stage!="before_raw" else finish)
+    monkeypatch.setattr(transfer,"_write_raw",interrupt_raw if stage=="before_raw" else write)
     with pytest.raises(OSError,match="terminal interruption"):
         transfer.import_machine_return(host,package,source_id=source,generation_id=generation,allowed_operations=operation)
     monkeypatch.setattr(transfer,"finish_collection_task",finish)
+    monkeypatch.setattr(transfer,"_write_raw",write)
+    pending_path=host.directory/"raw"/"machine-transfer"/"import-pending.json"
+    pending=json.loads(pending_path.read_bytes())
+    host=foundation.PersistentIntegerSite(host_root,sender.site_id)
+    if stage=="after_facts":
+        returned=next(pending_path.parent.glob("*.raw")); saved=returned.read_bytes()
+        returned.write_bytes(saved+b"x")
+        with pytest.raises(ValueError,match="unfinished task blocked"):
+            transfer.import_machine_return(host,package,source_id=source,generation_id=generation,allowed_operations=operation)
+        assert json.loads(pending_path.read_bytes())==pending
+        returned.write_bytes(saved)
     result=transfer.import_machine_return(host,package,source_id=source,generation_id=generation,allowed_operations=operation)
+    assert result.task_bindings==((pending["inflight"][0],pending["inflight"][1]),)
+    assert not pending_path.exists()
     assert result.imported and result.package_id==report.package_id
     mapped=dict(result.device_bindings)[slot.target.device_id];assert mapped!=slot.target.device_id
     view=_ReadOnlySite(host.directory,host.site_id,Event())
@@ -1431,7 +1450,8 @@ def test_mr_mesh_return_verifies_original_command_and_host_positive_observations
 from test_v2_persistent_ac_mesh_link import native_ac, _capture
 
 
-def test_ac_mesh_return_verifies_original_command_and_host_positive_observations(tmp_path,monkeypatch,native_ac):
+@pytest.mark.parametrize("stage", ["after_terminal", "before_raw", "after_facts"])
+def test_ac_mesh_return_verifies_original_command_and_host_positive_observations(tmp_path,monkeypatch,native_ac,stage):
     from contextlib import ExitStack
     from threading import Event
     from netconsole.application.rail_transit import v2_machine_transfer as transfer,v2_persistent_ac_mesh_link as mesh
@@ -1476,13 +1496,31 @@ def test_ac_mesh_return_verifies_original_command_and_host_positive_observations
     with pytest.raises(PermissionError):
         transfer.import_machine_return(host,package,source_id=source,generation_id=generation)
     finish=transfer.finish_collection_task
+    write=transfer._write_raw
     def interrupt(*args,**kwargs):
-        finish(*args,**kwargs);raise OSError("AC terminal interruption")
-    monkeypatch.setattr(transfer,"finish_collection_task",interrupt)
+        if stage=="after_terminal": finish(*args,**kwargs)
+        raise OSError("AC terminal interruption")
+    def interrupt_raw(*args,**kwargs):
+        raise OSError("AC terminal interruption before Raw")
+    monkeypatch.setattr(transfer,"finish_collection_task",interrupt if stage!="before_raw" else finish)
+    monkeypatch.setattr(transfer,"_write_raw",interrupt_raw if stage=="before_raw" else write)
     with pytest.raises(OSError,match="terminal interruption"):
         transfer.import_machine_return(host,package,source_id=source,generation_id=generation,allowed_operations=operation)
     monkeypatch.setattr(transfer,"finish_collection_task",finish)
+    monkeypatch.setattr(transfer,"_write_raw",write)
+    pending_path=host.directory/"raw"/"machine-transfer"/"import-pending.json"
+    pending=json.loads(pending_path.read_bytes())
+    host=foundation.PersistentIntegerSite(host_root,sender.site_id)
+    if stage=="after_facts":
+        returned=next(pending_path.parent.glob("*.raw")); saved=returned.read_bytes()
+        returned.write_bytes(saved+b"x")
+        with pytest.raises(ValueError,match="unfinished task blocked"):
+            transfer.import_machine_return(host,package,source_id=source,generation_id=generation,allowed_operations=operation)
+        assert json.loads(pending_path.read_bytes())==pending
+        returned.write_bytes(saved)
     result=transfer.import_machine_return(host,package,source_id=source,generation_id=generation,allowed_operations=operation)
+    assert result.task_bindings==((pending["inflight"][0],pending["inflight"][1]),)
+    assert not pending_path.exists()
     assert result.imported and result.package_id==report.package_id
     mapped=dict(result.device_bindings)[slot.target.ac_id];assert mapped!=slot.target.ac_id
     view=_ReadOnlySite(host.directory,host.site_id,Event())
