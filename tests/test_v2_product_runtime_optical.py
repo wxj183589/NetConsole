@@ -35,18 +35,10 @@ def ordinary(enrolled_fit_ap, monkeypatch, tmp_path):  # noqa: F811
     control_dir = tmp_path / "ordinary-control"
     control_dir.mkdir()
     (site.directory / admission_module._GUARD).touch()
-    from netconsole.core.v2_integer_identity import SourceDeviceKey
-    name = "local-collector:fixture"
-    source = site.register_source(name)
-    generation = site.enroll_source_generation(source)
-    # Distinct local collector, not the existing peer source. The related AC
-    # is bound already (it has no management address in this fixture), and
-    # the initial profile was registered against the other AP. The actual
-    # selected AP has no local binding until runtime allocation.
-    with closing(site._open("static")) as db:
-        other_ap = db.execute("SELECT device_id FROM management_addresses WHERE address_id=?", (other_address,)).fetchone()[0]
-    site.bind_source_device(SourceDeviceKey(source,generation,1),old.request.ac_id)
-    site.bind_source_device(SourceDeviceKey(source,generation,2),other_ap)
+    # The original fixture represents a registered independent peer source.
+    # The ordinary product must create its own source, not adopt that peer.
+    peer_source = keys[0].source_id
+    site.register_management_address(old.request.ac_id, "PRIMARY", "192.0.2.44")
     identity = lambda path: sha256(str(path).encode()).digest()[:16]
     receipt = ApprovedCatalogReceipt(
         enrollment.root, enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
@@ -107,6 +99,7 @@ def ordinary(enrolled_fit_ap, monkeypatch, tmp_path):  # noqa: F811
     monkeypatch.setattr(admission_module, "_reserve_persistent_v2_collector", reserve)
     monkeypatch.setattr(admission_module, "_write_marker_handle", lambda path, payload: path.write_bytes(payload))
     monkeypatch.setattr(profile, "_protected_profile", protected)
+    monkeypatch.setattr(profile, "_write_marker_handle", lambda path, payload: path.write_bytes(payload))
     monkeypatch.setattr(optical, "pin_persistent_windows_root", root_pin)
     monkeypatch.setattr(optical, "_reserve_persistent_v2_collector", reserve)
     monkeypatch.setattr(optical, "runtime_mode", lambda: RuntimeMode.DESKTOP)
@@ -123,11 +116,17 @@ def ordinary(enrolled_fit_ap, monkeypatch, tmp_path):  # noqa: F811
 
     launch = "a" * 32
     initial = admission_module.ProductRuntimeAdmission(selection, receipt, launch)
+    assert initial.local_source_state() == "SETUP_REQUIRED"
+    initial.register_local_source(old.request.fit_ap_id, backup)
+    assert initial.local_source_state() == "READY"
     profile_path = control_dir / profile.profile_filename(site.site_id)
-    profile_path.write_bytes(profile._payload(initial, profile.LocalSourceIdentity(
-        source,generation,name,other_ap,other_address,2,"COMMITTED",
-    )))
     runtime = admission_module.ProductRuntimeAdmission(selection, receipt, launch)
+    assert runtime.local_source_state() == "READY"
+    local = runtime.resolve_target(old.request.fit_ap_id, backup)
+    assert local.source_id != peer_source and local.local_device_id == 1
+    with closing(site._open("static")) as db:
+        assert db.execute("SELECT local_device_id FROM source_device_bindings WHERE source_id=? AND device_id=?",
+                          (peer_source, old.request.fit_ap_id)).fetchone() == (keys[2].local_device_id,)
     payload = (
         b"GigabitEthernet1/0/2 transceiver diagnostic information:\r\n"
         b"Current diagnostic parameters:\r\n"
@@ -261,6 +260,17 @@ def test_ordinary_optical_failed_parse_retains_raw_without_masquerading_as_obser
     assert f.calls == ["display transceiver diagnosis interface", "closed"]
     f.coordinator.request_shutdown()
     assert f.coordinator.shutdown_drained
+
+
+def test_runtime_optical_current_read_does_not_allocate_local_binding(ordinary):
+    f = ordinary
+    with closing(f.site._open("static", writable=True)) as db, db:
+        db.execute("DELETE FROM source_device_bindings WHERE device_id=?", (f.ap,))
+        before = db.execute("SELECT * FROM source_device_bindings ORDER BY source_id,generation_id,local_device_id").fetchall()
+    assert f.coordinator.read_current(fit_ap_id=f.ap, address_id=f.backup, after="", limit=40) == ([], None)
+    with closing(f.site._open("static")) as db:
+        assert db.execute("SELECT * FROM source_device_bindings ORDER BY source_id,generation_id,local_device_id").fetchall() == before
+    assert not f.calls
 
 
 def test_runtime_optical_mounted_catalog_shared_scheduler_and_exact_task_evidence(ordinary, monkeypatch):
