@@ -95,11 +95,16 @@ function stop(){
   pause();clearChart()
   if(controller){controller.abort();controller=undefined;loading.value=false;cancelled.value=true}
 }
-function reset(from:number){
+function reset(from:number|null){
   queryGeneration+=1
-  stop();focused.value=null;rows.value=[];page.value=0;failed.value=false;cancelled.value=false;failedTargets.value=[];more.value=props.targets.length>0
-  playhead.value=from;const before=new Date(viewEnd.value).toISOString()
-  lanes=props.targets.map(target=>({target:{...target,from:new Date(from).toISOString(),before},buffer:[],exhausted:false}))
+  stop();focused.value=null;rows.value=[];page.value=0;failed.value=false;cancelled.value=false;failedTargets.value=[]
+  playhead.value=from
+  if(from===null){lanes=[]}
+  else {
+    const start=new Date(from).toISOString(),before=new Date(viewEnd.value).toISOString()
+    lanes=props.targets.map(target=>({target:{...target,from:start,before},buffer:[],exhausted:false}))
+  }
+  more.value=lanes.length>0
   emit('clearDetail')
 }
 function order(row:Row):bigint[]{
@@ -174,8 +179,9 @@ function restart(){
   if(Number.isFinite(viewStart.value)&&viewEnd.value>viewStart.value){reset(viewStart.value);void read()}
 }
 function resetFull(){
-  stop();viewport.value=null
-  if(!props.targets.length){rows.value=[];lanes=[];playhead.value=null;page.value=0;more.value=false;return}
+  viewport.value=null
+  const start=viewStart.value,end=viewEnd.value
+  if(!props.targets.length||!Number.isFinite(start)||!Number.isFinite(end)||end<=start){reset(null);return}
   restart()
 }
 function changeViewport(next:HistoryV2Viewport){
