@@ -1664,6 +1664,20 @@ def _validate_import_bindings(site, source_id, generation_id, resources, saved):
     return bindings
 
 
+def _validate_resource_revisions(resources, prior, base_revision):
+    """Reject a delta whose per-resource base is stale or fabricated."""
+    prior_resources = {
+        remote
+        for entry in prior
+        for remote, _local in entry["device_bindings"]
+    }
+    for item in resources:
+        expected = item["expected_revision"]
+        required = base_revision if item["local_id"] in prior_resources else 0
+        if expected != required:
+            raise ValueError("machine transfer resource revision is stale or mismatched")
+
+
 def _address_id(site, device_id: int, role: str, address: str) -> int:
     with closing(site._open("static")) as db:
         row = db.execute(
@@ -3190,6 +3204,7 @@ def import_machine_return(
     }
     if any(fact["remote_task_id"] in already_returned for fact in facts):
         raise ValueError("machine transfer task was already returned in an earlier revision")
+    _validate_resource_revisions(resources, prior, manifest["base_revision"])
     _preflight_machine_metadata(site, source_id, generation_id, resources)
     if not (ledger_path.parent/"import-pending.json").exists():
         _plan_resource_address_additions(site,source_id,generation_id,resources)
