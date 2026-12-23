@@ -133,6 +133,45 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it('keeps MR and AC Mesh Raw replay and state refresh semantics separate', async () => {
+    const live = snapshot()
+    live.owners.ac_mesh_link = { configured: true, state: 'COMPLETED', drain: 'NOT_PROBED' }
+    const acTask = { task_id: '24', session_id: '25', operation: 'AC_MESH_LINK' as const, state: 'COMPLETED', outcome: 'OBSERVED' as const, fact_count: 2, raw_receipt_sha256: 'e'.repeat(64) }
+    const mrTask = live.other_runs.find(run => run.owner === 'mr_mesh_link')!.tasks[0]!
+    Object.assign(mrTask, { raw_receipt_sha256: 'f'.repeat(64) })
+    live.other_runs.push({ owner: 'ac_mesh_link', identity_origin: 'HOST_BOUND_SESSION', run_id: null, session_id: '25', tasks_binding: 'READ', tasks: [acTask] })
+    const refreshed = { ...live, other_runs: live.other_runs.map(run => run.owner === 'ac_mesh_link'
+      ? { ...run, tasks: [{ ...acTask, state: 'FAILED', outcome: 'FAILED', raw_receipt_sha256: null }] }
+      : run) }
+    mocks.getIntegerUnattendedTasks.mockResolvedValueOnce(live).mockResolvedValueOnce(refreshed)
+    mocks.downloadBackendResource.mockResolvedValue({ status: 'saved' })
+    const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })
+    await flushPromises()
+
+    const mrRow = wrapper.findAll('tr').find(row => row.text().includes('MR Mesh-Link'))!
+    const acRow = wrapper.findAll('tr').find(row => row.text().includes('AC Mesh-Link'))!
+    await mrRow.get('button').trigger('click')
+    await flushPromises()
+    await acRow.get('button').trigger('click')
+    await flushPromises()
+    expect(mocks.downloadBackendResource).toHaveBeenNthCalledWith(1, {
+      apiPath: '/api/v2/integer/collection-history/14/raw', query: { site_id: scope.siteId, requested_launch_id: scope.launchId },
+      suggestedName: 'NetConsole-V2-MR Mesh-Link-14.raw',
+    })
+    expect(mocks.downloadBackendResource).toHaveBeenNthCalledWith(2, {
+      apiPath: '/api/v2/integer/collection-history/24/raw', query: { site_id: scope.siteId, requested_launch_id: scope.launchId },
+      suggestedName: 'NetConsole-V2-AC Mesh-Link-24.raw',
+    })
+
+    await wrapper.get('[data-testid="v2-task-refresh"]').trigger('click')
+    await flushPromises()
+    const refreshedAcRow = wrapper.findAll('tr').find(row => row.text().includes('AC Mesh-Link'))!
+    expect(refreshedAcRow.text()).toContain('FAILED')
+    expect(refreshedAcRow.text()).toContain('Session 25')
+    expect(wrapper.findAll('tr').find(row => row.text().includes('MR Mesh-Link'))!.text()).toContain('Raw receipt SHA-256')
+    wrapper.unmount()
+  })
+
   it('retains task evidence when the independent resource scope is unconfirmed', async () => {
     mocks.getIntegerRuntimeReady.mockResolvedValue({
       model:'netconsole-v2-integer',schema_version:1,site_id:scope.siteId,launch_id:'b'.repeat(32),status:'ready',
