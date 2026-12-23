@@ -204,6 +204,9 @@ describe('backend download manager', () => {
       dialog,window:{},pathRegistry:new GrantedPathRegistry(),fetchImpl,
     })
     for (const query of [
+      {...nativeExport.query,operation:'QUICK_PING',device_id:''},
+      {...nativeExport.query,operation:'QUICK_PING',address_id:''},
+      {...nativeExport.query,operation:'MAKE_UP'},
       {...nativeExport.query,operation:'SYSLOG'}, // cannot silently widen a selected target
       {...nativeExport.query,site_id:'019'},
       {...nativeExport.query,requested_launch_id:'unknown'},

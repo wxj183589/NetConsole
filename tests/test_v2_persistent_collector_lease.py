@@ -1728,6 +1728,27 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         primary = client.post(base + "/start", params=params | {"launch_id":reopened.launch_id},
                               headers=headers, json={"device_id":"11","address_id":"21"})
         assert primary.status_code == 200, primary.text
+        endpoint = "/api/v2/integer/unattended/history/export"
+        export_params = {"operation":"QUICK_PING", "site_id":params["site_id"],
+                         "requested_launch_id":reopened.launch_id, "format":"json",
+                         "device_id":"11", "address_id":"22",
+                         "from_at":"2026-12-20T16:01:00.000Z", "before_at":"2026-12-20T16:01:02.000Z"}
+        assert client.get(endpoint, params=export_params).status_code == 401
+        response = client.get(endpoint, params=export_params, headers=headers)
+        assert response.status_code == 200, response.text
+        assert int(response.headers["content-length"]) == len(response.content)
+        assert response.headers["content-disposition"].startswith("attachment;")
+        assert response.json()["summary"] == {"items":2,"facts":6,"complete_committed_range":True}
+        assert all(item["target"]["role"] == "BACKUP" for item in response.json()["items"])
+        primary_export = client.get(endpoint, params=export_params | {"address_id":"21"}, headers=headers)
+        assert primary_export.status_code == 200
+        assert primary_export.json()["summary"]["items"] == 1
+        assert primary_export.json()["items"][0]["target"]["role"] == "PRIMARY"
+        for bad in [{"address_id":"23"},{"before_at":"2026-12-20T16:01:01.000Z"},
+                    {"requested_launch_id":"f"*32},{"address_id":"0"},{"device_id":"0"}]:
+            denied = client.get(endpoint, params=export_params | bad, headers=headers)
+            assert denied.status_code in {400,403,409}, denied.text
+            assert "content-disposition" not in denied.headers
     from netconsole.backend import v2_unattended_history_export as export
     import base64
     monkeypatch.setattr(export, "_ENROLLED_PAGE", 1)

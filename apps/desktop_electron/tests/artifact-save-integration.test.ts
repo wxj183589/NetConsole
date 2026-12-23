@@ -32,8 +32,9 @@ afterEach(async () => {
 })
 
 describe('artifact save bridge integration', () => {
-  it.each(['legacy CSV', 'native V2 JSON'] as const)('writes and verifies a real file through Preload bridge, Main IPC and download manager (%s)', async (variant) => {
-    const native = variant === 'native V2 JSON'
+  it.each(['legacy CSV', 'native V2 JSON', 'native Quick Ping JSON'] as const)('writes and verifies a real file through Preload bridge, Main IPC and download manager (%s)', async (variant) => {
+    const native = variant !== 'legacy CSV'
+    const quickPing = variant === 'native Quick Ping JSON'
     const content = Buffer.from(native ? JSON.stringify({coverage:'COMMITTED_FACTS_ONLY_RAW_ONLY_OR_MISSING_NOT_ENUMERATED', facts:['原始回采']})
       : '\uFEFF名称,厂商\r\nAC-1,H3C\r\nSW-1,ZTE\r\n', 'utf8')
     const sha256 = createHash('sha256').update(content).digest('hex')
@@ -108,9 +109,9 @@ describe('artifact save bridge integration', () => {
 
     const request: BackendDownloadRequest = native ? {
       apiPath: '/api/v2/integer/unattended/history/export',
-      query: { site_id:'19',requested_launch_id:'a'.repeat(32),operation:'SYSLOG',from_at:'2026-12-21T00:00:00.000Z',
-        before_at:'2026-12-22T00:00:00.000Z',format:'json' },
-      suggestedName:'netconsole-v2-unattended-syslog.json',
+      query: { site_id:'19',requested_launch_id:'a'.repeat(32),operation:quickPing ? 'QUICK_PING' : 'SYSLOG',from_at:'2026-12-21T00:00:00.000Z',
+        before_at:'2026-12-22T00:00:00.000Z',format:'json', ...(quickPing ? {device_id:'17',address_id:'14'} : {}) },
+      suggestedName:quickPing ? 'netconsole-v2-unattended-quick_ping.json' : 'netconsole-v2-unattended-syslog.json',
     } : {
       apiPath:'/api/device-management/exports/integration-task/download',query:{artifact_id:'integration-artifact'},
       suggestedName:basename(target),expectedSizeBytes:content.byteLength,expectedSha256:sha256,

@@ -100,11 +100,12 @@ it('exports Quick Ping only from enrolled history with exact user-selected targe
   wrapper.findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', [new Date('2026-12-21T00:00:00Z'), new Date('2026-12-22T00:00:00Z')]); await flushPromises()
   await wrapper.findAll('button').find(item => item.text() === '导出 V2 Raw/Facts')!.trigger('click'); await flushPromises()
   const request = mocks.download.mock.calls[0]?.[0]
-  expect(new URLSearchParams(request.apiPath.split('?')[1])).toEqual(new URLSearchParams({
+  expect(request.apiPath).toBe('/api/v2/integer/unattended/history/export')
+  expect(request.query).toEqual({
     site_id: '19', requested_launch_id: binding.launchId, operation: 'QUICK_PING',
     from_at: '2026-12-21T00:00:00.000Z', before_at: '2026-12-22T00:00:00.000Z', format: 'json',
     device_id: '17', address_id: '13',
-  }))
+  })
   expect(wrapper.text()).toContain('V2 Raw/Facts 对账文件已保存')
   wrapper.unmount()
 })

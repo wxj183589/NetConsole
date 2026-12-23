@@ -180,6 +180,8 @@ def test_formal_catalog_export_route_requires_committed_facts(site, monkeypatch)
         assert client.get(endpoint, params=request).status_code == 401
         headers = {"x-netconsole-session": token}
         assert client.get(endpoint, params={**request, "site_id":"20"}, headers=headers).status_code == 409
+        prohibited = client.get(endpoint, params={**request, "operation":"QUICK_PING"}, headers=headers)
+        assert prohibited.status_code == 409 and "content-disposition" not in prohibited.headers
         response = client.get(endpoint, params=request, headers=headers)
         assert response.status_code == 200
         assert response.json()["items"][0]["facts"][0]["rtt_ms"] == 2.5

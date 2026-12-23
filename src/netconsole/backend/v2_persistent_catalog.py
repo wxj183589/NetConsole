@@ -639,6 +639,9 @@ def open_v2_persistent_catalog(
                 raise HTTPException(400, "invalid V2 unattended export query", headers=_NO_STORE)
             if format != "json":
                 raise HTTPException(400, "V2 无人值守导出仅支持 JSON", headers=_NO_STORE)
+            if operation not in ({"HEARTBEAT", "SYSLOG", "QUICK_PING"} if runtime_admission is not None
+                                 else {"HEARTBEAT", "SYSLOG"}):
+                raise HTTPException(409, "当前 V2 无人值守导出不支持该业务范围", headers=_NO_STORE)
             if runtime_admission is not None:
                 spool = None
                 try:

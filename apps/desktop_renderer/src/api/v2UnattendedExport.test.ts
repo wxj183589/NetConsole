@@ -13,9 +13,9 @@ describe('v2UnattendedHistoryDownloadRequest', () => {
 
   it('requests the exact selected Quick Ping address, not all addresses', () => {
     const request = v2UnattendedHistoryDownloadRequest({ ...base, operation: 'QUICK_PING', deviceId: '17', addressId: '14' })
-    expect(request.apiPath).toContain('operation=QUICK_PING')
-    expect(request.apiPath).toContain('device_id=17')
-    expect(request.apiPath).toContain('address_id=14')
+    expect(request.apiPath).toBe('/api/v2/integer/unattended/history/export')
+    expect(request.query).toEqual({site_id:'19',requested_launch_id:base.launchId,operation:'QUICK_PING',
+      from_at:base.from,before_at:base.before,format:'json',device_id:'17',address_id:'14'})
     expect(() => v2UnattendedHistoryDownloadRequest({ ...base, operation: 'QUICK_PING', deviceId: '17' })).toThrow('整数设备或地址')
   })
 
