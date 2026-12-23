@@ -891,11 +891,27 @@ class IntegerSite:
             db.execute("INSERT INTO fit_ap_segments VALUES (?, ?)", (fit_ap_id, segment_id))
 
     def register_organization(self, name: str, kind: str, parent_id: int | None = None) -> int:
+        name = _name(name)
+        if kind not in {"line", "station", "depot", "parking_yard", "other"}:
+            raise ValueError("invalid V2 organization kind")
         if parent_id is not None:
             require_id(parent_id)
         with closing(self._open("static", writable=True)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if parent_id is not None and connection.execute(
+                "SELECT 1 FROM organizations WHERE org_id = ?", (parent_id,),
+            ).fetchone() is None:
+                raise ValueError("organization parent does not exist")
+            existing = connection.execute(
+                """SELECT org_id FROM organizations
+                   WHERE name = ? AND kind = ?
+                     AND ((parent_org_id = ?) OR (parent_org_id IS NULL AND ? IS NULL))""",
+                (name, kind, parent_id, parent_id),
+            ).fetchone()
+            if existing is not None:
+                return require_id(existing[0])
             return require_id(connection.execute(
-                "INSERT INTO organizations(name,kind,parent_org_id) VALUES (?, ?, ?)", (_name(name), kind, parent_id),
+                "INSERT INTO organizations(name,kind,parent_org_id) VALUES (?, ?, ?)", (name, kind, parent_id),
             ).lastrowid)
 
     def update_organization(self, org_id: int, name: str, parent_id: int | None = None) -> int:
@@ -1085,26 +1101,43 @@ class IntegerSite:
         return device_id
 
     def register_port(self, device_id: int, name: str) -> int:
+        device_id = require_id(device_id)
+        name = _name(name)
         with closing(self._open("static", writable=True)) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             self._require_current_device(connection, device_id)
+            existing = connection.execute(
+                "SELECT port_id FROM ports WHERE device_id=? AND name=?", (device_id, name),
+            ).fetchone()
+            if existing is not None:
+                return require_id(existing[0])
             return require_id(connection.execute(
-                "INSERT INTO ports(device_id,name) VALUES (?, ?)", (device_id, _name(name)),
+                "INSERT INTO ports(device_id,name) VALUES (?, ?)", (device_id, name),
             ).lastrowid)
 
     def register_management_address(self, device_id: int, role: str, address: str) -> int:
+        device_id = require_id(device_id)
+        if role not in {"PRIMARY", "BACKUP"}:
+            raise ValueError("invalid management address role")
         if type(address) is not str or "%" in address:
             raise ValueError("expected a concrete IP address")
         canonical = str(ip_address(address))
         with closing(self._open("static", writable=True)) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             self._require_current_device(connection, device_id)
+            existing = connection.execute(
+                "SELECT address_id FROM management_addresses WHERE device_id=? AND role=? AND address=?",
+                (device_id, role, canonical),
+            ).fetchone()
+            if existing is not None:
+                return require_id(existing[0])
             return require_id(connection.execute(
                 "INSERT INTO management_addresses(device_id,role,address) VALUES (?, ?, ?)", (device_id, role, canonical),
             ).lastrowid)
 
     def enroll_fit_ap(self, fit_ap_id: int, ac_id: int) -> None:
         """Record an explicit engineering association, not inferred AP identity."""
+        fit_ap_id, ac_id = require_id(fit_ap_id), require_id(ac_id)
         with closing(self._open("static", writable=True)) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             if (
@@ -1112,6 +1145,13 @@ class IntegerSite:
                 or self._require_current_device(connection, ac_id) != "ac"
             ):
                 raise ValueError("FIT-AP association needs a FIT-AP and an AC")
+            existing = connection.execute(
+                "SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (fit_ap_id,),
+            ).fetchone()
+            if existing is not None:
+                if existing[0] == ac_id:
+                    return
+                raise ValueError("FIT-AP is already associated with a different AC")
             connection.execute("INSERT INTO fit_ap_ac(fit_ap_id,ac_id) VALUES (?, ?)", (fit_ap_id, ac_id))
 
     @staticmethod
