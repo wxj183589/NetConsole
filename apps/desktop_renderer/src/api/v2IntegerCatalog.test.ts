@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   createIntegerCatalogDevice, getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingApprovedTarget, getIntegerQuickPingHistory, getIntegerQuickPingStatus, getIntegerRuntimeReady, listIntegerCatalogDevices,
   retireIntegerCatalogDevice, updateIntegerCatalogDevice,
-  formatQuickPingCorrelation, integerQuickPingIdText, parseQuickPingCorrelation, startIntegerQuickPing, stopIntegerQuickPing,
+  formatQuickPingCorrelation, integerQuickPingIdText, parseQuickPingCorrelation, registerIntegerQuickPingLocalSource, startIntegerQuickPing, stopIntegerQuickPing,
 } from './v2IntegerCatalog'
 
 describe('V2 integer catalog API', () => {
@@ -173,6 +173,20 @@ describe('V2 integer catalog API', () => {
     expect(() => startIntegerQuickPing('41', launchId, signal, { ...selected, addressId: '07' })).toThrow('整数设备')
     expect(() => getIntegerQuickPingApprovedTarget('41', launchId, signal, { ...selected, addressId: '7\n' })).toThrow('整数设备')
     expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('sends only exact selected catalog identities for one-time local source registration', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(JSON.stringify({ status: 'registered' }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetchMock)
+    const launchId = 'a'.repeat(32), signal = new AbortController().signal
+    const selection = { deviceId: '9007199254740993', addressId: '7' }
+    await registerIntegerQuickPingLocalSource('41', launchId, selection, signal)
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      `/api/v2/integer/runtime/local-source?site_id=41&launch_id=${launchId}`,
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ device_id: '9007199254740993', address_id: '7' }) }))
+    expect(() => registerIntegerQuickPingLocalSource('41', launchId, {...selection, deviceId:'01'}, signal)).toThrow('整数设备')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
   it('passes only the approved prior-run scope and bounded page cursor', async () => {

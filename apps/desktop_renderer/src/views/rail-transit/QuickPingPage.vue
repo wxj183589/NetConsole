@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Refresh } from '@element-plus/icons-vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { getGroundQuickPing, getGroundQuickPingSamples, listGroundQuickPing, startGroundQuickPing, stopGroundQuickPing, stopGroundQuickPingTarget } from '../../api/groundUnattended'
 import type { GroundQuickPingRun, GroundQuickPingTarget, GroundTrain } from '../../types/groundUnattended'
 import QuickPingChart from '../../components/ground-unattended/QuickPingChart.vue'
@@ -12,7 +12,7 @@ import { t } from '../../i18n/runtime'
 import { apiErrorDetail } from '../../api/client'
 import {
   getIntegerCatalogDevice, getIntegerQuickPingApprovedTarget, getIntegerQuickPingHistory, getIntegerQuickPingStatus, getIntegerRuntimeReady,
-  listIntegerCatalogDevices, startIntegerQuickPing, stopIntegerQuickPing, quickPingHistoryTarget, integerQuickPingIdText, type IntegerCatalogDevicePage, type IntegerWireId, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail,
+  listIntegerCatalogDevices, registerIntegerQuickPingLocalSource, startIntegerQuickPing, stopIntegerQuickPing, quickPingHistoryTarget, integerQuickPingIdText, type IntegerCatalogDevicePage, type IntegerWireId, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail,
   type IntegerQuickPingApprovedTarget, type IntegerQuickPingFact, type IntegerQuickPingStatus,
 } from '../../api/v2IntegerCatalog'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
@@ -27,6 +27,8 @@ const nativeScope = ref<{ siteId: string; launchId: string }>()
 const nativeApprovedTarget = ref<IntegerQuickPingApprovedTarget>()
 // A selected-target preview is explicitly not a grant/admission.
 const nativeRuntimeAdmission = ref(false)
+const nativeLocalSourceSetup = ref(false)
+const nativeSelectionMode = computed(() => nativeRuntimeAdmission.value || nativeLocalSourceSetup.value)
 const nativeStartReady = ref(false)
 const nativeRuntimePreview = ref<IntegerQuickPingApprovedTarget>()
 const nativePreviewLoading = ref(false)
@@ -66,6 +68,9 @@ const nativeCanStart = computed(() => {
     && address && nativeAddressId.value === String(approved.address_id)
     && address.role === approved.role && address.address === approved.address)
 })
+const nativeCanSetup = computed(() => Boolean(nativeLocalSourceSetup.value && !nativeRuntimeAdmission.value && !props.nativeStartBlocked
+  && nativeState.value === '未开始' && !nativeLoading.value && !nativePreviewLoading.value && nativeRuntimePreview.value
+  && nativeScope.value && targetMatchesSelection(nativeRuntimePreview.value)))
 const nativeCanStop = computed(() => Boolean(nativeScope.value && ['检测中', '停止未确认'].includes(nativeState.value)))
 const nativeSelectionLocked = computed(() => nativeState.value !== '未开始')
 const nativeCanPrepareNext = computed(() => nativeRuntimeAdmission.value && !props.nativeStartBlocked && !nativeLoading.value
@@ -96,7 +101,7 @@ function resetNative(message = ''): void {
   nativeDeviceController = undefined
   nativeHistoryController = undefined
   nativeScope.value = undefined
-  nativeApprovedTarget.value = undefined; nativeRuntimePreview.value = undefined; nativeRuntimeAdmission.value = false; nativeStartReady.value = false; nativePreviewLoading.value = false
+  nativeApprovedTarget.value = undefined; nativeRuntimePreview.value = undefined; nativeRuntimeAdmission.value = false; nativeLocalSourceSetup.value = false; nativeStartReady.value = false; nativePreviewLoading.value = false
   nativeDevices.value = []; nativeDeviceNext.value = null
   nativeDevice.value = undefined
   nativeDeviceId.value = ''
@@ -168,7 +173,7 @@ function clearPreview(): void {
 async function previewNativeTarget(): Promise<void> {
   clearPreview()
   const scope = nativeScope.value, address = nativeSelectedAddress.value, device = nativeDevice.value
-  if (!nativeRuntimeAdmission.value || nativeSelectionLocked.value || !scope || !exactNativeScope(scope)
+  if (!nativeSelectionMode.value || nativeSelectionLocked.value || !scope || !exactNativeScope(scope)
     || !device || device.device.retired || !address) return
   const generation = nativeGeneration
   const selection = { deviceId: nativeDeviceId.value, addressId: nativeAddressId.value }
@@ -195,7 +200,7 @@ function appendNativeDevices(page: IntegerCatalogDevicePage, scope: { siteId: st
     || page.has_more && (integerQuickPingIdText(page.next_cursor) === null || !page.items.length
       || String(page.next_cursor) !== String(page.items.at(-1)?.device_id))
     || !page.has_more && page.next_cursor !== null) throw new Error('设备目录页或游标无效')
-  const items = nativeRuntimeAdmission.value ? page.items.filter(item => !item.retired) : page.items
+  const items = nativeSelectionMode.value ? page.items.filter(item => !item.retired) : page.items
   if (append) {
     const existing = new Set(nativeDevices.value.map(row => String(row.device_id)))
     nativeDevices.value = [...nativeDevices.value, ...items.filter(row => !existing.has(String(row.device_id)))]
@@ -204,7 +209,7 @@ function appendNativeDevices(page: IntegerCatalogDevicePage, scope: { siteId: st
 }
 async function loadMoreNativeDevices(): Promise<void> {
   const scope = nativeScope.value, after = nativeDeviceNext.value
-  if (!nativeRuntimeAdmission.value || !scope || !exactNativeScope(scope) || after === null
+  if (!nativeSelectionMode.value || !scope || !exactNativeScope(scope) || after === null
     || nativeSelectionLocked.value || nativeLoading.value) return
   const generation = nativeGeneration, request = nativeCatalogController = new AbortController()
   nativeLoading.value = true
@@ -224,7 +229,7 @@ async function loadMoreNativeDevices(): Promise<void> {
 async function loadNativeDevice(deviceId: string, restoring = false): Promise<void> {
   const scope = nativeScope.value
   if (!scope || !exactNativeScope(scope) || !deviceId || (!restoring && nativeSelectionLocked.value)
-    || nativeRuntimeAdmission.value && !restoring && !nativeDevices.value.some(device => String(device.device_id) === deviceId)) return
+    || nativeSelectionMode.value && !restoring && !nativeDevices.value.some(device => String(device.device_id) === deviceId)) return
   const generation = nativeGeneration
   const request = ++nativeDeviceRequest
   nativeDeviceController?.abort()
@@ -274,7 +279,7 @@ async function initializeNative(): Promise<void> {
   nativeDeviceRequest += 1
   nativeHistoryRequest += 1
   nativeScope.value = undefined
-  nativeApprovedTarget.value = undefined; nativeRuntimeAdmission.value = false; nativeStartReady.value = false
+  nativeApprovedTarget.value = undefined; nativeRuntimeAdmission.value = false; nativeLocalSourceSetup.value = false; nativeStartReady.value = false
   nativeDevices.value = []; nativeDeviceNext.value = null
   nativeDevice.value = undefined
   nativeDeviceId.value = ''
@@ -304,7 +309,9 @@ async function initializeNative(): Promise<void> {
       || ready.model !== 'netconsole-v2-integer' || ready.schema_version !== 1) throw new Error('当前局点运行时不匹配')
     nativeScope.value = scope
     nativeRuntimeAdmission.value = ready.quick_ping_runtime_admission === true
+    nativeLocalSourceSetup.value = !nativeRuntimeAdmission.value && ready.quick_ping_local_source_setup === true
     appendNativeDevices(page, scope)
+    if (nativeLocalSourceSetup.value) return // no collection admission until backend registers local provenance
     let status: IntegerQuickPingStatus | undefined
     if (nativeRuntimeAdmission.value) {
       // A normal enrolled runtime exposes status before any per-task grant.
@@ -445,6 +452,42 @@ async function retryNativeHistory(): Promise<void> {
     }
   }
   if (nativeApprovedTarget.value && exactNativeScope(scope)) await readNativeHistory(nativeTaskId.value, nativeSessionId.value)
+}
+
+// Initial local provenance setup is separate from task admission.
+async function setupNativeLocalSource(): Promise<void> {
+  const scope = nativeScope.value, preview = nativeRuntimePreview.value
+  if (!scope || !preview || !exactNativeScope(scope) || !nativeCanSetup.value) return
+  const generation = nativeGeneration
+  nativeController?.abort()
+  const controller = nativeController = new AbortController()
+  nativeLoading.value = true; nativeError.value = ''
+  const current = () => generation === nativeGeneration && nativeController === controller
+    && !controller.signal.aborted && exactNativeScope(scope) && nativeLocalSourceSetup.value
+    && nativeRuntimePreview.value === preview && targetMatchesSelection(preview) && !props.nativeStartBlocked
+  try {
+    try {
+      await ElMessageBox.confirm('为此全新局点登记本机采集来源？这只需执行一次，不会启动设备探测或覆盖已有采集历史。', '初始化本机采集身份', {
+        confirmButtonText: '确认初始化', cancelButtonText: '取消', type: 'info',
+      })
+    } catch { return }
+    if (!current()) return
+    const result = await registerIntegerQuickPingLocalSource(scope.siteId, scope.launchId, {
+      deviceId: String(preview.device_id), addressId: String(preview.address_id),
+    }, controller.signal)
+    if (!current()) return
+    if (result.model !== 'netconsole-v2-integer' || result.schema_version !== 1
+      || String(result.site_id) !== scope.siteId || result.launch_id !== scope.launchId || result.status !== 'registered') {
+      throw new Error('本机采集身份登记结果与当前局点不匹配')
+    }
+    // A successful write acknowledgement is not runtime authority. Refresh
+    // ready from the actual backend and only enable Start if flag is present.
+    await initializeNative()
+  } catch (cause) {
+    if (current()) nativeError.value = nativeErrorText(cause, '本机采集身份尚未确认登记，当前不能启动采集，请重新打开页面核对。')
+  } finally {
+    if (nativeController === controller) nativeLoading.value = false
+  }
 }
 
 // Preparing another user-selected detection is a read-only lifecycle check.
@@ -636,7 +679,7 @@ function selectNativeAddress(addressId: unknown): void {
   if (typeof addressId === 'string' && !nativeSelectionLocked.value && !nativeLoading.value
     && nativeAddresses.value.some(address => String(address.address_id) === String(addressId))) nativeAddressId.value = String(addressId)
 }
-watch(nativeAddressId, () => { if (nativeRuntimeAdmission.value && !nativeSelectionLocked.value) void previewNativeTarget() }, { flush: 'sync' })
+watch(nativeAddressId, () => { if (nativeSelectionMode.value && !nativeSelectionLocked.value) void previewNativeTarget() }, { flush: 'sync' })
 watch(nativeHistoryRange, () => {
   if (nativeTaskId.value && nativeSessionId.value && nativeScope.value && nativeState.value.startsWith('已完成')) {
     void readNativeHistory(nativeTaskId.value, nativeSessionId.value)
@@ -984,11 +1027,12 @@ onBeforeUnmount(() => {
         <el-select :model-value="nativeDeviceId" placeholder="选择设备" filterable :disabled="nativeSelectionLocked || nativeLoading" :loading="nativeLoading" @update:model-value="loadNativeDevice">
           <el-option v-for="device in nativeDevices" :key="String(device.device_id)" :label="device.name" :value="String(device.device_id)" />
         </el-select>
-        <el-button v-if="nativeRuntimeAdmission && nativeDeviceNext !== null" :disabled="nativeSelectionLocked || nativeLoading" @click="loadMoreNativeDevices">更多设备</el-button>
+        <el-button v-if="nativeSelectionMode && nativeDeviceNext !== null" :disabled="nativeSelectionLocked || nativeLoading" @click="loadMoreNativeDevices">更多设备</el-button>
         <el-select :model-value="nativeAddressId" @update:model-value="selectNativeAddress" placeholder="选择管理地址" :disabled="!nativeDevice || nativeSelectionLocked || nativeLoading" :loading="nativeLoading">
           <el-option v-for="address in nativeAddresses" :key="String(address.address_id)" :label="`${address.role === 'PRIMARY' ? '主用' : '备用'} · ${address.address}`" :value="String(address.address_id)" />
         </el-select>
-        <el-button type="primary" :loading="nativeLoading" :disabled="!nativeCanStart" @click="startNative">开始检测</el-button>
+        <el-button v-if="nativeLocalSourceSetup" type="primary" :disabled="!nativeCanSetup" :loading="nativeLoading" data-testid="native-quick-ping-source-setup" @click="setupNativeLocalSource">初始化本机采集身份</el-button>
+        <el-button v-else type="primary" :loading="nativeLoading" :disabled="!nativeCanStart" @click="startNative">开始检测</el-button>
         <el-button v-if="nativeCanPrepareNext" data-testid="native-quick-ping-next" @click="prepareNextNative">开始下一次检测</el-button>
         <el-button type="danger" plain :loading="nativeState === '正在停止'" :disabled="!nativeCanStop" @click="stopNative">停止检测</el-button>
       </div>
@@ -996,9 +1040,10 @@ onBeforeUnmount(() => {
         <span v-if="nativeDevice && nativeSelectedAddress">{{ nativeDevice.device.name }} · {{ nativeSelectedAddress.address }}</span>
         <span v-else-if="nativeApprovedTarget">已接纳目标 · {{ nativeApprovedTarget.role === 'PRIMARY' ? '主用' : '备用' }} · {{ nativeApprovedTarget.address }}</span>
         <span v-else>请选择设备和管理地址</span>
-        <span v-if="nativeRuntimeAdmission && nativePreviewLoading" class="muted">正在核对选定管理地址</span>
+        <span v-if="nativeSelectionMode && nativePreviewLoading" class="muted">正在核对选定管理地址</span>
         <span v-if="nativeConfiguration" class="muted">{{ nativeConfiguration.probe_count }} 次探测 · 间隔 {{ nativeConfiguration.interval_ms }} ms · 超时 {{ nativeConfiguration.timeout_ms }} ms · 包大小 {{ nativeConfiguration.packet_size }} 字节</span>
       </div>
+      <el-alert v-if="nativeLocalSourceSetup" type="info" title="此全新局点尚未登记本机采集来源。完成一次初始化后即可正常发起检测；不会修改设备身份或提交采集任务。" :closable="false" />
       <el-alert v-if="nativeError" :title="nativeError" type="error" :closable="false" />
     </div>
     <div v-if="nativeTaskId" class="detail">

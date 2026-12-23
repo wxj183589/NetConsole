@@ -5,11 +5,12 @@ import { setRendererFeaturesForTest, resetRendererFeaturesForTest } from '../../
 import { setAppLocale } from '../../i18n/runtime'
 import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext'
 import QuickPingPage from './QuickPingPage.vue'
+import { ElMessageBox } from 'element-plus'
 import pageSource from './QuickPingPage.vue?raw'
 
 const api = vi.hoisted(() => ({ list: vi.fn(), get: vi.fn(), start: vi.fn(), stop: vi.fn(), stopTarget: vi.fn(), samples: vi.fn() }))
 const nativeApi = vi.hoisted(() => ({
-  ready: vi.fn(), target: vi.fn(), devices: vi.fn(), device: vi.fn(), status: vi.fn(), start: vi.fn(), stop: vi.fn(), history: vi.fn(),
+  ready: vi.fn(), setup: vi.fn(), target: vi.fn(), devices: vi.fn(), device: vi.fn(), status: vi.fn(), start: vi.fn(), stop: vi.fn(), history: vi.fn(),
 }))
 const runtime = vi.hoisted(() => ({
   config: {} as { integerPersistentReadOnly?: { siteId: string; launchId: string } },
@@ -23,6 +24,7 @@ vi.mock('../../api/groundUnattended', () => ({
 vi.mock('../../api/v2IntegerCatalog', async original => ({
   ...await original<typeof import('../../api/v2IntegerCatalog')>(),
   getIntegerRuntimeReady: nativeApi.ready,
+  registerIntegerQuickPingLocalSource: nativeApi.setup,
   getIntegerQuickPingApprovedTarget: nativeApi.target,
   listIntegerCatalogDevices: nativeApi.devices,
   getIntegerCatalogDevice: nativeApi.device,
@@ -159,6 +161,56 @@ describe('QuickPingPage', () => {
       expect(vm.nativeCanStart).toBe(false)
       expect(api.start).not.toHaveBeenCalled()
     } finally { wrapper.unmount() }
+  })
+
+  it('initializes genuinely unused local provenance with explicit confirmation and fresh ready, without a collection', async () => {
+    enableNative()
+    nativeApi.ready.mockResolvedValueOnce({ ...nativeTarget, status: 'ready', quick_ping_local_source_setup: true })
+      .mockResolvedValueOnce({ ...nativeTarget, status: 'ready', quick_ping_runtime_admission: true })
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel').mockResolvedValueOnce('confirm')
+    nativeApi.setup.mockResolvedValue({ ...nativeTarget, status: 'registered' })
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
+    try {
+      await flushPromises()
+      const vm = wrapper.vm as unknown as { nativeAddressId: string; nativeCanStart: boolean; nativeCanSetup: boolean; nativeLocalSourceSetup: boolean;
+        loadNativeDevice: (id:string) => Promise<void>; setupNativeLocalSource: () => Promise<void> }
+      expect(wrapper.find('[data-testid="native-quick-ping-source-setup"]').exists()).toBe(true)
+      expect(nativeApi.target).not.toHaveBeenCalled()
+      await vm.loadNativeDevice('11')
+      vm.nativeAddressId = '22'; await flushPromises()
+      expect(vm.nativeCanSetup).toBe(true)
+      expect(vm.nativeCanStart).toBe(false)
+      await vm.setupNativeLocalSource()
+      expect(nativeApi.setup).not.toHaveBeenCalled()
+      await vm.setupNativeLocalSource()
+      expect(nativeApi.setup).toHaveBeenCalledExactlyOnceWith(nativeScope.siteId, nativeScope.launchId, {deviceId:'11',addressId:'22'}, expect.any(AbortSignal))
+      expect(nativeApi.ready).toHaveBeenCalledTimes(2)
+      expect(vm.nativeLocalSourceSetup).toBe(false)
+      expect(vm.nativeCanStart).toBe(false) // user has yet to select and explicitly start
+      expect(nativeApi.start).not.toHaveBeenCalled()
+      expect(api.start).not.toHaveBeenCalled()
+    } finally { confirm.mockRestore(); wrapper.unmount() }
+  })
+
+  it('never enables collection from failed provenance registration', async () => {
+    enableNative()
+    nativeApi.ready.mockResolvedValue({ ...nativeTarget, status: 'ready', quick_ping_local_source_setup: true })
+    nativeApi.setup.mockRejectedValueOnce(new Error('source conflict'))
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValueOnce('confirm')
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
+    try {
+      await flushPromises()
+      const vm = wrapper.vm as unknown as { nativeAddressId: string; nativeCanStart: boolean; nativeLocalSourceSetup: boolean;
+        loadNativeDevice: (id:string) => Promise<void>; setupNativeLocalSource: () => Promise<void>; startNative: () => Promise<void> }
+      await vm.loadNativeDevice('11')
+      vm.nativeAddressId = '22'; await flushPromises()
+      await vm.setupNativeLocalSource()
+      await vm.startNative()
+      expect(vm.nativeLocalSourceSetup).toBe(true)
+      expect(vm.nativeCanStart).toBe(false)
+      expect(nativeApi.start).not.toHaveBeenCalled()
+      expect(api.start).not.toHaveBeenCalled()
+    } finally { confirm.mockRestore(); wrapper.unmount() }
   })
 
   it('allows an explicitly chosen second runtime detection only after exact terminal drain is read back', async () => {

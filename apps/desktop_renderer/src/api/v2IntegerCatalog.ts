@@ -14,6 +14,8 @@ export interface IntegerRuntimeReady {
   address_correction_enabled?: boolean
   /** Enrolled product runtime can admit a user-selected native Quick Ping. */
   quick_ping_runtime_admission?: boolean
+  /** Backend proved an unused enrolled site is eligible for initial local provenance setup. */
+  quick_ping_local_source_setup?: boolean
 }
 
 export interface IntegerCatalogDevice {
@@ -300,6 +302,16 @@ function quickPingSelectedTarget(selection: IntegerQuickPingSelection): { device
     throw new Error('请选择有效的整数设备及管理地址')
   }
   return { device_id: selection.deviceId, address_id: selection.addressId }
+}
+
+export function registerIntegerQuickPingLocalSource(
+  siteId: string, launchId: string, selection: IntegerQuickPingSelection, signal?: AbortSignal,
+): Promise<{ model: 'netconsole-v2-integer'; schema_version: 1; site_id: IntegerWireId; launch_id: string; status: 'registered' }> {
+  const params = new URLSearchParams({ site_id: siteId, launch_id: launchId })
+  return apiRequest(
+    `/api/v2/integer/runtime/local-source?${params}`,
+    { method: 'POST', body: JSON.stringify(quickPingSelectedTarget(selection)), ...(signal ? { signal } : {}), coalesce: false },
+  )
 }
 
 export function startIntegerQuickPing(
