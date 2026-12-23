@@ -74,6 +74,8 @@ it('resolves selected AC targets in bounded waves and submits one batch with per
       { device_id: '1', address_id: '21', role: 'PRIMARY', address: '192.0.2.1' },
       { device_id: '2', address_id: '22', role: 'PRIMARY', address: '192.0.2.2' },
     ] })
+    expect(wrapper.text()).toContain('正式有界 Scheduler 负责跨设备并发')
+    expect(wrapper.text()).not.toContain('每波最多 2 个')
     expect(wrapper.text()).toContain('observed')
     expect(wrapper.text()).toContain('raw_only')
     expect(wrapper.text()).toContain(`Raw ${'a'.repeat(64)}`)
