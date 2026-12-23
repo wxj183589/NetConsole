@@ -1888,6 +1888,46 @@ def test_confirmed_archive_metadata_versioned_actual_export_and_host_conflict_pr
             "device_metadata":{**meta,"source":"GUESSED"}})
 
 
+def test_machine_export_promotes_legacy_checkpoint_for_confirmed_metadata(isolated):
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    from types import SimpleNamespace
+    from io import StringIO
+
+    (isolated / "sender").mkdir()
+    (isolated / "exchange").mkdir()
+    sender = foundation.initialize_integer_site(isolated / "sender", 513)
+    source = sender.register_source("site-source")
+    generation = sender.enroll_source_generation(source)
+    device = sender.save_device("confirmed-switch", kind="switch", primary_address="192.0.2.53")
+    metadata = {
+        "vendor": "Vendor", "model": "Model", "serial": "SN-53",
+        "source": "USER_CONFIRMED", "updated_at_ns": 153,
+    }
+    with closing(sender._open("static", writable=True)) as db, db:
+        db.execute(foundation._DEVICE_METADATA_DDL)
+        db.execute("INSERT INTO device_metadata VALUES(?,?,?,?,?,?)", (device, *metadata.values()))
+
+    destination = SimpleNamespace(canonical_root=isolated / "exchange")
+    state_path = destination.canonical_root / "machine-transfer-export-state.json"
+    state_path.write_bytes(json.dumps({
+        "schema": 1, "source_id": source, "generation_id": generation,
+        "revision": 0, "resources": [],
+    }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode())
+    output = StringIO()
+    child._machine_export_command(
+        {"command": "export-machine-transfer", "request_id": "b" * 32,
+         "site_id": 513, "launch_id": "a" * 32, "filename": "return.zip"},
+        destination=destination, site=sender, site_id=513, launch_id="a" * 32,
+        source_id=source, generation_id=generation, output=output,
+    )
+
+    assert json.loads(output.getvalue())["status"] == "saved"
+    assert json.loads(state_path.read_bytes())["schema"] == 2
+    package = destination.canonical_root / "return.zip"
+    assert transfer._read_package(package)[1]["schema"] == 2
+
+
 def test_archive_metadata_import_interruption_preserves_exact_source_and_refuses_changed_checkpoint(isolated,monkeypatch):
     from netconsole.application.rail_transit import v2_machine_transfer as transfer
     (isolated/"host").mkdir()
