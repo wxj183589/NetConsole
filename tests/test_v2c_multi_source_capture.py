@@ -4,7 +4,7 @@ import os
 import tempfile
 from dataclasses import replace
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Thread, current_thread
 from uuid import UUID
 
 import pytest
@@ -16,6 +16,8 @@ from netconsole.application.rail_transit.v2_multi_source_capture import (
 )
 from netconsole.core.runtime_environment import repository_workspace_root
 from netconsole.core.v2_collection_engine import Capture, CollectionEngine, CollectionIssue, Limits, SegmentState
+from netconsole.core.v2_collection_resources import Pressure, ResourceAction
+from netconsole.core.v2_collection_scheduler import CollectionScheduler
 from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, StreamKey, TargetRole
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
 
@@ -107,6 +109,100 @@ def test_all_started_lanes_overlap_stop_then_drain_before_terminal(lanes):
     assert [r.received.capture.payload for r in replayed] == [fixture, fixture]
     assert [r.received.key.stream for r in replayed] == [lane.stream for lane in enrolled]
     assert [r.received.capture.format for r in replayed] == [lane.expected_format for lane in enrolled]
+
+
+@pytest.mark.parametrize("action,issue", [
+    (ResourceAction.HOLD_NEW_CAPTURE, CollectionIssue.RESOURCE_HOLD),
+    (ResourceAction.STOP_CAPTURE, CollectionIssue.RESOURCE_STOP),
+])
+def test_later_admission_rejection_cannot_hide_earlier_durable_source(lanes, action, issue):
+    enrolled, fixture = lanes
+    first_sealed, attempted_rejected = Event(), Event()
+    submitting_thread = current_thread()
+    submit_count = 0
+    snapshots = []
+
+    def pressure():
+        nonlocal submit_count
+        if current_thread() is submitting_thread:
+            submit_count += 1
+            if submit_count == 2:
+                # Ensure the first lane is durably sealed before rejecting
+                # the second; scheduler and engine remain real.
+                assert first_sealed.wait(3)
+                return Pressure(action, ("injected resource pressure",))
+        return Pressure(ResourceAction.NORMAL, ())
+
+    def observe(snapshot):
+        snapshots.append(snapshot)
+        if any(row.name == enrolled[0].name and row.progress.raw_segment_state is SegmentState.SEALED
+               for row in snapshot.sources):
+            first_sealed.set()
+
+    def forbidden_read(*_args):
+        attempted_rejected.set()
+        pytest.fail("rejected source must not be read")
+
+    result = execute_capture_plan(
+        MultiSourceCapturePlan(uid(1), (enrolled[0], replace(enrolled[1], read=forbidden_read))),
+        engine=CollectionEngine(), stop=Event(), pressure=pressure, observe_sources=observe,
+    )
+    good, rejected = result.sources
+    assert not attempted_rejected.is_set()
+    assert result.progress.last_issue is issue
+    assert (result.progress.received, result.progress.persisted, result.progress.failed) == (2, 2, 0)
+    assert good.progress.raw_segment_state is SegmentState.SEALED
+    assert good.progress.last_issue is None
+    assert rejected.progress.last_issue is issue
+    assert rejected.progress.received == rejected.progress.persisted == 0
+    assert rejected.progress.raw_segment_state is None
+    assert snapshots[-1] == result
+    assert enrolled[0].segment.verify_seal().confirmed_count == 2
+    assert enrolled[0].segment.replay(ObservationKey(good.stream, 2)).received.capture.payload == fixture
+
+
+def test_late_submit_error_joins_inflight_receipt_before_return(lanes, monkeypatch):
+    enrolled, fixture = lanes
+    commit_entered, release_commit, rejection = Event(), Event(), Event()
+    actual_submit = CollectionScheduler.submit
+    submit_count = 0
+    final = []
+
+    def submit(self, *args, **kwargs):
+        nonlocal submit_count
+        submit_count += 1
+        if submit_count == 2:
+            assert commit_entered.wait(3)
+            rejection.set()
+            raise RuntimeError("injected late scheduler submission failure")
+        return actual_submit(self, *args, **kwargs)
+
+    def slow_confirm(item):
+        commit_entered.set()
+        assert release_commit.wait(3)
+        return enrolled[0].confirm(item)
+
+    monkeypatch.setattr(CollectionScheduler, "submit", submit)
+    first = replace(enrolled[0], selectors=("first",), confirm=slow_confirm)
+    plan = MultiSourceCapturePlan(uid(1), (first, enrolled[1]))
+    caller = Thread(target=lambda: final.append(execute_capture_plan(
+        plan, engine=CollectionEngine(), stop=Event(),
+    )), daemon=True)
+    caller.start()
+    try:
+        assert rejection.wait(3)
+        assert caller.is_alive() and not final
+    finally:
+        release_commit.set()
+        caller.join(5)
+    assert not caller.is_alive()
+    result = final[0]
+    assert result.progress.last_issue is CollectionIssue.BUSY
+    assert result.progress.received == result.progress.persisted == 1
+    assert result.sources[0].progress.raw_segment_state is SegmentState.SEALED
+    assert result.sources[1].progress.last_issue is CollectionIssue.BUSY
+    assert result.sources[1].progress.received == 0
+    assert first.segment.replay(ObservationKey(first.stream, 1)).received.capture.payload == fixture
 
 
 def test_failed_raw_write_does_not_hide_good_other_source_or_falsely_seal(lanes):

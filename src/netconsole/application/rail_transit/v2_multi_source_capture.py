@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
+from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass, field, replace
 from threading import Event, Lock
 from time import monotonic
@@ -229,8 +230,7 @@ def execute_capture_plan(
             return empty(CollectionIssue.CANCELLED)
         deadline = monotonic() + timeout_s
         results: dict[str, CollectionProgress] = {}
-        lock, failed_admission = Lock(), Event()
-        admission_issue = CollectionIssue.BUSY
+        lock = Lock()
 
         def update(name: str, progress: CollectionProgress) -> None:
             with lock:
@@ -251,8 +251,6 @@ def execute_capture_plan(
                             pass
 
         def worker(lane: CaptureLane, _job_stop: Event) -> None:
-            if failed_admission.is_set():
-                return
             try:
                 outcome = _run_lane(
                     lane, engine=engine, stop=stop, deadline=deadline,
@@ -266,31 +264,49 @@ def execute_capture_plan(
             update(lane.name, outcome)
 
         scheduler = engine.create_scheduler(max_queue=len(plan.lanes), resource_probe=pressure)
-        futures = []
+        futures: list[tuple[CaptureLane, Future[object]]] = []
         try:
-            for lane in plan.lanes:
-                admission, future = scheduler.submit(
-                    f"{plan.authority_site}:{lane.name}", str(lane.stream.source_id),
-                    lambda job_stop, lane=lane: worker(lane, job_stop),
-                    estimated_raw_bytes=engine.limits.max_response_bytes,
-                )
-                if admission is not ScheduleAdmission.ACCEPTED or future is None:
-                    failed_admission.set()
-                    admission_issue = {
-                        ScheduleAdmission.RESOURCE_HOLD: CollectionIssue.RESOURCE_HOLD,
-                        ScheduleAdmission.RESOURCE_STOP: CollectionIssue.RESOURCE_STOP,
-                    }.get(admission, CollectionIssue.BUSY)
-                    break
-                futures.append(future)
-            for future in futures:
-                future.result()
-        except (RuntimeError, OSError):
-            # No source reads have run: they all wait for admission to finish.
-            failed_admission.set()
+            for index, lane in enumerate(plan.lanes):
+                if stop.is_set():
+                    issue = CollectionIssue.CANCELLED
+                else:
+                    try:
+                        admission, future = scheduler.submit(
+                            f"{plan.authority_site}:{lane.name}", str(lane.stream.source_id),
+                            lambda job_stop, lane=lane: worker(lane, job_stop),
+                            estimated_raw_bytes=engine.limits.max_response_bytes,
+                        )
+                    except (RuntimeError, OSError):
+                        issue = CollectionIssue.BUSY
+                    else:
+                        if admission == ScheduleAdmission.ACCEPTED and future is not None:
+                            futures.append((lane, future))
+                            continue
+                        issue = {
+                            ScheduleAdmission.RESOURCE_HOLD: CollectionIssue.RESOURCE_HOLD,
+                            ScheduleAdmission.RESOURCE_STOP: CollectionIssue.RESOURCE_STOP,
+                        }.get(admission, CollectionIssue.BUSY)
+                # Earlier admitted workers may already have received and
+                # persisted observations. Expose only non-admitted lanes as
+                # blocked; never replace their predecessors' measured results.
+                for unadmitted in plan.lanes[index:]:
+                    update(unadmitted.name, CollectionProgress(last_issue=issue))
+                break
+            for lane, future in futures:
+                try:
+                    future.result()
+                except CancelledError:
+                    with lock:
+                        partial = results.get(lane.name, CollectionProgress())
+                    update(lane.name, replace(partial, last_issue=CollectionIssue.CANCELLED))
+                except (RuntimeError, OSError):
+                    with lock:
+                        partial = results.get(lane.name, CollectionProgress())
+                    update(lane.name, replace(partial, failed=partial.failed + 1,
+                                              last_issue=CollectionIssue.RECEIVE_FAILED))
         finally:
+            # Drain every previously accepted job even if a later submit fails.
             scheduler.shutdown()
-        if failed_admission.is_set():
-            return empty(admission_issue)
         sources = tuple(SourceCaptureOutcome(lane.name, lane.stream, results[lane.name]) for lane in plan.lanes)
         return MultiSourceCaptureResult(_combine(tuple(source.progress for source in sources)), sources)
     finally:
