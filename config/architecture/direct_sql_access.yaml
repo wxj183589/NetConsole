@@ -1,4 +1,6 @@
 [
+  {"path": "src/netconsole/repositories/v2_config_snapshot_schema.py", "classification": "MIGRATION_TOOL", "owner": "storage", "reason": "Stopped native configuration operation CHECK expansion only; independent verified full backup, exact old schema, two-store FULL attached rollback, preserved IDs/rows and cold readback; no startup migration."},
+  {"path": "tests/test_v2_config_snapshot_schema.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Independent disposable prior native V2 Tasks/History fixtures and backup files; verifies atomic migration, unknown-index refusal and rollback without production access."},
   {"path": "scripts/dev/v2_history_sqlite_benchmark.py", "classification": "TEST_ONLY", "owner": "v2-history", "reason": "Synthetic benchmark opens only disposable SQLite files under its benchmark run root."},
   {"path": "scripts/maintenance/ensure_v2_collection_schema.py", "classification": "MIGRATION_TOOL", "owner": "v2-collection", "reason": "Explicit additive V2 schema maintenance against a caller-selected enrolled store with backup and identity checks."},
   {"path": "src/netconsole/repositories/v2_persistent_collection_tasks.py", "classification": "REPOSITORY_REQUIRED", "owner": "v2-tasks", "reason": "Canonical integer V2 Tasks/History transactions and read-only evidence under the admitted authenticated domain lease."},
