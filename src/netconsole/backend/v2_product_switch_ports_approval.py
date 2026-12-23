@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -13,7 +13,7 @@ from time import time_ns
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
     ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
 )
-from netconsole.application.rail_transit.v2_integer_trackside_switch import IntegerTracksideSwitchRequest
+from netconsole.application.rail_transit.v2_integer_trackside_switch import IntegerTracksideSwitchRequest, _read_current_switch_address
 from netconsole.application.rail_transit.v2_persistent_switch_port_capture import (
     ApprovedSwitchPortSlot, capture_approved_switch_ports, publish_approved_switch_ports,
 )
@@ -206,14 +206,18 @@ class ProductSwitchPortOwner:
             ):
                 raise PermissionError("switch port owner already used or stopping")
             with _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant, _protected_profile(grant.location.directory) as evidence:
-                if grant.slot != self._grant.slot or (evidence.volume_id, evidence.file_id) != (grant.location.volume_id, grant.location.file_id):
+                if grant != self._grant or (evidence.volume_id, evidence.file_id) != (grant.location.volume_id, grant.location.file_id):
                     raise PermissionError("switch port independent approval changed")
                 target = grant.slot.target
                 with _reserve_persistent_v2_collector(grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id) as task_site:
+                    with closing(task_site._open("static")) as static:
+                        current = _read_current_switch_address(static, grant.host_slot.request)
+                    if current != (target.approved_address,):
+                        raise PermissionError("switch port target role or identity no longer matches Static")
                     admission = admit_collection_task(
                         task_site, operation="SWITCH_PORT_INVENTORY", session_id=grant.slot.session_id,
                         source_id=target.source_id, generation_id=target.generation_id,
-                        device_id=target.device_id, address_id=target.address_id, role="PRIMARY",
+                        device_id=target.device_id, address_id=target.address_id, role=grant.host_slot.request.role,
                     )
                     self._last_task_id = admission.task_id
                     transition_collection_task(task_site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")

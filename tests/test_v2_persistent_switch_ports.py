@@ -388,3 +388,102 @@ def test_live_switch_port_current_uses_only_exact_idle_owner_and_pinned_dynamic(
     install_persistent_switch_ports_route(no_owner, static_only, launch)
     with TestClient(no_owner) as client:
         assert client.get(uri, params=params, headers=headers).status_code == 503
+
+
+def test_switch_port_owner_admits_exact_approved_backup_role_and_rejects_changed_grant_before_io(switch_site, monkeypatch):
+    from contextlib import contextmanager
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import ApprovedV2CollectorReservation
+    from netconsole.application.rail_transit.v2_integer_trackside_switch import IntegerTracksideSwitchRequest
+    from netconsole.application.rail_transit.v2_persistent_switch_lldp import ApprovedSwitchLldpSlot
+    from netconsole.application.rail_transit.v2_persistent_switch_port_capture import ApprovedSwitchPortSlot
+    from netconsole.backend import v2_product_switch_ports_approval as owner_module
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_switch_ports import install_persistent_switch_ports_route
+    from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
+
+    site, device, primary, source, generation = switch_site
+    writer = foundation.IntegerSite(site.directory.parent, site.site_id)
+    backup = writer.register_management_address(device, "BACKUP", "192.0.2.19")
+    enrollment = TrustedV2CatalogEnrollment(site.directory.parent, site.site_id, "a"*64, "a"*16, "b"*32, "c"*64)
+    reservation = ApprovedV2CollectorReservation(enrollment, "d"*32)
+    target = replace(_target(switch_site), address_id=backup, approved_address="192.0.2.19")
+    request = IntegerTracksideSwitchRequest(site.site_id, source, generation, 180, device, backup, "BACKUP")
+    slot = ApprovedSwitchPortSlot(reservation, target, 12, "1"*32, "2"*32, "3"*32, "4"*32, "5"*32)
+    host_slot = ApprovedSwitchLldpSlot(reservation, request, target.approved_address, 12, "1"*32, "2"*32, "3"*32, "4"*32, static_file_id="5"*32)
+    location = SimpleNamespace(directory=site.directory.parent, volume_id="f"*16, file_id="f"*32)
+    grant = SimpleNamespace(slot=slot, host_slot=host_slot, location=location, launch="a"*32)
+    latest_grant = grant
+    calls = []
+    token = "b"*32
+
+    @contextmanager
+    def hold(*_args):
+        yield latest_grant
+
+    @contextmanager
+    def profile(directory):
+        assert directory == location.directory
+        yield location
+
+    @contextmanager
+    def reserve(actual, *, approved_static_file_id):
+        assert (actual, approved_static_file_id) == (reservation, slot.static_file_id)
+        calls.append("reserve")
+        view = _ReadOnlySite(site.directory, site.site_id, Event())
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    class Session:
+        host = target.approved_address
+        def send_command_timing(self, *_a, **_k):
+            pytest.fail("this check must never execute a real command")
+
+    def capture_boundary(*_a, **_k):
+        calls.append("capture")
+        raise RuntimeError("synthetic stop before actual I/O")
+
+    monkeypatch.setattr(owner_module, "_hold_native_grant", hold)
+    monkeypatch.setattr(owner_module, "_protected_profile", profile)
+    monkeypatch.setattr(owner_module, "_reserve_persistent_v2_collector", reserve)
+    monkeypatch.setattr(owner_module, "capture_approved_switch_ports", capture_boundary)
+    monkeypatch.setattr(owner_module.ProductSwitchPortOwner, "_claim", lambda *_: calls.append("claim"))
+    owner = owner_module.ProductSwitchPortOwner(None, None, grant.launch, session=Session(),
+                                                budget=ResourceBudget(), sample=_sample)
+    view = replace(site, domains=("static",))
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=token)
+    install_persistent_switch_ports_route(app, view, grant.launch, owner=owner)
+    params = {"site_id": str(site.site_id), "requested_launch_id": grant.launch,
+              "device_id": str(device), "address_id": str(backup)}
+    headers = {DESKTOP_SESSION_HEADER: token}
+    uri = "/api/v2/integer/catalog/switch-port-inventory/collect"
+    before = {path.name: path.read_bytes() for path in site.directory.glob("*.sqlite3")}
+    with TestClient(app) as client:
+        assert client.post(uri, params=params | {"address_id": str(primary)}, headers=headers).status_code == 403
+        latest_grant = SimpleNamespace(**(vars(grant) | {
+            "host_slot": replace(host_slot, request=replace(request, role="PRIMARY")),
+        }))
+        assert client.post(uri, params=params, headers=headers).status_code == 403
+        assert not calls and owner.last_task_id is None
+        assert before == {path.name: path.read_bytes() for path in site.directory.glob("*.sqlite3")}
+        latest_grant = grant
+        # Even a protected grant with stale Static role does not create a task.
+        with closing(writer._open("static", writable=True)) as db, db:
+            db.execute("UPDATE management_addresses SET role='PRIMARY' WHERE address_id=?", (backup,))
+        assert client.post(uri, params=params, headers=headers).status_code == 403
+        assert calls == ["reserve"] and owner.last_task_id is None
+        with closing(writer._open("static", writable=True)) as db, db:
+            db.execute("UPDATE management_addresses SET role='BACKUP' WHERE address_id=?", (backup,))
+        assert client.post(uri, params=params, headers=headers).status_code == 503
+        assert calls == ["reserve", "reserve", "claim", "capture", "reserve"]
+        assert owner.last_task_id is not None
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT device_id,address_id,role,outcome FROM collection_admissions").fetchall() == [(device, backup, "BACKUP", "FAILED")]
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT device_id,address_id,role,outcome FROM collection_history_index").fetchall() == [(device, backup, "BACKUP", "FAILED")]
