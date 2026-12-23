@@ -23,31 +23,36 @@ def _active_station_ids(db, identities: tuple[int,...]) -> set[int]:
     return active
 
 
+def _read_rail_placements_db(db) -> dict:
+    stations = db.execute("SELECT org_id,name FROM organizations WHERE kind='station' ORDER BY org_id LIMIT ?", (_MAX+1,)).fetchall()
+    segments = db.execute("SELECT segment_id,from_org_id,to_org_id,direction FROM rail_segments ORDER BY segment_id LIMIT ?", (_MAX+1,)).fetchall()
+    aps = db.execute("SELECT d.device_id,d.name,o.name,ac.name FROM devices d             LEFT JOIN organizations o ON o.org_id=d.org_id             LEFT JOIN fit_ap_ac link ON link.fit_ap_id=d.device_id             LEFT JOIN devices ac ON ac.device_id=link.ac_id             WHERE d.kind='fit_ap' AND d.retired=0 ORDER BY d.device_id LIMIT ?", (_MAX+1,)).fetchall()
+    assignments = db.execute("""SELECT f.fit_ap_id,f.segment_id FROM fit_ap_segments f
+        JOIN devices d ON d.device_id=f.fit_ap_id WHERE d.kind='fit_ap' AND d.retired=0
+        ORDER BY f.fit_ap_id,f.segment_id LIMIT ?""", (_MAX*4+1,)).fetchall()
+    if max(len(stations),len(segments),len(aps))>_MAX or len(assignments)>_MAX*4:
+        raise ValueError("rail placement scope exceeds bounded engineering workspace")
+    station_ids=_active_station_ids(db,tuple(r[0] for r in stations))
+    stations=[r for r in stations if r[0] in station_ids]
+    segment_ids={r[0] for r in segments}
+    if any(a not in station_ids or b not in station_ids for _,a,b,_ in segments) or any(s not in segment_ids for _,s in assignments):
+        raise ValueError("rail placement contains invalid references")
+    return {"stations":[{"org_id":encode_id(i),"name":n} for i,n in stations],
+            "segments":[{"segment_id":encode_id(i),"from_org_id":encode_id(a),"to_org_id":encode_id(b),"direction":d} for i,a,b,d in segments],
+            "aps":[{"device_id":encode_id(i),"name":n,"organization":o,"controller":a} for i,n,o,a in aps],
+            "placements":[{"device_id":encode_id(i),"segment_id":encode_id(s)} for i,s in assignments]}
+
+
 def read_rail_placements(site) -> dict:
     if not site.active():
         raise ValueError("rail placement scope ended")
     with closing(site._open("static")) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        stations = db.execute("SELECT org_id,name FROM organizations WHERE kind='station' ORDER BY org_id LIMIT ?", (_MAX+1,)).fetchall()
-        segments = db.execute("SELECT segment_id,from_org_id,to_org_id,direction FROM rail_segments ORDER BY segment_id LIMIT ?", (_MAX+1,)).fetchall()
-        aps = db.execute("SELECT d.device_id,d.name,o.name,ac.name FROM devices d             LEFT JOIN organizations o ON o.org_id=d.org_id             LEFT JOIN fit_ap_ac link ON link.fit_ap_id=d.device_id             LEFT JOIN devices ac ON ac.device_id=link.ac_id             WHERE d.kind='fit_ap' AND d.retired=0 ORDER BY d.device_id LIMIT ?", (_MAX+1,)).fetchall()
-        assignments = db.execute("""SELECT f.fit_ap_id,f.segment_id FROM fit_ap_segments f
-            JOIN devices d ON d.device_id=f.fit_ap_id WHERE d.kind='fit_ap' AND d.retired=0
-            ORDER BY f.fit_ap_id,f.segment_id LIMIT ?""", (_MAX*4+1,)).fetchall()
-        if max(len(stations),len(segments),len(aps))>_MAX or len(assignments)>_MAX*4:
-            raise ValueError("rail placement scope exceeds bounded engineering workspace")
-        station_ids=_active_station_ids(db,tuple(r[0] for r in stations))
-        stations=[r for r in stations if r[0] in station_ids]
-        segment_ids={r[0] for r in segments}
-        if any(a not in station_ids or b not in station_ids for _,a,b,_ in segments) or any(s not in segment_ids for _,s in assignments):
-            raise ValueError("rail placement contains invalid references")
+        data=_read_rail_placements_db(db)
     if not site.active():
         raise ValueError("rail placement scope ended")
-    return {"stations":[{"org_id":encode_id(i),"name":n} for i,n in stations],
-            "segments":[{"segment_id":encode_id(i),"from_org_id":encode_id(a),"to_org_id":encode_id(b),"direction":d} for i,a,b,d in segments],
-            "aps":[{"device_id":encode_id(i),"name":n,"organization":o,"controller":a} for i,n,o,a in aps],
-            "placements":[{"device_id":encode_id(i),"segment_id":encode_id(s)} for i,s in assignments]}
+    return data
 
 
 def add_rail_placement(site, device_id: int, segment_id: int) -> bool:
@@ -76,6 +81,10 @@ def add_rail_placement(site, device_id: int, segment_id: int) -> bool:
         return db.execute("INSERT INTO fit_ap_segments VALUES (?,?) ON CONFLICT DO NOTHING",(device_id,segment_id)).rowcount==1
 
 
+def normalize_rail_direction(value: str) -> str:
+    return {"上行":"UP","下行":"DOWN"}.get(value,value.upper())
+
+
 def register_rail_placement_segment(site, from_org_id: int, to_org_id: int, direction: str) -> int:
     """Create only a user-confirmed directed pair of existing station identities."""
     start,end=require_id(from_org_id),require_id(to_org_id)
@@ -88,9 +97,7 @@ def register_rail_placement_segment(site, from_org_id: int, to_org_id: int, dire
         # Canonical UI sends uppercase UP/DOWN; imported explicit case variants
         # must not accidentally create a second copy of the same directed pair.
         prior=db.execute("SELECT segment_id,direction FROM rail_segments WHERE from_org_id=? AND to_org_id=?",(start,end)).fetchall()
-        def normalized(value: str) -> str:
-            return {"上行":"UP","下行":"DOWN"}.get(value,value.upper())
-        if any(normalized(existing)==normalized(direction) for _,existing in prior):
+        if any(normalize_rail_direction(existing)==normalize_rail_direction(direction) for _,existing in prior):
             raise ValueError("equivalent directed station segment already registered")
         if db.execute("SELECT count(*) FROM rail_segments").fetchone()[0]>=_MAX:
             raise ValueError("rail placement workspace limit exceeded")

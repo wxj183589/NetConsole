@@ -1070,6 +1070,31 @@ def open_v2_persistent_catalog(
                 raise HTTPException(400,str(exc),headers=_NO_STORE) from None
             return {**binding,"segment_id":encode_id(identity),**data}
 
+        @app.post("/api/v2/integer/catalog/rail-placement/import/preview")
+        @app.post("/api/v2/integer/catalog/rail-placement/import")
+        def rail_placement_import(request:Request,response:Response,site_id:str,requested_launch_id:str,payload:object=Body(...)):
+            rail_placement_scope(request,response,site_id,requested_launch_id)
+            writer=write_scope(site_id,response,metadata=True)
+            if writer is not runtime_metadata:
+                raise HTTPException(403,"ordinary engineering writer unavailable",headers=_NO_STORE)
+            from netconsole.repositories.v2_persistent_rail_import import parse_rail_import,preview_rail_import,create_rail_import,readback_rail_import,RailImportRejected
+            from netconsole.repositories.v2_persistent_device_batch import BatchScopeChanged
+            preview=request.url.path.endswith("/preview")
+            try:
+                text,digest=parse_rail_import(payload,commit=not preview)
+                if preview:
+                    with runtime_metadata.hold_site() as (current,_,__):result=preview_rail_import(current,text)
+                else:
+                    rows=mutate(writer,lambda current:create_rail_import(current,text,digest))
+                    with runtime_metadata.hold_site() as (current,_,__):result={"rows":readback_rail_import(current,rows)}
+            except RailImportRejected as exc:
+                raise HTTPException(409,detail={"code":"RAIL_IMPORT_REJECTED","message":"工程关联未写入，请重新预览","details":{"errors":exc.errors}},headers=_NO_STORE) from None
+            except BatchScopeChanged as exc:
+                raise HTTPException(409,str(exc),headers=_NO_STORE) from None
+            except ValueError as exc:
+                raise HTTPException(400,str(exc),headers=_NO_STORE) from None
+            return {**binding,**result}
+
         # Shared with the private owned Desktop save action, never bound to a
         # renderer-supplied path or separate storage scope.
         app.state.capture_static_snapshot = lambda: export_static_catalog(site, site_id=site.site_id)
