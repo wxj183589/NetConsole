@@ -926,6 +926,111 @@ def test_quick_ping_return_exact_native_run_and_mapped_facts(monkeypatch,tmp_pat
                                       base_revision=1,revision=2,resources=[],facts=bad,raw=raw)
 
 
+def test_quick_ping_duplicate_import_recovers_missing_facts(tmp_path, facts_trial):
+    from threading import Event
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_quick_ping_facts import read_quick_ping_completion_evidence
+
+    facts_owner, authority, tasks, _history, _paths, proof = facts_trial
+    assert facts_owner.publish_completed_quick_ping_facts(
+        authority,
+        proof(losses=(1,), sequences=(2, 0, 1)),
+        current_launch_id=authority.launch_id,
+    ) == 3
+    enrollment = authority.start.scope.reservation.enrollment
+    request = authority.start.scope.approved_request
+    source = _ReadOnlySite(tasks.parent, enrollment.site_id, Event())
+    with facts_owner.pin_persistent_windows_root(enrollment.root) as root:
+        facts, raw, selected = transfer.capture_machine_return_quick_ping(
+            source,
+            root,
+            source_id=request.source_id,
+            generation_id=request.generation_id,
+            exported_task_ids=[],
+        )
+    assert len(facts) == len(raw) == len(selected) == 1
+
+    host_root = tmp_path / "quick-ping-missing-facts-host"
+    host_root.mkdir()
+    host = foundation.PersistentIntegerSite(host_root, enrollment.site_id)
+    host.directory.mkdir()
+    foundation._build_integer_site(host.directory, enrollment.site_id, include_formal_quick_ping=True)
+    for i in range(request.source_id):
+        peer = host.register_source(f"peer-{i}")
+    assert peer == request.source_id
+    for _ in range(request.generation_id):
+        generation = host.enroll_source_generation(peer)
+    assert generation == request.generation_id
+    host.save_device("existing host device", kind="switch")
+    resource = _resource(request.device_id, "sender switch", "switch", "192.0.2.77")
+    resource["backup_address"] = "127.0.0.1"
+    package = tmp_path / "quick-ping-return-missing-facts.zip"
+    exported = transfer.export_machine_return(
+        package,
+        site_id=host.site_id,
+        source_id=peer,
+        generation_id=generation,
+        base_revision=0,
+        revision=1,
+        resources=[resource],
+        facts=facts,
+        raw=raw,
+    )
+    scope = frozenset({"QUICK_PING"})
+    imported = transfer.import_machine_return(
+        host, package, source_id=peer, generation_id=generation, allowed_operations=scope,
+    )
+    assert imported.imported and imported.package_id == exported.package_id
+
+    view = _ReadOnlySite(host.directory, host.site_id, Event())
+    task_id = imported.task_bindings[0][1]
+    with closing(host._open("tasks")) as db:
+        session_id = db.execute("SELECT session_id FROM sessions WHERE task_id=?", (task_id,)).fetchone()[0]
+    target_before, probes_before, expected, completion = read_quick_ping_completion_evidence(
+        view,
+        task_id=task_id,
+        session_id=session_id,
+        launch_id=authority.launch_id,
+    )
+    raw_locator = json.loads(completion)["raw_locator"]
+    raw_path = host.directory / "raw" / raw_locator
+    body, receipt = raw_path.read_bytes(), raw_path.with_suffix(".receipt").read_bytes()
+    with closing(host._open("history", writable=True)) as db:
+        evidence = db.execute(
+            "SELECT * FROM quick_ping_completion_evidence WHERE session_id=?",
+            (session_id,),
+        ).fetchone()
+        assert len(expected) == 3 and evidence is not None
+        db.execute("DELETE FROM quick_ping_facts WHERE session_id=?", (session_id,))
+        db.commit()
+
+    duplicate = transfer.import_machine_return(
+        host, package, source_id=peer, generation_id=generation, allowed_operations=scope,
+    )
+    assert not duplicate.imported and duplicate.task_bindings == imported.task_bindings
+    target_after, probes_after, restored, completion_after = read_quick_ping_completion_evidence(
+        view,
+        task_id=task_id,
+        session_id=session_id,
+        launch_id=authority.launch_id,
+    )
+    assert target_after == target_before and probes_after == probes_before
+    assert restored == expected and completion_after == completion
+    assert raw_path.read_bytes() == body and raw_path.with_suffix(".receipt").read_bytes() == receipt
+
+    with closing(host._open("history", writable=True)) as db:
+        db.execute(
+            "UPDATE quick_ping_facts SET run_sha256=? WHERE session_id=? AND probe_sequence=0",
+            ("0" * 64, session_id),
+        )
+        db.commit()
+    with pytest.raises(ValueError, match="Quick Ping.*conflicting"):
+        transfer.import_machine_return(
+            host, package, source_id=peer, generation_id=generation, allowed_operations=scope,
+        )
+
+
 @pytest.mark.parametrize("stage", ["normal", "before_raw", "after_facts"])
 def test_private_runtime_quick_ping_transfer_selected_peer(monkeypatch,tmp_path,enrolled,stage):
     from io import StringIO
