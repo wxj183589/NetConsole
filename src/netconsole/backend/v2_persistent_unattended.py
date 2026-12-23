@@ -55,17 +55,16 @@ def install_persistent_unattended_routes(
         response.status_code = {"pending": 202, "closed": 200, "failed": 503}[result]
         return {**binding, **snapshot()}
 
-    @app.post(f"{_PATH}/start", status_code=202)
-    def start(request: Request, response: Response, site_id: str, launch_id: str, payload: object = Body(...)) -> dict:
-        require_scope(request, response, site_id, launch_id, starting=True)
-        if start_plan is None:
-            raise HTTPException(403, "ordinary enrolled unattended start required", headers=_NO_STORE)
-        try:
-            targets, heartbeat, heartbeat_targets, revision, period = parse_unattended_selection(payload)
-        except (ValueError, TypeError):
-            raise HTTPException(400, "select valid unattended businesses and addresses", headers=_NO_STORE) from None
-        results = start_plan(response, site_id, launch_id, targets, heartbeat, heartbeat_targets, revision, period)
-        return {**binding, **snapshot(), "start_results": results}
+    if start_plan is not None:
+        @app.post(f"{_PATH}/start", status_code=202)
+        def start(request: Request, response: Response, site_id: str, launch_id: str, payload: object = Body(...)) -> dict:
+            require_scope(request, response, site_id, launch_id, starting=True)
+            try:
+                targets, heartbeat, heartbeat_targets, revision, period = parse_unattended_selection(payload)
+            except (ValueError, TypeError):
+                raise HTTPException(400, "select valid unattended businesses and addresses", headers=_NO_STORE) from None
+            results = start_plan(response, site_id, launch_id, targets, heartbeat, heartbeat_targets, revision, period)
+            return {**binding, **snapshot(), "start_results": results}
 
 
 def parse_unattended_selection(payload):
