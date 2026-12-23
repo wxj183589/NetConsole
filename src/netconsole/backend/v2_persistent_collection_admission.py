@@ -28,6 +28,10 @@ def open_catalog_collection_scheduler() -> Iterator[CollectionScheduler]:
         scheduler.shutdown()
 
 
+def catalog_collection_job_id(operation: str, site_id: int, device_id: int) -> str:
+    return f"{operation}:{site_id}:{device_id}"
+
+
 def run_catalog_collection(
     scheduler: CollectionScheduler, *, operation: str, site_id: int, device_id: int,
     lease_active: Callable[[], bool], run: Callable[[], dict],
@@ -40,7 +44,7 @@ def run_catalog_collection(
     once running, always await the owner's actual outcome.
     """
     deadline = monotonic() + _QUEUE_START_SECONDS
-    job_id = f"{operation}:{site_id}:{device_id}"
+    job_id = catalog_collection_job_id(operation, site_id, device_id)
 
     def dispatch(stop: Event) -> dict:
         if stop.is_set() or monotonic() >= deadline or not lease_active():

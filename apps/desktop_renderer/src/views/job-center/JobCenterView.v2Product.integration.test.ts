@@ -96,6 +96,20 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it('shows a queued finite owner but not a fabricated durable task or running aggregate', async () => {
+    const ready = snapshot()
+    mocks.getIntegerUnattendedTasks.mockResolvedValue({
+      ...ready, owners: { ...ready.owners, switch_lldp: { configured: true, state: 'QUEUED', drain: 'NOT_PROBED' } },
+      quick_ping_task: { status: 'NOT_BOUND', task: null }, other_runs: [],
+    })
+    const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('等待调度（未启动）')
+    expect(wrapper.text()).toContain('采集会话开放（不代表运行中）')
+    expect(wrapper.text()).toContain('当前范围没有可展示的持久任务证据。')
+    wrapper.unmount()
+  })
+
   it('replays Raw through the trusted platform download adapter', async () => {
     mocks.downloadBackendResource.mockResolvedValue({ status: 'saved' })
     const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })

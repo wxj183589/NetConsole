@@ -17,7 +17,9 @@ from netconsole.application.rail_transit.v2_integer_syslog_desktop import (
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
 from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import QuickPingStopped
-from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
+from netconsole.backend.v2_persistent_collection_admission import (
+    catalog_collection_job_id, open_catalog_collection_scheduler,
+)
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
 from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
 from netconsole.backend.v2_persistent_ac_resources import install_persistent_ac_resource_route
@@ -1182,6 +1184,21 @@ def open_v2_persistent_catalog(
             "ac_fit_ap_resources": ac_resource_owner is not None,
         }
 
+        def finite_owner_state(owner, operation: str, device_id: int) -> str:
+            state = owner.unattended_state
+            if state == "DRAIN_UNCONFIRMED" or collection_scheduler is None:
+                return state
+            admitted = collection_scheduler.job_state(
+                catalog_collection_job_id(operation, site.site_id, device_id),
+            )
+            # Queue and dispatch do not prove that the native owner has yet
+            # consumed a grant or created a durable Task row.
+            if admitted == "QUEUED":
+                return "QUEUED"
+            if admitted == "RUNNING":
+                return "BUSY"
+            return state
+
         def unattended_snapshot() -> dict:
             # Status does not construct any lazy applications, read grant files,
             # or perform a stop/probe. Busy means operation in flight, which
@@ -1211,10 +1228,14 @@ def open_v2_persistent_catalog(
             states = {
                 "quick_ping": ping, "syslog": syslog,
                 "heartbeat": heartbeat_owner.status()["state"] if configured["heartbeat"] else "NOT_STARTED",
-                "fit_ap_optical": fit_ap_optical_owner.unattended_state if configured["fit_ap_optical"] else "NOT_STARTED",
-                "switch_lldp": switch_lldp_owner.unattended_state if configured["switch_lldp"] else "NOT_STARTED",
-                "switch_port_inventory": switch_port_owner.unattended_state if configured["switch_port_inventory"] else "NOT_STARTED",
-                "ac_fit_ap_resources": ac_resource_owner.unattended_state if configured["ac_fit_ap_resources"] else "NOT_STARTED",
+                "fit_ap_optical": finite_owner_state(fit_ap_optical_owner, "FIT_AP_OPTICAL", fit_ap_optical_owner.request.fit_ap_id)
+                    if configured["fit_ap_optical"] else "NOT_STARTED",
+                "switch_lldp": finite_owner_state(switch_lldp_owner, "SWITCH_LLDP", switch_lldp_owner.request.device_id)
+                    if configured["switch_lldp"] else "NOT_STARTED",
+                "switch_port_inventory": finite_owner_state(switch_port_owner, "SWITCH_PORT_INVENTORY", switch_port_owner.request.device_id)
+                    if configured["switch_port_inventory"] else "NOT_STARTED",
+                "ac_fit_ap_resources": finite_owner_state(ac_resource_owner, "AC_FIT_AP_RESOURCES", ac_resource_owner.request.ac_id)
+                    if configured["ac_fit_ap_resources"] else "NOT_STARTED",
             }
             stopping = quick_ping_stopping.is_set()
             result = shutdown_result

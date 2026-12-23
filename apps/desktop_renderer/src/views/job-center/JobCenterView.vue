@@ -100,21 +100,17 @@ let v2PollingTimer: ReturnType<typeof setInterval> | undefined
 let v2RequestVersion = 0
 
 const v2StateLabels: Record<IntegerUnattendedTasks['state'], string> = {
-  EMPTY: '无活动采集', OPEN: '有活动采集', DRAIN_PENDING: '正在停止', DRAINED: '已停止', DRAIN_FAILED: '停止未确认',
+  EMPTY: '无活动采集', OPEN: '采集会话开放（不代表运行中）', DRAIN_PENDING: '正在停止', DRAINED: '已停止', DRAIN_FAILED: '停止未确认',
 }
 const v2OwnerLabels: Record<UnattendedOwner, string> = {
   quick_ping: 'Quick Ping', heartbeat: 'Heartbeat', syslog: 'Syslog', fit_ap_optical: '光衰', switch_lldp: '交换机邻居',
   switch_port_inventory: '交换机端口', ac_fit_ap_resources: 'AC/FIT-AP 资源',
 }
 const v2OwnerStateLabels: Record<string, string> = {
-  NOT_CONFIGURED: '未配置', NOT_STARTED: '未启动', ATTEMPTED: '已请求', OWNED: '已接管', BUSY: '运行中', UNKNOWN: '未知',
+  NOT_CONFIGURED: '未配置', NOT_STARTED: '未启动', ATTEMPTED: '已请求', OWNED: '已接管', QUEUED: '等待调度（未启动）', BUSY: '处理中', UNKNOWN: '未知',
   READY: '就绪', RUNNING: '运行中', PARTIAL: '部分可用', STOPPED: '已停止', UNAVAILABLE: '不可用', COMPLETED: '已完成', FAILED: '失败',
   DRAIN_UNCONFIRMED: '停止未确认',
 }
-const v2AggregateStatus = computed(() => {
-  const state = v2Snapshot.value?.state
-  return state ? ({ EMPTY: 'UNKNOWN', OPEN: 'RUNNING', DRAIN_PENDING: 'STOPPING', DRAINED: 'STOPPED', DRAIN_FAILED: 'FAILED' } as const)[state] : 'UNKNOWN'
-})
 const v2Task = computed(() => v2Snapshot.value?.quick_ping_task.task ?? null)
 type V2TaskRow = {
   taskId: string

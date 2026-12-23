@@ -85,3 +85,16 @@ it('distinguishes exact persisted Tasks evidence from an unlinked native run', a
   })))
   await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('Facts')
 })
+
+it('accepts a queued exact owner without treating queue admission as persisted Tasks evidence', async () => {
+  const queued = {
+    ...ready, coverage: 'CURRENT_HOST_BOUND_ONLY',
+    owners: { ...ready.owners, switch_lldp: { configured: true, state: 'QUEUED', drain: 'NOT_PROBED' } },
+    quick_ping_task: { status: 'NOT_BOUND', task: null }, other_runs: [],
+  }
+  vi.stubGlobal('fetch', vi.fn(async () => json(queued)))
+  const result = await getIntegerUnattendedTasks(scope)
+  expect(result.owners.switch_lldp.state).toBe('QUEUED')
+  expect(result.quick_ping_task.task).toBeNull()
+  expect(result.other_runs).toEqual([])
+})

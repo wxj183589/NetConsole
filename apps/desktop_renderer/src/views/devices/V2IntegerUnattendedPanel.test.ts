@@ -130,3 +130,15 @@ it('only reads Tasks on demand and never equates an unverified persisted state o
   expect(wrapper.find('[data-testid="unattended-task-evidence"]').exists()).toBe(false)
   wrapper.unmount()
 })
+
+it('shows a finite queued owner as waiting and never as a running collection', async () => {
+  mocks.getIntegerUnattendedStatus.mockResolvedValue({
+    ...open, owners: { ...open.owners, switch_lldp: { configured: true, state: 'QUEUED', drain: 'NOT_PROBED' } },
+  })
+  const wrapper = mount(Panel, { props })
+  await flushPromises()
+  const owner = wrapper.get('[data-testid="unattended-owner-switch_lldp"]')
+  expect(owner.text()).toContain('等待调度（未启动）')
+  expect(owner.text()).not.toContain('运行中')
+  wrapper.unmount()
+})

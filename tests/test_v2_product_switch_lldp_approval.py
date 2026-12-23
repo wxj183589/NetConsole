@@ -461,6 +461,78 @@ def test_actual_product_child_switch_loopback_finite_post_get_and_shutdown(switc
     assert b"NEIGHBOR" in f.raw.read_bytes()
 
 
+def test_actual_product_unattended_status_shows_queued_owner_without_task(switch_product_child, monkeypatch):
+    from time import monotonic, sleep
+    from netconsole.backend import v2_persistent_catalog as catalog
+
+    f, exercise = switch_product_child
+    entering, release_queue, receiving, release_read = Event(), Event(), Event(), Event()
+    original_scheduler = catalog.open_catalog_collection_scheduler
+
+    @contextmanager
+    def occupied_scheduler():
+        with original_scheduler() as scheduler:
+            admission, blocker = scheduler.submit(
+                "synthetic-occupied-worker", "other-device", lambda _stop: (entering.set(), release_queue.wait(4)),
+            )
+            assert admission == "ACCEPTED" and blocker is not None
+            assert entering.wait(2)
+            try:
+                yield scheduler
+            finally:
+                release_queue.set()
+                assert blocker.result(timeout=2) == (None, True)
+
+    class Session:
+        host = f.slot.approved_address
+
+        def send_command_timing(self, command, **_options):
+            receiving.set()
+            assert release_read.wait(4)
+            return (_HEADER + _ROW + _END).decode()
+
+    monkeypatch.setattr(catalog, "open_catalog_collection_scheduler", occupied_scheduler)
+
+    def callback(app, kwargs):
+        owner = kwargs["switch_lldp_owner"]
+        status_params = dict(site_id=str(f.site.site_id), launch_id=_LAUNCH)
+        collected = []
+        with TestClient(app) as client:
+            def post():
+                collected.append(client.post(_PATH + "/collect", params=f.params, headers=_HEADERS))
+
+            thread = Thread(target=post, daemon=True)
+            thread.start()
+            try:
+                deadline = monotonic() + 3
+                while monotonic() < deadline:
+                    response = client.get("/api/v2/integer/unattended/tasks", params=status_params, headers=_HEADERS)
+                    assert response.status_code == 200
+                    snapshot = response.json()
+                    if snapshot["owners"]["switch_lldp"]["state"] == "QUEUED":
+                        break
+                    sleep(.01)
+                else:
+                    pytest.fail("exact finite owner did not report queued admission")
+                assert owner.last_task_id is None and not f.proof.exists() and f.raw.read_bytes() == b""
+                assert snapshot["other_runs"] == [] and snapshot["quick_ping_task"]["task"] is None
+                release_queue.set()
+                assert receiving.wait(2)
+                observed = client.get("/api/v2/integer/unattended/status", params=status_params, headers=_HEADERS).json()
+                assert observed["owners"]["switch_lldp"]["state"] == "BUSY"
+                assert owner.last_task_id is not None
+            finally:
+                release_queue.set()
+                release_read.set()
+                thread.join(5)
+            assert not thread.is_alive()
+            assert collected[0].status_code == 200 and collected[0].json()["status"] == "observed"
+            observed = client.get("/api/v2/integer/unattended/status", params=status_params, headers=_HEADERS).json()
+            assert observed["owners"]["switch_lldp"]["state"] == "ATTEMPTED"
+
+    exercise(callback, session=Session())
+
+
 @pytest.mark.parametrize("with_session,native_launch", [(False, True), (True, False)])
 def test_actual_product_child_needs_both_independent_launch_and_host_session(switch_product_child, with_session, native_launch):
     f, exercise = switch_product_child

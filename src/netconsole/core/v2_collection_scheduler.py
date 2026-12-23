@@ -177,6 +177,14 @@ class CollectionScheduler:
             for worker in workers:
                 worker.join()
 
+    def job_state(self, job_id: str) -> str | None:
+        """Observe an exact admission without creating persisted Task evidence."""
+        with self._condition:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            return "QUEUED" if job.device_key in self._queues else "RUNNING"
+
     @property
     def active_count(self) -> int:
         with self._condition:
