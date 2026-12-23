@@ -98,3 +98,6 @@ export function inventoryDeviceBatchCreateReady(value:unknown,site:string,launch
 export function inventoryPortCreateReady(value:unknown,site:string,launch:string):boolean {
   return inventoryScopedReady(value,site,launch)&&value.device_port_create_enabled===true
 }
+export function inventoryFitApControllerCreateReady(value:unknown,site:string,launch:string):boolean {
+  return inventoryScopedReady(value,site,launch)&&value.fit_ap_controller_create_enabled===true
+}

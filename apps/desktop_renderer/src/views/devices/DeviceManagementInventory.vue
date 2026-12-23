@@ -8,6 +8,7 @@ import type { NcTableColumn } from '../../components/table/NcTableColumn'
 import DeviceGroupPanel from './DeviceGroupPanel.vue'
 import DevicePaneDivider from './DevicePaneDivider.vue'
 import DeviceBatchImportDialog from './DeviceBatchImportDialog.vue'
+import FitApControllerRegistration from './FitApControllerRegistration.vue'
 import DevicePortRegistration from './DevicePortRegistration.vue'
 import DeviceInventoryFacts from './DeviceInventoryFacts.vue'
 import { deviceDensityOptions, deviceLayoutKey, devicePaneLimits, readDeviceLayout } from './deviceLayout'
@@ -58,7 +59,7 @@ watch([()=>props.expectedSiteId,()=>props.expectedLaunchId,()=>detail.value?.dev
 const labels: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', fit_ap: 'FIT-AP', mr: 'MR', other: '其他' }
 const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(String(row.org_id)) ?? '组织待核实'
 const writer = useDeviceInventoryWrite(props, () => load(true))
-const { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary } = writer
+const { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary } = writer
 // Keep user-selected immutable identity snapshots across ordinary keyset pages
 // and filters, never across an owner/launch switch. Only current-page events
 // may add or remove current-page rows.
@@ -408,6 +409,7 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
                   <el-button v-if="detail.controller_id !== null" link type="primary" :disabled="detailLoading || detailTrail.length >= 20"
                     @click="openRelatedDevice(String(detail.controller_id), 'controller')">{{ detail.controller_name || '查看已关联 AC' }}</el-button>
                   <span v-else>未关联</span>
+                  <FitApControllerRegistration v-if="fitApControllerCreateAllowed&&detail.controller_id===null&&!detail.device.retired" :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :names="names" :disabled="busy||detailLoading" @created="()=>detail&&showDetail(detail.device)"/>
                 </dd></template>
               </dl></section>
               <section class="device-detail-section"><h3>管理地址</h3><dl>

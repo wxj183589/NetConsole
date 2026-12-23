@@ -2,6 +2,7 @@
 // Integer-native body of the original archive workspace. Reuse its mature
 // layout, group tree, table, detail drawer and the same authenticated catalog
 // read path as device management; no legacy device/archive API.
+import FitApControllerRegistration from './FitApControllerRegistration.vue'
 import DevicePortRegistration from './DevicePortRegistration.vue'
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { Download, Refresh, Search, View, Edit } from '@element-plus/icons-vue'
@@ -17,7 +18,7 @@ import DeviceGroupPanel from './DeviceGroupPanel.vue'
 import PeerSourceEnrollmentPanel from './PeerSourceEnrollmentPanel.vue'
 import { getV2CollectionHistory, getV2CollectionHistoryRawEvidence, type V2CollectionHistoryItem, type V2CollectionHistoryOperation } from '../../api/v2CollectionHistory'
 
-const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string;archiveEditable?:boolean; peerSourceEnabled?:boolean;portCreateEnabled?:boolean }>()
+const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string;archiveEditable?:boolean; peerSourceEnabled?:boolean;portCreateEnabled?:boolean;fitApControllerCreateEnabled?:boolean }>()
 const {
   rows, tree, names, group, kind, size, page, next, loading, loaded, error, organizationError, selected, detail, detailLoading, detailError,
   load, loadOrganizations, searchDevices, searchInput, search, selectGroup, previousPage, nextPage, showDetail, closeDetail,
@@ -336,6 +337,7 @@ async function readRaw(item: V2CollectionHistoryItem) {
               </template></dl>
               <el-button v-if="detail.addresses.has_more" :disabled="detailLoading" link @click="showDetail(detail.device, 'addresses')">读取更多地址</el-button>
             </section>
+            <section v-if="detail.device.kind==='fit_ap'"><h3>所属 AC 工程关联</h3><p>{{detail.controller_name??'未关联'}}</p><FitApControllerRegistration v-if="fitApControllerCreateEnabled&&detail.controller_id===null&&!detail.device.retired" :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :names="names" :disabled="detailLoading" @created="()=>detail&&showDetail(detail.device)"/></section>
             <section><h3>已登记端口及接口</h3><p v-if="!detail.ports.items.length">暂无已登记端口</p>
               <ul><li v-for="port in detail.ports.items" :key="identity(port.port_id)">{{ port.name }}</li></ul>
               <el-button v-if="detail.ports.has_more" :disabled="detailLoading" link @click="showDetail(detail.device, 'ports')">读取更多端口</el-button>
