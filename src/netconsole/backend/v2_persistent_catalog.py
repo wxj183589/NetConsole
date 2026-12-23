@@ -956,7 +956,7 @@ def open_v2_persistent_catalog(
                     headers=_NO_STORE,
                 ) from exc
 
-        from netconsole.repositories.v2_persistent_rail_placement import read_rail_placements, add_rail_placement
+        from netconsole.repositories.v2_persistent_rail_placement import read_rail_placements, add_rail_placement, register_rail_placement_segment
 
         def rail_placement_scope(request, response, site_id, requested_launch_id):
             scope(site_id,response)
@@ -994,6 +994,25 @@ def open_v2_persistent_catalog(
             except (ValueError,LookupError):
                 raise HTTPException(400,"registered active AP and station segment required",headers=_NO_STORE) from None
             return {**binding,"created":created,**data}
+
+        @app.post("/api/v2/integer/catalog/rail-placement/segments")
+        def create_rail_placement_segment(request: Request,response: Response,site_id: str,requested_launch_id: str,payload: object=Body(...)):
+            rail_placement_scope(request,response,site_id,requested_launch_id)
+            writer=write_scope(site_id,response,metadata=True)
+            if writer is not runtime_metadata:
+                raise HTTPException(403,"ordinary engineering writer unavailable",headers=_NO_STORE)
+            if type(payload) is not dict or set(payload)!={"from_org_id","to_org_id","direction"} or any(type(v) is not str for v in payload.values()):
+                raise HTTPException(422,"explicit registered station pair and direction required",headers=_NO_STORE)
+            try:
+                start,end=_optional_id(payload["from_org_id"]),_optional_id(payload["to_org_id"])
+                identity=mutate(writer,lambda current:register_rail_placement_segment(current,start,end,payload["direction"]))
+                with runtime_metadata.hold_site() as (current,_,__):
+                    data=read_rail_placements(current)
+                if {"segment_id":encode_id(identity),"from_org_id":encode_id(start),"to_org_id":encode_id(end),"direction":payload["direction"]} not in data["segments"]:
+                    raise ValueError("rail segment readback mismatch")
+            except (ValueError,LookupError) as exc:
+                raise HTTPException(400,str(exc),headers=_NO_STORE) from None
+            return {**binding,"segment_id":encode_id(identity),**data}
 
         # Shared with the private owned Desktop save action, never bound to a
         # renderer-supplied path or separate storage scope.

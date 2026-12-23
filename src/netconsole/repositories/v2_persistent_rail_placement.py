@@ -6,6 +6,23 @@ from netconsole.repositories.v2_integer_foundation import require_id, encode_id
 _MAX = 5000
 
 
+def _active_station_ids(db, identities: tuple[int,...]) -> set[int]:
+    """The V2 optional retirement extension may be absent on existing roots."""
+    active=set(identities)
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='organization_retirements'").fetchone():
+        # The normal schema extension supplies the exact validator; no
+        # unchecked guessing about retirement table shape or legacy names.
+        from netconsole.repositories.v2_integer_foundation import _verify_org_retirement_schema
+        _verify_org_retirement_schema(db)
+        for offset in range(0,len(identities),500):
+            batch=identities[offset:offset+500]
+            placeholders=",".join("?" for _ in batch)
+            active.difference_update(r[0] for r in db.execute(
+                f"SELECT org_id FROM organization_retirements WHERE org_id IN ({placeholders})",batch,
+            ))
+    return active
+
+
 def read_rail_placements(site) -> dict:
     if not site.active():
         raise ValueError("rail placement scope ended")
@@ -20,7 +37,8 @@ def read_rail_placements(site) -> dict:
             ORDER BY f.fit_ap_id,f.segment_id LIMIT ?""", (_MAX*4+1,)).fetchall()
         if max(len(stations),len(segments),len(aps))>_MAX or len(assignments)>_MAX*4:
             raise ValueError("rail placement scope exceeds bounded engineering workspace")
-        station_ids={r[0] for r in stations}
+        station_ids=_active_station_ids(db,tuple(r[0] for r in stations))
+        stations=[r for r in stations if r[0] in station_ids]
         segment_ids={r[0] for r in segments}
         if any(a not in station_ids or b not in station_ids for _,a,b,_ in segments) or any(s not in segment_ids for _,s in assignments):
             raise ValueError("rail placement contains invalid references")
@@ -39,11 +57,12 @@ def add_rail_placement(site, device_id: int, segment_id: int) -> bool:
         db.execute("BEGIN IMMEDIATE")
         if site._require_current_device(db,device_id)!="fit_ap":
             raise ValueError("placement requires an active FIT-AP")
-        if db.execute("""SELECT 1 FROM rail_segments s
+        endpoints=db.execute("""SELECT s.from_org_id,s.to_org_id FROM rail_segments s
             JOIN organizations a ON a.org_id=s.from_org_id AND a.kind='station'
             JOIN organizations b ON b.org_id=s.to_org_id AND b.kind='station'
-            WHERE segment_id=?""",(segment_id,)).fetchone() is None:
-            raise ValueError("registered station segment required")
+            WHERE segment_id=?""",(segment_id,)).fetchone()
+        if endpoints is None or _active_station_ids(db,endpoints)!=set(endpoints):
+            raise ValueError("active registered station segment required")
         if any(db.execute(sql).fetchone()[0]>limit for sql,limit in (
             ("SELECT count(*) FROM organizations WHERE kind='station'",_MAX),
             ("SELECT count(*) FROM rail_segments",_MAX),
@@ -55,3 +74,31 @@ def add_rail_placement(site, device_id: int, segment_id: int) -> bool:
         if db.execute("SELECT count(*) FROM fit_ap_segments f JOIN devices d ON d.device_id=f.fit_ap_id WHERE d.kind='fit_ap' AND d.retired=0").fetchone()[0]>=_MAX*4:
             raise ValueError("rail placement workspace limit exceeded")
         return db.execute("INSERT INTO fit_ap_segments VALUES (?,?) ON CONFLICT DO NOTHING",(device_id,segment_id)).rowcount==1
+
+
+def register_rail_placement_segment(site, from_org_id: int, to_org_id: int, direction: str) -> int:
+    """Create only a user-confirmed directed pair of existing station identities."""
+    start,end=require_id(from_org_id),require_id(to_org_id)
+    if start==end or type(direction) is not str or not 1<=len(direction)<=32 or direction.strip()!=direction or any(ord(c)<32 or ord(c)==127 for c in direction):
+        raise ValueError("distinct station endpoints and explicit direction required")
+    with closing(site._open("static",writable=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT count(*) FROM organizations WHERE org_id IN (?,?) AND kind='station'",(start,end)).fetchone()[0]!=2 or _active_station_ids(db,(start,end))!={start,end}:
+            raise ValueError("registered station endpoints required")
+        # Canonical UI sends uppercase UP/DOWN; imported explicit case variants
+        # must not accidentally create a second copy of the same directed pair.
+        prior=db.execute("SELECT segment_id,direction FROM rail_segments WHERE from_org_id=? AND to_org_id=?",(start,end)).fetchall()
+        def normalized(value: str) -> str:
+            return {"上行":"UP","下行":"DOWN"}.get(value,value.upper())
+        if any(normalized(existing)==normalized(direction) for _,existing in prior):
+            raise ValueError("equivalent directed station segment already registered")
+        if db.execute("SELECT count(*) FROM rail_segments").fetchone()[0]>=_MAX:
+            raise ValueError("rail placement workspace limit exceeded")
+        if db.execute("SELECT count(*) FROM organizations WHERE kind='station'").fetchone()[0]>_MAX:
+            raise ValueError("rail placement workspace limit exceeded")
+        if db.execute("SELECT count(*) FROM devices WHERE kind='fit_ap' AND retired=0").fetchone()[0]>_MAX:
+            raise ValueError("rail placement workspace limit exceeded")
+        if db.execute("SELECT count(*) FROM fit_ap_segments f JOIN devices d ON d.device_id=f.fit_ap_id WHERE d.kind='fit_ap' AND d.retired=0").fetchone()[0]>_MAX*4:
+            raise ValueError("rail placement workspace limit exceeded")
+        cursor=db.execute("INSERT INTO rail_segments(from_org_id,to_org_id,direction) VALUES (?,?,?)",(start,end,direction))
+        return require_id(cursor.lastrowid)

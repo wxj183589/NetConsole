@@ -36,3 +36,13 @@ export async function addRailPlacement(scope:RailPlacementScope,deviceId:string,
   if(!value.placements.some(p=>p.device_id===deviceId&&p.segment_id===segmentId)) throw new Error('关联保存未核实')
   return value
 }
+
+export async function registerRailSegment(scope:RailPlacementScope,fromOrgId:string,toOrgId:string,direction:string) {
+  if(!validIntegerId(fromOrgId)||!validIntegerId(toOrgId)||fromOrgId===toOrgId||!direction||direction.length>32||direction.trim()!==direction) throw new Error('区间站点或方向无效')
+  const endpoint=path(scope).replace('/rail-placement?','/rail-placement/segments?')
+  const result=await apiRequest<RailPlacement & {segment_id:string}>(endpoint,{method:'POST',body:JSON.stringify({from_org_id:fromOrgId,to_org_id:toOrgId,direction}),coalesce:false})
+  const value=validate(scope,result)
+  const segment=value.segments.find(s=>s.segment_id===String(result.segment_id)&&s.from_org_id===fromOrgId&&s.to_org_id===toOrgId&&s.direction===direction)
+  if(!segment) throw new Error('区间登记未核实')
+  return {value,segment}
+}

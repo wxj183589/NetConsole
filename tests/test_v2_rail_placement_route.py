@@ -9,7 +9,6 @@ def test_rail_placement_explicit_registered_segment_and_cold_read(admitted):
     with owner.metadata_writer().open(runtime=owner) as session:
         start=session.mutate(lambda s:s.register_organization("A","station",admitted.line))
         end=session.mutate(lambda s:s.register_organization("B","station",admitted.line))
-        segment=session.mutate(lambda s:s.register_rail_segment(start,end,"上行"))
         ap=session.mutate(lambda s:s.save_device("AP1",kind="fit_ap",org_id=start))
     headers={"x-netconsole-session":"a"*32}
     path="/api/v2/integer/catalog/rail-placement"
@@ -20,7 +19,16 @@ def test_rail_placement_explicit_registered_segment_and_cold_read(admitted):
         assert client.get(path,params=scope).status_code==401
         data=client.get(path,params=scope,headers=headers).json()
         assert data["placements"]==[]
-        assert data["segments"]==[{"segment_id":segment,"from_org_id":start,"to_org_id":end,"direction":"上行"}]
+        assert data["segments"]==[]
+        segment_values={"from_org_id":str(start),"to_org_id":str(end),"direction":"UP"}
+        assert client.post(path+"/segments",params=scope,headers=headers,json=segment_values|{"to_org_id":str(start)}).status_code==400
+        assert client.post(path+"/segments",params=scope,headers=headers,json=segment_values|{"to_org_id":str(admitted.line)}).status_code==400
+        assert client.post(path+"/segments",params=scope,headers=headers,json=segment_values|{"direction":"\n"}).status_code==400
+        registration=client.post(path+"/segments",params=scope,headers=headers,json=segment_values)
+        assert registration.status_code==200,registration.text
+        segment=registration.json()["segment_id"]
+        assert registration.json()["segments"]==[{"segment_id":segment,"from_org_id":start,"to_org_id":end,"direction":"UP"}]
+        assert client.post(path+"/segments",params=scope,headers=headers,json=segment_values|{"direction":"上行"}).status_code==400
         values={"device_id":str(ap),"segment_id":str(segment)}
         assert client.put(path,params=scope|{"requested_launch_id":"b"*32},headers=headers,json=values).status_code==409
         assert client.put(path,params=scope,headers=headers,json=values|{"device_id":str(admitted.device)}).status_code==400
