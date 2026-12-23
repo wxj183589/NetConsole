@@ -131,3 +131,20 @@ def test_unconfirmed_cold_result_never_restarts_writable_site(prior_closed,monke
     (env.control/launch._FILENAME).write_bytes(_wire(candidate))
     assert launch.consume_product_native_launch(env.selection,receipt) is None
     assert not (env.control/("product-native-launch-"+"b"*32+"-consumed.proof")).exists()
+
+
+def test_product_maintenance_confirmed_atomic_rollback_retains_backup_and_old_capability(prior_closed,monkeypatch):
+    env,receipt,action=prior_closed
+    assert launch.consume_product_native_launch(env.selection,receipt)==_LAUNCH
+    launch.persist_product_native_launch_closed(env.selection,receipt,_LAUNCH)
+    original=upgrade.upgrade_stopped_config_schema
+    def force_rollback(site,*,backup_root,recheck_stopped):
+        calls=iter((True,False))
+        return original(site,backup_root=backup_root,recheck_stopped=lambda: next(calls))
+    monkeypatch.setattr(upgrade,"upgrade_stopped_config_schema",force_rollback)
+    assert upgrade.upgrade_closed_product_config_schema(env.selection,receipt,_LAUNCH,action)=="rolled_back"
+    backup=action.destination.parent/action.destination.name
+    assert all((env.source.directory/name).read_bytes()==(backup/name).read_bytes() for name in ("tasks.sqlite3","history.sqlite3"))
+    with pytest.raises(ValueError):
+        require_config_snapshot_schema(_ReadOnlySite(env.source.directory,receipt.site_id,Event()))
+    upgrade.ensure_no_unconfirmed_config_upgrade(env.selection,receipt)
