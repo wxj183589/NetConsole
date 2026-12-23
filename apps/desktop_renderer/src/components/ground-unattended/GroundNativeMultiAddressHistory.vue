@@ -7,7 +7,7 @@ import V2SyslogRadioEventCell from '../../views/devices/V2SyslogRadioEventCell.v
 import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
 import { observationPageMarkers } from './nativeHistoryPageNavigation'
 import {getNativeMrHistory,type MrCommand,type MrHistoryCursor} from '../../api/v2NativeMrHistory'
-import type {HistoryV2Event} from '../../types/historyV2'
+import type {HistoryV2Event,HistoryV2Viewport} from '../../types/historyV2'
 
 type ProbeTarget = HistorySelection & {name:string;address:string}
 type LogTarget = Omit<ProbeTarget,'kind'> & {kind:'SYSLOG'}
@@ -39,13 +39,27 @@ function rowMarkers(row:Row):HistoryV2Event[]{
     observationPageMarkers(row.target.kind,[row.item],[])).map(marker=>({...marker,event_id:rowKey(row)}))
 }
 const markers=computed(()=>rows.value.flatMap(rowMarkers))
-const focusedTime=computed(()=>markers.value.find(marker=>marker.event_id===focused.value)?.timestamp)
+const fullStart=computed(()=>props.targets[0]?.from??''),fullEnd=computed(()=>props.targets[0]?.before??'')
+const viewport=ref<HistoryV2Viewport|null>(null)
+const playhead=ref<number|null>(null),playing=ref(false),speed=ref<0.5|1|2|5>(1)
+const viewStart=computed(()=>Date.parse(viewport.value?.start_time??fullStart.value))
+const viewEnd=computed(()=>Date.parse(viewport.value?.end_time??fullEnd.value))
+const cursorTime=computed(()=>playhead.value===null?null:new Date(playhead.value).toISOString())
+const reachedCount=computed(()=>playhead.value===null?0:rows.value.filter(row=>order(row)[0]!<=BigInt(Math.floor(playhead.value!))*1_000_000n).length)
+let timer:ReturnType<typeof setInterval>|undefined
+let lastTick=0
+function pause(){
+  if(timer!==undefined){clearInterval(timer);timer=undefined}
+  playing.value=false
+}
 function stop(){
+  pause()
   if(controller){controller.abort();controller=undefined;loading.value=false;cancelled.value=true}
 }
-function reset(){
+function reset(from:number){
   stop();focused.value=null;rows.value=[];page.value=0;failed.value=false;cancelled.value=false;more.value=props.targets.length>0
-  lanes=props.targets.map(target=>({target:{...target},buffer:[],exhausted:false}))
+  playhead.value=from;const before=new Date(viewEnd.value).toISOString()
+  lanes=props.targets.map(target=>({target:{...target,from:new Date(from).toISOString(),before},buffer:[],exhausted:false}))
   emit('clearDetail')
 }
 function order(row:Row):bigint[]{
@@ -104,11 +118,55 @@ async function read(){
     if(controller!==pending||pending.signal.aborted)return
     lanes=draft;focused.value=null;rows.value=nextRows;page.value+=1;more.value=draft.some(lane=>lane.buffer.length||!lane.exhausted)
     emit('clearDetail')
-  }catch{if(controller===pending&&!pending.signal.aborted)failed.value=true}
-  finally{if(controller===pending){loading.value=false;controller=undefined}}
+  }catch{if(controller===pending&&!pending.signal.aborted){failed.value=true;pause()}}
+  finally{if(controller===pending){loading.value=false;controller=undefined;lastTick=performance.now()}}
 }
-function restart(){reset();void read()}
-watch(()=>props.targets,restart,{immediate:true,flush:'sync'})
+function restart(){
+  if(Number.isFinite(viewStart.value)&&viewEnd.value>viewStart.value){reset(viewStart.value);void read()}
+}
+function resetFull(){
+  viewport.value=null;restart()
+}
+function changeViewport(next:HistoryV2Viewport){
+  const from=Date.parse(next.start_time),before=Date.parse(next.end_time)
+  if(!Number.isFinite(from)||!Number.isFinite(before)||from<Date.parse(fullStart.value)||before>Date.parse(fullEnd.value)||before<=from)return
+  viewport.value={start_time:new Date(from).toISOString(),end_time:new Date(before).toISOString()};restart()
+}
+function seek(ms:number){
+  if(!Number.isFinite(ms)||ms<viewStart.value||ms>=viewEnd.value)return
+  reset(Math.floor(ms));void read()
+}
+function seekInput(event:Event){seek(viewStart.value+Number((event.target as HTMLInputElement).value))}
+function selectMarker(stamp:string){
+  const ms=Date.parse(stamp);if(!Number.isFinite(ms)||ms<viewStart.value||ms>=viewEnd.value)return
+  pause();playhead.value=ms
+  const matches=markers.value.filter(marker=>marker.timestamp===stamp)
+  focused.value=matches.length===1?matches[0]!.event_id:null
+  emit('clearDetail')
+}
+function tick(){
+  const now=performance.now(),elapsed=Math.max(0,now-lastTick);lastTick=now
+  if(!playing.value||loading.value||failed.value||cancelled.value||playhead.value===null)return
+  const proposed=Math.min(viewEnd.value,playhead.value+elapsed*speed.value)
+  const last=rows.value.at(-1)
+  // Never advance into an unread page. Ceil nanoseconds only for the
+  // millisecond drawing cursor; exact event ordering remains in row data.
+  const frontier=last?Number((order(last)[0]!+999_999n)/1_000_000n):playhead.value
+  if(more.value&&proposed>=frontier){
+    playhead.value=Math.max(playhead.value,Math.min(frontier,viewEnd.value));void read();return
+  }
+  playhead.value=proposed
+  if(proposed>=viewEnd.value)pause()
+}
+function toggleReplay(){
+  if(playing.value){pause();return}
+  if(loading.value||failed.value||cancelled.value||playhead.value===null||!page.value)return
+  if(playhead.value>=viewEnd.value){restart();return}
+  lastTick=performance.now();playing.value=true;timer=setInterval(tick,100)
+}
+function updateSpeed(value:0.5|1|2|5){if([0.5,1,2,5].includes(value)){lastTick=performance.now();speed.value=value}}
+function manualNext(){pause();void read()}
+watch(()=>props.targets,resetFull,{immediate:true,flush:'sync'})
 onBeforeUnmount(stop)
 const time=(stamp:string)=>formatBusinessDateTime(stamp)+'.'+String(new Date(stamp).getUTCMilliseconds()).padStart(3,'0')
 function logTime(ns:string){
@@ -117,7 +175,7 @@ function logTime(ns:string){
 }
 function show(row:Row,nearby=false){
   if(row.kind!=='PROBE')return
-  focused.value=rowKey(row)
+  pause();focused.value=rowKey(row);playhead.value=Number(order(row)[0]!/1_000_000n)
   const {name:_name,address:_address,...selection}=row.target
   if(nearby)emit('nearby',row.item,selection)
   else emit('detail',row.item,selection)
@@ -127,12 +185,20 @@ function show(row:Row,nearby=false){
   <section aria-label="多地址接收时间轴" class="multi-history">
     <h3>所选 {{targetCount}} 个地址的接收时间顺序</h3>
     <p>每页最多32条，按真实接收时间合并各明确地址与所选来源的独立分页；探测索引保留来源/代次，已映射 Syslog 保留实际接收纳秒与原始证据类型。Syslog 无历史地址角色；MR/AC 命令仅是已核证状态观测，不是切换时刻。回传观测需停止采集后读取。不以当前角色推断历史位置或事件因果。没有记录不代表丢包。运行期间新事实可能变化；停止采集后导出完整获证范围，不以当前页为完整区间。</p>
-    <el-button :disabled="loading" @click="restart">从起始时间重新查询</el-button>
+    <el-button :disabled="loading" @click="restart()">从起始时间重新查询</el-button>
     <el-button v-if="loading" @click="stop">停止多地址查询</el-button>
     <p v-if="failed" role="alert">所选地址有读取失败，未跳过任何地址。此前页面保持不变，可重试。</p>
     <p v-if="cancelled" role="status">查询已停止，此前页面保持不变。</p>
     <p v-if="page&&!rows.length&&!loading">没有已提交的匹配事实。</p>
-    <HistoryV2TimeNavigator v-if="targets.length" :full-start="targets[0]!.from" :full-end="targets[0]!.before" :viewport="null" :events="markers" :selected-time="focusedTime" markers-only @select-event="focused=$event" />
+    <HistoryV2TimeNavigator v-if="targets.length" :full-start="fullStart" :full-end="fullEnd" :viewport="viewport" :events="markers" :selected-time="cursorTime"
+      source-mode="archive-read-only" :replay-playing="playing" :playback-speed="speed" @toggle-replay="toggleReplay" @reset-replay="restart()"
+      @update:playback-speed="updateSpeed" @update:viewport="changeViewport" @select-time="selectMarker"/>
+    <label v-if="cursorTime && viewEnd>viewStart">回放时间游标
+      <input type="range" aria-label="回放时间游标" :min="0" :max="viewEnd-viewStart-1" :step="1"
+        :value="Math.min(viewEnd-viewStart-1,Math.max(0,Math.floor(playhead!-viewStart)))" @change="seekInput"/>
+    </label>
+    <p v-if="cursorTime" role="status" data-testid="native-replay-clock">游标 {{time(cursorTime)}} · {{loading?'读取所选来源，游标等待':playing?'播放中':playhead!>=viewEnd?'到达范围终点':'已暂停'}} · 本页游标已到达 {{reachedCount}} / {{rows.length}} 条观测。空白时段没有已核证显示，不代表在线或丢包；图示游标为毫秒，原始日志/命令时间仍保留纳秒。</p>
+    <p>调整时间范围或拖动游标将从新起点重新分页读取已选地址和来源；播放到未读取页时暂停时间推进，读取失败不会跳过。仅当前页标记，并非证明整个区间连续采集。</p>
     <ol>
       <li v-for="row in rows" :key="rowKey(row)" :class="{focused:focused===rowKey(row)}">
         <template v-if="row.kind==='PROBE'">
@@ -147,7 +213,7 @@ function show(row:Row,nearby=false){
         </template>
         <template v-else>
           {{logTime(row.item.received_ns)}} · {{row.target.peer?'其他电脑回传':'本机'}} {{row.target.kind==='AC_MESH_LINK'?'AC':'MR'}} Mesh-Link 命令观测 · {{row.target.name}} · 实际地址 {{row.item.observed_address}} · {{row.target.role==='PRIMARY'?'主管理地址':'备用管理地址'}} · 来源 {{row.item.source_id}} / 代次 {{row.item.generation_id}} · {{row.item.observations.length}} 条真实观测
-          <el-button link @click="focused=focused===rowKey(row)?null:rowKey(row)">查看已核证命令观测</el-button>
+          <el-button link @click="pause();focused=focused===rowKey(row)?null:rowKey(row);playhead=Number(order(row)[0]!/1_000_000n)">查看已核证命令观测</el-button>
           <div v-if="focused===rowKey(row)">
             <p v-if="row.item.terminal_at_ns">任务终态时间：{{logTime(row.item.terminal_at_ns)}}，原始接收时刻见上方。</p>
             <ul><li v-for="obs in row.item.observations" :key="obs.ordinal">
@@ -160,7 +226,7 @@ function show(row:Row,nearby=false){
       </li>
     </ol>
     <span v-if="page">第 {{page}} 页</span>
-    <el-button :disabled="loading||!more" @click="read">{{failed||cancelled?'重试当前读取':'下一页'}}</el-button>
+    <el-button :disabled="loading||!more" @click="manualNext">{{failed||cancelled?'重试当前读取':'下一页'}}</el-button>
   </section>
 </template>
 <style scoped>
