@@ -452,6 +452,8 @@ def open_v2_persistent_catalog(
         app.add_middleware(DesktopSessionMiddleware, token=session_token)
         from netconsole.backend.v2_local_network_calculator import install_local_network_calculator
         install_local_network_calculator(app)
+        from netconsole.backend.v2_local_tcp_diagnostic import install_local_tcp_diagnostic
+        install_local_tcp_diagnostic(app,site,launch_id)
         quick_ping_lock = Lock()
         quick_ping_stopping = Event()
         unattended_cycles = UnattendedCycleOwner(quick_ping_stopping)
