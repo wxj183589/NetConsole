@@ -1,0 +1,40 @@
+import type {
+  V2MeshBatchItemResult,
+  V2MeshBatchResult,
+  V2MeshBatchTarget,
+  V2NativeCollectionResult,
+} from '../shared/bridge'
+
+type RunMeshTarget = (target: V2MeshBatchTarget) => Promise<Pick<V2NativeCollectionResult, 'status'>>
+
+function terminalStatus(items: readonly V2MeshBatchItemResult[], total: number): V2MeshBatchResult['status'] {
+  if (items.some(item => item.status === 'unconfirmed')) return 'unconfirmed'
+  if (items.length === total && items.every(item => item.status === 'observed' || item.status === 'raw_only')) return 'completed'
+  return items.some(item => item.status === 'observed' || item.status === 'raw_only') ? 'partial' : 'failed'
+}
+
+/** Keep MESH admission bounded while each target remains owned by the existing
+ * native owner and scheduler. An unconfirmed/failed target stops later waves;
+ * it is never retried or silently replaced with another management address.
+ */
+export async function runMeshBatchInWaves(
+  targets: readonly V2MeshBatchTarget[], runTarget: RunMeshTarget,
+): Promise<V2MeshBatchResult> {
+  const items: V2MeshBatchItemResult[] = []
+  for (let offset = 0; offset < targets.length; offset += 2) {
+    const wave = targets.slice(offset, offset + 2)
+    const results = await Promise.all(wave.map(async target => {
+      try {
+        const result = await runTarget(target)
+        return { ...target, status: result.status } satisfies V2MeshBatchItemResult
+      } catch {
+        return { ...target, status: 'failed' } satisfies V2MeshBatchItemResult
+      }
+    }))
+    items.push(...results)
+    if (results.some(item => item.status === 'unconfirmed' || item.status === 'failed')) {
+      return { status: terminalStatus(items, targets.length), items }
+    }
+  }
+  return { status: terminalStatus(items, targets.length), items }
+}

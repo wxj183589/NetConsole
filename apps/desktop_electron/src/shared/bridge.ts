@@ -72,6 +72,25 @@ export type V2SwitchBatchResult = {
   readonly items: readonly V2SwitchBatchItemResult[]
 }
 
+export type V2MeshBatchOperation = 'mr-mesh-link' | 'ac-mesh-link'
+export interface V2MeshBatchTarget {
+  readonly device_id: string
+  readonly address_id: string
+  readonly role: 'PRIMARY' | 'BACKUP'
+  readonly address: string
+}
+export interface V2MeshBatchRequest {
+  readonly operation: V2MeshBatchOperation
+  readonly targets: readonly V2MeshBatchTarget[]
+}
+export interface V2MeshBatchItemResult extends V2MeshBatchTarget {
+  readonly status: V2NativeCollectionResult['status']
+}
+export type V2MeshBatchResult = {
+  readonly status: 'completed' | 'partial' | 'failed' | 'unconfirmed'
+  readonly items: readonly V2MeshBatchItemResult[]
+}
+
 export interface V2NativeTerminalRequest {
   readonly deviceId: string
   readonly addressId: string
@@ -558,6 +577,7 @@ export interface NetConsoleDesktopBridge {
   startV2OpticalBatch?(targets: readonly V2OpticalBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2AcResourceBatch?(targets: readonly V2AcResourceBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2SwitchBatch?(request: V2SwitchBatchRequest): Promise<V2SwitchBatchResult>
+  startV2MeshBatch?(request: V2MeshBatchRequest): Promise<V2MeshBatchResult>
   recoverV2NativeCollection?(request: V2NativeCollectionRequest): Promise<{status:"drained"|"unconfirmed"}>
   configureV2Ssh?(request: {deviceId:string,addressId:string}): Promise<{status:'accepted' | 'cancelled' | 'failed' | 'unconfirmed'}>
   requestV2NativeTerminal?(request: V2NativeTerminalRequest): Promise<V2NativeTerminalResult>

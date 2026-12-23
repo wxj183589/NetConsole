@@ -3,7 +3,7 @@ import type {
   DesktopRuntimeConfig,
   NetConsoleDesktopBridge,
   V2NativeCollectionScope,
-  V2SwitchBatchRequest,
+  V2SwitchBatchRequest, V2MeshBatchRequest,
 } from '../../../desktop_electron/src/shared/bridge'
 
 import type { PlatformAdapter } from './types'
@@ -39,6 +39,10 @@ export function createElectronAdapter(bridge: NetConsoleDesktopBridge): Platform
     startV2SwitchBatch: async (request: V2SwitchBatchRequest) => {
       if (!bridge.startV2SwitchBatch) throw new Error('当前 Electron 不支持正式交换机批量采集')
       return bridge.startV2SwitchBatch(request)
+    },
+    startV2MeshBatch: async (request: V2MeshBatchRequest) => {
+      if (!bridge.startV2MeshBatch) throw new Error('当前 Electron 不支持正式 MESH 批量采集')
+      return bridge.startV2MeshBatch(request)
     },
     requestV2NativeCollection: async request => {
       if (!bridge.requestV2NativeCollection) throw new Error('V2 原生采集入口未加载，请完全退出 NetConsole 后重启')

@@ -13,7 +13,7 @@ import type {
   V2NativeCollectionResult,
   V2NativeTerminalRequest, V2NativeTerminalResult,
   V2ConfigBatchTarget, V2OpticalBatchTarget, V2AcResourceBatchTarget, V2OpticalBatchResult,
-  V2SwitchBatchRequest, V2SwitchBatchResult,
+  V2SwitchBatchRequest, V2SwitchBatchResult, V2MeshBatchRequest, V2MeshBatchResult,
   SelectDirectoryResult,
   SelectFileOptions,
   SelectFileResult,
@@ -50,6 +50,7 @@ export interface PlatformAdapter {
   startV2OpticalBatch?(targets: readonly V2OpticalBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2AcResourceBatch?(targets: readonly V2AcResourceBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2SwitchBatch?(request: V2SwitchBatchRequest): Promise<V2SwitchBatchResult>
+  startV2MeshBatch?(request: V2MeshBatchRequest): Promise<V2MeshBatchResult>
   recoverV2NativeCollection?(request: V2NativeCollectionRequest): Promise<{status:"drained"|"unconfirmed"}>
   configureV2Ssh?(request: {deviceId:string,addressId:string}): Promise<{status:'accepted' | 'cancelled' | 'failed' | 'unconfirmed'}>
   requestV2NativeTerminal?(request: V2NativeTerminalRequest): Promise<V2NativeTerminalResult>

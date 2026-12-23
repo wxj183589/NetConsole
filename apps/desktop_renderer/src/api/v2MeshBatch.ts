@@ -1,0 +1,22 @@
+import type { V2MeshBatchRequest, V2MeshBatchResult } from '../../../desktop_electron/src/shared/bridge'
+import { getPlatformAdapter } from '../platform/runtime'
+
+export type { V2MeshBatchOperation, V2MeshBatchTarget, V2MeshBatchRequest, V2MeshBatchResult } from '../../../desktop_electron/src/shared/bridge'
+
+function assertMeshBatchResult(value: V2MeshBatchResult): V2MeshBatchResult {
+  if (!value || !['completed', 'partial', 'failed', 'unconfirmed'].includes(value.status)
+    || !Array.isArray(value.items) || value.items.length > 64
+    || value.items.some(item => !item || typeof item.device_id !== 'string' || typeof item.address_id !== 'string'
+      || !['PRIMARY', 'BACKUP'].includes(item.role) || typeof item.address !== 'string'
+      || !['observed', 'raw_only', 'failed', 'unconfirmed'].includes(item.status))) {
+    throw new Error('MESH 批量采集返回无效结果')
+  }
+  return value
+}
+
+export async function startMeshBatch(request: V2MeshBatchRequest): Promise<V2MeshBatchResult> {
+  if (!request.targets.length) throw new Error('至少选择一个 MESH 目标')
+  const adapter = getPlatformAdapter()
+  if (!adapter.startV2MeshBatch) throw new Error('当前桌面未提供正式 MESH 批量采集入口')
+  return assertMeshBatchResult(await adapter.startV2MeshBatch(request))
+}

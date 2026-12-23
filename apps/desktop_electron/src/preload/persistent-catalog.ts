@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
-import { DESKTOP_IPC, type BackendStatus, type BackendDownloadRequest, type V2NativeCollectionRequest, type V2NativeTerminalRequest, type V2OpticalBatchTarget, type V2AcResourceBatchTarget, type V2ConfigExportRequest, type V2ConfigBatchTarget, type V2SwitchBatchRequest } from '../shared/bridge'
+import { DESKTOP_IPC, type BackendStatus, type BackendDownloadRequest, type V2NativeCollectionRequest, type V2NativeTerminalRequest, type V2OpticalBatchTarget, type V2AcResourceBatchTarget, type V2ConfigExportRequest, type V2ConfigBatchTarget, type V2SwitchBatchRequest, type V2MeshBatchRequest } from '../shared/bridge'
 
 import { validateClipboardText } from '../shared/validation'
 
@@ -17,6 +17,7 @@ contextBridge.exposeInMainWorld('netconsoleDesktop', Object.freeze({
   startV2OpticalBatch: (targets: readonly V2OpticalBatchTarget[]) => ipcRenderer.invoke('netconsole:v2-catalog:optical-batch',targets),
   startV2AcResourceBatch: (targets: readonly V2AcResourceBatchTarget[]) => ipcRenderer.invoke('netconsole:v2-catalog:ac-resource-batch',targets),
   startV2SwitchBatch: (request: V2SwitchBatchRequest) => ipcRenderer.invoke('netconsole:v2-catalog:switch-batch',request),
+  startV2MeshBatch: (request: V2MeshBatchRequest) => ipcRenderer.invoke('netconsole:v2-catalog:mesh-batch', request),
   configureV2Ssh: (request: {deviceId:string,addressId:string}) =>
     ipcRenderer.invoke('netconsole:v2-catalog:configure-ssh',request),
   exportV2ConfigSnapshot: (request:V2ConfigExportRequest) => ipcRenderer.invoke('netconsole:v2-catalog:config-export',request),
