@@ -1663,6 +1663,54 @@ def _recover_unconfirmed_quick_ping_admission(site, package_id, fact, payload, *
     return [fact["remote_task_id"], task, session]
 
 
+def _recover_unconfirmed_collection_admission(site, fact, *, source_id, generation_id):
+    """Recover one exact ordinary admission left before checkpoint binding."""
+    operation = fact["operation"]
+    if operation in {"QUICK_PING"}:
+        return None
+    if operation == "SYSLOG":
+        scope = (operation, None, None, None, None, None, None, fact["observed_at_ns"])
+    else:
+        target = site.resolve_source_device(SourceDeviceKey(source_id, generation_id, fact["device_local_id"]))
+        if target is None:
+            raise ValueError("unfinished collection source mapping differs")
+        address_id = _address_id(site, target, fact["role"], fact["address"])
+        scope = (operation, source_id, generation_id, target, address_id, fact["role"], fact["observed_at_ns"])
+    with closing(site._open("tasks")) as db:
+        _verify_collection_schema(db, "tasks")
+        if operation == "SYSLOG":
+            rows = db.execute(
+                "SELECT t.state,t.task_id,s.session_id,c.raw_receipt_sha256,c.raw_file_id,c.receipt_file_id,"
+                "c.raw_locator,c.completed_at_ns,c.outcome,c.fact_count FROM tasks t "
+                "JOIN sessions s USING(task_id) JOIN collection_admissions c "
+                "ON c.task_id=t.task_id AND c.session_id=s.session_id "
+                "WHERE t.state='ADMITTED' AND c.operation=? AND c.source_id IS NULL "
+                "AND c.generation_id IS NULL AND c.device_id IS NULL AND c.address_id IS NULL "
+                "AND c.role IS NULL AND c.admitted_at_ns=? LIMIT 2",
+                (scope[0], scope[7]),
+            ).fetchall()
+        else:
+            rows = db.execute(
+                "SELECT t.state,t.task_id,s.session_id,c.raw_receipt_sha256,c.raw_file_id,c.receipt_file_id,"
+                "c.raw_locator,c.completed_at_ns,c.outcome,c.fact_count FROM tasks t "
+                "JOIN sessions s USING(task_id) JOIN collection_admissions c "
+                "ON c.task_id=t.task_id AND c.session_id=s.session_id "
+                "WHERE t.state='ADMITTED' AND c.operation=? AND c.source_id=? "
+                "AND c.generation_id=? AND c.device_id=? AND c.address_id=? AND c.role=? "
+                "AND c.admitted_at_ns=? LIMIT 2",
+                scope,
+            ).fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1 or rows[0][3:] != (None, None, None, None, None, None, None):
+        raise ValueError("unfinished collection admission has no exact unclaimed task")
+    task, session = require_id(rows[0][1]), require_id(rows[0][2])
+    with closing(site._open("history")) as history:
+        if history.execute("SELECT 1 FROM collection_history_index WHERE task_id=? LIMIT 1", (task,)).fetchone() is not None:
+            raise ValueError("unfinished collection admission has conflicting History")
+    return [fact["remote_task_id"], task, session]
+
+
 def _validate_import_bindings(site, source_id, generation_id, resources, saved):
     if type(saved) is not list or any(type(row) is not list or len(row) != 2 for row in saved):
         raise ValueError("machine transfer completed Static bindings are invalid")
@@ -3010,10 +3058,15 @@ def _resume_unfinished_syslog_return(site,host,package_id,fact,payload,record,*,
             "c.admitted_at_ns,c.completed_at_ns,c.outcome,c.fact_count,c.raw_receipt_sha256,c.raw_file_id,c.receipt_file_id,c.raw_locator "
             "FROM tasks t JOIN sessions s USING(task_id) JOIN collection_admissions c ON c.task_id=t.task_id AND c.session_id=s.session_id "
             "WHERE t.task_id=? AND s.session_id=?",(task,session)).fetchall()
-    if (rows!=[("RUNNING",None,None,session,"SYSLOG",None,None,None,None,None,
-                  fact["observed_at_ns"],None,None,None,None,None,None,None)]
+    if (len(rows) != 1 or rows[0][0] not in {"ADMITTED", "RUNNING"} or rows[0][1:] != (None,None,session,"SYSLOG",None,None,None,None,None,
+                  fact["observed_at_ns"],None,None,None,None,None,None,None)
             or read_collection_history_task(host,task) is not None):
         raise ValueError("unfinished Syslog exact admission or History differs")
+    if rows[0][0] == "ADMITTED":
+        transition_collection_task(
+            host, CollectionAdmission(site.site_id, task, session, "SYSLOG", None, None, None, None, None),
+            expected="ADMITTED", state="RUNNING",
+        )
     # Name is deterministic, but the original mapping must come from the actual
     # persisted wrapper. Never derive it from whatever addresses exist today.
     locator=f"machine-transfer/{package_id[:16]}-{remote}.raw"
@@ -3289,11 +3342,18 @@ def import_machine_return(
                 if recovered is not None:
                     checkpoint.update(inflight=recovered)
                     inflight = checkpoint.record["inflight"]
-                elif _has_unconfirmed_machine_admission(site, fact, source_id=source_id, generation_id=generation_id):
-                    raise ValueError("machine transfer previous import is unconfirmed; unknown task admission")
                 else:
-                    checkpoint.update(inflight=None)
-                    inflight = None
+                    recovered = _recover_unconfirmed_collection_admission(
+                        site, fact, source_id=source_id, generation_id=generation_id,
+                    )
+                    if recovered is not None:
+                        checkpoint.update(inflight=recovered)
+                        inflight = checkpoint.record["inflight"]
+                    elif _has_unconfirmed_machine_admission(site, fact, source_id=source_id, generation_id=generation_id):
+                        raise ValueError("machine transfer previous import is unconfirmed; unknown task admission")
+                    else:
+                        checkpoint.update(inflight=None)
+                        inflight = None
             elif None in inflight:
                 raise ValueError("machine transfer previous import is unconfirmed; unknown task admission")
         if inflight is not None:
