@@ -74,6 +74,21 @@ _DIRECT_FIELDS = _BASE_FIELDS | {"control_directory", "control_volume_id", "cont
 _FIXED_FIELDS = _BASE_FIELDS | {"operator_directory"}
 
 
+def _machine_transfer_scope(runtime_admission, enrollment, site_id):
+    """Resolve the exact local source, not the complete peer source roster."""
+    if runtime_admission is not None:
+        with runtime_admission.hold_site() as (site, _, __), runtime_admission.hold_local_source(site) as identity:
+            return site, identity.source_id, identity.generation_id
+    candidate = PersistentIntegerSite(enrollment.root, site_id)
+    candidate.verify_ready()
+    with closing(candidate._open("static")) as db:
+        scope = db.execute(
+            "SELECT source_id,generation_id FROM source_generations "
+            "ORDER BY source_id,generation_id LIMIT 2",
+        ).fetchall()
+    return (candidate, *scope[0]) if len(scope) == 1 else None
+
+
 def _path(value: object) -> Path:
     if not isinstance(value, str) or not 1 <= len(value) <= 2048:
         raise ValueError("invalid Catalog control path")
@@ -1454,16 +1469,9 @@ def serve_from_parent(
             machine_write_owner = host_approval.catalog_write_owner if host_approval is not None else None
             if export_destination is not None:
                 try:
-                    candidate = PersistentIntegerSite(enrollment.root, site_id)
-                    candidate.verify_ready()
-                    with closing(candidate._open("static")) as db:
-                        scope = db.execute(
-                            "SELECT source_id,generation_id FROM source_generations "
-                            "ORDER BY source_id,generation_id LIMIT 2",
-                        ).fetchall()
-                    if len(scope) == 1:
-                        machine_site = candidate
-                        machine_source_id, machine_generation_id = scope[0]
+                    scope = _machine_transfer_scope(runtime_admission, enrollment, site_id)
+                    if scope is not None:
+                        machine_site, machine_source_id, machine_generation_id = scope
                 except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
                     machine_site = None
                     machine_source_id = machine_generation_id = None
