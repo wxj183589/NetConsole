@@ -257,6 +257,21 @@ def _inventory_filter(*, search: str | None, organization_id: int | None,
     return cte, " AND ".join(criteria), params
 
 
+def _fit_ap_scope(ac_id,org_id=None,unassigned=False,search=None):
+    """Shared exact native AC resource filter for pages and workbook."""
+    criteria=["r.ac_id=?","d.kind='fit_ap'"];params=[require_id(ac_id)]
+    if type(unassigned) is not bool or (org_id is not None and unassigned):raise ValueError("invalid FIT-AP organization scope")
+    if org_id is not None:criteria.append("d.org_id=?");params.append(require_id(org_id))
+    elif unassigned:criteria.append("d.org_id IS NULL")
+    if search is not None:
+        if not isinstance(search,str) or search!=search.strip() or not 1<=len(search)<=100 or any(ord(c)<32 for c in search):
+            raise ValueError("invalid FIT-AP search")
+        criteria.append("(instr(lower(d.name), lower(?)) > 0 OR EXISTS (SELECT 1 FROM management_addresses m "
+            "WHERE m.device_id=d.device_id AND instr(lower(m.address), lower(?)) > 0))")
+        params.extend((search,search))
+    return criteria,params
+
+
 @dataclass(frozen=True, slots=True)
 class IntegerCatalog:
     """Read-only access to the static catalog of one ``IntegerSite``."""
@@ -370,6 +385,34 @@ class IntegerCatalog:
                             _text(value)
                 return rows
 
+    def export_fit_ap_inventory(self,ac_id,*,search=None,org_id=None,unassigned=False,selected=()):
+        """One read transaction, provenance from actual Static rows, no remote collection."""
+        criteria,params=_fit_ap_scope(ac_id,org_id,unassigned,search)
+        if type(selected) is not tuple or len(selected)>64 or len(set(selected))!=len(selected):
+            raise ValueError("invalid selected FIT-AP scope")
+        if selected:
+            for identity in selected:require_id(identity)
+            criteria.append("d.device_id IN ("+",".join("?" for _ in selected)+")");params.extend(selected)
+        with closing(self.site._open("static")) as connection:
+            connection.execute("PRAGMA query_only = ON").close()
+            connection.execute("BEGIN").close()
+            controller=connection.execute("SELECT name FROM devices WHERE device_id=? AND kind='ac' AND retired=0",(ac_id,)).fetchone()
+            profile=connection.execute("SELECT display_name FROM site_profile WHERE site_id=?",(self.site.site_id,)).fetchone()
+            if controller is None or profile is None:raise PermissionError("AC or site no longer available")
+            from netconsole.repositories.v2_persistent_device_metadata import _table,_text
+            has_metadata=_table(connection)
+            fields=",m.model,m.source" if has_metadata else ",NULL,NULL"
+            join=" LEFT JOIN device_metadata m ON m.device_id=d.device_id " if has_metadata else " "
+            rows=connection.execute("SELECT "+_INVENTORY_DEVICE_COLUMNS+", o.name"+fields+" FROM fit_ap_ac r JOIN devices d ON d.device_id=r.fit_ap_id "
+                "LEFT JOIN organizations o ON o.org_id=d.org_id"+join+"WHERE "+" AND ".join(criteria)+" ORDER BY d.device_id LIMIT 5001",params).fetchall()
+            if any((row[9] not in {None,"USER_CONFIRMED"}) or (row[9] is None and row[8] is not None) for row in rows):
+                raise ValueError("unverified AP model metadata")
+            for row in rows:
+                if row[8] is not None:_text(row[8])
+            if selected and set(row[0] for row in rows)!=set(selected):
+                raise PermissionError("selected FIT-AP scope changed")
+            return profile[0],controller[0],rows
+
     def get_device(
         self,
         device_id: int,
@@ -425,19 +468,7 @@ class IntegerCatalog:
                     controller = cursor.fetchone()
                 # Exact organization identity, not a name or inferred AC group.
                 # Compute counts before paging from the same Static snapshot.
-                criteria = ["r.ac_id=?", "d.kind='fit_ap'"]
-                params = [device_id]
-                if fit_ap_org_id is not None:
-                    criteria.append("d.org_id=?")
-                    params.append(fit_ap_org_id)
-                elif fit_ap_unassigned:
-                    criteria.append("d.org_id IS NULL")
-                if fit_ap_search is not None:
-                    criteria.append(
-                        "(instr(lower(d.name), lower(?)) > 0 OR EXISTS (SELECT 1 FROM management_addresses m "
-                        "WHERE m.device_id=d.device_id AND instr(lower(m.address), lower(?)) > 0))"
-                    )
-                    params.extend((fit_ap_search, fit_ap_search))
+                criteria,params=_fit_ap_scope(device_id,fit_ap_org_id,fit_ap_unassigned,fit_ap_search)
                 clause = " FROM fit_ap_ac r JOIN devices d ON d.device_id=r.fit_ap_id WHERE " + " AND ".join(criteria)
                 with closing(connection.execute(
                     "SELECT " + _INVENTORY_DEVICE_COLUMNS + clause

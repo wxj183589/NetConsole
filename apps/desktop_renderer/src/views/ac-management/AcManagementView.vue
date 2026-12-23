@@ -263,7 +263,37 @@ let viewMounted = false
 const nativeApRows = computed(() => nativeControllerDetail.value?.fit_aps.items || [])
 const nativeFitApSummary = computed(() => nativeControllerDetail.value?.fit_ap_summary)
 const nativeRowKey = (row: IntegerCatalogDevice) => String(row.device_id)
+const nativeReportSelection=ref<InventoryDevice[]>([])
+const nativeReportBusy=ref(false)
+const nativeReportScope=computed(()=>[nativeKey.value,nativeController.value?.device_id,nativeApSearchApplied.value,nativeApOrgApplied.value].join(':'))
+watch(nativeReportScope,()=>{nativeReportSelection.value=[]},{flush:'sync'})
+async function exportNativeApInventory(mode:'filtered'|'selected'|'all'){
+  const scope=nativeScope.value,controller=nativeController.value,detail=nativeControllerDetail.value
+  if(!scope||!controller||!detail||nativeReportBusy.value||nativeApBusy.value||nativeId(detail.device.device_id)!==nativeId(controller.device_id))return
+  const query:Record<string,string>={site_id:scope.siteId,requested_launch_id:scope.launchId,ac_id:nativeId(controller.device_id),mode}
+  if(mode==='filtered'){
+    if(nativeApSearchApplied.value)query.search=nativeApSearchApplied.value
+    if(nativeApOrgApplied.value==='__unassigned__')query.unassigned='true'
+    else if(nativeApOrgApplied.value)query.org_id=nativeApOrgApplied.value
+  }else if(mode==='selected'){
+    const ids=nativeReportSelection.value.map(row=>nativeId(row.device_id))
+    if(!ids.length||ids.length>64||new Set(ids).size!==ids.length||ids.some(id=>!detail.fit_aps.items.some(row=>nativeId(row.device_id)===id)))return
+    query.selected_ids=ids.join(',')
+  }
+  const key=nativeReportScope.value
+  nativeReportBusy.value=true
+  try{
+    const result=await downloadBackendResource({apiPath:'/api/v2/integer/catalog/fit-ap-inventory/export',query,
+      suggestedName:'NetConsole-V2-FIT-AP资源-'+exportTimestamp()+'.xlsx',filters:[{name:'Excel 工作簿',extensions:['xlsx']}]})
+    if(key!==nativeReportScope.value)return
+    if(result.status==='saved')ElMessage.success('已保存所选 AC 的 FIT-AP 资源工作簿；未核验字段保持空白。')
+    else if(result.status==='started')ElMessage.info('已请求下载 FIT-AP 工作簿。')
+    else if(result.status==='failed')ElMessage.error('FIT-AP 工作簿未确认保存，检查范围及新文件名。')
+  }catch{if(key===nativeReportScope.value)ElMessage.error('FIT-AP 资源导出失败')}
+  finally{nativeReportBusy.value=false}
+}
 const nativeApColumns: NcTableColumn<InventoryDevice>[] = [
+  {key:'selection',label:'',type:'selection',valueType:'selection',hideable:false},
   acColumn('name', 'AP 名称', 'name', { fixed: 'left' }),
   acColumn('primary_address', '主管理 IP（首条）', 'ip', { displayValue: row => nativeAddressText(row.primary_address) }),
   acColumn('backup_address', '备用 IP（首条）', 'ip', { displayValue: row => nativeAddressText(row.backup_address) }),
@@ -777,6 +807,7 @@ function queryNativeControllers(): void {
   void loadNativeControllers()
 }
 async function loadNativeAp(row: InventoryDevice, cursors: (IntegerWireId | undefined)[] = [undefined]): Promise<void> {
+  nativeReportSelection.value=[]
   const scope = nativeScope.value
   if (!scope || !nativeControllers.value?.items.some(ac => ac.device_id === row.device_id)) return
   nativeApRequest?.abort()
@@ -1559,13 +1590,17 @@ function formatBytes(value: number): string {
         </div>
         <NcDataTable v-loading="nativeApBusy" table-id="ac-fit-ap-resources" route-key="/ac-management"
           :data="nativeApRows" :columns="nativeApColumns" :row-key="nativeRowKey" height="calc(100vh - 365px)"
-          :empty-text="nativeControllerDetail ? '当前页暂无关联 FIT-AP' : '请选择控制器以读取资源'">
+          :empty-text="nativeControllerDetail ? '当前页暂无关联 FIT-AP' : '请选择控制器以读取资源'" @selection-change="nativeReportSelection=$event">
           <template #cell-name="{ row }"><el-button link type="primary" @click="openNativeAp(row)">{{ row.name }}</el-button></template>
           <template #cell-actions="{ row }"><el-button link type="primary" @click="openNativeAp(row)">详情</el-button></template>
         </NcDataTable>
         <div class="pagination-row">
           <span>第 {{ nativeApCursors.length }} 页 · 本页 {{ nativeControllerDetail?.fit_aps.items.length ?? '—' }} 条</span>
           <el-button :disabled="!nativeControllerDetail?.fit_aps.items.length || nativeApBusy" @click="copyNativeApPage">复制本页 FIT-AP 资源</el-button>
+          <el-button :disabled="!nativeControllerDetail||nativeApBusy||nativeReportBusy" @click="exportNativeApInventory('filtered')">导出当前筛选 Excel</el-button>
+          <el-button :disabled="!nativeReportSelection.length||nativeReportSelection.length>64||nativeApBusy||nativeReportBusy" @click="exportNativeApInventory('selected')">导出本页勾选（{{nativeReportSelection.length}}）</el-button>
+          <el-button :disabled="!nativeControllerDetail||nativeApBusy||nativeReportBusy" @click="exportNativeApInventory('all')">导出当前 AC 全部 Excel</el-button>
+
           <el-button :disabled="nativeApBusy || !nativeController || nativeApCursors.length <= 1" @click="nativeController && loadNativeAp(nativeController,nativeApCursors.slice(0,-1))">上一页 AP</el-button>
           <el-button :disabled="nativeApBusy || !nativeController || nativeControllerDetail?.fit_aps.next_cursor == null" @click="nativeController && nativeControllerDetail?.fit_aps.next_cursor != null && loadNativeAp(nativeController,[...nativeApCursors,nativeControllerDetail.fit_aps.next_cursor])">下一页 AP</el-button>
         </div>

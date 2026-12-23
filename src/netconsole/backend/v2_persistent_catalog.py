@@ -205,6 +205,35 @@ def _install_catalog_device_reads(app, scope, binding):
             "Content-Disposition": 'attachment; filename="netconsole-v2-device-archive.csv"',
             "Content-Length": str(len(payload))})
 
+    @app.get("/api/v2/integer/catalog/fit-ap-inventory/export")
+    def export_fit_ap_inventory(request: Request,response: Response,site_id:str,requested_launch_id:str,ac_id:str,
+                                mode:str,search:str|None=Query(None,max_length=100),org_id:str|None=None,
+                                unassigned:bool=False,selected_ids:str|None=Query(None,max_length=1280)):
+        catalog=scope(site_id,response)
+        query=request.query_params
+        allowed={"site_id","requested_launch_id","ac_id","mode","search","org_id","unassigned","selected_ids"}
+        if requested_launch_id!=binding["launch_id"]:raise HTTPException(409,"AC FIT-AP scope changed",headers=_NO_STORE)
+        if (set(query.keys())-allowed or len(query.multi_items())!=len(query.keys())
+                or mode not in {"filtered","selected","all"} or ("unassigned" in query and query["unassigned"]!="true")
+                or (mode=="selected")!=(selected_ids is not None)
+                or (mode!="filtered" and set(query.keys()) & {"search","org_id","unassigned"})
+                or (org_id is not None and unassigned)):
+            raise HTTPException(400,"invalid AC FIT-AP export scope",headers=_NO_STORE)
+        try:
+            controller=_optional_id(ac_id)
+            selected=tuple(_optional_id(v) for v in selected_ids.split(",")) if selected_ids is not None else ()
+            if controller is None or any(v is None for v in selected) or len(selected)>64 or len(set(selected))!=len(selected):raise ValueError
+            from netconsole.application.rail_transit.v2_fit_ap_inventory_export import build_fit_ap_inventory_workbook
+            payload=build_fit_ap_inventory_workbook(catalog,controller,mode=mode,search=search,org_id=_optional_id(org_id),unassigned=unassigned,selected=selected)
+        except OverflowError:
+            raise HTTPException(413,"AC FIT-AP workbook exceeds scope limit",headers=_NO_STORE) from None
+        except PermissionError:
+            raise HTTPException(409,"AC FIT-AP selected identity changed",headers=_NO_STORE) from None
+        except (OSError,ValueError,sqlite3.DatabaseError):
+            raise HTTPException(503,"AC FIT-AP workbook unavailable",headers=_NO_STORE) from None
+        return Response(payload,media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",headers={**_NO_STORE,
+            "Content-Disposition":'attachment; filename="netconsole-v2-fit-ap-inventory.xlsx"',"Content-Length":str(len(payload))})
+
     @app.get("/api/v2/integer/catalog/devices/{device_id}/archive-metadata")
     def device_archive_metadata(request: Request,response: Response,site_id: str,requested_launch_id: str,device_id: str):
         catalog=scope(site_id,response)

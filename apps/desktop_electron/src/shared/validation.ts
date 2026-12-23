@@ -124,6 +124,7 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: new RegExp(`^/api/rail-transit/trackside-ap-business/artifacts/${DOWNLOAD_SEGMENT}/download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: /^\/api\/v2\/integer\/catalog\/device-archive\/export$/, query: new Set(['site_id', 'requested_launch_id', 'search', 'org_id', 'unassigned', 'kind']), required: new Set(['site_id', 'requested_launch_id']) },
   { pattern: /^\/api\/v2\/integer\/history-index\/mesh-observation-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format']) },
+  { pattern: /^\/api\/v2\/integer\/catalog\/fit-ap-inventory\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','mode','search','org_id','unassigned','selected_ids']), required: new Set(['site_id','requested_launch_id','ac_id','mode']) },
   { pattern: /^\/api\/v2\/integer\/history-index\/wmesh-event-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','mac','mac_field','keyword','format']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','format']) },
   { pattern: /^\/api\/v2\/integer\/unattended\/history\/export$/, query: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format', 'device_id', 'address_id']), required: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format']) },
   { pattern: new RegExp(`^/api/rail-transit/ground-unattended/artifacts/${GROUND_ARCHIVE_ID}/download$`), query: new Set<string>(), required: new Set<string>() },
@@ -788,6 +789,7 @@ export function validateBackendDownloadRequest(value: unknown): BackendDownloadR
   }
   validateArtifactEndpoint(apiPath, query ?? {})
   const artifactSuffix = validateArtifactFileName(saveOptions.suggestedName)
+  if (apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export' && artifactSuffix !== '.xlsx') throw new TypeError('V2 FIT-AP resource workbook requires XLSX')
   if (apiPath === '/api/v2/integer/catalog/device-archive/export' && artifactSuffix !== '.csv') {
     throw new TypeError('V2 device archive export must use a CSV Artifact')
   }
@@ -1109,6 +1111,18 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
     || [...(endpoint?.required ?? [])].some((key) => !query[key])
   ) {
     throw new TypeError('apiPath must be an approved Artifact download endpoint')
+  }
+  if (apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export') {
+    const validId = (value: string | undefined): boolean => Boolean(value && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n)
+    const selected=query.selected_ids?.split(',')??[]
+    if(!validId(query.site_id)||!validId(query.ac_id)||!/^[a-f0-9]{32}$/.test(query.requested_launch_id)
+        ||!['filtered','selected','all'].includes(query.mode)||(query.mode==='selected')!==('selected_ids' in query)
+        ||(query.mode!=='filtered'&&['search','org_id','unassigned'].some(key=>key in query))
+        ||('selected_ids' in query&&(!selected.length||selected.length>64||new Set(selected).size!==selected.length||!selected.every(validId)))
+        ||('org_id' in query&&!validId(query.org_id))
+        ||('unassigned' in query&&(query.unassigned!=='true'||'org_id' in query))
+        ||('search' in query&&(!query.search||query.search.length>100||query.search.trim()!==query.search||/[\x00-\x1f]/.test(query.search))))
+      throw new TypeError('invalid native FIT-AP workbook scope')
   }
   if (apiPath === '/api/v2/integer/catalog/device-archive/export') {
     const validId = (value: string | undefined): boolean => Boolean(value && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n)

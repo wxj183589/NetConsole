@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { access, open, rename, rm, stat } from 'node:fs/promises'
+import { access, link, open, rename, rm, stat } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import type { UiPreferenceStoreLike } from './ui-preferences'
 import { basename, dirname, resolve } from 'node:path'
@@ -200,6 +200,8 @@ export class BackendDownloadManager {
     )
     try {
       await assertSaveTargetUnchanged(finalPath, expectedTarget)
+      if(route==='v2_fit_ap_inventory'&&expectedTarget.kind==='file')
+        throw new DownloadFailure('SAVE_TARGET_CHANGED','配置报表不覆盖已有文件，请选择新文件名。')
       const runtime = this.options.backend.getRuntimeInfo()
       const url = managedBackendUrl(runtime, request)
       const response = await this.fetchImpl(url, {
@@ -222,6 +224,9 @@ export class BackendDownloadManager {
       let exactSize: number | undefined
       try {
         exactSize = resolveContentLength(response, request.expectedSizeBytes)
+        if(route==='v2_fit_ap_inventory'&&(!response.headers.has('content-length')||exactSize===undefined||exactSize>8*1024*1024
+          ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'))
+          throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','FIT-AP 工作簿长度或格式未核实。')
         if (route === 'v2_device_archive' && (
           !response.headers.has('content-length') || exactSize === undefined || exactSize > 16 * 1024 * 1024
           || response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'text/csv'
@@ -242,14 +247,23 @@ export class BackendDownloadManager {
       validateDownloadedFile(downloaded, request)
       this.logger('ARTIFACT_DOWNLOAD_VERIFIED', `route=${route} file=${basename(finalPath)} size=${downloaded.sizeBytes}`)
       await assertSaveTargetUnchanged(finalPath, expectedTarget)
-      if (expectedTarget.kind === 'file') {
-        await rename(finalPath, backupPath)
-        backupCreated = true
+      if(route==='v2_fit_ap_inventory') {
+        // Same-directory hardlink is CREATE_NEW; an intervening file is
+        // preserved even when created after the native save dialog.
+        await link(tempPath,finalPath)
+        await verifyCommittedFile(finalPath,downloaded,this.options.statImpl??stat)
+        await rm(tempPath)
+        tempCreated=false
+      } else {
+        if (expectedTarget.kind === 'file') {
+          await rename(finalPath, backupPath)
+          backupCreated = true
+        }
+        await rename(tempPath, finalPath)
+        tempCreated = false
+        finalPathCommitted = true
+        await verifyCommittedFile(finalPath, downloaded, this.options.statImpl ?? stat)
       }
-      await rename(tempPath, finalPath)
-      tempCreated = false
-      finalPathCommitted = true
-      await verifyCommittedFile(finalPath, downloaded, this.options.statImpl ?? stat)
       if (backupCreated) {
         await rm(backupPath, { force: true })
         backupCreated = false
@@ -504,6 +518,7 @@ function downloadRouteCategory(apiPath: string): string {
   if (apiPath.startsWith('/api/file-management/')) return 'file_management'
   if (apiPath.startsWith('/api/config-collection/')) return 'config_collection'
   if (apiPath.startsWith('/api/rail-transit/mesh-analysis/')) return 'mesh_analysis'
+  if (apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export') return 'v2_fit_ap_inventory'
   if (apiPath === '/api/v2/integer/catalog/device-archive/export') return 'v2_device_archive'
   if (apiPath === '/api/v2/integer/unattended/history/export') return 'v2_unattended_history'
   if (apiPath === '/api/v2/integer/history-index/wmesh-event-export') return 'v2_wmesh_event'

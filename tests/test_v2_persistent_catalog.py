@@ -2093,3 +2093,47 @@ def test_native_archive_csv_rejects_excess_scope_without_partial_download(enroll
         narrowed = client.get(path, params=query | {"search": "bulk device 5000"}, headers=_HEADERS)
         assert narrowed.status_code == 200
         assert "bulk device 5000" in narrowed.content.decode("utf-8-sig")
+
+
+def test_native_fit_ap_workbook_exact_inventory_filter_selection_no_inferred_fields(enrolled):
+    from io import BytesIO
+    from openpyxl import load_workbook
+    site,issue=enrolled
+    line=site.register_organization("Test line","line")
+    site.register_site_profile("Test site",line)
+    org=site.register_organization("Test station","station",parent_id=line)
+    ac=site.register_device("AC A",kind="ac")
+    other_ac=site.register_device("AC B",kind="ac")
+    ap1=site.register_device("=literal",kind="fit_ap",org_id=org)
+    ap2=site.register_device("Second AP",kind="fit_ap")
+    outside=site.register_device("Other AC AP",kind="fit_ap",org_id=org)
+    site.enroll_fit_ap(ap1,ac);site.enroll_fit_ap(ap2,ac);site.enroll_fit_ap(outside,other_ac)
+    site.register_management_address(ap1,"PRIMARY","192.0.2.1")
+    site.register_management_address(ap2,"BACKUP","192.0.2.2")
+    enrollment=issue();before=_snapshot(site.root)
+    path="/api/v2/integer/catalog/fit-ap-inventory/export"
+    query={"site_id":str(_SITE),"requested_launch_id":_LAUNCH,"ac_id":str(ac),"mode":"filtered","org_id":str(org)}
+    with _open(enrollment) as app,TestClient(app) as client:
+        assert client.get(path,params=query).status_code==401
+        def workbook(params):
+            response=client.get(path,params=params,headers=_HEADERS)
+            assert response.status_code==200,response.text[:100]
+            assert int(response.headers["content-length"])==len(response.content)
+            assert response.headers["cache-control"]=="no-store"
+            return load_workbook(BytesIO(response.content),read_only=True)
+        book=workbook(query)
+        rows=list(book["AP资源清单"].iter_rows())
+        assert len(rows)==2 and rows[1][2].value=="=literal" and rows[1][2].data_type=="s"
+        assert rows[1][3].value=="192.0.2.1" and rows[1][4].value is None and all(cell.value is None for cell in rows[1][7:])
+        book.close()
+        base={key:value for key,value in query.items() if key!="org_id"}
+        book=workbook(base|{"mode":"all"})
+        assert [row[2] for row in list(book["AP资源清单"].values)[1:]]==["=literal","Second AP"]
+        book.close()
+        book=workbook(base|{"mode":"selected","selected_ids":str(ap2)})
+        assert list(book["AP资源清单"].values)[1][2:5]==("Second AP",None,"192.0.2.2")
+        book.close()
+        assert client.get(path,params=base|{"mode":"selected","selected_ids":str(outside)},headers=_HEADERS).status_code==409
+        assert client.get(path,params=query|{"mode":"all"},headers=_HEADERS).status_code==400
+        assert client.get(path,params=query|{"requested_launch_id":"b"*32},headers=_HEADERS).status_code==409
+    assert _snapshot(site.root)==before
