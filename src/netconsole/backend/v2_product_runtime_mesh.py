@@ -138,6 +138,19 @@ class ProductRuntimeFiniteCoordinator:
     def _make_owner(self, device_id: int, address_id: int):
         raise NotImplementedError("concrete runtime finite owner required")
 
+    def _check_preparation(self, device_id: int):
+        previous = self._latest()
+        if previous is not None:
+            snapshot = previous.task_snapshot()
+            if (snapshot["status"] != "READ" or len(snapshot["tasks"]) != 1
+                or snapshot["tasks"][0]["state"] not in _TERMINAL
+                or previous.unattended_state in {"BUSY", "DRAIN_UNCONFIRMED", "NOT_STARTED"}):
+                raise RuntimeError("runtime Mesh-Link prior command is not terminal")
+
+    def _retain_prepared(self):
+        if len(self._prepared) >= _MAX_RETAINED:
+            self._prepared.popitem(last=False)
+
     def prepare(self, device_id: int, address_id: int, request_id: str) -> dict:
         """Private parent-only prepare. No device connection or credential yet."""
         require_id(device_id); require_id(address_id)
@@ -146,20 +159,13 @@ class ProductRuntimeFiniteCoordinator:
         with self._lock:
             if self._stopping or request_id in self._seen_requests:
                 raise PermissionError("runtime Mesh-Link owner stopping or duplicate private request")
-            previous = self._latest()
-            if previous is not None:
-                snapshot = previous.task_snapshot()
-                if (snapshot["status"] != "READ" or len(snapshot["tasks"]) != 1
-                    or snapshot["tasks"][0]["state"] not in _TERMINAL
-                    or previous.unattended_state in {"BUSY", "DRAIN_UNCONFIRMED", "NOT_STARTED"}):
-                    raise RuntimeError("runtime Mesh-Link prior command is not terminal")
+            self._check_preparation(device_id)
             # Retain replay tokens for the launch; a private parent request ID
             # never becomes an internal business identity. Reserve its use
             # before any allocation that might fail after consuming IDs.
             self._seen_requests.add(request_id)
             owner = self._make_owner(device_id, address_id)
-            if len(self._prepared) >= _MAX_RETAINED:
-                self._prepared.popitem(last=False)
+            self._retain_prepared()
             self._prepared[request_id] = _Prepared(request_id, owner, device_id, address_id)
             return owner.pending.scope
 

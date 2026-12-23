@@ -2656,6 +2656,7 @@ def open_v2_persistent_catalog(
                 "quick_ping_task": task_read,
                 "quick_ping_batch_tasks":direct_control+(runtime_quick_ping_batch.control_tasks() if runtime_quick_ping_batch is not None else []),
                 "optical_tasks":runtime_optical.control_tasks(collection_scheduler) if runtime_optical is not None else [],
+                "switch_port_tasks":runtime_switch_ports.control_tasks(collection_scheduler) if runtime_switch_ports is not None else [],
                 "heartbeat_batch_windows":runtime_heartbeat_batch.control_windows() if runtime_heartbeat_batch is not None else [],
                 "other_runs": runs,
                 "coverage": "CURRENT_HOST_BOUND_ONLY",
