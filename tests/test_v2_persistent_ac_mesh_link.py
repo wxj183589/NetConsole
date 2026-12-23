@@ -678,7 +678,10 @@ def test_product_ac_mesh_host_child_catalog_and_aggregate_ninth_owner(formal_ac_
         q={"site_id":"8","requested_launch_id":"b"*32,"device_id":str(slot.target.ac_id),"address_id":str(slot.target.address_id)}
         path="/api/v2/integer/catalog/ac-mesh-link"
         status=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
-        assert len(status["owners"])==9 and status["owners"]["ac_mesh_link"]["configured"]
+        assert set(status["owners"]) == {"quick_ping","syslog","heartbeat","fit_ap_optical","switch_lldp",
+            "switch_port_inventory","ac_fit_ap_resources","mr_mesh_link","ac_mesh_link","config_snapshot"}
+        assert not status["owners"]["config_snapshot"]["configured"]
+        assert status["owners"]["ac_mesh_link"]["configured"]
         assert not status["owners"]["mr_mesh_link"]["configured"]
         assert client.get(path+"/observations",params=q,headers=headers).json()["task_state"]=="ADMITTED"
         result=client.post(path+"/collect",params=q,headers={**headers,"x-netconsole-ac-mesh-request":request_id})
