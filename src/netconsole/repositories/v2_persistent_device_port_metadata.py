@@ -1,0 +1,34 @@
+"""Explicit registered port addition. Existing published port names/IDs unchanged."""
+from contextlib import closing
+from netconsole.core.v2_integer_identity import require_id,encode_id
+from netconsole.repositories.v2_integer_foundation import _name
+from netconsole.repositories.v2_persistent_device_batch import BatchScopeChanged
+from netconsole.utils.interface_normalize import normalize_interface_name
+
+
+def add_registered_port(site,device_id,expected_name,expected_kind,expected_org_id,port_name):
+    device_id=require_id(device_id)
+    name=_name(port_name)
+    if any(ord(c)<32 or ord(c)==127 for c in name):
+        raise ValueError("invalid concrete port name")
+    canonical=normalize_interface_name(name).casefold()
+    if not canonical:raise ValueError("invalid concrete port name")
+    with closing(site._open("static",writable=True)) as db,db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT name,kind,org_id,retired FROM devices WHERE device_id=?",(device_id,)).fetchone()!=(expected_name,expected_kind,expected_org_id,0):
+            raise BatchScopeChanged("selected device metadata changed or retired")
+        rows=db.execute("SELECT name FROM ports WHERE device_id=? ORDER BY port_id LIMIT 10001",(device_id,)).fetchall()
+        if len(rows)>=10001:raise ValueError("port registration scope exceeds limit")
+        if any(normalize_interface_name(prior).casefold()==canonical for prior, in rows):
+            raise BatchScopeChanged("registered port or recognized alias already exists")
+        identity=require_id(db.execute("INSERT INTO ports(device_id,name) VALUES (?,?)",(device_id,name)).lastrowid)
+        return identity
+
+
+def readback_registered_port(site,device_id,port_id,port_name):
+    with closing(site._open("static")) as db:
+        db.execute("PRAGMA query_only=ON");db.execute("BEGIN")
+        row=db.execute("SELECT device_id,name FROM ports WHERE port_id=?",(port_id,)).fetchone()
+        if row!=(device_id,_name(port_name)):
+            raise BatchScopeChanged("port registration readback mismatch")
+    return {"device_id":encode_id(device_id),"port_id":encode_id(port_id),"name":row[1]}

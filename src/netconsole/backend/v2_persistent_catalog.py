@@ -964,6 +964,7 @@ def open_v2_persistent_catalog(
                 "device_batch_organization_enabled": ordinary_static_write,
                 "device_batch_retire_enabled": ordinary_static_write,
                 "device_batch_create_enabled": ordinary_static_write,
+                "device_port_create_enabled": ordinary_static_write,
                 "device_backup_add_enabled": ordinary_static_write,
                 "device_primary_add_enabled": ordinary_static_write,
                 "organization_rename_enabled": ordinary_static_write,
@@ -1873,6 +1874,27 @@ def open_v2_persistent_catalog(
                     with runtime_metadata.hold_site() as (current,_,__):result={"rows":readback_device_import(current,destination,rows)}
             except DeviceImportRejected as exc:
                 raise HTTPException(409,detail={"code":"DEVICE_IMPORT_REJECTED","message":"设备导入未写入，请重新预览","details":{"errors":exc.errors}},headers=_NO_STORE) from None
+            except BatchScopeChanged as exc:
+                raise HTTPException(409,str(exc),headers=_NO_STORE) from None
+            except ValueError as exc:
+                raise HTTPException(400,str(exc),headers=_NO_STORE) from None
+            return {**binding,**result}
+
+        @app.post("/api/v2/integer/catalog/devices/{device_id}/ports")
+        def add_device_registered_port(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,payload:object=Body(...)):
+            writer=write_scope(site_id,response,metadata=True)
+            if writer is not runtime_metadata:
+                raise HTTPException(403,"ordinary native port registration unavailable",headers=_NO_STORE)
+            if requested_launch_id!=launch_id or sorted(key for key,_ in request.query_params.multi_items())!=["requested_launch_id","site_id"]:
+                raise HTTPException(409,"native port scope changed",headers=_NO_STORE)
+            if type(payload) is not dict or set(payload)!={"device_name","device_kind","expected_org_id","port_name"} or any(type(payload[k]) is not str for k in ("device_name","device_kind","port_name")):
+                raise HTTPException(422,"explicit registered device and port name required",headers=_NO_STORE)
+            from netconsole.repositories.v2_persistent_device_port_metadata import add_registered_port,readback_registered_port
+            from netconsole.repositories.v2_persistent_device_batch import _id,BatchScopeChanged
+            try:
+                identity=_id(device_id);org=_id(payload["expected_org_id"],True)
+                port_id=mutate(writer,lambda current:add_registered_port(current,identity,payload["device_name"],payload["device_kind"],org,payload["port_name"]))
+                with runtime_metadata.hold_site() as (current,_,__):result=readback_registered_port(current,identity,port_id,payload["port_name"])
             except BatchScopeChanged as exc:
                 raise HTTPException(409,str(exc),headers=_NO_STORE) from None
             except ValueError as exc:
