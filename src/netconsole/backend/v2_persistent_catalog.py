@@ -1745,12 +1745,13 @@ def open_v2_persistent_catalog(
             if launch_id != binding["launch_id"]:
                 raise HTTPException(409, "persistent V2 launch scope changed", headers=_NO_STORE)
             reader = runtime_quick_ping_history if runtime_admission is not None else quick_ping_history
-            if prior_launch_id is None and reader is None:
+            enrolled_read = runtime_admission is not None and quick_ping_prior_history is None
+            if prior_launch_id is None and reader is None and not enrolled_read:
                 raise HTTPException(403, "operator Quick Ping History approval required", headers=_NO_STORE)
             ranged = received_from is not None or received_before is not None
             paged = after_probe_sequence is not None or limit is not None or ranged
             requested_task, requested_session = _optional_id(task_id), _optional_id(session_id)
-            if prior_launch_id is None:
+            if prior_launch_id is None and not enrolled_read:
                 admitted = reader.approval.start.approved_admission
                 if (requested_task, requested_session) != (admitted.task_id, admitted.session_id):
                     raise HTTPException(409, "Quick Ping History task scope changed", headers=_NO_STORE)
@@ -1765,21 +1766,30 @@ def open_v2_persistent_catalog(
             page_meta = {}
             evidence_meta = {}
             try:
-                if prior_launch_id is None:
-                    probes = reader.read()
-                    target = reader.approval.start.scope.approved_request
-                    approved_address = reader.approval.start.approved_address
-                elif runtime_admission is not None and quick_ping_prior_history is None:
-                    if re.fullmatch("[a-f0-9]{32}", prior_launch_id) is None or prior_launch_id == launch_id:
+                if enrolled_read:
+                    # Ordinary enrolled history is a cold proof lookup of
+                    # exactly the selected persisted task/session/capture
+                    # launch, including earlier runs in the current launch.
+                    # It does not depend on or issue a live execution owner.
+                    if prior_launch_id is not None and (
+                            re.fullmatch("[a-f0-9]{32}", prior_launch_id) is None or prior_launch_id == launch_id):
                         raise ValueError("invalid prior Quick Ping capture launch")
+                    capture_launch = prior_launch_id or launch_id
+                    from netconsole.application.rail_transit.v2_persistent_history_index import _require_enrolled_history_target
                     with runtime_admission.hold_site() as (read_site, root, held):
                         verified, origin = read_enrolled_quick_ping_completion(
                             read_site, root, held, task_id=requested_task, session_id=requested_session,
-                            capture_launch_id=prior_launch_id, include_origin=True,
+                            capture_launch_id=capture_launch, include_origin=True,
                         )
                         target, probes, approved_address = verified
+                        _require_enrolled_history_target(read_site, target.device_id, target.address_id, target.role)
                     evidence_meta = {"evidence": "ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED"
-                                     if origin == "MACHINE_RETURN" else "ENROLLED_TASKS_RAW_FACTS_RECONCILED"}
+                                     if origin == "MACHINE_RETURN" else "ENROLLED_TASKS_RAW_FACTS_RECONCILED",
+                                     "source_id": encode_id(target.source_id), "generation_id": encode_id(target.generation_id)}
+                elif prior_launch_id is None:
+                    probes = reader.read()
+                    target = reader.approval.start.scope.approved_request
+                    approved_address = reader.approval.start.approved_address
                 else:
                     verified = quick_ping_prior_history.read_proof(prior_launch_id, requested_task, requested_session)
                     if type(verified) is not VerifiedQuickPingPriorHistory or encode_id(verified.target.site_id) != binding["site_id"]:
