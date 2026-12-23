@@ -216,6 +216,89 @@ describe('QuickPingPage', () => {
     wrapper.unmount()
   })
 
+  it('keeps the mature native route closed when Host approval is rejected', async () => {
+    enableNative()
+    nativeApi.target.mockRejectedValue(new Error('operator approval required'))
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { nativeState: string; nativeError: string; nativeCanStart: boolean; nativeCanStop: boolean }
+    expect(vm.nativeState).toBe('暂不可用')
+    expect(vm.nativeError).toBe('当前工作区尚未授权快速检测。')
+    expect(vm.nativeCanStart).toBe(false)
+    expect(vm.nativeCanStop).toBe(false)
+    expect(nativeApi.start).not.toHaveBeenCalled()
+    expect(nativeApi.history).not.toHaveBeenCalled()
+    expect(api.start).not.toHaveBeenCalled()
+    expect(api.list).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('can retry an unconfirmed stop, preserves completion witness uncertainty, and rejects a stale start failure', async () => {
+    enableNative()
+    let failStart!: (cause: unknown) => void
+    nativeApi.start.mockReturnValue(new Promise((_resolve, reject) => { failStart = reject }))
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { startNative: () => Promise<void>; stopNative: () => Promise<void>; nativeState: string; nativeCanStop: boolean; nativeCanStart: boolean }
+    const start = vm.startNative()
+    await flushPromises()
+    nativeApi.stop.mockRejectedValueOnce(new Error('Quick Ping drain is not confirmed'))
+    await vm.stopNative()
+    expect(vm.nativeState).toBe('停止未确认')
+    expect(vm.nativeCanStop).toBe(true)
+    expect(vm.nativeCanStart).toBe(false)
+    nativeApi.stop.mockResolvedValueOnce({ site_id: nativeScope.siteId, launch_id: nativeScope.launchId,
+      status: 'completed', task_id: 101, session_id: 202, completion_witness: 'UNCONFIRMED' })
+    nativeApi.history.mockResolvedValue({ site_id: nativeScope.siteId, launch_id: nativeScope.launchId, task_id: 101, session_id: 202, facts: [] })
+    await vm.stopNative()
+    expect(nativeApi.stop).toHaveBeenCalledTimes(2)
+    expect(vm.nativeState).toBe('已完成，结果待确认')
+    expect(vm.nativeCanStop).toBe(false)
+    failStart(new Error('delayed start transport failure'))
+    await start
+    expect(vm.nativeState).toBe('已完成，结果待确认')
+    expect(nativeApi.start).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+
+  it.each([false, true])('discards an old launch start/stop reply across a live site change (stop=%s)', async doStop => {
+    enableNative()
+    let resolveStart!: (value: unknown) => void, resolveStop!: (value: unknown) => void
+    nativeApi.start.mockReturnValue(new Promise(resolve => { resolveStart = resolve }))
+    nativeApi.stop.mockReturnValue(new Promise(resolve => { resolveStop = resolve }))
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { startNative: () => Promise<void>; stopNative: () => Promise<void>; nativeState: string; nativeFacts: unknown[]; nativeTaskId: string; nativeSessionId: string }
+    const start = vm.startNative()
+    await flushPromises()
+    const stop = doStop ? vm.stopNative() : undefined
+    await flushPromises()
+    const siteB = { siteId: '42', launchId: 'b'.repeat(32) }
+    runtime.config = { integerPersistentReadOnly: siteB }
+    nativeApi.ready.mockResolvedValue({ site_id: siteB.siteId, launch_id: siteB.launchId, model: 'netconsole-v2-integer', schema_version: 1, status: 'ready' })
+    nativeApi.target.mockResolvedValue({ ...nativeTarget, site_id: siteB.siteId, launch_id: siteB.launchId, device_id: 12 })
+    nativeApi.devices.mockResolvedValue({ site_id: siteB.siteId, launch_id: siteB.launchId, items: [{ device_id: 12, name: 'AC-B' }], next_cursor: null, has_more: false })
+    nativeApi.device.mockResolvedValue(nativeDetailForScope(siteB, 12, 'AC-B'))
+    nativeApi.status.mockResolvedValue({ site_id: siteB.siteId, launch_id: siteB.launchId, status: 'ready' })
+    setActiveSiteContext({ site_id: siteB.siteId, display_name: 'Synthetic B', revision: 'r2' })
+    await flushPromises()
+    expect(vm.nativeState).toBe('未开始')
+    expect((nativeApi.start.mock.calls[0]?.[2] as AbortSignal).aborted).toBe(true)
+    if (doStop) {
+      expect((nativeApi.stop.mock.calls[0]?.[2] as AbortSignal).aborted).toBe(true)
+      resolveStop({ site_id: nativeScope.siteId, launch_id: nativeScope.launchId, status: 'cancelled' })
+      await stop
+    }
+    resolveStart({ site_id: nativeScope.siteId, launch_id: nativeScope.launchId, status: 'completed', task_id: 101, session_id: 202, completion_witness: 'PERSISTED' })
+    await start
+    expect(vm.nativeState).toBe('未开始')
+    expect(vm.nativeFacts).toEqual([])
+    expect(vm.nativeTaskId).toBe('')
+    expect(vm.nativeSessionId).toBe('')
+    expect(nativeApi.history).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('discards a late device response after an exact device selection changes', async () => {
     enableNative()
     let resolveFirst!: (value: unknown) => void

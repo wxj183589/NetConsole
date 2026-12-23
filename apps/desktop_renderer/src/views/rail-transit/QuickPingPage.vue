@@ -7,6 +7,7 @@ import type { GroundQuickPingRun, GroundQuickPingTarget, GroundTrain } from '../
 import QuickPingChart from '../../components/ground-unattended/QuickPingChart.vue'
 import { isFeatureEnabled, isFeatureVisible } from '../../features'
 import { t } from '../../i18n/runtime'
+import { apiErrorDetail } from '../../api/client'
 import {
   getIntegerCatalogDevice, getIntegerQuickPingApprovedTarget, getIntegerQuickPingHistory, getIntegerQuickPingStatus, getIntegerRuntimeReady,
   listIntegerCatalogDevices, startIntegerQuickPing, stopIntegerQuickPing, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail,
@@ -36,6 +37,7 @@ const nativeSessionId = ref('')
 const nativeConfiguration = computed(() => nativeApprovedTarget.value?.configuration)
 let nativeController: AbortController | undefined
 let nativeStopController: AbortController | undefined
+let nativeStopRevision = 0
 let nativeDeviceController: AbortController | undefined
 let nativeHistoryController: AbortController | undefined
 let nativeGeneration = 0
@@ -52,7 +54,7 @@ const nativeCanStart = computed(() => {
     && address && nativeAddressId.value === String(approved.address_id)
     && address.role === approved.role && address.address === approved.address)
 })
-const nativeCanStop = computed(() => Boolean(nativeScope.value && ['检测中', '正在停止'].includes(nativeState.value)))
+const nativeCanStop = computed(() => Boolean(nativeScope.value && ['检测中', '停止未确认'].includes(nativeState.value)))
 const nativeChartRows = computed(() => nativeFacts.value.map((fact) => ({
     received_at: fact.received_at,
     target_ip: nativeApprovedTarget.value?.address || '',
@@ -97,7 +99,7 @@ function currentNativeScope(): { siteId: string; launchId: string } | undefined 
   const scope = getRuntimeConfig().integerPersistentReadOnly
   const site = activeSiteContext.value
   if (!nativeRuntimeAvailable.value || !scope || siteContextState.value === 'switching'
-    || (props.nativeOnly && (!site || siteContextState.value !== 'ready')) || site && site.siteId !== scope.siteId) return undefined
+    || (props.nativeOnly && (!site || siteContextState.value !== 'ready' || site.revision !== scope.launchId)) || site && site.siteId !== scope.siteId) return undefined
   return scope
 }
 
@@ -112,7 +114,7 @@ function nativeStatusLabel(status: IntegerQuickPingStatus): string {
   if (status.status === 'cancelled') return '已取消'
   if (status.status === 'failed') return '失败'
   if (status.status === 'drain_unconfirmed') return '停止未确认'
-  return '未开始'
+  return status.status === 'ready' ? '未开始' : '暂不可用'
 }
 
 function nativeOutcomeLabel(outcome: IntegerQuickPingFact['outcome']): string {
@@ -162,6 +164,7 @@ async function initializeNative(): Promise<void> {
   const generation = ++nativeGeneration
   nativeController?.abort()
   const controller = nativeController = new AbortController()
+  nativeStopController?.abort(); nativeStopController = undefined
   nativeDeviceController?.abort()
   nativeHistoryController?.abort()
   nativeDeviceRequest += 1
@@ -236,7 +239,7 @@ async function readNativeHistory(taskId: string, sessionId: string, parentSignal
       ...(end ? { receivedBefore: end.toISOString() } : {}),
       signal,
     })
-    if (generation !== nativeGeneration || request !== nativeHistoryRequest || signal.aborted) return false
+    if (generation !== nativeGeneration || request !== nativeHistoryRequest || signal.aborted || !exactNativeScope(scope)) return false
     if (String(history.site_id) !== scope.siteId || history.launch_id !== scope.launchId
       || String(history.task_id) !== taskId || String(history.session_id) !== sessionId) {
       throw new Error('Quick Ping 历史结果与当前检测不匹配')
@@ -255,11 +258,12 @@ async function readNativeHistory(taskId: string, sessionId: string, parentSignal
 }
 
 async function startNative(): Promise<void> {
-  if (!nativeScope.value || !exactNativeScope(nativeScope.value) || !nativeCanStart.value || nativeLoading.value) {
+  const scope = nativeScope.value
+  if (!scope || !exactNativeScope(scope) || !nativeCanStart.value || nativeLoading.value) {
     nativeError.value = '请选择可用的设备和管理地址。'
     return
   }
-  const generation = nativeGeneration
+  const generation = nativeGeneration, stopRevision = nativeStopRevision
   nativeController?.abort()
   nativeHistoryController?.abort()
   nativeLoading.value = true
@@ -269,9 +273,14 @@ async function startNative(): Promise<void> {
   nativeTaskId.value = ''
   nativeSessionId.value = ''
   const controller = nativeController = new AbortController()
+  // A stop request owns the newer lifecycle observation. Its result must not
+  // be overwritten by the older start request (including transport failures).
+  const current = () => generation === nativeGeneration && nativeController === controller
+    && stopRevision === nativeStopRevision && !controller.signal.aborted && exactNativeScope(scope)
   try {
-    const started = await startIntegerQuickPing(nativeScope.value.siteId, nativeScope.value.launchId, controller.signal)
-    if (String(started.site_id) !== nativeScope.value.siteId || started.launch_id !== nativeScope.value.launchId) {
+    const started = await startIntegerQuickPing(scope.siteId, scope.launchId, controller.signal)
+    if (!current()) return
+    if (String(started.site_id) !== scope.siteId || started.launch_id !== scope.launchId) {
       throw new Error('Quick Ping 结果与当前局点不匹配')
     }
     if (started.status === 'cancelled') {
@@ -279,18 +288,29 @@ async function startNative(): Promise<void> {
       nativeError.value = '检测已取消，已保留已经确认的原始证据。'
       return
     }
-    if (started.status !== 'completed' || !started.task_id || !started.session_id) throw new Error('Quick Ping 未完成')
+    if (started.status === 'failed') {
+      nativeState.value = '失败'
+      nativeError.value = '检测已结束但未成功完成，结果未确认。'
+      return
+    }
+    if (started.status !== 'completed') throw new Error('Quick Ping 未完成')
+    nativeState.value = '已完成，结果待确认'
+    if (!started.task_id || !started.session_id) {
+      nativeError.value = '已完成的 Quick Ping 未取得任务或历史证据。'
+      return
+    }
     const taskId = String(started.task_id), sessionId = String(started.session_id)
     nativeTaskId.value = taskId
     nativeSessionId.value = sessionId
-    if (!await readNativeHistory(taskId, sessionId, controller.signal)) throw new Error('历史结果暂时不可用')
-    if (generation === nativeGeneration && !controller.signal.aborted) {
-      nativeState.value = started.completion_witness === 'PERSISTED' ? '已完成' : '已完成，结果待确认'
-    }
+    if (!await readNativeHistory(taskId, sessionId, controller.signal)) return
+    if (current()) nativeState.value = nativeStatusLabel(started)
   } catch (cause) {
-    if (generation === nativeGeneration && !controller.signal.aborted) {
-      nativeState.value = '失败'
-      nativeError.value = nativeErrorText(cause, '快速检测失败，请稍后重试。')
+    if (current()) {
+      // A lost start response may still represent an admitted/running task.
+      // Keep the approved native stop action available; never re-submit it.
+      const status = apiErrorDetail(cause).status
+      nativeState.value = status === 401 || status === 403 ? '暂不可用' : '停止未确认'
+      nativeError.value = nativeErrorText(cause, '快速检测结果未确认，请通过停止检测核对任务状态。')
     }
   } finally { if (nativeController === controller) nativeLoading.value = false }
 }
@@ -298,11 +318,19 @@ async function startNative(): Promise<void> {
 async function stopNative(): Promise<void> {
   const scope = nativeScope.value
   if (!scope || !exactNativeScope(scope) || !nativeCanStop.value || nativeStopController) return
+  const generation = nativeGeneration
+  ++nativeStopRevision
+  // A readback from an earlier start is stale as soon as stop obtains the
+  // newer lifecycle observation. Keep the original start POST itself alive.
+  nativeHistoryRequest += 1; nativeHistoryController?.abort()
   nativeState.value = '正在停止'
   nativeError.value = ''
   const controller = nativeStopController = new AbortController()
+  const current = () => generation === nativeGeneration && nativeStopController === controller
+    && !controller.signal.aborted && exactNativeScope(scope)
   try {
     const stopped = await stopIntegerQuickPing(scope.siteId, scope.launchId, controller.signal)
+    if (!current()) return
     if (String(stopped.site_id) !== scope.siteId || stopped.launch_id !== scope.launchId) {
       throw new Error('Quick Ping 停止结果与当前局点不匹配')
     }
@@ -310,21 +338,27 @@ async function stopNative(): Promise<void> {
       nativeState.value = '已取消'
       nativeError.value = '检测已取消，已保留已经确认的原始证据。'
     } else if (stopped.status === 'completed') {
-      nativeState.value = '已完成'
+      nativeState.value = '已完成，结果待确认'
       if (stopped.task_id !== undefined) nativeTaskId.value = String(stopped.task_id)
       if (stopped.session_id !== undefined) nativeSessionId.value = String(stopped.session_id)
-      if (nativeTaskId.value && nativeSessionId.value
-        && !await readNativeHistory(nativeTaskId.value, nativeSessionId.value, controller.signal)) {
-        throw new Error('停止后的 Quick Ping 历史结果暂时不可用')
+      if (!nativeTaskId.value || !nativeSessionId.value) {
+        nativeError.value = '已完成的 Quick Ping 未取得任务或历史证据。'
+        return
       }
+      if (await readNativeHistory(nativeTaskId.value, nativeSessionId.value, controller.signal) && current()) {
+        nativeState.value = nativeStatusLabel(stopped)
+      }
+    } else if (stopped.status === 'failed') {
+      nativeState.value = '失败'
+      nativeError.value = '检测已结束但未成功完成，结果未确认。'
     } else {
       nativeState.value = '停止未确认'
-      nativeError.value = '停止尚未确认完成，请稍后重试。'
+      nativeError.value = '停止尚未确认完成，请重试停止检测或使用统一排空。'
     }
   } catch (cause) {
-    if (!controller.signal.aborted) {
+    if (current()) {
       nativeState.value = '停止未确认'
-      nativeError.value = nativeErrorText(cause, '停止尚未确认完成，请稍后重试。')
+      nativeError.value = nativeErrorText(cause, '停止尚未确认完成，请重试停止检测或使用统一排空。')
     }
   } finally {
     if (nativeStopController === controller) nativeStopController = undefined
