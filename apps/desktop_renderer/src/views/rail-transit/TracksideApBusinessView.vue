@@ -553,6 +553,10 @@ async function runNativeOpticalBatch(targets: NativeApSelectionTarget[]) {
     || nativeOpticalReviewBusy.value || !targets.length || targets.length > 1000) return
   const key=nativeScopeKey.value,revision=++nativeBatchRevision
   invalidateNativeOpticalReview()
+  // A completed batch may still have an id in the view. Clear it before a
+  // new admission so an unconfirmed start cannot expose the previous batch
+  // as the stop/recovery target.
+  currentNativeBatchId.value = undefined
   nativeBatchBusy.value = nativeCollectionBusy.value = true
   nativeBatchStop.value = false
   nativeBatchHistoryTarget.value = undefined
@@ -565,7 +569,11 @@ async function runNativeOpticalBatch(targets: NativeApSelectionTarget[]) {
       currentNativeBatchId.value = result.batchId
       await pollNativeOpticalBatch(scope,key,revision,result.batchId,targets)
     } else if (result.status === 'unconfirmed') {
-      nativeBatchNotice.value = '启动结果未确认，请刷新当前批次状态。'
+      nativeBatchNotice.value = '启动结果未确认，正在读取当前批次状态。'
+      // The bridge could not prove admission, but the formal status endpoint
+      // remains the authority. Read it before exposing stop/recovery so any
+      // batch id is the one returned by the current runtime state.
+      await pollNativeOpticalBatch(scope,key,revision)
     } else {
       nativeBatchNotice.value = result.status === 'cancelled' ? '已取消，没有开始采集。' : '批次未获准，未开始采集。'
       nativeBatchResults.value = nativeBatchResults.value.map(row => ({...row,state:'not_submitted',status:'未提交'}))

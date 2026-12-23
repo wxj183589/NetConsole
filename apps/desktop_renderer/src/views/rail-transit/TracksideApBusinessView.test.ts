@@ -1056,7 +1056,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
-  it.each(['raw-only', 'operator-stop', 'site-change','drain-unconfirmed'] as const)('uses ordinary runtime selected AP collection, exact readback and safe queue stop (%s)', async scenario => {
+  it.each(['raw-only', 'operator-stop', 'site-change','drain-unconfirmed','start-unconfirmed'] as const)('uses ordinary runtime selected AP collection, exact readback and safe queue stop (%s)', async scenario => {
     const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const base: NativeRow = {
       fit_ap_id: '9007199254740995', ac_id: 3, planning_state: 'not_recorded', association_state: 'unavailable',
@@ -1089,9 +1089,14 @@ describe('TracksideApBusinessView mounted behavior', () => {
     const targets = rows.map((row,index) => ({device_id:String(row.fit_ap_id),address_id:String(41+index),
       ac_id:'3',role:'PRIMARY',address:`192.0.2.${11+index}`}))
     let finish!: (result: unknown) => void
-    platformMocks.startOpticalBatch.mockResolvedValue({status:'accepted',batchId})
+    const unconfirmedReadback = {site_id:scope.siteId,launch_id:scope.launchId,batch_id:batchId,status:'completed' as const,
+      items:targets.map((target,index)=>({...target,name:rows[index].ap_name,state:index===0?'observed' as const:'not_submitted' as const,
+        task_id:index===0?'11':null,session_id:index===0?'21':null,raw_receipt_sha256:index===0?'a'.repeat(64):null,
+        fact_count:index===0?1:null,reason:null}))}
+    platformMocks.startOpticalBatch.mockResolvedValue({status:scenario==='start-unconfirmed'?'unconfirmed':'accepted',batchId})
     platformMocks.getOpticalBatch.mockResolvedValueOnce({site_id:scope.siteId,launch_id:scope.launchId,batch_id:null,status:'idle',items:[]})
-      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    if (scenario === 'start-unconfirmed') platformMocks.getOpticalBatch.mockResolvedValueOnce(unconfirmedReadback)
+    else platformMocks.getOpticalBatch.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
     platformMocks.stopOpticalBatch.mockResolvedValue({status:'running'})
     setSiteContextMode('v2-product')
     setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
@@ -1109,6 +1114,16 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
     expect(platformMocks.startOpticalBatch).toHaveBeenCalledExactlyOnceWith(targets)
     expect(platformMocks.requestV2NativeCollection).not.toHaveBeenCalled()
+    if (scenario === 'start-unconfirmed') {
+      const basket = wrapper.get('[aria-label="AP 原生批量任务"]')
+      expect(platformMocks.getOpticalBatch).toHaveBeenCalledTimes(2)
+      expect(basket.text()).toContain('First AP · 192.0.2.11：实际事实及原始数据已经核证 · 1 条')
+      expect(basket.text()).toContain('Task 11 · Session 21')
+      expect(basket.text()).toContain(`Raw ${'a'.repeat(64)}`)
+      expect(basket.text()).not.toContain('启动结果未确认，请刷新当前批次状态。')
+      wrapper.unmount()
+      return
+    }
     if (scenario === 'operator-stop') {
       await buttons(wrapper, '停止批量采集并排空')[0].trigger('click')
       expect(platformMocks.stopOpticalBatch).toHaveBeenCalledWith(scope,batchId)
