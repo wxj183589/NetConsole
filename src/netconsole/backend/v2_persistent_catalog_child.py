@@ -1523,15 +1523,21 @@ def serve_from_parent(
                     yield
 
             @contextmanager
-            def capture_machine_results(previous_tasks, *, lldp=False, optical=False):
+            def capture_machine_results(previous_tasks, *, lldp=False, optical=False, mesh_operation=None):
                 with hold_machine_results(lldp=lldp, optical=optical), native_machine_return_raw_reader(
                     machine_site, root_volume_id=enrollment.approved_root_volume_id,
                     root_file_id=enrollment.approved_root_file_id,
                 ) as read_raw:
+                    operations = (
+                        frozenset({mesh_operation}) if mesh_operation in {"MR_MESH_LINK", "AC_MESH_LINK"}
+                        else frozenset({"FIT_AP_OPTICAL"}) if optical
+                        else frozenset({"SWITCH_LLDP"}) if lldp
+                        else frozenset({"AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY"})
+                    )
                     yield capture_machine_return_facts(
                         machine_site, source_id=machine_source_id, generation_id=machine_generation_id,
                         exported_task_ids=previous_tasks, read_raw_pair=read_raw,
-                        **({"operations": frozenset({"FIT_AP_OPTICAL"})} if optical else {"operations": frozenset({"SWITCH_LLDP"})} if lldp else {}),
+                        operations=operations,
                     )
 
             if approved_launch is not None and product_approval_provider is not None:
@@ -1758,6 +1764,10 @@ def serve_from_parent(
                                 capture_lldp_return=(lambda previous: capture_machine_results(previous, lldp=True)) if can_return_lldp_results else None,
                                 hold_optical_return=(lambda: hold_machine_results(optical=True)) if can_return_optical_results else None,
                                 hold_lldp_return=(lambda: hold_machine_results(lldp=True)) if can_return_lldp_results else None,
+                                capture_mr_mesh_return=(lambda previous: capture_machine_results(previous, mesh_operation="MR_MESH_LINK")) if can_return_collection_results else None,
+                                capture_ac_mesh_return=(lambda previous: capture_machine_results(previous, mesh_operation="AC_MESH_LINK")) if can_return_collection_results else None,
+                                hold_mr_mesh_return=(lambda: hold_machine_results()) if can_return_collection_results else None,
+                                hold_ac_mesh_return=(lambda: hold_machine_results()) if can_return_collection_results else None,
                             )
                             or _machine_import_command(
                                 command, destination=export_destination, write_owner=machine_write_owner,
