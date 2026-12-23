@@ -1,7 +1,7 @@
-import type { V2MeshBatchRequest, V2MeshBatchResult } from '../../../desktop_electron/src/shared/bridge'
+import type { V2MeshBatchCancelResult, V2MeshBatchRequest, V2MeshBatchResult } from '../../../desktop_electron/src/shared/bridge'
 import { getPlatformAdapter } from '../platform/runtime'
 
-export type { V2MeshBatchOperation, V2MeshBatchTarget, V2MeshBatchRequest, V2MeshBatchResult } from '../../../desktop_electron/src/shared/bridge'
+export type { V2MeshBatchCancelResult, V2MeshBatchOperation, V2MeshBatchTarget, V2MeshBatchRequest, V2MeshBatchResult } from '../../../desktop_electron/src/shared/bridge'
 export type V2MeshBatchItemResult = V2MeshBatchResult['items'][number]
 
 function assertMeshBatchResult(value: V2MeshBatchResult, request: V2MeshBatchRequest): V2MeshBatchResult {
@@ -42,4 +42,10 @@ export async function startMeshBatch(request: V2MeshBatchRequest): Promise<V2Mes
   const adapter = getPlatformAdapter()
   if (!adapter.startV2MeshBatch) throw new Error('当前桌面未提供正式 MESH 批量采集入口')
   return assertMeshBatchResult(await adapter.startV2MeshBatch(request), request)
+}
+
+export async function cancelMeshBatch(): Promise<V2MeshBatchCancelResult> {
+  const adapter = getPlatformAdapter()
+  if (!adapter.cancelV2MeshBatch) throw new Error('当前桌面未提供 MESH 批量取消入口')
+  return adapter.cancelV2MeshBatch()
 }

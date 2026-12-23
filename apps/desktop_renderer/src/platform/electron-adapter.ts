@@ -44,6 +44,7 @@ export function createElectronAdapter(bridge: NetConsoleDesktopBridge): Platform
       if (!bridge.startV2MeshBatch) throw new Error('当前 Electron 不支持正式 MESH 批量采集')
       return bridge.startV2MeshBatch(request)
     },
+    cancelV2MeshBatch: async () => bridge.cancelV2MeshBatch?.() ?? { status: 'idle' },
     requestV2NativeCollection: async request => {
       if (!bridge.requestV2NativeCollection) throw new Error('V2 原生采集入口未加载，请完全退出 NetConsole 后重启')
       return bridge.requestV2NativeCollection(request)
