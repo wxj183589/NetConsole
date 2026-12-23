@@ -483,3 +483,86 @@ def test_ephemeral_pair_does_not_retry_non_conflict_and_closes_tcp(monkeypatch):
             stop_requested=Event(), submit=lambda *_: True, report_rejection=lambda *_: None,
         )
     assert len(seen) == 1 and seen[0].socket.fileno() == -1
+
+
+def test_native_group_stop_waits_for_admitted_pending_group_and_validates_receipts(monkeypatch):
+    from netconsole.services.ground_unattended import integer_syslog_ingress as module
+    monkeypatch.setattr(module, "_GROUP_WAIT_SECONDS", 0.03)
+
+    class NativeBatch(MemoryIntegerRaw):
+        def __init__(self):
+            super().__init__()
+            self.entered = Event()
+            self.release = Event()
+            self.groups = []
+
+        def persist_batch(self, envelopes):
+            self.groups.append(envelopes)
+            if len(self.groups) == 1:
+                self.entered.set()
+                assert self.release.wait(2)
+            return tuple(self.persist(item) for item in envelopes)
+
+    durable = NativeBatch()
+    published = []
+    ingress = IntegerSyslogIngress(
+        site_id=SITE_ID, run_id=RUN_ID, durable=durable,
+        publish=lambda envelope, receipt: published.append((envelope, receipt)),
+    )
+    address = ingress.start()
+    stopped = []
+    control = None
+    try:
+        with socket.create_connection(address, timeout=2) as first, socket.create_connection(address, timeout=2) as second:
+            first.sendall(b"3 one")
+            assert durable.entered.wait(2)
+            second.sendall(b"3 two")
+            # Verify admission to pending group (not merely an OS socket read).
+            _wait_for(lambda: ingress._sequence == 2)
+            control = Thread(target=lambda: stopped.append(ingress.stop(timeout=2)))
+            control.start()
+            _wait_for(ingress._stop.is_set)
+            assert not published and not stopped
+            durable.release.set()
+            control.join(3)
+        assert stopped == [True]
+        assert not ingress.loss_snapshot().get("failure_code")
+        assert [(env.sequence, env.payload, receipt.sequence) for env,receipt in published] == [
+            (1,b"one",1),(2,b"two",2)
+        ]
+        assert not ingress._batch_pending and not ingress._batch_active
+    finally:
+        durable.release.set()
+        if control is not None:
+            control.join(3)
+        ingress.stop()
+
+
+def test_native_udp_already_received_datagram_survives_listener_close_during_burst(monkeypatch):
+    from netconsole.services.ground_unattended import integer_syslog_ingress as module
+
+    class NativeBatch(MemoryIntegerRaw):
+        def persist_batch(self, envelopes):
+            return tuple(self.persist(item) for item in envelopes)
+
+    durable = NativeBatch()
+    published = []
+    ingress = IntegerSyslogIngress(
+        site_id=SITE_ID, run_id=RUN_ID, durable=durable,
+        publish=lambda envelope, receipt: published.append((envelope, receipt)),
+    )
+    address = ingress.start()
+    def close_after_receive(*_args):
+        ingress.request_shutdown()
+        raise ValueError("file descriptor cannot be a negative integer")
+    monkeypatch.setattr(module, "select", close_after_receive)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.sendto(b"already received\xff", address)
+        _wait_for(lambda: len(published) == 1)
+        assert ingress.stop() and not ingress.loss_snapshot().get("failure_code")
+        assert published[0][0].payload == b"already received\xff"
+        assert ingress.handoff(b"not admitted after stop", ("127.0.0.1",5514),"UDP") is None
+        assert ingress.loss_snapshot()["rejected_before_admission"] == 1
+    finally:
+        ingress.stop()

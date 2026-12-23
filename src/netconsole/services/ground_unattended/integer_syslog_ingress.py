@@ -576,6 +576,8 @@ class IntegerSyslogIngress:
     def _receive_native_udp(self, sock) -> None:
         # Drain only datagrams already readable into a bounded group; no
         # waiting for future traffic or introducing an unbounded receive queue.
+        with self._lock:
+            receive_scope = self._admission
         while not self._stop.is_set():
             try:
                 payload, source = sock.recvfrom(UDP_MAX_PAYLOAD)
@@ -595,13 +597,16 @@ class IntegerSyslogIngress:
                     records.append((payload, *self._validate_source(source), IntegerSyslogTransport.UDP, time_ns()))
                 except socket.timeout:
                     break
-                except OSError as exc:
+                except (OSError, ValueError) as exc:
+                    # A concurrent socket close may surface as a negative fd
+                    # in select(), not OSError. The already received prefix
+                    # still goes through the same explicit admission path.
                     error = exc
                     break
-            self._group_handoff_records(tuple(records))
+            self._group_handoff_records(tuple(records), received_scope=receive_scope)
             if error is not None:
                 if not self._stop.is_set():
-                    self._on_socket_error(error)
+                    self._on_socket_error(error if isinstance(error, OSError) else OSError(str(error)))
                 return
 
     def _serve_tcp(self, server: TcpServer | None) -> None:
@@ -664,7 +669,9 @@ class IntegerSyslogIngress:
     def _group_handoff(self, payload, source_ip, source_port, transport, received_ns):
         return self._group_handoff_records(((payload, source_ip, source_port, transport, received_ns),))[0]
 
-    def _group_handoff_records(self, records):
+    def _group_handoff_records(self, records, *, received_scope=None):
+        if not 1 <= len(records) <= _GROUP_RECORDS:
+            raise ValueError("native Syslog group exceeds record budget")
         condition = self._batch_condition
         with condition:
             # Existing bounded TCP/UDP workers wait here instead of accepting
@@ -672,9 +679,22 @@ class IntegerSyslogIngress:
             condition.wait_for(lambda: len(self._batch_pending) + len(records) <= _GROUP_RECORDS or self._batch_failed)
             with self._lock:
                 admission = self._admission
-                if self._batch_failed or self._stop.is_set() or admission is None or self._state not in {
-                    IntegerSyslogIngressState.RUNNING, IntegerSyslogIngressState.PARTIAL,
-                }:
+                # Only the native UDP worker may drain datagrams it already
+                # read while owning the active run. Stop joins this worker
+                # before the native writer is closed. Public handoff calls
+                # cannot supply this scope or admit new frames after stop.
+                draining_received = (
+                    received_scope is not None and self._stop.is_set()
+                    and (admission is None or admission == received_scope)
+                    and self._failure_code in {None, "DRAIN_UNCONFIRMED"}
+                )
+                if draining_received:
+                    admission = received_scope
+                if self._batch_failed or admission is None or (not draining_received and (
+                    self._stop.is_set() or self._state not in {
+                        IntegerSyslogIngressState.RUNNING, IntegerSyslogIngressState.PARTIAL,
+                    }
+                )):
                     self._rejected_before_admission = min(self._rejected_before_admission + len(records), 2**63 - 1)
                     return (None,) * len(records)
                 first = _positive_integer(self._sequence + 1, "sequence")
@@ -708,7 +728,7 @@ class IntegerSyslogIngress:
                 raise ValueError("integer Raw batch did not return every durable receipt")
             receipts = tuple(self._validate_receipt(env, receipt)
                              for env, receipt in zip(envelopes, returned))
-        except Exception as exc:
+        except BaseException as exc:
             failed = True
             with self._lock:
                 self._unconfirmed_records += len(group)
@@ -719,7 +739,7 @@ class IntegerSyslogIngress:
                 for frame, receipt in zip(group, receipts):
                     self._publish(frame.envelope, receipt)
                     frame.receipt = receipt
-            except Exception as exc:
+            except BaseException as exc:
                 failed = True
                 self._fail_closed(f"integer Syslog publication failed: {type(exc).__name__}: {exc}",
                                   code="PUBLICATION_FAILED")
