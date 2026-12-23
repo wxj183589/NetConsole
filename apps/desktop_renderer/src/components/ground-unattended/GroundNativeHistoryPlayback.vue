@@ -14,6 +14,7 @@ import { getCopySyslogHistory, getEnrolledSyslogHistory, type SyslogReplaySelect
 import { getLiveSyslogReplay, type LiveSyslogReplayPage } from '../../api/v2LiveSyslogReplay'
 import { historyPageClipboard } from './nativeHistoryPageClipboard'
 import QuickPingChart from './QuickPingChart.vue'
+import GroundNativeCombinedHistory from './GroundNativeCombinedHistory.vue'
 import GroundCopyUnassociatedSyslog from './GroundCopyUnassociatedSyslog.vue'
 import { completeQuickPingProbeChart, singleHeartbeatProbeChart, type HeartbeatProbeFact } from './nativeHistoryProbePoints'
 import { MAX_HISTORY_REVIEW_ROWS, reviewHistoryRange, type HistoryReviewResult } from './nativeHistoryRangeReview'
@@ -77,6 +78,8 @@ const nearbyLogPageNumber = ref(0)
 let nearbyLogRequest: AbortController | undefined
 
 
+const combined = ref(false)
+const detailScope = ref<HistorySelection>()
 const facts = ref<IntegerQuickPingFact[]>([])
 const historicalAddress = ref<string | null>(null)
 const factEvidence = ref<'independent' | 'copy' | 'enrolled' | 'machine-return'>('independent')
@@ -98,7 +101,7 @@ const selectedDevice = computed(() => devices.value.find(item => String(item.dev
 const siteName = computed(() => activeSiteContext.value?.displayName || '当前局点')
 const addressLabel = (role: string) => role === 'PRIMARY' ? '主管理地址' : '备用管理地址'
 const probeChart = computed(() => {
-  const requested = queryScope.value
+  const requested = detailScope.value ?? queryScope.value
   if (!requested || requested.kind === 'SYSLOG') return undefined
   if (requested.kind === 'HEARTBEAT') return heartbeatFact.value ? singleHeartbeatProbeChart(heartbeatFact.value, addressLabel(requested.role)) : undefined
   return completeQuickPingProbeChart(facts.value, addressLabel(requested.role), historicalAddress.value)
@@ -135,6 +138,13 @@ const selection = computed<HistorySelection | SyslogReplaySelection | undefined>
   if (kind.value === 'SYSLOG') return { ...base, kind: 'SYSLOG' }
   return { ...base, kind: kind.value, role: address.role }
 })
+const combinedTarget = computed(() => {
+  const requested = selection.value, address = selectedAddress.value
+  if (!requested || !address || (address.role !== 'PRIMARY' && address.role !== 'BACKUP')) return undefined
+  const {kind: _kind, ...target} = requested
+  return {...target, role: address.role as 'PRIMARY' | 'BACKUP'}
+})
+function openCombined() { clearHistory(); if (combinedTarget.value && pagedSyslog.value) combined.value = true }
 const exportSelection = computed(() => {
   const requested = selection.value
   if (!requested || (requested.kind === 'QUICK_PING' && !enrolledHistory.value) || unassociatedMode.value) return undefined
@@ -153,6 +163,7 @@ function current(expected: Scope, controller: AbortController) {
   return visible && !controller.signal.aborted && !!binding && binding.siteId === expected.siteId && binding.launchId === expected.launchId
 }
 function clearFacts() {
+  detailScope.value = undefined
   factRequest?.abort(); factRequest = undefined; facts.value = []; heartbeatFact.value = undefined; historicalAddress.value = null; factEvidence.value = 'independent'
   factError.value = ''; factLoading.value = false
 }
@@ -167,6 +178,7 @@ function clearNeighbors() {
   neighborCursors.value = [undefined]; neighborPageNumber.value = 0
 }
 function clearHistory() {
+  combined.value = false
   clearObservationFocus(); clearNearbyLogs(); clearNeighbors()
   reviewRequest?.abort(); reviewRequest = undefined; rangeReview.value = undefined; rangeReviewKind.value = undefined
   historyRequest?.abort(); historyRequest = undefined; page.value = undefined; syslogPage.value = undefined; queryScope.value = undefined
@@ -402,10 +414,10 @@ const neighborColumns: NcTableColumn<HistoryIndexItem>[] = [
   { key: 'role', label: '地址角色', displayValue: row => addressLabel(row.role) },
   { key: 'evidence', label: '证据', displayValue: () => '已提交事实索引' },
 ]
-async function readFacts(row: HistoryIndexItem) {
-  const requested = queryScope.value
+async function readFacts(row: HistoryIndexItem, combinedSelection?: HistorySelection) {
+  const requested = combinedSelection ?? queryScope.value
   if (!requested || requested.kind !== 'QUICK_PING' || !row.capture_launch_id || row.session_id === null || row.task_id === null) return
-  clearFacts(); factLoading.value = true
+  clearFacts(); detailScope.value = combinedSelection; factLoading.value = true
   const controller = factRequest = new AbortController()
   const prior = row.capture_launch_id === requested.launchId ? undefined : row.capture_launch_id
   try {
@@ -433,11 +445,11 @@ async function readFacts(row: HistoryIndexItem) {
   } catch { if (factRequest === controller && current(requested, controller)) factError.value = '历史采样事实需独立批准，当前不可读。' }
   finally { if (factRequest === controller) factLoading.value = false }
 }
-async function readHistoryFact(row: HistoryIndexItem) {
-  const requested = queryScope.value
-  if (requested?.kind === 'QUICK_PING') return readFacts(row)
+async function readHistoryFact(row: HistoryIndexItem, combinedSelection?: HistorySelection) {
+  const requested = combinedSelection ?? queryScope.value
+  if (requested?.kind === 'QUICK_PING') return readFacts(row, combinedSelection)
   if (!requested || requested.kind !== 'HEARTBEAT') return
-  clearFacts(); factLoading.value = true
+  clearFacts(); detailScope.value = combinedSelection; factLoading.value = true
   const controller = factRequest = new AbortController()
   try {
     let fact: HeartbeatReplayFact
@@ -589,9 +601,11 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       </template>
       <el-date-picker v-model="range" type="datetimerange" start-placeholder="开始时间" end-placeholder="结束时间" />
       <el-button v-if="!unassociatedMode" type="primary" :disabled="!selection || catalogLoading" :loading="loading" @click="query">查询回放</el-button>
+      <el-button v-if="!unassociatedMode && pagedSyslog" :disabled="!combinedTarget || catalogLoading" @click="openCombined">多来源时间轴</el-button>
       <el-button v-if="exportSelection" :disabled="catalogLoading || exporting || (exportSelection.operation === 'SYSLOG' && !syslogSiteExportConfirmed)" :loading="exporting" @click="exportV2History">{{ exportSelection.operation === 'SYSLOG' ? '导出整站 Syslog Raw/Facts' : '导出 V2 Raw/Facts' }}</el-button>
       <el-button v-if="canRestoreQueriedRange" :disabled="loading" @click="restoreQueriedRange">返回上次查询区间</el-button>
     </div>
+    <GroundNativeCombinedHistory v-if="combined && combinedTarget && pagedSyslog" :target="combinedTarget" :copied="stoppedCopy" @detail="readHistoryFact" @clear-detail="clearFacts" />
     <GroundCopyUnassociatedSyslog v-if="unassociatedMode && pagedSyslog && scope" :scope="scope" :range="range" :enrolled="enrolledHistory" />
     <label v-if="exportSelection?.operation === 'SYSLOG'" class="playback-boundary">
       <input v-model="syslogSiteExportConfirmed" type="checkbox" data-testid="confirm-site-syslog-export" :disabled="exporting" />

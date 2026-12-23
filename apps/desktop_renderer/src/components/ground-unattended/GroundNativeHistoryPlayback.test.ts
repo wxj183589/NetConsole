@@ -17,7 +17,7 @@ vi.mock('./QuickPingChart.vue', async () => {
   return { default: defineComponent({ name: 'QuickPingChart', props: { rows: Array, discreteSamples: Boolean, active: Boolean, intervalMs: Number, start: String, end: String },
     setup() { return () => h('div', { 'data-testid': 'actual-probe-chart' }) } }) }
 })
-vi.mock('../../api/v2CopySyslogHistory', () => ({ getCopySyslogHistory: mocks.syslog, getEnrolledSyslogHistory: mocks.enrolledSyslog, getCopyUnassociatedSyslogHistory: mocks.unassociated, getEnrolledUnassociatedSyslogHistory: mocks.enrolledUnassociated }))
+vi.mock('../../api/v2CopySyslogHistory', async original => ({ ...await original<typeof import('../../api/v2CopySyslogHistory')>(), getCopySyslogHistory: mocks.syslog, getEnrolledSyslogHistory: mocks.enrolledSyslog, getCopyUnassociatedSyslogHistory: mocks.unassociated, getEnrolledUnassociatedSyslogHistory: mocks.enrolledUnassociated }))
 vi.mock('../../api/v2LiveSyslogReplay', () => ({ getLiveSyslogReplay: mocks.liveSyslog }))
 vi.mock('../../platform/runtime', () => ({ downloadBackendResource: mocks.download, getRuntimeConfig: mocks.runtime, onPlatformRuntimeStatusChanged: mocks.status, getPlatformAdapter: () => ({writeClipboardText: mocks.clipboard}) }))
 vi.mock('../table/NcDataTable.vue', async () => {
@@ -715,5 +715,50 @@ it('uses enrolled Syslog History across pages without copy or per-segment approv
   await wrapper.findAll('button').find(item=>item.text()==='下一页')!.trigger('click'); await flushPromises()
   expect(mocks.enrolledSyslog.mock.calls[1]?.[1]).toMatchObject({after:cursor})
   expect(mocks.syslog).not.toHaveBeenCalled(); expect(mocks.liveSyslog).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('queries three independent native history sources over the same selected address and exact interval, with separate page and detail evidence', async () => {
+  mocks.ready.mockResolvedValue({ ...wire, status:'ready', profile:'persistent-readonly', model:'netconsole-v2-integer', schema_version:1, enrolled_history_read:true })
+  const hb = {...row, session_id:null, run_id:10, task_id:null, capture_launch_id:null, sequence:1}
+  mocks.index.mockImplementation(async (selection) => selection.kind==='HEARTBEAT' ? {items:[hb],has_more:false,next_cursor:null} :
+    {items:[row],has_more:true,next_cursor:{received_utc:row.received_utc,collection_id:8,sequence:0}})
+  mocks.enrolledSyslog.mockResolvedValue({items:[{received_ns:'1797811200123456789',session_id:1,raw_stream_id:2,sequence:1,source_ip:'10.0.0.3',transport:'TCP',origin:'MACHINE_RETURN',message:'现场日志'}],has_more:false,next_cursor:null})
+  const wrapper=open(); await flushPromises()
+  wrapper.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','17'); await flushPromises()
+  wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','13')
+  wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  await wrapper.findAll('button').find(item=>item.text()==='多来源时间轴')!.trigger('click'); await flushPromises()
+  expect(mocks.index.mock.calls.map(call=>call[0])).toEqual(['QUICK_PING','HEARTBEAT'].map(kind=>({...binding,deviceId:'17',addressId:'13',role:'BACKUP',kind,from:'2026-12-21T00:00:00.000Z',before:'2026-12-22T00:00:00.000Z'})))
+  expect(mocks.enrolledSyslog).toHaveBeenCalledWith({...binding,deviceId:'17',addressId:'13',kind:'SYSLOG',from:'2026-12-21T00:00:00.000Z',before:'2026-12-22T00:00:00.000Z'},expect.objectContaining({limit:32}))
+  expect(wrapper.text()).toContain('其他电脑回传')
+  expect(wrapper.text()).toContain('MR/MESH 独立结构化事件历史暂未接入')
+  await wrapper.findAll('button').find(item=>item.text()==='查看采样证据')!.trigger('click'); await flushPromises()
+  expect(mocks.facts).toHaveBeenCalledWith('19',binding.launchId,'6','8',expect.objectContaining({priorLaunchId:row.capture_launch_id}))
+  await wrapper.findAll('button').find(item=>item.text()==='下一页')!.trigger('click'); await flushPromises()
+  expect(mocks.index.mock.calls.at(-1)?.[1].after).toEqual({received_utc:row.received_utc,collection_id:8,sequence:0})
+  expect(mocks.enrolledSyslog).toHaveBeenCalledOnce()
+  siteContextState.value='switching'; await flushPromises()
+  expect(wrapper.find('[aria-label="多来源历史回放"]').exists()).toBe(false)
+  wrapper.unmount()
+})
+
+it('cancels a delayed combined history source without displaying its late result, and keeps other source failures explicit', async () => {
+  mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
+  let release!: (value: unknown)=>void
+  mocks.index.mockImplementation(async (selection) => selection.kind==='HEARTBEAT' ? Promise.reject(new Error('unavailable')) : new Promise(resolve=>{release=resolve}))
+  mocks.enrolledSyslog.mockResolvedValue({items:[],has_more:false,next_cursor:null})
+  const wrapper=open(); await flushPromises()
+  wrapper.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','17'); await flushPromises()
+  wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','13')
+  wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  await wrapper.findAll('button').find(item=>item.text()==='多来源时间轴')!.trigger('click'); await flushPromises()
+  expect(wrapper.text()).toContain('本来源该页读取失败')
+  expect(wrapper.text()).toContain('该页没有已提交匹配事实')
+  await wrapper.findAll('button').find(item=>item.text()==='停止多来源查询')!.trigger('click')
+  expect(mocks.index.mock.calls[0]?.[1].signal.aborted).toBe(true)
+  release({items:[row],has_more:false,next_cursor:null}); await flushPromises()
+  expect(wrapper.text()).toContain('已停止该来源读取')
+  expect(wrapper.text()).not.toContain('来源 4 / 代次 5')
   wrapper.unmount()
 })
