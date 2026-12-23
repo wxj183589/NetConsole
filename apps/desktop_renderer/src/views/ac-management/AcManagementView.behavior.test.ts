@@ -1019,7 +1019,8 @@ it('submits multiple AC resource targets once and stops the owned batch through 
     addresses: { items: ac.device_id === ac1.device_id
       ? [{ address_id: '11', role: 'PRIMARY', address: ac.primary_address }]
       : [{ address_id: '12', role: 'PRIMARY', address: ac.primary_address }, { address_id: '99', role: 'BACKUP', address: ac.backup_address! }], has_more: false, next_cursor: null },
-    ports: { items: [], has_more: false, next_cursor: null }, fit_aps: { items: [], has_more: false, next_cursor: null } })
+    ports: { items: [], has_more: false, next_cursor: null }, fit_aps: { items: [], has_more: false, next_cursor: null },
+    fit_ap_summary: { total: 0, retired: 0, unassigned: 0, segment_unrecorded: 0 } })
   const idle = { ...wired, batch_id: null, status: 'idle', items: [] }
   const running = { ...wired, batch_id: 'b'.repeat(32), status: 'running', items: [
     { ac_id: ac1.device_id, address_id: '11', role: 'PRIMARY', address: ac1.primary_address, name: ac1.name, state: 'observed', reason: null, task_id: '51', session_id: '61', fact_count: 4, raw_receipt_sha256: 'c'.repeat(64) },
@@ -1042,6 +1043,9 @@ it('submits multiple AC resource targets once and stops the owned batch through 
     await flushPromises()
     const selectors = wrapper.findAll('input[type="checkbox"]')
     expect(selectors).toHaveLength(2)
+    await wrapper.findAll('.ac-controller-entry')[0]!.trigger('click')
+    await flushPromises()
+    const currentReadsBeforeBatch = mocks.getNativeAcResourceCurrent.mock.calls.length
     await selectors[0]!.setValue(true)
     await selectors[1]!.setValue(true)
     await flushPromises()
@@ -1082,6 +1086,7 @@ it('submits multiple AC resource targets once and stops the owned batch through 
     expect(stoppedResults).toContain('61')
     expect(stoppedResults).toContain('4')
     expect(stoppedResults).toContain('c'.repeat(64))
+    expect(mocks.getNativeAcResourceCurrent.mock.calls.length).toBeGreaterThan(currentReadsBeforeBatch)
   } finally {
     wrapper.unmount()
     setSiteContextMode('legacy')
