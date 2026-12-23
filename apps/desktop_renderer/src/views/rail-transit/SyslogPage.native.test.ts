@@ -76,7 +76,7 @@ beforeEach(() => {
   nativeApi.history.mockResolvedValue({ ...historyScope, items: facts, has_more: false, next_cursor: null })
 })
 
-afterEach(() => { runtime.config = {}; runtime.listener = undefined; clearSiteContext(); vi.clearAllMocks() })
+afterEach(() => { runtime.config = {}; runtime.listener = undefined; clearSiteContext(); vi.resetAllMocks() })
 
 describe('mature Syslog native page', () => {
   it('uses trusted native TCP/UDP status, start/stop and authorized History with device filtering', async () => {
@@ -109,6 +109,56 @@ describe('mature Syslog native page', () => {
     await nextTick()
     expect(vm.nativeVisibleHistory).toHaveLength(1)
     expect(wrapper.text()).toContain('设备 4')
+    wrapper.unmount()
+  })
+
+  it('blocks duplicate listener start after an ambiguous response and permits a scoped stop retry', async () => {
+    nativeApi.reopen.mockRejectedValueOnce(new Error('connection interrupted after start'))
+    nativeApi.stop.mockRejectedValueOnce(new Error('drain not confirmed'))
+    const wrapper = shallowMount(SyslogPage)
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      nativeCanStart: boolean; nativeCanStop: boolean; nativeError: string
+      performNative: (operation: 'start' | 'stop') => Promise<void>
+    }
+    expect(vm.nativeCanStart).toBe(true)
+    await vm.performNative('start')
+    expect(vm.nativeCanStart).toBe(false)
+    expect(vm.nativeCanStop).toBe(true)
+    expect(wrapper.text()).toContain('监听状态未确认')
+    expect(vm.nativeError).toContain('监听启动状态未确认')
+    expect(wrapper.text()).not.toContain('无已报告丢失')
+    await vm.performNative('start')
+    expect(nativeApi.reopen).toHaveBeenCalledOnce()
+    await vm.performNative('stop')
+    expect(vm.nativeCanStop).toBe(true)
+    expect(vm.nativeError).toContain('停止尚未确认完成')
+    expect(wrapper.text()).not.toContain('当前状态：已停止')
+    await vm.performNative('stop')
+    expect(nativeApi.stop).toHaveBeenCalledTimes(2)
+    expect(vm.nativeCanStop).toBe(false)
+    expect(vm.nativeCanStart).toBe(false)
+    expect(wrapper.text()).toContain('当前状态：已停止')
+    expect(wrapper.text()).toContain('无协议监听')
+    wrapper.unmount()
+  })
+
+  it('does not retain rows from a prior authorized history segment after stop changes its identity', async () => {
+    const wrapper = shallowMount(SyslogPage)
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      performNative: (operation: 'start' | 'stop') => Promise<void>; loadNativeHistory: () => Promise<void>
+    }
+    await vm.loadNativeHistory()
+    expect(wrapper.text()).toContain('native tcp fact')
+    await vm.performNative('start')
+    const nextHistory = { ...historyScope, segment_id: '11' }
+    nativeApi.historyScope.mockResolvedValueOnce(nextHistory)
+    await vm.performNative('stop')
+    expect(wrapper.text()).not.toContain('native tcp fact')
+    nativeApi.history.mockResolvedValueOnce({ ...nextHistory, items: [], has_more: false, next_cursor: null })
+    await vm.loadNativeHistory()
+    expect(nativeApi.history).toHaveBeenLastCalledWith(scope.siteId, scope.launchId, expect.objectContaining({ segmentId: '11' }), expect.anything())
     wrapper.unmount()
   })
 

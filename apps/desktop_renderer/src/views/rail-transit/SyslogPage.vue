@@ -32,6 +32,7 @@ const nativeScope = ref<NativeSyslogScope>()
 const nativeStatus = ref<IntegerSyslogStatus>()
 const nativeConfig = ref<IntegerSyslogConfig>()
 const nativeStatusCurrent = ref(false)
+const nativeMayNeedStop = ref(false)
 const nativeBusy = ref<'status' | 'start' | 'stop' | ''>('')
 const nativeError = ref('')
 const nativeConfigError = ref('')
@@ -47,17 +48,20 @@ let nativeHistoryRequest: AbortController | undefined
 let removeNativeRuntimeListener: (() => void) | undefined
 let nativeGeneration = 0
 
-const nativeStatusLabel = computed(() => ({
-  READY: '就绪', RUNNING: '运行中', PARTIAL: '部分监听', STOPPED: '已停止', UNAVAILABLE: '不可用',
-} as Record<string, string>)[nativeStatus.value?.state || ''] || '未读取')
-const nativeCanStart = computed(() => !props.nativeStartBlocked && !nativeBusy.value && nativeStatusCurrent.value && nativeStatus.value?.state === 'READY')
-const nativeCanStop = computed(() => !nativeBusy.value && nativeStatusCurrent.value
-  && ['RUNNING', 'PARTIAL'].includes(nativeStatus.value?.state || ''))
+const nativeStatusLabel = computed(() => !nativeStatusCurrent.value
+  ? (nativeStatus.value || nativeMayNeedStop.value ? '未确认' : '未读取')
+  : ({ READY: '就绪', RUNNING: '运行中', PARTIAL: '部分监听', STOPPED: '已停止', UNAVAILABLE: '不可用' } as Record<string, string>)[nativeStatus.value?.state || ''] || '未确认')
+const nativeCanStart = computed(() => !props.nativeStartBlocked && !nativeBusy.value && nativeStatusCurrent.value
+  && !nativeMayNeedStop.value && nativeStatus.value?.state === 'READY')
+const nativeCanStop = computed(() => !nativeBusy.value && nativeMayNeedStop.value)
 const nativeProtocols = computed(() => [
-  { key: 'tcp', label: 'TCP', enabled: nativeStatus.value?.saved_listener.tcp_enabled ?? nativeConfig.value?.saved_listener.tcp_enabled ?? false, address: nativeStatus.value?.tcp_address ?? null },
-  { key: 'udp', label: 'UDP', enabled: nativeStatus.value?.saved_listener.udp_enabled ?? nativeConfig.value?.saved_listener.udp_enabled ?? false, address: nativeStatus.value?.udp_address ?? null },
+  { key: 'tcp', label: 'TCP', enabled: nativeStatus.value?.saved_listener.tcp_enabled ?? nativeConfig.value?.saved_listener.tcp_enabled ?? false,
+    address: nativeStatusCurrent.value ? nativeStatus.value?.tcp_address ?? null : null },
+  { key: 'udp', label: 'UDP', enabled: nativeStatus.value?.saved_listener.udp_enabled ?? nativeConfig.value?.saved_listener.udp_enabled ?? false,
+    address: nativeStatusCurrent.value ? nativeStatus.value?.udp_address ?? null : null },
 ])
 const nativeProtocolSummary = computed(() => {
+  if (!nativeStatusCurrent.value) return '监听状态未确认'
   const active = nativeProtocols.value.filter((protocol) => protocol.address !== null).map((protocol) => protocol.label)
   return active.length === 2 ? 'TCP / UDP 均监听' : active.length ? `部分协议监听：${active.join(' / ')}` : '无协议监听'
 })
@@ -95,7 +99,7 @@ function currentNativeScope(): NativeSyslogScope | undefined {
   const scope = getRuntimeConfig().integerPersistentReadOnly
   const site = activeSiteContext.value
   if (!nativeRuntimeAvailable.value || !scope || siteContextState.value === 'switching'
-    || (props.nativeOnly && (!site || siteContextState.value !== 'ready')) || (site && site.siteId !== scope.siteId)) return undefined
+    || (props.nativeOnly && (!site || siteContextState.value !== 'ready' || site.revision !== scope.launchId)) || (site && site.siteId !== scope.siteId)) return undefined
   return scope
 }
 
@@ -112,12 +116,23 @@ function requireNativeBinding<T extends { site_id: IntegerWireId; launch_id: str
   return payload
 }
 
+function applyNativeStatus(result: IntegerSyslogStatus, scope: NativeSyslogScope): void {
+  const status = requireNativeBinding(result, scope)
+  nativeStatus.value = status; nativeStatusCurrent.value = true
+  // UNAVAILABLE can mean Raw finalization failed; it is not positive proof
+  // of release. An explicit READY/STOPPED without any listener addresses is.
+  nativeMayNeedStop.value = !['READY', 'STOPPED'].includes(status.state)
+    || status.address !== null || status.tcp_address !== null || status.udp_address !== null
+}
+
 function nativeErrorText(cause: unknown, operation: 'status' | 'start' | 'stop' | 'history'): string {
   const detail = apiErrorDetail(cause)
   if (detail.status === 401) return '当前会话未认证，未读取 Syslog 数据。'
   if (detail.status === 403) return operation === 'history' ? '当前工作区暂未授权 Syslog History。' : '当前工作区暂未授权 Syslog。'
   if (detail.status === 409) return 'Syslog 当前范围已变化，请刷新局点后重试。'
-  if (detail.status === 503) return operation === 'stop' ? '停止尚未确认完成，请刷新状态后重试。' : 'Syslog 当前不可用，请稍后重试。'
+  if (operation === 'start') return '监听启动状态未确认，请刷新状态或停止确认。'
+  if (operation === 'stop') return '停止尚未确认完成，请刷新状态后重试。'
+  if (detail.status === 503) return 'Syslog 当前不可用，请稍后重试。'
   return operation === 'history' ? 'Syslog History 暂时不可用，请稍后重试。' : 'Syslog 请求失败，请稍后重试。'
 }
 
@@ -156,21 +171,30 @@ function resetNative(message = ''): void {
   nativeRequest?.abort(); nativeHistoryRequest?.abort()
   nativeRequest = undefined; nativeHistoryRequest = undefined
   nativeScope.value = undefined; nativeStatus.value = undefined; nativeConfig.value = undefined
-  nativeStatusCurrent.value = false; nativeBusy.value = ''; nativeError.value = message; nativeConfigError.value = ''
+  nativeStatusCurrent.value = false; nativeMayNeedStop.value = false; nativeBusy.value = ''; nativeError.value = message; nativeConfigError.value = ''
   nativeHistory.value = []; nativeHistoryScope.value = undefined; nativeHistoryState.value = message ? 'failed' : 'idle'
   nativeHistoryError.value = ''; nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null; nativeDeviceId.value = 'all'
 }
 
+function discardNativeHistory(): void {
+  nativeHistoryRequest?.abort(); nativeHistoryRequest = undefined
+  nativeHistory.value = []; nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null; nativeDeviceId.value = 'all'
+}
 async function refreshNativeHistoryScope(scope: NativeSyslogScope, signal: AbortSignal, generation: number): Promise<void> {
   try {
     const result = discoverNativeHistoryScope(await getIntegerSyslogHistoryScope(scope.siteId, scope.launchId, signal), scope)
     if (signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
+    // A successful stop can issue a different closed segment approval. Do
+    // not leave rows or pagination from an older segment beneath its scope.
+    const previous = nativeHistoryScope.value
+    if (!previous || !result || (['captureLaunchId', 'runId', 'sessionId', 'rawStreamId', 'segmentId'] as const)
+      .some(key => String(previous[key]) !== String(result[key]))) discardNativeHistory()
     nativeHistoryScope.value = result
-    nativeHistoryState.value = result ? 'idle' : 'unavailable'
+    nativeHistoryState.value = nativeHistory.value.length ? 'ready' : result ? 'idle' : 'unavailable'
     nativeHistoryError.value = ''
   } catch (cause) {
-    if (signal.aborted || generation !== nativeGeneration) return
-    nativeHistoryScope.value = undefined
+    if (signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
+    discardNativeHistory(); nativeHistoryScope.value = undefined
     nativeHistoryState.value = apiErrorDetail(cause).status === 403 ? 'unavailable' : 'failed'
     nativeHistoryError.value = apiErrorDetail(cause).status === 403 ? '当前没有可读取的已授权 History。' : nativeErrorText(cause, 'history')
   }
@@ -184,6 +208,7 @@ async function initializeNative(): Promise<void> {
   const generation = ++nativeGeneration
   nativeRequest?.abort(); nativeHistoryRequest?.abort()
   const request = nativeRequest = new AbortController()
+  if (nativeScope.value?.siteId !== scope.siteId || nativeScope.value?.launchId !== scope.launchId) nativeMayNeedStop.value = false
   nativeScope.value = scope; nativeStatus.value = undefined; nativeConfig.value = undefined; nativeStatusCurrent.value = false
   nativeBusy.value = 'status'; nativeError.value = ''; nativeConfigError.value = ''; nativeHistory.value = []; nativeHistoryScope.value = undefined
   nativeHistoryState.value = 'idle'; nativeHistoryError.value = ''; nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null; nativeDeviceId.value = 'all'
@@ -195,7 +220,7 @@ async function initializeNative(): Promise<void> {
     ])
     if (request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
     if (statusResult.status === 'fulfilled') {
-      nativeStatus.value = requireNativeBinding(statusResult.value, scope); nativeStatusCurrent.value = true
+      applyNativeStatus(statusResult.value, scope)
     } else nativeError.value = nativeErrorText(statusResult.reason, 'status')
     if (configResult.status === 'fulfilled') nativeConfig.value = requireNativeBinding(configResult.value, scope)
     else nativeConfigError.value = nativeErrorText(configResult.reason, 'status')
@@ -222,6 +247,8 @@ async function performNative(operation: 'status' | 'start' | 'stop'): Promise<vo
   const request = nativeRequest = new AbortController()
   const generation = nativeGeneration
   nativeBusy.value = operation; nativeError.value = ''
+  if (operation !== 'status') nativeStatusCurrent.value = false
+  if (operation === 'start') nativeMayNeedStop.value = true
   try {
     const result = operation === 'start'
       ? await reopenIntegerSyslog(scope.siteId, scope.launchId, request.signal)
@@ -229,10 +256,15 @@ async function performNative(operation: 'status' | 'start' | 'stop'): Promise<vo
         ? await stopIntegerSyslog(scope.siteId, scope.launchId, request.signal)
         : await getIntegerSyslogStatus(scope.siteId, scope.launchId, request.signal)
     if (request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
-    nativeStatus.value = requireNativeBinding(result, scope); nativeStatusCurrent.value = true
+    applyNativeStatus(result, scope)
     if (operation === 'stop') await refreshNativeHistoryScope(scope, request.signal, generation)
   } catch (cause) {
-    if (!request.signal.aborted && generation === nativeGeneration) nativeError.value = nativeErrorText(cause, operation)
+    if (!request.signal.aborted && generation === nativeGeneration && isCurrentNativeScope(scope)) {
+      const code = apiErrorDetail(cause).status
+      nativeStatusCurrent.value = false
+      if (operation === 'start' && (code === 401 || code === 403)) nativeMayNeedStop.value = false
+      nativeError.value = nativeErrorText(cause, operation)
+    }
   } finally {
     if (nativeRequest === request) { nativeRequest = undefined; nativeBusy.value = '' }
   }
@@ -330,7 +362,7 @@ function changeCategoryPageSize(page: { page: number }): void {
 <section v-if="nativeMode" class="ground-subpage native-syslog-page" data-testid="mature-syslog">
   <header class="native-syslog-heading">
     <div><h2>Syslog</h2><span class="subtitle">受信设备日志 · TCP / UDP 原生监听与已授权 History</span></div>
-    <el-tag :type="nativeStatus?.state === 'RUNNING' || nativeStatus?.state === 'PARTIAL' ? 'success' : nativeStatus?.state === 'UNAVAILABLE' ? 'danger' : 'info'">{{ nativeStatusLabel }}</el-tag>
+    <el-tag :type="!nativeStatusCurrent ? 'warning' : nativeStatus?.state === 'RUNNING' ? 'success' : nativeStatus?.state === 'PARTIAL' ? 'warning' : nativeStatus?.state === 'UNAVAILABLE' ? 'danger' : 'info'">{{ nativeStatusLabel }}</el-tag>
   </header>
   <div class="native-syslog-actions">
     <el-button type="primary" :loading="nativeBusy === 'start'" :disabled="!nativeCanStart" data-testid="mature-syslog-start" @click="performNative('start')">启动监听</el-button>
@@ -339,7 +371,7 @@ function changeCategoryPageSize(page: { page: number }): void {
   </div>
   <el-alert v-if="nativeError" :title="nativeError" type="error" :closable="false" />
   <el-alert v-if="nativeConfigError" :title="nativeConfigError" type="warning" :closable="false" />
-  <div class="native-syslog-state" :class="`state-${(nativeStatus?.state || 'unknown').toLowerCase()}`">
+  <div class="native-syslog-state" :class="`state-${(nativeStatusCurrent && nativeStatus?.state || 'unknown').toLowerCase()}`">
     <strong>当前状态：{{ nativeStatusLabel }}</strong>
     <span v-if="nativeStatus">停止状态由 Host 确认后才可读取已授权 History</span>
     <span v-else>等待读取状态</span>
@@ -355,10 +387,10 @@ function changeCategoryPageSize(page: { page: number }): void {
       <thead><tr><th>协议</th><th>配置</th><th>实际状态</th><th>实际地址</th></tr></thead>
       <tbody><tr v-for="protocol in nativeProtocols" :key="protocol.key">
         <th>{{ protocol.label }}</th><td>{{ protocol.enabled ? '已启用' : '已禁用' }}</td>
-        <td>{{ protocol.address ? '正在监听' : '未监听' }}</td><td>{{ nativeAddressLabel(protocol.address) }}</td>
+        <td>{{ !nativeStatusCurrent ? '未确认' : protocol.address ? '正在监听' : '未监听' }}</td><td>{{ nativeAddressLabel(protocol.address) }}</td>
       </tr></tbody>
     </table>
-    <p class="muted">{{ nativeProtocolSummary }} · 丢失/容量证据：{{ nativeLossLabel(nativeStatus?.loss || {}) }}</p>
+    <p class="muted">{{ nativeProtocolSummary }} · 丢失/容量证据：{{ nativeStatusCurrent ? nativeLossLabel(nativeStatus?.loss || {}) : '未确认' }}</p>
   </section>
   <section class="native-syslog-card native-syslog-history" aria-label="Syslog History">
     <header><h3>已授权 History</h3><span class="muted">只读；内部 scope 由 Host 自动提供</span></header>
