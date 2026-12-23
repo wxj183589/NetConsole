@@ -20,7 +20,8 @@ vi.mock('../../api/groundUnattended', () => ({
   startGroundQuickPing: api.start, stopGroundQuickPing: api.stop, stopGroundQuickPingTarget: api.stopTarget,
   getGroundQuickPingSamples: api.samples,
 }))
-vi.mock('../../api/v2IntegerCatalog', () => ({
+vi.mock('../../api/v2IntegerCatalog', async original => ({
+  ...await original<typeof import('../../api/v2IntegerCatalog')>(),
   getIntegerRuntimeReady: nativeApi.ready,
   getIntegerQuickPingApprovedTarget: nativeApi.target,
   listIntegerCatalogDevices: nativeApi.devices,
@@ -49,6 +50,17 @@ const nativeTarget = {
   device_id: 11, address_id: 22, role: 'PRIMARY', address: '127.0.0.1',
   configuration: { packet_size: 64, probe_count: 3, interval_ms: 100, timeout_ms: 100 },
 }
+const nativeVerifiedFacts = [
+  { probe_sequence: 0, received_at: '2026-12-22T05:00:00Z', outcome: 'REPLY', rtt_ms: 4 },
+  { probe_sequence: 1, received_at: '2026-12-22T05:00:01Z', outcome: 'NO_REPLY', rtt_ms: null },
+  { probe_sequence: 2, received_at: '2026-12-22T05:00:02Z', outcome: 'REPLY', rtt_ms: 5 },
+]
+const nativeVerifiedHistory = (facts = nativeVerifiedFacts) => ({
+  model: 'netconsole-v2-integer', schema_version: 1,
+  site_id: nativeScope.siteId, launch_id: nativeScope.launchId, task_id: 101, session_id: 202,
+  target: { device_id: 11, address_id: 22, role: 'PRIMARY', approved_address: '127.0.0.1' },
+  has_more: false, next_cursor: null, facts,
+})
 const nativeDetail = (deviceId: number, name: string) => ({
   launch_id: nativeScope.launchId, site_id: '41',
   device: { device_id: deviceId, name, kind: 'ac', org_id: null, retired: false },
@@ -83,10 +95,7 @@ describe('QuickPingPage', () => {
   it('uses the mature selection and finite-result workflow without legacy task APIs', async () => {
     enableNative()
     nativeApi.start.mockResolvedValue({ site_id: nativeScope.siteId, launch_id: nativeScope.launchId, status: 'completed', task_id: 101, session_id: 202, completion_witness: 'PERSISTED' })
-    nativeApi.history.mockResolvedValue({ site_id: nativeScope.siteId, launch_id: nativeScope.launchId, task_id: 101, session_id: 202, facts: [
-      { probe_sequence: 0, received_at: '2026-12-22T05:00:00Z', outcome: 'REPLY', rtt_ms: 4 },
-      { probe_sequence: 1, received_at: '2026-12-22T05:00:01Z', outcome: 'NO_REPLY', rtt_ms: null },
-    ] })
+    nativeApi.history.mockResolvedValue(nativeVerifiedHistory())
     const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
     await flushPromises()
     const vm = wrapper.vm as unknown as {
@@ -105,7 +114,7 @@ describe('QuickPingPage', () => {
     expect(nativeApi.history).toHaveBeenCalledWith(
       nativeScope.siteId, nativeScope.launchId, '101', '202', expect.objectContaining({ limit: 3 }),
     )
-    expect(vm.nativeFacts).toHaveLength(2)
+    expect(vm.nativeFacts).toHaveLength(3)
     expect(wrapper.get('[data-testid="native-quick-ping-facts"]').text()).toContain('第 1 次')
     expect(wrapper.get('[data-testid="native-quick-ping-facts"]').text()).toContain('成功')
     expect(wrapper.get('[data-testid="native-quick-ping-facts"]').text()).toContain('未收到回复')
@@ -149,18 +158,76 @@ describe('QuickPingPage', () => {
       site_id: nativeScope.siteId, launch_id: nativeScope.launchId, status: 'completed', task_id: 101, session_id: 202,
       completion_witness: 'PERSISTED',
     })
-    nativeApi.history.mockResolvedValue({
-      site_id: nativeScope.siteId, launch_id: nativeScope.launchId, task_id: 101, session_id: 202,
-      facts: [{ probe_sequence: 0, received_at: '2026-12-22T05:00:00Z', outcome: 'REPLY', rtt_ms: 4 }],
-    })
+    nativeApi.history.mockResolvedValue(nativeVerifiedHistory())
     const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
     await flushPromises()
     const vm = wrapper.vm as unknown as { nativeState: string; nativeFacts: unknown[] }
     expect(vm.nativeState).toBe('已完成')
-    expect(vm.nativeFacts).toHaveLength(1)
+    expect(vm.nativeFacts).toHaveLength(3)
     expect(nativeApi.history).toHaveBeenCalledWith(
       nativeScope.siteId, nativeScope.launchId, '101', '202', expect.objectContaining({ limit: 3 }),
     )
+    wrapper.unmount()
+  })
+
+  it.each([
+    { target: { ...nativeVerifiedHistory().target, role: 'BACKUP' } },
+    { target: { ...nativeVerifiedHistory().target, approved_address: '127.0.0.2' } },
+    { target: undefined },
+    { facts: nativeVerifiedFacts.slice(0, 2) },
+    { facts: [nativeVerifiedFacts[0], nativeVerifiedFacts[0], nativeVerifiedFacts[2]] },
+    { facts: [{ ...nativeVerifiedFacts[0], received_at: '2026-02-30T05:00:00Z' }, ...nativeVerifiedFacts.slice(1)] },
+    { facts: [nativeVerifiedFacts[0], { ...nativeVerifiedFacts[1], rtt_ms: 0 }, nativeVerifiedFacts[2]] },
+    { has_more: true, next_cursor: 1 },
+  ])('rejects mismatched or incomplete current-run Quick Ping evidence: %j', async patch => {
+    enableNative()
+    nativeApi.status.mockResolvedValue({
+      site_id: nativeScope.siteId, launch_id: nativeScope.launchId, status: 'completed', task_id: 101, session_id: 202, completion_witness: 'PERSISTED',
+    })
+    nativeApi.history.mockResolvedValue({ ...nativeVerifiedHistory(), ...patch })
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { nativeState: string; nativeFacts: unknown[]; nativeHistoryState: string; nativeSelectionLocked: boolean }
+    expect(vm.nativeState).toBe('已完成，结果待确认')
+    expect(vm.nativeHistoryState).toBe('failed')
+    expect(vm.nativeSelectionLocked).toBe(true)
+    expect(vm.nativeFacts).toEqual([])
+    expect(wrapper.find('[data-testid="native-quick-ping-facts"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('当前历史事实尚未确认')
+    expect(wrapper.text()).not.toContain('当前时间范围没有已保存探测事实')
+    wrapper.unmount()
+  })
+
+  it('keeps a real verified empty range distinct from malformed/out-of-range facts and stale responses', async () => {
+    enableNative()
+    nativeApi.status.mockResolvedValue({
+      site_id: nativeScope.siteId, launch_id: nativeScope.launchId, status: 'completed', task_id: 101, session_id: 202, completion_witness: 'PERSISTED',
+    })
+    nativeApi.history.mockResolvedValue(nativeVerifiedHistory())
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { nativeFacts: unknown[]; nativeHistoryRange: Date[] | null; nativeHistoryState: string; nativeSelectionLocked: boolean }
+    expect(vm.nativeFacts).toHaveLength(3)
+    expect(vm.nativeSelectionLocked).toBe(true)
+    let release!: (value: unknown) => void
+    nativeApi.history.mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+    vm.nativeHistoryRange = [new Date('2026-12-22T05:00:00Z'), new Date('2026-12-22T05:00:01Z')]; await flushPromises()
+    expect(vm.nativeHistoryState).toBe('loading')
+    expect(vm.nativeFacts).toEqual([])
+    nativeApi.history.mockResolvedValueOnce(nativeVerifiedHistory([]))
+    vm.nativeHistoryRange = [new Date('2026-12-22T06:00:00Z'), new Date('2026-12-22T06:00:01Z')]; await flushPromises()
+    expect(vm.nativeHistoryState).toBe('verified')
+    expect(vm.nativeFacts).toEqual([])
+    expect(wrapper.text()).toContain('当前时间范围没有已保存探测事实')
+    release(nativeVerifiedHistory(nativeVerifiedFacts.slice(0, 1))); await flushPromises()
+    expect(vm.nativeFacts).toEqual([])
+    nativeApi.history.mockResolvedValueOnce(nativeVerifiedHistory(nativeVerifiedFacts.slice(1, 2)))
+    vm.nativeHistoryRange = [new Date('2026-12-22T05:00:00Z'), new Date('2026-12-22T05:00:01Z')]; await flushPromises()
+    expect(vm.nativeHistoryState).toBe('failed')  // sample exactly at excluded endpoint
+    expect(wrapper.text()).not.toContain('当前时间范围没有已保存探测事实')
+    vm.nativeHistoryRange = null; await flushPromises()
+    expect(vm.nativeHistoryState).toBe('verified')
+    expect(vm.nativeFacts).toHaveLength(3)
     wrapper.unmount()
   })
 
@@ -191,10 +258,7 @@ describe('QuickPingPage', () => {
       site_id: nativeScope.siteId, launch_id: nativeScope.launchId, status: 'completed',
       task_id: 101, session_id: 202, facts: 3, raw_records: 4, completion_witness: 'PERSISTED',
     })
-    nativeApi.history.mockResolvedValue({
-      site_id: nativeScope.siteId, launch_id: nativeScope.launchId, task_id: 101, session_id: 202,
-      facts: [{ probe_sequence: 0, received_at: '2026-12-22T05:00:00Z', outcome: 'REPLY', rtt_ms: 4 }],
-    })
+    nativeApi.history.mockResolvedValue(nativeVerifiedHistory())
     const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
     await flushPromises()
     const vm = wrapper.vm as unknown as {
@@ -210,7 +274,7 @@ describe('QuickPingPage', () => {
     expect(nativeApi.history).toHaveBeenCalledWith(
       nativeScope.siteId, nativeScope.launchId, '101', '202', expect.objectContaining({ limit: 3 }),
     )
-    expect(vm.nativeFacts).toHaveLength(1)
+    expect(vm.nativeFacts).toHaveLength(3)
     resolveStart({ site_id: nativeScope.siteId, launch_id: nativeScope.launchId, status: 'completed', task_id: 101, session_id: 202, completion_witness: 'PERSISTED' })
     await start
     wrapper.unmount()
@@ -249,7 +313,7 @@ describe('QuickPingPage', () => {
     expect(vm.nativeCanStart).toBe(false)
     nativeApi.stop.mockResolvedValueOnce({ site_id: nativeScope.siteId, launch_id: nativeScope.launchId,
       status: 'completed', task_id: 101, session_id: 202, completion_witness: 'UNCONFIRMED' })
-    nativeApi.history.mockResolvedValue({ site_id: nativeScope.siteId, launch_id: nativeScope.launchId, task_id: 101, session_id: 202, facts: [] })
+    nativeApi.history.mockResolvedValue(nativeVerifiedHistory())
     await vm.stopNative()
     expect(nativeApi.stop).toHaveBeenCalledTimes(2)
     expect(vm.nativeState).toBe('已完成，结果待确认')
