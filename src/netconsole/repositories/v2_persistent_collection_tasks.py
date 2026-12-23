@@ -132,72 +132,74 @@ def _validate_scope(
 
 @contextmanager
 def _tasks_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
-    _require_collection_domains(site, "tasks")
-    path = site.directory / "tasks.sqlite3"
-    _no_live_journals(path)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("PRAGMA foreign_keys=ON")
-        db.execute("PRAGMA synchronous=FULL")
-        if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
-            raise ValueError("persistent collection Tasks requires DELETE rollback journal mode")
-        if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
-            (site.site_id, "tasks", _SCHEMA_VERSION),
-        ]:
-            raise ValueError("persistent collection Tasks identity mismatch")
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            _verify_collection_schema(db, "tasks")
-            yield db
-            if not site.active():
-                raise ValueError("persistent collection Tasks lease ended before commit")
-            db.execute("COMMIT")
-        except BaseException:
-            if db.in_transaction:
-                db.execute("ROLLBACK")
-            raise
-
-
-@contextmanager
-def _tasks_history_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
-    """Commit the shared Tasks/History terminal state as one SQLite unit."""
-    _require_collection_domains(site, "tasks", "history")
-    tasks_path = site.directory / "tasks.sqlite3"
-    history_path = site.directory / "history.sqlite3"
-    _no_live_journals(tasks_path)
-    _no_live_journals(history_path)
-    with closing(sqlite3.connect(tasks_path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("PRAGMA foreign_keys=ON")
-        db.execute("PRAGMA synchronous=FULL")
-        if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
-            raise ValueError("persistent collection Tasks requires DELETE rollback journal mode")
-        if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
-            (site.site_id, "tasks", _SCHEMA_VERSION),
-        ]:
-            raise ValueError("persistent collection Tasks identity mismatch")
-        db.execute("ATTACH DATABASE ? AS history_db", (history_path.as_uri() + "?mode=rw",))
-        try:
-            if db.execute("PRAGMA history_db.journal_mode").fetchone() != ("delete",):
-                raise ValueError("persistent collection History requires DELETE rollback journal mode")
-            if db.execute("SELECT site_id,domain,version FROM history_db.site_meta LIMIT 2").fetchall() != [
-                (site.site_id, "history", _SCHEMA_VERSION),
+    with site.transaction_guard():
+        _require_collection_domains(site, "tasks")
+        path = site.directory / "tasks.sqlite3"
+        _no_live_journals(path)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA synchronous=FULL")
+            if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+                raise ValueError("persistent collection Tasks requires DELETE rollback journal mode")
+            if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+                (site.site_id, "tasks", _SCHEMA_VERSION),
             ]:
-                raise ValueError("persistent collection History identity changed before commit")
-            _verify_collection_schema(db, "history", schema="history_db")
+                raise ValueError("persistent collection Tasks identity mismatch")
             db.execute("BEGIN IMMEDIATE")
             try:
                 _verify_collection_schema(db, "tasks")
                 yield db
                 if not site.active():
-                    raise ValueError("persistent collection Tasks/History lease ended before commit")
+                    raise ValueError("persistent collection Tasks lease ended before commit")
                 db.execute("COMMIT")
             except BaseException:
                 if db.in_transaction:
                     db.execute("ROLLBACK")
                 raise
-        finally:
-            db.execute("DETACH DATABASE history_db")
+
+
+@contextmanager
+def _tasks_history_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
+    """Commit the shared Tasks/History terminal state as one SQLite unit."""
+    with site.transaction_guard():
+        _require_collection_domains(site, "tasks", "history")
+        tasks_path = site.directory / "tasks.sqlite3"
+        history_path = site.directory / "history.sqlite3"
+        _no_live_journals(tasks_path)
+        _no_live_journals(history_path)
+        with closing(sqlite3.connect(tasks_path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA synchronous=FULL")
+            if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+                raise ValueError("persistent collection Tasks requires DELETE rollback journal mode")
+            if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+                (site.site_id, "tasks", _SCHEMA_VERSION),
+            ]:
+                raise ValueError("persistent collection Tasks identity mismatch")
+            db.execute("ATTACH DATABASE ? AS history_db", (history_path.as_uri() + "?mode=rw",))
+            try:
+                if db.execute("PRAGMA history_db.journal_mode").fetchone() != ("delete",):
+                    raise ValueError("persistent collection History requires DELETE rollback journal mode")
+                if db.execute("SELECT site_id,domain,version FROM history_db.site_meta LIMIT 2").fetchall() != [
+                    (site.site_id, "history", _SCHEMA_VERSION),
+                ]:
+                    raise ValueError("persistent collection History identity changed before commit")
+                _verify_collection_schema(db, "history", schema="history_db")
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    _verify_collection_schema(db, "tasks")
+                    yield db
+                    if not site.active():
+                        raise ValueError("persistent collection Tasks/History lease ended before commit")
+                    db.execute("COMMIT")
+                except BaseException:
+                    if db.in_transaction:
+                        db.execute("ROLLBACK")
+                    raise
+            finally:
+                db.execute("DETACH DATABASE history_db")
 
 
 def admit_collection_task(
@@ -397,7 +399,7 @@ def finish_collection_task(
 def read_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskStatus | None:
     _require_collection_read_domains(site, "tasks")
     task_id = _positive(task_id, "task_id")
-    with closing(site._open("tasks")) as db:
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
         db.execute("BEGIN")
         _verify_collection_schema(db, "tasks")
         row = db.execute(
@@ -437,7 +439,7 @@ def read_collection_history(
         raise ValueError("invalid collection History time window")
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("bounded collection History page required")
-    with closing(site._open("history")) as db:
+    with site.transaction_guard(), closing(site._open("history")) as db:
         db.execute("BEGIN")
         _verify_collection_schema(db, "history")
         clauses = ["operation=?", "observed_at_ns>=?"]
@@ -491,7 +493,7 @@ def read_collection_history_task(site: _ReadOnlySite, task_id: int) -> Collectio
     """Read only the exact indexed task, including terminal rows without Raw."""
     _require_collection_read_domains(site, "history")
     task_id = _positive(task_id, "task_id")
-    with closing(site._open("history")) as db:
+    with site.transaction_guard(), closing(site._open("history")) as db:
         db.execute("BEGIN")
         _verify_collection_schema(db, "history")
         row = db.execute(
@@ -545,7 +547,7 @@ def read_completed_syslog_raw_binding(site, *, run_id, session_id, raw_stream_id
 
 
 def _read_completed_raw_binding(site, *, operation, locator, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256):
-    with closing(site._open("history")) as db:
+    with site.transaction_guard(), closing(site._open("history")) as db:
         db.execute("BEGIN")
         _verify_collection_schema(db, "history")
         raw_index = db.execute(
@@ -595,7 +597,7 @@ def _read_completed_raw_binding(site, *, operation, locator, source_id, generati
         or item.raw_file_id == item.receipt_file_id
     ):
         raise PermissionError("committed Raw provenance differs")
-    with closing(site._open("tasks")) as db:
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
         db.execute("BEGIN")
         _verify_collection_schema(db, "tasks")
         task = db.execute(

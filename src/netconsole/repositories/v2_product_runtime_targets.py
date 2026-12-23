@@ -22,7 +22,7 @@ class RuntimeCollectionTarget:
 def resolve_runtime_target(site, device_id: int, address_id: int, *, source_id: int, generation_id: int) -> RuntimeCollectionTarget:
     require_id(device_id)
     require_id(address_id)
-    with closing(site._open("static")) as db:
+    with site.transaction_guard(), closing(site._open("static")) as db:
         rows = db.execute(
             """SELECT d.device_id,a.address_id,b.source_id,b.generation_id,b.local_device_id,
                       a.role,a.address,d.kind
@@ -45,20 +45,21 @@ def resolve_runtime_target(site, device_id: int, address_id: int, *, source_id: 
 
 def admit_runtime_quick_ping(site, target: RuntimeCollectionTarget):
     """Allocate a never-reused local admission while the native site guard is held."""
-    with closing(site._open("tasks")) as db:
-        next_id = require_id(db.execute(
-            "SELECT COALESCE(MAX(admission_id),0)+1 FROM quick_ping_admissions"
-        ).fetchone()[0])
-    request = QuickPingAdmission(
-        site.site_id, next_id, target.source_id, target.generation_id,
-        target.device_id, target.address_id, target.role,
-    )
-    return request, _admit_under_held_pins(site, request, approved_address=target.address)
+    with site.transaction_guard():
+        with site.transaction_guard(), closing(site._open("tasks")) as db:
+            next_id = require_id(db.execute(
+                "SELECT COALESCE(MAX(admission_id),0)+1 FROM quick_ping_admissions"
+            ).fetchone()[0])
+        request = QuickPingAdmission(
+            site.site_id, next_id, target.source_id, target.generation_id,
+            target.device_id, target.address_id, target.role,
+        )
+        return request, _admit_under_held_pins(site, request, approved_address=target.address)
 
 def preview_runtime_target(site, device_id: int, address_id: int):
     require_id(device_id)
     require_id(address_id)
-    with closing(site._open("static")) as db:
+    with site.transaction_guard(), closing(site._open("static")) as db:
         row = db.execute(
             """SELECT d.device_id,a.address_id,a.role,a.address,d.kind
                FROM management_addresses a JOIN devices d USING(device_id)

@@ -50,7 +50,7 @@ class ClaimedQuickPingDispatch:
 
 
 def _current_target_address(site: _ReadOnlySite, request: QuickPingAdmission) -> str | None:
-    with closing(site._open("static")) as db:
+    with site.transaction_guard(), closing(site._open("static")) as db:
         row = db.execute(
             """SELECT a.address FROM management_addresses AS a JOIN devices AS d USING(device_id)
                WHERE a.address_id=? AND d.device_id=? AND a.role=? AND d.retired=0
@@ -68,7 +68,7 @@ def _unused_quick_ping_admission(site: _ReadOnlySite, request: QuickPingAdmissio
     """Preview an explicit ID under held read pins; only admission consumes it."""
     if not site.active() or site.site_id != request.site_id:
         raise ValueError("Quick Ping admission preview is not scoped to this site")
-    with closing(site._open("tasks")) as db:
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         _verify_formal_quick_ping_schema(db, "tasks")
         return db.execute(
@@ -79,33 +79,34 @@ def _unused_quick_ping_admission(site: _ReadOnlySite, request: QuickPingAdmissio
 @contextmanager
 def _admission_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
     """Private SQL boundary. The caller owns native root/Static/Tasks/guard pins."""
-    if not site.active():
-        raise ValueError("Quick Ping storage lease is not active")
-    tasks = site.directory / "tasks.sqlite3"
-    _no_live_journals(tasks)
-    with closing(sqlite3.connect(tasks.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("PRAGMA foreign_keys=ON")
-        db.execute("PRAGMA synchronous=FULL")
-        if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
-            raise ValueError("Quick Ping admission requires DELETE rollback journal mode")
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
-                (site.site_id, "tasks", 3),
-            ]:
-                raise ValueError("Quick Ping admission Tasks identity mismatch")
-            _verify_formal_quick_ping_schema(db, "tasks")
-            if db.execute(
-                "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ('tasks','sessions')",
-            ).fetchone():
-                raise ValueError("Quick Ping admission cannot execute Tasks triggers")
-            yield db
-            db.execute("COMMIT")
-        except BaseException:
-            if db.in_transaction:
-                db.execute("ROLLBACK")
-            raise
+    with site.transaction_guard():
+        if not site.active():
+            raise ValueError("Quick Ping storage lease is not active")
+        tasks = site.directory / "tasks.sqlite3"
+        _no_live_journals(tasks)
+        with closing(sqlite3.connect(tasks.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA synchronous=FULL")
+            if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+                raise ValueError("Quick Ping admission requires DELETE rollback journal mode")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+                    (site.site_id, "tasks", 3),
+                ]:
+                    raise ValueError("Quick Ping admission Tasks identity mismatch")
+                _verify_formal_quick_ping_schema(db, "tasks")
+                if db.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ('tasks','sessions')",
+                ).fetchone():
+                    raise ValueError("Quick Ping admission cannot execute Tasks triggers")
+                yield db
+                db.execute("COMMIT")
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
 
 
 def _admit_under_held_pins(
@@ -218,7 +219,7 @@ def read_exact_quick_ping_task_state(
     _require_task_site(site, request, admitted)
     if not site.active():
         raise ValueError("Quick Ping task read requires an active lease")
-    with closing(site._open("tasks")) as db:
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         _verify_formal_quick_ping_schema(db, "tasks")
         state = _exact_task_state(db, request, admitted)
@@ -231,7 +232,7 @@ def _require_task_scope(
     site: _ReadOnlySite, request: QuickPingAdmission, admitted: AdmittedQuickPing, state: str,
 ) -> None:
     _require_task_site(site, request, admitted)
-    with closing(site._open("tasks")) as db:
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         _verify_formal_quick_ping_schema(db, "tasks")
         actual_state = _exact_task_state(db, request, admitted)

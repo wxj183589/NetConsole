@@ -277,7 +277,7 @@ def initialize_local_collector_binding(
 
 def read_local_source_identity(site, source_id: int, generation_id: int, name: str) -> bool:
     """Exact local provenance check; no fallback to source count/name matching."""
-    with closing(site._open("static")) as db:
+    with site.transaction_guard(), closing(site._open("static")) as db:
         row = db.execute(
             """SELECT s.name,max(g.generation_id) FROM sources s
                JOIN source_generations g USING(source_id) WHERE s.source_id=? GROUP BY s.source_id""",
@@ -288,7 +288,7 @@ def read_local_source_identity(site, source_id: int, generation_id: int, name: s
 
 def require_fresh_local_source_site(site) -> None:
     """First-use safety check under native site guard; never inspect another site."""
-    with closing(site._open("static")) as db:
+    with site.transaction_guard(), closing(site._open("static")) as db:
         for table in _SOURCE_TABLES:
             _empty(db, table)
         if db.execute("SELECT 1 FROM sqlite_sequence WHERE name='sources'").fetchone():

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 import hashlib
 from hmac import compare_digest
@@ -142,6 +142,14 @@ class _ReadOnlySite:
     site_id: int
     closed: Event
     domains: tuple[str, ...] = _DOMAINS
+    _transaction_gate: object | None = None
+
+    @property
+    def runtime_shared(self) -> bool:
+        return self._transaction_gate is not None
+
+    def transaction_guard(self):
+        return self._transaction_gate if self.runtime_shared else nullcontext()
 
     def active(self) -> bool:
         return not self.closed.is_set()

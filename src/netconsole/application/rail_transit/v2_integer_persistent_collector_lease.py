@@ -1,12 +1,12 @@
 """The private, site-one operator-approved collector storage reservation."""
 
 from collections.abc import Iterator
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from ipaddress import ip_address
 import re
 from pathlib import Path
-from threading import Event
+from threading import Event, RLock
 
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 from netconsole.repositories.v2_persistent_catalog import (
@@ -27,12 +27,78 @@ _GUARD = PERSISTENT_COLLECTOR_GUARD_NAME
 _ROOT_MARKER = ".netconsole-v2-persistent"
 
 
+class RuntimeCollectorGuard:
+    """One trusted parent runtime's physical guard and short SQLite gate.
+
+    Not a root-keyed global registry: separately constructed runtimes cannot
+    borrow this handle. Each sublease still verifies the native site/index
+    receipt; the physical reservation remains until its final sublease exits.
+    """
+    def __init__(self, enrollment, guard_file_id, static_file_id):
+        self.enrollment = enrollment
+        self.guard_file_id = guard_file_id
+        self.static_file_id = static_file_id
+        self.transaction_gate = RLock()
+        self._lock = RLock()
+        self._references = 0
+        self._stack = None
+
+    @property
+    def drained(self):
+        with self._lock:
+            return self._references == 0 and self._stack is None
+
+    @contextmanager
+    def hold(self, approval):
+        if (approval.runtime_guard is not self or approval.enrollment != self.enrollment
+                or approval.guard_file_id != self.guard_file_id):
+            raise PermissionError("collector runtime guard scope differs")
+        with self._lock:
+            if not self._references:
+                if self._stack is not None:
+                    raise PermissionError("collector runtime guard release is unconfirmed")
+                stack = ExitStack()
+                try:
+                    root = stack.enter_context(pin_persistent_windows_root(self.enrollment.root))
+                    if (root.volume_id, root.file_id) != (
+                        self.enrollment.approved_root_volume_id, self.enrollment.approved_root_file_id,
+                    ):
+                        raise PermissionError("collector runtime root differs")
+                    directory = self.enrollment.root / str(self.enrollment.site_id)
+                    dh, di = root.api.open_checked(directory, stack, directory=True, read_control=True)
+                    root.acl.check(dh, protected=False)
+                    guard, gi = root.api.open_checked(directory / _GUARD, stack, directory=False, read_control=True, raw_writer=True)
+                    root.acl.check(guard, protected=False)
+                    if (f"{int(di.volume):016x}" != root.volume_id or f"{int(gi.volume):016x}" != root.volume_id
+                            or bytes(gi.file_id).hex() != self.guard_file_id
+                            or bytes(gi.file_id) == bytes(di.file_id)
+                            or root.api.snapshot_length(guard, 1) != 0):
+                        raise PermissionError("collector runtime guard differs")
+                    self._site_file_id = bytes(di.file_id).hex()
+                except BaseException:
+                    self._stack = stack
+                    stack.close()
+                    self._stack = None
+                    raise
+                self._stack = stack
+            self._references += 1
+        try:
+            yield self._site_file_id
+        finally:
+            with self._lock:
+                self._references -= 1
+                if not self._references:
+                    self._stack.close()
+                    self._stack = None
+
+
 @dataclass(frozen=True, slots=True)
 class ApprovedV2CollectorReservation:
     """Supplied by a trusted operator host, not a renderer, task or data marker."""
 
     enrollment: TrustedV2CatalogEnrollment
     guard_file_id: str
+    runtime_guard: RuntimeCollectorGuard | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -42,6 +108,8 @@ class ApprovedV2CollectorReservation:
             or self.enrollment.approved_snapshot_sha256 is None
             or type(self.guard_file_id) is not str
             or re.fullmatch("[0-9a-f]{32}", self.guard_file_id) is None
+            or (self.runtime_guard is not None and (type(self.runtime_guard) is not RuntimeCollectorGuard
+                or self.runtime_guard.enrollment != self.enrollment or self.runtime_guard.guard_file_id != self.guard_file_id))
         ):
             raise ValueError("independent collector root, snapshot and guard pins are required")
 
@@ -67,7 +135,12 @@ def _reserve_persistent_v2_collector(
         if identity is not None and (type(identity) is not str or re.fullmatch("[0-9a-f]{32}", identity) is None):
             raise ValueError(f"invalid independently approved {domain} file identity")
     enrollment = approval.enrollment
-    with pin_persistent_windows_root(enrollment.root) as root, ExitStack() as held:
+    broker = approval.runtime_guard
+    if broker is not None:
+        if approved_static_file_id is not None and approved_static_file_id != broker.static_file_id:
+            raise PermissionError("collector runtime Static differs from enrollment")
+        approved_static_file_id = broker.static_file_id
+    with (broker.hold(approval) if broker else nullcontext()) as shared_site_id, pin_persistent_windows_root(enrollment.root) as root, ExitStack() as held:
         if (root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
             raise ValueError("collector root differs from operator receipt")
 
@@ -107,16 +180,22 @@ def _reserve_persistent_v2_collector(
         # Share-read-only on a GENERIC_READ|GENERIC_WRITE guard handle forbids
         # a competing reservation. Windows open checks regular identity, link
         # count and reparse status on that same handle; it never creates a file.
-        guard, guard_file_id = pin(directory / _GUARD, reserve=True)
-        if (
-            guard_file_id != approval.guard_file_id or guard_file_id == site_file_id
-            or root.api.snapshot_length(guard, 1) != 0
-        ):
-            raise ValueError("collector guard is not the independently approved empty file")
+        if broker is None:
+            guard, guard_file_id = pin(directory / _GUARD, reserve=True)
+            if (
+                guard_file_id != approval.guard_file_id or guard_file_id == site_file_id
+                or root.api.snapshot_length(guard, 1) != 0
+            ):
+                raise ValueError("collector guard is not the independently approved empty file")
+
+        else:
+            if shared_site_id != site_file_id:
+                raise PermissionError("collector runtime site directory changed")
+            guard_file_id = approval.guard_file_id
 
         static = directory / "static.sqlite3"
-        if native_static_write:
-            if approved_static_file_id is None:
+        if native_static_write or broker is not None:
+            if native_static_write and approved_static_file_id is None:
                 raise PermissionError("native Static write reservation needs exact independent file identity")
             static_handle, identity = root.api.open_checked(
                 static, held, directory=False, read_control=True, pinned_index=True,
@@ -129,35 +208,36 @@ def _reserve_persistent_v2_collector(
             static_handle, static_id = pin(static)
         if approved_static_file_id is not None and static_id != approved_static_file_id:
             raise ValueError("Static file differs from the independently approved identity")
-        _no_live_journals(static)
-        length = root.api.snapshot_length(static_handle, 1 << 50)
-        _rollback_header(next(root.api.snapshot_chunks(static_handle, length), b""))
-        closed = Event()
-        view = _ReadOnlySite(directory, enrollment.site_id, closed)
-        with closing(view._open("static")):
-            pass
-        if approved_tasks_file_id is not None:
-            tasks = directory / "tasks.sqlite3"
-            tasks_handle, tasks_identity = root.api.open_checked(
-                tasks, held, directory=False, read_control=True, pinned_index=True,
-            )
-            root.acl.check(tasks_handle, protected=False)
-            tasks_id = bytes(tasks_identity.file_id).hex()
-            if (
-                f"{int(tasks_identity.volume):016x}" != root.volume_id
-                or tasks_id != approved_tasks_file_id
-                or tasks_id in {static_id, marker_id, ready_id, guard_file_id, site_file_id}
-            ):
-                raise ValueError("Tasks file differs from the independently approved identity")
-            _no_live_journals(tasks)
-            length = root.api.snapshot_length(tasks_handle, 1 << 50)
-            _rollback_header(next(root.api.snapshot_chunks(tasks_handle, length), b""))
-            # The pin denies rename/delete, not writes; this checks a
-            # quiescent candidate only. The pin never exports a path, raw
-            # handle or general-purpose SQLite write connection.
-            with closing(view._open("tasks")):
+        with broker.transaction_gate if broker else nullcontext():
+            _no_live_journals(static)
+            length = root.api.snapshot_length(static_handle, 1 << 50)
+            _rollback_header(next(root.api.snapshot_chunks(static_handle, length), b""))
+            closed = Event()
+            view = _ReadOnlySite(directory, enrollment.site_id, closed, _transaction_gate=broker.transaction_gate if broker else None)
+            with closing(view._open("static")):
                 pass
-            _no_live_journals(tasks)
+            if approved_tasks_file_id is not None:
+                tasks = directory / "tasks.sqlite3"
+                tasks_handle, tasks_identity = root.api.open_checked(
+                    tasks, held, directory=False, read_control=True, pinned_index=True,
+                )
+                root.acl.check(tasks_handle, protected=False)
+                tasks_id = bytes(tasks_identity.file_id).hex()
+                if (
+                    f"{int(tasks_identity.volume):016x}" != root.volume_id
+                    or tasks_id != approved_tasks_file_id
+                    or tasks_id in {static_id, marker_id, ready_id, guard_file_id, site_file_id}
+                ):
+                    raise ValueError("Tasks file differs from the independently approved identity")
+                _no_live_journals(tasks)
+                length = root.api.snapshot_length(tasks_handle, 1 << 50)
+                _rollback_header(next(root.api.snapshot_chunks(tasks_handle, length), b""))
+                # The pin denies rename/delete, not writes; this checks a
+                # quiescent candidate only. The pin never exports a path, raw
+                # handle or general-purpose SQLite write connection.
+                with closing(view._open("tasks")):
+                    pass
+                _no_live_journals(tasks)
         held.callback(closed.set)
         yield view
 

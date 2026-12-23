@@ -31,11 +31,12 @@ def pin_collection_indexes(root, site, held: ExitStack, *, forbidden_ids, expect
         file_id = bytes(identity.file_id).hex()
         if f"{int(identity.volume):016x}" != root.volume_id or file_id in forbidden_ids or file_id in identities:
             raise PermissionError("finite collection index identity changed or aliases its approved scope")
-        _no_live_journals(path)
-        size = root.api.snapshot_length(handle, 1 << 50)
-        _rollback_header(root.api.read_snapshot(handle, min(size, 100)))
-        with closing(site._open(domain)):
-            pass
+        with site.transaction_guard():
+            _no_live_journals(path)
+            size = root.api.snapshot_length(handle, 1 << 50)
+            _rollback_header(root.api.read_snapshot(handle, min(size, 100)))
+            with closing(site._open(domain)):
+                pass
         identities.append(file_id)
     result = tuple(identities)
     if expected is not None and result != expected:
@@ -76,7 +77,7 @@ def read_exact_finite_collection(
     pin_collection_indexes(root, site, held, forbidden_ids=forbidden_ids, expected=proof.index_ids)
     closed = Event()
     held.callback(closed.set)
-    view = _ReadOnlySite(site.directory, site.site_id, closed, domains=("tasks", "history"))
+    view = _ReadOnlySite(site.directory, site.site_id, closed, domains=("tasks", "history"), _transaction_gate=site._transaction_gate)
     task = read_collection_task(view, admission.task_id)
     item = read_collection_history_task(view, admission.task_id)
     if task is None or item is None or (

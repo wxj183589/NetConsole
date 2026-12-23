@@ -2,15 +2,15 @@
 
 The independently enrolled root remains the boundary. Renderer selections are
 only integer resource selectors, never paths, credentials, source or grant IDs.
-The site-wide native guard stays exclusive; no parallel SQLite writer bypass.
+One parent-owned physical guard excludes external maintenance; short SQLite writes are serialized.
 """
 from contextlib import ExitStack, closing, contextmanager
 from sqlite3 import DatabaseError
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
-    ApprovedV2CollectorReservation, TrustedQuickPingApproval, TrustedQuickPingDispatchApproval,
+    ApprovedV2CollectorReservation, RuntimeCollectorGuard, TrustedQuickPingApproval, TrustedQuickPingDispatchApproval,
     _GUARD, _reserve_persistent_v2_collector,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
@@ -71,7 +71,7 @@ class ProductRuntimeAdmission:
             _, raw_id = _pin_raw_object(root, directory / "raw", held, directory=True)
             if len({root.file_id, directory_id, guard_id, raw_id, *ids}) != 8:
                 raise PermissionError("native runtime site identities alias")
-            self.pins = RuntimeSitePins(ApprovedV2CollectorReservation(self.enrollment, guard_id), *ids, raw_id)
+            self.pins = RuntimeSitePins(ApprovedV2CollectorReservation(self.enrollment, guard_id, RuntimeCollectorGuard(self.enrollment, guard_id, ids[0])), *ids, raw_id)
         self._local_profile_id = None
         with self.hold_site():
             pass
@@ -99,6 +99,10 @@ class ProductRuntimeAdmission:
             raise PermissionError("native runtime enrollment changed")
 
     @property
+    def collector_guard_drained(self):
+        return self.pins.reservation.runtime_guard.drained
+
+    @property
     def live_static_enrollment(self):
         return TrustedLiveStaticCatalogEnrollment(self.enrollment, self.pins.static_file_id)
 
@@ -106,25 +110,27 @@ class ProductRuntimeAdmission:
         return (enrollment, launch_id) == (self.enrollment, self.launch_id)
 
     @contextmanager
-    def hold_site(self, *, static_write=False):
+    def hold_site(self, *, static_write=False, exclusive=False, _local_binding_write=False):
         """Yield (site, root, held) with exact native indexes, root and guard pinned."""
         self._check_receipt()
         p = self.pins
+        reservation = replace(p.reservation, runtime_guard=None) if exclusive or (static_write and not _local_binding_write) else p.reservation
         with (
-            _reserve_persistent_v2_collector(p.reservation, approved_static_file_id=p.static_file_id,
+            _reserve_persistent_v2_collector(reservation, approved_static_file_id=p.static_file_id,
                                              approved_tasks_file_id=p.tasks_file_id, native_static_write=static_write) as site,
             pin_persistent_windows_root(self.enrollment.root) as root,
             ExitStack() as held,
         ):
             self._check_root(root)
-            for domain in ("static", "dynamic", "tasks", "history"):
-                identity = self._pin_index(root, site.directory / f"{domain}.sqlite3", held)
-                if identity != getattr(p, f"{domain}_file_id"):
-                    raise PermissionError("native runtime index identity changed")
-                with closing(site._open(domain)):
-                    pass
-            if _pin_raw_object(root, site.directory / "raw", held, directory=True)[1] != p.raw_layer_id:
-                raise PermissionError("native runtime Raw identity changed")
+            with site.transaction_guard():
+                for domain in ("static", "dynamic", "tasks", "history"):
+                    identity = self._pin_index(root, site.directory / f"{domain}.sqlite3", held)
+                    if identity != getattr(p, f"{domain}_file_id"):
+                        raise PermissionError("native runtime index identity changed")
+                    with closing(site._open(domain)):
+                        pass
+                if _pin_raw_object(root, site.directory / "raw", held, directory=True)[1] != p.raw_layer_id:
+                    raise PermissionError("native runtime Raw identity changed")
             yield site, root, held
             self._check_receipt()
 
@@ -168,7 +174,7 @@ class ProductRuntimeAdmission:
 
     def register_local_source(self, device_id, address_id):
         """Explicit distinct machine-local source registration; no peer adoption."""
-        with self.hold_site(static_write=True) as (site, _, __), hold_profile(self) as (control, path, existing, file_id):
+        with self.hold_site(static_write=True) as (site, _, __), site.transaction_guard(), hold_profile(self) as (control, path, existing, file_id):
             if existing is not None:
                 if (existing.state != "PENDING" or file_id != self._local_profile_id
                         or (device_id, address_id) != (existing.device_id, existing.address_id)
@@ -204,7 +210,7 @@ class ProductRuntimeAdmission:
                                           source_id=identity.source_id, generation_id=identity.generation_id)
 
     def allocate_target(self, device_id, address_id, operation="QUICK_PING"):
-        with self.hold_site(static_write=True) as (site, _, __), self.hold_local_source(site) as identity:
+        with self.hold_site(static_write=True, _local_binding_write=True) as (site, _, __), site.transaction_guard(), self.hold_local_source(site) as identity:
             preview_runtime_target(site, device_id, address_id)
             write_local_source_binding(site, source=(identity.source_id, identity.generation_id),
                                        device_id=device_id, address_id=address_id)
@@ -294,7 +300,6 @@ class ProductRuntimeAdmission:
 
     def accept_static_successor(self, previous, successor):
         """Renew only a fully published and independently re-read primary generation."""
-        from dataclasses import replace
         from hashlib import sha256
         from netconsole.backend.v2_persistent_catalog_writer import _static_snapshot
         from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
@@ -326,7 +331,10 @@ class ProductRuntimeAdmission:
         publish_primary_static_successor(self._selection, previous, successor)
         self._receipt = successor
         self.enrollment = renewed
-        self.pins = replace(self.pins, reservation=ApprovedV2CollectorReservation(renewed, self.pins.reservation.guard_file_id))
+        guard_id = self.pins.reservation.guard_file_id
+        self.pins = replace(self.pins, reservation=ApprovedV2CollectorReservation(
+            renewed, guard_id, RuntimeCollectorGuard(renewed, guard_id, self.pins.static_file_id),
+        ))
 
     def metadata_writer(self):
         from netconsole.backend.v2_persistent_catalog_writer import PersistentCatalogWriteOwner

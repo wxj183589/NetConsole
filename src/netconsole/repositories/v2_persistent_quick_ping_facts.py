@@ -38,49 +38,50 @@ def _has_completion_evidence(db):
 
 
 def _publish_verified_facts(site, history, session_id: int, rows: tuple[tuple, ...], *, proof: bytes | None = None) -> None:
-    _no_live_journals(history)
-    with closing(sqlite3.connect(history.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("PRAGMA synchronous=FULL")
-        if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
-            raise ValueError("Quick Ping Facts requires rollback-format History")
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
-                (site.site_id, "history", 3),
-            ]:
-                raise ValueError("Quick Ping Facts History identity mismatch")
-            _verify_formal_quick_ping_schema(db, "history")
-            saved = tuple(db.execute(_SELECT, (session_id,)).fetchall())
-            if saved and saved != rows:
-                raise ValueError("Quick Ping History already has conflicting session facts")
-            if not saved:
-                db.executemany(_SQL_FIELDS, rows)
-            if _has_completion_evidence(db):
-                if type(proof) is not bytes or not 1 <= len(proof) <= 16384:
-                    raise ValueError("complete Quick Ping proof required for provisioned History")
-                evidence = (session_id, rows[0][3], rows[0][-1], _facts_content_sha256(rows), sha256(proof).hexdigest(), proof)
-                previous = db.execute(
-                    "SELECT * FROM quick_ping_completion_evidence WHERE session_id=?", (session_id,),
-                ).fetchone()
-                if previous is None:
-                    if saved:
-                        raise ValueError("existing Quick Ping facts lack original completion evidence")
-                    db.execute("INSERT INTO quick_ping_completion_evidence VALUES (?,?,?,?,?,?)", evidence)
-                elif previous != evidence:
-                    raise ValueError("Quick Ping completion evidence conflicts")
-            db.execute("COMMIT")
-        except BaseException:
-            if db.in_transaction:
-                db.execute("ROLLBACK")
-            raise
-    with closing(site._open("history")) as db:
-        if tuple(db.execute(_SELECT, (session_id,)).fetchall()) != rows:
-            raise ValueError("Quick Ping Facts cold History readback did not verify")
-        if _has_completion_evidence(db) and db.execute(
-            "SELECT * FROM quick_ping_completion_evidence WHERE session_id=?", (session_id,),
-        ).fetchone() != (session_id, rows[0][3], rows[0][-1], _facts_content_sha256(rows), sha256(proof).hexdigest(), proof):
-            raise ValueError("Quick Ping completion evidence cold readback did not verify")
+    with site.transaction_guard():
+        _no_live_journals(history)
+        with closing(sqlite3.connect(history.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+                raise ValueError("Quick Ping Facts requires rollback-format History")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+                    (site.site_id, "history", 3),
+                ]:
+                    raise ValueError("Quick Ping Facts History identity mismatch")
+                _verify_formal_quick_ping_schema(db, "history")
+                saved = tuple(db.execute(_SELECT, (session_id,)).fetchall())
+                if saved and saved != rows:
+                    raise ValueError("Quick Ping History already has conflicting session facts")
+                if not saved:
+                    db.executemany(_SQL_FIELDS, rows)
+                if _has_completion_evidence(db):
+                    if type(proof) is not bytes or not 1 <= len(proof) <= 16384:
+                        raise ValueError("complete Quick Ping proof required for provisioned History")
+                    evidence = (session_id, rows[0][3], rows[0][-1], _facts_content_sha256(rows), sha256(proof).hexdigest(), proof)
+                    previous = db.execute(
+                        "SELECT * FROM quick_ping_completion_evidence WHERE session_id=?", (session_id,),
+                    ).fetchone()
+                    if previous is None:
+                        if saved:
+                            raise ValueError("existing Quick Ping facts lack original completion evidence")
+                        db.execute("INSERT INTO quick_ping_completion_evidence VALUES (?,?,?,?,?,?)", evidence)
+                    elif previous != evidence:
+                        raise ValueError("Quick Ping completion evidence conflicts")
+                db.execute("COMMIT")
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+        with site.transaction_guard(), closing(site._open("history")) as db:
+            if tuple(db.execute(_SELECT, (session_id,)).fetchall()) != rows:
+                raise ValueError("Quick Ping Facts cold History readback did not verify")
+            if _has_completion_evidence(db) and db.execute(
+                "SELECT * FROM quick_ping_completion_evidence WHERE session_id=?", (session_id,),
+            ).fetchone() != (session_id, rows[0][3], rows[0][-1], _facts_content_sha256(rows), sha256(proof).hexdigest(), proof):
+                raise ValueError("Quick Ping completion evidence cold readback did not verify")
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,7 +98,7 @@ class PublishedQuickPingFact:
 def _read_published_facts(
     site, admitted, target, launch_id: str, *, expected_facts_sha256: str | None = None,
 ) -> tuple[PublishedQuickPingFact, ...]:
-    with closing(site._open("history")) as db:
+    with site.transaction_guard(), closing(site._open("history")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         _verify_formal_quick_ping_schema(db, "history")
         rows = tuple(db.execute(_SELECT, (admitted.session_id,)).fetchall())
@@ -143,7 +144,7 @@ def read_completed_quick_ping_facts(
         raise PermissionError("stopped-copy lease ended")
     if type(prior_launch_id) is not str or re.fullmatch("[a-f0-9]{32}", prior_launch_id) is None:
         raise ValueError("invalid copied Quick Ping launch identity")
-    with closing(site._open("tasks")) as db:
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         _verify_formal_quick_ping_schema(db, "tasks")
         rows = db.execute(
@@ -170,7 +171,7 @@ def read_stopped_copy_quick_ping_facts(site, **selection):
 
 def read_quick_ping_completion_evidence(site, *, task_id, session_id, launch_id):
     target, probes = read_completed_quick_ping_facts(site, task_id=task_id, session_id=session_id, prior_launch_id=launch_id)
-    with closing(site._open("history")) as db:
+    with site.transaction_guard(), closing(site._open("history")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN")
         if not _has_completion_evidence(db):

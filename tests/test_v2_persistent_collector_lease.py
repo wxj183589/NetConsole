@@ -1570,6 +1570,39 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         assert launch_module.consume_product_native_launch(selection, receipt) is None
     owned = runtime.ProductRuntimeAdmission(selection, receipt, launch)
 
+    # Distinct owners on one authenticated runtime share only the physical
+    # site reservation. Another independently constructed reservation and
+    # stopped maintenance are excluded until the last owner leaves.
+    from concurrent.futures import ThreadPoolExecutor
+    with owned.hold_site() as (first, _, __):
+        entered, release = Event(), Event()
+        def second_owner():
+            with owned.hold_site() as (second, _, __):
+                assert second.runtime_shared and first._transaction_gate is second._transaction_gate
+                entered.set()
+                assert release.wait(5)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(second_owner)
+            try:
+                assert entered.wait(5)
+                assert exclusive == {guard} and not owned.collector_guard_drained
+                with pytest.raises(PermissionError):
+                    with owned.hold_site(exclusive=True):
+                        pass
+                with pytest.raises(PermissionError):
+                    with runtime.ProductRuntimeAdmission(selection, receipt, launch).hold_site():
+                        pass
+                with pytest.raises(PermissionError):
+                    with owned.hold_site(static_write=True):
+                        pass
+            finally:
+                release.set()
+            future.result(timeout=5)
+        assert exclusive == {guard} and not owned.collector_guard_drained
+    assert not exclusive and owned.collector_guard_drained
+    with owned.hold_site(exclusive=True):
+        assert exclusive == {guard}
+
     @contextmanager
     def live(candidate, *, hold_files=True):
         assert candidate == owned.live_static_enrollment and not hold_files

@@ -334,7 +334,7 @@ def _held_quick_ping_history(
             raise ValueError("Quick Ping History root differs from operator receipt")
         history = site.directory / "history.sqlite3"
         handle, identity = root.api.open_checked(
-            history, held, directory=False, read_control=True, pinned_index=writer, snapshot_reader=not writer,
+            history, held, directory=False, read_control=True, pinned_index=writer or site.runtime_shared, snapshot_reader=not (writer or site.runtime_shared),
         )
         root.acl.check(handle, protected=False)
         if (
@@ -343,14 +343,15 @@ def _held_quick_ping_history(
             or history_file_id in {tasks_file_id, reservation.guard_file_id}
         ):
             raise ValueError("Quick Ping History differs from independently approved identity")
-        _no_live_journals(history)
-        length = root.api.snapshot_length(handle, 1 << 50)
-        _rollback_header(next(root.api.snapshot_chunks(handle, length), b""))
+        with site.transaction_guard():
+            _no_live_journals(history)
+            length = root.api.snapshot_length(handle, 1 << 50)
+            _rollback_header(next(root.api.snapshot_chunks(handle, length), b""))
         yield site, root, held, history
 
 
 def _require_history_schema(site) -> None:
-    with closing(site._open("history")) as db:
+    with site.transaction_guard(), closing(site._open("history")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         _verify_formal_quick_ping_schema(db, "history")
 
