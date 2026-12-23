@@ -836,6 +836,11 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
         assert exported.status_code==200,exported.text
         saved,=exported.json()["items"]
         assert base64.b64decode(saved["raw_payload_base64"])==_RESPONSE.encode() and saved["observations"]==command["observations"]
+        assert saved["operation"]=="AC_MESH_LINK" and saved["fact_count"]==len(command["observations"])
+        assert saved["task_id"]==command["task_id"] and saved["session_id"]==command["session_id"]
+        assert base64.b64decode(saved["raw_receipt_base64"])==base64.b64decode(saved["original_receipt_base64"])
+        assert saved["raw_payload_sha256"]==sha256(_RESPONSE.encode()).hexdigest()
+        assert saved["raw_receipt_sha256"]==sha256(base64.b64decode(saved["raw_receipt_base64"])).hexdigest()
         assert exported.json()["summary"]["complete_selected_committed_range"] is True
         from netconsole.backend import v2_mesh_observation_export as export
         with monkeypatch.context() as patch:

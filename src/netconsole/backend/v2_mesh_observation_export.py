@@ -72,8 +72,15 @@ def build_mesh_observation_export(runtime,*,operation,origin,device_id,address_i
                         wrapper=original
                     if not start<=int(command["received_ns"])<end or sha256(wrapper).hexdigest()!=item.raw_receipt_sha256:
                         raise ValueError("Mesh-Link exact exported receipt differs")
-                    command.update(origin=origin,terminal_at_ns=str(item.observed_at_ns),raw_sha256=sha256(payload).hexdigest(),
-                                   raw_payload_base64=b64encode(payload).decode("ascii"),original_receipt_base64=b64encode(original).decode("ascii"),
+                    raw_payload_sha256 = sha256(payload).hexdigest()
+                    raw_receipt_sha256 = sha256(wrapper).hexdigest()
+                    command.update(operation=operation, fact_count=len(command["observations"]),
+                                   origin=origin, terminal_at_ns=str(item.observed_at_ns),
+                                   raw_sha256=raw_payload_sha256, raw_payload_sha256=raw_payload_sha256,
+                                   raw_payload_base64=b64encode(payload).decode("ascii"),
+                                   raw_receipt_base64=b64encode(wrapper).decode("ascii"),
+                                   raw_receipt_sha256=raw_receipt_sha256,
+                                   original_receipt_base64=b64encode(original).decode("ascii"),
                                    original_receipt_sha256=sha256(original).hexdigest())
                     if peer:
                         command.update(mapped_return_receipt_base64=b64encode(wrapper).decode("ascii"),mapped_return_receipt_sha256=item.raw_receipt_sha256)

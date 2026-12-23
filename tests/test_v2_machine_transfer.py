@@ -1952,7 +1952,7 @@ def test_mr_mesh_return_verifies_original_command_and_host_positive_observations
         imported=transfer.import_machine_return(session.site,package,source_id=source,generation_id=generation,allowed_operations=operation,
             static_stage=lambda fn: session.mutate(fn,managed_transfer=True))
     view=_ReadOnlySite(recipient.directory,recipient.site_id,Event())
-    bound,_,_=read_collection_raw_evidence(view,imported.task_bindings[0][1])
+    bound,_,recipient_receipt=read_collection_raw_evidence(view,imported.task_bindings[0][1])
     token="a"*32
     with catalog.open_v2_persistent_catalog(runtime.enrollment,session_token=token,launch_id=runtime.launch_id,
             runtime_admission=runtime,live_static_enrollment=runtime.live_static_enrollment) as app, TestClient(app) as client:
@@ -1983,8 +1983,12 @@ def test_mr_mesh_return_verifies_original_command_and_host_positive_observations
         assert exported.status_code==200,exported.text
         exported_command,=exported.json()["items"]
         assert exported_command["origin"]=="MACHINE_RETURN" and exported_command["received_ns"]==str(received)
+        assert exported_command["operation"]=="MR_MESH_LINK" and exported_command["fact_count"]==len(command["observations"])
+        assert exported_command["task_id"]==command["task_id"] and exported_command["session_id"]==command["session_id"]
         assert int(exported_command["terminal_at_ns"])>received
         assert base64.b64decode(exported_command["raw_payload_base64"])==payload
+        assert base64.b64decode(exported_command["raw_receipt_base64"])==recipient_receipt
+        assert exported_command["raw_receipt_sha256"]==sha256(recipient_receipt).hexdigest()
         assert base64.b64decode(exported_command["original_receipt_base64"])==receipt.read_bytes()
         assert exported_command["observations"]==command["observations"]
         assert exported.json()["summary"]["commands"]==1

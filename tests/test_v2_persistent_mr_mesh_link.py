@@ -1156,6 +1156,11 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         command,=exported.json()["items"]
         assert base64.b64decode(command["raw_payload_base64"])==_RESPONSE
         assert command["observations"]==item["observations"] and command["origin"]=="NATIVE_CAPTURE"
+        assert command["operation"]=="MR_MESH_LINK" and command["fact_count"]==2
+        assert command["task_id"]==item["task_id"] and command["session_id"]==item["session_id"]
+        assert base64.b64decode(command["raw_receipt_base64"])==base64.b64decode(command["original_receipt_base64"])
+        assert command["raw_payload_sha256"]==sha256(_RESPONSE).hexdigest()
+        assert command["raw_receipt_sha256"]==sha256(base64.b64decode(command["raw_receipt_base64"])).hexdigest()
         assert exported.json()["summary"]=={"commands":1,"observations":2,"complete_selected_committed_range":True}
 
         assert TestClient(app).get("/api/v2/integer/history-index/mr-mesh",params=history_params | {"role":"PRIMARY"}).status_code==403
