@@ -45,7 +45,7 @@ const rangeEnd=ref(localTime(now))
 const meshMode=ref<'local'|'peer'|null>(null)
 const meshTarget=computed<MrHistoryTarget|undefined>(()=>{
   const role=props.addressRole,start=Date.parse(rangeStart.value),end=Date.parse(rangeEnd.value)
-  if(props.operation!=='AC_MESH_LINK'||(role!=='PRIMARY'&&role!=='BACKUP')||!Number.isFinite(start)||!Number.isFinite(end)||start>=end||end-start>31*86400000)return undefined
+  if(!['AC_MESH_LINK','MR_MESH_LINK'].includes(props.operation)||(role!=='PRIMARY'&&role!=='BACKUP')||!Number.isFinite(start)||!Number.isFinite(end)||start>=end||end-start>31*86400000)return undefined
   return {siteId:String(props.siteId),launchId:props.launchId,deviceId:String(props.deviceId),addressId:String(props.addressId),
           role,from:new Date(start).toISOString(),before:new Date(end).toISOString()}
 })
@@ -90,7 +90,8 @@ async function load() {
 }
 
 async function loadImported(next=false) {
-  const mesh=props.operation==='AC_MESH_LINK'
+  const mesh=props.operation==='AC_MESH_LINK'||props.operation==='MR_MESH_LINK'
+  const meshOperation=props.operation==='AC_MESH_LINK'?'AC_MESH_LINK':'MR_MESH_LINK'
   const cursor=next ? importedCursor.value : null
   if(next&&!cursor)return
   const start=Date.parse(rangeStart.value),end=Date.parse(rangeEnd.value)
@@ -102,7 +103,7 @@ async function loadImported(next=false) {
   const lower=BigInt(start)*1000000n,upper=BigInt(end)*1000000n
   try {
     const range={afterObservedAtNs:cursor?.observed_at_ns??String(lower),beforeObservedAtNs:String(upper),afterTaskId:cursor?.task_id,signal}
-    const page=mesh ? await getV2ImportedMrMeshHistory({...key,operation:'AC_MESH_LINK'},range) : await getV2ImportedResourceHistory(key,{...range,sourceId:sourceChoice.value||undefined})
+    const page=mesh ? await getV2ImportedMrMeshHistory({...key,operation:meshOperation},range) : await getV2ImportedResourceHistory(key,{...range,sourceId:sourceChoice.value||undefined})
     if(current!==epoch||signal.aborted)return
     if(page.evidence!==(mesh?'MACHINE_RETURN_RECONCILED':'MACHINE_RESOURCE_RETURN_RECONCILED')||page.operation!==key.operation||String(page.site_id)!==key.siteId||page.launch_id!==key.launchId
         ||String(page.device_id)!==key.deviceId||String(page.address_id)!==key.addressId||!Array.isArray(page.items)||page.items.length>16
@@ -175,15 +176,15 @@ async function replay(item: V2CollectionHistoryItem) {
           <option v-for="source in returnedSources" :key="source.source_id" :value="source.source_id">{{ source.name }}</option>
         </select>
       </label>
-      <template v-if="operation==='AC_MESH_LINK' && addressRole">
-        <button type="button" data-testid="ac-complete-local-history" :disabled="!meshTarget" @click="openMeshMode('local')">本机选定接收时间窗观测</button>
-        <button type="button" data-testid="ac-complete-peer-history" :disabled="!meshTarget" @click="openMeshMode('peer')">回传选定接收时间窗观测</button>
+      <template v-if="['AC_MESH_LINK','MR_MESH_LINK'].includes(operation) && addressRole">
+        <button type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'ac-complete-local-history' : 'mr-complete-local-history'" :disabled="!meshTarget" @click="openMeshMode('local')">本机选定接收时间窗观测</button>
+        <button type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'ac-complete-peer-history' : 'mr-complete-peer-history'" :disabled="!meshTarget" @click="openMeshMode('peer')">回传选定接收时间窗观测</button>
       </template>
-      <button type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'imported-ac-mesh-history' : 'imported-resource-history'" :disabled="state === 'loading'" @click="loadImported()">读取其他电脑回传历史</button>
+      <button type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'imported-ac-mesh-history' : operation === 'MR_MESH_LINK' ? 'imported-mr-mesh-history' : 'imported-resource-history'" :disabled="state === 'loading'" @click="loadImported()">读取其他电脑回传历史</button>
       <p v-if="imported && state === 'ready'">已核对回传原始命令回显及事实；每页检查 16 个历史任务，未枚举后续页不得当作完整范围。</p>
       <button v-if="imported && importedCursor" type="button" @click="loadImported(true)">下一页</button>
     </div>
-    <GroundNativeMrHistory v-if="meshMode && meshTarget" :key="meshMode" :target="meshTarget" :focused="null" ac :peer="meshMode==='peer'" />
+    <GroundNativeMrHistory v-if="meshMode && meshTarget" :key="meshMode" :target="meshTarget" :focused="null" :ac="operation === 'AC_MESH_LINK'" :peer="meshMode==='peer'" />
     <p v-if="state === 'error'" role="alert">{{ error }}</p>
     <p v-else-if="state === 'ready' && !items.length" role="status">{{ imported ? '本页暂无匹配来源的已核对回传任务。' : '暂无已索引的历史任务。' }}</p>
     <table v-else-if="items.length">
