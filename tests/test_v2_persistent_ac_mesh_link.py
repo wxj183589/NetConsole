@@ -6,6 +6,7 @@ No network, Windows platform behaviour or formal user data is asserted by this f
 from contextlib import closing, contextmanager
 import os
 from dataclasses import replace
+from hashlib import sha256
 from threading import Event
 from types import SimpleNamespace
 
@@ -62,12 +63,18 @@ def native_ac(tmp_path, monkeypatch):
     raw.touch()
     receipt.touch()
     history = site.directory / "history.sqlite3"
-    identities = {folder: b"s"*16, raw: b"r"*16, receipt: b"i"*16, history: b"h"*16, site.directory / "tasks.sqlite3": bytes.fromhex("7"*32)}
+    identities = {folder: b"s"*16, raw: b"r"*16, receipt: b"i"*16, history: b"h"*16, site.directory / "tasks.sqlite3": bytes.fromhex("7"*32),
+                  site.directory / "static.sqlite3": bytes.fromhex("e"*32)}
 
     class Api:
         def open_checked(self, path, _stack, **options):
             assert options["read_control"]
-            return path, SimpleNamespace(volume=int(enrollment.approved_root_volume_id, 16), file_id=identities.get(path, b"f"*16))
+            return path, SimpleNamespace(volume=int(enrollment.approved_root_volume_id, 16), file_id=identities.setdefault(path, sha256(str(path).encode()).digest()[:16]))
+
+        def create_empty_raw_slot(self, path, _stack):
+            with path.open("xb"):
+                pass
+            return self.open_checked(path, _stack, read_control=True)
 
         def snapshot_length(self, path, limit):
             n = path.stat().st_size
@@ -89,7 +96,7 @@ def native_ac(tmp_path, monkeypatch):
 
     @contextmanager
     def reserve(approved, *, approved_static_file_id, approved_tasks_file_id):
-        assert approved is reservation and approved_static_file_id == "e"*32 and approved_tasks_file_id == "7"*32
+        assert approved == reservation and approved_static_file_id == "e"*32 and approved_tasks_file_id == "7"*32
         view = _ReadOnlySite(site.directory, site.site_id, Event())
         try:
             yield view
@@ -683,3 +690,100 @@ def test_product_ac_mesh_host_child_catalog_and_aggregate_ninth_owner(formal_ac_
         stopped=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
         assert stopped.status_code==200 and stopped.json()["owners"]["ac_mesh_link"]["drain"]=="DRAINED"
     assert events==["1.raw","1.receipt","session-closed"]
+
+
+def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant(native_ac, monkeypatch, tmp_path):
+    """Actual shared runtime admission, native pair allocation and finite AC lifecycle; Windows handles emulated."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_product_runtime_admission as runtime
+    from netconsole.backend import v2_product_ac_mesh_approval as approvals
+    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+    from netconsole.backend.v2_persistent_ac_mesh_link import install_persistent_ac_mesh_collect_route
+    from netconsole.core.v2_collection_scheduler import CollectionScheduler
+    from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
+    from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation
+
+    site,old_slot,old_raw,old_receipt,events,host=native_ac
+    old_enrollment=old_slot.reservation.enrollment
+    rootpath=old_enrollment.root
+    control_dir=tmp_path/"runtime-control"
+    control_dir.mkdir()
+    receipt=ApprovedCatalogReceipt(rootpath,old_enrollment.approved_root_volume_id,old_enrollment.approved_root_file_id,
+        site.site_id,_SCHEMA_VERSION,old_enrollment.approved_snapshot_sha256,old_enrollment.approved_ready_marker_sha256)
+    selection=ApprovedCatalogSelection(TrustedCatalogReceiptLocation(control_dir,"a"*16,"9"*32),site.site_id)
+    # Match native pins without relying on the preexisting fixture's old reservation object.
+    @contextmanager
+    def runtime_reserve(approved,*,approved_static_file_id,approved_tasks_file_id):
+        assert approved.enrollment==old_enrollment and approved_static_file_id==old_slot.static_file_id
+        assert approved_tasks_file_id==old_slot.tasks_file_id
+        view=_ReadOnlySite(site.directory,site.site_id,Event())
+        try: yield view
+        finally: view.closed.set()
+    guard=site.directory/runtime._GUARD
+    if not guard.exists(): guard.touch()
+    monkeypatch.setattr(runtime,"read_approved_catalog_receipt",lambda *args,**kwargs:receipt)
+    monkeypatch.setattr(runtime,"pin_persistent_windows_root",mesh.pin_persistent_windows_root)
+    monkeypatch.setattr(runtime,"_reserve_persistent_v2_collector",runtime_reserve)
+    monkeypatch.setattr(runtime,"_write_marker_handle",lambda handle,payload:handle.write_bytes(payload))
+    monkeypatch.setattr(mesh,"_reserve_persistent_v2_collector",runtime_reserve)
+    monkeypatch.setattr(approvals,"_reserve_persistent_v2_collector",runtime_reserve)
+    monkeypatch.setattr(approvals,"pin_persistent_windows_root",mesh.pin_persistent_windows_root)
+    # No old external grant may be read. Runtime requires only enrolled root.
+    @contextmanager
+    def denied(*args,**kwargs):
+        pytest.fail("ordinary runtime must not open AC operator grant")
+        yield
+    monkeypatch.setattr(approvals,"_hold_ac_grant",denied)
+    @contextmanager
+    def open_session(slot,*,credential_provider,budget,sample,stop):
+        assert credential_provider(slot).slot==slot
+        yield host
+        events.append("session-closed")
+    monkeypatch.setattr(approvals,"open_native_ac_mesh_ssh_session",open_session)
+    launch="c"*32
+    admission=runtime.ProductRuntimeAdmission(selection,receipt,launch)
+    budget=ResourceBudget()
+    owner=ProductRuntimeMeshCoordinator(admission,"AC_MESH_LINK",budget=budget,sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+    dispatch="d"*32
+    wrong=site.register_device("non-ac",kind="switch")
+    wrong_address=site.register_management_address(wrong,"PRIMARY","192.0.2.14")
+    with pytest.raises(PermissionError):
+        owner.prepare(wrong,wrong_address,"e"*32)
+    scope=owner.prepare(old_slot.target.ac_id,old_slot.target.address_id,dispatch)
+    assert scope["device_id"]==str(old_slot.target.ac_id) and scope["role"]=="BACKUP"
+    assert not host.calls and old_raw.read_bytes()==old_receipt.read_bytes()==b""
+    with pytest.raises((RuntimeError,PermissionError)):
+        owner.prepare(old_slot.target.ac_id,old_slot.target.address_id,"f"*32)
+    with pytest.raises(PermissionError):
+        owner.provide(dispatch,{**scope,"address_id":"999"},22,"fixture","secret")
+    owner.provide(dispatch,scope,22,"fixture","secret")
+    app=FastAPI()
+    @app.middleware("http")
+    async def desktop(request,call_next):
+        request.state.desktop_session_authenticated=request.headers.get("x-test-session")=="approved"
+        return await call_next(request)
+    view=_ReadOnlySite(site.directory,site.site_id,Event())
+    scheduler=CollectionScheduler()
+    install_persistent_ac_mesh_collect_route(app,view,launch,scheduler=scheduler,runtime_owner=owner)
+    client=TestClient(app)
+    params={"site_id":"8","requested_launch_id":launch,"device_id":scope["device_id"],"address_id":scope["address_id"]}
+    path="/api/v2/integer/catalog/ac-mesh-link"
+    try:
+        assert client.post(path+"/collect",params=params,headers={"x-test-session":"approved","x-netconsole-ac-mesh-request":"1"*32}).status_code==403
+        result=client.post(path+"/collect",params=params,headers={"x-test-session":"approved","x-netconsole-ac-mesh-request":dispatch})
+        assert result.status_code==200 and result.json()["status"]=="observed"
+        assert str(result.json()["task_id"])!=str(old_slot.task_id)
+        assert client.get(path+"/observations",params=params,headers={"x-test-session":"approved"}).json()["items"][0]["peer_name"]=="MR-02"
+        assert len(host.calls)==1 and events==["1.raw","1.receipt","session-closed"]
+        next_scope=owner.prepare(old_slot.target.ac_id,old_slot.target.address_id,"2"*32)
+        assert next_scope==scope
+        assert owner.cancel("2"*32)
+        assert owner.task_snapshot()["tasks"][0]["state"]=="CANCELLED"
+        with pytest.raises(PermissionError):
+            owner.prepare(old_slot.target.ac_id,old_slot.target.address_id,dispatch)
+    finally:
+        owner.request_shutdown()
+        assert owner.shutdown_drained
+        scheduler.shutdown()
+        view.closed.set()
