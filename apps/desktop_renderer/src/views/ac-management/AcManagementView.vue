@@ -1761,7 +1761,7 @@ function formatBytes(value: number): string {
           <span v-if="nativeAcBatchStatus?.batch_id">批次 {{ nativeAcBatchStatus.batch_id }}</span>
         </div>
         <div v-if="nativeAcBatchSelection.length" class="selected-targets">
-          <el-tag v-for="(ac, index) in nativeAcBatchSelection" :key="nativeRowKey(ac)" :closable="!nativeAcBatchActive && !nativeAcBatchBusy" @close="nativeAcBatchSelection.splice(index, 1)">
+          <el-tag v-for="ac in nativeAcBatchSelection" :key="nativeRowKey(ac)" :closable="!nativeAcBatchActive && !nativeAcBatchBusy" @close="toggleNativeAcBatchSelection(ac)">
             {{ ac.name }} · {{ ac.primary_address || ac.backup_address || '未登记地址' }}
           </el-tag>
           <div v-for="ac in nativeAcBatchSelection" :key="`batch-address-${nativeRowKey(ac)}`" class="native-ac-batch-address">
