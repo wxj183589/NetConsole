@@ -1,0 +1,58 @@
+"""Machine-transfer checkpoint boundaries not covered by full transfer fixtures."""
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from netconsole.application.rail_transit import v2_machine_transfer as transfer
+
+
+def _canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+
+
+def test_duplicate_transfer_clears_only_its_committed_pending_marker(tmp_path, monkeypatch):
+    ledger_path = tmp_path / "raw" / "machine-transfer" / "import-ledger.json"
+    ledger_path.parent.mkdir(parents=True)
+    manifest = {"site_id": 503, "source_id": 17, "generation_id": 23, "revision": 4}
+    package_id = "a" * 64
+    ledger = [{**manifest, "package_id": package_id}]
+    ledger_path.write_bytes(_canonical({"schema": 1, "packages": ledger}))
+    marker = ledger_path.with_name("import-pending.json")
+    marker.write_bytes(_canonical({
+        **manifest, "package_id": package_id, "schema": 2,
+        "bindings": [[91, 11]], "tasks": [[701, 801, 901]], "inflight": None,
+    }))
+
+    monkeypatch.setattr(transfer, "_read_package", lambda _: (package_id, manifest, [], [], {}))
+    monkeypatch.setattr(transfer, "_reconcile_completed_package", lambda *args, **kwargs: "reconciled")
+
+    assert transfer.import_machine_return(
+        SimpleNamespace(site_id=503, directory=tmp_path), tmp_path / "return.zip",
+        source_id=17, generation_id=23,
+    ) == "reconciled"
+
+    assert not marker.exists()
+
+
+def test_duplicate_transfer_does_not_hide_another_unconfirmed_import(tmp_path, monkeypatch):
+    ledger_path = tmp_path / "raw" / "machine-transfer" / "import-ledger.json"
+    ledger_path.parent.mkdir(parents=True)
+    manifest = {"site_id": 503, "source_id": 17, "generation_id": 23, "revision": 4}
+    ledger_path.write_bytes(_canonical({"schema": 1, "packages": [{**manifest, "package_id": "a" * 64}]}))
+    marker = ledger_path.with_name("import-pending.json")
+    marker.write_bytes(_canonical({
+        **manifest, "package_id": "b" * 64, "schema": 2,
+        "bindings": None, "tasks": [], "inflight": None,
+    }))
+
+    monkeypatch.setattr(transfer, "_read_package", lambda _: ("a" * 64, manifest, [], [], {}))
+    monkeypatch.setattr(transfer, "_reconcile_completed_package", lambda *args, **kwargs: "reconciled")
+
+    with pytest.raises(ValueError, match="previous import is unconfirmed"):
+        transfer.import_machine_return(
+            SimpleNamespace(site_id=503, directory=tmp_path), tmp_path / "return.zip",
+            source_id=17, generation_id=23,
+        )
+
+    assert marker.exists()
