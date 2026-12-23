@@ -462,9 +462,11 @@ def test_enrolled_heartbeat_fact_reconciles_terminal_tasks_original_receipt_and_
     admission = object.__new__(ProductRuntimeAdmission)
     admission.enrollment, admission.launch_id = enrollment, _LAUNCH
 
+    exclusive_requests=[]
     @contextmanager
-    def held(current):
+    def held(current, *, exclusive=False):
         assert current is admission
+        exclusive_requests.append(exclusive)
         lease = _ReadOnlySite(f.directory, enrollment.site_id, Event())
         with ExitStack() as pins:
             try:
@@ -473,6 +475,7 @@ def test_enrolled_heartbeat_fact_reconciles_terminal_tasks_original_receipt_and_
                 lease.closed.set()
 
     monkeypatch.setattr(ProductRuntimeAdmission, "hold_site", held)
+    monkeypatch.setattr(ProductRuntimeAdmission, "collector_guard_drained", property(lambda current: current is admission))
     server = FastAPI()
     server.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
     backend.install_persistent_history_index_route(server, enrollment, _LAUNCH, lease_active=lambda: True, runtime_admission=admission)
@@ -499,6 +502,7 @@ def test_enrolled_heartbeat_fact_reconciles_terminal_tasks_original_receipt_and_
         selection = dict(operation="HEARTBEAT",from_at=_START,before_at=_END,
                          device_id=slot.device_id,address_id=slot.address_id)
         spool = export.build_enrolled_unattended_history_export(admission,**selection)
+        assert exclusive_requests[-1] is True
         document = json.loads(b"".join(export.iter_enrolled_export(spool)))
         assert spool.closed and document["interval"]["time_basis"] == "RECEIVED_AT"
         assert document["summary"] == {"items":1,"facts":1,"complete_committed_range":True}
