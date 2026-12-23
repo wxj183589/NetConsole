@@ -3027,6 +3027,11 @@ def test_machine_retire_is_idempotent_and_preserves_binding_without_orphan_evide
     assert not duplicate.imported and duplicate.device_bindings == first.device_bindings
     assert site.device(mapped) == (mapped, display_name, True)
     assert not list((site.directory / "raw" / "machine-transfer").glob("*.raw"))
+    with closing(site._open("static", writable=True)) as db, db:
+        db.execute("UPDATE devices SET retired=0 WHERE device_id=?", (mapped,))
+    with pytest.raises(ValueError, match="retirement state"):
+        import_machine_return(site, package, source_id=source, generation_id=generation)
+    assert site.device(mapped) == (mapped, display_name, False)
 
 
 def test_machine_transfer_rejects_stale_resource_revision_without_static_or_ledger_change(isolated):

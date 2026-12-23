@@ -1649,6 +1649,8 @@ def _validate_import_bindings(site, source_id, generation_id, resources, saved):
         for remote, local in bindings.items():
             item = by_remote[remote]
             if item["op"] == "retire":
+                if db.execute("SELECT retired FROM devices WHERE device_id=?", (local,)).fetchone() != (1,):
+                    raise ValueError("machine transfer completed Static retirement state differs")
                 continue
             expected = {
                 role: address
