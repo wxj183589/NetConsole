@@ -39,19 +39,20 @@ function check(scope: BatchScope, value: AcResourceBatchStatus, expectedBatchId?
     || !Array.isArray(value.items) || value.items.length > 1000) throw new Error('AC/FIT-AP 批量范围无效')
   const seen = new Set<string>()
   for (const item of value.items) {
+    const factCount = item?.fact_count
     if (!item || !id(item.ac_id) || !id(item.address_id) || !['PRIMARY', 'BACKUP'].includes(item.role)
       || typeof item.address !== 'string' || item.address.length < 1 || item.address.length > 45
       || seen.has(String(item.ac_id)) || (item.name !== null && typeof item.name !== 'string')
       || !['waiting', 'ready', 'blocked', 'queued', 'preparing', 'running', 'observed', 'raw_only', 'failed', 'cancelled', 'not_submitted', 'readback_unconfirmed', 'drain_unconfirmed'].includes(item.state)
       || (item.reason !== null && typeof item.reason !== 'string')
       || (item.task_id !== null && !id(item.task_id)) || (item.session_id !== null && !id(item.session_id))
-      || (item.fact_count !== null && (!Number.isSafeInteger(item.fact_count) || item.fact_count < 0))
+      || (factCount !== null && (!Number.isSafeInteger(factCount) || factCount < 0))
       || (item.raw_receipt_sha256 !== null && !/^[0-9a-f]{64}$/.test(item.raw_receipt_sha256))) throw new Error('AC/FIT-AP 批量结果无效')
     if (['observed', 'raw_only'].includes(item.state)
       && (!item.task_id || !item.session_id || typeof item.raw_receipt_sha256 !== 'string'
         || (item.state === 'observed'
-          ? !Number.isSafeInteger(item.fact_count) || item.fact_count < 0
-          : item.fact_count !== null))) throw new Error('AC/FIT-AP 批量持久证据无效')
+          ? typeof factCount !== 'number' || !Number.isSafeInteger(factCount) || factCount < 0
+          : factCount !== null))) throw new Error('AC/FIT-AP 批量持久证据无效')
     seen.add(String(item.ac_id))
   }
   return value

@@ -1132,7 +1132,7 @@ it('re-reads the owned batch after an unconfirmed start before allowing stop rec
     await flushPromises()
     expect(mocks.getAcResourceBatch).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).toContain('状态：采集中')
-    expect(wrapper.get('[data-testid="native-ac-resource-batch-stop"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="native-ac-resource-batch-stop"]').exists()).toBe(true)
     await wrapper.get('[data-testid="native-ac-resource-batch-stop"]').trigger('click')
     await flushPromises()
     expect(mocks.stopAcResourceBatch).toHaveBeenCalledExactlyOnceWith(scope, batchId, expect.any(AbortSignal))
