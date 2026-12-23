@@ -327,7 +327,7 @@ def _write_machine_export_state(destination, site_id, source_id, generation_id, 
 
 def _publish_machine_delta(
     destination, path, *, site_id, source_id, generation_id, base_revision,
-    resources, changes, facts, raw, exported_task_ids, schema, include_results=False,
+    resources, changes, facts, raw, exported_task_ids, schema, include_results=False, include_lldp_results=False,
 ):
     # A crash after ZIP publication but before the revision checkpoint must
     # never release a second different package with the same revision.
@@ -341,11 +341,11 @@ def _publish_machine_delta(
         revision=base_revision + 1, resources=changes, facts=facts, raw=raw,
     )
     marker = json.dumps({
-        "schema": 2, "site_id": site_id, "source_id": source_id, "generation_id": generation_id,
+        "schema": 3, "site_id": site_id, "source_id": source_id, "generation_id": generation_id,
         "revision": base_revision + 1, "filename": path.name, "package_id": package_id,
         "base_sha256": None if base is None else sha256(base).hexdigest(),
         "next_sha256": sha256(next_state).hexdigest(), "state_schema": schema,
-        "collection_results": include_results,
+        "collection_results": include_results, "lldp_results": include_lldp_results,
     }, sort_keys=True, separators=(",", ":")).encode()
     identity = None
     published = False
@@ -382,7 +382,10 @@ def _publish_machine_delta(
                 pass
 
 
-def _recover_machine_export_state(destination, *, site_id, source_id, generation_id, include_results, hold_return):
+def _recover_machine_export_state(
+    destination, *, site_id, source_id, generation_id, include_results, hold_return,
+    include_lldp_results=False, hold_lldp_return=None,
+):
     """Recover only a previously published exact package after a lost checkpoint."""
     pending = destination.canonical_root / "machine-transfer-export-pending.json"
     if not pending.exists() and not pending.is_symlink():
@@ -395,31 +398,38 @@ def _recover_machine_export_state(destination, *, site_id, source_id, generation
     if (
         type(record) is not dict
         or record.keys() != {"schema", "site_id", "source_id", "generation_id", "revision", "filename",
-                             "package_id", "base_sha256", "next_sha256", "state_schema", "collection_results"}
+                             "package_id", "base_sha256", "next_sha256", "state_schema", "collection_results"} | (
+                                 {"lldp_results"} if record.get("schema") == 3 else set()
+                             )
         or json.dumps(record, sort_keys=True, separators=(",", ":")).encode() != marker
-        or record["schema"] != 2
+        or record["schema"] not in (2, 3)
         or (record["site_id"], record["source_id"], record["generation_id"]) != (site_id, source_id, generation_id)
         or type(record["revision"]) is not int or record["revision"] < 1
         or record["state_schema"] not in (1, 2)
         or type(record["collection_results"]) is not bool
         or record["collection_results"] != include_results
+        or type(record.get("lldp_results", False)) is not bool
+        or record.get("lldp_results", False) != include_lldp_results
         or not _hex(record["package_id"], 64) or not _hex(record["next_sha256"], 64)
         or record["base_sha256"] is not None and not _hex(record["base_sha256"], 64)
     ):
         raise ValueError("machine transfer previous publication cannot be independently reconciled")
-    if include_results and not callable(hold_return):
+    if include_results and not callable(hold_return) or include_lldp_results and not callable(hold_lldp_return):
         raise ValueError("machine return recovery requires the separate existing operator approval")
     path = destination.canonical_root / _machine_filename(record["filename"])
     if not path.exists() or safe_path(path) != path:
         raise ValueError("machine transfer previous package is not available")
-    with hold_return() if include_results else nullcontext():
+    with hold_lldp_return() if include_lldp_results else hold_return() if include_results else nullcontext():
         package_id, manifest, changes, facts, _ = _read_package(path)
         if package_id != record["package_id"] or (
             manifest["site_id"], manifest["source_id"], manifest["generation_id"], manifest["revision"]
         ) != (site_id, source_id, generation_id, record["revision"]):
             raise ValueError("machine transfer previously published package identity differs")
-        if facts and not include_results:
-            raise ValueError("unexpected Raw in Static checkpoint")
+        permitted = {"SWITCH_LLDP"} if include_lldp_results else (
+            {"AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY"} if include_results else set()
+        )
+        if any(fact["operation"] not in permitted for fact in facts):
+            raise ValueError("unexpected operation in machine return checkpoint")
         prior = _machine_export_checkpoint_bytes(destination)
         prior_digest = None if prior is None else sha256(prior).hexdigest()
         if prior_digest != record["next_sha256"]:
@@ -458,7 +468,7 @@ def _recover_machine_export_state(destination, *, site_id, source_id, generation
 
 def _machine_export_command(
     message, *, destination, site, site_id, launch_id, source_id, generation_id,
-    output, capture_return=None, hold_return=None,
+    output, capture_return=None, hold_return=None, capture_lldp_return=None, hold_lldp_return=None,
 ):
     if type(message) is not dict or message.get("command") != "export-machine-transfer":
         return False
@@ -468,9 +478,11 @@ def _machine_export_command(
         filename = _machine_filename(message.get("filename"))
         fields = {"command", "request_id", "site_id", "launch_id", "filename"}
         include_results = message.get("include_collection_results", False)
+        include_lldp = message.get("include_lldp_results", False)
         if (
-            message.keys() not in (fields, fields | {"include_collection_results"})
+            message.keys() not in (fields, fields | {"include_collection_results"}, fields | {"include_lldp_results"})
             or type(include_results) is not bool or (include_results and not callable(capture_return))
+            or type(include_lldp) is not bool or (include_lldp and not callable(capture_lldp_return))
             or not _hex(request_id, 32) or destination is None or site is None
             or source_id is None or generation_id is None
             or decode_id(message["site_id"]) != site_id or message["launch_id"] != launch_id
@@ -479,18 +491,20 @@ def _machine_export_command(
         if _recover_machine_export_state(
             destination, site_id=site_id, source_id=source_id, generation_id=generation_id,
             include_results=include_results, hold_return=hold_return,
+            include_lldp_results=include_lldp, hold_lldp_return=hold_lldp_return,
         ):
             _event(output, "machine-transfer-export", request_id=request_id, status="recovered")
             return True
         path = destination.canonical_root / filename
         resources = _machine_resources(site)
         changes, base_revision, previous_tasks, prior_schema = _machine_export_delta(destination, site_id, source_id, generation_id, resources)
-        if include_results and prior_schema != 2:
+        if (include_results or include_lldp) and prior_schema != 2:
             raise ValueError("previous V2 Static export state lacks an independently bound site; reconcile before returning History")
         if path.exists():
             result = "exists"
         else:
             with (
+                capture_lldp_return(previous_tasks) if include_lldp else
                 capture_return(previous_tasks) if include_results else nullcontext(([], {}, set()))
             ) as (facts, raw, selected_tasks):
                 if not changes and not facts:
@@ -500,7 +514,7 @@ def _machine_export_command(
                         destination, path, site_id=site_id, source_id=source_id, generation_id=generation_id,
                         base_revision=base_revision, resources=resources, changes=changes, facts=facts, raw=raw,
                         exported_task_ids=previous_tasks | selected_tasks, schema=prior_schema,
-                        include_results=include_results,
+                        include_results=include_results, include_lldp_results=include_lldp,
                     )
                     result = "saved"
     except FileExistsError:
@@ -512,7 +526,7 @@ def _machine_export_command(
 
 
 def _machine_import_command(
-    message, *, destination, write_owner, site_id, launch_id, source_id, generation_id, output,
+    message, *, destination, write_owner, site_id, launch_id, source_id, generation_id, output, hold_lldp_return=None,
 ):
     if type(message) is not dict or message.get("command") != "import-machine-transfer":
         return False
@@ -528,10 +542,18 @@ def _machine_import_command(
         ):
             raise ValueError("machine transfer import owner scope declined")
         path = destination.canonical_root / filename
-        with write_owner.open() as session:
-            session.mutate(lambda site: import_machine_return(
-                site, path, source_id=source_id, generation_id=generation_id,
-            ))
+        with ExitStack() as held:
+            operations = frozenset({"AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY"})
+            if callable(hold_lldp_return):
+                try:
+                    held.enter_context(hold_lldp_return())
+                    operations |= frozenset({"SWITCH_LLDP"})
+                except (OSError, ValueError, RuntimeError, TypeError):
+                    pass  # Existing Static/base imports remain available; LLDP still denied.
+            with write_owner.open() as session:
+                session.mutate(lambda site: import_machine_return(
+                    site, path, source_id=source_id, generation_id=generation_id, allowed_operations=operations,
+                ))
         result = "imported"
     except FileNotFoundError:
         result = "failed"
@@ -945,6 +967,7 @@ def serve_from_parent(
                     machine_source_id = machine_generation_id = None
 
             can_return_collection_results = False
+            can_return_lldp_results = False
             if machine_site is not None and approved_launch is not None and product_approval_provider is not None:
                 try:
                     with hold_machine_return_approval(
@@ -954,26 +977,35 @@ def serve_from_parent(
                         can_return_collection_results = True
                 except (OSError, ValueError, RuntimeError, TypeError):
                     pass
+                try:
+                    with hold_machine_return_approval(
+                        operator, export_destination, enrollment,
+                        source_id=machine_source_id, generation_id=machine_generation_id, lldp=True,
+                    ):
+                        can_return_lldp_results = True
+                except (OSError, ValueError, RuntimeError, TypeError):
+                    pass
 
             @contextmanager
-            def hold_machine_results():
-                if not can_return_collection_results or not server.started or server.should_exit:
+            def hold_machine_results(*, lldp=False):
+                if not (can_return_lldp_results if lldp else can_return_collection_results) or not server.started or server.should_exit:
                     raise ValueError("approved machine collection return is not available")
                 with hold_machine_return_approval(
                     operator, export_destination, enrollment,
-                    source_id=machine_source_id, generation_id=machine_generation_id,
+                    source_id=machine_source_id, generation_id=machine_generation_id, lldp=lldp,
                 ):
                     yield
 
             @contextmanager
-            def capture_machine_results(previous_tasks):
-                with hold_machine_results(), native_machine_return_raw_reader(
+            def capture_machine_results(previous_tasks, *, lldp=False):
+                with hold_machine_results(lldp=lldp), native_machine_return_raw_reader(
                     machine_site, root_volume_id=enrollment.approved_root_volume_id,
                     root_file_id=enrollment.approved_root_file_id,
                 ) as read_raw:
                     yield capture_machine_return_facts(
                         machine_site, source_id=machine_source_id, generation_id=machine_generation_id,
                         exported_task_ids=previous_tasks, read_raw_pair=read_raw,
+                        **({"operations": frozenset({"SWITCH_LLDP"})} if lldp else {}),
                     )
 
             if approved_launch is not None and product_approval_provider is not None:
@@ -1055,11 +1087,14 @@ def serve_from_parent(
                                 source_id=machine_source_id, generation_id=machine_generation_id, output=output,
                                 capture_return=capture_machine_results if can_return_collection_results else None,
                                 hold_return=hold_machine_results if can_return_collection_results else None,
+                                capture_lldp_return=(lambda previous: capture_machine_results(previous, lldp=True)) if can_return_lldp_results else None,
+                                hold_lldp_return=(lambda: hold_machine_results(lldp=True)) if can_return_lldp_results else None,
                             )
                             or _machine_import_command(
                                 command, destination=export_destination, write_owner=machine_write_owner,
                                 site_id=site_id, launch_id=request["launch_id"],
                                 source_id=machine_source_id, generation_id=machine_generation_id, output=output,
+                                hold_lldp_return=(lambda: hold_machine_results(lldp=True)) if can_return_lldp_results else None,
                             )
                         ):
                             break
@@ -1086,7 +1121,8 @@ def serve_from_parent(
             ), **({"copy_reader_scope": copy_reader_scope} if copy_reader_scope is not None else {}),
                 **({"machine_transfer_source_id": str(machine_source_id),
                    "machine_transfer_generation_id": str(machine_generation_id),
-                   **({"machine_return_collection_results": True} if can_return_collection_results else {})}
+                   **({"machine_return_collection_results": True} if can_return_collection_results else {}),
+                   **({"machine_return_lldp_results": True} if can_return_lldp_results else {})}
                    if machine_source_id is not None and machine_generation_id is not None
                    and machine_write_owner is not None else {}),
                 **({"stopped_site_copy_target": copy_action.target} if copy_action is not None else {}),

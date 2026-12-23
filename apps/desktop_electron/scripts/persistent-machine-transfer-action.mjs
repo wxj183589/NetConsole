@@ -18,12 +18,13 @@ export async function runMachineTransferExport({ owned, isCurrent, choose }) {
   return exportMachineTransfer(win32.basename(result.filePath))
 }
 
-export async function runMachineReturnExport({ owned, isCurrent, choose, confirm }) {
-  const { machineTransferDirectory, exportMachineReturn } = owned
+export async function runMachineReturnExport({ owned, isCurrent, choose, confirm, lldp = false }) {
+  const { machineTransferDirectory } = owned
+  const exportMachineReturn = lldp ? owned.exportMachineLldpReturn : owned.exportMachineReturn
   if (!machineTransferDirectory || !exportMachineReturn || !isCurrent()) return 'unavailable'
   if (!await confirm()) return 'cancelled'
   if (!isCurrent()) return 'unavailable'
-  const suggested = win32.join(machineTransferDirectory, `NetConsole-V2-Return-${owned.siteId}.zip`)
+  const suggested = win32.join(machineTransferDirectory, `NetConsole-V2-${lldp ? 'LLDP-' : ''}Return-${owned.siteId}.zip`)
   const result = await choose(suggested)
   if (result.canceled || !result.filePath) return 'cancelled'
   if (!isCurrent()) return 'unavailable'

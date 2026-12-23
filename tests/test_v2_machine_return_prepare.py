@@ -56,20 +56,23 @@ def authority(tmp_path, monkeypatch):
         assert path == operator and root == receipt.root
         yield target
     ticket = operator / "catalog-machine-return-approval.json"
+    lldp_ticket = operator / "catalog-machine-return-lldp-approval.json"
     def pin(scope, path, _held):
-        assert path in (ticket, operator / "catalog-selection.json", directory / "catalog-enrollment.json")
-        return path, {ticket: "8"*32, operator / "catalog-selection.json": "9"*32,
+        assert path in (ticket, lldp_ticket, operator / "catalog-selection.json", directory / "catalog-enrollment.json")
+        return path, {ticket: "8"*32, lldp_ticket: "a"*32, operator / "catalog-selection.json": "9"*32,
                       directory / "catalog-enrollment.json": "0"*32}[path]
     def require_absent(scope, path):
-        assert path == ticket
-        if ticket.exists():
+        assert path in (ticket, lldp_ticket)
+        if path.exists():
             raise FileExistsError("existing protected collection grant")
     def create(scope, path, held, forbidden):
-        assert path == ticket and "8"*32 not in forbidden
-        with ticket.open("xb"):
+        assert path in (ticket, lldp_ticket)
+        identity = "a"*32 if path == lldp_ticket else "8"*32
+        assert identity not in forbidden
+        with path.open("xb"):
             pass
         writes.append("CREATE_NEW")
-        return ticket, "8"*32
+        return path, identity
     monkeypatch.setattr(prepare, "_protected_profile", profile)
     monkeypatch.setattr(prepare, "read_fixed_catalog_selection", lambda _: current["selection"])
     monkeypatch.setattr(prepare, "read_approved_catalog_receipt", lambda *a, **kw: current["receipt"])
@@ -118,3 +121,20 @@ def test_cli_requires_local_operator_and_exact_mode(monkeypatch):
     assert prepare.main(["--confirm-return-approval"]) == 1
     monkeypatch.setattr(prepare, "_local_console", lambda **_: True)
     assert prepare.main(["--confirm-return-approval", "--source-id", "1"]) == 1
+
+
+def test_lldp_grant_is_new_and_does_not_expand_previously_issued_approval(authority):
+    operator, ticket, current, writes = authority
+    prepare.prepare_fixed_machine_return_approval(operator, review=lambda _: None, confirm=lambda: True)
+    original = ticket.read_bytes()
+    lldp_ticket = operator / "catalog-machine-return-lldp-approval.json"
+    with pytest.raises(PermissionError, match="explicit"):
+        prepare.prepare_fixed_machine_return_approval(operator, review=lambda _: None, confirm=lambda: False, lldp=True)
+    assert not lldp_ticket.exists()
+    result = prepare.prepare_fixed_machine_return_approval(
+        operator, review=lambda _: None, confirm=lambda: True, lldp=True,
+    )
+    assert result["kind"] == "netconsole-v2-machine-return-lldp-approval"
+    assert result["operations"] == ["SWITCH_LLDP"]
+    assert ticket.read_bytes() == original and json.loads(lldp_ticket.read_bytes()) == result
+    assert writes == ["CREATE_NEW","CREATE_NEW"]

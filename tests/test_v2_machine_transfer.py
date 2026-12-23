@@ -415,3 +415,161 @@ def test_recovery_of_return_requires_exact_package_and_independent_authority(iso
     assert child._recover_machine_export_state(destination, site_id=506, source_id=1, generation_id=1,
         include_results=True, hold_return=nullcontext)
     assert child._machine_export_delta(destination, 506, 1, 1, resources) == ([], 2, {9001}, 2)
+
+
+def _native_lldp_return_fixture(site, source, generation, device, local_device, stamp, terminal, payload):
+    from threading import Event
+    from netconsole.application.rail_transit.v2_integer_trackside_switch import (
+        IntegerTracksideSwitchRequest, _verified_lldp_list_reply,
+    )
+    from netconsole.application.rail_transit.v2_persistent_switch_lldp import _switch_lldp_receipt
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        admit_collection_task, finish_collection_task, transition_collection_task,
+    )
+    from netconsole.repositories.v2_persistent_switch_lldp import _publish_verified_switch_lldp
+
+    site.bind_source_device(SourceDeviceKey(source, generation, local_device), device)
+    with closing(site._open("static")) as db:
+        address_id, address = db.execute(
+            "SELECT address_id,address FROM management_addresses WHERE device_id=? AND role='BACKUP'", (device,)
+        ).fetchone()
+    owner = _ReadOnlySite(site.directory, site.site_id, Event())
+    admission = admit_collection_task(
+        owner, operation="SWITCH_LLDP", session_id=None, source_id=source, generation_id=generation,
+        device_id=device, address_id=address_id, role="BACKUP", admitted_at_ns=stamp,
+    )
+    transition_collection_task(owner, admission, expected="ADMITTED", state="RUNNING")
+    request = IntegerTracksideSwitchRequest(site.site_id, source, generation, local_device, device, address_id, "BACKUP")
+    receipt = _switch_lldp_receipt(request, address, admission.session_id, payload, stamp)
+    rows = list(_verified_lldp_list_reply(payload.decode()))
+    locator = f"switch_lldp/session-{admission.session_id}/1.raw"
+    path = site.directory / "raw" / locator
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
+    path.with_suffix(".receipt").write_bytes(receipt)
+    digest = sha256(receipt).hexdigest()
+    _publish_verified_switch_lldp(owner, (
+        device, address_id, source, generation, stamp, digest, json.dumps(rows, sort_keys=True, separators=(",", ":")),
+    ))
+    finish_collection_task(
+        owner, admission, outcome="OBSERVED", fact_count=len(rows), raw_receipt_sha256=digest,
+        raw_file_id=f"{2*admission.task_id:032x}", receipt_file_id=f"{2*admission.task_id+1:032x}",
+        raw_locator=locator, observed_at_ns=terminal,
+    )
+    return admission, receipt
+
+
+def test_lldp_return_replays_exact_native_raw_not_current_and_preserves_newer_host_history(isolated):
+    from contextlib import contextmanager
+    from threading import Event
+    from io import StringIO
+    from types import SimpleNamespace
+    from zipfile import ZipFile
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw
+    from netconsole.repositories.v2_persistent_switch_lldp import read_switch_lldp_current
+
+    header = b"<TEST-SW>display lldp neighbor-information list\r\nLocal Interface    Neighbor Sysname    Neighbor Interface    Management Address\r\n"
+    end = b"<TEST-SW>\r\n"
+    one = header + b"GE1/0/1            NEIGHBOR            GE1/0/2               192.0.2.20\r\n" + end
+    zero = header + end
+    (isolated / "sender").mkdir()
+    (isolated / "receiver").mkdir()
+    sender = foundation.initialize_integer_site(isolated / "sender", 507)
+    receiver = foundation.initialize_integer_site(isolated / "receiver", 507)
+    source = sender.register_source("slave")
+    generation = sender.enroll_source_generation(source)
+    assert source == receiver.register_source("slave")
+    assert generation == receiver.enroll_source_generation(source)
+    receiver.register_device("host-only", kind="switch")
+    switch = sender.save_device("Switch", kind="switch", primary_address="192.0.2.3", backup_address="192.0.2.4")
+    first, first_receipt = _native_lldp_return_fixture(sender, source, generation, switch, 77, 100, 112, one)
+    second, second_receipt = _native_lldp_return_fixture(sender, source, generation, switch, 77, 200, 222, zero)
+
+    folder = isolated / "exports"
+    folder.mkdir()
+    destination = SimpleNamespace(canonical_root=folder)
+    reads = []
+    def read_pair(item):
+        reads.append(item.task_id)
+        path = sender.directory / "raw" / item.raw_locator
+        return path.read_bytes(), path.with_suffix(".receipt").read_bytes()
+    @contextmanager
+    def capture_lldp(previous):
+        yield transfer.capture_machine_return_facts(
+            sender, source_id=source, generation_id=generation, exported_task_ids=previous,
+            read_raw_pair=read_pair, operations=frozenset({"SWITCH_LLDP"}),
+        )
+    @contextmanager
+    def capture_base(previous):
+        yield transfer.capture_machine_return_facts(
+            sender, source_id=source, generation_id=generation, exported_task_ids=previous, read_raw_pair=read_pair,
+        )
+    def command(filename, *, mode=None, lldp_approved=False):
+        output = StringIO()
+        message = {"command":"export-machine-transfer","request_id":"1"*32,"site_id":507,
+                   "launch_id":"launch","filename":filename}
+        if mode:
+            message[mode] = True
+        assert child._machine_export_command(
+            message, destination=destination, site=sender, site_id=507, launch_id="launch",
+            source_id=source, generation_id=generation, output=output, capture_return=capture_base,
+            capture_lldp_return=capture_lldp if lldp_approved else None,
+        )
+        return json.loads(output.getvalue())["status"]
+    assert command("static.zip", mode="include_collection_results") == "saved"
+    assert not reads
+    initial = import_machine_return(receiver, folder / "static.zip", source_id=source, generation_id=generation)
+    target = dict(initial.device_bindings)[switch]
+    assert target != switch
+    # Existing host observation is newer than both slave observations; returned
+    # immutable history must not replace it or append a fake zero to Current.
+    host_task, _ = _native_lldp_return_fixture(receiver, source, generation, target, target, 300, 334, one)
+    assert command("not-approved.zip", mode="include_lldp_results") == "failed"
+    assert not reads
+    assert command("lldp.zip", mode="include_lldp_results", lldp_approved=True) == "saved"
+    assert reads == [first.task_id, second.task_id]
+    with ZipFile(folder / "lldp.zip") as package:
+        facts=json.loads(package.read("facts.json"))
+        assert [len(item["items"]) for item in facts] == [1, 0]
+        assert [item["observed_at_ns"] for item in facts] == [100, 200]
+        assert [item["terminal_at_ns"] for item in facts] == [112, 222]
+        assert [item["source_receipt"].encode() for item in facts] == [first_receipt, second_receipt]
+    with pytest.raises(PermissionError, match="not independently approved"):
+        import_machine_return(receiver, folder / "lldp.zip", source_id=source, generation_id=generation)
+    result = import_machine_return(receiver, folder / "lldp.zip", source_id=source, generation_id=generation,
+                                   allowed_operations=frozenset({"SWITCH_LLDP"}))
+    owner = _ReadOnlySite(receiver.directory, receiver.site_id, Event())
+    for remote, local in result.task_bindings:
+        item, data = read_collection_raw(owner, local)
+        assert item.device_id == target and item.role == "BACKUP"
+        assert (data, item.observed_at_ns) == ((one,112) if remote == first.task_id else (zero,222))
+        assert item.fact_count == (1 if remote == first.task_id else 0)
+    with closing(receiver._open("history")) as db:
+        assert db.execute("SELECT count(*) FROM collection_history_index").fetchone() == (3,)
+    with closing(receiver._open("static")) as db:
+        address_id = db.execute("SELECT address_id FROM management_addresses WHERE device_id=? AND role='BACKUP'", (target,)).fetchone()[0]
+    current = read_switch_lldp_current(owner, device_id=target, address_id=address_id, limit=100, cursor=None)
+    assert current["observed_at_ns"] == "300" and len(current["items"]) == 1
+    assert not import_machine_return(receiver, folder / "lldp.zip", source_id=source, generation_id=generation,
+                                     allowed_operations=frozenset({"SWITCH_LLDP"})).imported
+    reads.clear()
+    assert command("duplicate.zip", mode="include_lldp_results", lldp_approved=True) == "unchanged"
+    assert not reads
+    third, _ = _native_lldp_return_fixture(sender, source, generation, switch, 77, 400, 444, zero)
+    assert command("lldp-newer.zip", mode="include_lldp_results", lldp_approved=True) == "saved"
+    assert reads == [third.task_id]
+    assert import_machine_return(receiver, folder / "lldp-newer.zip", source_id=source, generation_id=generation,
+                                 allowed_operations=frozenset({"SWITCH_LLDP"})).imported
+    assert read_switch_lldp_current(owner, device_id=target, address_id=address_id, limit=100, cursor=None)["items"] == []
+
+    # A package whose structured neighbors contradict its receipt-bound native
+    # Raw cannot be made canonical, even using an otherwise valid source ID.
+    with pytest.raises(ValueError, match="facts differ"):
+        export_machine_return(folder / "tampered.zip", site_id=507, source_id=source, generation_id=generation,
+            base_revision=3, revision=4, resources=[], facts=[{**facts[0], "items": []}],
+            raw={facts[0]["raw_member"]:one})

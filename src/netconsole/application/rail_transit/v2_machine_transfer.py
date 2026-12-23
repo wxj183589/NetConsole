@@ -26,6 +26,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 from netconsole.repositories.v2_integer_foundation import _verify_collection_schema
 from netconsole.repositories.v2_persistent_fit_ap_resources import publish_fit_ap_resource_snapshot
 from netconsole.repositories.v2_persistent_switch_ports import publish_switch_port_snapshot
+from netconsole.repositories.v2_persistent_switch_lldp import _publish_verified_switch_lldp, _qualify as _qualify_lldp
 
 MAX_TRANSFER_BYTES = 16 * 1024 * 1024
 MAX_RESOURCES = 2_000
@@ -34,10 +35,13 @@ MAX_RAW_BYTES = 4 * 1024 * 1024
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _HEX32 = re.compile(r"[0-9a-f]{32}\Z")
 _KINDS = frozenset({"switch", "ac", "fit_ap", "mr", "other"})
-_OPERATIONS = frozenset({"AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY"})
+_BASE_RETURN_OPERATIONS = frozenset({"AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY"})
+_LLDP_RETURN_OPERATIONS = frozenset({"SWITCH_LLDP"})
+_OPERATIONS = _BASE_RETURN_OPERATIONS | _LLDP_RETURN_OPERATIONS
 _RETURN_OPERATIONS = {
     "AC_FIT_AP_RESOURCES": ("fit_ap_resource_facts", "ac_id", "resources_json", "ac_fit_ap_resources", "ac-fit-ap-resources"),
     "SWITCH_PORT_INVENTORY": ("switch_port_facts", "device_id", "ports_json", "switch_port_inventory", "switch-port-inventory"),
+    "SWITCH_LLDP": (None, "device_id", None, "switch_lldp", "switch-lldp"),
 }
 _MAX_EXPORT_TASK_LEDGER = 100_000
 _MANIFEST_KEYS = frozenset({
@@ -144,7 +148,11 @@ def _normalize_resource(item: object) -> dict[str, object]:
 
 
 def _normalize_fact(item: object) -> dict[str, object]:
-    if type(item) is not dict or set(item) != _FACT_KEYS:
+    if type(item) is not dict:
+        raise ValueError("invalid V2 machine collection result")
+    lldp = item.get("operation") == "SWITCH_LLDP"
+    extra = {"source_receipt", "source_receipt_sha256", "terminal_at_ns"} if lldp else set()
+    if item.keys() != _FACT_KEYS | extra:
         raise ValueError("invalid V2 machine collection result")
     _reject_uuid_fields(item)
     operation = item["operation"]
@@ -162,6 +170,14 @@ def _normalize_fact(item: object) -> dict[str, object]:
     items = item["items"]
     if type(items) is not list or len(items) > MAX_RESOURCES or any(type(row) is not dict for row in items):
         raise ValueError("returned facts must be a bounded list of objects")
+    if lldp and (
+        type(item["source_receipt"]) is not str or not 1 <= len(item["source_receipt"].encode("ascii")) <= 4096
+        or sha256(item["source_receipt"].encode("ascii")).hexdigest() != item["source_receipt_sha256"]
+        or not _HEX64.fullmatch(item["source_receipt_sha256"] or "")
+    ):
+        raise ValueError("returned LLDP requires exact source receipt")
+    if lldp:
+        _positive(item["terminal_at_ns"], "LLDP terminal timestamp")
     return {
         **item,
         "remote_task_id": _positive(item["remote_task_id"], "remote task_id"),
@@ -212,9 +228,81 @@ def native_machine_return_raw_reader(site, *, root_volume_id: str, root_file_id:
         yield read
 
 
+def _verified_return_lldp(fact, payload: bytes, *, site_id: int, source_id: int, generation_id: int):
+    """Reproduce immutable reported neighbors from exact native Raw and receipt.
+
+    The original collector-local number is retained as source provenance. The
+    package resource identity is the sender's local Static device ID and is
+    mapped independently at the receiver, never assumed equal to a host ID.
+    """
+    from netconsole.application.rail_transit.v2_integer_trackside_switch import (
+        IntegerTracksideSwitchRequest, _verified_lldp_list_reply,
+    )
+    from netconsole.application.rail_transit.v2_persistent_switch_lldp import _switch_lldp_receipt
+
+    receipt = fact["source_receipt"].encode("ascii")
+    metadata = json.loads(receipt)
+    if type(metadata) is not dict or type(metadata.get("request")) is not dict:
+        raise ValueError("returned LLDP source receipt has no integer scope")
+    try:
+        request = IntegerTracksideSwitchRequest(**metadata["request"])
+    except TypeError:
+        raise ValueError("returned LLDP source receipt has invalid scope") from None
+    if (
+        request.site_id != site_id or request.source_id != source_id or request.generation_id != generation_id
+        or request.device_id != fact["device_local_id"] or request.role != fact["role"]
+        or sha256(payload).hexdigest() != fact["raw_sha256"]
+        or receipt != _switch_lldp_receipt(
+            request, fact["address"], fact["remote_session_id"], payload, fact["observed_at_ns"],
+        )
+    ):
+        raise ValueError("returned LLDP source receipt does not bind exact Raw and integer scope")
+    rows = list(_verified_lldp_list_reply(payload.decode("utf-8")))
+    if len(rows) > 1000 or len(_canonical(rows)) > 1024 * 1024:
+        raise ValueError("returned LLDP reported neighbors exceed bound")
+    if rows != fact["items"]:
+        raise ValueError("returned LLDP facts differ from verified Raw")
+    return request, rows
+
+
+def _publish_return_lldp(site, *, target, address_id, source_id, generation_id, stamp, receipt_sha, items):
+    """Retain older immutable History and Raw without overwriting newer Current."""
+    with closing(site._open("static")) as db:
+        identity = db.execute(
+            "SELECT d.kind,d.retired FROM devices d JOIN management_addresses a USING(device_id) "
+            "WHERE d.device_id=? AND a.address_id=? AND EXISTS "
+            "(SELECT 1 FROM source_device_bindings b WHERE b.device_id=d.device_id AND b.source_id=? AND b.generation_id=?)",
+            (target, address_id, source_id, generation_id),
+        ).fetchone()
+        current_generation = db.execute(
+            "SELECT max(generation_id) FROM source_generations WHERE source_id=?", (source_id,),
+        ).fetchone()
+    if identity is None or identity[0] != "switch":
+        raise ValueError("returned LLDP host device/source identity differs")
+    if identity[1] or current_generation != (generation_id,):
+        return len(items)  # Preserve historical evidence; never revive or downgrade Current.
+    with closing(site._open("dynamic")) as db:
+        _qualify_lldp(db, site.site_id)
+        prior = db.execute(
+            "SELECT source_id,generation_id,observed_at_ns,evidence FROM switch_lldp_current WHERE device_id=? AND address_id=?",
+            (target, address_id),
+        ).fetchone()
+        if prior is not None and (
+            prior[2] >= stamp or (prior[0] == source_id and prior[1] > generation_id)
+        ):
+            if not _HEX64.fullmatch(prior[3] or ""):
+                raise ValueError("existing switch LLDP Current evidence is invalid")
+            return len(items)
+    _publish_verified_switch_lldp(site, (
+        target, address_id, source_id, generation_id, stamp, receipt_sha,
+        json.dumps(items, ensure_ascii=True, sort_keys=True, separators=(",", ":")),
+    ))
+    return len(items)
+
+
 def capture_machine_return_facts(
     site, *, source_id: int, generation_id: int, exported_task_ids: object,
-    read_raw_pair,
+    read_raw_pair, operations: frozenset[str] = _BASE_RETURN_OPERATIONS,
 ) -> tuple[list[dict[str, object]], dict[str, bytes], set[int]]:
     """Select bounded, unexported native AC/port results with exact terminal evidence.
 
@@ -224,8 +312,8 @@ def capture_machine_return_facts(
     """
     source_id, generation_id = _positive(source_id, "source_id"), _positive(generation_id, "generation_id")
     seen = _return_task_ids(exported_task_ids)
-    if not callable(read_raw_pair):
-        raise ValueError("machine return requires an exact Raw reader")
+    if not callable(read_raw_pair) or operations not in (_BASE_RETURN_OPERATIONS, _LLDP_RETURN_OPERATIONS):
+        raise ValueError("machine return requires an exact Raw reader and separately approved operation scope")
     facts: list[dict[str, object]] = []
     raw: dict[str, bytes] = {}
     selected: set[int] = set()
@@ -245,9 +333,9 @@ def capture_machine_return_facts(
             "SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,"
             "observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator "
             "FROM collection_history_index WHERE source_id=? AND generation_id=? "
-            "AND operation IN ('AC_FIT_AP_RESOURCES','SWITCH_PORT_INVENTORY') AND outcome='OBSERVED' "
+            f"AND operation IN ({','.join('?' for _ in operations)}) AND outcome='OBSERVED' "
             "ORDER BY observed_at_ns,task_id",
-            (source_id, generation_id),
+            (source_id, generation_id, *sorted(operations)),
         )
         pending = []
         try:
@@ -296,44 +384,70 @@ def capture_machine_return_facts(
             ).fetchone()
             if address is None:
                 raise ValueError("machine return observed device/address cannot be exactly represented")
-            fact = history.execute(
-                f"SELECT session_id,site_id,{device_column},address_id,source_id,generation_id,observed_at_ns,evidence,{field} "
-                f"FROM {table} WHERE task_id=?",
-                (item.task_id,),
-            ).fetchone()
-            if fact is None or fact[:7] != (
-                item.session_id,site.site_id,item.device_id,item.address_id,source_id,generation_id,item.observed_at_ns,
-            ):
-                raise ValueError("machine return immutable Fact binding differs")
-            items = json.loads(fact[8])
-            if type(items) is not list or len(items) != item.fact_count:
-                raise ValueError("machine return immutable Fact count differs")
             payload, receipt = read_raw_pair(item)
             if (
                 type(payload) is not bytes or not 1 <= len(payload) <= MAX_RAW_BYTES
                 or type(receipt) is not bytes or not 1 <= len(receipt) <= 4096
                 or sha256(receipt).hexdigest() != item.raw_receipt_sha256
-                or sha256(payload).hexdigest() != fact[7]
             ):
-                raise ValueError("machine return Raw and Fact evidence differ")
-            capture = {
-                "site_id": site.site_id, "source_id": source_id, "generation_id": generation_id,
-                device_column: item.device_id, "address_id": item.address_id, "approved_address": address[0],
-            }
-            if item.operation == "AC_FIT_AP_RESOURCES":
-                capture["role"] = item.role
-            if json.loads(receipt) != {
-                "kind": kind, "schema": 1, "capture": capture, "session_id": item.session_id,
-                "observed_at_ns": item.observed_at_ns, "size": len(payload), "raw_sha256": fact[7],
-            }:
-                raise ValueError("machine return Raw receipt capture scope differs")
+                raise ValueError("machine return Raw and receipt evidence differ")
             member = f"raw/{item.task_id}.bin"
-            returned = _normalize_fact({
+            base = {
                 "remote_task_id": item.task_id, "remote_session_id": item.session_id,
                 "operation": item.operation, "device_local_id": item.device_id, "address": address[0],
-                "role": item.role, "observed_at_ns": item.observed_at_ns, "items": items,
-                "raw_member": member, "raw_sha256": fact[7],
-            })
+                "role": item.role, "observed_at_ns": item.observed_at_ns,
+                "raw_member": member, "raw_sha256": sha256(payload).hexdigest(),
+            }
+            if item.operation == "SWITCH_LLDP":
+                from netconsole.application.rail_transit.v2_integer_trackside_switch import _verified_lldp_list_reply
+                # Native LLDP History indexes terminal completion, not the
+                # capture clock. Retain both clocks and reconstruct from Raw,
+                # never from the replaceable Dynamic Current snapshot.
+                metadata = json.loads(receipt)
+                if type(metadata) is not dict:
+                    raise ValueError("returned LLDP source receipt is invalid")
+                returned = _normalize_fact({
+                    **base, "observed_at_ns": metadata.get("observed_at_ns"),
+                    "terminal_at_ns": item.observed_at_ns, "source_receipt": receipt.decode("ascii"),
+                    "source_receipt_sha256": item.raw_receipt_sha256,
+                    "items": list(_verified_lldp_list_reply(payload.decode("utf-8"))),
+                })
+                request, rows = _verified_return_lldp(
+                    returned, payload, site_id=site.site_id, source_id=source_id, generation_id=generation_id,
+                )
+                if (
+                    len(rows) != item.fact_count or static.execute(
+                        "SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=?",
+                        (source_id, generation_id, request.local_device_id),
+                    ).fetchone() != (item.device_id,)
+                    or request.address_id != item.address_id
+                ):
+                    raise ValueError("machine return LLDP Facts or local source binding differs")
+            else:
+                fact = history.execute(
+                    f"SELECT session_id,site_id,{device_column},address_id,source_id,generation_id,observed_at_ns,evidence,{field} "
+                    f"FROM {table} WHERE task_id=?",
+                    (item.task_id,),
+                ).fetchone()
+                if fact is None or fact[:7] != (
+                    item.session_id,site.site_id,item.device_id,item.address_id,source_id,generation_id,item.observed_at_ns,
+                ):
+                    raise ValueError("machine return immutable Fact binding differs")
+                items = json.loads(fact[8])
+                if type(items) is not list or len(items) != item.fact_count or base["raw_sha256"] != fact[7]:
+                    raise ValueError("machine return immutable Fact count or Raw digest differs")
+                capture = {
+                    "site_id": site.site_id, "source_id": source_id, "generation_id": generation_id,
+                    device_column: item.device_id, "address_id": item.address_id, "approved_address": address[0],
+                }
+                if item.operation == "AC_FIT_AP_RESOURCES":
+                    capture["role"] = item.role
+                if json.loads(receipt) != {
+                    "kind": kind, "schema": 1, "capture": capture, "session_id": item.session_id,
+                    "observed_at_ns": item.observed_at_ns, "size": len(payload), "raw_sha256": fact[7],
+                }:
+                    raise ValueError("machine return Raw receipt capture scope differs")
+                returned = _normalize_fact({**base, "items": items})
             new_bytes = len(payload) + len(_canonical(returned)) + 256
             # Reserve room for Static delta and ZIP metadata. Export may still
             # refuse a package whose resource delta exceeds its actual byte cap.
@@ -404,6 +518,8 @@ def _planned_machine_return(*, site_id, source_id, generation_id, base_revision,
         payload = raw.get(member)
         if type(payload) is not bytes or len(payload) > MAX_RAW_BYTES or sha256(payload).hexdigest() != fact["raw_sha256"]:
             raise ValueError("returned Raw payload does not match its fact")
+        if fact["operation"] == "SWITCH_LLDP":
+            _verified_return_lldp(fact, payload, site_id=site_id, source_id=source_id, generation_id=generation_id)
         raw_items.append((member, payload))
     if len({name for name, _ in raw_items}) != len(raw_items):
         raise ValueError("returned Raw members must be unique")
@@ -509,6 +625,11 @@ def _read_package(path: Path) -> tuple[str, dict, list[dict], list[dict], dict[s
             payload = archive.read(name)
             if len(payload) > MAX_RAW_BYTES or sha256(payload).hexdigest() != fact["raw_sha256"]:
                 raise ValueError("machine transfer Raw digest mismatch")
+            if fact["operation"] == "SWITCH_LLDP":
+                _verified_return_lldp(
+                    fact, payload, site_id=manifest["site_id"], source_id=manifest["source_id"],
+                    generation_id=manifest["generation_id"],
+                )
             raw[name] = payload
         if set(names) != required | set(raw):
             raise ValueError("machine transfer contains unreferenced Raw")
@@ -699,8 +820,14 @@ def _write_raw(site, package_id: str, fact: dict[str, object], payload: bytes) -
     locator = f"machine-transfer/{stem}.raw"
     raw_path = site.directory / "raw" / locator
     receipt_path = raw_path.with_suffix(".receipt")
-    kind = {"AC_FIT_AP_RESOURCES": "ac-fit-ap-resources", "SWITCH_PORT_INVENTORY": "switch-port-inventory"}[fact["operation"]]
-    receipt = _canonical({"kind": kind, "raw_sha256": sha256(payload).hexdigest(), "remote_task_id": fact["remote_task_id"]})
+    kind = _RETURN_OPERATIONS[fact["operation"]][4]
+    metadata = {"kind": kind, "raw_sha256": sha256(payload).hexdigest(), "remote_task_id": fact["remote_task_id"]}
+    if fact["operation"] == "SWITCH_LLDP":
+        metadata.update(source_receipt=fact["source_receipt"], source_receipt_sha256=fact["source_receipt_sha256"],
+                        remote_terminal_at_ns=fact["terminal_at_ns"])
+    receipt = _canonical(metadata)
+    if len(receipt) > 4096:
+        raise ValueError("machine transfer receipt exceeds its bounded size")
     for path, value in ((raw_path, payload), (receipt_path, receipt)):
         if path.exists():
             if path.read_bytes() != value:
@@ -710,10 +837,17 @@ def _write_raw(site, package_id: str, fact: dict[str, object], payload: bytes) -
     return locator, sha256(receipt).hexdigest()
 
 
-def import_machine_return(site, package_path: Path, *, source_id: int, generation_id: int) -> MachineImportReport:
+def import_machine_return(
+    site, package_path: Path, *, source_id: int, generation_id: int, allowed_operations: frozenset[str] = _BASE_RETURN_OPERATIONS,
+) -> MachineImportReport:
     """Apply one slave return to a host with local integer IDs and idempotency."""
     source_id, generation_id = _positive(source_id, "source_id"), _positive(generation_id, "generation_id")
     package_id, manifest, resources, facts, raw = _read_package(package_path)
+    if (
+        type(allowed_operations) is not frozenset or not allowed_operations <= _OPERATIONS
+        or any(fact["operation"] not in allowed_operations for fact in facts)
+    ):
+        raise PermissionError("machine transfer collection operation is not independently approved")
     if manifest["site_id"] != _positive(site.site_id, "host site_id") or manifest["source_id"] != source_id or manifest["generation_id"] != generation_id:
         raise ValueError("machine transfer is outside the selected host/source scope")
     ledger_path = _ledger_path(site)
@@ -759,6 +893,11 @@ def import_machine_return(site, package_path: Path, *, source_id: int, generatio
                     address_id=address_id, source_id=source_id, generation_id=generation_id,
                     observed_at_ns=fact["observed_at_ns"], evidence=evidence, resources=fact["items"],
                 )
+            elif fact["operation"] == "SWITCH_LLDP":
+                count = _publish_return_lldp(
+                    publication, target=target, address_id=address_id, source_id=source_id,
+                    generation_id=generation_id, stamp=fact["observed_at_ns"], receipt_sha=receipt_sha, items=fact["items"],
+                )
             else:
                 count = publish_switch_port_snapshot(
                     publication, task_id=admission.task_id, session_id=admission.session_id, device_id=target,
@@ -768,7 +907,7 @@ def import_machine_return(site, package_path: Path, *, source_id: int, generatio
             finish_collection_task(
                 host, admission, outcome="OBSERVED", fact_count=count, raw_receipt_sha256=receipt_sha,
                 raw_file_id=sha256(locator.encode()).hexdigest()[:32], receipt_file_id=sha256(receipt_sha.encode()).hexdigest()[:32],
-                raw_locator=locator, observed_at_ns=fact["observed_at_ns"],
+                raw_locator=locator, observed_at_ns=fact.get("terminal_at_ns", fact["observed_at_ns"]),
             )
             task_bindings.append((fact["remote_task_id"], admission.task_id))
         ledger.append({

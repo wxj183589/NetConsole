@@ -18,4 +18,5 @@ export function runMachineReturnExport(options: {
   isCurrent: () => boolean
   choose: (suggested: string) => Promise<{ canceled: boolean; filePath?: string }>
   confirm: () => Promise<boolean>
+  lldp?: boolean
 }): Promise<MachineTransferExportResult | 'cancelled' | 'unavailable' | 'outside'>

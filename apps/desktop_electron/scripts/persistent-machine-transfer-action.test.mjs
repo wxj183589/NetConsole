@@ -51,3 +51,18 @@ test('return history requires a separate approved capability and explicit confir
     choose: async () => ({ canceled: false, filePath: 'D:\\other\\return.zip' }) }), 'outside')
   assert.deepEqual(calls, ['confirm', 'return.zip', 'confirm'])
 })
+
+test('LLDP requires its own independently announced native return action', async () => {
+  const calls = []
+  const choose = async suggested => {
+    calls.push(suggested)
+    return { canceled: false, filePath: 'D:\\exchange\\lldp.zip' }
+  }
+  const confirm = async () => true
+  const base = { ...owned, exportMachineReturn: async () => assert.fail('base authority widened') }
+  assert.equal(await runMachineReturnExport({ owned: base, isCurrent: () => true, choose, confirm, lldp: true }), 'unavailable')
+  assert.deepEqual(calls, [])
+  const lldp = { ...base, exportMachineLldpReturn: async name => { calls.push(name); return 'saved' } }
+  assert.equal(await runMachineReturnExport({ owned: lldp, isCurrent: () => true, choose, confirm, lldp: true }), 'saved')
+  assert.deepEqual(calls, ['D:\\exchange\\NetConsole-V2-LLDP-Return-501.zip', 'lldp.zip'])
+})
