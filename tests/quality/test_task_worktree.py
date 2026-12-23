@@ -159,6 +159,34 @@ def test_retire_allows_direct_merge_and_records_recovery_bundle(tmp_path: Path) 
     assert subprocess.run(("git", "-C", str(repo), "show-ref", "--verify", "--quiet", "refs/heads/codex-A/demo-task")).returncode != 0
 
 
+def test_retire_supports_registered_categorized_branch_worktree(tmp_path: Path) -> None:
+    workspace, repo = _make_repo(tmp_path)
+    tree = workspace / "worktrees" / "development" / "demo-task"
+    branch = "external-D/demo-task"
+    subprocess.run(("git", "-C", str(repo), "branch", branch, "main"), check=True)
+    tree.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(("git", "-C", str(repo), "worktree", "add", str(tree), branch, "-q"), check=True)
+    record = workspace / "reports" / "maintenance" / "worktree-demo-task.json"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(json.dumps({
+        "task": "demo-task", "owner": "external-D", "branch": branch,
+        "worktree": str(tree), "base": subprocess.check_output(
+            ("git", "-C", str(repo), "rev-parse", "main"), text=True,
+        ).strip(), "scope": ["src"], "category": "development", "status": "ACTIVE",
+    }), encoding="utf-8")
+    head = _commit(tree, "feature.txt", "categorized\n", "feature")
+    subprocess.run(("git", "-C", str(repo), "merge", "--ff-only", branch, "-q"), check=True)
+
+    manage(repo, _retire_args(
+        repo, category="development", branch=branch, task_end_confirmation="external-D",
+    ))
+
+    state = json.loads(record.read_text(encoding="utf-8"))
+    assert state["status"] == "RETIRED"
+    assert state["head"] == head
+    assert not tree.exists()
+
+
 def test_retire_allows_verified_patch_equivalent_takeover(tmp_path: Path) -> None:
     workspace, repo = _make_repo(tmp_path)
     manage(repo, _args(repo))

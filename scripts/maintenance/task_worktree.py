@@ -226,12 +226,10 @@ def manage(repo: Path, options: argparse.Namespace) -> None:
             raise RuntimeError(f"Reparse point: {path}")
     for path in (tree, record):
         _require_plain_components(path)
-    if category:
-        if options.operation != "create":
-            raise RuntimeError("Retirement needs a separate task-end ownership and process check")
+    if category and options.operation == "create":
         _create_typed(repo, tree, record, options)
         return
-    branch = f"codex-A/{options.task}"
+    branch = getattr(options, "branch", None) or f"codex-A/{options.task}"
     if options.operation == "create":
         if record.exists() or tree.exists():
             raise RuntimeError("Task ID already has a directory or record")
@@ -278,6 +276,13 @@ def manage(repo: Path, options: argparse.Namespace) -> None:
         return
 
     state = json.loads(record.read_text(encoding="utf-8"))
+    if category:
+        recorded_branch = state.get("branch")
+        if not isinstance(recorded_branch, str) or not recorded_branch:
+            raise RuntimeError("Categorized worktree record has no branch identity")
+        if getattr(options, "branch", None) and options.branch != recorded_branch:
+            raise RuntimeError("Requested branch does not match the task record")
+        branch = recorded_branch
     task_end_confirmation = getattr(options, "task_end_confirmation", None)
     if task_end_confirmation is not None and task_end_confirmation != state.get("owner"):
         raise RuntimeError("Task-end confirmation does not match the recorded owner")
@@ -350,6 +355,8 @@ def main() -> int:
     retire = commands.add_parser("retire")
     retire.add_argument("task")
     retire.add_argument("--merged-into", default="main")
+    retire.add_argument("--category", choices=sorted(WORKTREE_CATEGORIES))
+    retire.add_argument("--branch", help="existing recorded branch for a categorized worktree")
     retire.add_argument(
         "--takeover-evidence",
         type=Path,
