@@ -1778,10 +1778,10 @@ function formatBytes(value: number): string {
         </div>
         <el-alert v-if="nativeAcBatchError" :title="nativeAcBatchError" type="warning" :closable="false" />
         <table v-if="nativeAcBatchStatus?.items.length" data-testid="native-ac-resource-batch-results">
-          <thead><tr><th>AC</th><th>地址</th><th>状态</th><th>任务</th><th>Session</th><th>Facts</th><th>原因</th><th>证据</th></tr></thead>
+          <thead><tr><th>AC</th><th>地址</th><th>状态</th><th>任务</th><th>Session</th><th>Facts</th><th>Raw receipt SHA-256</th><th>原因</th><th>证据</th></tr></thead>
           <tbody><tr v-for="item in nativeAcBatchStatus.items" :key="item.ac_id">
             <td>{{ item.name || item.ac_id }}</td><td>{{ item.address }} · {{ item.role === 'PRIMARY' ? '主管理' : '备用' }}</td>
-            <td>{{ nativeAcBatchStateLabel(item.state) }}</td><td>{{ item.task_id || '—' }}</td><td>{{ item.session_id || '—' }}</td><td>{{ item.fact_count ?? '—' }}</td><td>{{ item.reason || '—' }}</td>
+            <td>{{ nativeAcBatchStateLabel(item.state) }}</td><td>{{ item.task_id || '—' }}</td><td>{{ item.session_id || '—' }}</td><td>{{ item.fact_count ?? '—' }}</td><td>{{ item.raw_receipt_sha256 || '—' }}</td><td>{{ item.reason || '—' }}</td>
             <td><button v-if="item.state === 'observed' || item.state === 'raw_only'" type="button" data-testid="native-ac-resource-batch-history" @click="openNativeAcBatchHistory(item)">读取 History / Raw</button><span v-else>—</span></td>
           </tr></tbody>
         </table>

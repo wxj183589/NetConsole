@@ -1059,6 +1059,7 @@ it('submits multiple AC resource targets once and stops the owned batch through 
     expect(wrapper.get('[data-testid="native-ac-resource-batch-results"]').text()).toContain('AC-1')
     expect(wrapper.get('[data-testid="native-ac-resource-batch-results"]').text()).toContain('51')
     expect(wrapper.get('[data-testid="native-ac-resource-batch-results"]').text()).toContain('61')
+    expect(wrapper.get('[data-testid="native-ac-resource-batch-results"]').text()).toContain('c'.repeat(64))
     await wrapper.findAll('[data-testid="native-ac-resource-batch-history"]')[0]!.trigger('click')
     const batchHistory = wrapper.findAllComponents(V2CollectionHistoryPanel).find(panel =>
       panel.props('operation') === 'AC_FIT_AP_RESOURCES' && String(panel.props('deviceId')) === ac1.device_id,
