@@ -817,8 +817,12 @@ def test_interrupted_return_resumes_exact_terminal_or_holds_unknown_phase(isolat
     checkpoint=json.loads(marker.read_bytes())
     with pytest.raises(ValueError,match="previous import is unconfirmed"):
         import_machine_return(site,other,source_id=source,generation_id=generation)
-    if stage in ("terminal","prefix"):
-        existing=(checkpoint["inflight"] if stage=="terminal" else checkpoint["tasks"][0])[1]
+    if stage in ("terminal","prefix","after_admit"):
+        if stage == "after_admit":
+            with closing(site._open("tasks")) as db:
+                existing = db.execute("SELECT task_id FROM tasks ORDER BY task_id LIMIT 1").fetchone()[0]
+        else:
+            existing=(checkpoint["inflight"] if stage=="terminal" else checkpoint["tasks"][0])[1]
         mapped=dict(checkpoint["bindings"])[91]
         site.save_device("host updated",kind="switch",device_id=mapped)
         monkeypatch.setattr(transfer,"_resource_bindings",lambda *a: pytest.fail("Static replay"))
@@ -899,6 +903,66 @@ def test_checkpoint_before_admission_restarts_without_duplicate_task(isolated, m
         assert db.execute("SELECT state FROM tasks").fetchone() == ("COMPLETED",)
     with closing(restarted._open("history")) as db:
         assert db.execute("SELECT count(*) FROM collection_history_index").fetchone() == (1,)
+
+
+def test_checkpoint_after_admission_before_binding_resumes_without_duplicate_raw_or_facts(isolated, monkeypatch):
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 512)
+    source = site.register_source("slave")
+    generation = site.enroll_source_generation(source)
+    payload = b"switch-port-after-admission"
+    resource = _resource(91, "switch", "switch", "192.0.2.91")
+    fact = _fact(
+        101, 91, "SWITCH_PORT_INVENTORY", "192.0.2.91",
+        [{"interface_name": "Gi1/0/1", "status": "up"}], "raw/101.bin", payload, 20,
+    )
+    package = isolated / "exchange" / "after-admission.zip"
+    export_machine_return(
+        package, site_id=512, source_id=source, generation_id=generation,
+        base_revision=0, revision=1, resources=[resource], facts=[fact],
+        raw={fact["raw_member"]: payload},
+    )
+    real_admit = transfer.admit_collection_task
+
+    def admit_then_crash(*args, **kwargs):
+        real_admit(*args, **kwargs)
+        raise OSError("interrupted after admission")
+
+    monkeypatch.setattr(transfer, "admit_collection_task", admit_then_crash)
+    with pytest.raises(OSError, match="after admission"):
+        transfer.import_machine_return(site, package, source_id=source, generation_id=generation)
+    marker = site.directory / "raw" / "machine-transfer" / "import-pending.json"
+    checkpoint = json.loads(marker.read_bytes())
+    assert checkpoint["bindings"] == [[91, site.resolve_source_device(SourceDeviceKey(source, generation, 91))]]
+    assert checkpoint["inflight"] == [101, None, None]
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT count(*) FROM collection_admissions").fetchone() == (1,)
+        assert db.execute("SELECT state FROM tasks").fetchone() == ("ADMITTED",)
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT count(*) FROM collection_history_index").fetchone() == (0,)
+    assert not list((site.directory / "raw" / "machine-transfer").glob("*.raw"))
+
+    monkeypatch.setattr(transfer, "admit_collection_task", real_admit)
+    restarted = foundation.PersistentIntegerSite(isolated / "host", 512)
+    result = transfer.import_machine_return(restarted, package, source_id=source, generation_id=generation)
+    assert result.imported and result.task_bindings[0][0] == 101
+    assert not marker.exists()
+    view = _ReadOnlySite(restarted.directory, restarted.site_id, __import__("threading").Event())
+    bound, restored, _ = read_collection_raw_evidence(view, result.task_bindings[0][1])
+    assert restored == payload and bound.task_id == result.task_bindings[0][1]
+    with closing(restarted._open("tasks")) as db:
+        assert db.execute("SELECT count(*) FROM collection_admissions").fetchone() == (1,)
+        assert db.execute("SELECT state FROM tasks").fetchone() == ("COMPLETED",)
+    with closing(restarted._open("history")) as db:
+        assert db.execute("SELECT count(*) FROM collection_history_index").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM switch_port_facts").fetchone() == (1,)
+    duplicate = transfer.import_machine_return(restarted, package, source_id=source, generation_id=generation)
+    assert not duplicate.imported and duplicate.task_bindings == result.task_bindings
 
 
 def test_quick_ping_checkpoint_recovers_exact_admission_after_checkpoint_gap(monkeypatch, tmp_path, facts_trial):
