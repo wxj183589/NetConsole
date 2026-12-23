@@ -217,6 +217,7 @@ const nativeAcPending = ref<Record<string,string>>({})
 const nativeAcRecoverBusy = ref(false)
 const nativeAcBatchSelection = ref<InventoryDevice[]>([])
 const nativeAcBatchStatus = ref<AcResourceBatchStatus | null>(null)
+const nativeAcBatchHistoryTarget = ref<AcResourceBatchStatus['items'][number] | null>(null)
 const nativeAcBatchBusy = ref(false)
 const nativeAcBatchError = ref('')
 let nativeAcBatchRequest: AbortController | undefined
@@ -729,6 +730,7 @@ function resetNativeAcBatch(): void {
   clearNativeAcBatchTimer()
   nativeAcBatchSelection.value = []
   nativeAcBatchStatus.value = null
+  nativeAcBatchHistoryTarget.value = null
   nativeAcBatchBusy.value = false
   nativeAcBatchError.value = ''
 }
@@ -755,6 +757,12 @@ function nativeAcBatchStateLabel(state: AcResourceBatchStatus['items'][number]['
 function nativeAcBatchStatusLabel(status: AcResourceBatchStatus['status']): string {
   return ({ idle: '未启动', preflight: '预检中', running: '采集中', completed: '已完成', cancelled: '已停止',
     partial: '部分完成', failed: '失败', drain_unconfirmed: '排空未确认' } as Record<string, string>)[status] || status
+}
+
+function openNativeAcBatchHistory(item: AcResourceBatchStatus['items'][number]): void {
+  if ((item.state === 'observed' || item.state === 'raw_only') && item.task_id && item.session_id) {
+    nativeAcBatchHistoryTarget.value = item
+  }
 }
 
 async function refreshNativeAcBatch(expectedBatchId?: string): Promise<void> {
@@ -1699,12 +1707,19 @@ function formatBytes(value: number): string {
         </div>
         <el-alert v-if="nativeAcBatchError" :title="nativeAcBatchError" type="warning" :closable="false" />
         <table v-if="nativeAcBatchStatus?.items.length" data-testid="native-ac-resource-batch-results">
-          <thead><tr><th>AC</th><th>地址</th><th>状态</th><th>任务</th><th>Facts</th><th>原因</th></tr></thead>
+          <thead><tr><th>AC</th><th>地址</th><th>状态</th><th>任务</th><th>Session</th><th>Facts</th><th>原因</th><th>证据</th></tr></thead>
           <tbody><tr v-for="item in nativeAcBatchStatus.items" :key="item.ac_id">
             <td>{{ item.name || item.ac_id }}</td><td>{{ item.address }} · {{ item.role === 'PRIMARY' ? '主管理' : '备用' }}</td>
-            <td>{{ nativeAcBatchStateLabel(item.state) }}</td><td>{{ item.task_id || '—' }}</td><td>{{ item.fact_count ?? '—' }}</td><td>{{ item.reason || '—' }}</td>
+            <td>{{ nativeAcBatchStateLabel(item.state) }}</td><td>{{ item.task_id || '—' }}</td><td>{{ item.session_id || '—' }}</td><td>{{ item.fact_count ?? '—' }}</td><td>{{ item.reason || '—' }}</td>
+            <td><button v-if="item.state === 'observed' || item.state === 'raw_only'" type="button" data-testid="native-ac-resource-batch-history" @click="openNativeAcBatchHistory(item)">读取 History / Raw</button><span v-else>—</span></td>
           </tr></tbody>
         </table>
+        <V2CollectionHistoryPanel
+          v-if="nativeAcBatchHistoryTarget && nativeHistorySiteId"
+          :key="`ac-batch-history-${nativeAcBatchHistoryTarget.ac_id}-${nativeAcBatchHistoryTarget.address_id}`"
+          :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="AC_FIT_AP_RESOURCES"
+          :device-id="nativeAcBatchHistoryTarget.ac_id" :address-id="nativeAcBatchHistoryTarget.address_id"
+          :address-role="nativeAcBatchHistoryTarget.role" />
       </section>
       <el-alert v-if="!nativeScope" title="当前局点尚未就绪" type="warning" :closable="false" />
       <el-alert v-else-if="nativeAcError" :title="nativeAcError" type="error" :closable="false" />
