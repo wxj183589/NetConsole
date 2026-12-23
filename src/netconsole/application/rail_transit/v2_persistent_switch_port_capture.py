@@ -15,7 +15,7 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object, _publish_approved_empty_pair
 from netconsole.application.rail_transit.v2_persistent_switch_ports import (
-    H3cSwitchPortSession, IntegerSwitchPortCapture, SwitchPortCapture, capture_h3c_switch_ports,
+    H3cSwitchPortSession, IntegerSwitchPortCapture, capture_h3c_switch_ports,
 )
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode

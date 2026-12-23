@@ -25,7 +25,7 @@ from netconsole.repositories import v2_persistent_fit_ap_resources as resource_r
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 
 
-def test_resource_snapshot_publishes_current_history_and_restarts(enrolled_fit_ap):
+def test_resource_snapshot_publishes_current_history_and_restarts(enrolled_fit_ap):  # noqa: F811
     site, approval, *_ = enrolled_fit_ap
     ac_address = site.register_management_address(approval.request.ac_id, "PRIMARY", "192.0.2.13")
     view = _ReadOnlySite(site.directory, site.site_id, Event())
@@ -59,7 +59,7 @@ def test_resource_snapshot_publishes_current_history_and_restarts(enrolled_fit_a
     assert read_fit_ap_resource_current(restarted, ac_id=approval.request.ac_id, address_id=ac_address)["items"] == items
 
 
-def test_resource_snapshot_rejects_stale_and_conflicting_task(enrolled_fit_ap):
+def test_resource_snapshot_rejects_stale_and_conflicting_task(enrolled_fit_ap):  # noqa: F811
     site, approval, *_ = enrolled_fit_ap
     ac_address = site.register_management_address(approval.request.ac_id, "PRIMARY", "192.0.2.13")
     view = _ReadOnlySite(site.directory, site.site_id, Event())
@@ -91,7 +91,7 @@ def test_resource_snapshot_rejects_stale_and_conflicting_task(enrolled_fit_ap):
         )
 
 
-def test_resource_snapshot_rolls_back_dynamic_when_history_fact_write_fails(enrolled_fit_ap, monkeypatch):
+def test_resource_snapshot_rolls_back_dynamic_when_history_fact_write_fails(enrolled_fit_ap, monkeypatch):  # noqa: F811
     site, approval, *_ = enrolled_fit_ap
     ac_address = site.register_management_address(approval.request.ac_id, "PRIMARY", "192.0.2.13")
     view = _ReadOnlySite(site.directory, site.site_id, Event())
@@ -135,7 +135,7 @@ def test_resource_snapshot_rolls_back_dynamic_when_history_fact_write_fails(enro
         assert db.execute("SELECT 1 FROM fit_ap_resource_facts WHERE task_id=?", (901,)).fetchone() is None
 
 
-def test_ac_resource_current_requires_authenticated_desktop_session(enrolled_fit_ap):
+def test_ac_resource_current_requires_authenticated_desktop_session(enrolled_fit_ap):  # noqa: F811
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -169,7 +169,7 @@ def test_ac_resource_current_requires_authenticated_desktop_session(enrolled_fit
         assert response.json()["items"] == [{"ap_name": "AP-01"}]
 
 
-def test_ac_resource_capture_persists_raw_before_facts_and_reopens(enrolled_fit_ap, monkeypatch):
+def test_ac_resource_capture_persists_raw_before_facts_and_reopens(enrolled_fit_ap, monkeypatch):  # noqa: F811
     site, approval, *_ = enrolled_fit_ap
     ac_address = site.register_management_address(approval.request.ac_id, "PRIMARY", "192.0.2.13")
     enrollment = approval.reservation.enrollment

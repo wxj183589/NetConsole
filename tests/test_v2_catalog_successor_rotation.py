@@ -52,7 +52,7 @@ class Driver(RunDriver):
 
 
 @pytest.fixture
-def scenario(monkeypatch, tmp_path, control_temp, request):
+def scenario(monkeypatch, tmp_path, control_temp, request):  # noqa: F811
     site_id = getattr(request, "param", 12)
     wire_id = encode_id(site_id)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")

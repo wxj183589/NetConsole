@@ -9,13 +9,12 @@ from hashlib import sha256
 import json
 import re
 from threading import Event
-from time import time_ns
 
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
     ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
 )
 from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import (
-    AcResourceCaptureProjection, H3cAcResourceSession, IntegerAcResourceCapture,
+    H3cAcResourceSession, IntegerAcResourceCapture,
     capture_native_ac_fit_ap_resources,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object, _publish_approved_empty_pair

@@ -205,7 +205,6 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
     def close_after_confirmed_exit(self):
         with self._lock:
             if self._scope is not None and self._collection_admissions:
-                site = self._scope[0]
                 for admission in self._collection_admissions[self._cursor:]:
                     self._finish_collection_task(admission, outcome="CANCELLED", error_code="HEARTBEAT_WINDOW_STOPPED")
             if self._owned is not None:

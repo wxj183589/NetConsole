@@ -133,7 +133,7 @@ def test_native_trackside_excel_create_new_preserves_original(inventory, control
         workbook.close()
 
 
-def test_workbook_retains_native_switch_link_rx_and_independent_timestamp(inventory):
+def test_workbook_retains_native_switch_link_rx_and_independent_timestamp(inventory):  # noqa: F811
     from test_v2_persistent_trackside_ap import publish_trackside_switch_port
 
     _, scope, *_ = inventory

@@ -470,7 +470,7 @@ def test_copy_shutdown_cancels_actual_sqlite_history_worker_and_drains(reader_co
 
 @pytest.mark.parametrize("fault", [None, "different-root", "different-root-file", "changed-ready", "revoked"])
 def test_native_copy_return_revalidates_original_ready_scope_before_any_host_action(
-    enrolled, monkeypatch, fault,
+    enrolled, monkeypatch, fault,  # noqa: F811
 ):
     """Actual private product handoff; opaque old binding never authorizes changed DATA."""
     import os
