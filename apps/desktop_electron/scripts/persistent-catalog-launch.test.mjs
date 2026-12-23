@@ -924,7 +924,7 @@ input.on('line',line=>{
  }else if(msg.command==='export-selected-static-upgrade'){
    emit({event:'static-upgrade-export',request_id:msg.request_id,status:msg.base_path&&msg.path?'saved':'failed'})
  }else if(msg.command==='preview-selected-static-upgrade'){
-   emit({event:'static-upgrade-preview',request_id:msg.request_id,status:'preview',preview_id:msg.request_id,preview:{site_id:'8',base_snapshot_sha256:'1'.repeat(64),target_snapshot_sha256:'2'.repeat(64),counts:{devices:1,ports:2,device_renames:1,site_renames:1},review:[['site_renames','Site A','Site B'],['device_renames','old','new']]}})
+   emit({event:'static-upgrade-preview',request_id:msg.request_id,status:'preview',preview_id:msg.request_id,preview:{site_id:'8',base_snapshot_sha256:'1'.repeat(64),target_snapshot_sha256:'2'.repeat(64),counts:{devices:1,ports:2,device_renames:1,site_renames:1,device_metadata_updates:1},review:[['site_renames','Site A','Site B'],['device_renames','old','new'],['device_metadata_updates','Switch','厂商: A → B']]}})
  }else if(msg.command==='apply-selected-static-upgrade'){
    if(msg.preview_id)emit({event:'site-label-updated',site_id:'8',launch_id:initial.launch_id,name:'Site B'})
    emit({event:'static-upgrade-apply',request_id:msg.request_id,status:msg.preview_id?'imported':'failed'})
@@ -997,8 +997,8 @@ input.on('line',line=>{
     assert.equal(owned.importMachineTransfer,undefined)
     assert.equal(await owned.exportSelectedStaticUpgrade('D:\\base.json','D:\\upgrade.json'),'saved')
     const staticUpgrade=await owned.previewSelectedStaticUpgrade('D:\\upgrade.json')
-    assert.deepEqual(staticUpgrade.preview.counts,{devices:1,ports:2,device_renames:1,site_renames:1})
-    assert.deepEqual(staticUpgrade.preview.review,[['site_renames','Site A','Site B'],['device_renames','old','new']])
+    assert.deepEqual(staticUpgrade.preview.counts,{devices:1,ports:2,device_renames:1,site_renames:1,device_metadata_updates:1})
+    assert.deepEqual(staticUpgrade.preview.review,[['site_renames','Site A','Site B'],['device_renames','old','new'],['device_metadata_updates','Switch','厂商: A → B']])
     assert.equal(await owned.applySelectedStaticUpgrade(staticUpgrade.previewId),'imported')
     assert.equal(owned.siteLabels['8'],'Site B')
     assert.equal(await owned.exportMachineHeartbeatReturn('heartbeat.zip'),'saved')

@@ -142,12 +142,22 @@ def _read_selected_upgrade(path,*,operator,runtime,capture):
         previous,_,delta=compare_static_upgrade(base,target,site_id=site_id,allow_existing=json.loads(raw)["schema"]==2)
         old_orgs={row["org_id"]:row for row in previous.records["organizations"]}
         old_devices={row["device_id"]:row for row in previous.records["devices"]}
+        old_archives={row["device_id"]:row for row in previous.records.get("device_metadata",())}
         review=[]
-        for key in ("site_renames","organization_renames","device_renames","device_retirements","organization_retirements"):
+        for key in ("site_renames","device_metadata_confirmations","device_metadata_updates","organization_renames","device_renames","device_retirements","organization_retirements"):
             for after in delta.get(key,()):
                 if len(review)>=8:break
                 if key=="site_renames":
                     item=(key,previous.records["site_profile"][0]["display_name"],after["display_name"])
+                elif key.startswith("device_metadata_"):
+                    existing=old_archives.get(after["device_id"],{})
+                    def sample(value):
+                        if value is None:return "未填写"
+                        return value[:26]+("…" if len(value)>26 else "")
+                    changes=[f"{label}: {sample(existing.get(field))} → {sample(after[field])}"
+                        for field,label in (("vendor","厂商"),("model","型号"),("serial","序列号"))
+                        if existing.get(field)!=after[field]]
+                    item=(key,old_devices[after["device_id"]]["name"],"；".join(changes) or "重新确认已有字段")
                 else:
                     before=old_orgs[after["org_id"]] if key.startswith("organization") else old_devices[after["device_id"]]
                     item=(key,before["name"],after.get("name",before["name"]))

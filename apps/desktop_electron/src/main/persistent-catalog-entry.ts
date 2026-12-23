@@ -358,10 +358,10 @@ async function presentPersistentCatalog(
           const destination=await dialog.showSaveDialog(window,{title:'保存基础资料升级包',defaultPath:'NetConsole-V2-Static-Upgrade.json',filters:[{name:'V2 Static Upgrade',extensions:['json']}],properties:['dontAddToRecent']})
           if (!isCurrent() || destination.canceled || !destination.filePath) return
           if ((await dialog.showMessageBox(window,{type:'question',title:'确认导出基础资料升级',message:'对照选定的上一版资料，导出当前局点已核验的数据变更？',
-            detail:'只允许新增、改名称和安全软退役；不修改已有地址、身份和关联。不导出历史、Raw 或任务，不覆盖已有文件。',buttons:['取消','导出'],defaultId:0,cancelId:0})).response!==1 || !isCurrent()) return
+            detail:'只允许新增、改名称、已确认档案字段更新和安全软退役；不修改已有地址、身份和关联。不导出历史、Raw 或任务，不覆盖已有文件。',buttons:['取消','导出'],defaultId:0,cancelId:0})).response!==1 || !isCurrent()) return
           const result=await owned.exportSelectedStaticUpgrade!(base.filePaths[0],destination.filePath)
           if (isCurrent()) await dialog.showMessageBox(window,{type:result==='saved'?'info':'warning',
-            message:result==='saved'?'已保存带前一版摘要的 V2 基础资料升级包。':result==='exists'?'目标文件已存在，未覆盖。':result==='unconfirmed'?'导出结果未确认，请先检查目标文件。':'不能导出升级包：前一版必须是同局点完整资料，只允许新增、明确改名及安全软退役，不能改变已有身份或引用。'})
+            message:result==='saved'?'已保存带前一版摘要的 V2 基础资料升级包。':result==='exists'?'目标文件已存在，未覆盖。':result==='unconfirmed'?'导出结果未确认，请先检查目标文件。':'不能导出升级包：前一版必须是同局点完整资料，只允许新增、明确改名、已确认档案字段更新及安全软退役，不能改变已有身份或引用。'})
         })().catch(()=>undefined).finally(()=>{fileActionPending=undefined})
       },
     },{
@@ -374,19 +374,19 @@ async function presentPersistentCatalog(
           const result=await owned.previewSelectedStaticUpgrade!(chosen.filePaths[0])
           if (!isCurrent()) return
           if (typeof result==='string') {
-            await dialog.showMessageBox(window,{type:'warning',message:'无法预览：必须与当前局点及前一版资料完全一致，仅允许新增、改名和安全软退役；普通轻量包不作为升级凭证。'})
+            await dialog.showMessageBox(window,{type:'warning',message:'无法预览：必须与当前局点及前一版资料完全一致，仅允许新增、改名、档案字段更新和安全软退役；普通轻量包不作为升级凭证。'})
             return
           }
           const labels:Record<string,string>={organizations:'组织',devices:'设备',management_addresses:'管理地址',ports:'端口',
             fit_ap_ac:'AC/FIT-AP 关联',rail_segments:'区间',fit_ap_segments:'AP 区间关联',vehicles:'车辆',device_metadata:'设备档案'}
-          const changes:Record<string,string>={site_renames:'局点改名',device_renames:'设备改名',device_retirements:'设备退役',organization_renames:'组织改名',organization_retirements:'组织退役'}
+          const changes:Record<string,string>={site_renames:'局点改名',device_metadata_confirmations:'设备档案首次确认',device_metadata_updates:'设备档案更新',device_renames:'设备改名',device_retirements:'设备退役',organization_renames:'组织改名',organization_retirements:'组织退役'}
           const detail=Object.entries(result.preview.counts).map(([key,count])=>`${changes[key]??labels[key]}：${changes[key]?'变更':'新增'} ${count}`).join('\n')
           const review=result.preview.review??[]
           const changed=Object.entries(result.preview.counts).filter(([key])=>!!changes[key]).reduce((sum,[,n])=>sum+n,0)
-          const reviewed=review.map(([kind,before,after])=>`${changes[kind]}：${JSON.stringify(before)}${kind.endsWith('renames')?' → '+JSON.stringify(after):''}`).join('\n')
+          const reviewed=review.map(([kind,before,after])=>`${changes[kind]}：${JSON.stringify(before)}${kind.endsWith('renames')?' → '+JSON.stringify(after):kind.startsWith('device_metadata_')?'：'+after:''}`).join('\n')
           const reviewDetail=reviewed?(reviewed+(changed>review.length?`\n（另有 ${changed-review.length} 项变更；完整计数见上方）`:'')):''
 
-          if ((await dialog.showMessageBox(window,{type:'question',title:'确认基础资料升级',message:'将核验完成的新增、改名及软退役写入当前局点？',
+          if ((await dialog.showMessageBox(window,{type:'question',title:'确认基础资料升级',message:'将核验完成的新增、改名、已确认档案字段更新及软退役写入当前局点？',
             detail:detail+'\n'+reviewDetail+'\n已有整数身份、地址及历史事实不会更改。请先停止采集，写入成功后会保存新的基础资料版本。',buttons:['取消','确认升级'],defaultId:0,cancelId:0})).response!==1 || !isCurrent()) return
           const applied=await owned.applySelectedStaticUpgrade!(result.previewId)
           if (isCurrent()) await dialog.showMessageBox(window,{type:applied==='imported'?'info':'warning',
