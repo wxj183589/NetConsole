@@ -18,6 +18,7 @@ export interface IntegerRuntimeReady {
   device_retire_enabled?: boolean
   /** Existing primary may retain identity while a previously absent backup is enrolled. */
   device_backup_add_enabled?: boolean
+  device_primary_add_enabled?: boolean
   /** Exact ordinary organization rename, never organization creation, move or deletion. */
   organization_rename_enabled?: boolean
   organization_create_enabled?: boolean

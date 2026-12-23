@@ -808,3 +808,41 @@ def test_ordinary_organization_creation_http_scoped_parent_and_stable_readback(a
                 org_id,"Verified new station","station",1)
             assert db.execute("SELECT line_org_id FROM site_profile").fetchall()==[(1,)]
     assert owner.static_receipt!=previous
+
+
+@pytest.mark.parametrize("has_backup",[False,True])
+def test_ordinary_missing_primary_enrollment_retains_existing_role_identity(admitted,has_backup):
+    owner=admitted.owner
+    backup="192.0.2.57" if has_backup else None
+    with owner.metadata_writer().open(runtime=owner) as session:
+        device=session.mutate(lambda site:site.save_device("sourced device",kind="other",org_id=None,
+            primary_address=None,backup_address=backup))
+    with owner.hold_site() as (site,_,__):
+        with site._open("static") as db:
+            before=db.execute("SELECT address_id,role,address FROM management_addresses WHERE device_id=?",(device,)).fetchall()
+    history=admitted.site.directory/"history.sqlite3"
+    from contextlib import closing
+    with closing(admitted.site._open("history",writable=True)) as db, db:
+        db.execute("INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES (?,1,123,?)",
+                   (device,"kept"))
+    history_before=history.read_bytes()
+    headers={"x-netconsole-session":"a"*32}
+    path=f"/api/v2/integer/catalog/devices/{device}"
+    payload={"name":"sourced device","kind":"other","org_id":None,"primary_address":"192.0.2.58","backup_address":backup}
+    params={"site_id":"8"}
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
+        runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app, TestClient(app) as client:
+        assert client.get("/api/v2/integer/ready",headers=headers).json()["device_primary_add_enabled"]
+        assert client.put(path,params=params,headers=headers,json={**payload,"backup_address":"192.0.2.99"}).status_code==400
+        response=client.put(path,params=params,headers=headers,json=payload)
+        assert response.status_code==200,response.text
+        assert client.put(path,params=params,headers=headers,json=payload).status_code==400
+        assert client.put(path,params=params,headers=headers,json={**payload,"primary_address":"192.0.2.59"}).status_code==400
+    restarted=admitted.admission()
+    with restarted.hold_site() as (site,_,__):
+        with site._open("static") as db:
+            after=db.execute("SELECT address_id,role,address FROM management_addresses WHERE device_id=? ORDER BY address_id",(device,)).fetchall()
+        assert after[:-1]==before
+        assert after[-1][0]>(before[-1][0] if before else 1)
+        assert after[-1][1:]==("PRIMARY","192.0.2.58")
+    assert history.read_bytes()==history_before

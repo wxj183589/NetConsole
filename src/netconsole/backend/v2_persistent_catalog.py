@@ -861,6 +861,7 @@ def open_v2_persistent_catalog(
                 "device_create_enabled": ordinary_static_write,
                 "device_retire_enabled": ordinary_static_write,
                 "device_backup_add_enabled": ordinary_static_write,
+                "device_primary_add_enabled": ordinary_static_write,
                 "organization_rename_enabled": ordinary_static_write,
                 "organization_create_enabled": ordinary_static_write,
                 "address_correction_enabled": write_enabled and address_correction_scope,
@@ -1525,7 +1526,7 @@ def open_v2_persistent_catalog(
                 def edit_device(site):
                     if writer is runtime_metadata:
                         if correcting_address:
-                            return site.add_managed_device_backup(identity, **values)
+                            return site.add_managed_device_address(identity, **values)
                         current = IntegerCatalog(site).get_device(identity, limit=1)
                         if current is None or current.device.kind != values["kind"] or current.device.retired:
                             raise ValueError("ordinary metadata edits cannot change device type or retired identity")

@@ -1265,15 +1265,20 @@ class IntegerSite:
     def add_managed_device_backup(self, device_id: int, name: str, *, kind: str,
                                   org_id: int | None, primary_address: str,
                                   backup_address: str) -> int:
-        """Add an observed backup to a current device without altering used addresses."""
+        """Add precisely a missing backup under the same native writer."""
+        return self.add_managed_device_address(device_id,name,kind=kind,org_id=org_id,
+            primary_address=primary_address,backup_address=backup_address,expected_role="BACKUP")
+
+    def add_managed_device_address(self, device_id: int, name: str, *, kind: str,
+                                   org_id: int | None, primary_address: str | None,
+                                   backup_address: str | None, expected_role: str | None = None) -> int:
+        """Add one missing role; preserve every existing address ID and literal."""
+
         device_id = require_id(device_id)
         name = _name(name)
         primary, backup = _management_address(primary_address), _management_address(backup_address)
-        if primary is None or backup is None:
-            raise ValueError("backup enrollment requires existing primary and a concrete backup address")
-        ip = ip_address(backup)
-        if ip.is_unspecified or ip.is_multicast or backup == "255.255.255.255":
-            raise ValueError("backup enrollment requires a usable backup address")
+        if primary is None:
+            raise ValueError("ordinary address enrollment requires a concrete primary address")
         if org_id is not None:
             org_id = require_id(org_id)
         with closing(self._open("static", writable=True)) as connection, connection:
@@ -1287,11 +1292,20 @@ class IntegerSite:
             rows = connection.execute(
                 "SELECT role,address FROM management_addresses WHERE device_id=?", (device_id,),
             ).fetchall()
-            if rows != [("PRIMARY", primary)]:
-                raise ValueError("backup enrollment requires exact unchanged primary and no existing backup")
+            requested = {role:address for role,address in (("PRIMARY",primary),("BACKUP",backup)) if address is not None}
+            current = dict(rows)
+            missing = requested.keys() - current.keys()
+            if (len(current)!=len(rows) or len(missing)!=1 or any(requested.get(role)!=address for role,address in rows)
+                    or expected_role is not None and missing!={expected_role}):
+                raise ValueError("ordinary address enrollment requires exactly one missing role and unchanged existing addresses")
+            role=next(iter(missing))
+            address=requested[role]
+            ip=ip_address(address)
+            if ip.is_unspecified or ip.is_multicast or address=="255.255.255.255":
+                raise ValueError("ordinary address enrollment requires a usable new address")
             connection.execute(
-                "INSERT INTO management_addresses(device_id,role,address) VALUES (?,'BACKUP',?)",
-                (device_id,backup),
+                "INSERT INTO management_addresses(device_id,role,address) VALUES (?,?,?)",
+                (device_id,role,address),
             )
             connection.execute("UPDATE devices SET name=?,org_id=? WHERE device_id=?", (name,org_id,device_id))
             return device_id

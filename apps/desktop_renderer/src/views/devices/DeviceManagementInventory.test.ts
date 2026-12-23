@@ -397,6 +397,27 @@ describe('mature inventory write authorization', () => {
     expect(m.success).not.toHaveBeenCalled()
     wrapper.unmount()
   })
+  it('ordinary enrolled operator supplies missing primary and keeps the original backup integer address', async () => {
+    m.ready.mockResolvedValue({ ...ready, write_enabled:false, metadata_edit_enabled:true, device_primary_add_enabled:true })
+    m.detail.mockResolvedValue({site_id:8,launch_id:launch,device:{...device,primary_address:null},
+      controller_id:null,controller_name:null,addresses:{items:[{address_id:4,role:'BACKUP',address:device.backup_address}],has_more:false,next_cursor:null},
+      ports:{items:[],has_more:false,next_cursor:null},fit_aps:{items:[],has_more:false,next_cursor:null}})
+    const wrapper=open(); await flushPromises()
+    await clickText(wrapper,'编辑'); await flushPromises()
+    expect(wrapper.get('[data-testid="inventory-primary-address"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="inventory-backup-address"]').attributes('disabled')).toBeDefined()
+    const base=await m.detail.mock.results[0].value
+    await wrapper.get('[data-testid="inventory-primary-address"]').setValue('192.0.2.2')
+    m.update.mockImplementationOnce(async()=>{
+      m.detail.mockResolvedValue({...base,addresses:{...base.addresses,items:[...base.addresses.items,{address_id:5,role:'PRIMARY',address:'192.0.2.2'}]}})
+      return {site_id:8,launch_id:launch,device_id:highId}
+    })
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.update).toHaveBeenCalledWith('8',highId,{name:device.name,kind:device.kind,org_id:2,primary_address:'192.0.2.2',backup_address:device.backup_address})
+    expect(m.success).toHaveBeenCalledWith('设备已保存')
+    wrapper.unmount()
+  })
+
   it('ordinary enrolled operator can add absent backup, retaining exact primary address identity', async () => {
     m.ready.mockResolvedValue({ ...ready, write_enabled: false, metadata_edit_enabled: true, device_backup_add_enabled: true })
     const wrapper = open(); await flushPromises()
