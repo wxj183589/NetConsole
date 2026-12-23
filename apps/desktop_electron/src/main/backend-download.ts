@@ -52,6 +52,7 @@ export interface BackendDownloadManagerOptions {
   logger?: DesktopLogger
   downloadsDirectory?: () => string
   uiPreferenceStore?: UiPreferenceStoreLike
+  exclusivePublication?: boolean
 }
 
 export class BackendDownloadManager {
@@ -200,8 +201,9 @@ export class BackendDownloadManager {
     )
     try {
       await assertSaveTargetUnchanged(finalPath, expectedTarget)
-      if(route==='v2_fit_ap_inventory'&&expectedTarget.kind==='file')
-        throw new DownloadFailure('SAVE_TARGET_CHANGED','配置报表不覆盖已有文件，请选择新文件名。')
+      const exclusive=this.options.exclusivePublication||route==='v2_fit_ap_inventory'
+      if(exclusive&&expectedTarget.kind!=='missing')
+        throw new DownloadFailure('SAVE_TARGET_CHANGED','证据导出不覆盖已有文件，请选择新文件名。')
       const runtime = this.options.backend.getRuntimeInfo()
       const url = managedBackendUrl(runtime, request)
       const response = await this.fetchImpl(url, {
@@ -222,9 +224,22 @@ export class BackendDownloadManager {
         throw new DownloadFailure('BACKEND_DOWNLOAD_FAILED', '下载服务未返回文件内容。')
       }
       let exactSize: number | undefined
+      let nativePayloadSha:string|undefined
       try {
         exactSize = resolveContentLength(response, request.expectedSizeBytes)
-        if(route==='v2_fit_ap_inventory'&&(!response.headers.has('content-length')||exactSize===undefined||exactSize>8*1024*1024
+        if(this.options.exclusivePublication&&response.headers.get('cache-control')!=='no-store')
+          throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','原生证据响应范围未确认。')
+        if(route==='v2_collection_raw'){
+          const receipt=response.headers.get('x-netconsole-raw-receipt-sha256')
+          nativePayloadSha=response.headers.get('x-netconsole-raw-payload-sha256')??undefined
+          if(exactSize===undefined||exactSize>4*1024*1024||!receipt||!nativePayloadSha||!(/^[a-f0-9]{64}$/).test(receipt)||!(/^[a-f0-9]{64}$/).test(nativePayloadSha)
+              ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='text/plain')
+            throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','Raw 原始证据摘要、长度或格式未确认。')
+        }
+        if(route==='v2_unattended_history'&&this.options.exclusivePublication&&(exactSize===undefined||exactSize>64*1024*1024
+            ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='application/json'))
+          throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','历史证据长度或格式未确认。')
+        if(route==='v2_fit_ap_inventory' &&(!response.headers.has('content-length')||exactSize===undefined||exactSize>8*1024*1024
           ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'))
           throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','FIT-AP 工作簿长度或格式未核实。')
         if (route === 'v2_device_archive' && (
@@ -245,9 +260,10 @@ export class BackendDownloadManager {
       this.logger('ARTIFACT_DOWNLOAD_STARTED', `route=${route} file=${basename(finalPath)}`)
       const downloaded = await streamResponseToFile(response.body, tempPath, exactSize, () => { tempCreated = true })
       validateDownloadedFile(downloaded, request)
+      if(nativePayloadSha&&downloaded.sha256!==nativePayloadSha)throw new DownloadFailure("FILE_INTEGRITY_MISMATCH","Raw 原始数据摘要不符。")
       this.logger('ARTIFACT_DOWNLOAD_VERIFIED', `route=${route} file=${basename(finalPath)} size=${downloaded.sizeBytes}`)
       await assertSaveTargetUnchanged(finalPath, expectedTarget)
-      if(route==='v2_fit_ap_inventory') {
+      if(exclusive) {
         // Same-directory hardlink is CREATE_NEW; an intervening file is
         // preserved even when created after the native save dialog.
         await link(tempPath,finalPath)
@@ -518,6 +534,7 @@ function downloadRouteCategory(apiPath: string): string {
   if (apiPath.startsWith('/api/file-management/')) return 'file_management'
   if (apiPath.startsWith('/api/config-collection/')) return 'config_collection'
   if (apiPath.startsWith('/api/rail-transit/mesh-analysis/')) return 'mesh_analysis'
+  if (/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_collection_raw'
   if (apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export') return 'v2_fit_ap_inventory'
   if (apiPath === '/api/v2/integer/catalog/device-archive/export') return 'v2_device_archive'
   if (apiPath === '/api/v2/integer/unattended/history/export') return 'v2_unattended_history'

@@ -124,6 +124,7 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: new RegExp(`^/api/rail-transit/trackside-ap-business/artifacts/${DOWNLOAD_SEGMENT}/download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: /^\/api\/v2\/integer\/catalog\/device-archive\/export$/, query: new Set(['site_id', 'requested_launch_id', 'search', 'org_id', 'unassigned', 'kind']), required: new Set(['site_id', 'requested_launch_id']) },
   { pattern: /^\/api\/v2\/integer\/history-index\/mesh-observation-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format']) },
+  { pattern: /^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/, query: new Set(['site_id','requested_launch_id']), required: new Set(['site_id','requested_launch_id']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/fit-ap-inventory\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','mode','search','org_id','unassigned','selected_ids']), required: new Set(['site_id','requested_launch_id','ac_id','mode']) },
   { pattern: /^\/api\/v2\/integer\/history-index\/wmesh-event-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','mac','mac_field','keyword','format']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','format']) },
   { pattern: /^\/api\/v2\/integer\/unattended\/history\/export$/, query: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format', 'device_id', 'address_id']), required: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format']) },
@@ -789,6 +790,7 @@ export function validateBackendDownloadRequest(value: unknown): BackendDownloadR
   }
   validateArtifactEndpoint(apiPath, query ?? {})
   const artifactSuffix = validateArtifactFileName(saveOptions.suggestedName)
+  if (/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath) && artifactSuffix!=='.raw') throw new TypeError('V2 Raw requires .raw file')
   if (apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export' && artifactSuffix !== '.xlsx') throw new TypeError('V2 FIT-AP resource workbook requires XLSX')
   if (apiPath === '/api/v2/integer/catalog/device-archive/export' && artifactSuffix !== '.csv') {
     throw new TypeError('V2 device archive export must use a CSV Artifact')
@@ -1112,6 +1114,10 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
   ) {
     throw new TypeError('apiPath must be an approved Artifact download endpoint')
   }
+  const rawTask=/^\/api\/v2\/integer\/collection-history\/([1-9][0-9]{0,18})\/raw$/.exec(apiPath)
+  if(rawTask&&(!/^[1-9][0-9]{0,18}$/.test(query.site_id)||BigInt(query.site_id)>9223372036854775807n
+      ||BigInt(rawTask[1])>9223372036854775807n||!/^[a-f0-9]{32}$/.test(query.requested_launch_id)))
+    throw new TypeError('invalid native Raw scope')
   if (apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export') {
     const validId = (value: string | undefined): boolean => Boolean(value && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n)
     const selected=query.selected_ids?.split(',')??[]

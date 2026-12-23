@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
-import { DESKTOP_IPC, type BackendStatus, type V2NativeCollectionRequest, type V2NativeTerminalRequest, type V2OpticalBatchTarget, type V2ConfigExportRequest, type V2ConfigBatchTarget } from '../shared/bridge'
+import { DESKTOP_IPC, type BackendStatus, type BackendDownloadRequest, type V2NativeCollectionRequest, type V2NativeTerminalRequest, type V2OpticalBatchTarget, type V2ConfigExportRequest, type V2ConfigBatchTarget } from '../shared/bridge'
 
 type ProductNativeCollectionRequest = Omit<V2NativeCollectionRequest, 'operation'> & {
   readonly operation: V2NativeCollectionRequest['operation'] | 'switch-port-inventory'
@@ -19,6 +19,7 @@ contextBridge.exposeInMainWorld('netconsoleDesktop', Object.freeze({
   requestV2NativeTerminal: (request: V2NativeTerminalRequest) => ipcRenderer.invoke('netconsole:v2-catalog:native-terminal',request),
   downloadV2NativeSftp: (request: {handle:string;remotePath:string}) => ipcRenderer.invoke('netconsole:v2-catalog:sftp-download',request),
   uploadV2NativeSftp: (request: {handle:string;remoteDirectory:string}) => ipcRenderer.invoke('netconsole:v2-catalog:sftp-upload',request),
+  downloadBackendResource: (request:BackendDownloadRequest)=>ipcRenderer.invoke(DESKTOP_IPC.downloadBackendResource,request),
   getAppInfo: () => ipcRenderer.invoke(DESKTOP_IPC.getAppInfo),
   getBackendStatus: () => ipcRenderer.invoke(DESKTOP_IPC.getBackendStatus),
   getWorkspaceWindowState: () => ipcRenderer.invoke(DESKTOP_IPC.getWorkspaceWindowState),

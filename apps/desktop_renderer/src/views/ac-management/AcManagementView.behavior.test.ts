@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
   getNativeLldpPage: vi.fn(),
   listNativeOrgs: vi.fn(),
   nativeClipboard: vi.fn(),
+  download: vi.fn(),
   legacyControllerList: vi.fn(),
   legacyDeployments: vi.fn(),
   createActionPlan: vi.fn(),
@@ -40,6 +41,7 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: mocks.routerPush }),
 }))
 vi.mock('../../platform/runtime', () => ({
+  downloadBackendResource:mocks.download,
   getRuntimeConfig: () => ({ hostType: mocks.hostType, integerPersistentReadOnly: mocks.nativeBinding, v2NativeCollectionScopes: mocks.nativeCollectionScopes, v2RuntimeCollectionOperations: mocks.runtimeCollectionOperations }),
   onPlatformRuntimeStatusChanged: () => () => undefined,
   getPlatformAdapter: () => ({ openExternalUrl: mocks.openExternalUrl, writeClipboardText: mocks.nativeClipboard, recoverV2NativeCollection:mocks.recoverNativeCollection }),
@@ -675,6 +677,15 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     await flushPromises()
     expect(mocks.nativeClipboard).toHaveBeenCalledWith(expect.stringContaining('TEST AC\tTEST AP\t192.0.2.2\t192.0.2.3\tSame station · 车站 / Line A\t已登记\t未知'))
     expect(mocks.nativeClipboard.mock.calls[0][0]).not.toContain(ap.device_id)
+    mocks.download.mockResolvedValue({status:'saved'})
+    await findButton('导出当前筛选 Excel').trigger('click');await flushPromises()
+    expect(mocks.download).toHaveBeenCalledWith(expect.objectContaining({apiPath:'/api/v2/integer/catalog/fit-ap-inventory/export',query:expect.objectContaining({ac_id:String(ac.device_id),mode:'filtered'})}))
+    apTable.vm.$emit('selection-change',[ap]);await flushPromises()
+    await findButton('导出本页勾选（1）').trigger('click');await flushPromises()
+    expect(mocks.download).toHaveBeenCalledWith(expect.objectContaining({query:expect.objectContaining({ac_id:String(ac.device_id),mode:'selected',selected_ids:String(ap.device_id)})}))
+    await findButton('导出当前 AC 全部 Excel').trigger('click');await flushPromises()
+    expect(mocks.download).toHaveBeenCalledWith(expect.objectContaining({query:expect.objectContaining({ac_id:String(ac.device_id),mode:'all'})}))
+
     await findButton('AC 详情').trigger('click')
     const selectedNativeAddress = wrapper.find('select[data-native-select="选择 AC 资源管理地址"]')
     expect((selectedNativeAddress.element as HTMLSelectElement).value).toBe('1')

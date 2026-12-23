@@ -6,6 +6,7 @@ import { resolve } from 'node:path'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { validatePersistentArtifactRequest } from '../src/main/persistent-artifact-download'
 import { BackendDownloadManager } from '../src/main/backend-download'
 import { GrantedPathRegistry } from '../src/main/path-access'
 import { DESKTOP_SESSION_HEADER } from '../src/shared/bridge'
@@ -54,6 +55,45 @@ describe('backend download manager', () => {
     const result = await manager.download({ apiPath: '/api/terminal/sftp/transfers/0123456789abcdef0123456789abcdef/file', suggestedName: '中文配置.cfg', expectedSizeBytes: payload.length, expectedSha256: sha256 })
     expect(result).toMatchObject({ status: 'saved', sizeBytes: payload.length, sha256 })
     expect(await readFile(target)).toEqual(payload)
+  })
+
+  it('uses exact native persistent product scope, verifies Raw and never replaces selected workbook or raced path',async()=>{
+    const scope={siteId:'19',launchId:'a'.repeat(32)}
+    const query={site_id:scope.siteId,requested_launch_id:scope.launchId}
+    const request={apiPath:'/api/v2/integer/catalog/fit-ap-inventory/export',query:{...query,ac_id:'17',mode:'selected',selected_ids:'8,9'},suggestedName:'report.xlsx'}
+    expect(()=>validatePersistentArtifactRequest({...request,destinationPath:'C:/test/report.xlsx'},scope)).toThrow()
+    expect(()=>validatePersistentArtifactRequest({...request,query:{...request.query,site_id:'20'}},scope)).toThrow()
+    expect(()=>validatePersistentArtifactRequest({apiPath:'/api/terminal/quick-buttons/export',suggestedName:'old.json'},scope)).toThrow()
+    const bytes=Buffer.from('xlsx test bounded payload')
+    const directory=await tempDirectory(),target=resolve(directory,'report.xlsx')
+    const server=await loopbackServer(async(req,res)=>{
+      expect(req.headers[DESKTOP_SESSION_HEADER.toLowerCase()]).toBe('f'.repeat(48))
+      if(req.url?.includes('/raw')){
+        const payload=Buffer.from('raw evidence')
+        res.writeHead(200,{'Cache-Control':'no-store','Content-Length':payload.length,'Content-Type':'text/plain',
+          'x-netconsole-raw-receipt-sha256':'a'.repeat(64),'x-netconsole-raw-payload-sha256':createHash('sha256').update(payload).digest('hex')})
+        res.end(payload);return
+      }
+      if(req.url?.includes('selected_ids=8%2C9'))await writeFile(target,'raced file')
+      res.writeHead(200,{'Cache-Control':'no-store','Content-Type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','Content-Length':bytes.length})
+      res.end(bytes)
+    })
+    const manager=new BackendDownloadManager({backend:{getRuntimeInfo:()=>({baseUrl:server.origin,apiToken:'f'.repeat(48)})},
+       dialog:{showSaveDialog:async()=>({canceled:false,filePath:target})},window:{},pathRegistry:new GrantedPathRegistry(),exclusivePublication:true})
+    expect((await manager.download(validatePersistentArtifactRequest(request,scope))).status).toBe('failed')
+    expect(await readFile(target,'utf8')).toBe('raced file')
+    expect((await manager.download(validatePersistentArtifactRequest(request,scope))).status).toBe('failed')
+    expect(await readFile(target,'utf8')).toBe('raced file')
+    await rm(target)
+    expect((await manager.download(validatePersistentArtifactRequest({...request,query:{...query,ac_id:'17',mode:'all'}},scope))).status).toBe('saved')
+    expect(await readFile(target)).toEqual(bytes)
+    await manager.shutdown()
+    const rawTarget=resolve(directory,'task.raw')
+    const raw=new BackendDownloadManager({backend:{getRuntimeInfo:()=>({baseUrl:server.origin,apiToken:'f'.repeat(48)})},
+       dialog:{showSaveDialog:async()=>({canceled:false,filePath:rawTarget})},window:{},pathRegistry:new GrantedPathRegistry(),exclusivePublication:true})
+    expect((await raw.download(validatePersistentArtifactRequest({apiPath:'/api/v2/integer/collection-history/12/raw',query,suggestedName:'task.raw'},scope))).status).toBe('saved')
+    expect(await readFile(rawTarget,'utf8')).toBe('raw evidence')
+    await raw.shutdown()
   })
 
   it('streams from the managed non-8000 backend with the header token', async () => {

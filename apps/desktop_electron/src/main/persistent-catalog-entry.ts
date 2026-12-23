@@ -27,6 +27,9 @@ import { promptFitApCredential } from './fit-ap-credential-dialog'
 import { saveNativeSftpDownload } from '../../scripts/persistent-sftp-download.mjs'
 import { uploadNativeSftpFile } from '../../scripts/persistent-sftp-upload.mjs'
 import { saveNativeConfigExport, validateNativeConfigExport } from '../../scripts/persistent-config-export.mjs'
+import { BackendDownloadManager } from './backend-download'
+import { GrantedPathRegistry } from './path-access'
+import { validatePersistentArtifactRequest } from './persistent-artifact-download'
 import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } from './security'
 
 /** Both source and packaged launchers use the fixed per-user operator authority.
@@ -835,6 +838,20 @@ async function presentPersistentCatalog(
   const requireShell = (event: IpcMainInvokeEvent) => {
     if (!shellScope.allowed(event) || !isCurrent()) throw new Error('Untrusted V2 product shell')
   }
+  const nativeArtifactDownloads=new BackendDownloadManager({
+    backend:{getRuntimeInfo:()=>({baseUrl:owned.baseUrl,apiToken:owned.token})},dialog:{
+      showSaveDialog:(_window,options)=>dialog.showSaveDialog(window,options),
+    },window,pathRegistry:new GrantedPathRegistry(),downloadsDirectory:()=>app.getPath('downloads'),exclusivePublication:true,
+  })
+  ipcMain.handle(DESKTOP_IPC.downloadBackendResource,async(event,value:unknown)=>{
+    requireShell(event)
+    if(surface!=='product'||fileActionPending)throw new Error('当前原生证据导出不可用')
+    const request=validatePersistentArtifactRequest(value,{siteId:owned.siteId,launchId:owned.launchId})
+    const pending=nativeArtifactDownloads.download(request)
+    fileActionPending=pending
+    try{return await pending}
+    finally{if(fileActionPending===pending)fileActionPending=undefined}
+  })
   const requestNativeCollection = async (request: ProductNativeCollectionRequest, captureStarted?: (recover?: () => Promise<boolean>) => void): Promise<V2NativeCollectionResult> => {
     if (owned.runtimeCollectionOperations?.includes(request.operation) && owned.prepareRuntimeCollection) {
       const prepared = await owned.prepareRuntimeCollection(request.operation, request.deviceId, request.addressId)
@@ -1207,12 +1224,13 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
     ipcMain.removeHandler(nativeSftpDownloadChannel)
     ipcMain.removeHandler(nativeSftpUploadChannel)
     ipcMain.removeHandler(nativeConfigExportChannel)
+    ipcMain.removeHandler(DESKTOP_IPC.downloadBackendResource)
     for (const shellChannel of shellChannels) ipcMain.removeHandler(shellChannel)
     removeStatus()
     workspaceSnapshot = null
     if (!window.isDestroyed()) window.destroy()
     setWindow(undefined)
-    await Promise.allSettled([fileActionPending, nativeCollectionScope.drainHttp()])
+    await Promise.allSettled([nativeArtifactDownloads.shutdown(),fileActionPending, nativeCollectionScope.drainHttp()])
     await partition.clearStorageData()
     await partition.closeAllConnections()
   }
