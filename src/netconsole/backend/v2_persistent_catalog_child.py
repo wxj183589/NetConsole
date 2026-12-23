@@ -355,7 +355,8 @@ def _machine_export_delta(destination, site_id: int, source_id: int, generation_
         if old == new:
             continue
         if old is not None and "device_metadata" in old and new is not None and "device_metadata" not in new:
-            raise ValueError("machine transfer confirmed device metadata disappeared; no implicit deletion")
+            from netconsole.repositories.v2_static_resource_pack import UnsupportedStaticMetadataTransfer
+            raise UnsupportedStaticMetadataTransfer("machine transfer confirmed device metadata disappeared; no implicit deletion")
         if new is None:
             changes.append({
                 "op": "retire", "local_id": local_id, "expected_revision": previous_revision,
@@ -573,6 +574,7 @@ def _machine_export_command(
 ):
     if type(message) is not dict or message.get("command") != "export-machine-transfer":
         return False
+    from netconsole.repositories.v2_static_resource_pack import UnsupportedStaticMetadataTransfer
     request_id = message.get("request_id")
     result = "failed"
     try:
@@ -635,6 +637,8 @@ def _machine_export_command(
                         include_heartbeat_results=include_heartbeat, include_quick_ping_results=include_quick_ping, include_syslog_results=include_syslog,
                     )
                     result = "saved"
+    except UnsupportedStaticMetadataTransfer:
+        result = "unsupported_static_extension"
     except FileExistsError:
         result = "exists"
     except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError, BadZipFile):
@@ -648,6 +652,7 @@ def _machine_import_command(
 ):
     if type(message) is not dict or message.get("command") != "import-machine-transfer":
         return False
+    from netconsole.application.rail_transit.v2_machine_transfer import MachineMetadataUpgradeRequired, MachineMetadataConflict
     request_id = message.get("request_id")
     result = "failed"
     try:
@@ -679,6 +684,10 @@ def _machine_import_command(
                     site, path, source_id=source_id, generation_id=generation_id, allowed_operations=operations,
                 ))
         result = "imported"
+    except MachineMetadataUpgradeRequired:
+        result = "metadata_upgrade_required"
+    except MachineMetadataConflict:
+        result = "metadata_conflict"
     except FileNotFoundError:
         result = "failed"
     except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError, BadZipFile):
@@ -697,6 +706,7 @@ def _runtime_collection_transfer_command(message, *, runtime, destination, site_
     request_id = message.get("request_id")
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+    from netconsole.application.rail_transit.v2_machine_transfer import MachineMetadataUpgradeRequired, MachineMetadataConflict
     from io import StringIO
     try:
         filename = _machine_filename(message.get("filename"))
@@ -749,6 +759,10 @@ def _runtime_collection_transfer_command(message, *, runtime, destination, site_
                 import_machine_return(candidate,path,source_id=source,generation_id=generation,
                     allowed_operations=frozenset({operation}),expected_package_id=package)
         _event(output,event,request_id=request_id,status=status if export else "imported")
+    except MachineMetadataUpgradeRequired:
+        _event(output,event,request_id=request_id,status="metadata_upgrade_required")
+    except MachineMetadataConflict:
+        _event(output,event,request_id=request_id,status="metadata_conflict")
     except (OSError,ValueError,RuntimeError,sqlite3.DatabaseError,TypeError,BadZipFile):
         _event(output,event,request_id=request_id,status="failed")
     return True

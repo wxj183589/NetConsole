@@ -966,7 +966,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               : msg.event === 'runtime-terminal-open' ? ['opened','failed'] : null
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId
               && (runtimeStatuses || (msg.event.endsWith('-credential') ? [success, 'failed']
-                : [success, 'exists', ...(msg.event === 'machine-transfer-export' ? ['unchanged', 'recovered'] : []), 'failed'])).includes(msg.status)) {
+                : [success, 'exists', ...(msg.event === 'machine-transfer-export' ? ['unchanged', 'recovered', 'unsupported_static_extension'] : msg.event === 'machine-transfer-import' ? ['metadata_upgrade_required', 'metadata_conflict'] : []), 'failed'])).includes(msg.status)) {
             if (actionPending.validate) {
               const expectedKeys = (['runtime-collection-prepare','runtime-terminal-prepare'].includes(msg.event) && msg.status === 'prepared')
                 || (msg.event === 'runtime-terminal-open' && msg.status === 'opened') || (msg.event==='local-ssh-status' && msg.status==='accepted') ? 4 : 3

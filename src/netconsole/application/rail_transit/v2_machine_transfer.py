@@ -123,6 +123,14 @@ def _zip_info(name: str) -> ZipInfo:
     return info
 
 
+class MachineMetadataUpgradeRequired(ValueError):
+    """Package needs an independently enabled device archive extension."""
+
+
+class MachineMetadataConflict(ValueError):
+    """Independently confirmed archive values cannot be silently replaced."""
+
+
 def _normalize_resource_metadata(value):
     if type(value) is not dict or set(value) != {"vendor","model","serial","source","updated_at_ns"}:
         raise ValueError("invalid confirmed machine device archive metadata")
@@ -1340,18 +1348,18 @@ def _preflight_machine_metadata(site, source_id, generation_id, resources):
     with closing(site._open("static")) as db:
         db.execute("BEGIN")
         if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_metadata'").fetchone() is None:
-            raise ValueError("host device archive extension is not enabled; configure it safely before import")
+            raise MachineMetadataUpgradeRequired("host device archive extension is not enabled; configure it safely before import")
         _verify_exact_table(db,"device_metadata",_DEVICE_METADATA_DDL,"Static device archive metadata")
         mapped_metadata = {}
         for item in selected:
             mapped = site.resolve_source_device(SourceDeviceKey(source_id,generation_id,item["local_id"]))
             if mapped is not None:
                 if mapped in mapped_metadata and mapped_metadata[mapped] != item["device_metadata"]:
-                    raise ValueError("conflicting source mappings for device archive metadata; no import applied")
+                    raise MachineMetadataConflict("conflicting source mappings for device archive metadata; no import applied")
                 mapped_metadata[mapped] = item["device_metadata"]
                 previous = _archive_metadata_record(db,mapped)
                 if previous is not None and previous != item["device_metadata"]:
-                    raise ValueError("conflicting independently confirmed device archive metadata; no import applied")
+                    raise MachineMetadataConflict("conflicting independently confirmed device archive metadata; no import applied")
 
 
 def _apply_machine_metadata(site, bindings, resources, *, verify_only=False):
@@ -1371,7 +1379,7 @@ def _apply_machine_metadata(site, bindings, resources, *, verify_only=False):
                 db.execute("INSERT INTO device_metadata(device_id,vendor,model,serial,source,updated_at_ns) VALUES(?,?,?,?,?,?)",
                            (mapped,*(expected[k] for k in ("vendor","model","serial","source","updated_at_ns"))))
             elif previous != expected:
-                raise ValueError("machine device archive conflict or completed metadata changed")
+                raise MachineMetadataConflict("machine device archive conflict or completed metadata changed")
             if _archive_metadata_record(db,mapped) != expected:
                 raise ValueError("machine device archive readback differs")
 

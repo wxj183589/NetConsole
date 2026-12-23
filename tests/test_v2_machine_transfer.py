@@ -1195,3 +1195,24 @@ def test_archive_metadata_import_interruption_preserves_exact_source_and_refuses
         db.execute("UPDATE device_metadata SET model=NULL WHERE device_id=?",(mapped,))
     result=import_machine_return(host,package,source_id=source,generation_id=generation)
     assert dict(result.device_bindings)=={99:mapped} and not pending.exists()
+
+
+def test_retired_archive_metadata_export_refusal_is_explicit_and_has_no_checkpoint(isolated):
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from types import SimpleNamespace
+    from io import StringIO
+    for name in ("sender","exchange"):
+        (isolated/name).mkdir()
+    sender=foundation.initialize_integer_site(isolated/"sender",512)
+    source=sender.register_source("test");generation=sender.enroll_source_generation(source)
+    device=sender.save_device("retired",kind="switch",primary_address="192.0.2.90")
+    with closing(sender._open("static",writable=True)) as db,db:
+        db.execute(foundation._DEVICE_METADATA_DDL)
+        db.execute("INSERT INTO device_metadata VALUES(?, 'vendor', NULL,NULL,'USER_CONFIRMED',123)",(device,))
+    sender.retire_device(device)
+    destination=SimpleNamespace(canonical_root=isolated/"exchange")
+    result=StringIO()
+    assert child._machine_export_command({"command":"export-machine-transfer","request_id":"b"*32,"site_id":512,"launch_id":"a"*32,"filename":"return.zip"},
+        destination=destination,site=sender,site_id=512,launch_id="a"*32,source_id=source,generation_id=generation,output=result)
+    assert json.loads(result.getvalue())["status"]=="unsupported_static_extension"
+    assert not list(destination.canonical_root.iterdir())

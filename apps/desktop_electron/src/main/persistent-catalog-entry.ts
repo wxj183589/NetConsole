@@ -319,6 +319,7 @@ async function presentPersistentCatalog(
           const messages = {
             saved: '已导出主机资源交换包。该包只包含整数 Static 资源，接收端会建立本地 ID 映射。',
             exists: '目标文件已存在，没有覆盖。请另选文件名。',
+            unsupported_static_extension: '当前增量格式无法完整表示已退役或缺失的设备档案，请使用完整 Static 快照；未导出任何数据。',
             unchanged: '当前 Static 资源没有变化，没有生成新的增量交换包。',
             recovered: '已核对并恢复上次交换包的修订记录。此次未生成新交换包。',
             outside: '只能保存到管理员预先批准的交换目录。',
@@ -352,6 +353,7 @@ async function presentPersistentCatalog(
           const messages = {
             saved: '已保存增量回传包。若还有待回传的结果，可继续导出到另一个文件。',
             exists: '目标文件已存在，没有覆盖。请另选文件名。',
+            unsupported_static_extension: '当前增量格式无法完整表示已退役或缺失的设备档案；未导出回传包。',
             unchanged: '没有新增的已核实采集结果或 Static 资源变更。',
             recovered: '已核对并恢复上次回传包的修订记录。此次未生成新包，可继续另行导出。',
             outside: '只能保存到管理员预先批准的交换目录。',
@@ -380,6 +382,8 @@ async function presentPersistentCatalog(
           }).catch(() => 'failed' as const)
           if (!isCurrent() || result === 'cancelled' || result === 'unavailable') return
           const messages = {
+            metadata_upgrade_required: '当前局点尚未安全启用设备档案扩展。请先完成设备档案配置，再重新导入。',
+            metadata_conflict: '设备档案已存在不同确认值。请先人工核对；不会自动覆盖，若此前导入中断请保留检查点。',
             imported: '从机回传包已导入，资源映射、Raw、Facts、Tasks 和 History 已提交。',
             outside: '只能从管理员预先批准的交换目录读取回传包。',
             failed: '未能导入从机回传包；可能是版本冲突、整数关联冲突或写入授权不可用。',
@@ -413,7 +417,7 @@ async function presentPersistentCatalog(
               filters: [{ name: `NetConsole V2 ${label}`, extensions: ['zip'] }], properties: ['dontAddToRecent'] }),
           }).catch(() => 'failed' as const)
           if (!isCurrent() || result === 'cancelled' || result === 'unavailable') return
-          const messages = { saved: `${label} 增量回传包已保存。`, unchanged: `没有新的完整 ${label} 记录。`,
+          const messages = { unsupported_static_extension: '当前增量格式无法完整表示已退役或缺失的设备档案；未导出回传包。', saved: `${label} 增量回传包已保存。`, unchanged: `没有新的完整 ${label} 记录。`,
             recovered: '已恢复上一包的修订记录，此次没有重复导出。', exists: '文件已存在，未覆盖。',
             outside: '请选择已登记交换目录。', failed: '导出失败，请检查采集是否停止、来源和证据是否完整。',
             unconfirmed: '未收到确认，请先检查交换目录及已保存文件。' }
@@ -435,7 +439,8 @@ async function presentPersistentCatalog(
             })).response === 1,
           }).catch(() => 'failed' as const)
           if (!isCurrent() || result === 'cancelled' || result === 'unavailable') return
-          const messages = { imported: `${label} 回传包已核对，已存在的映射与记录不会重复导入。`,
+          const messages = { metadata_upgrade_required: '当前局点尚未安全启用设备档案扩展，请先完成设备档案配置。',
+            metadata_conflict: '设备档案确认值冲突，请人工核对，不会自动覆盖。若此前导入中断请保留检查点。', imported: `${label} 回传包已核对，已存在的映射与记录不会重复导入。`,
             outside: '请选择已登记交换目录。', failed: '导入失败，请检查停止状态、来源登记和身份或版本冲突。',
             unconfirmed: '未收到确认，请先检查局点 History。' }
           await dialog.showMessageBox(window, {message:messages[result],type:result === 'imported' ? 'info':'warning'})
