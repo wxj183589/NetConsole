@@ -108,7 +108,7 @@ def _receipt(target: IntegerSwitchPortCapture, session_id: int, payload: bytes, 
 
 
 def _read_current_address(site, target: IntegerSwitchPortCapture) -> str:
-    with closing(site._open("static")) as static:
+    with site.transaction_guard(), closing(site._open("static")) as static:
         row = static.execute(
             """SELECT a.address FROM management_addresses AS a JOIN devices AS d USING(device_id)
                WHERE a.address_id=? AND a.device_id=? AND d.kind='switch' AND d.retired=0""",
@@ -198,7 +198,8 @@ def publish_approved_switch_ports(projection: ApprovedSwitchPortProjection, *, t
         root.acl.check(handle, protected=False)
         if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != projection.dynamic_file_id:
             raise ValueError("switch port Dynamic differs from approval")
-        _no_live_journals(dynamic)
+        with site.transaction_guard():
+            _no_live_journals(dynamic)
         count = publish_switch_port_snapshot(
             site, task_id=task_id, session_id=projection.session_id,
             device_id=projection.target.device_id, address_id=projection.target.address_id,

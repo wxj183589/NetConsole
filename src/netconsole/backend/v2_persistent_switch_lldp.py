@@ -6,7 +6,7 @@ import sqlite3
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.backend.v2_product_switch_lldp_approval import ProductSwitchLldpOwner
-from netconsole.backend.v2_persistent_collection_admission import run_catalog_collection, CatalogCollectionNotStarted, catalog_collection_job_id
+from netconsole.backend.v2_product_runtime_ssh_drain import run_native_switch_collection
 from netconsole.core.v2_collection_scheduler import CollectionScheduler
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_switch_lldp import SwitchLldpPageChanged, read_switch_lldp_current
@@ -156,43 +156,14 @@ def install_persistent_switch_lldp_route(
             raise HTTPException(403, "operator switch LLDP approval required", headers=_NO_STORE)
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
-        def capture():
-            if use_runtime:
-                try:
-                    return runtime_owner.run(switch, address, dispatch_id=dispatch_id)
-                finally:
-                    parked = runtime_owner.parked_dispatch(switch, address, dispatch_id)
-                    if parked is not None:
-                        key = f"{site.site_id}:{switch}"
-                        scheduler.park_device(key, parked)
-                        parked.bind_parked_scheduler(scheduler,key)
-            try:
-                return owner.run(dispatch_id=dispatch_id)
-            finally:
-                if owner.unattended_state == "DRAIN_UNCONFIRMED":
-                    scheduler.park_device(f"{site.site_id}:{switch}", owner)
-
         try:
             return {
                 "site_id": encode_id(site.site_id), "launch_id": launch_id, "device_id": encode_id(switch),
-                "address_id": encode_id(address), **run_catalog_collection(
-                    scheduler, operation="SWITCH_LLDP", site_id=site.site_id,
-                    device_id=switch, lease_active=site.active, runtime_shared_owner=use_runtime,
-                    run=capture,
+                "address_id": encode_id(address), **run_native_switch_collection(
+                    scheduler,site=site,operation="SWITCH_LLDP",device_id=switch,address_id=address,dispatch_id=dispatch_id,
+                    runtime_owner=runtime_owner if use_runtime else None,fixed_owner=owner if not use_runtime else None,
                 ),
             }
-        except CatalogCollectionNotStarted as exc:
-            duplicate_owned_ticket = exc.admission == "ALREADY_ACTIVE" and scheduler.job_state(
-                catalog_collection_job_id("SWITCH_LLDP", site.site_id, switch),
-            ) is not None
-            if use_runtime and not duplicate_owned_ticket:
-                try:
-                    runtime_owner.cancel_rejected(switch, address, dispatch_id)
-                except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError):
-                    # Keep the exact prepared task visible for aggregate
-                    # drain recovery if cancellation cannot be confirmed.
-                    pass
-            raise
         except PermissionError:
             raise HTTPException(403, "operator switch LLDP approval unavailable", headers=_NO_STORE) from None
         except (OSError, sqlite3.DatabaseError, ValueError, RuntimeError):

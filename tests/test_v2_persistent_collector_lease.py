@@ -2217,13 +2217,148 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             assert final.status_code==200 and final.json()["facts"]==3
             stopped=client.post("/api/v2/integer/unattended/stop",params=qp_query,headers=headers)
             assert stopped.status_code==200 and stopped.json()["state"]=="DRAINED"
+        # A second actual finite sibling: native switch port Dynamic+History
+        # publication now shares the same gate and resource scheduler.
+        from netconsole.application.rail_transit import v2_persistent_switch_port_capture as port_raw
+        from netconsole.application.rail_transit import v2_persistent_switch_ports as port_commands
+        from netconsole.backend import v2_product_switch_ports_approval as port_owner
+        from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
+        from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL
+        for module in (port_raw,port_owner):
+            monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+        for module in (port_raw,port_commands):
+            monkeypatch.setattr(module,"runtime_mode",lambda:desktop.RuntimeMode.DESKTOP)
+        native_port_writer=port_raw._publish_approved_empty_pair
+        monkeypatch.setattr(port_raw,"_publish_approved_empty_pair",
+            lambda *a,**kw:native_port_writer(*a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
+        port_entered,port_close_pending,port_closed=Event(),Event(),Event()
+        port_outputs=dict(zip(port_commands._COMMANDS,(_INTERFACE,_LLDP,_OPTICAL),strict=True))
+        class PortHost:
+            host="127.0.0.2"
+            def send_command_timing(self,command,**kwargs):
+                assert guard in exclusive
+                if command==port_commands._COMMANDS[0]:
+                    port_entered.set()
+                    assert overlap_release.wait(4)
+                return port_outputs[command]
+        @contextmanager
+        def port_session(slot,*,credential_provider,**kwargs):
+            assert credential_provider(slot).slot==slot
+            yield PortHost()
+            if port_close_pending.is_set():
+                from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+                raise HostFitApSshCloseUnconfirmed("synthetic retained port transport",port_closed.is_set)
+        monkeypatch.setattr(port_owner,"open_native_switch_ssh_session",port_session)
+        port=ProductRuntimeSwitchPortCoordinator(reopened,"SWITCH_PORT_INVENTORY",budget=budget,
+            sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+        port_channel=StringIO()
+        def port_private(message):
+            assert runtime_finite_private_command(message,coordinators={"SWITCH_PORT_INVENTORY":port},
+                site_id=enrollment.site_id,launch_id=reopened.launch_id,running=lambda:True,output=port_channel)
+            return json.loads(port_channel.getvalue().splitlines()[-1])
+        def prepare_port(request_id):
+            selected=port_private({"command":"prepare-runtime-collection","operation":"switch-port-inventory","request_id":request_id,
+                "site_id":str(enrollment.site_id),"launch_id":reopened.launch_id,"device_id":"33","address_id":"23"})
+            assert selected["status"]=="prepared"
+            assert port_private({"command":"provide-switch-port-inventory-credential","request_id":request_id,"scope":selected["scope"],
+                "port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+        token_port="a"*32
+        prepare_port(token_port)
+        overlap_release.clear();overlap_entered.clear();overlap_qp.set()
+        with catalog.open_v2_persistent_catalog(enrollment,session_token=token,launch_id=reopened.launch_id,
+                runtime_admission=reopened,live_static_enrollment=reopened.live_static_enrollment,
+                runtime_finite_owners={"SWITCH_PORT_INVENTORY":port}) as app, TestClient(app) as client:
+            port_path="/api/v2/integer/catalog/switch-port-inventory"
+            port_query={"site_id":params["site_id"],"requested_launch_id":reopened.launch_id,
+                "device_id":"33","address_id":"23"}
+            port_headers={**headers,"x-netconsole-switch-port-request":token_port}
+            port_http=[];qp_http=[]
+            port_thread=Thread(target=lambda:port_http.append(client.post(port_path+"/collect",params=port_query,headers=port_headers)))
+            qp_thread=Thread(target=lambda:qp_http.append(client.post(base+"/start",params=qp_query,headers=headers,json=chosen)))
+            port_thread.start()
+            try:
+                assert port_entered.wait(3)
+                rejected=client.post(base+"/start",params=qp_query,headers=headers,json=other)
+                assert rejected.status_code==503 and "ALREADY_ACTIVE" in rejected.text
+                duplicate=client.post(port_path+"/collect",params=port_query,headers=port_headers)
+                assert duplicate.status_code==503 and "ALREADY_ACTIVE" in duplicate.text
+                qp_thread.start()
+                assert overlap_entered.wait(3) and exclusive=={guard}
+                observed_budget=client.get("/api/v2/integer/ready",headers=headers).json()["collection_finite_budget"]
+                assert observed_budget["dispatched_slots"]==2 and observed_budget["reserved_raw_bytes"]==8*1024**2
+            finally:
+                overlap_release.set()
+                port_thread.join(4)
+                if qp_thread.ident is not None:qp_thread.join(4)
+                overlap_qp.clear()
+            assert port_http[0].status_code==200 and port_http[0].json()["count"]==2,port_http[0].text
+            assert qp_http[0].status_code==200 and qp_http[0].json()["facts"]==3
+            port_result=port_http[0].json()
+            port_proof=port.read_collection_evidence(int(port_result["task_id"]))
+            assert port_proof.task.state=="COMPLETED"
+            current=client.get(port_path,params=port_query,headers=headers).json()
+            assert len(current["items"])==2 and current["items"][0]["rx_power"]=="-2.10"
+            assert reopened.collector_guard_drained
+            uncertain_port_token="b"*32
+            prepare_port(uncertain_port_token)
+            port_close_pending.set()
+            uncertain_port_headers={**headers,"x-netconsole-switch-port-request":uncertain_port_token}
+            result=client.post(port_path+"/collect",params=port_query,headers=uncertain_port_headers)
+            assert result.status_code==503 and not reopened.collector_guard_drained
+            failed_port=port.task_snapshot()["tasks"][0]
+            assert failed_port["state"]=="DRAIN_UNCONFIRMED"
+            with reopened.hold_site() as (leased,_,__):
+                original_port=read_collection_history_task(leased,int(failed_port["task_id"]))
+                assert original_port.raw_locator and original_port.outcome=="DRAIN_UNCONFIRMED"
+            assert client.post(base+"/start",params=qp_query,headers=headers,json=other).status_code==503
+            assert client.post(port_path+"/collect/recover",params=port_query,headers=port_headers).json()["status"]=="drained"
+            assert client.post(port_path+"/collect/recover",params=port_query,headers=uncertain_port_headers).json()["status"]=="unconfirmed"
+            assert not reopened.collector_guard_drained
+            port_closed.set();port_close_pending.clear()
+            recovered=client.post(port_path+"/collect/recover",params=port_query,headers=uncertain_port_headers)
+            assert recovered.status_code==200 and recovered.json()["status"]=="drained"
+            failed_proof=port.read_collection_evidence(int(failed_port["task_id"]))
+            assert failed_proof.task.state=="FAILED" and failed_proof.item==replace(original_port,outcome="FAILED")
+            assert client.get(f"/api/v2/integer/collection-history/{failed_port['task_id']}/raw",params=raw_query,headers=headers).content==failed_proof.payload
+            assert reopened.collector_guard_drained
+            again=client.post(base+"/start",params=qp_query,headers=headers,json=other)
+            assert again.status_code==200 and again.json()["facts"]==3
+            # Stop in the middle of actual native command receipt. Previously
+            # received bytes survive and cannot be relabelled successful.
+            partial_token="c"*32
+            prepare_port(partial_token)
+            partial_headers={**headers,"x-netconsole-switch-port-request":partial_token}
+            port_entered.clear();overlap_release.clear()
+            partial_http=[];stop_http=[]
+            partial_owner=port._get(partial_token,33,23).owner
+            partial_thread=Thread(target=lambda:partial_http.append(client.post(port_path+"/collect",params=port_query,headers=partial_headers)))
+            stop_thread=Thread(target=lambda:stop_http.append(client.post("/api/v2/integer/unattended/stop",params=qp_query,headers=headers)))
+            partial_thread.start()
+            try:
+                assert port_entered.wait(3)
+                stop_thread.start()
+                assert partial_owner._stop.wait(3)
+            finally:
+                overlap_release.set();partial_thread.join(4)
+                if stop_thread.ident is not None:stop_thread.join(4)
+            assert partial_http[0].status_code==200,partial_http[0].text
+            partial_id=partial_http[0].json()["task_id"]
+            stopped=stop_http[0]
+            if stopped.status_code==202:
+                stopped=client.post("/api/v2/integer/unattended/stop",params=qp_query,headers=headers)
+            assert stopped.status_code==200 and stopped.json()["state"]=="DRAINED"
+            from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+            with reopened.hold_site() as (leased,_,__):
+                item,payload,_receipt=read_collection_raw_evidence(leased,partial_id)
+                assert item.outcome=="RAW_ONLY" and item.raw_locator
+                assert [entry["output"] for entry in json.loads(payload)["commands"]]==[_INTERFACE]
     with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
         db.execute("INSERT INTO source_generations VALUES (?,2)", (local_source,))
     db.close()
     assert reopened.local_source_state() == "BLOCKED"
     with pytest.raises(PermissionError):
         reopened.allocate_target(11,22)
-    assert len(spawned) == (16 if mode == "fresh" else 3) and not exclusive
+    assert len(spawned) == (18 if mode == "fresh" else 3) and not exclusive
 
 
 def test_enrolled_quick_ping_completion_reopens_original_native_proof(facts_trial):

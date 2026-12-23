@@ -10,12 +10,13 @@ from netconsole.application.rail_transit.v2_integer_trackside_switch import Inte
 from netconsole.backend.v2_product_switch_ports_approval import ProductSwitchPortOwner
 from netconsole.backend.v2_product_fit_ap_credentials import PendingSwitchPortCredential
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
+from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task,
 )
 from netconsole.repositories.v2_persistent_switch_ports import (
-    _qualify, _CURRENT_COLUMNS, _FACT_COLUMNS, _SWITCH_PORT_CURRENT_DDL, _SWITCH_PORT_FACTS_DDL, read_switch_port_current,
+    _qualify, _CURRENT_COLUMNS, _FACT_COLUMNS, _SWITCH_PORT_CURRENT_DDL, _SWITCH_PORT_FACTS_DDL, read_switch_port_current, _port_transaction_guard,
 )
 from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target, preview_runtime_target
 
@@ -35,10 +36,11 @@ class RuntimeSwitchPortBinding:
                 slot.receipt_file_id)
 
 
-class RuntimeSwitchPortOwner(ProductSwitchPortOwner):
+class RuntimeSwitchPortOwner(RuntimeFiniteSshDrainOwner, ProductSwitchPortOwner):
     def __init__(self, runtime, binding, *, budget, sample):
         self._runtime_admission, self._runtime_binding = runtime, binding
         self._cancelled_unstarted = False
+        self._initialize_runtime_drain()
         super().__init__(runtime._selection, runtime._receipt, runtime.launch_id,
                          credential_provider=PendingSwitchPortCredential(runtime.launch_id, binding.host_slot),
                          budget=budget, sample=sample)
@@ -74,7 +76,7 @@ class RuntimeSwitchPortOwner(ProductSwitchPortOwner):
         request = grant.host_slot.request
         if grant != self._runtime_binding:
             raise PermissionError("runtime switch port binding changed")
-        with closing(site._open("static")) as db:
+        with site.transaction_guard(), closing(site._open("static")) as db:
             if _read_current_switch_address(db, request) != (grant.slot.target.approved_address,):
                 raise PermissionError("runtime switch port selected target changed")
         current = read_collection_task(site, grant.admission.task_id)
@@ -95,25 +97,6 @@ class RuntimeSwitchPortOwner(ProductSwitchPortOwner):
     def _claim(self, grant, evidence):
         if grant != self._runtime_binding or evidence is not None:
             raise PermissionError("runtime switch port durable dispatch changed")
-
-    def request_shutdown(self):
-        super().request_shutdown()
-        if not self._lock.acquire(blocking=False):
-            return
-        try:
-            if not self._used and not self._cancelled_unstarted:
-                try:
-                    with self._runtime_admission.hold_site() as (site, _, __):
-                        item = self._runtime_binding.admission
-                        status = read_collection_task(site, item.task_id)
-                        if status is not None and status.state == "ADMITTED":
-                            finish_collection_task(site, item, outcome="CANCELLED", error_code="owner_stopped_before_dispatch")
-                            self._cancelled_unstarted = True
-                except (OSError, RuntimeError, ValueError, DatabaseError):
-                    self._close_unconfirmed = True
-                    raise
-        finally:
-            self._lock.release()
 
     @property
     def unattended_state(self):
@@ -146,7 +129,7 @@ def qualify_runtime_switch_port(site):
         ("dynamic","switch_port_current",_CURRENT_COLUMNS,_SWITCH_PORT_CURRENT_DDL),
         ("history","switch_port_facts",_FACT_COLUMNS,_SWITCH_PORT_FACTS_DDL),
     ):
-        with closing(site._open(domain)) as db:
+        with _port_transaction_guard(site), closing(site._open(domain)) as db:
             _qualify(db,site.site_id,table,columns,domain)
             if db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?",(table,)).fetchone() != (ddl,) or db.execute(
                 "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=?",(table,),
@@ -154,7 +137,7 @@ def qualify_runtime_switch_port(site):
                 raise ValueError("runtime switch port exact schema differs")
 
 
-class ProductRuntimeSwitchPortCoordinator(ProductRuntimeFiniteCoordinator):
+class ProductRuntimeSwitchPortCoordinator(RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
     operations = frozenset({"SWITCH_PORT_INVENTORY"})
 
     def _make_owner(self, device_id, address_id):

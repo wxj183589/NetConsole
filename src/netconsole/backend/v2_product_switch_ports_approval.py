@@ -143,6 +143,7 @@ class ProductSwitchPortOwner:
         self._budget, self._sample = budget, sample
         self._stop, self._lock, self._used = Event(), Lock(), False
         self._close_unconfirmed = False
+        self._exit_probe = None
         self._last_task_id: int | None = None
         self._readback: ExactFiniteCollectionReadback | None = None
 
@@ -236,7 +237,7 @@ class ProductSwitchPortOwner:
                 observed_at_ns=witness.observed_at_ns,
             )
         self._readback = ExactFiniteCollectionReadback(
-            admission, index_ids, outcome, count, witness.receipt_sha256,
+            admission, index_ids, "FAILED" if outcome == "DRAIN_UNCONFIRMED" else outcome, count, witness.receipt_sha256,
             grant.slot.raw_directory_id, grant.slot.raw_file_id, grant.slot.receipt_file_id, locator,
         )
         return {"status": "observed" if outcome == "OBSERVED" else "raw_only",
@@ -261,7 +262,7 @@ class ProductSwitchPortOwner:
                     raise PermissionError("switch port independent approval changed")
                 target = grant.slot.target
                 with _reserve_persistent_v2_collector(grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id) as task_site:
-                    with closing(task_site._open("static")) as static:
+                    with task_site.transaction_guard(), closing(task_site._open("static")) as static:
                         current = _read_current_switch_address(static, grant.host_slot.request)
                     if current != (target.approved_address,):
                         raise PermissionError("switch port target role or identity no longer matches Static")
@@ -301,10 +302,17 @@ class ProductSwitchPortOwner:
                         raise InterruptedError("switch port stopped before projection")
                     count = publish_approved_switch_ports(projection, task_id=admission.task_id)
                 except HostFitApSshCloseUnconfirmed as exc:
+                    self._exit_probe = exc.take_exit_probe()
                     if projection is not None:
                         retained = SwitchPortRawWitness(projection.observed_at_ns,projection.receipt_sha256)
                     if retained is not None:
-                        self._record_raw(grant,admission,index_ids,"DRAIN_UNCONFIRMED",retained,error_code=type(exc).__name__)
+                        self._record_raw(grant,admission,index_ids,"DRAIN_UNCONFIRMED",retained,error_code="HOST_CLOSE_UNCONFIRMED")
+                    else:
+                        with _reserve_persistent_v2_collector(
+                            grant.slot.reservation,approved_static_file_id=grant.slot.static_file_id,
+                        ) as task_site:
+                            finish_collection_task(task_site,admission,outcome="DRAIN_UNCONFIRMED",
+                                error_code="HOST_CLOSE_UNCONFIRMED",observed_at_ns=time_ns())
                     raise
                 except SwitchPortRawOnly as exc:
                     result = self._record_raw(grant,admission,index_ids,"RAW_ONLY",exc.witness,error_code=type(exc).__name__)

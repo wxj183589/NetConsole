@@ -50,6 +50,12 @@ const portCollectionAvailabilityState = ref<'idle' | 'ready'>('idle')
 const portCollecting = ref(false)
 const portCollectionResult = ref<{ status: 'observed' | 'raw_only' | 'failed' | 'unconfirmed' }>()
 const portCollectionUnconfirmed = ref(false)
+const portUncertainAddress = ref('')
+const portPendingAddress = ref('')
+const portRecoveryBusy = ref(false)
+const portRecoveryMessage = ref('')
+let portRecoveryGeneration = 0
+
 const portHistoryRevision = ref(0)
 let request: AbortController | undefined
 let collectionRequest: AbortController | undefined
@@ -58,6 +64,10 @@ let portCollectionGeneration = 0
 
 function currentScope(): SwitchLldpScope {
   return { siteId: props.siteId, launchId: props.launchId, deviceId: props.deviceId, addressId: addressId.value }
+}
+
+function ordinaryPortEnabled() {
+  return getRuntimeConfig().v2RuntimeCollectionOperations?.includes('switch-port-inventory') === true
 }
 
 function ordinaryLldpEnabled() {
@@ -92,7 +102,8 @@ function reset() {
   portCollectionAvailabilityState.value = 'idle'
   portCollecting.value = false
   portCollectionResult.value = undefined
-  portCollectionUnconfirmed.value = false
+  portCollectionUnconfirmed.value = !!addressId.value && portUncertainAddress.value === addressId.value
+  portRecoveryGeneration += 1; portRecoveryBusy.value = false; portRecoveryMessage.value = ''
   lastPortPage.value = undefined
   portCompared.value = false
   portChanges.value = []
@@ -169,10 +180,20 @@ async function readPortInventory() {
   }
 }
 
+function updateOrdinaryLldpAvailability() {
+  if (ordinaryLldpEnabled()) {
+    collectionAvailable.value = hasAddress() && !uncertainAddress.value && !ordinaryPendingAddress.value
+      && !portUncertainAddress.value && !portPendingAddress.value
+      && canRequestV2NativeCollection('switch-lldp',String(props.deviceId),addressId.value)
+    availabilityState.value = 'ready'
+  }
+}
+
 function updatePortCollectionAvailability() {
   portCollectionAvailabilityState.value = 'ready'
   try {
-    portCollectionAvailable.value = hasAddress()
+    portCollectionAvailable.value = hasAddress() && !portUncertainAddress.value && !portPendingAddress.value
+      && !uncertainAddress.value && !ordinaryPendingAddress.value
       && canRequestSwitchPortInventory(String(props.deviceId), addressId.value)
   } catch {
     portCollectionAvailable.value = false
@@ -180,33 +201,81 @@ function updatePortCollectionAvailability() {
 }
 
 async function collectPortInventory() {
-  if (!hasAddress() || !portCollectionAvailable.value || portCollecting.value) return
+  if (!hasAddress() || !portCollectionAvailable.value || portCollecting.value
+    || portCollectionUnconfirmed.value || portUncertainAddress.value || portPendingAddress.value
+    || uncertainAddress.value || ordinaryPendingAddress.value || portRecoveryBusy.value) return
   const generation = ++portCollectionGeneration
+  const scope=currentScope()
+  const ordinary=ordinaryPortEnabled()
+  const sameDevice=()=>String(props.siteId)===String(scope.siteId)&&props.launchId===scope.launchId&&String(props.deviceId)===String(scope.deviceId)
+  if(ordinary)portPendingAddress.value=String(scope.addressId)
   portCollecting.value = true
   portCollectionAvailable.value = false
   portCollectionResult.value = undefined
   portCollectionUnconfirmed.value = false
+  portRecoveryMessage.value=''
   try {
-    const result = await requestSwitchPortInventoryCollection(String(props.deviceId), addressId.value)
+    const result = await requestSwitchPortInventoryCollection(String(scope.deviceId), String(scope.addressId))
+    if(ordinary&&sameDevice()&&result.status==='unconfirmed'){
+      portUncertainAddress.value=String(scope.addressId)
+      if(addressId.value===portUncertainAddress.value)portCollectionUnconfirmed.value=true
+    }
     if (generation !== portCollectionGeneration) return
     portCollectionResult.value = result
+    portCollectionUnconfirmed.value = result.status === 'unconfirmed'
     portHistoryRevision.value += 1
     await readPortInventory()
   } catch (cause) {
+    if(ordinary&&sameDevice()){
+      portUncertainAddress.value=String(scope.addressId)
+      if(addressId.value===portUncertainAddress.value)portCollectionUnconfirmed.value=true
+    }
     if (generation !== portCollectionGeneration) return
     portCollectionUnconfirmed.value = true
     portError.value = cause instanceof Error ? cause.message : '交换机端口采集结果未确认'
   } finally {
-    if (generation === portCollectionGeneration) {
-      portCollecting.value = false
-      updatePortCollectionAvailability()
-    }
+    if(ordinary&&sameDevice()&&portPendingAddress.value===String(scope.addressId))portPendingAddress.value=''
+    if (generation === portCollectionGeneration) portCollecting.value = false
+    if(sameDevice()){updatePortCollectionAvailability();updateOrdinaryLldpAvailability()}
   }
 }
+
+async function recoverNativePorts(): Promise<void> {
+  if(!hasAddress()||!ordinaryPortEnabled()||!portCollectionUnconfirmed.value
+    ||portUncertainAddress.value!==addressId.value||portRecovering())return
+  const scope=currentScope()
+  const generation=++portRecoveryGeneration
+  const adapter=getPlatformAdapter()
+  if(!adapter.recoverV2NativeCollection){
+    portRecoveryMessage.value='当前桌面未提供原生关闭确认，请通过任务中心停止并排空。'
+    return
+  }
+  const sameDevice=()=>String(props.siteId)===String(scope.siteId)&&props.launchId===scope.launchId&&String(props.deviceId)===String(scope.deviceId)
+  portRecoveryBusy.value=true;portRecoveryMessage.value=''
+  try{
+    const result=await adapter.recoverV2NativeCollection({operation:'switch-port-inventory',deviceId:String(scope.deviceId),addressId:String(scope.addressId)})
+    if(!sameDevice())return
+    if(result.status==='drained'&&portUncertainAddress.value===String(scope.addressId)){
+      portUncertainAddress.value='';portCollectionUnconfirmed.value=false
+      portCollectionResult.value={status:'failed'}
+      portRecoveryMessage.value='已确认上次端口采集退出，原失败/未确认结果保持不变，可重新发起采集。'
+      updatePortCollectionAvailability();updateOrdinaryLldpAvailability()
+      if(hasAddress())await readPortInventory()
+    }else if(generation===portRecoveryGeneration){
+      portRecoveryMessage.value='原生退出仍未确认，不会重新启动采集。'
+    }
+  }catch{
+    if(sameDevice()&&generation===portRecoveryGeneration)portRecoveryMessage.value='原生退出确认失败，请稍后再试。'
+  }finally{
+    if(generation===portRecoveryGeneration)portRecoveryBusy.value=false
+  }
+}
+function portRecovering(){return portCollecting.value||portRecoveryBusy.value}
 
 watch(() => [props.siteId, props.launchId, props.deviceId], () => {
   uncertainAddress.value = ''
   ordinaryPendingAddress.value = ''
+  portUncertainAddress.value = ''; portPendingAddress.value = ''
   addressId.value = ''
   reset()
 }, { flush: 'sync' })
@@ -231,7 +300,7 @@ async function load(cursor?: string) {
   // Read-only availability is independent from Dynamic current lookup; a
   // missing/invalid status response cannot grant a collection action.
   if (ordinaryLldpEnabled()) {
-    collectionAvailable.value = !uncertainAddress.value && !ordinaryPendingAddress.value && canRequestV2NativeCollection('switch-lldp', String(scope.deviceId), String(scope.addressId))
+    collectionAvailable.value = !uncertainAddress.value && !ordinaryPendingAddress.value && !portUncertainAddress.value && !portPendingAddress.value && canRequestV2NativeCollection('switch-lldp', String(scope.deviceId), String(scope.addressId))
     availabilityState.value = 'ready'
   } else {
     void getSwitchLldpCollectionStatus(scope, current.signal).then(result => {
@@ -257,7 +326,7 @@ async function load(cursor?: string) {
 }
 
 async function collect() {
-  if (!hasAddress() || !collectionAvailable.value || collecting.value || collectionUnconfirmed.value || recoveryBusy.value || uncertainAddress.value || ordinaryPendingAddress.value) return
+  if (!hasAddress() || !collectionAvailable.value || collecting.value || collectionUnconfirmed.value || recoveryBusy.value || uncertainAddress.value || ordinaryPendingAddress.value || portUncertainAddress.value || portPendingAddress.value) return
   const scope = currentScope()
   const ordinary = ordinaryLldpEnabled()
   const sameDevice = () => String(props.siteId) === String(scope.siteId) && props.launchId === scope.launchId
@@ -313,6 +382,7 @@ async function collect() {
     if (collectionRequest === current && !current.signal.aborted) collectionUnconfirmed.value = true
   } finally {
     if (ordinary && sameDevice() && ordinaryPendingAddress.value === String(scope.addressId)) ordinaryPendingAddress.value = ''
+    if(ordinary&&sameDevice())updatePortCollectionAvailability()
     if (ordinary && sameDevice() && collectionRequest !== current && !uncertainAddress.value && hasAddress()) void load()
     if (collectionRequest === current) {
       collectionRequest = undefined
@@ -346,6 +416,7 @@ async function recoverNativeLldp(): Promise<void> {
       collectionResult.value = undefined
       ordinaryFailed.value = true
       recoveryMessage.value = '已确认上次原生采集退出。上次失败/未确认结果保持不变，现在可以重新发起采集。'
+      updatePortCollectionAvailability()
       if (hasAddress()) await load()
     } else if (generation === recoveryGeneration) {
       recoveryMessage.value = '原生退出仍未确认。不会重新启动采集，请稍后再次确认。'
@@ -382,7 +453,7 @@ onUnmounted(reset)
     </label>
     <p v-else>无可用管理地址。</p>
     <div v-if="addressId">
-      <button v-if="collectionAvailable && !collecting && !collectionUnconfirmed && !uncertainAddress && !ordinaryPendingAddress && !recoveryBusy" type="button" @click="collect">采集一次 LLDP</button>
+      <button v-if="collectionAvailable && !collecting && !collectionUnconfirmed && !uncertainAddress && !ordinaryPendingAddress && !portUncertainAddress && !portPendingAddress && !recoveryBusy" type="button" @click="collect">采集一次 LLDP</button>
       <p v-if="collecting" role="status">正在执行已批准的 LLDP 采集并保存原始数据…</p>
       <p v-else-if="collectionResult?.status === 'observed'" role="status">
         本次采集已发布<span v-if="collectionResult.count !== null">：{{ collectionResult.count }} 个邻居</span>。
@@ -431,7 +502,7 @@ onUnmounted(reset)
     </template>
     <section v-if="addressId" aria-label="SWITCH_PORT_INVENTORY 当前端口">
       <h4>交换机端口 Current</h4>
-      <button v-if="portCollectionAvailable && !portCollecting" type="button" @click="collectPortInventory">
+      <button v-if="portCollectionAvailable && !portCollecting && !portCollectionUnconfirmed && !portUncertainAddress && !portPendingAddress && !uncertainAddress && !ordinaryPendingAddress && !portRecoveryBusy" type="button" @click="collectPortInventory">
         采集一次交换机端口
       </button>
       <p v-if="portCollecting" role="status">正在执行已批准的交换机端口采集并保存原始数据…</p>
@@ -450,6 +521,11 @@ onUnmounted(reset)
       <p v-else-if="portCollectionAvailabilityState === 'ready' && !portCollectionAvailable" role="status">
         当前交换机端口地址不在已批准的 V2 原生采集范围内。
       </p>
+      <button v-if="portCollectionUnconfirmed && ordinaryPortEnabled() && portUncertainAddress === addressId"
+        data-testid="port-recover-native" type="button" :disabled="portRecoveryBusy" @click="recoverNativePorts">
+        {{ portRecoveryBusy ? '正在确认原生退出…' : '确认上次端口采集退出' }}
+      </button>
+      <p v-if="portRecoveryMessage" role="status">{{ portRecoveryMessage }}</p>
       <button type="button" :disabled="portState === 'loading'" @click="readPortInventory">
         {{ portState === 'loading' ? '读取中…' : '读取 SWITCH_PORT_INVENTORY' }}
       </button>
