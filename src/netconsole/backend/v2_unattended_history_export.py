@@ -26,7 +26,7 @@ from netconsole.services.ground_unattended.integer_syslog_ingress import Integer
 _MAX_ROWS = 100
 _MAX_BYTES = 16 * 1024 * 1024
 _OPERATIONS = {"HEARTBEAT", "SYSLOG"}
-_ENROLLED_OPERATIONS = _OPERATIONS | {"QUICK_PING", "PROBE_COMBINED"}
+_ENROLLED_OPERATIONS = _OPERATIONS | {"QUICK_PING", "PROBE_COMBINED", "MR_MESH_LINK", "AC_MESH_LINK"}
 _QUICK_PING_FIELDS = (
     "session_id", "probe_sequence", "site_id", "task_id", "source_id", "generation_id",
     "device_id", "address_id", "role", "received_at", "outcome", "rtt_ms",
@@ -240,9 +240,13 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     from netconsole.core.v2_history_index_scope import HistoryIndexSelection, history_utc_millis, history_epoch_millis
     from netconsole.repositories.v2_integer_catalog import IntegerCatalog
-    from netconsole.repositories.v2_persistent_history_index import read_history_index
+    from netconsole.repositories.v2_persistent_history_index import (
+        MeshHistoryIndexSelection, read_history_index, read_mesh_history_index,
+    )
     from netconsole.repositories.v2_persistent_syslog_facts import read_site_syslog_export_keys
-    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        CollectionHistoryItem, read_collection_history, read_collection_raw_evidence, read_collection_task,
+    )
     from netconsole.application.rail_transit.v2_persistent_history_index import read_enrolled_heartbeat_fact
     from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import read_enrolled_quick_ping_completion
     from netconsole.backend.v2_product_runtime_syslog_history import _runtime_run_evidence, read_enrolled_syslog_segment
@@ -251,7 +255,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
     if type(runtime) is not ProductRuntimeAdmission:
         raise PermissionError("exact enrolled runtime export required")
     if operation not in _ENROLLED_OPERATIONS:
-        raise ValueError("当前 V2 无人值守导出仅支持 Quick Ping、Heartbeat 和 Syslog")
+        raise ValueError("当前 V2 无人值守导出不支持该 operation")
     start_text, end_text = history_utc_millis(from_at), history_utc_millis(before_at)
     start, end = history_epoch_millis(start_text)*1_000_000, history_epoch_millis(end_text)*1_000_000
     if not 0 <= start < end <= (1<<63)-1 or end-start > 31*86_400*10**9:
@@ -271,7 +275,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
         if len(set(targets))!=len(targets):
             raise ValueError("完整多目标导出不允许重复设备地址")
         selections_requested=tuple(sorted(targets))
-    elif operation in {"HEARTBEAT","QUICK_PING"}:
+    elif operation in {"HEARTBEAT","QUICK_PING","MR_MESH_LINK","AC_MESH_LINK"}:
         require_id(device_id);require_id(address_id)
         selections_requested=((device_id,address_id),)
     else:
@@ -317,6 +321,35 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
             if operation=="SYSLOG": item["raw"]["encoding"]="MACHINE_RETURN_CONTAINER"
         emit_item(item, len(rows))
 
+    def emit_mesh(site, root, bound, *, origin, verifier):
+        task = read_collection_task(site, bound.task_id)
+        if (bound.outcome != "OBSERVED" or bound.fact_count < 1 or task is None
+                or (task.task_id, task.session_id, task.operation, task.state, task.outcome,
+                    task.completed_at_ns, task.fact_count)
+                != (bound.task_id, bound.session_id, operation, "COMPLETED", "OBSERVED",
+                    bound.observed_at_ns, bound.fact_count)
+                or not site.active()):
+            raise ValueError("Mesh-Link 导出任务、Facts 与 History 不一致")
+        indexed, payload, receipt = read_collection_raw_evidence(site, bound.task_id)
+        if indexed != bound:
+            raise ValueError("Mesh-Link 导出 Raw/History 绑定不一致")
+        if origin == "MACHINE_RETURN":
+            command, verified_payload, verified_receipt = verifier(
+                site, root, bound, bound.observed_at_ns, operation=operation, include_raw=True,
+            )
+        else:
+            command, verified_payload, verified_receipt = verifier(site, root, bound, include_raw=True)
+        if (verified_payload != payload or verified_receipt != receipt
+                or len(command.get("observations", ())) != bound.fact_count):
+            raise ValueError("Mesh-Link 导出事实明细与 Raw 不一致")
+        emit_item({
+            "history": asdict(bound), "task": asdict(task),
+            "facts": command["observations"], "origin": origin,
+            "raw": {"sha256": hashlib.sha256(payload).hexdigest(), "size_bytes": len(payload),
+                    "payload_base64": base64.b64encode(payload).decode("ascii"),
+                    "receipt_base64": base64.b64encode(receipt).decode("ascii")},
+        }, bound.fact_count)
+
     try:
         with runtime.hold_site(exclusive=True) as (site, root, _held):
             header = {
@@ -328,7 +361,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                 "device_id":device_id,"address_id":address_id,
             }
             selections=[]
-            if selections_requested:
+            if selections_requested and operation not in {"MR_MESH_LINK", "AC_MESH_LINK"}:
                 catalog=IntegerCatalog(site)
                 for selected_device,selected_address in selections_requested:
                     detail=catalog.get_device(selected_device,after_address_id=selected_address-1 or None,limit=1)
@@ -416,6 +449,66 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                         target_counts[(kind,device_id,address_id)]+=1
                 if pending:
                     raise ValueError("Quick Ping 三探针未全部出现在所选已提交范围")
+            elif operation in {"MR_MESH_LINK", "AC_MESH_LINK"}:
+                from netconsole.backend.v2_product_runtime_mr_history import _verified_command, verified_peer_command
+
+                # Discover source generations through the existing collection
+                # History owner, then enumerate only through the formal Mesh
+                # History index. No source or backup address is inferred.
+                candidates = []
+                history_cursor = None
+                while True:
+                    page = read_collection_history(
+                        site, operation=operation, device_id=device_id, address_id=address_id,
+                        after_observed_at_ns=start if history_cursor is None else history_cursor[0],
+                        before_observed_at_ns=end, limit=_ENROLLED_PAGE,
+                        after_task_id=None if history_cursor is None else history_cursor[1],
+                    )
+                    candidates.extend(page)
+                    if len(page) < _ENROLLED_PAGE:
+                        break
+                    history_cursor = (page[-1].observed_at_ns, page[-1].task_id)
+                if not candidates:
+                    raise LookupError("所选范围没有已提交 Mesh-Link History")
+                if any(item.outcome != "OBSERVED" or item.source_id is None or item.generation_id is None
+                       or item.role not in {"PRIMARY", "BACKUP"} for item in candidates):
+                    raise ValueError("Mesh-Link 已提交 History 不完整，拒绝导出")
+                roles = {item.role for item in candidates}
+                if len(roles) != 1:
+                    raise PermissionError("Mesh-Link 历史地址角色不一致，拒绝混合导出")
+                scopes = tuple(sorted({
+                    MeshHistoryIndexSelection(
+                        operation, device_id, address_id, item.role, item.source_id, item.generation_id,
+                        start, end,
+                    ) for item in candidates
+                }, key=lambda scope: (scope.source_id, scope.generation_id)))
+                expected = {item.task_id for item in candidates}
+                seen = set()
+                for scope in scopes:
+                    mesh_cursor = None
+                    while True:
+                        page, more = read_mesh_history_index(site, scope, after=mesh_cursor, limit=_ENROLLED_PAGE)
+                        for indexed in page:
+                            bound = CollectionHistoryItem(
+                                indexed.task_id, indexed.session_id, indexed.site_id, indexed.operation,
+                                indexed.source_id, indexed.generation_id, indexed.device_id, indexed.address_id,
+                                indexed.role, indexed.received_ns, "OBSERVED", indexed.fact_count,
+                                indexed.raw_receipt_sha256, indexed.raw_file_id, indexed.receipt_file_id,
+                                indexed.raw_locator,
+                            )
+                            if bound.task_id in seen:
+                                raise ValueError("Mesh-Link History 索引重复引用任务")
+                            peer = bound.raw_locator.startswith("machine-transfer/")
+                            verifier = verified_peer_command if peer else _verified_command
+                            emit_mesh(site, root, bound, origin="MACHINE_RETURN" if peer else "NATIVE_CAPTURE",
+                                      verifier=verifier)
+                            seen.add(bound.task_id)
+                            target_counts[(operation, device_id, address_id)] += bound.fact_count
+                        if not more:
+                            break
+                        mesh_cursor = page[-1].cursor()
+                if seen != expected:
+                    raise ValueError("Mesh-Link History 索引与已提交 Tasks 范围不一致")
             else:
                 location = runtime._selection.location
                 with _protected_profile(location.directory) as control:

@@ -13,12 +13,15 @@ from netconsole.application.rail_transit.v2_persistent_heartbeat import _receipt
 from netconsole.application.rail_transit.v2_persistent_syslog_segment import _encode_records, _decode, PersistentSyslogSeal
 from netconsole.application.rail_transit.v2_persistent_syslog_history import _base_rows
 from netconsole.backend.v2_unattended_history_export import build_v2_unattended_history_export
+from netconsole.backend import v2_unattended_history_export as enrolled_export
+from netconsole.core.v2_history_index_scope import history_epoch_millis, history_utc_millis
 from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    admit_collection_task, finish_collection_task, read_collection_history,
-    read_collection_task, read_collection_raw_evidence, transition_collection_task,
+    CollectionHistoryItem, CollectionTaskStatus, admit_collection_task, finish_collection_task,
+    read_collection_history, read_collection_task, read_collection_raw_evidence, transition_collection_task,
 )
+from netconsole.repositories.v2_persistent_history_index import MeshHistoryIndexItem
 from netconsole.repositories.v2_persistent_heartbeat_facts import publish_native_heartbeat_fact
 from netconsole.repositories.v2_persistent_syslog_facts import _publish_verified_syslog_facts
 from netconsole.services.ground_unattended.integer_syslog_ingress import (
@@ -238,3 +241,60 @@ def test_enrolled_syslog_export_refuses_cut_original_segment_without_attachment(
                         lambda *_: (replace(bound, outcome="RAW_ONLY"), rows, payload, receipt))
     with pytest.raises(ValueError, match="已提交 Facts"):
         export.build_enrolled_unattended_history_export(runtime,**(selection|{"before_at":end}))
+
+
+def test_enrolled_mesh_export_reconciles_history_tasks_facts_and_raw(monkeypatch):
+    from contextlib import contextmanager
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.repositories import v2_persistent_collection_tasks as tasks
+    from netconsole.repositories import v2_persistent_history_index as history_index
+    from netconsole.backend import v2_product_runtime_mr_history as mesh_history
+
+    start_text = history_utc_millis("2027-01-15T00:00:00Z")
+    before_text = history_utc_millis("2027-01-16T00:00:00Z")
+    received = history_epoch_millis(start_text) * 1_000_000 + 1
+    payload, receipt = b"mesh-raw", b"mesh-receipt"
+    bound = CollectionHistoryItem(
+        101, 202, 19, "MR_MESH_LINK", 3, 4, 17, 13, "PRIMARY", received,
+        "OBSERVED", 1, sha256(receipt).hexdigest(), "a" * 32, "b" * 32,
+        "mr_mesh_link/session-202/1.raw",
+    )
+    indexed = MeshHistoryIndexItem(
+        bound.task_id, bound.session_id, bound.site_id, bound.operation, bound.source_id,
+        bound.generation_id, bound.device_id, bound.address_id, bound.role, bound.observed_at_ns,
+        1, bound.fact_count, bound.raw_receipt_sha256, bound.raw_file_id, bound.receipt_file_id,
+        bound.raw_locator,
+    )
+    task = CollectionTaskStatus(101, 202, "MR_MESH_LINK", "COMPLETED", "OBSERVED", 1, received)
+    site = SimpleNamespace(site_id=19, active=lambda: True)
+    root = object()
+    runtime = object.__new__(ProductRuntimeAdmission)
+
+    @contextmanager
+    def held(_runtime, *, exclusive=False):
+        assert exclusive
+        yield site, root, None
+
+    monkeypatch.setattr(ProductRuntimeAdmission, "hold_site", held)
+    monkeypatch.setattr(ProductRuntimeAdmission, "collector_guard_drained", property(lambda _: True))
+    monkeypatch.setattr(tasks, "read_collection_history", lambda *args, **kwargs: (bound,))
+    monkeypatch.setattr(tasks, "read_collection_task", lambda *_: task)
+    monkeypatch.setattr(tasks, "read_collection_raw_evidence", lambda *_: (bound, payload, receipt))
+    monkeypatch.setattr(history_index, "read_mesh_history_index", lambda *_args, **_kwargs: ((indexed,), False))
+    monkeypatch.setattr(mesh_history, "_verified_command", lambda *_args, **_kwargs: (
+        {"observations": [{"peer_name": "peer-a", "reported_link_state": "UP"}]}, payload, receipt,
+    ))
+
+    spool = enrolled_export.build_enrolled_unattended_history_export(
+        runtime, operation="MR_MESH_LINK", from_at=start_text, before_at=before_text,
+        device_id=17, address_id=13,
+    )
+    document = json.loads(b"".join(enrolled_export.iter_enrolled_export(spool)))
+    assert document["operation"] == "MR_MESH_LINK"
+    item = document["items"][0]
+    assert item["origin"] == "NATIVE_CAPTURE"
+    assert item["history"]["raw_receipt_sha256"] == sha256(receipt).hexdigest()
+    assert item["task"]["operation"] == "MR_MESH_LINK"
+    assert item["facts"] == [{"peer_name": "peer-a", "reported_link_state": "UP"}]
+    assert base64.b64decode(item["raw"]["payload_base64"]) == payload
+    assert base64.b64decode(item["raw"]["receipt_base64"]) == receipt
