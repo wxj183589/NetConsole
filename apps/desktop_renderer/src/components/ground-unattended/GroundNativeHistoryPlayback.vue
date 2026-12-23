@@ -65,7 +65,7 @@ const exportNotice = ref('')
 const exporting = ref(false)
 const syslogSiteExportConfirmed = ref(false)
 let exportGeneration = 0
-type MultiTarget = {deviceId:string;addressId:string;name:string;address:string;role:'PRIMARY'|'BACKUP'}
+type MultiTarget = {deviceId:string;addressId:string;name:string;address:string;role:'PRIMARY'|'BACKUP';deviceKind:string}
 const multiTargets = ref<MultiTarget[]>([])
 const multiEnabled = computed(() => enrolledHistory.value && !unassociatedMode.value && kind.value !== 'SYSLOG')
 const canAddMulti = computed(() => multiEnabled.value && !catalogLoading.value && !exporting.value && !!selectedAddress.value && !!selectedDevice.value
@@ -73,7 +73,7 @@ const canAddMulti = computed(() => multiEnabled.value && !catalogLoading.value &
 function addMultiTarget(){
   const d=selectedDevice.value,a=selectedAddress.value
   if(!canAddMulti.value||!d||!a||(a.role!=='PRIMARY'&&a.role!=='BACKUP'))return
-  multiTargets.value=[...multiTargets.value,{deviceId:deviceId.value,addressId:addressId.value,name:d.name,address:a.address,role:a.role}]
+  multiTargets.value=[...multiTargets.value,{deviceId:deviceId.value,addressId:addressId.value,name:d.name,address:a.address,role:a.role,deviceKind:d.kind}]
 }
 function removeMultiTarget(index:number){multiTargets.value=multiTargets.value.filter((_,i)=>i!==index)}
 const multiExportSelection = computed(() => {
@@ -85,14 +85,28 @@ const multiExportSelection = computed(() => {
     targets:multiTargets.value.map(({deviceId,addressId})=>({deviceId,addressId}))}
 })
 const multiQueryOpen=ref(false)
-const multiOtherProbe=ref(false),multiSyslog=ref(false)
+const multiOtherProbe=ref(false),multiSyslog=ref(false),multiMeshLocal=ref(false),multiMeshPeer=ref(false)
+const meshEligibleCount=computed(()=>multiTargets.value.filter(t=>t.deviceKind==='mr'||t.deviceKind==='ac').length)
+const meshBudgetExceeded=computed(()=>meshEligibleCount.value*(Number(multiMeshLocal.value)+Number(multiMeshPeer.value))>8)
 const multiQueryTargets=computed(() => {
   const requested=multiExportSelection.value
   if(!requested)return []
   const kinds:('QUICK_PING'|'HEARTBEAT'|'SYSLOG')[]=[requested.operation]
   if(multiOtherProbe.value)kinds.push(requested.operation==='QUICK_PING'?'HEARTBEAT':'QUICK_PING')
   if(multiSyslog.value)kinds.push('SYSLOG')
-  return multiTargets.value.flatMap(t=>kinds.map(kind=>({...t,siteId:requested.siteId,launchId:requested.launchId,kind,from:requested.from,before:requested.before} as (MultiTarget & Scope & {kind:'QUICK_PING'|'HEARTBEAT';from:string;before:string}) | (MultiTarget & Scope & {kind:'SYSLOG';from:string;before:string}))))
+  type BaseTarget=Omit<MultiTarget,'deviceKind'> & Scope & {from:string;before:string}
+  type AxisTarget=(BaseTarget & {kind:'QUICK_PING'|'HEARTBEAT'})|(BaseTarget & {kind:'SYSLOG'})|(BaseTarget & {kind:'MR_MESH_LINK'|'AC_MESH_LINK';peer:boolean})
+  if(meshBudgetExceeded.value)return []
+  return multiTargets.value.flatMap(({deviceKind,...t})=>{
+    const common={...t,siteId:requested.siteId,launchId:requested.launchId,from:requested.from,before:requested.before}
+    const probes:AxisTarget[]=kinds.map(kind=>({...common,kind} as AxisTarget))
+    if(deviceKind==='mr'||deviceKind==='ac'){
+      const kind=deviceKind==='mr'?'MR_MESH_LINK':'AC_MESH_LINK'
+      if(multiMeshLocal.value)probes.push({...common,kind,peer:false})
+      if(multiMeshPeer.value)probes.push({...common,kind,peer:true})
+    }
+    return probes
+  })
 })
 function queryMulti(){clearHistory();if(multiQueryTargets.value.length)multiQueryOpen.value=true}
 async function exportMultiHistory(combinedProbes=false){
@@ -241,7 +255,7 @@ function clearHistory() {
   clearFacts()
 }
 function reset() {
-  multiTargets.value=[];multiOtherProbe.value=false;multiSyslog.value=false
+  multiTargets.value=[];multiOtherProbe.value=false;multiSyslog.value=false;multiMeshLocal.value=false;multiMeshPeer.value=false
   locationRequest?.abort();locationRequest=undefined;locationChoices.value=undefined;locationKey.value='';locationLoading.value=false;locationError.value=''
   priorQueriedRange.value = undefined
   catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; enrolledHistory.value = false; unassociatedMode.value = false; approvedPrefilled.value = false; range.value = []; if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
@@ -708,9 +722,15 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <template v-if="multiTargets.length">
         <label><input v-model="multiOtherProbe" type="checkbox" data-testid="multi-other-probe"/> 同时查询{{kind==='QUICK_PING'?' Heartbeat':' 快速 Ping'}}索引</label>
         <label><input v-model="multiSyslog" type="checkbox" data-testid="multi-syslog"/> 同时查询已映射 Syslog（含真实无线事件）</label>
-        <p>上述附加来源仅影响查询时间轴；完整范围导出仍仅包含上方选定探测来源，避免未经验证的混合导出。</p>
+        <template v-if="meshEligibleCount">
+          <label><input v-model="multiMeshLocal" type="checkbox" data-testid="multi-mesh-local"/> 查询已选 MR/AC 地址的本机 Mesh-Link 观测</label>
+          <label><input v-model="multiMeshPeer" type="checkbox" data-testid="multi-mesh-peer"/> 查询已选 MR/AC 地址的其他电脑回传观测（需停止采集）</label>
+          <p>仅选定且登记类型明确的 {{meshEligibleCount}} 个 MR/AC 地址适用，不自动扩至关联设备；最多 8 个 Mesh-Link 地址/来源组合。</p>
+          <p v-if="meshBudgetExceeded" role="alert">Mesh-Link 查询超出 8 个地址/来源组合，缩小明确范围后重试。</p>
+        </template>
+        <p>附加 Syslog 和 Mesh-Link 仅影响查询时间轴，不会纳入探测导出。快速 Ping 与 Heartbeat 可选择联合完整范围导出。</p>
       </template>
-      <el-button v-if="multiTargets.length" :disabled="!multiExportSelection || catalogLoading" @click="queryMulti">查询多地址时间轴</el-button>
+      <el-button v-if="multiTargets.length" :disabled="!multiExportSelection || catalogLoading || meshBudgetExceeded" @click="queryMulti">查询多地址时间轴</el-button>
       <el-button v-if="multiTargets.length" :disabled="!multiExportSelection || catalogLoading || exporting" :loading="exporting" @click="exportMultiHistory(false)">导出所选多地址 Raw/Facts</el-button>
       <el-button v-if="multiTargets.length" :disabled="!multiExportSelection || catalogLoading || exporting" :loading="exporting" @click="exportMultiHistory(true)">联合导出快速 Ping + Heartbeat</el-button>
       <p v-if="multiTargets.length">先停止采集再导出。全部范围统一核验证据；不会将已显示页或部分成功记录冒充完整导出。无事实记录不代表丢包；工程归属不代表历史位置。</p>
