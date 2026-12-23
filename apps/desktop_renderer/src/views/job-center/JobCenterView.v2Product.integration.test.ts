@@ -70,6 +70,8 @@ function snapshot() {
       { task_id: '16', session_id: '17', operation: 'AC_FIT_AP_RESOURCES', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1 },
     ] }, { owner: 'switch_lldp', identity_origin: 'HOST_BOUND_SESSION', run_id: null, session_id: '19', tasks_binding: 'READ', tasks: [
       { task_id: '18', session_id: '19', operation: 'SWITCH_LLDP', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1 },
+    ] }, { owner: 'switch_port_inventory', identity_origin: 'HOST_BOUND_SESSION', run_id: null, session_id: '21', tasks_binding: 'READ', tasks: [
+      { task_id: '20', session_id: '21', operation: 'SWITCH_PORT_INVENTORY', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 2 },
     ] }],
   }
 }

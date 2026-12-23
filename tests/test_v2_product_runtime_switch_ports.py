@@ -14,10 +14,7 @@ from netconsole.backend import v2_product_runtime_admission as admission
 from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER
 from netconsole.backend.v2_product_runtime_mesh import runtime_finite_private_command
 from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator, qualify_runtime_switch_port
-from fastapi import FastAPI
-from netconsole.backend.desktop_session import DesktopSessionMiddleware
-from netconsole.backend.v2_persistent_switch_ports import install_persistent_switch_ports_route
-from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
+from netconsole.backend import v2_persistent_catalog as product
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
@@ -78,14 +75,27 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
     assert private({"command":"provide-switch-port-inventory-credential","request_id":"b"*32,
         "scope":scope,"port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
     assert not calls and "synthetic" not in output.getvalue()
-    with open_catalog_collection_scheduler() as scheduler:
-        app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token="b"*32)
+    @contextmanager
+    def live_scope(enrollment, **kwargs):
         view=_ReadOnlySite(site.directory,site.site_id,Event(),domains=("static",))
-        install_persistent_switch_ports_route(app,view,f.launch,scheduler=scheduler,runtime_owner=owner)
+        try:
+            yield view
+        finally:
+            view.closed.set()
+    monkeypatch.setattr(product,"open_pinned_live_static_catalog_scope",live_scope)
+    with f.runtime.hold_site() as (native_site, _, __):
+        qualify_runtime_switch_port(native_site)
+    scope={"site_id":str(site.site_id),"launch_id":f.launch}
+    query={"site_id":str(site.site_id),"requested_launch_id":f.launch}
+    with product.open_v2_persistent_catalog(f.runtime.enrollment,session_token="b"*32,launch_id=f.launch,
+        live_static_enrollment=f.runtime.live_static_enrollment,runtime_admission=f.runtime,
+        runtime_finite_owners={"SWITCH_PORT_INVENTORY":owner}) as app:
         path="/api/v2/integer/catalog/switch-port-inventory"
         params={"site_id":str(site.site_id),"requested_launch_id":f.launch,"device_id":str(device),"address_id":str(backup)}
         headers={DESKTOP_SESSION_HEADER:"b"*32}
         with TestClient(app) as client:
+            status=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
+            assert status["owners"]["switch_port_inventory"]["configured"] is True
             assert client.post(path+"/collect",params=params,headers=headers).status_code==403
             assert client.post(path+"/collect",params=params|{"address_id":str(primary)},
                 headers=headers|{"x-netconsole-switch-port-request":"b"*32}).status_code==403
@@ -96,6 +106,17 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
             proof=owner.read_collection_evidence(int(result.json()["task_id"]))
             assert [item["output"] for item in json.loads(proof.payload)["commands"]]==list(outputs.values()) and proof.task.state=="COMPLETED"
             task_id=str(result.json()["task_id"])
+            snapshot=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()
+            run=snapshot["other_runs"][0]
+            assert run["owner"]=="switch_port_inventory" and run["identity_origin"]=="HOST_BOUND_SESSION"
+            assert run["tasks"][0]["operation"]=="SWITCH_PORT_INVENTORY" and str(run["tasks"][0]["task_id"])==task_id
+            exact=client.get(f"/api/v2/integer/collection-tasks/{task_id}",params=query,headers=headers)
+            assert exact.status_code==200 and exact.json()["state"]=="COMPLETED"
+            history=client.get("/api/v2/integer/collection-history",params={**query,"operation":"SWITCH_PORT_INVENTORY",
+                "device_id":str(device),"address_id":str(backup)},headers=headers)
+            assert history.status_code==200 and str(history.json()["items"][0]["task_id"])==task_id
+            response=client.get(f"/api/v2/integer/collection-history/{task_id}/raw",params=query,headers=headers)
+            assert response.status_code==200 and response.content==proof.payload
             current=client.get(path,params=params,headers=headers).json()
             assert current["items"][0]["rx_power"]=="-2.10"
             assert int(current["observed_at_ns"])==proof.item.observed_at_ns
@@ -119,7 +140,8 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
             assert private({"command":"cancel-runtime-collection","operation":"switch-port-inventory","request_id":"d"*32,
                 "site_id":str(site.site_id),"launch_id":f.launch})["status"]=="cancelled"
             assert owner.task_snapshot()["tasks"][0]["state"]=="CANCELLED"
-            owner.request_shutdown()
+            stop=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
+            assert stop.status_code==200 and stop.json()["owners"]["switch_port_inventory"]["drain"]=="DRAINED"
     assert owner.shutdown_drained
 
 

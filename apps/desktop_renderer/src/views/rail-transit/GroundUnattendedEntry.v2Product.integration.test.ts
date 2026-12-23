@@ -181,6 +181,9 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       { owner: 'switch_lldp', identity_origin: 'HOST_BOUND_SESSION', run_id: null, session_id: 17, tasks_binding: 'READ', tasks: [
         { task_id: 16, session_id: 17, operation: 'SWITCH_LLDP', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1 },
       ] },
+      { owner: 'switch_port_inventory', identity_origin: 'HOST_BOUND_SESSION', run_id: null, session_id: 19, tasks_binding: 'READ', tasks: [
+        { task_id: 18, session_id: 19, operation: 'SWITCH_PORT_INVENTORY', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 2 },
+      ] },
     ]
     const wrapper = await openPage('heartbeat')
     try {
@@ -189,6 +192,7 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('Syslog Task 12 · 仅原始数据 · 仅保留原始数据 · Facts 0')
       expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('AC/FIT-AP 资源 Task 14 · 已完成 · 事实已观测 · Facts 1')
       expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('交换机 LLDP Task 16 · 已完成 · 事实已观测 · Facts 1')
+      expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('交换机端口 Task 18 · 已完成 · 事实已观测 · Facts 2')
     } finally { wrapper.unmount() }
   })
 

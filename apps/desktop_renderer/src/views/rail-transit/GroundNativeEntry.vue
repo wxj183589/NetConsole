@@ -153,7 +153,7 @@ const unattendedTaskStateLabel = (value: string): string => ({
 const unattendedTaskOutcomeLabel = (value: string | null): string => ({
   OBSERVED: '事实已观测', RAW_ONLY: '仅保留原始数据', FAILED: '失败', CANCELLED: '已取消', DRAIN_UNCONFIRMED: '停止未确认',
 }[value || ''] || '未结束')
-const unattendedOwnerLabel = (value: 'heartbeat' | 'syslog' | 'mr_mesh_link' | 'ac_mesh_link' | 'fit_ap_optical' | 'ac_fit_ap_resources' | 'switch_lldp'): string => ({ heartbeat: 'Heartbeat', syslog: 'Syslog', mr_mesh_link: 'MR Mesh-Link', ac_mesh_link: 'AC Mesh-Link', fit_ap_optical: 'FIT-AP 光衰', ac_fit_ap_resources: 'AC/FIT-AP 资源', switch_lldp: '交换机 LLDP' } as const)[value]
+const unattendedOwnerLabel = (value: 'heartbeat' | 'syslog' | 'mr_mesh_link' | 'ac_mesh_link' | 'fit_ap_optical' | 'ac_fit_ap_resources' | 'switch_lldp' | 'switch_port_inventory'): string => ({ heartbeat: 'Heartbeat', syslog: 'Syslog', mr_mesh_link: 'MR Mesh-Link', ac_mesh_link: 'AC Mesh-Link', fit_ap_optical: 'FIT-AP 光衰', ac_fit_ap_resources: 'AC/FIT-AP 资源', switch_lldp: '交换机 LLDP', switch_port_inventory: '交换机端口' } as const)[value]
 const unattendedHistoryTasks = computed(() => (unattendedTasks.value?.other_runs || []).flatMap(run => run.tasks.map(task => ({
   owner: unattendedOwnerLabel(run.owner),
   taskId: String(task.task_id),

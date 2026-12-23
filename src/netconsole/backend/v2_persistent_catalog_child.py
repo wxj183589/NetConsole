@@ -973,6 +973,19 @@ def serve_from_parent(
                     except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
                         # Both Dynamic and History schemas are required.
                         pass
+                    from netconsole.backend.v2_product_runtime_switch_ports import (
+                        ProductRuntimeSwitchPortCoordinator, qualify_runtime_switch_port,
+                    )
+                    try:
+                        with runtime.hold_site() as (native_site, _, __):
+                            qualify_runtime_switch_port(native_site)
+                        runtime_finite_owners["SWITCH_PORT_INVENTORY"] = ProductRuntimeSwitchPortCoordinator(
+                            runtime, "SWITCH_PORT_INVENTORY", budget=ResourceBudget(),
+                            sample=lambda: ResourceSample(disk_usage(receipt.root).free),
+                        )
+                    except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
+                        # Both Dynamic and History schemas are required.
+                        pass
                 except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
                     # Missing native guard or unconfirmed storage is a real
                     # prerequisite, never silently authorize a different site.
@@ -1382,7 +1395,7 @@ def serve_from_parent(
                 **({"mr_mesh_link_credential_scope": mr_mesh_prompt.scope} if mr_mesh_prompt is not None else {}),
                 **({"ac_mesh_link_credential_scope": ac_mesh_prompt.scope} if ac_mesh_prompt is not None else {}),
                 **({"runtime_collection_operations": [
-                    name for operation, name in (("AC_MESH_LINK", "ac-mesh-link"), ("MR_MESH_LINK", "mr-mesh-link"), ("FIT_AP_OPTICAL", "fit-ap"), ("AC_FIT_AP_RESOURCES", "ac-fit-ap-resources"), ("SWITCH_LLDP", "switch-lldp"))
+                    name for operation, name in (("AC_MESH_LINK", "ac-mesh-link"), ("MR_MESH_LINK", "mr-mesh-link"), ("FIT_AP_OPTICAL", "fit-ap"), ("AC_FIT_AP_RESOURCES", "ac-fit-ap-resources"), ("SWITCH_LLDP", "switch-lldp"), ("SWITCH_PORT_INVENTORY", "switch-port-inventory"))
                     if operation in runtime_finite_owners
                 ]} if runtime_finite_owners else {}))
             Thread(target=stop, name="v2-catalog-owned-control", daemon=True).start()

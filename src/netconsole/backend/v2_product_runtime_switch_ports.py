@@ -14,7 +14,9 @@ from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task,
 )
-from netconsole.repositories.v2_persistent_switch_ports import _qualify, _CURRENT_COLUMNS, _FACT_COLUMNS, read_switch_port_current
+from netconsole.repositories.v2_persistent_switch_ports import (
+    _qualify, _CURRENT_COLUMNS, _FACT_COLUMNS, _SWITCH_PORT_CURRENT_DDL, _SWITCH_PORT_FACTS_DDL, read_switch_port_current,
+)
 from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target, preview_runtime_target
 
 
@@ -140,9 +142,16 @@ class RuntimeSwitchPortOwner(ProductSwitchPortOwner):
 
 
 def qualify_runtime_switch_port(site):
-    for domain, table, columns in (("dynamic","switch_port_current",_CURRENT_COLUMNS),("history","switch_port_facts",_FACT_COLUMNS)):
+    for domain, table, columns, ddl in (
+        ("dynamic","switch_port_current",_CURRENT_COLUMNS,_SWITCH_PORT_CURRENT_DDL),
+        ("history","switch_port_facts",_FACT_COLUMNS,_SWITCH_PORT_FACTS_DDL),
+    ):
         with closing(site._open(domain)) as db:
             _qualify(db,site.site_id,table,columns,domain)
+            if db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?",(table,)).fetchone() != (ddl,) or db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=?",(table,),
+            ).fetchone() is not None:
+                raise ValueError("runtime switch port exact schema differs")
 
 
 class ProductRuntimeSwitchPortCoordinator(ProductRuntimeFiniteCoordinator):

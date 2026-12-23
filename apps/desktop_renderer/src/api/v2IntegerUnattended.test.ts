@@ -169,3 +169,17 @@ it('validates ordinary switch LLDP host session and rejects cross-operation evid
   vi.stubGlobal('fetch',vi.fn(async()=>json(wrong)))
   await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('Host')
 })
+it('validates ordinary switch inventory host session and rejects cross-operation evidence', async () => {
+  const snapshot = { ...ready, coverage: 'CURRENT_HOST_BOUND_ONLY',
+    owners: { ...ready.owners, switch_port_inventory: { configured: true, state: 'ATTEMPTED', drain: 'NOT_PROBED' } },
+    quick_ping_task: { status: 'NOT_BOUND', task: null },
+    other_runs: [{ owner:'switch_port_inventory', identity_origin:'HOST_BOUND_SESSION', run_id:null,
+      session_id:'9007199254740999', tasks_binding:'READ',
+      tasks:[{task_id:99,session_id:'9007199254740999',operation:'SWITCH_PORT_INVENTORY',state:'COMPLETED',outcome:'OBSERVED',fact_count:1}] }],
+  }
+  vi.stubGlobal('fetch', vi.fn(async () => json(snapshot)))
+  expect((await getIntegerUnattendedTasks(scope)).other_runs[0]?.tasks[0]?.operation).toBe('SWITCH_PORT_INVENTORY')
+  const wrong = { ...snapshot, other_runs:[{...snapshot.other_runs[0],tasks:[{...snapshot.other_runs[0]!.tasks[0],operation:'AC_MESH_LINK'}]}] }
+  vi.stubGlobal('fetch',vi.fn(async()=>json(wrong)))
+  await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('Host')
+})
