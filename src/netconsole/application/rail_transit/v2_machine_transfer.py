@@ -2289,9 +2289,8 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
     # Verify the immutable structured table for operation types which have one.
     table, device_column, field, _, _ = _RETURN_OPERATIONS[fact["operation"]]
     if fact["operation"]=="MR_MESH_LINK":
-        from netconsole.repositories.v2_persistent_mr_mesh_link import read_mr_mesh_observations
         rows=_mr_mesh_host_rows(host,fact,payload,session=session,target=target,address_id=address_id,source_id=source_id,generation_id=generation_id,receipt_sha=item.raw_receipt_sha256)
-        read_mr_mesh_observations(host,rows)
+        _ensure_completed_mr_mesh_history(host, rows)
     if fact["operation"]=="AC_MESH_LINK":
         from netconsole.repositories.v2_persistent_ac_mesh_link import read_ac_mesh_observations
         rows=_ac_mesh_host_rows(host,fact,payload,session=session,target=target,address_id=address_id,source_id=source_id,generation_id=generation_id,receipt_sha=item.raw_receipt_sha256)
@@ -2391,6 +2390,23 @@ def _ensure_completed_lldp_current(
         _qualify_lldp(db, site.site_id)
         if db.execute(_READ, (target, address_id)).fetchone() != expected:
             raise ValueError("machine transfer completed LLDP Current readback differs; no replay")
+
+
+def _ensure_completed_mr_mesh_history(host, rows):
+    """Rebuild only a wholly missing MR History response from verified evidence."""
+    from netconsole.repositories.v2_persistent_mr_mesh_link import (
+        _READ, _qualify, publish_mr_mesh_observations, read_mr_mesh_observations,
+    )
+
+    with closing(host._open("history")) as db:
+        _qualify(db, host.site_id)
+        existing = tuple(db.execute(_READ, rows[0][:2]).fetchall())
+    if existing and existing != rows:
+        read_mr_mesh_observations(host, rows)
+    if not existing:
+        if publish_mr_mesh_observations(host, rows) != len(rows):
+            raise ValueError("MR Mesh-Link History recovery count differs")
+    read_mr_mesh_observations(host, rows)
 
 
 def _ensure_completed_switch_port_current(
