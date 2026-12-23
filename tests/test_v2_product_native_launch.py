@@ -192,7 +192,8 @@ def test_managed_product_child_emits_verified_launch_correlation(monkeypatch, tm
     expected = _LAUNCH if case == "approved" else requested_launch
     assert events == [
         {"event": "listening", "port": 12345, "site_id": "12", "site_choices": ["12"],
-         "launch_id": expected, "requested_launch_id": requested_launch},
+         "launch_id": expected, "requested_launch_id": requested_launch,
+         "selected_static_export": True, "selected_static_import": True},
         {"event": "closed"},
     ]
     assert seen[0]["launch_id"] == expected

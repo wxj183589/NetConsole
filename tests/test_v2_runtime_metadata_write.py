@@ -176,10 +176,19 @@ def test_exact_organization_rename_uses_enrolled_native_guard_and_successor(admi
             with owner.metadata_writer().open(runtime=owner):
                 pytest.fail("writer overlapped the native collector guard")
     assert owner.static_receipt == previous
-    with owner.metadata_writer().open(runtime=owner) as writer_session:
-        assert writer_session.mutate(lambda site: site.rename_organization(
-            admitted.line, "Renamed line", expected_name="line", expected_kind="line", expected_parent_id=None,
-        )) == admitted.line
+    headers={"x-netconsole-session":"a"*32}
+    path=f"/api/v2/integer/catalog/organizations/{admitted.line}/rename"
+    params={"site_id":"8"}
+    payload={"name":"Renamed line","expected_name":"line","expected_kind":"line","expected_parent_id":None}
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
+        runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app, TestClient(app) as client:
+        assert client.get("/api/v2/integer/ready",headers=headers).json()["organization_rename_enabled"]
+        assert client.put(path,params=params,json=payload).status_code==401
+        assert client.put(path,params={"site_id":"9"},headers=headers,json=payload).status_code==409
+        result=client.put(path,params=params,headers=headers,json=payload)
+        assert result.status_code==200,result.text
+        assert result.json()["org_id"]==admitted.line
+        assert client.put(path,params=params,headers=headers,json=payload).status_code==400
     assert owner.static_receipt != previous
     assert not (admitted.control/"product-catalog-write-approval.json").exists()
     restarted = admitted.admission()

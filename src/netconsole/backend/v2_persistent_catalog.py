@@ -55,7 +55,7 @@ from netconsole.backend.v2_persistent_unattended import install_persistent_unatt
 from netconsole.backend.v2_persistent_syslog_history import (
     TrustedProductSyslogHistoryReader, install_persistent_syslog_history_route,
 )
-from netconsole.core.v2_integer_identity import encode_id, require_id
+from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 from netconsole.repositories.v2_persistent_catalog import (
     TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment, open_pinned_catalog_scope,
@@ -686,6 +686,7 @@ def open_v2_persistent_catalog(
                 **binding, "status": "ready", "profile": "persistent-readonly",
                 "write_enabled": write_enabled,
                 "metadata_edit_enabled": write_enabled or metadata_ready(),
+                "organization_rename_enabled": metadata_ready(),
                 "address_correction_enabled": write_enabled and address_correction_scope,
                 **({
                     "enrolled_history_read": True,
@@ -1344,6 +1345,27 @@ def open_v2_persistent_catalog(
                 raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
             return {**binding, "org_id": encode_id(saved_id)}
 
+        @app.put("/api/v2/integer/catalog/organizations/{org_id}/rename")
+        def rename_organization(response: Response, site_id: str, org_id: str,
+                                payload: object = Body(...)) -> dict:
+            writer = write_scope(site_id, response, metadata=True)
+            if writer is not runtime_metadata:
+                raise HTTPException(403, "ordinary organization metadata writer unavailable", headers=_NO_STORE)
+            if type(payload) is not dict or set(payload) != {"name", "expected_name", "expected_kind", "expected_parent_id"}:
+                raise HTTPException(422, "exact organization rename metadata required", headers=_NO_STORE)
+            identity = _optional_id(org_id)
+            if identity is None:
+                raise HTTPException(400, "persistent V2 organization identity is required", headers=_NO_STORE)
+            try:
+                parent = None if payload["expected_parent_id"] is None else decode_id(payload["expected_parent_id"])
+                saved = mutate(writer, lambda site: site.rename_organization(
+                    identity, payload["name"], expected_name=payload["expected_name"],
+                    expected_kind=payload["expected_kind"], expected_parent_id=parent,
+                ))
+            except ValueError as exc:
+                raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
+            return {**binding, "org_id": encode_id(saved)}
+
         if write_session is None:
             # Keep an unapproved persistent Catalog genuinely read-only: do not
             # expose mutation routes that can be mistaken for an authorization failure.
@@ -1352,10 +1374,14 @@ def open_v2_persistent_catalog(
                 "/api/v2/integer/catalog/devices/{device_id}",
                 "/api/v2/integer/catalog/organizations",
                 "/api/v2/integer/catalog/organizations/{org_id}",
+                "/api/v2/integer/catalog/organizations/{org_id}/rename",
             }
             app.router.routes = [
                 route for route in app.router.routes if route.path not in write_paths
-                or (runtime_metadata is not None and route.path == "/api/v2/integer/catalog/devices/{device_id}"
+                or (runtime_metadata is not None and route.path in {
+                    "/api/v2/integer/catalog/devices/{device_id}",
+                    "/api/v2/integer/catalog/organizations/{org_id}/rename",
+                }
                     and "PUT" in route.methods)
             ]
 
