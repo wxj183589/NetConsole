@@ -25,7 +25,15 @@ _PREFIX = "/api/v2/integer"
 @pytest.fixture
 def reader_copy(approved_closed_copy, monkeypatch, request):  # noqa: F811
     f = approved_closed_copy
-    device = _seed_copy_reader_http_fixture(f.source, quick_ping_fault=getattr(request, "param", None))
+    fault = getattr(request, "param", None)
+    device = _seed_copy_reader_http_fixture(f.source, quick_ping_fault=fault)
+    if fault in {"export-heartbeat", "export-heartbeat-missing"}:
+        from threading import Event
+        from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+        from test_v2_unattended_history_export import _seed
+
+        _seed(_ReadOnlySite(f.source.directory, f.source.site_id, Event()), "HEARTBEAT",
+              publish=fault == "export-heartbeat", device_id=device, address_id=2, target_ip="192.0.2.9")
     source_before = _directory_rows(f.source.directory)
     assert f.consume() == "a"*32
     f.close()
@@ -579,3 +587,44 @@ def test_native_copy_return_revalidates_original_ready_scope_before_any_host_act
         assert json.loads(output.getvalue().splitlines()[-1]) == {"event": "closed"}
         assert calls == ["read-current-receipt", "ordinary-launch", "ordinary-host"]
     assert _snapshot(enrollment.root) == before
+
+
+@pytest.mark.parametrize("reader_copy", ["export-heartbeat", "export-heartbeat-missing"], indirect=True)
+def test_stopped_copy_export_reconciles_actual_facts_with_verified_manifest(reader_copy, request):
+    import base64
+    from hashlib import sha256
+
+    f, result, device, operator, record, stage, source_before, copy_before = reader_copy
+    stage(record)
+    params = {"site_id": str(result.site_id), "requested_launch_id": _LAUNCH,
+              "operation": "HEARTBEAT", "device_id": str(device), "address_id": "2",
+              "from_at": "2027-01-15T00:00:00Z", "before_at": "2027-01-16T00:00:00Z"}
+    path = _PREFIX + "/unattended/history/export"
+    with reader.hold_approved_product_copy_reader(operator) as (enrollment, manifest):
+        with open_v2_stopped_copy_catalog(enrollment, manifest, session_token=_TOKEN, launch_id=_LAUNCH) as app:
+            with TestClient(app) as client:
+                assert client.get(path, params=params).status_code == 401
+                assert client.get(path, params={**params, "requested_launch_id": "c"*32}, headers=_HEADERS).status_code == 409
+                response = client.get(path, params=params, headers=_HEADERS)
+                missing = request.node.callspec.params["reader_copy"] == "export-heartbeat-missing"
+                if missing:
+                    assert response.status_code == 409
+                    assert "content-disposition" not in response.headers
+                else:
+                    assert response.status_code == 200
+                    item = response.json()["items"][0]
+                    assert item["facts"][0]["rtt_ms"] == 2.5
+                    receipt = base64.b64decode(item["raw"]["receipt_base64"])
+                    assert sha256(receipt).hexdigest() == item["facts"][0]["receipt_sha256"]
+                    assert item["task"]["state"] == "COMPLETED"
+                    assert response.headers["content-disposition"].startswith("attachment;")
+                assert app.state.wait_copy_drained(0.1)
+        from netconsole.repositories.v2_integer_site_copy_read import open_verified_stopped_site_copy
+        from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task
+        with open_verified_stopped_site_copy(enrollment, manifest) as copy_site:
+            with pytest.raises(ValueError, match="lease is not active"):
+                admit_collection_task(copy_site, operation="SYSLOG", session_id=None, source_id=None,
+                                      generation_id=None, device_id=None, address_id=None, role=None)
+            assert copy_site.wait_drained(0.1)
+    assert _directory_rows(f.source.directory) == source_before
+    assert _directory_rows(result.directory) == copy_before

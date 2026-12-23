@@ -19,7 +19,9 @@ from starlette.responses import JSONResponse
 
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.v2_persistent_catalog import _install_catalog_device_reads, _optional_id, _read_catalog, _wire_item, _wire_page
-from netconsole.backend.v2_persistent_catalog import read_collection_history, read_collection_raw, read_collection_task
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    read_collection_history, read_collection_raw_evidence, read_collection_task,
+)
 from netconsole.backend.v2_unattended_history_export import build_v2_unattended_history_export
 from netconsole.backend.v2_product_copy_reader import copy_reader_binding, hold_approved_product_copy_reader
 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
@@ -145,7 +147,7 @@ def open_v2_stopped_copy_catalog(
                     site, operation=operation, from_at=from_at, before_at=before_at,
                     device_id=_optional_id(device_id), address_id=_optional_id(address_id),
                     read_history=read_collection_history, read_task=read_collection_task,
-                    read_raw=read_collection_raw,
+                    read_raw=read_collection_raw_evidence,
                 )
             except LookupError as exc:
                 raise HTTPException(404, str(exc), headers=_NO_STORE) from None

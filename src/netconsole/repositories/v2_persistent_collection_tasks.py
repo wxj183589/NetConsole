@@ -91,6 +91,21 @@ def _require_collection_domains(site: _ReadOnlySite, *domains: str) -> None:
         raise ValueError("persistent collection domain is not admitted by the active lease")
 
 
+def _require_collection_read_domains(site, *domains: str) -> None:
+    # Verified stopped-copy sites hold manifest-pinned read-only SQLite
+    # connection custody and shutdown tracking. They may read, never enter
+    # the normal writable collection transaction paths above.
+    from netconsole.repositories.v2_integer_site_copy_read import _StoppedCopyReadLease
+
+    if isinstance(site, _ReadOnlySite):
+        _require_collection_domains(site, *domains)
+        return
+    if type(site) is not _StoppedCopyReadLease or not site.active():
+        raise ValueError("persistent collection lease is not active")
+    if not all(domain in site.domains for domain in domains):
+        raise ValueError("persistent collection domain is not admitted by the active lease")
+
+
 def _validate_scope(
     site: _ReadOnlySite, operation: str, session_id: int | None, source_id: int | None, generation_id: int | None,
     device_id: int | None, address_id: int | None, role: str | None,
@@ -380,22 +395,18 @@ def finish_collection_task(
 
 
 def read_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskStatus | None:
-    _require_collection_domains(site, "tasks")
+    _require_collection_read_domains(site, "tasks")
     task_id = _positive(task_id, "task_id")
-    path = site.directory / "tasks.sqlite3"
-    _no_live_journals(path)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        db.execute("PRAGMA query_only=ON")
-        if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
-            (site.site_id, "tasks", _SCHEMA_VERSION),
-        ]:
-            raise ValueError("persistent collection Tasks identity mismatch")
+    with closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
         _verify_collection_schema(db, "tasks")
         row = db.execute(
             "SELECT ca.task_id,ca.session_id,ca.operation,t.state,ca.outcome,ca.fact_count,ca.completed_at_ns "
             "FROM collection_admissions AS ca JOIN tasks AS t USING(task_id) WHERE ca.task_id=?",
             (task_id,),
         ).fetchone()
+    if not site.active():
+        raise ValueError("persistent collection Tasks lease ended during query")
     return None if row is None else CollectionTaskStatus(*row)
 
 
@@ -404,7 +415,7 @@ def read_collection_history(
     after_observed_at_ns: int = 0, before_observed_at_ns: int | None = None, limit: int = 100,
     after_task_id: int | None = None,
 ) -> tuple[CollectionHistoryItem, ...]:
-    _require_collection_domains(site, "history")
+    _require_collection_read_domains(site, "history")
     if operation not in _OPERATIONS:
         raise ValueError("invalid collection History scope")
     if operation == "SYSLOG":
@@ -426,15 +437,8 @@ def read_collection_history(
         raise ValueError("invalid collection History time window")
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("bounded collection History page required")
-    path = site.directory / "history.sqlite3"
-    _no_live_journals(path)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        db.execute("PRAGMA query_only=ON")
+    with closing(site._open("history")) as db:
         db.execute("BEGIN")
-        if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
-            (site.site_id, "history", _SCHEMA_VERSION),
-        ]:
-            raise ValueError("persistent collection History identity mismatch")
         _verify_collection_schema(db, "history")
         clauses = ["operation=?", "observed_at_ns>=?"]
         args: list[object] = [operation, after_observed_at_ns]
@@ -485,7 +489,7 @@ def _read_bounded(path: Path, limit: int) -> bytes:
 
 def read_collection_history_task(site: _ReadOnlySite, task_id: int) -> CollectionHistoryItem | None:
     """Read only the exact indexed task, including terminal rows without Raw."""
-    _require_collection_domains(site, "history")
+    _require_collection_read_domains(site, "history")
     task_id = _positive(task_id, "task_id")
     with closing(site._open("history")) as db:
         db.execute("BEGIN")

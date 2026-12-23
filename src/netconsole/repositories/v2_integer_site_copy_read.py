@@ -288,6 +288,10 @@ class _StoppedCopyReadLease:
         self._condition = Condition()
         self._connections = 0
 
+    @property
+    def domains(self):
+        return self._site.domains
+
     def active(self):
         return self._site.active() and not self._stopping.is_set()
 
