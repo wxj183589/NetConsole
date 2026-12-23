@@ -131,6 +131,99 @@ describe('QuickPingPage', () => {
     wrapper.unmount()
   })
 
+  it('admits the actual selected primary/backup target in a normal enrolled runtime without a manual per-task grant', async () => {
+    enableNative()
+    nativeApi.ready.mockResolvedValue({ ...nativeTarget, status: 'ready', quick_ping_runtime_admission: true })
+    const backup = { ...nativeTarget, address_id: 33, role: 'BACKUP', address: '127.0.0.2' }
+    nativeApi.target.mockResolvedValue(backup)
+    nativeApi.start.mockResolvedValue({ ...nativeTarget, status: 'completed', task_id: 101, session_id: 202, completion_witness: 'PERSISTED' })
+    nativeApi.history.mockResolvedValue({ ...nativeVerifiedHistory(), target: { device_id: 11, address_id: 33, role: 'BACKUP', approved_address: '127.0.0.2' } })
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
+    try {
+      await flushPromises()
+      const vm = wrapper.vm as unknown as { nativeRuntimeAdmission: boolean; nativeState: string; nativeAddressId: string; nativeCanStart: boolean;
+        nativeFacts: unknown[]; loadNativeDevice: (id:string) => Promise<void>; startNative: () => Promise<void> }
+      expect(vm.nativeRuntimeAdmission).toBe(true)
+      expect(vm.nativeState).toBe('未开始')
+      expect(nativeApi.target).not.toHaveBeenCalled()  // before the actual user selection
+      expect(vm.nativeCanStart).toBe(false)
+      await vm.loadNativeDevice('11')
+      vm.nativeAddressId = '33'; await flushPromises()
+      expect(nativeApi.target).toHaveBeenCalledExactlyOnceWith(nativeScope.siteId, nativeScope.launchId, expect.any(AbortSignal), { deviceId: '11', addressId: '33' })
+      expect(vm.nativeCanStart).toBe(true)
+      await vm.startNative()
+      expect(nativeApi.start).toHaveBeenCalledExactlyOnceWith(nativeScope.siteId, nativeScope.launchId, expect.any(AbortSignal), { deviceId: '11', addressId: '33' })
+      expect(nativeApi.target).toHaveBeenLastCalledWith(nativeScope.siteId, nativeScope.launchId, expect.any(AbortSignal))
+      expect(vm.nativeState).toBe('已完成')
+      expect(vm.nativeFacts).toHaveLength(3)
+      expect(vm.nativeCanStart).toBe(false)
+      expect(api.start).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
+  it('rejects stale/mismatched selection previews and never submits a task until the exact selected runtime target is verified', async () => {
+    enableNative()
+    nativeApi.ready.mockResolvedValue({ ...nativeTarget, status: 'ready', quick_ping_runtime_admission: true })
+    let resolveOld!: (value: unknown) => void
+    nativeApi.target.mockReturnValueOnce(new Promise(resolve => { resolveOld = resolve })).mockResolvedValueOnce(nativeTarget)
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
+    try {
+      await flushPromises()
+      const vm = wrapper.vm as unknown as { nativeAddressId: string; nativeCanStart: boolean; loadNativeDevice: (id:string) => Promise<void>; startNative: () => Promise<void> }
+      await vm.loadNativeDevice('11')
+      vm.nativeAddressId = '22'; await flushPromises()
+      const old = nativeApi.target.mock.calls[0]?.[2] as AbortSignal
+      vm.nativeAddressId = '33'; await flushPromises()
+      expect(old.aborted).toBe(true)
+      expect(vm.nativeCanStart).toBe(false) // response was for the wrong selected address
+      resolveOld(nativeTarget); await flushPromises()
+      expect(vm.nativeCanStart).toBe(false)
+      await vm.startNative()
+      expect(nativeApi.start).not.toHaveBeenCalled()
+      expect(api.start).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
+  it('does not display facts if the runtime admitted target differs from the user-selected preview', async () => {
+    enableNative()
+    nativeApi.ready.mockResolvedValue({ ...nativeTarget, status: 'ready', quick_ping_runtime_admission: true })
+    nativeApi.target.mockResolvedValueOnce(nativeTarget).mockResolvedValueOnce({ ...nativeTarget, address_id: 33, role: 'BACKUP', address: '127.0.0.2' })
+    nativeApi.start.mockResolvedValue({ ...nativeTarget, status: 'completed', task_id: 101, session_id: 202, completion_witness: 'PERSISTED' })
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
+    try {
+      await flushPromises()
+      const vm = wrapper.vm as unknown as { nativeAddressId: string; nativeCanStart: boolean; nativeState: string; nativeFacts: unknown[];
+        loadNativeDevice: (id:string) => Promise<void>; startNative: () => Promise<void> }
+      await vm.loadNativeDevice('11')
+      vm.nativeAddressId = '22'; await flushPromises()
+      expect(vm.nativeCanStart).toBe(true)
+      await vm.startNative()
+      expect(nativeApi.start).toHaveBeenCalledOnce()
+      expect(nativeApi.history).not.toHaveBeenCalled()
+      expect(vm.nativeFacts).toEqual([])
+      expect(vm.nativeState).toBe('已完成，结果待确认')
+      expect(vm.nativeCanStart).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
+  it('restores the exact admitted runtime target on page re-entry without a new preview or start', async () => {
+    enableNative()
+    nativeApi.ready.mockResolvedValue({ ...nativeTarget, status: 'ready', quick_ping_runtime_admission: true })
+    nativeApi.status.mockResolvedValue({ ...nativeTarget, status: 'completed', task_id: 101, session_id: 202, completion_witness: 'PERSISTED' })
+    nativeApi.history.mockResolvedValue(nativeVerifiedHistory())
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
+    try {
+      await flushPromises()
+      const vm = wrapper.vm as unknown as { nativeAddressId:string; nativeState:string; nativeFacts:unknown[]; nativeCanStart:boolean }
+      expect(nativeApi.target).toHaveBeenCalledExactlyOnceWith(nativeScope.siteId, nativeScope.launchId, expect.any(AbortSignal))
+      expect(vm.nativeAddressId).toBe('22')
+      expect(vm.nativeState).toBe('已完成')
+      expect(vm.nativeFacts).toHaveLength(3)
+      expect(vm.nativeCanStart).toBe(false)
+      expect(nativeApi.start).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
   it('restores a running native task from the V2 status caller after page re-entry', async () => {
     enableNative()
     nativeApi.status.mockResolvedValue({

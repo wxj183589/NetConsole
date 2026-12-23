@@ -156,6 +156,25 @@ describe('V2 integer catalog API', () => {
     )
   })
 
+  it('uses exact selected runtime device/address IDs for a read-only preview and admission POST body', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(JSON.stringify({}),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetchMock)
+    const launchId = 'a'.repeat(32), signal = new AbortController().signal
+    const selected = { deviceId: '9007199254740993', addressId: '7' }
+    await getIntegerQuickPingApprovedTarget('41', launchId, signal, selected)
+    await startIntegerQuickPing('41', launchId, signal, selected)
+    expect(fetchMock).toHaveBeenNthCalledWith(1,
+      `/api/v2/integer/quick-ping/target?site_id=41&launch_id=${launchId}&device_id=9007199254740993&address_id=7`,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }))
+    expect(fetchMock).toHaveBeenNthCalledWith(2,
+      `/api/v2/integer/quick-ping/start?site_id=41&launch_id=${launchId}`,
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ device_id: '9007199254740993', address_id: '7' }) }))
+    expect(() => startIntegerQuickPing('41', launchId, signal, { ...selected, addressId: '07' })).toThrow('整数设备')
+    expect(() => getIntegerQuickPingApprovedTarget('41', launchId, signal, { ...selected, addressId: '7\n' })).toThrow('整数设备')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
   it('passes only the approved prior-run scope and bounded page cursor', async () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({
       model: 'netconsole-v2-integer', schema_version: 1, site_id: '41', launch_id: 'b'.repeat(32),

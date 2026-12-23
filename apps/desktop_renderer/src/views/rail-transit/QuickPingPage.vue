@@ -12,7 +12,7 @@ import { t } from '../../i18n/runtime'
 import { apiErrorDetail } from '../../api/client'
 import {
   getIntegerCatalogDevice, getIntegerQuickPingApprovedTarget, getIntegerQuickPingHistory, getIntegerQuickPingStatus, getIntegerRuntimeReady,
-  listIntegerCatalogDevices, startIntegerQuickPing, stopIntegerQuickPing, quickPingHistoryTarget, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail,
+  listIntegerCatalogDevices, startIntegerQuickPing, stopIntegerQuickPing, quickPingHistoryTarget, integerQuickPingIdText, type IntegerCatalogDevicePage, type IntegerWireId, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail,
   type IntegerQuickPingApprovedTarget, type IntegerQuickPingFact, type IntegerQuickPingStatus,
 } from '../../api/v2IntegerCatalog'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
@@ -25,6 +25,12 @@ const nativeAtEntry = Boolean(getRuntimeConfig().integerPersistentReadOnly)
 const nativeMode = computed(() => { nativeRuntimeRevision.value; return props.nativeOnly === true || nativeAtEntry || Boolean(getRuntimeConfig().integerPersistentReadOnly) })
 const nativeScope = ref<{ siteId: string; launchId: string }>()
 const nativeApprovedTarget = ref<IntegerQuickPingApprovedTarget>()
+// A selected-target preview is explicitly not a grant/admission.
+const nativeRuntimeAdmission = ref(false)
+const nativeStartReady = ref(false)
+const nativeRuntimePreview = ref<IntegerQuickPingApprovedTarget>()
+const nativePreviewLoading = ref(false)
+const nativeDeviceNext = ref<IntegerWireId | null>(null)
 const nativeDevices = ref<IntegerCatalogDevice[]>([])
 const nativeDevice = ref<IntegerCatalogDeviceDetail>()
 const nativeDeviceId = ref('')
@@ -38,12 +44,14 @@ const nativeHistoryState = ref<'idle' | 'loading' | 'verified' | 'failed'>('idle
 const nativeCompletionWitness = ref<IntegerQuickPingStatus['completion_witness']>()
 const nativeTaskId = ref('')
 const nativeSessionId = ref('')
-const nativeConfiguration = computed(() => nativeApprovedTarget.value?.configuration)
+const nativeConfiguration = computed(() => (nativeApprovedTarget.value || nativeRuntimePreview.value)?.configuration)
 let nativeController: AbortController | undefined
 let nativeStopController: AbortController | undefined
 let nativeStopRevision = 0
 let nativeDeviceController: AbortController | undefined
 let nativeHistoryController: AbortController | undefined
+let nativePreviewController: AbortController | undefined
+let nativeCatalogController: AbortController | undefined
 let nativeGeneration = 0
 let nativeDeviceRequest = 0
 let nativeHistoryRequest = 0
@@ -52,9 +60,9 @@ let removeNativeRuntimeListener: (() => void) | undefined
 const nativeAddresses = computed(() => nativeDevice.value?.addresses.items || [])
 const nativeSelectedAddress = computed(() => nativeAddresses.value.find((item) => String(item.address_id) === nativeAddressId.value))
 const nativeCanStart = computed(() => {
-  const approved = nativeApprovedTarget.value
+  const approved = nativeRuntimeAdmission.value ? nativeRuntimePreview.value : nativeApprovedTarget.value
   const address = nativeSelectedAddress.value
-  return Boolean(!props.nativeStartBlocked && nativeState.value === '未开始' && nativeScope.value && approved && nativeDeviceId.value === String(approved.device_id)
+  return Boolean(!props.nativeStartBlocked && !nativePreviewLoading.value && nativeStartReady.value && nativeState.value === '未开始' && nativeScope.value && approved && nativeDeviceId.value === String(approved.device_id)
     && address && nativeAddressId.value === String(approved.address_id)
     && address.role === approved.role && address.address === approved.address)
 })
@@ -79,13 +87,15 @@ function resetNative(message = ''): void {
   nativeStopController?.abort()
   nativeDeviceController?.abort()
   nativeHistoryController?.abort()
+  nativePreviewController?.abort(); nativeCatalogController?.abort()
+  nativePreviewController = undefined; nativeCatalogController = undefined
   nativeController = undefined
   nativeStopController = undefined
   nativeDeviceController = undefined
   nativeHistoryController = undefined
   nativeScope.value = undefined
-  nativeApprovedTarget.value = undefined
-  nativeDevices.value = []
+  nativeApprovedTarget.value = undefined; nativeRuntimePreview.value = undefined; nativeRuntimeAdmission.value = false; nativeStartReady.value = false; nativePreviewLoading.value = false
+  nativeDevices.value = []; nativeDeviceNext.value = null
   nativeDevice.value = undefined
   nativeDeviceId.value = ''
   nativeAddressId.value = ''
@@ -124,20 +134,108 @@ function nativeOutcomeLabel(outcome: IntegerQuickPingFact['outcome']): string {
   return outcome === 'REPLY' ? '成功' : '未收到回复'
 }
 
-async function loadNativeDevice(deviceId: string): Promise<void> {
+function assertNativeTarget(target: IntegerQuickPingApprovedTarget, scope: { siteId: string; launchId: string }): void {
+  const config = target?.configuration
+  if (target?.model !== 'netconsole-v2-integer' || target.schema_version !== 1
+    || String(target.site_id) !== scope.siteId || target.launch_id !== scope.launchId
+    || !integerQuickPingIdText(target.device_id) || !integerQuickPingIdText(target.address_id)
+    || !['PRIMARY', 'BACKUP'].includes(target.role) || typeof target.address !== 'string' || !target.address
+    || !config || config.probe_count !== 3
+    || ![config.interval_ms, config.timeout_ms, config.packet_size].every(value => Number.isSafeInteger(value) && value > 0)) {
+    throw new Error('当前检测目标与原生局点或配置不匹配')
+  }
+}
+function sameNativeTarget(left: IntegerQuickPingApprovedTarget, right: IntegerQuickPingApprovedTarget): boolean {
+  return String(left.device_id) === String(right.device_id) && String(left.address_id) === String(right.address_id)
+    && left.role === right.role && left.address === right.address
+    && left.configuration.probe_count === right.configuration.probe_count
+    && left.configuration.interval_ms === right.configuration.interval_ms
+    && left.configuration.timeout_ms === right.configuration.timeout_ms
+    && left.configuration.packet_size === right.configuration.packet_size
+}
+function targetMatchesSelection(target: IntegerQuickPingApprovedTarget, allowRetired = false): boolean {
+  const address = nativeSelectedAddress.value
+  return Boolean(nativeDevice.value && (allowRetired || !nativeDevice.value.device.retired) && address
+    && String(target.device_id) === nativeDeviceId.value && String(target.address_id) === nativeAddressId.value
+    && target.role === address.role && target.address === address.address)
+}
+function clearPreview(): void {
+  nativePreviewController?.abort(); nativePreviewController = undefined
+  nativeRuntimePreview.value = undefined; nativePreviewLoading.value = false
+}
+async function previewNativeTarget(): Promise<void> {
+  clearPreview()
+  const scope = nativeScope.value, address = nativeSelectedAddress.value, device = nativeDevice.value
+  if (!nativeRuntimeAdmission.value || nativeSelectionLocked.value || !scope || !exactNativeScope(scope)
+    || !device || device.device.retired || !address) return
+  const generation = nativeGeneration
+  const selection = { deviceId: nativeDeviceId.value, addressId: nativeAddressId.value }
+  const request = nativePreviewController = new AbortController()
+  nativePreviewLoading.value = true; nativeError.value = ''
+  try {
+    const target = await getIntegerQuickPingApprovedTarget(scope.siteId, scope.launchId, request.signal, selection)
+    if (generation !== nativeGeneration || nativePreviewController !== request || request.signal.aborted || !exactNativeScope(scope)
+      || nativeSelectionLocked.value || selection.deviceId !== nativeDeviceId.value || selection.addressId !== nativeAddressId.value) return
+    assertNativeTarget(target, scope)
+    if (!targetMatchesSelection(target)) throw new Error('当前选定设备地址与原生目录预检不匹配')
+    nativeRuntimePreview.value = target
+  } catch (cause) {
+    if (generation === nativeGeneration && nativePreviewController === request && !request.signal.aborted && exactNativeScope(scope)) {
+      nativeError.value = nativeErrorText(cause, '未取得当前设备管理地址的检测预检，请重新选择。')
+    }
+  } finally {
+    if (nativePreviewController === request) { nativePreviewController = undefined; nativePreviewLoading.value = false }
+  }
+}
+function appendNativeDevices(page: IntegerCatalogDevicePage, scope: { siteId: string; launchId: string }, append = false): void {
+  if (String(page.site_id) !== scope.siteId || page.launch_id !== scope.launchId || !Array.isArray(page.items)
+    || page.items.length > 500 || typeof page.has_more !== 'boolean'
+    || page.has_more && (integerQuickPingIdText(page.next_cursor) === null || !page.items.length
+      || String(page.next_cursor) !== String(page.items.at(-1)?.device_id))
+    || !page.has_more && page.next_cursor !== null) throw new Error('设备目录页或游标无效')
+  const items = nativeRuntimeAdmission.value ? page.items.filter(item => !item.retired) : page.items
+  if (append) {
+    const existing = new Set(nativeDevices.value.map(row => String(row.device_id)))
+    nativeDevices.value = [...nativeDevices.value, ...items.filter(row => !existing.has(String(row.device_id)))]
+  } else nativeDevices.value = items
+  nativeDeviceNext.value = page.next_cursor
+}
+async function loadMoreNativeDevices(): Promise<void> {
+  const scope = nativeScope.value, after = nativeDeviceNext.value
+  if (!nativeRuntimeAdmission.value || !scope || !exactNativeScope(scope) || after === null
+    || nativeSelectionLocked.value || nativeLoading.value) return
+  const generation = nativeGeneration, request = nativeCatalogController = new AbortController()
+  nativeLoading.value = true
+  try {
+    const page = await listIntegerCatalogDevices(scope.siteId, { limit: 500, afterId: after, signal: request.signal })
+    if (generation !== nativeGeneration || nativeCatalogController !== request || request.signal.aborted || !exactNativeScope(scope)) return
+    if (page.has_more && String(page.next_cursor) === String(after)) throw new Error('设备目录游标未前进')
+    appendNativeDevices(page, scope, true)
+  } catch (cause) {
+    if (generation === nativeGeneration && nativeCatalogController === request && !request.signal.aborted && exactNativeScope(scope))
+      nativeError.value = nativeErrorText(cause, '更多设备暂时不可读取。')
+  } finally {
+    if (nativeCatalogController === request) { nativeCatalogController = undefined; nativeLoading.value = false }
+  }
+}
+
+async function loadNativeDevice(deviceId: string, restoring = false): Promise<void> {
   const scope = nativeScope.value
-  if (!scope || !exactNativeScope(scope) || !deviceId || nativeSelectionLocked.value) return
+  if (!scope || !exactNativeScope(scope) || !deviceId || (!restoring && nativeSelectionLocked.value)
+    || nativeRuntimeAdmission.value && !restoring && !nativeDevices.value.some(device => String(device.device_id) === deviceId)) return
   const generation = nativeGeneration
   const request = ++nativeDeviceRequest
   nativeDeviceController?.abort()
   const controller = nativeDeviceController = new AbortController()
   nativeLoading.value = true
   nativeError.value = ''
+  clearPreview()
   nativeDevice.value = undefined
   nativeAddressId.value = ''
-  nativeFacts.value = []; nativeHistoryState.value = 'idle'; nativeCompletionWitness.value = undefined
-  nativeTaskId.value = ''
-  nativeSessionId.value = ''
+  if (!restoring) {
+    nativeFacts.value = []; nativeHistoryState.value = 'idle'; nativeCompletionWitness.value = undefined
+    nativeTaskId.value = ''; nativeSessionId.value = ''
+  }
   try {
     const detail = await getIntegerCatalogDevice(scope.siteId, deviceId, { signal: controller.signal })
     if (generation !== nativeGeneration || request !== nativeDeviceRequest || controller.signal.aborted || !exactNativeScope(scope)) return
@@ -146,13 +244,14 @@ async function loadNativeDevice(deviceId: string): Promise<void> {
     nativeDevice.value = detail
     nativeDeviceId.value = deviceId
     nativeAddressId.value = ''
+    if (restoring && !nativeDevices.value.some(item => String(item.device_id) === deviceId)) nativeDevices.value = [...nativeDevices.value, detail.device]
   } catch (cause) {
     if (generation === nativeGeneration && request === nativeDeviceRequest && !controller.signal.aborted) {
       nativeError.value = nativeErrorText(cause, '设备信息暂时不可用，请稍后重试。')
     }
   } finally {
     if (nativeDeviceController === controller) nativeDeviceController = undefined
-    if (generation === nativeGeneration && request === nativeDeviceRequest) nativeLoading.value = false
+    if (!restoring && generation === nativeGeneration && request === nativeDeviceRequest) nativeLoading.value = false
   }
 }
 
@@ -168,13 +267,13 @@ async function initializeNative(): Promise<void> {
   nativeController?.abort()
   const controller = nativeController = new AbortController()
   nativeStopController?.abort(); nativeStopController = undefined
-  nativeDeviceController?.abort()
-  nativeHistoryController?.abort()
+  nativeDeviceController?.abort(); nativeCatalogController?.abort(); nativeCatalogController = undefined
+  nativeHistoryController?.abort(); clearPreview()
   nativeDeviceRequest += 1
   nativeHistoryRequest += 1
   nativeScope.value = undefined
-  nativeApprovedTarget.value = undefined
-  nativeDevices.value = []
+  nativeApprovedTarget.value = undefined; nativeRuntimeAdmission.value = false; nativeStartReady.value = false
+  nativeDevices.value = []; nativeDeviceNext.value = null
   nativeDevice.value = undefined
   nativeDeviceId.value = ''
   nativeAddressId.value = ''
@@ -185,43 +284,63 @@ async function initializeNative(): Promise<void> {
   nativeState.value = '未开始'
   nativeLoading.value = true
   nativeError.value = ''
-  try {
-    const [ready, approved, page] = await Promise.all([
-      getIntegerRuntimeReady(controller.signal),
-      getIntegerQuickPingApprovedTarget(scope.siteId, scope.launchId, controller.signal),
-      listIntegerCatalogDevices(scope.siteId, { limit: 500, signal: controller.signal }),
-    ])
-    if (generation !== nativeGeneration || controller.signal.aborted || String(ready.site_id) !== scope.siteId || ready.launch_id !== scope.launchId
-      || ready.status !== 'ready' || String(approved.site_id) !== scope.siteId || approved.launch_id !== scope.launchId
-      || String(page.site_id) !== scope.siteId || page.launch_id !== scope.launchId) return
-    nativeScope.value = scope
-    nativeApprovedTarget.value = approved
-    nativeDevices.value = page.items
-    await loadNativeDevice(String(approved.device_id))
-    if (generation !== nativeGeneration || controller.signal.aborted) return
-    if (nativeDevice.value && !nativeAddresses.value.some((item) => String(item.address_id) === String(approved.address_id))) {
-      throw new Error('当前设备不包含可用的管理地址')
-    }
-    if (!nativeDevice.value) throw new Error('当前设备信息暂时不可用')
-    nativeAddressId.value = String(approved.address_id)
-    const status = await getIntegerQuickPingStatus(scope.siteId, scope.launchId, controller.signal)
-    if (generation !== nativeGeneration || controller.signal.aborted) return
-    if (String(status.site_id) !== scope.siteId || status.launch_id !== scope.launchId) {
-      throw new Error('Quick Ping 状态与当前局点不匹配')
-    }
+  const current = () => generation === nativeGeneration && !controller.signal.aborted && exactNativeScope(scope)
+  const applyStatus = (status: IntegerQuickPingStatus) => {
+    if (String(status.site_id) !== scope.siteId || status.launch_id !== scope.launchId) throw new Error('Quick Ping 状态与当前局点不匹配')
     nativeState.value = nativeStatusLabel(status)
+    nativeStartReady.value = status.status === 'ready'
     if (status.status === 'completed') nativeCompletionWitness.value = status.completion_witness
     if (status.task_id !== undefined) nativeTaskId.value = String(status.task_id)
     if (status.session_id !== undefined) nativeSessionId.value = String(status.session_id)
+  }
+  try {
+    const [ready, page] = await Promise.all([
+      getIntegerRuntimeReady(controller.signal), listIntegerCatalogDevices(scope.siteId, { limit: 500, signal: controller.signal }),
+    ])
+    if (!current()) return
+    if (String(ready.site_id) !== scope.siteId || ready.launch_id !== scope.launchId || ready.status !== 'ready'
+      || ready.model !== 'netconsole-v2-integer' || ready.schema_version !== 1) throw new Error('当前局点运行时不匹配')
+    nativeScope.value = scope
+    nativeRuntimeAdmission.value = ready.quick_ping_runtime_admission === true
+    appendNativeDevices(page, scope)
+    let status: IntegerQuickPingStatus | undefined
+    if (nativeRuntimeAdmission.value) {
+      // A normal enrolled runtime exposes status before any per-task grant.
+      // A READY runtime has no admitted target: user selects actual Catalog IDs.
+      status = await getIntegerQuickPingStatus(scope.siteId, scope.launchId, controller.signal)
+      if (!current()) return
+      applyStatus(status)
+      if (status.status === 'ready') return
+    }
+    // Existing fixed-scope native tests/owners, or restoring this runtime's
+    // actual admitted target. No fallback to old acquisition APIs.
+    const admitted = await getIntegerQuickPingApprovedTarget(scope.siteId, scope.launchId, controller.signal)
+    if (!current()) return
+    assertNativeTarget(admitted, scope)
+    nativeApprovedTarget.value = admitted
+    const restoringDeviceRequest = nativeDeviceRequest + 1
+    await loadNativeDevice(String(admitted.device_id), true)
+    if (!current() || nativeDeviceRequest !== restoringDeviceRequest) return
+    if (!nativeDevice.value || !nativeAddresses.value.some(item => String(item.address_id) === String(admitted.address_id))) {
+      throw new Error('当前设备不包含可用的管理地址')
+    }
+    nativeAddressId.value = String(admitted.address_id)
+    if (!targetMatchesSelection(admitted, true)) {
+      nativeDevice.value = undefined; nativeDeviceId.value = ''; nativeAddressId.value = ''
+      throw new Error('当前原生目标与设备目录管理地址不匹配')
+    }
+    if (!status) {
+      status = await getIntegerQuickPingStatus(scope.siteId, scope.launchId, controller.signal)
+      if (!current()) return
+      applyStatus(status)
+    }
     if (status.status === 'completed' && nativeTaskId.value && nativeSessionId.value) {
-      if (!await readNativeHistory(nativeTaskId.value, nativeSessionId.value, controller.signal)
-        && generation === nativeGeneration && !controller.signal.aborted && exactNativeScope(scope)) {
-        nativeState.value = '已完成，结果待确认'
-      }
+      if (!await readNativeHistory(nativeTaskId.value, nativeSessionId.value, controller.signal) && current()) nativeState.value = '已完成，结果待确认'
     }
   } catch (cause) {
-    if (generation === nativeGeneration && !controller.signal.aborted) {
-      nativeState.value = '暂不可用'
+    if (current()) {
+      if (nativeState.value.startsWith('已完成')) nativeState.value = '已完成，结果待确认'
+      else if (!['检测中', '停止未确认', '已取消', '失败'].includes(nativeState.value)) nativeState.value = '暂不可用'
       nativeError.value = nativeErrorText(cause, '快速检测暂时不可用，请稍后重试。')
     }
   } finally { if (nativeController === controller) nativeLoading.value = false }
@@ -296,11 +415,34 @@ async function readNativeHistory(taskId: string, sessionId: string, parentSignal
   }
 }
 
+async function readRuntimeAdmittedTarget(scope: { siteId: string; launchId: string }, signal: AbortSignal,
+  expected?: IntegerQuickPingApprovedTarget): Promise<IntegerQuickPingApprovedTarget> {
+  const target = await getIntegerQuickPingApprovedTarget(scope.siteId, scope.launchId, signal)
+  assertNativeTarget(target, scope)
+  if (expected && !sameNativeTarget(target, expected)) throw new Error('实际接纳设备地址与用户选定预检目标不匹配')
+  return target
+}
 async function retryNativeHistory(): Promise<void> {
   const scope = nativeScope.value
   if (!scope || !exactNativeScope(scope) || nativeLoading.value || !nativeState.value.startsWith('已完成')
     || !nativeTaskId.value || !nativeSessionId.value) return
-  await readNativeHistory(nativeTaskId.value, nativeSessionId.value)
+  if (nativeRuntimeAdmission.value && !nativeApprovedTarget.value) {
+    const generation = nativeGeneration, request = nativeHistoryController = new AbortController()
+    nativeLoading.value = true; nativeHistoryState.value = 'loading'; nativeError.value = ''
+    try {
+      const admitted = await readRuntimeAdmittedTarget(scope, request.signal, nativeRuntimePreview.value)
+      if (generation !== nativeGeneration || nativeHistoryController !== request || request.signal.aborted || !exactNativeScope(scope)) return
+      nativeApprovedTarget.value = admitted
+    } catch (cause) {
+      if (generation === nativeGeneration && nativeHistoryController === request && !request.signal.aborted && exactNativeScope(scope)) {
+        nativeHistoryState.value = 'failed'; nativeError.value = nativeErrorText(cause, '实际接纳目标暂不可读取。')
+      }
+      return
+    } finally {
+      if (nativeHistoryController === request) { nativeHistoryController = undefined; nativeLoading.value = false }
+    }
+  }
+  if (nativeApprovedTarget.value && exactNativeScope(scope)) await readNativeHistory(nativeTaskId.value, nativeSessionId.value)
 }
 async function startNative(): Promise<void> {
   const scope = nativeScope.value
@@ -309,11 +451,13 @@ async function startNative(): Promise<void> {
     return
   }
   const generation = nativeGeneration, stopRevision = nativeStopRevision
+  const preview = nativeRuntimeAdmission.value ? nativeRuntimePreview.value : undefined
+  if (nativeRuntimeAdmission.value && (!preview || !targetMatchesSelection(preview))) return
   nativeController?.abort()
   nativeHistoryController?.abort()
   nativeLoading.value = true
   nativeError.value = ''
-  nativeState.value = '检测中'
+  nativeState.value = '检测中'; nativeStartReady.value = false
   nativeFacts.value = []; nativeHistoryState.value = 'idle'; nativeCompletionWitness.value = undefined
   nativeTaskId.value = ''
   nativeSessionId.value = ''
@@ -323,7 +467,11 @@ async function startNative(): Promise<void> {
   const current = () => generation === nativeGeneration && nativeController === controller
     && stopRevision === nativeStopRevision && !controller.signal.aborted && exactNativeScope(scope)
   try {
-    const started = await startIntegerQuickPing(scope.siteId, scope.launchId, controller.signal)
+    // The runtime command carries only selected Catalog identities. The
+    // trusted backend allocates the native task/session; preview is read-only.
+    const started = preview
+      ? await startIntegerQuickPing(scope.siteId, scope.launchId, controller.signal, { deviceId: String(preview.device_id), addressId: String(preview.address_id) })
+      : await startIntegerQuickPing(scope.siteId, scope.launchId, controller.signal)
     if (!current()) return
     if (String(started.site_id) !== scope.siteId || started.launch_id !== scope.launchId) {
       throw new Error('Quick Ping 结果与当前局点不匹配')
@@ -348,6 +496,11 @@ async function startNative(): Promise<void> {
     const taskId = String(started.task_id), sessionId = String(started.session_id)
     nativeTaskId.value = taskId
     nativeSessionId.value = sessionId
+    if (preview) {
+      const admitted = await readRuntimeAdmittedTarget(scope, controller.signal, preview)
+      if (!current()) return
+      nativeApprovedTarget.value = admitted
+    }
     if (!await readNativeHistory(taskId, sessionId, controller.signal)) return
     if (current()) nativeState.value = nativeStatusLabel(started)
   } catch (cause) {
@@ -355,8 +508,13 @@ async function startNative(): Promise<void> {
       // A lost start response may still represent an admitted/running task.
       // Keep the approved native stop action available; never re-submit it.
       const status = apiErrorDetail(cause).status
-      nativeState.value = status === 401 || status === 403 ? '暂不可用' : '停止未确认'
-      nativeError.value = nativeErrorText(cause, '快速检测结果未确认，请通过停止检测核对任务状态。')
+      if (nativeState.value.startsWith('已完成')) {
+        nativeState.value = '已完成，结果待确认'; nativeHistoryState.value = 'failed'
+        nativeError.value = nativeErrorText(cause, '已完成任务的实际接纳目标暂不可读取。')
+      } else {
+        nativeState.value = status === 401 || status === 403 ? '暂不可用' : '停止未确认'
+        nativeError.value = nativeErrorText(cause, '快速检测结果未确认，请通过停止检测核对任务状态。')
+      }
     }
   } finally { if (nativeController === controller) nativeLoading.value = false }
 }
@@ -392,6 +550,11 @@ async function stopNative(): Promise<void> {
         nativeError.value = '已完成的 Quick Ping 未取得任务或历史证据。'
         return
       }
+      if (nativeRuntimeAdmission.value && !nativeApprovedTarget.value) {
+        const admitted = await readRuntimeAdmittedTarget(scope, controller.signal, nativeRuntimePreview.value)
+        if (!current()) return
+        nativeApprovedTarget.value = admitted
+      }
       if (await readNativeHistory(nativeTaskId.value, nativeSessionId.value, controller.signal) && current()) {
         nativeState.value = nativeStatusLabel(stopped)
       }
@@ -404,8 +567,8 @@ async function stopNative(): Promise<void> {
     }
   } catch (cause) {
     if (current()) {
-      nativeState.value = '停止未确认'
-      nativeError.value = nativeErrorText(cause, '停止尚未确认完成，请重试停止检测或使用统一排空。')
+      if (nativeState.value.startsWith('已完成')) { nativeHistoryState.value = 'failed'; nativeError.value = nativeErrorText(cause, '已完成任务的实际接纳目标暂不可读取。') }
+      else { nativeState.value = '停止未确认'; nativeError.value = nativeErrorText(cause, '停止尚未确认完成，请重试停止检测或使用统一排空。') }
     }
   } finally {
     if (nativeStopController === controller) nativeStopController = undefined
@@ -424,6 +587,11 @@ onMounted(() => {
 watch([() => activeSiteContext.value?.siteId, () => activeSiteContext.value?.revision, siteContextState], () => {
   if (nativeMode.value) void initializeNative()
 })
+function selectNativeAddress(addressId: unknown): void {
+  if (typeof addressId === 'string' && !nativeSelectionLocked.value && !nativeLoading.value
+    && nativeAddresses.value.some(address => String(address.address_id) === String(addressId))) nativeAddressId.value = String(addressId)
+}
+watch(nativeAddressId, () => { if (nativeRuntimeAdmission.value && !nativeSelectionLocked.value) void previewNativeTarget() }, { flush: 'sync' })
 watch(nativeHistoryRange, () => {
   if (nativeTaskId.value && nativeSessionId.value && nativeScope.value && nativeState.value.startsWith('已完成')) {
     void readNativeHistory(nativeTaskId.value, nativeSessionId.value)
@@ -771,7 +939,8 @@ onBeforeUnmount(() => {
         <el-select :model-value="nativeDeviceId" placeholder="选择设备" filterable :disabled="nativeSelectionLocked || nativeLoading" :loading="nativeLoading" @update:model-value="loadNativeDevice">
           <el-option v-for="device in nativeDevices" :key="String(device.device_id)" :label="device.name" :value="String(device.device_id)" />
         </el-select>
-        <el-select v-model="nativeAddressId" placeholder="选择管理地址" :disabled="!nativeDevice || nativeSelectionLocked || nativeLoading" :loading="nativeLoading">
+        <el-button v-if="nativeRuntimeAdmission && nativeDeviceNext !== null" :disabled="nativeSelectionLocked || nativeLoading" @click="loadMoreNativeDevices">更多设备</el-button>
+        <el-select :model-value="nativeAddressId" @update:model-value="selectNativeAddress" placeholder="选择管理地址" :disabled="!nativeDevice || nativeSelectionLocked || nativeLoading" :loading="nativeLoading">
           <el-option v-for="address in nativeAddresses" :key="String(address.address_id)" :label="`${address.role === 'PRIMARY' ? '主用' : '备用'} · ${address.address}`" :value="String(address.address_id)" />
         </el-select>
         <el-button type="primary" :loading="nativeLoading" :disabled="!nativeCanStart" @click="startNative">开始检测</el-button>
@@ -779,7 +948,9 @@ onBeforeUnmount(() => {
       </div>
       <div class="selected-targets">
         <span v-if="nativeDevice && nativeSelectedAddress">{{ nativeDevice.device.name }} · {{ nativeSelectedAddress.address }}</span>
+        <span v-else-if="nativeApprovedTarget">已接纳目标 · {{ nativeApprovedTarget.role === 'PRIMARY' ? '主用' : '备用' }} · {{ nativeApprovedTarget.address }}</span>
         <span v-else>请选择设备和管理地址</span>
+        <span v-if="nativeRuntimeAdmission && nativePreviewLoading" class="muted">正在核对选定管理地址</span>
         <span v-if="nativeConfiguration" class="muted">{{ nativeConfiguration.probe_count }} 次探测 · 间隔 {{ nativeConfiguration.interval_ms }} ms · 超时 {{ nativeConfiguration.timeout_ms }} ms · 包大小 {{ nativeConfiguration.packet_size }} 字节</span>
       </div>
       <el-alert v-if="nativeError" :title="nativeError" type="error" :closable="false" />

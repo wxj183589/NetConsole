@@ -12,6 +12,8 @@ export interface IntegerRuntimeReady {
   write_enabled?: boolean
   /** Host permits a no-evidence correction request; the writer still proves eligibility. */
   address_correction_enabled?: boolean
+  /** Enrolled product runtime can admit a user-selected native Quick Ping. */
+  quick_ping_runtime_admission?: boolean
 }
 
 export interface IntegerCatalogDevice {
@@ -287,13 +289,26 @@ export interface IntegerQuickPingHistoryOptions {
   signal?: AbortSignal
 }
 
+export interface IntegerQuickPingSelection {
+  deviceId: string
+  addressId: string
+}
+function quickPingSelectedTarget(selection: IntegerQuickPingSelection): { device_id: string; address_id: string } {
+  if (typeof selection.deviceId !== 'string' || typeof selection.addressId !== 'string'
+    || selection.deviceId !== selection.deviceId.trim() || selection.addressId !== selection.addressId.trim()
+    || !validIntegerId(selection.deviceId) || !validIntegerId(selection.addressId)) {
+    throw new Error('请选择有效的整数设备及管理地址')
+  }
+  return { device_id: selection.deviceId, address_id: selection.addressId }
+}
+
 export function startIntegerQuickPing(
-  siteId: string, launchId: string, signal?: AbortSignal,
+  siteId: string, launchId: string, signal?: AbortSignal, selection?: IntegerQuickPingSelection,
 ): Promise<IntegerQuickPingStart> {
   const params = new URLSearchParams({ site_id: siteId, launch_id: launchId })
   return apiRequest<IntegerQuickPingStart>(
     `/api/v2/integer/quick-ping/start?${params}`,
-    { method: 'POST', ...(signal ? { signal } : {}), coalesce: false },
+    { method: 'POST', ...(selection ? { body: JSON.stringify(quickPingSelectedTarget(selection)) } : {}), ...(signal ? { signal } : {}), coalesce: false },
   )
 }
 
@@ -318,9 +333,9 @@ export function stopIntegerQuickPing(
 }
 
 export function getIntegerQuickPingApprovedTarget(
-  siteId: string, launchId: string, signal?: AbortSignal,
+  siteId: string, launchId: string, signal?: AbortSignal, selection?: IntegerQuickPingSelection,
 ): Promise<IntegerQuickPingApprovedTarget> {
-  const params = new URLSearchParams({ site_id: siteId, launch_id: launchId })
+  const params = new URLSearchParams({ site_id: siteId, launch_id: launchId, ...(selection ? quickPingSelectedTarget(selection) : {}) })
   return apiRequest<IntegerQuickPingApprovedTarget>(
     `/api/v2/integer/quick-ping/target?${params}`,
     signal ? { signal, coalesce: false } : { coalesce: false },
