@@ -2,7 +2,7 @@
 import { mount,flushPromises } from '@vue/test-utils'
 import { createRouter,createMemoryHistory } from 'vue-router'
 import { defineComponent } from 'vue'
-import { afterEach,beforeEach,expect,it,vi } from 'vitest'
+import { afterEach,beforeAll,beforeEach,expect,it,vi } from 'vitest'
 import { setSiteContextMode,clearSiteContext } from '../../stores/siteContext'
 const m=vi.hoisted(()=>({api:vi.fn(),scope:'3',launch:'a'.repeat(32),listener:undefined as undefined|(()=>void)}))
 vi.mock('../../api/client',()=>({apiRequest:m.api}))
@@ -37,6 +37,8 @@ async function mounted(tab='logs'){
   await flushPromises()
   return {view,router}
 }
+// Compile the real lazy workspace before measuring user-operation assertions on cold workers.
+beforeAll(async()=>{await import('./NativeMaintenanceWorkspace.vue')},15000)
 beforeEach(()=>{m.scope='3';setSiteContextMode('legacy');m.api.mockResolvedValue(snapshot())})
 afterEach(()=>{setSiteContextMode('legacy');clearSiteContext();vi.clearAllMocks()})
 it('native route renders actual API metadata, filters errors and shows running version without legacy endpoints',async()=>{
