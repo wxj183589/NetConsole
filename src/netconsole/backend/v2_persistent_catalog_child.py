@@ -246,8 +246,11 @@ class _SelectedStaticActions:
             else:
                 path = _path(message["path"])
                 if command == "export-selected-static":
-                    export_selected_static(path, operator=self.operator, data_root=self.receipt.root,
-                                           site_id=site_id, capture=self.capture)
+                    approved=self.receipt
+                    export_selected_static(path, operator=self.operator, data_root=approved.root,
+                                           site_id=site_id, capture=self.capture,
+                                           expected_digest=approved.static_snapshot_sha256,
+                                           verify_current=lambda:self.verify_owner() and self.receipt==approved)
                     result = "saved"
                 else:
                     selected = preview_selected_static(path, operator=self.operator, primary=self.receipt)

@@ -1694,3 +1694,47 @@ def test_version_upgrade_first_confirmed_existing_ap_associations(admitted,monke
         db.execute("UPDATE devices SET retired=1 WHERE device_id=?",(ap,))
     with pytest.raises(ValueError,match="active existing"):
         create_static_upgrade(base,writer._static_snapshot(source),site_id=8)
+
+
+@pytest.mark.parametrize("consumed",[False,True])
+def test_version_upgrade_fills_missing_management_roles_without_reuse_or_history_changes(admitted,consumed):
+    from contextlib import closing
+    from netconsole.application.rail_transit.v2_static_catalog_upgrade import create_static_upgrade,apply_static_upgrade
+    owner=admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        backup_only=session.mutate(lambda site:site.save_device("Backup-only device",kind="other",org_id=None,
+                                                               primary_address=None,backup_address="192.0.2.57"))
+    with closing(admitted.site._open("history",writable=True)) as db,db:
+        db.execute("INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES (?,1,123,'prior')",(backup_only,))
+    before={p:p.read_bytes() for p in [admitted.site.directory/f"{domain}.sqlite3" for domain in ("dynamic","tasks","history")]}
+    base=writer._static_snapshot(admitted.site)
+    source_root=admitted.root.parent/"management-upgrade-source";source_root.mkdir()
+    source=foundation.initialize_integer_site_from_snapshot(source_root,8,base)
+    backup=source.register_management_address(admitted.device,"BACKUP","192.0.2.2")
+    primary=source.register_management_address(backup_only,"PRIMARY","192.0.2.58")
+    target=writer._static_snapshot(source)
+    package=create_static_upgrade(base,target,site_id=8)
+    assert json.loads(package)["schema"]==1  # Already supported, no new format required.
+    prior=owner.static_receipt
+    if consumed:
+        with closing(admitted.site._open("static",writable=True)) as db,db:
+            db.execute("UPDATE sqlite_sequence SET seq=? WHERE name='management_addresses'",(primary,))
+    with owner.metadata_writer().open(runtime=owner) as session:
+        if consumed:
+            with pytest.raises(ValueError,match="consumed integer ID"):
+                session.mutate(lambda site:apply_static_upgrade(site,package,expected_base=prior.static_snapshot_sha256),managed_transfer=True)
+        else:
+            assert session.mutate(lambda site:apply_static_upgrade(site,package,expected_base=prior.static_snapshot_sha256),managed_transfer=True)=={"management_addresses":2}
+    reopened=admitted.admission()
+    with reopened.hold_site() as (site,_,__):
+        with closing(site._open("static")) as db:
+            actual=db.execute("SELECT address_id,device_id,role,address FROM management_addresses ORDER BY address_id").fetchall()
+    expected=[(1,admitted.device,"PRIMARY","192.0.2.1"),(2,backup_only,"BACKUP","192.0.2.57")]
+    assert backup==3 and primary==4
+    assert actual==(expected if consumed else [*expected,(backup,admitted.device,"BACKUP","192.0.2.2"),(primary,backup_only,"PRIMARY","192.0.2.58")])
+    assert all(p.read_bytes()==data for p,data in before.items())
+    assert writer._static_snapshot(admitted.site)==(base if consumed else target)
+    with closing(source._open("static",writable=True)) as db,db:
+        db.execute("UPDATE management_addresses SET address='192.0.2.99' WHERE address_id=1")
+    with pytest.raises(ValueError,match="cannot modify"):
+        create_static_upgrade(target,writer._static_snapshot(source),site_id=8)

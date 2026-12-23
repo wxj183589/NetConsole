@@ -133,3 +133,25 @@ def test_selected_import_rejects_changed_file_identity_or_unenrolled_session(ses
     assert session.command("export-selected-static",path=str(session.folder/"No.json"))["status"]=="failed"
     assert not (session.root/str(session.candidate)).exists()
     assert not list(session.operator.iterdir())
+
+
+@pytest.mark.parametrize("drift",["same-site-unenrolled","owner-stopped","revision-changed"])
+def test_selected_static_export_rejects_unconfirmed_capture_before_publication(session,drift):
+    from dataclasses import replace
+    output=session.folder/"NeverPublish.json"
+    previously=session.folder/"Existing.json";previously.write_bytes(b"do not touch")
+    target=json.loads(session.original)
+    target["records"]["devices"][0]["name"]="Unconfirmed same-site name"
+    changed=json.dumps(target,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()
+    def capture():
+        if drift=="owner-stopped":
+            session.ready["active"]=False
+        elif drift=="revision-changed":
+            session.actions.receipt=replace(session.receipt,static_snapshot_sha256=sha256(changed).hexdigest())
+        return changed if drift=="same-site-unenrolled" else session.original
+    session.actions.capture=capture
+    assert session.command("export-selected-static",path=str(output))["status"]=="failed"
+    assert not output.exists()
+    assert sorted(p.name for p in session.folder.iterdir())==["Existing.json"]
+    assert previously.read_bytes()==b"do not touch"
+    assert all((session.root/path).read_bytes()==data for path,data in session.before.items())

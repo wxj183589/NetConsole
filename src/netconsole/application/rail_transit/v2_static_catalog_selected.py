@@ -37,9 +37,16 @@ def _selected_parent(path: Path, *, operator: Path, data_root: Path):
         yield parent, filename
 
 
-def export_selected_static(path: Path, *, operator: Path, data_root: Path, site_id: int, capture):
+def export_selected_static(path: Path, *, operator: Path, data_root: Path, site_id: int, capture,
+                           expected_digest: str, verify_current):
     with _selected_parent(path, operator=operator, data_root=data_root) as (parent, filename):
-        publish_static_catalog_export(parent, filename, capture(), site_id=site_id)
+        raw=capture()
+        # A syntactically valid same-site snapshot is not proof of the
+        # enrolled revision. Verify the actual bytes and re-read the protected
+        # owner after capture, before creating any stage or output file.
+        if (sha256(raw).hexdigest()!=expected_digest or not verify_current()):
+            raise PermissionError("selected Static export revision is no longer independently confirmed")
+        publish_static_catalog_export(parent, filename, raw, site_id=site_id)
 
 
 @dataclass(frozen=True, slots=True)
