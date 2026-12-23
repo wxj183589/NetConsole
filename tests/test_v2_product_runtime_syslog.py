@@ -1,6 +1,5 @@
 """Ordinary product Syslog dual-protocol sockets, native Raw/Facts and restart."""
 import socket
-import sqlite3
 import pytest
 
 from fastapi.testclient import TestClient
@@ -16,6 +15,9 @@ from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
 from test_v2_product_runtime_heartbeat import runtime_site_fixture, enrolled  # noqa: F401
 from test_v2_product_heartbeat_approval import _wait
+from test_v2_persistent_syslog_raw_run import (
+    assert_runtime_syslog_counts, runtime_syslog_test_receive_bounds, corrupt_runtime_syslog_test_raw_binding,
+)
 
 
 def _port():
@@ -97,9 +99,7 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             assert all(task["outcome"]=="OBSERVED" and task["fact_count"]==1 for task in current["tasks"])
         assert run_ids[1]>run_ids[0]
         assert client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200
-    with sqlite3.connect(leaf/"history.sqlite3") as db:
-        assert db.execute("SELECT count(*) FROM syslog_facts").fetchone() == (4,)
-        assert db.execute("SELECT count(*) FROM collection_history_index WHERE operation='SYSLOG' AND outcome='OBSERVED'").fetchone() == (4,)
+    assert_runtime_syslog_counts(leaf)
     assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 2
     if additive:
         assert {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} == primary_before
@@ -112,8 +112,7 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     monkeypatch.setattr(replay, "_protected_profile", protected)
     reopened = ProductRuntimeAdmission(owned._selection, owned._receipt, "b"*32)
-    with sqlite3.connect(leaf/"history.sqlite3") as db:
-        low, high = db.execute("SELECT MIN(received_ns),MAX(received_ns) FROM syslog_facts").fetchone()
+    low, high = runtime_syslog_test_receive_bounds(leaf)
     params = {"site_id":str(reopened.enrollment.site_id),"requested_launch_id":reopened.launch_id,
               "device_id":"11","address_id":"22","received_from_ns":str(low),
               "received_before_ns":str(high+1),"limit":2}
@@ -139,6 +138,5 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         raw_path.write_bytes(original + b"x")
         assert client.get(endpoint,params=params,headers=headers).status_code == 503
         raw_path.write_bytes(original)
-        with sqlite3.connect(leaf/"tasks.sqlite3") as db:
-            db.execute("UPDATE collection_admissions SET raw_file_id=? WHERE task_id=(SELECT MIN(task_id) FROM collection_admissions WHERE operation='SYSLOG')",("f"*32,))
+        corrupt_runtime_syslog_test_raw_binding(leaf)
         assert client.get(endpoint,params=params,headers=headers).status_code == 403

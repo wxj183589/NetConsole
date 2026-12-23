@@ -156,6 +156,25 @@ def _fixture(monkeypatch, tmp_path, *, native=False, with_history=False, formal_
     return approval, api, run, leased
 
 
+def assert_runtime_syslog_counts(directory):
+    """Independent cold commit assertions after two test dual-protocol runs."""
+    with closing(sqlite3.connect(directory / "history.sqlite3")) as db:
+        assert db.execute("SELECT count(*) FROM syslog_facts").fetchone() == (4,)
+        assert db.execute("SELECT count(*) FROM collection_history_index WHERE operation='SYSLOG' AND outcome='OBSERVED'").fetchone() == (4,)
+
+
+def runtime_syslog_test_receive_bounds(directory):
+    """Exact persisted receive interval for synthetic enrolled replay."""
+    with closing(sqlite3.connect(directory / "history.sqlite3")) as db:
+        return db.execute("SELECT MIN(received_ns),MAX(received_ns) FROM syslog_facts").fetchone()
+
+
+def corrupt_runtime_syslog_test_raw_binding(directory):
+    """Only isolated fault-injection fixture: break earliest segment's Tasks identity."""
+    with closing(sqlite3.connect(directory / "tasks.sqlite3")) as db, db:
+        db.execute("UPDATE collection_admissions SET raw_file_id=? WHERE task_id=(SELECT MIN(task_id) FROM collection_admissions WHERE operation='SYSLOG')", ("f"*32,))
+
+
 def _env(seq, payload=b"\xff\r\n", transport=IntegerSyslogTransport.UDP):
     return IntegerSyslogEnvelope(12, 21, 31, 41, seq, payload, "192.0.2.9", 514, transport, 10**9 + seq)
 

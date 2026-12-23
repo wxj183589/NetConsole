@@ -4,7 +4,7 @@ No operator per-run approval file is created. The consumed parent enrollment and
 registered local collector source authorize selection of an exact live target.
 The existing native finite window still owns durable per-slot Tasks and Facts.
 """
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import re
 
@@ -16,7 +16,7 @@ from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _cr
 from netconsole.backend.electron_integer_heartbeat import IntegerHeartbeatDesktopApplication
 from netconsole.backend.v2_product_local_source import hold_profile
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.repositories.v2_persistent_heartbeat_facts import require_unused_native_heartbeat_run
+from netconsole.repositories.v2_persistent_heartbeat_facts import read_native_heartbeat_high_water, require_unused_native_heartbeat_run
 from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
 from netconsole.storage.v2_catalog_operator_receipt import _hex
 
@@ -130,8 +130,7 @@ def prepare_runtime_heartbeat(runtime, device_id, address_id):
         # restore. CREATE_NEW also rejects any occupied partial old run.
         proof_pattern = re.compile(rf"heartbeat-runtime-site-{site.site_id}-run-([1-9][0-9]*)-allocated\.proof")
         raw_pattern = re.compile(r"run-([1-9][0-9]*)")
-        with closing(site._open("history")) as db:
-            high = db.execute("SELECT COALESCE(MAX(run_id),0) FROM heartbeat_facts").fetchone()[0]
+        high = read_native_heartbeat_high_water(site)
         for directory, pattern in ((base, raw_pattern), (control.canonical_root, proof_pattern)):
             for entry in directory.iterdir():
                 match = pattern.fullmatch(entry.name)

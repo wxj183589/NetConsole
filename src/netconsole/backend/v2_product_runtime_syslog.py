@@ -1,5 +1,5 @@
 """Ordinary authenticated product Syslog over the existing rolling Raw owner."""
-from contextlib import ExitStack, closing
+from contextlib import ExitStack
 from dataclasses import replace
 import re
 from threading import Event, RLock
@@ -14,7 +14,7 @@ from netconsole.backend.v2_product_runtime_heartbeat import _write_proof
 from netconsole.backend.v2_product_syslog_evidence import ProtectedSyslogSegmentEvidence
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_syslog_facts import (
-    read_native_syslog_listener_settings, require_unused_native_syslog_scope,
+    read_native_syslog_high_water, read_native_syslog_listener_settings, require_unused_native_syslog_scope,
 )
 from netconsole.repositories.v2_persistent_syslog_settings import save_stopped_syslog_settings
 from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogRawAdmission
@@ -125,8 +125,7 @@ class ProductRuntimeSyslog:
             revision = syslog_listener_revision(site.site_id, config)
             if config != self._config:
                 raise PermissionError("saved Syslog listener changed; refresh current configuration")
-            with closing(site._open("history")) as db:
-                high = max(db.execute("SELECT COALESCE(MAX(run_id),0),COALESCE(MAX(session_id),0),COALESCE(MAX(raw_stream_id),0) FROM syslog_facts").fetchone())
+            high = read_native_syslog_high_water(site)
             proof_pattern = re.compile(rf"syslog-runtime-site-{site.site_id}-run-([1-9][0-9]*)-allocated\.proof")
             for entry in control.canonical_root.iterdir():
                 match = proof_pattern.fullmatch(entry.name)

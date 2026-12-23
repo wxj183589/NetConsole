@@ -97,6 +97,23 @@ def _fixture(monkeypatch, tmp_path, *, enabled=True, native=False):
     return slot, api, folder, directory
 
 
+def seed_runtime_heartbeat_catalog(directory):
+    """Synthetic runtime fixture with exact primary and backup addresses."""
+    with closing(sqlite3.connect(directory / "static.sqlite3")) as db, db:
+        db.executescript("""
+            INSERT INTO devices(device_id,name,kind) VALUES (11,'synthetic switch','switch'),(33,'second','switch');
+            INSERT INTO management_addresses VALUES (21,11,'PRIMARY','192.0.2.1'),
+                (22,11,'BACKUP','127.0.0.1'),(23,33,'PRIMARY','192.0.2.3');
+        """)
+
+
+def assert_runtime_heartbeat_counts(directory):
+    """Direct independent cold SQLite assertions for two committed test windows."""
+    with closing(sqlite3.connect(directory / "history.sqlite3")) as db:
+        assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (2,)
+        assert db.execute("SELECT count(*) FROM collection_history_index WHERE outcome='OBSERVED'").fetchone() == (2,)
+
+
 @pytest.mark.parametrize("payload,outcome", [(_REPLY, "REPLY"), (_TIMEOUT, "NO_REPLY")])
 def test_immutable_raw_fact_and_independent_cold_read(monkeypatch, tmp_path, payload, outcome):
     slot, api, folder, _directory = _fixture(monkeypatch, tmp_path)

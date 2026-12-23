@@ -4,7 +4,6 @@ from dataclasses import replace
 import json
 import pytest
 import hashlib
-import sqlite3
 from threading import Event
 from types import SimpleNamespace
 
@@ -23,7 +22,7 @@ from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation
 from test_v2_persistent_collector_lease import enrolled
 from test_v2_product_heartbeat_approval import _Child
-from test_v2_persistent_heartbeat import _STAMP
+from test_v2_persistent_heartbeat import _STAMP, seed_runtime_heartbeat_catalog, assert_runtime_heartbeat_counts
 
 
 def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False):
@@ -58,13 +57,7 @@ def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False):
                         include_formal_ac_mesh=True, include_formal_mr_mesh=True)
     for domain in ("static", "dynamic", "tasks", "history"):
         (leaf / f"{domain}.sqlite3").write_bytes((full / f"{domain}.sqlite3").read_bytes())
-    with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
-        db.executescript("""
-            INSERT INTO devices(device_id,name,kind) VALUES (11,'synthetic switch','switch'),(33,'second','switch');
-            INSERT INTO management_addresses VALUES (21,11,'PRIMARY','192.0.2.1'),
-                (22,11,'BACKUP','127.0.0.1'),(23,33,'PRIMARY','192.0.2.3');
-        """)
-    db.close()
+    seed_runtime_heartbeat_catalog(tasks.parent)
     task_file_id = (b"t"*16).hex()
     identities = {guard: reservation.guard_file_id, tasks: task_file_id}
     volume = int(enrollment.approved_root_volume_id, 16)
@@ -204,9 +197,7 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
             assert any(task["outcome"]=="OBSERVED" and task["fact_count"]==1 for task in row["tasks"])
         assert ids[1]>ids[0]
         assert client.post("/api/v2/integer/unattended/stop",params=params,headers=headers).status_code==200
-    with sqlite3.connect(leaf/"history.sqlite3") as db:
-        assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone()==(2,)
-        assert db.execute("SELECT count(*) FROM collection_history_index WHERE outcome='OBSERVED'").fetchone()==(2,)
+    assert_runtime_heartbeat_counts(leaf)
     assert len(list(control.glob("heartbeat-runtime-site-*-run-*-slot-*.proof")))==2
     assert len(list((leaf/"raw"/"heartbeat").glob("run-*/1.raw")))==2
     if additive:

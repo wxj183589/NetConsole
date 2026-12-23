@@ -175,6 +175,18 @@ def publish_native_heartbeat_fact(site, history, key, expected):
     return read_native_heartbeat_fact(site, key, expected)
 
 
+def read_native_heartbeat_high_water(site) -> int:
+    """Read the maximum committed native run ID in the leased History index."""
+    if not site.active():
+        raise PermissionError("heartbeat History lease ended")
+    with closing(site._open("history")) as db:
+        _verify_formal_heartbeat_schema(db)
+        values = db.execute("SELECT COALESCE(MAX(run_id),0) FROM heartbeat_facts").fetchone()
+    if not site.active() or values is None or any(type(value) is not int or value < 0 for value in values):
+        raise ValueError("heartbeat History high-water evidence unavailable")
+    return max(values)
+
+
 def require_unused_native_heartbeat_run(site, run_id: int) -> None:
     """Reject any previously published fact for this integer run, even out of slot range."""
     with closing(site._open("history")) as db:

@@ -125,6 +125,18 @@ def read_native_syslog_listener_settings(site) -> tuple[str, int, bool, bool]:
     return address, port, bool(tcp), bool(udp)
 
 
+def read_native_syslog_high_water(site) -> int:
+    """Read the maximum committed native run/session/stream ID in the leased History index."""
+    if not site.active():
+        raise PermissionError("syslog History lease ended")
+    with closing(site._open("history")) as db:
+        _verify_formal_syslog_schema(db, "history")
+        values = db.execute("SELECT COALESCE(MAX(run_id),0),COALESCE(MAX(session_id),0),COALESCE(MAX(raw_stream_id),0) FROM syslog_facts").fetchone()
+    if not site.active() or values is None or any(type(value) is not int or value < 0 for value in values):
+        raise ValueError("syslog History high-water evidence unavailable")
+    return max(values)
+
+
 def require_unused_native_syslog_scope(site, run_id: int, session_id: int, raw_stream_id: int) -> None:
     """Read-only disjointness check before publishing an independent run grant."""
     with closing(site._open("history")) as db:
