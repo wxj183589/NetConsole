@@ -172,7 +172,7 @@ export function useOrganizationInventoryCreate(
       const existing = new Set(organizations().map(item => identity(item.org_id)))
       dispatched = true
       const result = exactMove && previous && targetExpected
-        ? await moveIntegerCatalogOrganization(site, identity(previous.org_id), { expected: { name: previous.name, kind: previous.kind, parent_id: previous.parent_org_id }, target_id: wireParent(parent), expected_target: targetExpected })
+        ? await moveIntegerCatalogOrganization(site, launch, identity(previous.org_id), { expected: { name: previous.name, kind: previous.kind, parent_id: previous.parent_org_id }, target_id: wireParent(parent), expected_target: targetExpected })
         : exactRename && previous
         ? await renameIntegerCatalogOrganization(site, identity(previous.org_id), {
           name, expected_name: previous.name, expected_kind: previous.kind,

@@ -2134,12 +2134,14 @@ def open_v2_persistent_catalog(
             return {**binding, "org_id": encode_id(saved)}
 
         @app.put("/api/v2/integer/catalog/organizations/{org_id}/move")
-        def move_registered_organization(response: Response, site_id: str, org_id: str,
+        def move_registered_organization(request: Request, response: Response, site_id: str, requested_launch_id: str, org_id: str,
                                          payload: object = Body(...)) -> dict:
             from netconsole.repositories.v2_persistent_organization_move import move_organization, verify_organization_move
             writer = write_scope(site_id, response, metadata=True)
             if writer is not runtime_metadata:
                 raise HTTPException(403, "ordinary organization writer unavailable", headers=_NO_STORE)
+            if requested_launch_id != launch_id or sorted(k for k,_ in request.query_params.multi_items()) != ["requested_launch_id","site_id"]:
+                raise HTTPException(409, "organization move scope changed", headers=_NO_STORE)
             if type(payload) is not dict or set(payload) != {"expected", "target_id", "expected_target"}:
                 raise HTTPException(422, "exact organization move scope required", headers=_NO_STORE)
             def expectation(value):
@@ -2152,11 +2154,9 @@ def open_v2_persistent_catalog(
                 identity = require_id(_optional_id(org_id))
                 target = decode_id(payload["target_id"])
                 expected, expected_target = expectation(payload["expected"]), expectation(payload["expected_target"])
-                def operation(site):
-                    moved = move_organization(site, identity, expected, target, expected_target)
-                    verify_organization_move(site, moved, target)
-                    return moved
-                saved = mutate(writer, operation)
+                saved = mutate(writer, lambda site: move_organization(site, identity, expected, target, expected_target))
+                with runtime_metadata.hold_site() as (current,_,__):
+                    verify_organization_move(current, saved, target)
             except (ValueError, TypeError) as exc:
                 raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
             return {**binding, "org_id": encode_id(saved), "parent_id": encode_id(target)}
