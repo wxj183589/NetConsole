@@ -40,6 +40,8 @@ def bind_syslog_listeners(
     stop_requested: Event,
     submit: Callable[[bytes, tuple[str, int], str], bool],
     report_rejection: Callable[[tuple[str, int], str], None],
+    submit_batch: Callable[[tuple[tuple[bytes, int], ...], tuple[str, int]], bool] | None = None,
+    batch_limit: int = 1,
 ) -> BoundSyslogListeners:
     """Bind each enabled protocol to the same address/port; do not start workers."""
     bound = BoundSyslogListeners()
@@ -49,6 +51,7 @@ def bind_syslog_listeners(
             try:
                 bound.tcp = open_integer_syslog_tcp(
                     address, stop_requested=stop_requested, submit=submit, report_rejection=report_rejection,
+                    **({"submit_batch": submit_batch, "batch_limit": batch_limit} if submit_batch is not None else {}),
                 )
             except OSError as exc:
                 bound.bind_errors["TCP"] = exc.errno
@@ -90,6 +93,8 @@ def bind_integer_test_ephemeral_syslog_listeners(
     stop_requested: Event,
     submit: Callable[[bytes, tuple[str, int], str], bool],
     report_rejection: Callable[[tuple[str, int], str], None],
+    submit_batch: Callable[[tuple[tuple[bytes, int], ...], tuple[str, int]], bool] | None = None,
+    batch_limit: int = 1,
 ) -> BoundSyslogListeners:
     """Reserve both protocols on one OS-selected IPv4 loopback port before admission."""
     for attempt in range(1, _TEST_EPHEMERAL_ATTEMPTS + 1):
@@ -98,6 +103,7 @@ def bind_integer_test_ephemeral_syslog_listeners(
         try:
             tcp = open_integer_syslog_tcp(
                 (_LOOPBACK, 0), stop_requested=stop_requested, submit=submit, report_rejection=report_rejection,
+                    **({"submit_batch": submit_batch, "batch_limit": batch_limit} if submit_batch is not None else {}),
             )
         except OSError as exc:
             raise IntegerTestSyslogBindError("TCP", exc.errno, attempt) from exc

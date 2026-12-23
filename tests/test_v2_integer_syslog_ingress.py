@@ -566,3 +566,46 @@ def test_native_udp_already_received_datagram_survives_listener_close_during_bur
         assert ingress.loss_snapshot()["rejected_before_admission"] == 1
     finally:
         ingress.stop()
+
+
+def test_native_tcp_single_connection_only_complete_frames_coalesce_and_reconnect():
+    class NativeBatch(MemoryIntegerRaw):
+        def __init__(self):
+            super().__init__()
+            self.groups = []
+        def persist_batch(self, envelopes):
+            self.groups.append(tuple(item.payload for item in envelopes))
+            return tuple(self.persist(item) for item in envelopes)
+
+    durable = NativeBatch()
+    published = []
+    ingress = IntegerSyslogIngress(
+        site_id=SITE_ID, run_id=RUN_ID, durable=durable,
+        publish=lambda envelope, receipt: published.append((envelope, receipt)),
+    )
+    address = ingress.start()
+    try:
+        with socket.create_connection(address, timeout=2) as tcp:
+            # Two complete frames in one write, followed by an empty LF and
+            # incomplete octet-counted frame. Prefix must publish before tail.
+            tcp.sendall(b"3 a\x00bline\xff\r\n\n4 x")
+            _wait_for(lambda: len(published) == 2)
+            assert durable.groups == [(b"a\x00b", b"line\xff")]
+            tcp.sendall(b"y\x00z")
+            _wait_for(lambda: len(published) == 3)
+            assert published[-1][0].payload == b"xy\x00z"
+            # Preserve preceding complete record even when following framing
+            # is malformed/oversized and closes the connection.
+            tcp.sendall(b"5 first99999999999 ")
+            _wait_for(lambda: len(published) == 4)
+            assert published[-1][0].payload == b"first"
+        with socket.create_connection(address, timeout=2) as reconnect:
+            reconnect.sendall(b"reconnected\n")
+            _wait_for(lambda: len(published) == 5)
+        assert ingress.stop()
+        assert [item[0].sequence for item in published] == list(range(1,6))
+        assert [item[0].transport.value for item in published] == ["TCP"] * 5
+        assert all(receipt.raw_byte_length == len(env.payload) and receipt.raw_sha256 == hashlib.sha256(env.payload).hexdigest()
+                   for env,receipt in published)
+    finally:
+        ingress.stop()

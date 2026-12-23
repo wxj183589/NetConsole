@@ -2,6 +2,7 @@
 import logging
 from collections.abc import Callable
 from threading import BoundedSemaphore, Event
+from time import time_ns
 
 from netconsole.services.local_network_services.protocols import (
     SYSLOG_TCP_IDLE_TIMEOUT_SECONDS,
@@ -19,9 +20,87 @@ class _IntegerSyslogTcpHandler(SyslogTcpHandler):
 
     def handle(self) -> None:
         try:
-            super().handle()
+            if self.server.submit_syslog_batch is None:
+                super().handle()
+            else:
+                self._handle_bounded_batch()
         except _AdmissionClosed:
             return
+
+    @staticmethod
+    def _complete_buffered_frame(buffer: bytes, maximum: int) -> bool:
+        """Only predict whether the existing parser can finish without recv.
+
+        Do not parse or remove payloads here; _read_frame remains the only
+        RFC6587/line framing implementation, including all malformed cases.
+        A conservative false simply publishes the preceding completed group.
+        """
+        if not buffer:
+            return False
+        if buffer[0:1].isdigit():
+            for index, byte in enumerate(buffer[1:11], 1):
+                if byte == 32:
+                    size = int(buffer[:index])
+                    return 0 < size <= maximum and len(buffer) >= index + 1 + size
+                if not 48 <= byte <= 57:
+                    break
+            else:
+                return False
+        end = buffer.find(b"\n", 0, maximum + 2)
+        return end >= 0
+
+    def _peek_ready(self) -> bytes:
+        # BufferedReader may already have complete frames even when select()
+        # sees no bytes at the socket. Nonblocking peek can fetch only bytes
+        # immediately available; restore the original read timeout before
+        # handing framing back to the existing parser.
+        timeout = self.request.gettimeout()
+        try:
+            self.request.setblocking(False)
+            return self.rfile.peek(1)
+        except (OSError, ValueError):
+            return b""
+        finally:
+            try:
+                self.request.settimeout(timeout)
+            except OSError:
+                pass
+
+    def _handle_bounded_batch(self) -> None:
+        peer = self.client_address[0]
+        while not self.server.stopping.is_set():
+            try:
+                frame = self._read_frame(peer)
+            except OSError:
+                self.reject_frame(peer, "Syslog TCP receive failed")
+                return
+            if frame is None:
+                return
+            if not frame:
+                continue
+            records = [(frame, time_ns())]
+            terminal = False
+            probes = 1
+            while probes < self.server.syslog_batch_limit and not self.server.stopping.is_set():
+                probes += 1
+                if not self._complete_buffered_frame(self._peek_ready(), self.server.max_packet_size):
+                    break
+                try:
+                    frame = self._read_frame(peer)
+                except OSError:
+                    self.reject_frame(peer, "Syslog TCP receive failed")
+                    terminal = True
+                    break
+                if frame is None:
+                    terminal = True
+                    break
+                if frame:
+                    records.append((frame, time_ns()))
+            if not self.server.submit_syslog_batch(tuple(records), self.client_address):
+                self.server.report_syslog_rejection(self.client_address, "ingress_not_admitted")
+                return
+            if terminal:
+                return
 
     def deliver_frame(self, frame: bytes) -> None:
         # Never read the next frame until the common ingress has accepted this
@@ -41,6 +120,8 @@ def open_integer_syslog_tcp(
     stop_requested: Event,
     submit: Callable[[bytes, tuple[str, int], str], bool],
     report_rejection: Callable[[tuple[str, int], str], None],
+    submit_batch: Callable[[tuple[tuple[bytes, int], ...], tuple[str, int]], bool] | None = None,
+    batch_limit: int = 1,
     max_payload: int = 65_535,
     max_connections: int = 32,
 ) -> TcpServer:
@@ -53,6 +134,10 @@ def open_integer_syslog_tcp(
         raise ValueError("invalid Syslog TCP payload limit")
     if type(max_connections) is not int or not 1 <= max_connections <= 32:
         raise ValueError("invalid Syslog TCP connection limit")
+    if type(batch_limit) is not int or not 1 <= batch_limit <= 12 or (
+        submit_batch is not None and not callable(submit_batch)
+    ):
+        raise ValueError("invalid native Syslog TCP batch contract")
     server = TcpServer(address, _IntegerSyslogTcpHandler, bind_and_activate=False)
     server.stopping = stop_requested
     server.log = logging.getLogger(__name__)
@@ -60,6 +145,8 @@ def open_integer_syslog_tcp(
     server.slots = BoundedSemaphore(max_connections)
     server.max_packet_size = max_payload
     server.submit_syslog_frame = submit
+    server.submit_syslog_batch = submit_batch
+    server.syslog_batch_limit = batch_limit
     server.report_syslog_rejection = report_rejection
     try:
         server.server_bind()

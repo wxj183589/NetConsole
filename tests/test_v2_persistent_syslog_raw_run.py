@@ -727,3 +727,61 @@ def test_native_udp_burst_groups_ready_datagrams_with_exact_bytes_and_bounded_st
         assert {item["transport"] for item in runtime.readback()} == {"UDP"}
     finally:
         runtime.stop()
+
+
+def test_native_tcp_coalesced_frames_hold_original_bytes_across_reconnect(monkeypatch, tmp_path):
+    import socket
+    from time import monotonic, sleep
+    from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
+    from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
+
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    approval, api, run, leased = _fixture(monkeypatch, tmp_path, with_history=True)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    config = SyslogListenerConfig("127.0.0.1", port, True, False)
+    revision = desktop.syslog_listener_revision(12, config)
+    approval = replace(approval, settings_revision=revision)
+    site = run.parents[2]
+    retained = []
+    handoff = desktop.NativeSyslogDesktopHandoff(
+        approval, _native_id(api, site / "static.sqlite3", native=False),
+        _native_id(api, site / "history.sqlite3", native=False), retained.append,
+        project_after_close=True,
+    )
+    runtime = desktop.IntegerSyslogDesktopRuntime(
+        desktop.TrustedIntegerSyslogDesktopApproval(12, 21, config, revision, handoff),
+    )
+    address = runtime.start()
+    payloads = [b"octet\x00\xff", b"line\xff", *[f"message {i}".encode() for i in range(14)]]
+    try:
+        with socket.create_connection(address, timeout=2) as tcp:
+            wire = str(len(payloads[0])).encode()+b" "+payloads[0]+payloads[1]+b"\r\n\n"
+            for payload in payloads[2:]:
+                wire += str(len(payload)).encode()+b" "+payload
+            tcp.sendall(wire + b"10 truncated")
+            deadline = monotonic() + 3
+            while runtime.storage_snapshot["sealed_records"] < len(payloads) and monotonic() < deadline:
+                sleep(.01)
+            assert runtime.storage_snapshot["sealed_records"] == len(payloads)
+        with socket.create_connection(address, timeout=2) as reconnect:
+            reconnect.sendall(b"reconnect\n")
+            payloads.append(b"reconnect")
+            deadline = monotonic() + 3
+            while runtime.storage_snapshot["sealed_records"] < len(payloads) and monotonic() < deadline:
+                sleep(.01)
+            assert runtime.storage_snapshot["sealed_records"] == len(payloads)
+        assert runtime.stop() and not leased
+        counts = [batch.seal.count for batch in retained]
+        assert len(counts) < len(payloads) and max(counts) <= 12 and sum(counts) == len(payloads)
+        recovered = []
+        for batch in retained:
+            raw_data = (run/f"{batch.slot.segment_id}.raw").read_bytes()
+            receipt = (run/f"{batch.slot.segment_id}.receipt").read_bytes()
+            recovered.extend(item.payload for item, _ in segment._decode(batch.slot,batch.seal,raw_data,receipt))
+        assert recovered == payloads
+        assert [item["sequence"] for item in runtime.readback()] == list(range(1,len(payloads)+1))
+        assert {item["transport"] for item in runtime.readback()} == {"TCP"}
+    finally:
+        runtime.stop()

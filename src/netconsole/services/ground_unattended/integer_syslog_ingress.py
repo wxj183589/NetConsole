@@ -262,6 +262,7 @@ class IntegerSyslogIngress:
         self._thread: Thread | None = None
         self._workers: list[Thread] = []
         self._admission: IntegerSyslogRawAdmission | None = None
+        self._native_receive_scope: IntegerSyslogRawAdmission | None = None
         self._sequence = 0
         self._state = (
             IntegerSyslogIngressState.READY
@@ -365,6 +366,8 @@ class IntegerSyslogIngress:
                     "submit": self._submit_frame,
                     "report_rejection": self._report_rejection,
                 }
+                if callable(getattr(self._durable, "persist_batch", None)):
+                    callbacks.update(submit_batch=self._submit_tcp_batch, batch_limit=_GROUP_RECORDS)
                 if config is None:
                     listeners = bind_integer_test_ephemeral_syslog_listeners(**callbacks)
                 else:
@@ -414,6 +417,7 @@ class IntegerSyslogIngress:
             with self._lock:
                 self._listeners = listeners
                 self._admission = admission
+                self._native_receive_scope = admission
                 self._socket = listeners.udp
                 self._workers = workers
                 self._thread = udp_thread
@@ -460,6 +464,8 @@ class IntegerSyslogIngress:
                     self._socket = None
                 self._workers = [worker for worker in drain_threads if worker.is_alive()]
                 self._thread = self._workers[0] if self._workers else None
+                if stopped:
+                    self._native_receive_scope = None
                 if stopped and self._state in {
                     IntegerSyslogIngressState.RUNNING,
                     IntegerSyslogIngressState.PARTIAL,
@@ -628,6 +634,15 @@ class IntegerSyslogIngress:
     ) -> bool:
         return self.handoff(payload, source, transport) is not None
 
+    def _submit_tcp_batch(self, frames, source):
+        with self._lock:
+            received_scope = self._native_receive_scope
+        source_ip, source_port = self._validate_source(source)
+        records = tuple((payload, source_ip, source_port, IntegerSyslogTransport.TCP, received_ns)
+                        for payload, received_ns in frames)
+        receipts = self._group_handoff_records(records, received_scope=received_scope)
+        return all(receipt is not None for receipt in receipts)
+
     def _report_rejection(self, source: tuple[str, int], reason: str) -> None:
         del source
         with self._lock:
@@ -679,8 +694,8 @@ class IntegerSyslogIngress:
             condition.wait_for(lambda: len(self._batch_pending) + len(records) <= _GROUP_RECORDS or self._batch_failed)
             with self._lock:
                 admission = self._admission
-                # Only the native UDP worker may drain datagrams it already
-                # read while owning the active run. Stop joins this worker
+                # Only the native socket workers may drain complete messages
+                # they already read under the active run. Stop joins workers
                 # before the native writer is closed. Public handoff calls
                 # cannot supply this scope or admit new frames after stop.
                 draining_received = (
