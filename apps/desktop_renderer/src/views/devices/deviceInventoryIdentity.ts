@@ -105,3 +105,7 @@ export function inventoryFitApControllerCreateReady(value:unknown,site:string,la
 export function inventoryOrganizationMoveReady(value: unknown, site: string, launch: string): boolean {
   return inventoryScopedReady(value, site, launch) && value.organization_move_enabled === true
 }
+
+export function inventoryPortBatchCreateReady(value: unknown, site: string, launch: string): boolean {
+  return inventoryScopedReady(value,site,launch)&&value.device_port_batch_create_enabled===true
+}

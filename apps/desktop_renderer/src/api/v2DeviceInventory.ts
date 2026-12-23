@@ -92,3 +92,10 @@ export function addFitApController(siteId:string,launchId:string,apId:string,apN
     `/api/v2/integer/catalog/devices/${encodeURIComponent(apId)}/fit-ap-controller?${params}`,{method:'POST',body:JSON.stringify({ap_name:apName,ap_org_id:apOrgId,ac_id:acId,ac_name:acName,ac_org_id:acOrgId,ac_primary_address:acPrimaryAddress,ac_backup_address:acBackupAddress}),coalesce:false},
   )
 }
+
+export function addRegisteredDevicePorts(siteId:string,launchId:string,deviceId:string,deviceName:string,deviceKind:string,expectedOrgId:string|null,portNames:string[]){
+  const params=new URLSearchParams({site_id:siteId,requested_launch_id:launchId})
+  return apiRequest<{site_id:IntegerWireId;launch_id:string;device_id:IntegerWireId;ports:{port_id:IntegerWireId;name:string}[]}>(
+    `/api/v2/integer/catalog/devices/${encodeURIComponent(deviceId)}/ports/batch?${params}`,{method:'POST',body:JSON.stringify({device_name:deviceName,device_kind:deviceKind,expected_org_id:expectedOrgId,port_names:portNames}),coalesce:false},
+  )
+}

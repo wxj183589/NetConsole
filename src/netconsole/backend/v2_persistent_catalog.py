@@ -965,6 +965,7 @@ def open_v2_persistent_catalog(
                 "device_batch_retire_enabled": ordinary_static_write,
                 "device_batch_create_enabled": ordinary_static_write,
                 "device_port_create_enabled": ordinary_static_write,
+                "device_port_batch_create_enabled": ordinary_static_write,
                 "fit_ap_controller_create_enabled": ordinary_static_write,
                 "device_backup_add_enabled": ordinary_static_write,
                 "device_primary_add_enabled": ordinary_static_write,
