@@ -47,6 +47,6 @@ Static 快照 schema 4 可显式纳入该局点的 Syslog 监听配置：一个 
 
 ### 普通 V2 新局点创建
 
-正常产品设置页只接收用户确认的局点名称。仅主局点已登记原生运行时可在选中站独占停止 guard 下创建新局点。已存在 DATA 及受保护 CONTROL/roster、尚未结束的阶段/意图必须先核实；最多一个主局点及八个附加局点。保护 CONTROL 中 `site-create-highwater.json` 在分配编号之前持久化，`site-create-pending-{site_id}.json` 记录新编号及经核验的快照摘要；失败保留 PENDING 证据，不复用，不自动重建。新局点使用空的全新 schema 4 Static、四库、Raw/Facts/Derived/Archive 及原生 collector guard；独立新 CONTROL 及 enrollment 确认后才发布 roster，并将意图更新为 COMMITTED。原主局点与其他已登记 DATA、READY 和 enrollment 不修改。正常退出并重启后由已有原生局点菜单读取新 roster；不会隐式切换或开启采集，也不自动发放 Host 授权。
+正常产品设置页只接收用户确认的局点名称。仅主局点已登记原生运行时可在选中站独占停止 guard 下创建新局点。已存在 DATA 及受保护 CONTROL/roster、尚未结束的阶段/意图必须先核实；最多一个主局点及八个附加局点。保护 CONTROL 中 `site-create-highwater.json` 在分配编号之前持久化，`site-create-pending-{site_id}.json` 记录新编号及经核验的快照摘要；失败保留 PENDING 证据，不复用，不自动重建。新局点使用空的全新 schema 4 Static、四库、Raw/Facts/Derived/Archive 及原生 collector guard；独立新 CONTROL 及 enrollment 确认后才发布 roster：已有 roster 先生成并回读同目录 CREATE_NEW 完整新镜像，对比旧文件原生 ID 和原字节后采用 Windows 原子替换/WRITE_THROUGH，再次独立核验；失败保留旧目录或已完整生成的新版本及 PENDING 证据，不截断旧 roster。最后将意图更新为 COMMITTED。原主局点与其他已登记 DATA、READY 和 enrollment 不修改。正常退出并重启后由已有原生局点菜单读取新 roster；不会隐式切换或开启采集，也不自动发放 Host 授权。
 
 普通已登记主局点的完整 Static 轻量包首次导入复用上述发布机制。Main 所选文件必须在独立本地目录，预览确认后保持文件/目录原生身份及精确 SHA-256；保留包内 site_id 和全部资源身份。目标已存在、已分配/低于保护高水位或有未完成意图时拒绝，不重新编号或覆盖已有历史。schema 4–6 完整资料按原 canonical bytes 发布；合法旧 V2 schema 3 首次运行需要原生 Syslog 设置时，只按正式默认值初始化 schema 4，并独立记录原包摘要与安装后 Static 摘要，不开启任何采集。已有局点升级不属于首次导入，完全无主局点的新机仍遵循受保护首次 DATA bootstrap。

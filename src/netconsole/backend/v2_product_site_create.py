@@ -71,6 +71,37 @@ def _read_optional(owner,path):
         return identity,owner.api.read_snapshot(handle,owner.api.snapshot_length(handle,_LIMIT))
 
 
+def _replace_roster_file(staging,target):
+    """Same-directory NTFS atomic replace with Windows write-through."""
+    import ctypes
+    import os
+    if os.name!="nt":
+        raise PermissionError("native roster atomic replacement requires Windows")
+    from ctypes import wintypes
+    kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+    move=kernel.MoveFileExW
+    move.argtypes=(wintypes.LPCWSTR,wintypes.LPCWSTR,wintypes.DWORD)
+    move.restype=wintypes.BOOL
+    if not move(str(staging),str(target),0x1|0x8):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _publish_roster(authority,path,value,forbidden,prior,site_id):
+    if prior is None:
+        return _write_verified(authority,path,value,forbidden)
+    staging=path.with_name(f"site-create-roster-{site_id}.part")
+    stage_id=_write_verified(authority,staging,value,forbidden|{prior[0]})
+    # Preserve the old roster until a complete new image has been verified.
+    # Release native no-delete pins only for the final atomic replace, under
+    # the exclusive primary guard. Recovery never retries over uncertain state.
+    if _read_optional(authority,path)!=prior or _read_optional(authority,staging)!=(stage_id,value):
+        raise PermissionError("site roster changed before atomic publication")
+    _replace_roster_file(staging,path)
+    if _read_optional(authority,path)!=(stage_id,value):
+        raise PermissionError("site roster atomic readback unconfirmed")
+    return stage_id
+
+
 def create_empty_product_site(runtime,name):
     return _create_product_site(runtime,name)
 
@@ -205,7 +236,7 @@ def _create_product_site(runtime,name,*,incoming=None):
         roster[site_id]=location
         value={"kind":"netconsole-v2-catalog-site-roster","schema":1,"primary_site_id":encode_id(primary.site_id),
                "sites":[{"site_id":encode_id(key),"volume_id":loc.volume_id,"file_id":loc.file_id} for key,loc in sorted(roster.items())]}
-        _write_verified(authority,roster_path,_canonical(value),forbidden,existing=prior_roster)
+        _publish_roster(authority,roster_path,_canonical(value),forbidden,prior_roster,site_id)
         if validate_primary_dependents(selection,primary)!=frozenset(roster):
             raise PermissionError("created site roster verification failed")
         if _read_optional(authority,pending)!=(pending_id,intent):

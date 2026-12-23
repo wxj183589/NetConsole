@@ -1067,6 +1067,7 @@ def test_enrolled_primary_product_new_sites_allocate_persisted_ids_and_cold_read
         monkeypatch.setattr(module,"_protected_profile",profile)
     monkeypatch.setattr(creation,"_create_native_directory",lambda path,owner:path.mkdir())
     monkeypatch.setattr(creation,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    monkeypatch.setattr(creation,"_replace_roster_file",lambda staging,target:staging.replace(target))
     monkeypatch.setattr(bootstrap,"pin_persistent_windows_root",writer.pin_persistent_windows_root)
     monkeypatch.setattr(bootstrap,"_write_marker_handle",lambda path,data:path.write_bytes(data))
     monkeypatch.setattr(bootstrap.IntegerPersistentBootstrapOperator,"_reject_test_promotion",staticmethod(lambda:None))
@@ -1163,13 +1164,16 @@ def test_enrolled_primary_product_new_sites_allocate_persisted_ids_and_cold_read
         assert action("import-selected-static",preview_id=stale_preview["preview_id"])["status"]=="exists"
         assert not (admitted.root/"11").exists()
         assert json.loads((operator/"site-create-highwater.json").read_bytes())["last_site_id"]==21
-        original=bootstrap.IntegerPersistentAddSiteOperator.construct
-        monkeypatch.setattr(bootstrap.IntegerPersistentAddSiteOperator,"construct",lambda *_: (_ for _ in ()).throw(OSError("injected interrupted publication")))
+        old_roster=(operator/"catalog-site-roster.json").read_bytes()
+        original=creation._replace_roster_file
+        monkeypatch.setattr(creation,"_replace_roster_file",lambda *_: (_ for _ in ()).throw(OSError("injected atomic roster replace failure")))
         assert client.post(path,params=params,headers=headers,json={"display_name":"Interrupted","confirmed":True}).status_code==409
-        monkeypatch.setattr(bootstrap.IntegerPersistentAddSiteOperator,"construct",original)
+        monkeypatch.setattr(creation,"_replace_roster_file",original)
         assert client.post(path,params=params,headers=headers,json={"display_name":"Cannot reuse ID","confirmed":True}).status_code==409
         assert json.loads((operator/"site-create-pending-22.json").read_bytes())["state"]=="PENDING"
-        assert not (admitted.root/"22").exists()
+        assert (admitted.root/"22").exists() and (operator/"catalog-control-22").exists()
+        assert (operator/"catalog-site-roster.json").read_bytes()==old_roster
+        assert (operator/"site-create-roster-22.part").exists()
     assert all(p.read_bytes()==raw for p,raw in before.items())
     assert json.loads((operator/"site-create-highwater.json").read_bytes())["last_site_id"]==22
     assert set(controls.read_fixed_catalog_roster(operator,8))=={9,10,20,21}
