@@ -3,6 +3,7 @@ import { defineComponent, h } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import GroundNativeHistoryPlayback from './GroundNativeHistoryPlayback.vue'
+import GroundNativeMrHistory from './GroundNativeMrHistory.vue'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 
 const binding = { siteId: '19', launchId: 'a'.repeat(32) }
@@ -909,6 +910,48 @@ it.each(['mr','ac'])('uses the actual %s node history lane with preserved report
   expect(local.text()).toContain('第 2 页')
   expect(local.find(retry).exists()).toBe(false)
   wrapper.unmount()
+})
+
+it('keeps Mesh-Link export status separate from a changed source and distinguishes save outcomes', async () => {
+  const target = { ...binding, deviceId: '17', addressId: '13', role: 'BACKUP' as const,
+    from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
+  mocks.mr.mockResolvedValue({ items: [], has_more: false, next_cursor: null })
+  const wrapper = mount(GroundNativeMrHistory, {
+    props: { target, focused: null }, global: { stubs: { ElButton: button } },
+  })
+  try {
+    await flushPromises()
+    const action = () => wrapper.findAll('button').find(item => item.text().startsWith('导出所选范围'))!
+    const status = '[data-testid="mesh-observation-export-status"]'
+    let finish!: (value: { status: 'saved' }) => void
+    mocks.download.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    await action().trigger('click')
+    expect(wrapper.get(status).text()).toContain('导出仍在进行')
+    await wrapper.setProps({ peer: true })
+    expect(wrapper.get(status).text()).toContain('导出仍在进行')
+    expect(action().attributes('disabled')).toBeDefined()
+    finish({ status: 'saved' }); await flushPromises()
+    expect(wrapper.find(status).exists()).toBe(false)
+    expect(action().attributes('disabled')).toBeUndefined()
+
+    for (const [result, message] of [
+      [{ status: 'cancelled' }, '已取消保存'],
+      [{ status: 'started' }, '尚未确认完成'],
+      [{ status: 'failed', error: 'internal save detail' }, '导出未完成，可重试'],
+      [{ status: 'saved' }, '已保存选定范围'],
+    ] as const) {
+      mocks.download.mockResolvedValueOnce(result)
+      await action().trigger('click'); await flushPromises()
+      expect(wrapper.get(status).text()).toContain(message)
+      expect(wrapper.get(status).text()).not.toContain('internal save detail')
+      expect(action().attributes('disabled')).toBeUndefined()
+    }
+    mocks.download.mockRejectedValueOnce(new Error('internal save detail'))
+    await action().trigger('click'); await flushPromises()
+    expect(wrapper.get(status).text()).toContain('导出未完成，可重试')
+    expect(wrapper.get(status).text()).not.toContain('internal save detail')
+    expect(action().attributes('disabled')).toBeUndefined()
+  } finally { wrapper.unmount() }
 })
 
 it('uses actual registered segment device candidates then the exact native address history query without inferring historical location',async()=>{
