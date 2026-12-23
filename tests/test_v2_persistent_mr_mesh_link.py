@@ -812,3 +812,40 @@ def test_mr_queued_scheduler_visible_with_prepared_task_and_stop_cancels_without
         assert final["other_runs"][0]["tasks"][0]["state"]=="CANCELLED"
         assert final["owners"]["mr_mesh_link"]["drain"]=="DRAINED"
         assert host.calls==0 and raw.read_bytes()==receipt.read_bytes()==b""
+
+
+def test_raw_only_exact_index_recovery_promotes_without_recapture_and_is_idempotent(formal_mr_owner):
+    import json
+    site, slot, raw, receipt, events, record, host, bind = formal_mr_owner
+    owner=bind()
+    def stop_after_command(*args,**kwargs):
+        owner.request_shutdown()
+        return _RESPONSE.decode()
+    host.send_command_timing=stop_after_command
+    result=owner.run()
+    assert result["status"]=="raw_only"
+    projection=mesh.ApprovedMrMeshProjection(slot, result["raw_receipt_sha256"], json.loads(receipt.read_bytes())["received_ns"])
+    before=(raw.read_bytes(),receipt.read_bytes())
+    assert mesh.preview_mr_mesh_raw_only(projection)==("RAW_ONLY",2)
+    # Changing only the indexed proof cannot authorize publishing observations.
+    with closing(site._open("history",writable=True)) as db,db:
+        db.execute("UPDATE collection_history_index SET raw_receipt_sha256=? WHERE task_id=11",("f"*64,))
+    with pytest.raises(PermissionError,match="exact Raw History index"):
+        mesh.promote_mr_mesh_raw_only(projection)
+    with closing(site._open("history",writable=True)) as db,db:
+        assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone()==(0,)
+        db.execute("UPDATE collection_history_index SET raw_receipt_sha256=? WHERE task_id=11",(projection.receipt_sha256,))
+    # An interrupted projection may already have committed the exact fact
+    # rows before the shared Tasks/History transaction; replay is safe.
+    with mesh._held_verified_mr_observations(projection,publish=True,allow_raw_only=True) as (view,rows,state):
+        assert state=="RAW_ONLY"
+        mesh.publish_mr_mesh_observations(view,rows)
+    assert mesh.promote_mr_mesh_raw_only(projection)==2
+    assert mesh.promote_mr_mesh_raw_only(projection)==2
+    assert mesh.preview_mr_mesh_raw_only(projection)==("COMPLETED",2)
+    assert (raw.read_bytes(),receipt.read_bytes())==before and events==["1.raw","1.receipt"]
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT state FROM tasks WHERE task_id=11").fetchone()==("COMPLETED",)
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT outcome,fact_count FROM collection_history_index WHERE task_id=11").fetchone()==("OBSERVED",2)
+        assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone()==(2,)

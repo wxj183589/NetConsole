@@ -19,7 +19,9 @@ from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
-from netconsole.repositories.v2_persistent_collection_tasks import bind_existing_collection_task, finish_collection_task
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    bind_existing_collection_task, finish_collection_task, read_collection_history_task,
+)
 from netconsole.repositories.v2_persistent_mr_mesh_link import (
     IntegerMrMeshTarget, current_mr_mesh_scope, publish_mr_mesh_observations, read_mr_mesh_observations,
 )
@@ -87,7 +89,7 @@ def canonical_mr_mesh_receipt(slot: ApprovedMrMeshRawSlot, payload: bytes, recei
 
 
 @contextmanager
-def _held_verified_mr_observations(approval, *, publish):
+def _held_verified_mr_observations(approval, *, publish, allow_raw_only=False):
     if runtime_mode() is not RuntimeMode.DESKTOP or type(approval) is not ApprovedMrMeshProjection:
         raise PermissionError("MR Mesh-Link requires an independently approved exact Desktop Raw receipt")
     slot = approval.slot
@@ -98,7 +100,9 @@ def _held_verified_mr_observations(approval, *, publish):
         pin_persistent_windows_root(enrollment.root) as root,
         ExitStack() as held,
     ):
-        address, task_state = current_mr_mesh_scope(site, slot.target, slot.task_id, slot.session_id)
+        address, task_state = current_mr_mesh_scope(
+            site, slot.target, slot.task_id, slot.session_id, allow_raw_only=allow_raw_only,
+        )
         if address != slot.address or (root.volume_id, root.file_id) != (
             enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
         ):
@@ -123,7 +127,7 @@ def _held_verified_mr_observations(approval, *, publish):
             or receipt != canonical_mr_mesh_receipt(slot, payload, received)):
             raise ValueError("MR Mesh-Link Raw bytes or exact task/session/command receipt changed")
         history = site.directory / "history.sqlite3"
-        write = publish and task_state in {"DISPATCH_CLAIMED", "RUNNING"}
+        write = publish and task_state in {"DISPATCH_CLAIMED", "RUNNING", "RAW_ONLY"}
         handle, identity = root.api.open_checked(history, held, directory=False, read_control=True,
                                                  pinned_index=write, snapshot_reader=not write)
         root.acl.check(handle, protected=False)
@@ -176,3 +180,63 @@ def read_mr_mesh(approval: ApprovedMrMeshProjection):
     """Read exact verified, committed command observations without scanning other runs."""
     with _held_verified_mr_observations(approval, publish=False) as (site, rows, _state):
         return read_mr_mesh_observations(site, rows)
+
+
+
+def _require_indexed_mr_recovery(site, approval, rows, state):
+    slot = approval.slot
+    target = slot.target
+    key = target.source
+    if state not in {"RAW_ONLY", "COMPLETED"}:
+        raise PermissionError("MR Mesh-Link recovery requires an exact prior terminal task")
+    item = read_collection_history_task(site, slot.task_id)
+    expected = (
+        slot.task_id, slot.session_id, target.site_id, "MR_MESH_LINK", key.source_id, key.generation_id,
+        target.device_id, target.address_id, target.role, rows[0][7], approval.receipt_sha256,
+        slot.raw_file_id, slot.receipt_file_id, f"mr_mesh_link/session-{slot.session_id}/{slot.sequence}.raw",
+    )
+    if item is None or (
+        item.task_id, item.session_id, item.site_id, item.operation, item.source_id, item.generation_id,
+        item.device_id, item.address_id, item.role, item.observed_at_ns, item.raw_receipt_sha256,
+        item.raw_file_id, item.receipt_file_id, item.raw_locator,
+    ) != expected or (item.outcome, item.fact_count) != (
+        ("RAW_ONLY", None) if state == "RAW_ONLY" else ("OBSERVED", len(rows))
+    ):
+        raise PermissionError("MR Mesh-Link recovery differs from the committed exact Raw History index")
+
+
+def preview_mr_mesh_raw_only(approval: ApprovedMrMeshProjection) -> tuple[str, int]:
+    """Verify prior Raw/index under independent pins, no publication or task change."""
+    with _held_verified_mr_observations(approval, publish=False, allow_raw_only=True) as (site, rows, state):
+        _require_indexed_mr_recovery(site, approval, rows, state)
+        if state == "COMPLETED":
+            read_mr_mesh_observations(site, rows)
+        return state, len(rows)
+
+
+def promote_mr_mesh_raw_only(approval: ApprovedMrMeshProjection) -> int:
+    """Recover exact retained MR Raw into Facts, never reissue a capture.
+
+    The independently approved slot and receipt must match the committed prior
+    RAW_ONLY index, including precise receive time and file identities. A
+    partially completed prior attempt may verify identical observations and
+    finish the existing Tasks/History transaction; no alternate IDs are made.
+    """
+    with _held_verified_mr_observations(approval, publish=True, allow_raw_only=True) as (site, rows, state):
+        _require_indexed_mr_recovery(site, approval, rows, state)
+        slot = approval.slot
+        if state == "COMPLETED":
+            return len(read_mr_mesh_observations(site, rows))
+        admission = bind_existing_collection_task(
+            site, task_id=slot.task_id, session_id=slot.session_id, operation="MR_MESH_LINK",
+            source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
+            device_id=slot.target.device_id, address_id=slot.target.address_id, role=slot.target.role,
+        )
+        count = publish_mr_mesh_observations(site, rows)
+        finish_collection_task(
+            site, admission, outcome="OBSERVED", fact_count=count,
+            raw_receipt_sha256=approval.receipt_sha256, raw_file_id=slot.raw_file_id,
+            receipt_file_id=slot.receipt_file_id, raw_locator=f"mr_mesh_link/session-{slot.session_id}/{slot.sequence}.raw",
+            observed_at_ns=rows[0][7],
+        )
+        return count

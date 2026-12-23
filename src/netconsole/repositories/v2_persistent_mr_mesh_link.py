@@ -75,11 +75,13 @@ def read_exact_mr_mesh_task(site: _ReadOnlySite, target: IntegerMrMeshTarget, ta
 
 
 def current_mr_mesh_scope(
-    site: _ReadOnlySite, target: IntegerMrMeshTarget, task_id: int, session_id: int, *, preclaim: bool = False,
+    site: _ReadOnlySite, target: IntegerMrMeshTarget, task_id: int, session_id: int, *, preclaim: bool = False, allow_raw_only: bool = False,
 ) -> tuple[str, str]:
     """Check active native Static and Tasks under the caller-held site guard."""
     address, status = read_exact_mr_mesh_task(site, target, task_id, session_id)
     allowed = {"ADMITTED"} if preclaim else {"DISPATCH_CLAIMED", "RUNNING", "COMPLETED"}
+    if allow_raw_only and not preclaim:
+        allowed.add("RAW_ONLY")
     if status.state not in allowed:
         raise PermissionError("MR Mesh-Link approved address, generation or task/session scope changed")
     return address, status.state
