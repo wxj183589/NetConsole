@@ -42,8 +42,10 @@ function validateNativeCollectionRequest(value: unknown): ProductNativeCollectio
   if (!value || typeof value !== 'object') throw new Error('Invalid V2 native collection request')
   const request = value as Record<string, unknown>
   if (!['fit-ap', 'switch-lldp', 'switch-port-inventory', 'ac-fit-ap-resources', 'mr-mesh-link', 'ac-mesh-link'].includes(request.operation as string)
+    || Object.keys(request).length !== 3
     || typeof request.deviceId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.deviceId)
-    || typeof request.addressId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.addressId)) {
+    || typeof request.addressId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.addressId)
+    || BigInt(request.deviceId) > 9223372036854775807n || BigInt(request.addressId) > 9223372036854775807n) {
     throw new Error('Invalid V2 native collection scope')
   }
   return {
@@ -568,6 +570,7 @@ async function presentPersistentCatalog(
       apiBaseUrl: owned.baseUrl, apiToken: owned.token,
       integerPersistentReadOnly: { siteId: owned.siteId, launchId: owned.launchId },
       ...(surface === 'product' ? {
+        ...(owned.runtimeCollectionOperations?.length ? { v2RuntimeCollectionOperations: owned.runtimeCollectionOperations } : {}),
         v2NativeCollectionScopes: [
           ...(owned.fitApCredentialScope ? [{
             operation: 'fit-ap' as const,
@@ -613,6 +616,17 @@ async function presentPersistentCatalog(
     if (!shellScope.allowed(event) || !isCurrent()) throw new Error('Untrusted V2 product shell')
   }
   const requestNativeCollection = async (request: ProductNativeCollectionRequest): Promise<V2NativeCollectionResult> => {
+    if (owned.runtimeCollectionOperations?.includes(request.operation) && owned.prepareRuntimeCollection) {
+      const prepared = await owned.prepareRuntimeCollection(request.operation, request.deviceId, request.addressId)
+      if (typeof prepared === 'string') return { status: prepared }
+      if (!isCurrent()) { await prepared.cancel(); return { status: 'unconfirmed' } }
+      const credentials = await promptFitApCredential(window, prepared.scope, isCurrent, prepared.provide, request.operation)
+      if (!isCurrent() || credentials !== 'accepted') {
+        const cancelled = await prepared.cancel()
+        return { status: cancelled === 'cancelled' && credentials !== 'unconfirmed' ? 'failed' : 'unconfirmed' }
+      }
+      return { status: await prepared.collect() }
+    }
     const collector = nativeCollectors.find(item => item.operation === request.operation)
     if (!collector?.scope || !collector.provide || !collector.collect) throw new Error('V2 原生采集未获批准')
     const deviceId = String('fit_ap_id' in collector.scope

@@ -15,6 +15,7 @@ export interface BackendStatus {
 export interface DesktopRuntimeConfig {
   readonly integerPersistentReadOnly?: { readonly siteId: string; readonly launchId: string }
   readonly v2NativeCollectionScopes?: readonly V2NativeCollectionScope[]
+  readonly v2RuntimeCollectionOperations?: readonly V2NativeCollectionOperation[]
   apiBaseUrl: string
   apiToken: string
   integerTest?: { siteId: string; launchId: string }

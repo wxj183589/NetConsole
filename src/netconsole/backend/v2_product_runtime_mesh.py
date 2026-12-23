@@ -62,17 +62,19 @@ class RuntimeAcMeshOwner(_RuntimeMeshAuthority, ProductAcMeshOwner):
 @dataclass(frozen=True, slots=True)
 class _Prepared:
     request_id: str
-    owner: RuntimeMrMeshOwner | RuntimeAcMeshOwner
+    owner: object
     device_id: int
     address_id: int
 
 
-class ProductRuntimeMeshCoordinator:
-    """Bounded, independent operation owner for the trusted runtime's commands."""
+class ProductRuntimeFiniteCoordinator:
+    """Bounded one-shot private finite task lifecycle shared by native runtime collectors."""
+
+    operations = frozenset()
 
     def __init__(self, admission, operation: str, *, budget, sample):
         from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
-        if type(admission) is not ProductRuntimeAdmission or operation not in {"AC_MESH_LINK", "MR_MESH_LINK"}:
+        if type(admission) is not ProductRuntimeAdmission or operation not in self.operations:
             raise PermissionError("native runtime Mesh-Link owner requires exact parent admission")
         if type(budget) is not ResourceBudget or not callable(sample):
             raise ValueError("native runtime Mesh-Link requires shared resource evidence")
@@ -99,48 +101,7 @@ class ProductRuntimeMeshCoordinator:
         return prepared
 
     def _make_owner(self, device_id: int, address_id: int):
-        from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
-        from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
-
-        ac = self.operation == "AC_MESH_LINK"
-        raw_domain = "ac_mesh_link" if ac else "mr_mesh_link"
-        p = self._admission.pins
-        with self._admission.hold_site() as (site, root, held):
-            selected = resolve_runtime_target(site, device_id, address_id)
-            if selected.kind != ("ac" if ac else "mr"):
-                raise PermissionError("runtime Mesh-Link target has the wrong native device kind")
-            with closing(site._open("history")) as db:
-                (qualify_ac if ac else qualify_mr)(db, site.site_id)
-            target = (IntegerAcMeshTarget if ac else IntegerMrMeshTarget)(
-                site.site_id, SourceDeviceKey(selected.source_id, selected.generation_id, selected.local_device_id),
-                selected.device_id, selected.address_id, selected.role,
-            )
-            admitted = admit_collection_task(
-                site, operation=self.operation, session_id=None, source_id=selected.source_id,
-                generation_id=selected.generation_id, device_id=selected.device_id, address_id=selected.address_id,
-                role=selected.role,
-            )
-            try:
-                directory_id, raw_file_id, receipt_file_id = provision_finite_raw(
-                    root, site, held, operation_directory=raw_domain, session_id=admitted.session_id,
-                )
-                slot = (AcMeshSlot if ac else ApprovedMrMeshRawSlot)(
-                    p.reservation, target, selected.address, admitted.task_id, admitted.session_id, 1,
-                    p.static_file_id, p.tasks_file_id, p.history_file_id, directory_id, raw_file_id, receipt_file_id,
-                )
-                binding = (AcMeshDispatchBinding if ac else MrMeshDispatchBinding)(slot, self._admission.launch_id)
-            except BaseException as exc:
-                # Allocated IDs and partial Raw are never reused or overwritten.
-                finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
-                raise
-        try:
-            return (RuntimeAcMeshOwner if ac else RuntimeMrMeshOwner)(
-                self._admission, binding, budget=self._budget, sample=self._sample,
-            )
-        except BaseException as exc:
-            with self._admission.hold_site() as (site, _, __):
-                finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
-            raise
+        raise NotImplementedError("concrete runtime finite owner required")
 
     def prepare(self, device_id: int, address_id: int, request_id: str) -> dict:
         """Private parent-only prepare. No device connection or credential yet."""
@@ -242,6 +203,55 @@ class ProductRuntimeMeshCoordinator:
             raise PermissionError("runtime Mesh-Link task is not current-launch owned")
         return matches[0].read_collection_evidence(task_id)
 
+class ProductRuntimeMeshCoordinator(ProductRuntimeFiniteCoordinator):
+    """Concrete AC/MR intake; all other finite collectors use separate native policies."""
+
+    operations = frozenset({"AC_MESH_LINK", "MR_MESH_LINK"})
+
+    def _make_owner(self, device_id: int, address_id: int):
+        from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
+        from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
+
+        ac = self.operation == "AC_MESH_LINK"
+        raw_domain = "ac_mesh_link" if ac else "mr_mesh_link"
+        p = self._admission.pins
+        with self._admission.hold_site() as (site, root, held):
+            selected = resolve_runtime_target(site, device_id, address_id)
+            if selected.kind != ("ac" if ac else "mr"):
+                raise PermissionError("runtime Mesh-Link target has the wrong native device kind")
+            with closing(site._open("history")) as db:
+                (qualify_ac if ac else qualify_mr)(db, site.site_id)
+            target = (IntegerAcMeshTarget if ac else IntegerMrMeshTarget)(
+                site.site_id, SourceDeviceKey(selected.source_id, selected.generation_id, selected.local_device_id),
+                selected.device_id, selected.address_id, selected.role,
+            )
+            admitted = admit_collection_task(
+                site, operation=self.operation, session_id=None, source_id=selected.source_id,
+                generation_id=selected.generation_id, device_id=selected.device_id, address_id=selected.address_id,
+                role=selected.role,
+            )
+            try:
+                directory_id, raw_file_id, receipt_file_id = provision_finite_raw(
+                    root, site, held, operation_directory=raw_domain, session_id=admitted.session_id,
+                )
+                slot = (AcMeshSlot if ac else ApprovedMrMeshRawSlot)(
+                    p.reservation, target, selected.address, admitted.task_id, admitted.session_id, 1,
+                    p.static_file_id, p.tasks_file_id, p.history_file_id, directory_id, raw_file_id, receipt_file_id,
+                )
+                binding = (AcMeshDispatchBinding if ac else MrMeshDispatchBinding)(slot, self._admission.launch_id)
+            except BaseException as exc:
+                # Allocated IDs and partial Raw are never reused or overwritten.
+                finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
+                raise
+        try:
+            return (RuntimeAcMeshOwner if ac else RuntimeMrMeshOwner)(
+                self._admission, binding, budget=self._budget, sample=self._sample,
+            )
+        except BaseException as exc:
+            with self._admission.hold_site() as (site, _, __):
+                finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
+            raise
+
     def read_current_observation(self, device_id:int, address_id:int):
         if self.operation != "AC_MESH_LINK":
             raise PermissionError("not an AC Mesh-Link observation owner")
@@ -253,7 +263,7 @@ class ProductRuntimeMeshCoordinator:
         return latest.read_current_observation() if latest else ("NOT_STARTED", ())
 
 
-def runtime_mesh_private_command(message, *, coordinators, site_id: int, launch_id: str, running, output) -> bool:
+def runtime_finite_private_command(message, *, coordinators, site_id: int, launch_id: str, running, output) -> bool:
     """Private parent command adapter, never a public HTTP credential endpoint.
 
     The trusted child dispatcher owns this adapter and supplies only its
@@ -265,7 +275,9 @@ def runtime_mesh_private_command(message, *, coordinators, site_id: int, launch_
     import re
     from sqlite3 import DatabaseError
 
-    names = {"ac-mesh-link": "AC_MESH_LINK", "mr-mesh-link": "MR_MESH_LINK"}
+    names = {"ac-mesh-link": "AC_MESH_LINK", "mr-mesh-link": "MR_MESH_LINK",
+             "fit-ap": "FIT_AP_OPTICAL", "switch-lldp": "SWITCH_LLDP",
+             "switch-port-inventory": "SWITCH_PORT_INVENTORY", "ac-fit-ap-resources": "AC_FIT_AP_RESOURCES"}
     if type(message) is not dict:
         return False
     command = message.get("command")
@@ -289,7 +301,7 @@ def runtime_mesh_private_command(message, *, coordinators, site_id: int, launch_
     coordinator = coordinators.get(names[operation])
     if coordinator is None:
         return False
-    if type(coordinator) is not ProductRuntimeMeshCoordinator or coordinator.operation != names[operation]:
+    if not isinstance(coordinator, ProductRuntimeFiniteCoordinator) or coordinator.operation != names[operation]:
         raise ValueError("private runtime Mesh-Link coordinator differs from mounted capability")
     if mode == "credential" and not coordinator.has_request(request_id):
         # A separate old fixed grant can retain its own private channel while
@@ -324,3 +336,7 @@ def runtime_mesh_private_command(message, *, coordinators, site_id: int, launch_
     output.write(json.dumps(result,separators=(",",":"))+"\n")
     output.flush()
     return True
+
+
+def runtime_mesh_private_command(*args, **kwargs):
+    return runtime_finite_private_command(*args, **kwargs)

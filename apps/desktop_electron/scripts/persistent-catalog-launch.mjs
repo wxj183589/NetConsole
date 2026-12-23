@@ -159,8 +159,8 @@ async function readBoundBody(response) {
 }
 
 async function confirmCollectionPersistence(baseUrl, token, scope, result, operation, fetchImpl) {
-  const taskId = typeof result?.task_id === 'string' && /^[1-9][0-9]{0,18}$/u.test(result.task_id)
-    ? result.task_id : undefined
+  const taskId = (typeof result?.task_id === 'string' || Number.isSafeInteger(result?.task_id)) && canonicalSite(String(result.task_id))
+    ? String(result.task_id) : undefined
   if (!taskId) throw new Error('Collection response omitted its integer task identity')
   const scoped = new URLSearchParams({ site_id: scope.site_id, requested_launch_id: scope.launch_id })
   const headers = { 'X-NetConsole-Session': token }
@@ -390,6 +390,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let acResourceCredentialScope
   let mrMeshCredentialScope
   let acMeshCredentialScope
+  let runtimeCollectionOperations = []
   let siteId = fixedSelection ? undefined : validated.siteId
   const requestedLaunchId = randomBytes(16).toString('hex')
   let launchId = surface === 'catalog' ? requestedLaunchId : undefined
@@ -557,6 +558,65 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     }
     return { provide, collect }
   }
+  function runtimePrivateAction(line, event, requestId, timeout = 10000, validate = status => status) {
+    if (actionPending || actionUncertain || shutdown.requested() || childExited || protocolFailure || launchId === undefined) {
+      return Promise.resolve('failed')
+    }
+    return new Promise(resolve => {
+      const timer = setTimeout(() => { actionUncertain = true; settleAction('unconfirmed') }, timeout)
+      timer.unref()
+      actionPending = { requestId, timer, resolve, event, validate }
+      try {
+        child.stdin.write(line, error => {
+          if (error) { actionUncertain = true; settleAction('unconfirmed') }
+        })
+      } catch { actionUncertain = true; settleAction('unconfirmed') }
+      finally { line = undefined }
+    })
+  }
+  async function prepareRuntimeCollection(operation, deviceId, addressId) {
+    if (!runtimeCollectionOperations.includes(operation) || !canonicalSite(deviceId) || !canonicalSite(addressId)) return 'failed'
+    const requestId = randomBytes(16).toString('hex')
+    const context = { operation, request_id: requestId, site_id: siteId, launch_id: launchId }
+    const prepared = await runtimePrivateAction(JSON.stringify({
+      command: 'prepare-runtime-collection', ...context, device_id: deviceId, address_id: addressId,
+    }) + '\n', 'runtime-collection-prepare', requestId, 15000, msg => {
+      if (msg.status !== 'prepared') return msg.status
+      const scope = validateFitApCredentialScope(msg.scope, siteId, launchId, operation)
+      const selected = 'fit_ap_id' in scope ? scope.fit_ap_id : 'device_id' in scope ? scope.device_id : scope.ac_id
+      if (selected !== deviceId || scope.address_id !== addressId) throw new Error('Runtime finite scope differs from selected target')
+      return scope
+    })
+    if (typeof prepared === 'string') return prepared
+    const scope = prepared
+    let provided = false, accepted = false, requested = false, cancelled = false
+    return {
+      scope,
+      provide: async credentials => {
+        if (provided || cancelled) return 'failed'
+        let line
+        try { line = buildFitApCredentialCommand(scope, requestId, credentials, operation) }
+        catch { return 'failed' }
+        provided = true
+        const status = await runtimePrivateAction(line, operation + '-credential', requestId, 5000, msg => msg.status)
+        line = undefined
+        accepted = status === 'accepted'
+        return status
+      },
+      collect: async () => {
+        if (!accepted || requested || cancelled || shutdown.requested() || childExited || protocolFailure || actionPending || actionUncertain) return 'failed'
+        requested = true
+        try { return await collectApprovedFitApOptical(`http://127.0.0.1:${announced}`, token, scope, requestId, fetch, operation) }
+        catch { return 'unconfirmed' }
+      },
+      cancel: async () => {
+        if (cancelled || requested) return 'unconfirmed'
+        cancelled = true
+        return runtimePrivateAction(JSON.stringify({ command: 'cancel-runtime-collection', ...context }) + '\n',
+          'runtime-collection-cancel', requestId, 10000, msg => msg.status)
+      },
+    }
+  }
   const fitApActions = credentialActions('fit-ap', () => fitApCredentialScope)
   const switchActions = credentialActions('switch-lldp', () => switchCredentialScope)
   const switchPortInventoryActions = credentialActions(
@@ -672,6 +732,15 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               if (surface !== 'product') throw new Error('Unexpected AC Mesh-Link credential scope')
               acMeshCredentialScope = validateFitApCredentialScope(msg.ac_mesh_link_credential_scope, siteId, launchId, 'ac-mesh-link')
             }
+            if (msg.runtime_collection_operations !== undefined) {
+              const operations = msg.runtime_collection_operations
+              if (surface !== 'product' || copyReadonly || !Array.isArray(operations)
+                || operations.length > 6 || new Set(operations).size !== operations.length
+                || operations.some(operation => !['fit-ap','switch-lldp','switch-port-inventory','ac-fit-ap-resources','mr-mesh-link','ac-mesh-link'].includes(operation))) {
+                throw new Error('Invalid trusted runtime finite operations')
+              }
+              runtimeCollectionOperations = Object.freeze([...operations])
+            }
             if (msg.import_site_id !== undefined || msg.import_preview !== undefined) {
               if (!canonicalSite(msg.import_site_id) || choices.includes(msg.import_site_id)) {
                 throw new Error('Invalid approved Static import target')
@@ -720,13 +789,21 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           } else if (!actionUncertain) protocolFailure = true
         } else if (['static-export', 'static-selected-export', 'trackside-ap-export', 'static-import', 'static-selected-import', 'machine-transfer-export',
           'machine-transfer-import', 'fit-ap-credential', 'switch-lldp-credential',
-          'switch-port-inventory-credential', 'ac-fit-ap-resources-credential', 'mr-mesh-link-credential', 'ac-mesh-link-credential'].includes(msg?.event)) {
+          'switch-port-inventory-credential', 'ac-fit-ap-resources-credential', 'mr-mesh-link-credential', 'ac-mesh-link-credential',
+          'runtime-collection-prepare', 'runtime-collection-cancel'].includes(msg?.event)) {
           const success = ['static-export', 'static-selected-export', 'trackside-ap-export', 'machine-transfer-export'].includes(msg.event)
             ? 'saved' : ['static-import', 'static-selected-import', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
+          const runtimeStatuses = msg.event === 'runtime-collection-prepare' ? ['prepared','failed']
+            : msg.event === 'runtime-collection-cancel' ? ['cancelled','unconfirmed','failed'] : null
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId
-              && (msg.event.endsWith('-credential') ? [success, 'failed']
-                : [success, 'exists', ...(msg.event === 'machine-transfer-export' ? ['unchanged', 'recovered'] : []), 'failed']).includes(msg.status)) settleAction(msg.status)
-          else if (!actionUncertain) protocolFailure = true
+              && (runtimeStatuses || (msg.event.endsWith('-credential') ? [success, 'failed']
+                : [success, 'exists', ...(msg.event === 'machine-transfer-export' ? ['unchanged', 'recovered'] : []), 'failed'])).includes(msg.status)) {
+            if (actionPending.validate) {
+              const expectedKeys = msg.event === 'runtime-collection-prepare' && msg.status === 'prepared' ? 4 : 3
+              if (Object.keys(msg).length !== expectedKeys) throw new Error('Unexpected private runtime response')
+              settleAction(actionPending.validate(msg))
+            } else settleAction(msg.status)
+          } else if (!actionUncertain) protocolFailure = true
         } else if (msg?.event === 'stopped-site-copy') {
           if (!copyRequest || copyRequest.status !== undefined || msg.request_id !== copyRequest.requestId
               || Object.keys(msg).length !== 3 || !['saved', 'exists', 'failed', 'unconfirmed'].includes(msg.status)) {
@@ -806,7 +883,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             ...(mrMeshCredentialScope ? { mrMeshCredentialScope, provideMrMeshCredential: mrMeshActions.provide,
               collectMrMesh: mrMeshActions.collect } : {}),
             ...(acMeshCredentialScope ? { acMeshCredentialScope, provideAcMeshCredential: acMeshActions.provide,
-              collectAcMesh: acMeshActions.collect } : {}), close: shutdown.close,
+              collectAcMesh: acMeshActions.collect } : {}),
+            ...(runtimeCollectionOperations.length ? { runtimeCollectionOperations, prepareRuntimeCollection } : {}), close: shutdown.close,
           })
         } catch (error) {
           // Connection refusal may just be a not-yet-listening owned child.

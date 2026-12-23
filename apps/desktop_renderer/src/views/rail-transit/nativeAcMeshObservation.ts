@@ -1,6 +1,6 @@
 import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import { apiRequest } from '../../api/client'
-import { getIntegerCatalogDevice, integerQuickPingIdText } from '../../api/v2IntegerCatalog'
+import { getIntegerCatalogDevice, integerQuickPingIdText, listIntegerCatalogDevices, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getRuntimeConfig, getPlatformRuntimeStatus, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
@@ -10,19 +10,78 @@ interface Observation { received_ns: string; device_clock: string | null; local_
 export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () => boolean) {
   const target = ref<Target>(), observations = ref<Observation[] | null>(null), error = ref(''), feedback = ref('')
   const busy = ref(false), loading = ref(false), consumed = ref(false), runtimeRevision = ref(0)
+  const controllers = ref<IntegerCatalogDevice[]>([]), addresses = ref<IntegerCatalogDeviceDetail['addresses']['items']>([])
+  const controllerId = ref(''), addressId = ref(''), search = ref(''), cursor = ref<IntegerWireId | null>(null), catalogLoading = ref(false), catalogError = ref('')
+  let catalogRequest: AbortController | undefined
+  let catalogGeneration = 0
   let request: AbortController | undefined
   let generation = 0
-  const scope = computed(() => {
+  const binding = computed(() => {
     if (!enabled()) return undefined
     void runtimeRevision.value
-    const runtime = getRuntimeConfig()
-    const site = activeSiteContext.value
-    const binding = runtime.integerPersistentReadOnly
-    const approved = runtime.v2NativeCollectionScopes?.filter(row => row.operation === 'ac-mesh-link') || []
-    return getPlatformRuntimeStatus().state === 'ready' && binding && siteContextState.value === 'ready'
-      && site?.siteId === binding.siteId && site.revision === binding.launchId && approved.length === 1
-      ? { ...binding, deviceId: approved[0].deviceId, addressId: approved[0].addressId } : undefined
+    const runtime = getRuntimeConfig(), site = activeSiteContext.value, native = runtime.integerPersistentReadOnly
+    return getPlatformRuntimeStatus().state === 'ready' && native && siteContextState.value === 'ready'
+      && site?.siteId === native.siteId && site.revision === native.launchId ? native : undefined
   })
+  const runtimeMode = computed(() => {
+    void runtimeRevision.value
+    if (!binding.value) return false
+    const runtime = getRuntimeConfig()
+    return runtime.v2RuntimeCollectionOperations?.includes('ac-mesh-link') === true
+  })
+  const scope = computed(() => {
+    const active = binding.value
+    if (!active) return undefined
+    if (runtimeMode.value) return controllerId.value && addressId.value
+      && addresses.value.some(item => String(item.address_id) === addressId.value)
+      ? { ...active, deviceId: controllerId.value, addressId: addressId.value } : undefined
+    const approved = getRuntimeConfig().v2NativeCollectionScopes?.filter(row => row.operation === 'ac-mesh-link') || []
+    return approved.length === 1 ? { ...active, deviceId: approved[0].deviceId, addressId: approved[0].addressId } : undefined
+  })
+  function resetCatalog() {
+    catalogGeneration++; catalogRequest?.abort(); catalogRequest = undefined
+    controllers.value=[]; addresses.value=[]; controllerId.value=''; addressId.value=''; cursor.value=null
+    search.value=''; catalogLoading.value=false; catalogError.value=''
+  }
+  const sameCatalog = (snapshot: NonNullable<typeof binding.value>, revision: number) => runtimeMode.value
+    && revision === catalogGeneration && binding.value?.siteId === snapshot.siteId && binding.value.launchId === snapshot.launchId
+  async function loadControllers(next=false) {
+    const snapshot = binding.value
+    if (!runtimeMode.value || !snapshot || (next && cursor.value===null)) return
+    catalogRequest?.abort()
+    const revision=++catalogGeneration, controller=catalogRequest=new AbortController()
+    const after=next ? cursor.value ?? undefined : undefined
+    controllerId.value='';addressId.value='';addresses.value=[];controllers.value=[];cursor.value=null;catalogError.value=''
+    catalogLoading.value=true
+    try {
+      const page=await listIntegerCatalogDevices(snapshot.siteId,{limit:100,afterId:after,signal:controller.signal,
+        ...(search.value.trim() ? {search:{field:'name' as const,value:search.value.trim()}} : {})})
+      if (!sameCatalog(snapshot,revision) || controller.signal.aborted) return
+      if (String(page.site_id)!==snapshot.siteId || page.launch_id!==snapshot.launchId || !Array.isArray(page.items)
+        || page.items.length>100 || page.has_more!==(page.next_cursor!==null)
+        || page.items.some(row=>integerQuickPingIdText(row.device_id)===null)
+        || (page.next_cursor!==null && (integerQuickPingIdText(page.next_cursor)===null || after!==undefined && BigInt(page.next_cursor)<=BigInt(after)))) throw new Error('AC 目录分页范围无效')
+      controllers.value=page.items.filter(row=>row.kind==='ac' && !row.retired)
+      cursor.value=page.next_cursor
+    } catch(cause) { if (sameCatalog(snapshot,revision) && !controller.signal.aborted) catalogError.value=String(cause) }
+    finally { if (sameCatalog(snapshot,revision)) catalogLoading.value=false }
+  }
+  async function selectController(value: string) {
+    const snapshot=binding.value
+    if (!runtimeMode.value || !snapshot || !controllers.value.some(row=>String(row.device_id)===value)) return
+    catalogRequest?.abort()
+    const revision=++catalogGeneration, controller=catalogRequest=new AbortController()
+    controllerId.value=value;addressId.value='';addresses.value=[];catalogError.value='';catalogLoading.value=true
+    try {
+      const detail=await getIntegerCatalogDevice(snapshot.siteId,value,{signal:controller.signal})
+      if (!sameCatalog(snapshot,revision) || controller.signal.aborted || controllerId.value!==value) return
+      if (String(detail.site_id)!==snapshot.siteId || detail.launch_id!==snapshot.launchId || String(detail.device.device_id)!==value
+        || detail.device.kind!=='ac' || detail.device.retired || detail.addresses.has_more || detail.addresses.items.some(item=>integerQuickPingIdText(item.address_id)===null)) throw new Error('AC 管理地址目录不完整或范围变化')
+      addresses.value=detail.addresses.items.filter(item=>['PRIMARY','BACKUP'].includes(item.role))
+      if (addresses.value.length===1) addressId.value=String(addresses.value[0].address_id)
+    } catch(cause) {if (sameCatalog(snapshot,revision) && !controller.signal.aborted) catalogError.value=String(cause)}
+    finally {if (sameCatalog(snapshot,revision)) catalogLoading.value=false}
+  }
   const same = (snapshot: NonNullable<typeof scope.value>, revision: number) => revision === generation
     && scope.value?.siteId === snapshot.siteId && scope.value.launchId === snapshot.launchId
     && scope.value.deviceId === snapshot.deviceId && scope.value.addressId === snapshot.addressId
@@ -61,7 +120,7 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
       if (!same(snapshot, revision) || controller.signal.aborted) return
       if (String(page.site_id) !== snapshot.siteId || page.launch_id !== snapshot.launchId
         || String(page.device_id) !== selected.deviceId || String(page.address_id) !== selected.addressId
-        || page.source_mode !== 'ac-mesh-link-verified-observations' || !['ADMITTED','DISPATCH_CLAIMED','RUNNING','COMPLETED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(page.task_state) || (page.task_state !== 'COMPLETED' && page.items?.length !== 0) || !Array.isArray(page.items) || page.items.length > 256
+        || page.source_mode !== 'ac-mesh-link-verified-observations' || !['NOT_STARTED','ADMITTED','DISPATCH_CLAIMED','RUNNING','COMPLETED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(page.task_state) || (page.task_state !== 'COMPLETED' && page.items?.length !== 0) || !Array.isArray(page.items) || page.items.length > 256
         || page.items.some(row => integerQuickPingIdText(row.received_ns) === null
           || ![row.local_ap_name,row.peer_name,row.peer_mac,row.local_mac,row.reported_state].every(value => typeof value === 'string')
           || !(row.device_clock === null || typeof row.device_clock === 'string')
@@ -70,7 +129,7 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
         throw new Error('AC Mesh-Link 事实范围无效，未显示数据')
       }
       observations.value = page.items
-      consumed.value = page.task_state !== "ADMITTED"
+      consumed.value = runtimeMode.value ? !["NOT_STARTED","COMPLETED","RAW_ONLY","FAILED","CANCELLED"].includes(page.task_state) : page.task_state !== "ADMITTED"
     } catch (cause) { if (same(snapshot, revision) && !controller.signal.aborted) error.value = String(cause) }
   }
   const canCollect = computed(() => !!target.value && !!scope.value && observations.value !== null && !error.value && !blocked() && !busy.value && !consumed.value
@@ -88,8 +147,9 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
     } catch (cause) { if (same(snapshot, revision)) { consumed.value = true; error.value = String(cause) } }
     finally { if (same(snapshot, revision)) busy.value = false }
   }
+  watch(() => { const value=binding.value; return value ? [value.siteId,value.launchId,runtimeMode.value].join('/') : '' }, () => { resetCatalog(); if (runtimeMode.value) void loadControllers() }, { immediate: true })
   watch(() => { const value = scope.value; return value ? [value.siteId,value.launchId,value.deviceId,value.addressId].join('/') : '' }, () => { void loadTarget() }, { immediate: true })
   const remove = onPlatformRuntimeStatusChanged(() => { runtimeRevision.value++ })
-  onBeforeUnmount(() => { remove(); reset() })
-  return { target, observations, error, feedback, busy, loading, canCollect, collect, loadObservations }
+  onBeforeUnmount(() => { remove(); resetCatalog(); reset() })
+  return { target, observations, error, feedback, busy, loading, canCollect, collect, loadObservations, runtimeMode, controllers, addresses, controllerId, addressId, search, cursor, catalogLoading, catalogError, loadControllers, selectController }
 }

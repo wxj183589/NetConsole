@@ -91,6 +91,11 @@ export function validateRuntimeConfig(value: DesktopRuntimeConfig): DesktopRunti
   const persistent = value.integerPersistentReadOnly
   if (persistent !== undefined) {
     const nativeScopes = validateNativeCollectionScopes(value.v2NativeCollectionScopes)
+    const runtimeOperations = value.v2RuntimeCollectionOperations
+    if (runtimeOperations !== undefined && (!Array.isArray(runtimeOperations) || new Set(runtimeOperations).size !== runtimeOperations.length
+      || runtimeOperations.some(operation => !['fit-ap','switch-lldp','switch-port-inventory','ac-fit-ap-resources','mr-mesh-link','ac-mesh-link'].includes(operation)))) {
+      throw new Error('Electron 返回了无效的 V2 普通采集能力')
+    }
     if (value.integerTest !== undefined || !persistent || typeof persistent.siteId !== 'string'
       || !/^[1-9][0-9]{0,18}$/.test(persistent.siteId) || BigInt(persistent.siteId) > 9_223_372_036_854_775_807n
       || typeof persistent.launchId !== 'string' || !/^[a-f0-9]{32}$/.test(persistent.launchId)) {
@@ -98,9 +103,9 @@ export function validateRuntimeConfig(value: DesktopRuntimeConfig): DesktopRunti
     }
     return { apiBaseUrl: url.origin, apiToken: value.apiToken, integerPersistentReadOnly: {
       siteId: persistent.siteId, launchId: persistent.launchId,
-    }, ...(nativeScopes ? { v2NativeCollectionScopes: nativeScopes } : {}) }
+    }, ...(nativeScopes ? { v2NativeCollectionScopes: nativeScopes } : {}), ...(runtimeOperations ? { v2RuntimeCollectionOperations: runtimeOperations } : {}) }
   }
-  if (value.v2NativeCollectionScopes !== undefined) throw new Error('Electron 返回了无效的 V2 原生采集范围')
+  if (value.v2NativeCollectionScopes !== undefined || value.v2RuntimeCollectionOperations !== undefined) throw new Error('Electron 返回了无效的 V2 原生采集范围')
   const scope = value.integerTest
   if (scope !== undefined) {
     if (

@@ -80,12 +80,24 @@ onBeforeUnmount(() => { generation++; request?.abort(); apRequest?.abort() })
 <section v-if="nativeOnly" class="mesh-page">
   <div class="page-heading"><div><p class="eyebrow">AC / MESH-LINK</p><h2>{{ t('ground.acv.title', '车载 MR 连接监测') }}</h2></div>
     <div class="controller-actions">
+      <template v-if="native.runtimeMode.value">
+        <el-input v-model="native.search.value" clearable placeholder="搜索无线控制器" :disabled="native.busy.value" @keyup.enter="native.loadControllers()" />
+        <el-button :disabled="native.catalogLoading.value || native.busy.value" @click="native.loadControllers()">查询 AC</el-button>
+        <el-button :disabled="native.cursor.value===null || native.catalogLoading.value || native.busy.value" @click="native.loadControllers(true)">下一页</el-button>
+        <el-select :model-value="native.controllerId.value" placeholder="选择无线控制器 AC" :disabled="native.busy.value" @update:model-value="native.selectController(String($event || ''))">
+          <el-option v-for="item in native.controllers.value" :key="String(item.device_id)" :label="item.name" :value="String(item.device_id)" />
+        </el-select>
+        <el-select v-model="native.addressId.value" placeholder="选择管理地址" :disabled="native.busy.value || native.catalogLoading.value">
+          <el-option v-for="item in native.addresses.value" :key="String(item.address_id)" :label="`${item.role} ${item.address}`" :value="String(item.address_id)" />
+        </el-select>
+      </template>
       <span v-if="native.target.value">{{ native.target.value.name }} · {{ native.target.value.address }} ({{ native.target.value.role }})</span>
       <el-button type="primary" :icon="Refresh" :loading="native.busy.value" :disabled="!native.canCollect.value" @click="native.collect">{{ t('ground.v2.refresh_mesh', '刷新 Mesh-Link') }}</el-button>
       <el-button :disabled="!native.target.value || native.busy.value" @click="native.loadObservations">读取已确认观测</el-button>
     </div>
   </div>
-  <el-alert v-if="!native.target.value && !native.loading.value" title="当前局点没有独立批准的 AC Mesh-Link 目标" type="info" :closable="false" />
+  <el-alert v-if="native.catalogError.value" :title="native.catalogError.value" type="error" :closable="false" />
+  <el-alert v-if="!native.target.value && !native.loading.value" :title="native.runtimeMode.value ? '请选择 AC 与独立管理地址' : '当前局点没有独立批准的 AC Mesh-Link 目标'" type="info" :closable="false" />
   <el-alert v-if="native.error.value" :title="native.error.value" type="error" :closable="false" />
   <el-alert v-if="native.feedback.value" :title="native.feedback.value" type="info" :closable="false" />
   <div class="data-bar">实际 AC 命令观测 · {{ native.observations.value?.length ?? '—' }} 条 · 不推断车站、车辆、当前在线状态或未观测链路</div>

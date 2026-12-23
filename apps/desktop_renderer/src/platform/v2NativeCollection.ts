@@ -17,7 +17,10 @@ export function hasV2NativeCollectionScope(
 export function canRequestV2NativeCollection(
   operation: V2NativeCollectionOperation, deviceId: string, addressId: string,
 ): boolean {
-  return hasV2NativeCollectionScope(getRuntimeConfig().v2NativeCollectionScopes, { operation, deviceId, addressId })
+  const runtime = getRuntimeConfig()
+  const valid = (id: string) => /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9_223_372_036_854_775_807n
+  return (runtime.v2RuntimeCollectionOperations?.includes(operation) === true && valid(deviceId) && valid(addressId))
+    || hasV2NativeCollectionScope(runtime.v2NativeCollectionScopes, { operation, deviceId, addressId })
 }
 
 export async function requestV2NativeCollection(

@@ -1,4 +1,4 @@
-import type { BackendStatus } from '../src/shared/bridge'
+import type { BackendStatus, V2NativeCollectionOperation } from '../src/shared/bridge'
 import type { StaticCatalogImportPreview, StaticCatalogImportStatus } from './persistent-catalog-import-action.mjs'
 
 interface DirectApprovedCatalogActivation {
@@ -112,6 +112,13 @@ export interface OwnedPersistentCatalog {
   readonly acMeshCredentialScope?: SwitchCredentialScope
   readonly provideAcMeshCredential?: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>
   readonly collectAcMesh?: () => Promise<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>
+  readonly runtimeCollectionOperations?: readonly V2NativeCollectionOperation[]
+  readonly prepareRuntimeCollection?: (operation: V2NativeCollectionOperation, deviceId: string, addressId: string) => Promise<'failed' | 'unconfirmed' | {
+    scope: FitApCredentialScope | SwitchCredentialScope | AcResourceCredentialScope
+    provide(credentials: FitApCredentials): Promise<'accepted' | 'failed' | 'unconfirmed'>
+    collect(): Promise<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>
+    cancel(): Promise<'cancelled' | 'failed' | 'unconfirmed'>
+  }>
   close(): Promise<void>
 }
 
