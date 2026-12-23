@@ -1144,6 +1144,20 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         assert item["source_id"]==local_source and item["received_ns"]==str(observed)
         assert [row["reported_link_state"] for row in item["observations"]]==["Active(ax)","Standby(a)"]
         assert history.json()["has_more"] is False
+        from datetime import datetime,UTC
+        import base64
+        def boundary(value):return datetime.fromtimestamp(value/1000,UTC).isoformat(timespec="milliseconds").replace("+00:00","Z")
+        export_params=params|{"role":"BACKUP","operation":"MR_MESH_LINK","origin":"NATIVE_CAPTURE","from_at":boundary(observed//1_000_000),
+                              "before_at":boundary(observed//1_000_000+1),"format":"json"}
+        export_path="/api/v2/integer/history-index/mesh-observation-export"
+        exported=TestClient(app).get(export_path,params=export_params)
+        assert exported.status_code==200,exported.text
+        assert int(exported.headers["content-length"])==len(exported.content)
+        command,=exported.json()["items"]
+        assert base64.b64decode(command["raw_payload_base64"])==_RESPONSE
+        assert command["observations"]==item["observations"] and command["origin"]=="NATIVE_CAPTURE"
+        assert exported.json()["summary"]=={"commands":1,"observations":2,"complete_selected_committed_range":True}
+
         assert TestClient(app).get("/api/v2/integer/history-index/mr-mesh",params=history_params | {"role":"PRIMARY"}).status_code==403
         raw_path=site.directory/"raw"/f"mr_mesh_link/session-{item['session_id']}/1.raw"
         raw_path.write_bytes(b"changed")

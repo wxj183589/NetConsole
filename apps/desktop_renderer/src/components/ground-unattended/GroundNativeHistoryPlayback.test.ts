@@ -11,7 +11,7 @@ vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typ
   getIntegerRuntimeReady: mocks.ready, listIntegerCatalogDevices: mocks.devices, getIntegerCatalogDevice: mocks.detail, getIntegerQuickPingHistory: mocks.facts,
 }))
 vi.mock('../../api/v2IntegerHistoryIndex', async original => ({ ...await original<typeof import('../../api/v2IntegerHistoryIndex')>(), getIntegerHistoryIndex: mocks.index, getIntegerHistoryIndexScope: mocks.scope, getCopyHeartbeatFact: mocks.heartbeat, getEnrolledHeartbeatFact: mocks.enrolledHeartbeat }))
-vi.mock('../../api/v2NativeMrHistory', () => ({getNativeMrHistory:mocks.mr}))
+vi.mock('../../api/v2NativeMrHistory', async original => ({...await original<typeof import('../../api/v2NativeMrHistory')>(),getNativeMrHistory:mocks.mr}))
 vi.mock('../../api/v2IntegerHeartbeat', async original => ({ ...await original<typeof import('../../api/v2IntegerHeartbeat')>(), getIntegerHeartbeatFacts: mocks.nativeHeartbeatFacts }))
 vi.mock('./QuickPingChart.vue', async () => {
   const { defineComponent, h } = await import('vue')
@@ -794,5 +794,12 @@ it.each(['mr','ac'])('uses the actual %s node history lane with preserved report
   expect(wrapper.text()).toContain('原接收时间见标题，任务终态记录')
   expect(wrapper.text()).toContain('RSSI 30')
   expect(wrapper.text()).toContain('RSSI 40')
+  await wrapper.findAll('button').find(item=>item.text()==='导出所选范围全部回传观测及原始回显')!.trigger('click');await flushPromises()
+  expect(mocks.download).toHaveBeenCalledWith(expect.objectContaining({apiPath:'/api/v2/integer/history-index/mesh-observation-export',
+    query:{site_id:'19',requested_launch_id:binding.launchId,device_id:'17',address_id:'13',role:'BACKUP',from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-22T00:00:00.000Z',
+      operation:kind==='ac'?'AC_MESH_LINK':'MR_MESH_LINK',origin:'MACHINE_RETURN',format:'json'}}))
+  expect(wrapper.text()).toContain('已保存选定范围全部已核证命令观测及原始回显')
+  await wrapper.findAll('button').find(item=>item.text()==='导出所选范围全部本机观测及原始回显')!.trigger('click');await flushPromises()
+  expect(mocks.download.mock.calls.at(-1)?.[0].query.origin).toBe('NATIVE_CAPTURE')
   wrapper.unmount()
 })

@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import {
   getV2CollectionHistory, getV2CollectionHistoryRaw, getV2CollectionHistoryRawEvidence, getV2ImportedMrMeshHistory, getV2ImportedResourceHistory,
   type V2CollectionHistoryItem, type V2CollectionHistoryOperation, type V2ImportedResourceHistoryItem,
 } from '../../api/v2CollectionHistory'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
+import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
+import type { MrHistoryTarget } from '../../api/v2NativeMrHistory'
 
 const props = defineProps<{
   siteId: IntegerWireId
@@ -13,6 +15,7 @@ const props = defineProps<{
   operation: Extract<V2CollectionHistoryOperation, 'FIT_AP_OPTICAL' | 'SWITCH_LLDP' | 'AC_MESH_LINK' | 'AC_FIT_AP_RESOURCES' | 'SWITCH_PORT_INVENTORY'>
   deviceId: IntegerWireId
   addressId: IntegerWireId
+  addressRole?: string
 }>()
 
 const items = ref<V2CollectionHistoryItem[]>([])
@@ -39,16 +42,26 @@ function localTime(ms:number) {
 const now=Date.now()
 const rangeStart=ref(localTime(now-23*3600000))
 const rangeEnd=ref(localTime(now))
+const meshMode=ref<'local'|'peer'|null>(null)
+const meshTarget=computed<MrHistoryTarget|undefined>(()=>{
+  const role=props.addressRole,start=Date.parse(rangeStart.value),end=Date.parse(rangeEnd.value)
+  if(props.operation!=='AC_MESH_LINK'||(role!=='PRIMARY'&&role!=='BACKUP')||!Number.isFinite(start)||!Number.isFinite(end)||start>=end||end-start>31*86400000)return undefined
+  return {siteId:String(props.siteId),launchId:props.launchId,deviceId:String(props.deviceId),addressId:String(props.addressId),
+          role,from:new Date(start).toISOString(),before:new Date(end).toISOString()}
+})
+function openMeshMode(mode:'local'|'peer'){if(meshTarget.value){reset();meshMode.value=mode}}
+
 let epoch=0
 let controller:AbortController|null=null
 function reset(keepSources=false) {
+  meshMode.value=null
   if(!keepSources){sourceChoice.value='';returnedSources.value=[]}
   peerRows.value=[]
   ++epoch; controller?.abort(); imported.value=false; importedCursor.value=null; items.value=[]; rawPreview.value=undefined
   state.value='idle'; error.value=''; replaying.value=undefined
 }
-watch(()=>[props.siteId,props.launchId,props.operation,props.deviceId,props.addressId],()=>reset(),{flush:'sync'})
-watch([rangeStart,rangeEnd],()=>{if(imported.value)reset()},{flush:'sync'})
+watch(()=>[props.siteId,props.launchId,props.operation,props.deviceId,props.addressId,props.addressRole],()=>reset(),{flush:'sync'})
+watch([rangeStart,rangeEnd],()=>{if(imported.value||meshMode.value)reset()},{flush:'sync'})
 onBeforeUnmount(()=>reset())
 
 
@@ -162,10 +175,15 @@ async function replay(item: V2CollectionHistoryItem) {
           <option v-for="source in returnedSources" :key="source.source_id" :value="source.source_id">{{ source.name }}</option>
         </select>
       </label>
+      <template v-if="operation==='AC_MESH_LINK' && addressRole">
+        <button type="button" data-testid="ac-complete-local-history" :disabled="!meshTarget" @click="openMeshMode('local')">本机选定接收时间窗观测</button>
+        <button type="button" data-testid="ac-complete-peer-history" :disabled="!meshTarget" @click="openMeshMode('peer')">回传选定接收时间窗观测</button>
+      </template>
       <button type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'imported-ac-mesh-history' : 'imported-resource-history'" :disabled="state === 'loading'" @click="loadImported()">读取其他电脑回传历史</button>
       <p v-if="imported && state === 'ready'">已核对回传原始命令回显及事实；每页检查 16 个历史任务，未枚举后续页不得当作完整范围。</p>
       <button v-if="imported && importedCursor" type="button" @click="loadImported(true)">下一页</button>
     </div>
+    <GroundNativeMrHistory v-if="meshMode && meshTarget" :key="meshMode" :target="meshTarget" :focused="null" ac :peer="meshMode==='peer'" />
     <p v-if="state === 'error'" role="alert">{{ error }}</p>
     <p v-else-if="state === 'ready' && !items.length" role="status">{{ imported ? '本页暂无匹配来源的已核对回传任务。' : '暂无已索引的历史任务。' }}</p>
     <table v-else-if="items.length">

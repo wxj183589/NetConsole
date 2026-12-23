@@ -5,6 +5,7 @@ import { apiRequest } from '../../api/client'
 import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
 import RailHistoryV2View from './RailHistoryV2View.vue'
 import GroundArchiveWmeshSwitches from './GroundArchiveWmeshSwitches.vue'
+import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
 
 const binding = { siteId: '41', launchId: 'a'.repeat(32) }
 const runtime = vi.hoisted(() => ({ binding: undefined as { siteId: string; launchId: string } | undefined, download:vi.fn(async (_request:unknown)=>({status:'saved' as const})), clipboard: vi.fn(async (_text: string) => ({ success: true })), collect: vi.fn(async (_request: unknown) => ({ status: 'observed' as const })), mrApproved: false }))
@@ -283,5 +284,9 @@ it('reads ordinary enrolled WMESH histories by exact mapped address and bounded 
     expect(wrapper.text()).toContain('已保存全部选定范围内已提交并核证的匹配事件及其原始报文')
     expect(wrapper.findAll('details')).toHaveLength(1)
     expect(api.mock.calls.some(call=>call[0].includes('/syslog/history/scope'))).toBe(false)
+    await wrapper.get('[data-testid="mr-complete-peer-history"]').trigger('click');await flushPromises()
+    expect(wrapper.getComponent(GroundNativeMrHistory).props()).toMatchObject({peer:true,target:{...binding,deviceId:'21',addressId:'23',role:'BACKUP',from:'2026-12-22T00:00:00.000Z',before:'2026-12-22T00:01:00.000Z'}})
+    await wrapper.get('[data-testid="mr-complete-local-history"]').trigger('click');await flushPromises()
+    expect(wrapper.getComponent(GroundNativeMrHistory).props('peer')).toBe(false)
   }finally{wrapper.unmount()}
 })

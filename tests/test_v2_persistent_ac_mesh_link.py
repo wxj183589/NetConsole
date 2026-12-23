@@ -826,6 +826,21 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
         assert command["observations"][0]["peer_name"]=="MR-02"
         assert command["observations"][0]["reported_link_state"]
         assert history.json()["operation"]=="AC_MESH_LINK"
+        from datetime import datetime,UTC
+        import base64
+        def boundary(value):return datetime.fromtimestamp(value/1000,UTC).isoformat(timespec="milliseconds").replace("+00:00","Z")
+        export_params=params|{"role":scope["role"],"operation":"AC_MESH_LINK","origin":"NATIVE_CAPTURE","from_at":boundary(observed//1_000_000),
+                              "before_at":boundary(observed//1_000_000+1),"format":"json"}
+        export_path="/api/v2/integer/history-index/mesh-observation-export"
+        exported=client.get(export_path,params=export_params,headers=headers)
+        assert exported.status_code==200,exported.text
+        saved,=exported.json()["items"]
+        assert base64.b64decode(saved["raw_payload_base64"])==_RESPONSE.encode() and saved["observations"]==command["observations"]
+        assert exported.json()["summary"]["complete_selected_committed_range"] is True
+        from netconsole.backend import v2_mesh_observation_export as export
+        with monkeypatch.context() as patch:
+            patch.setattr(export,"_MAX_BYTES",10)
+            assert client.get(export_path,params=export_params,headers=headers).status_code==409
         assert not client.get("/api/v2/integer/history-index/mr-mesh",params=selected,headers=headers).json()["items"]
 
         assert len(host.calls)==1 and events==["1.raw","1.receipt","session-closed"]

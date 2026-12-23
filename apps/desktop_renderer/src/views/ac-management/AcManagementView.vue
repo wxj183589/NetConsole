@@ -1505,7 +1505,7 @@ function formatBytes(value: number): string {
             <V2CollectionHistoryPanel
               v-if="nativeHistorySiteId && nativeAcResourceAddress"
               :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="AC_MESH_LINK"
-              :device-id="nativeControllerDetail.device.device_id" :address-id="nativeAcResourceAddress.address_id" />
+              :device-id="nativeControllerDetail.device.device_id" :address-id="nativeAcResourceAddress.address_id" :address-role="nativeAcResourceAddress.role" />
           </div>
         </NcFloatingWindow>
       </div>

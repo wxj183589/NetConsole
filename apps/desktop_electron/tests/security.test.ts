@@ -287,3 +287,12 @@ it('accepts only bounded exact selected WMESH event range downloads',()=>{
     expect(()=>validateBackendDownloadRequest({...request,query:invalid})).toThrow()
   expect(()=>validateBackendDownloadRequest({...request,suggestedName:'events.csv'})).toThrow()
 })
+
+it('accepts exact local or peer Mesh-Link observation downloads, never mixed scope',()=>{
+  const query={site_id:'19',requested_launch_id:'a'.repeat(32),device_id:'17',address_id:'14',role:'BACKUP',from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-22T00:00:00.000Z',operation:'MR_MESH_LINK',origin:'MACHINE_RETURN',format:'json'}
+  const request={apiPath:'/api/v2/integer/history-index/mesh-observation-export',query,suggestedName:'mesh.json'}
+  expect(validateBackendDownloadRequest(request)).toMatchObject({query})
+  expect(validateBackendDownloadRequest({...request,query:{...query,operation:'AC_MESH_LINK',origin:'NATIVE_CAPTURE'}})).toMatchObject({apiPath:request.apiPath})
+  for(const invalid of [{...query,device_id:''},{...query,role:'ALL'},{...query,origin:'ALL'},{...query,operation:'SYSLOG'},{...query,scope:'site'}])
+    expect(()=>validateBackendDownloadRequest({...request,query:invalid})).toThrow()
+})

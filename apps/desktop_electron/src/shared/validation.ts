@@ -123,6 +123,7 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: new RegExp(`^/api/rail-transit/mesh-analysis/sessions/${DOWNLOAD_SEGMENT}/artifacts/${DOWNLOAD_SEGMENT}/download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: new RegExp(`^/api/rail-transit/trackside-ap-business/artifacts/${DOWNLOAD_SEGMENT}/download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: /^\/api\/v2\/integer\/catalog\/device-archive\/export$/, query: new Set(['site_id', 'requested_launch_id', 'search', 'org_id', 'unassigned', 'kind']), required: new Set(['site_id', 'requested_launch_id']) },
+  { pattern: /^\/api\/v2\/integer\/history-index\/mesh-observation-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format']) },
   { pattern: /^\/api\/v2\/integer\/history-index\/wmesh-event-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','mac','mac_field','keyword','format']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','format']) },
   { pattern: /^\/api\/v2\/integer\/unattended\/history\/export$/, query: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format', 'device_id', 'address_id']), required: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format']) },
   { pattern: new RegExp(`^/api/rail-transit/ground-unattended/artifacts/${GROUND_ARCHIVE_ID}/download$`), query: new Set<string>(), required: new Set<string>() },
@@ -790,7 +791,7 @@ export function validateBackendDownloadRequest(value: unknown): BackendDownloadR
   if (apiPath === '/api/v2/integer/catalog/device-archive/export' && artifactSuffix !== '.csv') {
     throw new TypeError('V2 device archive export must use a CSV Artifact')
   }
-  if ((apiPath === '/api/v2/integer/unattended/history/export' || apiPath === '/api/v2/integer/history-index/wmesh-event-export') && artifactSuffix !== '.json') {
+  if ((apiPath === '/api/v2/integer/unattended/history/export' || apiPath === '/api/v2/integer/history-index/wmesh-event-export' || apiPath === '/api/v2/integer/history-index/mesh-observation-export') && artifactSuffix !== '.json') {
     throw new TypeError('V2 unattended export must use a JSON Artifact')
   }
   return {
@@ -1121,6 +1122,11 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
   }
   if (apiPath === '/api/v2/integer/unattended/history/export') {
     validateNativeUnattendedExportScope(query)
+  }
+  if (apiPath === '/api/v2/integer/history-index/mesh-observation-export') {
+    validateNativeUnattendedExportScope({...query,operation:'QUICK_PING'})
+    if (!['PRIMARY','BACKUP'].includes(query.role) || !['MR_MESH_LINK','AC_MESH_LINK'].includes(query.operation)
+        || !['NATIVE_CAPTURE','MACHINE_RETURN'].includes(query.origin)) throw new TypeError('invalid exact Mesh-Link export scope')
   }
   if (apiPath === '/api/v2/integer/history-index/wmesh-event-export') {
     // Reuse the exact integer target and UTC half-open range gate; this is

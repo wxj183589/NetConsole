@@ -419,8 +419,7 @@ def install_persistent_history_index_route(
     def returned_mesh_observations(request: Request,response:Response,site_id:str,requested_launch_id:str,
                                   device_id:str,address_id:str,role:str,from_ns:str,before_ns:str,
                                   after_ns:str|None=None,after_task_id:str|None=None):
-        from contextlib import ExitStack
-        from netconsole.application.rail_transit.v2_machine_transfer import _verify_imported_mesh_evidence
+        from netconsole.backend.v2_product_runtime_mr_history import verified_peer_command
         from netconsole.application.rail_transit.v2_persistent_history_index import _require_enrolled_history_target
         from netconsole.repositories.v2_imported_mesh_timeline import read_imported_mesh_timeline
         _mr_return_scope(request,site_id,requested_launch_id,{"site_id","requested_launch_id","device_id","address_id","role",
@@ -440,21 +439,7 @@ def install_persistent_history_index_route(
                                      role=role,start=start,before=end,after=after)
                 items=[]
                 for item,received in page:
-                    with ExitStack() as pins:
-                        _payload,_body,records,source=_verify_imported_mesh_evidence(site,root,pins,item,operation=operation,include_observations=True)
-                    if source["received_ns"]!=received or len(records)!=item.fact_count:
-                        raise ValueError("peer Mesh-Link original receipt differs from selected observation")
-                    if operation=="AC_MESH_LINK":
-                        observations=[{"ordinal":i,"device_clock":r[0],"local_ap_name":r[1],"peer_name":r[2],"peer_mac":r[3],
-                                       "local_mac":r[4],"reported_link_state":r[5],"rssi":r[6],"rx_packets":encode_id(r[7]) if r[7] else 0,
-                                       "tx_packets":encode_id(r[8]) if r[8] else 0} for i,r in enumerate(records,1)]
-                    else:
-                        observations=[{"ordinal":i,"peer_name":r[0],"peer_mac":r[1],"bssid":r[2],"interface":r[3],
-                                       "reported_link_state":r[4],"rssi":r[5],"radio_mode":r[6],"reported_online_time":r[7]}
-                                      for i,r in enumerate(records,1)]
-                    items.append({"task_id":encode_id(item.task_id),"session_id":encode_id(item.session_id),"received_ns":str(received),
-                                  "terminal_at_ns":str(item.observed_at_ns),"source_id":encode_id(item.source_id),"generation_id":encode_id(item.generation_id),
-                                  "observed_address":source["address"],"observations":observations})
+                    items.append(verified_peer_command(site,root,item,received,operation=operation))
         except PermissionError:
             raise HTTPException(403,"peer Mesh-Link observations scope unavailable",headers=_NO_STORE) from None
         except (OSError,RuntimeError,TypeError,ValueError,DatabaseError,KeyError):

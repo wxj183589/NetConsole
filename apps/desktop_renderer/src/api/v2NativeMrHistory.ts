@@ -1,4 +1,5 @@
 import { apiRequest } from './client'
+import type {BackendDownloadRequest} from '../../../desktop_electron/src/shared/bridge'
 import { integerQuickPingIdText } from './v2IntegerCatalog'
 import { syslogHistoryDateNs, syslogHistoryNs } from './v2CopySyslogHistory'
 import type { HistorySelection } from './v2IntegerHistoryIndex'
@@ -34,4 +35,12 @@ export async function getNativeMrHistory(target:MrHistoryTarget,{after,signal,op
   }
   if(page.has_more? page.items.length!==4||!page.next_cursor||!previous||page.next_cursor.received_ns!==previous.received_ns||integerQuickPingIdText(page.next_cursor.task_id)!==integerQuickPingIdText(previous.task_id):page.next_cursor!==null)throw Error('MR 历史游标无效')
   return page
+}
+
+export function meshObservationDownloadRequest(target:MrHistoryTarget,options:{ac?:boolean;peer?:boolean}):BackendDownloadRequest {
+  return {apiPath:'/api/v2/integer/history-index/mesh-observation-export',
+    query:{site_id:target.siteId,requested_launch_id:target.launchId,device_id:target.deviceId,address_id:target.addressId,role:target.role,
+      from_at:target.from,before_at:target.before,operation:options.ac?'AC_MESH_LINK':'MR_MESH_LINK',origin:options.peer?'MACHINE_RETURN':'NATIVE_CAPTURE',format:'json'},
+    suggestedName:`netconsole-v2-${options.ac?'ac':'mr'}-mesh-${options.peer?'returned':'local'}.json`,
+    filters:[{name:'V2 Mesh-Link 已核证观测及原始回显 JSON',extensions:['json']}]}
 }

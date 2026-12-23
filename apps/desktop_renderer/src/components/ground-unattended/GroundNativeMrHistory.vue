@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, watch, onBeforeUnmount } from 'vue'
-import { getNativeMrHistory, type MrHistoryTarget, type MrCommand, type MrHistoryCursor } from '../../api/v2NativeMrHistory'
+import { downloadBackendResource } from '../../platform/runtime'
+import { getNativeMrHistory, meshObservationDownloadRequest, type MrHistoryTarget, type MrCommand, type MrHistoryCursor } from '../../api/v2NativeMrHistory'
 import type { HistoryV2Event } from '../../types/historyV2'
 import { formatBusinessDateTime } from '../../utils/dateTime'
 const props=defineProps<{target:MrHistoryTarget;focused:string|null;ac?:boolean;peer?:boolean}>()
@@ -8,6 +9,9 @@ const emit=defineEmits<{markers:[events:HistoryV2Event[]]}>()
 const commands=ref<MrCommand[]>([]), loading=ref(false), error=ref(false), cancelled=ref(false), loaded=ref(false)
 const index=ref(0), next=ref<MrHistoryCursor|null>(null), cursors=ref<(MrHistoryCursor|undefined)[]>([undefined])
 let controller:AbortController|undefined
+let visible=true
+let exportGeneration=0
+const exporting=ref(false),exportNotice=ref('')
 const key=(item:MrCommand)=>(props.peer?'PEER:':'LOCAL:')+(props.ac?'AC:':'MR:')+item.received_ns+':'+item.task_id
 const utc=(ns:string)=>new Date(Number(BigInt(ns)/1_000_000n)).toISOString()
 const stamp=(ns:string)=>formatBusinessDateTime(utc(ns))+'.'+String(BigInt(ns)%1_000_000_000n).padStart(9,'0')
@@ -24,8 +28,21 @@ async function load(page=0,after?:MrHistoryCursor){
   }catch{if(controller===request&&!request.signal.aborted)error.value=true}
   finally{if(controller===request){loading.value=false;controller=undefined}}
 }
-watch(()=>[props.target,props.ac,props.peer],()=>{stop();commands.value=[];loaded.value=false;next.value=null;index.value=0;cursors.value=[undefined];emit('markers',[]);void load()},{immediate:true})
-onBeforeUnmount(()=>{stop();emit('markers',[])})
+async function exportObservations(){
+  if(exporting.value||!visible)return
+  const generation=exportGeneration
+  const request=meshObservationDownloadRequest({...props.target},{ac:props.ac,peer:props.peer})
+  exporting.value=true;exportNotice.value=''
+  try{
+    const result=await downloadBackendResource(request)
+    if(!visible||generation!==exportGeneration)return
+    exportNotice.value=result.status==='saved'?'已保存选定范围全部已核证命令观测及原始回显。':
+      result.status==='cancelled'?'已取消保存。':result.status==='started'?'已发起保存，尚未确认完成。':result.error||'导出未完成。'
+  }catch(error){if(visible&&generation===exportGeneration)exportNotice.value=error instanceof Error?error.message:'导出未完成。'}
+  finally{exporting.value=false}
+}
+watch(()=>[props.target,props.ac,props.peer],()=>{exportGeneration++;exportNotice.value='';stop();commands.value=[];loaded.value=false;next.value=null;index.value=0;cursors.value=[undefined];emit('markers',[]);void load()},{immediate:true})
+onBeforeUnmount(()=>{visible=false;stop();emit('markers',[])})
 defineExpose({stop,restart:()=>load(),loading})
 </script>
 <template>
@@ -36,6 +53,9 @@ defineExpose({stop,restart:()=>load(),loading})
   <p v-if="loaded&&!commands.length">没有匹配的已提交 {{ac?'AC':'MR'}} 观测。</p>
   <el-button v-if="loading" @click="stop">停止 {{ac?'AC':'MR'}} 查询</el-button>
   <el-button @click="load()">重新读取 {{ac?'AC':'MR'}}</el-button>
+  <el-button :disabled="exporting" :loading="exporting" @click="exportObservations">导出所选范围全部{{peer?'回传':'本机'}}观测及原始回显</el-button>
+  <p>导出需停止采集，最多256个完整命令、16384条观测、32 MiB；超过上限不保存部分文件。</p>
+  <p v-if="exportNotice" role="status">{{exportNotice}}</p>
   <div v-for="item in commands" :key="key(item)" :class="{focused:focused===key(item)}">
     <details :open="focused===key(item)"><summary>{{stamp(item.received_ns)}} · {{item.observed_address}} · 来源 {{item.source_id}} / 代次 {{item.generation_id}} · {{item.observations.length}} 条真实观测</summary>
       <p v-if="item.terminal_at_ns">原接收时间见标题，任务终态记录：{{stamp(item.terminal_at_ns)}}</p>

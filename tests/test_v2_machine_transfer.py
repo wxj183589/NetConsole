@@ -1370,6 +1370,21 @@ def test_mr_mesh_return_verifies_original_command_and_host_positive_observations
         assert int(command["terminal_at_ns"])>received
         assert command["observations"][0]["rssi"]==51
         assert observed.json()["evidence"]=="MACHINE_RETURN_TASKS_RAW_FACTS_RECONCILED"
+        from datetime import UTC,datetime
+        import base64
+        def boundary(value):return datetime.fromtimestamp(value/1000,UTC).isoformat(timespec="milliseconds").replace("+00:00","Z")
+        export_scope=params|{"role":"BACKUP","origin":"MACHINE_RETURN","operation":"MR_MESH_LINK",
+                            "from_at":boundary(received//1_000_000),"before_at":boundary(received//1_000_000+1),"format":"json"}
+        exported=client.get("/api/v2/integer/history-index/mesh-observation-export",params=export_scope,headers=headers)
+        assert exported.status_code==200,exported.text
+        exported_command,=exported.json()["items"]
+        assert exported_command["origin"]=="MACHINE_RETURN" and exported_command["received_ns"]==str(received)
+        assert int(exported_command["terminal_at_ns"])>received
+        assert base64.b64decode(exported_command["raw_payload_base64"])==payload
+        assert base64.b64decode(exported_command["original_receipt_base64"])==receipt.read_bytes()
+        assert exported_command["observations"]==command["observations"]
+        assert exported.json()["summary"]["commands"]==1
+
         assert client.get(url+"/observations",params=selection|{"role":"PRIMARY"},headers=headers).status_code==403
         result=client.get(f"{url}/{bound.task_id}/raw",params=params,headers=headers)
         assert result.status_code==200,result.text
@@ -1508,6 +1523,21 @@ def test_ac_mesh_return_verifies_original_command_and_host_positive_observations
         assert int(command["terminal_at_ns"])>received
         assert command["observations"][0]["rssi"]==-52
         assert observed.json()["evidence"]=="MACHINE_RETURN_TASKS_RAW_FACTS_RECONCILED"
+        from datetime import UTC,datetime
+        import base64
+        def boundary(value):return datetime.fromtimestamp(value/1000,UTC).isoformat(timespec="milliseconds").replace("+00:00","Z")
+        export_scope=params|{"role":"BACKUP","origin":"MACHINE_RETURN","operation":"AC_MESH_LINK",
+                            "from_at":boundary(received//1_000_000),"before_at":boundary(received//1_000_000+1),"format":"json"}
+        exported=client.get("/api/v2/integer/history-index/mesh-observation-export",params=export_scope,headers=headers)
+        assert exported.status_code==200,exported.text
+        exported_command,=exported.json()["items"]
+        assert exported_command["origin"]=="MACHINE_RETURN" and exported_command["received_ns"]==str(received)
+        assert int(exported_command["terminal_at_ns"])>received
+        assert base64.b64decode(exported_command["raw_payload_base64"])==payload
+        assert base64.b64decode(exported_command["original_receipt_base64"])==receipt.read_bytes()
+        assert exported_command["observations"]==command["observations"]
+        assert exported.json()["summary"]["commands"]==1
+
         assert client.get(url+"/observations",params=selection|{"role":"PRIMARY"},headers=headers).status_code==403
         result=client.get(f"{url}/{item.task_id}/raw",params=params,headers=headers)
         assert result.status_code==200,result.text

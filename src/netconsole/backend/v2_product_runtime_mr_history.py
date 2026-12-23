@@ -21,7 +21,7 @@ _AC_PATH = "/api/v2/integer/history-index/ac-mesh"
 _NO_STORE = {"Cache-Control":"no-store"}
 
 
-def _verified_command(site, root, item):
+def _verified_command(site, root, item, *, include_raw=False):
     ac = item.operation == "AC_MESH_LINK"
     if item.operation not in {"MR_MESH_LINK","AC_MESH_LINK"}:
         raise ValueError("invalid Mesh-Link operation")
@@ -84,21 +84,42 @@ def _verified_command(site, root, item):
             raise ValueError("Mesh-Link original observation count differs")
         with site.transaction_guard():
             (read_ac_mesh_observations if ac else read_mr_mesh_observations)(site,rows)
-        observations=([{"ordinal":row[2],"device_clock":row[8],"local_ap_name":row[9],"peer_name":row[10],
-                         "peer_mac":row[11],"local_mac":row[12],"reported_link_state":row[13],
-                         "rssi":row[14],"rx_packets":encode_id(row[15]) if row[15] else 0,
-                         "tx_packets":encode_id(row[16]) if row[16] else 0} for row in rows] if ac else
-                      [{"ordinal":row[2],"peer_name":row[8],"peer_mac":row[9],"bssid":row[10],
-                        "interface":row[11],"reported_link_state":row[12],"rssi":row[13],
-                        "radio_mode":row[14],"reported_online_time":row[15]} for row in rows])
-        return {"task_id":encode_id(item.task_id),"session_id":encode_id(item.session_id),
-                "received_ns":str(item.observed_at_ns),"source_id":encode_id(item.source_id),
-                "generation_id":encode_id(item.generation_id),"observed_address":expected["address"],
-                "observations":observations}
+        observations=wire_mesh_observations(item.operation,tuple(row[8:-1] for row in rows))
+        command={"task_id":encode_id(item.task_id),"session_id":encode_id(item.session_id),
+                 "received_ns":str(item.observed_at_ns),"source_id":encode_id(item.source_id),
+                 "generation_id":encode_id(item.generation_id),"observed_address":expected["address"],
+                 "observations":observations}
+        return (command,payload,body) if include_raw else command
+
+
+def wire_mesh_observations(operation,records):
+    if operation=="AC_MESH_LINK":
+        return [{"ordinal":i,"device_clock":r[0],"local_ap_name":r[1],"peer_name":r[2],"peer_mac":r[3],
+                 "local_mac":r[4],"reported_link_state":r[5],"rssi":r[6],"rx_packets":encode_id(r[7]) if r[7] else 0,
+                 "tx_packets":encode_id(r[8]) if r[8] else 0} for i,r in enumerate(records,1)]
+    if operation=="MR_MESH_LINK":
+        return [{"ordinal":i,"peer_name":r[0],"peer_mac":r[1],"bssid":r[2],"interface":r[3],
+                 "reported_link_state":r[4],"rssi":r[5],"radio_mode":r[6],"reported_online_time":r[7]}
+                for i,r in enumerate(records,1)]
+    raise ValueError("invalid Mesh-Link observations operation")
+
+
+def verified_peer_command(site,root,item,received,*,operation,include_raw=False):
+    from netconsole.application.rail_transit.v2_machine_transfer import _verify_imported_mesh_evidence
+    with ExitStack() as pins:
+        payload,body,records,source=_verify_imported_mesh_evidence(site,root,pins,item,operation=operation,include_observations=True)
+    if source["received_ns"]!=received or len(records)!=item.fact_count:
+        raise ValueError("peer Mesh-Link original receipt differs from selected observation")
+    command={"task_id":encode_id(item.task_id),"session_id":encode_id(item.session_id),"received_ns":str(received),
+             "terminal_at_ns":str(item.observed_at_ns),"source_id":encode_id(item.source_id),"generation_id":encode_id(item.generation_id),
+             "observed_address":source["address"],"observations":wire_mesh_observations(operation,records)}
+    return (command,payload,body) if include_raw else command
 
 
 
 def install_runtime_mr_history(app, runtime, *, lease_active):
+    from netconsole.backend.v2_mesh_observation_export import install_mesh_observation_export
+    install_mesh_observation_export(app,runtime,lease_active=lease_active)
     @app.get(_PATH)
     @app.get(_AC_PATH)
     def history(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,address_id:str,

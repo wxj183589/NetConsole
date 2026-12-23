@@ -1,11 +1,12 @@
 // @vitest-environment happy-dom
 
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount, shallowMount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({ getV2CollectionHistory: vi.fn(), getV2CollectionHistoryRaw: vi.fn(), getV2CollectionHistoryRawEvidence:vi.fn(), getV2ImportedMrMeshHistory:vi.fn(),getV2ImportedResourceHistory:vi.fn() }))
 vi.mock('../../api/v2CollectionHistory', () => mocks)
 import Panel from './V2CollectionHistoryPanel.vue'
+import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
 
 const props = {
   siteId: '9007199254740993', launchId: 'a'.repeat(32), operation: 'FIT_AP_OPTICAL' as const,
@@ -110,4 +111,18 @@ it('shows exact resource returned source and Raw-derived optical evidence withou
   await wrapper.setProps({launchId:'b'.repeat(32)})
   expect(wrapper.text()).not.toContain('现场电脑')
   wrapper.unmount()
+})
+
+it('opens actual AC structured observation history in existing panel only for an exact selected address role',async()=>{
+ const wrapper=shallowMount(Panel,{props:{...props,operation:'AC_MESH_LINK',addressRole:'BACKUP'}})
+ await wrapper.get('input[aria-label="回传历史开始"]').setValue('2026-12-22T00:00')
+ await wrapper.get('input[aria-label="回传历史结束"]').setValue('2026-12-22T00:01')
+ await wrapper.get('[data-testid="ac-complete-local-history"]').trigger('click');await flushPromises()
+ expect(wrapper.getComponent(GroundNativeMrHistory).props()).toMatchObject({ac:true,peer:false,target:{siteId:props.siteId,launchId:props.launchId,
+   deviceId:props.deviceId,addressId:props.addressId,role:'BACKUP',from:new Date('2026-12-22T00:00').toISOString(),before:new Date('2026-12-22T00:01').toISOString()}})
+ await wrapper.get('[data-testid="ac-complete-peer-history"]').trigger('click');await flushPromises()
+ expect(wrapper.getComponent(GroundNativeMrHistory).props('peer')).toBe(true)
+ await wrapper.setProps({addressId:'123'})
+ expect(wrapper.findComponent(GroundNativeMrHistory).exists()).toBe(false)
+ wrapper.unmount()
 })
