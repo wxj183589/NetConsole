@@ -267,3 +267,28 @@ def test_switch_port_current_hides_obsolete_generation_but_keeps_immutable_histo
         }))
         assert current()["items"][0]["link_status"] == "DOWN"
         assert read_switch_port_facts(site, task_id=first["task_id"]) == old
+
+
+def test_switch_port_capture_keeps_all_raw_multi_neighbor_reports_without_last_wins_peer(switch_site, monkeypatch):
+    monkeypatch.setattr(ports, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    target = _target(switch_site)
+    second = "GigabitEthernet1/0/1 bead.deed.0001 GigabitEthernet1/0/9 SECOND\n"
+    session = Session({
+        "display interface brief": _INTERFACE,
+        "display lldp neighbor-information list": _LLDP + second,
+        "display transceiver diagnosis interface": _OPTICAL,
+    })
+    capture = ports.capture_h3c_switch_ports(target, session=session, budget=ResourceBudget(), sample=_sample, stop=Event())
+    port = capture.ports[0]
+    assert port["interface_name"] == "GigabitEthernet1/0/1"
+    assert port["link_status"] == "UP" and port["rx_power"] == "-2.10"
+    assert all(not key.startswith("neighbor_") for key in port)
+    envelope = json.loads(capture.raw_payload)
+    assert envelope["commands"][1]["output"] == _LLDP + second
+    assert capture.raw_sha256 == ports.sha256(capture.raw_payload).hexdigest()
+
+    # Duplicate copies of the exact same row are not ambiguous.
+    duplicate = ports.parse_switch_port_outputs(session.outputs | {
+        "display lldp neighbor-information list": _LLDP + _LLDP,
+    })[0]
+    assert duplicate["neighbor_mac"] == "0011.2233.4455"

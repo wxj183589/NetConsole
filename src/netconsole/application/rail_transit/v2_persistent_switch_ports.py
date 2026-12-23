@@ -104,21 +104,35 @@ def parse_switch_port_outputs(outputs: Mapping[str, str]) -> tuple[dict[str, obj
     if not interfaces:
         raise ValueError("H3C switch port inventory has no interface rows")
     merged: dict[str, dict[str, object | None]] = {}
-    for source in (
-        interfaces,
-        parse_lldp_neighbors(values[_COMMANDS[1]]),
-        parse_transceiver_diagnosis(values[_COMMANDS[2]]),
-    ):
+    for source in (interfaces, parse_transceiver_diagnosis(values[_COMMANDS[2]])):
         for raw in source:
             if not isinstance(raw, Mapping):
                 continue
-            name = str(raw.get("interface_name") or raw.get("local_interface") or "").strip()
+            name = str(raw.get("interface_name") or "").strip()
             if not name:
                 continue
             item = merged.setdefault(name, {"interface_name": name})
             for key, value in raw.items():
-                if key not in {"interface_name", "local_interface"} and value is not None:
+                if key != "interface_name" and value is not None:
                     item[key] = str(value)
+
+    # One physical port snapshot can express only one exact peer. LLDP may
+    # report multiple neighbors on that port. Preserve every report in Raw and
+    # let the independent LLDP owner retain its complete neighbor list; never
+    # silently overwrite or combine incompatible peers into one derived port.
+    peer_fields = {"neighbor_ip", "neighbor_mac", "neighbor_interface", "neighbor_sysname"}
+    peers: dict[str, set[tuple[tuple[str, str], ...]]] = {}
+    for raw in parse_lldp_neighbors(values[_COMMANDS[1]]):
+        name = str(raw.get("local_interface") or "").strip()
+        if not name:
+            continue
+        merged.setdefault(name, {"interface_name": name})
+        peer = tuple(sorted((key, str(value)) for key, value in raw.items() if key in peer_fields and value is not None))
+        if peer:
+            peers.setdefault(name, set()).add(peer)
+    for name, observations in peers.items():
+        if len(observations) == 1:
+            merged[name].update(dict(next(iter(observations))))
     return _canonical_ports(tuple(merged.values()))
 
 
