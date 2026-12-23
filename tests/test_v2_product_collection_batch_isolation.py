@@ -43,7 +43,46 @@ def test_one_scheduler_rejection_does_not_halt_independent_batch_target(batch_ty
         return f"job-{index}", future, monotonic() + 5
 
     batch._submit = submit
-    batch._run_waves(targets, (None, None), None)
+    batch._run_waves(targets, ("scope-1", "scope-2"), None)
 
     assert batch._rows[0]["state"] == "not_submitted"
+    assert batch._rows[1]["state"] == "observed"
+
+
+@pytest.mark.parametrize(
+    ("batch_type", "targets"),
+    [
+        (
+            ProductAcResourceBatch,
+            (
+                AcResourceBatchTarget("11", "12", "PRIMARY", "192.0.2.11"),
+                AcResourceBatchTarget("13", "14", "PRIMARY", "192.0.2.13"),
+            ),
+        ),
+        (
+            ProductOpticalBatch,
+            (
+                OpticalGroupTarget("11", "12", "21", "PRIMARY", "192.0.2.11"),
+                OpticalGroupTarget("13", "14", "23", "PRIMARY", "192.0.2.13"),
+            ),
+        ),
+    ],
+)
+def test_preflight_rejection_does_not_skip_ready_batch_target(batch_type, targets):
+    batch = batch_type(SimpleNamespace(_admission=object()), _Scheduler(), lambda: True)
+    batch._rows = [{"state": "blocked"}, {"state": "ready"}]
+    observed = []
+
+    def submit(index, target, key, store):
+        observed.append(index)
+        future = Future()
+        batch._change(index, state="observed")
+        future.set_result(True)
+        return f"job-{index}", future, monotonic() + 5
+
+    batch._submit = submit
+    batch._run_waves(targets, (None, "scope-key"), None)
+
+    assert observed == [1]
+    assert batch._rows[0]["state"] == "blocked"
     assert batch._rows[1]["state"] == "observed"
