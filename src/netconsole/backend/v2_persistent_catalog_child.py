@@ -1077,7 +1077,12 @@ def serve_from_parent(
                     owner_kwargs["mr_mesh_owner"] = host_approval.mr_mesh_owner
                 if host_approval.ac_mesh_owner is not None:
                     owner_kwargs["ac_mesh_owner"] = host_approval.ac_mesh_owner
-                if host_approval.catalog_write_owner is not None:
+                # The normal enrolled product owns metadata through its
+                # runtime admission. A previously staged grant must not
+                # hold a second, long-lived Static writer or block startup.
+                # The independently approved machine-transfer command below
+                # still opens that grant only for its exact private action.
+                if host_approval.catalog_write_owner is not None and runtime_admission is None:
                     owner_kwargs["catalog_write_owner"] = host_approval.catalog_write_owner
             app = held.enter_context(app_owner(enrollment, **owner_kwargs))
             export_destination = import_approval = import_preview = None

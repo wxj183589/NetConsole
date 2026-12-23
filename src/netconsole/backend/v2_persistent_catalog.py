@@ -339,6 +339,8 @@ def open_v2_persistent_catalog(
         != (enrollment, launch_id)
     ):
         raise ValueError("History metadata index reader does not match the authenticated Catalog lease")
+    if catalog_write_owner is not None and runtime_admission is not None:
+        raise ValueError("ordinary runtime and separate operator Catalog writer cannot be held together")
     if catalog_write_owner is not None and (
         type(catalog_write_owner) is not PersistentCatalogWriteOwner
         or not catalog_write_owner.matches(enrollment, launch_id)

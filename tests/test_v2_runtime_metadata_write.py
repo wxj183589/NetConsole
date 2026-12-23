@@ -118,6 +118,12 @@ def test_enrolled_product_metadata_edit_no_grant_and_restart_preserves_ids(admit
     base="/api/v2/integer/catalog/devices"
     params={"site_id":"8"}
     initial=owner.static_receipt
+    # Runtime must not acquire an independently staged long-lived writer
+    # alongside its own native mutation guard.
+    with pytest.raises(ValueError, match="cannot be held together"):
+        with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
+            runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment,catalog_write_owner=object()):
+            pytest.fail("two Catalog writer scopes opened")
     with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
         runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app, TestClient(app) as client:
         caps=client.get("/api/v2/integer/ready",headers=headers).json()
