@@ -5,7 +5,7 @@ import type {
   V2NativeCollectionResult,
 } from '../shared/bridge'
 
-type RunMeshTarget = (target: V2MeshBatchTarget) => Promise<Pick<V2NativeCollectionResult, 'status'>>
+type RunMeshTarget = (target: V2MeshBatchTarget) => Promise<Pick<V2NativeCollectionResult, 'status' | 'task_id' | 'session_id'>>
 
 function terminalStatus(items: readonly V2MeshBatchItemResult[], total: number): V2MeshBatchResult['status'] {
   if (items.some(item => item.status === 'unconfirmed')) return 'unconfirmed'
@@ -26,7 +26,7 @@ export async function runMeshBatchInWaves(
     const results = await Promise.all(wave.map(async target => {
       try {
         const result = await runTarget(target)
-        return { ...target, status: result.status } satisfies V2MeshBatchItemResult
+        return { ...target, ...result } satisfies V2MeshBatchItemResult
       } catch {
         return { ...target, status: 'failed' } satisfies V2MeshBatchItemResult
       }
