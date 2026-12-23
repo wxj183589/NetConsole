@@ -136,7 +136,7 @@ describe('Web navigation registry', () => {
     const previous = window.netconsoleDesktop
     Object.defineProperty(window, 'netconsoleDesktop', { configurable: true, value: {} })
     expect(flattenNavigation(visibleV2ProductNavigation()).map(item => item.navigation_id)).toEqual([
-      'device-records', 'devices', 'ac', 'ac.controllers', 'rail', 'rail.infrastructure',
+      'device-records', 'devices', 'device-archives', 'ac', 'ac.controllers', 'rail', 'rail.infrastructure',
       'rail.trackside-ap-business', 'rail.ground-unattended', 'rail.ground-unattended-replay',
       'device-tasks', 'tasks', 'maintenance', 'settings',
     ])

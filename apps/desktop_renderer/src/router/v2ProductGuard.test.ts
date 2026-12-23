@@ -7,10 +7,10 @@ const route = (name: string, title = '设备档案') => ({ name, meta: { title }
 describe('V2 product route guard', () => {
   it('keeps the native integer product route and blocks unsupported mature pages', () => {
     for (const name of [
-      'device-management', 'ac-controllers', 'rail-transit-infrastructure', 'rail-trackside-ap-business',
+      'device-management', 'device-archives', 'ac-controllers', 'rail-transit-infrastructure', 'rail-trackside-ap-business',
       'ground-unattended-replay', 'rail-history-v2', 'site-storage', 'tasks', 'system-settings',
     ]) expect(enforceV2ProductRoute(route(name), true)).toBeUndefined()
-    expect(enforceV2ProductRoute(route('device-archives'), true)).toEqual({
+    expect(enforceV2ProductRoute(route('device-detail'), true)).toEqual({
       name: 'v2-product-unavailable', query: { feature: '设备档案' },
     })
   })

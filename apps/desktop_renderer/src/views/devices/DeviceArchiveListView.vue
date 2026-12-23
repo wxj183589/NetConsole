@@ -39,7 +39,11 @@ import { useDeviceConsoleTab } from '../../composables/useDeviceConsoleTab'
 import { isFeatureEnabled } from '../../features'
 import { t } from '../../i18n/runtime'
 import { readUiPreference } from '../../platform/uiPreferences'
-import { activeSiteContext } from '../../stores/siteContext'
+import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
+import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { getIntegerRuntimeReady, getIntegerCatalogSiteProfile } from '../../api/v2IntegerCatalog'
+import { identity } from './deviceInventoryIdentity'
+import DeviceArchiveNativeWorkspace from './DeviceArchiveNativeWorkspace.vue'
 import type { DeviceDetailResponse, DeviceGroup, DeviceListItem, DevicePage, WorkScopeStatus } from '../../types/deviceManagement'
 import { SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 import { notifyDeviceInventoryChanged, observeDeviceInventoryChanged } from '../../workspace/device-inventory-events'
@@ -51,6 +55,56 @@ interface TableSelectionController<Row> {
   toggleRowSelection?(row: Row, selected?: boolean): void
 }
 
+const nativeArchiveMode = ref(Boolean(getRuntimeConfig().integerPersistentReadOnly) || siteContextMode.value === 'v2-product')
+const nativeArchiveScope = ref<{ siteId: string; launchId: string; siteName: string }>()
+const nativeArchiveError = ref('')
+let nativeArchiveRequest: AbortController | undefined
+let archiveRuntimeListener: (() => void) | undefined
+function clearNativeArchiveScope() {
+  nativeArchiveRequest?.abort()
+  nativeArchiveRequest = undefined
+  nativeArchiveScope.value = undefined
+}
+async function loadNativeArchiveScope() {
+  clearNativeArchiveScope()
+  nativeArchiveError.value = ''
+  const runtime = getRuntimeConfig()
+  const binding = runtime.hostType === 'electron' ? runtime.integerPersistentReadOnly : undefined
+  if (!binding) {
+    nativeArchiveError.value = '当前 V2 局点未就绪，设备档案不会回退到旧数据。'
+    return
+  }
+  const context = activeSiteContext.value
+  if (siteContextState.value !== 'ready' || !context || context.siteId !== binding.siteId || context.revision !== binding.launchId) return
+  const request = nativeArchiveRequest = new AbortController()
+  try {
+    const ready = await getIntegerRuntimeReady(request.signal)
+    if (request.signal.aborted || nativeArchiveRequest !== request) return
+    if (ready.model !== 'netconsole-v2-integer' || ready.schema_version !== 1 || ready.status !== 'ready'
+      || ready.profile !== 'persistent-readonly' || identity(ready.site_id) !== binding.siteId || ready.launch_id !== binding.launchId) throw new Error('V2 档案局点范围不匹配')
+    const profile = await getIntegerCatalogSiteProfile(binding.siteId, { signal: request.signal })
+    if (request.signal.aborted || nativeArchiveRequest !== request) return
+    const current = getRuntimeConfig().integerPersistentReadOnly
+    const currentContext = activeSiteContext.value
+    if (siteContextState.value !== 'ready' || currentContext?.siteId !== binding.siteId || currentContext.revision !== binding.launchId
+      || current?.siteId !== binding.siteId || current?.launchId !== binding.launchId
+      || identity(profile.site_id) !== binding.siteId || profile.launch_id !== binding.launchId
+      || identity(profile.site_profile.site_id) !== binding.siteId) throw new Error('V2 档案局点已变化')
+    nativeArchiveScope.value = { ...binding, siteName: profile.site_profile.display_name }
+  } catch {
+    if (!request.signal.aborted && nativeArchiveRequest === request) nativeArchiveError.value = 'V2 设备档案局点范围无法核实。'
+  }
+}
+function enterNativeArchiveMode() {
+  if (!nativeArchiveMode.value) {
+    nativeArchiveMode.value = true
+    loadVersion++; detailGeneration++
+    clear(); stats.clear(); setDetailMode('closed')
+    stopObservingDeviceInventory?.()
+    stopObservingDeviceInventory = undefined
+  }
+  void loadNativeArchiveScope()
+}
 const router = useRouter()
 const { openDeviceConsoleTab } = useDeviceConsoleTab()
 const siteKey = () => activeSiteContext.value?.siteId || ''
@@ -131,6 +185,7 @@ watch(query, () => {
 }, { deep: true })
 
 async function load(page = query.page): Promise<void> {
+  if (nativeArchiveMode.value) return
   const version = ++loadVersion
   query.page = page
   const params = {
@@ -157,6 +212,7 @@ async function load(page = query.page): Promise<void> {
 }
 
 function loadGroups(): Promise<void> {
+  if (nativeArchiveMode.value) return Promise.resolve()
   return stats.load(site, async signal => {
     const [groups, totals] = await Promise.all([listDeviceGroups(signal), getDeviceGroupTotals(signal)])
     return { groups, totals }
@@ -246,6 +302,7 @@ async function openArchive(row: DeviceListItem): Promise<void> {
 }
 
 async function loadArchive(row: DeviceListItem, refresh: boolean): Promise<void> {
+  if (nativeArchiveMode.value) return
   detailMode.value = 'open'
   if (!refresh && detailDeviceUuid.value === row.device_uuid && (archiveDetail.value || detailLoading.value)) return
   detailDeviceUuid.value = row.device_uuid
@@ -292,6 +349,7 @@ function workScopeLabel(value: WorkScopeStatus | undefined): string { return val
 function connectionLabel(value: string): string { return ({ UNKNOWN: '未测试', TESTING: '测试中', REACHABLE: '可达', UNREACHABLE: '不可达', AUTH_FAILED: '认证失败', ERROR: '任务异常' } as Record<string, string>)[value] || value || '—' }
 
 function reloadSite(): void {
+  if (nativeArchiveMode.value) { void loadNativeArchiveScope(); return }
   site = siteKey()
   Object.assign(query, defaultQuery())
   searchInput.value = ''
@@ -303,6 +361,7 @@ function reloadSite(): void {
 }
 
 function handleDeviceInventoryChanged(detail: { siteId: string; deletedDeviceUuids?: string[]; updatedDeviceUuids?: string[] }): void {
+  if (nativeArchiveMode.value) return
   const deletedDeviceUuids = detail?.deletedDeviceUuids ?? []
   const updatedDeviceUuids = detail?.updatedDeviceUuids ?? []
   if (!detail || detail.siteId !== site || (!deletedDeviceUuids.length && !updatedDeviceUuids.length)) return
@@ -317,13 +376,46 @@ function handleDeviceInventoryChanged(detail: { siteId: string; deletedDeviceUui
   void load(query.page)
 }
 
-onActivated(() => { if (state.value !== 'LOADING') refresh() })
-onMounted(() => { window.addEventListener(SITE_CONTEXT_CHANGED_EVENT, reloadSite); stopObservingDeviceInventory = observeDeviceInventoryChanged(handleDeviceInventoryChanged); refresh() })
-onBeforeUnmount(() => { loadVersion++; detailGeneration++; stopObservingDeviceInventory?.(); window.removeEventListener(SITE_CONTEXT_CHANGED_EVENT, reloadSite) })
+watch(siteContextMode, mode => { if (mode === 'v2-product' && !nativeArchiveMode.value) enterNativeArchiveMode() })
+watch(() => [siteContextState.value, activeSiteContext.value?.siteId, activeSiteContext.value?.revision], () => {
+  if (!nativeArchiveMode.value) return
+  clearNativeArchiveScope()
+  if (siteContextState.value === 'ready') void loadNativeArchiveScope()
+}, { flush: 'sync' })
+onActivated(() => {
+  if (nativeArchiveMode.value) { if (!nativeArchiveScope.value) void loadNativeArchiveScope() }
+  else if (state.value !== 'LOADING') refresh()
+})
+onMounted(() => {
+  window.addEventListener(SITE_CONTEXT_CHANGED_EVENT, reloadSite)
+  archiveRuntimeListener = onPlatformRuntimeStatusChanged(status => {
+    if (status.state === 'ready' && (nativeArchiveMode.value || getRuntimeConfig().integerPersistentReadOnly)) enterNativeArchiveMode()
+    else if (nativeArchiveMode.value) clearNativeArchiveScope()
+  })
+  if (nativeArchiveMode.value) { void loadNativeArchiveScope(); return }
+  stopObservingDeviceInventory = observeDeviceInventoryChanged(handleDeviceInventoryChanged)
+  refresh()
+})
+onBeforeUnmount(() => {
+  loadVersion++; detailGeneration++
+  clearNativeArchiveScope()
+  archiveRuntimeListener?.(); stopObservingDeviceInventory?.()
+  window.removeEventListener(SITE_CONTEXT_CHANGED_EVENT, reloadSite)
+})
 </script>
 
 <template>
   <section class="device-archive-list" aria-label="设备档案">
+    <template v-if="nativeArchiveMode">
+      <DeviceArchiveNativeWorkspace v-if="nativeArchiveScope" :key="`${nativeArchiveScope.siteId}:${nativeArchiveScope.launchId}`"
+        :expected-site-id="nativeArchiveScope.siteId" :expected-launch-id="nativeArchiveScope.launchId" :site-name="nativeArchiveScope.siteName" />
+      <div v-else-if="nativeArchiveError" class="archive-main">
+        <el-alert type="error" :title="nativeArchiveError" :closable="false" />
+        <el-button @click="loadNativeArchiveScope">重试</el-button>
+      </div>
+      <el-skeleton v-else :rows="8" animated />
+    </template>
+    <template v-else>
     <div class="archive-workspace">
       <DeviceGroupPanel
         :groups="groupData?.groups ?? result?.groups ?? []" :counts="groupData?.groups ?? []" :totals="groupData?.totals" :selection="selection"
@@ -426,40 +518,8 @@ onBeforeUnmount(() => { loadVersion++; detailGeneration++; stopObservingDeviceIn
       :selected-devices="maintenanceMode === 'single' && selectedRow ? [selectedRow] : selectedDevices"
       :categories="categoryRows" :vendors="(result?.classification_catalog?.vendors ?? []).map(item => ({ value: item.value, label: item.label }))"
       @saved="handleMaintenanceSaved" />
+    </template>
   </section>
 </template>
 
-<style scoped>
-.device-archive-list { display: flex; width: 100%; max-width: 2240px; height: 100%; min-width: 0; min-height: 0; margin: 0 auto; overflow: hidden; }
-.archive-workspace { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; gap: var(--nc-space-2); }
-.archive-workspace :deep(.device-groups) { --device-group-width: 220px; }
-.archive-main { display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; flex-direction: column; }
-.archive-heading { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 12px; padding: var(--nc-space-2) var(--nc-space-3); margin-bottom: var(--nc-space-2); }
-.archive-heading h1 { margin: 0; font-size: var(--nc-font-size-title); }
-.archive-heading small { color: var(--nc-text-secondary); }
-.archive-batch-bar { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 8px; padding: var(--nc-space-2) var(--nc-space-3); margin-bottom: var(--nc-space-2); background: var(--el-color-primary-light-9); }
-.archive-batch-bar small { color: var(--nc-text-secondary); }
-.archive-batch-bar :deep(.el-button + .el-button) { margin-inline-start: 0; }
-.archive-filters { flex: none; display: grid; gap: var(--nc-space-2); padding: var(--nc-space-2) var(--nc-space-3); margin-bottom: var(--nc-space-2); }
-.archive-filter-row { display: grid; min-width: 0; gap: 8px; align-items: center; }
-.archive-filter-row--core { grid-template-columns: minmax(220px, 2fr) repeat(4, minmax(132px, 1fr)) auto; }
-.archive-filter-row--advanced { grid-template-columns: repeat(2, minmax(150px, 1fr)) minmax(180px, 1fr) minmax(110px, .6fr); padding-top: var(--nc-space-2); border-top: 1px solid var(--nc-divider); }
-.archive-filter-row > * { min-width: 0; }
-.archive-alert { flex: none; margin-bottom: var(--nc-space-2); }
-.archive-table-card { display: flex; flex: 1; min-width: 0; min-height: 0; flex-direction: column; padding: 0 0 var(--nc-space-2); overflow: hidden; }
-.archive-table-card :deep(.el-pagination) { flex: none; justify-content: flex-end; gap: var(--nc-space-1); padding: var(--nc-space-2) var(--nc-space-3) 0; }
-.archive-detail-body { display: grid; gap: var(--nc-space-3); padding: var(--nc-space-4); overflow: auto; }
-.archive-detail-title { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--nc-space-2); }
-.archive-detail-title h2 { margin: 0; font-size: 18px; overflow-wrap: anywhere; }
-.archive-detail-title small { color: var(--nc-text-secondary); overflow-wrap: anywhere; }
-.archive-detail-body section { padding-top: var(--nc-space-3); border-top: 1px solid var(--nc-divider); }
-.archive-detail-body h3 { margin: 0 0 var(--nc-space-2); font-size: var(--nc-font-size-sm); }
-.archive-detail-body dl { display: grid; grid-template-columns: minmax(78px, max-content) minmax(0, 1fr); gap: var(--nc-space-1) var(--nc-space-3); margin: 0; font-size: var(--nc-font-size-sm); }
-.archive-detail-body dt { color: var(--nc-text-secondary); }
-.archive-detail-body dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
-.archive-detail-actions { display: flex; flex-wrap: wrap; gap: var(--nc-space-2); }
-.archive-detail-actions :deep(.el-button + .el-button) { margin-inline-start: 0; }
-@media (max-width: 1500px) { .archive-filter-row--core { grid-template-columns: minmax(220px, 2fr) repeat(2, minmax(150px, 1fr)); } .archive-filter-row--advanced { grid-template-columns: repeat(2, minmax(150px, 1fr)); } }
-@media (max-width: 980px) { .archive-workspace { flex-wrap: wrap; overflow: auto; } .archive-workspace :deep(.device-groups) { flex-basis: 200px; } .archive-main { min-width: min(620px, 100%); } }
-.archive-detail-drawer { display: contents; }
-</style>
+<style scoped src="./deviceArchiveWorkspace.css"></style>

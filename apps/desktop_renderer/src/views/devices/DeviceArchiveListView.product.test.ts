@@ -1,0 +1,150 @@
+// @vitest-environment happy-dom
+import { flushPromises, mount } from '@vue/test-utils'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { clearSiteContext, markSiteContextSwitching, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
+import DeviceArchiveListView from './DeviceArchiveListView.vue'
+
+const m = vi.hoisted(() => ({
+  config: vi.fn(), observe: vi.fn(), ready: vi.fn(), profile: vi.fn(), organizations: vi.fn(),
+  inventory: vi.fn(), detail: vi.fn(), history: vi.fn(), raw: vi.fn(),
+  legacyGet: vi.fn(), legacyList: vi.fn(), legacyGroups: vi.fn(), legacyTotals: vi.fn(),
+}))
+vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: m.config, onPlatformRuntimeStatusChanged: m.observe }))
+vi.mock('../../platform/uiPreferences', () => ({ readUiPreference: () => ({}) }))
+vi.mock('../../features', () => ({ isFeatureEnabled: () => true }))
+vi.mock('../../composables/useDeviceConsoleTab', () => ({ useDeviceConsoleTab: () => ({ openDeviceConsoleTab: vi.fn() }) }))
+vi.mock('../../api/deviceManagement', () => ({
+  getDevice: m.legacyGet, listDevices: m.legacyList, listDeviceGroups: m.legacyGroups, getDeviceGroupTotals: m.legacyTotals,
+  getDeviceEditProfile: vi.fn(), getDeviceOverview: vi.fn(), getDeviceMaintenanceOptions: vi.fn(), previewDeviceMaintenance: vi.fn(),
+  executeDeviceMaintenance: vi.fn(), retryDeviceMaintenance: vi.fn(), patchDeviceMaintenance: vi.fn(),
+}))
+vi.mock('../../api/v2IntegerCatalog', () => ({
+  getIntegerRuntimeReady: m.ready, getIntegerCatalogSiteProfile: m.profile, listIntegerCatalogOrganizations: m.organizations,
+}))
+vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.inventory, getIntegerInventoryDetail: m.detail }))
+vi.mock('../../api/v2CollectionHistory', () => ({ getV2CollectionHistory: m.history, getV2CollectionHistoryRawEvidence: m.raw }))
+vi.mock('./DeviceArchiveMaintenanceDialog.vue', () => ({ default: { template: '<div data-testid="legacy-maintenance"/>' } }))
+
+const site = '9007199254740993', launch = 'a'.repeat(32), device = '9007199254740995'
+const backup = '9007199254740997', primary = '9007199254740996', task = '9007199254740998'
+const digest = 'a'.repeat(64)
+const scope = { site_id: site, launch_id: launch }
+const row = { device_id: device, name: '真实轨旁交换机', kind: 'switch', org_id: 2, retired: false,
+  primary_address: '192.0.2.11', backup_address: '192.0.2.12' }
+const addresses = [{ address_id: primary, role: 'PRIMARY', address: row.primary_address },
+  { address_id: backup, role: 'BACKUP', address: row.backup_address }]
+const item = { task_id: task, session_id: '9', site_id: site, operation: 'SWITCH_LLDP', source_id: '1', generation_id: '1',
+  device_id: device, address_id: backup, role: 'BACKUP', observed_at_ns: '1797990123456789012', outcome: 'OBSERVED',
+  fact_count: 2, raw_receipt_sha256: digest, raw_file_id: 'a'.repeat(32), receipt_file_id: 'b'.repeat(32), raw_locator: 'switch_lldp/session-9/1.raw' }
+let runtimeStatus: (value: { state: string }) => void
+
+beforeEach(() => {
+  vi.resetAllMocks()
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: site, revision: launch })
+  m.config.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { siteId: site, launchId: launch } })
+  m.observe.mockImplementation(callback => { runtimeStatus = callback; return vi.fn() })
+  m.ready.mockResolvedValue({ ...scope, model: 'netconsole-v2-integer', schema_version: 1, profile: 'persistent-readonly', status: 'ready' })
+  m.profile.mockResolvedValue({ ...scope, site_profile: { site_id: site, display_name: '真实局点', line_org_id: 1 } })
+  m.organizations.mockResolvedValue({ ...scope, items: [
+    { org_id: 1, parent_org_id: null, name: '线路', kind: 'line' },
+    { org_id: 2, parent_org_id: 1, name: '车站A', kind: 'station' },
+  ], next_cursor: null, has_more: false })
+  m.inventory.mockResolvedValue({ ...scope, items: [row], next_cursor: null, has_more: false })
+  m.detail.mockResolvedValue({ ...scope, device: row, controller_id: null, controller_name: null,
+    addresses: { items: addresses, next_cursor: null, has_more: false },
+    ports: { items: [{ port_id: 5, name: 'GE1/0/1' }], next_cursor: null, has_more: false },
+    fit_aps: { items: [], next_cursor: null, has_more: false },
+  })
+  m.history.mockResolvedValue({ ...scope, operation: 'SWITCH_LLDP', device_id: device, address_id: backup,
+    evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [item] })
+  m.raw.mockResolvedValue(new TextEncoder().encode('独立核验的原始 LLDP'))
+})
+afterEach(() => { clearSiteContext(); setSiteContextMode('legacy') })
+
+async function render() {
+  const router = createRouter({ history: createMemoryHistory(), routes: [
+    { path: '/devices/archive', name: 'device-archives', component: DeviceArchiveListView },
+    { path: '/network/devices', name: 'device-management', component: { template: '<div />' } },
+  ] })
+  await router.push('/devices/archive')
+  await router.isReady()
+  const wrapper = mount(DeviceArchiveListView, { global: { plugins: [router], directives: { loading: () => undefined }, stubs: {
+    DeviceGroupPanel: { props: ['organizationTree'], emits: ['select'], template: '<button @click="$emit(\'select\',[organizationTree[0].children[0].id])">选择车站</button>' },
+    NcDataTable: { props: ['data'], template: '<div v-for="row in data" :key="row.device_id">{{ row.name }}<slot name="cell-actions" :row="row"/></div>' },
+    ContextPanel: { template: '<aside><slot /></aside>' },
+    ElButton: { props: ['disabled','loading'], emits: ['click'], template: '<button :disabled="disabled || loading" @click="$emit(\'click\')"><slot/></button>' },
+    ElSelect: { props: ['modelValue'], emits: ['update:modelValue'], template: '<select :value="modelValue" @change="$emit(\'update:modelValue\',$event.target.value)"><option value="">选择</option><slot/></select>' },
+    ElOption: { props: ['value','label'], template: '<option :value="value">{{label}}</option>' },
+    ElInput: { props: ['modelValue'], emits: ['update:modelValue'], template: '<input :value="modelValue" @input="$emit(\'update:modelValue\',$event.target.value)" />' },
+    ElAlert: { props: ['title'], template: '<p>{{title}}</p>' }, ElTag: true, ElSkeleton: true,
+  } } })
+  await flushPromises()
+  return wrapper
+}
+function button(wrapper: Awaited<ReturnType<typeof render>>, label: string) {
+  return wrapper.findAll('button').find(item => item.text() === label)!
+}
+function assertNoLegacy() {
+  expect(m.legacyGet).not.toHaveBeenCalled(); expect(m.legacyList).not.toHaveBeenCalled()
+  expect(m.legacyGroups).not.toHaveBeenCalled(); expect(m.legacyTotals).not.toHaveBeenCalled()
+}
+
+it('opens the original archive route on actual integer inventory, exact address history and verified Raw with no internal IDs', async () => {
+  const wrapper = await render()
+  expect(wrapper.get('[aria-label="V2 原生设备档案"]').text()).toContain('真实局点')
+  expect(wrapper.text()).toContain(row.name)
+  await button(wrapper, '选择车站').trigger('click')
+  await flushPromises()
+  expect(m.inventory.mock.lastCall?.[1].organization).toBe('2')
+  await button(wrapper, '查看').trigger('click')
+  await flushPromises()
+  expect(m.detail.mock.lastCall?.slice(0, 2)).toEqual([site, device])
+  expect(wrapper.text()).toContain('GE1/0/1')
+  expect(wrapper.text()).toContain(row.backup_address)
+  expect(wrapper.text()).not.toContain(device)
+  await wrapper.get('select[aria-label="档案管理地址"]').setValue(backup)
+  await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_LLDP')
+  await button(wrapper, '读取采集档案').trigger('click')
+  await flushPromises()
+  expect(m.history.mock.lastCall?.[0]).toMatchObject({ siteId: site, launchId: launch, deviceId: device, addressId: backup, operation: 'SWITCH_LLDP', role: 'BACKUP' })
+  expect(wrapper.text()).toContain('已发布 · 事实 2 条')
+  expect(wrapper.text()).not.toContain(task)
+  await button(wrapper, '查看原始证据').trigger('click')
+  await flushPromises()
+  expect(m.raw.mock.lastCall?.slice(1, 3)).toEqual([task, digest])
+  expect(wrapper.text()).toContain('独立核验的原始 LLDP')
+  assertNoLegacy()
+  wrapper.unmount()
+})
+
+it('rejects mis-scoped history and clears old evidence after target change or runtime loss', async () => {
+  const wrapper = await render()
+  await button(wrapper, '查看').trigger('click'); await flushPromises()
+  await wrapper.get('select[aria-label="档案管理地址"]').setValue(backup)
+  await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_LLDP')
+  m.history.mockResolvedValueOnce({ ...scope, operation: 'SWITCH_LLDP', device_id: device, address_id: primary,
+    evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [{ ...item, address_id: primary }] })
+  await button(wrapper, '读取采集档案').trigger('click'); await flushPromises()
+  expect(wrapper.text()).toContain('采集档案不可读取或无法核实')
+  expect(button(wrapper, '查看原始证据')).toBeUndefined()
+  let finish!: (value: unknown) => void
+  m.history.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  await button(wrapper, '读取采集档案').trigger('click'); await flushPromises()
+  await wrapper.get('select[aria-label="档案管理地址"]').setValue(primary)
+  expect(m.history.mock.lastCall?.[1].signal.aborted).toBe(true)
+  finish({ ...scope, operation: 'SWITCH_LLDP', device_id: device, address_id: backup,
+    evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [item] })
+  await flushPromises()
+  expect(wrapper.text()).not.toContain('事实 2 条')
+  markSiteContextSwitching()
+  await flushPromises()
+  expect(wrapper.find('[aria-label="V2 原生设备档案"]').exists()).toBe(false)
+  runtimeStatus({ state: 'failed' })
+  m.config.mockReturnValue({ hostType: 'electron' })
+  await flushPromises()
+  expect(wrapper.find('[aria-label="V2 原生设备档案"]').exists()).toBe(false)
+  assertNoLegacy()
+  wrapper.unmount()
+})

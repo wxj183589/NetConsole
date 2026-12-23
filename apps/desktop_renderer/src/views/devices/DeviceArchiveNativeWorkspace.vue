@@ -1,0 +1,248 @@
+<script setup lang="ts">
+// Integer-native body of the original archive workspace. Reuse its mature
+// layout, group tree, table, detail drawer and the same authenticated catalog
+// read path as device management; no legacy device/archive API.
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { Refresh, Search, View } from '@element-plus/icons-vue'
+import ContextPanel from '../../components/workspace/ContextPanel.vue'
+import NcDataTable from '../../components/table/NcDataTable.vue'
+import type { NcTableColumn } from '../../components/table/NcTableColumn'
+import { useDeviceInventory } from './useDeviceInventory'
+import type { InventoryDevice } from '../../api/v2DeviceInventory'
+import { identity } from './deviceInventoryIdentity'
+import DeviceGroupPanel from './DeviceGroupPanel.vue'
+import { getV2CollectionHistory, getV2CollectionHistoryRawEvidence, type V2CollectionHistoryItem, type V2CollectionHistoryOperation } from '../../api/v2CollectionHistory'
+
+const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string }>()
+const {
+  rows, tree, names, group, kind, size, page, next, loading, loaded, error, organizationError, selected, detail, detailLoading, detailError,
+  load, loadOrganizations, searchDevices, searchInput, selectGroup, previousPage, nextPage, showDetail, closeDetail,
+} = useDeviceInventory(props)
+const kinds: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', fit_ap: 'FIT-AP', mr: 'MR', other: '其他设备' }
+const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(identity(row.org_id)) ?? '组织待核实'
+const archiveColumns: NcTableColumn<InventoryDevice>[] = [
+  { key: 'name', label: '设备名称', valueType: 'name', fixed: 'left', minWidth: 196, stretch: 'priority' },
+  { key: 'primary_address', label: '管理 IP', valueType: 'ip', minWidth: 142, displayValue: row => row.primary_address ?? '未登记' },
+  { key: 'backup_address', label: '备用地址', valueType: 'ip', minWidth: 142, displayValue: row => row.backup_address ?? '未登记' },
+  { key: 'kind', label: '设备类型', valueType: 'text', displayValue: row => kinds[row.kind] ?? row.kind },
+  { key: 'organization', label: '组织归属', valueType: 'text', displayValue: organizationName },
+  { key: 'retired', label: '资源状态', valueType: 'status', cellKind: 'tag' },
+  { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: ['查看档案'], width: 108, fixed: 'right' },
+]
+
+const operations: Record<string, { value: V2CollectionHistoryOperation; label: string }[]> = {
+  switch: [{ value: 'SWITCH_PORT_INVENTORY', label: '交换机端口' }, { value: 'SWITCH_LLDP', label: 'LLDP 邻居' }],
+  ac: [{ value: 'AC_FIT_AP_RESOURCES', label: 'AC/FIT-AP 资源' }, { value: 'AC_MESH_LINK', label: 'AC Mesh-Link' }],
+  fit_ap: [{ value: 'FIT_AP_OPTICAL', label: 'AP 光衰' }],
+  mr: [{ value: 'MR_MESH_LINK', label: 'MR Mesh-Link' }],
+}
+const historyChoices = computed(() => [{ value: 'HEARTBEAT' as const, label: 'Heartbeat' }, ...(operations[detail.value?.device.kind ?? ''] || [])])
+const historyAddress = ref('')
+const historyOperation = ref<V2CollectionHistoryOperation>('HEARTBEAT')
+const addressChoices = computed(() => (detail.value?.addresses.items || []).filter(a => ['PRIMARY', 'BACKUP'].includes(a.role)))
+const historyItems = ref<V2CollectionHistoryItem[]>([])
+const historyState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
+const historyError = ref('')
+const historyMore = ref(false)
+const rawPreview = ref<{ bytes: number; text: string; truncated: boolean }>()
+const rawBusy = ref(false)
+let historyRequest: AbortController | undefined
+let rawRequest: AbortController | undefined
+const historyKey = computed(() => [props.expectedSiteId, props.expectedLaunchId, selected.value, historyAddress.value, historyOperation.value].join(':'))
+const outcomeLabels: Record<V2CollectionHistoryItem['outcome'], string> = {
+  OBSERVED: '已发布', RAW_ONLY: '原始数据已保存', FAILED: '失败', CANCELLED: '取消', DRAIN_UNCONFIRMED: '结束未确认',
+}
+function time(value: string): string {
+  const text = identity(value)
+  const instant = new Date(Number(BigInt(text) / 1000000n))
+  return instant.toLocaleString()
+}
+function resetEvidence() {
+  historyRequest?.abort()
+  rawRequest?.abort()
+  historyRequest = rawRequest = undefined
+  historyItems.value = []
+  historyState.value = 'idle'
+  historyError.value = ''
+  historyMore.value = false
+  rawPreview.value = undefined
+  rawBusy.value = false
+}
+watch(() => [props.expectedSiteId, props.expectedLaunchId, selected.value], () => {
+  historyAddress.value = ''
+  historyOperation.value = 'HEARTBEAT'
+  resetEvidence()
+}, { flush: 'sync' })
+watch(historyKey, resetEvidence, { flush: 'sync' })
+watch(addressChoices, choices => {
+  if (choices.length === 1 && !historyAddress.value) historyAddress.value = identity(choices[0].address_id)
+})
+onBeforeUnmount(resetEvidence)
+function currentTarget() {
+  const device = detail.value?.device
+  const address = addressChoices.value.find(item => identity(item.address_id) === historyAddress.value)
+  if (!device || !address || identity(device.device_id) !== selected.value
+    || !historyChoices.value.some(item => item.value === historyOperation.value)) return undefined
+  return { siteId: props.expectedSiteId, launchId: props.expectedLaunchId, deviceId: selected.value,
+    addressId: historyAddress.value, operation: historyOperation.value, role: address.role }
+}
+function refresh() { void loadOrganizations(); void load(true) }
+
+async function loadHistory(nextPage = false) {
+  const target = currentTarget()
+  if (!target || historyState.value === 'loading') return
+  const last = nextPage ? historyItems.value.at(-1) : undefined
+  if (nextPage && (!last || !historyMore.value)) return
+  const key = historyKey.value
+  resetEvidence()
+  const request = historyRequest = new AbortController()
+  historyState.value = 'loading'
+  try {
+    const result = await getV2CollectionHistory(target, {
+      ...(last ? { afterObservedAtNs: last.observed_at_ns, afterTaskId: last.task_id } : {}), limit: 20, signal: request.signal,
+    })
+    if (request.signal.aborted || historyRequest !== request || key !== historyKey.value) return
+    if (identity(result.site_id) !== target.siteId || result.launch_id !== target.launchId || result.operation !== target.operation
+      || result.device_id !== target.deviceId || result.address_id !== target.addressId
+      || result.evidence !== 'COMMITTED_RAW_AND_CURRENT_INDEX' || !Array.isArray(result.items) || result.items.length > 20) throw new Error('档案历史范围已变化')
+    let previous = last ? [BigInt(identity(last.observed_at_ns)), BigInt(identity(last.task_id))] : [0n, 0n]
+    for (const item of result.items) {
+      const stamp = BigInt(identity(item.observed_at_ns)), task = BigInt(identity(item.task_id))
+      if (identity(item.site_id) !== target.siteId || item.device_id !== target.deviceId || item.address_id !== target.addressId
+        || item.role !== target.role || item.operation !== target.operation || !outcomeLabels[item.outcome]
+        || (item.fact_count !== null && (!Number.isSafeInteger(item.fact_count) || item.fact_count < 0))
+        || (item.raw_receipt_sha256 !== null && !/^[0-9a-f]{64}$/.test(item.raw_receipt_sha256))
+        || stamp < previous[0] || stamp === previous[0] && task <= previous[1]) throw new Error('档案历史记录身份或时间无效')
+      previous = [stamp, task]
+    }
+    historyItems.value = result.items
+    historyMore.value = result.items.length === 20
+    historyState.value = 'ready'
+  } catch {
+    if (!request.signal.aborted && historyRequest === request && key === historyKey.value) {
+      historyState.value = 'error'; historyError.value = '此设备地址的采集档案不可读取或无法核实。'
+    }
+  }
+}
+async function readRaw(item: V2CollectionHistoryItem) {
+  const target = currentTarget()
+  if (!target || rawBusy.value || !historyItems.value.includes(item) || !item.raw_receipt_sha256) return
+  const key = historyKey.value
+  rawRequest?.abort()
+  const request = rawRequest = new AbortController()
+  rawBusy.value = true
+  rawPreview.value = undefined
+  historyError.value = ''
+  try {
+    const payload = await getV2CollectionHistoryRawEvidence(target, item.task_id, item.raw_receipt_sha256, request.signal)
+    if (request.signal.aborted || rawRequest !== request || key !== historyKey.value) return
+    rawPreview.value = { bytes: payload.byteLength, text: new TextDecoder().decode(payload.slice(0, 8192)), truncated: payload.byteLength > 8192 }
+  } catch {
+    if (!request.signal.aborted && rawRequest === request && key === historyKey.value) historyError.value = '原始证据未能核实，未显示。'
+  } finally { if (rawRequest === request) { rawRequest = undefined; rawBusy.value = false } }
+}
+</script>
+
+<template>
+  <div class="archive-workspace" aria-label="V2 原生设备档案">
+    <DeviceGroupPanel :groups="[]" :counts="[]" :selection="group ? [group] : []" :organization-tree="tree"
+      :manage-disabled="true" @select="selectGroup">
+      <el-alert v-if="organizationError" type="error" :closable="false" :title="organizationError">
+        <el-button link @click="loadOrganizations">重试</el-button>
+      </el-alert>
+    </DeviceGroupPanel>
+    <main class="archive-main" :aria-busy="loading">
+      <header class="content-card archive-heading">
+        <div><h1>设备档案</h1><small>{{ siteName }} · 已登记基础资料与真实采集档案</small></div>
+        <el-button :icon="Refresh" :loading="loading" @click="refresh">刷新</el-button>
+      </header>
+      <div class="content-card archive-filters">
+        <form class="archive-filter-row archive-filter-row--core" @submit.prevent="searchDevices">
+          <el-input v-model="searchInput" :prefix-icon="Search" clearable aria-label="搜索设备名称或管理 IP"
+            placeholder="搜索设备名称或管理 IP" @clear="searchDevices" />
+          <el-select v-model="kind" aria-label="档案设备类型" placeholder="全部设备类型" clearable>
+            <el-option v-for="(label, value) in kinds" :key="value" :label="label" :value="value" />
+          </el-select>
+          <el-button native-type="submit">搜索</el-button>
+          <RouterLink :to="{ name: 'device-management' }">管理设备基础资料</RouterLink>
+        </form>
+        <small>档案不推断在线状态；未进入 V2 持久库的型号、序列号等资料尚不可核实。</small>
+      </div>
+      <el-alert v-if="error" type="error" :title="error" :closable="false" class="archive-alert" />
+      <section class="content-card archive-table-card">
+        <el-skeleton v-if="loading && !loaded" :rows="6" />
+        <NcDataTable v-else v-loading="loading" compact table-id="device-archive-list-v2" route-key="/devices/archive"
+          :data="rows" :columns="archiveColumns" row-key="device_id" height="100%" empty-text="没有符合条件的在库设备档案" @row-dblclick="showDetail($event)">
+          <template #cell-retired="{ row }"><el-tag :type="row.retired ? 'warning' : 'info'">{{ row.retired ? '已退役' : '在库' }}</el-tag></template>
+          <template #cell-actions="{ row }"><el-button link type="primary" :icon="View" @click="showDetail(row)">查看</el-button></template>
+        </NcDataTable>
+        <div class="archive-heading">
+          <span>第 {{ page }} 页 · 本页 {{ rows.length }} 台</span>
+          <el-select v-model="size" aria-label="档案每页设备数量">
+            <el-option v-for="n in [20, 50, 100]" :key="n" :value="n" :label="n + ' 台/页'" />
+          </el-select>
+          <el-button :disabled="loading || page <= 1" @click="previousPage">上一页</el-button>
+          <el-button :disabled="loading || next === null" @click="nextPage">下一页</el-button>
+        </div>
+      </section>
+    </main>
+    <div v-if="selected" class="archive-detail-drawer">
+      <ContextPanel id="archive-detail-panel" title="设备档案详情" kind="device" mode="open" @update:mode="mode => { if (mode === 'closed') closeDetail() }">
+        <div class="archive-detail-body">
+          <el-skeleton v-if="detailLoading && !detail" :rows="9" animated />
+          <el-alert v-if="detailError" :title="detailError" type="error" :closable="false" />
+          <template v-if="detail">
+            <div class="archive-detail-title"><h2>{{ detail.device.name }}</h2><el-tag :type="detail.device.retired ? 'warning' : 'info'">{{ detail.device.retired ? '已退役' : '在库' }}</el-tag></div>
+            <section><h3>设备身份</h3><dl>
+              <dt>名称</dt><dd>{{ detail.device.name }}</dd>
+              <dt>设备类型</dt><dd>{{ kinds[detail.device.kind] ?? detail.device.kind }}</dd>
+              <dt>组织归属</dt><dd>{{ detail.device.org_id === null ? '未分组' : names.get(identity(detail.device.org_id)) ?? '组织待核实' }}</dd>
+              <dt>所属 AC</dt><dd>{{ detail.device.kind === 'fit_ap' ? detail.controller_name ?? '未登记' : '不适用' }}</dd>
+            </dl></section>
+            <section><h3>管理地址</h3><p v-if="!detail.addresses.items.length">暂无已登记管理地址</p>
+              <dl><template v-for="address in detail.addresses.items" :key="identity(address.address_id)">
+                <dt>{{ address.role === 'PRIMARY' ? '主管理' : '备用' }}</dt><dd>{{ address.address }}</dd>
+              </template></dl>
+              <el-button v-if="detail.addresses.has_more" :disabled="detailLoading" link @click="showDetail(detail.device, 'addresses')">读取更多地址</el-button>
+            </section>
+            <section><h3>已登记端口及接口</h3><p v-if="!detail.ports.items.length">暂无已登记端口</p>
+              <ul><li v-for="port in detail.ports.items" :key="identity(port.port_id)">{{ port.name }}</li></ul>
+              <el-button v-if="detail.ports.has_more" :disabled="detailLoading" link @click="showDetail(detail.device, 'ports')">读取更多端口</el-button>
+            </section>
+            <section v-if="detail.device.kind === 'ac'"><h3>所属 FIT-AP 资源</h3><p v-if="!detail.fit_aps.items.length">暂无已登记关联</p>
+              <ul><li v-for="ap in detail.fit_aps.items" :key="identity(ap.device_id)">{{ ap.name }} · {{ ap.primary_address ?? '未登记主管理地址' }} · {{ ap.retired ? '已退役' : '在库' }}</li></ul>
+              <el-button v-if="detail.fit_aps.has_more" :disabled="detailLoading" link @click="showDetail(detail.device, 'fit_aps')">读取更多 FIT-AP</el-button>
+            </section>
+            <section><h3>采集档案</h3>
+              <p>按实际登记管理地址查询；历史任务与原始数据不代表当前在线。</p>
+              <el-select v-model="historyAddress" aria-label="档案管理地址" placeholder="选择地址">
+                <el-option v-for="address in addressChoices" :key="identity(address.address_id)" :value="identity(address.address_id)"
+                  :label="`${address.role === 'PRIMARY' ? '主管理' : '备用'} · ${address.address}`" />
+              </el-select>
+              <el-select v-model="historyOperation" aria-label="档案观测类型">
+                <el-option v-for="choice in historyChoices" :key="choice.value" :value="choice.value" :label="choice.label" />
+              </el-select>
+              <el-button :loading="historyState === 'loading'" :disabled="!historyAddress" @click="loadHistory()">读取采集档案</el-button>
+              <el-alert v-if="historyError" type="warning" :title="historyError" :closable="false" />
+              <p v-if="historyState === 'ready' && !historyItems.length">此范围暂无已索引采集档案。</p>
+              <ul v-if="historyItems.length">
+                <li v-for="item in historyItems" :key="item.task_id">
+                  {{ time(item.observed_at_ns) }} · {{ outcomeLabels[item.outcome] }} · 事实 {{ item.fact_count ?? '未确认' }} 条
+                  <el-button v-if="item.raw_receipt_sha256" link :disabled="rawBusy" @click="readRaw(item)">查看原始证据</el-button>
+                </li>
+              </ul>
+              <el-button v-if="historyState === 'ready'" link @click="loadHistory()">返回历史首页</el-button>
+              <el-button v-if="historyState === 'ready'" link :disabled="!historyMore" @click="loadHistory(true)">下一页历史</el-button>
+              <template v-if="rawPreview">
+                <p>已核验原始证据 · {{ rawPreview.bytes }} 字节{{ rawPreview.truncated ? '（仅显示前 8192 字节）' : '' }}</p>
+                <pre>{{ rawPreview.text }}</pre>
+              </template>
+            </section>
+          </template>
+        </div>
+      </ContextPanel>
+    </div>
+  </div>
+</template>
+
+<style scoped src="./deviceArchiveWorkspace.css"></style>
