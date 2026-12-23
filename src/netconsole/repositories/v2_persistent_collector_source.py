@@ -151,3 +151,113 @@ def register_first_collector_source(
         ):
             raise ValueError("collector source registration cold verification unconfirmed")
     return source, 1
+
+
+@dataclass(frozen=True, slots=True)
+class LocalCollectorBinding:
+    """Current exact binding for one independently selected Static address."""
+
+    source_id: int
+    generation_id: int
+    local_device_id: int
+    device_id: int
+    address_id: int
+    role: str
+    address: str
+    kind: str
+
+
+def ensure_local_collector_binding(
+    db: sqlite3.Connection, site_id: int, *, source_id: int, generation_id: int,
+    device_id: int, address_id: int,
+) -> LocalCollectorBinding:
+    """Resolve or allocate one local binding under the caller's write reservation.
+
+    The caller must hold the exact native Static pin and BEGIN IMMEDIATE
+    transaction, and independently identify this machine's source/generation.
+    A renderer-provided source ID, matching name or sole registered source is
+    not proof of local ownership. This function neither commits nor starts
+    collection; allocation and any later admission validation can roll back.
+    """
+    site_id, source_id, generation_id, device_id, address_id = map(
+        require_id, (site_id, source_id, generation_id, device_id, address_id),
+    )
+    if not db.in_transaction:
+        raise ValueError("local source binding requires caller-held Static write transaction")
+    if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+        (site_id, "static", _SCHEMA_VERSION)
+    ]:
+        raise ValueError("local collector binding differs from selected Static site")
+    latest = db.execute(
+        """SELECT max(g.generation_id) FROM sources s JOIN source_generations g USING(source_id)
+           WHERE s.source_id=?""", (source_id,),
+    ).fetchone()[0]
+    if latest != generation_id:
+        raise PermissionError("local collector source generation is not current")
+    target = db.execute(
+        """SELECT d.kind,a.role,a.address FROM devices d JOIN management_addresses a USING(device_id)
+           WHERE d.device_id=? AND d.retired=0 AND a.address_id=?""",
+        (device_id, address_id),
+    ).fetchone()
+    if target is None or target[1] not in ("PRIMARY", "BACKUP"):
+        raise LookupError("local collector target/address is not a current registered pair")
+    existing = db.execute(
+        """SELECT local_device_id FROM source_device_bindings
+           WHERE source_id=? AND generation_id=? AND device_id=? LIMIT 2""",
+        (source_id, generation_id, device_id),
+    ).fetchall()
+    if len(existing) > 1:
+        raise ValueError("local collector device has ambiguous existing source identities")
+    if existing:
+        local = require_id(existing[0][0])
+    else:
+        # Do not reuse a number even if a former device is retired, or an
+        # older generation exists. Local IDs never depend on the global
+        # device number or on an inferred remote/source mapping.
+        high = db.execute(
+            "SELECT COALESCE(max(local_device_id),0) FROM source_device_bindings WHERE source_id=?",
+            (source_id,),
+        ).fetchone()[0]
+        local = require_id(high + 1)
+        db.execute("INSERT INTO source_device_bindings VALUES (?,?,?,?)", (source_id, generation_id, local, device_id))
+    return LocalCollectorBinding(source_id, generation_id, local, device_id, address_id, target[1], target[2], target[0])
+
+
+def initialize_local_collector_binding(
+    db: sqlite3.Connection, site_id: int, *, trusted_source_name: str, device_id: int, address_id: int,
+) -> LocalCollectorBinding:
+    """Initialize a proven unused site's local source inside the same write transaction.
+
+    Caller must confirm unused peer stores and independently pin the local
+    selected site (including the collection guard). Never select an existing
+    source by name, or reconstruct identities after apparent deletion.
+    """
+    site_id, device_id, address_id = map(require_id, (site_id, device_id, address_id))
+    if not db.in_transaction:
+        raise ValueError("local source initialization requires caller-held Static write transaction")
+    if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+        (site_id, "static", _SCHEMA_VERSION)
+    ]:
+        raise ValueError("local collector source differs from selected Static site")
+    if (
+        type(trusted_source_name) is not str or not 1 <= len(trusted_source_name) <= 255
+        or trusted_source_name.strip() != trusted_source_name or not trusted_source_name.isprintable()
+    ):
+        raise ValueError("explicit trusted local source name required")
+    for table in _SOURCE_TABLES:
+        _empty(db, table)
+    if db.execute("SELECT 1 FROM sqlite_sequence WHERE name='sources'").fetchone():
+        raise ValueError("local source initialization cannot replace allocated identities")
+    # Validate before creating a source; a bad address should never leave a
+    # source row behind even if the caller's transaction remains open.
+    if db.execute(
+        """SELECT 1 FROM devices d JOIN management_addresses a USING(device_id)
+           WHERE d.device_id=? AND d.retired=0 AND a.address_id=? AND a.role IN ('PRIMARY','BACKUP')""",
+        (device_id, address_id),
+    ).fetchone() is None:
+        raise LookupError("local collector target/address is not a current registered pair")
+    source_id = require_id(db.execute("INSERT INTO sources(name) VALUES (?)", (trusted_source_name,)).lastrowid)
+    db.execute("INSERT INTO source_generations VALUES (?,1)", (source_id,))
+    return ensure_local_collector_binding(
+        db, site_id, source_id=source_id, generation_id=1, device_id=device_id, address_id=address_id,
+    )
