@@ -56,12 +56,39 @@ watch([()=>props.expectedSiteId,()=>props.expectedLaunchId,()=>detail.value?.dev
 const labels: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', fit_ap: 'FIT-AP', mr: 'MR', other: '其他' }
 const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(String(row.org_id)) ?? '组织待核实'
 const writer = useDeviceInventoryWrite(props, () => load(true))
-const { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, canCorrectAddress, canAddBackup, canAddPrimary } = writer
+const { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary } = writer
 // Keep user-selected immutable identity snapshots across ordinary keyset pages
 // and filters, never across an owner/launch switch. Only current-page events
 // may add or remove current-page rows.
 const selection = ref<InventoryDevice[]>([])
 const selectionNotice = ref('')
+const batchDestination=ref('')
+watch([()=>props.expectedSiteId,()=>props.expectedLaunchId],()=>batchDestination.value='')
+const batchDestinationOptions=computed(()=>{
+  const all=new Map(organizations.value.map(r=>[identity(r.org_id),r]))
+  const options=organizations.value.filter(r=>!r.retired).map(row=>{
+    const parts:string[]=[];const seen=new Set<string>();let r:typeof row|undefined=row;let valid=true
+    while(r){const id=identity(r.org_id);if(seen.has(id)||r.retired){valid=false;break}
+      seen.add(id);parts.unshift(r.name);if(r.parent_org_id===null)break
+      r=all.get(identity(r.parent_org_id));if(!r)valid=false}
+    return {row,label:parts.join(" / "),valid}
+  })
+  const counts=new Map<string,number>()
+  for(const o of options)counts.set(o.label,(counts.get(o.label)??0)+1)
+  return options.map(o=>({...o,valid:o.valid&&counts.get(o.label)===1}))
+})
+async function applyBatchOrganization(){
+  if(!batchDestination.value)return
+  const option=batchDestinationOptions.value.find(o=>identity(o.row.org_id)===batchDestination.value)
+  if(batchDestination.value!=="__ungrouped__"&&(!option||!option.valid))return
+  const d=option?{org_id:identity(option.row.org_id),name:option.row.name,kind:option.row.kind,parent_org_id:identity(option.row.parent_org_id)||null}:null
+  if(await batchEdit(selection.value,d,option?.label??"未分组")){batchDestination.value="";clearSelection()}
+}
+async function retireSelected(){
+  if(selection.value.length===1){await retire(selection.value[0]);return}
+  if(await retireBatch(selection.value))clearSelection()
+}
+
 const inventoryTable = ref<{ clearSelection?: () => void; toggleRowSelection?: (row: InventoryDevice, selected?: boolean) => void }>()
 const canWrite = computed(() => capability.value.create || capability.value.update || capability.value.retire)
 const currentPageIds = computed(() => new Set(rows.value.map(row => identity(row.device_id))))
@@ -296,18 +323,23 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
                 <el-dropdown-item v-for="option in deviceDensityOptions" :key="option.value"
                   :disabled="layout.density === option.value" @click="setLayout({ density: option.value })">{{ option.label }}</el-dropdown-item>
                 <el-dropdown-item disabled>分组管理（未授权）</el-dropdown-item>
-                <el-dropdown-item disabled>批量更新设备（未授权）</el-dropdown-item>
+                <el-dropdown-item disabled>其他批量更新（未接管）</el-dropdown-item>
               </el-dropdown-menu></template>
             </el-dropdown>
           </div>
         </div>
+        <p v-if="batchOrganizationSummary" class="content-card device-batch-bar" role="status">{{batchOrganizationSummary}}</p>
         <p v-if="batchRetireSummary" class="content-card device-batch-bar" role="status">{{ batchRetireSummary }}</p>
         <div v-if="selection.length" class="content-card device-batch-bar" role="group" aria-label="已选设备操作">
           <span>已选 {{ selection.length }} 台 · 本页 {{ selectedOnPage }} 台</span>
           <el-button link :disabled="busy" @click="clearSelection">清空选择</el-button>
           <el-button :icon="Edit" :disabled="selection.length !== 1 || selectedOnPage !== 1 || selection[0].retired || !capability.update || busy || loading" @click="openEdit(selection[0])">编辑</el-button>
-          <el-button type="danger" plain :disabled="selection.length > 100 || (selection.length === 1 && selectedOnPage !== 1) || selection.some(row => row.retired) || !capability.retire || busy || loading" @click="selection.length === 1 ? retire(selection[0]) : retireBatch(selection)">{{ selection.length === 1 ? '退役' : '逐项退役' }}</el-button>
-          <small v-if="selection.length > 1">逐项核验退役，非原子批处理；其他批量写入尚未接管。</small>
+          <el-button type="danger" plain :disabled="selection.length > 100 || (selection.length === 1 && selectedOnPage !== 1) || selection.some(row => row.retired) || !capability.retire || busy || loading" @click="retireSelected">{{ selection.length === 1 ? '退役' : batchRetireAtomicAllowed ? '批量退役' : '逐项退役' }}</el-button>
+          <template v-if="batchOrganizationAllowed">
+            <el-select v-model="batchDestination" data-testid="inventory-batch-destination" placeholder="选择目标组织" :disabled="busy||loading"><el-option label="未分组" value="__ungrouped__"/><el-option v-for="o in batchDestinationOptions" :key="identity(o.row.org_id)" :label="o.label" :value="identity(o.row.org_id)" :disabled="!o.valid"/></el-select>
+            <el-button data-testid="inventory-batch-organization" :disabled="!batchDestination||busy||loading" @click="applyBatchOrganization">批量调整组织</el-button>
+          </template>
+          <small v-if="selection.length > 1">{{batchRetireAtomicAllowed?"批量退役一次性写入；保留历史。":"退役逐项核验，非原子批处理。"}}</small>
           <small v-else-if="selectedOnPage === 0">单台编辑、退役需返回该设备所在页面核对。</small>
         </div>
         <p v-if="selectionNotice" class="content-card device-batch-bar" role="status">{{ selectionNotice }}</p>

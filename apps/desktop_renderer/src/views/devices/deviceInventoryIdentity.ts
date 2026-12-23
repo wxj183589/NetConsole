@@ -85,3 +85,10 @@ export function inventoryPrimaryAddReady(value: unknown, site: string, launch: s
 export function inventoryOrganizationRemoveReady(value: unknown, site: string, launch: string): boolean {
   return inventoryScopedReady(value, site, launch) && value.organization_retire_unused_enabled === true
 }
+
+export function inventoryDeviceBatchOrganizationReady(value:unknown,site:string,launch:string):boolean {
+  return inventoryScopedReady(value,site,launch)&&value.device_batch_organization_enabled===true
+}
+export function inventoryDeviceBatchRetireReady(value:unknown,site:string,launch:string):boolean {
+  return inventoryScopedReady(value,site,launch)&&value.device_batch_retire_enabled===true
+}

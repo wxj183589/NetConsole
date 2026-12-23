@@ -1,11 +1,11 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { createIntegerCatalogDevice, updateIntegerCatalogDevice, retireIntegerCatalogDevice, getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
-import { getIntegerInventoryDetail, type InventoryDevice } from '../../api/v2DeviceInventory'
+import { getIntegerInventoryDetail, moveDeviceOrganizations, retireDeviceSelection, type DeviceBatchDestination, type InventoryDevice } from '../../api/v2DeviceInventory'
 import { apiErrorDetail } from '../../api/client'
 import { getRuntimeConfig } from '../../platform/runtime'
 import { useConfirm } from '../../components/feedback/useConfirm'
-import { identity, inventoryWriteReady, inventoryDeviceCreateReady, inventoryDeviceRetireReady, inventoryBackupAddReady, inventoryPrimaryAddReady } from './deviceInventoryIdentity'
+import { identity, inventoryWriteReady, inventoryDeviceCreateReady, inventoryDeviceRetireReady, inventoryBackupAddReady, inventoryPrimaryAddReady,inventoryDeviceBatchOrganizationReady,inventoryDeviceBatchRetireReady } from './deviceInventoryIdentity'
 import type { InventoryScope } from './useDeviceInventory'
 
 type Permission = 'create' | 'update' | 'retire'
@@ -30,6 +30,9 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
   const busy = ref(false)
   const state = ref('')
   const batchRetireSummary = ref('')
+  const batchOrganizationAllowed=ref(false)
+  const batchRetireAtomicAllowed=ref(false)
+  const batchOrganizationSummary=ref('')
   const visible = ref(false)
   const mode = ref<'create' | 'edit'>('create')
   const editing = ref('')
@@ -71,6 +74,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     primaryAddAuthorized.value = false
     metadataOnly.value = false
     ordinaryCreate.value = false
+    batchOrganizationAllowed.value=false;batchRetireAtomicAllowed.value=false
     const request = statusRequest = new AbortController()
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
     if (!active(site, launch, stamp)) return false
@@ -81,6 +85,8 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       const update = inventoryWriteReady(result, site, launch, true)
       ordinaryCreate.value = !full && inventoryDeviceCreateReady(result, site, launch)
       const retire = full || inventoryDeviceRetireReady(result, site, launch)
+      batchOrganizationAllowed.value=inventoryDeviceBatchOrganizationReady(result,site,launch)
+      batchRetireAtomicAllowed.value=inventoryDeviceBatchRetireReady(result,site,launch)
       if (!update && !ordinaryCreate.value && !retire) return false
       metadataOnly.value = !full
       capability.value = { create: full || ordinaryCreate.value, update, retire }
@@ -331,6 +337,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
   // Freeze selection before confirmation; never retry an uncertain write.
   async function retireBatch(rows: InventoryDevice[]) {
     if (!capability.value.retire || busy.value || rows.length < 2 || rows.length > 100 || rows.some(row => row.retired)) return
+    if(batchRetireAtomicAllowed.value)return batchEdit(rows,null,"",true)
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
     if (!active(site, launch, stamp)) return
     const selection = rows.map(row => ({ ...row, id: identity(row.device_id) }))
@@ -399,12 +406,55 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     }
   }
 
+  async function batchEdit(rows:InventoryDevice[],destination:DeviceBatchDestination|null,label:string,retiring=false):Promise<boolean>{
+    const permitted=()=>retiring?batchRetireAtomicAllowed.value:batchOrganizationAllowed.value
+    if(!permitted()||busy.value||rows.length<1||rows.length>100||rows.some(row=>row.retired))return false
+    const site=scope.expectedSiteId,launch=scope.expectedLaunchId,stamp=generation
+    if(!active(site,launch,stamp))return false
+    const target=destination?{...destination}:null
+    const selection=rows.map(r=>({device_id:identity(r.device_id),name:r.name,kind:r.kind,org_id:identity(r.org_id)||null,primary_address:r.primary_address,backup_address:r.backup_address}))
+    const expected=new Set(selection.map(r=>r.device_id))
+    if(expected.size!==selection.length)return false
+    const summary=retiring?batchRetireSummary:batchOrganizationSummary
+    summary.value='';busy.value=true
+    let dispatched=false
+    try{
+      if(!await confirm({type:"WARNING",title:retiring?"批量退役设备（保留历史）":"批量调整设备组织",message:(retiring?`一次性退役所选 ${selection.length} 台？含AC时必须明确选择全部仍在役FIT-AP。`:`将所选 ${selection.length} 台调整至「${label}」？`)
+        +selection.map(r=>`
+${r.name}（${r.primary_address??r.backup_address??"无管理地址"}）`).join("")
+        +"。保留整数身份、地址、端口、工程关联和历史。任一资料不匹配则整批不写入。",confirmText:retiring?"确认批量退役":"确认调整"}))return false
+      if(!active(site,launch,stamp)||!await refreshCapability()||!active(site,launch,stamp)||!permitted())return false
+      dispatched=true
+      const receipt=retiring?await retireDeviceSelection(site,launch,selection):await moveDeviceOrganizations(site,launch,selection,target)
+      if(!active(site,launch,stamp))return false
+      verifyBinding(receipt,site,launch)
+      const ids=receipt.device_ids.map(identity)
+      if(ids.length!==expected.size||new Set(ids).size!==expected.size||ids.some(id=>!expected.has(id)))throw new Error("批量回执未核实")
+      if(retiring){
+        if(!("retired" in receipt)||receipt.retired!==true)throw new Error("退役未核实")
+        summary.value=`已独立读回 ${ids.length} 台退役结果，保留历史身份和引用。`
+      }else{
+        if(!("changed_ids" in receipt)||identity(receipt.org_id)!==(target?.org_id??"")||receipt.changed_ids.some(i=>!expected.has(identity(i))))throw new Error("组织调整未核实")
+        summary.value=`已独立读回 ${ids.length} 台，其中 ${receipt.changed_ids.length} 台归属已调整。`
+      }
+      ElMessage.success(summary.value);await reload().catch(()=>undefined)
+      return active(site,launch,stamp)
+    }catch(cause){
+      if(active(site,launch,stamp)){
+        const detail=apiErrorDetail(cause)
+        summary.value=detail.status===409&&detail.originalMessage.includes("current FIT-AP dependents")?"所选AC仍有在役FIT-AP未明确选中，整批未退役。":detail.status===409&&detail.originalMessage.includes("selected device metadata changed")?"所选设备资料已变化，整批未写入。":dispatched?"批量结果未确认，请刷新核对，不要重复提交。":"未执行写入。"
+        ElMessage.warning(summary.value);if(dispatched)await reload().catch(()=>undefined)
+      }
+      return false
+    }finally{if(active(site,launch,stamp)){busy.value=false;void refreshCapability()}}
+  }
+
   function reset() {
     generation++; statusRequest?.abort(); readbackRequest?.abort()
-    capability.value = disabled(); visible.value = false; editing.value = ''; busy.value = false; editorLoading.value = false; clearAddressBaseline(); addressCorrectionAuthorized.value = false; metadataOnly.value = false; ordinaryCreate.value = false; state.value = ''; batchRetireSummary.value = ''
+    capability.value = disabled(); visible.value = false; editing.value = ''; busy.value = false; editorLoading.value = false; clearAddressBaseline(); addressCorrectionAuthorized.value = false; metadataOnly.value = false; ordinaryCreate.value = false; state.value = ''; batchRetireSummary.value = '';batchOrganizationAllowed.value=false;batchRetireAtomicAllowed.value=false;batchOrganizationSummary.value=''
   }
   watch(() => [scope.expectedSiteId, scope.expectedLaunchId], () => { reset(); void refreshCapability() }, { immediate: true })
   onBeforeUnmount(() => { mounted = false; reset() })
 
-  return { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, canCorrectAddress, canAddBackup, canAddPrimary }
+  return { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary }
 }
