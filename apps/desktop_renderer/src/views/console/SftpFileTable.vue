@@ -7,6 +7,8 @@ defineProps<{
   formatBytes: (size:number)=>string
   canDrag?: boolean
   canDrop?: boolean
+  selectionDisabled?:boolean
+  filesOnlySelection?:boolean
 }>()
 const emit=defineEmits<{
   select:[row:TerminalSftpEntry,checked:boolean]
@@ -22,7 +24,7 @@ const emit=defineEmits<{
     @row-contextmenu="(row:TerminalSftpEntry,column:unknown,event:MouseEvent)=>emit('context',row,column,event)">
     <el-table-column width="42">
       <template #default="scope">
-        <input type="checkbox" :checked="selected.includes(scope.row.remote_path)" @change="emit('select',scope.row,($event.target as HTMLInputElement).checked)" />
+        <input type="checkbox" :disabled="selectionDisabled || (filesOnlySelection && scope.row.file_type!=='file')" :checked="selected.includes(scope.row.remote_path)" @change="emit('select',scope.row,($event.target as HTMLInputElement).checked)" />
       </template>
     </el-table-column>
     <el-table-column prop="name" label="名称" sortable min-width="160"><template #default="scope"><span :draggable="Boolean(canDrag) && selected.includes(scope.row.remote_path)" @dragstart="canDrag && emit('drag',$event)">{{ scope.row.is_dir ? '📁' : '·' }} {{ scope.row.name }}</span></template></el-table-column>
