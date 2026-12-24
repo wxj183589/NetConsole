@@ -16,7 +16,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 from tempfile import NamedTemporaryFile
-from zipfile import ZIP_STORED, ZipFile, ZipInfo
+from zipfile import BadZipFile, ZIP_STORED, ZipFile, ZipInfo
 
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
@@ -1181,6 +1181,10 @@ def _package_digest(manifest: bytes, resources: bytes, facts: bytes, raw: list[t
     return digest.hexdigest()
 
 
+class MachineReturnPublicationUnconfirmed(OSError):
+    """An export may already exist; keep evidence and reconcile before retry."""
+
+
 @dataclass(frozen=True, slots=True)
 class MachineTransferReport:
     path: Path
@@ -1269,6 +1273,7 @@ def export_machine_return(
     destination.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(prefix=".machine-transfer-", suffix=".part", dir=destination.parent, delete=False) as staged:
         staging = Path(staged.name)
+    published = False
     try:
         with ZipFile(staging, "w", compression=ZIP_STORED, allowZip64=False) as archive:
             archive.writestr(_zip_info("manifest.json"), manifest)
@@ -1285,10 +1290,20 @@ def export_machine_return(
             _rename_no_replace(staging, destination)
         else:
             os.link(staging, destination)  # Atomic no-clobber for isolated POSIX tests.
+        published = True
         if _read_package(destination)[0] != package_id:
             raise ValueError("published machine transfer failed exact readback")
+    except (OSError, ValueError, RuntimeError, BadZipFile) as exc:
+        if published:
+            raise MachineReturnPublicationUnconfirmed("published machine package readback unconfirmed") from exc
+        raise
     finally:
-        staging.unlink(missing_ok=True)
+        try:
+            staging.unlink(missing_ok=True)
+        except OSError as exc:
+            if published:
+                raise MachineReturnPublicationUnconfirmed("published machine package cleanup unconfirmed") from exc
+            raise
     return MachineTransferReport(destination, package_id, revision, len(resources), len(facts))
 
 

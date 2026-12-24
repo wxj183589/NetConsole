@@ -24,7 +24,7 @@ from starlette.staticfiles import StaticFiles
 
 from netconsole.application.rail_transit.v2_static_catalog_import_approval import read_static_catalog_import_approval
 from netconsole.application.rail_transit.v2_machine_transfer import (
-    capture_machine_return_facts, export_machine_return, import_machine_return,
+    MachineReturnPublicationUnconfirmed, capture_machine_return_facts, export_machine_return, import_machine_return,
     native_machine_return_raw_reader, capture_machine_return_quick_ping, capture_machine_return_syslog, _return_task_ids, _normalize_resource, _planned_machine_return, _read_package,
 )
 from netconsole.application.rail_transit.v2_machine_return_approval import hold_machine_return_approval
@@ -527,6 +527,7 @@ def _publish_machine_delta(
     }, sort_keys=True, separators=(",", ":")).encode()
     identity = None
     published = False
+    package_written = False
     try:
         with pending.open("xb") as stream:
             stat = os.fstat(stream.fileno())
@@ -538,6 +539,7 @@ def _publish_machine_delta(
             path, site_id=site_id, source_id=source_id, generation_id=generation_id,
             base_revision=base_revision, revision=base_revision + 1, resources=changes, facts=facts, raw=raw,
         )
+        package_written = True
         if report.package_id != package_id:
             raise ValueError("machine transfer prepared package identity changed")
         _write_machine_export_state(
@@ -547,6 +549,12 @@ def _publish_machine_delta(
         if _machine_export_checkpoint_bytes(destination) != next_state:
             raise ValueError("machine transfer checkpoint readback differs")
         published = True
+    except MachineReturnPublicationUnconfirmed:
+        raise
+    except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError, BadZipFile) as exc:
+        if package_written:
+            raise MachineReturnPublicationUnconfirmed(f"published machine package checkpoint unconfirmed: {exc}") from exc
+        raise
     finally:
         # A missing final package permits retry. An uncertain published package
         # retains the marker until independently reconciled. Never erase a
@@ -558,6 +566,10 @@ def _publish_machine_delta(
                     pending.unlink()
             except FileNotFoundError:
                 pass
+            except OSError as exc:
+                if published:
+                    raise MachineReturnPublicationUnconfirmed("published machine checkpoint cleanup unconfirmed") from exc
+                raise
 
 
 def _recover_machine_export_state(
@@ -743,6 +755,8 @@ def _machine_export_command(
                     result = "saved"
     except UnsupportedStaticMetadataTransfer:
         result = "unsupported_static_extension"
+    except MachineReturnPublicationUnconfirmed:
+        result = "unconfirmed"
     except FileExistsError:
         result = "exists"
     except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError, BadZipFile):

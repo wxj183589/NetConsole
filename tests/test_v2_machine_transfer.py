@@ -3897,3 +3897,46 @@ def test_machine_fit_ap_controller_preflight_preserves_static_and_allows_correct
         assert db.execute("SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (mapped_ap,)).fetchone() == (first_ac,)
         assert db.execute("SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (fit_ap,)).fetchone() == (first_ac,)
     assert not import_machine_return(site, valid, source_id=source, generation_id=generation).imported
+
+
+@pytest.mark.parametrize("fault", ["readback", "checkpoint"])
+def test_machine_export_command_reports_published_package_unconfirmed_and_recovers(isolated,monkeypatch,fault):
+    from io import StringIO
+    from types import SimpleNamespace
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+
+    root=isolated/"sender";root.mkdir()
+    site=foundation.initialize_integer_site(root,505)
+    source=site.register_source("slave");generation=site.enroll_source_generation(source)
+    site.save_device("switch",kind="switch",primary_address="192.0.2.91")
+    folder=isolated/"export";folder.mkdir()
+    destination=SimpleNamespace(canonical_root=folder)
+    first=folder/"first.zip"; pending=folder/"machine-transfer-export-pending.json"
+
+    def command(filename):
+        result=StringIO()
+        child._machine_export_command({"command":"export-machine-transfer","request_id":"1"*32,
+            "site_id":505,"launch_id":"launch","filename":filename}, destination=destination,site=site,
+            site_id=505,launch_id="launch",source_id=source,generation_id=generation,output=result)
+        return json.loads(result.getvalue())["status"]
+
+    with monkeypatch.context() as patch:
+        if fault=="readback":
+            real=transfer._read_package
+            def fail_final(path):
+                if path==first:
+                    assert path.is_file()
+                    raise OSError("injected final package readback failure")
+                return real(path)
+            patch.setattr(transfer,"_read_package",fail_final)
+        else:
+            patch.setattr(child,"_write_machine_export_state",lambda *a: (_ for _ in ()).throw(OSError("checkpoint interrupted")))
+        assert command("first.zip")=="unconfirmed"
+    assert first.is_file() and pending.is_file()
+    evidence=first.read_bytes()
+    assert transfer._read_package(first)[1]["revision"]==1
+    assert command("second.zip")=="recovered"
+    assert first.read_bytes()==evidence and not pending.exists() and not (folder/"second.zip").exists()
+    assert command("second.zip")=="unchanged"
+    assert first.read_bytes()==evidence and not (folder/"second.zip").exists()
