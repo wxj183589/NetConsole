@@ -113,16 +113,33 @@ def _directory_entries(directory: Path) -> Iterator[tuple[Path, os.stat_result]]
         yield child, child_metadata
 
 
-def _inventory_files(directory: Path, site: Path) -> list[str]:
-    files = []
+def _walk_files(directory: Path) -> Iterator[tuple[Path, os.stat_result]]:
     pending = [directory]
     while pending:
         for path, metadata in _directory_entries(pending.pop()):
             if stat.S_ISDIR(metadata.st_mode):
                 pending.append(path)
             elif stat.S_ISREG(metadata.st_mode):
-                files.append(path.relative_to(site).as_posix())
-    return sorted(files)
+                yield path, metadata
+
+
+def _inventory_files(directory: Path, site: Path) -> list[str]:
+    return sorted(path.relative_to(site).as_posix() for path, _ in _walk_files(directory))
+
+
+def _business_files(site: Path) -> dict[str, dict[str, dict[str, int]]]:
+    """Count file entries and bytes, never infer observations from filenames or archive counts."""
+    groups: dict[str, dict[str, dict[str, int]]] = {}
+    for root in ("files/rail_transit", "files/network_tools", "files/config_center", "raw/config"):
+        for path, metadata in _walk_files(site / root):
+            parts = path.relative_to(site / root).parts
+            group = root
+            if len(parts) > 1 and root in ("files/rail_transit", "files/network_tools"):
+                group = f"{root}/{parts[0]}"
+            counts = groups.setdefault(group, {}).setdefault(path.suffix.lower(), {"files": 0, "bytes": 0})
+            counts["files"] += 1
+            counts["bytes"] += metadata.st_size
+    return groups
 
 
 def _quote_identifier(value: str) -> str:
@@ -164,16 +181,24 @@ def _legacy_site(site: Path) -> dict[str, Any]:
     history_tables = sorted(name for name in device_tables if name.endswith("_history"))
     task_sources = sorted(name for name in V1_TASK_TABLES if name in task_tables)
     external_files = _inventory_files(site / "db" / "history", site)
+    indexes = {
+        relative: _read_database(site / relative)
+        for relative in ("files/rail_transit/ground_unattended/index.sqlite", "files/rail_transit/mr_raw_mesh/catalog.sqlite")
+    }
     return {
         "site_id": site.name,
         "databases": databases,
         "legacy_history_tables": history_tables,
         "task_history_sources": task_sources,
         "external_history_files": external_files,
+        "business_files": _business_files(site),
+        "business_indexes": indexes,
         "source_contract": {
             "devices_current_and_history": bool(history_tables),
             "task_event_and_result_archive": bool(task_sources),
-            "external_history_store_present": bool(external_files),
+            "external_history_store_present": bool(external_files) or any(
+                db["status"] == "PASS" for db in indexes.values()
+            ),
         },
     }
 

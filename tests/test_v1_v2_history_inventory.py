@@ -16,6 +16,11 @@ from netconsole.storage import quiescent_sqlite
 from netconsole.storage.quiescent_sqlite import QuiescentSqliteError, read_quiescent_sqlite
 
 
+@pytest.fixture(autouse=True)
+def _isolate_machine_root(monkeypatch):
+    monkeypatch.setattr(inventory, "read_machine_data_root", lambda: None)
+
+
 def _database(path: Path, schema: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path)) as connection, connection:
@@ -189,7 +194,7 @@ def test_linked_root_ancestor_and_output_parent_are_rejected(roots, tmp_path, ca
     assert not (tmp_path / "hidden.json").exists()
 
 
-@pytest.mark.parametrize("subtree", ["sites/two/db", "v1_history", "v2_raw"])
+@pytest.mark.parametrize("subtree", ["sites/two/db", "sites/one/files/rail_transit/online_mr/nested", "v1_history", "v2_raw"])
 def test_linked_inventory_subtree_is_rejected(roots, tmp_path, subtree) -> None:
     v1, v2, database = roots
     outside = tmp_path / "outside"
@@ -305,3 +310,29 @@ def test_database_change_during_read_discards_all_rows(roots, monkeypatch) -> No
     assert result["status"] == "BLOCKED"
     assert "changed during read" in result["error"]
     assert result["tables"] == []
+
+
+def test_business_indexes_and_archives_are_counted_separately_from_site_backups(roots) -> None:
+    v1, v2, database = roots
+    site = database.parent.parent
+    index = "files/rail_transit/ground_unattended/index.sqlite"
+    catalog = "files/rail_transit/mr_raw_mesh/catalog.sqlite"
+    _database(site / index, "CREATE TABLE ground_unattended_runs(id); INSERT INTO ground_unattended_runs VALUES (1);")
+    _database(site / catalog, "CREATE TABLE mesh_session_index(id); INSERT INTO mesh_session_index VALUES (1), (2);")
+    for folder in ("rail_transit/ground_unattended/archives", "network_tools/toolbox", "backups"):
+        target = site / "files" / folder / "private-name.GZ"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"opaque")
+    wal = Path(str(site / catalog) + "-wal")
+    wal.write_bytes(b"pending")
+    legacy = inventory_v1_v2_history(v1, v2)["legacy_sites"][0]
+    assert not legacy["external_history_files"]
+    assert legacy["source_contract"]["external_history_store_present"] is True
+    assert legacy["business_indexes"][index]["tables"][0]["rows"] == 1
+    assert legacy["business_indexes"][catalog]["status"] == "BLOCKED"
+    assert legacy["business_indexes"][catalog]["tables"] == []
+    groups = legacy["business_files"]
+    assert groups["files/rail_transit/ground_unattended"][".gz"] == {"files": 1, "bytes": 6}
+    assert groups["files/network_tools/toolbox"][".gz"] == {"files": 1, "bytes": 6}
+    assert "files/backups" not in groups and "private-name" not in str(groups)
+    assert wal.read_bytes() == b"pending"
