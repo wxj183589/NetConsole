@@ -10,6 +10,11 @@ import type { SystemLanguage } from '../types/systemSettings'
 
 const locale = ref<SystemLanguage>('zh_CN')
 const en: Record<string, string> = {
+  'devices.editor.addresses_incomplete': 'Only loaded addresses are shown. Load more in device details. Only basic information can be edited here.',
+  'devices.editor.multiple_addresses': 'Multiple addresses share a role. Only basic information can be edited. Existing addresses are preserved.',
+  'devices.editor.address_shape_unverified': 'The address structure is unconfirmed. Only basic information can be edited. Existing addresses are preserved.',
+  'devices.editor.primary_address': 'Primary management address',
+  'devices.editor.backup_address': 'Backup management address',
   'config.batch.view_snapshot': 'View snapshot from this batch',
   'config.snapshot.source_device': 'Device ID',
   'config.snapshot.source_address': 'Address ID',

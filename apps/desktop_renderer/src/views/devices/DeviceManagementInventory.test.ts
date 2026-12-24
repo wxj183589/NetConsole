@@ -533,6 +533,46 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
+  it('shows every loaded address for repeated roles and preserves them in metadata-only saves', async () => {
+    m.ready.mockResolvedValue({ ...ready, address_correction_enabled: true })
+    const base = await m.detail('8', highId, {})
+    const addresses = { items: [
+      { address_id: 3, role: 'PRIMARY', address: '192.0.2.1' },
+      { address_id: 4, role: 'PRIMARY', address: '2001:db8::4' },
+      { address_id: 5, role: 'BACKUP', address: '192.0.2.1' },
+      { address_id: 6, role: 'BACKUP', address: '198.51.100.6' },
+    ], has_more: false, next_cursor: null }
+    m.detail.mockResolvedValue({ ...base, addresses })
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '编辑'); await flushPromises()
+    const list = wrapper.get('[data-testid="inventory-editor-addresses"]')
+    expect(list.findAll('dd').map(row => row.text())).toEqual(addresses.items.map(row => row.address))
+    expect(list.findAll('dt').map(row => row.text())).toEqual(['主管理地址', '主管理地址', '备用管理地址', '备用管理地址'])
+    expect(wrapper.find('[data-testid="inventory-primary-address"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('同一角色有多个地址')
+    await wrapper.get('[data-testid="inventory-device-name"]').setValue('Multiple addresses renamed')
+    m.update.mockResolvedValueOnce({ site_id: 8, launch_id: launch, device_id: highId })
+    m.detail.mockResolvedValueOnce({ ...base, addresses, device: { ...device, name: 'Multiple addresses renamed' } })
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.update).toHaveBeenCalledExactlyOnceWith('8', highId, { name: 'Multiple addresses renamed', kind: 'switch', org_id: 2,
+      expected_name: device.name, expected_kind: device.kind, expected_org_id: '2' })
+    expect(m.success).toHaveBeenCalledWith('设备已保存')
+    wrapper.unmount()
+  })
+
+  it('shows loaded addresses with a detail-page continuation when the editor address page is incomplete', async () => {
+    m.ready.mockResolvedValue({ ...ready, address_correction_enabled: true })
+    const base = await m.detail('8', highId, {})
+    m.detail.mockResolvedValue({ ...base, addresses: { ...base.addresses, has_more: true, next_cursor: 3 } })
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '编辑'); await flushPromises()
+    expect(wrapper.get('[data-testid="inventory-editor-addresses"]').text()).toContain('192.0.2.1')
+    expect(wrapper.text()).toContain('请在设备详情加载更多地址')
+    expect(wrapper.find('[data-testid="inventory-primary-address"]').exists()).toBe(false)
+    expect(m.update).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('ordinary enrolled metadata edit allows rename without create, retire or address correction', async () => {
     m.ready.mockResolvedValue({ ...ready, write_enabled: false, metadata_edit_enabled: true })
     const wrapper = open(); await flushPromises()
