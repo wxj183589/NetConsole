@@ -52,6 +52,14 @@ function format(value: string) {
   const ns = BigInt(value), date = new Date(Number(ns/1_000_000n))
   return `${formatBusinessDateTime(date.toISOString())}.${String(date.getUTCMilliseconds()).padStart(3,'0')}${String(ns%1_000_000n).padStart(6,'0')}`
 }
+function originLabel(origin: UnassociatedSyslogFact['origin'], verified = false) {
+  switch (origin) {
+    case 'LEGACY_WMESH_CONVERSION': return verified ? 'V1 历史转换已核对' : 'V1 历史转换'
+    case 'MACHINE_RETURN': return verified ? '其他电脑回传已核对' : '其他电脑回传'
+    case 'NATIVE_CAPTURE': return verified ? '本机原生已核对' : '本机原生采集'
+    default: return '已保存事实'
+  }
+}
 async function copyCurrentPage() {
   const requested = selection.value, currentPage = page.value
   if (!requested || !currentPage?.items.length || loading.value || copying.value) return
@@ -60,7 +68,8 @@ async function copyCurrentPage() {
     text = historyPageClipboard(
       ['证据', '接收时间 (UTC+8)', '实际来源 IP', '来源端口', '协议', '保存关联状态', '设备时间（原偏移）', '解析状态', '消息'],
       currentPage.items.map(row => [
-        currentPage.evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' ? (row.origin === 'MACHINE_RETURN' ? '其他电脑回传已核对' : '本机原生已核对') : '整站副本已提交未关联事实', format(row.received_ns), row.source_ip, row.source_port, row.transport,
+        currentPage.evidence === 'MANIFEST_BOUND_COMMITTED_FACTS' || !props.enrolled
+          ? '整站副本已提交未关联事实' : originLabel(row.origin, true), format(row.received_ns), row.source_ip, row.source_port, row.transport,
         row.mapping_state === 'UNMAPPED' ? '未关联' : '多重匹配未关联',
         row.device_time_with_offset ?? '未确认', row.parse_state === 'PARSED' ? '已解析' : '未解释',
         row.message ?? '未解析消息',
@@ -83,7 +92,7 @@ const columns: NcTableColumn<UnassociatedSyslogFact>[] = [
   {key:'source_ip',label:'实际来源 IP',valueType:'ip'},
   {key:'source_port',label:'来源端口'},
   {key:'transport',label:'协议'},
-  {key:'origin',label:'采集来源',displayValue:row=>row.origin==='MACHINE_RETURN'?'其他电脑回传':row.origin==='NATIVE_CAPTURE'?'本机原生采集':'已保存事实'},
+  {key:'origin',label:'记录来源',displayValue:row=>originLabel(row.origin)},
   {key:'mapping_state',label:'保存关联状态',displayValue:row=>row.mapping_state === 'UNMAPPED' ? '未关联' : '多重匹配未关联'},
   {key:'device_time_with_offset',label:'设备时间（原偏移）',displayValue:row=>row.device_time_with_offset ?? '未确认'},
   {key:'parse_state',label:'解析状态',displayValue:row=>row.parse_state === 'PARSED' ? '已解析' : '未解释'},
@@ -94,7 +103,7 @@ const rowKey = (row:UnassociatedSyslogFact) => `${row.received_ns}:${row.session
 
 <template>
   <section aria-label="整站副本未关联 Syslog" class="copy-unassociated">
-    <p v-if="enrolled">按实际来源 IP 和原保存关联状态核验原始封段、任务及事实；其他电脑回传记录保留原来的未关联状态，不补配设备或地址 ID。</p>
+    <p v-if="enrolled">按实际来源 IP 和保存状态核验记录，不补配设备或地址 ID。</p>
     <p v-else>只读已核验整站副本中的已提交日志，按实际来源 IP 和原保存关联状态查询；不补配设备或地址 ID，不推断角色，不重新核验源站 Raw。</p>
     <div class="copy-controls">
       <el-input v-model="sourceIp" aria-label="实际来源 IP" maxlength="45" placeholder="实际来源 IP（精确匹配）" />

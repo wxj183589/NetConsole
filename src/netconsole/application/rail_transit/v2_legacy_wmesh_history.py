@@ -7,30 +7,44 @@ empty Raw slots. It does not grant a destination lease or install a route.
 
 from __future__ import annotations
 
-from contextlib import ExitStack
-from dataclasses import dataclass
-from hashlib import sha256
-from ipaddress import ip_address
 import json
 import re
+from contextlib import ExitStack
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+from ipaddress import ip_address
 
 from netconsole.application.rail_transit.v2_legacy_wmesh_conversion import (
-    LegacyWmeshCandidate, _EVENT_TYPES, _receive_ns,
+    _EVENT_TYPES,
+    LegacyWmeshCandidate,
+    _receive_ns,
+    require_legacy_wmesh_site_id,
 )
-from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object, _publish_approved_empty_pair
+from netconsole.application.rail_transit.v2_persistent_raw_pair import (
+    _pin_raw_object,
+    _publish_approved_empty_pair,
+)
 from netconsole.core.runtime_environment import repository_workspace_root, runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
-from netconsole.core.v2_integer_identity import require_id
+from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
 from netconsole.repositories.v2_persistent_syslog_facts import (
-    _publish_verified_syslog_facts, _read_verified_syslog_facts, read_native_syslog_high_water,
+    _publish_verified_syslog_facts,
+    _read_verified_syslog_facts,
+    read_native_syslog_high_water,
 )
-from netconsole.services.local_network_services.syslog_facts_parser import PARSER, _payload_fields
+from netconsole.services.local_network_services.syslog_facts_parser import (
+    PARSER,
+    _payload_fields,
+)
 from netconsole.services.local_network_services.v2_syslog_radio_event import (
-    SyslogRadioEvent, classify_verified_syslog_radio_event,
+    SyslogRadioEvent,
+    classify_verified_syslog_radio_event,
 )
 
 ORIGIN = "LEGACY_WMESH_CONVERSION"
 _KIND = "netconsole-v2-legacy-wmesh-import-segment"
+_APPROVAL_KIND = "netconsole-v2-legacy-wmesh-history-approval"
+_MAX_APPROVAL = 2048
 _MAX_RAW = 1024 * 1024
 _MAX_RECEIPT = 64 * 1024
 _MAX_RECORDS = 64
@@ -65,12 +79,12 @@ class LegacyWmeshHistoryGrant:
     approved_receipt_sha256: str
 
     def __post_init__(self):
+        require_legacy_wmesh_site_id(self.source_site)
         require_id(self.target_site)
         require_id(self.run_id)
         identities = (self.root_file_id, self.history_file_id, self.raw_layer_id,
                       self.run_directory_id, self.raw_file_id, self.receipt_file_id)
-        if (type(self.source_site) is not str or re.fullmatch(r"[A-Za-z0-9_-]{1,100}", self.source_site) is None
-                or not _digest(self.volume_id, 16) or not _digest(self.approved_receipt_sha256)
+        if (not _digest(self.volume_id, 16) or not _digest(self.approved_receipt_sha256)
                 or any(not _digest(item, 32) for item in identities) or len(set(identities)) != len(identities)):
             raise ValueError("separate legacy WMESH source, target, and native file identities required")
 
@@ -83,9 +97,60 @@ class LegacyWmeshImportReadback:
     origin: str = ORIGIN
 
 
+def legacy_wmesh_approval_name(site_id: int, run_id: int) -> str:
+    return f"legacy-wmesh-site-{require_id(site_id)}-run-{require_id(run_id)}.proof"
+
+
+def encode_legacy_wmesh_control_approval(location, grant: LegacyWmeshHistoryGrant) -> bytes:
+    """Prepare the exact proof for a separate operator-controlled publication."""
+    from netconsole.storage.v2_catalog_operator_receipt import (
+        TrustedCatalogReceiptLocation,
+    )
+    if type(location) is not TrustedCatalogReceiptLocation or type(grant) is not LegacyWmeshHistoryGrant:
+        raise ValueError("separately pinned CONTROL and legacy WMESH grant required")
+    fields = asdict(grant)
+    fields.update(target_site=encode_id(grant.target_site), run_id=encode_id(grant.run_id))
+    return _json({"kind": _APPROVAL_KIND, "schema": 1, "control_volume_id": location.volume_id,
+                  "control_file_id": location.file_id, "grant": fields})
+
+
+def read_legacy_wmesh_control_approval(control, location, held, *, site_id, run_id, history_id, raw_layer_id):
+    """Read only the fixed independently approved proof; absence permits native proof checks."""
+    if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
+        raise PermissionError("legacy WMESH approval CONTROL identity changed")
+    path = location.directory / legacy_wmesh_approval_name(site_id, run_id)
+    try:
+        handle, file_id = _pin_raw_object(control, path, held)
+    except FileNotFoundError as error:
+        if getattr(error, "winerror", None) not in (None, 2):
+            raise
+        return None
+    body = control.api.read_snapshot(handle, control.api.snapshot_length(handle, _MAX_APPROVAL))
+    value = json.loads(body)
+    if type(value) is not dict or type(value.get("grant")) is not dict:
+        raise ValueError("invalid legacy WMESH CONTROL approval")
+    fields = value["grant"].copy()
+    for key in ("target_site", "run_id"):
+        fields[key] = decode_id(fields.get(key))
+    try:
+        grant = LegacyWmeshHistoryGrant(**fields)
+    except TypeError as exc:
+        raise ValueError("invalid legacy WMESH approval fields") from exc
+    if (encode_legacy_wmesh_control_approval(location, grant) != body
+            or (grant.target_site, grant.run_id, grant.history_file_id, grant.raw_layer_id)
+            != (site_id, run_id, history_id, raw_layer_id)
+            or file_id == control.file_id or (control.volume_id == grant.volume_id and file_id in {
+                grant.root_file_id, grant.history_file_id, grant.raw_layer_id,
+                grant.run_directory_id, grant.raw_file_id, grant.receipt_file_id,
+            })):
+        raise PermissionError("legacy WMESH approval differs from the selected site or pinned stores")
+    return grant
+
+
 def encode_legacy_wmesh_segment(candidates: tuple[LegacyWmeshCandidate, ...], *, source_site: str,
                                target_site: int, run_id: int) -> tuple[bytes, bytes]:
     """Prepare bounded Raw bytes and a receipt for independent approval."""
+    require_legacy_wmesh_site_id(source_site)
     require_id(target_site)
     require_id(run_id)
     if (type(candidates) is not tuple or not 1 <= len(candidates) <= _MAX_RECORDS

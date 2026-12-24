@@ -1,36 +1,129 @@
 """V1 original WMESH bytes through isolated V2 Raw and the shared History index."""
 
-from contextlib import ExitStack, closing
-from dataclasses import replace
-from hashlib import sha256
 import os
 import sqlite3
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import replace
+from hashlib import sha256
+from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from test_v2_legacy_wmesh_conversion import (
+    _PARTIAL,
+    _UP,
+    _UTC_NS,
+    _event,
+    _index,
+    _raw,
+    _segment,
+)
+from test_v2_persistent_syslog_raw_run import _fixture, _native_id, rolling
 
 from netconsole.application.rail_transit import v2_legacy_wmesh_history as history
 from netconsole.application.rail_transit import v2_persistent_raw_pair as pair
-from netconsole.repositories.v2_persistent_syslog_facts import (
-    read_stopped_copy_syslog_facts, read_stopped_copy_unassociated_syslog_facts,
+from netconsole.backend import v2_product_runtime_syslog_history as replay
+from netconsole.backend.v2_persistent_history_index import (
+    install_persistent_history_index_route,
 )
-from test_v2_legacy_wmesh_conversion import _event, _index, _PARTIAL, _raw, _segment, _UP, _UTC_NS
-from test_v2_persistent_syslog_raw_run import _fixture, _native_id, rolling
+from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+from netconsole.repositories.v2_persistent_syslog_facts import (
+    read_stopped_copy_syslog_facts,
+    read_stopped_copy_unassociated_syslog_facts,
+)
+from netconsole.storage import v2_catalog_operator_receipt as controls
+from netconsole.storage.v2_catalog_operator_receipt import TrustedCatalogReceiptLocation
+
+
+def _assert_product_route(monkeypatch, tmp_path, site, root, enrollment, grant, *, native):
+    directory = tmp_path / "fixture-operator-control"
+    directory.mkdir()
+    if native:
+        with ExitStack() as held:
+            _, identity = root.api.open_checked(directory, held, directory=True, read_control=True)
+            control_id = bytes(identity.file_id).hex()
+    else:
+        control_id = "c" * 32
+    # This fixture uses native file handles but keeps both stores in TEST.
+    monkeypatch.setattr(controls, "_BOUNDARY_NAMES", frozenset())
+    location = TrustedCatalogReceiptLocation(directory, root.volume_id, control_id)
+
+    @contextmanager
+    def protected(path):
+        assert path == directory
+        yield SimpleNamespace(api=root.api, acl=root.acl, volume_id=root.volume_id, file_id=control_id)
+
+    @contextmanager
+    def hold_site():
+        yield site, root, None
+
+    monkeypatch.setattr(replay, "_protected_profile", protected)
+    runtime = object.__new__(ProductRuntimeAdmission)
+    runtime._selection = SimpleNamespace(location=location)
+    runtime.pins = SimpleNamespace(history_file_id=grant.history_file_id, raw_layer_id=grant.raw_layer_id)
+    runtime.enrollment, runtime.launch_id, runtime.hold_site = enrollment, "a" * 32, hold_site
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def authenticate_fixture(request, call_next):
+        request.state.desktop_session_authenticated = request.headers.get("x-fixture-session") == "allowed"
+        return await call_next(request)
+
+    install_persistent_history_index_route(app, enrollment, runtime.launch_id, lease_active=site.active,
+                                           runtime_admission=runtime)
+    proof = directory / history.legacy_wmesh_approval_name(site.site_id, grant.run_id)
+    endpoint = "/api/v2/integer/history-index/syslog-unassociated-facts"
+    query = {"site_id": str(site.site_id), "requested_launch_id": runtime.launch_id, "limit": 1,
+             "source_ip": "192.0.2.9", "mapping_state": "UNMAPPED",
+             "received_from_ns": str(_UTC_NS), "received_before_ns": str(_UTC_NS + 1)}
+    headers = {"x-fixture-session": "allowed"}
+
+    def approve(value):
+        proof.write_bytes(history.encode_legacy_wmesh_control_approval(location, value))
+
+    with TestClient(app) as client:
+        assert client.get(endpoint, params=query).status_code == 401
+        assert client.get(endpoint, params=query, headers=headers).status_code == 503
+        approve(replace(grant, target_site=13))
+        assert client.get(endpoint, params=query, headers=headers).status_code == 403
+        approve(replace(grant, approved_receipt_sha256="f" * 64))
+        assert client.get(endpoint, params=query, headers=headers).status_code == 503
+        approve(grant)
+        verified = client.get(endpoint, params=query, headers=headers)
+        assert verified.status_code == 200, verified.text
+        page = verified.json()
+        assert page["evidence"] == "ENROLLED_UNASSOCIATED_RAW_FACTS_RECONCILED"
+        first, = page["items"]
+        assert first["origin"] == "LEGACY_WMESH_CONVERSION"
+        assert first["device_id"] is None and first["address_id"] is None
+        assert page["has_more"] and page["next_cursor"]["sequence"] == 1
+        tail = client.get(endpoint, params=query | {f"after_{key}": str(value) for key, value in page["next_cursor"].items()},
+                          headers=headers)
+        assert tail.status_code == 200, tail.text
+        second, = tail.json()["items"]
+        assert second["sequence"] == 2 and second["received_ns"] == first["received_ns"] == str(_UTC_NS)
+        assert not tail.json()["has_more"]
+        wrong_scope = client.get(endpoint, params=query | {"site_id": "13"}, headers=headers)
+        assert wrong_scope.status_code == 409
 
 
 @pytest.mark.parametrize("native", [False, pytest.param(True, marks=pytest.mark.skipif(os.name != "nt", reason="Windows handles"))])
 def test_approved_original_raw_import_is_unmapped_and_idempotent(tmp_path, monkeypatch, native):
     import netconsole.application.rail_transit.v2_legacy_wmesh_conversion as conversion
 
-    index = _index(tmp_path)
-    file_id = _segment(index, "source", [_raw(source_ip="192.0.2.9"), _raw(_PARTIAL, source_ip="192.0.2.9")])
-    _event(index, file_id, 1, source_ip="192.0.2.9")
-    _event(index, file_id, 2, source_ip="192.0.2.9")
-    sources = conversion.prepare_legacy_wmesh_conversion(index, site_id="fixture").candidates
+    source_site = "示例12号线" if native else "fixture"
+    index = _index(tmp_path, source_site)
+    file_id = _segment(index, "source", [_raw(site_id=source_site, source_ip="192.0.2.9"),
+                                        _raw(_PARTIAL, site_id=source_site, source_ip="192.0.2.9")], site_id=source_site)
+    _event(index, file_id, 1, source_ip="192.0.2.9", site_id=source_site)
+    _event(index, file_id, 2, source_ip="192.0.2.9", site_id=source_site)
+    sources = conversion.prepare_legacy_wmesh_conversion(index, site_id=source_site).candidates
     with pytest.raises(ValueError, match="one source site"):
         history.encode_legacy_wmesh_segment(sources, source_site="other", target_site=12, run_id=77)
     with pytest.raises(ValueError, match="repeated provenance"):
-        history.encode_legacy_wmesh_segment((sources[0], sources[0]), source_site="fixture", target_site=12, run_id=77)
-    raw, receipt = history.encode_legacy_wmesh_segment(sources, source_site="fixture", target_site=12, run_id=77)
+        history.encode_legacy_wmesh_segment((sources[0], sources[0]), source_site=source_site, target_site=12, run_id=77)
+    raw, receipt = history.encode_legacy_wmesh_segment(sources, source_site=source_site, target_site=12, run_id=77)
     assert raw == _UP + _PARTIAL and b"mr-fixture" not in receipt
     approved, api, unused, _ = _fixture(monkeypatch, tmp_path, native=native, with_history=True)
     if not native:
@@ -49,11 +142,14 @@ def test_approved_original_raw_import_is_unmapped_and_idempotent(tmp_path, monke
         directory_id = _native_id(api, run, native=False)
     enrollment = approved.reservation.enrollment
     grant = history.LegacyWmeshHistoryGrant(
-        "fixture", 12, 77, enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
+        source_site, 12, 77, enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
         _native_id(api, target / "history.sqlite3", native=native), approved.raw_layer_id, directory_id,
         _native_id(api, run / "1.raw", native=native), _native_id(api, run / "1.receipt", native=native),
         sha256(receipt).hexdigest(),
     )
+    for unsafe in ("线/站", "线\\站", "线:流", "CON", "线\n站"):
+        with pytest.raises(ValueError, match="site ID"):
+            replace(grant, source_site=unsafe)
     paths = (target / "tasks.sqlite3", target / "static.sqlite3", target / "dynamic.sqlite3")
     untouched = {path: path.read_bytes() for path in paths}
     with rolling._reserve_persistent_v2_collector(approved.reservation) as site, rolling.pin_persistent_windows_root(enrollment.root) as root:
@@ -98,6 +194,7 @@ def test_approved_original_raw_import_is_unmapped_and_idempotent(tmp_path, monke
         assert read_stopped_copy_syslog_facts(site, device_id=1, address_id=1, **limits) == ((), False)
         with closing(site._open("history")) as db:
             assert db.execute("SELECT COUNT(*) FROM collection_history_index").fetchone() == (0,)
+        _assert_product_route(monkeypatch, tmp_path, site, root, enrollment, grant, native=native)
         (run / "1.raw").write_bytes(b"different")
         with pytest.raises(ValueError, match="receipt source, target, or Raw"):
             history.read_held_legacy_wmesh_segment(site, root, grant)
