@@ -313,7 +313,8 @@ describe('mature inventory write authorization', () => {
     m.detail.mockResolvedValueOnce({...previous,device:{...device,name:'Renamed switch'}})
     await wrapper.get('[data-testid="inventory-save"]').trigger('click')
     await flushPromises()
-    expect(m.update).toHaveBeenCalledWith('8',highId,{name:'Renamed switch',kind:'switch',org_id:2})
+    expect(m.update).toHaveBeenCalledWith('8',highId,{name:'Renamed switch',kind:'switch',org_id:2,
+      expected_name:device.name,expected_kind:device.kind,expected_org_id:'2'})
     expect(m.detail.mock.lastCall?.[1]).toBe(highId)
     expect(m.success).toHaveBeenCalledWith('设备已保存')
     expect(m.list.mock.calls.length).toBeGreaterThan(1)
@@ -332,7 +333,8 @@ describe('mature inventory write authorization', () => {
     m.detail.mockResolvedValueOnce({...previous,device:{...device,name:'Normal metadata edit'}})
     await wrapper.get('[data-testid="inventory-save"]').trigger('click')
     await flushPromises()
-    expect(m.update).toHaveBeenCalledWith('8',highId,{name:'Normal metadata edit',kind:'switch',org_id:2})
+    expect(m.update).toHaveBeenCalledWith('8',highId,{name:'Normal metadata edit',kind:'switch',org_id:2,
+      expected_name:device.name,expected_kind:device.kind,expected_org_id:'2'})
     expect(m.create).not.toHaveBeenCalled()
     expect(m.retire).not.toHaveBeenCalled()
     expect(m.success).toHaveBeenCalledWith('设备已保存')
@@ -362,7 +364,9 @@ describe('mature inventory write authorization', () => {
     await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
     expect(m.update).toHaveBeenCalledTimes(1)
     expect(m.update).toHaveBeenCalledWith('8', highId, { name: device.name, kind: device.kind, org_id: 2,
-      primary_address:'192.0.2.2', backup_address:'192.0.2.1' })
+      primary_address:'192.0.2.2', backup_address:'192.0.2.1',
+      expected_name:device.name,expected_kind:device.kind,expected_org_id:'2',
+      expected_primary_address:'192.0.2.1',expected_backup_address:'192.0.2.1' })
     expect(m.detail).toHaveBeenCalledTimes(3)
     expect(m.success).toHaveBeenCalledWith('设备已保存')
     expect(wrapper.get('.device-context-body').text()).toContain('192.0.2.2')
@@ -413,7 +417,9 @@ describe('mature inventory write authorization', () => {
       return {site_id:8,launch_id:launch,device_id:highId}
     })
     await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
-    expect(m.update).toHaveBeenCalledWith('8',highId,{name:device.name,kind:device.kind,org_id:2,primary_address:'192.0.2.2',backup_address:device.backup_address})
+    expect(m.update).toHaveBeenCalledWith('8',highId,{name:device.name,kind:device.kind,org_id:2,primary_address:'192.0.2.2',backup_address:device.backup_address,
+      expected_name:device.name,expected_kind:device.kind,expected_org_id:'2',
+      expected_primary_address:null,expected_backup_address:device.backup_address})
     expect(m.success).toHaveBeenCalledWith('设备已保存')
     wrapper.unmount()
   })
@@ -433,7 +439,9 @@ describe('mature inventory write authorization', () => {
       return {site_id:8,launch_id:launch,device_id:highId}
     })
     await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
-    expect(m.update).toHaveBeenCalledWith('8',highId,{name:device.name,kind:device.kind,org_id:2,primary_address:'192.0.2.1',backup_address:'198.51.100.8'})
+    expect(m.update).toHaveBeenCalledWith('8',highId,{name:device.name,kind:device.kind,org_id:2,primary_address:'192.0.2.1',backup_address:'198.51.100.8',
+      expected_name:device.name,expected_kind:device.kind,expected_org_id:'2',
+      expected_primary_address:'192.0.2.1',expected_backup_address:null})
     expect(m.success).toHaveBeenCalledWith('设备已保存')
     wrapper.unmount()
   })
