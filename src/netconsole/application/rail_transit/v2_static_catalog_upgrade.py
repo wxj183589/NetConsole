@@ -3,7 +3,8 @@
 Both peers must have the exact preceding canonical Static snapshot. A standard
 first-site snapshot is not an upgrade instruction. Existing allocated identities, source bindings, history,
 tasks and Raw are retained. Schema 2 permits explicit safe label updates,
-same-line organization moves and monotonic retirement; schema 1 remains strictly additive.
+same-line organization moves, device organization assignment and monotonic
+retirement; schema 1 remains strictly additive.
 """
 from contextlib import closing, ExitStack
 from hashlib import sha256
@@ -116,13 +117,14 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
                 if row["parent_org_id"]!=after["parent_org_id"]:
                     delta.setdefault("organization_moves",[]).append(after)
             elif (allow_existing and table=="devices" and not row["retired"]
-                  and {**row,"name":after["name"],"retired":after["retired"]}==after):
-                # An active source device may be renamed and then retired
-                # between two exported versions. Review and apply both
-                # existing safe operations; never edit a previously retired
-                # identity or change kind, organization, address or relation.
+                  and {**row,"name":after["name"],"org_id":after["org_id"],"retired":after["retired"]}==after):
+                # An active device can be renamed, assigned to another
+                # organization (or unassigned), then retired between exact
+                # versions. None of these edits changes device or address ID.
                 if after["name"]!=row["name"]:
                     delta.setdefault("device_renames",[]).append(after)
+                if after["org_id"]!=row["org_id"]:
+                    delta.setdefault("device_organization_moves",[]).append(after)
                 if after["retired"]:
                     delta.setdefault("device_retirements",[]).append(after)
             else:
@@ -157,19 +159,33 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
         return (row["kind"],row["org_id"],row["name"],
                 addresses[row["device_id"]].get("PRIMARY"),addresses[row["device_id"]].get("BACKUP"))
     renamed_devices={row["device_id"] for row in delta.get("device_renames",())}
-    identities={device_key(row) for row in previous.records["devices"] if row["device_id"] not in renamed_devices}
+    final_devices={row["device_id"]:row for row in following.records["devices"]}
+    identities={device_key(final_devices[row["device_id"]]) for row in previous.records["devices"] if row["device_id"] not in renamed_devices}
     for row in [*delta.get("devices",()),*delta.get("device_renames",())]:
         key=device_key(row)
         if key in identities:
             raise ValueError("Static upgrade new device duplicates an existing business identity")
         identities.add(key)
+    if delta.get("device_organization_moves"):
+        # Native batch organization assignment rejects the same name, kind,
+        # destination and PRIMARY address, even for a retired peer or when
+        # BACKUP differs. An addressless imported device is not identified
+        # merely by a coinciding label. Validate the final exact graph once.
+        from collections import Counter
+        def primary_identity(row):
+            primary=addresses[row["device_id"]].get("PRIMARY")
+            return None if primary is None else (row["name"],row["kind"],row["org_id"],primary)
+        primary_counts=Counter(primary_identity(row) for row in following.records["devices"])
+        for row in delta["device_organization_moves"]:
+            key=primary_identity(row)
+            if key is not None and primary_counts[key]>1:
+                raise ValueError("batch destination device identity conflict")
     if any(row["retired"] for row in delta.get("devices",())):
         raise ValueError("new device upgrade rows must be active")
     # Exact common base permits a first confirmed association for an
     # existing active AP, but never a replacement or extension of an
     # already published association. Schema 1 retains its original scope.
     existing_devices={row["device_id"]:row for row in previous.records["devices"]}
-    final_devices={row["device_id"]:row for row in following.records["devices"]}
     for table,confirmation in (("fit_ap_ac","fit_ap_ac_confirmations"),("fit_ap_segments","fit_ap_segment_confirmations")):
         additions=[row for row in delta.get(table,()) if row["fit_ap_id"] not in new_devices]
         prior_associated={row["fit_ap_id"] for row in previous.records.get(table,())}
@@ -314,6 +330,8 @@ def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=Non
             db.execute("UPDATE organizations SET parent_org_id=? WHERE org_id=?",(row["parent_org_id"],row["org_id"]))
         for row in delta.get("device_renames",()):
             db.execute("UPDATE devices SET name=? WHERE device_id=?",(row["name"],row["device_id"]))
+        for row in delta.get("device_organization_moves",()):
+            db.execute("UPDATE devices SET org_id=? WHERE device_id=? AND retired=0",(row["org_id"],row["device_id"]))
         for row in delta.get("device_retirements",()):
             db.execute("UPDATE devices SET retired=1 WHERE device_id=? AND retired=0",(row["device_id"],))
         for row in delta.get("device_metadata_updates",()):

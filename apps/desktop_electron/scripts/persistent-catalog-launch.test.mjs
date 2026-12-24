@@ -1511,9 +1511,11 @@ input.on('line',line=>{
  else if(msg.command==='preview-selected-static-upgrade'){
    if(msg.path.endsWith('moved.json')){
      moveToken=msg.request_id
+     const deviceMove=msg.path.endsWith('device-moved.json')
      emit({event:'static-upgrade-preview',request_id:msg.request_id,status:'preview',preview_id:moveToken,
-       preview:{site_id:'8',base_snapshot_sha256:'1'.repeat(64),target_snapshot_sha256:'2'.repeat(64),counts:{organization_moves:1},
-         review:[['organization_moves','Line / Old / Station','Line / New / Station']]}})
+       preview:{site_id:'8',base_snapshot_sha256:'1'.repeat(64),target_snapshot_sha256:'2'.repeat(64),
+         counts:deviceMove?{device_organization_moves:1}:{organization_moves:1},
+         review:deviceMove?[['device_organization_moves','Switch · 未分组','Switch · Line / New']]:[['organization_moves','Line / Old / Station','Line / New / Station']]}})
    }else emit({event:'static-upgrade-preview',request_id:msg.request_id,status:msg.path.endsWith('current.json')?'unchanged':'failed'})
  } else if(msg.command==='apply-selected-static-upgrade'){
    const approved=moveToken&&msg.preview_id===moveToken
@@ -1533,6 +1535,10 @@ input.on('line',line=>{
     assert.deepEqual(moved.preview.review,[['organization_moves','Line / Old / Station','Line / New / Station']])
     assert.equal(await owned.applySelectedStaticUpgrade(moved.previewId),'imported')
     assert.equal(await owned.applySelectedStaticUpgrade(moved.previewId),'failed')
+    const deviceMoved=await owned.previewSelectedStaticUpgrade('D:\\device-moved.json')
+    assert.deepEqual(deviceMoved.preview.counts,{device_organization_moves:1})
+    assert.deepEqual(deviceMoved.preview.review,[['device_organization_moves','Switch · 未分组','Switch · Line / New']])
+    assert.equal(await owned.applySelectedStaticUpgrade(deviceMoved.previewId),'imported')
     await owned.close();owned=undefined
   } finally {if(owned)await owned.close().catch(()=>undefined);await unlink(executable);await rmdir(root)}
 })

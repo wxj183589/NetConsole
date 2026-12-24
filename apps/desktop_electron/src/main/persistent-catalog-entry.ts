@@ -405,19 +405,19 @@ async function presentPersistentCatalog(
           if (!isCurrent()) return
           if (typeof result==='string') {
             await dialog.showMessageBox(window,{type:result==='unchanged'?'info':'warning',
-              message:result==='unchanged'?'当前基础资料已与所选升级包的目标版本完全一致，未执行任何写入。':'无法预览：必须与当前局点及前一版资料完全一致，仅允许新增、首次确认 AP 关联、改名、同线路组织移动、档案字段更新和安全软退役；普通轻量包不作为升级凭证。'})
+              message:result==='unchanged'?'当前基础资料已与所选升级包的目标版本完全一致，未执行任何写入。':'无法预览：必须与当前局点及前一版资料完全一致，仅允许新增、首次确认 AP 关联、改名、同线路组织移动、设备组织归属调整、档案字段更新和安全软退役；普通轻量包不作为升级凭证。'})
             return
           }
           const labels:Record<string,string>={organizations:'组织',devices:'设备',management_addresses:'管理地址',ports:'端口',
             fit_ap_ac:'AC/FIT-AP 关联',rail_segments:'区间',fit_ap_segments:'AP 区间关联',vehicles:'车辆',device_metadata:'设备档案'}
-          const changes:Record<string,string>={site_renames:'局点改名',fit_ap_ac_confirmations:'既有 AP 首次确认 AC',fit_ap_segment_confirmations:'既有 AP 首次确认区间',device_metadata_confirmations:'设备档案首次确认',device_metadata_updates:'设备档案更新',device_renames:'设备改名',device_retirements:'设备退役',organization_renames:'组织改名',organization_moves:'同线路组织移动',organization_retirements:'组织退役'}
+          const changes:Record<string,string>={site_renames:'局点改名',fit_ap_ac_confirmations:'既有 AP 首次确认 AC',fit_ap_segment_confirmations:'既有 AP 首次确认区间',device_metadata_confirmations:'设备档案首次确认',device_metadata_updates:'设备档案更新',device_renames:'设备改名',device_organization_moves:'设备组织归属调整',device_retirements:'设备退役',organization_renames:'组织改名',organization_moves:'同线路组织移动',organization_retirements:'组织退役'}
           const detail=Object.entries(result.preview.counts).map(([key,count])=>`${changes[key]??labels[key]}：${changes[key]?'变更':'新增'} ${count}`).join('\n')
           const review=result.preview.review??[]
           const changed=Object.entries(result.preview.counts).filter(([key])=>!!changes[key]).reduce((sum,[,n])=>sum+n,0)
-          const reviewed=review.map(([kind,before,after])=>`${changes[kind]}：${JSON.stringify(before)}${(kind.endsWith('renames')||kind==='organization_moves')?' → '+JSON.stringify(after):kind.startsWith('device_metadata_')?'：'+after:kind.startsWith('fit_ap_')?' → '+JSON.stringify(after):''}`).join('\n')
+          const reviewed=review.map(([kind,before,after])=>`${changes[kind]}：${JSON.stringify(before)}${(kind.endsWith('renames')||kind==='organization_moves'||kind==='device_organization_moves')?' → '+JSON.stringify(after):kind.startsWith('device_metadata_')?'：'+after:kind.startsWith('fit_ap_')?' → '+JSON.stringify(after):''}`).join('\n')
           const reviewDetail=reviewed?(reviewed+(changed>review.length?`\n（另有 ${changed-review.length} 项变更；完整计数见上方）`:'')):''
 
-          if ((await dialog.showMessageBox(window,{type:'question',title:'确认基础资料升级',message:'将核验完成的新增、首次确认 AP 关联、改名、同线路组织移动、已确认档案字段更新及软退役写入当前局点？',
+          if ((await dialog.showMessageBox(window,{type:'question',title:'确认基础资料升级',message:'将核验完成的新增、首次确认 AP 关联、改名、同线路组织移动、设备组织归属调整、已确认档案字段更新及软退役写入当前局点？',
             detail:detail+'\n'+reviewDetail+'\n已有整数身份、地址及历史事实不会更改。请先停止采集，写入成功后会保存新的基础资料版本。',buttons:['取消','确认升级'],defaultId:0,cancelId:0})).response!==1 || !isCurrent()) return
           const applied=await owned.applySelectedStaticUpgrade!(result.previewId)
           if (isCurrent()) await dialog.showMessageBox(window,{type:applied==='imported'?'info':'warning',

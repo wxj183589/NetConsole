@@ -181,8 +181,8 @@ def _read_selected_upgrade(path,*,operator,runtime,capture):
                 node=rows[node["parent_org_id"]]
                 parts.append(node["name"])
             label=" / ".join(reversed(parts))
-            return label[:254]+("…" if len(label)>254 else "")
-        for key in ("site_renames","fit_ap_ac_confirmations","fit_ap_segment_confirmations","device_metadata_confirmations","device_metadata_updates","organization_renames","organization_moves","device_renames","device_retirements","organization_retirements"):
+            return label if len(label)<=255 else label[:126]+"…"+label[-128:]
+        for key in ("site_renames","fit_ap_ac_confirmations","fit_ap_segment_confirmations","device_metadata_confirmations","device_metadata_updates","organization_renames","organization_moves","device_organization_moves","device_renames","device_retirements","organization_retirements"):
             for after in delta.get(key,()):
                 if len(review)>=8:break
                 if key=="site_renames":
@@ -195,6 +195,21 @@ def _read_selected_upgrade(path,*,operator,runtime,capture):
                     item=(key,old_devices[after["fit_ap_id"]]["name"],label[:254]+("…" if len(label)>254 else ""))
                 elif key=="organization_moves":
                     item=(key,organization_label(old_orgs,after["org_id"]),organization_label(current_orgs,after["org_id"]))
+                elif key=="device_organization_moves":
+                    prior=old_devices[after["device_id"]]
+                    def membership(row,orgs):
+                        org=row["org_id"]
+                        path="未分组" if org is None else organization_label(orgs,org)
+                        # Include the confirmed business name, not a private ID.
+                        name=row["name"]
+                        if len(name)>80:
+                            name=name[:39]+"…"+name[-40:]
+                        limit=255-len(name)-3
+                        if len(path)>limit:
+                            half=(limit-1)//2
+                            path=path[:half]+"…"+path[-(limit-1-half):]
+                        return name+" · "+path
+                    item=(key,membership(prior,old_orgs),membership(after,current_orgs))
                 elif key.startswith("device_metadata_"):
                     existing=old_archives.get(after["device_id"],{})
                     def sample(value):
