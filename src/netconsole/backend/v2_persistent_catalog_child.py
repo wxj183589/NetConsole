@@ -500,7 +500,7 @@ def _write_machine_export_state(destination, site_id, source_id, generation_id, 
 
 def _publish_machine_delta(
     destination, path, *, site_id, source_id, generation_id, base_revision,
-    resources, changes, facts, raw, exported_task_ids, schema, include_results=False, include_lldp_results=False, include_optical_results=False, include_heartbeat_results=False, include_quick_ping_results=False, include_syslog_results=False, include_mr_mesh_results=False, include_ac_mesh_results=False,
+    resources, changes, facts, raw, exported_task_ids, schema, include_results=False, include_lldp_results=False, include_optical_results=False, include_heartbeat_results=False, include_quick_ping_results=False, include_syslog_results=False, include_mr_mesh_results=False, include_ac_mesh_results=False, include_mr_switch_history_results=False,
 ):
     # A crash after ZIP publication but before the revision checkpoint must
     # never release a second different package with the same revision.
@@ -514,7 +514,7 @@ def _publish_machine_delta(
         revision=base_revision + 1, resources=changes, facts=facts, raw=raw,
     )
     marker = json.dumps({
-        "schema": 9 if include_ac_mesh_results else 8 if include_mr_mesh_results else 7 if include_syslog_results else 6 if include_quick_ping_results else 5 if include_heartbeat_results else 4, "site_id": site_id, "source_id": source_id, "generation_id": generation_id,
+        "schema": 10 if include_mr_switch_history_results else 9 if include_ac_mesh_results else 8 if include_mr_mesh_results else 7 if include_syslog_results else 6 if include_quick_ping_results else 5 if include_heartbeat_results else 4, "site_id": site_id, "source_id": source_id, "generation_id": generation_id,
         "revision": base_revision + 1, "filename": path.name, "package_id": package_id,
         "base_sha256": None if base is None else sha256(base).hexdigest(),
         "next_sha256": sha256(next_state).hexdigest(), "state_schema": schema,
@@ -524,6 +524,7 @@ def _publish_machine_delta(
         **({"syslog_results": True} if include_syslog_results else {}),
         **({"mr_mesh_results": True} if include_mr_mesh_results else {}),
         **({"ac_mesh_results": True} if include_ac_mesh_results else {}),
+        **({"mr_switch_history_results":True} if include_mr_switch_history_results else {}),
     }, sort_keys=True, separators=(",", ":")).encode()
     identity = None
     published = False
@@ -575,7 +576,7 @@ def _publish_machine_delta(
 def _recover_machine_export_state(
     destination, *, site_id, source_id, generation_id, include_results, hold_return,
     include_lldp_results=False, hold_lldp_return=None, include_optical_results=False, hold_optical_return=None,
-    include_heartbeat_results=False, hold_heartbeat_return=None, include_quick_ping_results=False, hold_quick_ping_return=None, include_syslog_results=False, hold_syslog_return=None, include_mr_mesh_results=False, hold_mr_mesh_return=None, include_ac_mesh_results=False, hold_ac_mesh_return=None,
+    include_heartbeat_results=False, hold_heartbeat_return=None, include_quick_ping_results=False, hold_quick_ping_return=None, include_syslog_results=False, hold_syslog_return=None, include_mr_mesh_results=False, hold_mr_mesh_return=None, include_ac_mesh_results=False, hold_ac_mesh_return=None, include_mr_switch_history_results=False, hold_mr_switch_history_return=None,
 ):
     """Recover only a previously published exact package after a lost checkpoint."""
     pending = destination.canonical_root / "machine-transfer-export-pending.json"
@@ -590,6 +591,7 @@ def _recover_machine_export_state(
         type(record) is not dict
         or record.keys() != {"schema", "site_id", "source_id", "generation_id", "revision", "filename",
                              "package_id", "base_sha256", "next_sha256", "state_schema", "collection_results"} | (
+                                 {"lldp_results","optical_results","mr_switch_history_results"} if record.get("schema")==10 else
                                  {"lldp_results", "optical_results", "ac_mesh_results"} if record.get("schema") == 9 else
                                  {"lldp_results", "optical_results", "mr_mesh_results"} if record.get("schema") == 8 else
                                  {"lldp_results", "optical_results", "syslog_results"} if record.get("schema") == 7 else
@@ -599,7 +601,7 @@ def _recover_machine_export_state(
                                  {"lldp_results"} if record.get("schema") == 3 else set()
                              )
         or json.dumps(record, sort_keys=True, separators=(",", ":")).encode() != marker
-        or record["schema"] not in (2, 3, 4, 5, 6, 7, 8, 9)
+        or record["schema"] not in (2, 3, 4, 5, 6, 7, 8, 9, 10)
         or (record["site_id"], record["source_id"], record["generation_id"]) != (site_id, source_id, generation_id)
         or type(record["revision"]) is not int or record["revision"] < 1
         or record["state_schema"] not in (1, 2)
@@ -619,22 +621,24 @@ def _recover_machine_export_state(
         or record.get("mr_mesh_results", False) != include_mr_mesh_results
         or type(record.get("ac_mesh_results", False)) is not bool
         or record.get("ac_mesh_results", False) != include_ac_mesh_results
+        or type(record.get("mr_switch_history_results",False)) is not bool
+        or record.get("mr_switch_history_results",False)!=include_mr_switch_history_results
         or not _hex(record["package_id"], 64) or not _hex(record["next_sha256"], 64)
         or record["base_sha256"] is not None and not _hex(record["base_sha256"], 64)
     ):
         raise ValueError("machine transfer previous publication cannot be independently reconciled")
-    if include_results and not callable(hold_return) or include_lldp_results and not callable(hold_lldp_return) or include_optical_results and not callable(hold_optical_return) or include_heartbeat_results and not callable(hold_heartbeat_return) or include_quick_ping_results and not callable(hold_quick_ping_return) or include_syslog_results and not callable(hold_syslog_return) or include_mr_mesh_results and not callable(hold_mr_mesh_return) or include_ac_mesh_results and not callable(hold_ac_mesh_return):
+    if include_results and not callable(hold_return) or include_lldp_results and not callable(hold_lldp_return) or include_optical_results and not callable(hold_optical_return) or include_heartbeat_results and not callable(hold_heartbeat_return) or include_quick_ping_results and not callable(hold_quick_ping_return) or include_syslog_results and not callable(hold_syslog_return) or include_mr_mesh_results and not callable(hold_mr_mesh_return) or include_ac_mesh_results and not callable(hold_ac_mesh_return) or include_mr_switch_history_results and not callable(hold_mr_switch_history_return):
         raise ValueError("machine return recovery requires the separate existing operator approval")
     path = destination.canonical_root / _machine_filename(record["filename"])
     if not path.exists() or safe_path(path) != path:
         raise ValueError("machine transfer previous package is not available")
-    with hold_ac_mesh_return() if include_ac_mesh_results else hold_mr_mesh_return() if include_mr_mesh_results else hold_syslog_return() if include_syslog_results else hold_quick_ping_return() if include_quick_ping_results else hold_heartbeat_return() if include_heartbeat_results else hold_optical_return() if include_optical_results else hold_lldp_return() if include_lldp_results else hold_return() if include_results else nullcontext():
+    with hold_mr_switch_history_return() if include_mr_switch_history_results else hold_ac_mesh_return() if include_ac_mesh_results else hold_mr_mesh_return() if include_mr_mesh_results else hold_syslog_return() if include_syslog_results else hold_quick_ping_return() if include_quick_ping_results else hold_heartbeat_return() if include_heartbeat_results else hold_optical_return() if include_optical_results else hold_lldp_return() if include_lldp_results else hold_return() if include_results else nullcontext():
         package_id, manifest, changes, facts, _ = _read_package(path)
         if package_id != record["package_id"] or (
             manifest["site_id"], manifest["source_id"], manifest["generation_id"], manifest["revision"]
         ) != (site_id, source_id, generation_id, record["revision"]):
             raise ValueError("machine transfer previously published package identity differs")
-        permitted = {"AC_MESH_LINK"} if include_ac_mesh_results else {"MR_MESH_LINK"} if include_mr_mesh_results else {"SYSLOG"} if include_syslog_results else {"QUICK_PING"} if include_quick_ping_results else {"HEARTBEAT"} if include_heartbeat_results else {"FIT_AP_OPTICAL"} if include_optical_results else {"SWITCH_LLDP"} if include_lldp_results else (
+        permitted = {"MR_MESH_SWITCH_HISTORY"} if include_mr_switch_history_results else {"AC_MESH_LINK"} if include_ac_mesh_results else {"MR_MESH_LINK"} if include_mr_mesh_results else {"SYSLOG"} if include_syslog_results else {"QUICK_PING"} if include_quick_ping_results else {"HEARTBEAT"} if include_heartbeat_results else {"FIT_AP_OPTICAL"} if include_optical_results else {"SWITCH_LLDP"} if include_lldp_results else (
             {"AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY"} if include_results else set()
         )
         if any(fact["operation"] not in permitted for fact in facts):
@@ -678,7 +682,7 @@ def _recover_machine_export_state(
 def _machine_export_command(
     message, *, destination, site, site_id, launch_id, source_id, generation_id,
     output, capture_return=None, hold_return=None, capture_lldp_return=None, hold_lldp_return=None, capture_optical_return=None, hold_optical_return=None,
-    capture_heartbeat_return=None, hold_heartbeat_return=None, capture_quick_ping_return=None, hold_quick_ping_return=None, capture_syslog_return=None, hold_syslog_return=None, capture_mr_mesh_return=None, hold_mr_mesh_return=None, capture_ac_mesh_return=None, hold_ac_mesh_return=None, require_facts=False,
+    capture_heartbeat_return=None, hold_heartbeat_return=None, capture_quick_ping_return=None, hold_quick_ping_return=None, capture_syslog_return=None, hold_syslog_return=None, capture_mr_mesh_return=None, hold_mr_mesh_return=None, capture_ac_mesh_return=None, hold_ac_mesh_return=None, capture_mr_switch_history_return=None, hold_mr_switch_history_return=None, require_facts=False,
 ):
     if type(message) is not dict or message.get("command") != "export-machine-transfer":
         return False
@@ -696,14 +700,16 @@ def _machine_export_command(
         include_syslog = message.get("include_syslog_results", False)
         include_mr_mesh = message.get("include_mr_mesh_results", False)
         include_ac_mesh = message.get("include_ac_mesh_results", False)
+        include_mr_switch_history=message.get("include_mr_switch_history_results",False)
         if (
-            message.keys() not in (fields, fields | {"include_collection_results"}, fields | {"include_lldp_results"}, fields | {"include_optical_results"}, fields | {"include_heartbeat_results"}, fields | {"include_quick_ping_results"}, fields | {"include_syslog_results"}, fields | {"include_mr_mesh_results"}, fields | {"include_ac_mesh_results"})
+            message.keys() not in (fields, fields | {"include_collection_results"}, fields | {"include_lldp_results"}, fields | {"include_optical_results"}, fields | {"include_heartbeat_results"}, fields | {"include_quick_ping_results"}, fields | {"include_syslog_results"}, fields | {"include_mr_mesh_results"}, fields | {"include_ac_mesh_results"}, fields | {"include_mr_switch_history_results"})
             or type(include_results) is not bool or (include_results and not callable(capture_return))
             or type(include_lldp) is not bool or (include_lldp and not callable(capture_lldp_return))
             or type(include_optical) is not bool or (include_optical and not callable(capture_optical_return))
             or type(include_heartbeat) is not bool or (include_heartbeat and not callable(capture_heartbeat_return))
             or type(include_quick_ping) is not bool or (include_quick_ping and not callable(capture_quick_ping_return))
             or type(include_ac_mesh) is not bool or (include_ac_mesh and not callable(capture_ac_mesh_return))
+            or type(include_mr_switch_history) is not bool or (include_mr_switch_history and not callable(capture_mr_switch_history_return))
             or type(include_mr_mesh) is not bool or (include_mr_mesh and not callable(capture_mr_mesh_return))
             or type(include_syslog) is not bool or (include_syslog and not callable(capture_syslog_return))
             or not _hex(request_id, 32) or destination is None or site is None
@@ -721,18 +727,20 @@ def _machine_export_command(
             include_syslog_results=include_syslog, hold_syslog_return=hold_syslog_return,
             include_mr_mesh_results=include_mr_mesh, hold_mr_mesh_return=hold_mr_mesh_return,
             include_ac_mesh_results=include_ac_mesh, hold_ac_mesh_return=hold_ac_mesh_return,
+            include_mr_switch_history_results=include_mr_switch_history,hold_mr_switch_history_return=hold_mr_switch_history_return,
         ):
             _event(output, "machine-transfer-export", request_id=request_id, status="recovered")
             return True
         path = destination.canonical_root / filename
         resources = _machine_resources(site)
         changes, base_revision, previous_tasks, prior_schema = _machine_export_delta(destination, site_id, source_id, generation_id, resources)
-        if (include_results or include_lldp or include_optical or include_heartbeat or include_quick_ping or include_syslog or include_mr_mesh or include_ac_mesh) and prior_schema != 2:
+        if (include_results or include_lldp or include_optical or include_heartbeat or include_quick_ping or include_syslog or include_mr_mesh or include_ac_mesh or include_mr_switch_history) and prior_schema != 2:
             raise ValueError("previous V2 Static export state lacks an independently bound site; reconcile before returning History")
         if path.exists():
             result = "exists"
         else:
             with (
+                capture_mr_switch_history_return(previous_tasks) if include_mr_switch_history else
                 capture_ac_mesh_return(previous_tasks) if include_ac_mesh else
                 capture_mr_mesh_return(previous_tasks) if include_mr_mesh else
                 capture_syslog_return(previous_tasks) if include_syslog else
@@ -742,7 +750,7 @@ def _machine_export_command(
                 capture_lldp_return(previous_tasks) if include_lldp else
                 capture_return(previous_tasks) if include_results else nullcontext(([], {}, set()))
             ) as (facts, raw, selected_tasks):
-                if ((require_facts or include_heartbeat or include_quick_ping or include_syslog or include_mr_mesh or include_ac_mesh) and not facts) or (not changes and not facts):
+                if ((require_facts or include_heartbeat or include_quick_ping or include_syslog or include_mr_mesh or include_ac_mesh or include_mr_switch_history) and not facts) or (not changes and not facts):
                     result = "unchanged"
                 else:
                     _publish_machine_delta(
@@ -750,7 +758,7 @@ def _machine_export_command(
                         base_revision=base_revision, resources=resources, changes=changes, facts=facts, raw=raw,
                         exported_task_ids=previous_tasks | selected_tasks, schema=prior_schema,
                         include_results=include_results, include_lldp_results=include_lldp, include_optical_results=include_optical,
-                        include_heartbeat_results=include_heartbeat, include_quick_ping_results=include_quick_ping, include_syslog_results=include_syslog, include_mr_mesh_results=include_mr_mesh, include_ac_mesh_results=include_ac_mesh,
+                        include_heartbeat_results=include_heartbeat, include_quick_ping_results=include_quick_ping, include_syslog_results=include_syslog, include_mr_mesh_results=include_mr_mesh, include_ac_mesh_results=include_ac_mesh, include_mr_switch_history_results=include_mr_switch_history,
                     )
                     result = "saved"
     except UnsupportedStaticMetadataTransfer:
@@ -863,10 +871,10 @@ def _machine_import_command(
 
 def _runtime_collection_transfer_command(message, *, runtime, destination, site_id, launch_id, running, output):
     """Private Main action, never a generic Renderer permission or external per-op grant."""
-    if type(message) is not dict or message.get("command") not in {"export-heartbeat-transfer","import-heartbeat-transfer","export-quick-ping-transfer","import-quick-ping-transfer","export-syslog-transfer","import-syslog-transfer","export-mr-mesh-transfer","import-mr-mesh-transfer","export-ac-mesh-transfer","import-ac-mesh-transfer","export-lldp-transfer","import-lldp-transfer","export-optical-transfer","import-optical-transfer","export-base-collection-transfer","import-base-collection-transfer"}:
+    if type(message) is not dict or message.get("command") not in {"export-heartbeat-transfer","import-heartbeat-transfer","export-quick-ping-transfer","import-quick-ping-transfer","export-syslog-transfer","import-syslog-transfer","export-mr-mesh-transfer","import-mr-mesh-transfer","export-mr-mesh-switch-history-transfer","import-mr-mesh-switch-history-transfer","export-ac-mesh-transfer","import-ac-mesh-transfer","export-lldp-transfer","import-lldp-transfer","export-optical-transfer","import-optical-transfer","export-base-collection-transfer","import-base-collection-transfer"}:
         return False
     export = message["command"].startswith("export-")
-    operation = "BASE_COLLECTION" if "base-collection" in message["command"] else "FIT_AP_OPTICAL" if "optical" in message["command"] else "SWITCH_LLDP" if "lldp" in message["command"] else "AC_MESH_LINK" if "ac-mesh" in message["command"] else "MR_MESH_LINK" if "mr-mesh" in message["command"] else "SYSLOG" if "syslog" in message["command"] else "QUICK_PING" if "quick-ping" in message["command"] else "HEARTBEAT"
+    operation = "BASE_COLLECTION" if "base-collection" in message["command"] else "FIT_AP_OPTICAL" if "optical" in message["command"] else "SWITCH_LLDP" if "lldp" in message["command"] else "AC_MESH_LINK" if "ac-mesh" in message["command"] else "MR_MESH_SWITCH_HISTORY" if "mr-mesh-switch-history" in message["command"] else "MR_MESH_LINK" if "mr-mesh" in message["command"] else "SYSLOG" if "syslog" in message["command"] else "QUICK_PING" if "quick-ping" in message["command"] else "HEARTBEAT"
     allowed_operations = frozenset({"AC_FIT_AP_RESOURCES","SWITCH_PORT_INVENTORY"}) if operation=="BASE_COLLECTION" else frozenset({operation})
     event = "machine-transfer-export" if export else "machine-transfer-import"
     request_id = message.get("request_id")
@@ -900,7 +908,7 @@ def _runtime_collection_transfer_command(message, *, runtime, destination, site_
                         with native_machine_return_raw_reader(candidate,root_volume_id=root.volume_id,root_file_id=root.file_id) as read:
                             yield capture_machine_return_facts(site,source_id=identity.source_id,generation_id=identity.generation_id,
                                 exported_task_ids=previous,read_raw_pair=read,operations=allowed_operations,require_native_base_projection=operation=="BASE_COLLECTION")
-                flag = "include_collection_results" if operation=="BASE_COLLECTION" else "include_optical_results" if operation=="FIT_AP_OPTICAL" else "include_lldp_results" if operation=="SWITCH_LLDP" else "include_ac_mesh_results" if operation=="AC_MESH_LINK" else "include_mr_mesh_results" if operation=="MR_MESH_LINK" else "include_syslog_results" if operation=="SYSLOG" else "include_quick_ping_results" if operation=="QUICK_PING" else "include_heartbeat_results"
+                flag = "include_collection_results" if operation=="BASE_COLLECTION" else "include_optical_results" if operation=="FIT_AP_OPTICAL" else "include_lldp_results" if operation=="SWITCH_LLDP" else "include_ac_mesh_results" if operation=="AC_MESH_LINK" else "include_mr_switch_history_results" if operation=="MR_MESH_SWITCH_HISTORY" else "include_mr_mesh_results" if operation=="MR_MESH_LINK" else "include_syslog_results" if operation=="SYSLOG" else "include_quick_ping_results" if operation=="QUICK_PING" else "include_heartbeat_results"
                 forwarded = {**message,"command":"export-machine-transfer",flag:True}
                 buffered = StringIO()
                 _machine_export_command(forwarded,destination=destination,site=candidate,site_id=site_id,launch_id=launch_id,
@@ -910,6 +918,7 @@ def _runtime_collection_transfer_command(message, *, runtime, destination, site_
                     capture_syslog_return=capture,hold_syslog_return=nullcontext,
                     capture_mr_mesh_return=capture,hold_mr_mesh_return=nullcontext,
                     capture_ac_mesh_return=capture,hold_ac_mesh_return=nullcontext,
+                    capture_mr_switch_history_return=capture,hold_mr_switch_history_return=nullcontext,
                     capture_lldp_return=capture,hold_lldp_return=nullcontext,
                     capture_optical_return=capture,hold_optical_return=nullcontext,
                     capture_return=capture,hold_return=nullcontext,require_facts=True)
@@ -1907,6 +1916,7 @@ def serve_from_parent(
                    if selected_static is not None else {}),
                 **({"copy_reader_scope": copy_reader_scope} if copy_reader_scope is not None else {}),
                 **({"machine_runtime_heartbeat_return": True, "machine_runtime_quick_ping_return": True, "machine_runtime_syslog_return": True, "machine_runtime_mr_mesh_return": True, "machine_runtime_ac_mesh_return": True, "machine_runtime_lldp_return": True, "machine_runtime_optical_return": True, "machine_runtime_base_return": True} if runtime_admission is not None and export_destination is not None else {}),
+                **({"machine_runtime_mr_switch_history_return":True} if runtime_admission is not None and export_destination is not None and "MR_MESH_SWITCH_HISTORY" in runtime_finite_owners else {}),
                 **({"machine_transfer_source_id": str(machine_source_id),
                    "machine_transfer_generation_id": str(machine_generation_id),
                    **({"machine_return_collection_results": True} if can_return_collection_results else {}),

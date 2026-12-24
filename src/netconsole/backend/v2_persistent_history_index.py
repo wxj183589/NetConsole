@@ -419,6 +419,7 @@ def install_persistent_history_index_route(
             raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
 
     @app.get(f"{_PATH}/ac-mesh-return/observations")
+    @app.get(f"{_PATH}/mr-mesh-switch-history-return/observations")
     @app.get(f"{_PATH}/mr-mesh-return/observations")
     def returned_mesh_observations(request: Request,response:Response,site_id:str,requested_launch_id:str,
                                   device_id:str,address_id:str,role:str,from_ns:str,before_ns:str,
@@ -428,7 +429,7 @@ def install_persistent_history_index_route(
         from netconsole.repositories.v2_imported_mesh_timeline import read_imported_mesh_timeline
         _mr_return_scope(request,site_id,requested_launch_id,{"site_id","requested_launch_id","device_id","address_id","role",
                                           "from_ns","before_ns","after_ns","after_task_id"})
-        operation="AC_MESH_LINK" if request.url.path==f"{_PATH}/ac-mesh-return/observations" else "MR_MESH_LINK"
+        operation="MR_MESH_SWITCH_HISTORY" if request.url.path==f"{_PATH}/mr-mesh-switch-history-return/observations" else "AC_MESH_LINK" if request.url.path==f"{_PATH}/ac-mesh-return/observations" else "MR_MESH_LINK"
         try:
             target,address,start,end=(_id(value) for value in (device_id,address_id,from_ns,before_ns))
             if role not in {"PRIMARY","BACKUP"} or not 0<end-start<=31*86400*10**9 or (after_ns is None)!=(after_task_id is None):
@@ -457,12 +458,13 @@ def install_persistent_history_index_route(
                 "next_cursor":None if not more else {"received_ns":items[-1]["received_ns"],"task_id":items[-1]["task_id"]}}
 
     @app.get(f"{_PATH}/ac-mesh-return/{{task_id}}/raw")
+    @app.get(f"{_PATH}/mr-mesh-switch-history-return/{{task_id}}/raw")
     @app.get(f"{_PATH}/mr-mesh-return/{{task_id}}/raw")
     def mr_mesh_return_raw(request: Request, task_id: str, site_id: str, requested_launch_id: str, device_id: str, address_id: str):
         from hashlib import sha256
         from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
         from netconsole.application.rail_transit.v2_machine_transfer import _verify_imported_mesh_evidence
-        operation="AC_MESH_LINK" if request.url.path.startswith(f"{_PATH}/ac-mesh-return/") else "MR_MESH_LINK"
+        operation="MR_MESH_SWITCH_HISTORY" if request.url.path.startswith(f"{_PATH}/mr-mesh-switch-history-return/") else "AC_MESH_LINK" if request.url.path.startswith(f"{_PATH}/ac-mesh-return/") else "MR_MESH_LINK"
         _mr_return_scope(request,site_id,requested_launch_id,{"site_id","requested_launch_id","device_id","address_id"})
         try:
             task,target,address=_id(task_id),_id(device_id),_id(address_id)
@@ -473,6 +475,9 @@ def install_persistent_history_index_route(
                 item=read_collection_history_task(site,task)
                 if item is None or (item.operation,item.device_id,item.address_id)!=(operation,target,address):
                     raise PermissionError("returned Mesh-Link target differs")
+                if operation=="MR_MESH_SWITCH_HISTORY":
+                    from netconsole.application.rail_transit.v2_persistent_history_index import _require_enrolled_history_target
+                    _require_enrolled_history_target(site,target,address,item.role)
                 payload,_=_verify_imported_mesh_evidence(site,root,held,item,operation=operation)
         except (OSError,RuntimeError,TypeError,ValueError,DatabaseError,KeyError):
             raise HTTPException(503,"returned Mesh-Link evidence unavailable",headers=_NO_STORE) from None

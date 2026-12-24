@@ -7,10 +7,10 @@ from netconsole.repositories.v2_persistent_ac_mesh_link import _qualify as quali
 
 
 def read_imported_mesh_timeline(site, *, operation, device_id, address_id, role, start, before, after=None, limit=4):
-    if operation not in {"MR_MESH_LINK","AC_MESH_LINK"} or role not in {"PRIMARY","BACKUP"} or not site.active() or not 1<=limit<=4 or not 0<start<before:
+    if operation not in {"MR_MESH_LINK","MR_MESH_SWITCH_HISTORY","AC_MESH_LINK"} or role not in {"PRIMARY","BACKUP"} or not site.active() or not 1<=limit<=4 or not 0<start<before:
         raise ValueError("invalid imported Mesh-Link timeline")
     ac=operation=="AC_MESH_LINK"
-    table="ac_mesh_link_observations" if ac else "mr_mesh_link_observations"
+    table="ac_mesh_link_observations" if ac else "mr_mesh_switch_history_facts" if operation=="MR_MESH_SWITCH_HISTORY" else "mr_mesh_link_observations"
     target="ac_id" if ac else "device_id"
     source_digest="evidence" if ac else "receipt_sha256"
     # One first observation per original command, then verify all ordinals
@@ -26,7 +26,7 @@ def read_imported_mesh_timeline(site, *, operation, device_id, address_id, role,
     args=(site.site_id,operation,device_id,address_id,role,start,before)
     with site.transaction_guard(),closing(site._open("history")) as db:
         _verify_collection_schema(db,"history")
-        (qualify_ac if ac else qualify_mr)(db,site.site_id)
+        (qualify_ac if ac else qualify_mr)(db,site.site_id,**({} if ac else {"operation":operation}))
         remaining=1000
         def budget():
             nonlocal remaining

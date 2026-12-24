@@ -425,6 +425,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let machineRuntimeQuickPingReturn = false
   let machineRuntimeSyslogReturn = false
   let machineRuntimeMrMeshReturn = false
+  let machineRuntimeMrSwitchHistoryReturn=false
   let machineRuntimeAcMeshReturn = false
   let machineRuntimeLldpReturn = false
   let machineRuntimeOpticalReturn = false
@@ -693,6 +694,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   const importMachineMrMeshReturn = filename => machineRuntimeMrMeshReturn && exportDirectory
     && typeof filename === 'string' && filename.length <= 101
     ? runAction('import-mr-mesh-transfer', 'machine-transfer-import', { filename }, 60000) : Promise.resolve('failed')
+  const exportMachineMrSwitchHistoryReturn = filename => machineRuntimeMrSwitchHistoryReturn && exportDirectory
+    && typeof filename === 'string' && filename.length <= 101
+    ? runAction('export-mr-mesh-switch-history-transfer','machine-transfer-export',{filename},30000) : Promise.resolve('failed')
+  const importMachineMrSwitchHistoryReturn = filename => machineRuntimeMrSwitchHistoryReturn && exportDirectory
+    && typeof filename === 'string' && filename.length <= 101
+    ? runAction('import-mr-mesh-switch-history-transfer','machine-transfer-import',{filename},60000) : Promise.resolve('failed')
   const exportMachineAcMeshReturn = filename => machineRuntimeAcMeshReturn && exportDirectory
     && typeof filename === 'string' && filename.length <= 101
     ? runAction('export-ac-mesh-transfer', 'machine-transfer-export', { filename }, 30000) : Promise.resolve('failed')
@@ -1060,7 +1067,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
                  || msg.ac_fit_ap_resources_credential_scope !== undefined
                  || msg.machine_transfer_source_id !== undefined
                  || msg.machine_transfer_generation_id !== undefined
-                 || msg.machine_return_collection_results !== undefined || msg.machine_return_lldp_results !== undefined || msg.machine_return_optical_results !== undefined || msg.machine_runtime_heartbeat_return !== undefined || msg.machine_runtime_quick_ping_return !== undefined || msg.machine_runtime_syslog_return !== undefined || msg.machine_runtime_mr_mesh_return !== undefined || msg.machine_runtime_ac_mesh_return !== undefined || msg.machine_runtime_lldp_return !== undefined || msg.machine_runtime_optical_return !== undefined || msg.machine_runtime_base_return !== undefined || msg.selected_static_export !== undefined || msg.selected_static_import !== undefined || msg.selected_static_upgrade !== undefined) throw new Error('Invalid isolated copy reader surface')
+                 || msg.machine_return_collection_results !== undefined || msg.machine_return_lldp_results !== undefined || msg.machine_return_optical_results !== undefined || msg.machine_runtime_heartbeat_return !== undefined || msg.machine_runtime_quick_ping_return !== undefined || msg.machine_runtime_syslog_return !== undefined || msg.machine_runtime_mr_mesh_return !== undefined || msg.machine_runtime_mr_switch_history_return !== undefined || msg.machine_runtime_ac_mesh_return !== undefined || msg.machine_runtime_lldp_return !== undefined || msg.machine_runtime_optical_return !== undefined || msg.machine_runtime_base_return !== undefined || msg.selected_static_export !== undefined || msg.selected_static_import !== undefined || msg.selected_static_upgrade !== undefined) throw new Error('Invalid isolated copy reader surface')
           } else if (msg.stopped_copy_readonly !== undefined) {
             throw new Error('Unexpected stopped-copy selection')
           }
@@ -1232,6 +1239,11 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               }
               machineRuntimeMrMeshReturn = true
             }
+            if(msg.machine_runtime_mr_switch_history_return!==undefined){
+              if(msg.machine_runtime_mr_switch_history_return!==true||!exportDirectory||surface!=='product'||copyReadonly||!runtimeCollectionOperations.includes('mr-mesh-switch-history'))
+                throw new Error('Invalid enrolled MR switch-history return scope')
+              machineRuntimeMrSwitchHistoryReturn=true
+            }
             if (msg.machine_runtime_ac_mesh_return !== undefined) {
               if (msg.machine_runtime_ac_mesh_return !== true || !exportDirectory || surface !== 'product') {
                 throw new Error('Invalid enrolled runtime AcMesh return scope')
@@ -1390,6 +1402,9 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             } : {}),
             ...(machineRuntimeMrMeshReturn && exportDirectory ? {
               machineTransferDirectory: exportDirectory, exportMachineMrMeshReturn, importMachineMrMeshReturn,
+            } : {}),
+            ...(machineRuntimeMrSwitchHistoryReturn && exportDirectory ? {
+              machineTransferDirectory:exportDirectory,exportMachineMrSwitchHistoryReturn,importMachineMrSwitchHistoryReturn,
             } : {}),
             ...(machineRuntimeAcMeshReturn && exportDirectory ? {
               machineTransferDirectory: exportDirectory, exportMachineAcMeshReturn, importMachineAcMeshReturn,

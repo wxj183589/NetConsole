@@ -12,10 +12,11 @@ const emit=defineEmits<{fence:[value:boolean]}>()
 const props=defineProps<{target?:{deviceId:string;addressId:string;name:string;address:string;role:string}; blocked?:boolean}>()
 type WireId=number|string
 interface Row {ordinal:number;peer_name:string;peer_mac:string;reported_role:string;reported_reason:string;in_rssi:number;out_rssi:number;reported_switched_at:string;reported_active_time:string;event_at_ns:null;ap_device_id:null;ap_identity_state:'UNKNOWN'}
-interface Command {task_id:WireId;session_id:WireId;received_ns:string;observation_semantics:'DEVICE_REPORTED_SWITCH_HISTORY';historical_role:string;raw_receipt_sha256:string;raw_sha256:string;observations:Row[]}
+interface Command {task_id:WireId;session_id:WireId;received_ns:string;observation_semantics:'DEVICE_REPORTED_SWITCH_HISTORY';historical_role:string;origin:'NATIVE_CAPTURE'|'MACHINE_RETURN';source_id:WireId;generation_id:WireId;raw_receipt_sha256:string;raw_sha256:string;observations:Row[]}
 interface Page {site_id:WireId;launch_id:string;device_id:WireId;address_id:WireId;role:string;operation:'MR_MESH_SWITCH_HISTORY';evidence:string;items:Command[];has_more:boolean;next_cursor:{received_ns:string;task_id:WireId}|null}
 const operation='mr-mesh-switch-history' as const
-const revision=ref(0), rows=ref<Array<Row&{received_time:string;record_key:string}>>([]), hours=ref(24)
+const revision=ref(0), rows=ref<Array<Row&{received_time:string;record_key:string;source_label:string}>>([]), hours=ref(24)
+const origin=ref<"NATIVE_CAPTURE"|"MACHINE_RETURN">("NATIVE_CAPTURE")
 const loading=ref(false), busy=ref(false), stopping=ref(false), unconfirmed=ref(false), message=ref('')
 watch([busy,unconfirmed],()=>emit('fence',busy.value||unconfirmed.value))
 const currentTask=ref<IntegerUnattendedTasks['other_runs'][number]['tasks'][number]>()
@@ -30,24 +31,26 @@ const binding=computed(()=>{
 })
 const capable=computed(()=>{void revision.value;return getRuntimeConfig().v2RuntimeCollectionOperations?.includes(operation)===true})
 const key=computed(()=>{const scope=binding.value;return scope?[scope.siteId,scope.launchId,scope.deviceId,scope.addressId,scope.role].join('/'):''})
-const canCollect=computed(()=>{const s=binding.value;return !!s&&capable.value&&!props.blocked&&!busy.value&&!unconfirmed.value&&canRequestV2NativeCollection(operation,s.deviceId,s.addressId)})
+const canCollect=computed(()=>{const s=binding.value;return !!s&&capable.value&&origin.value==="NATIVE_CAPTURE"&&!props.blocked&&!busy.value&&!unconfirmed.value&&canRequestV2NativeCollection(operation,s.deviceId,s.addressId)})
 const validId=(id:unknown)=>typeof id==='string'?/^[1-9][0-9]{0,18}$/.test(id)&&BigInt(id)<=9223372036854775807n:typeof id==='number'&&Number.isSafeInteger(id)&&id>0
 const validRow=(row:Row)=>row&&Number.isSafeInteger(row.ordinal)&&row.ordinal>0&&['peer_name','peer_mac','reported_role','reported_reason','reported_switched_at','reported_active_time'].every(k=>typeof row[k as keyof Row]==='string')
  &&Number.isSafeInteger(row.in_rssi)&&Number.isSafeInteger(row.out_rssi)&&row.event_at_ns===null&&row.ap_device_id===null&&row.ap_identity_state==='UNKNOWN'
 async function history(next=false){
   const s=binding.value;if(!s||!capable.value||loading.value||next&&!cursor)return
-  const scopeKey=key.value,g=++generation
+  const scopeKey=key.value,g=++generation,selectedOrigin=origin.value
   request?.abort();request=new AbortController();loading.value=true
   if(!next){const end=BigInt(Date.now()+1)*1_000_000n;range={start:String(end-BigInt(hours.value)*3600n*1_000_000_000n),end:String(end)};cursor=null;rows.value=[];commands.value=[];rawPreview.value="";more.value=false}
   try{
     const params=new URLSearchParams({site_id:s.siteId,requested_launch_id:s.launchId,device_id:s.deviceId,address_id:s.addressId,role:s.role,from_ns:range!.start,before_ns:range!.end,limit:'4'})
     if(next&&cursor){params.set('after_ns',cursor.received_ns);params.set('after_task_id',String(cursor.task_id))}
-    const page=await apiRequest<Page>('/api/v2/integer/history-index/mr-mesh-switch-history?'+params,{signal:request.signal,coalesce:false})
-    if(g!==generation||key.value!==scopeKey)return
-    if(String(page.site_id)!==s.siteId||page.launch_id!==s.launchId||String(page.device_id)!==s.deviceId||String(page.address_id)!==s.addressId||page.role!==s.role||page.operation!=='MR_MESH_SWITCH_HISTORY'||page.evidence!=='NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED'||!Array.isArray(page.items)||page.items.length>4||typeof page.has_more!=='boolean'||page.has_more!==!!page.next_cursor||page.items.some(c=>!validId(c.task_id)||!validId(c.session_id)||!validId(c.received_ns)||c.observation_semantics!=='DEVICE_REPORTED_SWITCH_HISTORY'||c.historical_role!==s.role||!(/^[a-f0-9]{64}$/.test(c.raw_receipt_sha256))||!(/^[a-f0-9]{64}$/.test(c.raw_sha256))||!Array.isArray(c.observations)||c.observations.length>256||!c.observations.every(validRow)))throw new Error('返回的切换历史证据不完整')
+    if(selectedOrigin==='MACHINE_RETURN')params.delete('limit')
+    const endpoint=selectedOrigin==='MACHINE_RETURN'?'mr-mesh-switch-history-return/observations':'mr-mesh-switch-history'
+    const page=await apiRequest<Page>('/api/v2/integer/history-index/'+endpoint+'?'+params,{signal:request.signal,coalesce:false})
+    if(g!==generation||key.value!==scopeKey||origin.value!==selectedOrigin)return
+    if(String(page.site_id)!==s.siteId||page.launch_id!==s.launchId||String(page.device_id)!==s.deviceId||String(page.address_id)!==s.addressId||page.role!==s.role||page.operation!=='MR_MESH_SWITCH_HISTORY'||page.evidence!==(selectedOrigin==='MACHINE_RETURN'?'MACHINE_RETURN_TASKS_RAW_FACTS_RECONCILED':'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED')||!Array.isArray(page.items)||page.items.length>4||typeof page.has_more!=='boolean'||page.has_more!==!!page.next_cursor||page.items.some(c=>!validId(c.task_id)||!validId(c.session_id)||!validId(c.received_ns)||c.observation_semantics!=='DEVICE_REPORTED_SWITCH_HISTORY'||c.historical_role!==s.role||c.origin!==selectedOrigin||!validId(c.source_id)||!validId(c.generation_id)||!(/^[a-f0-9]{64}$/.test(c.raw_receipt_sha256))||!(/^[a-f0-9]{64}$/.test(c.raw_sha256))||!Array.isArray(c.observations)||c.observations.length>256||!c.observations.every(validRow)))throw new Error('返回的切换历史证据不完整')
     if(page.next_cursor&&(!validId(page.next_cursor.task_id)||!validId(page.next_cursor.received_ns)))throw new Error('历史分页游标无效')
     rawRequest?.abort();rawPreview.value="";commands.value=page.items
-    rows.value=page.items.flatMap(c=>c.observations.map(r=>({...r,record_key:`${c.task_id}/${r.ordinal}`,received_time:wmeshReceivedUtc(c.received_ns)})))
+    rows.value=page.items.flatMap(c=>c.observations.map(r=>({...r,record_key:`${c.task_id}/${r.ordinal}`,received_time:wmeshReceivedUtc(c.received_ns),source_label:c.origin==="MACHINE_RETURN"?`其他电脑 · 来源 ${c.source_id} / 代次 ${c.generation_id}`:"本机"})))
     cursor=page.next_cursor;more.value=page.has_more
   }catch(e){if(g===generation&&key.value===scopeKey)message.value=String(e)}
   finally{if(g===generation)loading.value=false}
@@ -59,7 +62,9 @@ async function readRaw(command:Command){
   try{
     const runtime=getRuntimeConfig()
     const params=new URLSearchParams({site_id:s.siteId,requested_launch_id:s.launchId,device_id:s.deviceId,address_id:s.addressId,role:s.role})
-    const result=await fetch(resolveApiUrl('/api/v2/integer/history-index/mr-mesh-switch-history/'+String(command.task_id)+'/raw?'+params),{
+    if(command.origin==='MACHINE_RETURN')params.delete('role')
+    const endpoint=command.origin==='MACHINE_RETURN'?'mr-mesh-switch-history-return':'mr-mesh-switch-history'
+    const result=await fetch(resolveApiUrl('/api/v2/integer/history-index/'+endpoint+'/'+String(command.task_id)+'/raw?'+params),{
       signal:controller.signal,redirect:'error',credentials:runtime.hostType==='electron'?'include':'same-origin',
       headers:runtime.apiToken?{'X-NetConsole-Session':runtime.apiToken}:undefined})
     if(!result.ok||result.headers.get('cache-control')!=='no-store'||result.headers.get('x-netconsole-raw-receipt-sha256')!==command.raw_receipt_sha256||result.headers.get('x-netconsole-raw-payload-sha256')!==command.raw_sha256)throw new Error('原始响应证据未确认')
@@ -107,7 +112,7 @@ async function recover(){
     if(key.value===k){unconfirmed.value=result.status!=='drained';message.value=unconfirmed.value?'仍未确认排空':'已确认排空';await pollTask();await history()}}
   catch(e){if(key.value===k)message.value=String(e)}finally{if(key.value===k)busy.value=false}
 }
-const columns=[{key:'reported_switched_at',label:'设备报告时间（无年份/时区）',minWidth:200},{key:'peer_name',label:'对端名称',minWidth:130},{key:'peer_mac',label:'对端 MAC',minWidth:145},{key:'reported_reason',label:'报告切换原因',minWidth:145},{key:'in_rssi',label:'In RSSI',width:85},{key:'out_rssi',label:'Out RSSI',width:90},{key:'reported_active_time',label:'报告持续时间',minWidth:150},{key:'received_time',label:'采集接收时间 (UTC)',minWidth:180}]
+const columns=[{key:'source_label',label:'记录来源',minWidth:130},{key:'reported_switched_at',label:'设备报告时间（无年份/时区）',minWidth:200},{key:'peer_name',label:'对端名称',minWidth:130},{key:'peer_mac',label:'对端 MAC',minWidth:145},{key:'reported_reason',label:'报告切换原因',minWidth:145},{key:'in_rssi',label:'In RSSI',width:85},{key:'out_rssi',label:'Out RSSI',width:90},{key:'reported_active_time',label:'报告持续时间',minWidth:150},{key:'received_time',label:'采集接收时间 (UTC)',minWidth:180}]
 watch(key,()=>{generation++;request?.abort();rawRequest?.abort();range=undefined;cursor=null;rows.value=[];commands.value=[];rawPreview.value="";rawLoading.value=false;more.value=false;message.value='';currentTask.value=undefined;loading.value=false;busy.value=false;stopping.value=false;unconfirmed.value=false;if(key.value&&capable.value)void history()},{immediate:true})
 const remove=onPlatformRuntimeStatusChanged(()=>revision.value++)
 const timer=setInterval(()=>{if(busy.value||unconfirmed.value)void pollTask()},1000)
@@ -118,6 +123,7 @@ onBeforeUnmount(()=>{generation++;request?.abort();rawRequest?.abort();remove();
     <h3>MR 设备报告主链路切换记录</h3>
     <p>按设备原文保存切换记录。设备未报告年份、时区或前一连接时，不推断这些字段；同一记录可能出现在多次采集响应中。</p>
     <div class="switch-actions">
+      <el-select v-model="origin" :disabled="loading||busy||rawLoading" aria-label="记录来源" style="width:160px" @change="history()"><el-option label="本机采集" value="NATIVE_CAPTURE"/><el-option label="其他电脑回传" value="MACHINE_RETURN"/></el-select>
       <el-button type="primary" data-testid="mr-switch-history-collect" :disabled="!canCollect" :loading="busy" @click="collect">采集切换记录</el-button>
       <el-button v-if="currentTask?.individual_cancel_available" :disabled="stopping" @click="stop">停止当前采集</el-button>
       <el-button v-if="unconfirmed" :disabled="busy" @click="recover">确认排空</el-button>

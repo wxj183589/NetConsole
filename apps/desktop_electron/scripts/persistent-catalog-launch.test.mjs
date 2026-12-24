@@ -966,7 +966,7 @@ input.on('line',line=>{
     if(url.pathname==='/api/v2/integer/collection-history/'+base.task_id+'/raw'){res.setHeader('x-netconsole-raw-receipt-sha256','${digest}');res.setHeader('x-netconsole-raw-payload-sha256',createHash('sha256').update('synthetic Raw').digest('hex'));return res.end('synthetic Raw')}
     res.writeHead(404).end()
    })
-   server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,export_directory:process.cwd(),selected_static_export:true,selected_static_upgrade:true,machine_runtime_heartbeat_return:true,machine_runtime_quick_ping_return:true,machine_runtime_syslog_return:true,machine_runtime_mr_mesh_return:true,machine_runtime_ac_mesh_return:true,machine_runtime_lldp_return:true,machine_runtime_optical_return:true,machine_runtime_base_return:true,local_ssh_configuration:true,runtime_terminal_enabled:true,runtime_collection_operations:['ac-mesh-link','mr-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory','fit-ap','config-snapshot']}))
+   server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,export_directory:process.cwd(),selected_static_export:true,selected_static_upgrade:true,machine_runtime_heartbeat_return:true,machine_runtime_quick_ping_return:true,machine_runtime_syslog_return:true,machine_runtime_mr_mesh_return:true,machine_runtime_mr_switch_history_return:true,machine_runtime_ac_mesh_return:true,machine_runtime_lldp_return:true,machine_runtime_optical_return:true,machine_runtime_base_return:true,local_ssh_configuration:true,runtime_terminal_enabled:true,runtime_collection_operations:['ac-mesh-link','mr-mesh-link','mr-mesh-switch-history','ac-fit-ap-resources','switch-lldp','switch-port-inventory','fit-ap','config-snapshot']}))
  }else if(msg.command==='export-selected-static'){
    emit({event:'static-selected-export',request_id:msg.request_id,status:'unconfirmed'})
  }else if(msg.command==='export-selected-static-upgrade'){
@@ -977,8 +977,8 @@ input.on('line',line=>{
  }else if(msg.command==='apply-selected-static-upgrade'){
    if(msg.preview_id&&!uncertainUpgrade)emit({event:'site-label-updated',site_id:'8',launch_id:initial.launch_id,name:'Site B'})
    emit({event:'static-upgrade-apply',request_id:msg.request_id,status:uncertainUpgrade?'unconfirmed':msg.preview_id?'imported':'failed'})
- }else if(['export-heartbeat-transfer','import-heartbeat-transfer','export-quick-ping-transfer','import-quick-ping-transfer','export-syslog-transfer','import-syslog-transfer','export-mr-mesh-transfer','import-mr-mesh-transfer','export-ac-mesh-transfer','import-ac-mesh-transfer','export-lldp-transfer','import-lldp-transfer','export-optical-transfer','import-optical-transfer','export-base-collection-transfer','import-base-collection-transfer'].includes(msg.command)){
-   const valid=msg.site_id===8&&msg.launch_id===initial.launch_id&&['heartbeat.zip','quick.zip','syslog.zip','mr-mesh.zip','ac-mesh.zip','lldp.zip','optical.zip','base.zip','archive.zip','upgrade.zip','conflict.zip'].includes(msg.filename)&&Object.keys(msg).sort().join(',')==='command,filename,launch_id,request_id,site_id'
+ }else if(['export-heartbeat-transfer','import-heartbeat-transfer','export-quick-ping-transfer','import-quick-ping-transfer','export-syslog-transfer','import-syslog-transfer','export-mr-mesh-transfer','import-mr-mesh-transfer','export-mr-mesh-switch-history-transfer','import-mr-mesh-switch-history-transfer','export-ac-mesh-transfer','import-ac-mesh-transfer','export-lldp-transfer','import-lldp-transfer','export-optical-transfer','import-optical-transfer','export-base-collection-transfer','import-base-collection-transfer'].includes(msg.command)){
+   const valid=msg.site_id===8&&msg.launch_id===initial.launch_id&&['heartbeat.zip','quick.zip','syslog.zip','mr-mesh.zip','mr-switch-history.zip','ac-mesh.zip','lldp.zip','optical.zip','base.zip','archive.zip','upgrade.zip','conflict.zip'].includes(msg.filename)&&Object.keys(msg).sort().join(',')==='command,filename,launch_id,request_id,site_id'
    const writing=msg.command.startsWith('export-')
    emit({event:writing?'machine-transfer-export':'machine-transfer-import',request_id:msg.request_id,status:valid?(msg.filename==='archive.zip'&&writing?'unsupported_static_extension':msg.filename==='upgrade.zip'&&!writing?'metadata_upgrade_required':msg.filename==='conflict.zip'&&!writing?'metadata_conflict':writing?'saved':'imported'):'failed'})
  }else if(msg.command==='start-fit-ap-batch'){
@@ -1073,12 +1073,14 @@ input.on('line',line=>{
     assert.equal(await owned.importMachineQuickPingReturn('quick.zip'),'imported')
     assert.equal(await owned.exportMachineSyslogReturn('syslog.zip'),'saved')
     assert.equal(await owned.exportMachineMrMeshReturn('mr-mesh.zip'),'saved')
+    assert.equal(await owned.exportMachineMrSwitchHistoryReturn('mr-switch-history.zip'),'saved')
     assert.equal(await owned.exportMachineAcMeshReturn('ac-mesh.zip'),'saved')
     assert.equal(await owned.exportMachineRuntimeLldpReturn('lldp.zip'),'saved')
     assert.equal(await owned.exportMachineRuntimeOpticalReturn('optical.zip'),'saved')
     assert.equal(await owned.exportMachineRuntimeBaseReturn('base.zip'),'saved')
     assert.equal(await owned.importMachineSyslogReturn('syslog.zip'),'imported')
     assert.equal(await owned.importMachineMrMeshReturn('mr-mesh.zip'),'imported')
+    assert.equal(await owned.importMachineMrSwitchHistoryReturn('mr-switch-history.zip'),'imported')
     assert.equal(await owned.importMachineAcMeshReturn('ac-mesh.zip'),'imported')
     assert.equal(await owned.importMachineRuntimeLldpReturn('lldp.zip'),'imported')
     assert.equal(await owned.importMachineRuntimeOpticalReturn('optical.zip'),'imported')
@@ -1087,7 +1089,7 @@ input.on('line',line=>{
     assert.equal(await owned.exportMachineHeartbeatReturn('archive.zip'),'unsupported_static_extension')
     assert.equal(await owned.importMachineHeartbeatReturn('upgrade.zip'),'metadata_upgrade_required')
     assert.equal(await owned.importMachineSyslogReturn('conflict.zip'),'metadata_conflict')
-    assert.deepEqual(owned.runtimeCollectionOperations,['ac-mesh-link','mr-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory','fit-ap','config-snapshot'])
+    assert.deepEqual(owned.runtimeCollectionOperations,['ac-mesh-link','mr-mesh-link','mr-mesh-switch-history','ac-fit-ap-resources','switch-lldp','switch-port-inventory','fit-ap','config-snapshot'])
     const batch=await owned.startOpticalBatch([{device_id:'9',address_id:'6',ac_id:'3',role:'PRIMARY',address:'192.0.2.1'},{device_id:'10',address_id:'7',ac_id:'3',role:'BACKUP',address:'192.0.2.2'}])
     assert.equal(batch.status,'accepted');assert.match(batch.batchId,/^[0-9a-f]{32}$/)
     const configBatch=await owned.startConfigBatch([{device_id:'9',address_id:'6',role:'PRIMARY',address:'192.0.2.1'},{device_id:'9',address_id:'7',role:'BACKUP',address:'192.0.2.2'}])

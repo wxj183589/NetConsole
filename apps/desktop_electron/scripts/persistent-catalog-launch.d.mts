@@ -130,6 +130,8 @@ export interface OwnedPersistentCatalog {
   readonly importMachineQuickPingReturn?: (filename: string) => Promise<MachineTransferImportResult>
   readonly exportMachineSyslogReturn?: (filename: string) => Promise<MachineTransferExportResult>
   readonly importMachineSyslogReturn?: (filename: string) => Promise<MachineTransferImportResult>
+  readonly exportMachineMrSwitchHistoryReturn?: (filename:string)=>Promise<MachineTransferExportResult>
+  readonly importMachineMrSwitchHistoryReturn?: (filename:string)=>Promise<MachineTransferImportResult>
   readonly exportMachineMrMeshReturn?: (filename: string) => Promise<MachineTransferExportResult>
   readonly importMachineMrMeshReturn?: (filename: string) => Promise<MachineTransferImportResult>
   readonly exportMachineAcMeshReturn?: (filename: string) => Promise<MachineTransferExportResult>

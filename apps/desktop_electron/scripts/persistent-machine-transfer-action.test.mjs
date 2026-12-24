@@ -206,3 +206,21 @@ test('RuntimeBase return selects only the confirmed RuntimeBase action', async (
   assert.equal(await runMachineTransferImport({owned:logs,isCurrent:()=>true,choose:select,confirm,runtimeBase:true}),'imported')
   assert.deepEqual(calls,['runtimeBase.zip','runtimeBase.zip'])
 })
+
+test('MR switch-history transfer is independently selected and never falls back to MR snapshots', async()=>{
+  const calls=[]
+  const choose=async()=>({canceled:false,filePath:'D:\\exchange\\switch.zip'})
+  const select=async()=>({canceled:false,filePaths:['D:\\exchange\\switch.zip']})
+  const confirm=async()=>true
+  const owned={siteId:'8',machineTransferDirectory:'D:\\exchange',
+    exportMachineMrMeshReturn:async()=>{throw new Error('not the selected operation')},
+    importMachineMrMeshReturn:async()=>{throw new Error('not the selected operation')}}
+  assert.equal(await runMachineReturnExport({owned,isCurrent:()=>true,choose,confirm,mrSwitchHistory:true}),'unavailable')
+  Object.assign(owned,{exportMachineMrSwitchHistoryReturn:async name=>{calls.push(name);return 'saved'},
+    importMachineMrSwitchHistoryReturn:async name=>{calls.push(name);return 'imported'}})
+  assert.equal(await runMachineReturnExport({owned,isCurrent:()=>true,choose,confirm,mrSwitchHistory:true,mrMesh:true}),'unavailable')
+  assert.equal(await runMachineReturnExport({owned,isCurrent:()=>true,choose,confirm,mrSwitchHistory:true}),'saved')
+  assert.equal(await runMachineTransferImport({owned,isCurrent:()=>true,choose:select,mrSwitchHistory:true}),'unavailable')
+  assert.equal(await runMachineTransferImport({owned,isCurrent:()=>true,choose:select,confirm,mrSwitchHistory:true}),'imported')
+  assert.deepEqual(calls,['switch.zip','switch.zip'])
+})

@@ -15,6 +15,7 @@ export function runMachineTransferImport(options: {
   quickPing?: boolean
   syslog?: boolean
   mrMesh?: boolean
+  mrSwitchHistory?:boolean
   acMesh?: boolean
   runtimeLldp?: boolean
   runtimeOptical?: boolean
@@ -32,6 +33,7 @@ export function runMachineReturnExport(options: {
   quickPing?: boolean
   syslog?: boolean
   mrMesh?: boolean
+  mrSwitchHistory?:boolean
   acMesh?: boolean
   runtimeLldp?: boolean
   runtimeOptical?: boolean

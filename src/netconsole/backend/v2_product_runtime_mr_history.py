@@ -147,6 +147,8 @@ def verified_peer_command(site,root,item,received,*,operation,include_raw=False)
              "observed_address":source["address"],"observations":wire_mesh_observations(operation,records),
              **_observation_evidence(item,payload,body,original_receipt=json.loads(body)["source_receipt"].encode("ascii"),
                                      origin="MACHINE_RETURN")}
+    if operation=="MR_MESH_SWITCH_HISTORY":
+        command["observation_semantics"]="DEVICE_REPORTED_SWITCH_HISTORY"
     return (command,payload,body) if include_raw else command
 
 
