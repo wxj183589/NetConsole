@@ -1,6 +1,6 @@
 import { apiRequest } from './client'
-import { assertFitApOpticalPage, fitApOpticalPath } from './v2FitApOpticalScope'
-import type { FitApOpticalPage, FitApOpticalScope } from './v2FitApOpticalScope'
+import { assertFitApOpticalPage, fitApOpticalPath, localOpticalHistoryPath, assertLocalOpticalHistoryPage } from './v2FitApOpticalScope'
+import type { FitApOpticalPage, FitApOpticalScope, LocalOpticalHistoryPage, LocalOpticalHistoryRange } from './v2FitApOpticalScope'
 
 export async function getFitApOpticalPage(
   scope: FitApOpticalScope, options: { after?: string; signal?: AbortSignal } = {},
@@ -9,5 +9,11 @@ export async function getFitApOpticalPage(
     signal: options.signal, coalesce: false,
   })
   assertFitApOpticalPage(scope, page, options.after)
+  return page
+}
+
+export async function getLocalOpticalHistory(scope:FitApOpticalScope, range:LocalOpticalHistoryRange, signal?:AbortSignal):Promise<LocalOpticalHistoryPage>{
+  const page=await apiRequest<LocalOpticalHistoryPage>(localOpticalHistoryPath(scope,range),{signal,coalesce:false})
+  assertLocalOpticalHistoryPage(scope,range,page)
   return page
 }

@@ -1188,3 +1188,81 @@ def test_optical_control_snapshot_64_actual_tasks_one_sqlite_read_same_order(ord
         print("OPTICAL_CONTROL_MIXED_64 same rows and order total_task_sqlite_connections=66->2")
     f.coordinator.request_shutdown()
     assert f.coordinator.shutdown_drained
+
+
+def test_local_optical_history_reopens_original_values_and_exact_receipt_without_owner(ordinary):
+    from time import time_ns
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    f=ordinary
+    start=time_ns()-3_600_000_000_000
+    headers={DESKTOP_SESSION_HEADER:"b"*32}
+    base={"site_id":str(f.site.site_id),"requested_launch_id":f.launch,"fit_ap_id":str(f.ap),"address_id":str(f.backup)}
+    target="/api/v2/integer/catalog/fit-ap-optical"
+    tasks=[]
+    with open_catalog_collection_scheduler() as scheduler:
+        app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token="b"*32)
+        view=_ReadOnlySite(f.site.directory,f.site.site_id,Event(),domains=("static",))
+        install_persistent_fit_ap_optical_route(app,view,f.launch,runtime_owner=f.coordinator,scheduler=scheduler)
+        with TestClient(app) as client:
+            for token,payload in (("1"*32,f.payload),("2"*32,f.payload.replace(b"-7.55",b"-11.11"))):
+                f.host.output=payload
+                prepared=f.private({"command":"prepare-runtime-collection","operation":"fit-ap","request_id":token,
+                    "site_id":str(f.site.site_id),"launch_id":f.launch,"device_id":str(f.ap),"address_id":str(f.backup)})
+                assert prepared["status"]=="prepared"
+                assert f.private({"command":"provide-fit-ap-credential","request_id":token,"scope":prepared["scope"],
+                    "port":22,"username":"fixture","password":"test-only-secret"})["status"]=="accepted"
+                response=client.post(target+"/collect",params=base,headers=headers|{"x-netconsole-optical-request":token})
+                assert response.status_code==200,response.text
+                assert response.json()["status"]=="observed"
+                tasks.append(int(response.json()["task_id"]))
+            current=client.get(target,params=base,headers=headers).json()
+            assert current["items"][0]["rx_dbm"]==-11.11
+    calls=list(f.calls)
+    launch="c"*32
+    reboot=ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,launch)
+    budget=ResourceBudget()
+    coordinator=ProductRuntimeOpticalCoordinator(reboot,"FIT_AP_OPTICAL",budget=budget,sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+    assert coordinator.latest_task_id(f.ap,f.backup) is None
+    before=time_ns()+1_000_000_000
+    params=base|{"requested_launch_id":launch,"from_ns":str(start),"before_ns":str(before),"limit":1}
+    with open_catalog_collection_scheduler() as scheduler:
+        app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token="b"*32)
+        view=_ReadOnlySite(f.site.directory,f.site.site_id,Event(),domains=("static",))
+        install_persistent_fit_ap_optical_route(app,view,launch,runtime_owner=coordinator,scheduler=scheduler)
+        with TestClient(app) as client:
+            path=target+"/local-history"
+            assert client.get(path,params=params).status_code==401
+            before_db={p.name:p.read_bytes() for p in f.site.directory.glob("*.sqlite3")}
+            first=client.get(path,params=params,headers=headers)
+            assert first.status_code==200,first.text
+            a=first.json()
+            assert a["evidence"]=="LOCAL_RAW_RECEIPT_REPARSED_AND_TASK_INDEX"
+            row=a["items"][0]
+            assert str(row["task_id"])==str(tasks[0]) and row["role"]=="BACKUP"
+            assert row["observations"][0]["rx_dbm"]==-7.55
+            assert a["next_cursor"] and a["scanned_count"]==1
+            mark=a["next_cursor"]
+            b=client.get(path,params=params|{"cursor_ns":mark["observed_at_ns"],"cursor_task":str(mark["task_id"])},headers=headers).json()
+            assert b["items"][0]["observations"][0]["rx_dbm"]==-11.11 and b["next_cursor"] is None
+            assert client.get(path,params=params|{"address_id":str(f.other_address)},headers=headers).status_code==503
+            assert before_db=={p.name:p.read_bytes() for p in f.site.directory.glob("*.sqlite3")}
+            from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+            with reboot.hold_site() as (site,_,__):
+                item=read_collection_history_task(site,tasks[0])
+            raw_path=f.site.directory/"raw"/item.raw_locator
+            original=raw_path.read_bytes()
+            try:
+                raw_path.write_bytes(original+b"x")
+                assert client.get(path,params=params,headers=headers).status_code==503
+            finally:
+                raw_path.write_bytes(original)
+            with closing(f.site._open("tasks",writable=True)) as db:
+                db.execute("UPDATE collection_admissions SET raw_receipt_sha256=? WHERE task_id=?",("f"*64,tasks[0]))
+                db.commit()
+            try:
+                assert client.get(path,params=params,headers=headers).status_code==503
+            finally:
+                with closing(f.site._open("tasks",writable=True)) as db:
+                    db.execute("UPDATE collection_admissions SET raw_receipt_sha256=? WHERE task_id=?",(item.raw_receipt_sha256,tasks[0]))
+                    db.commit()
+    assert calls==f.calls

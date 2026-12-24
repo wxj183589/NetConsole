@@ -76,6 +76,29 @@ def install_persistent_fit_ap_optical_route(
             return {"site_id":site_id,"launch_id":launch_id,**runtime_owner.batch.snapshot()}
 
     if runtime_owner is not None:
+        @app.get("/api/v2/integer/catalog/fit-ap-optical/local-history")
+        def local_optical_history(request:Request,response:Response,site_id:str,requested_launch_id:str,
+            fit_ap_id:str,address_id:str,from_ns:str,before_ns:str,cursor_ns:str|None=None,cursor_task:str|None=None,
+            limit:int=Query(8,ge=1,le=8)):
+            batch_scope(request,response,site_id,requested_launch_id)
+            required={"site_id","requested_launch_id","fit_ap_id","address_id","from_ns","before_ns"}
+            keys=[key for key,_ in request.query_params.multi_items()]
+            if not required<=set(keys) or len(keys)!=len(set(keys)) or set(keys)-required-{"cursor_ns","cursor_task","limit"}:
+                raise HTTPException(400,"invalid local optical History scope",headers=_NO_STORE)
+            ap,address,start,end=map(_id,(fit_ap_id,address_id,from_ns,before_ns))
+            cursor=None if cursor_ns is None else _id(cursor_ns)
+            task=None if cursor_task is None else _id(cursor_task)
+            if start>=end or end-start>31*86400*10**9 or (cursor is None)!=(task is None) or cursor is not None and not start<=cursor<end:
+                raise HTTPException(400,"invalid local optical History time scope",headers=_NO_STORE)
+            try:
+                page=runtime_owner.read_local_optical_history(fit_ap_id=ap,address_id=address,from_ns=start,before_ns=end,
+                    cursor_ns=cursor,cursor_task=task,limit=limit)
+            except (PermissionError,LookupError,ValueError,OSError,RuntimeError,sqlite3.DatabaseError):
+                raise HTTPException(503,"native optical History evidence unavailable",headers=_NO_STORE) from None
+            return {"site_id":encode_id(site.site_id),"launch_id":launch_id,"fit_ap_id":encode_id(ap),"address_id":encode_id(address),
+                "from_ns":str(start),"before_ns":str(end),"evidence":"LOCAL_RAW_RECEIPT_REPARSED_AND_TASK_INDEX",**page}
+
+    if runtime_owner is not None:
         @app.post("/api/v2/integer/catalog/fit-ap-optical/recover")
         def recover_optical(request: Request,response: Response,site_id: str,requested_launch_id: str,
                             fit_ap_id: str,address_id: str):
