@@ -34,7 +34,7 @@ from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatal
 from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current
 from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    admit_collection_task, finish_collection_task, transition_collection_task,
+    admit_collection_task, finish_collection_task, read_failed_optical_raw_binding, transition_collection_task,
 )
 from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation, _hex, _protected_profile,
@@ -472,9 +472,17 @@ class ProductFitApOpticalOwner:
                         enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
                     ):
                         raise PermissionError("finite collection readback root differs from approval")
-                    return read_exact_finite_collection(
+                    indexed = read_failed_optical_raw_binding(
+                        site, admission=proof.admission, locator=proof.raw_locator,
+                        receipt_sha256=proof.receipt_sha256, raw_file_id=proof.raw_file_id,
+                        receipt_file_id=proof.receipt_file_id,
+                    ) if proof.outcome == "FAILED" else None
+                    verified = read_exact_finite_collection(
                         root, site, held, proof=proof, forbidden_ids=grant.data_ids,
                     )
+                    if indexed is not None and verified.item != indexed:
+                        raise PermissionError("failed optical Raw index changed during exact replay")
+                    return verified
         finally:
             self._lock.release()
 

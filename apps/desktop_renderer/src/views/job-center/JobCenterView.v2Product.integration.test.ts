@@ -356,6 +356,27 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it('retains FAILED optical status and replays only exactly sealed Raw',async()=>{
+    const live=snapshot()
+    const sealed={task_id:'51',session_id:'52',operation:'FIT_AP_OPTICAL',state:'FAILED',outcome:'FAILED',fact_count:null,raw_receipt_sha256:'a'.repeat(64),individual_cancel_available:false}
+    const absent={...sealed,task_id:'53',session_id:'54',raw_receipt_sha256:null}
+    mocks.getIntegerUnattendedTasks.mockResolvedValue({...live,optical_tasks:[sealed,absent]})
+    mocks.downloadBackendResource.mockResolvedValue({status:'saved'})
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    const first=wrapper.findAll('tbody tr').find(row=>row.text().includes('Task 51'))!
+    const second=wrapper.findAll('tbody tr').find(row=>row.text().includes('Task 53'))!
+    expect(first.text()).toContain('FAILED')
+    expect(second.text()).toContain('FAILED')
+    expect(second.text()).not.toContain('回放 Raw')
+    expect(first.find('[data-testid="v2-finite-task-stop"]').exists()).toBe(false)
+    await first.findAll('button').find(button=>button.text()==='回放 Raw')!.trigger('click')
+    await flushPromises()
+    expect(mocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith({apiPath:'/api/v2/integer/collection-history/51/raw',query:{site_id:scope.siteId,requested_launch_id:scope.launchId},suggestedName:'NetConsole-V2-FIT-AP 光衰-51.raw'})
+    expect(mocks.cancelIntegerFiniteTask).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('shows exact optical preparation tasks read-only and only recovers the original unresolved group',async()=>{
     const live=snapshot(),batchId='d'.repeat(32)
     const preparation={batch_id:batchId,address:'192.0.2.81',role:'BACKUP',terminal_unconfirmed:true,recovery_available:true}
