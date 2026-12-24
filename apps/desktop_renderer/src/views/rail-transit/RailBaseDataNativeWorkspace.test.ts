@@ -7,7 +7,7 @@ vi.mock('../../api/client',()=>({apiRequest:m.request}))
 vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({integerPersistentReadOnly:m.scope}),onPlatformRuntimeStatusChanged:()=>()=>undefined,downloadBackendResource:m.download}))
 vi.mock('../../components/feedback/useConfirm',()=>({useConfirm:()=>({confirm:m.confirm})}))
 it('maintains native rail resources and verifies the registered station pair on readback',async()=>{
-  const data={site_id:8,launch_id:m.scope.launchId,stations:[{org_id:1,name:'A',parent_org_id:10,parent_name:'Line 1'},{org_id:2,name:'A',parent_org_id:20,parent_name:'Line 2'}],segments:[] as {segment_id:number;from_org_id:number;to_org_id:number;from_station:string;to_station:string;direction:string}[],homes:[{org_id:4,name:'Depot',kind:'depot',parent_org_id:null as number|null}],vehicles:[] as {vehicle_id:number;fleet_code:string;home_org_id:number|null;home_name:string|null}[]}
+  const data={site_id:8,launch_id:m.scope.launchId,stations:[{org_id:1,name:'A',parent_org_id:10,parent_name:'Line 1'},{org_id:2,name:'A',parent_org_id:20,parent_name:'Line 2'}],segments:[] as {segment_id:number;from_org_id:number;to_org_id:number;from_station:string;to_station:string;direction:string}[],homes:[{org_id:4,name:'Depot',kind:'depot',parent_org_id:10,parent_name:'Line 1'},{org_id:5,name:'Depot',kind:'depot',parent_org_id:20,parent_name:'Line 2'}],vehicles:[] as {vehicle_id:number;fleet_code:string;home_org_id:number|null;home_name:string|null}[]}
   m.confirm.mockResolvedValue(true)
   let current={...data}
   let mismatchedReadback=true
@@ -15,13 +15,13 @@ it('maintains native rail resources and verifies the registered station pair on 
     if(path.includes('/ready'))return {site_id:8,launch_id:m.scope.launchId,status:'ready',rail_vehicle_create_enabled:true,rail_vehicle_edit_enabled:true,rail_placement_edit_enabled:true}
     if(path.includes('/organizations/4/rename')){const payload=JSON.parse(options?.body||'{}');current={...current,homes:current.homes.map(row=>row.org_id===4?{...row,name:payload.name}:row)};return {site_id:8,launch_id:m.scope.launchId,org_id:4}}
     if(path.includes('/organizations/1/rename')){const payload=JSON.parse(options?.body||'{}');current={...current,stations:current.stations.map(row=>row.org_id===1?{...row,name:payload.name}:row)};return {site_id:8,launch_id:m.scope.launchId,org_id:1}}
-    if(path.includes('/organizations/4/retire')){current={...current,homes:[]};return {site_id:8,launch_id:m.scope.launchId,org_id:4,retired:true}}
+    if(path.includes('/organizations/4/retire')){current={...current,homes:current.homes.filter(row=>row.org_id!==4)};return {site_id:8,launch_id:m.scope.launchId,org_id:4,retired:true}}
     if(path.includes('/rail-placement/segments')){
       const segment={segment_id:7,from_org_id:1,to_org_id:2,direction:'UP'}
       current={...current,segments:[{...segment,to_org_id:mismatchedReadback?1:2,from_station:'A-renamed',to_station:'A'}]}
       return {site_id:8,launch_id:m.scope.launchId,stations:current.stations,segments:[segment],aps:[],placements:[],segment_id:7}
     }
-    if(options?.method==='POST'){current={...current,vehicles:[{vehicle_id:6,fleet_code:'Train-A',home_org_id:4,home_name:'Depot'}]};return {...current,vehicle_id:6}}
+    if(options?.method==='POST'){current={...current,vehicles:[{vehicle_id:6,fleet_code:'Train-A',home_org_id:5,home_name:'Depot'}]};return {...current,vehicle_id:6}}
     if(options?.method==='PUT'){current={...current,vehicles:[{vehicle_id:6,fleet_code:'Train-A-corrected',home_org_id:null,home_name:null}]};return {...current,vehicle_id:6}}
     return current
   })
@@ -34,16 +34,21 @@ it('maintains native rail resources and verifies the registered station pair on 
   await flushPromises()
   expect(wrapper.text()).toContain('列表顺序不表示线路站序')
   await wrapper.get('input').setValue('Train-A')
-  await wrapper.get('[data-testid="vehicle-home"]').setValue('4')
+  const home=wrapper.get<HTMLSelectElement>('[data-testid="vehicle-home"]')
+  expect(home.text()).toContain('Line 1 / Depot (#4)')
+  expect(home.text()).toContain('Line 2 / Depot (#5)')
+  await home.setValue('5')
   await wrapper.get('[data-testid="vehicle-register"]').trigger('click');await flushPromises()
-  expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/rail-base-data/vehicles?'),expect.objectContaining({method:'POST',body:'{"fleet_code":"Train-A","home":{"org_id":"4","name":"Depot","kind":"depot","parent_org_id":null}}'}))
+  expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/rail-base-data/vehicles?'),expect.objectContaining({method:'POST',body:'{"fleet_code":"Train-A","home":{"org_id":"5","name":"Depot","kind":"depot","parent_org_id":"20"}}'}))
+  expect(m.confirm).toHaveBeenLastCalledWith(expect.objectContaining({message:expect.stringContaining('Line 2 / Depot (#5)')}))
   expect(wrapper.text()).toContain('车辆基础信息已保存并独立读回')
   expect(wrapper.text()).toContain('Train-A')
   await wrapper.findAll('button').find(b=>b.text()==='编辑')!.trigger('click')
+  expect(home.element.value).toBe('5')
   await wrapper.get('input').setValue('Train-A-corrected')
   await wrapper.get('[data-testid="vehicle-home"]').setValue('__unknown__')
   await wrapper.get('[data-testid="vehicle-register"]').trigger('click');await flushPromises()
-  expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/rail-base-data/vehicles/6?'),expect.objectContaining({method:'PUT',body:'{"fleet_code":"Train-A-corrected","home":null,"expected_fleet_code":"Train-A","expected_home_org_id":"4"}'}))
+  expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/rail-base-data/vehicles/6?'),expect.objectContaining({method:'PUT',body:'{"fleet_code":"Train-A-corrected","home":null,"expected_fleet_code":"Train-A","expected_home_org_id":"5"}'}))
   expect(wrapper.text()).toContain('Train-A-corrected')
   m.download.mockResolvedValue({status:'saved'})
   await wrapper.get('[data-testid="rail-export-vehicles"]').trigger('click');await flushPromises()
@@ -73,6 +78,7 @@ it('maintains native rail resources and verifies the registered station pair on 
   expect(from.element.value).toBe('')
   await wrapper.findAll('button').find(b=>b.text()==='安全退役')!.trigger('click');await flushPromises()
   expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/organizations/4/retire?site_id=8'),expect.objectContaining({method:'DELETE'}))
-  expect(wrapper.get('[table-id="rail-base-native-homes"]').text()).not.toContain('Depot')
+  expect(wrapper.get('[table-id="rail-base-native-homes"]').text()).not.toContain('Line 1')
+  expect(wrapper.get('[table-id="rail-base-native-homes"]').text()).toContain('Line 2')
   wrapper.unmount()
 })

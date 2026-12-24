@@ -70,3 +70,48 @@ def test_vehicle_base_data_explicit_home_and_cold_read(admitted):  # noqa: F811
     with restarted.hold_site() as (s,_,__), closing(s._open("static")) as db:
         assert db.execute("SELECT vehicle_id,fleet_code,home_org_id FROM vehicles ORDER BY vehicle_id").fetchall()[0]==(identity,"Train-A-corrected",None)
     assert all(p.read_bytes()==raw for p,raw in other.items())
+
+
+def test_vehicle_can_switch_between_same_named_homes_by_integer_identity(admitted):  # noqa: F811
+    owner = admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as writer:
+        second_line = writer.mutate(lambda site: site.register_organization("second line", "line"))
+        first_home = writer.mutate(lambda site: site.register_organization("Shared", "depot", admitted.line))
+        second_home = writer.mutate(lambda site: site.register_organization("Shared", "depot", second_line))
+    path = "/api/v2/integer/catalog/rail-base-data"
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        snapshot = client.get(path, params=scope, headers=headers)
+        assert snapshot.status_code == 200, snapshot.text
+        first, second = snapshot.json()["homes"]
+        assert (first["org_id"], first["parent_name"]) == (first_home, "line")
+        assert (second["org_id"], second["parent_name"]) == (second_home, "second line")
+        def destination(row):
+            return {"org_id": str(row["org_id"]), "name": row["name"], "kind": row["kind"],
+                    "parent_org_id": str(row["parent_org_id"])}
+
+        first_payload, second_payload = destination(first), destination(second)
+        created = client.post(path + "/vehicles", params=scope, headers=headers,
+                              json={"fleet_code": "Train", "home": first_payload})
+        assert created.status_code == 200, created.text
+        vehicle_id = created.json()["vehicle_id"]
+        edit = {"fleet_code": "Train", "expected_fleet_code": "Train", "expected_home_org_id": str(first_home)}
+        edit_path = f"{path}/vehicles/{vehicle_id}"
+        stale = client.put(edit_path, params=scope, headers=headers,
+                           json=edit | {"home": second_payload | {"parent_org_id": str(admitted.line)}})
+        assert stale.status_code == 409, stale.text
+        updated = client.put(edit_path, params=scope, headers=headers, json=edit | {"home": second_payload})
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["vehicle_id"] == vehicle_id
+        readback = client.get(path, params=scope, headers=headers)
+        assert readback.status_code == 200, readback.text
+        assert readback.json()["vehicles"] == [
+            {"vehicle_id": vehicle_id, "fleet_code": "Train", "home_org_id": second_home, "home_name": "Shared"},
+        ]
+    restarted = admitted.admission()
+    with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert db.execute("SELECT home_org_id FROM vehicles WHERE vehicle_id=?", (vehicle_id,)).fetchone() == (second_home,)
