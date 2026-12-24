@@ -167,7 +167,8 @@ export interface IntegerUnattendedTasks extends IntegerUnattendedStatus {
   coverage: 'CURRENT_HOST_BOUND_ONLY'
   heartbeat_batch_windows?: Array<{run_id:IntegerWireId;address:string;role:'PRIMARY'|'BACKUP';state:string;individual_stop_available:boolean}>
   switch_port_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'SWITCH_PORT_INVENTORY';state:string;outcome:string|null;fact_count:number|null;raw_receipt_sha256?:string|null;individual_cancel_available:boolean;target:{address:string;role:'PRIMARY'|'BACKUP'}}>
-  optical_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'FIT_AP_OPTICAL';state:string;outcome:string|null;fact_count:number|null;raw_receipt_sha256?:string|null;individual_cancel_available:boolean}>
+  optical_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'FIT_AP_OPTICAL';state:string;outcome:string|null;fact_count:number|null;raw_receipt_sha256?:string|null;individual_cancel_available:boolean;
+    preparation?:{batch_id:string;address:string;role:'PRIMARY'|'BACKUP';terminal_unconfirmed:boolean;recovery_available:boolean}}>
   quick_ping_batch_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'QUICK_PING';state:'ADMITTED'|'DISPATCH_CLAIMED'|'COMPLETED'|'PREPARATION_ABANDONED';native_outcome:string;fact_count?:number|null;raw_receipt_sha256?:string|null;individual_cancel_available:boolean}>
   quick_ping_task: {
     status: 'NOT_BOUND' | 'NOT_AUTHORIZED' | 'BUSY' | 'UNAVAILABLE' | 'READ'
@@ -208,7 +209,18 @@ export async function getIntegerUnattendedTasks(
       !(task.outcome===null||['OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(task.outcome))||
       !(task.fact_count===null||Number.isSafeInteger(task.fact_count)&&task.fact_count>=0)||typeof task.individual_cancel_available!=='boolean'||
       !task.target||typeof task.target.address!=='string'||!['PRIMARY','BACKUP'].includes(task.target.role))))throw new Error('交换机端口持久任务范围未确认')
-  if(result.optical_tasks!==undefined&&(!Array.isArray(result.optical_tasks)||result.optical_tasks.length>64||new Set(result.optical_tasks.map(task=>String(task.task_id))).size!==result.optical_tasks.length||result.optical_tasks.some(task=>integerQuickPingIdText(task.task_id)===null||integerQuickPingIdText(task.session_id)===null||task.operation!=='FIT_AP_OPTICAL'||!['ADMITTED','DISPATCH_CLAIMED','RUNNING','COMPLETED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(task.state)||!(task.outcome===null||['OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(task.outcome))||!(task.fact_count===null||Number.isSafeInteger(task.fact_count)&&task.fact_count>=0)||typeof task.individual_cancel_available!=='boolean')))throw new Error('FIT-AP 光衰持久任务范围未确认')
+  if(result.optical_tasks!==undefined&&(!Array.isArray(result.optical_tasks)||result.optical_tasks.length>64||
+    new Set(result.optical_tasks.map(task=>String(task.task_id))).size!==result.optical_tasks.length||
+    result.optical_tasks.some(task=>integerQuickPingIdText(task.task_id)===null||integerQuickPingIdText(task.session_id)===null||
+      task.operation!=='FIT_AP_OPTICAL'||!['ADMITTED','DISPATCH_CLAIMED','RUNNING','COMPLETED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(task.state)||
+      !(task.outcome===null||['OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(task.outcome))||
+      !(task.fact_count===null||Number.isSafeInteger(task.fact_count)&&task.fact_count>=0)||typeof task.individual_cancel_available!=='boolean'||
+      (task.preparation!==undefined&&(!task.preparation||typeof task.preparation.batch_id!=='string'||!/^[a-f0-9]{32}$/.test(task.preparation.batch_id)||
+        typeof task.preparation.address!=='string'||task.preparation.address.length>45||!/^[0-9a-fA-F:.]+$/.test(task.preparation.address)||
+        !['PRIMARY','BACKUP'].includes(task.preparation.role)||typeof task.preparation.terminal_unconfirmed!=='boolean'||typeof task.preparation.recovery_available!=='boolean'||
+        task.individual_cancel_available||task.fact_count!==null||task.raw_receipt_sha256!=null||
+        !(task.state==='FAILED'&&task.outcome==='FAILED'||task.state==='ADMITTED'&&task.outcome===null&&task.preparation.terminal_unconfirmed)||
+        (task.preparation.recovery_available&&!task.preparation.terminal_unconfirmed))))))throw new Error('FIT-AP 光衰持久任务范围未确认')
   if(result.quick_ping_batch_tasks!==undefined&&(!Array.isArray(result.quick_ping_batch_tasks)||result.quick_ping_batch_tasks.length>65||new Set(result.quick_ping_batch_tasks.map(task=>String(task.task_id))).size!==result.quick_ping_batch_tasks.length||result.quick_ping_batch_tasks.some(task=>integerQuickPingIdText(task.task_id)===null||integerQuickPingIdText(task.session_id)===null||task.operation!=='QUICK_PING'||!['ADMITTED','DISPATCH_CLAIMED','COMPLETED','PREPARATION_ABANDONED'].includes(task.state)||typeof task.native_outcome!=='string'||typeof task.individual_cancel_available!=='boolean')))throw new Error('Quick Ping 持久任务范围未确认')
   const evidence = result.quick_ping_task
   if (result.coverage !== 'CURRENT_HOST_BOUND_ONLY' || !evidence

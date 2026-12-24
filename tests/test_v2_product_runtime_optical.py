@@ -969,10 +969,16 @@ def test_optical_batch_reports_exact_admitted_failure_when_raw_slot_cannot_be_pr
         monkeypatch.setattr(runtime_optical,"finish_collection_task",gated_finish)
         monkeypatch.setattr(batch_optical,"finish_collection_task",gated_finish)
     target={"device_id":str(f.ap),"address_id":str(f.backup),"ac_id":str(detail.controller_id),"role":address.role,"address":address.address}
-    with open_catalog_collection_scheduler(runtime_shared=True) as scheduler:
-        app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token="b"*32)
+    from netconsole.backend import v2_persistent_catalog as product
+    @contextmanager
+    def live_scope(enrollment,**kwargs):
         view=_ReadOnlySite(f.site.directory,f.site.site_id,Event(),domains=("static",))
-        install_persistent_fit_ap_optical_route(app,view,f.launch,runtime_owner=f.coordinator,scheduler=scheduler)
+        try:yield view
+        finally:view.closed.set()
+    monkeypatch.setattr(product,"open_pinned_live_static_catalog_scope",live_scope)
+    with product.open_v2_persistent_catalog(f.runtime.enrollment,session_token="b"*32,launch_id=f.launch,
+        live_static_enrollment=f.runtime.live_static_enrollment,runtime_admission=f.runtime,
+        runtime_finite_owners={"FIT_AP_OPTICAL":f.coordinator}) as app:
         query={"site_id":str(f.site.site_id),"requested_launch_id":f.launch}
         headers={DESKTOP_SESSION_HEADER:"b"*32}
         msg={"command":"start-fit-ap-batch","site_id":query["site_id"],"launch_id":f.launch,"request_id":"d"*32,"targets":[target]}
@@ -986,6 +992,19 @@ def test_optical_batch_reports_exact_admitted_failure_when_raw_slot_cannot_be_pr
                 sleep(.01)
             else:pytest.fail("failed raw slot admission did not finalize")
         row=state["items"][0]
+        with TestClient(app) as client:
+            task_scope={"site_id":query["site_id"],"launch_id":f.launch}
+            snapshot=client.get("/api/v2/integer/unattended/tasks",params=task_scope,headers=headers)
+            assert snapshot.status_code==200,snapshot.text
+            matching=[task for task in snapshot.json()["optical_tasks"] if str(task["task_id"])==str(row["task_id"])]
+            assert len(matching)==1,snapshot.json()
+            shown=matching[0]
+            assert shown["state"]==("ADMITTED" if terminal_uncertain else "FAILED")
+            assert shown["preparation"]["batch_id"]=="d"*32 and shown["preparation"]["recovery_available"] is terminal_uncertain
+            assert shown["preparation"]["address"]==address.address and shown["preparation"]["role"]==address.role
+            assert shown["individual_cancel_available"] is False and shown["raw_receipt_sha256"] is None
+            endpoint=f'/api/v2/integer/unattended/tasks/{row["task_id"]}/cancel'
+            assert client.post(endpoint,params=task_scope|{"session_id":str(row["session_id"]),"operation":"FIT_AP_OPTICAL"},headers=headers).status_code==403
         assert len(provisioned)==1 and not f.calls
         if terminal_uncertain:
             assert state["status"]=="drain_unconfirmed" and row["state"]=="drain_unconfirmed"
@@ -1005,6 +1024,9 @@ def test_optical_batch_reports_exact_admitted_failure_when_raw_slot_cannot_be_pr
                 new_row=state["items"][0]
                 assert (new_row["task_id"],new_row["session_id"])==(row["task_id"],row["session_id"])
                 row=new_row
+                tasks=client.get("/api/v2/integer/unattended/tasks",params=task_scope,headers=headers).json()["optical_tasks"]
+                shown=next(task for task in tasks if str(task["task_id"])==str(row["task_id"]))
+                assert shown["state"]=="FAILED" and shown["outcome"]=="FAILED" and not shown["preparation"]["recovery_available"]
         assert state["status"]=="partial" and row["state"]=="failed" and row["reason"]=="native_preparation_failed"
         assert str(row["session_id"])==str(provisioned[0]) and row["task_id"] is not None
         with f.runtime.hold_site() as (site,_,__):
@@ -1013,7 +1035,13 @@ def test_optical_batch_reports_exact_admitted_failure_when_raw_slot_cannot_be_pr
             assert actual.state==actual.outcome=="FAILED" and history.outcome=="FAILED"
             assert history.address_id==f.backup and history.role==address.role and history.raw_receipt_sha256 is None
         assert row["raw_receipt_sha256"] is None and row["fact_count"] is None
-        assert scheduler.budget_snapshot()["dispatched_slots"]==0 and scheduler.budget_snapshot()["parked_native_slots"]==0
+        with TestClient(app) as client:
+            budget=client.get("/api/v2/integer/ready",headers=headers).json()["collection_finite_budget"]
+            assert budget["dispatched_slots"]==0 and budget["parked_native_slots"]==0
+            historical=client.get("/api/v2/integer/tasks/history",params=query|{"operation":"FIT_AP_OPTICAL","state":"FAILED","limit":"50"},headers=headers)
+            assert historical.status_code==200,historical.text
+            history_row=next(item for item in historical.json()["items"] if str(item["session_id"])==str(row["session_id"]))
+            assert str(history_row["task_id"])==str(row["task_id"]) and history_row["state"]=="FAILED"
         assert f.runtime.collector_guard_drained
     f.coordinator.request_shutdown()
     assert f.coordinator.shutdown_drained

@@ -246,3 +246,27 @@ it('retains exact optical task cancellation state and rejects premature drain',a
   expect(await cancelIntegerFiniteTask(scope,task)).toEqual(pending)
   await expect(cancelIntegerFiniteTask(scope,task)).rejects.toThrow('未确认')
 })
+
+it('exposes exact unmounted optical Task rows without inventing a running owner, cancel, or Raw',async()=>{
+  const batchId='d'.repeat(32)
+  const preparation={batch_id:batchId,address:'192.0.2.81',role:'BACKUP',terminal_unconfirmed:true,recovery_available:true}
+  const task={task_id:31,session_id:32,operation:'FIT_AP_OPTICAL',state:'ADMITTED',outcome:null,fact_count:null,raw_receipt_sha256:null,individual_cancel_available:false,preparation}
+  const snapshot={...ready,coverage:'CURRENT_HOST_BOUND_ONLY',quick_ping_task:{status:'NOT_BOUND',task:null},other_runs:[],
+    owners:{...ready.owners,fit_ap_optical:{configured:true,state:'READY',drain:'UNCONFIRMED'}},optical_tasks:[task]}
+  const fetchMock=vi.fn().mockResolvedValueOnce(json(snapshot))
+  vi.stubGlobal('fetch',fetchMock)
+  expect((await getIntegerUnattendedTasks(scope)).optical_tasks).toEqual([task])
+  const failed={...task,state:'FAILED',outcome:'FAILED',preparation:{...preparation,terminal_unconfirmed:false,recovery_available:false}}
+  fetchMock.mockResolvedValueOnce(json({...snapshot,optical_tasks:[failed]}))
+  expect((await getIntegerUnattendedTasks(scope)).optical_tasks).toEqual([failed])
+  for(const invalid of [
+    {...task,individual_cancel_available:true},
+    {...task,raw_receipt_sha256:'a'.repeat(64)},
+    {...task,state:'RUNNING'},
+    {...task,preparation:{...preparation,batch_id:'wrong'}},
+    {...failed,preparation:{...failed.preparation,recovery_available:true}},
+  ]){
+    fetchMock.mockResolvedValueOnce(json({...snapshot,optical_tasks:[invalid]}))
+    await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('FIT-AP 光衰持久任务范围未确认')
+  }
+})

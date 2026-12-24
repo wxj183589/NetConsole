@@ -187,16 +187,25 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 "outcome":task.outcome,"fact_count":task.fact_count,"individual_cancel_available":active or task.state in {"ADMITTED","DISPATCH_CLAIMED","RUNNING","DRAIN_UNCONFIRMED"}}
 
     def control_tasks(self,scheduler):
+        from netconsole.backend.v2_product_runtime_mesh import _MAX_RETAINED
         with self._lock:items=tuple(self._prepared.values())
-        if not items:return []
         rows=[]
+        preparations=[]
         try:
             with self._admission.hold_site() as (site,_,__):
                 for item in items:
                     try:rows.append(self._control_row(item,scheduler,site))
                     except (OSError,RuntimeError,ValueError,DatabaseError):continue
+                if self.batch is not None:
+                    active_count=sum(row["individual_cancel_available"] for row in rows)
+                    preparations=self.batch.preparation_control_tasks(site,max(0,_MAX_RETAINED-active_count))
         except (OSError,RuntimeError,ValueError,DatabaseError):pass
-        return rows
+        # Preserve every active owned Task ahead of historical terminal rows.
+        # Unmounted preparation records consume only current-view capacity;
+        # the separate persistent Tasks history retains the full set.
+        active=[row for row in rows if row["individual_cancel_available"]]
+        terminal=[row for row in reversed(rows) if not row["individual_cancel_available"]]
+        return (active+preparations+terminal)[:_MAX_RETAINED]
 
     def cancel_exact_task(self,scheduler,task_id,session_id):
         with self._lock:
