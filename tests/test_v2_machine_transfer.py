@@ -2307,6 +2307,26 @@ def test_mr_mesh_return_verifies_original_command_and_host_positive_observations
         result=client.get(f"{url}/{bound.task_id}/raw",params=params,headers=headers)
         assert result.status_code==200,result.text
         assert result.content==payload and result.headers["x-netconsole-raw-payload-sha256"]==sha256(payload).hexdigest()
+        if stage=="after_terminal":
+            ledger_path=recipient.directory/"raw"/"machine-transfer"/"import-ledger.json"
+            original_ledger=ledger_path.read_bytes()
+            drift=json.loads(original_ledger)
+            assert len(drift["packages"])==1
+            drift["packages"][0]["revision"]=2
+            ledger_path.write_bytes(transfer._canonical(drift))
+            try:
+                invalid=client.get(url+"/observations",params=selection,headers=headers)
+                assert invalid.status_code in (403,503),invalid.text
+                assert "items" not in invalid.json()
+                invalid_raw=client.get(f"{url}/{bound.task_id}/raw",params=params,headers=headers)
+                assert invalid_raw.status_code in (403,503)
+                invalid_export=client.get("/api/v2/integer/history-index/mesh-observation-export",params=export_scope,headers=headers)
+                assert invalid_export.status_code==409,invalid_export.text
+                assert invalid_export.json()=={"detail":"Mesh-Link export limit or evidence mismatch; no partial file"}
+            finally:
+                ledger_path.write_bytes(original_ledger)
+            assert client.get(url+"/observations",params=selection,headers=headers).json()==observed.json()
+
 
 
 from test_v2_persistent_ac_mesh_link import native_ac, _capture
@@ -2490,6 +2510,26 @@ def test_ac_mesh_return_verifies_original_command_and_host_positive_observations
         result=client.get(f"{url}/{item.task_id}/raw",params=params,headers=headers)
         assert result.status_code==200,result.text
         assert result.content==payload and result.headers["x-netconsole-raw-payload-sha256"]==sha256(payload).hexdigest()
+        if stage=="after_terminal":
+            ledger_path=recipient.directory/"raw"/"machine-transfer"/"import-ledger.json"
+            original_ledger=ledger_path.read_bytes()
+            drift=json.loads(original_ledger)
+            assert len(drift["packages"])==1
+            drift["packages"][0]["revision"]=2
+            ledger_path.write_bytes(transfer._canonical(drift))
+            try:
+                invalid=client.get(url+"/observations",params=selection,headers=headers)
+                assert invalid.status_code in (403,503),invalid.text
+                assert "items" not in invalid.json()
+                invalid_raw=client.get(f"{url}/{item.task_id}/raw",params=params,headers=headers)
+                assert invalid_raw.status_code in (403,503)
+                invalid_export=client.get("/api/v2/integer/history-index/mesh-observation-export",params=export_scope,headers=headers)
+                assert invalid_export.status_code==409,invalid_export.text
+                assert invalid_export.json()=={"detail":"Mesh-Link export limit or evidence mismatch; no partial file"}
+            finally:
+                ledger_path.write_bytes(original_ledger)
+            assert client.get(url+"/observations",params=selection,headers=headers).json()==observed.json()
+
 
 
 @pytest.mark.parametrize(

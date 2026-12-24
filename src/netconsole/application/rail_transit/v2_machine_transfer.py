@@ -2251,13 +2251,10 @@ def _verify_imported_mesh_evidence(site, root, held, item, *, operation, include
         raise PermissionError("imported Mesh-Link mapped identity differs")
     ledger_handle,_=_pin_raw_object(root,folder/"import-ledger.json",held)
     ledger=root.api.read_snapshot(ledger_handle,root.api.snapshot_length(ledger_handle,MAX_TRANSFER_BYTES))
-    value=json.loads(ledger)
-    if type(value) is not dict or value.keys()!={"schema","packages"} or value["schema"]!=1 or type(value["packages"]) is not list or _canonical(value)!=ledger:
-        raise ValueError("imported Mesh-Link package ledger invalid")
-    matches=[entry for entry in value["packages"] if type(entry) is dict and type(entry.get("package_id")) is str
-             and _HEX64.fullmatch(entry["package_id"]) and entry["package_id"].startswith(prefix)
-             and (entry.get("source_id"),entry.get("generation_id"))==(bound.source_id,bound.generation_id)
-             and type(entry.get("task_bindings")) is list and [remote,bound.task_id] in entry["task_bindings"]]
+    packages=_decode_import_ledger(ledger)
+    matches=[entry for entry in packages if entry["package_id"].startswith(prefix)
+             and (entry["source_id"],entry["generation_id"])==(bound.source_id,bound.generation_id)
+             and [remote,bound.task_id] in entry["task_bindings"]]
     if len(matches)!=1 or _returned_raw_evidence(matches[0]["package_id"],fact,payload)!=(bound.raw_locator,body):
         raise PermissionError("imported Mesh-Link package is not durably reconciled")
     expected=host_rows(site,fact,payload,session=bound.session_id,target=bound.device_id,address_id=bound.address_id,
