@@ -293,4 +293,22 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
             proof=owner.read_collection_evidence(int(task_id))
             assert json.loads(proof.payload)==_OUTPUTS and proof.task.state=="COMPLETED"
         assert len(set(row["task_id"] for row in result["items"]))==2
+        def control():
+            response=client.get("/api/v2/integer/unattended/tasks",params={"site_id":str(site.site_id),"launch_id":f.launch},headers=headers)
+            assert response.status_code==200,response.text
+            return next(run for run in response.json()["other_runs"] if run["owner"]=="ac_fit_ap_resources")["tasks"][0]
+        terminal=control()
+        observed=next(row for row in result["items"] if str(row["task_id"])==str(terminal["task_id"]))
+        assert terminal["state"]=="COMPLETED" and terminal["raw_receipt_sha256"]==observed["raw_receipt_sha256"]
+        # A changed History index may not advertise a receipt or mask the real Tasks terminal status.
+        with closing(site._open("history",writable=True)) as db,db:
+            db.execute("UPDATE collection_history_index SET raw_receipt_sha256=? WHERE task_id=?",("0"*64,terminal["task_id"]))
+        damaged=control()
+        assert damaged==terminal|{"raw_receipt_sha256":None}
+        cancel=client.post(f'/api/v2/integer/unattended/tasks/{terminal["task_id"]}/cancel',
+            params={"site_id":str(site.site_id),"launch_id":f.launch,"session_id":str(terminal["session_id"]),"operation":"AC_FIT_AP_RESOURCES"},headers=headers)
+        assert cancel.status_code==200 and cancel.json()["drain"]=="DRAINED",cancel.text
+        with closing(site._open("history",writable=True)) as db,db:
+            db.execute("UPDATE collection_history_index SET raw_receipt_sha256=? WHERE task_id=?",(terminal["raw_receipt_sha256"],terminal["task_id"]))
+        assert control()==terminal
     assert owner.shutdown_drained
