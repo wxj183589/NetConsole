@@ -170,6 +170,7 @@ def test_ac_resource_current_requires_authenticated_desktop_session(enrolled_fit
 
 
 def test_ac_resource_capture_persists_raw_before_facts_and_reopens(enrolled_fit_ap, monkeypatch):  # noqa: F811
+    from dataclasses import replace
     site, approval, *_ = enrolled_fit_ap
     ac_address = site.register_management_address(approval.request.ac_id, "PRIMARY", "192.0.2.13")
     enrollment = approval.reservation.enrollment
@@ -263,13 +264,17 @@ def test_ac_resource_capture_persists_raw_before_facts_and_reopens(enrolled_fit_
     )
     transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
     transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
-    assert ac_resources.publish_approved_ac_resources(projection, task_id=admission.task_id) == 1
-    finish_collection_task(
-        view, admission, outcome="OBSERVED", fact_count=1,
-        raw_receipt_sha256=projection.receipt_sha256, raw_file_id="3" * 32,
-        receipt_file_id="4" * 32, raw_locator="ac_fit_ap_resources/session-12/1.raw",
-        observed_at_ns=projection.observed_at_ns,
-    )
+    with pytest.raises(PermissionError, match="exact collection admission"):
+        ac_resources.publish_approved_ac_resources(projection, admission=replace(admission, role="BACKUP"))
+    stop = Event()
+    stop.set()
+    with pytest.raises(InterruptedError, match="before terminal commit"):
+        ac_resources.publish_approved_ac_resources(projection, admission=admission, stop=stop)
+    assert read_fit_ap_resource_current(view, ac_id=request.ac_id, address_id=request.address_id)["status"] == "absent"
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT count(*) FROM fit_ap_resource_facts").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM collection_history_index").fetchone() == (0,)
+    assert ac_resources.publish_approved_ac_resources(projection, admission=admission) == 1
     assert raw_path.read_bytes() == projection.raw_payload
     assert receipt_path.stat().st_size > 0
     current = read_fit_ap_resource_current(view, ac_id=request.ac_id, address_id=request.address_id)

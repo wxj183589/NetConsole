@@ -23,7 +23,10 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
-from netconsole.repositories.v2_persistent_fit_ap_resources import publish_fit_ap_resource_snapshot, read_fit_ap_resource_current, verify_fit_ap_resource_fact
+from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission
+from netconsole.repositories.v2_persistent_fit_ap_resources import (
+    commit_terminal_fit_ap_resource_snapshot, read_fit_ap_resource_current, verify_fit_ap_resource_fact,
+)
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
 _RAW_LIMIT = 4 * 1024 * 1024
@@ -180,10 +183,21 @@ def capture_approved_ac_resources(
         )
 
 
-def publish_approved_ac_resources(projection: ApprovedAcResourceProjection, *, task_id: int) -> int:
-    """Verify the committed Raw pair and publish Current plus immutable Facts."""
+def publish_approved_ac_resources(
+    projection: ApprovedAcResourceProjection, *, admission: CollectionAdmission, stop: Event | None = None,
+) -> int:
+    """Verify the committed Raw pair and publish its terminal resource observation."""
     if runtime_mode() is not RuntimeMode.DESKTOP or type(projection) is not ApprovedAcResourceProjection:
         raise PermissionError("AC resource projection requires trusted Desktop approval")
+    capture = projection.capture
+    if type(admission) is not CollectionAdmission or (
+        admission.site_id, admission.operation, admission.session_id, admission.source_id,
+        admission.generation_id, admission.device_id, admission.address_id, admission.role,
+    ) != (
+        capture.site_id, "AC_FIT_AP_RESOURCES", projection.session_id, capture.source_id,
+        capture.generation_id, capture.ac_id, capture.address_id, capture.role,
+    ):
+        raise PermissionError("AC resource receipt differs from the exact collection admission")
     enrollment = projection.reservation.enrollment
     with (
         _reserve_persistent_v2_collector(
@@ -216,23 +230,11 @@ def publish_approved_ac_resources(projection: ApprovedAcResourceProjection, *, t
             raise ValueError("AC resource Dynamic differs from approval")
         with site.transaction_guard():
             _no_live_journals(dynamic)
-        count = publish_fit_ap_resource_snapshot(
-            site, task_id=task_id, session_id=projection.session_id,
-            ac_id=projection.capture.ac_id, address_id=projection.capture.address_id,
-            source_id=projection.capture.source_id, generation_id=projection.capture.generation_id,
-            observed_at_ns=projection.observed_at_ns, evidence=projection.raw_sha256,
-            resources=list(projection.resources),
-        )
-
-        verified = verify_fit_ap_resource_fact(
-            site, task_id=task_id, session_id=projection.session_id, ac_id=projection.capture.ac_id,
-            address_id=projection.capture.address_id, source_id=projection.capture.source_id,
-            generation_id=projection.capture.generation_id, observed_at_ns=projection.observed_at_ns,
+        return commit_terminal_fit_ap_resource_snapshot(
+            site, admission, observed_at_ns=projection.observed_at_ns,
             evidence=projection.raw_sha256, resources=list(projection.resources),
+            raw_receipt_sha256=projection.receipt_sha256, raw_file_id=raw_id, receipt_file_id=receipt_id, stop=stop,
         )
-        if count != verified:
-            raise ValueError("AC resource committed Fact count changed")
-        return verified
 
 
 def verify_ac_resource_readback(site, item, payload: bytes):

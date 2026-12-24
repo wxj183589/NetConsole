@@ -2,6 +2,7 @@
 from contextlib import closing, contextmanager
 from io import StringIO
 import json
+import sqlite3
 from threading import Event
 
 import pytest
@@ -18,6 +19,8 @@ from netconsole.backend.v2_product_runtime_mesh import runtime_finite_private_co
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
+from netconsole.repositories.v2_persistent_fit_ap_resources import read_fit_ap_resource_current
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
 
@@ -212,6 +215,46 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             assert client.get(path,params=params,headers=headers).json()["items"][0]["ap_name"]=="AP-01"
             with closing(site._open("history")) as db:
                 assert db.execute("SELECT count(*) FROM fit_ap_resource_facts").fetchone()==(1,)
+            view=_ReadOnlySite(site.directory,site.site_id,Event())
+            previous=read_fit_ap_resource_current(view,ac_id=ac,address_id=backup)
+            view.closed.set()
+            reject=False
+            refreshed={name:value.replace("AP-01","AP-02") for name,value in _OUTPUTS.items()}
+            commit_finish=collection_tasks._commit_collection_finish
+            failed_tasks=[]
+
+            def fail_after_observed_writes(db,task_site,admission,**prepared):
+                commit_finish(db,task_site,admission,**prepared)
+                if admission.operation=="AC_FIT_AP_RESOURCES" and prepared["outcome"]=="OBSERVED":
+                    assert calls[-1]=="closed"
+                    failed_tasks.append(admission.task_id)
+                    raise sqlite3.OperationalError("injected AC resource terminal write failure")
+
+            with monkeypatch.context() as fault:
+                fault.setattr(collection_tasks,"_commit_collection_finish",fail_after_observed_writes)
+                for name,value in refreshed.items():
+                    fault.setitem(_OUTPUTS,name,value)
+                retry=prepare("0123456789abcdef"*2)
+                assert retry["status"]=="prepared"
+                assert private({"command":"provide-ac-fit-ap-resources-credential","request_id":"0123456789abcdef"*2,
+                    "scope":retry["scope"],"port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+                failed=client.post(path+"/collect",params=params,headers={**headers,"x-netconsole-ac-resource-request":"0123456789abcdef"*2})
+                assert failed.status_code==200 and failed.json()["status"]=="raw_only",failed.text
+
+            failed_id=int(failed.json()["task_id"])
+            assert failed_tasks==[failed_id]
+            retained=owner.read_collection_evidence(failed_id)
+            assert json.loads(retained.payload)==refreshed
+            assert retained.task.state==retained.item.outcome=="RAW_ONLY"
+            assert retained.item.fact_count is None
+            assert retained.item.raw_receipt_sha256==failed.json()["raw_receipt_sha256"]
+            reopened=_ReadOnlySite(site.directory,site.site_id,Event())
+            recovered=read_fit_ap_resource_current(reopened,ac_id=ac,address_id=backup)
+            assert recovered==previous
+            with closing(reopened._open("history")) as db:
+                assert db.execute("SELECT task_id FROM fit_ap_resource_facts").fetchall()==[(int(task_id),)]
+                assert db.execute("SELECT outcome,fact_count,raw_receipt_sha256 FROM collection_history_index WHERE task_id=?",
+                    (failed_id,)).fetchone()==("RAW_ONLY",None,retained.item.raw_receipt_sha256)
             reject=False
             bad_outputs=[
                 {**_OUTPUTS,"display wlan ap all":"AP inventory format not recognized by collector"},
@@ -522,10 +565,24 @@ def test_native_ac_cold_current_refuses_unconfirmed_projection(ordinary,enrolled
         with f.runtime.hold_site() as (native_site,_,__):
             prior=read_collection_raw_evidence(native_site,first_task)
         publish=fixed.publish_approved_ac_resources
-        def commit_then_fail(projection,*,task_id):
-            assert publish(projection,task_id=task_id)==1
-            raise OSError("injected post-projection shutdown")
-        monkeypatch.setattr(fixed,"publish_approved_ac_resources",commit_then_fail)
+        def publish_legacy_projection_then_fail(projection, *, admission, stop):
+            # Model an observation left by the former split-commit writer.
+            # The cold reader must still refuse this persisted legacy shape.
+            from netconsole.repositories.v2_persistent_fit_ap_resources import publish_fit_ap_resource_snapshot
+
+            with raw._reserve_persistent_v2_collector(
+                projection.reservation, approved_static_file_id=projection.static_file_id,
+            ) as view:
+                assert publish_fit_ap_resource_snapshot(
+                    view, task_id=admission.task_id, session_id=admission.session_id,
+                    ac_id=admission.device_id, address_id=admission.address_id,
+                    source_id=admission.source_id, generation_id=admission.generation_id,
+                    observed_at_ns=projection.observed_at_ns, evidence=projection.raw_sha256,
+                    resources=list(projection.resources),
+                ) == 1
+            raise OSError("injected legacy post-projection shutdown")
+
+        monkeypatch.setattr(fixed, "publish_approved_ac_resources", publish_legacy_projection_then_fail)
         prepare(owner,"c"*32)
         failed=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-ac-resource-request":"c"*32})
         assert failed.status_code==200 and failed.json()["status"]=="raw_only",failed.text
