@@ -260,9 +260,15 @@ def test_two_selected_switches_share_finite_scheduler_and_exact_task_ownership(o
             if stop_first:
                 first_owner=owner.exact_dispatch_owner(device_a,a,"a"*32)
                 target=next(row for row in active if row["task_id"]==first_owner.last_task_id)
-                cancel=f'/api/v2/integer/unattended/tasks/{target["task_id"]}/cancel'
-                cancelled=client.post(cancel,params=scope|{"session_id":str(target["session_id"]),"operation":"SWITCH_PORT_INVENTORY"},headers=headers)
+                stop_query=query|{"device_id":str(device_a),"address_id":str(a)}
+                stop_headers=headers|{"x-netconsole-switch-port-request":"a"*32}
+                assert client.post(path+"/collect/stop",params=stop_query,headers=headers).status_code==403
+                assert client.post(path+"/collect/stop",params=stop_query|{"address_id":str(alternate)},headers=stop_headers).status_code==403
+                assert client.post(path+"/collect/stop",params=stop_query,headers=headers|{"x-netconsole-switch-port-request":"b"*32}).status_code==403
+                cancelled=client.post(path+"/collect/stop",params=stop_query,headers=stop_headers)
                 assert cancelled.status_code==202 and cancelled.json()["drain"]=="DRAIN_PENDING",cancelled.text
+                assert str(cancelled.json()["task_id"])==str(target["task_id"])
+                assert str(cancelled.json()["session_id"])==str(target["session_id"])
                 assert not owner.exact_dispatch_owner(device_b,b,"b"*32)._stop.is_set()
         finally:release.set()
         results=[future.result(timeout=8) for future in futures]
@@ -278,6 +284,10 @@ def test_two_selected_switches_share_finite_scheduler_and_exact_task_ownership(o
             assert proof.item.address_id==a and proof.item.device_id==device_a and proof.payload
             cold=client.get(f"/api/v2/integer/collection-history/{first_owner.last_task_id}/raw",params=query,headers=headers)
             assert cold.status_code==200 and cold.content==proof.payload
+            drained=client.post(path+"/collect/stop",params=stop_query,headers=stop_headers)
+            assert drained.status_code==200 and drained.json()["drain"]=="DRAINED"
+            assert drained.json()["state"]==stopped["state"]
+            assert str(drained.json()["task_id"])==str(first_owner.last_task_id)
         else:
             assert results[0].status_code==200 and results[0].json()["status"]=="observed",results[0].text
             evidence=owner.read_collection_evidence(int(results[0].json()["task_id"]))
