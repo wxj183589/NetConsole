@@ -428,3 +428,90 @@ def test_mixed_wait_outside_scheduler_is_cancellable_without_any_durable_task(mo
         qp=client.get("/api/v2/integer/quick-ping/batch/status",params=scope,headers=headers).json()["items"]
         hb=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["heartbeat_batch"]["items"]
         assert qp[0]["state"]=="NOT_STARTED" and qp[0]["task_id"] is None and hb[0]["state"]=="NOT_STARTED" and hb[0]["run_id"] is None
+
+
+@pytest.mark.parametrize("fail_primary",[False,True])
+def test_shared_device_heartbeat_releases_after_all_its_verified_quick_ping_addresses_not_other_device(monkeypatch,tmp_path,enrolled,fail_primary):
+    import json
+    from threading import Event
+    from netconsole.application.rail_transit import (
+        v2_persistent_heartbeat_desktop as adapter,
+        v2_persistent_quick_ping_facts as qp_facts,v2_persistent_quick_ping_raw as qp_raw,
+        v2_persistent_quick_ping_runner as qp_runner,v2_persistent_quick_ping_raw_provision as qp_provision,
+        v2_persistent_quick_ping_native as qp_native,
+    )
+    from netconsole.backend import electron_integer_quick_ping as qp_desktop
+    from test_v2_product_heartbeat_approval import _Child
+    from test_v2_persistent_heartbeat import _STAMP
+    from test_v2_persistent_collector_lease import _RAW_TIME
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,extra_devices=True)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (qp_facts,qp_raw,qp_runner,qp_provision):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (qp_raw,qp_provision):
+        monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    monkeypatch.setattr(qp_desktop,"runtime_mode",lambda:qp_desktop.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(qp_native,"runtime_mode",lambda:qp_desktop.RuntimeMode.DESKTOP)
+    active44,release44,entered_hb,release_hb,second_address_entered,release_second=Event(),Event(),Event(),Event(),Event(),Event()
+    exited=[]
+    class Child:
+        def __init__(self,target):self.target=target
+        def records(self):
+            try:
+                if self.target=="192.0.2.4":
+                    active44.set()
+                    assert release44.wait(12)
+                if self.target=="127.0.0.1":
+                    second_address_entered.set()
+                    assert release_second.wait(10)
+                for i in range(3):
+                    yield (json.dumps({"resp":{"host":self.target,"seq":i,"size":72,"rtt":.1}})+"\n").encode(),_RAW_TIME,100
+                    if i==0 and self.target=="192.0.2.1" and fail_primary:
+                        raise OSError("capture proof incomplete")
+                yield (json.dumps({"summary":{"host":self.target,"xmt":3,"rcv":3,"loss":0}})+"\n").encode(),"2026-12-21T00:01:01.123+08:00",100
+            finally:
+                exited.append(self.target)
+        def request_stop(self):release44.set();release_second.set()
+        def finish(self):return 0
+    monkeypatch.setattr(qp_native,"_spawn_desktop",lambda target,*_:Child(target))
+    def fping(**kwargs):
+        assert "192.0.2.1" in exited and "127.0.0.1" in exited
+        assert ("192.0.2.4" in exited)==fail_primary
+        kwargs["process_observer"](_Child())
+        entered_hb.set()
+        assert release_hb.wait(10)
+        kwargs["persist_timed_output"](json.dumps({"resp":{"host":kwargs["target"],"seq":1,"rtt":4.25}}).encode(),_STAMP,kwargs["timeout_ms"])
+        return iter(())
+    monkeypatch.setattr(adapter,"run_fping_v5_json",fping)
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    primary={"device_id":"11","address_id":"21"}
+    backup={"device_id":"11","address_id":"22"}
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,
+        runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json=primary).status_code==200
+        plan={"quick_ping_targets":[primary,{"device_id":"44","address_id":"24"},backup],"heartbeat_targets":[primary],
+              "syslog":False,"syslog_revision":None,"period_seconds":3600}
+        assert client.post("/api/v2/integer/unattended/start",params=scope,headers=headers,json=plan).status_code==202
+        try:
+            assert active44.wait(5) and second_address_entered.wait(5)
+            assert not entered_hb.is_set(),"same device admitted before selected backup ended"
+            release_second.set()
+            if fail_primary:
+                _wait(lambda: "127.0.0.1" in exited)
+                assert not entered_hb.is_set(),"unconfirmed primary must not release early"
+                release44.set()
+                assert entered_hb.wait(5)
+            else:
+                assert entered_hb.wait(5),"verified same device was held behind unrelated long-running QP"
+                batch=client.get("/api/v2/integer/quick-ping/batch/status",params=scope,headers=headers).json()
+                proven=[row for row in batch["items"] if str(row["device_id"])=="11"]
+                assert len(proven)==2 and all(row["state"]==row["persisted_state"]=="COMPLETED" and row["facts"]==3 for row in proven)
+                assert batch["items"][1]["state"]=="RUNNING" and "192.0.2.4" not in exited
+            release44.set();release_hb.set()
+            _wait(lambda:client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["cycle"]["state"]==("FAILED" if fail_primary else "WAITING"))
+            status=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
+            assert status["heartbeat_batch"]["items"][0]["observed"]==1
+        finally:
+            release44.set();release_hb.set();release_second.set()
+            _wait(lambda:client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200)

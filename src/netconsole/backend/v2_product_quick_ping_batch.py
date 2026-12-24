@@ -228,7 +228,7 @@ class ProductQuickPingBatch:
         finally:
             self._drain_lock.release()
 
-    def start(self, payload, *, peer_complete: Event | None = None):
+    def start(self, payload, *, peer_complete: Event | None = None, on_device_complete: Callable[[int], None] | None = None):
         targets = parse_quick_ping_batch(payload)
         with self._lock:
             if self._closed or not self._lease_active():
@@ -242,6 +242,9 @@ class ProductQuickPingBatch:
             self._rows = [_TargetOutcome(item.device_id,item.address_id) for item in targets]
         try:
             remaining = list(self._rows)
+            device_rows={}
+            if on_device_complete is not None:
+                for row in self._rows:device_rows.setdefault(row.device_id,[]).append(row)
             inflight = {}
             wake = Event()
             # One accepted ticket per device; completion of an independent
@@ -254,6 +257,15 @@ class ProductQuickPingBatch:
                         continue
                     self._join_one(*ticket)
                     del inflight[device_id]
+                    if on_device_complete is not None and not self._stop.is_set():
+                        with self._lock:
+                            verified=all(row.state=="COMPLETED" and row.persisted_state=="COMPLETED"
+                                for row in device_rows[device_id])
+                        if verified:
+                            # The future completed only after its scheduler
+                            # fence released; all selected addresses have
+                            # separately verified durable completion.
+                            on_device_complete(device_id)
                 waiting_capacity=False
                 attempted_waiting=set()
                 while (remaining and not self._stop.is_set()
@@ -284,7 +296,7 @@ class ProductQuickPingBatch:
                 deadlines = [ticket[3] for ticket in inflight.values()
                              if not ticket[2].running() and not ticket[2].done()]
                 wait=max(0.0,min(deadlines)-monotonic()) if deadlines else None
-                if waiting_capacity or peer_complete is not None and not peer_complete.is_set() and remaining:
+                if waiting_capacity or peer_complete is not None and remaining and len(inflight)<self._scheduler.max_active:
                     wait=.05 if wait is None else min(wait,.05)
                 wake.wait(wait)
         finally:
