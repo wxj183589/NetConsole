@@ -559,6 +559,7 @@ def test_quick_ping_only_continuation_allows_independent_heartbeat_without_bypas
         else:assert not qp_exited.is_set()
         kwargs["persist_timed_output"](json.dumps({"resp":{"host":kwargs["target"],"seq":1,"rtt":4.25}}).encode(),_STAMP,kwargs["timeout_ms"])
         hb_entered.set()
+        assert kwargs["stop_event"].wait(8)
         return iter(())
     monkeypatch.setattr(adapter,"run_fping_v5_json",fping)
     scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
@@ -585,10 +586,15 @@ def test_quick_ping_only_continuation_allows_independent_heartbeat_without_bypas
             else:
                 assert hb_entered.wait(5)
                 assert not qp_exited.is_set()
-                qp_release.set()
             result=hb.result(timeout=8)
             assert result.status_code==202,result.text
             assert hb_entered.wait(5)
+            stopped=client.post("/api/v2/integer/heartbeat/stop",params=scope,headers=headers)
+            assert stopped.status_code==200 and stopped.json()["drained"],stopped.text
+            if not same_device:
+                assert not qp_exited.is_set()
+                assert client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["cycle"]["active"]
+                qp_release.set()
             _wait(lambda:client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["cycle"]["rounds_completed"]==1)
             _wait(lambda:client.get("/api/v2/integer/heartbeat/status",params=scope,headers=headers).json()["drained"])
             facts=client.get("/api/v2/integer/heartbeat/facts",params=scope,headers=headers)
@@ -635,3 +641,48 @@ def test_heartbeat_request_claim_blocks_aggregate_heartbeat_and_waits_for_shutdo
         _wait(lambda:client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200)
         tasks=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()
         assert not tasks["other_runs"] and not tasks["heartbeat_batch_windows"]
+
+
+def test_ordinary_heartbeat_stop_cannot_cancel_aggregate_owned_window(monkeypatch,tmp_path,enrolled):
+    import json
+    from threading import Event
+    from netconsole.application.rail_transit import v2_persistent_heartbeat_desktop as adapter
+    from test_v2_product_heartbeat_approval import _Child
+    from test_v2_persistent_heartbeat import _STAMP
+    owned,_,__,___,____=runtime_site_fixture(monkeypatch,tmp_path,enrolled,extra_devices=True)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    entered,exited=Event(),Event()
+    def fping(**kwargs):
+        kwargs["process_observer"](_Child())
+        kwargs["persist_timed_output"](json.dumps({"resp":{"host":kwargs["target"],"seq":1,"rtt":4.25}}).encode(),_STAMP,kwargs["timeout_ms"])
+        entered.set()
+        try:assert kwargs["stop_event"].wait(12)
+        finally:exited.set()
+        return iter(())
+    monkeypatch.setattr(adapter,"run_fping_v5_json",fping)
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    chosen={"device_id":"11","address_id":"22"}
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,
+        runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
+        plan={"quick_ping_targets":[],"heartbeat_target":chosen,"syslog":False,"syslog_revision":None,"period_seconds":3600}
+        assert client.post("/api/v2/integer/unattended/start",params=scope,headers=headers,json=plan).status_code==202
+        try:
+            assert entered.wait(5)
+            status=client.get("/api/v2/integer/heartbeat/status",params=scope,headers=headers).json()
+            assert status["run_id"] is not None and not status["drained"]
+            denied=client.post("/api/v2/integer/heartbeat/stop",params=scope,headers=headers)
+            assert denied.status_code==409,denied.text
+            assert not exited.is_set()
+            still=client.get("/api/v2/integer/heartbeat/status",params=scope,headers=headers).json()
+            assert still["run_id"]==status["run_id"] and not still["drained"]
+            stop_path=f"/api/v2/integer/unattended/heartbeat-runs/{status['run_id']}/stop"
+            _wait(lambda:client.post(stop_path,params=scope,headers=headers).status_code==200)
+            assert exited.wait(3)
+            facts=client.get("/api/v2/integer/heartbeat/facts",params=scope,headers=headers)
+            assert facts.status_code==200 and facts.json()["count"]==1
+        finally:
+            _wait(lambda:client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200)
+        terminal=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
+        assert terminal["state"]=="DRAINED" and not terminal["cycle"]["active"]

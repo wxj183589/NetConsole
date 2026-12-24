@@ -137,6 +137,7 @@ function nativeErrorText(cause: unknown, operation: 'status' | 'start' | 'stop' 
   const detail = apiErrorDetail(cause)
   if (detail.status === 401) return '当前会话未认证，未取得 Heartbeat 数据。'
   if (detail.status === 403) return '当前工作区暂未授权 Heartbeat。'
+  if (detail.status === 409 && operation === 'stop' && detail.message.includes('Heartbeat belongs to unattended capture or an existing stop')) return '当前 Heartbeat 由无人值守任务管理或停止正在进行，请在任务中心或无人值守中确认。'
   if (detail.status === 409) return 'Heartbeat 当前范围已变化，请刷新局点后重试。'
   if (detail.status === 503) return operation === 'stop' ? '停止尚未确认完成，请刷新状态或再次停止。' : 'Heartbeat 当前不可用，请稍后重试。'
   return operation === 'readback' ? 'Heartbeat 数据暂时不可用，请稍后重试。' : 'Heartbeat 请求失败，请稍后重试。'
