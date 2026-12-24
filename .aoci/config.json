@@ -319,6 +319,72 @@
         "created_by": "human",
         "order": 0,
         "enabled": true
+      },
+      {
+        "rule_id": "v2-core-exclude-tests",
+        "action": "exclude",
+        "pattern": "tests",
+        "pattern_kind": "directory",
+        "reason": "测试代码与测试夹具用于验证，不属于 NetConsole V2 产品实现认知主体。",
+        "source": "user",
+        "created_by": "human",
+        "order": 0,
+        "enabled": true
+      },
+      {
+        "rule_id": "v2-core-exclude-scripts",
+        "action": "exclude",
+        "pattern": "scripts",
+        "pattern_kind": "directory",
+        "reason": "构建、测试、质量门禁、维护及开发辅助脚本不作为 V2 产品源码认知对象。",
+        "source": "user",
+        "created_by": "human",
+        "order": 0,
+        "enabled": true
+      },
+      {
+        "rule_id": "v2-core-exclude-agent-assets",
+        "action": "exclude",
+        "pattern": ".agents",
+        "pattern_kind": "directory",
+        "reason": "Agent Skills、提示词和工作流配置属于研发工具资产，不属于产品源码。",
+        "source": "user",
+        "created_by": "human",
+        "order": 0,
+        "enabled": true
+      },
+      {
+        "rule_id": "v2-core-exclude-tools",
+        "action": "exclude",
+        "pattern": "tools",
+        "pattern_kind": "directory",
+        "reason": "独立开发工具和辅助工具不属于 V2 产品运行时代码主体。",
+        "source": "user",
+        "created_by": "human",
+        "order": 0,
+        "enabled": true
+      },
+      {
+        "rule_id": "v2-core-exclude-github",
+        "action": "exclude",
+        "pattern": ".github",
+        "pattern_kind": "directory",
+        "reason": "CI、工作流和仓库治理配置不属于产品业务源码。",
+        "source": "user",
+        "created_by": "human",
+        "order": 0,
+        "enabled": true
+      },
+      {
+        "rule_id": "v2-docs-observe",
+        "action": "observe",
+        "pattern": "docs",
+        "pattern_kind": "directory",
+        "reason": "文档可作为辅助依据和变更观察对象，不纳入产品代码主体认知。",
+        "source": "user",
+        "created_by": "human",
+        "order": 0,
+        "enabled": true
       }
     ]
   },
