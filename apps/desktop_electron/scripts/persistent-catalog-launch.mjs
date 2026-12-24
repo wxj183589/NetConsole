@@ -866,9 +866,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     const requestId = randomBytes(16).toString('hex')
     const line = JSON.stringify({ command:'start-fit-ap-batch', request_id:requestId, site_id:siteId, launch_id:launchId, targets }) + '\n'
     if (line.length > 256 * 1024) return 'failed'
-    return runtimePrivateAction(line,'start-fit-ap-batch',requestId,15000,msg => {
+    const result = await runtimePrivateAction(line,'start-fit-ap-batch',requestId,15000,msg => {
       return msg.status === 'accepted' ? Object.freeze({status:'accepted',batchId:requestId}) : msg.status
     })
+    // An uncertain acknowledgement still belongs to this exact private
+    // request. Never recover by adopting whichever older group is visible.
+    return result === 'unconfirmed' ? Object.freeze({status:'unconfirmed',batchId:requestId}) : result
   }
   async function startConfigBatch(targets) {
     if (!runtimeCollectionOperations.includes('config-snapshot') || !localSshConfiguration || !Array.isArray(targets)

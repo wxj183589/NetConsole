@@ -871,7 +871,7 @@ import {createHash} from 'node:crypto'
 import {createInterface} from 'node:readline'
 const input=createInterface({input:process.stdin})
 const emit=value=>process.stdout.write(JSON.stringify(value)+'\\n')
-let initial,server,pending,terminal,uncertainUpgrade=false,count=0
+let initial,server,pending,terminal,opticalGroup,uncertainUpgrade=false,count=0
 input.on('line',line=>{
  const msg=JSON.parse(line)
  if(!initial){
@@ -882,6 +882,7 @@ input.on('line',line=>{
     res.setHeader('Cache-Control','no-store')
     const data=value=>res.end(JSON.stringify(value))
     if(url.pathname==='/api/v2/integer/ready')return data({model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',site_id:'8',launch_id:initial.launch_id})
+    if(url.pathname==='/api/v2/integer/catalog/fit-ap-optical/batch/status'&&opticalGroup)return data({site_id:'8',launch_id:initial.launch_id,batch_id:opticalGroup.id,status:'completed',items:opticalGroup.targets})
     if(!pending&&url.pathname.endsWith('/collect'))throw new Error('cancelled or unprepared caller reached HTTP collection')
     if(!pending||q.get('site_id')!=='8'||q.get('requested_launch_id')!==initial.launch_id){res.writeHead(403).end();return}
     const acResources=pending.operation==='ac-fit-ap-resources'
@@ -951,7 +952,11 @@ input.on('line',line=>{
      && msg.targets[0].device_id==='9'&&msg.targets[1].device_id==='10'
      && msg.targets.every(t=>Object.keys(t).sort().join(',')==='ac_id,address,address_id,device_id,role')
      && !('password' in msg)&&Object.keys(msg).sort().join(',')==='command,launch_id,request_id,site_id,targets'
-   emit({event:msg.command,request_id:msg.request_id,status:valid?'accepted':'failed'})
+   if(valid)opticalGroup={id:msg.request_id,targets:msg.targets}
+   // Simulate the actual child accepting this private request but its ACK
+   // never reaches the parent. The authenticated status endpoint still knows
+   // the precise private group identity.
+   if(!valid||msg.targets[0].address!=='192.0.2.199')emit({event:msg.command,request_id:msg.request_id,status:valid?'accepted':'failed'})
  }else if(msg.command==='start-ac-resource-batch'){
    const valid=msg.site_id==='8'&&msg.launch_id===initial.launch_id&&msg.targets.length===1
      &&msg.targets[0].ac_id==='3'&&msg.targets[0].address_id==='6'&&msg.targets[0].role==='PRIMARY'
@@ -1124,6 +1129,16 @@ input.on('line',line=>{
     const upload=await owned.prepareRuntimeSftpUpload('2','/home','new.bin',3,'a'.repeat(64))
     assert.match(upload.requestId,/^[a-f0-9]{32}$/)
     assert.equal(upload.scope.target,'/home/new.bin')
+    const unconfirmedTargets=[{device_id:'9',address_id:'6',ac_id:'3',role:'PRIMARY',address:'192.0.2.199'},{device_id:'10',address_id:'7',ac_id:'3',role:'BACKUP',address:'192.0.2.2'}]
+    const uncertainBatch=await owned.startOpticalBatch(unconfirmedTargets)
+    assert.equal(uncertainBatch.status,'unconfirmed')
+    assert.match(uncertainBatch.batchId,/^[a-f0-9]{32}$/)
+    assert.notEqual(uncertainBatch.batchId,batch.batchId)
+    const batchStatus=await fetch(owned.baseUrl+'/api/v2/integer/catalog/fit-ap-optical/batch/status',{headers:{'X-NetConsole-Session':owned.token}})
+    assert.equal(batchStatus.status,200)
+    const group=await batchStatus.json()
+    assert.equal(group.batch_id,uncertainBatch.batchId)
+    assert.deepEqual(group.items,unconfirmedTargets)
     await owned.close(); owned=undefined
   } finally {if(owned)await owned.close().catch(()=>undefined);await unlink(executable);await rmdir(root)}
 })

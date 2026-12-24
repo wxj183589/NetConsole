@@ -177,7 +177,7 @@ export interface OwnedPersistentCatalog {
     cancel():Promise<'cancelled'|'failed'|'unconfirmed'>
   }>
   readonly startConfigBatch?: (targets: readonly V2ConfigBatchTarget[]) => Promise<'failed' | 'unconfirmed' | {status:'accepted',batchId:string}>
-  readonly startOpticalBatch?: (targets: readonly V2OpticalBatchTarget[]) => Promise<'failed' | 'unconfirmed' | {status:'accepted',batchId:string}>
+  readonly startOpticalBatch?: (targets: readonly V2OpticalBatchTarget[]) => Promise<'failed' | {status:'accepted'|'unconfirmed',batchId:string}>
   readonly prepareRuntimeSftpDirectory?: (handle:string,directory:string,name:string)=>
     Promise<'failed'|'exists'|'unconfirmed'|{requestId:string;scope:{target:string;session:NativeTerminalSession}}>
   readonly prepareRuntimeSftpRename?: (handle:string,source:string,name:string)=>

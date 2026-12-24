@@ -31,3 +31,11 @@ it('rejects an unverified accepted batch identifier', async () => {
   mocks.start.mockResolvedValue({ status: 'accepted', batchId: 'not-a-batch' })
   await expect(startOpticalBatch(targets)).rejects.toThrow('AP 批量启动返回无效结果')
 })
+
+it('preserves an exact group identity on uncertain private ACK and rejects malformed tokens', async()=>{
+  const batchId='b'.repeat(32)
+  mocks.start.mockResolvedValueOnce({status:'unconfirmed',batchId})
+  await expect(startOpticalBatch(targets)).resolves.toEqual({status:'unconfirmed',batchId})
+  mocks.start.mockResolvedValueOnce({status:'unconfirmed',batchId:'wrong'})
+  await expect(startOpticalBatch(targets)).rejects.toThrow('AP 批量启动返回无效结果')
+})

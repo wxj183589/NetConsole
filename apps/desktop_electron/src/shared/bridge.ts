@@ -138,7 +138,7 @@ export interface V2OpticalBatchTarget {
   readonly role: 'PRIMARY' | 'BACKUP'
   readonly address: string
 }
-export type V2OpticalBatchResult = { status: 'accepted'; batchId: string } | { status: 'cancelled' | 'failed' | 'unconfirmed' }
+export type V2OpticalBatchResult = { status: 'accepted'; batchId: string } | { status: 'unconfirmed'; batchId?: string } | { status: 'cancelled' | 'failed' }
 
 export interface FileFilter {
   name: string

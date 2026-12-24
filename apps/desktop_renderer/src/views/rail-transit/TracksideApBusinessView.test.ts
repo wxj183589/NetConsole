@@ -1096,7 +1096,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
-  it.each(['raw-only', 'operator-stop', 'site-change','drain-unconfirmed','start-unconfirmed'] as const)('uses ordinary runtime selected AP collection, exact readback and safe queue stop (%s)', async scenario => {
+  it.each(['raw-only', 'operator-stop', 'site-change','drain-unconfirmed','start-unconfirmed','start-old-batch','reopen-active'] as const)('uses ordinary runtime selected AP collection, exact readback and safe queue stop (%s)', async scenario => {
     const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const base: NativeRow = {
       fit_ap_id: '9007199254740995', ac_id: 3, planning_state: 'not_recorded', association_state: 'unavailable',
@@ -1133,9 +1133,17 @@ describe('TracksideApBusinessView mounted behavior', () => {
       items:targets.map((target,index)=>({...target,name:rows[index].ap_name,state:index===0?'observed' as const:'not_submitted' as const,
         task_id:index===0?'11':null,session_id:index===0?'21':null,raw_receipt_sha256:index===0?'a'.repeat(64):null,
         fact_count:index===0?1:null,reason:null}))}
-    platformMocks.startOpticalBatch.mockResolvedValue({status:scenario==='start-unconfirmed'?'unconfirmed':'accepted',batchId})
-    platformMocks.getOpticalBatch.mockResolvedValueOnce({site_id:scope.siteId,launch_id:scope.launchId,batch_id:null,status:'idle',items:[]})
+    platformMocks.startOpticalBatch.mockResolvedValue({status:scenario==='start-unconfirmed'||scenario==='start-old-batch'?'unconfirmed':'accepted',batchId})
+    if (scenario==='reopen-active') platformMocks.getOpticalBatch.mockResolvedValueOnce({
+      ...unconfirmedReadback,status:'running',
+      items:targets.map((target,index)=>({...target,name:rows[index].ap_name,state:'running',task_id:null,session_id:null,raw_receipt_sha256:null,fact_count:null,reason:null})),
+    })
+    else platformMocks.getOpticalBatch.mockResolvedValueOnce({site_id:scope.siteId,launch_id:scope.launchId,batch_id:null,status:'idle',items:[]})
     if (scenario === 'start-unconfirmed') platformMocks.getOpticalBatch.mockResolvedValueOnce(unconfirmedReadback)
+    else if (scenario === 'start-old-batch') platformMocks.getOpticalBatch.mockResolvedValueOnce({
+      ...unconfirmedReadback,batch_id:'f'.repeat(32),
+      items:unconfirmedReadback.items.map(item=>({...item,name:'PREVIOUS BATCH',role:'BACKUP',address:'192.0.2.99'})),
+    })
     else platformMocks.getOpticalBatch.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
     platformMocks.stopOpticalBatch.mockResolvedValue({status:'running'})
     setSiteContextMode('v2-product')
@@ -1146,6 +1154,16 @@ describe('TracksideApBusinessView mounted behavior', () => {
       ...ElementStubs, NcDataTable: NcDataTableStub, NcMultiValueFilter: NcMultiValueFilterStub, V2CollectionHistoryPanel: HistoryStub,
     } } })
     await flushPromises()
+    if (scenario==='reopen-active') {
+      const stop=buttons(wrapper,'停止批量采集并排空')[0]
+      expect(stop.attributes('disabled')).toBeUndefined()
+      await stop.trigger('click')
+      await flushPromises()
+      expect(platformMocks.stopOpticalBatch).toHaveBeenCalledExactlyOnceWith(scope,batchId)
+      expect(platformMocks.startOpticalBatch).not.toHaveBeenCalled()
+      wrapper.unmount()
+      return
+    }
     await buttons(wrapper, '选择本页 AP')[0].trigger('click')
     await buttons(wrapper, '核对采集目标')[0].trigger('click')
     await flushPromises()
@@ -1157,6 +1175,19 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
     expect(platformMocks.startOpticalBatch).toHaveBeenCalledExactlyOnceWith(targets)
     expect(platformMocks.requestV2NativeCollection).not.toHaveBeenCalled()
+    if (scenario === 'start-old-batch') {
+      const basket = wrapper.get('[aria-label="AP 原生批量任务"]')
+      expect(basket.text()).not.toContain('PREVIOUS BATCH')
+      expect(basket.text()).toContain('未能核实')
+      expect(buttons(wrapper,'停止批量采集并排空')[0].attributes('disabled')).toBeDefined()
+      expect(platformMocks.stopOpticalBatch).not.toHaveBeenCalled()
+      platformMocks.getOpticalBatch.mockResolvedValueOnce(unconfirmedReadback)
+      await buttons(wrapper,'刷新批次状态')[0].trigger('click')
+      await flushPromises()
+      expect(basket.text()).toContain('First AP · 192.0.2.11：实际事实及原始数据已经核证')
+      wrapper.unmount()
+      return
+    }
     if (scenario === 'start-unconfirmed') {
       const basket = wrapper.get('[aria-label="AP 原生批量任务"]')
       expect(platformMocks.getOpticalBatch).toHaveBeenCalledTimes(2)

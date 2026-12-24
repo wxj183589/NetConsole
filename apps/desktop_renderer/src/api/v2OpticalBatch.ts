@@ -39,7 +39,8 @@ export async function getOpticalBatch(scope:TracksideApBusinessScope,signal?:Abo
 function checkStartResult(value: V2OpticalBatchResult): V2OpticalBatchResult {
   if (!value || (value.status === 'accepted'
     ? typeof value.batchId !== 'string' || !/^[a-f0-9]{32}$/.test(value.batchId)
-    : !['cancelled', 'failed', 'unconfirmed'].includes(value.status))) {
+    : !['cancelled', 'failed', 'unconfirmed'].includes(value.status)
+      || (value.status === 'unconfirmed' && value.batchId !== undefined && (typeof value.batchId !== 'string' || !/^[a-f0-9]{32}$/.test(value.batchId))))) {
     throw new Error('AP 批量启动返回无效结果')
   }
   return value

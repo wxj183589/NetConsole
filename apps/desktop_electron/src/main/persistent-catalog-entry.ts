@@ -1056,12 +1056,12 @@ async function presentPersistentCatalog(
         const response=await fetch(owned.baseUrl+'/api/v2/integer/catalog/fit-ap-optical/batch/status?'+query,{
           headers:{'X-NetConsole-Session':owned.token},redirect:'error',signal:AbortSignal.timeout(3000),
         })
-        if (!response.ok || response.headers.get('cache-control')!=='no-store') return
-        const value=await response.json()
-        if (value?.site_id!==owned.siteId || value?.launch_id!==owned.launchId || value?.batch_id!==batchId) return
-        if (['completed','cancelled','partial','failed'].includes(value.status)) { opticalBatchFenced=false;return }
-        if (!['running','preflight','drain_unconfirmed'].includes(value.status)) return
-      } catch { return } // Unconfirmed ownership remains fenced until close.
+        if (response.ok && response.headers.get('cache-control')==='no-store') {
+          const value=await response.json()
+          if (value?.site_id===owned.siteId && value?.launch_id===owned.launchId && value?.batch_id===batchId
+            && ['completed','cancelled','partial','failed'].includes(value.status)) { opticalBatchFenced=false;return }
+        }
+      } catch { /* Keep exact ownership fenced; a later authenticated response may resolve it. */ }
       await new Promise(resolve => setTimeout(resolve,1000))
     }
   }
@@ -1138,7 +1138,7 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
       if (typeof result !== 'string') {
         opticalBatchFenced=true
         void monitorOpticalBatchFence(result.batchId)
-      } else if (result==='unconfirmed') opticalBatchFenced=true
+      }
       return typeof result === 'string' ? {status:result} : result
     })()
     collectionBatchPending.add('optical')

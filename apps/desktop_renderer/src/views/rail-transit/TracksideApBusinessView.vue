@@ -417,7 +417,7 @@ function invalidateNativeSelectionCheck(): void {
   nativeSelectionChecked.value = false
   nativeSelectionTargets.value = []
   nativeSelectionFailures.value = []
-  if (!nativeBatchBusy.value) {
+  if (!nativeCollectionBusy.value && !nativeBatchBusy.value && !nativeBatchUnconfirmed.value) {
     nativeBatchResults.value = []
     nativeBatchHistoryTarget.value = undefined
     nativeBatchNotice.value = ''
@@ -445,8 +445,12 @@ function selectNativeVisibleAp(): void {
   nativeSelectedApRows.value = [...nativeSelectedApRows.value, ...missing]
 }
 function clearNativeSelectedAp(): void {
+  if (nativeCollectionBusy.value || nativeBatchBusy.value || nativeBatchUnconfirmed.value) return
+  batchAttempt=undefined
+  currentNativeBatchId.value=undefined
+  batchPollController?.abort()
   nativeBatchRevision += 1
-  nativeBatchStop.value = true
+  nativeBatchStop.value = false
   nativeBatchResults.value = []
   nativeBatchHistoryTarget.value = undefined
   nativeBatchNotice.value = ''
@@ -514,6 +518,7 @@ const nativeOpticalBatchAvailable = computed(() => {
   return Boolean(nativeScope.value && getRuntimeConfig().v2OpticalBatch && getPlatformAdapter().startV2OpticalBatch)
 })
 const currentNativeBatchId = ref<string>()
+let batchAttempt: { batchId?:string; targets:NativeApSelectionTarget[] } | undefined
 let batchPollController: AbortController | undefined
 const batchStatusLabels: Record<OpticalBatchStatus['items'][number]['state'], [NativeBatchState,string]> = {
   waiting:['waiting','等待预检'], ready:['waiting','基础资料及凭据已核对'], blocked:['failed','关系或本机凭据未能核实，整个批次不会开始'],
@@ -551,9 +556,18 @@ async function pollNativeOpticalBatch(scope: NonNullable<typeof nativeScope.valu
     while (current()) {
       const result = await getOpticalBatch(scope,controller.signal,expected)
       if (!current()) return
+      if (expected !== undefined && result.batch_id !== expected) throw new Error('批次标识与本次提交不同')
       if (known.length && (result.items.length !== known.length || result.items.some((row,index) =>
         row.device_id !== known[index].deviceId || row.address_id !== known[index].addressId || row.ac_id !== known[index].acId
         || row.address !== known[index].address || row.role !== known[index].role))) throw new Error('批量结果与已选择范围不同')
+      // Reopened page may discover the current group once; subsequent polls
+      // and manual refreshes stay pinned to that same authenticated group.
+      if (expected === undefined && result.batch_id) {
+        expected=result.batch_id
+        known=result.items.map(row=>({deviceId:row.device_id,addressId:row.address_id,acId:row.ac_id,
+          role:row.role,address:row.address,name:row.name??row.address}))
+        batchAttempt={batchId:expected,targets:known}
+      }
       applyOpticalBatchStatus(result,known)
       if (!nativeBatchBusy.value) {
         if (result.status !== 'idle') await refreshNativeBusinessAfterCollection(result)
@@ -579,6 +593,7 @@ async function runNativeOpticalBatch(targets: NativeApSelectionTarget[]) {
   // new admission so an unconfirmed start cannot expose the previous batch
   // as the stop/recovery target.
   currentNativeBatchId.value = undefined
+  batchAttempt={targets:[...targets]}
   nativeBatchBusy.value = nativeCollectionBusy.value = true
   nativeBatchStop.value = false
   nativeBatchHistoryTarget.value = undefined
@@ -587,16 +602,17 @@ async function runNativeOpticalBatch(targets: NativeApSelectionTarget[]) {
   try {
     const result = await startOpticalBatch(targets.map(t => ({device_id:t.deviceId,address_id:t.addressId,ac_id:t.acId,role:t.role,address:t.address})))
     if (revision !== nativeBatchRevision || key !== nativeScopeKey.value || !pageActive.value) return
-    if (result.status === 'accepted') {
-      currentNativeBatchId.value = result.batchId
+    if (result.status === 'accepted' || (result.status === 'unconfirmed' && result.batchId)) {
+      batchAttempt={batchId:result.batchId,targets:[...targets]}
+      // Only the authenticated matching status may expose the stop target
+      // for an uncertain private acknowledgement.
+      if (result.status === 'accepted') currentNativeBatchId.value = result.batchId
+      else nativeBatchNotice.value = '启动结果未确认，正在核对本次提交的准确批次。'
       await pollNativeOpticalBatch(scope,key,revision,result.batchId,targets)
     } else if (result.status === 'unconfirmed') {
-      nativeBatchNotice.value = '启动结果未确认，正在读取当前批次状态。'
-      // The bridge could not prove admission, but the formal status endpoint
-      // remains the authority. Read it before exposing stop/recovery so any
-      // batch id is the one returned by the current runtime state.
-      await pollNativeOpticalBatch(scope,key,revision)
+      nativeBatchNotice.value = '本次启动标识未能核实，请关闭并重新打开本局点确认；不会认领此前批次。'
     } else {
+      batchAttempt=undefined
       nativeBatchNotice.value = result.status === 'cancelled' ? '已取消，没有开始采集。' : '批次未获准，未开始采集。'
       nativeBatchResults.value = nativeBatchResults.value.map(row => ({...row,state:'not_submitted',status:'未提交'}))
       nativeBatchBusy.value = nativeCollectionBusy.value = false
@@ -620,24 +636,34 @@ async function runNativeWholeGroup() {
 function refreshNativeOpticalBatch() {
   const scope = nativeScope.value
   if (!scope || !nativeOpticalBatchAvailable.value || !pageActive.value) return
-  void pollNativeOpticalBatch(scope,nativeScopeKey.value,++nativeBatchRevision)
+  if (batchAttempt && !batchAttempt.batchId) {
+    nativeBatchNotice.value = '本次启动标识未能核实，无法认领任何批次；请关闭并重新打开本局点确认。'
+    return
+  }
+  const expected=batchAttempt?.batchId ?? currentNativeBatchId.value
+  const known=batchAttempt?.targets ?? (expected ? nativeBatchResults.value.map(row=>row.target) : [])
+  void pollNativeOpticalBatch(scope,nativeScopeKey.value,++nativeBatchRevision,expected,known)
 }
 async function stopNativeSelectedAp() {
   const scope = nativeScope.value
   if (!scope || (!nativeBatchBusy.value && !nativeBatchUnconfirmed.value) || !currentNativeBatchId.value) return
-  const batchId = currentNativeBatchId.value
+  const batchId = currentNativeBatchId.value, key=nativeScopeKey.value
   const wasUnconfirmed=nativeBatchUnconfirmed.value
   nativeBatchStop.value = true
   nativeBatchNotice.value = '已请求停止，等待当前原生任务排空与持久证据确认。'
   try {
     const status=await stopOpticalBatch(scope,batchId)
-    if (wasUnconfirmed && nativeScopeKey.value && currentNativeBatchId.value===batchId) {
-      applyOpticalBatchStatus(status,nativeBatchResults.value.map(row=>row.target))
+    if (wasUnconfirmed && nativeScopeKey.value===key && currentNativeBatchId.value===batchId) {
+      const known=batchAttempt?.targets ?? nativeBatchResults.value.map(row=>row.target)
+      if(status.batch_id!==batchId || status.items.length!==known.length || status.items.some((row,index)=>
+        row.device_id!==known[index].deviceId || row.address_id!==known[index].addressId || row.ac_id!==known[index].acId
+        || row.address!==known[index].address || row.role!==known[index].role)) throw new Error('停止范围与原批次不同')
+      applyOpticalBatchStatus(status,known)
       if(nativeBatchBusy.value) refreshNativeOpticalBatch()
     }
   }
-  catch { nativeBatchNotice.value = '停止未确认，请刷新批次状态。' }
-  finally { nativeBatchStop.value = false }
+  catch { if (nativeScopeKey.value===key && currentNativeBatchId.value===batchId) nativeBatchNotice.value = '停止未确认，请刷新批次状态。' }
+  finally { if(nativeScopeKey.value===key) nativeBatchStop.value = false }
 }
 function openNativeBatchHistory(target: NativeApSelectionTarget): void {
   if (nativeBatchBusy.value || !nativeScope.value || !nativeBatchResults.value.some(result =>
@@ -2801,16 +2827,16 @@ onBeforeUnmount(() => {
       <section v-if="nativeSelectedApRows.length" class="content-card" aria-label="待采集 AP">
         <div class="actions">
           <strong>已选择 {{ nativeSelectedApRows.length }} 个 AP（最多 {{ NATIVE_AP_SELECTION_LIMIT }} 个，可跨页及站点筛选选择）</strong>
-          <el-select v-model="nativeSelectionRole" placeholder="选择管理地址角色" :disabled="nativeSelectionBusy || nativeBatchBusy || nativeOpticalReviewBusy">
+          <el-select v-model="nativeSelectionRole" placeholder="选择管理地址角色" :disabled="nativeSelectionBusy || nativeCollectionBusy || nativeBatchBusy || nativeOpticalReviewBusy">
             <el-option label="主管理地址" value="PRIMARY" />
             <el-option label="备用管理地址" value="BACKUP" />
           </el-select>
           <el-button :loading="nativeSelectionBusy" :disabled="nativeLoading || nativeBatchBusy || nativeOpticalReviewBusy" @click="checkNativeSelectedAp">核对采集目标</el-button>
-          <el-button :disabled="nativeBatchBusy || nativeOpticalReviewBusy" @click="clearNativeSelectedAp">清空选择</el-button>
+          <el-button :disabled="nativeCollectionBusy || nativeBatchBusy || nativeOpticalReviewBusy" @click="clearNativeSelectedAp">清空选择</el-button>
         </div>
         <div v-for="row in nativeSelectedApRows" :key="String(row.fit_ap_id)">
           {{ row.ap_name }} · {{ row.site || '未确认站点' }}
-          <el-button link :disabled="nativeSelectionBusy || nativeBatchBusy || nativeOpticalReviewBusy" @click="removeNativeSelectedAp(String(row.fit_ap_id))">移除</el-button>
+          <el-button link :disabled="nativeSelectionBusy || nativeCollectionBusy || nativeBatchBusy || nativeOpticalReviewBusy" @click="removeNativeSelectedAp(String(row.fit_ap_id))">移除</el-button>
         </div>
         <template v-if="nativeSelectionChecked">
           <p role="status">已核实 {{ nativeSelectionTargets.length }} 个目标，{{ nativeSelectionFailures.length }} 个目标待核查。核对基础资料不代表已经批准采集。</p>
@@ -2859,7 +2885,7 @@ onBeforeUnmount(() => {
           <el-button link @click="nativeBatchHistoryTarget = undefined">关闭历史</el-button>
           <V2CollectionHistoryPanel :key="`batch-history-${nativeBatchHistoryTarget.deviceId}-${nativeBatchHistoryTarget.addressId}`"
             :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="FIT_AP_OPTICAL"
-            :device-id="nativeBatchHistoryTarget.deviceId" :address-id="nativeBatchHistoryTarget.addressId" />
+            :device-id="nativeBatchHistoryTarget.deviceId" :address-id="nativeBatchHistoryTarget.addressId" :address-role="nativeBatchHistoryTarget.role" />
         </section>
       </section>
       <div class="pagination">
