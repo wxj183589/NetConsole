@@ -123,6 +123,51 @@ it('普通轮询失败时保留上一成功窗口，直到校验到新数据才�
   expect(query(calls('live-summary').at(-1)![0]).get('anchor_end_ms')).toBe(String(nextEnd))
 })
 
+it('手动刷新实时查询时保留上次窗口和失败提示，恢复后才替换', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  const view = open()
+  await flushPromises()
+  for (const [action, operation, content, stale] of [
+    ['返回实时 / 刷新', 'live-summary', 'ground-live-count', 'ground-live-stale'],
+    ['返回最新分组', 'live-loss-groups', 'ground-live-address-group', 'ground-live-group-stale'],
+  ]) {
+    let finish!: (value: ReturnType<typeof reply>) => void
+    request.mockRejectedValueOnce(new Error('manual refresh failed'))
+    await button(view, action!).trigger('click'); await flushPromises()
+    expect(view.find(`[data-testid="${content}"]`).exists()).toBe(true)
+    expect(view.get(`[data-testid="${stale}"]`).text()).toContain(new Date(end).toLocaleString())
+    const failedUrl = calls(operation!).at(-1)![0]
+    request.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    await button(view, action!).trigger('click')
+    expect(view.find(`[data-testid="${content}"]`).exists()).toBe(true)
+    expect(view.find(`[data-testid="${stale}"]`).exists()).toBe(true)
+    expect(calls(operation!).at(-1)![0]).toBe(failedUrl)
+    finish(reply(failedUrl, end + 10_000)); await flushPromises()
+    expect(view.find(`[data-testid="${stale}"]`).exists()).toBe(false)
+  }
+  expect(view.findAll('[role="alert"]')).toHaveLength(0)
+})
+
+it('固定历史窗口返回实时期间立即清除旧窗口', async () => {
+  const view = open()
+  await flushPromises()
+  await view.findAll('[data-testid="ground-live-address-group"]')[1]!.get('button').trigger('click')
+  await flushPromises()
+  expect(view.find('[data-testid="ground-live-pinned"]').exists()).toBe(true)
+  request.mockImplementationOnce(() => new Promise(() => {}))
+  await button(view, '返回实时 / 刷新').trigger('click')
+  expect(view.find('[data-testid="ground-live-count"]').exists()).toBe(false)
+  expect(view.find('[data-testid="ground-live-pinned"]').exists()).toBe(false)
+  expect(query(calls('live-summary').at(-1)![0]).has('anchor_end_ms')).toBe(false)
+
+  await button(view, '下一批IP').trigger('click'); await flushPromises()
+  expect(view.findAll('[data-testid="ground-live-address-group"]')).toHaveLength(1)
+  request.mockImplementationOnce(() => new Promise(() => {}))
+  await button(view, '返回最新分组').trigger('click')
+  expect(view.find('[data-testid="ground-live-address-group"]').exists()).toBe(false)
+  expect(query(calls('live-loss-groups').at(-1)![0]).has('anchor_end_ms')).toBe(false)
+})
+
 it('更换局点时清除上一成功窗口，并不接纳旧局点的轮询结果', async () => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
   const view = open()
