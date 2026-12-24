@@ -36,7 +36,7 @@ def _hold_native_trackside_optical_verifier(runtime, site, root):
             return
 
         def verify(fit_ap_id, address_id, rows):
-            if local is None or not any(row[2] == local.source_id for row in rows):
+            if local is not None and not any(row[2] == local.source_id for row in rows):
                 return True  # Peer/imported projection keeps its existing semantics.
             try:
                 target = preview_runtime_target(site, fit_ap_id, address_id)
@@ -46,7 +46,7 @@ def _hold_native_trackside_optical_verifier(runtime, site, root):
                 return False
             return True
 
-        yield verify if local is not None else None
+        yield verify
 
 
 def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,runtime=None) -> None:

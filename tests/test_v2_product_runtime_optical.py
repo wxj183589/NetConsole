@@ -1270,6 +1270,46 @@ def test_local_optical_history_reopens_original_values_and_exact_receipt_without
     assert calls==f.calls
 
 
+def test_native_optical_cold_missing_profile_rechecks_current(ordinary):
+    f = ordinary
+    token = "b" * 32
+    headers = {DESKTOP_SESSION_HEADER: token}
+    path = "/api/v2/integer/catalog/fit-ap-optical"
+    scope = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static",))
+
+    def app_for(runtime, owner, scheduler):
+        app = FastAPI()
+        app.add_middleware(DesktopSessionMiddleware, token=token)
+        install_persistent_fit_ap_optical_route(app, scope, runtime.launch_id, runtime_owner=owner, scheduler=scheduler)
+        return app
+
+    params = {"site_id": str(f.site.site_id), "requested_launch_id": f.launch,
+              "fit_ap_id": str(f.ap), "address_id": str(f.backup)}
+    selected = f.coordinator.prepare(f.ap, f.backup, token)
+    f.coordinator.provide(token, selected, 22, "fixture", "synthetic")
+    with open_catalog_collection_scheduler() as scheduler, TestClient(app_for(f.runtime, f.coordinator, scheduler)) as client:
+        result = client.post(path + "/collect", params=params, headers=headers | {"x-netconsole-optical-request": token})
+        assert result.status_code == 200 and result.json()["status"] == "observed", result.text
+    f.coordinator.request_shutdown()
+    assert f.coordinator.shutdown_drained
+    f.profile_path.unlink()
+    cold = admission_module.ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, "d" * 32)
+    assert cold._local_profile_id is None and not f.profile_path.exists()
+    budget = ResourceBudget()
+    owner = ProductRuntimeOpticalCoordinator(cold, "FIT_AP_OPTICAL", budget=budget,
+                                             sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+    params["requested_launch_id"] = cold.launch_id
+    with open_catalog_collection_scheduler() as scheduler, TestClient(app_for(cold, owner, scheduler)) as client:
+        original = client.get(path, params=params, headers=headers)
+        assert original.status_code == 200 and original.json()["items"][0]["rx_dbm"] == -7.55, original.text
+        with closing(f.site._open("dynamic", writable=True)) as db, db:
+            db.execute("UPDATE fit_ap_optical_current SET rx_dbm=-2 WHERE fit_ap_id=? AND address_id=?", (f.ap, f.backup))
+        rejected = client.get(path, params=params, headers=headers)
+        assert rejected.status_code == 503, rejected.text
+    assert not f.profile_path.exists()
+    assert len(f.calls) == 2
+
+
 def test_native_optical_cold_current_refuses_unconfirmed_projection(ordinary,monkeypatch):
     from io import BytesIO
     from openpyxl import load_workbook
@@ -1362,7 +1402,9 @@ def test_native_optical_cold_current_refuses_unconfirmed_projection(ordinary,mon
         unconfigured=admission_module.ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,"f"*32)
         assert unconfigured.local_source_state()=="SETUP_REQUIRED"
         with open_catalog_collection_scheduler() as scheduler,TestClient(app_for(unconfigured,new_owner(unconfigured),scheduler)) as client:
-            assert trackside(client,unconfigured.launch_id,fit_ap_id=peer_ap,optical_state="observed")["ap_rx_power"]==-9.5
+            # An independently named source and a Dynamic row are not a peer
+            # receipt. A cold runtime must not skip provenance verification.
+            assert trackside(client,unconfigured.launch_id,fit_ap_id=peer_ap)["ap_optical_state"]=="unavailable"
             assert trackside(client,unconfigured.launch_id)["ap_optical_state"]=="not_observed"
 
     prepare(f.coordinator,"b"*32)
@@ -1378,6 +1420,20 @@ def test_native_optical_cold_current_refuses_unconfirmed_projection(ordinary,mon
             assert_trackside_unavailable(client,profile_available=False)
         with f.runtime.hold_site() as (native_site,_,__):
             prior=read_collection_raw_evidence(native_site,first_task)
+        with monkeypatch.context() as absent:
+            absent.setattr(profile,"_pin_raw_object",missing_profile)
+            unconfigured=admission_module.ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,"f"*32)
+            with TestClient(app_for(unconfigured,new_owner(unconfigured),scheduler)) as cold_client:
+                assert trackside(cold_client,unconfigured.launch_id)["ap_rx_power"]==-7.55
+                rows,evidence=workbook_rows(cold_client,unconfigured.launch_id,mode="selected",selected_ids=str(f.ap))
+                assert rows[0][9]==-7.55 and evidence[0][5]=="observed"
+                with closing(site._open("dynamic",writable=True)) as db,db:
+                    db.execute("UPDATE fit_ap_optical_current SET rx_dbm=-2 WHERE fit_ap_id=?",(f.ap,))
+                try:
+                    assert_trackside_unavailable(cold_client,unconfigured.launch_id,profile_available=False)
+                finally:
+                    with closing(site._open("dynamic",writable=True)) as db,db:
+                        db.execute("UPDATE fit_ap_optical_current SET rx_dbm=-7.55 WHERE fit_ap_id=?",(f.ap,))
         with closing(site._open("dynamic",writable=True)) as db,db:
             old_evidence,old_rx=db.execute("SELECT evidence,rx_dbm FROM fit_ap_optical_current WHERE fit_ap_id=? AND address_id=?",(f.ap,f.backup)).fetchone()
             db.execute("UPDATE fit_ap_optical_current SET evidence=? WHERE fit_ap_id=? AND address_id=?",("0"*64,f.ap,f.backup))

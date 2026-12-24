@@ -2411,7 +2411,7 @@ def verify_imported_ac_mesh_evidence(site,root,held,item):
     return _verify_imported_mesh_evidence(site,root,held,item,operation="AC_MESH_LINK")
 
 
-def verify_imported_resource_history(site,root,held,item):
+def verify_imported_resource_history(site,root,held,item,*,_expected_optical_controller=None):
     """Bound exact peer Raw with either stored immutable Facts or receipt reparsing.
 
     LLDP/optical only persist replaceable Current, so historical rows are
@@ -2423,6 +2423,8 @@ def verify_imported_resource_history(site,root,held,item):
     operation=item.operation
     if operation not in _BASE_RETURN_OPERATIONS | _LLDP_RETURN_OPERATIONS | _OPTICAL_RETURN_OPERATIONS:
         raise PermissionError("unsupported resource return History")
+    if _expected_optical_controller is not None and operation != "FIT_AP_OPTICAL":
+        raise ValueError("expected controller requires optical return evidence")
     bound=_read_completed_raw_binding(site,operation=operation,locator=item.raw_locator,source_id=item.source_id,
         generation_id=item.generation_id,device_id=item.device_id,address_id=item.address_id,role=item.role,
         fact_count=item.fact_count,receipt_sha256=item.raw_receipt_sha256)
@@ -2513,7 +2515,8 @@ def verify_imported_resource_history(site,root,held,item):
                 # AP re-parenting; do not substitute the current controller.
                 controller=static.execute("SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=?",
                     (bound.source_id,bound.generation_id,request.ac_id)).fetchone()
-                if controller is None: raise PermissionError("imported optical original AC mapping differs")
+                if controller is None or (_expected_optical_controller is not None and controller != (_expected_optical_controller,)):
+                    raise PermissionError("imported optical original AC mapping differs")
         evidence="ORIGINAL_RECEIPT_REPARSED_AND_TASK_INDEX"
     if type(items) is not list or len(items)!=bound.fact_count:
         raise ValueError("imported resource Fact count differs")

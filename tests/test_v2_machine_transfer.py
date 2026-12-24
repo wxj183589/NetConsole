@@ -3203,7 +3203,10 @@ def test_peer_incremental_new_fitap_and_added_backup_preserve_old_history(monkey
     from types import SimpleNamespace
     from threading import Event
     from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.backend.v2_product_local_source import profile_filename
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.backend.v2_product_runtime_optical import ProductRuntimeOpticalCoordinator
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
     from netconsole.storage import v2_persistent_bootstrap as storage
     from netconsole.application.rail_transit import v2_machine_transfer as transfer
     from netconsole.application.rail_transit.v2_persistent_fit_ap import FitApOpticalCapture
@@ -3286,6 +3289,8 @@ def test_peer_incremental_new_fitap_and_added_backup_preserve_old_history(monkey
     recipient.bind_source_device(SourceDeviceKey(source,generation,33),33)
     receiver.register_local_source(11,21)
     assert action(receiver,"import-optical-transfer","second.zip")=="failed"
+    with receiver.metadata_writer().open(runtime=receiver) as session:
+        session.mutate(lambda site: site.register_device("receiver-only optical fixture",kind="switch"))
     assert action(receiver,"import-optical-transfer","first.zip")=="imported"
     first_ac=recipient.resolve_source_device(SourceDeviceKey(source,generation,ac))
     first_ap=recipient.resolve_source_device(SourceDeviceKey(source,generation,ap))
@@ -3343,8 +3348,35 @@ def test_peer_incremental_new_fitap_and_added_backup_preserve_old_history(monkey
             address=transfer._address_id(recipient,device,role,ip)
             item,=read_collection_history(view,operation="FIT_AP_OPTICAL",device_id=device,address_id=address)
             assert transfer.verify_imported_resource_history(view,root,held,item)[0]==payload
-        assert transfer.verify_imported_resource_history(view,root,held,read_collection_history(view,operation="FIT_AP_OPTICAL",
-            device_id=first_ap,address_id=address_before)[0])==evidence_before
+        item,=read_collection_history(view,operation="FIT_AP_OPTICAL",device_id=first_ap,address_id=address_before)
+        assert transfer.verify_imported_resource_history(view,root,held,item)==evidence_before
+    assert (first_ap, first_ac) != (ap, ac) and first_ac != ac
+    profile = receiver._selection.location.directory / profile_filename(recipient.site_id)
+    profile_bytes = profile.read_bytes()
+    profile.unlink()
+    cold = ProductRuntimeAdmission(receiver._selection, receiver._receipt, "c" * 32)
+    assert cold._local_profile_id is None
+    budget = ResourceBudget()
+    reader = ProductRuntimeOpticalCoordinator(cold, "FIT_AP_OPTICAL", budget=budget,
+                                             sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+    def cold_current():
+        return reader.read_current(fit_ap_id=first_ap, address_id=address_before, after="", limit=8)
+    rows,cursor = cold_current()
+    assert rows == [("ge1/0/2",first_ac,source,generation,100,-7.55,-6.09)] and cursor is None
+    receipt_path = (recipient.directory / "raw" / item.raw_locator).with_suffix(".receipt")
+    for path in (ledger_path, receipt_path):
+        original = path.read_bytes()
+        path.write_bytes(original + b"x")
+        try:
+            with pytest.raises(ValueError):
+                cold_current()
+        finally:
+            path.write_bytes(original)
+    with cold.hold_site() as (view,root,held):
+        with pytest.raises(PermissionError,match="original AC mapping differs"):
+            transfer.verify_imported_resource_history(view,root,held,item,_expected_optical_controller=ac)
+    assert cold_current() == (rows, cursor) and not profile.exists()
+    profile.write_bytes(profile_bytes)
     assert recipient.enroll_source_generation(source)>generation
     assert action(receiver,"import-optical-transfer","second.zip")=="failed"
 
