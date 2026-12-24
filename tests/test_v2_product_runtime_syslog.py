@@ -1442,3 +1442,72 @@ def test_native_syslog_recovery_does_not_starve_older_verified_run(monkeypatch,t
         page=client.get("/api/v2/integer/history-index/syslog-facts",params=query,headers=headers)
         assert page.status_code==200,page.text
         assert [row["message"] for row in page.json()["items"]]==["evidence-0"]
+
+
+def test_native_syslog_complete_history_keeps_primary_backup_and_cross_run_cursors_separate(monkeypatch,tmp_path,enrolled):
+    """Two actual closed native runs from distinct registered addresses, then cold query."""
+    import sqlite3
+    from test_v2_product_runtime_heartbeat import seed_runtime_heartbeat_catalog as seed
+    from netconsole.backend import v2_product_runtime_syslog_history as replay
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+
+    def two_loopbacks(directory):
+        seed(directory)
+        with sqlite3.connect(directory/"static.sqlite3") as db:
+            db.execute("UPDATE management_addresses SET address='127.0.0.2' WHERE address_id=21")
+    monkeypatch.setattr("test_v2_product_runtime_heartbeat.seed_runtime_heartbeat_catalog",two_loopbacks)
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (raw,history,segment):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (raw,evidence):
+        monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    for module in (evidence,replay):
+        monkeypatch.setattr(module,"_protected_profile",protected)
+    monkeypatch.setattr(segment,"_publish_approved_empty_pair",lambda *a,**kw:
+        pair._publish_approved_empty_pair(*a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
+    token="a"*32;headers={"x-netconsole-session":token};url="/api/v2/integer/syslog"
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
+            runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
+        for index in range(2):
+            status=lambda:client.get(url+"/status",params=scope,headers=headers).json()
+            config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
+            assert client.put(url+"/config",params=scope,headers=headers,json={**config.as_settings(),
+                "expected_revision":status()["saved_listener"]["revision"]}).status_code==200
+            assert client.post(url+"/reopen",params=scope,headers=headers).status_code==200
+            destination=("127.0.0.1",config.port)
+            with socket.create_connection(destination,timeout=2,source_address=("127.0.0.2",0)) as tcp, \
+                    socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+                udp.bind(("127.0.0.1",0))
+                primary=f"<34>Dec 22 12:00:00 host primary-{index}".encode()
+                tcp.sendall(str(len(primary)).encode()+b" "+primary)
+                udp.sendto(f"<34>Dec 22 12:00:00 host backup-{index}".encode(),destination)
+            _wait(lambda:status()["storage"]["sealed_records"]==2)
+            stopped=client.post(url+"/stop",params=scope,headers=headers)
+            assert stopped.status_code==200 and stopped.json()["confirmed_facts"]==2,stopped.text
+    cold=ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
+    low,high=runtime_syslog_test_receive_bounds(leaf)
+    base={"site_id":str(cold.enrollment.site_id),"requested_launch_id":cold.launch_id,"device_id":"11",
+        "received_from_ns":str(low),"received_before_ns":str(high+1),"limit":1}
+    endpoint="/api/v2/integer/history-index/syslog-facts"
+    with catalog.open_v2_persistent_catalog(cold.enrollment,session_token=token,launch_id=cold.launch_id,
+            runtime_admission=cold,live_static_enrollment=cold.live_static_enrollment) as app,TestClient(app) as client:
+        for address_id,prefix,transport,ip in (("21","primary","TCP","127.0.0.2"),("22","backup","UDP","127.0.0.1")):
+            params={**base,"address_id":address_id}
+            first=client.get(endpoint,params=params,headers=headers)
+            assert first.status_code==200,first.text
+            page=first.json()
+            assert page["has_more"] and len(page["items"])==1
+            cursor={f"after_{key}":str(value) for key,value in page["next_cursor"].items()}
+            wrong_address="22" if address_id=="21" else "21"
+            wrong=client.get(endpoint,params={**params,**cursor,"address_id":wrong_address},headers=headers)
+            assert wrong.status_code in {400,403,409},wrong.text
+            second=client.get(endpoint,params={**params,**cursor},headers=headers)
+            assert second.status_code==200 and not second.json()["has_more"],second.text
+            rows=page["items"]+second.json()["items"]
+            assert [row["message"] for row in rows]==[prefix+"-0",prefix+"-1"]
+            assert len({row["run_id"] for row in rows})==2
+            assert all(str(row["address_id"])==address_id and row["transport"]==transport and row["source_ip"]==ip
+                       and row["origin"]=="NATIVE_CAPTURE" for row in rows)

@@ -82,6 +82,29 @@ beforeEach(() => {
 afterEach(() => { runtime.config = {}; runtime.listener = undefined; clearSiteContext(); vi.resetAllMocks() })
 
 describe('mature Syslog native page', () => {
+  it.each([false,true])('opens complete Syslog workspace independently of latest closed segment present=%s and unmounts it on switch',async(hasLatest)=>{
+    nativeApi.status.mockResolvedValue({...readyStatus,runtime_owner:true,runtime_admission:true})
+    nativeApi.historyScope.mockResolvedValue(hasLatest?historyScope:{})
+    const wrapper=shallowMount(SyslogPage,{global:{stubs:{ElButton:{template:'<button><slot /></button>'},GroundNativeHistoryPlayback:{props:{syslogOnly:Boolean},template:'<div data-testid="full-history-child">{{syslogOnly}}</div>'}}}})
+    try{
+      await flushPromises()
+      const toggle=wrapper.get('[data-testid="mature-syslog-full-history-toggle"]')
+      expect(toggle.text()).toContain('完整历史查询')
+      expect(wrapper.find('[data-testid="full-history-child"]').exists()).toBe(false)
+      if(hasLatest){
+        await wrapper.get('[data-testid="mature-syslog-history-query"]').trigger('click');await flushPromises()
+        expect(wrapper.get('[data-testid="mature-syslog-history"]').text()).toContain('native tcp fact')
+      }
+      await toggle.trigger('click');await flushPromises()
+      expect(wrapper.get('[data-testid="full-history-child"]').text()).toBe('true')
+      expect(nativeApi.history).toHaveBeenCalledTimes(hasLatest?1:0)
+      if(hasLatest) expect(wrapper.get('[data-testid="mature-syslog-history"]').text()).toContain('native tcp fact')
+      expect(wrapper.text()).toContain('最近封段不是完整历史')
+      setActiveSiteContext({site_id:'99',display_name:'Other site',revision:'r2'})
+      await flushPromises()
+      expect(wrapper.find('[data-testid="full-history-child"]').exists()).toBe(false)
+    }finally{wrapper.unmount()}
+  })
   it('edits one saved listener port only after actual runtime drain and does not hide a restart', async () => {
     const listener = {...savedListener, revision:'a'.repeat(64)}
     const enrolled = {...readyStatus, saved_listener:listener, runtime_owner:true, runtime_admission:true}

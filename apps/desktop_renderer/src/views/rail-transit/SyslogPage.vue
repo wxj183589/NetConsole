@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { t } from '../../i18n/runtime'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { apiErrorDetail } from '../../api/client'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
@@ -17,6 +17,7 @@ import type { GroundSyslogTableKey } from './groundSyslogPresentation'
 import V2QueryToolbar from '../../components/workspace/V2QueryToolbar.vue'
 import V2StatusStrip, { type V2StatusStripItem } from '../../components/workspace/V2StatusStrip.vue'
 import V2VirtualDataList from '../../components/workspace/V2VirtualDataList.vue'
+const GroundNativeHistoryPlayback = defineAsyncComponent(() => import('../../components/ground-unattended/GroundNativeHistoryPlayback.vue'))
 const props = defineProps<{ nativeOnly?: boolean; nativeStartBlocked?: boolean; active?: boolean }>()
 const { Delete, Refresh, NcDataTable, NcMultiValueFilter, NcLogWorkspace, groundEventLabel, groundSourceLabel, groundStatusLabel, health, syslogRecords, syslogCategoryPages, syslogCategoryRevision, syslogTotal, syslogLoading, syslogAutoRefresh, syslogDiagnostics, syslogTotalExact, syslogBackendState, syslogRequestId, syslogLastAttemptAt, syslogFailureCount, syslogErrorCode, selectedSyslogRecords, syslogAdvancedFiltersOpen, syslogDeleteDerived, syslogDeleteLoading, syslogTimeRange, syslogFilter, syslogIssue, historicalRun, syslogDeleteBlocked, syslogAdvancedFilterCount, syslogHasActiveFilters, syslogColumns, loadSyslog, resetSyslogCategoryPages, openBackendLogs, showSyslogRecord, syslogRowKey, deleteSyslog } = useGroundContext()
 const { syslogStatistics, syslogSortOrder } = useGroundContext()
@@ -46,6 +47,7 @@ const nativeHistoryError = ref('')
 const nativeHistoryHasMore = ref(false)
 const nativeHistoryCursor = ref<IntegerWireId | null>(null)
 const nativeDeviceId = ref('all')
+const fullNativeHistoryOpen = ref(false)
 let nativeRequest: AbortController | undefined
 let nativeHistoryRequest: AbortController | undefined
 let removeNativeRuntimeListener: (() => void) | undefined
@@ -220,6 +222,7 @@ function resetNative(message = ''): void {
   nativeGeneration += 1
   nativeRequest?.abort(); nativeHistoryRequest?.abort()
   nativeRequest = undefined; nativeHistoryRequest = undefined
+  fullNativeHistoryOpen.value = false
   nativeScope.value = undefined; nativeStatus.value = undefined; nativeConfig.value = undefined
   nativeStatusCurrent.value = false; nativeMayNeedStop.value = false; nativeBusy.value = ''; nativeError.value = message; nativeConfigError.value = ''
   nativeHistory.value = []; nativeHistoryScope.value = undefined; nativeHistoryState.value = message ? 'failed' : 'idle'
@@ -256,6 +259,7 @@ async function initializeNative(): Promise<void> {
   const scope = currentNativeScope()
   if (!scope) { resetNative(siteContextState.value === 'switching' ? '正在切换局点，请稍候。' : '当前局点暂时无法进行 Syslog。'); return }
   const generation = ++nativeGeneration
+  fullNativeHistoryOpen.value = false
   nativeRequest?.abort(); nativeHistoryRequest?.abort()
   const request = nativeRequest = new AbortController()
   if (nativeScope.value?.siteId !== scope.siteId || nativeScope.value?.launchId !== scope.launchId) nativeMayNeedStop.value = false
@@ -573,7 +577,13 @@ function changeCategoryPageSize(page: { page: number }): void {
 
   </section>
   <section class="native-syslog-card native-syslog-history" aria-label="Syslog History">
-    <header><h3>已授权 History</h3><span class="muted">只读；内部 scope 由 Host 自动提供</span></header>
+    <header><h3>{{ nativeStatus?.runtime_owner === true ? '最近已封存日志' : '已授权 History' }}</h3><span class="muted">只读；当前封段的读取范围由 Host 自动提供</span></header>
+    <div v-if="nativeStatusCurrent && nativeStatus?.runtime_owner === true" class="native-syslog-history-toolbar">
+      <el-button data-testid="mature-syslog-full-history-toggle" @click="fullNativeHistoryOpen = !fullNativeHistoryOpen">{{ fullNativeHistoryOpen ? '收起完整历史查询' : '完整历史查询' }}</el-button>
+      <span class="muted">最近封段不是完整历史；按设备、主备管理地址和时间跨运行查询。</span>
+    </div>
+    <GroundNativeHistoryPlayback v-if="fullNativeHistoryOpen && nativeStatusCurrent && nativeStatus?.runtime_owner === true" syslog-only />
+
     <template v-if="nativeHistoryScope">
       <div class="native-syslog-history-toolbar">
         <el-select v-model="nativeDeviceId" clearable placeholder="全部设备" data-testid="mature-syslog-device-filter">
