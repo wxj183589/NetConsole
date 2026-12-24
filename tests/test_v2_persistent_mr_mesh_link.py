@@ -1277,6 +1277,46 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert [r["task_id"] for r in first_page["items"]]==[result.json()["task_id"]]
             assert [r["task_id"] for r in second_page["items"]]==[second.json()["task_id"]]
             assert first_page["items"][0]["observations"]==second_page["items"][0]["observations"]
+            # Reopened product page can read the actual persisted switch-history
+            # Task while its command is blocked, then stop exactly that owner.
+            from concurrent.futures import ThreadPoolExecutor
+            entered=Event();released=Event()
+            class BlockingSwitchHistory:
+                host=old_slot.address
+                def send_command_timing(self,actual,**kwargs):
+                    entered.set()
+                    assert released.wait(timeout=8)
+                    return payload.decode()
+            @contextmanager
+            def open_blocked(slot,*,credential_provider,budget,sample,stop):
+                assert credential_provider(slot).slot==slot
+                yield BlockingSwitchHistory()
+            with monkeypatch.context() as isolated:
+                isolated.setattr(approvals,"open_native_mr_mesh_ssh_session",open_blocked)
+                isolated.setattr(dispatch,"time_ns",lambda:observed+2)
+                active_ticket="7"*32
+                selected_scope=owner.prepare(old_slot.target.device_id,old_slot.target.address_id,active_ticket)
+                owner.provide(active_ticket,selected_scope,22,"fixture","secret")
+                with ThreadPoolExecutor(1) as pool:
+                    future=pool.submit(TestClient(app).post,f"/api/v2/integer/catalog/{route}/collect",params=params,headers={header:active_ticket})
+                    try:
+                        assert entered.wait(timeout=8)
+                        assert owner.current_target()==(int(params["device_id"]),int(params["address_id"]))
+                        current=owner.control_snapshot(scheduler)
+                        task,=current["tasks"]
+                        assert current["status"]=="READ" and task["state"]=="RUNNING"
+                        assert task["operation"]=="MR_MESH_SWITCH_HISTORY" and task["individual_cancel_available"]
+                        with pytest.raises(PermissionError):
+                            owner.cancel_exact_task(scheduler,int(task["task_id"])+1,int(task["session_id"]))
+                        pending=owner.cancel_exact_task(scheduler,int(task["task_id"]),int(task["session_id"]))
+                        assert pending["drain"]=="DRAIN_PENDING"
+                    finally:
+                        released.set()
+                    stopped=future.result(timeout=10)
+                assert stopped.status_code==200 and stopped.json()["status"]=="raw_only",stopped.text
+                assert owner.cancel_exact_task(scheduler,int(task["task_id"]),int(task["session_id"]))["drain"]=="DRAINED"
+                saved=owner.read_collection_evidence(int(stopped.json()["task_id"]))
+                assert saved.payload==payload and saved.item.outcome=="RAW_ONLY"
             # Normal unsupported command response must remain discoverable in
             # the same selected device's separate, non-Facts history after restart.
             payload=f"<MR>{command}\n% Unrecognized command\n<MR>\n".encode()
