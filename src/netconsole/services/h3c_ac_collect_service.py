@@ -177,6 +177,9 @@ FIT_AP_OPTICAL_COMMANDS = (
     "display transceiver diagnosis interface",
 )
 BATCH_CONCURRENCY = 50
+# 成功 AP 增量落库批次：轮次内每完成该数量的成功 AP 立即写库，
+# 使停止宽限期强杀 Worker 时已完成结果不丢失（N01）。
+FIT_AP_OPTICAL_INCREMENTAL_FLUSH_BATCH_SIZE = 10
 DEFAULT_FIT_AP_TELNET_CONCURRENCY = DEFAULT_FIT_AP_OPTICAL_CONCURRENCY
 ProgressCallback = Callable[[str], None]
 FitApOpticalProgressCallback = Callable[[Mapping[str, object]], None]
@@ -1488,6 +1491,11 @@ def collect_h3c_fit_ap_optical(
             round_summaries=round_summaries,
         )
     progress(f"\u6b63\u5728\u91c7\u96c6 AP\u4fa7\u5149\u8870\uff1a0/{total}")
+    def _flush_completed_success_batch(batch_rows: list[dict[str, object | None]]) -> None:
+        # 增量落库只写已成功的行；整轮结束后的最终落库仍会按最终行合并复核。
+        if persist and batch_rows:
+            repository.replace_fit_ap_optical(str(ac_device.device_uuid), list(batch_rows))
+
     try:
         first_round_rows = _collect_fit_ap_optical_round(
             ac_device,
@@ -1503,6 +1511,7 @@ def collect_h3c_fit_ap_optical(
             item_progress=item_progress,
             telnet_password=fit_ap_telnet_password,
             connection_semaphore=connection_semaphore,
+            on_success_batch=_flush_completed_success_batch if persist else None,
         )
         rows.extend(first_round_rows)
         round_summaries.append(_fit_ap_optical_round_summary(1, worker_count, first_round_rows))
@@ -1545,6 +1554,7 @@ def collect_h3c_fit_ap_optical(
                 retry=True,
                 telnet_password=fit_ap_telnet_password,
                 connection_semaphore=connection_semaphore,
+                on_success_batch=_flush_completed_success_batch if persist else None,
             )
             rows.extend(retry_rows)
             round_summaries.append(_fit_ap_optical_round_summary(round_index, retry_concurrency, retry_rows))
@@ -2005,6 +2015,8 @@ def _collect_fit_ap_optical_round(
     retry: bool = False,
     telnet_password: str | None = None,
     connection_semaphore: Semaphore | None = None,
+    on_success_batch: Callable[[list[dict[str, object | None]]], None] | None = None,
+    success_flush_batch_size: int | None = None,
 ) -> list[dict[str, object | None]]:
     rows: list[dict[str, object | None]] = []
     total = len(resources)
@@ -2015,6 +2027,23 @@ def _collect_fit_ap_optical_round(
     failed_count = 0
     cancelled = False
     worker_count = max(1, min(total, int(concurrency or 1)))
+    flush_batch_size = max(1, int(success_flush_batch_size or FIT_AP_OPTICAL_INCREMENTAL_FLUSH_BATCH_SIZE))
+    pending_success_rows: list[dict[str, object | None]] = []
+
+    def flush_pending_success_rows() -> None:
+        if on_success_batch is None or not pending_success_rows:
+            return
+        batch = list(pending_success_rows)
+        try:
+            on_success_batch(batch)
+        except Exception as exc:
+            message = sanitize_sensitive_text(str(exc), ac_device)
+            _safe_log_error(
+                "FIT_AP_OPTICAL_INCREMENTAL_SAVE_FAILED",
+                _detail(ac_device, collect_run_uuid, error=message),
+            )
+            return
+        pending_success_rows.clear()
     with ThreadPoolExecutor(max_workers=worker_count) as executor:
         futures = {}
         # One completion per submitted future, with at most worker_count futures admitted.
@@ -2077,6 +2106,12 @@ def _collect_fit_ap_optical_round(
                 # finalized Raw references and outcomes reach the parent.
                 cancelled = True
                 rows.extend(exc.completed_rows)
+                pending_success_rows.extend(
+                    completed_row
+                    for completed_row in exc.completed_rows
+                    if _is_fit_ap_optical_success_row(completed_row)
+                )
+                flush_pending_success_rows()
                 continue
             except Exception as exc:
                 message = sanitize_sensitive_text(str(exc), ac_device)
@@ -2115,6 +2150,11 @@ def _collect_fit_ap_optical_round(
                 ),
             )
             progress_round(completed, total)
+            if _is_fit_ap_optical_success_row(row):
+                pending_success_rows.append(row)
+            if len(pending_success_rows) >= flush_batch_size or cancelled or should_cancel():
+                flush_pending_success_rows()
+    flush_pending_success_rows()
     if cancelled or should_cancel():
         raise CollectionCancelled(completed_rows=rows)
     return rows
@@ -2851,6 +2891,8 @@ def _collect_single_fit_ap_optical(
         command_guard.validate_command_list(FIT_AP_OPTICAL_COMMANDS, "fit_ap_optical_collect")
         outputs: dict[str, str] = {}
         for command in FIT_AP_OPTICAL_COMMANDS:
+            if should_cancel is not None:
+                _raise_if_cancelled(should_cancel)
             result = _run_command(connection, command, temp_device, collect_run_uuid, read_timeout=15, context="fit_ap_optical_collect")
             command_results.append(result)
             if result.success:
@@ -2931,6 +2973,11 @@ def _collect_single_fit_ap_optical(
             "_diagnostic_command_results": command_results,
         }
     except CollectionCancelled:
+        try:
+            _write_raw_files(raw_log_file, commands_file, temp_device, collect_run_uuid, command_results)
+        except Exception as raw_exc:
+            raw_message = sanitize_sensitive_text(str(raw_exc), temp_device)
+            _safe_log_warning("FIT_AP_OPTICAL_RAW_LOG_WRITE_FAILED", _detail(ac_device, collect_run_uuid, ap=ap_name, error=raw_message))
         raise
     except Exception as exc:
         message = sanitize_sensitive_text(str(exc), temp_device)

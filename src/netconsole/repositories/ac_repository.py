@@ -1925,6 +1925,9 @@ class AcRepository:
                 else:
                     passthrough.append(current)
             previous_by_key = dict(merged)
+            # 只写本批真正变更的行；未触及的既有行保持原样，避免增量落库重复重写整台 AC。
+            dirty_keys: set[tuple[str, str]] = set()
+            dirty_passthrough: list[dict[str, object | None]] = []
 
             current_payloads: list[dict[str, object | None]] = []
             success_count = 0
@@ -1977,6 +1980,7 @@ class AcRepository:
                     continue
                 if current is not None and _fit_ap_optical_prefer_score(current)[0] > _fit_ap_optical_prefer_score(payload)[0]:
                     merged[key] = _merge_failed_fit_ap_optical_payload(current, payload)
+                    dirty_keys.add(key)
                     continue
                 if _is_fit_ap_optical_success_payload(payload):
                     success_count += 1
@@ -1984,15 +1988,20 @@ class AcRepository:
                         if key in merged and merged[key].get("id") is not None:
                             payload["id"] = merged[key]["id"]
                         merged[key] = payload
+                        dirty_keys.add(key)
                     else:
                         passthrough.append(payload)
+                        dirty_passthrough.append(payload)
                     continue
                 if key and key in merged:
                     merged[key] = _merge_failed_fit_ap_optical_payload(merged[key], payload)
+                    dirty_keys.add(key)
                 elif key:
                     merged[key] = payload
+                    dirty_keys.add(key)
                 else:
                     passthrough.append(payload)
+                    dirty_passthrough.append(payload)
 
             if rows and success_count == 0:
                 app_logger.log_warning(
@@ -2002,7 +2011,7 @@ class AcRepository:
 
             columns = ", ".join(FIT_AP_OPTICAL_FIELDS)
             placeholders = ", ".join("?" for _ in FIT_AP_OPTICAL_FIELDS)
-            for payload in [*merged.values(), *passthrough]:
+            for payload in [*(merged[key] for key in dirty_keys if key in merged), *dirty_passthrough]:
                 key = _fit_ap_optical_merge_key(payload)
                 current = previous_by_key.get(key) if key else None
                 current_id = _int_value(current.get("id")) if current else 0

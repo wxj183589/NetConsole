@@ -1817,6 +1817,143 @@ def test_fit_ap_stop_drains_active_result_with_raw_evidence(monkeypatch, tmp_pat
     assert progress == [(1, 3)]
 
 
+def test_fit_ap_optical_single_cancelled_between_commands_keeps_partial_raw(monkeypatch, tmp_path):
+    import netmiko
+
+    from netconsole.services import site_ssh_relay
+
+    paths = PathResolver(tmp_path)
+    database = Database(paths.site_db_path("demo"))
+    database.initialize()
+    ac_device = make_ac_device()
+    cancel = Event()
+
+    class CancelAfterFirstCommand(FakeOpticalConnection):
+        def send_command(self, command, **kwargs):
+            result = super().send_command(command, **kwargs)
+            if command == "screen-length disable":
+                cancel.set()
+            return result
+
+    def missing_site(_self, _site_id: str):
+        raise site_ssh_relay.SiteSSHRelayError("SITE_NOT_FOUND", "test site missing")
+
+    monkeypatch.setattr(site_ssh_relay.SiteSSHRelayService, "load", missing_site)
+    FakeOpticalConnection.instances = []
+    monkeypatch.setattr(netmiko, "ConnectHandler", CancelAfterFirstCommand)
+
+    with pytest.raises(h3c_ac_collect_service.CollectionCancelled):
+        h3c_ac_collect_service._collect_single_fit_ap_optical(
+            ac_device,
+            {"ap_uuid": "fit-ap-cancel-mid", "ap_name": "FIT-AP-CANCEL-MID", "ap_ip": "10.0.0.64"},
+            "demo",
+            "fit-run-cancel-mid",
+            tmp_path / "fit-ap",
+            paths,
+            telnet_password="fixture-password",
+            should_cancel=cancel.is_set,
+        )
+
+    assert FakeOpticalConnection.instances[-1].commands == ["screen-length disable"]
+    raw_log = tmp_path / "fit-ap" / "FIT-AP-CANCEL-MID.log"
+    assert raw_log.is_file()
+    assert "screen-length disable" in raw_log.read_text(encoding="utf-8")
+
+
+def test_fit_ap_optical_round_flushes_success_batches_incrementally(monkeypatch, tmp_path):
+    ac = make_ac_device()
+    batches: list[list[str]] = []
+
+    def collect_one(_ac, resource, *_args, **_kwargs):
+        return {**resource, "status": "success", "rx_power": "-7.00"}
+
+    monkeypatch.setattr(h3c_ac_collect_service, "_collect_single_fit_ap_optical", collect_one)
+    rows = h3c_ac_collect_service._collect_fit_ap_optical_round(
+        ac,
+        [{"ap_uuid": f"ap-{index:02d}", "ap_name": f"AP-{index:02d}"} for index in range(1, 6)],
+        "demo",
+        "run-incremental",
+        tmp_path,
+        PathResolver(tmp_path),
+        1,
+        lambda: False,
+        lambda _current, _total: None,
+        on_success_batch=lambda batch: batches.append([str(row["ap_uuid"]) for row in batch]),
+        success_flush_batch_size=2,
+    )
+
+    assert [row["ap_uuid"] for row in rows] == [f"ap-{index:02d}" for index in range(1, 6)]
+    assert batches == [["ap-01", "ap-02"], ["ap-03", "ap-04"], ["ap-05"]]
+
+
+def test_fit_ap_optical_persists_completed_rows_while_another_ap_is_blocked(monkeypatch, tmp_path):
+    paths = PathResolver(tmp_path)
+    database = Database(paths.site_db_path("demo"))
+    database.initialize()
+    ac = make_ac_device()
+    cancel = Event()
+    blocking_started = Event()
+    release_blocking = Event()
+    first_batch_written = Event()
+    replace_calls: list[list[str]] = []
+
+    class RecordingRepository:
+        def __init__(self, db: Database) -> None:
+            self.database = db
+
+        def list_fit_ap_resources_with_metadata(self, _ac_uuid: str):
+            return [
+                {"ap_uuid": f"ap-{index:02d}", "ap_name": f"AP-{index:02d}", "ap_ip": f"10.0.0.{index}"}
+                for index in range(1, 4)
+            ]
+
+        def list_fit_ap_optical(self, _ac_uuid: str):
+            return []
+
+        def replace_fit_ap_optical(self, _ac_uuid: str, rows) -> None:
+            replace_calls.append([str(row.get("ap_uuid")) for row in rows])
+            if {"ap-01", "ap-02"} <= {row.get("ap_uuid") for row in rows}:
+                first_batch_written.set()
+
+    def collect_one(_ac, resource, *_args, **_kwargs):
+        if resource["ap_uuid"] == "ap-03":
+            blocking_started.set()
+            assert release_blocking.wait(10)
+        return {**resource, "status": "success", "rx_power": "-7.00"}
+
+    monkeypatch.setattr(h3c_ac_collect_service, "_enable_fit_ap_console", lambda *_a, **_k: [])
+    monkeypatch.setattr(h3c_ac_collect_service, "_persist_fit_ap_raw_capture", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        h3c_ac_collect_service.TerminalProfileStore,
+        "fit_ap_telnet_password",
+        lambda _self: ("fixture-password", True),
+    )
+    monkeypatch.setattr(h3c_ac_collect_service, "_collect_single_fit_ap_optical", collect_one)
+    monkeypatch.setattr(h3c_ac_collect_service, "FIT_AP_OPTICAL_INCREMENTAL_FLUSH_BATCH_SIZE", 2)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(
+            h3c_ac_collect_service.collect_h3c_fit_ap_optical,
+            ac,
+            "demo",
+            repository=RecordingRepository(database),
+            paths=paths,
+            requested_concurrency=2,
+            should_cancel=cancel.is_set,
+        )
+        try:
+            assert blocking_started.wait(5)
+            # 已完成 AP 必须在在途 AP 仍阻塞时就已落库，而不是等整轮结束。
+            assert first_batch_written.wait(5)
+        finally:
+            cancel.set()
+            release_blocking.set()
+        result = future.result(timeout=10)
+
+    assert result.status == "cancelled"
+    assert replace_calls[0] == ["ap-01", "ap-02"]
+
+
 def test_fit_ap_optical_round_isolates_single_future_failure(monkeypatch, tmp_path):
     ac_device = make_ac_device()
     ac_device.device_uuid = "ac-1"
