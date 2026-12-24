@@ -282,6 +282,7 @@ class ProductMeshCycleGroup:
             self.coordinator.reserve_cycles((token,int(t.device_id)) for token,t in zip(tokens,targets,strict=True))
             gate=Event()
             started=[]
+            previous=self._members,self._cycle_id
             self._members=members;self._cycle_id=cycle_id
             try:
                 for member,t,key,token in zip(members,targets,keys,tokens,strict=True):
@@ -294,6 +295,8 @@ class ProductMeshCycleGroup:
                 for token in tokens[len(started):]:
                     with self.coordinator._lock:
                         if token in self.coordinator._cycle_reservations:self.coordinator.release_cycle(token)
+                present=tuple(member for member in members if member.snapshot()["cycle_id"]==cycle_id)
+                self._members,self._cycle_id=(present,cycle_id) if present else previous
                 raise
             finally:gate.set()
 
@@ -305,6 +308,7 @@ class ProductMeshCycleGroup:
     def snapshot(self):
         with self._lock:
             rows=[member.snapshot() for member in self._members]
+            cycle_id=self._cycle_id
         if len(rows)==1:return rows[0]
         active=any(row["active"] for row in rows)
         if active:
@@ -312,7 +316,7 @@ class ProductMeshCycleGroup:
         else:
             state=next((name for name in ("drain_unconfirmed","partial","failed","round_limit","stopped") if any(row["state"]==name for row in rows)),"failed")
         reason=next((row["failure_reason"] for row in rows if row["state"]==state and row["failure_reason"]),None) if not active else None
-        return {"cycle_id":self._cycle_id,"state":state,"active":active,"target":None,"period_seconds":rows[0]["period_seconds"],
+        return {"cycle_id":cycle_id,"state":state,"active":active,"target":None,"period_seconds":rows[0]["period_seconds"],
                 "rounds_started":sum(row["rounds_started"] for row in rows),"rounds_completed":sum(row["rounds_completed"] for row in rows),
                 "failure_reason":reason,"last":None,"members":rows}
 

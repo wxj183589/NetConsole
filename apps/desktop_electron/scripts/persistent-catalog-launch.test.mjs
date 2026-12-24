@@ -1009,10 +1009,12 @@ input.on('line',line=>{
      &&Object.keys(msg).sort().join(',')==='command,launch_id,request_id,site_id,targets'
    emit({event:'ac-resource-batch-start',request_id:msg.request_id,status:valid?'accepted':'failed'})
  }else if(msg.command==='start-mesh-cycle'){
-   const valid=Object.keys(msg).sort().join(',')==='command,launch_id,operation,period_seconds,request_id,site_id,target'
+   const targetList=msg.targets??[msg.target]
+   const valid=['command,launch_id,operation,period_seconds,request_id,site_id,target','command,launch_id,operation,period_seconds,request_id,site_id,targets'].includes(Object.keys(msg).sort().join(','))
      && ['mr-mesh-link','ac-mesh-link'].includes(msg.operation) && msg.period_seconds===30
-     && msg.site_id==='8'&&msg.launch_id===initial.launch_id&&msg.target.role==='BACKUP'&&msg.target.address_id==='7'
-     && Object.keys(msg.target).sort().join(',')==='address,address_id,device_id,role'
+     && msg.site_id==='8'&&msg.launch_id===initial.launch_id&&targetList[0].role==='BACKUP'&&targetList[0].address_id==='7'
+     && targetList.every(target=>Object.keys(target).sort().join(',')==='address,address_id,device_id,role')
+     && (targetList.length===1||targetList.length===2&&targetList[1].device_id==='10'&&targetList[1].address_id==='8'&&targetList[1].role==='PRIMARY')
    emit({event:'mesh-cycle-start',request_id:msg.request_id,status:valid?'accepted':'failed'})
  }else if(msg.command==='start-config-batch'){
    const valid=msg.site_id==='8'&&msg.launch_id===initial.launch_id&&msg.targets.length===2
@@ -1117,6 +1119,8 @@ input.on('line',line=>{
     const meshCycle=await owned.startMeshCycle({operation:'mr-mesh-link',periodSeconds:30,target:{device_id:'9',address_id:'7',role:'BACKUP',address:'192.0.2.2'}})
     assert.equal(meshCycle.status,'accepted');assert.match(meshCycle.cycleId,/^[0-9a-f]{32}$/)
     assert.equal(await owned.startMeshCycle({operation:'mr-mesh-link',periodSeconds:10,target:{device_id:'9',address_id:'7',role:'BACKUP',address:'192.0.2.2'}}),'failed')
+    const meshCycleGroup=await owned.startMeshCycle({operation:'mr-mesh-link',periodSeconds:30,targets:[{device_id:'9',address_id:'7',role:'BACKUP',address:'192.0.2.2'},{device_id:'10',address_id:'8',role:'PRIMARY',address:'192.0.2.3'}]})
+    assert.equal(meshCycleGroup.status,'accepted');assert.match(meshCycleGroup.cycleId,/^[a-f0-9]{32}$/)
 
     const acResourceBatch=await owned.startAcResourceBatch([{ac_id:'3',address_id:'6',role:'PRIMARY',address:'192.0.2.1'}])
     assert.equal(acResourceBatch.status,'accepted');assert.match(acResourceBatch.batchId,/^[0-9a-f]{32}$/)

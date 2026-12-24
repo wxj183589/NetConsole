@@ -5,12 +5,13 @@ import { activeSiteContext,siteContextState } from '../../stores/siteContext'
 import { getIntegerInventoryDetail,listIntegerInventory,type InventoryDevice,type InventoryDetail } from '../../api/v2DeviceInventory'
 import {readMeshCycle,startMeshCycle,stopMeshCycle,type MeshCycleOperation,type MeshCycleState,type MeshCycleFailure} from '../../api/v2MeshCycle'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
+import type { V2MeshBatchTarget } from '../../../../desktop_electron/src/shared/bridge'
 import type { ExactMeshResultTarget } from '../../api/v2NativeMrHistory'
 import NativeMeshLatestObservation from './NativeMeshLatestObservation.vue'
 const operation=ref<MeshCycleOperation>('mr-mesh-link')
 const query=ref(''),devices=ref<InventoryDevice[]>([]),cursor=ref<IntegerWireId|null>(null)
 const detail=ref<InventoryDetail>(),deviceId=ref(''),addressId=ref(''),period=ref(30)
-const cycle=ref<MeshCycleState>(),history=ref<ExactMeshResultTarget>()
+const cycle=ref<MeshCycleState>(),histories=ref<ExactMeshResultTarget[]>([]),basket=ref<V2MeshBatchTarget[]>([])
 const busy=ref(false),catalogLoading=ref(false),error=ref('')
 const supported=()=>getRuntimeConfig().v2RuntimeCollectionOperations??[]
 const kind=()=>operation.value==='mr-mesh-link'?'mr':'ac'
@@ -23,7 +24,7 @@ const scope=()=>{
 const available=ref(false),statusVerified=ref(false),locked=computed(()=>busy.value||cycle.value?.active===true||cycle.value?.state==='drain_unconfirmed')
 const address=computed(()=>detail.value?.addresses.items.find(row=>String(row.address_id)===addressId.value))
 const selected=computed(()=>devices.value.find(row=>String(row.device_id)===deviceId.value))
-const canStart=computed(()=>available.value&&statusVerified.value&&!locked.value&&!!cycle.value&&!!address.value&&!!selected.value&&Number.isInteger(period.value)&&period.value>=5&&period.value<=3600)
+const canStart=computed(()=>available.value&&statusVerified.value&&!locked.value&&!!cycle.value&&(basket.value.length>0||!!address.value&&!!selected.value)&&Number.isInteger(period.value)&&period.value>=5&&period.value<=3600)
 const states:Record<MeshCycleState['state'],string>={idle:'未启动',starting:'准备中',preparing:'核对身份及创建任务',running:'实际调度/采集',waiting:'等待下一周期',stopping:'停止并排空',stopped:'已停止',failed:'启动失败或未完成',partial:'部分完成，请检查已保存结果',drain_unconfirmed:'排空未确认',round_limit:'达到本次运行累计轮数上限'}
 const failureLabels:Record<MeshCycleFailure,string>={WORKER_START_FAILED:'周期工作线程未能启动',TARGET_OR_CREDENTIAL_CHANGED:'所选管理地址或本机 SSH 凭据已变化，请重新核对配置',TASK_PREPARATION_FAILED:'本轮任务准备失败，请核对当前采集资源',CREDENTIAL_DELIVERY_FAILED:'本轮 SSH 凭据未能交给采集任务，请核对配置',COLLECTION_OR_TERMINAL_CHECK_FAILED:'本轮采集或终态核验失败，请检查任务中心',ROUND_NOT_OBSERVED:'本轮未形成已解析观测，请检查保留的原始回显',DRAIN_UNCONFIRMED:'资源排空尚未确认，请再次检查停止状态',DRAIN_RECOVERED:'先前未确认的资源排空已核证，请核对保留的任务结果',ROUND_LIMIT:'达到周期执行上限，可重新启动'}
 const pollWarning='周期采集状态未确认，请核对任务中心；不会自动重试启动'
@@ -31,7 +32,7 @@ let generation=0,request:AbortController|undefined,detailRequest:AbortController
 let removeStatus:(()=>void)|undefined,disposed=false
 function clear(){
   generation++;request?.abort();detailRequest?.abort();cancelPoll();stopRequest?.abort();stopRequest=undefined
-  devices.value=[];cursor.value=null;detail.value=undefined;deviceId.value='';addressId.value='';cycle.value=undefined;history.value=undefined
+  devices.value=[];cursor.value=null;detail.value=undefined;deviceId.value='';addressId.value='';cycle.value=undefined;histories.value=[];basket.value=[]
   busy.value=false;catalogLoading.value=false;error.value='';available.value=false;statusVerified.value=false
 }
 async function load(append=false){
@@ -66,12 +67,23 @@ async function choose(value:string){
   }catch{if(!call.signal.aborted&&epoch===generation)error.value='登记管理地址读取失败'}
   finally{if(detailRequest===call)catalogLoading.value=false}
 }
+function addTarget(){
+  const t=address.value,d=selected.value
+  if(!t||!d||locked.value||basket.value.length>=2||!['PRIMARY','BACKUP'].includes(t.role))return
+  const target:V2MeshBatchTarget={device_id:String(d.device_id),address_id:String(t.address_id),address:t.address,role:t.role as 'PRIMARY'|'BACKUP'}
+  if(basket.value.some(row=>row.device_id===target.device_id)){error.value='同一设备只可选择一个管理地址';return}
+  basket.value=[...basket.value,target];error.value=''
+}
 function showLatest(binding:{siteId:string;launchId:string},state:MeshCycleState){
-  const last=state.last,target=state.target
-  if(!last||!target||(last.outcome!=='OBSERVED'&&last.outcome!=='RAW_ONLY')||!last.raw_receipt_sha256){history.value=undefined;return}
-  history.value={...binding,deviceId:target.device_id,addressId:target.address_id,address:target.address,role:target.role,
-    operation:operation.value==='ac-mesh-link'?'AC_MESH_LINK':'MR_MESH_LINK',taskId:last.task_id,sessionId:last.session_id,
-    receiptSha256:last.raw_receipt_sha256,outcome:last.outcome,factCount:last.fact_count}
+  const next=(state.members??[state]).flatMap(row=>{
+    const last=row.last,target=row.target
+    if(!last||!target||(last.outcome!=='OBSERVED'&&last.outcome!=='RAW_ONLY')||!last.raw_receipt_sha256)return []
+    const exact:ExactMeshResultTarget={...binding,deviceId:target.device_id,addressId:target.address_id,address:target.address,role:target.role,
+      operation:operation.value==='ac-mesh-link'?'AC_MESH_LINK':'MR_MESH_LINK',taskId:last.task_id,sessionId:last.session_id,
+      receiptSha256:last.raw_receipt_sha256,outcome:last.outcome,factCount:last.fact_count}
+    return [exact]
+  })
+  if(JSON.stringify(next)!==JSON.stringify(histories.value))histories.value=next
 }
 function cancelPoll(){
   pollRequest?.abort();pollRequest=undefined
@@ -85,10 +97,9 @@ async function poll(){
   try{
     const state=await readMeshCycle(binding,mode,call.signal)
     if(epoch!==generation||pollRequest!==call||call.signal.aborted)return
-    const changed=!history.value||cycle.value?.last?.task_id!==state.last?.task_id||cycle.value?.last?.raw_receipt_sha256!==state.last?.raw_receipt_sha256
     cycle.value=state;statusVerified.value=true
     if(error.value===pollWarning)error.value=''
-    if(changed)showLatest(binding,state)
+    showLatest(binding,state)
   }catch{if(!call.signal.aborted&&epoch===generation){statusVerified.value=false;error.value=pollWarning}}
   finally{
     if(epoch===generation&&pollRequest===call&&!disposed){
@@ -98,10 +109,12 @@ async function poll(){
 }
 async function start(){
   const binding=scope(),target=address.value,device=selected.value,epoch=generation,mode=operation.value
-  if(!binding||!target||!device||!canStart.value||(target.role!=='PRIMARY'&&target.role!=='BACKUP'))return
-  busy.value=true;error.value='';history.value=undefined;cancelPoll()
+  if(!binding||!canStart.value)return
+  const targets:V2MeshBatchTarget[]=basket.value.length?[...basket.value]:target&&device&&(target.role==='PRIMARY'||target.role==='BACKUP')?[{device_id:String(device.device_id),address_id:String(target.address_id),role:target.role,address:target.address}]:[]
+  if(!targets.length)return
+  busy.value=true;error.value='';histories.value=[];cancelPoll()
   try{
-    const result=await startMeshCycle(binding,{operation:mode,target:{device_id:String(device.device_id),address_id:String(target.address_id),role:target.role,address:target.address},periodSeconds:period.value})
+    const result=await startMeshCycle(binding,{operation:mode,...(targets.length===1?{target:targets[0]}:{targets}),periodSeconds:period.value})
     if(epoch!==generation)return
     if(result.status!=='accepted'&&result.status!=='cancelled')error.value='启动未确认，请检查所选目标的本机 SSH 配置和当前资源'
   }catch{if(epoch===generation)error.value='启动未确认，请先核对状态'}
@@ -113,7 +126,7 @@ async function stop(){
   busy.value=true;cancelPoll();const signal=(stopRequest=new AbortController()).signal
   try{
     const result=await stopMeshCycle(binding,operation.value,current.cycle_id,signal)
-    if(epoch===generation&&!signal.aborted){if(cycle.value?.last?.task_id!==result.last?.task_id)showLatest(binding,result);cycle.value=result;statusVerified.value=true}
+    if(epoch===generation&&!signal.aborted){showLatest(binding,result);cycle.value=result;statusVerified.value=true}
   }catch{if(epoch===generation)error.value='停止未确认，请再次检查；没有标记已排空'}
   finally{if(epoch===generation){busy.value=false;stopRequest=undefined;cancelPoll();void poll()}}
 }
@@ -136,9 +149,14 @@ onBeforeUnmount(()=>{disposed=true;clear();removeStatus?.()})
       <el-button :disabled="locked||catalogLoading||cursor===null" @click="load(true)">下一页</el-button>
       <el-select :model-value="deviceId" aria-label="选择登记设备" :disabled="locked" @update:model-value="choose(String($event))"><el-option v-for="row in devices" :key="String(row.device_id)" :label="row.name" :value="String(row.device_id)"/></el-select>
       <el-select v-model="addressId" aria-label="选择管理地址" :disabled="locked"><el-option v-for="row in detail?.addresses.items||[]" :key="String(row.address_id)" :label="`${row.role==='PRIMARY'?'主管理':'备用'} ${row.address}`" :value="String(row.address_id)"/></el-select>
+      <el-button :disabled="locked||!address||!selected||basket.length>=2" data-testid="mesh-cycle-add-target" @click="addTarget">加入周期目标</el-button>
       <label>轮次间隔（秒） <el-input-number v-model="period" :min="5" :max="3600" :step="5" :disabled="locked"/></label>
       <el-button type="primary" :disabled="!canStart" @click="start">启动周期采集</el-button>
       <el-button type="danger" :disabled="busy||!(cycle?.active||cycle?.state==='drain_unconfirmed')" @click="stop">停止并排空</el-button>
+    </div>
+    <div v-if="basket.length" class="status" data-testid="mesh-cycle-basket"><span>明确选择 {{basket.length}} 个不同设备；启动仅使用此清单（最多2个）。</span>
+      <span v-for="target in basket" :key="target.device_id">{{target.address}} · {{target.role==='PRIMARY'?'主用':'备用'}}
+        <el-button :disabled="locked" @click="basket=basket.filter(row=>row.device_id!==target.device_id)">移除</el-button></span>
     </div>
     <p v-if="!available">当前局点未开放此类别的正式周期采集。请检查局点和运行能力。</p>
     <p v-else>需先在设备对应管理地址的 SSH 配置中保存本机凭据。切换此类别或离开页面不会自动停止另一类别已启动的后台周期；请使用明确停止操作或任务中心。</p>
@@ -149,7 +167,13 @@ onBeforeUnmount(()=>{disposed=true;clear();removeStatus?.()})
       <span v-if="cycle.failure_reason" role="alert" data-testid="mesh-cycle-failure">{{failureLabels[cycle.failure_reason]}}；最近终态仅表示已完成的轮次，不代表本轮成功。</span>
       <span v-if="cycle.last">最近终态 {{cycle.last.outcome}} · Facts {{cycle.last.fact_count??'未确认'}} · {{cycle.last.raw_receipt_sha256?'Raw 回执已核证':'无 Raw 回执证据'}}</span>
     </section>
-    <NativeMeshLatestObservation v-if="history" :operation="history.operation" :exact="history"/>
+    <section v-for="member in cycle?.members||[]" :key="member.target?.device_id" class="status" data-testid="mesh-cycle-member">
+      <strong>{{member.target?.address}} · {{member.target?.role==='BACKUP'?'备用':'主用'}} · {{states[member.state]}}</strong>
+      <span>已创建 {{member.rounds_started}} 轮 · 已核对 {{member.rounds_completed}} 轮</span>
+      <span v-if="member.failure_reason" role="alert">{{failureLabels[member.failure_reason]}}</span>
+      <span v-if="member.last">最近终态 {{member.last.outcome}} · Facts {{member.last.fact_count??'未确认'}} · {{member.last.raw_receipt_sha256?'Raw 回执已核证':'无 Raw 回执证据'}}</span>
+    </section>
+    <NativeMeshLatestObservation v-for="history in histories" :key="history.deviceId" :operation="history.operation" :exact="history"/>
   </section>
 </template>
 <style scoped>

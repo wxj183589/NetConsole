@@ -90,11 +90,8 @@ export interface V2MeshBatchTarget {
   readonly role: 'PRIMARY' | 'BACKUP'
   readonly address: string
 }
-export interface V2MeshCycleRequest {
-  readonly operation:V2MeshBatchOperation
-  readonly target:V2MeshBatchTarget
-  readonly periodSeconds:number
-}
+export type V2MeshCycleRequest = {readonly operation:V2MeshBatchOperation;readonly periodSeconds:number}&
+  ({readonly target:V2MeshBatchTarget;readonly targets?:never}|{readonly targets:readonly V2MeshBatchTarget[];readonly target?:never})
 export type V2MeshCycleResult = {status:'accepted';cycleId:string}|{status:'failed'|'cancelled'|'unconfirmed'}
 export interface V2MeshBatchRequest {
   readonly operation: V2MeshBatchOperation
