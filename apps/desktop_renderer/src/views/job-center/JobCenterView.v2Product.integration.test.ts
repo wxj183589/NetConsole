@@ -8,6 +8,7 @@ const scope = { siteId: '41', launchId: 'a'.repeat(32) }
 const mocks = vi.hoisted(() => ({
   getRuntimeConfig: vi.fn(),
   getIntegerUnattendedTasks: vi.fn(),
+  getIntegerUnattendedStatus:vi.fn(),
   getIntegerRuntimeReady: vi.fn(),
   stopIntegerUnattended: vi.fn(),
   cancelIntegerFiniteTask: vi.fn(),
@@ -26,6 +27,7 @@ vi.mock('../../platform/runtime', () => ({
 }))
 vi.mock('../../api/v2IntegerUnattended', () => ({
   getIntegerUnattendedTasks: mocks.getIntegerUnattendedTasks,
+  getIntegerUnattendedStatus:mocks.getIntegerUnattendedStatus,
   stopIntegerUnattended: mocks.stopIntegerUnattended,
   cancelIntegerFiniteTask: mocks.cancelIntegerFiniteTask,
   stopIntegerHeartbeatWindow: mocks.stopIntegerHeartbeatWindow,
@@ -92,6 +94,7 @@ describe('JobCenterView V2 product integration', () => {
     vi.clearAllMocks()
     mocks.getRuntimeConfig.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: scope })
     mocks.getIntegerUnattendedTasks.mockResolvedValue(snapshot())
+    mocks.getIntegerUnattendedStatus.mockResolvedValue({...snapshot(),state:'DRAIN_PENDING',terminal_for_launch:true})
     mocks.getIntegerRuntimeReady.mockResolvedValue({
       model:'netconsole-v2-integer',schema_version:1,site_id:scope.siteId,launch_id:scope.launchId,status:'ready',
       collection_finite_budget:{dispatched_slots:2,pending_tickets:1,max_active_slots:2,max_admitted_tickets:4,
@@ -432,6 +435,96 @@ describe('JobCenterView V2 product integration', () => {
     await flushPromises()
     expect(mocks.cancelIntegerFiniteTask).toHaveBeenCalledExactlyOnceWith(scope,{taskId:'22',sessionId:'23',operation:'SWITCH_PORT_INVENTORY'})
     wrapper.unmount()
+  })
+
+  it('never sends the previous launch stop after the operator changes site during confirmation',async()=>{
+    let release!:(value:boolean)=>void
+    mocks.confirm.mockReturnValueOnce(new Promise<boolean>(resolve=>release=resolve))
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    try{
+      await flushPromises()
+      await wrapper.get('[data-testid="v2-task-stop"]').trigger('click')
+      expect(mocks.confirm).toHaveBeenCalledTimes(1)
+      await wrapper.get('[data-testid="v2-task-stop"]').trigger('click')
+      expect(mocks.confirm).toHaveBeenCalledTimes(1)
+      setActiveSiteContext({site_id:'42',display_name:'新局点',revision:'b'.repeat(32)})
+      mocks.getRuntimeConfig.mockReturnValue({hostType:'electron',integerPersistentReadOnly:{siteId:'42',launchId:'b'.repeat(32)}})
+      release(true);await flushPromises()
+      expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+    }finally{wrapper.unmount()}
+  })
+
+  it('uses confirmed terminal stop immediately and rejects an older OPEN task read',async()=>{
+    const stopped={...snapshot(),state:'DRAINED',terminal_for_launch:true}
+    // Host receipt and task evidence are separate; an old task query cannot
+    // revoke the exact terminal stop response.
+    let release!:(value:ReturnType<typeof snapshot>)=>void
+    mocks.stopIntegerUnattended.mockResolvedValueOnce(stopped)
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    try{
+      await flushPromises()
+      mocks.getIntegerUnattendedTasks.mockReturnValueOnce(new Promise(resolve=>release=resolve))
+      await wrapper.get('[data-testid="v2-task-refresh"]').trigger('click')
+      await wrapper.get('[data-testid="v2-task-stop"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="v2-job-metrics"]').text()).toContain('已停止')
+      expect(wrapper.get('[data-testid="v2-task-stop"]').attributes('disabled')).toBeDefined()
+      release(snapshot());await flushPromises()
+      expect(wrapper.get('[data-testid="v2-job-metrics"]').text()).toContain('已停止')
+      expect(wrapper.get('[data-testid="v2-task-stop"]').attributes('disabled')).toBeDefined()
+      expect(mocks.stopIntegerUnattended).toHaveBeenCalledTimes(1)
+    }finally{release?.(snapshot());wrapper.unmount()}
+  })
+
+  it('rechecks the exact launch even when the integer site stays the same during stop confirmation',async()=>{
+    let release!:(value:boolean)=>void
+    mocks.confirm.mockReturnValueOnce(new Promise<boolean>(resolve=>release=resolve))
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    try{
+      await flushPromises()
+      await wrapper.get('[data-testid="v2-task-stop"]').trigger('click')
+      setActiveSiteContext({site_id:scope.siteId,display_name:'同局点新启动',revision:'b'.repeat(32)})
+      mocks.getRuntimeConfig.mockReturnValue({hostType:'electron',integerPersistentReadOnly:{siteId:scope.siteId,launchId:'b'.repeat(32)}})
+      release(true);await flushPromises()
+      expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+    }finally{wrapper.unmount()}
+  })
+
+  it('allows a confirmed pending drain to be retried without waiting for task or resource evidence',async()=>{
+    const pending={...snapshot(),state:'DRAIN_PENDING',terminal_for_launch:true}
+    const drained={...snapshot(),state:'DRAINED',terminal_for_launch:true}
+    mocks.stopIntegerUnattended.mockResolvedValueOnce(pending).mockResolvedValueOnce(drained)
+    let release!:(value:ReturnType<typeof snapshot>)=>void
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    try{
+      await flushPromises()
+      mocks.getIntegerUnattendedTasks.mockReturnValueOnce(new Promise(resolve=>release=resolve))
+      const stop=wrapper.get('[data-testid="v2-task-stop"]')
+      await stop.trigger('click');await flushPromises()
+      expect(stop.text()).toBe('继续确认排空')
+      expect(stop.attributes('disabled')).toBeUndefined()
+      await stop.trigger('click');await flushPromises()
+      expect(wrapper.get('[data-testid="v2-job-metrics"]').text()).toContain('已停止')
+      expect(stop.attributes('disabled')).toBeDefined()
+      expect(mocks.stopIntegerUnattended).toHaveBeenCalledTimes(2)
+      release(snapshot());await flushPromises()
+      expect(wrapper.get('[data-testid="v2-job-metrics"]').text()).toContain('已停止')
+    }finally{release?.(snapshot());wrapper.unmount()}
+  })
+
+  it('retains independently confirmed finalization failure instead of reporting a clean archive or re-enabling Stop',async()=>{
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    try{
+      await flushPromises()
+      mocks.stopIntegerUnattended.mockRejectedValueOnce(new Error('finalization failed'))
+      mocks.getIntegerUnattendedStatus.mockResolvedValueOnce({...snapshot(),state:'DRAIN_FAILED',terminal_for_launch:true})
+      mocks.getIntegerUnattendedTasks.mockRejectedValueOnce(new Error('task history unavailable'))
+      await wrapper.get('[data-testid="v2-task-stop"]').trigger('click');await flushPromises()
+      expect(wrapper.get('[data-testid="v2-job-metrics"]').text()).toContain('停止未确认')
+      expect(wrapper.get('[data-testid="v2-task-stop"]').attributes('disabled')).toBeDefined()
+      expect(wrapper.get('[data-testid="v2-job-metrics"]').text()).not.toContain('已停止')
+      expect(mocks.stopIntegerUnattended).toHaveBeenCalledTimes(1)
+    }finally{wrapper.unmount()}
   })
 
   it('stops through the trusted V2 drain contract without falling back to legacy tasks', async () => {
