@@ -7,6 +7,7 @@ import re
 import sys
 import time
 import traceback
+from bisect import bisect_left, insort
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
@@ -2656,35 +2657,52 @@ def _merge_ap_ledgers(
     """
 
     merged: list[dict[str, object | None]] = []
+    # Indices contain the stable insertion ordinal. Name retains precedence
+    # over MAC, and duplicate keys always resolve to the earliest still-live
+    # row even when supplemental fields overwrite an earlier identity.
+    names: dict[str, list[int]] = {}
+    macs: dict[str, list[int]] = {}
+
+    def key_pair(row: dict[str, object | None]) -> tuple[str, str]:
+        return str(row.get("ap_name") or "").strip().casefold(), _normalize_mac_text(row.get("ap_mac"))
+
+    def update_index(index: dict[str, list[int]], key: str, ordinal: int, *, add: bool) -> None:
+        if not key:
+            return
+        if add:
+            bucket = index.setdefault(key, [])
+            if not bucket or ordinal > bucket[-1]:
+                bucket.append(ordinal)
+            else:
+                insort(bucket, ordinal)
+        else:
+            bucket = index[key]
+            bucket.pop(bisect_left(bucket, ordinal))
+            if not bucket:
+                del index[key]
 
     def merge_one(row: dict[str, object | None]) -> None:
-        name = str(row.get("ap_name") or "").strip()
-        name_key = name.casefold()
-        mac_key = _normalize_mac_text(row.get("ap_mac"))
-        match = next(
-            (
-                item
-                for item in merged
-                if name_key
-                and str(item.get("ap_name") or "").strip().casefold() == name_key
-            ),
-            None,
-        )
-        if match is None and mac_key:
-            match = next(
-                (
-                    item
-                    for item in merged
-                    if mac_key == _normalize_mac_text(item.get("ap_mac"))
-                ),
-                None,
-            )
-        if match is None:
+        name_key, mac_key = key_pair(row)
+        bucket = names.get(name_key) or macs.get(mac_key)
+        if bucket is None:
+            ordinal = len(merged)
             merged.append(dict(row))
+            update_index(names, name_key, ordinal, add=True)
+            update_index(macs, mac_key, ordinal, add=True)
             return
+        ordinal = bucket[0]
+        match = merged[ordinal]
+        old_name, old_mac = key_pair(match)
         for key, value in row.items():
             if value is not None and value != "":
                 match[key] = value
+        new_name, new_mac = key_pair(match)
+        if old_name != new_name:
+            update_index(names, old_name, ordinal, add=False)
+            update_index(names, new_name, ordinal, add=True)
+        if old_mac != new_mac:
+            update_index(macs, old_mac, ordinal, add=False)
+            update_index(macs, new_mac, ordinal, add=True)
 
     for row in ap_rows:
         merge_one(row)
