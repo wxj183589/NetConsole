@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { apiRequest } from '../../api/client'
 import { cancelIntegerFiniteTask, getIntegerUnattendedTasks, type IntegerUnattendedTasks } from '../../api/v2IntegerUnattended'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
-import { getPlatformAdapter, getRuntimeConfig, getPlatformRuntimeStatus, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { getPlatformAdapter, getRuntimeConfig, getPlatformRuntimeStatus, onPlatformRuntimeStatusChanged, resolveApiUrl } from '../../platform/runtime'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import { wmeshReceivedUtc } from './nativeWmeshHistory'
@@ -12,14 +12,15 @@ const emit=defineEmits<{fence:[value:boolean]}>()
 const props=defineProps<{target?:{deviceId:string;addressId:string;name:string;address:string;role:string}; blocked?:boolean}>()
 type WireId=number|string
 interface Row {ordinal:number;peer_name:string;peer_mac:string;reported_role:string;reported_reason:string;in_rssi:number;out_rssi:number;reported_switched_at:string;reported_active_time:string;event_at_ns:null;ap_device_id:null;ap_identity_state:'UNKNOWN'}
-interface Command {task_id:WireId;session_id:WireId;received_ns:string;observation_semantics:'DEVICE_REPORTED_SWITCH_HISTORY';historical_role:string;observations:Row[]}
+interface Command {task_id:WireId;session_id:WireId;received_ns:string;observation_semantics:'DEVICE_REPORTED_SWITCH_HISTORY';historical_role:string;raw_receipt_sha256:string;raw_sha256:string;observations:Row[]}
 interface Page {site_id:WireId;launch_id:string;device_id:WireId;address_id:WireId;role:string;operation:'MR_MESH_SWITCH_HISTORY';evidence:string;items:Command[];has_more:boolean;next_cursor:{received_ns:string;task_id:WireId}|null}
 const operation='mr-mesh-switch-history' as const
 const revision=ref(0), rows=ref<Array<Row&{received_time:string;record_key:string}>>([]), hours=ref(24)
 const loading=ref(false), busy=ref(false), stopping=ref(false), unconfirmed=ref(false), message=ref('')
 watch([busy,unconfirmed],()=>emit('fence',busy.value||unconfirmed.value))
 const currentTask=ref<IntegerUnattendedTasks['other_runs'][number]['tasks'][number]>()
-const more=ref(false)
+const more=ref(false), commands=ref<Command[]>([]), rawPreview=ref(""), rawLoading=ref(false)
+let rawRequest:AbortController|undefined
 let range:{start:string;end:string}|undefined, cursor:Page['next_cursor']=null, request:AbortController|undefined, generation=0
 const binding=computed(()=>{
   void revision.value
@@ -37,18 +38,38 @@ async function history(next=false){
   const s=binding.value;if(!s||!capable.value||loading.value||next&&!cursor)return
   const scopeKey=key.value,g=++generation
   request?.abort();request=new AbortController();loading.value=true
-  if(!next){const end=BigInt(Date.now()+1)*1_000_000n;range={start:String(end-BigInt(hours.value)*3600n*1_000_000_000n),end:String(end)};cursor=null;rows.value=[];more.value=false}
+  if(!next){const end=BigInt(Date.now()+1)*1_000_000n;range={start:String(end-BigInt(hours.value)*3600n*1_000_000_000n),end:String(end)};cursor=null;rows.value=[];commands.value=[];rawPreview.value="";more.value=false}
   try{
     const params=new URLSearchParams({site_id:s.siteId,requested_launch_id:s.launchId,device_id:s.deviceId,address_id:s.addressId,role:s.role,from_ns:range!.start,before_ns:range!.end,limit:'4'})
     if(next&&cursor){params.set('after_ns',cursor.received_ns);params.set('after_task_id',String(cursor.task_id))}
     const page=await apiRequest<Page>('/api/v2/integer/history-index/mr-mesh-switch-history?'+params,{signal:request.signal,coalesce:false})
     if(g!==generation||key.value!==scopeKey)return
-    if(String(page.site_id)!==s.siteId||page.launch_id!==s.launchId||String(page.device_id)!==s.deviceId||String(page.address_id)!==s.addressId||page.role!==s.role||page.operation!=='MR_MESH_SWITCH_HISTORY'||page.evidence!=='NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED'||!Array.isArray(page.items)||page.items.length>4||typeof page.has_more!=='boolean'||page.has_more!==!!page.next_cursor||page.items.some(c=>!validId(c.task_id)||!validId(c.session_id)||!validId(c.received_ns)||c.observation_semantics!=='DEVICE_REPORTED_SWITCH_HISTORY'||c.historical_role!==s.role||!Array.isArray(c.observations)||c.observations.length>256||!c.observations.every(validRow)))throw new Error('返回的切换历史证据不完整')
+    if(String(page.site_id)!==s.siteId||page.launch_id!==s.launchId||String(page.device_id)!==s.deviceId||String(page.address_id)!==s.addressId||page.role!==s.role||page.operation!=='MR_MESH_SWITCH_HISTORY'||page.evidence!=='NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED'||!Array.isArray(page.items)||page.items.length>4||typeof page.has_more!=='boolean'||page.has_more!==!!page.next_cursor||page.items.some(c=>!validId(c.task_id)||!validId(c.session_id)||!validId(c.received_ns)||c.observation_semantics!=='DEVICE_REPORTED_SWITCH_HISTORY'||c.historical_role!==s.role||!(/^[a-f0-9]{64}$/.test(c.raw_receipt_sha256))||!(/^[a-f0-9]{64}$/.test(c.raw_sha256))||!Array.isArray(c.observations)||c.observations.length>256||!c.observations.every(validRow)))throw new Error('返回的切换历史证据不完整')
     if(page.next_cursor&&(!validId(page.next_cursor.task_id)||!validId(page.next_cursor.received_ns)))throw new Error('历史分页游标无效')
+    rawRequest?.abort();rawPreview.value="";commands.value=page.items
     rows.value=page.items.flatMap(c=>c.observations.map(r=>({...r,record_key:`${c.task_id}/${r.ordinal}`,received_time:wmeshReceivedUtc(c.received_ns)})))
     cursor=page.next_cursor;more.value=page.has_more
   }catch(e){if(g===generation&&key.value===scopeKey)message.value=String(e)}
   finally{if(g===generation)loading.value=false}
+}
+async function readRaw(command:Command){
+  const s=binding.value,k=key.value;if(!s||rawLoading.value||!commands.value.includes(command))return
+  rawRequest?.abort();const controller=new AbortController();rawRequest=controller
+  rawLoading.value=true;rawPreview.value=''
+  try{
+    const runtime=getRuntimeConfig()
+    const params=new URLSearchParams({site_id:s.siteId,requested_launch_id:s.launchId,device_id:s.deviceId,address_id:s.addressId,role:s.role})
+    const result=await fetch(resolveApiUrl('/api/v2/integer/history-index/mr-mesh-switch-history/'+String(command.task_id)+'/raw?'+params),{
+      signal:controller.signal,redirect:'error',credentials:runtime.hostType==='electron'?'include':'same-origin',
+      headers:runtime.apiToken?{'X-NetConsole-Session':runtime.apiToken}:undefined})
+    if(!result.ok||result.headers.get('cache-control')!=='no-store'||result.headers.get('x-netconsole-raw-receipt-sha256')!==command.raw_receipt_sha256||result.headers.get('x-netconsole-raw-payload-sha256')!==command.raw_sha256)throw new Error('原始响应证据未确认')
+    const payload=await result.arrayBuffer()
+    if(!payload.byteLength||payload.byteLength>4*1024*1024)throw new Error('原始响应长度无效')
+    const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',payload)),b=>b.toString(16).padStart(2,'0')).join('')
+    if(digest!==command.raw_sha256)throw new Error('原始响应摘要不符')
+    if(key.value===k&&rawRequest===controller){const limit=64*1024;rawPreview.value=new TextDecoder().decode(payload.slice(0,limit))+(payload.byteLength>limit?'\n【仅显示前64 KiB，完整原始响应已核证并保留】':'')}
+  }catch(e){if(key.value===k&&rawRequest===controller&&!controller.signal.aborted)message.value=String(e)}
+  finally{if(rawRequest===controller)rawLoading.value=false}
 }
 async function pollTask(){
   const s=binding.value,k=key.value;if(!s||!capable.value)return
@@ -87,10 +108,10 @@ async function recover(){
   catch(e){if(key.value===k)message.value=String(e)}finally{if(key.value===k)busy.value=false}
 }
 const columns=[{key:'reported_switched_at',label:'设备报告时间（无年份/时区）',minWidth:200},{key:'peer_name',label:'对端名称',minWidth:130},{key:'peer_mac',label:'对端 MAC',minWidth:145},{key:'reported_reason',label:'报告切换原因',minWidth:145},{key:'in_rssi',label:'In RSSI',width:85},{key:'out_rssi',label:'Out RSSI',width:90},{key:'reported_active_time',label:'报告持续时间',minWidth:150},{key:'received_time',label:'采集接收时间 (UTC)',minWidth:180}]
-watch(key,()=>{generation++;request?.abort();range=undefined;cursor=null;rows.value=[];more.value=false;message.value='';currentTask.value=undefined;loading.value=false;busy.value=false;stopping.value=false;unconfirmed.value=false;if(key.value&&capable.value)void history()},{immediate:true})
+watch(key,()=>{generation++;request?.abort();rawRequest?.abort();range=undefined;cursor=null;rows.value=[];commands.value=[];rawPreview.value="";rawLoading.value=false;more.value=false;message.value='';currentTask.value=undefined;loading.value=false;busy.value=false;stopping.value=false;unconfirmed.value=false;if(key.value&&capable.value)void history()},{immediate:true})
 const remove=onPlatformRuntimeStatusChanged(()=>revision.value++)
 const timer=setInterval(()=>{if(busy.value||unconfirmed.value)void pollTask()},1000)
-onBeforeUnmount(()=>{generation++;request?.abort();remove();clearInterval(timer);emit('fence',false)})
+onBeforeUnmount(()=>{generation++;request?.abort();rawRequest?.abort();remove();clearInterval(timer);emit('fence',false)})
 </script>
 <template>
   <section v-if="capable" class="switch-history">
@@ -107,6 +128,11 @@ onBeforeUnmount(()=>{generation++;request?.abort();remove();clearInterval(timer)
     <el-alert v-if="message" :title="message" type="info" :closable="false" />
     <NcDataTable v-if="rows.length" table-id="mr-reported-switch-history" route-key="ground-mr" :data="rows" :columns="columns" compact />
     <el-empty v-else description="暂无核证的设备报告切换记录" />
+    <div v-for="entry in commands" :key="String(entry.task_id)" class="switch-actions">
+      <span>采集接收时间 {{ wmeshReceivedUtc(entry.received_ns) }}</span>
+      <el-button data-testid="mr-switch-history-raw" :disabled="rawLoading" @click="readRaw(entry)">查看核证原始响应</el-button>
+    </div>
+    <pre v-if="rawPreview" class="raw-preview">{{rawPreview}}</pre>
   </section>
 </template>
-<style scoped>.switch-history{border-top:1px solid var(--el-border-color);padding-top:12px;display:flex;flex-direction:column;gap:8px}.switch-history h3,.switch-history p{margin:0}.switch-history p{color:var(--el-text-color-secondary);font-size:12px}.switch-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}</style>
+<style scoped>.switch-history{border-top:1px solid var(--el-border-color);padding-top:12px;display:flex;flex-direction:column;gap:8px}.switch-history h3,.switch-history p{margin:0}.switch-history p{color:var(--el-text-color-secondary);font-size:12px}.switch-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.raw-preview{max-height:280px;overflow:auto;white-space:pre-wrap;background:var(--el-fill-color-light);padding:10px}</style>

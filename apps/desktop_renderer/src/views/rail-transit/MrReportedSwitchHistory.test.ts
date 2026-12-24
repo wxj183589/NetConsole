@@ -16,7 +16,7 @@ vi.mock('../../platform/runtime',async original=>({
   onPlatformRuntimeStatusChanged:()=>()=>undefined,
 }))
 vi.mock('../../api/client',async original=>({...await original<typeof import('../../api/client')>(),apiRequest:vi.fn()}))
-afterEach(()=>{clearSiteContext();setSiteContextMode('legacy');vi.resetAllMocks()})
+afterEach(()=>{clearSiteContext();setSiteContextMode('legacy');vi.resetAllMocks();vi.unstubAllGlobals()})
 
 it('reads actual reported device-clock text, requests the distinct native operation and rejects a wrong source scope',async()=>{
   setSiteContextMode('v2-product')
@@ -24,6 +24,10 @@ it('reads actual reported device-clock text, requests the distinct native operat
   runtime.collect.mockResolvedValue({status:'observed'})
   const target={deviceId:'31',addressId:'44',role:'BACKUP',name:'MR',address:'192.0.2.44'}
   let wrong=false
+  const original='device reported switch table\n'
+  const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(original))),b=>b.toString(16).padStart(2,'0')).join('')
+  let tampered=false
+  vi.stubGlobal('fetch',vi.fn(async()=>new Response(tampered?'changed':original,{headers:{'cache-control':'no-store','x-netconsole-raw-receipt-sha256':'a'.repeat(64),'x-netconsole-raw-payload-sha256':digest}})))
   vi.mocked(apiRequest).mockImplementation(async path=>{
     if(path.startsWith('/api/v2/integer/unattended/tasks'))throw new Error('no running task')
     const url=new URL(path,'http://localhost')
@@ -33,7 +37,7 @@ it('reads actual reported device-clock text, requests the distinct native operat
     expect(url.searchParams.get('role')).toBe('BACKUP')
     return {site_id:'41',launch_id:binding.launchId,device_id:wrong?'32':'31',address_id:'44',role:'BACKUP',
       operation:'MR_MESH_SWITCH_HISTORY',evidence:'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED',has_more:false,next_cursor:null,
-      items:[{task_id:9,session_id:11,received_ns:'1797897600123456789',historical_role:'BACKUP',
+      items:[{task_id:9,session_id:11,received_ns:'1797897600123456789',historical_role:'BACKUP',raw_receipt_sha256:'a'.repeat(64),raw_sha256:digest,
         observation_semantics:'DEVICE_REPORTED_SWITCH_HISTORY',observations:[{ordinal:1,peer_name:'AP',peer_mac:'bc5a-3457-cdef',reported_role:'A',
           reported_reason:'Better RSSI',in_rssi:54,out_rssi:0,reported_switched_at:'12-31 23:59:59',reported_active_time:'00h 00m 07s',
           event_at_ns:null,ap_device_id:null,ap_identity_state:'UNKNOWN'}]}]}
@@ -43,6 +47,12 @@ it('reads actual reported device-clock text, requests the distinct native operat
   expect((wrapper.findComponent(NcDataTable) as unknown as {props(key:string):unknown[]}).props('data')[0]).toMatchObject({reported_switched_at:'12-31 23:59:59',event_at_ns:null,ap_device_id:null})
   await wrapper.get('[data-testid="mr-switch-history-collect"]').trigger('click');await flushPromises()
   expect(runtime.collect).toHaveBeenCalledWith({operation:'mr-mesh-switch-history',deviceId:'31',addressId:'44'})
+  await wrapper.get('[data-testid="mr-switch-history-raw"]').trigger('click');await flushPromises()
+  await vi.waitFor(()=>expect(wrapper.text()).toContain(original.trim()))
+  tampered=true
+  await wrapper.get('[data-testid="mr-switch-history-raw"]').trigger('click');await flushPromises()
+  expect(wrapper.text()).not.toContain(original.trim())
+  await vi.waitFor(()=>expect(wrapper.text()).toContain('原始响应摘要不符'))
   wrong=true
   await wrapper.get('[data-testid="mr-switch-history-collect"]').trigger('click');await flushPromises()
   expect(wrapper.findComponent(NcDataTable).exists()).toBe(false)

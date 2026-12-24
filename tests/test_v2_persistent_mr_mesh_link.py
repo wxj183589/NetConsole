@@ -1250,6 +1250,14 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert [row["reported_switched_at"] for row in item["observations"]]==["01-01 00:00:01","12-31 23:59:59"]
             assert all(row["event_at_ns"] is None and row["ap_device_id"] is None for row in item["observations"])
             assert owner.read_collection_evidence(int(result.json()["task_id"])).payload==payload
+            raw_url=f"{history_url}/{item['task_id']}/raw"
+            raw_params=params|{"role":"BACKUP"}
+            raw_response=TestClient(app).get(raw_url,params=raw_params)
+            assert raw_response.status_code==200 and raw_response.content==payload
+            assert raw_response.headers["x-netconsole-raw-payload-sha256"]==sha256(payload).hexdigest()
+            assert raw_response.headers["x-netconsole-raw-receipt-sha256"]==item["raw_receipt_sha256"]
+            assert TestClient(app).get(raw_url,params=raw_params|{"role":"PRIMARY"}).status_code==403
+            assert TestClient(app).get(raw_url,params=raw_params|{"device_id":"999"}).status_code==403
             assert TestClient(app).get(history_url,params=history_params|{"role":"PRIMARY"}).status_code==403
             assert TestClient(app).post(f"/api/v2/integer/catalog/{route}/collect",params=params,headers={header:dispatch_id}).status_code in (403,503)
             return

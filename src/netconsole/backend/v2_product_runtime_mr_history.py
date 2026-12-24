@@ -198,3 +198,39 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
                 "address_id":encode_id(address),"role":role,"from_ns":from_ns,"before_ns":before_ns,
                 "operation":operation,"evidence":"NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED","items":items,"has_more":more,
                 "next_cursor":None if not more else {"received_ns":items[-1]["received_ns"],"task_id":items[-1]["task_id"]}}
+
+    @app.get(_SWITCH_PATH+"/{task_id}/raw")
+    def switch_history_raw(request:Request,task_id:str,site_id:str,requested_launch_id:str,
+                           device_id:str,address_id:str,role:str):
+        if getattr(request.state,"desktop_session_authenticated",False) is not True:
+            raise HTTPException(401,"desktop session required",headers=_NO_STORE)
+        if (site_id,requested_launch_id)!=(str(runtime.enrollment.site_id),runtime.launch_id):
+            raise HTTPException(409,"MR history scope changed",headers=_NO_STORE)
+        try:
+            if sorted(k for k,_ in request.query_params.multi_items())!=["address_id","device_id","requested_launch_id","role","site_id"] or role not in {"PRIMARY","BACKUP"}:
+                raise ValueError()
+            if any(re.fullmatch(r"[1-9][0-9]{0,18}",v) is None for v in (task_id,device_id,address_id)):
+                raise ValueError()
+            task,device,address=map(lambda v:require_id(int(v)),(task_id,device_id,address_id))
+        except ValueError:
+            raise HTTPException(400,"invalid MR switch-history Raw scope",headers=_NO_STORE) from None
+        if not lease_active():
+            raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
+        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+        try:
+            with runtime.hold_site() as (site,root,_held),runtime.hold_local_source(site) as identity:
+                _require_enrolled_history_target(site,device,address,role)
+                item=read_collection_history_task(site,task)
+                if item is None or (item.operation,item.device_id,item.address_id,item.role,item.source_id,item.generation_id,item.outcome)!=(
+                        "MR_MESH_SWITCH_HISTORY",device,address,role,identity.source_id,identity.generation_id,"OBSERVED"):
+                    raise PermissionError("exact native switch-history scope required")
+                _,payload,receipt=_verified_command(site,root,item,include_raw=True)
+        except PermissionError:
+            raise HTTPException(403,"MR switch-history Raw scope unavailable",headers=_NO_STORE) from None
+        except (ValueError,TypeError,LookupError,OSError,RuntimeError,DatabaseError):
+            raise HTTPException(503,"MR switch-history Raw evidence unavailable",headers=_NO_STORE) from None
+        if not lease_active():
+            raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
+        return Response(payload,media_type="application/octet-stream",headers={
+            **_NO_STORE,"X-NetConsole-Raw-Payload-SHA256":sha256(payload).hexdigest(),
+            "X-NetConsole-Raw-Receipt-SHA256":sha256(receipt).hexdigest()})
