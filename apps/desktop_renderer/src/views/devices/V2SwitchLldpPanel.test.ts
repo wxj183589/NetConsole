@@ -8,8 +8,14 @@ const mocks = vi.hoisted(() => ({
   runtimeOperations: [] as string[], canNative: vi.fn(), requestNative: vi.fn(), recoverNative: vi.fn(),
   getSwitchLldpPage: vi.fn(), getSwitchLldpCollectionStatus: vi.fn(), collectSwitchLldp: vi.fn(),
   getSwitchPortInventory: vi.fn(), canRequestSwitchPortInventory: vi.fn(), requestSwitchPortInventoryCollection: vi.fn(),
+  getV2CollectionHistory: vi.fn(),
 }))
 vi.mock('../../api/v2SwitchLldp', () => mocks)
+vi.mock('../../api/v2CollectionHistory', () => ({
+  getV2CollectionHistory: mocks.getV2CollectionHistory,
+  getV2CollectionHistoryRaw: vi.fn(), getV2CollectionHistoryRawEvidence: vi.fn(),
+  getV2ImportedMrMeshHistory: vi.fn(), getV2ImportedResourceHistory: vi.fn(),
+}))
 vi.mock('../../platform/runtime', () => ({
   getRuntimeConfig: () => ({ hostType: 'electron', v2RuntimeCollectionOperations: mocks.runtimeOperations }),
   getPlatformAdapter: () => ({ recoverV2NativeCollection: mocks.recoverNative }),
@@ -37,7 +43,10 @@ const observed: SwitchLldpPage = { ...absent, status: 'observed', observed_at_ns
 const availability = (collection_available: boolean) => ({
   site_id: props.siteId, launch_id: props.launchId, device_id: 9, address_id: 12, collection_available,
 })
-beforeEach(() => { mocks.getSwitchLldpCollectionStatus.mockResolvedValue(availability(false)) })
+beforeEach(() => {
+  mocks.getSwitchLldpCollectionStatus.mockResolvedValue(availability(false))
+  mocks.getV2CollectionHistory.mockResolvedValue({ items: [], next_cursor: null })
+})
 afterEach(() => {
   mocks.runtimeOperations = []; mocks.canNative.mockReset(); mocks.requestNative.mockReset(); mocks.recoverNative.mockReset()
   mocks.getSwitchLldpPage.mockReset()
@@ -46,6 +55,7 @@ afterEach(() => {
   mocks.getSwitchPortInventory.mockReset()
   mocks.canRequestSwitchPortInventory.mockReset().mockReturnValue(false)
   mocks.requestSwitchPortInventoryCollection.mockReset()
+  mocks.getV2CollectionHistory.mockReset()
 })
 
 it('distinguishes absent, observed zero with exact time, and unavailable', async () => {
@@ -87,6 +97,42 @@ it('uses the exact cursor and aborts on device scope change', async () => {
   resolve(observed)
   await flushPromises()
   expect(wrapper.text()).not.toContain('0 个邻居')
+  wrapper.unmount()
+})
+
+it('isolates same-site management-address changes from late LLDP and port pages', async () => {
+  let resolveLldp!: (page: SwitchLldpPage) => void
+  let resolvePorts!: (page: unknown) => void
+  const backup = { ...observed, address_id: 13 }
+  const cursor = 'c'.repeat(64) + ':1'
+  mocks.getSwitchLldpPage.mockReturnValueOnce(new Promise(resolve => { resolveLldp = resolve }))
+    .mockResolvedValueOnce({ ...backup, items: [{ local_interface: 'Backup-Port', neighbor_sysname: 'Backup-Peer' }], next_cursor: cursor })
+    .mockResolvedValueOnce({ ...backup, items: [{ local_interface: 'Backup-Next', neighbor_sysname: 'Backup-Next-Peer' }] })
+  mocks.getSwitchPortInventory.mockReturnValueOnce(new Promise(resolve => { resolvePorts = resolve }))
+    .mockResolvedValueOnce({ ...backup, items: [{ interface_name: 'Backup-Inventory', link_status: 'UP' }] })
+  const wrapper = mount(Panel, { props: { ...props, addresses: [
+    ...props.addresses, { address_id: 13, role: 'BACKUP', address: '192.0.2.13' },
+  ] } })
+  await wrapper.get('select').setValue('12')
+  const lldpSignal = mocks.getSwitchLldpPage.mock.calls[0][1].signal
+  const portSignal = mocks.getSwitchPortInventory.mock.calls[0][1]
+  await wrapper.get('select').setValue('13')
+  await flushPromises()
+  expect(lldpSignal.aborted).toBe(true)
+  expect(portSignal.aborted).toBe(true)
+  resolveLldp({ ...observed, items: [{ local_interface: 'Primary-Late', neighbor_sysname: 'Primary-Late-Peer' }] })
+  resolvePorts({ ...observed, items: [{ interface_name: 'Primary-Late-Inventory', link_status: 'DOWN' }] })
+  await flushPromises()
+  expect(wrapper.text()).not.toContain('Primary-Late')
+  expect(wrapper.text()).toContain('Backup-Peer')
+  expect(wrapper.text()).toContain('Backup-Inventory')
+  await wrapper.findAll('button').find(button => button.text() === '下一页')!.trigger('click')
+  await flushPromises()
+  expect(mocks.getSwitchLldpPage).toHaveBeenNthCalledWith(3, {
+    siteId: props.siteId, launchId: props.launchId, deviceId: 9, addressId: '13',
+  }, { cursor, signal: expect.any(AbortSignal) })
+  expect(wrapper.text()).toContain('Backup-Next-Peer')
+  expect(wrapper.text()).not.toContain('Primary-Late')
   wrapper.unmount()
 })
 
@@ -315,6 +361,74 @@ it('uses ordinary private Host collection for selected backup and never fixed PO
   expect(mocks.collectSwitchLldp).not.toHaveBeenCalled()
   expect(wrapper.text()).toContain('本次采集已发布')
   expect(mocks.getSwitchLldpPage).toHaveBeenCalledTimes(2)
+  wrapper.unmount()
+})
+
+it.each(['observed', 'raw_only', 'failed', 'unconfirmed'])(
+  'reloads selected backup LLDP History from its first page after native %s', async status => {
+    mocks.runtimeOperations = ['switch-lldp']
+    mocks.canNative.mockReturnValue(true)
+    mocks.requestNative.mockResolvedValue({ status })
+    mocks.getSwitchLldpPage.mockResolvedValue({ ...absent, address_id: 13 })
+    mocks.getSwitchPortInventory.mockResolvedValue({ ...absent, address_id: 13 })
+    const historyScope = {
+      siteId: props.siteId, launchId: props.launchId, operation: 'SWITCH_LLDP', deviceId: '9', addressId: '13',
+    }
+    const historyPage = (task: string, next = false) => ({
+      site_id: historyScope.siteId, launch_id: historyScope.launchId, operation: historyScope.operation,
+      device_id: historyScope.deviceId, address_id: historyScope.addressId, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX',
+      items: [{ task_id: task, session_id: task, outcome: 'OBSERVED', observed_at_ns: '100', fact_count: 0,
+        site_id: historyScope.siteId, operation: historyScope.operation, device_id: historyScope.deviceId,
+        address_id: historyScope.addressId, role: 'BACKUP' }],
+      next_cursor: next ? { observed_at_ns: '100', task_id: task } : null,
+    })
+    mocks.getV2CollectionHistory.mockResolvedValueOnce(historyPage('20', true))
+      .mockResolvedValueOnce(historyPage('21')).mockResolvedValueOnce(historyPage('22'))
+    const wrapper = mount(Panel, { props: { ...props, addresses: [
+      ...props.addresses, { address_id: 13, role: 'BACKUP', address: '192.0.2.13' },
+    ] } })
+    await wrapper.get('select').setValue('13')
+    await flushPromises()
+    const history = () => wrapper.get('[aria-label="SWITCH_LLDP 统一采集历史"]')
+    await history().findAll('button').find(button => button.text() === '读取 Tasks / History')!.trigger('click')
+    await flushPromises()
+    await history().get('[data-testid="collection-history-next"]').trigger('click')
+    await flushPromises()
+    expect(mocks.getV2CollectionHistory).toHaveBeenNthCalledWith(2, historyScope, {
+      afterObservedAtNs: '100', afterTaskId: '20', limit: 20,
+    })
+    expect(history().get('tbody tr td:nth-child(2)').text()).toBe('21')
+    await wrapper.findAll('button').find(button => button.text() === '采集一次 LLDP')!.trigger('click')
+    await flushPromises()
+    expect(mocks.getV2CollectionHistory).toHaveBeenNthCalledWith(3, historyScope, { limit: 20 })
+    expect(history().get('tbody tr td:nth-child(2)').text()).toBe('22')
+    expect(mocks.getV2CollectionHistory).toHaveBeenCalledTimes(3)
+    expect(mocks.requestNative).toHaveBeenCalledExactlyOnceWith({
+      operation: 'switch-lldp', deviceId: '9', addressId: '13',
+    })
+    if (status !== 'observed') expect(wrapper.text()).not.toContain('本次采集已发布')
+    wrapper.unmount()
+  },
+)
+
+it('does not refresh the new address History after a detached native LLDP completion', async () => {
+  mocks.runtimeOperations = ['switch-lldp']
+  mocks.canNative.mockReturnValue(true)
+  mocks.getSwitchLldpPage.mockImplementation(scope => Promise.resolve({ ...absent, address_id: scope.addressId }))
+  let settle!: (value: unknown) => void
+  mocks.requestNative.mockReturnValueOnce(new Promise(resolve => { settle = resolve }))
+  const wrapper = mount(Panel, { props: { ...props, addresses: [
+    ...props.addresses, { address_id: 13, role: 'BACKUP', address: '192.0.2.13' },
+  ] } })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '采集一次 LLDP')!.trigger('click')
+  await wrapper.get('select').setValue('13')
+  settle({ status: 'observed' })
+  await flushPromises()
+  expect(wrapper.get('select').element.value).toBe('13')
+  expect(wrapper.text()).not.toContain('本次采集已发布')
+  expect(mocks.getV2CollectionHistory).not.toHaveBeenCalled()
   wrapper.unmount()
 })
 

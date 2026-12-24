@@ -59,6 +59,7 @@ const portRecoveryMessage = ref('')
 let portRecoveryGeneration = 0
 
 const portHistoryRevision = ref(0)
+const lldpHistoryRevision = ref(0)
 const historyRevision = ref(0)
 let request: AbortController | undefined
 let collectionRequest: AbortController | undefined
@@ -381,6 +382,7 @@ async function collect() {
       if (collectionRequest !== current || current.signal.aborted) return
       collectionResult.value = result
     }
+    lldpHistoryRevision.value += 1
     collecting.value = false
     await load()
   } catch {
@@ -565,9 +567,9 @@ onUnmounted(reset)
     </section>
     <V2CollectionHistoryPanel
       v-if="addressId"
-      :key="`switch-lldp-${addressId}-${historyRevision}`"
+      :key="`switch-lldp-${addressId}-${historyRevision}-${lldpHistoryRevision}`"
       :site-id="props.siteId" :launch-id="props.launchId" operation="SWITCH_LLDP"
-      :device-id="props.deviceId" :address-id="addressId" :auto-load="historyRevision > 0" />
+      :device-id="props.deviceId" :address-id="addressId" :auto-load="historyRevision > 0 || lldpHistoryRevision > 0" />
     <V2CollectionHistoryPanel
       v-if="addressId"
       :key="`switch-port-inventory-${addressId}-${portHistoryRevision}-${historyRevision}`"
