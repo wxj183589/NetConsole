@@ -502,6 +502,7 @@ def open_v2_persistent_catalog(
         runtime_quick_ping_history = None
         runtime_quick_ping_request = Lock()
         quick_ping_scope_lock = Lock()
+        direct_batch_request = None
         aggregate_quick_ping_selected = False
         aggregate_heartbeat_selected = False
         runtime_heartbeat_request = Lock()
@@ -513,11 +514,15 @@ def open_v2_persistent_catalog(
             # selecting Quick Ping reserve its singleton request owner.
             return aggregate_quick_ping_selected and (aggregate_start_lock.locked() or unattended_cycles.active)
 
-        def acquire_quick_ping_request(*, aggregate=False):
+        def acquire_quick_ping_request(*, aggregate=False, direct_batch=None):
+            nonlocal direct_batch_request
             with quick_ping_scope_lock:
                 if not aggregate and aggregate_owns_quick_ping():
                     return False
-                return not runtime_quick_ping_batch.busy and runtime_quick_ping_request.acquire(blocking=False)
+                if runtime_quick_ping_batch.busy or not runtime_quick_ping_request.acquire(blocking=False):
+                    return False
+                direct_batch_request = direct_batch
+                return True
         def heartbeat_aggregate_owns():
             return aggregate_heartbeat_selected and (aggregate_start_lock.locked() or unattended_cycles.active)
 
@@ -1818,12 +1823,16 @@ def open_v2_persistent_catalog(
             return runtime_quick_ping_batch
 
         @app.post("/api/v2/integer/quick-ping/batch/start")
-        def start_quick_ping_batch(response: Response, site_id: str, launch_id: str, payload: object = Body(...)):
-            return run_quick_ping_batch(response,site_id,launch_id,payload,aggregate=False)
+        def start_quick_ping_batch(response: Response, site_id: str, launch_id: str, payload: object = Body(...), request_token: str | None = None):
+            if request_token is not None and not re.fullmatch(r"[0-9a-f]{32}", request_token):
+                raise HTTPException(400,"invalid Quick Ping request token",headers=_NO_STORE)
+            return run_quick_ping_batch(response,site_id,launch_id,payload,aggregate=False,request_token=request_token)
 
-        def run_quick_ping_batch(response,site_id,launch_id,payload,*,peer_complete=None,aggregate=False,on_device_complete=None):
+        def run_quick_ping_batch(response,site_id,launch_id,payload,*,peer_complete=None,aggregate=False,on_device_complete=None,request_token=None):
+            nonlocal direct_batch_request
             batch = batch_scope(site_id,launch_id,response)
-            if not acquire_quick_ping_request(aggregate=aggregate):
+            pending = None if aggregate else (request_token, Event())
+            if not acquire_quick_ping_request(aggregate=aggregate,direct_batch=pending):
                 raise HTTPException(409,"Quick Ping request already admitted",headers=_NO_STORE)
             try:
                 with quick_ping_lock:
@@ -1831,13 +1840,16 @@ def open_v2_persistent_catalog(
                         raise HTTPException(409,"Quick Ping drain remains unconfirmed",headers=_NO_STORE)
                 try:
                     return {**binding,**batch.start(payload,peer_complete=peer_complete,
-                        **({"on_device_complete":on_device_complete} if on_device_complete is not None else {}))}
+                        **({"on_device_complete":on_device_complete} if on_device_complete is not None else {}),
+                        **({"cancel_before_start":pending[1]} if pending is not None else {}))}
                 except ValueError:
                     raise HTTPException(400,"select valid distinct management addresses",headers=_NO_STORE) from None
                 except RuntimeError:
                     raise HTTPException(409,"Quick Ping batch unavailable",headers=_NO_STORE) from None
             finally:
-                runtime_quick_ping_request.release()
+                with quick_ping_scope_lock:
+                    direct_batch_request = None
+                    runtime_quick_ping_request.release()
 
         @app.get("/api/v2/integer/quick-ping/batch/status")
         def quick_ping_batch_status(response: Response, site_id: str, launch_id: str):
@@ -1845,12 +1857,25 @@ def open_v2_persistent_catalog(
             return {**binding,**batch.snapshot()}
 
         @app.post("/api/v2/integer/quick-ping/batch/stop")
-        def stop_quick_ping_batch(response: Response, site_id: str, launch_id: str):
+        def stop_quick_ping_batch(response: Response, site_id: str, launch_id: str,
+                                  request_token: str | None = None, expected_sequence: int | None = None):
             batch = batch_scope(site_id,launch_id,response)
             try:
                 with quick_ping_scope_lock:
                     if aggregate_owns_quick_ping():
                         raise HTTPException(409, "Quick Ping is part of the unattended task; stop it from that workspace", headers=_NO_STORE)
+                    if request_token is not None:
+                        if (not re.fullmatch(r"[0-9a-f]{32}", request_token)
+                                or direct_batch_request is None or direct_batch_request[0] != request_token):
+                            raise HTTPException(409,"Quick Ping request changed or not yet admitted",headers=_NO_STORE)
+                    if expected_sequence is not None:
+                        current = batch.snapshot()
+                        if current["batch_sequence"] != expected_sequence or current["status"] not in {"running","drain_unconfirmed"}:
+                            raise HTTPException(409,"Quick Ping batch changed or not running",headers=_NO_STORE)
+                    # The direct request already owns the gate but may still
+                    # be before start(). Retain cancellation across its reset.
+                    if direct_batch_request is not None:
+                        direct_batch_request[1].set()
                     batch.request_stop()
                 if batch.snapshot()["drain_unconfirmed"]:
                     batch.shutdown_drained()

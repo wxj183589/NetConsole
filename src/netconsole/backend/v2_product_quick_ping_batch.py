@@ -228,7 +228,7 @@ class ProductQuickPingBatch:
         finally:
             self._drain_lock.release()
 
-    def start(self, payload, *, peer_complete: Event | None = None, on_device_complete: Callable[[int], None] | None = None):
+    def start(self, payload, *, peer_complete: Event | None = None, on_device_complete: Callable[[int], None] | None = None, cancel_before_start: Event | None = None):
         targets = parse_quick_ping_batch(payload)
         with self._lock:
             if self._closed or not self._lease_active():
@@ -237,6 +237,8 @@ class ProductQuickPingBatch:
                 raise RuntimeError("Quick Ping batch already owns an operation")
             self._running = True
             self._stop.clear()
+            if cancel_before_start is not None and cancel_before_start.is_set():
+                self._stop.set()
             self._sequence += 1
             self._state = "RUNNING"
             self._rows = [_TargetOutcome(item.device_id,item.address_id) for item in targets]
