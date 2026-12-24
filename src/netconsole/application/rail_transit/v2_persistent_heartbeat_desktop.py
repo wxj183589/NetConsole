@@ -8,6 +8,7 @@ subprocess output or authorize a subsequent capture.
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
+from functools import partial
 from threading import Lock, Timer
 
 from netconsole.application.rail_transit.v2_integer_heartbeat_desktop import (
@@ -89,6 +90,7 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
         self._scope = None
         self._used = False
         self._cursor = 0
+        self._pending_slot_completion: Callable[[], None] | None = None
         self._rows = []
         self._rows_lock = Lock()
         self._lock = Lock()
@@ -158,6 +160,8 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
         with self._lock:
             if self._owned is None or self._scope is None or self._cursor >= len(self.approval.slots):
                 raise RuntimeError("Heartbeat native Raw allocation unavailable or exhausted")
+            if self._pending_slot_completion is not None:
+                raise RuntimeError("Heartbeat prior slot completion is unconfirmed")
             if type(timeout_ms) is not int or timeout_ms != self.approval.timeout_ms:
                 raise PermissionError("Heartbeat capture timeout differs from approved run")
             slot_index = self._cursor
@@ -176,14 +180,27 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
                         self._finish_collection_task(pending, outcome="CANCELLED", error_code="HEARTBEAT_CAPTURE_FAILED")
                     self._cursor = len(self.approval.slots)
                     raise
-                self._finish_collection_task(
-                    admission, outcome="OBSERVED" if rows else "RAW_ONLY", fact_count=len(rows),
+                # Raw and Facts have already been verified. Hold the exact
+                # task completion so drain can retry without capturing again.
+                self._pending_slot_completion = partial(
+                    self._complete_verified_slot, admission, rows,
                     raw_receipt_sha256=seal.receipt_sha256, raw_file_id=slot.raw_file_id,
                     receipt_file_id=slot.receipt_file_id,
                     raw_locator=f"heartbeat/run-{slot.run_id}/{slot.sequence}.raw",
                 )
-            with self._rows_lock:
-                self._rows.extend(rows)
+                self._finish_pending_slot()
+
+    def _complete_verified_slot(self, admission, rows, **raw):
+        self._finish_collection_task(
+            admission, outcome="OBSERVED" if rows else "RAW_ONLY", fact_count=len(rows), **raw,
+        )
+        with self._rows_lock:
+            self._rows.extend(rows)
+
+    def _finish_pending_slot(self):
+        if self._pending_slot_completion is not None:
+            self._pending_slot_completion()
+            self._pending_slot_completion = None
 
     def read_facts(self):
         # Current-run observations already verified synchronously with Raw and
@@ -208,6 +225,7 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
         with self._lock:
             if self._scope is not None and self._collection_admissions:
                 with self._scope[0].transaction_guard():
+                    self._finish_pending_slot()
                     for admission in self._collection_admissions[self._cursor:]:
                         self._finish_collection_task(admission, outcome="CANCELLED", error_code="HEARTBEAT_WINDOW_STOPPED")
             if self._owned is not None:

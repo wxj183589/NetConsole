@@ -1213,3 +1213,69 @@ def test_runtime_heartbeat_high_water_streams_all_names_without_changing_recover
         previous(control,control_pattern,0)
     with pytest.raises(ValueError):
         _scan_runtime_heartbeat_high_water(control,control_pattern,0)
+
+
+@pytest.mark.parametrize("already_committed", [False, True])
+def test_unattended_stop_retries_verified_heartbeat_task_finalization(monkeypatch, tmp_path, enrolled, already_committed):
+    import sqlite3
+
+    owned, leaf, _, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    enrollment, launch = owned.enrollment, owned.launch_id
+    headers = {"x-netconsole-session": "a" * 32}
+    params = {"site_id": str(enrollment.site_id), "launch_id": launch}
+    chosen = {"device_id": "11", "address_id": "22"}
+    fault_injected, allow_completion = Event(), Event()
+    finish = adapter.finish_collection_task
+    attempts = []
+
+    def finish_task(site, admission, **kwargs):
+        if kwargs["outcome"] == "OBSERVED":
+            attempts.append(admission.task_id)
+            if not allow_completion.is_set():
+                if already_committed and not fault_injected.is_set():
+                    finish(site, admission, **kwargs)
+                fault_injected.set()
+                raise sqlite3.OperationalError("injected Heartbeat terminal write failure")
+        return finish(site, admission, **kwargs)
+
+    def fping(**kwargs):
+        kwargs["process_observer"](_Child())
+        data = json.dumps({"resp": {"host": kwargs["target"], "seq": 1, "rtt": 2.25}}).encode()
+        kwargs["persist_timed_output"](data, _STAMP, kwargs["timeout_ms"])
+        return iter(())
+
+    monkeypatch.setattr(adapter, "finish_collection_task", finish_task)
+    monkeypatch.setattr(adapter, "run_fping_v5_json", fping)
+    base = "/api/v2/integer/"
+    with catalog.open_v2_persistent_catalog(
+        enrollment, session_token="a" * 32, launch_id=launch, runtime_admission=owned,
+        live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.post(base + "runtime/local-source", params=params, headers=headers, json=chosen).status_code == 200
+        started = client.post(base + "heartbeat/start", params=params, headers=headers, json=chosen)
+        assert started.status_code == 202, started.text
+        assert fault_injected.wait(3)
+        stopped = client.post(base + "unattended/stop", params=params, headers=headers)
+        assert stopped.status_code == 202, stopped.text
+        assert not owned.collector_guard_drained
+        with sqlite3.connect(leaf / "history.sqlite3") as db:
+            assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (1,)
+        with sqlite3.connect(leaf / "tasks.sqlite3") as db:
+            assert db.execute("SELECT state FROM tasks WHERE task_id=?", (attempts[0],)).fetchone() == (
+                "COMPLETED" if already_committed else "RUNNING",
+            )
+        allow_completion.set()
+        stopped = client.post(base + "unattended/stop", params=params, headers=headers)
+        assert stopped.status_code == 200, stopped.text
+        assert owned.collector_guard_drained
+        assert client.post(base + "unattended/stop", params=params, headers=headers).status_code == 200
+        assert len(attempts) >= 2 and len(set(attempts)) == 1
+
+    with sqlite3.connect(leaf / "history.sqlite3") as db:
+        assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (1,)
+        assert db.execute("SELECT task_id, outcome, fact_count FROM collection_history_index WHERE outcome='OBSERVED'").fetchall() == [
+            (attempts[0], "OBSERVED", 1),
+        ]
+    with sqlite3.connect(leaf / "tasks.sqlite3") as db:
+        assert db.execute("SELECT state FROM tasks WHERE task_id=?", (attempts[0],)).fetchone() == ("COMPLETED",)
+        assert db.execute("SELECT count(*) FROM collection_admissions WHERE outcome IS NULL").fetchone() == (0,)
