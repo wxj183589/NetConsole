@@ -418,7 +418,8 @@ function makeStore(selectedOptical = optical()) {
   })
 }
 
-function mountView(selectedOptical = optical(), activeAction = '', component: Component = AcManagementView): VueWrapper {
+function mountView(selectedOptical = optical(), activeAction = '', component: Component = AcManagementView,
+  extraStubs: Record<string, Component> = {}): VueWrapper {
   mocks.store = makeStore(selectedOptical)
   if (activeAction) {
     ;(mocks.store.isRefreshTaskActive as ReturnType<typeof vi.fn>).mockImplementation(
@@ -428,7 +429,7 @@ function mountView(selectedOptical = optical(), activeAction = '', component: Co
   mocks.taskStore = reactive({ tasks: [], acquirePolling: vi.fn(), releasePolling: vi.fn(), refresh: vi.fn() })
   return mount(component, {
     global: {
-      stubs: mocks.nativeBinding ? { ...stubs, ElSelect: nativeSelectStub } : stubs,
+      stubs: { ...stubs, ...(mocks.nativeBinding ? { ElSelect: nativeSelectStub } : {}), ...extraStubs },
       directives: { loading: () => undefined },
     },
   })
@@ -1250,5 +1251,121 @@ it('mounts the actual WirelessWorkbench route in V2 without legacy feature loadi
     wrapper.unmount()
     clearSiteContext()
     mocks.nativeBinding = undefined
+  }
+})
+
+it.each(['switch', 'return', 'reopen', 'leave', 'address'] as const)('keeps late FIT-AP collection and History scoped on %s', async (transition) => {
+  const scope = { siteId: '12', launchId: 'a'.repeat(32) }
+  const acA = { device_id: 21, name: 'Controller A', kind: 'ac', org_id: null, retired: false, primary_address: null, backup_address: null }
+  const acB = { ...acA, device_id: 22, name: 'Controller B' }
+  const apA = { ...acA, device_id: 31, name: 'AP A', kind: 'fit_ap', primary_address: '192.0.2.31' }
+  const apB = { ...apA, device_id: 32, name: 'AP B', primary_address: '192.0.2.32' }
+  const wire = { site_id: scope.siteId, launch_id: scope.launchId }
+  const empty = { items: [], next_cursor: null, has_more: false }
+  const page = (items: unknown[]) => ({ ...empty, items })
+  mocks.nativeBinding = scope
+  mocks.nativeCollectionScopes = []
+  mocks.runtimeCollectionOperations = ['fit-ap']
+  mocks.acResourceBatchSupported = false
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId, display_name: 'Fixture' })
+  mocks.listInventory.mockReset().mockResolvedValue({ ...wire, ...page([acA, acB]) })
+  mocks.listNativeOrgs.mockReset().mockResolvedValue({ ...wire, ...empty })
+  mocks.getInventoryDetail.mockReset().mockImplementation(async (_site: string, id: string) => {
+    const device = [acA, acB, apA, apB].find(row => row.device_id === Number(id))!
+    const ac = device === apA ? acA : acB
+    return { ...wire, device, ports: empty,
+      addresses: device.kind === 'ac' ? empty : page([
+        { address_id: device.device_id + 100, role: 'PRIMARY', address: device.primary_address },
+        ...(device === apA ? [{ address_id: 231, role: 'BACKUP', address: '192.0.2.131' }] : []),
+      ]),
+      fit_aps: device.kind === 'ac' ? page([device === acA ? apA : apB]) : empty,
+      fit_ap_summary: { total: 1, retired: 0, unassigned: 1, segment_unrecorded: 1 },
+      controller_id: device.kind === 'fit_ap' ? ac.device_id : null,
+      controller_name: device.kind === 'fit_ap' ? ac.name : null }
+  })
+  mocks.getNativeOptical.mockReset().mockImplementation(async (target: { fitApId: number; addressId: number }) => ({
+    ...wire, fit_ap_id: target.fitApId, address_id: target.addressId, next_cursor: null, items: [],
+  }))
+  let resolveHistory!: (result: unknown) => void
+  mocks.getCollectionHistory.mockReset().mockImplementationOnce(() => new Promise(resolve => { resolveHistory = resolve }))
+  let resolveCollection!: (result: unknown) => void
+  mocks.requestNativeCollection.mockReset().mockImplementationOnce(() => new Promise(resolve => { resolveCollection = resolve }))
+    .mockResolvedValue({ status: 'failed' })
+  const closeableWindow = defineComponent({
+    inheritAttrs: false, emits: ['update:modelValue'],
+    setup(_props, { attrs, emit, slots }) {
+      return () => h('section', attrs, [slots.default?.(), h('button', {
+        'data-close-window': attrs['window-id'], onClick: () => emit('update:modelValue', false),
+      }, '关闭测试详情')])
+    },
+  })
+  const mountRoute = () => mountView(optical(), '', WirelessWorkbenchView, {
+    NcFloatingWindow: closeableWindow, RouterLink: passthrough,
+  })
+  let wrapper = mountRoute()
+  const button = (label: string, index = 0) => wrapper.findAll('button').filter(candidate => candidate.text() === label)[index]!
+  const history = () => wrapper.findAllComponents(V2CollectionHistoryPanel).find(panel => panel.props('operation') === 'FIT_AP_OPTICAL')
+  async function open(ac: typeof acA) {
+    await button(ac.name).trigger('click'); await flushPromises()
+    await button('详情').trigger('click'); await flushPromises()
+  }
+  try {
+    await vi.dynamicImportSettled(); await flushPromises()
+    await open(acA)
+    await button('查看已保存光衰').trigger('click'); await flushPromises()
+    await button('读取 Tasks / History').trigger('click'); await flushPromises()
+    expect(history()?.props()).toMatchObject({ deviceId: 31, addressId: 131 })
+    expect(mocks.getCollectionHistory).toHaveBeenCalledWith(expect.objectContaining({
+      deviceId: '31', addressId: '131', operation: 'FIT_AP_OPTICAL',
+    }), expect.anything())
+    await button('采集当前光衰').trigger('click'); await flushPromises()
+    expect(mocks.requestNativeCollection).toHaveBeenCalledWith({ operation: 'fit-ap', deviceId: '31', addressId: '131' })
+    if (transition === 'address') {
+      await button('查看已保存光衰', 1).trigger('click'); await flushPromises()
+      expect(history()?.props()).toMatchObject({ deviceId: 31, addressId: 231 })
+    } else {
+      if (transition === 'switch' || transition === 'return') {
+        await open(acB)
+        expect(wrapper.text()).toContain('所属 AC：Controller B')
+        expect(history()).toBeUndefined()
+        expect(button('采集当前光衰').attributes('disabled')).toBeUndefined()
+      } else if (transition === 'reopen') {
+        await wrapper.get('[data-close-window="fit-ap-detail"]').trigger('click'); await flushPromises()
+        expect(wrapper.find('section[window-id="fit-ap-detail"]').exists()).toBe(false)
+      } else {
+        wrapper.unmount()
+        wrapper = mountRoute()
+        await vi.dynamicImportSettled(); await flushPromises()
+      }
+      if (transition !== 'switch') await open(acA)
+      expect(history()).toBeUndefined()
+    }
+    if (transition !== 'switch') {
+      expect(button('采集当前光衰').attributes('disabled')).toBeDefined()
+      expect(button('采集当前光衰', 1).attributes('disabled')).toBeDefined()
+      await button('采集当前光衰', 1).trigger('click'); await flushPromises()
+      expect(mocks.requestNativeCollection).toHaveBeenCalledTimes(1)
+    }
+    const opticalReads = mocks.getNativeOptical.mock.calls.length
+    resolveHistory({ ...wire, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', operation: 'FIT_AP_OPTICAL',
+      device_id: 31, address_id: 131, items: [{ site_id: scope.siteId, operation: 'FIT_AP_OPTICAL',
+        device_id: 31, address_id: 131, task_id: 7001, observed_at_ns: '100' }], next_cursor: null })
+    resolveCollection({ status: transition === 'address' ? 'observed' : 'unconfirmed' })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('7001')
+    expect(wrapper.text()).not.toContain('采集结果尚未确认，请勿重复操作。')
+    expect(mocks.getNativeOptical).toHaveBeenCalledTimes(opticalReads)
+    if (transition === 'address') expect(history()?.props()).toMatchObject({ deviceId: 31, addressId: 231 })
+    expect(button('采集当前光衰').attributes('disabled')).toBeUndefined()
+  } finally {
+    resolveCollection?.({ status: 'unconfirmed' })
+    resolveHistory?.({})
+    wrapper.unmount()
+    clearSiteContext()
+    setSiteContextMode('legacy')
+    mocks.nativeBinding = undefined
+    mocks.runtimeCollectionOperations = []
+    await flushPromises()
   }
 })
