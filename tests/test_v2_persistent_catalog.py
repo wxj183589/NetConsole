@@ -664,6 +664,7 @@ def test_approved_persistent_writer_uses_native_site_and_preserves_address_histo
     )
     owner = PersistentCatalogWriteOwner(enrollment, selection, receipt, _LAUNCH)
     writes = []
+    protected_line_id = site.register_organization("Protected line", "line")
 
     @contextmanager
     def approved_writer(_self):
@@ -679,17 +680,17 @@ def test_approved_persistent_writer_uses_native_site_and_preserves_address_histo
         ready = client.get("/api/v2/integer/ready", headers=_HEADERS)
         assert ready.status_code == 200 and ready.json()["write_enabled"] is True
         assert ready.json()["address_correction_enabled"] is True
-        line = client.post(
+        node = client.post(
             "/api/v2/integer/catalog/organizations", params={"site_id": str(_SITE)},
-            headers=_HEADERS, json={"name": "Synthetic line", "kind": "line", "parent_id": None},
+            headers=_HEADERS, json={"name": "Synthetic node", "kind": "other", "parent_id": None},
         )
-        assert line.status_code == 200
+        assert node.status_code == 200
         parent = client.post(
             "/api/v2/integer/catalog/organizations", params={"site_id": str(_SITE)},
-            headers=_HEADERS, json={"name": "Synthetic parent", "kind": "line", "parent_id": None},
+            headers=_HEADERS, json={"name": "Synthetic parent", "kind": "other", "parent_id": None},
         )
         assert parent.status_code == 200
-        line_id = line.json()["org_id"]
+        node_id = node.json()["org_id"]
         parent_id = parent.json()["org_id"]
         numeric_org = client.post(
             "/api/v2/integer/catalog/devices", params={"site_id": str(_SITE)}, headers=_HEADERS,
@@ -699,7 +700,7 @@ def test_approved_persistent_writer_uses_native_site_and_preserves_address_histo
         assert numeric_org.status_code == 400 and "safe integer" in numeric_org.json()["detail"]
         device = client.post(
             "/api/v2/integer/catalog/devices", params={"site_id": str(_SITE)}, headers=_HEADERS,
-            json={"name": "Synthetic switch", "kind": "switch", "org_id": line_id,
+            json={"name": "Synthetic switch", "kind": "switch", "org_id": node_id,
                   "primary_address": "192.0.2.40", "backup_address": "2001:db8::40"},
         )
         assert device.status_code == 200
@@ -711,49 +712,57 @@ def test_approved_persistent_writer_uses_native_site_and_preserves_address_histo
         assert numeric_update.status_code == 400 and "safe integer" in numeric_update.json()["detail"]
         detail = client.get(f"{_PATH}/{device_id}", params={"site_id": str(_SITE)}, headers=_HEADERS).json()
         addresses = [(item["address_id"], item["role"], item["address"]) for item in detail["addresses"]["items"]]
-        moved = client.put(
-            f"/api/v2/integer/catalog/organizations/{line_id}", params={"site_id": str(_SITE)},
-            headers=_HEADERS, json={"name": "Synthetic line renamed", "parent_id": parent_id},
+        denied_line_move = client.put(
+            f"/api/v2/integer/catalog/organizations/{protected_line_id}", params={"site_id": str(_SITE)},
+            headers=_HEADERS, json={"name": "Must remain unchanged", "parent_id": parent_id},
         )
-        assert moved.status_code == 200 and moved.json()["org_id"] == line_id
+        assert denied_line_move.status_code == 400
+        assert "line organization must remain a root" in denied_line_move.json()["detail"]
+        protected = IntegerCatalog(site).get_organization(protected_line_id).organization
+        assert protected.name == "Protected line" and protected.parent_org_id is None
+        moved = client.put(
+            f"/api/v2/integer/catalog/organizations/{node_id}", params={"site_id": str(_SITE)},
+            headers=_HEADERS, json={"name": "Synthetic node renamed", "parent_id": parent_id},
+        )
+        assert moved.status_code == 200 and moved.json()["org_id"] == node_id
         moved_device = client.get(
             f"{_PATH}/{device_id}", params={"site_id": str(_SITE)}, headers=_HEADERS,
         ).json()
-        assert moved_device["device"]["org_id"] == line_id
+        assert moved_device["device"]["org_id"] == node_id
         assert [(item["address_id"], item["role"], item["address"]) for item in moved_device["addresses"]["items"]] == addresses
         sibling = client.post(
             "/api/v2/integer/catalog/organizations", params={"site_id": str(_SITE)},
-            headers=_HEADERS, json={"name": "Synthetic sibling", "kind": "line", "parent_id": parent_id},
+            headers=_HEADERS, json={"name": "Synthetic sibling", "kind": "other", "parent_id": parent_id},
         )
         assert sibling.status_code == 200
         cycle = client.put(
             f"/api/v2/integer/catalog/organizations/{parent_id}", params={"site_id": str(_SITE)},
-            headers=_HEADERS, json={"name": "Synthetic parent", "parent_id": line_id},
+            headers=_HEADERS, json={"name": "Synthetic parent", "parent_id": node_id},
         )
         assert cycle.status_code == 400 and "cycle" in cycle.json()["detail"]
         sibling = client.post(
             "/api/v2/integer/catalog/organizations", params={"site_id": str(_SITE)},
-            headers=_HEADERS, json={"name": "Synthetic sibling", "kind": "line", "parent_id": parent_id},
+            headers=_HEADERS, json={"name": "Synthetic sibling", "kind": "other", "parent_id": parent_id},
         )
         assert sibling.status_code == 200
         duplicate = client.put(
-            f"/api/v2/integer/catalog/organizations/{line_id}", params={"site_id": str(_SITE)},
+            f"/api/v2/integer/catalog/organizations/{node_id}", params={"site_id": str(_SITE)},
             headers=_HEADERS, json={"name": "Synthetic sibling", "parent_id": parent_id},
         )
         assert duplicate.status_code == 400 and "duplicate" in duplicate.json()["detail"]
         numeric_parent = client.put(
-            f"/api/v2/integer/catalog/organizations/{line_id}", params={"site_id": str(_SITE)},
-            headers=_HEADERS, json={"name": "Synthetic line renamed", "parent_id": 9007199254740992},
+            f"/api/v2/integer/catalog/organizations/{node_id}", params={"site_id": str(_SITE)},
+            headers=_HEADERS, json={"name": "Synthetic node renamed", "parent_id": 9007199254740992},
         )
         assert numeric_parent.status_code == 400 and "safe integer" in numeric_parent.json()["detail"]
         organizations = client.get(
             "/api/v2/integer/catalog/organizations", params={"site_id": str(_SITE)}, headers=_HEADERS,
         ).json()["items"]
-        line_row = next(item for item in organizations if item["org_id"] == line_id)
-        assert line_row["name"] == "Synthetic line renamed" and line_row["parent_org_id"] == parent_id
+        node_row = next(item for item in organizations if item["org_id"] == node_id)
+        assert node_row["name"] == "Synthetic node renamed" and node_row["parent_org_id"] == parent_id
         corrected = client.put(
             f"{_PATH}/{device_id}", params={"site_id": str(_SITE)}, headers=_HEADERS,
-            json={"name": "Synthetic switch", "kind": "switch", "org_id": line_id,
+            json={"name": "Synthetic switch", "kind": "switch", "org_id": node_id,
                   "primary_address": "192.0.2.41", "backup_address": "2001:db8::40"},
         )
         assert corrected.status_code == 200 and corrected.json()["device_id"] == device_id
@@ -1134,7 +1143,7 @@ def test_windows_managed_product_child_real_write_api_roundtrip_and_restart(cont
         assert status == 401
         status, _ = request(
             event["port"], None, base, method="POST",
-            payload={"name": "unauthorized", "kind": "line", "parent_id": None}, deadline=deadline,
+            payload={"name": "unauthorized", "kind": "other", "parent_id": None}, deadline=deadline,
         )
         assert status == 401
         status, ready = request(
@@ -1143,60 +1152,70 @@ def test_windows_managed_product_child_real_write_api_roundtrip_and_restart(cont
         assert status == 200 and ready["write_enabled"] is True and ready["launch_id"] == launch_ids[0]
         assert ready["address_correction_enabled"] is True
 
-        status, line = request(
-            event["port"], token, base, method="POST", payload={"name": "managed line", "kind": "line", "parent_id": None},
+        status, node = request(
+            event["port"], token, base, method="POST", payload={"name": "managed node", "kind": "other", "parent_id": None},
             deadline=deadline,
         )
-        assert status == 200 and type(line["org_id"]) is int and line["org_id"] > 0
+        assert status == 200 and type(node["org_id"]) is int and node["org_id"] > 0
         status, station = request(
             event["port"], token, base, method="POST",
-            payload={"name": "managed station", "kind": "station", "parent_id": line["org_id"]}, deadline=deadline,
+            payload={"name": "managed station", "kind": "station", "parent_id": node["org_id"]}, deadline=deadline,
         )
         assert status == 200 and type(station["org_id"]) is int and station["org_id"] > 0
         org_path = "/api/v2/integer/catalog/organizations"
-        status, moved_line = request(
-            event["port"], token, f"{org_path}/{line['org_id']}?site_id={site_id}", method="PUT",
-            payload={"name": "managed line renamed", "parent_id": station["org_id"]}, deadline=deadline,
-        )
-        assert status == 400 and "cycle" in moved_line["detail"]
-        status, moved_line = request(
-            event["port"], token, f"{org_path}/{line['org_id']}?site_id={site_id}", method="PUT",
-            payload={"name": "managed line renamed", "parent_id": None}, deadline=deadline,
-        )
-        assert status == 200 and moved_line["org_id"] == line["org_id"]
-        status, parent_org = request(
+        status, protected_line = request(
             event["port"], token, base, method="POST",
-            payload={"name": "managed parent", "kind": "line", "parent_id": None}, deadline=deadline,
+            payload={"name": "protected line", "kind": "line", "parent_id": None}, deadline=deadline,
         )
         assert status == 200
-        status, moved_line = request(
-            event["port"], token, f"{org_path}/{line['org_id']}?site_id={site_id}", method="PUT",
-            payload={"name": "managed line renamed", "parent_id": parent_org["org_id"]}, deadline=deadline,
+        status, denied_line_move = request(
+            event["port"], token, f"{org_path}/{protected_line['org_id']}?site_id={site_id}", method="PUT",
+            payload={"name": "must remain unchanged", "parent_id": station["org_id"]}, deadline=deadline,
         )
-        assert status == 200 and moved_line["org_id"] == line["org_id"]
+        assert status == 400 and "line organization must remain a root" in denied_line_move["detail"]
+        status, moved_node = request(
+            event["port"], token, f"{org_path}/{node['org_id']}?site_id={site_id}", method="PUT",
+            payload={"name": "managed node renamed", "parent_id": station["org_id"]}, deadline=deadline,
+        )
+        assert status == 400 and "cycle" in moved_node["detail"]
+        status, moved_node = request(
+            event["port"], token, f"{org_path}/{node['org_id']}?site_id={site_id}", method="PUT",
+            payload={"name": "managed node renamed", "parent_id": None}, deadline=deadline,
+        )
+        assert status == 200 and moved_node["org_id"] == node["org_id"]
+        status, parent_org = request(
+            event["port"], token, base, method="POST",
+            payload={"name": "managed parent", "kind": "other", "parent_id": None}, deadline=deadline,
+        )
+        assert status == 200
+        status, moved_node = request(
+            event["port"], token, f"{org_path}/{node['org_id']}?site_id={site_id}", method="PUT",
+            payload={"name": "managed node renamed", "parent_id": parent_org["org_id"]}, deadline=deadline,
+        )
+        assert status == 200 and moved_node["org_id"] == node["org_id"]
         status, sibling = request(
             event["port"], token, base, method="POST",
-            payload={"name": "managed sibling", "kind": "line", "parent_id": parent_org["org_id"]}, deadline=deadline,
+            payload={"name": "managed sibling", "kind": "other", "parent_id": parent_org["org_id"]}, deadline=deadline,
         )
         assert status == 200
         status, invalid = request(
             event["port"], token, f"{org_path}/{sibling['org_id']}?site_id={site_id}", method="PUT",
-            payload={"name": "managed line renamed", "parent_id": parent_org["org_id"]}, deadline=deadline,
+            payload={"name": "managed node renamed", "parent_id": parent_org["org_id"]}, deadline=deadline,
         )
         assert status == 400 and "duplicate" in invalid["detail"]
         status, invalid = request(
             event["port"], token, f"{org_path}/{parent_org['org_id']}?site_id={site_id}", method="PUT",
-            payload={"name": "managed parent", "parent_id": line["org_id"]}, deadline=deadline,
+            payload={"name": "managed parent", "parent_id": node["org_id"]}, deadline=deadline,
         )
         assert status == 400 and "cycle" in invalid["detail"]
         status, invalid = request(
-            event["port"], token, f"{org_path}/{line['org_id']}?site_id={site_id}", method="PUT",
-            payload={"name": "managed line renamed", "parent_id": 999999}, deadline=deadline,
+            event["port"], token, f"{org_path}/{node['org_id']}?site_id={site_id}", method="PUT",
+            payload={"name": "managed node renamed", "parent_id": 999999}, deadline=deadline,
         )
         assert status == 400 and "does not exist" in invalid["detail"]
         status, invalid = request(
-            event["port"], token, f"{org_path}/{line['org_id']}?site_id={site_id}", method="PUT",
-            payload={"name": "managed line renamed", "parent_id": line["org_id"]}, deadline=deadline,
+            event["port"], token, f"{org_path}/{node['org_id']}?site_id={site_id}", method="PUT",
+            payload={"name": "managed node renamed", "parent_id": node["org_id"]}, deadline=deadline,
         )
         assert status == 400 and "own parent" in invalid["detail"]
 
@@ -1217,7 +1236,7 @@ def test_windows_managed_product_child_real_write_api_roundtrip_and_restart(cont
         history_before = history_path.read_bytes()
         status, edited = request(
             event["port"], token, detail_path, method="PUT",
-            payload={"name": "managed switch renamed", "kind": "switch", "org_id": line["org_id"],
+            payload={"name": "managed switch renamed", "kind": "switch", "org_id": node["org_id"],
                      "primary_address": "192.0.2.62", "backup_address": "2001:db8::62"},
             deadline=deadline,
         )
@@ -1281,8 +1300,8 @@ def test_windows_managed_product_child_real_write_api_roundtrip_and_restart(cont
             event["port"], token, f"/api/v2/integer/catalog/organizations?site_id={site_id}", deadline=deadline,
         )
         assert status == 200
-        line_row = next(item for item in organizations["items"] if item["org_id"] == line["org_id"])
-        assert line_row["name"] == "managed line renamed" and line_row["parent_org_id"] == parent_org["org_id"]
+        node_row = next(item for item in organizations["items"] if item["org_id"] == node["org_id"])
+        assert node_row["name"] == "managed node renamed" and node_row["parent_org_id"] == parent_org["org_id"]
     finally:
         parent.close()
         thread.join(15)
@@ -1298,7 +1317,7 @@ def test_windows_managed_product_child_real_write_api_roundtrip_and_restart(cont
         status, ready = request(event["port"], token, "/api/v2/integer/ready", deadline=deadline)
         assert status == 200 and ready["write_enabled"] is False
         status, denied = request(
-            event["port"], token, f"/api/v2/integer/catalog/organizations/{line['org_id']}?site_id={site_id}",
+            event["port"], token, f"/api/v2/integer/catalog/organizations/{node['org_id']}?site_id={site_id}",
             method="PUT", payload={"name": "must stay unchanged", "parent_id": parent_org["org_id"]}, deadline=deadline,
         )
         # The read-only router has no organization-item mutation endpoint.
