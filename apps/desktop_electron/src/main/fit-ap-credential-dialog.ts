@@ -8,7 +8,7 @@ import {
 import { secureWebPreferences } from './security'
 
 const channel = 'netconsole:v2-fit-ap:credential'
-type NativeCredentialOperation = 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources' | 'mr-mesh-link' | 'ac-mesh-link' | 'config-snapshot'
+type NativeCredentialOperation = 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources' | 'mr-mesh-link' | 'mr-mesh-switch-history' | 'ac-mesh-link' | 'config-snapshot'
 
 export async function promptFitApCredential(
   parent: BrowserWindow, scope: FitApCredentialScope | SwitchCredentialScope | AcResourceCredentialScope | NativeTerminalCredentialScope | LocalSshCredentialScope, isCurrent: () => boolean,
@@ -24,10 +24,11 @@ export async function promptFitApCredential(
   const isSwitchPortInventory = operation === 'switch-port-inventory'
   const isSwitch = 'device_id' in scope
   const isAcResource = !isSwitch && !('fit_ap_id' in scope)
-  const isMrMesh = operation === 'mr-mesh-link'
+  const isMrSwitchHistory = operation === 'mr-mesh-switch-history'
+  const isMrMesh = operation === 'mr-mesh-link' || isMrSwitchHistory
   const isAcMesh = operation === 'ac-mesh-link'
   const config = operation === 'config-snapshot'
-  const name = config ? '配置采集' : local ? '设备连接设置' : terminal ? '设备控制台' : isAcMesh ? 'AC Mesh-Link' : isMrMesh ? 'MR Mesh-Link' : isSwitchPortInventory ? '交换机端口' : isSwitch ? '交换机 LLDP' : isAcResource ? 'AC/FIT-AP 资源' : 'FIT-AP 光衰'
+  const name = config ? '配置采集' : local ? '设备连接设置' : terminal ? '设备控制台' : isAcMesh ? 'AC Mesh-Link' : isMrSwitchHistory ? 'MR 主链路切换记录' : isMrMesh ? 'MR Mesh-Link' : isSwitchPortInventory ? '交换机端口' : isSwitch ? '交换机 LLDP' : isAcResource ? 'AC/FIT-AP 资源' : 'FIT-AP 光衰'
   const identity = local ? '' : terminal ? ('主备地址：'+(scope.role==='PRIMARY'?'主用':'备用')) : isSwitch ? `${isAcMesh ? 'AC' : isMrMesh ? 'MR' : '交换机'} ${scope.device_id}`
     : isAcResource ? `AC ${scope.ac_id}`
       : `AC ${scope.ac_id} · AP ${'fit_ap_id' in scope ? scope.fit_ap_id : '未知'}`

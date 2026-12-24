@@ -1023,6 +1023,7 @@ def serve_from_parent(
     config_upgrade_request_id = None
     config_upgrade_prepare_id = None
     config_upgrade_available = False
+    mr_switch_upgrade_available = False
     copy_reader_scope = None
     try:
         request = _read_control(control)
@@ -1362,6 +1363,22 @@ def serve_from_parent(
                 # Existing sites stay operable; only configuration collection awaits explicit stopped upgrade.
                 pass
 
+        if runtime_admission is not None:
+            from netconsole.repositories.v2_config_snapshot_schema import require_mr_switch_history_schema
+            from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+            from netconsole.backend.v2_product_closed_config_upgrade import config_upgrade_needed
+            try:
+                with runtime_admission.hold_site() as (native_site,_,__):
+                    require_mr_switch_history_schema(native_site)
+                runtime_finite_owners["MR_MESH_SWITCH_HISTORY"]=ProductRuntimeMeshCoordinator(
+                    runtime_admission,"MR_MESH_SWITCH_HISTORY",budget=ResourceBudget(),
+                    sample=lambda:ResourceSample(disk_usage(receipt.root).free))
+            except (OSError,ValueError,RuntimeError,TypeError,sqlite3.DatabaseError):
+                try:
+                    mr_switch_upgrade_available=config_upgrade_needed(runtime_admission,"MR_SWITCH_HISTORY_SCHEMA_V1")
+                except (OSError,ValueError,RuntimeError,TypeError,sqlite3.DatabaseError):
+                    pass
+
         if runtime_admission is not None and "CONFIG_SNAPSHOT" not in runtime_finite_owners:
             from netconsole.backend.v2_product_closed_config_upgrade import config_upgrade_needed
             try:
@@ -1662,12 +1679,16 @@ def serve_from_parent(
                             status="failed"
                             if _hex(req,32):
                                 try:
-                                    if (not config_upgrade_available or not server.started or server.should_exit
-                                            or command.keys()!={"command","request_id","site_id","launch_id","backup_parent"}
+                                    capability=command.get("capability","CONFIG_SNAPSHOT_SCHEMA_V1")
+                                    available={"CONFIG_SNAPSHOT_SCHEMA_V1":config_upgrade_available,
+                                               "MR_SWITCH_HISTORY_SCHEMA_V1":mr_switch_upgrade_available}.get(capability,False)
+                                    fields={"command","request_id","site_id","launch_id","backup_parent"}
+                                    if (not available or not server.started or server.should_exit
+                                            or command.keys() not in (fields, fields|{"capability"})
                                             or command["site_id"]!=str(site_id) or command["launch_id"]!=request["launch_id"]):
                                         raise PermissionError("configuration maintenance selection differs")
                                     from netconsole.backend.v2_product_closed_config_upgrade import prepare_selected_config_upgrade
-                                    config_upgrade_action=prepare_selected_config_upgrade(runtime_admission,command["backup_parent"])
+                                    config_upgrade_action=prepare_selected_config_upgrade(runtime_admission,command["backup_parent"],capability=capability)
                                     config_upgrade_prepare_id=req
                                     status="prepared"
                                 except (OSError,ValueError,RuntimeError,TypeError,sqlite3.DatabaseError):
@@ -1896,6 +1917,7 @@ def serve_from_parent(
                 **({"stopped_site_copy_target": copy_action.target} if copy_action is not None else {}),
                 **({"selected_stopped_copy":True} if runtime_admission is not None else {}),
                 **({"config_schema_upgrade":True} if config_upgrade_available else {}),
+                **({"mr_switch_history_schema_upgrade":True} if mr_switch_upgrade_available else {}),
                 **({"fit_ap_credential_scope": prompt_credential.scope} if prompt_credential is not None else {}),
                 **({"switch_lldp_credential_scope": switch_prompt.scope} if switch_prompt is not None else {}),
                 **({"switch_port_inventory_credential_scope": switch_port_prompt.scope} if switch_port_prompt is not None else {}),
@@ -1905,7 +1927,7 @@ def serve_from_parent(
                 **({"local_ssh_configuration": True} if local_ssh is not None else {}),
                 **({"runtime_terminal_enabled": True} if runtime_terminal is not None else {}),
                 **({"runtime_collection_operations": [
-                    name for operation, name in (("AC_MESH_LINK", "ac-mesh-link"), ("MR_MESH_LINK", "mr-mesh-link"), ("FIT_AP_OPTICAL", "fit-ap"), ("AC_FIT_AP_RESOURCES", "ac-fit-ap-resources"), ("SWITCH_LLDP", "switch-lldp"), ("SWITCH_PORT_INVENTORY", "switch-port-inventory"), ("CONFIG_SNAPSHOT", "config-snapshot"))
+                    name for operation, name in (("AC_MESH_LINK", "ac-mesh-link"), ("MR_MESH_LINK", "mr-mesh-link"), ("MR_MESH_SWITCH_HISTORY", "mr-mesh-switch-history"), ("FIT_AP_OPTICAL", "fit-ap"), ("AC_FIT_AP_RESOURCES", "ac-fit-ap-resources"), ("SWITCH_LLDP", "switch-lldp"), ("SWITCH_PORT_INVENTORY", "switch-port-inventory"), ("CONFIG_SNAPSHOT", "config-snapshot"))
                     if operation in runtime_finite_owners
                 ]} if runtime_finite_owners else {}))
             Thread(target=stop, name="v2-catalog-owned-control", daemon=True).start()

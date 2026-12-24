@@ -33,7 +33,7 @@ from netconsole.backend.v2_persistent_collection_admission import (
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
 from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
 from netconsole.backend.v2_persistent_ac_resources import install_persistent_ac_resource_route
-from netconsole.backend.v2_persistent_mr_mesh_link import install_persistent_mr_mesh_collect_route
+from netconsole.backend.v2_persistent_mr_mesh_link import install_persistent_mr_mesh_collect_route, install_persistent_mr_switch_history_collect_route
 from netconsole.backend.v2_product_mr_mesh_approval import ProductMrMeshOwner
 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 from netconsole.backend.v2_product_runtime_heartbeat_batch import ProductHeartbeatBatch
@@ -356,13 +356,14 @@ def open_v2_persistent_catalog(
             raise PermissionError("native terminal requires the exact product runtime admission")
     runtime_finite = dict(runtime_finite_owners or {})
     if runtime_finite and (runtime_admission is None or any(
-        operation not in {"MR_MESH_LINK", "AC_MESH_LINK", "FIT_AP_OPTICAL", "AC_FIT_AP_RESOURCES", "SWITCH_LLDP", "SWITCH_PORT_INVENTORY", "CONFIG_SNAPSHOT"} or not isinstance(owner, ProductRuntimeFiniteCoordinator)
+        operation not in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "AC_MESH_LINK", "FIT_AP_OPTICAL", "AC_FIT_AP_RESOURCES", "SWITCH_LLDP", "SWITCH_PORT_INVENTORY", "CONFIG_SNAPSHOT"} or not isinstance(owner, ProductRuntimeFiniteCoordinator)
         or owner.operation != operation or not owner.matches(enrollment, launch_id)
         or owner.live_static_enrollment != live_static_enrollment
         for operation, owner in runtime_finite.items()
     )):
         raise ValueError("runtime finite collection requires exact trusted launch and enrolled site")
     runtime_mr = runtime_finite.get("MR_MESH_LINK")
+    runtime_mr_switch = runtime_finite.get("MR_MESH_SWITCH_HISTORY")
     runtime_ac = runtime_finite.get("AC_MESH_LINK")
     runtime_optical = runtime_finite.get("FIT_AP_OPTICAL")
     runtime_ac_resources = runtime_finite.get("AC_FIT_AP_RESOURCES")
@@ -941,6 +942,7 @@ def open_v2_persistent_catalog(
         install_persistent_switch_lldp_route(app, site, launch_id, owner=switch_lldp_owner, scheduler=collection_scheduler, runtime_owner=runtime_switch_lldp)
         install_persistent_switch_ports_route(app, site, launch_id, owner=switch_port_owner, scheduler=collection_scheduler, runtime_owner=runtime_switch_ports)
         install_persistent_mr_mesh_collect_route(app, site, launch_id, owner=mr_mesh_owner, scheduler=collection_scheduler, runtime_owner=runtime_mr)
+        install_persistent_mr_switch_history_collect_route(app, site, launch_id, scheduler=collection_scheduler, runtime_owner=runtime_mr_switch)
         install_persistent_ac_mesh_collect_route(app, site, launch_id, owner=ac_mesh_owner, scheduler=collection_scheduler, runtime_owner=runtime_ac)
         from netconsole.backend.v2_persistent_config_snapshot import install_persistent_config_snapshot_routes
         install_persistent_config_snapshot_routes(app, site, launch_id, owner=runtime_config_snapshot, scheduler=collection_scheduler)
@@ -2467,7 +2469,7 @@ def open_v2_persistent_catalog(
                     catalog_collection_job_id("AC_MESH_LINK", site.site_id, ac_mesh_owner.request.ac_id),
                 ) not in {"QUEUED", "RUNNING"}) and drain_confirmed(lambda: ac_mesh_owner.shutdown_drained)
             )
-            mr_mesh_closed = mr_mesh_closed and (runtime_mr is None or drain_confirmed(lambda: runtime_mr.shutdown_drained))
+            mr_mesh_closed = mr_mesh_closed and (runtime_mr is None or drain_confirmed(lambda: runtime_mr.shutdown_drained)) and (runtime_mr_switch is None or drain_confirmed(lambda: runtime_mr_switch.shutdown_drained))
             ac_mesh_closed = ac_mesh_closed and (runtime_ac is None or drain_confirmed(lambda: runtime_ac.shutdown_drained))
             config_closed = runtime_config_snapshot is None or drain_confirmed(lambda: runtime_config_snapshot.shutdown_drained)
             drain_observations.update(
@@ -2542,7 +2544,7 @@ def open_v2_persistent_catalog(
             "switch_lldp": switch_lldp_owner is not None or runtime_switch_lldp is not None,
             "switch_port_inventory": switch_port_owner is not None or runtime_switch_ports is not None,
             "ac_fit_ap_resources": ac_resource_owner is not None or runtime_ac_resources is not None,
-            "mr_mesh_link": mr_mesh_owner is not None or runtime_mr is not None,
+            "mr_mesh_link": mr_mesh_owner is not None or runtime_mr is not None or runtime_mr_switch is not None,
             "ac_mesh_link": ac_mesh_owner is not None or runtime_ac is not None,
             "config_snapshot": runtime_config_snapshot is not None,
         }
@@ -2635,6 +2637,10 @@ def open_v2_persistent_catalog(
                     ac_mesh_owner.request.ac_id if ac_mesh_owner is not None else None),
                 "config_snapshot": runtime_mesh_state(runtime_config_snapshot, None, "CONFIG_SNAPSHOT", None),
             }
+            if runtime_mr_switch is not None:
+                switch_state=runtime_mesh_state(runtime_mr_switch,None,"MR_MESH_SWITCH_HISTORY",None)
+                if switch_state in {"DRAIN_UNCONFIRMED","BUSY","QUEUED"} or states["mr_mesh_link"]=="NOT_STARTED":
+                    states["mr_mesh_link"]=switch_state
             stopping = quick_ping_stopping.is_set()
             result = shutdown_result
             observations = dict(drain_observations)
@@ -2916,6 +2922,15 @@ def open_v2_persistent_catalog(
                     "tasks_binding": mr_tasks["status"],
                     "tasks": mr_tasks["tasks"],
                 })
+            switch_history_tasks=switch_history_target=None
+            if runtime_mr_switch is not None:
+                with runtime_mr_switch._lock:
+                    switch_history_tasks=runtime_mr_switch.control_snapshot(collection_scheduler)
+                    switch_history_target=runtime_mr_switch.current_target()
+            if switch_history_tasks is not None and switch_history_target is not None:
+                runs.append({"owner":"mr_mesh_switch_history","identity_origin":"HOST_BOUND_SESSION","run_id":None,
+                    "session_id":switch_history_tasks["session_id"],"tasks_binding":switch_history_tasks["status"],"tasks":switch_history_tasks["tasks"],
+                    "selected_target": {"device_id":encode_id(switch_history_target[0]),"address_id":encode_id(switch_history_target[1])}})
             ac_tasks = runtime_ac.control_snapshot(collection_scheduler) if runtime_ac is not None else (ac_mesh_owner.task_snapshot() if ac_mesh_owner is not None else None)
             if ac_tasks is not None:
                 runs.append({

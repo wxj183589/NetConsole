@@ -27,7 +27,7 @@ export interface DesktopRuntimeConfig {
   integerTest?: { siteId: string; launchId: string }
 }
 
-export type V2NativeCollectionOperation = 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources' | 'mr-mesh-link' | 'ac-mesh-link' | 'config-snapshot'
+export type V2NativeCollectionOperation = 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources' | 'mr-mesh-link' | 'mr-mesh-switch-history' | 'ac-mesh-link' | 'config-snapshot'
 
 export interface V2NativeCollectionScope {
   readonly operation: V2NativeCollectionOperation

@@ -162,7 +162,7 @@ onBeforeUnmount(reset)
         </div>
         <div v-for="run in tasks.other_runs" :key="run.owner">
           <p>
-            {{ names[run.owner] }}：<span v-if="run.run_id !== null">Host 绑定 Run ID {{ run.run_id }}</span><span v-else>当前批准的有限采集会话</span>
+            {{ run.owner === "mr_mesh_switch_history" ? "MR 主链路切换记录" : names[run.owner] }}：<span v-if="run.run_id !== null">Host 绑定 Run ID {{ run.run_id }}</span><span v-else>当前批准的有限采集会话</span>
             <span v-if="run.session_id !== null"> · Session ID {{ run.session_id }}</span>
             · {{ taskBindingLabels[run.tasks_binding] }}
           </p>

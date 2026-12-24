@@ -86,7 +86,7 @@ type ProductOwnedPersistentCatalog = OwnedPersistentCatalog & {
 function validateNativeCollectionRequest(value: unknown): ProductNativeCollectionRequest {
   if (!value || typeof value !== 'object') throw new Error('Invalid V2 native collection request')
   const request = value as Record<string, unknown>
-  if (!['fit-ap', 'switch-lldp', 'switch-port-inventory', 'ac-fit-ap-resources', 'mr-mesh-link', 'ac-mesh-link', 'config-snapshot'].includes(request.operation as string)
+  if (!['fit-ap', 'switch-lldp', 'switch-port-inventory', 'ac-fit-ap-resources', 'mr-mesh-link', 'mr-mesh-switch-history', 'ac-mesh-link', 'config-snapshot'].includes(request.operation as string)
     || Object.keys(request).length !== 3
     || typeof request.deviceId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.deviceId)
     || typeof request.addressId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.addressId)
@@ -572,10 +572,10 @@ async function presentPersistentCatalog(
       },
     })
   }
-  if (surface === 'product' && owned.prepareConfigSchemaUpgrade && !owned.copyReadonly) {
-    const prepare = owned.prepareConfigSchemaUpgrade
+  for (const [prepare, label] of [[owned.prepareConfigSchemaUpgrade, '配置采集中心'], [owned.prepareMrSwitchHistorySchemaUpgrade, 'MR 主链路切换记录']] as const) {
+    if (surface !== 'product' || !prepare || owned.copyReadonly) continue
     fileMenu.push({
-      label: '启用配置采集中心（一次性数据库升级）…',
+      label: `启用${label}（一次性数据库升级）…`,
       click: () => {
         if (fileActionBusy() || !isCurrent()) return
         fileActionPending=(async()=>{
@@ -587,15 +587,15 @@ async function presentPersistentCatalog(
             return
           }
           const confirmed=await dialog.showMessageBox(window,{
-            type:'question',title:'配置采集中心数据库一次性升级',
-            message:'先停止当前局点全部任务，保全整站独立备份，再升级配置快照所需表结构？',
+            type:'question',title:`${label}数据库一次性升级`,
+            message:`先停止当前局点全部任务，保全整站独立备份，再升级${label}所需表结构？`,
             detail:`已核验备份位置：${prepared.target}\n不会覆盖或清空原局点，不迁移旧版数据。成功后重新打开本局点；未确认时保持停止。大数据量备份可能需要较长时间。`,
             buttons:['取消','停止、备份并升级'],defaultId:0,cancelId:0,
           })
           if(confirmed.response!==1||!isCurrent())return
           const result=await prepared.run().catch(()=>'unconfirmed' as const)
           if(!window.isDestroyed()){
-            const messages={upgraded:'整站备份已核验，配置采集结构升级及冷读确认。现在重新打开当前局点。',
+            const messages={upgraded:`整站备份已核验，${label}结构升级及冷读确认。现在重新打开当前局点。`,
               rolled_back:'升级未通过，两个数据库已核对恢复原始字节。保留备份，原局点保持停止。',
               failed:'升级条件未确认，未执行结构变更。原局点保持停止。',
               unconfirmed:'升级或备份最终状态尚未确认。不会自动重开局点；请保留备份，不要重复执行。'}
@@ -1105,7 +1105,7 @@ async function presentPersistentCatalog(
     const request=value as Record<string,unknown>
     const valid=(v:unknown):v is string=>typeof v==='string'&&/^[1-9][0-9]{0,18}$/.test(v)&&BigInt(v)<=9223372036854775807n
     if(Object.keys(request).sort().join(',')!=='addressId,deviceId,operation'||!valid(request.deviceId)||!valid(request.addressId)
-      || (request.operation!=='fit-ap'&&request.operation!=='switch-lldp'&&request.operation!=='switch-port-inventory'&&request.operation!=='ac-fit-ap-resources'&&request.operation!=='mr-mesh-link'&&request.operation!=='ac-mesh-link')||!owned.runtimeCollectionOperations?.includes(request.operation)) return {status:'unconfirmed'}
+      || (request.operation!=='fit-ap'&&request.operation!=='switch-lldp'&&request.operation!=='switch-port-inventory'&&request.operation!=='ac-fit-ap-resources'&&request.operation!=='mr-mesh-link'&&request.operation!=='mr-mesh-switch-history'&&request.operation!=='ac-mesh-link')||!owned.runtimeCollectionOperations?.includes(request.operation)) return {status:'unconfirmed'}
     const deviceId=request.deviceId,addressId=request.addressId
     const confirmed=await nativeCollectionScope.recover(deviceId,{operation:request.operation,addressId})
     return {status:confirmed?'drained':'unconfirmed'}

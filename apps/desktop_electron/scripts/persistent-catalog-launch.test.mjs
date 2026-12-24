@@ -825,6 +825,40 @@ test('MR Mesh-Link has a separate credential command, POST, Tasks, History and R
   assert.match(calls[3].url, /collection-history\/42\/raw/)
 })
 
+test('MR switch history has a separate credential command, POST, Tasks, History and Raw readback scope', async () => {
+  const scope = { site_id:'8', launch_id:'a'.repeat(32), device_id:'9', address_id:'6',
+    source_id:'1', generation_id:'2', local_device_id:'10', role:'BACKUP', address:'192.0.2.1' }
+  const digest = 'd'.repeat(64)
+  const dispatch = 'c'.repeat(32)
+  const credential = JSON.parse(buildFitApCredentialCommand(scope, dispatch, {
+    username:'fixture', password:'synthetic-secret', port:22,
+  }, 'mr-mesh-switch-history'))
+  assert.equal(credential.command, 'provide-mr-mesh-switch-history-credential')
+  assert.deepEqual(credential.scope, scope)
+  assert.throws(() => validateFitApCredentialScope({...scope, ac_id:'4'}, '8', scope.launch_id, 'mr-mesh-switch-history'), /Invalid/)
+  const base = { site_id:'8', launch_id:scope.launch_id, task_id:'42', session_id:'43' }
+  const response = value => new Response(JSON.stringify(value), { headers: { 'cache-control': 'no-store' } })
+  const calls = []
+  const result = await collectApprovedFitApOptical('http://127.0.0.1:43123', 'token', scope, dispatch, async (url, init) => {
+    calls.push({ url: String(url), init })
+    if (calls.length === 1) return response({...base, device_id:'9', address_id:'6', status:'raw_only', count:null, raw_receipt_sha256:digest })
+    if (calls.length === 2) return response({...base, operation:'MR_MESH_SWITCH_HISTORY', state:'RAW_ONLY', outcome:'RAW_ONLY', fact_count:null})
+    if (calls.length === 3) return response({ evidence:'COMMITTED_RAW_AND_CURRENT_INDEX',
+      items:[{...base, outcome:'RAW_ONLY', fact_count:null, raw_receipt_sha256:digest}] })
+    return new Response('synthetic Raw', { headers: { 'cache-control':'no-store', 'x-netconsole-raw-receipt-sha256':digest } })
+  }, 'mr-mesh-switch-history')
+  assert.equal(result.status, 'raw_only')
+  assert.equal(result.task_id, '42')
+  assert.equal(result.session_id, '43')
+  assert.equal(result.raw_receipt_sha256, digest)
+  assert.equal(new URL(calls[0].url).pathname, '/api/v2/integer/catalog/mr-mesh-switch-history/collect')
+  assert.equal(calls[0].init.headers['X-NetConsole-MR-Switch-History-Request'], dispatch)
+  assert.equal(new URL(calls[0].url).searchParams.get('device_id'), '9')
+  assert.equal(new URL(calls[2].url).searchParams.get('operation'), 'MR_MESH_SWITCH_HISTORY')
+  assert.equal(new URL(calls[2].url).searchParams.get('address_id'), '6')
+  assert.match(calls[3].url, /collection-history\/42\/raw/)
+})
+
 test('AC Mesh-Link has a separate credential command, POST, Tasks, History and Raw readback scope', async () => {
   const scope = { site_id:'8', launch_id:'a'.repeat(32), device_id:'9', address_id:'6',
     source_id:'1', generation_id:'2', local_device_id:'10', role:'BACKUP', address:'192.0.2.1' }

@@ -103,7 +103,7 @@ const switchPortScopeIds = switchScopeIds
 const acResourceScopeIds = ['site_id', 'ac_id', 'address_id', 'source_id', 'generation_id']
 const credentialScopeIds = operation => operation === 'fit-ap' ? opticalScopeIds
   : operation === 'switch-lldp' ? switchScopeIds
-    : ['mr-mesh-link', 'ac-mesh-link', 'config-snapshot'].includes(operation) ? switchScopeIds
+    : ['mr-mesh-link', 'mr-mesh-switch-history', 'ac-mesh-link', 'config-snapshot'].includes(operation) ? switchScopeIds
     : operation === 'switch-port-inventory' ? switchPortScopeIds
     : operation === 'ac-fit-ap-resources' ? acResourceScopeIds
       : (() => { throw new Error('Invalid collector operation') })()
@@ -173,7 +173,7 @@ async function confirmCollectionPersistence(baseUrl, token, scope, result, opera
   const task = await readBoundBody(taskResponse)
   const operationName = operation === 'switch-lldp' ? 'SWITCH_LLDP'
     : operation === 'switch-port-inventory' ? 'SWITCH_PORT_INVENTORY'
-      : operation === 'ac-fit-ap-resources' ? 'AC_FIT_AP_RESOURCES' : operation === 'mr-mesh-link' ? 'MR_MESH_LINK' : operation === 'ac-mesh-link' ? 'AC_MESH_LINK' : operation === 'config-snapshot' ? 'CONFIG_SNAPSHOT' : 'FIT_AP_OPTICAL'
+      : operation === 'ac-fit-ap-resources' ? 'AC_FIT_AP_RESOURCES' : operation === 'mr-mesh-link' ? 'MR_MESH_LINK' : operation === 'mr-mesh-switch-history' ? 'MR_MESH_SWITCH_HISTORY' : operation === 'ac-mesh-link' ? 'AC_MESH_LINK' : operation === 'config-snapshot' ? 'CONFIG_SNAPSHOT' : 'FIT_AP_OPTICAL'
   // LLDP can stop after durable reception but before Facts publication.
   // Its historical terminal state is CANCELLED, not RAW_ONLY. Accept only a
   // caller-declared cancelled raw result with exact session and sealed proof.
@@ -185,7 +185,7 @@ async function confirmCollectionPersistence(baseUrl, token, scope, result, opera
   }
   if (String(task.site_id) !== scope.site_id || task.launch_id !== scope.launch_id
       || String(task.task_id) !== taskId || task.operation !== operationName
-      || (['mr-mesh-link', 'ac-mesh-link', 'config-snapshot'].includes(operation) && String(task.session_id) !== String(result.session_id))
+      || (['mr-mesh-link', 'mr-mesh-switch-history', 'ac-mesh-link', 'config-snapshot'].includes(operation) && String(task.session_id) !== String(result.session_id))
       || (cancelledLldp && String(task.session_id) !== String(result.session_id))
       || task.state !== expectedState || task.outcome !== expectedOutcome
       || (result.status === 'observed'
@@ -195,7 +195,7 @@ async function confirmCollectionPersistence(baseUrl, token, scope, result, opera
   }
   const history = new URLSearchParams({
     site_id: scope.site_id, requested_launch_id: scope.launch_id, operation: operationName,
-    device_id: operation === 'switch-lldp' || operation === 'switch-port-inventory' || operation === 'mr-mesh-link' || operation === 'ac-mesh-link' || operation === 'config-snapshot'
+    device_id: operation === 'switch-lldp' || operation === 'switch-port-inventory' || operation === 'mr-mesh-link' || operation === 'mr-mesh-switch-history' || operation === 'ac-mesh-link' || operation === 'config-snapshot'
       ? scope.device_id : operation === 'ac-fit-ap-resources' ? scope.ac_id : scope.fit_ap_id,
     address_id: scope.address_id,
   })
@@ -209,7 +209,7 @@ async function confirmCollectionPersistence(baseUrl, token, scope, result, opera
   const item = Array.isArray(index?.items)
     ? index.items.find(candidate => String(candidate?.task_id) === taskId) : undefined
   if (!item || index.evidence !== 'COMMITTED_RAW_AND_CURRENT_INDEX'
-      || (['mr-mesh-link', 'ac-mesh-link', 'config-snapshot'].includes(operation) && (
+      || (['mr-mesh-link', 'mr-mesh-switch-history', 'ac-mesh-link', 'config-snapshot'].includes(operation) && (
         String(item.session_id) !== String(result.session_id)
         || !/^[a-f0-9]{64}$/.test(result.raw_receipt_sha256)
         || item.raw_receipt_sha256 !== result.raw_receipt_sha256))
@@ -230,7 +230,7 @@ async function confirmCollectionPersistence(baseUrl, token, scope, result, opera
     method: 'GET', redirect: 'error', headers,
   })
   if (!rawResponse.ok || rawResponse.headers.get('cache-control') !== 'no-store'
-      || (['mr-mesh-link', 'ac-mesh-link', 'config-snapshot'].includes(operation) && rawResponse.headers.get('x-netconsole-raw-receipt-sha256') !== result.raw_receipt_sha256)
+      || (['mr-mesh-link', 'mr-mesh-switch-history', 'ac-mesh-link', 'config-snapshot'].includes(operation) && rawResponse.headers.get('x-netconsole-raw-receipt-sha256') !== result.raw_receipt_sha256)
       || (cancelledLldp && rawResponse.headers.get('x-netconsole-raw-receipt-sha256') !== result.raw_receipt_sha256)) {
     throw new Error('Collection Raw replay was not authenticated')
   }
@@ -247,15 +247,16 @@ export async function collectApprovedFitApOptical(baseUrl, token, scope, dispatc
   const isSwitch = operation === 'switch-lldp'
   const isSwitchPortInventory = operation === 'switch-port-inventory'
   const isAcResource = operation === 'ac-fit-ap-resources'
-  const isMrMesh = operation === 'mr-mesh-link'
+  const isMrSwitchHistory = operation === 'mr-mesh-switch-history'
+  const isMrMesh = operation === 'mr-mesh-link' || isMrSwitchHistory
   const isAcMesh = operation === 'ac-mesh-link'
   const isConfig = operation === 'config-snapshot'
   const isMesh = isMrMesh || isAcMesh
   const endpoint = isConfig ? 'config-snapshot' : isSwitch ? 'switch-lldp' : isSwitchPortInventory ? 'switch-port-inventory'
-    : isAcMesh ? 'ac-mesh-link' : isMrMesh ? 'mr-mesh-link' : isAcResource ? 'ac-fit-ap-resources' : 'fit-ap-optical'
+    : isAcMesh ? 'ac-mesh-link' : isMrMesh ? operation : isAcResource ? 'ac-fit-ap-resources' : 'fit-ap-optical'
   const requestHeader = isConfig ? 'X-NetConsole-Config-Snapshot-Request' : isSwitch ? 'X-NetConsole-Switch-Request'
     : isSwitchPortInventory ? 'X-NetConsole-Switch-Port-Request'
-    : isAcMesh ? 'X-NetConsole-AC-Mesh-Request' : isMrMesh ? 'X-NetConsole-MR-Mesh-Request' : isAcResource ? 'X-NetConsole-AC-Resource-Request' : 'X-NetConsole-Optical-Request'
+    : isAcMesh ? 'X-NetConsole-AC-Mesh-Request' : isMrSwitchHistory ? 'X-NetConsole-MR-Switch-History-Request' : isMrMesh ? 'X-NetConsole-MR-Mesh-Request' : isAcResource ? 'X-NetConsole-AC-Resource-Request' : 'X-NetConsole-Optical-Request'
   const query = new URLSearchParams({
     site_id: checked.site_id, requested_launch_id: checked.launch_id,
     ...(isSwitch || isSwitchPortInventory || isMesh || isConfig ? { device_id: checked.device_id }
@@ -408,6 +409,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let stoppedSiteCopyTarget
   let selectedStoppedCopy=false
   let configSchemaUpgrade = false
+  let mrSwitchHistorySchemaUpgrade = false
   let configUpgradeRequest
   let importSiteId
   let importPreview
@@ -573,12 +575,13 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
       })
     }})
   }
-  async function prepareConfigSchemaUpgrade(backupParent) {
-    if (!configSchemaUpgrade || copyReadonly || !isAbsolute(backupParent) || backupParent.includes('\0')
+  async function prepareConfigSchemaUpgrade(backupParent, capability='CONFIG_SNAPSHOT_SCHEMA_V1') {
+    if (!(capability==='MR_SWITCH_HISTORY_SCHEMA_V1'?mrSwitchHistorySchemaUpgrade:capability==='CONFIG_SNAPSHOT_SCHEMA_V1'&&configSchemaUpgrade) || copyReadonly || !isAbsolute(backupParent) || backupParent.includes('\0')
         || backupParent.length > 2048) return 'failed'
     const prepareId = randomBytes(16).toString('hex')
     const prepared = await runtimePrivateAction(JSON.stringify({
       command:'prepare-config-schema-upgrade',request_id:prepareId,site_id:siteId,launch_id:launchId,backup_parent:backupParent,
+      ...(capability==='MR_SWITCH_HISTORY_SCHEMA_V1'?{capability}:{}),
     })+'\n','config-schema-prepare',prepareId,15000,msg=>{
       if (msg.status!=='prepared') return 'failed'
       if (typeof msg.target!=='string'||!isAbsolute(msg.target)||msg.target.includes('\0')||msg.target.length>2048)
@@ -993,15 +996,15 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         try { return await collectApprovedFitApOptical(`http://127.0.0.1:${announced}`, token, scope, requestId, fetch, operation) }
         catch { return { status: 'unconfirmed' } }
       },
-      ...(['fit-ap','switch-lldp','switch-port-inventory','ac-fit-ap-resources','mr-mesh-link','ac-mesh-link'].includes(operation) ? {recover:async()=>{
+      ...(['fit-ap','switch-lldp','switch-port-inventory','ac-fit-ap-resources','mr-mesh-link','mr-mesh-switch-history','ac-mesh-link'].includes(operation) ? {recover:async()=>{
         if(!requested||shutdown.requested()||childExited||protocolFailure)return false
         const optical=operation==='fit-ap'
         const acResources=operation==='ac-fit-ap-resources'
         const targetKey=optical?'fit_ap_id':acResources?'ac_id':'device_id'
         const port=operation==='switch-port-inventory'
-        const mesh=operation==='mr-mesh-link'||operation==='ac-mesh-link'
+        const mesh=operation==='mr-mesh-link'||operation==='mr-mesh-switch-history'||operation==='ac-mesh-link'
         const path=mesh?`${operation}/collect/recover`:optical?'fit-ap-optical/recover':acResources?'ac-fit-ap-resources/collect/recover':port?'switch-port-inventory/collect/recover':'switch-lldp/collect/recover'
-        const requestHeader=mesh?(operation==='mr-mesh-link'?'X-NetConsole-MR-Mesh-Request':'X-NetConsole-AC-Mesh-Request'):optical?'X-NetConsole-Optical-Request':acResources?'X-NetConsole-AC-Resource-Request':port?'X-NetConsole-Switch-Port-Request':'X-NetConsole-Switch-Request'
+        const requestHeader=mesh?(operation==='mr-mesh-link'?'X-NetConsole-MR-Mesh-Request':operation==='mr-mesh-switch-history'?'X-NetConsole-MR-Switch-History-Request':'X-NetConsole-AC-Mesh-Request'):optical?'X-NetConsole-Optical-Request':acResources?'X-NetConsole-AC-Resource-Request':port?'X-NetConsole-Switch-Port-Request':'X-NetConsole-Switch-Request'
         const query=new URLSearchParams({site_id:siteId,requested_launch_id:launchId,[targetKey]:deviceId,address_id:addressId})
         try {
           const response=await fetch(`http://127.0.0.1:${announced}/api/v2/integer/catalog/${path}?`+query,{
@@ -1050,7 +1053,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           if (copyReadonly) {
             if (msg.stopped_copy_readonly !== true || msg.launch_id !== requestedLaunchId
                 || msg.copy_reader_scope !== undefined || msg.export_directory !== undefined
-                || msg.trackside_ap_export !== undefined || msg.stopped_site_copy_target !== undefined || msg.selected_stopped_copy !== undefined || msg.config_schema_upgrade !== undefined
+                || msg.trackside_ap_export !== undefined || msg.stopped_site_copy_target !== undefined || msg.selected_stopped_copy !== undefined || msg.config_schema_upgrade !== undefined || msg.mr_switch_history_schema_upgrade !== undefined
                  || msg.import_site_id !== undefined || msg.import_preview !== undefined || msg.fit_ap_credential_scope !== undefined
                  || msg.switch_lldp_credential_scope !== undefined
                  || msg.switch_port_inventory_credential_scope !== undefined
@@ -1127,6 +1130,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               if (surface !== 'product' || msg.config_schema_upgrade !== true) throw new Error('Invalid configuration upgrade capability')
               configSchemaUpgrade=true
             }
+            if (msg.mr_switch_history_schema_upgrade !== undefined) {
+              if(surface!=='product'||msg.mr_switch_history_schema_upgrade!==true||copyReadonly) throw new Error('Invalid MR switch history upgrade capability')
+              mrSwitchHistorySchemaUpgrade=true
+            }
             if (msg.fit_ap_credential_scope !== undefined) {
               if (surface !== 'product') throw new Error('Unexpected optical credential scope')
               fitApCredentialScope = validateFitApCredentialScope(msg.fit_ap_credential_scope, siteId, launchId)
@@ -1166,8 +1173,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             if (msg.runtime_collection_operations !== undefined) {
               const operations = msg.runtime_collection_operations
               if (surface !== 'product' || copyReadonly || !Array.isArray(operations)
-                || operations.length > 7 || new Set(operations).size !== operations.length
-                || operations.some(operation => !['fit-ap','switch-lldp','switch-port-inventory','ac-fit-ap-resources','mr-mesh-link','ac-mesh-link','config-snapshot'].includes(operation))) {
+                || operations.length > 8 || new Set(operations).size !== operations.length
+                || operations.some(operation => !['fit-ap','switch-lldp','switch-port-inventory','ac-fit-ap-resources','mr-mesh-link','mr-mesh-switch-history','ac-mesh-link','config-snapshot'].includes(operation))) {
                 throw new Error('Invalid trusted runtime finite operations')
               }
               runtimeCollectionOperations = Object.freeze([...operations])
@@ -1287,7 +1294,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           } else if (!actionUncertain) protocolFailure = true
         } else if (['static-export', 'static-selected-export', 'static-upgrade-export','static-upgrade-apply','trackside-ap-export', 'static-import', 'static-selected-import', 'machine-transfer-export',
           'machine-transfer-import', 'fit-ap-credential', 'switch-lldp-credential',
-          'switch-port-inventory-credential', 'ac-fit-ap-resources-credential', 'mr-mesh-link-credential', 'ac-mesh-link-credential', 'config-snapshot-credential',
+          'switch-port-inventory-credential', 'ac-fit-ap-resources-credential', 'mr-mesh-link-credential', 'mr-mesh-switch-history-credential', 'ac-mesh-link-credential', 'config-snapshot-credential',
           'runtime-collection-prepare', 'runtime-collection-cancel', 'config-schema-prepare', 'selected-stopped-copy-prepare', 'selected-copy-reader-preview','copy-recovery-preview','copy-recovery-apply', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'runtime-sftp-upload-prepare', 'runtime-sftp-directory-prepare','runtime-sftp-rename-prepare','runtime-sftp-delete-prepare', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared', 'start-fit-ap-batch', 'config-batch-start', 'ac-resource-batch-start'].includes(msg?.event)) {
           const success = ['static-export', 'static-selected-export', 'static-upgrade-export', 'trackside-ap-export', 'machine-transfer-export'].includes(msg.event)
             ? 'saved' : ['static-import', 'static-selected-import', 'static-upgrade-apply', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
@@ -1400,7 +1407,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             ...(stoppedSiteCopyTarget ? { stoppedSiteCopyTarget, copyStoppedSite } : {}),
             ...(selectedStoppedCopy ? {prepareSelectedStoppedCopy,previewSelectedCopyReader,prepareCopyRecovery} : {}),
             ...(configSchemaUpgrade ? {prepareConfigSchemaUpgrade} : {}),
-            get configSchemaUpgradeConfirmed() {return configSchemaUpgrade&&configUpgradeRequest?.status==='upgraded'&&childExited&&childExitClean&&closedEvent&&!protocolFailure},
+            ...(mrSwitchHistorySchemaUpgrade ? {prepareMrSwitchHistorySchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'MR_SWITCH_HISTORY_SCHEMA_V1')} : {}),
+            get configSchemaUpgradeConfirmed() {return (configSchemaUpgrade||mrSwitchHistorySchemaUpgrade)&&configUpgradeRequest?.status==='upgraded'&&childExited&&childExitClean&&closedEvent&&!protocolFailure},
 
 
             ...(importSiteId && importPreview ? { importSiteId, importPreview, importStaticSnapshot } : {}),

@@ -150,6 +150,7 @@ export interface OwnedPersistentCatalog {
   readonly prepareConfigSchemaUpgrade?: (backupParent:string)=>Promise<'failed'|'unconfirmed'|Readonly<{
     target:string;run():Promise<'upgraded'|'rolled_back'|'failed'|'unconfirmed'>
   }>>
+  readonly prepareMrSwitchHistorySchemaUpgrade?: OwnedPersistentCatalog["prepareConfigSchemaUpgrade"]
   readonly configSchemaUpgradeConfirmed?: boolean
   readonly fitApCredentialScope?: FitApCredentialScope
   readonly provideFitApCredential?: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>

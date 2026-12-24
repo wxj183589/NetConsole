@@ -174,17 +174,18 @@ export interface IntegerUnattendedTasks extends IntegerUnattendedStatus {
     task: IntegerUnattendedTaskEvidence | null
   }
   other_runs: Array<{
-    owner: 'heartbeat' | 'syslog' | 'mr_mesh_link' | 'ac_mesh_link' | 'fit_ap_optical' | 'ac_fit_ap_resources' | 'switch_lldp' | 'switch_port_inventory' | 'config_snapshot'
+    owner: 'heartbeat' | 'syslog' | 'mr_mesh_link' | 'mr_mesh_switch_history' | 'ac_mesh_link' | 'fit_ap_optical' | 'ac_fit_ap_resources' | 'switch_lldp' | 'switch_port_inventory' | 'config_snapshot'
     identity_origin: 'HOST_BOUND_RUN' | 'HOST_BOUND_SESSION'
     run_id: IntegerWireId | null
     session_id: IntegerWireId | null
+    selected_target?: {device_id:IntegerWireId; address_id:IntegerWireId}
     tasks_binding: 'NOT_STARTED' | 'READ' | 'UNAVAILABLE'
     individual_stop_available?: boolean
     target?: {address:string;role:'PRIMARY'|'BACKUP'}
     tasks: Array<{
       task_id: IntegerWireId
       session_id: IntegerWireId
-      operation: 'HEARTBEAT' | 'SYSLOG' | 'MR_MESH_LINK' | 'AC_MESH_LINK' | 'FIT_AP_OPTICAL' | 'AC_FIT_AP_RESOURCES' | 'SWITCH_LLDP' | 'SWITCH_PORT_INVENTORY' | 'CONFIG_SNAPSHOT'
+      operation: 'HEARTBEAT' | 'SYSLOG' | 'MR_MESH_LINK' | 'MR_MESH_SWITCH_HISTORY' | 'AC_MESH_LINK' | 'FIT_AP_OPTICAL' | 'AC_FIT_AP_RESOURCES' | 'SWITCH_LLDP' | 'SWITCH_PORT_INVENTORY' | 'CONFIG_SNAPSHOT'
       state: 'ADMITTED' | 'DISPATCH_CLAIMED' | 'RUNNING' | 'COMPLETED' | 'RAW_ONLY' | 'FAILED' | 'CANCELLED' | 'DRAIN_UNCONFIRMED'
       outcome: 'OBSERVED' | 'RAW_ONLY' | 'FAILED' | 'CANCELLED' | 'DRAIN_UNCONFIRMED' | null
       fact_count: number | null
@@ -213,7 +214,7 @@ export async function getIntegerUnattendedTasks(
   if (result.coverage !== 'CURRENT_HOST_BOUND_ONLY' || !evidence
     || !['NOT_BOUND', 'NOT_AUTHORIZED', 'BUSY', 'UNAVAILABLE', 'READ'].includes(evidence.status)
     || (evidence.status === 'READ') !== (evidence.task !== null) || !Array.isArray(result.other_runs)
-    || result.other_runs.length > 8) {
+    || result.other_runs.length > 10) {
     throw new Error('Host 返回的当前任务证据无效')
   }
   const task = evidence.task
@@ -227,21 +228,22 @@ export async function getIntegerUnattendedTasks(
   }
   const owners = new Set<string>()
   for (const run of result.other_runs) {
-    if (!run || !['heartbeat', 'syslog', 'mr_mesh_link', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources', 'switch_lldp', 'switch_port_inventory', 'config_snapshot'].includes(run.owner) || owners.has(run.owner)
-      || !result.owners[run.owner].configured || run.identity_origin !== (['mr_mesh_link', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources', 'switch_lldp', 'switch_port_inventory', 'config_snapshot'].includes(run.owner) ? 'HOST_BOUND_SESSION' : 'HOST_BOUND_RUN')
+    if (!run || !['heartbeat', 'syslog', 'mr_mesh_link', 'mr_mesh_switch_history', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources', 'switch_lldp', 'switch_port_inventory', 'config_snapshot'].includes(run.owner) || owners.has(run.owner)
+      || !result.owners[run.owner==='mr_mesh_switch_history'?'mr_mesh_link':run.owner].configured
+      || (run.owner==='mr_mesh_switch_history'&&(!run.selected_target||integerQuickPingIdText(run.selected_target.device_id)===null||integerQuickPingIdText(run.selected_target.address_id)===null)) || run.identity_origin !== (['mr_mesh_link', 'mr_mesh_switch_history', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources', 'switch_lldp', 'switch_port_inventory', 'config_snapshot'].includes(run.owner) ? 'HOST_BOUND_SESSION' : 'HOST_BOUND_RUN')
       || !['NOT_STARTED', 'READ', 'UNAVAILABLE'].includes(run.tasks_binding)
       || (run.individual_stop_available!==undefined&&(!['heartbeat','syslog'].includes(run.owner)||typeof run.individual_stop_available!=='boolean'||run.owner==='heartbeat'&&(!run.target||typeof run.target.address!=='string'||!['PRIMARY','BACKUP'].includes(run.target.role))))
       || !Array.isArray(run.tasks) || (run.tasks_binding !== 'READ' && run.tasks.length !== 0)
-      || (['mr_mesh_link', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources', 'switch_lldp', 'switch_port_inventory', 'config_snapshot'].includes(run.owner) ? run.run_id !== null || run.tasks.length !== (run.tasks_binding === 'READ' ? 1 : 0) : integerQuickPingIdText(run.run_id) === null)
+      || (['mr_mesh_link', 'mr_mesh_switch_history', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources', 'switch_lldp', 'switch_port_inventory', 'config_snapshot'].includes(run.owner) ? run.run_id !== null || run.tasks.length !== (run.tasks_binding === 'READ' ? 1 : 0) : integerQuickPingIdText(run.run_id) === null)
       || (run.owner === 'heartbeat' ? run.session_id !== null : integerQuickPingIdText(run.session_id) === null)
       || run.tasks.some(task => integerQuickPingIdText(task.task_id) === null
         || integerQuickPingIdText(task.session_id) === null
-        || task.operation !== ({ heartbeat: 'HEARTBEAT', syslog: 'SYSLOG', mr_mesh_link: 'MR_MESH_LINK', ac_mesh_link: 'AC_MESH_LINK', fit_ap_optical: 'FIT_AP_OPTICAL', ac_fit_ap_resources: 'AC_FIT_AP_RESOURCES', switch_lldp: 'SWITCH_LLDP', switch_port_inventory: 'SWITCH_PORT_INVENTORY', config_snapshot: 'CONFIG_SNAPSHOT' } as const)[run.owner]
-        || (['mr_mesh_link', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources', 'switch_lldp', 'switch_port_inventory', 'config_snapshot'].includes(run.owner) && integerQuickPingIdText(task.session_id) !== integerQuickPingIdText(run.session_id))
+        || task.operation !== ({ heartbeat: 'HEARTBEAT', syslog: 'SYSLOG', mr_mesh_link: 'MR_MESH_LINK', mr_mesh_switch_history: 'MR_MESH_SWITCH_HISTORY', ac_mesh_link: 'AC_MESH_LINK', fit_ap_optical: 'FIT_AP_OPTICAL', ac_fit_ap_resources: 'AC_FIT_AP_RESOURCES', switch_lldp: 'SWITCH_LLDP', switch_port_inventory: 'SWITCH_PORT_INVENTORY', config_snapshot: 'CONFIG_SNAPSHOT' } as const)[run.owner]
+        || (['mr_mesh_link', 'mr_mesh_switch_history', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources', 'switch_lldp', 'switch_port_inventory', 'config_snapshot'].includes(run.owner) && integerQuickPingIdText(task.session_id) !== integerQuickPingIdText(run.session_id))
         || !['ADMITTED', 'DISPATCH_CLAIMED', 'RUNNING', 'COMPLETED', 'RAW_ONLY', 'FAILED', 'CANCELLED', 'DRAIN_UNCONFIRMED'].includes(task.state)
         || !(task.outcome === null || ['OBSERVED', 'RAW_ONLY', 'FAILED', 'CANCELLED', 'DRAIN_UNCONFIRMED'].includes(task.outcome))
         || !(task.fact_count === null || Number.isSafeInteger(task.fact_count) && task.fact_count >= 0)
-        || (task.individual_cancel_available !== undefined && (typeof task.individual_cancel_available !== 'boolean' || !['MR_MESH_LINK','AC_MESH_LINK','AC_FIT_AP_RESOURCES','SWITCH_LLDP','SWITCH_PORT_INVENTORY','CONFIG_SNAPSHOT'].includes(task.operation))))) {
+        || (task.individual_cancel_available !== undefined && (typeof task.individual_cancel_available !== 'boolean' || !['MR_MESH_LINK','MR_MESH_SWITCH_HISTORY','AC_MESH_LINK','AC_FIT_AP_RESOURCES','SWITCH_LLDP','SWITCH_PORT_INVENTORY','CONFIG_SNAPSHOT'].includes(task.operation))))) {
       throw new Error('Host 返回的运行标识或 Tasks 关联无效')
     }
     owners.add(run.owner)
@@ -252,7 +254,7 @@ export async function getIntegerUnattendedTasks(
 export async function cancelIntegerFiniteTask(scope:IntegerUnattendedScope, task:{taskId:string;sessionId:string;operation:string},signal?:AbortSignal){
   const siteId=String(scope.siteId)
   scopePath(scope,'tasks')
-  if(!validIntegerId(task.taskId)||!validIntegerId(task.sessionId)||!['QUICK_PING','MR_MESH_LINK','AC_MESH_LINK','AC_FIT_AP_RESOURCES','SWITCH_LLDP','SWITCH_PORT_INVENTORY','CONFIG_SNAPSHOT','FIT_AP_OPTICAL'].includes(task.operation))throw new Error('无效的当前有限采集任务')
+  if(!validIntegerId(task.taskId)||!validIntegerId(task.sessionId)||!['QUICK_PING','MR_MESH_LINK','MR_MESH_SWITCH_HISTORY','AC_MESH_LINK','AC_FIT_AP_RESOURCES','SWITCH_LLDP','SWITCH_PORT_INVENTORY','CONFIG_SNAPSHOT','FIT_AP_OPTICAL'].includes(task.operation))throw new Error('无效的当前有限采集任务')
   const query=new URLSearchParams({site_id:siteId,launch_id:scope.launchId,session_id:task.sessionId,operation:task.operation})
   const result=await apiRequest<{site_id:IntegerWireId;launch_id:string;task_id:IntegerWireId;session_id:IntegerWireId;operation:string;state:string;drain:'DRAINED'|'DRAIN_PENDING'}>(
     `/api/v2/integer/unattended/tasks/${encodeURIComponent(task.taskId)}/cancel?${query}`,{method:'POST',signal,coalesce:false})
