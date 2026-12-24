@@ -1,0 +1,56 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import { t } from '../../i18n/runtime'
+import { formatBusinessDateTime } from '../../utils/dateTime'
+import type { VerifiedProbeChartRow } from './nativeHistoryPageProbeEvidence'
+import { summarizeHistoryQuality, type QualityTarget } from './nativeHistoryQuality'
+
+const props = defineProps<{ targets: QualityTarget[]; rows: VerifiedProbeChartRow[] }>()
+const quality = computed(() => summarizeHistoryQuality(props.targets, props.rows.map(row => row.proof)))
+const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slice(20, 23)
+</script>
+
+<template>
+  <div v-if="quality.length" class="quality-summary" data-testid="ground-history-quality">
+    <h4>{{ t('ground.quality.title', '本页通信质量') }}</h4>
+    <p>{{ t('ground.quality.boundary', '按目录设备、管理地址与历史角色比较本页已核证探测。空白不是离线；在线/离线时长和采样覆盖率无法计算（缺少完整状态边界与应采样总量）。MR/MESH 与 Syslog 观测不计入探测分母。') }}</p>
+    <div class="quality-table">
+      <table>
+        <thead><tr>
+          <th scope="col">{{ t('ground.quality.device', '设备／管理地址') }}</th>
+          <th scope="col">{{ t('ground.quality.source', '探测／角色') }}</th>
+          <th scope="col">{{ t('ground.quality.loss', '未回复／探测数（丢包率）') }}</th>
+          <th scope="col">{{ t('ground.quality.rtt', 'RTT 样本数 · 最小 / P50 / P95 / 最大（ms）') }}</th>
+          <th scope="col">{{ t('ground.quality.gaps', '本页序号缺口') }}</th>
+          <th scope="col">{{ t('ground.quality.streaks', '连续未回复（≥2）') }}</th>
+        </tr></thead>
+        <tbody><tr v-for="entry in quality" :key="entry.key">
+          <th scope="row">{{ entry.target.name }} (#{{ entry.target.deviceId }}) · {{ entry.target.address }}</th>
+          <td>{{ entry.target.kind === 'HEARTBEAT' ? 'Heartbeat' : t('ground.quality.quick', '快速 Ping') }} · {{ entry.target.role }}</td>
+          <td data-testid="quality-loss">{{ entry.lossRate === null ? t('ground.quality.no_samples', '无本页样本') : `${entry.missingReplies} / ${entry.total} (${entry.lossRate.toFixed(1)}%)` }}</td>
+          <td data-testid="quality-rtt">{{ entry.min === null ? t('ground.quality.no_rtt', '无 RTT 样本') : `${entry.rttCount} · ${entry.min} / ${entry.p50} / ${entry.p95} / ${entry.max}` }}</td>
+          <td>{{ entry.missingSequences === null ? '—' : entry.missingSequences.toString() }}</td>
+          <td>
+            <template v-if="entry.runs.length">
+              <div v-for="run in entry.runs" :key="`${run.first.source}:${run.first.generation}:${run.first.collection}:${run.first.sequence}`" class="quality-streak">
+                {{ run.count }} · {{ time(run.first.receivedAt) }} → {{ time(run.last.receivedAt) }}
+              </div>
+            </template>
+            <template v-else>{{ entry.total ? '0' : '—' }}</template>
+          </td>
+        </tr></tbody>
+      </table>
+    </div>
+    <p>{{ t('ground.quality.method', 'RTT 百分位采用最近秩。连续未回复仅在本页同一来源、代次、运行和实际探测地址的相邻序号内计算；页边界不续接，序号缺口不计为丢包。') }}</p>
+  </div>
+</template>
+
+<style scoped>
+.quality-summary { margin-block: 12px; }
+.quality-summary h4 { margin: 0 0 8px; }
+.quality-summary p { color: var(--el-text-color-secondary); font-size: 13px; }
+.quality-table { overflow-x: auto; }
+.quality-table table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+.quality-table th, .quality-table td { border-bottom: 1px solid var(--el-border-color-light); padding: 8px; text-align: left; vertical-align: top; }
+.quality-streak { white-space: nowrap; }
+</style>
