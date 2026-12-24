@@ -1177,12 +1177,14 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
         || !['NATIVE_CAPTURE','MACHINE_RETURN'].includes(query.origin)) throw new TypeError('invalid exact Mesh-Link export scope')
   }
   if (apiPath === '/api/v2/integer/history-index/wmesh-event-export') {
-    // Reuse the exact integer target and UTC half-open range gate; this is
-    // a narrower 24h selected address, never the site-wide Syslog export.
+    // Reuse the exact integer target and UTC half-open range gate. WMESH
+    // stays 24h; explicit SYSLOG_ALL permits 31d for this selected address.
     validateNativeUnattendedExportScope({...query,operation:'QUICK_PING'})
     const validMac= /^(?:[a-f0-9]{12}|(?:[a-f0-9]{2}:){5}[a-f0-9]{2}|(?:[a-f0-9]{2}-){5}[a-f0-9]{2}|(?:[a-f0-9]{4}-){2}[a-f0-9]{4}|(?:[a-f0-9]{4}\.){2}[a-f0-9]{4})$/i
-    if (!['PRIMARY','BACKUP'].includes(query.role) || Date.parse(query.before_at)-Date.parse(query.from_at)>86_400_000
-       || !['WMESH_ALL','MESH_LINKUP','MESH_LINKDOWN','MESH_ACTIVELINK_SWITCH','IFNET_PHY_UPDOWN','MR_LOG'].includes(query.event_type)
+    const allSyslog=query.event_type==='SYSLOG_ALL'
+    if (!['PRIMARY','BACKUP'].includes(query.role) || (!allSyslog && Date.parse(query.before_at)-Date.parse(query.from_at)>86_400_000)
+       || !['WMESH_ALL','MESH_LINKUP','MESH_LINKDOWN','MESH_ACTIVELINK_SWITCH','IFNET_PHY_UPDOWN','MR_LOG','SYSLOG_ALL'].includes(query.event_type)
+       || (allSyslog && ('mac' in query || 'mac_field' in query || 'keyword' in query))
        || ('mac_field' in query && !['PEER','RADIO'].includes(query.mac_field))
        || ('mac' in query && (!validMac.test(query.mac) || ['IFNET_PHY_UPDOWN','MR_LOG'].includes(query.event_type)))
        || ('keyword' in query && query.keyword.length>256)) {

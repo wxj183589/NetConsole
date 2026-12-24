@@ -1,4 +1,4 @@
-"""Exact selected mapped Syslog structured event export, including original message bytes."""
+"""Exact selected mapped Syslog event/message export, including original payload bytes."""
 from base64 import b64encode
 from dataclasses import asdict
 from hashlib import sha256
@@ -22,7 +22,7 @@ _NO_STORE={"Cache-Control":"no-store"}
 _MAX_SCAN=4096
 _MAX_BYTES=32*1024*1024
 _PAGE=32
-_TYPES={"WMESH_ALL","MESH_LINKUP","MESH_LINKDOWN","MESH_ACTIVELINK_SWITCH","IFNET_PHY_UPDOWN","MR_LOG"}
+_TYPES={"WMESH_ALL","MESH_LINKUP","MESH_LINKDOWN","MESH_ACTIVELINK_SWITCH","IFNET_PHY_UPDOWN","MR_LOG","SYSLOG_ALL"}
 _MAC=re.compile(r"(?:[a-f0-9]{12}|(?:[a-f0-9]{2}:){5}[a-f0-9]{2}|(?:[a-f0-9]{2}-){5}[a-f0-9]{2}|(?:[a-f0-9]{4}-){2}[a-f0-9]{4}|(?:[a-f0-9]{4}\.){2}[a-f0-9]{4})",re.I)
 
 
@@ -31,7 +31,7 @@ def _mac(value):
 
 
 def _matches(event,message,kind,mac,field,keyword):
-    if kind=="MR_LOG":
+    if kind in {"MR_LOG","SYSLOG_ALL"}:
         type_match=True
     elif kind=="WMESH_ALL":
         type_match=event.family=="WMESH" and event.event_type in {"MESH_LINKUP","MESH_LINKDOWN","MESH_ACTIVELINK_SWITCH"}
@@ -49,18 +49,22 @@ def _matches(event,message,kind,mac,field,keyword):
 
 def build_wmesh_event_export(runtime,*,device_id,address_id,role,from_at,before_at,event_type,mac="",mac_field="PEER",keyword=""):
     start,end=history_epoch_millis(from_at)*1_000_000,history_epoch_millis(before_at)*1_000_000
-    if not (0<=start<end<=9223372036854775807 and end-start<=86400*10**9) or role not in {"PRIMARY","BACKUP"} or event_type not in _TYPES:
+    all_syslog=event_type=="SYSLOG_ALL"
+    max_days=31 if all_syslog else 1
+    if not (0<=start<end<=9223372036854775807 and end-start<=max_days*86400*10**9) or role not in {"PRIMARY","BACKUP"} or event_type not in _TYPES:
         raise ValueError("invalid event export window or role")
     require_id(device_id);require_id(address_id)
     if type(keyword) is not str or len(keyword)>256 or any(ord(c)<32 for c in keyword):
         raise ValueError("invalid event export keyword")
+    if all_syslog and (mac or keyword or mac_field!="PEER"):
+        raise ValueError("exact selected Syslog export cannot include additional filters")
     normalized=_mac(mac)
     if mac_field not in {"PEER","RADIO"} or mac and (normalized is None or event_type in {"IFNET_PHY_UPDOWN","MR_LOG"}):
         raise ValueError("invalid exact event MAC filter")
     spool=TemporaryFile(mode="w+b")
     def write(data):
         if spool.tell()+len(data)>_MAX_BYTES:
-            raise ValueError("所选事件导出超过32 MiB安全上限，请缩小时间范围")
+            raise ValueError("所选地址日志导出超过32 MiB安全上限，请缩小时间范围" if all_syslog else "所选事件导出超过32 MiB安全上限，请缩小时间范围")
         spool.write(data)
     def encoded(value):
         return json.dumps(value,ensure_ascii=False,separators=(",",":"),allow_nan=False).encode("utf-8")
@@ -68,10 +72,10 @@ def build_wmesh_event_export(runtime,*,device_id,address_id,role,from_at,before_
         count=0;scanned=0;cursor=None
         with runtime.hold_site(exclusive=True) as (site,root,_held):
             _require_enrolled_history_target(site,device_id,address_id,role)
-            header={"model":"netconsole-v2-structured-wmesh-history","schema_version":1,"site_id":encode_id(site.site_id),
+            header={"model":"netconsole-v2-syslog-message-history" if all_syslog else "netconsole-v2-structured-wmesh-history","schema_version":1,"site_id":encode_id(site.site_id),
                     "device_id":encode_id(device_id),"address_id":encode_id(address_id),"current_catalog_role":role,
                     "interval":{"from_ns":str(start),"before_ns":str(end),"time_basis":"ORIGINAL_RECEIVED_NS","before_exclusive":True},
-                    "filter":{"event_type":event_type,"mac":normalized,"mac_field":mac_field,"keyword":keyword},
+                    "filter":({"event_type":event_type} if all_syslog else {"event_type":event_type,"mac":normalized,"mac_field":mac_field,"keyword":keyword}),
                     "evidence":"SELECTED_COMMITTED_MAPPED_TASKS_RAW_FACTS_RECONCILED",
                     "coverage":"ALL_MATCHING_COMMITTED_MAPPED_ROWS_ONLY_RAW_ONLY_OR_MISSING_NOT_ENUMERATED",
                     "note":"Syslog role is current Catalog selection, not historical role. Raw bytes are the exact selected message or frame payload, not the entire mixed-device segment. Segment receipt digest is local native receipt or peer import wrapper digest."}
@@ -81,7 +85,7 @@ def build_wmesh_event_export(runtime,*,device_id,address_id,role,from_at,before_
                      received_from_ns=start,received_before_ns=end,after=cursor,limit=_PAGE,include_origins=True,include_radio_events=True,include_original_payloads=True)
                 scanned+=len(rows)
                 if scanned>_MAX_SCAN or scanned==_MAX_SCAN and more:
-                    raise ValueError("所选事件范围超过4096条已提交日志扫描上限，请缩小时间范围")
+                    raise ValueError("所选地址范围超过4096条已提交日志上限，请缩小时间范围" if all_syslog else "所选事件范围超过4096条已提交日志扫描上限，请缩小时间范围")
                 for row,origin,event,(payload,source) in zip(rows,origins,events,originals,strict=True):
                     if not _matches(event,row[15],event_type,normalized,mac_field,keyword):
                         continue
@@ -127,6 +131,8 @@ def install_wmesh_event_export(app,runtime,*,lease_active):
             keys=[k for k,_ in request.query_params.multi_items()]
             if len(keys)!=len(set(keys)) or set(keys)-{"site_id","requested_launch_id","device_id","address_id","role","from_at","before_at","event_type","mac","mac_field","keyword","format"} or format!="json":
                 raise ValueError("invalid event export query")
+            if event_type=="SYSLOG_ALL" and set(keys)&{"mac","mac_field","keyword"}:
+                raise ValueError("exact selected Syslog export cannot include additional filters")
             device,address=integer(device_id),integer(address_id)
         except ValueError:
             raise HTTPException(400,"invalid event export scope",headers=_NO_STORE) from None
@@ -138,8 +144,9 @@ def install_wmesh_event_export(app,runtime,*,lease_active):
                                            event_type=event_type,mac=mac,mac_field=mac_field,keyword=keyword)
             if not lease_active():
                 raise PermissionError("event export lease ended")
+            filename="netconsole-v2-syslog-messages.json" if event_type=="SYSLOG_ALL" else "netconsole-v2-wmesh-events.json"
             return StreamingResponse(iter_enrolled_export(spool),media_type="application/json",
-                        headers={**_NO_STORE,"Content-Disposition":'attachment; filename="netconsole-v2-wmesh-events.json"',
+                        headers={**_NO_STORE,"Content-Disposition":f'attachment; filename="{filename}"',
                                  "Content-Length":str(os.fstat(spool.fileno()).st_size)},background=BackgroundTask(spool.close))
         except PermissionError:
             if spool is not None: spool.close()
