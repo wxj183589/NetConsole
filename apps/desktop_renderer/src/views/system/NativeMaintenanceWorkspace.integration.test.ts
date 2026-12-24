@@ -7,6 +7,7 @@ import { setSiteContextMode,clearSiteContext } from '../../stores/siteContext'
 const m=vi.hoisted(()=>({api:vi.fn(),clipboard:vi.fn(),scope:'3',launch:'a'.repeat(32),runtimeState:'ready',listener:undefined as undefined|((status:{state:string})=>void)}))
 vi.mock('../../api/client',()=>({apiRequest:m.api}))
 vi.mock('../../platform/runtime',()=>({
+  downloadBackendResource:vi.fn(),
   getRuntimeConfig:()=>({hostType:'electron',integerPersistentReadOnly:{siteId:m.scope,launchId:m.launch}}),
   getPlatformAdapter:()=>({getAppInfo:async()=>({version:'1.6.0-dev.7',platform:'win32',isPackaged:true}),writeClipboardText:m.clipboard}),
   getPlatformRuntimeStatus:()=>({state:m.runtimeState}),
@@ -156,3 +157,13 @@ it('reads, filters and copies current stopped-copy request metadata, not any sou
     expect(m.clipboard).toHaveBeenCalledOnce()
   }finally{view.unmount()}
 })
+
+it('opens the real built-in command reference maintenance tab without old backend access',async()=>{
+  const {view}=await mounted('command-reference')
+  try{
+    await vi.dynamicImportSettled();await flushPromises()
+    expect(view.text()).toContain('随软件内置的静态命令说明')
+    expect(view.text()).toContain('已归档 90')
+    expect(m.api).not.toHaveBeenCalled()
+  }finally{view.unmount()}
+},15000)
