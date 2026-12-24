@@ -24,7 +24,7 @@ from test_v2_product_runtime_optical import ordinary  # noqa: F401
 _OUTPUTS={
     "display wlan ap all":"AP name APID State Model Serial ID Group name Online time\nAP-01 1 R/M WA6624X SN-01 default 1:00:00\n",
     "display wlan ap all address":"AP name IP address MAC address\nAP-01 192.0.2.41 0011-2233-4455\n",
-    "display wlan ap all radio":"AP name RID State Channel BW Usage TxPower Clients\nAP-01 1 Up 149 40 27 17 0\n",
+    "display wlan ap all radio":"AP name RID State Channel BW Usage TxPower Clients\nAP-01 1 Up 149 40 27 17 0\nAP-01 2 Down 36 20 0 12 0\nAP-01 3 Up 52 80 11 18 4\n",
     "display wlan ap unauthenticated":"Total number of connected auto APs: 2\nAP information\nAP name APID State Model Serial ID Dev-type Work-mode\n0011-2233-4466 7 J WA6624X SN-07 Common Normal\n0011-2233-4477 8 I WA6624X SN-08 Common Normal\n",
 }
 
@@ -164,11 +164,22 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             exported=client.get(path+"/export",params=export_query,headers=headers)
             assert exported.status_code==200,exported.text[:100]
             workbook=load_workbook(BytesIO(exported.content),read_only=True)
-            data=list(workbook["AC采集资源快照"].values)[1]
+            headings,data=list(workbook["AC采集资源快照"].values)
             assert data[0]=="AP-01" and data[2]=="192.0.2.41"
+            report_row=dict(zip(headings,data,strict=True))
+            assert report_row["报告 AP 型号"]=="WA6624X"
+            assert report_row["报告序列号"]=="SN-01"
+            assert report_row["报告 AP 分组"]=="default"
+            assert report_row["报告 AP 状态"]=="R/M"
+            for rid,fields in ((1,("Up","149","40","27","17","0")),(2,("Down","36","20","0","12","0")),(3,("Up","52","80","11","18","4"))):
+                assert tuple(report_row[f"Radio {rid} {label}"] for label in ("状态","信道","带宽","利用率","发送功率","客户端数"))==fields
             note=dict(workbook["导出说明"].values)
             assert note["采集管理地址"]=="192.0.2.45" and note["地址角色"]=="BACKUP"
             assert note["本次 Current 观测证据"]==current["evidence"]
+            from datetime import datetime,timezone
+            seconds,nanos=divmod(int(current["observed_at_ns"]),1_000_000_000)
+            assert note["采集时间（UTC）"]==f"{datetime.fromtimestamp(seconds,timezone.utc).strftime('%Y-%m-%dT%H:%M:%S')}.{nanos:09d}Z"
+            assert note["采集时间（Unix ns）"]==current["observed_at_ns"]
             workbook.close()
             assert client.get(path+"/export",params=export_query|{"evidence":"0"*64},headers=headers).status_code==409
             assert client.get(path+"/export",params=export_query|{"role":"PRIMARY"},headers=headers).status_code==409
