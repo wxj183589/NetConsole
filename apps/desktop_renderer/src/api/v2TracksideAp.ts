@@ -1,14 +1,14 @@
 import { apiRequest } from './client'
 import { assertTracksideApPage, assertTracksideApSummary, assertTracksideApPlacement, tracksideApPath, tracksideApSummaryPath, tracksideApPlacementPath, tracksideApSelectionPath, assertTracksideApSelection } from './v2TracksideApScope'
-import type { TracksideApBusinessPage, TracksideApBusinessScope, TracksideApFilters, TracksideApInventorySummary, TracksideApPlacement, TracksideApSelection, TracksideApSelectionRole } from './v2TracksideApScope'
+import type { TracksideApBusinessPage, TracksideApBusinessScope, TracksideApFilters, TracksideApEvidenceFilters, TracksideApInventorySummary, TracksideApPlacement, TracksideApSelection, TracksideApSelectionRole } from './v2TracksideApScope'
 
 export async function getTracksideApBusinessPage(
-  scope: TracksideApBusinessScope, options: TracksideApFilters & { after?: number | string; signal?: AbortSignal } = {},
+  scope: TracksideApBusinessScope, options: TracksideApFilters & TracksideApEvidenceFilters & { after?: number | string; signal?: AbortSignal } = {},
 ): Promise<TracksideApBusinessPage> {
   const page = await apiRequest<TracksideApBusinessPage>(tracksideApPath(scope, options.after, options), {
     signal: options.signal, coalesce: false,
   })
-  assertTracksideApPage(scope, page, options.after)
+  assertTracksideApPage(scope, page, options.after,options)
   return page
 }
 

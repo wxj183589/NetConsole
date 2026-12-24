@@ -134,3 +134,21 @@ it('binds observed-state workbook filters to a nonempty explicit inventory scope
   expect(()=>tracksideApWorkbookQuery(scope,{filters:{},opticalState:'not_observed'})).toThrow()
   expect(()=>tracksideApWorkbookQuery(scope,{filters:{station:'A'},opticalState:'offline' as never})).toThrow()
 })
+
+it('uses the same evidence filters for native page queries and validates scanned coverage and exact matching rows',()=>{
+  const row:TracksideApBusinessPage['items'][number]={
+    fit_ap_id:3,ac_id:null,planning_state:'not_recorded',association_state:'not_observed',ap_optical_state:'not_observed',
+    lldp_observed_at_ns:null,ap_optical_observed_at_ns:null,updated_at:null,site:null,device_name:null,switch_vendor:null,
+    interface_name:null,link_status:null,ap_mac:null,ap_name:'Unknown AP',switch_rx_power:null,switch_optical_status:null,
+    ap_rx_power:null,ap_optical_status:null
+  }
+  const filters={opticalState:'not_observed' as const,associationState:'not_observed' as const}
+  const query=new URL(tracksideApPath(scope,undefined,{...filters,organizationId:8}),'http://localhost').searchParams
+  expect(query.get('optical_state')).toBe('not_observed')
+  expect(query.get('association_state')).toBe('not_observed')
+  const result={...page,items:[row],facts_status:'available' as const,verified_zero_switch_observations:0,scanned_count:45}
+  expect(()=>assertTracksideApPage(scope,result,undefined,filters)).not.toThrow()
+  expect(()=>assertTracksideApPage(scope,{...result,scanned_count:0},undefined,filters)).toThrow()
+  expect(()=>assertTracksideApPage(scope,{...result,next_cursor:3},undefined,filters)).toThrow()
+  expect(()=>assertTracksideApPage(scope,result,undefined,{...filters,opticalState:'ambiguous'})).toThrow()
+})

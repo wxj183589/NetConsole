@@ -317,6 +317,13 @@ def test_filtered_native_http_workbook_matches_evidence_across_pages_and_bounds_
             assert notes["AP光衰观测状态筛选"]==notes["LLDP关联状态筛选"]=="not_observed"
         finally:
             workbook.close()
+        list_query={k:v for k,v in query.items() if k!="mode"}
+        first=client.get("/api/v2/integer/catalog/trackside-ap",params=list_query,headers=headers).json()
+        second=client.get("/api/v2/integer/catalog/trackside-ap",
+            params={**list_query,"after_id":str(first["next_cursor"])},headers=headers).json()
+        assert len(first["items"])==40 and len(second["items"])==4 and second["next_cursor"] is None
+        assert first["scanned_count"]==42 and second["scanned_count"]==4
+        assert [row["ap_name"] for row in first["items"]+second["items"]]==names
         # A very selective filter still cannot traverse beyond the input
         # inventory limit and silently publish a truncated report.
         monkeypatch.setattr(export,"_MAX_ROWS",40)

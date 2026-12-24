@@ -62,6 +62,10 @@ export interface TracksideApBusinessRow {
   ap_optical_status: string | null
   updated_at: string | null
 }
+export interface TracksideApEvidenceFilters {
+  opticalState?: TracksideApBusinessRow['ap_optical_state']
+  associationState?: TracksideApBusinessRow['association_state']
+}
 export interface TracksideApBusinessPage {
   site_id: IntegerWireId
   launch_id: string
@@ -69,6 +73,7 @@ export interface TracksideApBusinessPage {
   next_cursor: IntegerWireId | null
   facts_status: 'available' | 'unavailable'
   verified_zero_switch_observations: number | null
+  scanned_count?: number
 }
 
 export interface TracksideApInventorySummary {
@@ -101,7 +106,17 @@ function tracksideFilterParams(scope: TracksideApBusinessScope, filters: Tracksi
   if (filters.stationId !== undefined) params.set('station_id', tracksideApId(filters.stationId))
   return params
 }
-export function tracksideApWorkbookQuery(scope:TracksideApBusinessScope,selection:{ids:IntegerWireId[]}|{filters:TracksideApFilters; opticalState?:TracksideApBusinessRow['ap_optical_state']; associationState?:TracksideApBusinessRow['association_state']}):Record<string,string>{
+function applyEvidenceFilters(params:URLSearchParams, filters:TracksideApEvidenceFilters) {
+  if (filters.opticalState !== undefined) {
+    if (!Object.hasOwn(TRACKSIDE_OPTICAL_EVIDENCE_LABELS, filters.opticalState)) throw new Error('光衰筛选无效')
+    params.set('optical_state',filters.opticalState)
+  }
+  if (filters.associationState !== undefined) {
+    if (!Object.hasOwn(TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS,filters.associationState)) throw new Error('关联筛选无效')
+    params.set('association_state',filters.associationState)
+  }
+}
+export function tracksideApWorkbookQuery(scope:TracksideApBusinessScope,selection:{ids:IntegerWireId[]}|({filters:TracksideApFilters}&TracksideApEvidenceFilters)):Record<string,string>{
   if('ids' in selection){
     const ids=selection.ids.map(tracksideApId)
     if(!ids.length||ids.length>64||new Set(ids).size!==ids.length)throw new Error('每份勾选报告最多64个明确 AP')
@@ -109,19 +124,13 @@ export function tracksideApWorkbookQuery(scope:TracksideApBusinessScope,selectio
   }
   const params=tracksideFilterParams(scope,selection.filters)
   if(!['ap_name','station','station_id','organization_id'].some(k=>params.has(k)))throw new Error('请先应用明确筛选范围')
-  if (selection.opticalState !== undefined) {
-    if (!Object.hasOwn(TRACKSIDE_OPTICAL_EVIDENCE_LABELS, selection.opticalState)) throw new Error('光衰筛选无效')
-    params.set('optical_state',selection.opticalState)
-  }
-  if (selection.associationState !== undefined) {
-    if (!Object.hasOwn(TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS,selection.associationState)) throw new Error('关联筛选无效')
-    params.set('association_state',selection.associationState)
-  }
+  applyEvidenceFilters(params,selection)
   params.set('mode','filtered')
   return Object.fromEntries(params)
 }
-export function tracksideApPath(scope: TracksideApBusinessScope, after?: IntegerWireId, filters: TracksideApFilters = {}): string {
+export function tracksideApPath(scope: TracksideApBusinessScope, after?: IntegerWireId, filters: TracksideApFilters & TracksideApEvidenceFilters = {}): string {
   const params = tracksideFilterParams(scope, filters)
+  applyEvidenceFilters(params,filters)
   params.set('limit', String(PAGE_LIMIT))
   if (after !== undefined) params.set('after_id', tracksideApId(after))
   return `/api/v2/integer/catalog/trackside-ap?${params}`
@@ -187,7 +196,9 @@ const nullablePower = (value: unknown): boolean => value === null || (typeof val
 
 export function assertTracksideApPage(
   scope: TracksideApBusinessScope, page: TracksideApBusinessPage, after?: IntegerWireId,
+  filters: TracksideApEvidenceFilters = {},
 ): void {
+  const filtered = filters.opticalState !== undefined || filters.associationState !== undefined
   const available = page?.facts_status === 'available'
   if (
     !page || tracksideApId(page.site_id) !== tracksideApId(scope.siteId) || page.launch_id !== scope.launchId
@@ -196,9 +207,15 @@ export function assertTracksideApPage(
       || (page.verified_zero_switch_observations as number) < 0
       : page.facts_status !== 'unavailable' || page.verified_zero_switch_observations !== null)
   ) throw new Error('轨旁 AP 页面范围或事实状态无效')
+  if (filtered && (!Number.isSafeInteger(page.scanned_count) || page.scanned_count! < page.items.length
+    || page.scanned_count! > 10000 || (page.next_cursor !== null && (page.items.length !== PAGE_LIMIT || page.scanned_count! <= page.items.length))))
+    throw new Error('轨旁 AP 观测筛选范围或分页不完整')
   let last = after === undefined ? 0n : BigInt(tracksideApId(after))
   for (const row of page.items) {
     if (!row) throw new Error('轨旁 AP 记录无效')
+    if ((filters.opticalState !== undefined && row.ap_optical_state !== filters.opticalState)
+      || (filters.associationState !== undefined && row.association_state !== filters.associationState))
+      throw new Error('轨旁 AP 观测状态与请求筛选不符')
     const current = BigInt(tracksideApId(row.fit_ap_id))
     if (row.organization != null) assertTracksideOrganization(row.organization)
     if (row.planning_count !== undefined && (!Number.isSafeInteger(row.planning_count) || row.planning_count < 0

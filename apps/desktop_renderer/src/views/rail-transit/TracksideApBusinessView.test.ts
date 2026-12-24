@@ -783,6 +783,10 @@ describe('TracksideApBusinessView mounted behavior', () => {
     let completeLate!: (page: NativePage) => void
     nativeApi.getTracksideApBusinessPage.mockResolvedValueOnce(first)
       .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce({...first,scanned_count:1,next_cursor:null})
+      .mockResolvedValueOnce({...first,scanned_count:1,next_cursor:null})
+      .mockResolvedValueOnce({...first,scanned_count:1,next_cursor:null})
+      .mockResolvedValueOnce(first)
       .mockReturnValueOnce(new Promise<NativePage>((resolve) => { completeLate = resolve }))
       .mockResolvedValueOnce({ ...first, site_id: b.siteId, launch_id: b.launchId, items: [], next_cursor: null })
     nativeApi.listIntegerCatalogOrganizations.mockImplementation(async (siteId: string, options: { afterId?: string }) => ({
@@ -813,7 +817,11 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(nativeApi.getTracksideApBusinessPage.mock.calls[1][1]).toMatchObject({ apName: 'unplanned', station: '', stationId: '1' })
     expect(nativeApi.getTracksideApInventorySummary.mock.calls[1][1]).toMatchObject({ apName: 'unplanned', station: '', stationId: '1' })
     await wrapper.findAll('select')[1].setValue('observed')
+    await flushPromises()
     await wrapper.findAll('select')[2].setValue('not_observed')
+    await flushPromises()
+    expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1]).toMatchObject({apName:'unplanned',stationId:'1',
+      opticalState:'observed',associationState:'not_observed',after:undefined})
     await buttons(wrapper, '导出当前范围与观测筛选 Excel（跨页）')[0].trigger('click')
     await flushPromises()
     expect(platformMocks.downloadBackendResource).toHaveBeenLastCalledWith(expect.objectContaining({
@@ -821,10 +829,12 @@ describe('TracksideApBusinessView mounted behavior', () => {
       query:{site_id:a.siteId,requested_launch_id:a.launchId,mode:'filtered',ap_name:'unplanned',station_id:'1',
         optical_state:'observed',association_state:'not_observed'}}))
     await wrapper.findAll('select')[1].setValue('')
+    await flushPromises()
     await wrapper.findAll('select')[2].setValue('')
+    await flushPromises()
 
     await buttons(wrapper, '下一页')[0].trigger('click')
-    const late = nativeApi.getTracksideApBusinessPage.mock.calls[2][1]
+    const late = nativeApi.getTracksideApBusinessPage.mock.calls[6][1]
     expect(late.after).toBe(row.fit_ap_id)
     markSiteContextSwitching()
     expect(late.signal.aborted).toBe(true)
@@ -833,8 +843,8 @@ describe('TracksideApBusinessView mounted behavior', () => {
     completeLate(first)
     await flushPromises()
     expect(wrapper.getComponent(NcDataTableStub).props('data')).toEqual([])
-    expect(nativeApi.getTracksideApBusinessPage.mock.calls[3][0]).toEqual(b)
-    expect(nativeApi.getTracksideApBusinessPage.mock.calls[3][1]).toMatchObject({ apName: '', station: '' })
+    expect(nativeApi.getTracksideApBusinessPage.mock.calls[7][0]).toEqual(b)
+    expect(nativeApi.getTracksideApBusinessPage.mock.calls[7][1]).toMatchObject({ apName: '', station: '' })
     expect(api.listTracksideApBusiness).not.toHaveBeenCalled()
     expect(api.getTracksideApConcurrency).not.toHaveBeenCalled()
     expect(siteApi.getActiveSite).not.toHaveBeenCalled()
@@ -842,7 +852,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
-  it('filters actual optical and association evidence on the returned page without fabricating global counts or exporting other rows', async () => {
+  it('filters actual optical and association evidence across native pages without fabricating global counts or exporting other rows', async () => {
     const a = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const b = { siteId: '9007199254740994', launchId: 'b'.repeat(32) }
     platformMocks.hostType = 'electron'
@@ -863,15 +873,20 @@ describe('TracksideApBusinessView mounted behavior', () => {
     const noRx: NativeRow = { ...base, fit_ap_id: 12, ap_name: 'No RX AP', ap_optical_state: 'rx_unavailable', ap_rx_power: null }
     const unavailable: NativeRow = { ...base, fit_ap_id: 13, ap_name: 'Unavailable AP', association_state: 'unavailable',
       ap_optical_state: 'unavailable', ap_rx_power: null, ap_optical_observed_at_ns: null, updated_at: null }
-    nativeApi.getTracksideApBusinessPage.mockResolvedValueOnce({
-      site_id: a.siteId, launch_id: a.launchId, items: [base, ambiguous, noRx], next_cursor: 12,
-      facts_status: 'available', verified_zero_switch_observations: 1,
-    }).mockResolvedValueOnce({
-      site_id: a.siteId, launch_id: a.launchId, items: [unavailable], next_cursor: null,
-      facts_status: 'unavailable', verified_zero_switch_observations: null,
-    }).mockResolvedValueOnce({
-      site_id: b.siteId, launch_id: b.launchId, items: [base], next_cursor: null,
-      facts_status: 'available', verified_zero_switch_observations: 0,
+    const lateAmbiguous={...ambiguous,fit_ap_id:57,ap_name:'Later AP'}
+    nativeApi.getTracksideApBusinessPage.mockImplementation(async (scope, options) => {
+      if (scope.siteId===b.siteId) return {...scope,site_id:b.siteId,launch_id:b.launchId,items:[base],next_cursor:null,
+        facts_status:'available',verified_zero_switch_observations:0}
+      const page={site_id:a.siteId,launch_id:a.launchId,facts_status:'available' as const,verified_zero_switch_observations:1}
+      if (options.opticalState==='unavailable') return {...page,items:[unavailable],next_cursor:null,
+        facts_status:'unavailable',verified_zero_switch_observations:null,scanned_count:1}
+      if (options.opticalState==='rx_unavailable') throw new Error('scope limit')
+      if (options.opticalState==='ambiguous') {
+        if (options.associationState==='not_observed') return {...page,items:[],next_cursor:null,scanned_count:57}
+        if (options.after===11) return {...page,items:[lateAmbiguous],next_cursor:null,scanned_count:46}
+        return {...page,items:[ambiguous],next_cursor:11,scanned_count:57}
+      }
+      return {...page,items:[base,ambiguous,noRx],next_cursor:12}
     })
     nativeApi.getTracksideApInventorySummary.mockResolvedValue({ site_id: a.siteId, launch_id: a.launchId,
       inventory_count: 4, planned_count: 0, assigned_station_count: 4, linked_ac_count: 4 })
@@ -888,8 +903,11 @@ describe('TracksideApBusinessView mounted behavior', () => {
     const filters = wrapper.findAll('select')
     expect(filters.length).toBe(3)
     await filters[1].setValue('ambiguous')
+    await flushPromises()
+    expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1]).toMatchObject({after:undefined,opticalState:'ambiguous'})
     expect(wrapper.getComponent(NcDataTableStub).props('data')).toEqual([ambiguous])
-    expect(evidence()).toContain('已观测收光 1')
+    expect(evidence()).toContain('本次核查 57 个基础资料 AP，返回 1 条匹配')
+    expect(wrapper.get('[data-testid="native-trackside-inventory-summary"]').text()).toContain('基础资料范围总数（非观测匹配数）4')
     await buttons(wrapper, '复制本页筛选结果')[0].trigger('click')
     await flushPromises()
     const copied = platformMocks.writeClipboardText.mock.calls[0][0] as string
@@ -907,15 +925,24 @@ describe('TracksideApBusinessView mounted behavior', () => {
       apiPath:'/api/v2/integer/catalog/trackside-ap/export',query:{site_id:a.siteId,requested_launch_id:a.launchId,mode:'selected',selected_ids:'11'}}))
 
     await filters[2].setValue('not_observed')
+    await flushPromises()
+    expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1]).toMatchObject({after:undefined,opticalState:'ambiguous',associationState:'not_observed'})
     expect(wrapper.getComponent(NcDataTableStub).props('data')).toEqual([])
     await filters[2].setValue('')
+    await flushPromises()
     await buttons(wrapper, '下一页')[0].trigger('click')
     await flushPromises()
-    expect(nativeApi.getTracksideApBusinessPage.mock.calls[1][1]).toMatchObject({ after: 12 })
-    expect(wrapper.getComponent(NcDataTableStub).props('data')).toEqual([])
-    expect(evidence()).toContain('光衰事实不可用 1')
-    expect(evidence()).toContain('已观测收光 0')
+    expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1]).toMatchObject({ after: 11,opticalState:'ambiguous' })
+    expect(wrapper.getComponent(NcDataTableStub).props('data')).toEqual([lateAmbiguous])
+    expect(evidence()).toContain('本次核查 46 个基础资料 AP，返回 1 条匹配')
+    expect(wrapper.get('[aria-label="待采集 AP"]').text()).toContain('Ambiguous AP')
+    await wrapper.findAll('select')[1].setValue('rx_unavailable')
+    await flushPromises()
+    expect(wrapper.text()).toContain('观测筛选未能核实')
+    expect(wrapper.getComponent(NcDataTableStub).props('emptyText')).toBe('未读取已核实结果')
     await wrapper.findAll('select')[1].setValue('unavailable')
+    await flushPromises()
+    expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1]).toMatchObject({after:undefined,opticalState:'unavailable'})
     expect(wrapper.getComponent(NcDataTableStub).props('data')).toEqual([unavailable])
     expect(wrapper.text()).toContain('当前动态事实不可用')
     markSiteContextSwitching()

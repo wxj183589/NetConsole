@@ -4,9 +4,10 @@ import sqlite3
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
-from netconsole.application.rail_transit.v2_trackside_ap_export import build_trackside_ap_workbook, validate_trackside_ap_evidence_filters
+from netconsole.application.rail_transit.v2_trackside_ap_export import build_trackside_ap_workbook
 from netconsole.core.v2_integer_identity import encode_id, require_id
-from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_business, read_trackside_ap_inventory_summary, read_trackside_ap_placement, read_trackside_ap_selection
+from netconsole.repositories.v2_persistent_trackside_ap import (read_trackside_ap_business, read_trackside_ap_inventory_summary,
+    read_trackside_ap_placement, read_trackside_ap_selection, TracksideEvidenceScopeLimit, validate_trackside_ap_evidence_filters)
 
 _NO_STORE = {"Cache-Control": "no-store"}
 
@@ -81,9 +82,14 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
         ap_name: str | None = Query(None, max_length=200), station: str | None = Query(None, max_length=200),
         station_id: str | None = Query(None, max_length=19),
         organization_id: str | None = Query(None, max_length=19), include_descendants: str | None = Query(None, max_length=1),
+        optical_state:str|None=Query(None,max_length=20),association_state:str|None=Query(None,max_length=20),
     ) -> dict:
         require_scope(request, response, site_id, requested_launch_id,
-                      {"site_id", "requested_launch_id", "after_id", "limit", "ap_name", "station", "station_id", "organization_id", "include_descendants"})
+                      {"site_id", "requested_launch_id", "after_id", "limit", "ap_name", "station", "station_id", "organization_id", "include_descendants", "optical_state", "association_state"})
+        try:
+            validate_trackside_ap_evidence_filters(optical_state,association_state)
+        except ValueError:
+            raise HTTPException(400,"invalid AP evidence filter",headers=_NO_STORE) from None
         station_key = require_filters(ap_name, station, station_id)
         organization, descendants = require_organization(station, station_id, organization_id, include_descendants)
         try:
@@ -94,16 +100,20 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
             raise HTTPException(400, "invalid trackside AP cursor", headers=_NO_STORE) from None
         try:
             options=dict(after_id=cursor,limit=limit,ap_name=ap_name,station=station,station_id=station_key,
-                organization_id=organization,include_descendants=descendants)
+                organization_id=organization,include_descendants=descendants,optical_state=optical_state,association_state=association_state)
             if runtime is not None and "dynamic" not in site.domains:
                 try:
                     with runtime.hold_site() as (native,_,__),native.transaction_guard():
                         page=read_trackside_ap_business(native,**options)
+                except TracksideEvidenceScopeLimit:
+                    raise
                 except (OSError,ValueError,RuntimeError,sqlite3.DatabaseError):
                     # Current cannot be inferred when the trusted read owner
                     # is temporarily unavailable; explicitly Static-only.
                     page=read_trackside_ap_business(site,**options)
             else:page=read_trackside_ap_business(site,**options)
+        except TracksideEvidenceScopeLimit:
+            raise HTTPException(409,"AP evidence range exceeds bounded scan; narrow inventory scope",headers=_NO_STORE) from None
         except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
             raise HTTPException(503, "persistent V2 trackside AP data unavailable", headers=_NO_STORE) from None
         return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **page}
