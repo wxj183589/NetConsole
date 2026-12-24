@@ -28,6 +28,7 @@ import { runPersistentFirstImport } from '../../scripts/persistent-first-run.mjs
 import { runStaticCatalogImport, runSelectedStaticImport } from '../../scripts/persistent-catalog-import-action.mjs'
 import { runStaticCatalogExport, runSelectedStaticExport } from '../../scripts/persistent-catalog-export-action.mjs'
 import { runMachineReturnExport, runMachineTransferExport, runMachineTransferImport } from '../../scripts/persistent-machine-transfer-action.mjs'
+import { runCopyRecovery } from '../../scripts/persistent-copy-recovery-action.mjs'
 import { runTracksideApExcelExport } from '../../scripts/persistent-trackside-ap-export-action.mjs'
 import { bindCatalogWindowTitle, catalogSiteLabel, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, requestReturnFromStoppedCopy, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
 import { promptFitApCredential } from './fit-ap-credential-dialog'
@@ -657,28 +658,23 @@ async function presentPersistentCatalog(
     const prepare=owned.prepareCopyRecovery
     fileMenu.push({label:'将整站备份恢复至独立目录（只读）…',click:()=>{
       if(fileActionBusy()||!isCurrent())return
-      fileActionPending=(async()=>{
-        const source=await dialog.showOpenDialog(window,{title:'选择已停机的整站 Data 备份目录',properties:['openDirectory','dontAddToRecent']})
-        if(source.canceled||source.filePaths.length!==1||!isCurrent())return
-        const manifest=await dialog.showOpenDialog(window,{title:'选择原采集电脑生成的独立源清单',filters:[{name:'V2 源清单',extensions:['json']}],properties:['openFile','dontAddToRecent']})
-        if(manifest.canceled||manifest.filePaths.length!==1||!isCurrent())return
-        const target=await dialog.showOpenDialog(window,{title:'选择独立恢复父目录',properties:['openDirectory','dontAddToRecent']})
-        if(target.canceled||target.filePaths.length!==1||!isCurrent())return
-        const prepared=await prepare(source.filePaths[0]!,manifest.filePaths[0]!,target.filePaths[0]!)
-        if(typeof prepared==='string'){
-          await dialog.showMessageBox(window,{type:'warning',message:'备份来源或独立目标无效。不会覆盖或修改已有数据。'})
-          return
-        }
-        const confirmation=await dialog.showMessageBox(window,{type:'question',title:'恢复整站备份（只读）',
-          message:`恢复局点 ${prepared.siteId} 的完整备份至独立新目录？`,
-          detail:`目标：${prepared.target}\n原源清单 SHA-256：${prepared.manifestSha256}\n仅恢复数据用于只读查询，不导入现有正式局点，不恢复采集权限。原备份和当前局点保持不变。`,
-          buttons:['取消','确认恢复'],defaultId:0,cancelId:0,noLink:true})
-        if(confirmation.response!==1||!isCurrent())return
-        const result=await prepared.run()
-        if(!isCurrent())return
-        const messages={saved:'恢复副本已完整核验。可使用「独立打开整站副本（只读）」选择新目录与同级源清单。',exists:'目标已存在，无覆盖。',failed:'恢复条件未通过。',unconfirmed:'恢复结果未确认，请保留目录和清单，先核对后再操作。'}
-        await dialog.showMessageBox(window,{type:result==='saved'?'info':'warning',message:messages[result]})
-      })().catch(()=>undefined).finally(()=>{fileActionPending=undefined})
+      fileActionPending=runCopyRecovery({
+        prepare,isCurrent,
+        choose:async kind=>{
+          const selection=await dialog.showOpenDialog(window,kind==='manifest'
+            ?{title:'选择原采集电脑生成的独立源清单',filters:[{name:'V2 源清单',extensions:['json']}],properties:['openFile','dontAddToRecent']}
+            :{title:kind==='source'?'选择已停机的整站 Data 备份目录':'选择独立恢复父目录',properties:['openDirectory','dontAddToRecent']})
+          return !selection.canceled&&selection.filePaths.length===1?selection.filePaths[0]:undefined
+        },
+        confirm:async prepared=>{
+          const confirmation=await dialog.showMessageBox(window,{type:'question',title:'恢复整站备份（只读）',
+            message:`恢复局点 ${prepared.siteId} 的完整备份至独立新目录？`,
+            detail:`目标：${prepared.target}\n原源清单 SHA-256：${prepared.manifestSha256}\n仅恢复数据用于只读查询，不导入现有正式局点，不恢复采集权限。原备份和当前局点保持不变。`,
+            buttons:['取消','确认恢复'],defaultId:0,cancelId:0,noLink:true})
+          return confirmation.response===1
+        },
+        report:message=>dialog.showMessageBox(window,message),
+      }).catch(()=>undefined).finally(()=>{fileActionPending=undefined})
     }})
   }
   if(surface==='product'&&owned.previewSelectedCopyReader&&!owned.copyReadonly){
