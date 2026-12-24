@@ -940,6 +940,10 @@ def test_runtime_syslog_failed_group_restart_keeps_uncertain_raw_and_reserves_ne
     assert set(original) == {"1.raw","1.receipt"} and original["1.receipt"] == b""
     assert b"oldother" in original["1.raw"]
     assert not list(control.glob("syslog-runtime-*-closed.proof"))
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(leaf/"history.sqlite3")) as db:
+        failed_task,=db.execute("SELECT task_id FROM collection_history_index WHERE operation='SYSLOG' AND outcome='FAILED'").fetchone()
     fail_receipt = False
     restarted = ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
     scope = {"site_id":str(restarted.enrollment.site_id),"launch_id":restarted.launch_id}
@@ -948,6 +952,8 @@ def test_runtime_syslog_failed_group_restart_keeps_uncertain_raw_and_reserves_ne
         status = lambda: client.get(endpoint+"/status",params=scope,headers=headers).json()
         if not status()["runtime_admission"]:
             assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
+        with pytest.raises(PermissionError,match="not independently sealed"):
+            replay.read_enrolled_syslog_task_raw(restarted,failed_task)
         started=client.post(endpoint+"/reopen",params=scope,headers=headers)
         assert started.status_code==200, started.text
         with socket.create_connection(("127.0.0.1",config.port),timeout=2) as tcp:
@@ -1025,6 +1031,12 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
         receipt=old_run/"1.receipt"
         receipt.write_bytes(receipt.read_bytes()+b"tamper")
     original={path.name:path.read_bytes() for path in old_run.iterdir()}
+    import sqlite3
+    from contextlib import closing
+    from hashlib import sha256
+    with closing(sqlite3.connect(leaf/"history.sqlite3")) as db:
+        tasks=db.execute("SELECT task_id,raw_locator FROM collection_history_index WHERE operation='SYSLOG' ORDER BY task_id").fetchall()
+    assert len(tasks)==(2 if case=="partial" else 1)
     restarted=ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
     scope={"site_id":str(restarted.enrollment.site_id),"launch_id":restarted.launch_id}
     with catalog.open_v2_persistent_catalog(restarted.enrollment,session_token=token,launch_id=restarted.launch_id,
@@ -1032,6 +1044,36 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
         status=lambda:client.get(endpoint+"/status",params=scope,headers=headers).json()
         if not status()["runtime_admission"]:
             assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
+        # Before attempting any recovery/start, ordinary cold task read
+        # exposes exact independently committed Raw-only bytes, including
+        # the segment for which no Facts were ever published.
+        with monkeypatch.context() as patch:
+            patch.setattr(history,"_base_rows",lambda *_:pytest.fail("RAW_ONLY read attempted Facts reconstruction"))
+            for task_id,locator in tasks:
+                if case=="damage":
+                    with pytest.raises((ValueError,PermissionError,OSError)):
+                        replay.read_enrolled_syslog_task_raw(restarted,task_id)
+                else:
+                    item,payload=replay.read_enrolled_syslog_task_raw(restarted,task_id)
+                    assert item.task_id==task_id and item.outcome=="RAW_ONLY"
+                    assert payload==(leaf/"raw"/locator).read_bytes()
+                    assert item.raw_receipt_sha256==sha256((leaf/"raw"/locator).with_suffix(".receipt").read_bytes()).hexdigest()
+            assert runtime_syslog_finalization_rows(leaf)==(old_rows,before)
+        if case!="damage":
+            close_proof,=control.glob("syslog-runtime-*-closed.proof")
+            hidden=close_proof.with_suffix(".hidden")
+            close_proof.rename(hidden)
+            try:
+                with pytest.raises((OSError,PermissionError,ValueError)):
+                    replay.read_enrolled_syslog_task_raw(restarted,tasks[0][0])
+            finally:hidden.rename(close_proof)
+            raw_path=leaf/"raw"/tasks[-1][1]
+            raw_bytes=raw_path.read_bytes()
+            try:
+                raw_path.write_bytes(raw_bytes+b"fixture tamper")
+                with pytest.raises((OSError,PermissionError,ValueError)):
+                    replay.read_enrolled_syslog_task_raw(restarted,tasks[-1][0])
+            finally:raw_path.write_bytes(raw_bytes)
         with monkeypatch.context() as patch:
             # Recovery can never ask today's Static to infer old identity.
             patch.setattr(facts_repo,"_map_approved_static",lambda *_:pytest.fail("recovery remapped original Facts"))
@@ -1043,6 +1085,9 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
         recovered_rows,after=runtime_syslog_finalization_rows(leaf)
         assert recovered_rows==old_rows
         assert after==([("OBSERVED",before[0][1]),*before[1:]] if case!="damage" else before)
+        if case!="damage":
+            item,payload=replay.read_enrolled_syslog_task_raw(restarted,tasks[0][0])
+            assert item.outcome=="OBSERVED" and payload==(leaf/"raw"/tasks[0][1]).read_bytes()
         assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code==200
     assert {path.name:path.read_bytes() for path in old_run.iterdir()}==original
 

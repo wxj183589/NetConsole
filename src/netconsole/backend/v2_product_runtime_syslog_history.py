@@ -7,7 +7,7 @@ import sqlite3
 
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_persistent_syslog_history import (
-    TrustedPersistentSyslogHistory, read_held_closed_syslog_rows,
+    TrustedPersistentSyslogHistory, read_held_closed_syslog_rows, read_held_closed_syslog_raw,
 )
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import TrustedPersistentSyslogRawRun, _INITIAL_CHAIN
 from netconsole.application.rail_transit.v2_persistent_syslog_segment import _canonical
@@ -15,7 +15,7 @@ from netconsole.backend.v2_product_syslog_evidence import ProtectedSyslogSegment
 from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, finish_collection_task, read_completed_syslog_raw_binding,
-    read_native_syslog_raw_only_runs, read_syslog_finalization_binding,
+    read_native_syslog_raw_only_runs, read_syslog_finalization_binding, read_collection_history_task,
 )
 from netconsole.repositories.v2_persistent_syslog_facts import read_stopped_copy_syslog_facts
 from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogRawAdmission
@@ -402,6 +402,51 @@ def read_enrolled_syslog_segment(runtime, site, root, evidence, closed, run_id, 
     with ExitStack() as segment_pins:
         result = read_held_closed_syslog_rows(site, root, segment_pins, approval, include_raw=True, include_radio_events=include_radio_events,include_original_payloads=include_original_payloads)
     return (bound,*result)
+
+
+def read_enrolled_syslog_task_raw(runtime, task_id):
+    """Exact closed native Syslog task bytes, including independently sealed RAW_ONLY.
+
+    No historical mapping is inferred, no Facts are recomputed or promoted.
+    Ordinary enrolled scope must own the original native allocation and both
+    independent close and segment proofs; an unsealed run is never advertised.
+    """
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    if type(runtime) is not ProductRuntimeAdmission:
+        raise PermissionError("trusted enrolled Syslog task scope required")
+    require_id(task_id)
+    with runtime.hold_site() as (site,root,_), _protected_profile(runtime._selection.location.directory) as control, ExitStack() as held:
+        item=read_collection_history_task(site,task_id)
+        if item is None or item.operation!="SYSLOG":
+            return None  # Other operations use their existing reader.
+        if item.outcome not in {"RAW_ONLY","OBSERVED"}:
+            raise PermissionError("Syslog task is not independently sealed and terminal")
+        if type(item.raw_locator) is not str:
+            raise PermissionError("Syslog task lacks exact native Raw locator")
+        match=re.fullmatch(r"syslog/run-([1-9][0-9]{0,18})-session-([1-9][0-9]{0,18})-stream-([1-9][0-9]{0,18})/([1-9][0-9]{0,18})\.raw",item.raw_locator)
+        if match is None:
+            raise PermissionError("Syslog task lacks ordinary native Raw scope")
+        run_id,session_id,stream_id,segment_id=(require_id(int(value)) for value in match.groups())
+        location=runtime._selection.location
+        if (control.volume_id,control.file_id)!=(location.volume_id,location.file_id):
+            raise PermissionError("Syslog CONTROL profile identity changed")
+        evidence,closed=_runtime_run_evidence(runtime,control,held,site,run_id,session_id,stream_id)
+        retained=evidence.read(segment_id)
+        slot,seal=retained.slot,retained.seal
+        binding=read_syslog_finalization_binding(site,locator=item.raw_locator,fact_count=seal.count,
+                                                 receipt_sha256=seal.receipt_sha256)
+        if binding!=item or (slot.raw_file_id,slot.receipt_file_id)!=(binding.raw_file_id,binding.receipt_file_id):
+            raise PermissionError("Syslog task terminal binding differs from native proof")
+        approval=TrustedPersistentSyslogHistory(slot,seal,closed,runtime.pins.static_file_id,runtime.pins.history_file_id)
+        if item.outcome=="RAW_ONLY":
+            payload,receipt=read_held_closed_syslog_raw(site,root,held,approval)
+        else:
+            rows,payload,receipt=read_held_closed_syslog_rows(site,root,held,approval,include_raw=True)
+            if len(rows)!=seal.count:
+                raise ValueError("Syslog task committed Facts differ")
+        if not site.active():
+            raise PermissionError("Syslog task Raw lease ended")
+        return item,payload
 
 
 def read_fixed_syslog_collection_evidence(factory, *, tasks_file_id, admission, retained):
