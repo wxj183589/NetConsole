@@ -56,8 +56,15 @@ def _append_business(sheet, row):
     _append_literal(sheet, fields)
 
 
+def validate_trackside_ap_evidence_filters(optical_state, association_state):
+    if (optical_state is not None and optical_state not in {"observed", "rx_unavailable", "ambiguous", "not_observed", "unavailable"}
+        or association_state is not None and association_state not in {"reported_ip_match", "ambiguous", "not_observed", "unavailable"}):
+        raise ValueError("invalid trackside AP evidence filter")
+
+
 def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=None, station_id=None,
-                               organization_id=None, include_descendants=False, selected_ids=()) -> TracksideApWorkbook:
+                               organization_id=None, include_descendants=False, selected_ids=(),
+                               optical_state=None, association_state=None) -> TracksideApWorkbook:
     """Read all bounded pages only with a closed full native Catalog lease.
 
     The caller's read-only native share pins must remain held across all
@@ -71,8 +78,13 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
         or type(launch_id) is not str or re.fullmatch(r"[0-9a-f]{32}", launch_id) is None
     ):
         raise PermissionError("trackside AP workbook requires a closed exact site Catalog")
-    if selected_ids and any(value is not None for value in (ap_name,station,station_id,organization_id)):
-        raise ValueError("explicit AP selection cannot be widened by filters")
+    validate_trackside_ap_evidence_filters(optical_state, association_state)
+    bounded_scope = any(value is not None for value in (ap_name,station,station_id,organization_id))
+    evidence_filtered = optical_state is not None or association_state is not None
+    if selected_ids and (bounded_scope or evidence_filtered):
+        raise ValueError("explicit AP selection cannot be mixed with filters")
+    if evidence_filtered and not bounded_scope:
+        raise ValueError("evidence filter requires explicit AP inventory scope")
     workbook = Workbook()
     business = workbook.active
     business.title = "轨旁AP业务"
@@ -85,7 +97,7 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
         "交换机厂商来源", "交换机档案确认时间（Unix ns）",
     ])
     try:
-        total, cursor, zero_count = 0, None, None
+        total, scanned, cursor, zero_count = 0, 0, None, None
         actual=set()
         for page in iter_trackside_ap_snapshot_pages(site,ap_name=ap_name,station=station,station_id=station_id,
                 organization_id=organization_id,include_descendants=include_descendants,selected_ids=selected_ids):
@@ -102,10 +114,16 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
                 if cursor is not None and ap_id <= cursor:
                     raise ValueError("trackside AP workbook page order changed")
                 cursor = ap_id
-                actual.add(ap_id)
-                total += 1
-                if total > _MAX_ROWS:
+                scanned += 1
+                # Bound the complete inventory traversal even if the requested
+                # evidence filter matches very few (or zero) rows.
+                if scanned > _MAX_ROWS:
                     raise ValueError("trackside AP full export exceeds bounded row limit")
+                actual.add(ap_id)
+                if ((optical_state is not None and row["ap_optical_state"] != optical_state)
+                    or (association_state is not None and row["association_state"] != association_state)):
+                    continue
+                total += 1
                 _append_business(business, row)
                 _append_literal(detail, [
                     total + 1, str(ap_id), None if row["ac_id"] is None else str(decode_id(row["ac_id"])),
@@ -121,11 +139,13 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
         if selected_ids and actual!=set(selected_ids):
             raise PermissionError("selected trackside AP identity changed")
         scope_description=("仅本次明确选中的有效 FIT-AP 资源" if selected_ids else
-            "当前局点已应用名称/站点/组织筛选；不含仅本页的光衰或LLDP状态筛选" if any(value is not None for value in (ap_name,station,station_id,organization_id))
+            "当前局点已应用名称/站点/组织范围及明确选定的观测状态筛选" if bounded_scope
             else "当前局点有效 FIT-AP 资源及可核实当前事实；包括未登记区间资料的候选 AP。")
         _append_literal(notes, ["项目", "说明"])
         for key, value in (
             ("局点整数ID", str(site_id)), ("启动ID", launch_id), ("业务记录数", total),
+            ("已核查范围内 AP 数", scanned),
+            ("AP光衰观测状态筛选", optical_state or "全部"), ("LLDP关联状态筛选", association_state or "全部"),
             ("已验证零邻居交换机管理地址观测数", zero_count),
             ("导出范围", scope_description),
             ("AP名称筛选",ap_name),("站点名称筛选",station),("站点/组织整数编号",str(station_id or organization_id) if station_id or organization_id else None),

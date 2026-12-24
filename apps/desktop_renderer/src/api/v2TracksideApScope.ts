@@ -101,7 +101,7 @@ function tracksideFilterParams(scope: TracksideApBusinessScope, filters: Tracksi
   if (filters.stationId !== undefined) params.set('station_id', tracksideApId(filters.stationId))
   return params
 }
-export function tracksideApWorkbookQuery(scope:TracksideApBusinessScope,selection:{ids:IntegerWireId[]}|{filters:TracksideApFilters}):Record<string,string>{
+export function tracksideApWorkbookQuery(scope:TracksideApBusinessScope,selection:{ids:IntegerWireId[]}|{filters:TracksideApFilters; opticalState?:TracksideApBusinessRow['ap_optical_state']; associationState?:TracksideApBusinessRow['association_state']}):Record<string,string>{
   if('ids' in selection){
     const ids=selection.ids.map(tracksideApId)
     if(!ids.length||ids.length>64||new Set(ids).size!==ids.length)throw new Error('每份勾选报告最多64个明确 AP')
@@ -109,6 +109,14 @@ export function tracksideApWorkbookQuery(scope:TracksideApBusinessScope,selectio
   }
   const params=tracksideFilterParams(scope,selection.filters)
   if(!['ap_name','station','station_id','organization_id'].some(k=>params.has(k)))throw new Error('请先应用明确筛选范围')
+  if (selection.opticalState !== undefined) {
+    if (!Object.hasOwn(TRACKSIDE_OPTICAL_EVIDENCE_LABELS, selection.opticalState)) throw new Error('光衰筛选无效')
+    params.set('optical_state',selection.opticalState)
+  }
+  if (selection.associationState !== undefined) {
+    if (!Object.hasOwn(TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS,selection.associationState)) throw new Error('关联筛选无效')
+    params.set('association_state',selection.associationState)
+  }
   params.set('mode','filtered')
   return Object.fromEntries(params)
 }

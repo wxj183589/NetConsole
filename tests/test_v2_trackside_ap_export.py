@@ -270,3 +270,58 @@ def test_workbook_uses_confirmed_vendor_shared_snapshot_and_independent_static_t
     finally:
         workbook.close()
     assert all(p.read_bytes()==raw for p,raw in before.items())
+
+
+def test_filtered_native_http_workbook_matches_evidence_across_pages_and_bounds_scan(inventory, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+
+    site, scope, ap, missing, *_ = inventory
+    for index in range(43):
+        site.register_device(f"TEST no evidence AP {index:02}", kind="fit_ap")
+    before={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+
+    @contextmanager
+    def hold_site(*,exclusive):
+        assert exclusive is True
+        yield scope,None,None
+
+    runtime=SimpleNamespace(enrollment=SimpleNamespace(site_id=site.site_id,root=site.directory.parent),
+        matches=lambda enrollment,launch:launch==_LAUNCH,collector_guard_drained=True,hold_site=hold_site)
+    app=FastAPI()
+    token="c"*32
+    app.add_middleware(DesktopSessionMiddleware,token=token)
+    install_persistent_trackside_ap_route(app,scope,_LAUNCH,runtime=runtime)
+    path="/api/v2/integer/catalog/trackside-ap/export"
+    query={"site_id":str(site.site_id),"requested_launch_id":_LAUNCH,"mode":"filtered",
+        "ap_name":"TEST","optical_state":"not_observed","association_state":"not_observed"}
+    with TestClient(app) as client:
+        headers={DESKTOP_SESSION_HEADER:token}
+        response=client.get(path,params=query,headers=headers)
+        assert response.status_code==200,response.text
+        workbook=load_workbook(BytesIO(response.content),data_only=True)
+        try:
+            values=list(workbook["轨旁AP业务"].values)
+            assert len(values)==45 # 44 matching rows plus one header; observed AP excluded
+            names=[row[6] for row in values[1:]]
+            assert "TEST unplanned AP" not in names and "TEST no evidence AP 42" in names
+            assert len(set(names))==44
+            evidence=list(workbook["观测证据"].values)[1:]
+            assert evidence[0][1]==str(missing)
+            assert all(row[4:6]==("not_observed","not_observed") for row in evidence)
+            notes=dict(list(workbook["证据范围"].values)[1:])
+            assert notes["业务记录数"]==44 and notes["已核查范围内 AP 数"]==45
+            assert notes["AP光衰观测状态筛选"]==notes["LLDP关联状态筛选"]=="not_observed"
+        finally:
+            workbook.close()
+        # A very selective filter still cannot traverse beyond the input
+        # inventory limit and silently publish a truncated report.
+        monkeypatch.setattr(export,"_MAX_ROWS",40)
+        assert client.get(path,params={**query,"optical_state":"observed"},headers=headers).status_code==409
+        assert client.get(path,params={**query,"optical_state":"offline"},headers=headers).status_code==400
+        assert client.get(path,params={k:v for k,v in query.items() if k!="ap_name"},headers=headers).status_code==400
+        assert client.get(path,params={**{k:v for k,v in query.items() if k!="ap_name"},"mode":"selected","selected_ids":str(ap)},headers=headers).status_code==400
+    assert before=={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}

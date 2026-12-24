@@ -764,6 +764,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     const a = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const b = { siteId: '9007199254740994', launchId: 'b'.repeat(32) }
     platformMocks.hostType = 'electron'
+    platformMocks.v2LocalSshConfiguration=true
     platformMocks.runtimeBinding = a
     setSiteContextMode('v2-product')
     setActiveSiteContext({ site_id: a.siteId, revision: a.launchId })
@@ -811,6 +812,17 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
     expect(nativeApi.getTracksideApBusinessPage.mock.calls[1][1]).toMatchObject({ apName: 'unplanned', station: '', stationId: '1' })
     expect(nativeApi.getTracksideApInventorySummary.mock.calls[1][1]).toMatchObject({ apName: 'unplanned', station: '', stationId: '1' })
+    await wrapper.findAll('select')[1].setValue('observed')
+    await wrapper.findAll('select')[2].setValue('not_observed')
+    await buttons(wrapper, '导出当前范围与观测筛选 Excel（跨页）')[0].trigger('click')
+    await flushPromises()
+    expect(platformMocks.downloadBackendResource).toHaveBeenLastCalledWith(expect.objectContaining({
+      apiPath:'/api/v2/integer/catalog/trackside-ap/export',
+      query:{site_id:a.siteId,requested_launch_id:a.launchId,mode:'filtered',ap_name:'unplanned',station_id:'1',
+        optical_state:'observed',association_state:'not_observed'}}))
+    await wrapper.findAll('select')[1].setValue('')
+    await wrapper.findAll('select')[2].setValue('')
+
     await buttons(wrapper, '下一页')[0].trigger('click')
     const late = nativeApi.getTracksideApBusinessPage.mock.calls[2][1]
     expect(late.after).toBe(row.fit_ap_id)
