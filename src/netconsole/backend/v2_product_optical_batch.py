@@ -366,6 +366,13 @@ class ProductOpticalBatch:
         except (OSError, RuntimeError, ValueError, DatabaseError):
             state, facts = "failed", {}
             if prepared:
+                # Discard any pending credential and close the admitted task
+                # before reading its terminal state. An unstarted admission
+                # can transition ADMITTED -> CANCELLED during this stop.
+                try:
+                    drained = self.coordinator.cancel(dispatch)
+                except (OSError, RuntimeError, ValueError, DatabaseError):
+                    drained = False
                 try:
                     snapshot = self.coordinator.batch_task_snapshot(dispatch)
                     task = snapshot["tasks"][0] if snapshot and snapshot["status"] == "READ" and len(snapshot["tasks"]) == 1 else None
@@ -373,11 +380,6 @@ class ProductOpticalBatch:
                     task = None
                 if task:
                     facts = {"task_id":task["task_id"],"session_id":task["session_id"]}
-                # Discard any pending credential and close the admitted task.
-                try:
-                    drained = self.coordinator.cancel(dispatch)
-                except (OSError, RuntimeError, ValueError, DatabaseError):
-                    drained = False
                 if not drained or task is None:
                     state = "drain_unconfirmed"
                     # Before this actual worker returns, retain its exact
@@ -390,8 +392,8 @@ class ProductOpticalBatch:
                     state = "readback_unconfirmed"
                 else:
                     with self._lock:individual=index in self._individual_cancelled
-                    if self._stop.is_set() or individual and task["state"]=="CANCELLED":state="cancelled"
-            self._change(index,state=state,reason="individual_task_stopped" if state=="cancelled" else "capture_or_verified_readback_failed",**facts)
+                    if (self._stop.is_set() or individual) and task["state"]=="CANCELLED":state="cancelled"
+            self._change(index,state=state,reason="task_stopped" if state=="cancelled" else "capture_or_verified_readback_failed",**facts)
             with self._lock:individual=index in self._individual_cancelled
             return individual and state=="cancelled"
         finally:

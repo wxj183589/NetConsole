@@ -428,6 +428,32 @@ def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw
                 assert evidence.payload==f.payload
                 assert evidence.item.device_id==int(row["device_id"]) and evidence.item.role==row["role"]
                 assert evidence.item.raw_receipt_sha256==row["raw_receipt_sha256"]
+            # The user may stop after exact Task admission but before the
+            # saved credential is supplied. Read the terminal state *after*
+            # the owner closes, not the earlier ADMITTED snapshot.
+            resolved,unlock=Event(),Event()
+            original_resolve=credentials.ProductSshCredentialStore.resolve
+            def delayed_resolve(self,device_id,address_id,**kwargs):
+                if device_id==f.ap:
+                    resolved.set()
+                    assert unlock.wait(5)
+                return original_resolve(self,device_id,address_id,**kwargs)
+            monkeypatch.setattr(credentials.ProductSshCredentialStore,"resolve",delayed_resolve)
+            assert start("c"*32)=="accepted"
+            try:
+                assert resolved.wait(5)
+                response=client.post(path.replace("/status","/stop"),params=scope|{"batch_id":"c"*32},headers=headers)
+                assert response.status_code==200,response.text
+            finally:unlock.set()
+            before_capture=wait(client)
+            assert before_capture["status"]=="cancelled"
+            assert [row["state"] for row in before_capture["items"]]==["cancelled","not_submitted"],before_capture
+            from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
+            with f.runtime.hold_site() as (native,_,__):
+                task=read_collection_task(native,int(before_capture["items"][0]["task_id"]))
+                assert task.state=="CANCELLED" and task.outcome=="CANCELLED"
+            assert f.calls==["display transceiver diagnosis interface","closed"]*2
+            monkeypatch.setattr(credentials.ProductSshCredentialStore,"resolve",original_resolve)
             # Running stop is a private owner signal, never a successful
             # cancellation fabricated from a completed HTTP response.
             entered, release = Event(),Event()
@@ -468,7 +494,7 @@ def test_optical_batch_private_line_limit_does_not_expand_other_commands():
         _read_control(StringIO('{"command":"start-fit-ap-batch","junk":"' + "x"*262144 + '"}\n'))
 
 
-@pytest.mark.parametrize("stopping",[False,True,"individual"])
+@pytest.mark.parametrize("stopping",[False,True,"individual","failure-during-stop"])
 def test_independent_ac_optical_group_two_actual_workers_and_same_ac_exclusive(ordinary, monkeypatch, stopping):
     from time import monotonic,sleep
     from threading import Lock
@@ -523,6 +549,8 @@ def test_independent_ac_optical_group_two_actual_workers_and_same_ac_exclusive(o
                     if len(active)==2: both.set()
                 try:
                     assert release.wait(10),"native independent groups did not overlap"
+                    if stopping=="failure-during-stop" and device==f.ap:
+                        raise ConnectionError("controlled SSH receive failure")
                     return f.payload.decode()
                 finally:
                     with lock:active.remove(ac)
@@ -582,6 +610,21 @@ def test_independent_ac_optical_group_two_actual_workers_and_same_ac_exclusive(o
             with f.runtime.hold_site() as (site,_,__):
                 item,payload,_=read_collection_raw_evidence(site,int(result["items"][0]["task_id"]))
                 assert payload==f.payload and item.outcome=="RAW_ONLY"
+        elif stopping=="failure-during-stop":
+            # Stopping a group does not rewrite an actual failed device read.
+            # Its independent sibling has durable Raw and is not mislabeled.
+            assert same not in started and result["status"]=="cancelled"
+            assert [row["state"] for row in result["items"]]==["failed","not_submitted","raw_only"],result
+            from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task, read_collection_history_task
+            with f.runtime.hold_site() as (site,_,__):
+                failed=read_collection_task(site,int(result["items"][0]["task_id"]))
+                assert failed.state=="FAILED" and failed.outcome=="FAILED"
+                index=read_collection_history_task(site,failed.task_id)
+                assert index is None or index.raw_receipt_sha256 is None
+                sibling,payload,_=read_collection_raw_evidence(site,int(result["items"][2]["task_id"]))
+                assert sibling.outcome=="RAW_ONLY" and payload==f.payload and sibling.device_id==ap2
+            assert result["items"][0]["raw_receipt_sha256"] is None
+            assert scheduler.budget_snapshot()["parked_native_slots"]==0 and f.runtime.collector_guard_drained
         elif stopping:
             assert same not in started
             assert result["status"]=="cancelled"
