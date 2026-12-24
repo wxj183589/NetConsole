@@ -717,6 +717,7 @@ it('offers unassociated source only inside verified copy and clears pending resu
   wrapper.findAllComponents({ name: 'ElSelect' })[0]!.vm.$emit('update:modelValue','SYSLOG'); await flushPromises()
   await wrapper.findAll('button').find(item=>item.text()==='查询未关联来源')!.trigger('click'); await flushPromises()
   expect(wrapper.findAllComponents({name:'ElSelect'})).toHaveLength(2)
+  expect(wrapper.find('[data-testid="export-unassociated-syslog-source"]').exists()).toBe(false)
   wrapper.findComponent({name:'ElInput'}).vm.$emit('update:modelValue','192.0.2.5')
   wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]); await flushPromises()
   await wrapper.findAll('button').find(item=>item.text()==='查询未关联日志')!.trigger('click'); await flushPromises()
@@ -801,6 +802,21 @@ it('queries enrolled original unknown-source rows without stopped-copy or remapp
   expect(mocks.enrolledUnassociated).toHaveBeenCalledWith({...binding,sourceIp:'192.0.2.5',mappingState:'UNMAPPED',from:'2026-12-21T00:00:00.000Z',before:'2026-12-22T00:00:00.000Z'},expect.objectContaining({limit:32,signal:expect.anything()}))
   expect(mocks.unassociated).not.toHaveBeenCalled()
   expect(wrapper.text()).toContain('不补配设备或地址 ID')
+  const exportButton=wrapper.get('[data-testid="export-unassociated-syslog-source"]')
+  await exportButton.trigger('click');await flushPromises()
+  expect(mocks.download).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    apiPath:'/api/v2/integer/history-index/syslog-unassociated-export',suggestedName:'netconsole-v2-syslog-unassociated.json',
+    query:{site_id:'19',requested_launch_id:binding.launchId,source_ip:'192.0.2.5',mapping_state:'UNMAPPED',
+      from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-22T00:00:00.000Z',format:'json'}}))
+  expect(wrapper.text()).toContain('所选来源原始日志及事实对账文件已保存')
+  let finish!:(value:unknown)=>void
+  mocks.download.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+  await exportButton.trigger('click');await flushPromises()
+  wrapper.findAllComponents({name:'ElSelect'}).find(w=>w.attributes('aria-label')==='保存关联状态')!.vm.$emit('update:modelValue','AMBIGUOUS')
+  await flushPromises();finish({status:'saved'});await flushPromises()
+  expect(wrapper.text()).not.toContain('所选来源原始日志及事实对账文件已保存')
+  await wrapper.get('[data-testid="export-unassociated-syslog-source"]').trigger('click');await flushPromises()
+  expect(mocks.download).toHaveBeenLastCalledWith(expect.objectContaining({query:expect.objectContaining({mapping_state:'AMBIGUOUS'})}))
   wrapper.unmount()
 })
 

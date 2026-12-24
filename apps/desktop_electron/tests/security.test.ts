@@ -308,3 +308,14 @@ it('accepts exact local or peer Mesh-Link observation downloads, never mixed sco
   for(const invalid of [{...query,device_id:''},{...query,role:'ALL'},{...query,origin:'ALL'},{...query,operation:'SYSLOG'},{...query,scope:'site'}])
     expect(()=>validateBackendDownloadRequest({...request,query:invalid})).toThrow()
 })
+
+it('permits only exact unassociated Syslog source and saved state in the local JSON save route',()=>{
+  const query={site_id:'19',requested_launch_id:'a'.repeat(32),source_ip:'192.0.2.5',mapping_state:'AMBIGUOUS',
+    from_at:'2026-12-01T00:00:00.000Z',before_at:'2027-01-01T00:00:00.000Z',format:'json'}
+  const request={apiPath:'/api/v2/integer/history-index/syslog-unassociated-export',query,suggestedName:'netconsole-v2-syslog-unassociated.json'}
+  expect(validateBackendDownloadRequest(request)).toMatchObject({query})
+  for(const invalid of [{...query,mapping_state:'MAPPED'},{...query,source_ip:'*'},{...query,device_id:'17'},{...query,role:'PRIMARY'},
+    {...query,keyword:'x'},{...query,before_at:'2027-01-01T00:00:00.001Z'}])
+    expect(()=>validateBackendDownloadRequest({...request,query:invalid})).toThrow()
+  expect(()=>validateBackendDownloadRequest({...request,suggestedName:'unassociated.csv'})).toThrow()
+})

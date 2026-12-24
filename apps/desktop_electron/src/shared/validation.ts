@@ -131,6 +131,7 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: /^\/api\/v2\/integer\/local-diagnostic\/wireless-export$/, query: new Set(['site_id','requested_launch_id','scan_ref','rows','format']), required: new Set(['site_id','requested_launch_id','scan_ref','rows','format']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/rail-base-data\/export$/, query: new Set(['site_id','requested_launch_id','category']), required: new Set(['site_id','requested_launch_id','category']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/fit-ap-inventory\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','mode','search','org_id','unassigned','selected_ids']), required: new Set(['site_id','requested_launch_id','ac_id','mode']) },
+  { pattern: /^\/api\/v2\/integer\/history-index\/syslog-unassociated-export$/, query: new Set(['site_id','requested_launch_id','source_ip','mapping_state','from_at','before_at','format']), required: new Set(['site_id','requested_launch_id','source_ip','mapping_state','from_at','before_at','format']) },
   { pattern: /^\/api\/v2\/integer\/history-index\/wmesh-event-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','mac','mac_field','keyword','format']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','format']) },
   { pattern: /^\/api\/v2\/integer\/unattended\/history\/export$/, query: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format', 'device_id', 'address_id', 'targets']), required: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format']) },
   { pattern: new RegExp(`^/api/rail-transit/ground-unattended/artifacts/${GROUND_ARCHIVE_ID}/download$`), query: new Set<string>(), required: new Set<string>() },
@@ -802,7 +803,7 @@ export function validateBackendDownloadRequest(value: unknown): BackendDownloadR
   if (['/api/v2/integer/catalog/device-archive/export','/api/v2/integer/catalog/rail-base-data/export'].includes(apiPath) && artifactSuffix !== '.csv') {
     throw new TypeError('V2 device archive export must use a CSV Artifact')
   }
-  if ((apiPath === '/api/v2/integer/unattended/history/export' || apiPath === '/api/v2/integer/history-index/wmesh-event-export' || apiPath === '/api/v2/integer/history-index/mesh-observation-export') && artifactSuffix !== '.json') {
+  if ((apiPath === '/api/v2/integer/unattended/history/export' || apiPath === '/api/v2/integer/history-index/wmesh-event-export' || apiPath === '/api/v2/integer/history-index/mesh-observation-export' || apiPath === '/api/v2/integer/history-index/syslog-unassociated-export') && artifactSuffix !== '.json') {
     throw new TypeError('V2 unattended export must use a JSON Artifact')
   }
   return {
@@ -1192,6 +1193,14 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
     validateNativeUnattendedExportScope({...query,operation:'QUICK_PING'})
     if (!['PRIMARY','BACKUP'].includes(query.role) || !['MR_MESH_LINK','AC_MESH_LINK'].includes(query.operation)
         || !['NATIVE_CAPTURE','MACHINE_RETURN'].includes(query.origin)) throw new TypeError('invalid exact Mesh-Link export scope')
+  }
+  if (apiPath === '/api/v2/integer/history-index/syslog-unassociated-export') {
+    // Site/time gate without any invented mapped identity. The backend
+    // independently verifies canonical IP and exact saved mapping state.
+    validateNativeUnattendedExportScope({...query,operation:'SYSLOG'})
+    if(!/^[0-9a-f:.]{1,45}$/.test(query.source_ip)||!['UNMAPPED','AMBIGUOUS'].includes(query.mapping_state)) {
+      throw new TypeError('invalid exact unassociated Syslog export scope')
+    }
   }
   if (apiPath === '/api/v2/integer/history-index/wmesh-event-export') {
     // Reuse the exact integer target and UTC half-open range gate. WMESH

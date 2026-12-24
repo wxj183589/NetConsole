@@ -2210,3 +2210,97 @@ def test_enrolled_syslog_literal_protocol_filters_paginate_exact_cold_committed_
         assert len(pages(base|{"keyword":"no literal match"}))==0
         for invalid in ({"transport":"tcp"},{"keyword":"x"*129},{"keyword":"bad\x00text"}):
             assert client.get(endpoint,params=base|invalid,headers=headers).status_code==400
+
+
+def test_selected_unassociated_export_keeps_source_and_saved_state_independent(monkeypatch,tmp_path,enrolled):
+    """One real IP changes from unmapped to ambiguous; old immutable facts are never remapped."""
+    import sqlite3,base64
+    from hashlib import sha256
+    from netconsole.backend import v2_product_runtime_syslog_history as replay, v2_wmesh_event_export as exporter
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.storage import v2_catalog_operator_receipt as controls
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (raw,history,segment):monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (raw,evidence):monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    for module in (evidence,replay,controls):monkeypatch.setattr(module,"_protected_profile",protected)
+    monkeypatch.setattr(segment,"_publish_approved_empty_pair",lambda *a,**kw:pair._publish_approved_empty_pair(
+        *a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
+    token="a"*32;headers={"x-netconsole-session":token};url="/api/v2/integer/syslog"
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    samples={}
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
+            runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
+        for expected in ("UNMAPPED","AMBIGUOUS"):
+            if expected=="AMBIGUOUS":
+                # Only synthetic isolated fixture; same observed source now
+                # has two candidate device addresses, without changing local source.
+                with sqlite3.connect(leaf/"static.sqlite3") as db:
+                    db.execute("UPDATE management_addresses SET address='127.0.0.3' WHERE address_id IN (21,23)")
+            status=lambda:client.get(url+"/status",params=scope,headers=headers).json()
+            config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
+            assert client.put(url+"/config",params=scope,headers=headers,json={**config.as_settings(),
+                "expected_revision":status()["saved_listener"]["revision"]}).status_code==200
+            assert client.post(url+"/reopen",params=scope,headers=headers).status_code==200
+            destination=("127.0.0.1",config.port)
+            samples[expected]=(f"<34>Dec 22 12:00:00 host {expected}-TCP".encode(),f"<34>Dec 22 12:00:00 host {expected}-UDP".encode()+b"\x00\xff")
+            tcp_text,udp_text=samples[expected]
+            with socket.create_connection(destination,timeout=2,source_address=("127.0.0.3",0)) as tcp, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as other:
+                udp.bind(("127.0.0.3",0));other.bind(("127.0.0.4",0))
+                tcp.sendall(str(len(tcp_text)).encode()+b" "+tcp_text)
+                udp.sendto(udp_text,destination)
+                other.sendto(b"<34>Dec 22 12:00:00 other-source",destination)
+            _wait(lambda:status()["storage"]["sealed_records"]==3)
+            active_export=client.get("/api/v2/integer/history-index/syslog-unassociated-export",params={
+                "site_id":scope["site_id"],"requested_launch_id":scope["launch_id"],"source_ip":"127.0.0.3",
+                "mapping_state":expected,"from_at":"2026-12-01T00:00:00.000Z","before_at":"2027-01-01T00:00:00.000Z","format":"json"},headers=headers)
+            assert active_export.status_code in {403,409,503} and "content-disposition" not in active_export.headers
+            stopped=client.post(url+"/stop",params=scope,headers=headers)
+            assert stopped.status_code==200 and stopped.json()["confirmed_facts"]==3,stopped.text
+    cold=ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
+    low,high=runtime_syslog_test_receive_bounds(leaf)
+    from datetime import UTC,datetime
+    utc=lambda n:datetime.fromtimestamp(n/1000,UTC).isoformat(timespec="milliseconds").replace("+00:00","Z")
+    base={"site_id":str(cold.enrollment.site_id),"requested_launch_id":cold.launch_id,"source_ip":"127.0.0.3",
+          "from_at":utc(low//1_000_000),"before_at":utc(high//1_000_000+1),"format":"json"}
+    endpoint="/api/v2/integer/history-index/syslog-unassociated-export"
+    with catalog.open_v2_persistent_catalog(cold.enrollment,session_token=token,launch_id=cold.launch_id,
+            runtime_admission=cold,live_static_enrollment=cold.live_static_enrollment) as app,TestClient(app) as client:
+        for expected,payloads in samples.items():
+            params=base|{"mapping_state":expected}
+            response=client.get(endpoint,params=params,headers=headers)
+            assert response.status_code==200,response.text
+            assert "netconsole-v2-syslog-unassociated.json" in response.headers["content-disposition"]
+            assert int(response.headers["content-length"])==len(response.content)
+            doc=response.json()
+            assert doc["model"]=="netconsole-v2-syslog-unassociated-history"
+            assert doc["source_ip"]=="127.0.0.3" and doc["mapping_state"]==expected and "current_catalog_role" not in doc
+            assert doc["summary"]=={"scanned_committed_rows":2,"matched_rows":2,"complete_selected_committed_range":True}
+            assert {row["transport"] for row in doc["items"]}=={"TCP","UDP"}
+            assert all(row["device_id"] is None and row["address_id"] is None and row["mapping_state"]==expected and row["source_ip"]=="127.0.0.3" for row in doc["items"])
+            assert {base64.b64decode(row["original_payload_base64"]) for row in doc["items"]}==set(payloads)
+            assert {row["raw_sha256"] for row in doc["items"]}=={sha256(payload).hexdigest() for payload in payloads}
+            with monkeypatch.context() as patch:
+                patch.setattr(exporter,"_PAGE",1)
+                assert client.get(endpoint,params=params,headers=headers).content==response.content
+                patch.setattr(exporter,"_MAX_SCAN",1)
+                limited=client.get(endpoint,params=params,headers=headers)
+                assert limited.status_code==409 and "content-disposition" not in limited.headers
+                patch.setattr(exporter,"_MAX_SCAN",4096);patch.setattr(exporter,"_MAX_BYTES",100)
+                oversized=client.get(endpoint,params=params,headers=headers)
+                assert oversized.status_code==409 and "content-disposition" not in oversized.headers
+        assert client.get(endpoint,params=base|{"mapping_state":"UNMAPPED"}).status_code==401
+        assert client.get(endpoint,params=base|{"mapping_state":"UNMAPPED","requested_launch_id":"c"*32},headers=headers).status_code==409
+        for invalid in ({"mapping_state":"MAPPED"},{"source_ip":"127.000.0.3"},{"device_id":"11"},{"role":"PRIMARY"},{"keyword":"raw"}):
+            assert client.get(endpoint,params=base|{"mapping_state":"UNMAPPED"}|invalid,headers=headers).status_code==400
+        other=client.get(endpoint,params=base|{"source_ip":"127.0.0.4","mapping_state":"UNMAPPED"},headers=headers)
+        assert other.status_code==200 and other.json()["summary"]["matched_rows"]==2
+        row=doc["items"][0]
+        path=leaf/"raw"/"syslog"/f'run-{row["run_id"]}-session-{row["session_id"]}-stream-{row["raw_stream_id"]}'/f'{row["segment_id"]}.raw'
+        initial=path.read_bytes()
+        try:
+            path.write_bytes(initial+b"fixture tamper")
+            damaged=client.get(endpoint,params=base|{"mapping_state":"AMBIGUOUS"},headers=headers)
+            assert damaged.status_code in {403,409,503} and "content-disposition" not in damaged.headers
+        finally:path.write_bytes(initial)

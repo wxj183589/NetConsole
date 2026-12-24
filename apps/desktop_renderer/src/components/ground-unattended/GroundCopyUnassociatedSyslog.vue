@@ -3,7 +3,8 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import NcDataTable from '../table/NcDataTable.vue'
 import type { NcTableColumn } from '../table/NcTableColumn'
 import { formatBusinessDateTime } from '../../utils/dateTime'
-import { getPlatformAdapter } from '../../platform/runtime'
+import { downloadBackendResource, getPlatformAdapter } from '../../platform/runtime'
+import { unassociatedSyslogDownloadRequest } from '../../api/v2WmeshEventExport'
 import { historyPageClipboard } from './nativeHistoryPageClipboard'
 import { getCopyUnassociatedSyslogHistory, getEnrolledUnassociatedSyslogHistory, type CopySyslogCursor, type UnassociatedSyslogFact,
   type UnassociatedSyslogPage, type UnassociatedSyslogSelection, type UnassociatedSyslogState } from '../../api/v2CopySyslogHistory'
@@ -18,6 +19,9 @@ const loading = ref(false)
 const error = ref('')
 const copying = ref(false)
 const copyNotice = ref('')
+const exporting = ref(false)
+const exportNotice = ref('')
+let visible=true
 let pending: AbortController | undefined
 const selection = computed<UnassociatedSyslogSelection | undefined>(() => {
   const [start,end] = props.range
@@ -29,11 +33,11 @@ const selection = computed<UnassociatedSyslogSelection | undefined>(() => {
 })
 function clear() {
   pending?.abort(); pending = undefined; page.value = undefined; cursors.value = [undefined]; pageNumber.value = 0
-  loading.value = false; error.value = ''; copyNotice.value = ''
+  loading.value = false; error.value = ''; copyNotice.value = ''; exportNotice.value=''
 }
 watch(selection,clear,{flush:'sync'})
 watch(() => props.enrolled,clear,{flush:'sync'})
-onBeforeUnmount(clear)
+onBeforeUnmount(()=>{visible=false;clear()})
 async function readPage(index: number, after?: CopySyslogCursor) {
   const requested = selection.value
   if (!requested || loading.value) return
@@ -78,6 +82,18 @@ async function copyCurrentPage() {
     if (isCurrent()) copyNotice.value = '复制当前页失败。'
   } finally { copying.value = false }
 }
+async function exportSelectedSource() {
+  const requested=selection.value
+  if(!props.enrolled||!requested||exporting.value||loading.value)return
+  exporting.value=true;exportNotice.value=''
+  const current=()=>visible&&props.enrolled&&selection.value===requested
+  try {
+    const result=await downloadBackendResource(unassociatedSyslogDownloadRequest(requested))
+    if(current())exportNotice.value=result.status==='saved'?'所选来源原始日志及事实对账文件已保存。'
+      :result.status==='cancelled'?'已取消导出。':result.status==='started'?'已发起文件保存，尚未确认完成。':result.error||'导出未完成。'
+  }catch{if(current())exportNotice.value='导出失败，请确认采集已停止并缩小时间范围后重试。'}
+  finally{exporting.value=false}
+}
 const columns: NcTableColumn<UnassociatedSyslogFact>[] = [
   {key:'received_ns',label:'接收时间 (UTC+8)',valueType:'datetime',displayValue:row=>format(row.received_ns)},
   {key:'source_ip',label:'实际来源 IP',valueType:'ip'},
@@ -101,7 +117,10 @@ const rowKey = (row:UnassociatedSyslogFact) => `${row.received_ns}:${row.session
       <el-select v-model="mappingState" aria-label="保存关联状态"><el-option label="未关联" value="UNMAPPED" /><el-option label="多重匹配未关联" value="AMBIGUOUS" /></el-select>
       <el-button type="primary" :disabled="!selection || loading" :loading="loading" @click="query">查询未关联日志</el-button>
       <el-button v-if="loading" @click="clear">停止查询</el-button>
+      <el-button v-if="enrolled" :disabled="!selection || loading || exporting" :loading="exporting" data-testid="export-unassociated-syslog-source" @click="exportSelectedSource">导出所选来源 Raw/Facts</el-button>
     </div>
+    <p v-if="enrolled">先停止采集再导出。严格按所选来源 IP、保存关联状态和时间范围逐条核对原始消息及事实，不推断设备或角色，不包含整封段其他日志；最多 4096 条或 32 MiB，超限不保存部分文件。</p>
+    <p v-if="exportNotice" role="status">{{ exportNotice }}</p>
     <el-alert v-if="error" :title="error" type="warning" :closable="false" />
     <template v-if="page">
       <NcDataTable table-id="ground-native-copy-unassociated-syslog" route-key="rail.ground-history-playback" :data="page.items" :columns="columns" :row-key="rowKey" max-height="360" empty-text="该明确来源和保存状态在所选范围内无已提交事实" auto-height />

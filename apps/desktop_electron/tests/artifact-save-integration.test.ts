@@ -32,13 +32,14 @@ afterEach(async () => {
 })
 
 describe('artifact save bridge integration', () => {
-  it.each(['legacy CSV', 'native V2 JSON', 'native Quick Ping JSON', 'native multi-address JSON', 'native combined probe JSON', 'native WMESH event JSON', 'native Syslog message JSON', 'native Mesh observation JSON', 'native device archive CSV'] as const)('writes and verifies a real file through Preload bridge, Main IPC and download manager (%s)', async (variant) => {
+  it.each(['legacy CSV', 'native V2 JSON', 'native Quick Ping JSON', 'native multi-address JSON', 'native combined probe JSON', 'native WMESH event JSON', 'native Syslog message JSON', 'native unassociated Syslog JSON', 'native Mesh observation JSON', 'native device archive CSV'] as const)('writes and verifies a real file through Preload bridge, Main IPC and download manager (%s)', async (variant) => {
     const native = variant !== 'legacy CSV'
     const combined = variant === 'native combined probe JSON'
     const multi = variant === 'native multi-address JSON' || combined
     const quickPing = variant === 'native Quick Ping JSON' || multi
     const wmesh = variant === 'native WMESH event JSON'
     const syslogMessages = variant === 'native Syslog message JSON'
+    const unknownSyslog = variant === 'native unassociated Syslog JSON'
     const mesh = variant === 'native Mesh observation JSON'
     const archive = variant === 'native device archive CSV'
     const content = Buffer.from(native && !archive ? JSON.stringify({coverage:'COMMITTED_FACTS_ONLY_RAW_ONLY_OR_MISSING_NOT_ENUMERATED', facts:['原始回采']})
@@ -120,6 +121,9 @@ describe('artifact save bridge integration', () => {
     } : mesh ? {
       apiPath:'/api/v2/integer/history-index/mesh-observation-export',query:{site_id:'19',requested_launch_id:'a'.repeat(32),device_id:'17',address_id:'14',role:'BACKUP',
         from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-22T00:00:00.000Z',operation:'MR_MESH_LINK',origin:'MACHINE_RETURN',format:'json'},suggestedName:'netconsole-v2-mesh-observations.json',
+    } : unknownSyslog ? {
+      apiPath:'/api/v2/integer/history-index/syslog-unassociated-export',query:{site_id:'19',requested_launch_id:'a'.repeat(32),source_ip:'192.0.2.5',
+        mapping_state:'AMBIGUOUS',from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-23T00:00:00.000Z',format:'json'},suggestedName:'netconsole-v2-syslog-unassociated.json',
     } : syslogMessages ? {
       apiPath:'/api/v2/integer/history-index/wmesh-event-export',query:{site_id:'19',requested_launch_id:'a'.repeat(32),device_id:'17',address_id:'14',role:'BACKUP',
         from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-23T00:00:00.000Z',event_type:'SYSLOG_ALL',format:'json'},suggestedName:'netconsole-v2-syslog-messages.json',

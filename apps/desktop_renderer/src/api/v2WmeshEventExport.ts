@@ -1,4 +1,5 @@
 import type { BackendDownloadRequest } from '../../../desktop_electron/src/shared/bridge'
+import type { UnassociatedSyslogSelection } from './v2CopySyslogHistory'
 type NativeWmeshBinding = {siteId:string;launchId:string}
 type NativeWmeshSelection = {deviceId:string;addressId:string;role:'PRIMARY'|'BACKUP';startTime:string;endTime:string;eventType?:string;mac?:string;macField?:'PEER'|'RADIO';keyword?:string}
 
@@ -19,4 +20,13 @@ export function syslogMessageDownloadRequest(binding:NativeWmeshBinding, selecti
   return {...wmeshEventDownloadRequest(binding,{deviceId,addressId,role,startTime,endTime,eventType:'SYSLOG_ALL'}),
     suggestedName:'netconsole-v2-syslog-messages.json',
     filters:[{name:'V2 所选地址原始日志与事实 JSON',extensions:['json']}]}
+}
+
+/** Exact observed source and persisted no-identity state, never a fictitious address. */
+export function unassociatedSyslogDownloadRequest(selection:UnassociatedSyslogSelection):BackendDownloadRequest {
+  return {apiPath:'/api/v2/integer/history-index/syslog-unassociated-export',
+    query:{site_id:selection.siteId,requested_launch_id:selection.launchId,source_ip:selection.sourceIp,
+      mapping_state:selection.mappingState,from_at:selection.from,before_at:selection.before,format:'json'},
+    suggestedName:'netconsole-v2-syslog-unassociated.json',
+    filters:[{name:'V2 所选来源原始日志与事实 JSON',extensions:['json']}]}
 }
