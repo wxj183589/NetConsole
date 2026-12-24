@@ -12,9 +12,9 @@ from netconsole.backend.v2_product_local_source import hold_profile
 from netconsole.backend.v2_product_runtime_heartbeat import _SLOT_COUNT
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, finish_collection_task, read_collection_task,
+    CollectionAdmission, finish_collection_task, read_pending_heartbeat_recovery_page,
 )
-from netconsole.repositories.v2_persistent_heartbeat_facts import read_recent_heartbeat_recovery_candidates
+from netconsole.repositories.v2_persistent_heartbeat_facts import read_heartbeat_recovery_fact
 from netconsole.storage.v2_catalog_operator_receipt import _hex
 
 _ERRORS = (OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError)
@@ -41,18 +41,19 @@ def _proof_id(value):
     return result
 
 
-def _recover_slot(runtime, site, root, control, row):
-    run, sequence, site_id, source, generation, device, address, role, target = row[:9]
-    require_id(run)
-    if require_id(sequence) > _SLOT_COUNT:
-        return False
+def _recover_slot(runtime, site, root, control, identity, candidate):
+    session_id, task_id, device, address, role = candidate
+    require_id(session_id)
+    require_id(task_id)
+    site_id = site.site_id
+    source, generation = identity.source_id, identity.generation_id
     p = runtime.pins
-    prefix = f"heartbeat-runtime-site-{site_id}-run-{run}"
     forbidden = {root.file_id, p.reservation.guard_file_id, p.static_file_id, p.history_file_id,
                  p.tasks_file_id, p.dynamic_file_id, p.raw_layer_id, control.file_id, runtime._local_profile_id}
     with ExitStack() as held:
         try:
-            task = _read_proof(control, control.canonical_root / f"{prefix}-task-{sequence}.proof", held, forbidden)
+            name = f"heartbeat-runtime-site-{site_id}-task-{task_id}-session-{session_id}.proof"
+            task = _read_proof(control, control.canonical_root / name, held, forbidden)
         except FileNotFoundError:
             # Earlier releases did not prove the original task to slot relation.
             return False
@@ -61,24 +62,27 @@ def _recover_slot(runtime, site, root, control, row):
             raise ValueError("Heartbeat recovery proof has no original launch")
         if launch == runtime.launch_id:
             return False
+        run, sequence = (_proof_id(task.get(key)) for key in ("run_id", "sequence"))
+        if sequence > _SLOT_COUNT:
+            raise ValueError("Heartbeat recovery sequence exceeds the original runtime window")
+        prefix = f"heartbeat-runtime-site-{site_id}-run-{run}"
         scope = dict(schema=1, site_id=str(site_id), launch_id=launch, run_id=str(run),
                      sequence=str(sequence), source_id=str(source), generation_id=str(generation),
                      device_id=str(device), address_id=str(address), role=role)
         if (type(task.get("schema")) is not int or not _hex(task.get("directory_id"), 32)
                 or task != {**scope, "kind": "netconsole-v2-runtime-heartbeat-task",
-                            "task_id": task.get("task_id"), "session_id": task.get("session_id"),
+                            "task_id": str(task_id), "session_id": str(session_id),
                             "tasks_file_id": p.tasks_file_id, "history_file_id": p.history_file_id,
                             "raw_layer_id": p.raw_layer_id, "directory_id": task.get("directory_id"),
-                            "source_profile_file_id": runtime._local_profile_id, "receipt_sha256": row[-1]}):
+                            "source_profile_file_id": runtime._local_profile_id, "receipt_sha256": task.get("receipt_sha256")}
+                or not _hex(task.get("receipt_sha256"), 64)):
             raise PermissionError("Heartbeat recovery task binding differs from the original slot")
-        task_id, session_id = (_proof_id(task[key]) for key in ("task_id", "session_id"))
-        status = read_collection_task(site, task_id)
-        if status is None or (status.session_id, status.operation) != (session_id, "HEARTBEAT"):
-            raise PermissionError("Heartbeat recovery task or session is missing")
-        if status.state == "COMPLETED" and status.outcome == "OBSERVED" and status.fact_count == 1:
+        row = read_heartbeat_recovery_fact(site, run, sequence)
+        if row is None:
             return False
-        if (status.state, status.outcome, status.fact_count, status.completed_at_ns) != ("RUNNING", None, None, None):
-            raise PermissionError("Heartbeat recovery requires the original pending task")
+        if row[:8] != (run, sequence, site_id, source, generation, device, address, role) or row[-1] != task["receipt_sha256"]:
+            raise PermissionError("Heartbeat recovery Fact differs from the original task binding")
+        target = row[8]
 
         seal = _read_proof(control, control.canonical_root / f"{prefix}-slot-{sequence}.proof", held, forbidden)
         fields = ("raw_file_id", "receipt_file_id", "raw_sha256", "receipt_sha256")
@@ -117,11 +121,16 @@ def recover_prior_heartbeat_completions(runtime):
           hold_profile(runtime) as (control, _, profile, file_id), site.transaction_guard()):
         if identity != profile or file_id != runtime._local_profile_id:
             raise PermissionError("Heartbeat recovery local source provenance changed")
-        for row in read_recent_heartbeat_recovery_candidates(site):
-            if row[2:5] != (site.site_id, identity.source_id, identity.generation_id):
-                continue
-            try:
-                recovered += _recover_slot(runtime, site, root, control, row)
-            except _ERRORS:
-                unconfirmed += 1
+        cursor = None
+        while True:
+            candidates, cursor = read_pending_heartbeat_recovery_page(
+                site, source_id=identity.source_id, generation_id=identity.generation_id, before_session_id=cursor,
+            )
+            for candidate in candidates:
+                try:
+                    recovered += _recover_slot(runtime, site, root, control, identity, candidate)
+                except _ERRORS:
+                    unconfirmed += 1
+            if cursor is None:
+                break
     return recovered, unconfirmed

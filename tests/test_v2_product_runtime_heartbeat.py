@@ -1142,8 +1142,8 @@ def _heartbeat_exit_after_fact(tmp_path, reservation, leaf, guard):
         raise RuntimeError("Heartbeat hard-exit injection was not reached")
 
 
-@pytest.mark.parametrize("case", ["verified", "missing_task_binding", "damaged_raw", "wrong_source", "missing_fact"])
-def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch, tmp_path, enrolled, case):
+@pytest.mark.parametrize("case", ["verified", "missing_task_binding", "damaged_raw", "wrong_source", "missing_fact", "beyond_first_page"])
+def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch, tmp_path, enrolled, case, caplog):
     import multiprocessing
     import sqlite3
 
@@ -1176,6 +1176,8 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
         assert db.execute("SELECT count(*) FROM collection_history_index").fetchone() == (0,)
 
     run, = (leaf / "raw" / "heartbeat").glob("run-*")
+    expected_facts = [original_fact]
+    skipped_tasks = 0
     if case == "missing_task_binding":
         binding.unlink()
     elif case == "damaged_raw":
@@ -1188,6 +1190,27 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
     elif case == "missing_fact":
         with sqlite3.connect(history) as db:
             db.execute("DELETE FROM heartbeat_facts")
+        expected_facts = []
+    elif case == "beyond_first_page":
+        # Populate a synthetic backlog above both the old Facts cap and the
+        # new Tasks page size. The newest pending task has malformed proof.
+        skipped_tasks = 280
+        expected_facts.extend((run_id, *original_fact[1:]) for run_id in range(10, 10 + skipped_tasks))
+        with sqlite3.connect(history) as db:
+            db.executemany("INSERT INTO heartbeat_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", expected_facts[1:])
+        with sqlite3.connect(leaf / "tasks.sqlite3") as db:
+            source, generation, device, address, role, admitted = db.execute(
+                "SELECT source_id,generation_id,device_id,address_id,role,admitted_at_ns FROM collection_admissions WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+            for _ in range(skipped_tasks):
+                newer = db.execute("INSERT INTO tasks(state) VALUES ('RUNNING')").lastrowid
+                session = db.execute("INSERT INTO sessions(task_id, source_id, generation_id) VALUES (?,?,?)",
+                                     (newer, source, generation)).lastrowid
+                db.execute("""INSERT INTO collection_admissions(task_id, session_id, operation, source_id, generation_id,
+                              device_id, address_id, role, admitted_at_ns) VALUES (?,?,'HEARTBEAT',?,?,?,?,?,?)""",
+                           (newer, session, source, generation, device, address, role, admitted))
+        (control / f"heartbeat-runtime-site-{owned.enrollment.site_id}-task-{newer}-session-{session}.proof").write_bytes(b"{")
     preserved = {path.name: path.read_bytes() for path in run.iterdir()}
     proofs = {path.name: path.read_bytes() for path in control.iterdir()}
     for launch in ("b" * 32, "c" * 32):
@@ -1195,15 +1218,18 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
         assert restarted.local_source_state() == "READY"
         assert restarted.collector_guard_drained
 
+    should_recover = case in {"verified", "beyond_first_page"}
     with sqlite3.connect(history) as db:
-        assert db.execute("SELECT * FROM heartbeat_facts").fetchall() == ([] if case == "missing_fact" else [original_fact])
+        assert db.execute("SELECT * FROM heartbeat_facts ORDER BY run_id, sequence").fetchall() == expected_facts
         recovered = db.execute("SELECT task_id,outcome,fact_count,raw_receipt_sha256 FROM collection_history_index").fetchall()
-        assert recovered == ([(task_id, "OBSERVED", 1, original_fact[-1])] if case == "verified" else [])
+        assert recovered == ([(task_id, "OBSERVED", 1, original_fact[-1])] if should_recover else [])
     with sqlite3.connect(leaf / "tasks.sqlite3") as db:
         assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == (
-            "COMPLETED" if case == "verified" else "RUNNING",
+            "COMPLETED" if should_recover else "RUNNING",
         )
-        assert db.execute("SELECT count(*) FROM tasks WHERE state='RUNNING' AND task_id<>?", (task_id,)).fetchone() == (15,)
+        assert db.execute("SELECT count(*) FROM tasks WHERE state='RUNNING' AND task_id<>?", (task_id,)).fetchone() == (15 + skipped_tasks,)
+    if case == "beyond_first_page":
+        assert "Heartbeat terminal recovery incomplete: recovered=1 unconfirmed=1" in caplog.text
     if case == "verified":
         with catalog.open_v2_persistent_catalog(
             restarted.enrollment, session_token="a" * 32, launch_id=restarted.launch_id,
