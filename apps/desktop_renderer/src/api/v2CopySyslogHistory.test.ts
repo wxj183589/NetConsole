@@ -55,21 +55,24 @@ it('enrolled Syslog accepts only native Tasks/Raw/Facts reconciliation evidence'
   await expect(getEnrolledSyslogHistory(selection, {limit:1})).rejects.toThrow('Syslog')
 })
 
-it('binds optional Syslog run and session filters to the request and every returned row', async () => {
+it.each([
+  { read: getCopySyslogHistory, evidence: 'MANIFEST_BOUND_COMMITTED_FACTS' },
+  { read: getEnrolledSyslogHistory, evidence: 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' },
+])('binds optional Syslog run and session filters for $evidence', async ({ read, evidence }) => {
   const filteredSelection = { ...selection, runId: '3', sessionId: '7' }
-  const filteredPage = { ...page, run_id: 3, session_id: 7 }
-  const fetchMock = vi.fn(async () => json(filteredPage))
+  const filteredPage = { ...page, evidence, run_id: 3, session_id: 7 }
+  const fetchMock = vi.fn(async (_input: RequestInfo | URL) => json(filteredPage))
   vi.stubGlobal('fetch', fetchMock)
-  expect((await getCopySyslogHistory(filteredSelection, { limit: 1 })).items).toEqual([row])
+  expect((await read(filteredSelection, { limit: 1 })).items).toEqual([row])
   const url = new URL(String(fetchMock.mock.calls[0]?.[0]), 'http://localhost')
   expect(Object.fromEntries(url.searchParams)).toMatchObject({ run_id: '3', session_id: '7' })
 
   vi.stubGlobal('fetch', vi.fn(async () => json({ ...filteredPage, session_id: 8 })))
-  await expect(getCopySyslogHistory(filteredSelection, { limit: 1 })).rejects.toThrow('范围或证据')
+  await expect(read(filteredSelection, { limit: 1 })).rejects.toThrow('范围或证据')
   const invalidSelection = { ...selection, runId: '0' }
   const invalidFetch = vi.fn()
   vi.stubGlobal('fetch', invalidFetch)
-  await expect(getCopySyslogHistory(invalidSelection)).rejects.toThrow('查询范围无效')
+  await expect(read(invalidSelection)).rejects.toThrow('查询范围无效')
   expect(invalidFetch).not.toHaveBeenCalled()
 })
 
