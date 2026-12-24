@@ -94,6 +94,7 @@ class PersistedSyslogBatch:
     slot: TrustedPersistentSyslogSegment
     seal: PersistentSyslogSeal
     receipts: tuple[IntegerSyslogDurableReceipt, ...]
+    admission: CollectionAdmission | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,7 +233,7 @@ class _PersistentSyslogRawRun:
             self._chain = chain
             if admission is not None:
                 self._collection_entries.append((admission, slot, seal, len(envelopes)))
-            return PersistedSyslogBatch(slot, seal, receipts)
+            return PersistedSyslogBatch(slot, seal, receipts, admission)
 
     def _pin_tail(self, stack: ExitStack) -> set[str]:
         forbidden = set(self._reserved_ids)

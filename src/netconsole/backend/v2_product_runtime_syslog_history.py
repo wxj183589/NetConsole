@@ -10,19 +10,20 @@ from netconsole.application.rail_transit.v2_persistent_syslog_history import (
     TrustedPersistentSyslogHistory, read_held_closed_syslog_rows, read_held_closed_syslog_raw,
 )
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import TrustedPersistentSyslogRawRun, _INITIAL_CHAIN
-from netconsole.application.rail_transit.v2_persistent_syslog_segment import _canonical
+from netconsole.application.rail_transit.v2_persistent_syslog_segment import _canonical, _pin_segment_directory, _read_held_segment_evidence
 from netconsole.backend.v2_product_syslog_evidence import ProtectedSyslogSegmentEvidence
 from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, finish_collection_task, read_completed_syslog_raw_binding,
-    read_native_syslog_raw_only_runs, read_syslog_finalization_binding, read_collection_history_task,
+    read_native_syslog_raw_only_runs, read_syslog_finalization_binding, read_collection_history_task, read_collection_task,
+    read_native_syslog_abandoned_prefix,
 )
 from netconsole.repositories.v2_persistent_syslog_facts import read_stopped_copy_syslog_facts
 from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogRawAdmission
 from netconsole.storage.v2_catalog_operator_receipt import _protected_profile
 
 
-def _runtime_run_evidence(runtime, control, held, site, run_id, session_id, stream_id, *, include_source=False):
+def _runtime_allocation_evidence(runtime, control, held, site, run_id, session_id, stream_id):
     # Ordinary runtime allocation uses equal separately scoped integers. Never
     # infer a legacy/independently staged run's grant from a matching filename.
     if (session_id, stream_id) != (run_id, run_id):
@@ -54,8 +55,96 @@ def _runtime_run_evidence(runtime, control, held, site, run_id, session_id, stre
     )
     evidence = ProtectedSyslogSegmentEvidence(raw, location, value["launch_id"], runtime_namespace=True)
     evidence.verify_binding(raw, value["launch_id"])
+    return evidence,value["launch_id"],(value["source_id"],value["generation_id"])
+
+
+def _runtime_run_evidence(runtime,control,held,site,run_id,session_id,stream_id,*,include_source=False):
+    evidence,_launch,source=_runtime_allocation_evidence(runtime,control,held,site,run_id,session_id,stream_id)
+    pins=runtime.pins
     result=(evidence,evidence.read_close(static_file_id=pins.static_file_id,history_file_id=pins.history_file_id))
-    return (*result,(value["source_id"],value["generation_id"])) if include_source else result
+    return (*result,source) if include_source else result
+
+
+_ABANDONED_SEGMENT_BUDGET=128
+
+
+def recover_latest_unclosed_syslog_tasks(runtime, latest):
+    """Conservatively reconcile the latest old unsealed run's confirmed prefix.
+
+    Discovery is a bounded, read-only filesystem hint; no name supplies
+    authority. Exclusive native site lease + different allocation launch +
+    the independently flushed Task-bound Raw proof are required before even
+    marking a still-RUNNING task as DRAIN_UNCONFIRMED. No close is fabricated,
+    no Facts are parsed, and no old schema-1 proof supplies missing Task IDs.
+    """
+    result={"abandoned_recovery_state":"NONE","abandoned_confirmed_segments":0,"abandoned_more_segments":False}
+    if latest is None:return result
+    require_id(latest)
+    with runtime.hold_site(exclusive=True) as (site,root,held), runtime.hold_local_source(site) as identity,             _protected_profile(runtime._selection.location.directory) as control:
+        location=runtime._selection.location
+        if (control.volume_id,control.file_id)!=(location.volume_id,location.file_id):
+            raise PermissionError("Syslog abandoned-run CONTROL changed")
+        # Candidate came from the existing high-water scan, never from a
+        # caller or renderer. Exact absence is rechecked under native pins.
+        result["abandoned_recovery_state"]="UNCONFIRMED"
+        evidence,launch,source=_runtime_allocation_evidence(runtime,control,held,site,latest,latest,latest)
+        if launch==runtime.launch_id or source!=(str(identity.source_id),str(identity.generation_id)):
+            return result
+        try:
+            evidence.read_close(static_file_id=runtime.pins.static_file_id,history_file_id=runtime.pins.history_file_id)
+        except FileNotFoundError:
+            pass
+        else:
+            return result
+        try:
+            prefix=read_native_syslog_abandoned_prefix(site,latest)
+        except (OSError,ValueError,RuntimeError,sqlite3.DatabaseError):
+            result["abandoned_more_segments"]=True
+            return result
+        for segment_id in range(prefix+1,min(prefix+_ABANDONED_SEGMENT_BUDGET+1,1<<63)):
+            try:
+                witness,admission=evidence.read_bound_segment(segment_id)
+            except FileNotFoundError:
+                # No further *confirmed* contiguous prefix is known. Never
+                # interpret a partial Raw file or a missing proof as absence.
+                return result
+            except (OSError,ValueError,RuntimeError,TypeError,sqlite3.DatabaseError):
+                result["abandoned_more_segments"]=True
+                return result
+            try:
+                with ExitStack() as pins:
+                    slot,seal=witness.slot,witness.seal
+                    run=_pin_segment_directory(site,root,pins,slot)
+                    try:
+                        _pin_raw_object(root,run/"run.closed",pins)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise PermissionError("Syslog abandoned run gained a close marker")
+                    _verified,_payload,_receipt=_read_held_segment_evidence(root,run,pins,slot,seal)
+                    status=read_collection_task(site,admission.task_id)
+                    if status is None or (status.task_id,status.session_id,status.operation)!=(admission.task_id,admission.session_id,"SYSLOG"):
+                        raise PermissionError("Syslog abandoned segment Task identity differs")
+                    if status.state=="RUNNING" and status.outcome is None:
+                        locator=f"syslog/run-{latest}-session-{latest}-stream-{latest}/{segment_id}.raw"
+                        finish_collection_task(site,admission,outcome="DRAIN_UNCONFIRMED",fact_count=seal.count,
+                            raw_receipt_sha256=seal.receipt_sha256,raw_file_id=slot.raw_file_id,receipt_file_id=slot.receipt_file_id,
+                            raw_locator=locator,error_code="SYSLOG_RAW_STOP_UNCONFIRMED")
+                        task=read_collection_task(site,admission.task_id)
+                        item=read_collection_history_task(site,admission.task_id)
+                        if (task is None or item is None or task.state!="DRAIN_UNCONFIRMED" or
+                            (item.task_id,item.session_id,item.outcome,item.fact_count,item.raw_locator,item.raw_receipt_sha256,item.raw_file_id,item.receipt_file_id)
+                            !=(admission.task_id,admission.session_id,"DRAIN_UNCONFIRMED",seal.count,locator,seal.receipt_sha256,slot.raw_file_id,slot.receipt_file_id)):
+                            raise ValueError("Syslog abandoned Task terminal readback unconfirmed")
+                        result["abandoned_confirmed_segments"]+=1
+            except (OSError,ValueError,RuntimeError,TypeError,sqlite3.DatabaseError):
+                # Preserve independently confirmed earlier terminal updates;
+                # never hide partial progress after a later damaged segment.
+                result["abandoned_more_segments"]=True
+                return result
+        # Never assert full coverage when the bounded prefix is exhausted.
+        result["abandoned_more_segments"]=True
+        return result
 
 
 class _RecoveryPageExhausted(Exception):
@@ -232,7 +321,7 @@ def _recover_closed_syslog_run(runtime, run_id, budget):
         count = 0
         missing = 0
         for segment_id in range(1, closed.segments + 1):
-            retained = evidence.read(segment_id)
+            retained,proof_admission = evidence.read_with_admission(segment_id)
             slot, seal = retained.slot, retained.seal
             if slot.first_sequence != count + 1:
                 raise ValueError("Syslog recovered segment sequence differs")
@@ -241,8 +330,9 @@ def _recover_closed_syslog_run(runtime, run_id, budget):
             count += seal.count
             locator = f"syslog/run-{run_id}-session-{run_id}-stream-{run_id}/{segment_id}.raw"
             binding = read_syslog_finalization_binding(site,locator=locator,fact_count=seal.count,receipt_sha256=seal.receipt_sha256)
-            if (binding.raw_file_id,binding.receipt_file_id)!=(slot.raw_file_id,slot.receipt_file_id):
-                raise PermissionError("Syslog recovery Raw file identity differs from Tasks/History")
+            if (binding.raw_file_id,binding.receipt_file_id)!=(slot.raw_file_id,slot.receipt_file_id) or (
+                proof_admission is not None and (proof_admission.task_id,proof_admission.session_id)!=(binding.task_id,binding.session_id)):
+                raise PermissionError("Syslog recovery Raw or Task identity differs from Tasks/History")
             approval = TrustedPersistentSyslogHistory(slot, seal, closed, runtime.pins.static_file_id,runtime.pins.history_file_id)
             with ExitStack() as pins:
                 # Cold read only. Absence or different Raw-derived fields must
@@ -389,7 +479,7 @@ def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id
 
 def read_enrolled_syslog_segment(runtime, site, root, evidence, closed, run_id, session_id, stream_id, segment_id, *, include_radio_events=False,include_original_payloads=False):
     """One exact closed segment under the caller's trusted runtime guard."""
-    retained = evidence.read(segment_id)
+    retained,proof_admission = evidence.read_with_admission(segment_id)
     approval = TrustedPersistentSyslogHistory(
         retained.slot, retained.seal, closed, runtime.pins.static_file_id, runtime.pins.history_file_id,
     )
@@ -397,7 +487,8 @@ def read_enrolled_syslog_segment(runtime, site, root, evidence, closed, run_id, 
         site, run_id=run_id, session_id=session_id, raw_stream_id=stream_id,
         segment_id=segment_id, fact_count=retained.seal.count, receipt_sha256=retained.seal.receipt_sha256,
     )
-    if (bound.raw_file_id,bound.receipt_file_id) != (retained.slot.raw_file_id,retained.slot.receipt_file_id):
+    if (bound.raw_file_id,bound.receipt_file_id) != (retained.slot.raw_file_id,retained.slot.receipt_file_id) or (
+        proof_admission is not None and (proof_admission.task_id,proof_admission.session_id)!=(bound.task_id,bound.session_id)):
         raise PermissionError("Syslog terminal Tasks Raw identity differs from native proof")
     with ExitStack() as segment_pins:
         result = read_held_closed_syslog_rows(site, root, segment_pins, approval, include_raw=True, include_radio_events=include_radio_events,include_original_payloads=include_original_payloads)
@@ -431,11 +522,12 @@ def read_enrolled_syslog_task_raw(runtime, task_id):
         if (control.volume_id,control.file_id)!=(location.volume_id,location.file_id):
             raise PermissionError("Syslog CONTROL profile identity changed")
         evidence,closed=_runtime_run_evidence(runtime,control,held,site,run_id,session_id,stream_id)
-        retained=evidence.read(segment_id)
+        retained,proof_admission=evidence.read_with_admission(segment_id)
         slot,seal=retained.slot,retained.seal
         binding=read_syslog_finalization_binding(site,locator=item.raw_locator,fact_count=seal.count,
                                                  receipt_sha256=seal.receipt_sha256)
-        if binding!=item or (slot.raw_file_id,slot.receipt_file_id)!=(binding.raw_file_id,binding.receipt_file_id):
+        if binding!=item or (slot.raw_file_id,slot.receipt_file_id)!=(binding.raw_file_id,binding.receipt_file_id) or (
+            proof_admission is not None and (proof_admission.task_id,proof_admission.session_id)!=(binding.task_id,binding.session_id)):
             raise PermissionError("Syslog task terminal binding differs from native proof")
         approval=TrustedPersistentSyslogHistory(slot,seal,closed,runtime.pins.static_file_id,runtime.pins.history_file_id)
         if item.outcome=="RAW_ONLY":
