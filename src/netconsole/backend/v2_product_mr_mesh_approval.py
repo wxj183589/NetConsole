@@ -299,6 +299,9 @@ class _ProductMeshOwner:
             f"{self._raw_domain}/session-{slot.session_id}/{slot.sequence}.raw",
         )
 
+    def _retain_closed_terminal(self, projection, publish_error, index_error):
+        """Only the ordinary MR runtime may retain a closed index retry."""
+
     def read_collection_evidence(self, task_id: int):
         if not self._lock.acquire(blocking=False):
             raise MeshOwnerLockBusy("Mesh-Link owner has not drained")
@@ -357,6 +360,7 @@ class _ProductMeshOwner:
                     self._terminal_unconfirmed = True
                     transition_collection_task(site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
                 projection = None
+                native_closed = False
                 try:
                     session_context = nullcontext(self._session) if self._session is not None else (
                         self._open_session(
@@ -372,6 +376,7 @@ class _ProductMeshOwner:
                         if self._stop.is_set():
                             dispatch.request_shutdown()
                         projection = dispatch.run(capture_only=True)
+                    native_closed = self._session is None
                     outcome = dispatch.complete_captured(projection)
                 except HostFitApSshCloseUnconfirmed as exc:
                     self._exit_probe = exc.take_exit_probe()
@@ -389,14 +394,19 @@ class _ProductMeshOwner:
                 except self._retained_errors as exc:
                     # A publication/analysis failure cannot erase captured Raw.
                     # Do not overwrite earlier OBSERVED evidence if publication partly completed.
-                    with self._reserve() as site:
-                        finish_collection_task(
-                            site, admission, outcome="RAW_ONLY",
-                            raw_receipt_sha256=exc.projection.receipt_sha256, raw_file_id=slot.raw_file_id,
-                            receipt_file_id=slot.receipt_file_id,
-                            raw_locator=f"{self._raw_domain}/session-{slot.session_id}/{slot.sequence}.raw",
-                            error_code=type(exc).__name__, observed_at_ns=exc.projection.received_ns,
-                        )
+                    try:
+                        with self._reserve() as site:
+                            finish_collection_task(
+                                site, admission, outcome="RAW_ONLY",
+                                raw_receipt_sha256=exc.projection.receipt_sha256, raw_file_id=slot.raw_file_id,
+                                receipt_file_id=slot.receipt_file_id,
+                                raw_locator=f"{self._raw_domain}/session-{slot.session_id}/{slot.sequence}.raw",
+                                error_code=type(exc).__name__, observed_at_ns=exc.projection.received_ns,
+                            )
+                    except DatabaseError as index_error:
+                        if native_closed and projection is not None and exc.projection is projection:
+                            self._retain_closed_terminal(projection, exc, index_error)
+                        raise
                     self._remember_terminal_readback(
                         admission, outcome="RAW_ONLY", count=None,
                         receipt_sha256=exc.projection.receipt_sha256,

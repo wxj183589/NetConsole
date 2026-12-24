@@ -23,7 +23,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     bind_existing_collection_task, finish_collection_task, read_collection_history_task,
 )
 from netconsole.repositories.v2_persistent_mr_mesh_link import (
-    IntegerMrMeshTarget, commit_terminal_mr_mesh_observations, current_mr_mesh_scope,
+    IntegerMrMeshTarget, commit_terminal_mr_mesh_observations, current_mr_mesh_scope, index_closed_mr_mesh_raw_only,
     publish_mr_mesh_observations, read_mr_mesh_observations,
 )
 from netconsole.services.online_mr.v2_native_mesh_projection import MR_MESH_COMMAND, MAX_MR_MESH_RAW, parse_native_mr_mesh_rows
@@ -205,6 +205,22 @@ def read_mr_mesh(approval: ApprovedMrMeshProjection):
     with _held_verified_mr_observations(approval, publish=False) as (site, rows, _state):
         return read_mr_mesh_observations(site, rows, operation=approval.slot.operation)
 
+
+
+def retry_closed_mr_mesh_index(approval: ApprovedMrMeshProjection, *, operation: str, error_code: str) -> None:
+    """Reverify the original command and seal its pending Raw index only."""
+    with _held_verified_mr_observations(approval, publish=True, allow_raw_only=True) as (site, rows, _state):
+        slot = approval.slot
+        admission = bind_existing_collection_task(
+            site, task_id=slot.task_id, session_id=slot.session_id, operation=operation,
+            source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
+            device_id=slot.target.device_id, address_id=slot.target.address_id, role=slot.target.role,
+        )
+        index_closed_mr_mesh_raw_only(
+            site, admission, sequence=slot.sequence, observed_at_ns=rows[0][7],
+            raw_receipt_sha256=approval.receipt_sha256, raw_file_id=slot.raw_file_id,
+            receipt_file_id=slot.receipt_file_id, error_code=error_code,
+        )
 
 
 def _require_indexed_mr_recovery(site, approval, rows, state):

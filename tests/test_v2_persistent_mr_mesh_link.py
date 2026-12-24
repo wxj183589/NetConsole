@@ -5,6 +5,7 @@ from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 import os
+from sqlite3 import connect
 from threading import Event
 from types import SimpleNamespace
 
@@ -1192,7 +1193,8 @@ def test_live_static_catalog_mr_exact_owner_readback_is_not_broad_history_grant(
 
 
 @pytest.mark.parametrize("native_mr",["MR_MESH_LINK","MR_MESH_SWITCH_HISTORY"],indirect=True)
-def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(native_mr, monkeypatch):
+@pytest.mark.parametrize("terminal_fault", [None, "busy_after_close", "unconfirmed_close"])
+def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(native_mr, monkeypatch, terminal_fault):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from netconsole.backend import v2_product_runtime_admission as runtime
@@ -1268,10 +1270,19 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             self.calls+=1
             return payload.decode()
     host=Host()
+    from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+    history_lock = None
+    positive_exit = Event()
     @contextmanager
     def open_session(slot,*,credential_provider,budget,sample,stop):
+        nonlocal history_lock
         assert credential_provider(slot).slot==slot
         yield host
+        if terminal_fault == "unconfirmed_close":
+            raise HostFitApSshCloseUnconfirmed("fixture has no positive exit yet", positive_exit.is_set)
+        if terminal_fault == "busy_after_close":
+            history_lock = connect(site.directory / "history.sqlite3", isolation_level=None, check_same_thread=False)
+            history_lock.execute("BEGIN IMMEDIATE")
     monkeypatch.setattr(approvals,"open_native_mr_mesh_ssh_session",open_session)
     launch='c'*32; dispatch_id='d'*32
     admission=runtime.ProductRuntimeAdmission(selection,receipt,launch)
@@ -1299,6 +1310,45 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         params={"site_id":"8","requested_launch_id":launch,"device_id":scope["device_id"],"address_id":scope["address_id"]}
         result=TestClient(app).post(f"/api/v2/integer/catalog/{route}/collect",params=params,
             headers={header:dispatch_id})
+        if terminal_fault:
+            assert result.status_code == 503
+            assert host.calls == 1 and events == ["1.raw", "1.receipt"]
+            recovery = f"/api/v2/integer/catalog/{route}/collect/recover"
+            headers = {header: dispatch_id}
+            fixed = owner.parked_dispatch(int(scope["device_id"]), int(scope["address_id"]), dispatch_id)
+            assert fixed is not None and fixed._parked_guard is not None
+            task_id = fixed.last_task_id
+            slot = fixed._runtime_binding.slot
+            retained = site.directory / "raw" / f"{slot.operation.lower()}/session-{slot.session_id}/1.raw"
+            assert retained.read_bytes() == payload
+            assert TestClient(app).post(recovery, params=params, headers=headers).json()["status"] == "unconfirmed"
+            assert TestClient(app).post(recovery, params=params, headers={**headers,
+                header: "0" * 32}).status_code == 403
+            if terminal_fault == "busy_after_close":
+                with closing(site._open("tasks")) as db:
+                    assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == ("RUNNING",)
+                history_lock.close()
+                history_lock = None
+                retained.write_bytes(payload + b" ")
+                try:
+                    assert TestClient(app).post(recovery, params=params, headers=headers).json()["status"] == "unconfirmed"
+                    assert fixed._parked_guard is not None
+                finally:
+                    retained.write_bytes(payload)
+                expected = "RAW_ONLY"
+            else:
+                assert fixed._parked_guard is not None
+                positive_exit.set()
+                expected = "FAILED"
+            assert TestClient(app).post(recovery, params=params, headers=headers).json()["status"] == "drained"
+            assert TestClient(app).post(recovery, params=params, headers=headers).json()["status"] == "drained"
+            assert fixed._parked_guard is None and host.calls == 1
+            with closing(site._open("history")) as db:
+                table = "mr_mesh_switch_history_facts" if switch else "mr_mesh_link_observations"
+                assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
+            saved = fixed.read_collection_evidence(task_id)
+            assert saved.task.state == saved.item.outcome == expected and saved.payload == payload
+            return
         assert result.status_code==200 and result.json()["status"]=="observed" and result.json()["count"]==2
         assert result.json()["task_id"]!=old_slot.task_id and host.calls==1 and events==["1.raw","1.receipt"]
         with closing(site._open("tasks")) as db:
@@ -1812,7 +1862,10 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                 assert cold.get(exact_path,params=selection_).status_code==503
                 assert cold.get(exact_path+"/raw",params=selection_).status_code==503
     finally:
-        owner.request_shutdown();assert owner.shutdown_drained;scheduler.shutdown();view.closed.set()
+        if history_lock is not None:
+            history_lock.close()
+        owner.request_shutdown();scheduler.shutdown();view.closed.set()
+    assert owner.shutdown_drained
 
 
 def test_mesh_cycle_terminal_proof_does_not_retry_definite_identity_failure(monkeypatch):

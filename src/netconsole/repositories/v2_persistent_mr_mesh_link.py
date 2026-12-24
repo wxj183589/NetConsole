@@ -209,6 +209,40 @@ def read_mr_mesh_observations(site, expected, *, operation="MR_MESH_LINK"):
     return rows
 
 
+def index_closed_mr_mesh_raw_only(
+    site, admission: CollectionAdmission, *, sequence: int, observed_at_ns: int,
+    raw_receipt_sha256: str, raw_file_id: str, receipt_file_id: str, error_code: str,
+) -> None:
+    """Seal the exact verified original Raw without publishing observations."""
+    table, _, _ = _observation_contract(admission.operation)
+    sequence = require_id(sequence)
+    prepared = _prepare_collection_finish(
+        site, admission, outcome="RAW_ONLY", raw_receipt_sha256=raw_receipt_sha256,
+        raw_file_id=raw_file_id, receipt_file_id=receipt_file_id, error_code=error_code,
+        raw_locator=f"{admission.operation.lower()}/session-{admission.session_id}/{sequence}.raw", observed_at_ns=observed_at_ns,
+    )
+    with _tasks_history_transaction(site) as db:
+        _qualify(db, site.site_id, admission.operation, schema="history_db")
+        if db.execute(
+            f"SELECT 1 FROM history_db.{table} WHERE session_id=? AND sequence=? LIMIT 1",
+            (admission.session_id, sequence),
+        ).fetchone() is not None:
+            raise ValueError("MR Mesh-Link pending Raw has unexpected committed observations")
+        state = db.execute("SELECT state FROM tasks WHERE task_id=?", (admission.task_id,)).fetchone()
+        task = db.execute(
+            "SELECT outcome,completed_at_ns,fact_count FROM collection_admissions WHERE task_id=?", (admission.task_id,),
+        ).fetchone()
+        indexed = db.execute(
+            "SELECT outcome,observed_at_ns,fact_count FROM history_db.collection_history_index WHERE task_id=?",
+            (admission.task_id,),
+        ).fetchone()
+        if state == ("RAW_ONLY",) and task == indexed == ("RAW_ONLY", observed_at_ns, None):
+            return  # The caller still verifies the exact committed Raw before releasing ownership.
+        if state != ("RUNNING",) or task != (None, None, None) or indexed is not None:
+            raise PermissionError("MR Mesh-Link pending Raw no longer matches an unresolved admission")
+        _commit_collection_finish(db, site, admission, **prepared)
+
+
 def read_native_mesh_history_page(site, *, operation, device_id, address_id, role, source_id, generation_id,
                                 start, before, after=None, limit=8, outcome="OBSERVED"):
     """Bounded terminal native command index, ordered by actual Raw receipt."""
