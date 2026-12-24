@@ -429,13 +429,13 @@ def test_status_native_verifier_receives_exact_current_and_rejects_without_older
     assert currents[-1]["generation_id"] == 1 and currents[-1]["evidence"] == "d"*64
 
 
-@pytest.mark.parametrize("failure", [None, "profile_missing", "profile_changed", "identity_changed",
+@pytest.mark.parametrize("failure", [None, "profile_missing", "cold_profile_missing", "profile_changed", "identity_changed",
                                       "generation_changed", "wrong_kind", "raw_missing"])
 def test_status_native_proof_helper_uses_existing_ac_verifier(inventory, monkeypatch, failure):
     from netconsole.backend import v2_persistent_trackside_ap as routes
 
     site, _, _, _, _, ac, source, *_ = inventory
-    runtime = SimpleNamespace(_local_profile_id="profile-id")
+    runtime = SimpleNamespace(_local_profile_id=None if failure == "cold_profile_missing" else "profile-id")
     local = SimpleNamespace(source_id=source, generation_id=1, name="TEST local", state="COMMITTED")
     current = {"ac_id": ac, "address_id": 123, "source_id": source, "generation_id": 1}
     if failure == "generation_changed":
@@ -443,7 +443,7 @@ def test_status_native_proof_helper_uses_existing_ac_verifier(inventory, monkeyp
 
     @contextmanager
     def hold_profile(_):
-        yield None, None, None if failure == "profile_missing" else local, (
+        yield None, None, None if failure in {"profile_missing", "cold_profile_missing"} else local, (
             "changed" if failure == "profile_changed" else "profile-id")
 
     calls = []
@@ -470,16 +470,20 @@ def test_status_native_proof_helper_uses_existing_ac_verifier(inventory, monkeyp
 def test_formal_summary_route_reads_native_runtime_facts_with_static_fallback(inventory, monkeypatch):
     from netconsole.backend import v2_persistent_trackside_ap as routes
 
-    site, scope, *_ = inventory
+    site, scope, _, _, _, _, source, *_ = inventory
     publish_trackside_ap_states(inventory, [{"ap_mac": "aa:bb:cc:dd:ee:ff", "state_raw": "R/B"}])
     live = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
     failed = False
+    profile_missing = False
+    local = SimpleNamespace(source_id=source, generation_id=1, name="TEST local", state="COMMITTED")
 
     @contextmanager
     def hold_profile(runtime):
-        yield None, None, None, None
+        yield None, None, None if profile_missing else local, "profile-id"
 
     monkeypatch.setattr(routes, "hold_profile", hold_profile)
+    monkeypatch.setattr(routes, "read_local_source_identity", lambda *args: True)
+    monkeypatch.setattr(routes, "verify_native_ac_current", lambda *args, **kwargs: None)
 
     @contextmanager
     def hold_site(**kwargs):
@@ -488,7 +492,7 @@ def test_formal_summary_route_reads_native_runtime_facts_with_static_fallback(in
         yield scope, None, None
 
     runtime = SimpleNamespace(enrollment=SimpleNamespace(site_id=site.site_id, root=site.directory.parent),
-        matches=lambda *_: True, hold_site=hold_site, _local_profile_id=None)
+        matches=lambda *_: True, hold_site=hold_site, _local_profile_id="profile-id")
     app = FastAPI()
     app.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
     install_persistent_trackside_ap_route(app, live, _LAUNCH, runtime=runtime)
@@ -497,10 +501,12 @@ def test_formal_summary_route_reads_native_runtime_facts_with_static_fallback(in
         result = client.get(_PATH + "/summary", params=params, headers={DESKTOP_SESSION_HEADER: _TOKEN})
         assert result.status_code == 200 and result.json()["last_reported_online_count"] == 1
         assert result.json()["planned_count"] == 0 and result.json()["planning_target_count"] is None
-        runtime._local_profile_id = "missing-profile"
-        result = client.get(_PATH + "/summary", params=params, headers={DESKTOP_SESSION_HEADER: _TOKEN})
-        assert result.status_code == 200 and result.json()["unknown_count"] == 1
-        assert result.json()["last_reported_online_count"] == 0 and result.json()["status_facts"] == "unavailable"
+        profile_missing = True
+        for remembered_profile in ("profile-id", None):
+            runtime._local_profile_id = remembered_profile
+            result = client.get(_PATH + "/summary", params=params, headers={DESKTOP_SESSION_HEADER: _TOKEN})
+            assert result.status_code == 200 and result.json()["unknown_count"] == 1
+            assert result.json()["last_reported_online_count"] == 0 and result.json()["status_facts"] == "unavailable"
         failed = True
         result = client.get(_PATH + "/summary", params=params, headers={DESKTOP_SESSION_HEADER: _TOKEN})
         assert result.status_code == 200 and result.json()["inventory_count"] == 1

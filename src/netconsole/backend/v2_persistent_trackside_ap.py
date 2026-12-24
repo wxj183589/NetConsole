@@ -25,8 +25,9 @@ def _hold_native_trackside_status_verifier(runtime, site, root, raw_handles):
         try:
             _, _, local, file_id = held.enter_context(hold_profile(runtime))
             if local is None:
-                if runtime._local_profile_id is not None:
-                    raise ValueError("trackside status source profile disappeared")
+                # A cold start forgets the former profile id. Its absence
+                # cannot prove that already-persisted Current is imported.
+                raise ValueError("trackside status source profile unavailable")
             elif (local.state != "COMMITTED" or file_id != runtime._local_profile_id
                   or not read_local_source_identity(site, local.source_id, local.generation_id, local.name)):
                 raise ValueError("trackside status source profile differs")
@@ -35,7 +36,7 @@ def _hold_native_trackside_status_verifier(runtime, site, root, raw_handles):
             return
 
         def verify(current):
-            if local is None or current["source_id"] != local.source_id:
+            if current["source_id"] != local.source_id:
                 return True  # Keep the existing peer/imported reader contract.
             try:
                 if current["generation_id"] != local.generation_id:
