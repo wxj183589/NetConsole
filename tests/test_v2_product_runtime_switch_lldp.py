@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from io import StringIO
 import json
+import sqlite3
 from threading import Event
 
 from fastapi.testclient import TestClient
@@ -425,7 +426,7 @@ def test_zte_first_read_timeout_is_not_swallowed():
         raw._capture_zte_lldp(Unavailable(), ResourceBudget(), lambda: ResourceSample(disk_free_bytes=1<<40), Event())
 
 
-def test_native_lldp_cold_current_refuses_unconfirmed_projection(ordinary,monkeypatch):
+def test_native_lldp_cold_current_preserves_last_confirmed_projection(ordinary,monkeypatch):
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task,read_collection_raw_evidence
     f=ordinary;site=f.site
     device=site.register_device("Switch at interruption",kind="switch")
@@ -494,11 +495,14 @@ def test_native_lldp_cold_current_refuses_unconfirmed_projection(ordinary,monkey
         finally:
             raw_path.write_bytes(prior[1])
         assert client.get(path,params=params,headers=headers).json()==current.json()
-        publish=fixed.publish_native_switch_lldp
-        def commit_then_fail(projection):
-            assert publish(projection)==1
-            raise OSError("injected post-projection interruption")
-        monkeypatch.setattr(fixed,"publish_native_switch_lldp",commit_then_fail)
+        from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
+
+        commit=collection_tasks._commit_collection_finish
+        def fail_before_commit(db,active_site,task,**fields):
+            commit(db,active_site,task,**fields)
+            if fields["outcome"]=="OBSERVED":
+                raise sqlite3.OperationalError("injected interruption before atomic LLDP commit")
+        monkeypatch.setattr(collection_tasks,"_commit_collection_finish",fail_before_commit)
         prepare(owner,"c"*32)
         failed=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-switch-request":"c"*32})
         assert failed.status_code==200 and failed.json()["status"]=="raw_only",failed.text
@@ -508,18 +512,19 @@ def test_native_lldp_cold_current_refuses_unconfirmed_projection(ordinary,monkey
             retained=read_collection_raw_evidence(native_site,failed_task)
             assert retained[0].outcome=="RAW_ONLY" and retained[1]
         with closing(site._open("dynamic")) as db:
-            assert db.execute("SELECT evidence FROM switch_lldp_current WHERE device_id=? AND address_id=?",(device,address)).fetchone()==(retained[0].raw_receipt_sha256,)
+            assert db.execute("SELECT evidence FROM switch_lldp_current WHERE device_id=? AND address_id=?",(device,address)).fetchone()==(prior[0].raw_receipt_sha256,)
     reopened=admission.ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,"d"*32)
     cold=new_owner(reopened)
     before={p:p.read_bytes() for p in site.directory.rglob("*") if p.is_file()}
     with open_app(reopened,cold) as app,TestClient(app) as client:
         response=client.get(path,params=params|{"requested_launch_id":reopened.launch_id},headers=headers)
-        assert response.status_code==503,response.text
+        assert response.status_code==200,response.text
+        assert response.json()==current.json()|{"launch_id":reopened.launch_id}
         with reopened.hold_site() as (native_site,_,__):
             assert read_collection_raw_evidence(native_site,first_task)==prior
             assert read_collection_raw_evidence(native_site,failed_task)==retained
     assert all(p.read_bytes()==value for p,value in before.items())
-    monkeypatch.setattr(fixed,"publish_native_switch_lldp",publish)
+    monkeypatch.setattr(collection_tasks,"_commit_collection_finish",commit)
     final=admission.ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,"e"*32)
     recovered=new_owner(final)
     prepare(recovered,"d"*32)

@@ -10,18 +10,21 @@ from netconsole.core.v2_integer_identity import encode_id, require_id
 
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION, _SWITCH_LLDP_CURRENT_DDL
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _ReadOnlySite
+from netconsole.repositories import v2_persistent_collection_tasks as collection
 
 _READ = """SELECT device_id,address_id,source_id,generation_id,observed_at_ns,evidence,neighbors_json
            FROM switch_lldp_current WHERE device_id=? AND address_id=?"""
 
 
-def _qualify(db, site_id: int) -> None:
-    if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+def _qualify(db, site_id: int, *, schema: str = "main") -> None:
+    if schema not in {"main", "dynamic_db"}:
+        raise ValueError("unsupported LLDP SQLite schema")
+    if db.execute(f"SELECT site_id,domain,version FROM {schema}.site_meta LIMIT 2").fetchall() != [
         (site_id, "dynamic", _SCHEMA_VERSION),
     ] or db.execute(
-        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='switch_lldp_current'",
+        f"SELECT sql FROM {schema}.sqlite_schema WHERE type='table' AND name='switch_lldp_current'",
     ).fetchone() != (_SWITCH_LLDP_CURRENT_DDL,) or db.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='switch_lldp_current'",
+        f"SELECT 1 FROM {schema}.sqlite_schema WHERE type='trigger' AND tbl_name='switch_lldp_current'",
     ).fetchone():
         raise ValueError("Switch LLDP current requires independently provisioned Dynamic")
 
@@ -30,6 +33,45 @@ def _lldp_transaction_guard(site):
     # Native runtime leases carry the shared short gate; independent older
     # integer TEST sites have no such parent runtime.
     return site.transaction_guard() if isinstance(site, _ReadOnlySite) else nullcontext()
+
+
+def _write_switch_lldp_current(db, site, row: tuple, *, schema: str) -> None:
+    _qualify(db, site.site_id, schema=schema)
+    read = _READ.replace("FROM switch_lldp_current", f"FROM {schema}.switch_lldp_current")
+    prior = db.execute(read, row[:2]).fetchone()
+    if prior != row:
+        if prior is not None and (row[4] <= prior[4] or (row[2] == prior[2] and row[3] < prior[3])):
+            raise ValueError("Switch LLDP current is stale or conflicts at the same timestamp")
+        db.execute(
+            f"""INSERT INTO {schema}.switch_lldp_current
+               (device_id,address_id,source_id,generation_id,observed_at_ns,evidence,neighbors_json)
+               VALUES (?,?,?,?,?,?,?) ON CONFLICT(device_id,address_id) DO UPDATE SET
+                 source_id=excluded.source_id,generation_id=excluded.generation_id,
+                 observed_at_ns=excluded.observed_at_ns,evidence=excluded.evidence,
+                 neighbors_json=excluded.neighbors_json""", row,
+        )
+    if db.execute(read, row[:2]).fetchone() != row:
+        raise ValueError("Switch LLDP Dynamic readback mismatch")
+
+
+def _finish_verified_switch_lldp(site, admission: collection.CollectionAdmission, row: tuple, *,
+                                 session_id: int, role: str, count: int, raw_file_id: str, receipt_file_id: str) -> None:
+    if (admission.operation, admission.session_id, admission.role, admission.device_id, admission.address_id,
+            admission.source_id, admission.generation_id) != ("SWITCH_LLDP", session_id, role, *row[:4]):
+        raise PermissionError("Switch LLDP observation differs from the task admission")
+    prepared = collection._prepare_collection_finish(
+        site, admission, outcome="OBSERVED", fact_count=count, raw_receipt_sha256=row[5],
+        raw_file_id=raw_file_id, receipt_file_id=receipt_file_id,
+        raw_locator=f"switch_lldp/session-{session_id}/1.raw", observed_at_ns=row[4],
+    )
+    with collection._tasks_history_transaction(site, include_dynamic=True) as db:
+        existing = db.execute(
+            "SELECT observed_at_ns FROM history_db.collection_history_index WHERE task_id=?", (admission.task_id,),
+        ).fetchone()
+        if existing is not None and existing != (row[4],):
+            raise ValueError("Switch LLDP terminal timestamp differs from the exact receipt")
+        _write_switch_lldp_current(db, site, row, schema="dynamic_db")
+        collection._commit_collection_finish(db, site, admission, **prepared)
 
 
 def _publish_verified_switch_lldp(site, row: tuple) -> None:
@@ -45,19 +87,7 @@ def _publish_verified_switch_lldp(site, row: tuple) -> None:
                 raise ValueError("Switch LLDP current requires rollback-format Dynamic")
             db.execute("BEGIN IMMEDIATE")
             try:
-                _qualify(db, site.site_id)
-                prior = db.execute(_READ, row[:2]).fetchone()
-                if prior != row:
-                    if prior is not None and (row[4] <= prior[4] or (row[2] == prior[2] and row[3] < prior[3])):
-                        raise ValueError("Switch LLDP current is stale or conflicts at the same timestamp")
-                    db.execute(
-                        """INSERT INTO switch_lldp_current
-                           (device_id,address_id,source_id,generation_id,observed_at_ns,evidence,neighbors_json)
-                           VALUES (?,?,?,?,?,?,?) ON CONFLICT(device_id,address_id) DO UPDATE SET
-                             source_id=excluded.source_id,generation_id=excluded.generation_id,
-                             observed_at_ns=excluded.observed_at_ns,evidence=excluded.evidence,
-                             neighbors_json=excluded.neighbors_json""", row,
-                    )
+                _write_switch_lldp_current(db, site, row, schema="main")
                 db.execute("COMMIT")
             except BaseException:
                 if db.in_transaction:

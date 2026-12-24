@@ -29,7 +29,8 @@ from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSamp
 from netconsole.core.v2_integer_identity import decode_id, encode_id
 from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    admit_collection_task, finish_collection_task, transition_collection_task,
+    _read_completed_raw_binding, admit_collection_task, finish_collection_task, read_collection_history_task,
+    transition_collection_task,
 )
 from netconsole.repositories.v2_persistent_switch_lldp import read_switch_lldp_current
 from netconsole.storage.v2_catalog_operator_receipt import (
@@ -252,6 +253,32 @@ class ProductSwitchLldpOwner:
             self._grant.slot, session=session, budget=self._budget, sample=self._sample, stop=self._stop,
         )
 
+    def _confirm_committed_projection(self, grant, admission, index_ids, witness):
+        # Pin owners still hold Tasks/History. A post-commit cleanup error
+        # must not reclassify a durably OBSERVED capture as RAW_ONLY.
+        locator = f"switch_lldp/session-{admission.session_id}/1.raw"
+        with _reserve_persistent_v2_collector(
+            grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
+        ) as site:
+            item = read_collection_history_task(site, admission.task_id)
+            if item is None:
+                return
+            if (item.outcome, item.observed_at_ns, item.raw_file_id, item.receipt_file_id) != (
+                "OBSERVED", witness.observed_at_ns, witness.raw_file_id, witness.receipt_file_id,
+            ) or item.fact_count is None:
+                raise ValueError("switch LLDP publication outcome could not be confirmed")
+            exact = _read_completed_raw_binding(
+                site, operation=admission.operation, locator=locator, source_id=admission.source_id,
+                generation_id=admission.generation_id, device_id=admission.device_id, address_id=admission.address_id,
+                role=admission.role, fact_count=item.fact_count, receipt_sha256=witness.receipt_sha256,
+            )
+            if exact != item:
+                raise ValueError("switch LLDP committed publication scope differs")
+        self._readback = ExactFiniteCollectionReadback(
+            admission, index_ids, "OBSERVED", item.fact_count, witness.receipt_sha256,
+            witness.raw_directory_id, witness.raw_file_id, witness.receipt_file_id, locator,
+        )
+
     def run(self, *, dispatch_id: str | None = None):
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("switch LLDP owner already active")
@@ -318,24 +345,31 @@ class ProductSwitchLldpOwner:
                         outcome, reason = "CANCELLED", "cancelled"
                     else:
                         try:
-                            count = publish_native_switch_lldp(witness)
+                            count = publish_native_switch_lldp(witness, admission=admission)
                         except NativeSwitchLldpParseFailure:
                             reason = "parse_failed"
-                        except (OSError, ValueError, RuntimeError, DatabaseError):
+                        except (OSError, ValueError, RuntimeError, DatabaseError) as publish_error:
+                            try:
+                                self._confirm_committed_projection(grant, admission, index_ids, witness)
+                            except (OSError, ValueError, RuntimeError, DatabaseError) as verification_error:
+                                raise publish_error from verification_error
+                            if self._readback is not None:
+                                raise
                             reason = "not_published"
                         else:
                             result = {**result, "status": "observed", "count": count}
                             outcome = "OBSERVED"
-                    with _reserve_persistent_v2_collector(
-                        grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
-                    ) as task_site:
-                        finish_collection_task(
-                            task_site, admission, outcome=outcome, fact_count=result["count"],
-                            raw_receipt_sha256=witness.receipt_sha256, raw_file_id=grant.slot.raw_file_id,
-                            receipt_file_id=grant.slot.receipt_file_id,
-                            raw_locator=f"switch_lldp/session-{grant.slot.session_id}/1.raw",
-                            observed_at_ns=witness.observed_at_ns,
-                        )
+                    if outcome != "OBSERVED":
+                        with _reserve_persistent_v2_collector(
+                            grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
+                        ) as task_site:
+                            finish_collection_task(
+                                task_site, admission, outcome=outcome, error_code=reason,
+                                raw_receipt_sha256=witness.receipt_sha256, raw_file_id=grant.slot.raw_file_id,
+                                receipt_file_id=grant.slot.receipt_file_id,
+                                raw_locator=f"switch_lldp/session-{grant.slot.session_id}/1.raw",
+                                observed_at_ns=witness.observed_at_ns,
+                            )
                     self._readback = ExactFiniteCollectionReadback(
                         admission, index_ids, outcome, result["count"], witness.receipt_sha256,
                         grant.slot.raw_directory_id, grant.slot.raw_file_id, grant.slot.receipt_file_id,
@@ -368,6 +402,12 @@ class ProductSwitchLldpOwner:
                         )
                     raise
                 except BaseException as exc:
+                    # If the Raw-only terminal write itself failed, do not
+                    # overwrite its pending exact admission with FAILED and
+                    # no receipt. Surface the real failure without recapture.
+                    if witness is not None:
+                        self._close_unconfirmed = False
+                        raise
                     with _reserve_persistent_v2_collector(
                         grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
                     ) as task_site:

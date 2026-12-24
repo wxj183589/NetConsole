@@ -239,6 +239,83 @@ def test_owned_exact_route_persists_raw_before_projection_and_never_reuses(prote
     assert owner.shutdown_drained
 
 
+@pytest.mark.parametrize("postcommit", [False, True])
+def test_lldp_terminal_failure_keeps_durable_current_and_raw(protected_switch, monkeypatch, postcommit):
+    from netconsole.repositories import v2_persistent_collection_tasks as tasks
+
+    f = protected_switch
+    request = f.slot.request
+    old = (100, "a" * 64, "[]")
+    with closing(sqlite3.connect(f.site.directory / "dynamic.sqlite3")) as db, db:
+        db.execute(
+            "INSERT INTO switch_lldp_current(device_id,address_id,source_id,generation_id,"
+            "observed_at_ns,evidence,neighbors_json) VALUES (?,?,?,?,?,?,?)",
+            (request.device_id, request.address_id, request.source_id, request.generation_id, *old),
+        )
+
+    class Session:
+        host = f.slot.approved_address
+
+        def send_command_timing(self, *_args, **_kwargs):
+            return (_HEADER + _ROW + _END).decode()
+
+    commit = tasks._commit_collection_finish
+
+    def fail_observed(db, site, admission, **fields):
+        commit(db, site, admission, **fields)
+        if fields["outcome"] == "OBSERVED":
+            raise sqlite3.OperationalError("injected terminal failure before COMMIT")
+
+    witness = []
+    publish = product.publish_native_switch_lldp
+
+    def record_projection(projection, *, admission):
+        witness.append((projection, admission))
+        result = publish(projection, admission=admission)
+        if postcommit:
+            raise OSError("injected interruption after COMMIT")
+        return result
+
+    if not postcommit:
+        monkeypatch.setattr(tasks, "_commit_collection_finish", fail_observed)
+    monkeypatch.setattr(product, "publish_native_switch_lldp", record_projection)
+    owner = f.owner(session=Session())
+    with TestClient(f.app(owner)) as client:
+        response = client.post(_PATH + "/collect", params=f.params, headers=_HEADERS)
+    if postcommit:
+        assert response.status_code == 503, response.text
+    else:
+        assert response.status_code == 200, response.text
+        assert (response.json()["status"], response.json()["reason"], response.json()["count"]) == (
+            "raw_only", "not_published", None,
+        )
+    approval, admission = witness[0]
+    with closing(sqlite3.connect(f.site.directory / "dynamic.sqlite3")) as db:
+        saved = db.execute("SELECT observed_at_ns,evidence,neighbors_json FROM switch_lldp_current").fetchone()
+    if postcommit:
+        assert saved[:2] == (approval.observed_at_ns, approval.receipt_sha256)
+    else:
+        assert saved == old
+    view = _ReadOnlySite(f.site.directory, f.site.site_id, Event())
+    item, raw, receipt = tasks.read_collection_raw_evidence(view, admission.task_id)
+    task = tasks.read_collection_task(view, admission.task_id)
+    assert (task.state, item.outcome, item.fact_count) == (
+        ("COMPLETED", "OBSERVED", 1) if postcommit else ("RAW_ONLY", "RAW_ONLY", None)
+    )
+    assert (item.observed_at_ns, item.raw_receipt_sha256, item.raw_file_id, item.receipt_file_id, item.raw_locator) == (
+        approval.observed_at_ns, approval.receipt_sha256, approval.raw_file_id, approval.receipt_file_id,
+        f"switch_lldp/session-{approval.session_id}/1.raw",
+    )
+    assert raw == _HEADER + _ROW + _END and sha256(receipt).hexdigest() == approval.receipt_sha256
+    assert owner.read_collection_evidence(admission.task_id).payload == raw
+    if not postcommit:
+        monkeypatch.setattr(tasks, "_commit_collection_finish", commit)
+        assert publish(approval, admission=admission) == 1
+        assert publish(approval, admission=admission) == 1
+        assert tasks.read_collection_task(view, admission.task_id).state == "COMPLETED"
+        assert tasks.read_collection_raw_evidence(view, admission.task_id)[1:] == (raw, receipt)
+
+
 def test_cancel_after_receiving_preserves_raw_as_cancelled_not_zero(protected_switch):
     f = protected_switch
 

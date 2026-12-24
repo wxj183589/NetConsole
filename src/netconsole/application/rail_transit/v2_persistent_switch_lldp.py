@@ -22,7 +22,8 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample, decide_pressure
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
-from netconsole.repositories.v2_persistent_switch_lldp import _publish_verified_switch_lldp
+from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission
+from netconsole.repositories.v2_persistent_switch_lldp import _finish_verified_switch_lldp, _publish_verified_switch_lldp
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
 _RAW_LIMIT = 4 * 1024 * 1024
@@ -328,7 +329,9 @@ class NativeSwitchLldpParseFailure(ValueError):
     """Verified durable Raw cannot be interpreted as a complete known LLDP table."""
 
 
-def publish_native_switch_lldp(approval: ApprovedSwitchLldpProjection) -> int:
+def publish_native_switch_lldp(
+    approval: ApprovedSwitchLldpProjection, *, admission: CollectionAdmission | None = None,
+) -> int:
     """Project only complete framed reported neighbors, including an explicit zero."""
     if runtime_mode() is not RuntimeMode.DESKTOP or type(approval) is not ApprovedSwitchLldpProjection:
         raise PermissionError("Switch LLDP requires trusted Desktop projection approval")
@@ -371,8 +374,15 @@ def publish_native_switch_lldp(approval: ApprovedSwitchLldpProjection) -> int:
             raise NativeSwitchLldpParseFailure(str(exc)) from exc
 
         _pin_switch_dynamic(root, site, approval, held)
-        _publish_verified_switch_lldp(site, (
+        row = (
             request.device_id, request.address_id, request.source_id, request.generation_id,
             stamp, approval.receipt_sha256, neighbors,
-        ))
+        )
+        if admission is None:
+            _publish_verified_switch_lldp(site, row)
+        else:
+            _finish_verified_switch_lldp(
+                site, admission, row, session_id=approval.session_id, role=request.role, count=len(rows),
+                raw_file_id=approval.raw_file_id, receipt_file_id=approval.receipt_file_id,
+            )
         return len(rows)

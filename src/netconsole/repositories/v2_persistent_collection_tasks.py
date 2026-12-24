@@ -160,7 +160,7 @@ def _tasks_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
 
 
 @contextmanager
-def _tasks_history_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
+def _tasks_history_transaction(site: _ReadOnlySite, *, include_dynamic: bool = False) -> Iterator[sqlite3.Connection]:
     """Commit the shared Tasks/History terminal state as one SQLite unit."""
     with site.transaction_guard():
         _require_collection_domains(site, "tasks", "history")
@@ -168,6 +168,10 @@ def _tasks_history_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connecti
         history_path = site.directory / "history.sqlite3"
         _no_live_journals(tasks_path)
         _no_live_journals(history_path)
+        if include_dynamic:
+            _require_collection_domains(site, "dynamic")
+            dynamic_path = site.directory / "dynamic.sqlite3"
+            _no_live_journals(dynamic_path)
         with closing(sqlite3.connect(tasks_path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA foreign_keys=ON")
@@ -187,6 +191,14 @@ def _tasks_history_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connecti
                 ]:
                     raise ValueError("persistent collection History identity changed before commit")
                 _verify_collection_schema(db, "history", schema="history_db")
+                if include_dynamic:
+                    # Only the native LLDP publisher opts in while holding the
+                    # verified Dynamic pin. Keep on-disk Tasks as SQLite main.
+                    db.execute("ATTACH DATABASE ? AS dynamic_db", (dynamic_path.as_uri() + "?mode=rw",))
+                    if db.execute("PRAGMA dynamic_db.journal_mode").fetchone() != ("delete",):
+                        raise ValueError("persistent collection Dynamic requires DELETE rollback journal mode")
+                    db.execute("PRAGMA history_db.synchronous=FULL")
+                    db.execute("PRAGMA dynamic_db.synchronous=FULL")
                 db.execute("BEGIN IMMEDIATE")
                 try:
                     _verify_collection_schema(db, "tasks")
@@ -199,7 +211,8 @@ def _tasks_history_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connecti
                         db.execute("ROLLBACK")
                     raise
             finally:
-                db.execute("DETACH DATABASE history_db")
+                if not include_dynamic:
+                    db.execute("DETACH DATABASE history_db")
 
 
 def admit_collection_task(
