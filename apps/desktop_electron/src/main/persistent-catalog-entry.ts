@@ -27,7 +27,7 @@ import { promptFirstSiteName } from './first-site-name-dialog'
 import { runPersistentFirstImport } from '../../scripts/persistent-first-run.mjs'
 import { runStaticCatalogImport, runSelectedStaticImport } from '../../scripts/persistent-catalog-import-action.mjs'
 import { runStaticCatalogExport, runSelectedStaticExport } from '../../scripts/persistent-catalog-export-action.mjs'
-import { runMachineReturnExport, runMachineTransferExport, runMachineTransferImport } from '../../scripts/persistent-machine-transfer-action.mjs'
+import { runMachineReturnExport, runMachineTransferExport, runMachineTransferImportWithNotice } from '../../scripts/persistent-machine-transfer-action.mjs'
 import { runCopyRecovery, runSelectedStoppedCopy } from '../../scripts/persistent-copy-recovery-action.mjs'
 import { runTracksideApExcelExport } from '../../scripts/persistent-trackside-ap-export-action.mjs'
 import { bindCatalogWindowTitle, catalogSiteLabel, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, requestReturnFromStoppedCopy, requestReopenStoppedCatalog, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
@@ -493,26 +493,17 @@ async function presentPersistentCatalog(
       click: () => {
         if (fileActionBusy() || !isCurrent()) return
         fileActionPending = (async () => {
-          const result = await runMachineTransferImport({
-            owned, isCurrent,
+          const notice = await runMachineTransferImportWithNotice({
+            owned, isCurrent, siteLabel: catalogSiteLabel(owned, owned.siteId), operationLabel: '通用 V2 从机回传',
             choose: options => dialog.showOpenDialog(window, { ...options, properties: ['openFile', 'dontAddToRecent'] }),
             confirm: async filename => (await dialog.showMessageBox(window, {
               type: 'question', title: '导入从机 V2 回传包',
-              message: `导入交换目录中的从机回传包 ${filename}？`,
-              detail: '将按来源代次建立本地主机整数 ID 映射，并把 Raw、Facts、Tasks 和 History 写入当前 V2 局点；重复包不会重复写入，版本冲突会拒绝。',
+              message: `将交换目录中的从机回传包 ${filename} 导入「${catalogSiteLabel(owned, owned.siteId)}」？`,
+              detail: '将核对已登记来源和代次，按所选包实际包含的有效资源及采集记录提交；重复包不会重复写入，版本冲突会拒绝。',
               buttons: ['取消', '导入'], defaultId: 0, cancelId: 0, noLink: true,
             })).response === 1,
-          }).catch(() => 'failed' as const)
-          if (!isCurrent() || result === 'cancelled' || result === 'unavailable') return
-          const messages = {
-            metadata_upgrade_required: '当前局点尚未安全启用设备档案扩展。请先完成设备档案配置，再重新导入。',
-            metadata_conflict: '设备档案已存在不同确认值。请先人工核对；不会自动覆盖，若此前导入中断请保留检查点。',
-            imported: '从机回传包已导入，资源映射、Raw、Facts、Tasks 和 History 已提交。',
-            outside: '只能从管理员预先批准的交换目录读取回传包。',
-            failed: '未能导入从机回传包；可能是版本冲突、整数关联冲突或写入授权不可用。',
-            unconfirmed: '没有收到导入确认，请先检查当前局点和 History，不要直接重试。',
-          }
-          await dialog.showMessageBox(window, { message: messages[result], type: result === 'imported' ? 'info' : 'warning' })
+          })
+          if (isCurrent() && notice) await dialog.showMessageBox(window, notice)
         })().catch(() => undefined).finally(() => { fileActionPending = undefined })
       },
     })
@@ -553,21 +544,16 @@ async function presentPersistentCatalog(
       click: () => {
         if (fileActionBusy() || !isCurrent()) return
         fileActionPending = (async () => {
-          const result = await runMachineTransferImport({
-            owned, isCurrent, heartbeat: !quickPing && !syslog && !mrMesh && !acMesh && !runtimeLldp && !runtimeOptical && !runtimeBase, quickPing, syslog, mrMesh, acMesh, runtimeLldp, runtimeOptical, runtimeBase,
+          const notice = await runMachineTransferImportWithNotice({
+            owned, isCurrent, siteLabel: catalogSiteLabel(owned, owned.siteId), operationLabel: label, heartbeat: !quickPing && !syslog && !mrMesh && !acMesh && !runtimeLldp && !runtimeOptical && !runtimeBase, quickPing, syslog, mrMesh, acMesh, runtimeLldp, runtimeOptical, runtimeBase,
             choose: options => dialog.showOpenDialog(window, { ...options, properties: ['openFile', 'dontAddToRecent'] }),
             confirm: async filename => (await dialog.showMessageBox(window, {
-              type: 'question', title: `导入 ${label} 回传包`, message: `导入 ${filename}？`,
-              detail: '请先停止采集。只接收当前局点已登记的其他电脑来源和代次，核对原始探测证据并建立本地身份映射；不会导回本机或重复写入，也不接收其他采集类型。',
+              type: 'question', title: `导入 ${label} 回传包`, message: `将 ${filename} 导入「${catalogSiteLabel(owned, owned.siteId)}」的 ${label} 业务？`,
+              detail: '请先停止采集。只接收当前局点已登记的其他电脑来源和代次，核对与所选业务对应的原始证据；不会导回本机或重复写入，也不接收其他采集类型。',
               buttons: ['取消', '确认导入'], defaultId: 0, cancelId: 0,
             })).response === 1,
-          }).catch(() => 'failed' as const)
-          if (!isCurrent() || result === 'cancelled' || result === 'unavailable') return
-          const messages = { metadata_upgrade_required: '当前局点尚未安全启用设备档案扩展，请先完成设备档案配置。',
-            metadata_conflict: '设备档案确认值冲突，请人工核对，不会自动覆盖。若此前导入中断请保留检查点。', imported: `${label} 回传包已核对，已存在的映射与记录不会重复导入。`,
-            outside: '请选择已登记交换目录。', failed: '导入失败，请检查停止状态、来源登记和身份或版本冲突。',
-            unconfirmed: '未收到确认，请先检查局点 History。' }
-          await dialog.showMessageBox(window, {message:messages[result],type:result === 'imported' ? 'info':'warning'})
+          })
+          if (isCurrent() && notice) await dialog.showMessageBox(window, notice)
         })().catch(() => undefined).finally(() => { fileActionPending = undefined })
       },
     })

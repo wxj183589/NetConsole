@@ -37,3 +37,10 @@ export function runMachineReturnExport(options: {
   runtimeOptical?: boolean
   runtimeBase?: boolean
 }): Promise<MachineTransferExportResult | 'cancelled' | 'unavailable' | 'outside'>
+
+
+export function runMachineTransferImportWithNotice(options: Parameters<typeof runMachineTransferImport>[0] & {
+  siteLabel: string
+  operationLabel: string
+  confirm: (filename: string) => Promise<boolean>
+}): Promise<{ type: 'info' | 'warning'; title: string; message: string; detail: string } | undefined>
