@@ -33,6 +33,42 @@ def test_daily_coverage_prioritizes_pinned_then_unseen_then_partial() -> None:
     assert "covered" not in {item.train_id for item in ordered}
 
 
+def test_supervisor_keeps_scheduler_alive_when_startup_recovery_fails() -> None:
+    events: list[dict] = []
+    supervisor = object.__new__(GroundUnattendedSupervisor)
+    supervisor.site_id = "site-a"
+    supervisor.repository = SimpleNamespace(
+        get_active_run=lambda: {"run_id": "run-a"},
+        add_event=lambda **values: events.append(values),
+    )
+    supervisor._stop_event = threading.Event()
+    supervisor._wake_event = threading.Event()
+    supervisor.tick_seconds = 0
+    supervisor._tick_error_fingerprint = ""
+    supervisor._tick_error_started_at = 0.0
+    supervisor._tick_error_last_at = 0.0
+    supervisor._tick_error_summary_at = 0.0
+    supervisor._tick_error_count = 0
+    supervisor._tick_consecutive_failure_count = 0
+    supervisor._recover_on_start = lambda: (_ for _ in ()).throw(
+        RuntimeError("corrupt archive")
+    )
+
+    def tick_once() -> None:
+        supervisor._stop_event.set()
+
+    supervisor._tick = tick_once
+    supervisor._run()
+
+    assert events == [{
+        "run_id": "run-a",
+        "event_type": "supervisor_recovery_failed",
+        "severity": "error",
+        "title": "无人值守启动恢复失败",
+        "message": "RuntimeError: corrupt archive",
+    }]
+
+
 def test_monitor_only_and_deep_disabled_do_not_cancel_depot_ping() -> None:
     for policy in (
         {"monitor_only": True},
