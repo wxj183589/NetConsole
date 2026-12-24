@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
-  createIntegerCatalogDevice, getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingApprovedTarget, getIntegerQuickPingHistory, getIntegerQuickPingStatus, getIntegerRuntimeReady, listIntegerCatalogDevices,
+  checkIntegerSiteDatabaseHealth, createIntegerCatalogDevice, getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingApprovedTarget, getIntegerQuickPingHistory, getIntegerQuickPingStatus, getIntegerRuntimeReady, listIntegerCatalogDevices,
   retireIntegerCatalogDevice, updateIntegerCatalogDevice,
   formatQuickPingCorrelation, integerQuickPingIdText, parseQuickPingCorrelation, registerIntegerQuickPingLocalSource, startIntegerQuickPing, stopIntegerQuickPing,
 } from './v2IntegerCatalog'
@@ -76,6 +76,25 @@ describe('V2 integer catalog API', () => {
       '/api/v2/integer/catalog/site-profile?site_id=41',
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     )
+  })
+
+  it('propagates release of the scoped read-only health request to the actual transport', async () => {
+    let transport!:AbortSignal
+    const fetchMock=vi.fn(async (_url:RequestInfo|URL,init?:RequestInit)=>new Promise<Response>((_resolve,reject)=>{
+      transport=init!.signal!
+      transport.addEventListener('abort',()=>reject(new DOMException('Aborted','AbortError')),{once:true})
+    }))
+    vi.stubGlobal('fetch',fetchMock)
+    const controller=new AbortController()
+    const launch='a'.repeat(32)
+    const result=checkIntegerSiteDatabaseHealth('41',launch,controller.signal)
+    const settled=expect(result).rejects.toBeDefined()
+    expect(fetchMock).toHaveBeenCalledWith(`/api/v2/integer/catalog/site-storage/health?site_id=41&requested_launch_id=${launch}`,
+      expect.objectContaining({method:'POST',body:JSON.stringify({confirmed:true}),signal:expect.any(AbortSignal)}))
+    controller.abort()
+    await settled
+    expect(transport.aborted).toBe(true)
+    expect(fetchMock).toHaveBeenCalledOnce()
   })
 
   it('writes only the native integer device fields and keeps site scope in the URL', async () => {
