@@ -60,10 +60,10 @@ onBeforeUnmount(()=>{unsubscribe();invalidate()})
 </script>
 <template>
   <el-card shadow="never">
-    <template #header><h2>网络诊断 · DNS 查询 / Traceroute</h2></template>
-    <p>仅在开始后使用 Windows 标准系统工具处理单个明确目标。DNS 为主机名，Traceroute 为单个 IP，最长 25 秒，不执行扫描。只检测有权限的目标。</p>
+    <template #header><h2>网络诊断 · 单个 Ping / DNS 查询 / Traceroute</h2></template>
+    <p>仅在开始后使用 Windows 标准系统工具处理单个明确目标。DNS 为主机名，单个 Ping 与 Traceroute 为单个 IP。Ping 仅发送一次请求（等待上限 1 秒），不启动采集任务、不生成历史记录。诊断命令最长 25 秒，不执行扫描。只检测有权限的目标。</p>
     <div class="host-controls">
-      <label>类型 <select v-model="kind" :disabled="Boolean(running)" @change="target=kind==='dns'?'localhost':'127.0.0.1'"><option value="dns">DNS 查询</option><option value="traceroute">Traceroute</option></select></label>
+      <label>类型 <select v-model="kind" :disabled="Boolean(running)" @change="target=kind==='dns'?'localhost':'127.0.0.1'"><option value="dns">DNS 查询</option><option value="single_ping">单个 Ping</option><option value="traceroute">Traceroute</option></select></label>
       <label>目标 <el-input v-model="target" :disabled="Boolean(running)"/></label>
       <el-button type="primary" :disabled="Boolean(running)" data-testid="native-host-start" @click="start">开始诊断</el-button>
       <el-button v-if="running" :disabled="stopping" data-testid="native-host-stop" @click="stop">{{stopping?'等待原进程退出':result?.status==='drain_unconfirmed'?'重试确认退出':'停止'}}</el-button>

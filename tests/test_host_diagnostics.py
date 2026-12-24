@@ -10,6 +10,8 @@ from netconsole.services.network_tools import host_diagnostics
     [
         ("traceroute", "127.0.0.1", "tracert.exe", ["-d", "-h", "12", "-w", "500", "127.0.0.1"]),
         ("dns", "localhost", "nslookup.exe", ["-timeout=2", "-retry=1", "localhost."]),
+        ("single_ping", "127.0.0.1", "ping.exe", ["-4", "-n", "1", "-w", "1000", "127.0.0.1"]),
+        ("single_ping", "::1", "ping.exe", ["-6", "-n", "1", "-w", "1000", "::1"]),
     ],
 )
 def test_diagnostic_uses_fixed_system_program(monkeypatch, kind, target, program, args):
