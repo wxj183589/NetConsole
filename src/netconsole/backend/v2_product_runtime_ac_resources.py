@@ -10,7 +10,7 @@ from netconsole.backend.v2_product_fit_ap_credentials import PendingAcResourceCr
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
 from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
 from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator
-from netconsole.core.v2_integer_identity import encode_id
+from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task,
 )

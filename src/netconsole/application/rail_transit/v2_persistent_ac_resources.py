@@ -246,6 +246,7 @@ def verify_ac_resource_readback(site, item, payload: bytes):
         site,task_id=item.task_id,session_id=item.session_id,ac_id=item.device_id,address_id=item.address_id,
         source_id=item.source_id,generation_id=item.generation_id,observed_at_ns=item.observed_at_ns,
         evidence=sha256(payload).hexdigest(),resources=list(rows),
+        allow_prior_processing_time=True,
     )
     if count != item.fact_count:
         raise ValueError("AC resource exact indexed Fact count differs")

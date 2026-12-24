@@ -148,6 +148,24 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             assert client.get(path,params=params,headers=headers).json()["items"][0]["ap_name"]=="AP-01"
             with closing(site._open("history")) as db:
                 assert db.execute("SELECT count(*) FROM fit_ap_resource_facts").fetchone()==(1,)
+            # Previously published V2 records saved the parser's actual
+            # processing timestamp. Do not rewrite it and do not treat it as
+            # another device observation. Verify all Raw-derived fields.
+            with closing(site._open("history",writable=True)) as db,db:
+                prior=json.loads(db.execute("SELECT resources_json FROM fit_ap_resource_facts WHERE task_id=?",(result.json()["task_id"],)).fetchone()[0])
+                prior[0]["updated_at"]="2040-01-01T00:00:00+00:00"
+                old_encoded=json.dumps(prior,ensure_ascii=True,sort_keys=True,separators=(",",":"),allow_nan=False)
+                db.execute("UPDATE fit_ap_resource_facts SET resources_json=? WHERE task_id=?",(old_encoded,result.json()["task_id"]))
+            retained=owner.read_collection_evidence(int(result.json()["task_id"]))
+            assert retained.payload==proof.payload
+            with closing(site._open("history")) as db:
+                assert db.execute("SELECT resources_json FROM fit_ap_resource_facts WHERE task_id=?",(result.json()["task_id"],)).fetchone()==(old_encoded,)
+            with closing(site._open("history",writable=True)) as db,db:
+                prior[0]["ap_name"]="UNEXPECTED"
+                db.execute("UPDATE fit_ap_resource_facts SET resources_json=? WHERE task_id=?",
+                    (json.dumps(prior,ensure_ascii=True,sort_keys=True,separators=(",",":")),result.json()["task_id"]))
+            with pytest.raises(ValueError,match="committed Fact differs"):
+                owner.read_collection_evidence(int(result.json()["task_id"]))
             # A valid Raw digest and matching terminal index cannot hide
             # corrupted immutable business Facts.
             with closing(site._open("history",writable=True)) as db,db:
@@ -171,3 +189,108 @@ def test_runtime_ac_resource_capability_requires_both_actual_schemas(ordinary,do
         db.execute(f"DROP TABLE {table}")
     with pytest.raises((ValueError,RuntimeError)):
         qualify_runtime_ac_resource(site)
+
+
+def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, monkeypatch):
+    from hashlib import sha256
+    from itertools import count
+    from time import monotonic,sleep
+    from datetime import datetime,timedelta,timezone
+    from netconsole.backend import v2_product_ssh_credentials as local_ssh
+    from netconsole.backend import v2_product_local_source as profile
+    from netconsole.backend.v2_product_ac_resource_batch import ac_resource_batch_private_command
+    from netconsole.services import h3c_ac_collect_service as parser
+    f=ordinary;site=f.site
+    targets=[]
+    for name,role,ip in (("AC batch backup","BACKUP","192.0.2.81"),("AC batch primary","PRIMARY","192.0.2.82")):
+        ac=site.register_device(name,kind="ac")
+        if role=="BACKUP":site.register_management_address(ac,"PRIMARY","192.0.2.90")
+        address=site.register_management_address(ac,role,ip)
+        targets.append(dict(ac_id=str(ac),address_id=str(address),role=role,address=ip))
+    vault={}
+    def protect(payload,entropy):
+        cipher=sha256(payload+entropy).digest();vault[(cipher,entropy)]=payload;return cipher
+    monkeypatch.setattr(local_ssh,"protect_windows_data",protect)
+    monkeypatch.setattr(local_ssh,"unprotect_windows_data",lambda c,e:vault[(c,e)])
+    monkeypatch.setattr(local_ssh,"_protected_profile",profile._protected_profile)
+    monkeypatch.setattr(local_ssh,"_write_marker_handle",lambda p,b:p.write_bytes(b))
+    store=local_ssh.ProductSshCredentialStore(f.runtime)
+    for item in targets:
+        store.save(int(item["ac_id"]),int(item["address_id"]),local_ssh.SshConfiguration(22,"fixture","synthetic"))
+    monkeypatch.setattr(raw,"pin_persistent_windows_root",admission_module.pin_persistent_windows_root)
+    monkeypatch.setattr(raw,"_reserve_persistent_v2_collector",admission_module._reserve_persistent_v2_collector)
+    monkeypatch.setattr(fixed,"pin_persistent_windows_root",admission_module.pin_persistent_windows_root)
+    monkeypatch.setattr(fixed,"_reserve_persistent_v2_collector",admission_module._reserve_persistent_v2_collector)
+    monkeypatch.setattr(raw,"runtime_mode",lambda:RuntimeMode.DESKTOP)
+    monkeypatch.setattr(capture,"runtime_mode",lambda:RuntimeMode.DESKTOP)
+    publish=raw._publish_approved_empty_pair
+    monkeypatch.setattr(raw,"_publish_approved_empty_pair",lambda *a,**kw:publish(*a,**kw,write_and_flush=lambda p,b:p.write_bytes(b)))
+    # Advancing the parser processing clock reproduces a delayed immutable Raw reparse, without sleep.
+    times=count()
+    monkeypatch.setattr(parser,"_now",lambda:(datetime(2040,1,1,tzinfo=timezone.utc)+timedelta(seconds=next(times))).isoformat(timespec="seconds"))
+    calls=[]
+    class Host:
+        def __init__(self,address):self.host=address
+        def send_command_timing(self,command,**kwargs):
+            calls.append((self.host,command));return _OUTPUTS[command]
+    @contextmanager
+    def session(slot,*,credential_provider,**kwargs):
+        assert credential_provider(slot).slot==slot
+        host=Host(slot.capture.approved_address)
+        yield host
+        calls.append((host.host,"closed"))
+    monkeypatch.setattr(fixed,"open_native_ac_resource_ssh_session",session)
+    budget=ResourceBudget()
+    owner=ProductRuntimeAcResourceCoordinator(f.runtime,"AC_FIT_AP_RESOURCES",budget=budget,sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+    @contextmanager
+    def live_scope(enrollment,**kwargs):
+        view=_ReadOnlySite(site.directory,site.site_id,Event(),domains=("static",))
+        try:yield view
+        finally:view.closed.set()
+    monkeypatch.setattr(product,"open_pinned_live_static_catalog_scope",live_scope)
+    scope={"site_id":str(site.site_id),"requested_launch_id":f.launch}
+    headers={DESKTOP_SESSION_HEADER:"b"*32}
+    path="/api/v2/integer/catalog/ac-fit-ap-resources"
+    def start(token,items):
+        output=StringIO()
+        assert ac_resource_batch_private_command({"command":"start-ac-resource-batch","request_id":token,
+            "site_id":str(site.site_id),"launch_id":f.launch,"targets":items},coordinator=owner,
+            site_id=site.site_id,launch_id=f.launch,running=lambda:True,output=output)
+        assert json.loads(output.getvalue())["status"]=="accepted"
+    with product.open_v2_persistent_catalog(f.runtime.enrollment,session_token="b"*32,launch_id=f.launch,
+        live_static_enrollment=f.runtime.live_static_enrollment,runtime_admission=f.runtime,
+        runtime_finite_owners={"AC_FIT_AP_RESOURCES":owner}) as app, TestClient(app) as client:
+        def finished():
+            end=monotonic()+10
+            while monotonic()<end:
+                response=client.get(path+"/batch/status",params=scope,headers=headers)
+                assert response.status_code==200,response.text
+                result=response.json()
+                if result["status"] not in {"running","preflight"}:return result
+                sleep(.025)
+            raise AssertionError("AC group did not finalize")
+        # Backend must reject a forged/stale chosen address rather than collect the primary.
+        start("a"*32,[targets[0]|{"address":"192.0.2.99"},targets[1]])
+        blocked=finished()
+        assert blocked["items"][0]["state"]=="blocked" and not calls
+        start("b"*32,targets)
+        result=finished()
+        assert result["status"]=="completed",json.dumps(result,ensure_ascii=False)
+        assert [row["state"] for row in result["items"]]==["observed","observed"]
+        assert sorted(calls)==sorted((target["address"],command) for target in targets for command in (*capture.FIT_AP_RESOURCE_COMMANDS,"closed"))
+        for target,row in zip(targets,result["items"],strict=True):
+            assert all(row[key]==target[key] for key in ("ac_id","address_id","role","address"))
+            assert row["fact_count"]==1 and row["raw_receipt_sha256"]
+            task_id=str(row["task_id"])
+            current=client.get(path,params=scope|{"ac_id":target["ac_id"],"address_id":target["address_id"]},headers=headers)
+            assert current.status_code==200 and current.json()["items"][0]["ap_name"]=="AP-01"
+            history=client.get("/api/v2/integer/collection-history",params=scope|{"operation":"AC_FIT_AP_RESOURCES",
+                "device_id":target["ac_id"],"address_id":target["address_id"]},headers=headers)
+            assert history.status_code==200 and str(history.json()["items"][0]["task_id"])==task_id
+            original=client.get(f"/api/v2/integer/collection-history/{task_id}/raw",params=scope,headers=headers)
+            assert original.status_code==200 and json.loads(original.content)==_OUTPUTS
+            # The subsequent read must verify the previously committed resource Fact, not a new projection.
+            proof=owner.read_collection_evidence(int(task_id))
+            assert json.loads(proof.payload)==_OUTPUTS and proof.task.state=="COMPLETED"
+        assert len(set(row["task_id"] for row in result["items"]))==2
+    assert owner.shutdown_drained

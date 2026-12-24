@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import re
@@ -84,12 +85,17 @@ def _resource_rows(outputs: dict[str, str], ac_id: int, observed_at_ns: int) -> 
         outputs, str(ac_id), f"v2-{observed_at_ns}", "",
         collected_at=str(observed_at_ns),
     )
+    # Legacy parser metadata uses its wall clock for updated_at. A V2
+    # immutable Fact must reparse identically after restart or delayed
+    # concurrent capture. Use the exact retained observation clock instead.
+    observed_utc=datetime.fromtimestamp(observed_at_ns//1_000_000_000,timezone.utc).isoformat(timespec="seconds")
     normalized: list[dict[str, object]] = []
     for row in rows:
         item = {
             key: value for key, value in row.items()
             if key not in {"ac_device_uuid", "collect_run_uuid", "raw_log_path"} and value is not None
         }
+        item["updated_at"]=observed_utc
         try:
             json.dumps(item, ensure_ascii=False, allow_nan=False)
         except (TypeError, ValueError):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import closing, nullcontext
+from datetime import datetime
 import json
 import re
 import sqlite3
@@ -206,9 +207,35 @@ def read_fit_ap_resource_current(site, *, ac_id: int, address_id: int) -> dict:
     }
 
 
+def _same_resource_projection_except_processing_time(stored_json: str, expected_json: str) -> bool:
+    """Old V2 Facts retain parser processing-time metadata, not Raw evidence.
+
+    Do not alter it or reinterpret it as a device timestamp. Only that known
+    wall-clock field can differ on an independently verified Raw reparse;
+    every other business field, row order, identity and digest stays exact.
+    """
+    try:
+        if len(stored_json.encode("utf-8"))>_MAX_RESOURCES_BYTES:return False
+        stored=json.loads(stored_json);expected=json.loads(expected_json)
+        if _resources_json(stored)!=stored_json or len(stored)!=len(expected):return False
+        for old,new in zip(stored,expected,strict=True):
+            if _resources_json([old])==_resources_json([new]):continue
+            if "updated_at" not in old or "updated_at" not in new:return False
+            for value in (old["updated_at"],new["updated_at"]):
+                if (type(value) is not str or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00",value)
+                        or datetime.fromisoformat(value).isoformat(timespec="seconds")!=value):
+                    return False
+            if _resources_json([{key:value for key,value in old.items() if key!="updated_at"}])!=_resources_json([
+                {key:value for key,value in new.items() if key!="updated_at"}]):
+                return False
+        return True
+    except (TypeError,ValueError,AttributeError):return False
+
+
 def verify_fit_ap_resource_fact(
     site, *, task_id: int, session_id: int, ac_id: int, address_id: int,
     source_id: int, generation_id: int, observed_at_ns: int, evidence: str, resources: list[dict],
+    allow_prior_processing_time: bool = False,
 ) -> int:
     """Verify the immutable exact History fact, never rely on newer Current."""
     if not site.active():
@@ -224,6 +251,8 @@ def verify_fit_ap_resource_fact(
                       observed_at_ns,evidence,resources_json FROM fit_ap_resource_facts WHERE task_id=?""",
             (task_id,),
         ).fetchone()
-    if row != expected or not site.active():
+    compatible=(row!=expected and allow_prior_processing_time and row is not None and row[:-1]==expected[:-1]
+                and _same_resource_projection_except_processing_time(row[-1],expected[-1]))
+    if not site.active() or row!=expected and not compatible:
         raise ValueError("FIT-AP resource committed Fact differs from exact Raw projection")
     return len(resources)
