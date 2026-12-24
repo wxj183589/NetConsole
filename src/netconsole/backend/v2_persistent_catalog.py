@@ -2683,15 +2683,24 @@ def open_v2_persistent_catalog(
             )
             with live_targets_lock:
                 live_scope_targets = list(live_targets.values())
-            aggregate_pending = result is None and aggregate_start_lock.locked()
+            with quick_ping_scope_lock:
+                aggregate_pending = result is None and aggregate_start_lock.locked()
+                cycle_status = unattended_cycles.snapshot()
+                reserved_owners = []
+                if aggregate_pending or cycle_status["active"]:
+                    if aggregate_quick_ping_selected:
+                        reserved_owners.append("quick_ping")
+                    if aggregate_heartbeat_selected:
+                        reserved_owners.append("heartbeat")
             return {
                 "state": state, "terminal_for_launch": stopping,
                 "aggregate_request_pending": aggregate_pending,
                 "aggregate_start_available": (runtime_admission is not None and state == "OPEN"
-                    and not aggregate_pending and not unattended_cycles.active
+                    and not aggregate_pending and not cycle_status["active"]
                     and not runtime_heartbeat_batch.busy and runtime_admission.local_source_state() == "READY"),
-                **({"cycle": unattended_cycles.snapshot(), "heartbeat_batch": hb_batch_state,
-                    "live_targets": live_scope_targets} if runtime_admission is not None else {}),
+                **({"cycle": cycle_status, "heartbeat_batch": hb_batch_state,
+                    "live_targets": live_scope_targets, "aggregate_reserved_owners": reserved_owners}
+                   if runtime_admission is not None else {}),
                 "availability": (
                     "EMPTY" if configured_count == 0 else
                     "PARTIAL" if configured_count < len(configured) else "ALL_CONFIGURED"

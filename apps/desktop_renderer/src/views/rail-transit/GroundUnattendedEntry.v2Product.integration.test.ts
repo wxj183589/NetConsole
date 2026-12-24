@@ -31,6 +31,7 @@ const runtime = vi.hoisted(() => ({
   resourceAction:undefined as string|undefined,
   heartbeatBatch: undefined as Record<string,unknown> | undefined,
   liveTargets: undefined as Array<Record<string,unknown>> | undefined,
+  reservedOwners: undefined as string[] | undefined, heartbeatReady:false, heartbeatStartBody:undefined as unknown,
 }))
 vi.mock('../../router/v2ProductGuard', () => ({ isV2ProductMode: () => runtime.product }))
 vi.mock('../../platform/runtime', async importOriginal => ({
@@ -90,6 +91,7 @@ function aggregateSnapshot() {
     ...(runtime.cycle ? {cycle:runtime.cycle} : {}),
     ...(runtime.heartbeatBatch ? {heartbeat_batch:runtime.heartbeatBatch} : {}),
     ...(runtime.liveTargets ? {live_targets:runtime.liveTargets} : {}),
+    ...(runtime.reservedOwners ? {aggregate_reserved_owners:runtime.reservedOwners} : {}),
     owners: {
       quick_ping: {...activeOwner,state:runtime.ownerStates.quick_ping||activeOwner.state}, heartbeat: {...activeOwner,state:runtime.ownerStates.heartbeat||activeOwner.state},
       syslog: failed ? { ...activeOwner, drain: 'FINALIZATION_FAILED' } : {...activeOwner,state:runtime.ownerStates.syslog||activeOwner.state},
@@ -185,7 +187,8 @@ function installTransport() {
         runtime.drainState = runtime.stopResults.shift() || 'DRAINED'
         return response(aggregateSnapshot(), runtime.drainState === 'DRAIN_PENDING' ? 202 : runtime.drainState === 'DRAIN_FAILED' ? 503 : 200)
       }
-      case 'heartbeat/status': return response({ ...binding, run_id: 7, state: 'RUNNING', drained: false, drain_unconfirmed: false })
+      case 'heartbeat/status': return response(runtime.heartbeatReady ? {...binding,run_id:null,state:'READY',drained:true,drain_unconfirmed:false,runtime_selection_required:true,runtime_admission:true} : { ...binding, run_id: 7, state: 'RUNNING', drained: false, drain_unconfirmed: false })
+      case 'heartbeat/start': {runtime.heartbeatStartBody=JSON.parse(String(options.body));return response({...binding,run_id:7,state:'RUNNING',drained:false,drain_unconfirmed:false,runtime_selection_required:true,runtime_admission:true,target:{device_id:4,address_id:5,role:'PRIMARY',address:'192.0.2.10'}},202)}
       case 'heartbeat/history/scope': return response({})
       case 'heartbeat/stop': return response({ ...binding, run_id: 7, state: 'COMPLETED', drained: true, drain_unconfirmed: false })
       case 'heartbeat/readback': return response({ ...binding, run_id: 7, count: 1, readback: [{
@@ -253,7 +256,7 @@ beforeEach(() => {
   runtime.requests.length = 0
   runtime.taskRuns = []
   runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false;runtime.taskGate=undefined;runtime.failStatus=false;runtime.loseStopResponse=false; runtime.failCatalog=false;runtime.failListener=false;runtime.catalogGate=undefined;runtime.batchMode=false
-  runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.ownerStates={};runtime.resourceAction=undefined;runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined
+  runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.ownerStates={};runtime.resourceAction=undefined;runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined;runtime.reservedOwners=undefined;runtime.heartbeatReady=false;runtime.heartbeatStartBody=undefined
   runtime.listeners.clear()
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: siteId, display_name: 'Synthetic site', revision: launchId })
@@ -265,6 +268,31 @@ afterEach(() => {
 })
 
 describe('GroundUnattendedEntry V2 product integration — actual mature native pages', () => {
+  it.each([['quick_ping',true],['heartbeat',false],[undefined,false]])('permits only independent real Heartbeat start with a verified %s aggregate reservation',async(owner,allowed)=>{
+    runtime.cycle={active:true,state:'WAITING',period_seconds:7,rounds_started:1,rounds_completed:1,last_results:[{owner:owner==='heartbeat'?'heartbeat':'quick_ping',status:'COMPLETED'}],fault:null}
+    runtime.reservedOwners=owner?[owner]:undefined
+    runtime.heartbeatReady=true
+    const wrapper=await openPage('heartbeat')
+    try{
+      await waitPage(wrapper,'.native-heartbeat-page')
+      const component=wrapper.getComponent({name:'HeartbeatPage'})
+      const vm=component.vm as unknown as {selectNativeDevice:(id:string)=>Promise<void>;selectNativeAddress:(id:string)=>void;nativeCanStart:boolean}
+      await vm.selectNativeDevice('4')
+      vm.selectNativeAddress('5')
+      await flushPromises()
+      const start=wrapper.findAll('button').find(button=>button.text()==='开始检测')!
+      expect(start.element.disabled).toBe(!allowed)
+      if(allowed){
+        await start.trigger('click');await flushPromises()
+        await vi.waitFor(()=>expect(runtime.heartbeatStartBody,wrapper.text()).toEqual({device_id:'4',address_id:'5'}))
+        expect(countPath('/heartbeat/start')).toBe(1)
+        expect(runtime.cycle?.active).toBe(true)
+        expect(countPath('/unattended/stop')).toBe(0)
+      }else expect(countPath('/heartbeat/start')).toBe(0)
+      assertNoLegacy()
+    }finally{wrapper.unmount()}
+  })
+
   it('shows persisted Heartbeat, Syslog and AC resource task outcomes returned by the formal V2 Tasks caller', async () => {
     runtime.taskRuns = [
       { owner: 'heartbeat', identity_origin: 'HOST_BOUND_RUN', run_id: 7, session_id: null, tasks_binding: 'READ', tasks: [

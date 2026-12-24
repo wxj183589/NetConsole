@@ -137,8 +137,10 @@ function assertFactRows(response: IntegerHeartbeatBinding, rows: IntegerHeartbea
 async function requestStatus(
   scope: IntegerHeartbeatScope, endpoint: 'status' | 'start' | 'stop', signal?: AbortSignal, selection?: {deviceId: string; addressId: string},
 ): Promise<IntegerHeartbeatStatus> {
-  if (selection && (integerHeartbeatIdText(selection.deviceId) !== selection.deviceId
-      || integerHeartbeatIdText(selection.addressId) !== selection.addressId || endpoint !== 'start'))
+  // Renderer selections are canonical decimal text, regardless of whether a
+  // compact returned wire ID was numeric or a large ID was a string.
+  const selectedId = (id: unknown): id is string => typeof id === 'string' && id === id.trim() && validIntegerId(id)
+  if (selection && (!selectedId(selection.deviceId) || !selectedId(selection.addressId) || endpoint !== 'start'))
     throw new Error('请选择有效的设备及管理地址')
   const result = await apiRequest<IntegerHeartbeatStatus>(heartbeatPath(scope, endpoint), {
     ...(endpoint === 'status' ? {} : { method: 'POST' }),

@@ -296,3 +296,14 @@ it('accepts FAILED optical Raw only with exact digest and no verified Facts or c
     await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('FIT-AP 光衰持久任务范围未确认')
   }
 })
+
+
+it.each([[[]],[['syslog']],[['quick_ping','quick_ping']],[['heartbeat']]])(
+  'rejects invalid active aggregate reservation evidence %j',async reserved=>{
+    const value={...ready,owners:{...ready.owners,quick_ping:{configured:true,state:'READY',drain:'NOT_PROBED'}},
+      cycle:{active:true,state:'WAITING',period_seconds:7,rounds_started:1,rounds_completed:1,last_results:[{owner:'quick_ping',status:'COMPLETED'}],fault:null},
+      aggregate_reserved_owners:reserved}
+    vi.stubGlobal('fetch',vi.fn(async()=>json(value)))
+    await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('预约所有者')
+  },
+)
