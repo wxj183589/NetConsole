@@ -73,6 +73,7 @@ class CollectionTaskStatus:
     outcome: str | None
     fact_count: int | None
     completed_at_ns: int | None
+    raw_receipt_sha256: str | None = None
 
 
 def _positive(value: int, label: str) -> int:
@@ -499,7 +500,8 @@ def read_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskSta
         db.execute("BEGIN")
         _verify_collection_schema(db, "tasks")
         row = db.execute(
-            "SELECT ca.task_id,ca.session_id,ca.operation,t.state,ca.outcome,ca.fact_count,ca.completed_at_ns "
+            "SELECT ca.task_id,ca.session_id,ca.operation,t.state,ca.outcome,ca.fact_count,ca.completed_at_ns,"
+            "ca.raw_receipt_sha256 "
             "FROM collection_admissions AS ca JOIN tasks AS t USING(task_id) WHERE ca.task_id=?",
             (task_id,),
         ).fetchone()

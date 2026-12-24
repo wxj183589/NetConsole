@@ -2406,6 +2406,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
                 snapshot=client.get("/api/v2/integer/unattended/tasks",params=qp_query,headers=headers).json()
                 row=next(run for run in snapshot["other_runs"] if run["owner"]=="switch_port_inventory")["tasks"][0]
                 assert row["state"]=="RUNNING" and row["individual_cancel_available"] is True
+                assert row["raw_receipt_sha256"] is None
                 task_id,session_id=str(row["task_id"]),str(row["session_id"])
                 cancel_url=f"/api/v2/integer/unattended/tasks/{task_id}/cancel"
                 exact_cancel={**qp_query,"session_id":session_id,"operation":"SWITCH_PORT_INVENTORY"}
@@ -2437,8 +2438,9 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             assert client.post("/api/v2/integer/unattended/stop",params=qp_query,headers=headers).json()["state"]=="DRAINED"
             from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
             with reopened.hold_site() as (leased,_,__):
-                item,payload,_receipt=read_collection_raw_evidence(leased,partial_id)
+                item, payload, raw_receipt = read_collection_raw_evidence(leased, partial_id)
                 assert item.outcome=="RAW_ONLY" and item.raw_locator
+                assert stopped.json()["raw_receipt_sha256"] == hashlib.sha256(raw_receipt).hexdigest()
                 assert [entry["output"] for entry in json.loads(payload)["commands"]]==[_INTERFACE]
         # Independent AC resource inventory overlaps Quick Ping without
         # permitting two operations targeting the same controller/address.
