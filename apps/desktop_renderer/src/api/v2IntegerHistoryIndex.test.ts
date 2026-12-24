@@ -7,7 +7,7 @@ const sample: HistoryIndexItem = { session_id: '9223372036854775807', run_id: nu
   device_id: selection.deviceId, address_id: 13, role: 'BACKUP', received_at: '2026-12-21T08:00:00.123+08:00', received_utc: '2026-12-21T00:00:00.123Z' }
 const cursor = { received_utc: sample.received_utc, collection_id: sample.session_id!, sequence: 0 }
 const page: HistoryIndexPage = { site_id: selection.siteId, launch_id: selection.launchId, kind: selection.kind, device_id: selection.deviceId, address_id: 13, role: 'BACKUP',
-  received_from: selection.from, received_before: selection.before, evidence: 'COMMITTED_FACT_METADATA_ONLY', coverage: 'RAW_ONLY_OR_MISSING_NOT_ENUMERATED', items: [sample], has_more: true, next_cursor: cursor }
+  received_from: selection.from, received_before: selection.before, collection_id: null, evidence: 'COMMITTED_FACT_METADATA_ONLY', coverage: 'RAW_ONLY_OR_MISSING_NOT_ENUMERATED', items: [sample], has_more: true, next_cursor: cursor }
 const json = (value: unknown) => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } })
 afterEach(() => vi.unstubAllGlobals())
 it('guards the actual site and launch without inventing a scope or coercing unsafe numeric IDs', () => {
@@ -132,4 +132,24 @@ it('requires exact enrolled Tasks/Raw/Facts evidence, never copy-only evidence',
   await expect(getCopyHeartbeatFact(heartbeatSelection, hbRow)).rejects.toThrow('Heartbeat')
   vi.stubGlobal('fetch', vi.fn(async () => json(heartbeatFactResponse)))
   await expect(getEnrolledHeartbeatFact(heartbeatSelection, hbRow)).rejects.toThrow('Heartbeat')
+})
+
+
+it('adds exact collection_id to the history query and requires the same returned scope', async () => {
+  const scoped = { ...selection, collectionId: '9223372036854775800' }
+  const scopedPage = { ...page, collection_id: '9223372036854775800', has_more: false, next_cursor: null }
+  const fetchMock = vi.fn(async () => json(scopedPage))
+  vi.stubGlobal('fetch', fetchMock)
+  await expect(getIntegerHistoryIndex(scoped, { limit: 1 })).resolves.toEqual(scopedPage)
+  const url = new URL(String(fetchMock.mock.calls[0]?.[0]), 'http://localhost')
+  expect(url.searchParams.get('collection_id')).toBe('9223372036854775800')
+  vi.stubGlobal('fetch', vi.fn(async () => json({ ...scopedPage, collection_id: null })))
+  await expect(getIntegerHistoryIndex(scoped, { limit: 1 })).rejects.toThrow('历史响应')
+})
+
+it('rejects an invalid collection_id before transport', async () => {
+  const fetchMock = vi.fn()
+  vi.stubGlobal('fetch', fetchMock)
+  await expect(getIntegerHistoryIndex({ ...selection, collectionId: '0' }, { limit: 1 })).rejects.toThrow('筛选无效')
+  expect(fetchMock).not.toHaveBeenCalled()
 })

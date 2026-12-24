@@ -150,7 +150,7 @@ def build_v2_unattended_history_export(
     if end <= start or end - start > 31 * 86_400 * 1_000_000_000:
         raise ValueError("导出时间范围必须为非空且不超过 31 天的半开区间")
     if operation == "SYSLOG" and (device_id is not None or address_id is not None):
-        raise ValueError("Syslog V2 导出不接受设备或地址筛选")
+        raise ValueError("Syslog V2 导出仅接受明确的整站范围，不接受设备、地址或运行筛选")
     if operation == "HEARTBEAT" and (device_id is None or address_id is None):
         raise ValueError("Heartbeat V2 导出必须指定整数设备和管理地址")
 
@@ -227,7 +227,7 @@ def iter_enrolled_export(spool):
         spool.close()
 
 
-def build_enrolled_unattended_history_export(runtime, *, operation, from_at, before_at, device_id=None, address_id=None, targets=None):
+def build_enrolled_unattended_history_export(runtime, *, operation, from_at, before_at, device_id=None, address_id=None, collection_id=None, targets=None):
     """Build an atomic-to-caller receipt-time export in a temporary disk spool.
 
     Only committed Facts in the exact half-open interval are enumerated. The
@@ -260,8 +260,10 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
     start, end = history_epoch_millis(start_text)*1_000_000, history_epoch_millis(end_text)*1_000_000
     if not 0 <= start < end <= (1<<63)-1 or end-start > 31*86_400*10**9:
         raise ValueError("导出时间范围必须为非空且不超过 31 天的半开区间")
-    if operation == "SYSLOG" and (device_id is not None or address_id is not None or targets is not None):
-        raise ValueError("Syslog V2 导出仅接受明确的整站范围，不接受设备或地址筛选")
+    if collection_id is not None:
+        require_id(collection_id)
+    if operation == "SYSLOG" and (device_id is not None or address_id is not None or targets is not None or collection_id is not None):
+        raise ValueError("Syslog V2 导出仅接受明确的整站范围，不接受设备、地址或运行筛选")
     combined = operation == "PROBE_COMBINED"
     probe_kinds = ("QUICK_PING", "HEARTBEAT") if combined else (operation,)
     if combined and targets is None:
@@ -358,7 +360,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                 "coverage":"COMMITTED_FACTS_ONLY_RAW_ONLY_OR_MISSING_NOT_ENUMERATED",
                 "site_id":str(site.site_id),"operation":operation,
                 "interval":{"from":start_text,"before":end_text,"end_inclusive":False,"time_basis":"RECEIVED_AT"},
-                "device_id":device_id,"address_id":address_id,
+                "device_id":device_id,"address_id":address_id,"collection_id":collection_id,
             }
             selections=[]
             if selections_requested and operation not in {"MR_MESH_LINK", "AC_MESH_LINK"}:
@@ -369,13 +371,15 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                         raise PermissionError("设备和管理地址不属于当前局点")
                     role=detail.addresses.items[0].role
                     for kind in probe_kinds:
-                        scope=HistoryIndexSelection(kind,selected_device,selected_address,role,start_text,end_text)
+                        scope=HistoryIndexSelection(kind,selected_device,selected_address,role,start_text,end_text,
+                                                     collection_id)
                         other=HistoryIndexSelection(kind,selected_device,selected_address,"BACKUP" if role=="PRIMARY" else "PRIMARY",start_text,end_text)
                         if read_history_index(site,other,limit=1)[0]:
                             raise PermissionError("历史地址角色与当前登记不一致，拒绝不完整导出")
                         selections.append(scope)
                 if targets is not None:
-                    header["targets"]=[{"device_id":scope.device_id,"address_id":scope.address_id,"role":scope.role}
+                    header["targets"]=[{"device_id":scope.device_id,"address_id":scope.address_id,"role":scope.role,
+                                     **({"collection_id":scope.collection_id} if scope.collection_id is not None else {})}
                                        for scope in selections if scope.kind == probe_kinds[0]]
                 if combined:
                     header["operations"]=list(probe_kinds)

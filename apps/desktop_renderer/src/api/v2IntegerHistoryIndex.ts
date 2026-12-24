@@ -12,6 +12,7 @@ export interface HistorySelection {
   role: HistoryRole
   from: string
   before: string
+  collectionId?: string
 }
 export interface HistoryCursor {
   received_utc: string
@@ -41,6 +42,7 @@ export interface HistoryIndexPage {
   role: HistoryRole
   received_from: string
   received_before: string
+  collection_id: IntegerWireId | null
   evidence: 'COMMITTED_FACT_METADATA_ONLY'
   coverage: 'RAW_ONLY_OR_MISSING_NOT_ENUMERATED'
   items: HistoryIndexItem[]
@@ -125,6 +127,10 @@ export async function getIntegerHistoryIndex(selection: HistorySelection, option
   }
   const params = new URLSearchParams({ site_id: selection.siteId, requested_launch_id: selection.launchId, kind: selection.kind,
     device_id: selection.deviceId, address_id: selection.addressId, role: selection.role, received_from: selection.from, received_before: selection.before, limit: String(limit) })
+  if (selection.collectionId !== undefined) {
+    if (!validIntegerId(selection.collectionId)) throw new Error('历史运行或会话筛选无效')
+    params.set('collection_id', selection.collectionId)
+  }
   let previous = after ? checkedCursor(after, selection) : undefined
   if (after) {
     params.set('after_received_utc', after.received_utc)
@@ -137,6 +143,7 @@ export async function getIntegerHistoryIndex(selection: HistorySelection, option
   if (!page || integerQuickPingIdText(page.site_id) !== selection.siteId || page.launch_id !== selection.launchId
     || page.kind !== selection.kind || integerQuickPingIdText(page.device_id) !== selection.deviceId || integerQuickPingIdText(page.address_id) !== selection.addressId
     || page.role !== selection.role || page.received_from !== selection.from || page.received_before !== selection.before
+    || (selection.collectionId === undefined ? page.collection_id !== null : integerQuickPingIdText(page.collection_id) !== selection.collectionId)
     || page.evidence !== 'COMMITTED_FACT_METADATA_ONLY' || page.coverage !== 'RAW_ONLY_OR_MISSING_NOT_ENUMERATED'
     || !Array.isArray(page.items) || page.items.length > limit || typeof page.has_more !== 'boolean') throw new Error('历史响应与所选范围不匹配')
   for (const item of page.items) {

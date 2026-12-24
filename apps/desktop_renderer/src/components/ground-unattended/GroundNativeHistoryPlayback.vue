@@ -47,6 +47,7 @@ const addresses = ref<IntegerCatalogDeviceDetail['addresses']['items']>([])
 const addressNext = ref<IntegerWireId | null>(null)
 const addressId = ref('')
 const kind = ref<HistoryKind | 'SYSLOG'>('QUICK_PING')
+const collectionId = ref('')
 const range = ref<Date[]>([])
 const page = ref<HistoryIndexPage>()
 const syslogPage = ref<CopySyslogPage | LiveSyslogReplayPage>()
@@ -245,7 +246,7 @@ const selection = computed<HistorySelection | SyslogReplaySelection | undefined>
     || end <= start || end.getTime() - start.getTime() > 31 * 86_400_000) return undefined
   const base = { ...current, deviceId: deviceId.value, addressId: addressId.value, from: start.toISOString(), before: end.toISOString() }
   if (kind.value === 'SYSLOG') return { ...base, kind: 'SYSLOG' }
-  return { ...base, kind: kind.value, role: address.role }
+  return { ...base, kind: kind.value, role: address.role, ...(collectionId.value ? { collectionId: collectionId.value } : {}) }
 })
 const combinedTarget = computed(() => {
   const requested = selection.value, address = selectedAddress.value
@@ -308,7 +309,7 @@ function reset() {
   priorQueriedRange.value = undefined
   catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; enrolledHistory.value = false; unassociatedMode.value = false; approvedPrefilled.value = false; range.value = []; if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
   deviceSearch.value = ''; activeDeviceSearch.value = ''; devicePage.value = 0; deviceCursors.value = [undefined]
-  deviceId.value = ''; addressId.value = ''; addresses.value = []; addressNext.value = null; catalogLoading.value = false; clearHistory()
+  deviceId.value = ''; addressId.value = ''; collectionId.value = ''; addresses.value = []; addressNext.value = null; catalogLoading.value = false; clearHistory()
 }
 
 async function loadDevices(expected: Scope, after?: IntegerWireId, index = 0) {
@@ -785,6 +786,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-button v-if="deviceNext !== null" :disabled="catalogLoading" @click="browseDevices(devicePage + 1, deviceNext ?? undefined)">更多设备</el-button>
       <el-select v-model="addressId" :disabled="!addresses.length || catalogLoading" placeholder="选择管理地址" aria-label="管理地址"><el-option v-for="address in addresses" :key="String(address.address_id)" :value="String(address.address_id)" :label="`${addressLabel(address.role)} · ${address.address}`" /></el-select>
       <el-button v-if="addressNext !== null" :disabled="catalogLoading" @click="loadDevice(deviceId, addressNext ?? undefined)">更多管理地址</el-button>
+      <el-input v-if="kind !== 'SYSLOG'" v-model="collectionId" maxlength="19" clearable :placeholder="kind === 'HEARTBEAT' ? '运行 ID（可选）' : '会话 ID（可选）'" :aria-label="kind === 'HEARTBEAT' ? '运行 ID' : '会话 ID'" />
       </template>
       <el-date-picker v-model="range" type="datetimerange" start-placeholder="开始时间" end-placeholder="结束时间" />
       <el-button v-if="!unassociatedMode" type="primary" :disabled="!selection || catalogLoading" :loading="loading" @click="query">查询回放</el-button>

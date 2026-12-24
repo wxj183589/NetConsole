@@ -50,3 +50,14 @@ it('makes a single combined probe request requiring explicit address pairs, with
     targets:'[["17","13"],["17","14"]]'})
   expect(()=>v2UnattendedHistoryDownloadRequest({...base,operation:'PROBE_COMBINED',deviceId:'17',addressId:'13'})).toThrow('明确选择')
 })
+
+
+it('adds collection_id for Heartbeat and Quick Ping exports', () => {
+  expect(v2UnattendedHistoryDownloadRequest({ ...base, operation: 'HEARTBEAT', deviceId: '17', addressId: '13', collectionId: '21' }).query).toMatchObject({ collection_id: '21' })
+  expect(v2UnattendedHistoryDownloadRequest({ ...base, operation: 'QUICK_PING', deviceId: '17', addressId: '13', collectionId: '22' }).query).toMatchObject({ collection_id: '22' })
+})
+
+it('rejects collection_id for Syslog and invalid values', () => {
+  expect(() => v2UnattendedHistoryDownloadRequest({ ...base, operation: 'SYSLOG', collectionId: '21' })).toThrow('Syslog')
+  expect(() => v2UnattendedHistoryDownloadRequest({ ...base, operation: 'HEARTBEAT', deviceId: '17', addressId: '13', collectionId: '0' })).toThrow('筛选无效')
+})
