@@ -42,6 +42,10 @@ export function enforceV2ProductRoute(
       hash: to.hash,
     }
   }
+  if (String(to.name) === 'device-file-manager') {
+    if (to.query.view === undefined || to.query.view === 'sftp') return undefined
+    return { name: 'v2-product-unavailable', query: { feature: '文件管理 / 本地目录与历史下载尚未接管' }, hash: to.hash }
+  }
   if (String(to.name) === 'logs') {
     const tab = to.query.tab
     if (tab === undefined || tab === 'logs' || tab === 'about') return undefined
