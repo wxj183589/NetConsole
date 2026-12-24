@@ -43,6 +43,12 @@ export function assertFitApOpticalPage(scope: FitApOpticalScope, page: FitApOpti
     String(page.site_id) !== String(scope.siteId) || page.launch_id !== scope.launchId
     || String(page.fit_ap_id) !== String(scope.fitApId) || String(page.address_id) !== String(scope.addressId)
     || !Array.isArray(page.items) || page.items.length > FIT_AP_OPTICAL_PAGE_SIZE
+    || page.items.some(row => (
+      typeof row.interface !== 'string' || !row.interface
+      || typeof row.observed_at_ns !== 'string' || !/^\d+$/.test(row.observed_at_ns)
+      || (row.rx_dbm !== null && !Number.isFinite(row.rx_dbm))
+      || (row.tx_dbm !== null && !Number.isFinite(row.tx_dbm))
+    ))
     || (page.next_cursor !== null && (
       typeof page.next_cursor !== 'string' || !page.next_cursor || page.next_cursor.length > 80
       || page.next_cursor === after
