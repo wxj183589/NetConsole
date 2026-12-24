@@ -154,6 +154,8 @@ def _install_catalog_device_reads(app, scope, binding):
                 limit: int = Query(100, ge=1, le=500)) -> dict:
         catalog = scope(site_id, response)
         cursor = _optional_id(after_id)
+        if kind is not None and kind not in {"switch", "ac", "fit_ap", "mr", "other"}:
+            raise HTTPException(400, "invalid persistent V2 device kind", headers=_NO_STORE)
         if inventory:
             if name is not None or device_id is not None or (org_id is not None and unassigned) or (
                 kind is not None and kind not in {"switch", "ac", "fit_ap", "mr", "other"}
@@ -163,10 +165,10 @@ def _install_catalog_device_reads(app, scope, binding):
             page = _read_catalog(lambda: catalog.list_inventory_devices(
                 search=search, organization_id=organization, unassigned=unassigned, kind=kind, after_id=cursor, limit=limit,
             ))
-        elif search is not None or org_id is not None or unassigned or kind is not None:
+        elif search is not None or org_id is not None or unassigned:
             raise HTTPException(400, "inventory filters require inventory mode", headers=_NO_STORE)
         elif name is None and device_id is None:
-            page = _read_catalog(lambda: catalog.list_devices(after_id=cursor, limit=limit))
+            page = _read_catalog(lambda: catalog.list_devices(after_id=cursor, limit=limit, kind=kind))
         else:
             identity = _optional_id(device_id)
             if name is not None and (
@@ -174,7 +176,7 @@ def _install_catalog_device_reads(app, scope, binding):
             ):
                 raise HTTPException(400, "invalid persistent V2 Catalog search", headers=_NO_STORE)
             page = _read_catalog(lambda: catalog.find_devices(
-                name_contains=name, exact_device_id=identity, after_id=cursor, limit=limit,
+                name_contains=name, exact_device_id=identity, after_id=cursor, limit=limit, kind=kind,
             ))
         return {**binding, **_wire_page(page)}
 
