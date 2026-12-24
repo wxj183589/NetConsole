@@ -1096,7 +1096,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
-  it.each(['raw-only', 'operator-stop', 'site-change','drain-unconfirmed','start-unconfirmed','start-old-batch','reopen-active','target-drift'] as const)('uses ordinary runtime selected AP collection, exact readback and safe queue stop (%s)', async scenario => {
+  it.each(['raw-only', 'operator-stop', 'site-change','drain-unconfirmed','start-unconfirmed','start-old-batch','reopen-active','target-drift','prepare-unconfirmed'] as const)('uses ordinary runtime selected AP collection, exact readback and safe queue stop (%s)', async scenario => {
     const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const base: NativeRow = {
       fit_ap_id: '9007199254740995', ac_id: 3, planning_state: 'not_recorded', association_state: 'unavailable',
@@ -1205,6 +1205,27 @@ describe('TracksideApBusinessView mounted behavior', () => {
     } else if (scenario === 'site-change') {
       markSiteContextSwitching()
       await flushPromises()
+    }
+    if (scenario==='prepare-unconfirmed') {
+      const unresolved={site_id:scope.siteId,launch_id:scope.launchId,batch_id:batchId,status:'drain_unconfirmed',
+        items:targets.map((target,index)=>({...target,name:rows[index].ap_name,state:index===0?'drain_unconfirmed':'not_submitted',
+          task_id:index===0?'11':null,session_id:index===0?'21':null,raw_receipt_sha256:null,fact_count:null,
+          reason:index===0?'admission_terminal_unconfirmed':null}))}
+      finish(unresolved)
+      await flushPromises()
+      const basket=wrapper.get('[aria-label="AP 原生批量任务"]')
+      expect(basket.text()).toContain('原生采集准备失败，原任务结束状态未确认')
+      expect(buttons(wrapper,'查看该地址采集历史')).toHaveLength(0)
+      platformMocks.stopOpticalBatch.mockResolvedValueOnce({...unresolved,status:'partial',items:unresolved.items.map((item,index)=>
+        index===0?{...item,state:'failed',reason:'native_preparation_failed'}:item)})
+      await buttons(wrapper,'重新确认原任务排空')[0].trigger('click')
+      await flushPromises()
+      expect(basket.text()).toContain('原生采集准备失败，原任务已结束，未执行采集')
+      expect(basket.text()).toContain('Task 11 · Session 21')
+      expect(buttons(wrapper,'查看该地址采集历史')).toHaveLength(0)
+      expect(platformMocks.startOpticalBatch).toHaveBeenCalledTimes(1)
+      wrapper.unmount()
+      return
     }
     if (scenario==='target-drift') {
       finish({site_id:scope.siteId,launch_id:scope.launchId,batch_id:batchId,status:'partial',

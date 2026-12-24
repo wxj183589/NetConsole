@@ -273,6 +273,7 @@ type NativeBatchResult = {
   target: NativeApSelectionTarget
   state: NativeBatchState
   status: string
+  reason?: string | null
   fact_count: number | null
   task_id: string | null
   session_id: string | null
@@ -535,10 +536,12 @@ function applyOpticalBatchStatus(result: OpticalBatchStatus, known: NativeApSele
     const displayStatus=row.reason==='target_scope_changed_before_admission' ? '目标资料已变化，未创建采集任务，请重新核对'
       : row.reason==='target_scope_changed_after_admission'
         ? (row.state==='cancelled' ? '目标资料已变化，已取消原任务，未执行采集' : `${status} · 目标资料已变化，请核对原任务`)
-        : row.state === 'observed' ? `${status} · ${row.fact_count} 条`
-          : row.state === 'failed' && row.raw_receipt_sha256 ? `${status} · 原始数据已核证` : status
+        : row.reason==='native_preparation_failed' ? '原生采集准备失败，原任务已结束，未执行采集'
+          : row.reason==='admission_terminal_unconfirmed' ? '原生采集准备失败，原任务结束状态未确认'
+            : row.state === 'observed' ? `${status} · ${row.fact_count} 条`
+              : row.state === 'failed' && row.raw_receipt_sha256 ? `${status} · 原始数据已核证` : status
     return { target:{deviceId:row.device_id,addressId:row.address_id,acId:row.ac_id,role:row.role,address:row.address,name},
-      state, status:displayStatus,
+      state, status:displayStatus, reason:row.reason,
       fact_count: row.fact_count,
       task_id: row.task_id, session_id: row.session_id, raw_receipt_sha256: row.raw_receipt_sha256 }
   })
@@ -671,6 +674,7 @@ async function stopNativeSelectedAp() {
   finally { if(nativeScopeKey.value===key) nativeBatchStop.value = false }
 }
 function canOpenNativeBatchHistory(result: NativeBatchResult):boolean {
+  if(result.reason==='admission_terminal_unconfirmed') return false
   return ['observed','raw_only','readback_unconfirmed','unconfirmed'].includes(result.state)
     || (result.state==='failed' && Boolean(result.task_id && result.session_id && result.raw_receipt_sha256))
 }
