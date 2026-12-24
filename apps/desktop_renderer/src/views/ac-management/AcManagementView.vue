@@ -1,3 +1,10 @@
+<script lang="ts">
+import { reactive as reactiveCollectionState } from 'vue'
+
+// Keep the original AP guarded even while the route is unmounted.
+const pendingFitApOptical = reactiveCollectionState(new Set<string>())
+</script>
+
 <script setup lang="ts">
 import { requestTaskCenterOpen } from '../../task-center/events'
 import NcFloatingWindow from '../../components/workspace/NcFloatingWindow.vue'
@@ -306,8 +313,16 @@ const nativeOpticalPage = ref<FitApOpticalPage>()
 const nativeOpticalAddress = ref<IntegerWireId>()
 const nativeOpticalBusy = ref(false)
 const nativeOpticalError = ref('')
-const nativeCollectionBusy = ref(false)
+const nativeCollectionOwner = computed(() => {
+  const scope = nativeScope.value
+  const detail = nativeApDetail.value
+  return nativeApVisible.value && scope && detail
+    ? JSON.stringify([scope.siteId, scope.launchId, String(detail.device.device_id)]) : ''
+})
+const nativeCollectionBusy = computed(() => pendingFitApOptical.has(nativeCollectionOwner.value))
 const nativeCollectionError = ref('')
+let nativeApDetailGeneration = 0
+let nativeOpticalReadGeneration = 0
 let nativeOpticalRequest: AbortController | undefined
 const nativeSwitchAssociation = ref<TracksideApBusinessRow>()
 const nativeSwitchAssociationBusy = ref(false)
@@ -445,25 +460,34 @@ function nativeId(value: IntegerWireId): string {
 }
 async function collectNativeFitApOptical(addressId: IntegerWireId): Promise<void> {
   const detail = nativeApDetail.value
-  if (!detail) return
+  const controller = nativeController.value
+  const owner = nativeCollectionOwner.value
+  if (!owner || !detail || !controller || pendingFitApOptical.has(owner)
+    || detail.controller_id === null || nativeId(detail.controller_id) !== nativeId(controller.device_id)) return
   const deviceId = nativeId(detail.device.device_id)
   const targetAddressId = nativeId(addressId)
-  if (!canRequestV2NativeCollection('fit-ap', deviceId, targetAddressId)) {
+  if (!detail.addresses.items.some(address => nativeId(address.address_id) === targetAddressId)
+    || !canRequestV2NativeCollection('fit-ap', deviceId, targetAddressId)) {
     nativeCollectionError.value = '当前 AP/地址不在已批准的一次采集范围内。'
     return
   }
-  nativeCollectionBusy.value = true
+  const detailGeneration = nativeApDetailGeneration
+  const opticalGeneration = nativeOpticalReadGeneration
+  const isCurrent = () => owner === nativeCollectionOwner.value && controller === nativeController.value
+    && detailGeneration === nativeApDetailGeneration && opticalGeneration === nativeOpticalReadGeneration
+  pendingFitApOptical.add(owner)
   nativeCollectionError.value = ''
   try {
     const result = await requestV2NativeCollection({ operation: 'fit-ap', deviceId, addressId: targetAddressId })
+    if (!isCurrent()) return
     if (result.status === 'observed') ElMessage.success('AP 光衰已采集并发布到 V2 当前事实；原始数据已保存。')
     else if (result.status === 'raw_only') ElMessage.warning('AP 光衰原始数据已保存，但当前事实尚未发布。')
     else throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : 'AP 光衰采集失败，未发布当前事实。')
     await readNativeOptical(addressId)
   } catch (cause) {
-    nativeCollectionError.value = cause instanceof Error ? cause.message : 'AP 光衰采集失败。'
+    if (isCurrent()) nativeCollectionError.value = cause instanceof Error ? cause.message : 'AP 光衰采集失败。'
   } finally {
-    nativeCollectionBusy.value = false
+    pendingFitApOptical.delete(owner)
   }
 }
 function nativePageValid(page: { items: IntegerCatalogDevice[]; has_more: boolean; next_cursor: IntegerWireId | null }, kind: string, after?: IntegerWireId): boolean {
@@ -553,6 +577,8 @@ async function readNativeOptical(addressId: IntegerWireId, after?: string): Prom
   const detail = nativeApDetail.value
   if (!scope || !controller || controller.retired || !detail || detail.device.retired || !nativeApVisible.value
     || !detail.addresses.items.some(address => nativeId(address.address_id) === nativeId(addressId))) return
+  nativeOpticalReadGeneration++
+  nativeCollectionError.value = ''
   resetNativeOptical()
   nativeOpticalAddress.value = addressId
   nativeOpticalBusy.value = true
@@ -754,6 +780,8 @@ async function readNativeSwitchAssociation(): Promise<void> {
 }
 
 function resetNativeApDetail(): void {
+  nativeApDetailGeneration++
+  nativeCollectionError.value = ''
   resetNativeOptical()
   resetNativeSwitchAssociation()
   nativeDetailRequest?.abort()
