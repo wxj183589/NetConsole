@@ -11,7 +11,8 @@ import pytest
 from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    admit_collection_task, finish_collection_task, read_collection_history, transition_collection_task,
+    admit_collection_task, finish_collection_task, read_collection_history, read_collection_task,
+    read_collection_tasks, transition_collection_task,
 )
 
 
@@ -33,6 +34,7 @@ def test_one_shared_admission_lifecycle_and_history_raw_binding(collection_site)
     )
     transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
     transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+    assert read_collection_task(view, admission.task_id).raw_receipt_sha256 is None
     raw_dir = collection_site.directory / "raw" / "fit_ap_optical" / "session-9001"
     raw_dir.mkdir(parents=True)
     payload = b"display transceiver diagnosis interface\r\n"
@@ -52,6 +54,8 @@ def test_one_shared_admission_lifecycle_and_history_raw_binding(collection_site)
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw
     assert read_collection_raw(view, admission.task_id)[1] == payload
     restarted = _ReadOnlySite(collection_site.directory, 1, Event())
+    assert read_collection_task(restarted, admission.task_id).raw_receipt_sha256 == hashlib.sha256(receipt).hexdigest()
+    assert read_collection_tasks(restarted, (admission.task_id,))[admission.task_id].raw_receipt_sha256 == hashlib.sha256(receipt).hexdigest()
     assert read_collection_history(restarted, operation="FIT_AP_OPTICAL", device_id=4, address_id=5)[0].session_id == 9001
     with closing(sqlite3.connect(collection_site.directory / "tasks.sqlite3")) as db:
         assert db.execute("SELECT state FROM tasks WHERE task_id=?", (admission.task_id,)).fetchone() == ("COMPLETED",)
