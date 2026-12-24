@@ -42,13 +42,15 @@ def test_selected_configuration_group_preflight_and_shared_actual_tasks(ordinary
     publish=owner_module._publish_approved_empty_pair
     monkeypatch.setattr(owner_module,"_publish_approved_empty_pair",lambda *a,**kw:publish(*a,**kw,write_and_flush=lambda p,b:p.write_bytes(b)))
     calls=[]; entered=Event();release=Event();blocking=Event()
+    running=_RUNNING.replace("return","interface GigabitEthernet1/0/1\r\n description ERROR: uplink lost\r\nreturn")
+    saved=_SAVED.replace("return","interface GigabitEthernet1/0/1\r\n description unknown command counter\r\nreturn")
     class Host:
         def __init__(self,address):self.host=address
         def send_command_timing(self,command,**kwargs):
             calls.append((self.host,command))
             if blocking.is_set():
                 entered.set();assert release.wait(5)
-            return _RUNNING if command==capture.CONFIG_COMMANDS[0][1] else _SAVED
+            return running if command==capture.CONFIG_COMMANDS[0][1] else saved
     monkeypatch.setattr(owner_module,"_open_direct",lambda address,*a,**kw:(Host(address),object()))
     monkeypatch.setattr(owner_module,"_close_owned",lambda *_:None)
     budget=ResourceBudget()
@@ -94,7 +96,24 @@ def test_selected_configuration_group_preflight_and_shared_actual_tasks(ordinary
             assert item["state"]=="observed" and item["fact_count"]==2 and item["raw_receipt_sha256"]
             response=client.get(path+"/"+item["task_id"],params=scope|{k:target[k] for k in ("device_id","address_id")},headers=headers)
             assert response.status_code==200,response.text
-            assert response.json()["running"] and response.json()["saved"]
+            body=response.json()
+            assert "description ERROR: uplink lost" in body["running"]
+            assert "description unknown command counter" in body["saved"]
+            selected=scope|{k:target[k] for k in ("device_id","address_id")}
+            comparison=client.get(path+"/compare",params=selected|{
+                "task_id":item["task_id"],"config_type":"saved",
+                "right_device_id":target["device_id"],"right_address_id":target["address_id"],
+                "right_task_id":item["task_id"],"right_config_type":"running",
+            },headers=headers)
+            assert comparison.status_code==200,comparison.text
+            assert comparison.json()["left"]["content"]==body["saved"]
+            assert comparison.json()["right"]["content"]==body["running"]
+            exported=client.get(path+"/"+item["task_id"]+"/export",
+                params=selected|{"config_type":"running","format":"txt"},headers=headers)
+            assert exported.status_code==200 and exported.content==body["running"].encode("utf-8")
+            cold=owner_module.ProductRuntimeConfigSnapshotCoordinator(f.runtime,"CONFIG_SNAPSHOT",budget=budget,
+                sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+            assert cold.snapshot_content(int(target["device_id"]),int(target["address_id"]),int(item["task_id"]))["running"]==body["running"]
 
         blocking.set();start("e"*32)
         try:

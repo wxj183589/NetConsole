@@ -19,7 +19,13 @@ from netconsole.services.config_text import extract_h3c_configuration_body,has_c
 CONFIG_COMMANDS=(("running","display current-configuration"),("saved","display saved-configuration"))
 _RAW_LIMIT=4*1024*1024
 _COMMAND_LIMIT=1024*1024
-_INCOMPLETE=re.compile(r"(?i)(?:--\s*more\s*--|invalid input|unrecognized command|unknown command|command not found|%\s*error|error:)")
+# Descriptions and other configuration values may contain diagnostic words.
+# Command rejections start a response line; pagination can interrupt any line.
+_INCOMPLETE=re.compile(
+    r"--\s*more\s*--|^[ \t]*(?:%[ \t]*error\b|(?:%[ \t]*)?"
+    r"(?:invalid input\b|unrecognized command\b|unknown command\b|command not found\b|error:))",
+    re.IGNORECASE|re.MULTILINE,
+)
 
 
 @dataclass(frozen=True,slots=True)
