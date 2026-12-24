@@ -1580,15 +1580,37 @@ class SyslogUdpReceiver:
     def stop(self, *, timeout_seconds: float = 5.0) -> dict[str, Any]:
         """Stop receiver, writer and parser in bounded dependency order."""
         bounded_capture = self._v2_udp_only
+        deadline = time.monotonic() + max(0.1, float(timeout_seconds))
+        self._stop.set()
         if bounded_capture:
-            deadline = time.monotonic() + max(0.1, float(timeout_seconds))
             # The UDP receive thread checks this event before admitting a frame.
             # Do not wait on its ingress lock while an admitted Raw write is blocked.
-            self._stop.set()
+            ingress_quiesced = True
         else:
-            with self._ingress_lock:
-                self._stop.set()
-            deadline = time.monotonic() + max(0.1, float(timeout_seconds))
+            ingress_quiesced = self._ingress_lock.acquire(
+                timeout=max(0.0, deadline - time.monotonic())
+            )
+            if ingress_quiesced:
+                self._ingress_lock.release()
+        if not ingress_quiesced:
+            # Keep writer and spool handles open until an admitted append releases the lock.
+            return {
+                "success": False,
+                "drain_timed_out": True,
+                "data_complete": False,
+                "udp_port_released": False,
+                "alive_thread_names": [
+                    thread.name for thread in (self._recv_thread, self._writer_thread, self._process_thread)
+                    if thread is not None and thread.is_alive()
+                ],
+                "queue_empty": self._queue.empty(),
+                "queue_length": self._queue.qsize(),
+                "parser_queue_length": self._parser_queue.qsize(),
+                "dropped_count": self._dropped_count,
+                **self._ingress_spool_metrics(),
+                "metadata_flushed": False,
+                "compression_flushed": False,
+            }
         if self._tcp_server is not None:
             self._tcp_server.shutdown()
             self._tcp_server.server_close()
@@ -1647,17 +1669,17 @@ class SyslogUdpReceiver:
         ]
         alive = [thread.name for thread in threads if thread.is_alive()]
         drain_timed_out = bool(
-            bounded_capture and self._recv_thread is not None
-            and (self._recv_thread.is_alive() or time.monotonic() >= deadline)
+            self._recv_thread is not None
+            and (not ingress_quiesced or self._recv_thread.is_alive() or time.monotonic() >= deadline)
         )
         if drain_timed_out or alive or not writer_finished or not metadata_flushed or not compression_flushed:
             capture_drain = {
                 "data_complete": False,
-                "drain_timed_out": drain_timed_out,
                 **self._v2_capture_metrics(),
             } if bounded_capture else {}
             return {
                 "success": False,
+                "drain_timed_out": drain_timed_out,
                 **capture_drain,
                 "udp_port_released": udp_port_released,
                 "alive_thread_names": alive,
