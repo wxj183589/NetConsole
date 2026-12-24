@@ -71,3 +71,18 @@ def test_stopped_upgrade_refuses_unknown_index_and_preserves_prior_data(prior):
         upgrade_stopped_config_schema(view, backup_root=backup, recheck_stopped=lambda: True)
     for path in view.directory.iterdir():
         assert path.read_bytes() == (backup / path.name).read_bytes()
+
+
+def test_switch_upgrade_from_already_configured_native_preserves_exact_prior(prior,tmp_path):
+    from netconsole.repositories.v2_config_snapshot_schema import require_mr_switch_history_schema
+    view,backup,old=prior
+    upgrade_stopped_config_schema(view,backup_root=backup,recheck_stopped=lambda: True)
+    second=tmp_path/"config-backup"
+    second.mkdir()
+    for p in view.directory.iterdir():shutil.copyfile(p,second/p.name)
+    upgrade_stopped_config_schema(view,backup_root=second,recheck_stopped=lambda: True,capability="MR_SWITCH_HISTORY_SCHEMA_V1")
+    require_mr_switch_history_schema(view)
+    require_config_snapshot_schema(view)
+    with sqlite3.connect(view.directory/"history.sqlite3") as db,sqlite3.connect(second/"history.sqlite3") as saved:
+        for table in ("config_snapshot_facts","collection_history_index"):
+            assert db.execute(f"SELECT * FROM {table}").fetchall()==saved.execute(f"SELECT * FROM {table}").fetchall()

@@ -36,7 +36,7 @@ def prior_closed(approved_closed_copy,monkeypatch,request):
     root_fields={"schema":1,"profile":"integer-v2","state":"READY","site_schema":3,
                  "root_volume_id":env.receipt.root_volume_id,"root_file_id":env.receipt.root_file_id,
                  "static_snapshot_sha256":env.receipt.static_snapshot_sha256}
-    if request.param:
+    if request.param is True:
         primary=1
         primary_marker=_wire({**root_fields,"kind":"netconsole-v2-persistent","site_id":primary})
         (env.receipt.root/".netconsole-v2-persistent").write_bytes(primary_marker)
@@ -82,7 +82,8 @@ def prior_closed(approved_closed_copy,monkeypatch,request):
         require_current=lambda:None,hold_site=held_site,pins=SimpleNamespace(
             reservation=SimpleNamespace(guard_file_id=source.approved_guard_file_id),
             static_file_id=identity("static.sqlite3"),tasks_file_id=identity("tasks.sqlite3"),history_file_id=identity("history.sqlite3")))
-    action=upgrade.prepare_selected_config_upgrade(runtime,str(env.destination.parent))
+    capability="MR_SWITCH_HISTORY_SCHEMA_V1" if request.param=="switch" else "CONFIG_SNAPSHOT_SCHEMA_V1"
+    action=upgrade.prepare_selected_config_upgrade(runtime,str(env.destination.parent),capability=capability)
     assert not (action.destination.parent/action.destination.name).exists()
     return env,receipt,action
 
@@ -147,4 +148,32 @@ def test_product_maintenance_confirmed_atomic_rollback_retains_backup_and_old_ca
     assert all((env.source.directory/name).read_bytes()==(backup/name).read_bytes() for name in ("tasks.sqlite3","history.sqlite3"))
     with pytest.raises(ValueError):
         require_config_snapshot_schema(_ReadOnlySite(env.source.directory,receipt.site_id,Event()))
+    upgrade.ensure_no_unconfirmed_config_upgrade(env.selection,receipt)
+
+
+@pytest.mark.parametrize("prior_closed",["switch"],indirect=True)
+def test_explicit_switch_capability_uses_same_verified_closed_backup(prior_closed):
+    from netconsole.repositories.v2_config_snapshot_schema import require_mr_switch_history_schema
+    from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task,finish_collection_task
+    env,receipt,action=prior_closed
+    view=_ReadOnlySite(env.source.directory,receipt.site_id,Event())
+    a=admit_collection_task(view,operation="HEARTBEAT",session_id=None,source_id=1,generation_id=1,
+                            device_id=1,address_id=1,role="BACKUP",admitted_at_ns=20)
+    finish_collection_task(view,a,outcome="FAILED",error_code="fixture",observed_at_ns=21)
+    static_before=(env.source.directory/"static.sqlite3").read_bytes()
+    assert action.capability=="MR_SWITCH_HISTORY_SCHEMA_V1"
+    assert launch.consume_product_native_launch(env.selection,receipt)==_LAUNCH
+    launch.persist_product_native_launch_closed(env.selection,receipt,_LAUNCH)
+    assert upgrade.upgrade_closed_product_config_schema(env.selection,receipt,_LAUNCH,action)=="upgraded"
+    reopened=_ReadOnlySite(env.source.directory,receipt.site_id,Event())
+    require_mr_switch_history_schema(reopened)
+    require_config_snapshot_schema(reopened)
+    assert (env.source.directory/"static.sqlite3").read_bytes()==static_before
+    b=admit_collection_task(reopened,operation="MR_MESH_SWITCH_HISTORY",session_id=None,source_id=1,generation_id=1,
+                            device_id=1,address_id=1,role="BACKUP",admitted_at_ns=30)
+    assert b.task_id>a.task_id and b.session_id>a.session_id
+    target=action.destination.parent/action.destination.name
+    with sqlite3.connect(env.source.directory/"history.sqlite3") as db,sqlite3.connect(target/"history.sqlite3") as prior:
+        assert db.execute("SELECT * FROM collection_history_index").fetchall()==prior.execute("SELECT * FROM collection_history_index").fetchall()
+    assert (target/"raw/capture.sealed").read_bytes()==(env.source.directory/"raw/capture.sealed").read_bytes()
     upgrade.ensure_no_unconfirmed_config_upgrade(env.selection,receipt)

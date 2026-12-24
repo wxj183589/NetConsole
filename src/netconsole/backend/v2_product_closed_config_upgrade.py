@@ -14,7 +14,7 @@ from netconsole.application.rail_transit.v2_stopped_site_copy import (
 from netconsole.backend import v2_product_native_launch as native_launch
 from netconsole.backend.v2_product_stopped_site_copy import build_stopped_site_copy_source
 from netconsole.repositories.v2_config_snapshot_schema import (
-    _digest, require_config_snapshot_schema, upgrade_stopped_config_schema,
+    _digest, require_config_snapshot_schema, require_mr_switch_history_schema, upgrade_stopped_config_schema,
 )
 from netconsole.repositories.v2_integer_site_copy_read import (
     _MAX_MANIFEST_BYTES, _manifest_entries, _verify_copied_payload,
@@ -44,40 +44,53 @@ class SelectedConfigUpgrade:
     static_file_id:str
     tasks_file_id:str
     history_file_id:str
+    capability:str="CONFIG_SNAPSHOT_SCHEMA_V1"
 
     @property
     def target(self):
         return str(self.destination.parent / self.destination.name)
 
 
-def config_upgrade_needed(runtime) -> bool:
+def config_upgrade_needed(runtime, capability="CONFIG_SNAPSHOT_SCHEMA_V1") -> bool:
+    if capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1","MR_SWITCH_HISTORY_SCHEMA_V1"}:
+        raise ValueError("unrecognized native maintenance capability")
+    switch=capability=="MR_SWITCH_HISTORY_SCHEMA_V1"
+    require_schema=require_mr_switch_history_schema if switch else require_config_snapshot_schema
     with runtime.hold_site() as (site,_,__):
         try:
-            require_config_snapshot_schema(site)
+            require_schema(site)
         except ValueError:
-            # Only the exact immediately-prior V2 schema is eligible;
-            # malformed or partially upgraded stores fail before stop.
             from contextlib import closing
             from netconsole.repositories import v2_integer_foundation as f
             with site.transaction_guard():
+                with closing(site._open("tasks")) as db:
+                    prior=db.execute("SELECT sql FROM sqlite_schema WHERE name='collection_admissions'").fetchone()
+                    preconfig=prior and " ".join(prior[0].split())==" ".join(f._PRE_CONFIG_ADMISSION_DDL.split())
+                if not preconfig and not switch:
+                    raise ValueError("prior configuration schema unavailable")
                 for domain,table,ddl in (
-                    ("tasks","collection_admissions",f._PRE_CONFIG_ADMISSION_DDL),
-                    ("history","collection_history_index",f._PRE_CONFIG_HISTORY_DDL),
+                    ("tasks","collection_admissions",f._PRE_CONFIG_ADMISSION_DDL if preconfig else f._COLLECTION_ADMISSION_DDL),
+                    ("history","collection_history_index",f._PRE_CONFIG_HISTORY_DDL if preconfig else f._COLLECTION_HISTORY_INDEX_DDL),
                 ):
                     with closing(site._open(domain)) as db:
-                        f._verify_exact_table(db,table,ddl,"prior configuration upgrade scope")
-                        if domain=="history" and db.execute("SELECT 1 FROM sqlite_schema WHERE name='config_snapshot_facts'").fetchone():
-                            raise ValueError("partially upgraded configuration schema")
+                        f._verify_exact_table(db,table,ddl,"prior native upgrade scope")
+                        if domain=="history":
+                            if preconfig and db.execute("SELECT 1 FROM sqlite_schema WHERE name='config_snapshot_facts'").fetchone():
+                                raise ValueError("partially upgraded configuration schema")
+                            if not preconfig:
+                                f._verify_exact_table(db,"config_snapshot_facts",f._CONFIG_SNAPSHOT_FACTS_DDL,"configuration Facts")
+                            if switch and db.execute("SELECT 1 FROM sqlite_schema WHERE name IN ('mr_mesh_switch_history_facts','mr_mesh_switch_history_range')").fetchone():
+                                raise ValueError("partially upgraded MR switch-history schema")
             return True
     return False
 
 
-def prepare_selected_config_upgrade(runtime, parent_path:str) -> SelectedConfigUpgrade:
-    """Private Main-selected destination. Preview no mutation or stop."""
+def prepare_selected_config_upgrade(runtime, parent_path:str, *, capability="CONFIG_SNAPSHOT_SCHEMA_V1") -> SelectedConfigUpgrade:
+    """Private Main-selected destination and explicit native capability. No mutation."""
     if type(parent_path) is not str or not 1<=len(parent_path)<=2048 or "\0" in parent_path:
         raise ValueError("invalid configuration backup location")
     runtime.require_current()
-    if not config_upgrade_needed(runtime):
+    if not config_upgrade_needed(runtime,capability):
         raise ValueError("configuration schema is already ready")
     receipt=runtime._receipt
     selection=runtime._selection
@@ -88,13 +101,14 @@ def prepare_selected_config_upgrade(runtime, parent_path:str) -> SelectedConfigU
     ):
         raise PermissionError("configuration backup must be outside DATA and CONTROL")
     with pin_selected_windows_directory(parent) as held:
-        name=f"NetConsole-V2-config-backup-{receipt.site_id}-{runtime.launch_id[:16]}"
+        label="mr-switch-history" if capability=="MR_SWITCH_HISTORY_SCHEMA_V1" else "config"
+        name=f"NetConsole-V2-{label}-backup-{receipt.site_id}-{runtime.launch_id[:16]}"
         destination=TrustedNewSiteCopyDestination(held.canonical_root,name,held.volume_id,held.file_id)
         from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _require_absent
         _require_absent(destination.parent/destination.name)
     p=runtime.pins
     return SelectedConfigUpgrade(receipt.site_id,runtime.launch_id,receipt,runtime.enrollment,destination,p.reservation.guard_file_id,
-                                 p.static_file_id,p.tasks_file_id,p.history_file_id)
+                                 p.static_file_id,p.tasks_file_id,p.history_file_id,capability)
 
 
 def _persist(control,path,data,forbidden,limit):
@@ -154,7 +168,7 @@ def upgrade_closed_product_config_schema(selection, original, launch_id, action,
     through stopped copy, backup verification, atomic DDL and cold readback.
     """
     current=catalog_successor or original
-    if type(action) is not SelectedConfigUpgrade or (action.site_id,action.launch_id,action.receipt)!=(current.site_id,launch_id,current):
+    if type(action) is not SelectedConfigUpgrade or action.capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1","MR_SWITCH_HISTORY_SCHEMA_V1"} or (action.site_id,action.launch_id,action.receipt)!=(current.site_id,launch_id,current):
         raise PermissionError("configuration maintenance selection changed after confirmation")
     with native_launch._hold_launch_record(selection,original,**({"current_receipt":current} if selection.additive else {})) as (record,control), ExitStack() as readers:
         if record["launch_id"]!=launch_id or read_approved_catalog_receipt(selection.location,expected_site_id=current.site_id,
@@ -229,7 +243,7 @@ def upgrade_closed_product_config_schema(selection, original, launch_id, action,
                 pending=native_launch._canonical({"kind":"config-schema-pending","site_id":str(current.site_id),
                     "root_file_id":current.root_file_id,"launch_id":launch_id,"backup":str(result.directory),
                     "backup_volume_id":result.destination_volume_id,"backup_file_id":result.destination_file_id,
-                    "manifest_sha256":result.manifest_sha256})
+                    "manifest_sha256":result.manifest_sha256,"capability":action.capability})
                 pending_path=control.canonical_root/f"{_PREFIX}{launch_id}-pending.proof"
                 _persist(control,pending_path,pending,forbidden,8192)
                 closed_event=Event();writes.callback(closed_event.set)
@@ -240,8 +254,12 @@ def upgrade_closed_product_config_schema(selection, original, launch_id, action,
                             expected_site_schema=current.site_schema,additive=selection.additive)==current)
                 status="upgraded"
                 try:
-                    upgrade_stopped_config_schema(site,backup_root=result.directory,recheck_stopped=recheck)
-                    require_config_snapshot_schema(site)
+                    if action.capability=="MR_SWITCH_HISTORY_SCHEMA_V1":
+                        upgrade_stopped_config_schema(site,backup_root=result.directory,recheck_stopped=recheck,capability=action.capability)
+                        require_mr_switch_history_schema(site)
+                    else:
+                        upgrade_stopped_config_schema(site,backup_root=result.directory,recheck_stopped=recheck)
+                        require_config_snapshot_schema(site)
                 except BaseException:
                     # Confirm exact prior bytes before declaring a safe abort.
                     if not all(_digest(source.directory/name)==_digest(result.directory/name) for name in ("tasks.sqlite3","history.sqlite3")):

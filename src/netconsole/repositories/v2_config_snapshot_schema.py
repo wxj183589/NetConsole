@@ -71,13 +71,16 @@ def _rebuild(db, schema, table, previous, current, indexes):
     f._verify_exact_table(db, table, current, "current native collector", schema=schema)
 
 
-def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped):
+def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capability="CONFIG_SNAPSHOT_SCHEMA_V1"):
     """Require two independently copied exact stopped files before any DDL.
 
     All changed tables and both DBs are committed in one attached rollback
     transaction. Caller must hold native writer exclusion and recheck it before
     commit. A cold verification failure is not resolved by automatic restore.
     """
+    if capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1", "MR_SWITCH_HISTORY_SCHEMA_V1"}:
+        raise ValueError("unknown stopped collection capability")
+    switch = capability == "MR_SWITCH_HISTORY_SCHEMA_V1"
     if (type(site) is not _ReadOnlySite or not site.active() or site.runtime_shared
             or not {"tasks", "history"} <= set(site.domains) or not callable(recheck_stopped)):
         raise PermissionError("stopped configuration schema maintenance required")
@@ -110,14 +113,29 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped):
                     raise ValueError("source changed after backup")
             for schema in ("main", "history_db"):
                 _integrity(db, schema)
-            _rebuild(db, "main", "collection_admissions", f._PRE_CONFIG_ADMISSION_DDL,
-                     f._COLLECTION_ADMISSION_DDL, {})
-            _rebuild(db, "history_db", "collection_history_index", f._PRE_CONFIG_HISTORY_DDL,
-                     f._COLLECTION_HISTORY_INDEX_DDL, {
+            # The switch-history capability extends the verified configuration
+            # collector contract or the immediately preceding native contract.
+            preconfig = db.execute("SELECT sql FROM main.sqlite_schema WHERE name='collection_admissions'").fetchone()
+            preconfig = preconfig is not None and _norm(preconfig[0]) == _norm(f._PRE_CONFIG_ADMISSION_DDL)
+            if not switch and not preconfig:
+                raise ValueError("configuration schema already present or not eligible")
+            prior_admission = f._PRE_CONFIG_ADMISSION_DDL if preconfig else f._COLLECTION_ADMISSION_DDL
+            prior_history = f._PRE_CONFIG_HISTORY_DDL if preconfig else f._COLLECTION_HISTORY_INDEX_DDL
+            new_admission = f._MR_SWITCH_HISTORY_ADMISSION_DDL if switch else f._COLLECTION_ADMISSION_DDL
+            new_history = f._MR_SWITCH_HISTORY_INDEX_DDL if switch else f._COLLECTION_HISTORY_INDEX_DDL
+            if not preconfig:
+                f._verify_exact_table(db,"config_snapshot_facts",f._CONFIG_SNAPSHOT_FACTS_DDL,
+                                      "existing configuration Facts",schema="history_db")
+            _rebuild(db, "main", "collection_admissions", prior_admission, new_admission, {})
+            _rebuild(db, "history_db", "collection_history_index", prior_history, new_history, {
                          "collection_history_target_time": f._COLLECTION_HISTORY_LOOKUP_DDL,
                          "collection_history_raw_locator": f._COLLECTION_HISTORY_RAW_LOCATOR_DDL,
                      })
-            db.execute(f._CONFIG_SNAPSHOT_FACTS_DDL.replace("CREATE TABLE ", "CREATE TABLE history_db.", 1))
+            if preconfig:
+                db.execute(f._CONFIG_SNAPSHOT_FACTS_DDL.replace("CREATE TABLE ", "CREATE TABLE history_db.", 1))
+            if switch:
+                db.execute(f._MR_SWITCH_HISTORY_FACTS_DDL.replace("CREATE TABLE ", "CREATE TABLE history_db.", 1))
+                db.execute(f._MR_SWITCH_HISTORY_RANGE_DDL.replace("CREATE INDEX ", "CREATE INDEX history_db.", 1))
             for schema in ("main", "history_db"):
                 _integrity(db, schema)
             if not site.active() or recheck_stopped() is not True:
@@ -131,11 +149,13 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped):
         _no_live_journals(path)
         with closing(site._open(domain)) as db:
             _integrity(db, "main")
-            table, ddl = (("collection_admissions", f._COLLECTION_ADMISSION_DDL) if domain == "tasks"
-                          else ("collection_history_index", f._COLLECTION_HISTORY_INDEX_DDL))
+            table, ddl = (("collection_admissions", new_admission) if domain == "tasks"
+                          else ("collection_history_index", new_history))
             f._verify_exact_table(db, table, ddl, "cold configuration collector")
             if domain == "history":
                 f._verify_exact_table(db, "config_snapshot_facts", f._CONFIG_SNAPSHOT_FACTS_DDL, "configuration Facts")
+    if switch:
+        require_mr_switch_history_schema(site)
 
 
 def require_config_snapshot_schema(site):
@@ -154,3 +174,20 @@ def require_config_snapshot_schema(site):
                 if domain == "history":
                     f._verify_exact_table(db, "config_snapshot_facts", f._CONFIG_SNAPSHOT_FACTS_DDL,
                                           "configuration collection Facts")
+
+
+def require_mr_switch_history_schema(site):
+    """Explicit capability: never upgrade a live selected site during collection."""
+    require_config_snapshot_schema(site)
+    with site.transaction_guard():
+        for domain, table, ddl in (
+            ("tasks","collection_admissions",f._MR_SWITCH_HISTORY_ADMISSION_DDL),
+            ("history","collection_history_index",f._MR_SWITCH_HISTORY_INDEX_DDL),
+        ):
+            with closing(site._open(domain)) as db:
+                f._verify_exact_table(db,table,ddl,"MR switch-history requires stopped schema upgrade")
+                if domain=="history":
+                    f._verify_exact_table(db,"mr_mesh_switch_history_facts",f._MR_SWITCH_HISTORY_FACTS_DDL,"MR switch-history Facts")
+                    row=db.execute("SELECT sql FROM sqlite_schema WHERE type='index' AND name='mr_mesh_switch_history_range'").fetchone()
+                    if not row or _norm(row[0])!=_norm(f._MR_SWITCH_HISTORY_RANGE_DDL):
+                        raise ValueError("MR switch-history range index absent")
