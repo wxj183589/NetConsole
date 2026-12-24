@@ -97,6 +97,27 @@ def test_exact_mac_relation_is_persisted_and_idempotent(tmp_path: Path) -> None:
     assert readback[0]["switch_name"] == "S1"
 
 
+def test_interface_aliases_share_one_stable_physical_relation(tmp_path: Path) -> None:
+    database, _entity, switch, _other = _fixture(tmp_path)
+    with database.connect() as conn:
+        conn.execute(
+            "INSERT INTO device_lldp_neighbors(device_uuid,local_interface,neighbor_mac,chassis_id,"
+            "neighbor_device_uuid,collected_at,updated_at,neighbor_present) "
+            "VALUES ('switch-1','XGE1/0/1','0011-2233-4455','0011-2233-4455','ap-1',?,?,1)",
+            ("2026-12-10T00:01:00Z", "2026-12-10T00:01:00Z"),
+        )
+        conn.commit()
+
+    service = AutomaticApOrganizationService(database)
+    result = service.sync("hzl10", device_uuid=switch, complete_snapshot=True)
+
+    assert result.current_relations == 1
+    assert result.pending == 0
+    assert result.conflicts == 0
+    assert _history_count(database) == 1
+    assert _state(database)["interface_name"] == "Ten-GigabitEthernet1/0/1"
+
+
 def test_depot_lldp_is_included_in_physical_relation_scope(tmp_path: Path) -> None:
     database, _entity, _switch, other = _fixture(tmp_path)
     now = "2026-12-10T00:00:00Z"

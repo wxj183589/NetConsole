@@ -186,6 +186,12 @@ class AutomaticApOrganizationService:
                         if allowed_entities is None:
                             result.unmatched_rows += 1
                         continue
+                    # LLDP writers may use abbreviated or expanded spellings
+                    # for the same physical port.  Persist and compare only
+                    # the shared canonical interface identity.
+                    observation["local_interface"] = normalize_interface_name(
+                        observation.get("local_interface")
+                    )
                     entity_id = _text(matched["entity_id"])
                     if allowed_entities is not None and entity_id not in allowed_entities:
                         continue
@@ -374,6 +380,10 @@ class AutomaticApOrganizationService:
         site_id: str,
         changed_at: str,
     ) -> tuple[dict[str, Any], str, str]:
+        old_state = dict(old_state)
+        old_interface = normalize_interface_name(old_state.get("interface_name"))
+        if old_interface != _text(old_state.get("interface_name")):
+            old_state["interface_name"] = old_interface
         candidates: dict[tuple[str, str, str], dict[str, Any]] = {}
         conflicts = sorted(
             {
@@ -463,7 +473,7 @@ class AutomaticApOrganizationService:
             state["ownership_mode"] = "manual"
             if chosen is not None and (
                 _text(chosen.get("device_uuid")) != old_target
-                or _text(chosen.get("local_interface")) != _text(old_state.get("interface_name"))
+                or normalize_interface_name(chosen.get("local_interface")) != old_interface
             ):
                 state["status"] = "conflict"
                 state["conflict_reason"] = "MANUAL_RELATION_PROTECTED"
@@ -492,7 +502,11 @@ class AutomaticApOrganizationService:
         new_effective = {key: state.get(key) for key in old_effective}
         if old_effective == new_effective:
             return ""
-        if old_state.get("switch_device_uuid") != state.get("switch_device_uuid") or old_state.get("interface_name") != state.get("interface_name"):
+        if (
+            old_state.get("switch_device_uuid") != state.get("switch_device_uuid")
+            or normalize_interface_name(old_state.get("interface_name"))
+            != normalize_interface_name(state.get("interface_name"))
+        ):
             return "replace"
         return "update"
 
