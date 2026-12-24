@@ -243,6 +243,7 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
         second = client.get(_PATH, headers=_HEADERS, params={**params, "after_sequence": "1"}).json()
         assert not second["has_more"] and second["next_cursor"] is None and second["items"][0]["sequence"] == 2
         assert second["items"][0]["parse_state"] == "UNINTERPRETED"
+        assert all(second["items"][0][field] is None for field in ("format", "priority", "message"))
         assert second["items"][0]["radio_event"]["state"] == "RAW_ONLY"
         assert second["items"][0]["radio_event"]["family"] is None
         opened = {name for action, name in native.operations if action == "open-read"}

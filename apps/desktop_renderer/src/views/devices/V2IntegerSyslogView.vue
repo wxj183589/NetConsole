@@ -10,6 +10,7 @@ import {
 } from '../../api/v2IntegerSyslog'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import V2SyslogRadioEventCell from './V2SyslogRadioEventCell.vue'
+import { syslogReceivedAtDate } from '../../utils/syslogReceivedAtDate'
 
 const props = defineProps<{
   expectedSiteId: string
@@ -88,10 +89,8 @@ function addressLabel(address: { host: string; port: number } | null): string {
 }
 
 function formatReceivedTime(value: string): string {
-  const milliseconds = Number(value) / 1_000_000
-  if (!Number.isFinite(milliseconds)) return '—'
-  const date = new Date(milliseconds)
-  return Number.isNaN(date.getTime()) ? '—' : new Intl.DateTimeFormat('zh-CN', {
+  const date = syslogReceivedAtDate(value)
+  return !date ? '—' : new Intl.DateTimeFormat('zh-CN', {
     year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
   }).format(date)
 }
