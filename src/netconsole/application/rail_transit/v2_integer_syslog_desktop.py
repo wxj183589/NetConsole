@@ -71,6 +71,7 @@ class NativeSyslogDesktopHandoff:
     before_start: Callable[[], None] | None = None
     project_after_close: bool = False
     before_listen: Callable[[_ReadOnlySite], None] | None = None
+    retain_fixed_history_index: bool = True
 
     def __post_init__(self) -> None:
         if type(self.raw) is not TrustedPersistentSyslogRawRun or not callable(self.retain):
@@ -81,8 +82,8 @@ class NativeSyslogDesktopHandoff:
             raise TypeError("invalid Syslog launch preflight")
         if self.before_listen is not None and not callable(self.before_listen):
             raise TypeError("invalid Syslog guarded listener preflight")
-        if type(self.project_after_close) is not bool:
-            raise TypeError("invalid Syslog Facts projection mode")
+        if type(self.project_after_close) is not bool or type(self.retain_fixed_history_index) is not bool:
+            raise TypeError("invalid Syslog Facts projection or fixed History mode")
         ids = (self.static_file_id, self.history_file_id)
         if (
             any(type(x) is not str or len(x) != 32 or any(c not in "0123456789abcdef" for c in x)
@@ -102,7 +103,7 @@ class _NativeRunHandoff:
         self.used = False
         self.stop_failed = False
         self.release_uncertain = False
-        self._collection_tasks: dict[int, dict[str, object]] = {}
+        self._collection_tasks: dict[int, raw_run._CollectionTaskState] = {}
         self._collection_entries = {}
         self._collection_index_ids = None
         self._facts_preview: deque[PublishedSyslogFact] = deque(maxlen=_READBACK_PREVIEW_LIMIT)
@@ -149,19 +150,19 @@ class _NativeRunHandoff:
         try:
             if clean:
                 witness = self.writer.close()
-                self._collection_tasks = {row["task_id"]: row for row in self.writer.collection_tasks()}
+                self._collection_tasks = self.writer.collection_task_states()
                 entries = self.writer.collection_entries()
                 if self.approval.retain_close is not None:
                     self.approval.retain_close(witness, self.approval.static_file_id, self.approval.history_file_id)
                 self.closed = witness
             else:
                 self.writer.abort_collection_tasks()
-                self._collection_tasks = {row["task_id"]: row for row in self.writer.collection_tasks()}
+                self._collection_tasks = self.writer.collection_task_states()
                 self.stop_failed = True
         except BaseException:
             try:
                 self.writer.abort_collection_tasks()
-                self._collection_tasks = {row["task_id"]: row for row in self.writer.collection_tasks()}
+                self._collection_tasks = self.writer.collection_task_states()
             except BaseException:
                 pass
             self.stop_failed = True
@@ -192,7 +193,8 @@ class _NativeRunHandoff:
                             (admission,segment,len(facts)) for (admission,segment),facts in zip(group,facts_group,strict=True)
                         ))
                     for (admission,segment),facts,observed in zip(group,facts_group,observed_times,strict=True):
-                        self._collection_entries[admission.task_id] = (observed, admission, segment)
+                        if self.approval.retain_fixed_history_index:
+                            self._collection_entries[admission.task_id] = (observed, admission, segment)
                         self._facts_preview.extend(facts)
                         self._facts_total += len(facts)
                         self._collection_tasks[admission.task_id].update(
@@ -284,7 +286,7 @@ class _NativeRunHandoff:
     def collection_tasks(self):
         if self.writer is not None:
             return self.writer.collection_tasks()
-        return tuple(dict(row) for row in self._collection_tasks.values())
+        return tuple(row.snapshot(task_id) for task_id,row in self._collection_tasks.items())
 
     def collection_tasks_preview(self):
         if self.writer is not None:

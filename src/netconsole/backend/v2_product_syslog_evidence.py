@@ -235,4 +235,8 @@ class ProtectedSyslogSegmentEvidence:
         return NativeSyslogDesktopHandoff(
             self._raw, static_file_id, history_file_id, self.retain, self.retain_close,
             project_after_close=True,
+            # Enrolled product History is independently read from durable
+            # Tasks/History and retained Host proof; only fixed-grant callers
+            # have the narrow, current-owner in-memory evidence query.
+            retain_fixed_history_index=not self._runtime_namespace,
         )

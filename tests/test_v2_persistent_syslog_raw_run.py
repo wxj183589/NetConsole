@@ -627,6 +627,11 @@ def test_native_stop_projects_many_segments_in_order(monkeypatch, tmp_path):
     assert [row["task_id"] for row in tasks] == [row["task_id"] for row in before]
     assert all((row["state"], row["outcome"], row["fact_count"]) == ("COMPLETED", "OBSERVED", 1) for row in tasks)
     assert len(handoff.readback()) == len(batches) == 24
+    # Fixed-grant current-owner index remains exact and available after close.
+    tasks_file_id,entries=handoff.closed_collection_entries(limit=24)
+    assert tasks_file_id and len(entries)==24
+    assert {admission.task_id for _,admission,_ in entries}=={row["task_id"] for row in tasks}
+    assert all(retained.seal==batch.seal for (_,_,retained),batch in zip(entries,batches))
     tasks[0]["state"] = "synthetic snapshot mutation"
     assert handoff.collection_tasks()[0]["state"] == "COMPLETED"
     with closing(sqlite3.connect(site / "history.sqlite3")) as db:
