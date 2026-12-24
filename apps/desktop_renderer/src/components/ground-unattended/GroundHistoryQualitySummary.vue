@@ -15,13 +15,13 @@ const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slic
 <template>
   <div v-if="quality.length" class="quality-summary" data-testid="ground-history-quality">
     <h4>{{ t('ground.quality.title', '本页通信质量') }}</h4>
-    <p>{{ t('ground.quality.boundary', '按目录设备、管理地址与历史角色比较本页已核证探测。空白不是离线；在线/离线时长和采样覆盖率无法计算（缺少完整状态边界与应采样总量）。MR/MESH 与 Syslog 观测不计入探测分母。') }}</p>
+    <p>{{ t('ground.quality.boundary', '按目录设备、管理地址与历史角色比较本页已核证探测。空白不是离线；在线/离线时长和采样覆盖率无法计算（缺少完整状态边界与应采样总量）。MR/MESH 与 Syslog 观测不计入探测数。时段丢包率不可用（缺少完整发送量）。') }}</p>
     <div class="quality-table">
       <table>
         <thead><tr>
           <th scope="col">{{ t('ground.quality.device', '设备／管理地址') }}</th>
           <th scope="col">{{ t('ground.quality.source', '探测／角色') }}</th>
-          <th scope="col">{{ t('ground.quality.loss', '未回复／探测数（丢包率）') }}</th>
+          <th scope="col">{{ t('ground.quality.probe_counts', '本页已核证未回复数／探测数') }}</th>
           <th scope="col">{{ t('ground.quality.rtt', 'RTT 样本数 · 最小 / P50 / P95 / 最大（ms）') }}</th>
           <th scope="col">{{ t('ground.quality.gaps', '本页序号缺口') }}</th>
           <th scope="col">{{ t('ground.quality.streaks', '连续未回复（≥2）') }}</th>
@@ -29,7 +29,7 @@ const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slic
         <tbody v-for="entry in quality" :key="entry.key"><tr>
           <th scope="row">{{ entry.target.name }} (#{{ entry.target.deviceId }}) · {{ entry.target.address }} (#{{ entry.target.addressId }})</th>
           <td>{{ entry.target.kind === 'HEARTBEAT' ? 'Heartbeat' : t('ground.quality.quick', '快速 Ping') }} · {{ entry.target.role }}<template v-if="entry.returned !== null"> · {{ entry.returned ? t('ground.quality.returned', '其他电脑回传') : t('ground.quality.local', '本机') }}</template></td>
-          <td data-testid="quality-loss">{{ entry.lossRate === null ? t('ground.quality.no_samples', '无本页样本') : `${entry.missingReplies} / ${entry.total} (${entry.lossRate.toFixed(1)}%)` }}</td>
+          <td data-testid="quality-loss">{{ entry.total ? `${entry.missingReplies} / ${entry.total}` : t('ground.quality.no_samples', '无本页样本') }}</td>
           <td data-testid="quality-rtt">{{ entry.min === null ? t('ground.quality.no_rtt', '无 RTT 样本') : `${entry.rttCount} · ${entry.min} / ${entry.p50} / ${entry.p95} / ${entry.max}` }}</td>
           <td>{{ entry.missingSequences?.toString() ?? (entry.total ? t('ground.quality.continuity_unknown', '不可判定') : '—') }}</td>
           <td>

@@ -8,6 +8,7 @@ import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
 import { observationPageMarkers } from './nativeHistoryPageNavigation'
 import {getNativeMrHistory,meshObservationDownloadRequest,type MrCommand,type MrHistoryCursor} from '../../api/v2NativeMrHistory'
 import {downloadBackendResource} from '../../platform/runtime'
+import { syslogMessageDownloadRequest } from '../../api/v2WmeshEventExport'
 import {t} from '../../i18n/runtime'
 import type {HistoryV2Event,HistoryV2Viewport} from '../../types/historyV2'
 import QuickPingChart from './QuickPingChart.vue'
@@ -85,30 +86,35 @@ const viewport=ref<HistoryV2Viewport|null>(null)
 const playhead=ref<number|null>(null),playing=ref(false),speed=ref<0.5|1|2|5>(1)
 const viewStart=computed(()=>Date.parse(viewport.value?.start_time??fullStart.value))
 const viewEnd=computed(()=>Date.parse(viewport.value?.end_time??fullEnd.value))
-const meshExportTargets=computed(()=>props.targets.filter((target):target is MeshTarget=>target.kind==='MR_MESH_LINK'||target.kind==='AC_MESH_LINK'))
-const meshExportIndex=ref(''), meshExporting=ref(false), meshExportNotice=ref('')
-const meshExportTarget=computed(()=>meshExportIndex.value===''?undefined:meshExportTargets.value[Number(meshExportIndex.value)])
-const meshExportRange=computed(()=>({from:viewport.value?.start_time??fullStart.value,before:viewport.value?.end_time??fullEnd.value}))
-let meshExportGeneration=0
+const exportTargets=computed(()=>props.targets.filter((target):target is LogTarget|MeshTarget=>target.kind==='SYSLOG'||target.kind==='MR_MESH_LINK'||target.kind==='AC_MESH_LINK'))
+const exportIndex=ref(''), exporting=ref(false), exportNotice=ref('')
+const exportTarget=computed(()=>exportIndex.value===''?undefined:exportTargets.value[Number(exportIndex.value)])
+const exportRange=computed(()=>({from:viewport.value?.start_time??fullStart.value,before:viewport.value?.end_time??fullEnd.value}))
+let exportGeneration=0
 let visible=true
-watch(meshExportTargets,()=>{meshExportIndex.value=''}, {flush:'sync'})
-watch([meshExportTarget,meshExportRange],()=>{meshExportGeneration++;meshExportNotice.value=''}, {flush:'sync'})
-async function exportMeshLane(){
-  const target=meshExportTarget.value, range=meshExportRange.value
-  if(!visible||!target||meshExporting.value||!Number.isFinite(viewStart.value)||!Number.isFinite(viewEnd.value)||viewStart.value>=viewEnd.value)return
-  const generation=meshExportGeneration
-  meshExporting.value=true;meshExportNotice.value=''
-  const current=()=>visible&&generation===meshExportGeneration
+watch(exportTargets,()=>{exportIndex.value=''}, {flush:'sync'})
+watch([exportTarget,exportRange],()=>{exportGeneration++;exportNotice.value=''}, {flush:'sync'})
+async function exportLane(){
+  const target=exportTarget.value, range=exportRange.value
+  if(!visible||!target||exporting.value||!Number.isFinite(viewStart.value)||!Number.isFinite(viewEnd.value)||viewStart.value>=viewEnd.value)return
+  const generation=exportGeneration
+  exporting.value=true;exportNotice.value=''
+  const current=()=>visible&&generation===exportGeneration
   const failure=()=>t('ground.history.export_failed','导出未完成，可重试。')
   try{
-    const request=meshObservationDownloadRequest({...target,...range},{ac:target.kind==='AC_MESH_LINK',peer:target.peer})
+    const request=target.kind==='SYSLOG'
+      ? syslogMessageDownloadRequest(target,{...target,startTime:range.from,endTime:range.before})
+      : meshObservationDownloadRequest({...target,...range},{ac:target.kind==='AC_MESH_LINK',peer:target.peer})
     const result=await downloadBackendResource(request)
     if(!current())return
-    meshExportNotice.value=result.status==='saved'?t('ground.history.mesh_export_saved','已保存所选来源与时间窗的已核证命令观测及原始回显。'):
+    const saved=target.kind==='SYSLOG'
+      ? t('ground.history.syslog_export_saved','已保存所选地址与时间窗口的原始日志及已核证事实。')
+      : t('ground.history.mesh_export_saved','已保存所选来源与时间窗的已核证命令观测及原始回显。')
+    exportNotice.value=result.status==='saved'?saved:
       result.status==='cancelled'?t('ground.history.mesh_export_cancelled','已取消保存。'):
       result.status==='started'?t('ground.history.mesh_export_started','已发起保存，尚未确认完成。'):failure()
-  }catch{if(current())meshExportNotice.value=failure()}
-  finally{meshExporting.value=false}
+  }catch{if(current())exportNotice.value=failure()}
+  finally{exporting.value=false}
 }
 const cursorTime=computed(()=>playhead.value===null?null:new Date(playhead.value).toISOString())
 const reachedCount=computed(()=>playhead.value===null?0:rows.value.filter(row=>order(row)[0]!<=BigInt(Math.floor(playhead.value!))*1_000_000n).length)
@@ -303,20 +309,22 @@ function show(row:Row,nearby=false){
     </label>
     <p v-if="cursorTime" role="status" data-testid="native-replay-clock">游标 {{time(cursorTime)}} · {{loading?'读取所选来源，游标等待':chartLoading?'核验本页探测，游标等待':playing?'播放中':playhead!>=viewEnd?'到达范围终点':'已暂停'}} · 本页游标已到达 {{reachedCount}} / {{rows.length}} 条观测。空白时段没有已核证显示，不代表在线或丢包；图示游标为毫秒，原始日志/命令时间仍保留纳秒。</p>
     <p>调整时间范围或拖动游标将从新起点重新分页读取已选地址和来源；播放到未读取页时暂停时间推进，读取失败不会跳过。仅当前页标记，并非证明整个区间连续采集。</p>
-    <div v-if="meshExportTargets.length" class="mesh-export">
-      <label>{{ t('ground.history.mesh_export_source','Mesh-Link 导出来源') }}
-        <select v-model="meshExportIndex" data-testid="mesh-export-source">
+    <div v-if="exportTargets.length" class="history-export">
+      <label>{{ t('ground.history.history_export_source','导出来源') }}
+        <select v-model="exportIndex" data-testid="history-export-source">
           <option value="">{{ t('ground.history.mesh_export_choose','请选择一个来源') }}</option>
-          <option v-for="(target,index) in meshExportTargets" :key="index" :value="String(index)">
+          <option v-for="(target,index) in exportTargets" :key="index" :value="String(index)">
             {{ targetLabel(target) }} · #{{ target.deviceId }}/{{ target.addressId }} · {{ target.role }}
           </option>
         </select>
       </label>
-      <el-button :disabled="!meshExportTarget||meshExporting" :loading="meshExporting" @click="exportMeshLane">{{ t('ground.history.mesh_export_window','导出此来源的时间窗口') }}</el-button>
-      <p>{{ t('ground.history.mesh_export_boundary','按当前缩放窗口导出单一来源的已提交完整命令（含起点、不含终点），不受游标或页码限制。请先停止采集。') }}
-        <time :datetime="meshExportRange.from">{{ time(meshExportRange.from) }}</time> → <time :datetime="meshExportRange.before">{{ time(meshExportRange.before) }}</time>
+      <el-button :disabled="!exportTarget||exporting" :loading="exporting" @click="exportLane">{{ t('ground.history.mesh_export_window','导出此来源的时间窗口') }}</el-button>
+      <p v-if="exportTarget">{{ exportTarget.kind === 'SYSLOG'
+        ? t('ground.history.syslog_export_boundary','按当前缩放窗口导出所选地址的已提交原始日志及事实（含起点、不含终点），不受游标或页码限制。请先停止采集。')
+        : t('ground.history.mesh_export_boundary','按当前缩放窗口导出单一来源的已提交完整命令（含起点、不含终点），不受游标或页码限制。请先停止采集。') }}
+        <time :datetime="exportRange.from">{{ time(exportRange.from) }}</time> → <time :datetime="exportRange.before">{{ time(exportRange.before) }}</time>
       </p>
-      <p v-if="meshExporting||meshExportNotice" role="status" data-testid="multi-mesh-export-status">{{ meshExporting?t('ground.history.export_pending','导出仍在进行。如已打开保存对话框，请先完成或取消。'):meshExportNotice }}</p>
+      <p v-if="exporting||exportNotice" role="status" data-testid="multi-history-export-status">{{ exporting?t('ground.history.export_pending','导出仍在进行。如已打开保存对话框，请先完成或取消。'):exportNotice }}</p>
     </div>
     <section aria-label="本页真实探测趋势">
       <el-button :disabled="loading" @click="toggleChart">{{chartEnabled?'关闭本页探测图':'核验本页探测并绘图'}}</el-button>

@@ -1,7 +1,9 @@
 /** English labels for Ground V2. Chinese fallbacks live beside each control. */
 export const groundUnattendedEn: Record<string, string> = {
   'ground.quality.title': 'Communication quality on this page',
-  'ground.history.mesh_export_source': 'Mesh-Link export source',
+  'ground.history.history_export_source': 'Export source',
+  'ground.history.syslog_export_boundary': 'Exports committed original messages and facts for the selected address within the current zoom window (start included, end excluded), regardless of the cursor or page. Stop collection first.',
+  'ground.history.syslog_export_saved': 'Original messages and verified facts for the selected address and time window were saved.',
   'ground.history.mesh_export_choose': 'Select one source',
   'ground.history.mesh_export_window': 'Export this source for the current time window',
   'ground.history.mesh_export_boundary': 'Exports complete committed commands for one source in the current zoom window (start included, end excluded), regardless of the cursor or page. Stop collection first.',
@@ -12,10 +14,10 @@ export const groundUnattendedEn: Record<string, string> = {
   'ground.quality.logs_after': 'Syslog at and after the last loss',
   'ground.quality.logs_empty_scope': 'Nothing to query on this side within the selected time range.',
   'ground.quality.logs_scope': 'Only reads the same saved device and address in this clipped receive-time window (end excluded). Syslog has no historical address role; proximity does not imply causation.',
-  'ground.quality.boundary': 'Compares verified probes on this page by catalog device, management address and historical role. Gaps do not mean offline. Uptime, downtime and sample coverage are unavailable without complete state boundaries and expected sample counts. MR/MESH and Syslog observations are excluded from probe totals.',
+  'ground.quality.boundary': 'Compares verified probes on this page by catalog device, management address and historical role. Gaps do not mean offline. Uptime, downtime and sample coverage are unavailable without complete state boundaries and expected sample counts. MR/MESH and Syslog observations are excluded from probe counts. Packet loss rate for the selected time window is unavailable because the total number of probes sent is unknown.',
   'ground.quality.device': 'Device / management address',
   'ground.quality.source': 'Probe / role',
-  'ground.quality.loss': 'No reply / probes (loss rate)',
+  'ground.quality.probe_counts': 'Verified no replies / probes on this page',
   'ground.quality.rtt': 'RTT samples · min / P50 / P95 / max (ms)',
   'ground.quality.gaps': 'Sequence gaps on this page',
   'ground.quality.streaks': 'Consecutive no replies (≥2)',

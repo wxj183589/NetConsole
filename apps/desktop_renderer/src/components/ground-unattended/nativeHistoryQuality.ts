@@ -79,7 +79,6 @@ function summarizeLane(key: string, target: QualityTarget, returned: boolean | n
     }
   }
   return { key: JSON.stringify([key, returned]), target, returned, total: lane.length, missingReplies, rttCount: rtts.length,
-    lossRate: lane.length ? missingReplies / lane.length * 100 : null,
     min: rtts[0] ?? null, p50: percentile(0.5), p95: percentile(0.95), max: rtts.at(-1) ?? null,
     continuityKnown, missingSequences: continuityKnown ? missingSequences : null, runs, lossEvents, rttBins: rttDistribution(rtts) }
 }
