@@ -87,7 +87,13 @@ def metadata_site_id(metadata):
 def _convert_inventory(source: Path, *, source_site: str, target_site: int, display_name: str):
     """Return deterministic validated bytes and credential-free reconciliation."""
     source = checked_path(source)
-    if not (source.is_relative_to(checked_path(DEV_SITES)) or source.is_relative_to(output_base())):
+    if not isinstance(source_site, str) or not source_site or source_site != source_site.strip():
+        raise ValueError("invalid selected site identity")
+    dev_sites = checked_path(DEV_SITES)
+    if source.is_relative_to(dev_sites):
+        if source.relative_to(dev_sites).parts != (source_site, "db", "devices.db"):
+            raise ValueError("source must be the selected site db/devices.db")
+    elif not source.is_relative_to(output_base()):
         raise ValueError("source must belong to the development Authority or an isolated test run")
     if source.name != "devices.db" or source.parent.name != "db":
         raise ValueError("source must be the selected site db/devices.db")
@@ -103,8 +109,8 @@ def _convert_inventory(source: Path, *, source_site: str, target_site: int, disp
         raise ValueError("source metadata site differs from explicit selected site")
     if not groups and meta_site != source_site:
         raise ValueError("empty groups require explicit site_id in site_meta.json")
-    if any(not isinstance(uuid, str) or not uuid for _, uuid, *_ in devices):
-        raise ValueError("source device UUID is missing")
+    if any(not isinstance(uuid, str) or not uuid or uuid != uuid.strip() for _, uuid, *_ in devices):
+        raise ValueError("source device UUID is missing or has surrounding whitespace")
     if len({row[1] for row in devices}) != len(devices):
         raise ValueError("duplicate source device UUID")
     group_ids = {require_id(row[0]) for row in groups}
