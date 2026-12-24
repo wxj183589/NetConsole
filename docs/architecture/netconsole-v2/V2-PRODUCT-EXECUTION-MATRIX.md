@@ -14,7 +14,7 @@
 | AC、FIT-AP、光衰 | 资源页 → ac_resources、fit_ap_resources、fit_ap_optical | Dynamic 资源事实、History 光衰 | PARTIAL | 批量采集后按 AC 回读原始证据及历史 |
 | 交换机、LLDP、轨旁 AP | V2TracksideApBusinessPanel → trackside_ap、switch_ports、switch_lldp | Static 关联、Dynamic 观察、端口证据 | PARTIAL | 无布点查询与导出，缺测和身份冲突保持未知 |
 | MESH、MR、AP 连接 | AcMeshLinkPage、NativeMrArchiveWorkspace → ac_mesh_link、mr_mesh_link、history_index | 原始日志、观测索引 | PARTIAL | 翻页、断链和离线回放，快照不得充当连接事件 |
-| Quick Ping、Heartbeat、无人值守 | GroundNativeEntry → unattended、quick_ping_control、heartbeat | Tasks 终态、采样及归档 | PARTIAL | 同一运行异常恢复、停止、回放和导出 |
+| Quick Ping、Heartbeat、无人值守 | GroundNativeEntry → unattended、quick_ping_control、heartbeat | Tasks 终态、采样及归档 | PARTIAL | 新运行取得受信授权后，按本机来源和代次核验 Quick Ping 已提交 History 与原 Raw，再补写对应 Tasks 终态。启动检查最近 128 个会话，最多核验其中 32 个待确认任务。没有旧运行关闭证明时，仍由启动器拒绝轮换。其余异常恢复、停止、回放和导出继续验收 |
 | Syslog 收取与历史 | GroundNativeHistoryPlayback → syslog_control、history_index | 原始封段、按地址过滤的事实 | PARTIAL | TCP/UDP 跨启动查询、未解析原文与导出 |
 | 任务中心只读副本历史 | JobCenterView → PersistentTaskHistory | 允许历史读，限制原件操作 | INTEGRATED | Windows 桌面实测副本与正式局点切换 |
 | 车辆通信质量与历史 | GroundNativeCombinedHistory、nativeHistoryQuality | 采样时间、区间与分母 | PARTIAL | 对账站间区间、丢包和缺采，不推算在线率 |

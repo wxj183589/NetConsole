@@ -5,6 +5,7 @@ only integer resource selectors, never paths, credentials, source or grant IDs.
 One parent-owned physical guard excludes external maintenance; short SQLite writes are serialized.
 """
 from contextlib import ExitStack, closing, contextmanager
+from logging import getLogger
 from sqlite3 import DatabaseError
 from dataclasses import dataclass, replace
 
@@ -15,7 +16,7 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
     TrustedQuickPingFactsApproval, TrustedQuickPingPreparationApproval,
-    _require_history_schema, abandon_persistent_quick_ping_preparation,
+    _require_history_schema, abandon_persistent_quick_ping_preparation, recover_local_quick_ping_completions,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_raw_provision import provision_persistent_quick_ping_raw
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
@@ -36,6 +37,8 @@ from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogReceipt, ApprovedCatalogSelection, _hex, read_approved_catalog_receipt,
 )
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+
+_logger = getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +82,24 @@ class ProductRuntimeAdmission:
         with hold_profile(self) as (_, __, identity, file_id):
             if identity is not None:
                 self._local_profile_id = file_id
+        if identity is not None and identity.state == "COMMITTED":
+            self._recover_quick_ping_completions()
+
+    def _recover_quick_ping_completions(self):
+        try:
+            with self.hold_site(exclusive=True) as (site, root, _), self.hold_local_source(site) as identity:
+                recovered, unconfirmed, more_claims = recover_local_quick_ping_completions(
+                    site, root, source_id=identity.source_id, generation_id=identity.generation_id,
+                    current_launch_id=self.launch_id,
+                )
+        except (OSError, ValueError, TypeError, RuntimeError, DatabaseError) as exc:
+            _logger.warning("Quick Ping terminal recovery unavailable: %s", type(exc).__name__)
+            return
+        if unconfirmed or more_claims:
+            _logger.warning("Quick Ping terminal recovery incomplete: recovered=%d unconfirmed=%d more_claims=%s",
+                            recovered, unconfirmed, more_claims)
+        elif recovered:
+            _logger.info("Quick Ping terminal recovery restored %d task(s)", recovered)
 
     @staticmethod
     def _pin_index(root, path, held):

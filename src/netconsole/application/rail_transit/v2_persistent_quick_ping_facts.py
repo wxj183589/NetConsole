@@ -6,6 +6,7 @@ from hashlib import sha256
 from ipaddress import ip_address
 import json
 from math import isfinite
+from sqlite3 import DatabaseError
 from types import SimpleNamespace
 import re
 
@@ -27,12 +28,12 @@ from netconsole.repositories.v2_persistent_quick_ping_admission import (
     _require_claimed_raw_scope, _require_completed_facts_scope, read_exact_quick_ping_task_state,
 )
 from netconsole.repositories.v2_persistent_quick_ping_facts import (
-    PublishedQuickPingFact, _facts_content_sha256, _mark_quick_ping_complete, _publish_verified_facts,
-    _read_published_facts,
+    PublishedQuickPingFact, _facts_content_sha256, _mark_exact_quick_ping_complete, _mark_quick_ping_complete,
+    _publish_verified_facts, _quick_ping_recovery_candidates, _read_published_facts,
+    _read_quick_ping_completion_evidence, read_quick_ping_completion_evidence,
 )
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
-from netconsole.repositories.v2_persistent_quick_ping_facts import read_quick_ping_completion_evidence
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,13 +247,23 @@ def read_enrolled_quick_ping_completion(site, root, held, *, task_id, session_id
     target, probes, rows, payload = read_quick_ping_completion_evidence(
         site, task_id=task_id, session_id=session_id, launch_id=capture_launch_id,
     )
-    admitted = AdmittedQuickPing(site.site_id, target.admission_id, task_id, session_id)
     proof = json.loads(payload, object_pairs_hook=_unique)
     if type(proof) is dict and proof.get("kind") == "netconsole-v2-quick-ping-machine-return":
         from netconsole.application.rail_transit.v2_machine_transfer import verify_imported_quick_ping_completion
         imported=verify_imported_quick_ping_completion(site,root,held,target=target,probes=probes,rows=rows,proof_body=payload,task_id=task_id,session_id=session_id)
         result=imported if include_raw else imported[:3]
         return (result,"MACHINE_RETURN") if include_origin else result
+    admitted = AdmittedQuickPing(site.site_id, target.admission_id, task_id, session_id)
+    address, raw_pairs = _verify_native_quick_ping_completion(
+        site, root, held, admitted, target, rows, payload, proof, capture_launch_id, include_raw=include_raw,
+    )
+    result=(target, probes, address, rows, payload, raw_pairs) if include_raw else (target, probes, address)
+    return (result,"NATIVE_CAPTURE") if include_origin else result
+
+
+def _verify_native_quick_ping_completion(
+    site, root, held, admitted, target, rows, payload, proof, capture_launch_id, *, include_raw=False,
+):
     keys = {"kind","schema","admitted","target","address","launch_id","exit_status","directory_id","slots","receipts"}
     if (type(proof) is not dict or set(proof) != keys
             or json.dumps(proof, sort_keys=True, separators=(",", ":")).encode("ascii") != payload
@@ -277,7 +288,7 @@ def read_enrolled_quick_ping_completion(site, root, held, *, task_id, session_id
     # Runtime already pins the Raw layer; pin the exact captured directory and
     # each original pair, including the unused tail. Never infer probe data.
     capture = site.directory / "raw" / "quick_ping"
-    folder = capture / f"task-{task_id}-session-{session_id}"
+    folder = capture / f"task-{admitted.task_id}-session-{admitted.session_id}"
     _pin_raw_object(root, capture, held, directory=True)
     if _pin_raw_object(root, folder, held, directory=True)[1] != proof["directory_id"]:
         raise PermissionError("Quick Ping completion directory identity changed")
@@ -317,8 +328,34 @@ def read_enrolled_quick_ping_completion(site, root, held, *, task_id, session_id
     )
     if _facts_rows(SimpleNamespace(launch_id=capture_launch_id), projection, records, proof["exit_status"]) != rows or not site.active():
         raise ValueError("Quick Ping original Raw projection differs from committed Facts")
-    result=(target, probes, str(address), rows, payload, tuple(raw_pairs)) if include_raw else (target, probes, str(address))
-    return (result,"NATIVE_CAPTURE") if include_origin else result
+    return str(address), tuple(raw_pairs)
+
+
+def recover_local_quick_ping_completions(site, root, *, source_id, generation_id, current_launch_id):
+    """Repair exact prior native completions under the selected site's exclusive guard."""
+    if site.runtime_shared or not site.active() or not {"static", "tasks", "history"}.issubset(site.domains):
+        raise PermissionError("Quick Ping recovery requires exclusive native site scope")
+    candidates, more_claims = _quick_ping_recovery_candidates(
+        site, source_id=source_id, generation_id=generation_id, current_launch_id=current_launch_id, limit=32,
+    )
+    recovered = unconfirmed = 0
+    for task_id, session_id, launch_id in candidates:
+        try:
+            with ExitStack() as raw_pins:
+                target, _, rows, payload = _read_quick_ping_completion_evidence(
+                    site, task_id=task_id, session_id=session_id, launch_id=launch_id, expected_state="DISPATCH_CLAIMED",
+                )
+                if (target.source_id, target.generation_id) != (source_id, generation_id):
+                    raise PermissionError("Quick Ping recovery source scope differs")
+                admitted = AdmittedQuickPing(site.site_id, target.admission_id, task_id, session_id)
+                proof = json.loads(payload, object_pairs_hook=_unique)
+                _verify_native_quick_ping_completion(site, root, raw_pins, admitted, target, rows, payload, proof, launch_id)
+                _mark_exact_quick_ping_complete(site, admitted, target)
+        except (OSError, ValueError, RuntimeError, TypeError, DatabaseError):
+            unconfirmed += 1
+        else:
+            recovered += 1
+    return recovered, unconfirmed, more_claims
 
 
 @contextmanager

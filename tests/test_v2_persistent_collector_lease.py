@@ -1,6 +1,6 @@
 """A real synthetic Static DB; Windows native ownership is emulated here."""
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import os
 import sqlite3
 from dataclasses import replace
@@ -1419,9 +1419,9 @@ def test_bounded_stop_preserves_all_buffered_raw_without_claiming_completion(bou
     assert owner.release_after_confirmed_exit()
 
 
-@pytest.mark.parametrize("mode", ["fresh", "peer", "interrupted", "additive"])
+@pytest.mark.parametrize("mode", ["fresh", "peer", "interrupted", "additive", "completion-gap"])
 def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_run(enrolled, monkeypatch, mode, tmp_path):
-    """Real selected-product HTTP, native pin/child boundaries emulated on Linux."""
+    """Selected-product HTTP with real SQLite and emulated native pins and fping."""
     from threading import Event
     from fastapi.testclient import TestClient
     from netconsole.application.rail_transit import (
@@ -1582,7 +1582,6 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
                 entered.set()
                 assert release.wait(5)
                 reading.set()
-                from contextlib import closing
                 with second.transaction_guard(), closing(second._open("tasks")) as db:
                     assert db.execute("SELECT version FROM site_meta").fetchall() == [(3,)]
                 read_done.set()
@@ -1769,6 +1768,56 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         assert client.post(base + "/start", params=params, headers=headers, json=chosen).status_code != 200
         assert len(spawned) == 2
         identities[tasks] = task_file_id
+        if mode == "completion-gap":
+            def fail_terminal(*_args):
+                raise sqlite3.OperationalError("interrupted after committed History")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(facts, "_mark_quick_ping_complete", fail_terminal)
+                for _ in range(3):
+                    failed = client.post(base + "/start", params=params, headers=headers, json=chosen)
+                    assert failed.status_code != 200, failed.text
+            assert len(spawned) == 5
+    if mode == "completion-gap":
+        history = leaf / "history.sqlite3"
+        with closing(sqlite3.connect(history)) as db, db:
+            assert db.execute("SELECT session_id FROM quick_ping_completion_evidence ORDER BY session_id").fetchall() == [
+                (1,), (2,), (3,), (4,), (5,),
+            ]
+            db.execute("DELETE FROM quick_ping_completion_evidence WHERE session_id=5")
+        bad_raw = leaf / "raw" / "quick_ping" / "task-4-session-4" / "1.raw"
+        bad_raw.write_bytes(bad_raw.read_bytes() + b"x")
+        with closing(sqlite3.connect(tasks)) as db:
+            assert db.execute("SELECT state FROM tasks WHERE task_id>2 ORDER BY task_id").fetchall() == [
+                ("DISPATCH_CLAIMED",), ("DISPATCH_CLAIMED",), ("DISPATCH_CLAIMED",),
+            ]
+        before = _snapshot(leaf)
+        runtime.ProductRuntimeAdmission(selection, receipt, launch)
+        assert _snapshot(leaf) == before
+        reopened = runtime.ProductRuntimeAdmission(selection, receipt, "b" * 32)
+        with catalog.open_v2_persistent_catalog(
+            enrollment, session_token=token, launch_id=reopened.launch_id, runtime_admission=reopened,
+            live_static_enrollment=reopened.live_static_enrollment,
+        ) as app, TestClient(app) as client:
+            task_params = {"site_id": str(enrollment.site_id), "requested_launch_id": reopened.launch_id,
+                           "operation": "QUICK_PING"}
+            page = client.get("/api/v2/integer/tasks/history", params=task_params, headers=headers)
+            assert page.status_code == 200, page.text
+            states = {item["task_id"]: item["state"] for item in page.json()["items"]}
+            assert {key: states[key] for key in (3, 4, 5)} == {
+                3: "COMPLETED", 4: "DISPATCH_CLAIMED", 5: "DISPATCH_CLAIMED",
+            }
+            query = {**params, "launch_id": reopened.launch_id, "prior_launch_id": launch,
+                     "task_id": "3", "session_id": "3"}
+            result = client.get(base + "/history", params=query, headers=headers)
+            assert result.status_code == 200, result.text
+            assert len(result.json()["facts"]) == 3
+        after = _snapshot(leaf)
+        assert {key for key in before if before[key] != after[key]} == {tasks.relative_to(leaf)}
+        assert before.keys() == after.keys()
+        runtime.ProductRuntimeAdmission(selection, receipt, "c" * 32)
+        assert _snapshot(leaf) == after and len(spawned) == 5 and not exclusive
+        return
     with sqlite3.connect(tasks) as db:
         assert db.execute("SELECT state FROM tasks ORDER BY task_id").fetchall() == [("COMPLETED",), ("COMPLETED",)]
         assert db.execute("SELECT source_id,generation_id FROM sessions ORDER BY session_id").fetchall() == [(local_source,1),(local_source,1)]
