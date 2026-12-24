@@ -28,6 +28,9 @@ export function createIntegerCatalogOrganization(
 export interface IntegerOrganizationEdit {
   name: string
   parent_id: IntegerWireId | null
+  expected_name: string
+  expected_kind: string
+  expected_parent_id: IntegerWireId | null
 }
 
 /** Stable existing organization identity; kind and member identities are not edited. */

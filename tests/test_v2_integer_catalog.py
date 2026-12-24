@@ -153,6 +153,18 @@ def test_native_device_edit_rejects_stale_metadata_and_address_snapshots(isolate
     assert current is not None and current.addresses.items[0].address == "192.0.2.20"
 
 
+def test_organization_edit_rejects_stale_snapshot(isolated):
+    site = foundation.initialize_integer_site(isolated, 74)
+    line = site.register_organization("line", "line")
+    first = site.register_organization("station", "station", line)
+    second = site.register_organization("other", "station", line)
+    site.update_organization(first, "renamed", line, expected_name="station", expected_kind="station", expected_parent_id=line)
+    with pytest.raises(ValueError, match="metadata changed"):
+        site.update_organization(first, "stale", second, expected_name="station", expected_kind="station", expected_parent_id=line)
+    with closing(site._open("static")) as db:
+        assert db.execute("SELECT name,parent_org_id FROM organizations WHERE org_id=?", (first,)).fetchone() == ("renamed", line)
+
+
 def test_native_unused_address_correction_keeps_primary_backup_identity_separate(isolated):
     site = foundation.initialize_integer_site(isolated, 73)
     device = site.save_device("switch", kind="switch", primary_address="192.0.2.20", backup_address="192.0.2.20")
