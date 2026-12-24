@@ -14,7 +14,12 @@ export async function requestLocalTcp(scope:Scope,token:string,target:string,por
   const response=await apiRequest<Envelope & {result:LocalTcpResult}>(path(scope),{method:'POST',body:JSON.stringify({request_token:token,target,port,timeout_ms:timeoutMs}),coalesce:false})
   exact(scope,token,response)
   const result=response.result
-  if(!result||result.target!==target||result.port!==port||!['open','closed','timeout','failed','cancelled'].includes(result.status)) throw new Error('诊断结果无法核实')
+  if(!result||result.target!==target||result.port!==port||!['open','closed','timeout','failed','cancelled'].includes(result.status)
+    ||typeof result.error!=='string'||typeof result.timestamp!=='string'
+    ||(result.timestamp===''?result.status!=='cancelled':!Number.isFinite(Date.parse(result.timestamp)))
+    ||(result.resolved_ip!==''&&result.resolved_ip!==target)
+    ||(result.status==='open'?(result.resolved_ip!==target||typeof result.latency_ms!=='number'||!Number.isFinite(result.latency_ms)||result.latency_ms<0):result.latency_ms!==null))
+    throw new Error('诊断结果无法核实')
   return result
 }
 export async function stopLocalTcp(scope:Scope,token:string) {

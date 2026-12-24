@@ -2,8 +2,8 @@
 import { mount,flushPromises } from '@vue/test-utils'
 import { it,expect,vi } from 'vitest'
 import NativeTcpDiagnostic from './NativeTcpDiagnostic.vue'
-const mocks=vi.hoisted(()=>({request:vi.fn(),scope:{siteId:'8',launchId:'a'.repeat(32)}}))
-vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({integerPersistentReadOnly:mocks.scope}),onPlatformRuntimeStatusChanged:()=>()=>undefined}))
+const mocks=vi.hoisted(()=>({request:vi.fn(),clipboard:vi.fn(),listener:undefined as undefined|((status:{state:string})=>void),scope:{siteId:'8',launchId:'a'.repeat(32)}}))
+vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({integerPersistentReadOnly:mocks.scope}),getPlatformAdapter:()=>({writeClipboardText:mocks.clipboard}),onPlatformRuntimeStatusChanged:(fn:(status:{state:string})=>void)=>{mocks.listener=fn;return ()=>{mocks.listener=undefined}}}))
 vi.mock('../../api/client',()=>({apiRequest:mocks.request}))
 it('sends a single explicit request and waits for the exact stopped connection outcome',async()=>{
   let finish!:()=>void
@@ -28,4 +28,40 @@ it('sends a single explicit request and waits for the exact stopped connection o
   expect(wrapper.text()).toContain('cancelled')
   expect(wrapper.find('[data-testid="native-tcp-stop"]').exists()).toBe(false)
   wrapper.unmount()
+})
+
+it('copies only the verified TCP result, preserves unknown timing and clears the former scope',async()=>{
+  mocks.request.mockReset();mocks.clipboard.mockReset()
+  let malformed=false
+  mocks.request.mockImplementation((path:string,opts:{body:string})=>{
+    const payload=JSON.parse(opts.body)
+    return Promise.resolve({site_id:mocks.scope.siteId,launch_id:mocks.scope.launchId,request_token:payload.request_token,result:{
+      target:payload.target,port:payload.port,resolved_ip:'',status:'closed',latency_ms:malformed?0:null,timestamp:'2026-12-24T08:00:00Z',error:'Connection refused',
+    }})
+  })
+  const wrapper=mount(NativeTcpDiagnostic,{global:{stubs:{ElCard:{template:'<section><slot name="header"/><slot/></section>'},ElInput:{template:'<input/>'},ElInputNumber:{template:'<input/>'},ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},NcDataTable:{props:['data'],template:'<p>{{data[0].status}}</p>'},ElAlert:{template:'<p/>'}}}})
+  try{
+    expect(wrapper.find('[data-testid="native-tcp-copy"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="native-tcp-start"]').trigger('click');await flushPromises()
+    expect(wrapper.text()).toContain('closed')
+    mocks.clipboard.mockResolvedValueOnce({success:false}).mockResolvedValueOnce({success:true})
+    await wrapper.get('[data-testid="native-tcp-copy"]').trigger('click');await flushPromises()
+    expect(wrapper.text()).toContain('复制失败')
+    await wrapper.get('[data-testid="native-tcp-copy"]').trigger('click');await flushPromises()
+    const text=mocks.clipboard.mock.calls.at(-1)?.[0]
+    expect(text).toContain('目标：127.0.0.1:443')
+    expect(text).toContain('实际连接 IP：未确认')
+    expect(text).toContain('状态：连接被拒绝')
+    expect(text).toContain('连接时延：未确认')
+    expect(text).toContain('2026-12-24T08:00:00Z')
+    expect(text).toContain('Connection refused')
+    expect(wrapper.text()).toContain('已复制本次 TCP 诊断结果')
+    mocks.scope={siteId:'9',launchId:'b'.repeat(32)}
+    mocks.listener?.({state:'ready'});await flushPromises()
+    expect(wrapper.find('[data-testid="native-tcp-copy"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('closed')
+    malformed=true
+    await wrapper.get('[data-testid="native-tcp-start"]').trigger('click');await flushPromises()
+    expect(wrapper.find('[data-testid="native-tcp-copy"]').exists()).toBe(false)
+  }finally{wrapper.unmount();mocks.scope={siteId:'8',launchId:'a'.repeat(32)}}
 })
