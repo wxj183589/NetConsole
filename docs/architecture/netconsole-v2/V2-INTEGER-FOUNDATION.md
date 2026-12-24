@@ -53,6 +53,10 @@ Static 快照 schema 4 可显式纳入该局点的 Syslog 监听配置：一个 
 
 正式采集在原生会话关闭并核验 Raw 回执后，同事务提交 Dynamic 当前快照、History 资源事实、History 索引和 Tasks 终态。事务失败时保留原始 Raw 和上一笔 Current。Tasks 和 History 仍可写时记录本次 RAW_ONLY。机器回传继续使用现有发布路径，旧任务不自动回填。
 
+### 交换机端口采集终态
+
+正式采集在原生会话关闭并核验原始命令回显和回执后，同事务提交 Dynamic 端口快照、History 端口事实、History 索引和 Tasks 终态。事务失败保留已落盘的 Raw 和上一笔端口快照。若终态库可写，本次仅登记 RAW_ONLY。机器回传仍使用原有发布路径。定向测试验证 DELETE 回滚日志模式下的事务故障注入，无实际断电演练。
+
 ## V2 设备档案：Static 扩展与可恢复首写
 
 厂商、型号、序列号为独立可空人工确认属性，按当前设备整数 ID 保存于可选 `device_metadata` 表；来源 `USER_CONFIRMED` 与服务端更新时间同时持久化。没有记录即未知，不能从名称、IP、UUID 或历史数据猜测。四库基础 schema 3 不变；正式首次保存前已有局点不进行自动 DDL。

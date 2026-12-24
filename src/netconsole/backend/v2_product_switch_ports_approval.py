@@ -227,22 +227,26 @@ class ProductSwitchPortOwner:
     def _revalidate_analysis(self):
         return None
 
-    def _record_raw(self, grant, admission, index_ids, outcome, witness, *, count=None, error_code=None):
+    def _record_raw(self, grant, admission, index_ids, outcome, witness, *, error_code=None):
         locator = f"switch_port_inventory/session-{grant.slot.session_id}/1.raw"
         with _reserve_persistent_v2_collector(grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id) as site:
             finish_collection_task(
-                site, admission, outcome=outcome, fact_count=count, error_code=error_code,
+                site, admission, outcome=outcome, error_code=error_code,
                 raw_receipt_sha256=witness.receipt_sha256, raw_file_id=grant.slot.raw_file_id,
                 receipt_file_id=grant.slot.receipt_file_id, raw_locator=locator,
                 observed_at_ns=witness.observed_at_ns,
             )
+        return self._collection_result(grant, admission, index_ids, outcome, witness.receipt_sha256, None)
+
+    def _collection_result(self, grant, admission, index_ids, outcome, receipt_sha256, count):
         self._readback = ExactFiniteCollectionReadback(
-            admission, index_ids, "FAILED" if outcome == "DRAIN_UNCONFIRMED" else outcome, count, witness.receipt_sha256,
-            grant.slot.raw_directory_id, grant.slot.raw_file_id, grant.slot.receipt_file_id, locator,
+            admission, index_ids, "FAILED" if outcome == "DRAIN_UNCONFIRMED" else outcome, count, receipt_sha256,
+            grant.slot.raw_directory_id, grant.slot.raw_file_id, grant.slot.receipt_file_id,
+            f"switch_port_inventory/session-{grant.slot.session_id}/1.raw",
         )
         return {"status": "observed" if outcome == "OBSERVED" else "raw_only",
                 "task_id": encode_id(admission.task_id), "session_id": encode_id(grant.slot.session_id),
-                "count": count, "raw_receipt_sha256": witness.receipt_sha256}
+                "count": count, "raw_receipt_sha256": receipt_sha256}
 
     def run(self, *, dispatch_id: str | None = None):
         if not self._lock.acquire(blocking=False):
@@ -300,7 +304,7 @@ class ProductSwitchPortOwner:
                     self._revalidate_analysis()
                     if self._stop.is_set():
                         raise InterruptedError("switch port stopped before projection")
-                    count = publish_approved_switch_ports(projection, task_id=admission.task_id)
+                    count = publish_approved_switch_ports(projection, admission=admission, stop=self._stop)
                 except HostFitApSshCloseUnconfirmed as exc:
                     self._exit_probe = exc.take_exit_probe()
                     if projection is not None:
@@ -332,8 +336,7 @@ class ProductSwitchPortOwner:
                         )
                     self._close_unconfirmed = False
                     raise
-                result = self._record_raw(grant,admission,index_ids,"OBSERVED",
-                    SwitchPortRawWitness(projection.observed_at_ns,projection.receipt_sha256),count=count)
+                result = self._collection_result(grant, admission, index_ids, "OBSERVED", projection.receipt_sha256, count)
                 self._close_unconfirmed = False
                 return result
         finally:

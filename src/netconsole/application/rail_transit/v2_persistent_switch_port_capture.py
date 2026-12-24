@@ -22,7 +22,8 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
-from netconsole.repositories.v2_persistent_switch_ports import publish_switch_port_snapshot, read_switch_port_facts
+from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission
+from netconsole.repositories.v2_persistent_switch_ports import commit_terminal_switch_port_snapshot, read_switch_port_facts
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
 _RAW_LIMIT = 4 * 1024 * 1024
@@ -167,9 +168,20 @@ def capture_approved_switch_ports(
         )
 
 
-def publish_approved_switch_ports(projection: ApprovedSwitchPortProjection, *, task_id: int) -> int:
+def publish_approved_switch_ports(
+    projection: ApprovedSwitchPortProjection, *, admission: CollectionAdmission, stop: Event | None = None,
+) -> int:
     if runtime_mode() is not RuntimeMode.DESKTOP or type(projection) is not ApprovedSwitchPortProjection:
         raise PermissionError("switch port projection requires trusted Desktop approval")
+    target = projection.target
+    if type(admission) is not CollectionAdmission or (
+        admission.site_id, admission.operation, admission.session_id, admission.source_id,
+        admission.generation_id, admission.device_id, admission.address_id,
+    ) != (
+        target.site_id, "SWITCH_PORT_INVENTORY", projection.session_id, target.source_id,
+        target.generation_id, target.device_id, target.address_id,
+    ):
+        raise PermissionError("switch port receipt differs from the exact collection admission")
     enrollment = projection.reservation.enrollment
     with (
         _reserve_persistent_v2_collector(projection.reservation, approved_static_file_id=projection.static_file_id) as site,
@@ -200,19 +212,18 @@ def publish_approved_switch_ports(projection: ApprovedSwitchPortProjection, *, t
             raise ValueError("switch port Dynamic differs from approval")
         with site.transaction_guard():
             _no_live_journals(dynamic)
-        count = publish_switch_port_snapshot(
-            site, task_id=task_id, session_id=projection.session_id,
-            device_id=projection.target.device_id, address_id=projection.target.address_id,
-            source_id=projection.target.source_id, generation_id=projection.target.generation_id,
+        ports = _reparse_switch_port_raw(target, projection.observed_at_ns, payload)
+        if ports != projection.ports:
+            raise ValueError("switch port capture projection differs from retained Raw")
+        return commit_terminal_switch_port_snapshot(
+            site, admission,
             observed_at_ns=projection.observed_at_ns, evidence=projection.raw_sha256,
-            ports=list(projection.ports),
+            ports=ports, raw_receipt_sha256=projection.receipt_sha256,
+            raw_file_id=raw_id, receipt_file_id=receipt_id, stop=stop,
         )
-        verify_switch_port_readback(site, projection.target, task_id, projection.session_id,
-                                    projection.observed_at_ns, payload, count)
-        return count
 
 
-def verify_switch_port_readback(site, target, task_id, session_id, stamp, payload, count):
+def _reparse_switch_port_raw(target, stamp, payload):
     body = json.loads(payload)
     commands = body.get("commands") if type(body) is dict else None
     expected_commands = _capture_commands(target)
@@ -226,7 +237,11 @@ def verify_switch_port_readback(site, target, task_id, session_id, stamp, payloa
         outputs[command] = entry["output"]
     if _raw_envelope(target, stamp, outputs) != payload:
         raise ValueError("switch port retained Raw scope/digest differs")
-    ports = parse_switch_port_outputs(outputs, vendor=target.vendor)
+    return parse_switch_port_outputs(outputs, vendor=target.vendor)
+
+
+def verify_switch_port_readback(site, target, task_id, session_id, stamp, payload, count):
+    ports = _reparse_switch_port_raw(target, stamp, payload)
     expected = {
         "task_id": task_id, "session_id": session_id, "site_id": target.site_id,
         "device_id": target.device_id, "address_id": target.address_id, "source_id": target.source_id,
