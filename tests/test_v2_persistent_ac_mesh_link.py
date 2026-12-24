@@ -723,7 +723,7 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
     def runtime_reserve(approved,*,approved_static_file_id,approved_tasks_file_id,native_static_write=False):
         assert approved.enrollment==old_enrollment and approved_static_file_id==old_slot.static_file_id
         assert approved_tasks_file_id==old_slot.tasks_file_id
-        view=_ReadOnlySite(site.directory,site.site_id,Event())
+        view=_ReadOnlySite(site.directory,site.site_id,Event(),_transaction_gate=approved.runtime_guard.transaction_gate if approved.runtime_guard else None)
         try: yield view
         finally: view.closed.set()
     guard=site.directory/runtime._GUARD
@@ -754,10 +754,19 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
         pytest.fail("ordinary runtime must not open AC operator grant")
         yield
     monkeypatch.setattr(approvals,"_hold_ac_grant",denied)
+    from threading import Barrier
+    from concurrent.futures import ThreadPoolExecutor
+    from copy import copy
+    both=Barrier(3)
+    release=Barrier(3)
+    secondary_host=copy(host)
+    secondary_host.host="192.0.2.15"
+    secondary_host.calls=[]
     @contextmanager
     def open_session(slot,*,credential_provider,budget,sample,stop):
         assert credential_provider(slot).slot==slot
-        yield host
+        both.wait(timeout=8);release.wait(timeout=8)
+        yield host if slot.address==old_slot.address else secondary_host
         events.append("session-closed")
     monkeypatch.setattr(approvals,"open_native_ac_mesh_ssh_session",open_session)
     launch="c"*32
@@ -783,11 +792,27 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
     assert not host.calls and old_raw.read_bytes()==old_receipt.read_bytes()==b""
     with pytest.raises((RuntimeError,PermissionError)):
         owner.prepare(old_slot.target.ac_id,old_slot.target.address_id,"f"*32)
+    alternative=site.register_management_address(old_slot.target.ac_id,"PRIMARY","192.0.2.16")
+    with pytest.raises(RuntimeError):
+        owner.prepare(old_slot.target.ac_id,alternative,"5"*32)
+    # A mature two-target batch starts distinct selected devices in one wave.
+    second_ac=site.register_device("second-ac",kind="ac")
+    second_address=site.register_management_address(second_ac,"PRIMARY","192.0.2.15")
+    second_dispatch="3"*32
+    second_scope=owner.prepare(second_ac,second_address,second_dispatch)
+    assert second_scope["role"]=="PRIMARY"
+    with pytest.raises(RuntimeError):
+        owner.prepare(second_ac,second_address,"4"*32)
+    third_ac=site.register_device("third-ac",kind="ac")
+    third_address=site.register_management_address(third_ac,"PRIMARY","192.0.2.17")
+    with pytest.raises(RuntimeError):
+        owner.prepare(third_ac,third_address,"6"*32)
     with pytest.raises(PermissionError):
         owner.provide(dispatch,{**scope,"address_id":"999"},22,"fixture","secret")
     credential=private({"command":"provide-ac-mesh-link-credential","request_id":dispatch,
         "scope":scope,"port":22,"username":"fixture","password":"sensitive-fixture"})
     assert credential["status"]=="accepted" and "sensitive-fixture" not in output.getvalue()
+    owner.provide(second_dispatch,second_scope,22,"fixture","second-secret")
     from netconsole.backend import v2_persistent_catalog as product
     @contextmanager
     def live_scope(enrollment,**kwargs):
@@ -804,8 +829,24 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
         runtime_finite_owners={"AC_MESH_LINK":owner}) as app:
         client=TestClient(app)
         assert client.post(path+"/collect",params=params,headers={**headers,"x-netconsole-ac-mesh-request":"1"*32}).status_code==403
-        result=client.post(path+"/collect",params=params,headers={**headers,"x-netconsole-ac-mesh-request":dispatch})
-        assert result.status_code==200 and result.json()["status"]=="observed"
+        second_params={**params,"device_id":str(second_ac),"address_id":str(second_address)}
+        with ThreadPoolExecutor(2) as pool:
+            first_result=pool.submit(client.post,path+"/collect",params=params,headers={**headers,"x-netconsole-ac-mesh-request":dispatch})
+            second_result=pool.submit(client.post,path+"/collect",params=second_params,headers={**headers,"x-netconsole-ac-mesh-request":second_dispatch})
+            both.wait(timeout=8)
+            try:
+                live=client.get("/api/v2/integer/unattended/tasks",params={"site_id":"8","launch_id":launch},headers=headers).json()["mesh_tasks"]
+                assert len(live)==2 and all(t["state"]=="RUNNING" and t["individual_cancel_available"] for t in live)
+                assert {str(t["target"]["device_id"]) for t in live}=={str(old_slot.target.ac_id),str(second_ac)}
+            finally:
+                release.wait(timeout=8)
+            result=first_result.result(timeout=10)
+            second=second_result.result(timeout=10)
+        assert second.status_code==200 and second.json()["status"]=="observed",second.text
+        assert result.status_code==200 and result.json()["status"]=="observed",result.text
+        assert result.json()["task_id"]!=second.json()["task_id"]
+        second_original=client.get(f"/api/v2/integer/collection-history/{second.json()['task_id']}/raw",params={"site_id":"8","requested_launch_id":launch},headers=headers)
+        assert second_original.status_code==200 and second_original.content==_RESPONSE.encode()
         assert str(result.json()["task_id"])!=str(old_slot.task_id)
         with closing(site._open("tasks")) as db:
             assert db.execute("SELECT source_id FROM collection_admissions WHERE task_id=?",(result.json()["task_id"],)).fetchone()==(local_source,)
@@ -855,7 +896,7 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
             assert client.get(export_path,params=export_params,headers=headers).status_code==409
         assert not client.get("/api/v2/integer/history-index/mr-mesh",params=selected,headers=headers).json()["items"]
 
-        assert len(host.calls)==1 and events==["1.raw","1.receipt","session-closed"]
+        assert len(host.calls)==len(secondary_host.calls)==1 and sorted(events)==sorted(["1.raw","1.receipt","session-closed"]*2)
         next_scope=owner.prepare(old_slot.target.ac_id,old_slot.target.address_id,"2"*32)
         assert next_scope==scope
         cancelled=private({"command":"cancel-runtime-collection","operation":"ac-mesh-link","request_id":"2"*32,

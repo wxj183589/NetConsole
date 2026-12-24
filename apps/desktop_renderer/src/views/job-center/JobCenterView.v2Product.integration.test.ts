@@ -527,6 +527,27 @@ describe('JobCenterView V2 product integration', () => {
     }finally{wrapper.unmount()}
   })
 
+  it('shows two exact MESH device owners and cancels only the selected address',async()=>{
+    const snap=snapshot()
+    const latest=snap.other_runs.find(run=>run.owner==='mr_mesh_link')!
+    Object.assign(latest.tasks[0],{task_id:14,session_id:15,state:'RUNNING',outcome:null,fact_count:null})
+    mocks.getIntegerUnattendedTasks.mockResolvedValue({...snap,mesh_tasks:[
+      {task_id:14,session_id:15,operation:'MR_MESH_LINK',state:'RUNNING',outcome:null,fact_count:null,individual_cancel_available:true,target:{device_id:11,address_id:21,address:'192.0.2.81',role:'PRIMARY'}},
+      {task_id:22,session_id:23,operation:'MR_MESH_LINK',state:'RUNNING',outcome:null,fact_count:null,individual_cancel_available:true,target:{device_id:12,address_id:22,address:'192.0.2.83',role:'BACKUP'}},
+    ]})
+    mocks.cancelIntegerFiniteTask.mockResolvedValue({drain:'DRAIN_PENDING',state:'RUNNING'})
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    const rows=wrapper.findAll('tr').filter(row=>row.text().includes('MR Mesh-Link · '))
+    expect(rows).toHaveLength(2)
+    expect(rows[0].text()).toContain('192.0.2.81')
+    expect(rows[1].text()).toContain('192.0.2.83')
+    await rows[1].get('[data-testid="v2-finite-task-stop"]').trigger('click')
+    await flushPromises()
+    expect(mocks.cancelIntegerFiniteTask).toHaveBeenCalledExactlyOnceWith(scope,{taskId:'22',sessionId:'23',operation:'MR_MESH_LINK'})
+    wrapper.unmount()
+  })
+
   it('stops through the trusted V2 drain contract without falling back to legacy tasks', async () => {
     const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })
     await flushPromises()

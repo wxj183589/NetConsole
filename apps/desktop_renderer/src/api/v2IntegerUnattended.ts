@@ -166,6 +166,7 @@ export interface IntegerUnattendedTaskEvidence {
 export interface IntegerUnattendedTasks extends IntegerUnattendedStatus {
   coverage: 'CURRENT_HOST_BOUND_ONLY'
   heartbeat_batch_windows?: Array<{run_id:IntegerWireId;address:string;role:'PRIMARY'|'BACKUP';state:string;individual_stop_available:boolean}>
+  mesh_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'MR_MESH_LINK'|'AC_MESH_LINK';state:'ADMITTED'|'DISPATCH_CLAIMED'|'RUNNING'|'COMPLETED'|'RAW_ONLY'|'FAILED'|'CANCELLED'|'DRAIN_UNCONFIRMED';outcome:'OBSERVED'|'RAW_ONLY'|'FAILED'|'CANCELLED'|'DRAIN_UNCONFIRMED'|null;fact_count:number|null;raw_receipt_sha256?:string|null;individual_cancel_available:boolean;target:{device_id:IntegerWireId;address_id:IntegerWireId;address:string;role:'PRIMARY'|'BACKUP'}}>
   switch_port_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'SWITCH_PORT_INVENTORY';state:string;outcome:string|null;fact_count:number|null;raw_receipt_sha256?:string|null;individual_cancel_available:boolean;target:{address:string;role:'PRIMARY'|'BACKUP'}}>
   optical_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'FIT_AP_OPTICAL';state:string;outcome:string|null;fact_count:number|null;raw_receipt_sha256?:string|null;individual_cancel_available:boolean;
     preparation?:{batch_id:string;address:string;role:'PRIMARY'|'BACKUP';terminal_unconfirmed:boolean;recovery_available:boolean}}>
@@ -202,6 +203,13 @@ export async function getIntegerUnattendedTasks(
   const result = await apiRequest<IntegerUnattendedTasks>(scopePath(scope, 'tasks'), { signal, coalesce: false })
   validate(scope, result)
   if(result.heartbeat_batch_windows!==undefined&&(!Array.isArray(result.heartbeat_batch_windows)||result.heartbeat_batch_windows.length>64||new Set(result.heartbeat_batch_windows.map(run=>String(run.run_id))).size!==result.heartbeat_batch_windows.length||result.heartbeat_batch_windows.some(run=>integerQuickPingIdText(run.run_id)===null||typeof run.address!=='string'||!['PRIMARY','BACKUP'].includes(run.role)||typeof run.state!=='string'||typeof run.individual_stop_available!=='boolean')))throw new Error('Heartbeat 多地址窗口范围未确认')
+  if(result.mesh_tasks!==undefined&&(!Array.isArray(result.mesh_tasks)||result.mesh_tasks.length>6||
+    new Set(result.mesh_tasks.map(task=>String(task.task_id))).size!==result.mesh_tasks.length||
+    result.mesh_tasks.some(task=>integerQuickPingIdText(task.task_id)===null||integerQuickPingIdText(task.session_id)===null||
+      !['MR_MESH_LINK','AC_MESH_LINK'].includes(task.operation)||!result.owners[task.operation==='MR_MESH_LINK'?'mr_mesh_link':'ac_mesh_link'].configured||!['ADMITTED','DISPATCH_CLAIMED','RUNNING','COMPLETED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(task.state)||
+      !(task.outcome===null||['OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(task.outcome))||
+      !(task.fact_count===null||Number.isSafeInteger(task.fact_count)&&task.fact_count>=0)||typeof task.individual_cancel_available!=='boolean'||
+      !task.target||integerQuickPingIdText(task.target.device_id)===null||integerQuickPingIdText(task.target.address_id)===null||typeof task.target.address!=='string'||!['PRIMARY','BACKUP'].includes(task.target.role))))throw new Error('MESH 多目标持久任务范围未确认')
   if(result.switch_port_tasks!==undefined&&(!Array.isArray(result.switch_port_tasks)||result.switch_port_tasks.length>3||
     new Set(result.switch_port_tasks.map(task=>String(task.task_id))).size!==result.switch_port_tasks.length||
     result.switch_port_tasks.some(task=>integerQuickPingIdText(task.task_id)===null||integerQuickPingIdText(task.session_id)===null||

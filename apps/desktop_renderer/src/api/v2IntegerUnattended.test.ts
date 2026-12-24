@@ -270,3 +270,17 @@ it('exposes exact unmounted optical Task rows without inventing a running owner,
     await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('FIT-AP 光衰持久任务范围未确认')
   }
 })
+
+it('validates the independent MESH current tasks and rejects wrong target/owner evidence',async()=>{
+  const target={device_id:11,address_id:21,address:'192.0.2.21',role:'PRIMARY'}
+  const task={task_id:51,session_id:61,operation:'MR_MESH_LINK',state:'RUNNING',outcome:null,fact_count:null,individual_cancel_available:true,target}
+  const second={...task,task_id:52,session_id:62,target:{device_id:12,address_id:22,address:'192.0.2.22',role:'BACKUP'}}
+  const snap={...ready,coverage:'CURRENT_HOST_BOUND_ONLY',quick_ping_task:{status:'NOT_BOUND',task:null},
+    owners:{...ready.owners,mr_mesh_link:{configured:true,state:'BUSY',drain:'NOT_PROBED'}},other_runs:[],mesh_tasks:[task,second]}
+  vi.stubGlobal('fetch',vi.fn(async()=>json(snap)))
+  expect((await getIntegerUnattendedTasks(scope)).mesh_tasks).toEqual([task,second])
+  for(const invalid of [{...task,target:{...target,address_id:0}},{...task,operation:'AC_MESH_LINK'},{...task,task_id:52}]){
+    vi.stubGlobal('fetch',vi.fn(async()=>json({...snap,mesh_tasks:[invalid,second]})))
+    await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('MESH')
+  }
+})

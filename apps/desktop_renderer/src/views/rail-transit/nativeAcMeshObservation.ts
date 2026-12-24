@@ -241,7 +241,10 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
       const tasks = await getIntegerUnattendedTasks({ siteId: snapshot.siteId, launchId: snapshot.launchId } satisfies IntegerUnattendedScope)
       if (!same(snapshot, revision)) return
       const run = tasks.other_runs.find(item => item.owner === 'ac_mesh_link')
-      const task = run?.tasks.find(item => item.operation === 'AC_MESH_LINK')
+      const task = tasks.mesh_tasks!==undefined
+        ? tasks.mesh_tasks.find(item => item.operation === 'AC_MESH_LINK' && String(item.target.device_id)===selected.deviceId
+          && String(item.target.address_id)===selected.addressId && item.target.address===selected.address && item.target.role===selected.role)
+        : run?.tasks.find(item => item.operation === 'AC_MESH_LINK')
       currentTask.value = task ? {
         taskId: String(task.task_id), sessionId: String(task.session_id), state: task.state, outcome: task.outcome,
         factCount: task.fact_count, rawReceiptSha256: historyItems.value.find(item => item.task_id === String(task.task_id))?.raw_receipt_sha256
