@@ -196,7 +196,8 @@ describe('mature Syslog native page', () => {
     const storage = {sealed_segments:2, sealed_records:3, message_payload_bytes:123, raw_file_bytes:456,
       receipt_file_bytes:789, close_marker_bytes:0, closed:false}
     nativeApi.status.mockResolvedValue(enrolled)
-    nativeApi.reopen.mockResolvedValue({...enrolled, storage, state:'RUNNING', runtime_admission:false})
+    nativeApi.reopen.mockResolvedValue({...enrolled, storage, state:'RUNNING', runtime_admission:false,
+      loss:{tcp_connections_rejected_at_capacity:1}})
     nativeApi.stop.mockResolvedValue({...enrolled, state:'STOPPED', confirmed_facts:3, storage:{...storage, close_marker_bytes:321, closed:true}})
     const wrapper = shallowMount(SyslogPage)
     try {
@@ -209,6 +210,7 @@ describe('mature Syslog native page', () => {
       expect(panel.text()).toContain('Raw 文件 456 B')
       expect(panel.text()).toContain('非局点总空间')
       expect(panel.text()).not.toContain('丢失')
+      expect(wrapper.text()).toContain('TCP 容量拒绝连接 1 个（非日志丢失计数）')
       await vm.performNative('stop')
       await nextTick()
       const stoppedPanel = wrapper.get('[data-testid="mature-syslog-sealed-storage"]')

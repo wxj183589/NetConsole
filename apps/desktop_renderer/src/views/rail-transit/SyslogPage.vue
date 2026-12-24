@@ -113,7 +113,9 @@ function nativeFormatReceivedTime(value: string): string {
 
 function nativeLossLabel(loss: Record<string, number | string>): string {
   const entries = Object.entries(loss)
-  return entries.length ? entries.map(([key, value]) => `${key}=${value}`).join(' · ') : '无已报告丢失'
+  return entries.length ? entries.map(([key, value]) => key === 'tcp_connections_rejected_at_capacity'
+    ? `TCP 容量拒绝连接 ${value} 个（非日志丢失计数）`
+    : `${key}=${value}`).join(' · ') : '无已报告丢失'
 }
 
 function currentNativeScope(): NativeSyslogScope | undefined {

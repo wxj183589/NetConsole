@@ -157,7 +157,7 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             assert status["runtime_admission"] and status["state"]=="STOPPED"
             assert status["storage"] == {**active_storage, "closed": True,
                 "close_marker_bytes": (run_directory / "run.closed").stat().st_size}
-            assert status["loss"] == {"capacity_rejections": 0, "rejected_before_admission": 0}
+            assert status["loss"] == {"capacity_rejections": 0, "rejected_before_admission": 0, "tcp_connections_rejected_at_capacity": 0}
             assert client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["state"]=="OPEN"
             rows=client.get(url+"/readback",params=scope,headers=headers).json()["readback"]
             assert {row["transport"] for row in rows}=={"UDP","TCP"}

@@ -25,6 +25,7 @@ from netconsole.services.ground_unattended.syslog_udp_transport import (
     run_udp_receive_loop,
 )
 from netconsole.services.local_network_services.protocols import TcpServer
+from netconsole.services.local_network_services.syslog_tcp_transport import TCP_CONNECTION_CAPACITY_REJECTION
 from netconsole.services.local_network_services.syslog_listener_config import (
     BoundSyslogListeners,
     SyslogListenerConfig,
@@ -255,6 +256,7 @@ class IntegerSyslogIngress:
         self._batch_failed = False
         self._unconfirmed_records = 0
         self._drain_timeout_count = 0
+        self._tcp_connections_rejected_at_capacity = 0
         self._failure_code: str | None = None
         self._capacity_rejections = 0
         self._rejected_before_admission = 0
@@ -291,6 +293,7 @@ class IntegerSyslogIngress:
         with self._lock:
             return {
                 "capacity_rejections": self._capacity_rejections,
+                "tcp_connections_rejected_at_capacity": self._tcp_connections_rejected_at_capacity,
                 "rejected_before_admission": self._rejected_before_admission,
                 **({"failure_code": self._failure_code} if self._failure_code else {}),
                 **({"unconfirmed_records": self._unconfirmed_records} if self._unconfirmed_records else {}),
@@ -656,6 +659,11 @@ class IntegerSyslogIngress:
     def _report_rejection(self, source: tuple[str, int], reason: str) -> None:
         del source
         with self._lock:
+            if reason == TCP_CONNECTION_CAPACITY_REJECTION:
+                # A closed excess connection is known; how many sender
+                # messages might have been lost is not observable here.
+                self._tcp_connections_rejected_at_capacity += 1
+                return
             if self._state in {
                 IntegerSyslogIngressState.RUNNING,
                 IntegerSyslogIngressState.PARTIAL,
