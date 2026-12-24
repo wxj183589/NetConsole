@@ -112,6 +112,12 @@ const v2Confirming=ref(false)
 const v2StopRequested=ref(false)
 const v2StopReceipt=ref<IntegerUnattendedStatus>()
 const v2ObservedStatus=ref<IntegerUnattendedStatus>()
+// Verified target-specific terminal receipts are independent of delayed task evidence.
+const v2IndividualReceipts=ref(new Set<string>())
+const heartbeatStopKey=(runId:unknown)=>'heartbeat:'+String(runId)
+const syslogStopKey=(runId:unknown,sessionId:unknown)=>'syslog:'+String(runId)+':'+String(sessionId)
+const finiteStopKey=(row:{taskId:string;sessionId?:string;operation?:string})=>'finite:'+row.operation+':'+row.taskId+':'+row.sessionId
+const hasIndividualReceipt=(key:string)=>v2IndividualReceipts.value.has(key)
 const v2StatusReading=ref(false)
 let v2StatusVersion=0
 const v2Error = ref('')
@@ -403,6 +409,14 @@ async function refreshV2Tasks(): Promise<void> {
     if(tasks.value.terminal_for_launch&&!applyV2StopReceipt(tasks.value))return
     v2ObservedStatus.value=tasks.value
     v2Snapshot.value = tasks.value
+    // Bound the receipt set to identities still visible in this accepted current snapshot.
+    const visible=new Set([
+      ...tasks.value.other_runs.filter(run=>run.owner==='heartbeat').map(run=>heartbeatStopKey(run.run_id)),
+      ...(tasks.value.heartbeat_batch_windows||[]).map(run=>heartbeatStopKey(run.run_id)),
+      ...tasks.value.other_runs.filter(run=>run.owner==='syslog').map(run=>syslogStopKey(run.run_id,run.session_id)),
+      ...v2TaskRows.value.map(finiteStopKey),
+    ])
+    v2IndividualReceipts.value=new Set([...v2IndividualReceipts.value].filter(key=>visible.has(key)))
   } catch (cause) {
     if (version === v2RequestVersion) {
       v2Snapshot.value = undefined
@@ -464,11 +478,11 @@ async function stopV2HeartbeatWindow(selected?:{run_id:string|number|null}):Prom
     const stillCurrent=selected
       ?v2Snapshot.value?.heartbeat_batch_windows?.some(item=>String(item.run_id)===String(run.run_id)&&item.individual_stop_available)
       :String(v2HeartbeatWindow.value?.run_id)===String(run.run_id)
-    if(!stillCurrent||!v2CanIndividualStop.value)return
+    if(!stillCurrent||!v2CanIndividualStop.value||hasIndividualReceipt(heartbeatStopKey(run.run_id)))return
     const result=await stopIntegerHeartbeatWindow(scope,String(run.run_id))
     if(!v2ScopeReady()||scope.launchId!==v2Scope!.launchId||scope.siteId!==v2Scope!.siteId)return
     if(result.drain==='DRAIN_PENDING')ElMessage.info('Heartbeat 当前地址窗口正在排空。')
-    else ElMessage.success('已确认该 Heartbeat 窗口退出。')
+    else {v2IndividualReceipts.value.add(heartbeatStopKey(run.run_id));ElMessage.success('已确认该 Heartbeat 窗口退出。')}
     void refreshV2Tasks()
   }catch(cause){if(v2ScopeReady()&&scope.launchId===v2Scope!.launchId&&scope.siteId===v2Scope!.siteId)v2Error.value=apiErrorDetail(cause).message||'Heartbeat 窗口退出未确认。'}
   finally{v2HeartbeatStopping.value=false}
@@ -483,11 +497,11 @@ async function stopV2SyslogRun():Promise<void>{
   try{
     if(!await confirm({type:'WARNING',title:'仅停止 Syslog 统一任务',message:'同时停止 TCP/UDP 接收，排空已收到的原始日志并归档；其他采集继续运行。',confirmText:'停止并归档 Syslog'}))return
     if(!v2ScopeReady()||scope.siteId!==v2Scope!.siteId||scope.launchId!==v2Scope!.launchId)return
-    if(!v2CanIndividualStop.value||String(v2SyslogRun.value?.run_id)!==String(run.run_id)||String(v2SyslogRun.value?.session_id)!==String(run.session_id))return
+    if(!v2CanIndividualStop.value||String(v2SyslogRun.value?.run_id)!==String(run.run_id)||String(v2SyslogRun.value?.session_id)!==String(run.session_id)||hasIndividualReceipt(syslogStopKey(run.run_id,run.session_id)))return
     const result=await stopIntegerSyslogRun(scope,String(run.run_id),String(run.session_id))
     if(!v2ScopeReady()||scope.siteId!==v2Scope!.siteId||scope.launchId!==v2Scope!.launchId)return
     if(result.drain==='DRAIN_PENDING')ElMessage.info('Syslog 已请求停止，正在排空，归档尚未确认。')
-    else if(result.archive_confirmed)ElMessage.success('Syslog 已停止并确认归档。')
+    else if(result.archive_confirmed){v2IndividualReceipts.value.add(syslogStopKey(run.run_id,run.session_id));ElMessage.success('Syslog 已停止并确认归档。')}
     else ElMessage.warning('Syslog 归档未确认。')
     void refreshV2Tasks()
   }catch(cause){if(v2ScopeReady()&&scope.siteId===v2Scope!.siteId&&scope.launchId===v2Scope!.launchId)v2Error.value=apiErrorDetail(cause).message||'Syslog 停止归档未确认。'}
@@ -501,11 +515,11 @@ async function stopV2FiniteTask(row:V2TaskRow):Promise<void>{
   try{
     if(!await confirm({type:'WARNING',title:'仅停止选定任务',message:`停止 ${row.label}，等待该任务原始数据排空；其他任务继续运行。`,confirmText:'停止此任务'}))return
     if(!v2ScopeReady()||scope.siteId!==v2Scope!.siteId||scope.launchId!==v2Scope!.launchId)return
-    if(!v2CanIndividualStop.value||!v2TaskRows.value.some(current=>current.cancelable&&current.taskId===row.taskId&&current.sessionId===row.sessionId&&current.operation===row.operation))return
+    if(!v2CanIndividualStop.value||!v2TaskRows.value.some(current=>current.cancelable&&current.taskId===row.taskId&&current.sessionId===row.sessionId&&current.operation===row.operation)||hasIndividualReceipt(finiteStopKey(row)))return
     const result=await cancelIntegerFiniteTask(scope,{taskId:row.taskId,sessionId:row.sessionId,operation:row.operation})
     if(!v2ScopeReady()||scope.siteId!==v2Scope!.siteId||scope.launchId!==v2Scope!.launchId)return
     if(result.drain==='DRAIN_PENDING')ElMessage.info('仅此任务已请求停止，正在排空，可再次确认。')
-    else ElMessage.success('已确认此任务退出，其他任务未停止。')
+    else {v2IndividualReceipts.value.add(finiteStopKey(row));ElMessage.success('已确认此任务退出，其他任务未停止。')}
     void refreshV2Tasks()
   }catch(cause){if(v2ScopeReady()&&scope.siteId===v2Scope!.siteId&&scope.launchId===v2Scope!.launchId)v2Error.value=apiErrorDetail(cause).message||'单任务退出未确认。'}
   finally{v2IndividualStopping.value=''}
@@ -577,7 +591,7 @@ watch([() => activeSiteContext.value?.siteId, siteContextState, () => activeSite
     v2StatusVersion+=1;v2StatusReading.value=false
     v2Snapshot.value = undefined
     v2ObservedStatus.value=undefined
-    if(!v2ScopeMatches()){v2StopReceipt.value=undefined;v2StopRequested.value=false}
+    if(!v2ScopeMatches()){v2StopReceipt.value=undefined;v2StopRequested.value=false;v2IndividualReceipts.value.clear()}
     v2Error.value = ''
     if (v2PollingTimer !== undefined) void refreshV2Tasks()
     return
@@ -753,13 +767,13 @@ function residentProgressLabel(task: TaskItem): string {
           <el-skeleton v-if="v2Loading && !v2Snapshot && !v2NativeStatus" class="job-error" :rows="4" aria-label="正在加载任务" />
           <template v-else>
             <p v-if="v2HeartbeatWindow">Heartbeat {{ v2HeartbeatWindow.target?.address }} · {{ v2HeartbeatWindow.target?.role==='BACKUP'?'备用地址':'主管理地址' }}
-              <el-button link type="danger" :loading="v2HeartbeatStopping" :disabled="v2HeartbeatStopping || !v2CanIndividualStop" data-testid="v2-heartbeat-window-stop" @click="stopV2HeartbeatWindow()">停止此 Heartbeat 窗口</el-button>
+              <el-button link type="danger" :loading="v2HeartbeatStopping" :disabled="v2HeartbeatStopping || !v2CanIndividualStop || hasIndividualReceipt(heartbeatStopKey(v2HeartbeatWindow.run_id))" data-testid="v2-heartbeat-window-stop" @click="stopV2HeartbeatWindow()">{{ hasIndividualReceipt(heartbeatStopKey(v2HeartbeatWindow.run_id)) ? '退出已确认' : '停止此 Heartbeat 窗口' }}</el-button>
             </p>
             <p v-for="window in (v2Snapshot?.heartbeat_batch_windows||[]).filter(item=>item.individual_stop_available)" :key="String(window.run_id)">Heartbeat {{ window.address }} · {{ window.role==='BACKUP'?'备用地址':'主管理地址' }}
-              <el-button link type="danger" :loading="v2HeartbeatStopping" :disabled="v2HeartbeatStopping || !v2CanIndividualStop" data-testid="v2-heartbeat-batch-window-stop" @click="stopV2HeartbeatWindow(window)">停止此 Heartbeat 窗口</el-button>
+              <el-button link type="danger" :loading="v2HeartbeatStopping" :disabled="v2HeartbeatStopping || !v2CanIndividualStop || hasIndividualReceipt(heartbeatStopKey(window.run_id))" data-testid="v2-heartbeat-batch-window-stop" @click="stopV2HeartbeatWindow(window)">{{ hasIndividualReceipt(heartbeatStopKey(window.run_id)) ? '退出已确认' : '停止此 Heartbeat 窗口' }}</el-button>
             </p>
             <p v-if="v2SyslogRun">Syslog TCP/UDP 统一采集
-              <el-button link type="danger" :loading="v2SyslogStopping" :disabled="v2SyslogStopping || !v2CanIndividualStop" data-testid="v2-syslog-run-stop" @click="stopV2SyslogRun">停止并归档 Syslog</el-button>
+              <el-button link type="danger" :loading="v2SyslogStopping" :disabled="v2SyslogStopping || !v2CanIndividualStop || hasIndividualReceipt(syslogStopKey(v2SyslogRun.run_id,v2SyslogRun.session_id))" data-testid="v2-syslog-run-stop" @click="stopV2SyslogRun">{{ hasIndividualReceipt(syslogStopKey(v2SyslogRun.run_id,v2SyslogRun.session_id)) ? '归档已确认' : '停止并归档 Syslog' }}</el-button>
             </p>
             <table v-if="v2TaskRows.length" class="v2-task-table">
               <thead><tr><th>任务</th><th>Task</th><th>Session</th><th>状态</th><th>Facts</th><th>Raw receipt SHA-256</th><th>结果</th><th>历史证据</th></tr></thead>
@@ -770,7 +784,7 @@ function residentProgressLabel(task: TaskItem): string {
                 <td><NcStatusTag :status="row.state" :label="row.state" /></td>
                 <td>Facts {{ row.factCount ?? '—' }}</td>
                 <td>Raw receipt SHA-256 {{ row.rawReceiptSha256 ?? '—' }}</td>
-                <td>{{ row.result }} <el-button v-if="row.cancelable" link type="danger" :disabled="!!v2IndividualStopping || !v2CanIndividualStop" :loading="v2IndividualStopping===row.taskId" data-testid="v2-finite-task-stop" @click="stopV2FiniteTask(row)">停止此任务</el-button>
+                <td>{{ row.result }} <el-button v-if="row.cancelable" link type="danger" :disabled="!!v2IndividualStopping || !v2CanIndividualStop || hasIndividualReceipt(finiteStopKey(row))" :loading="v2IndividualStopping===row.taskId" data-testid="v2-finite-task-stop" @click="stopV2FiniteTask(row)">{{ hasIndividualReceipt(finiteStopKey(row)) ? '退出已确认' : '停止此任务' }}</el-button>
                   <el-button v-if="row.opticalRecoveryBatchId" link type="primary" :disabled="!!v2OpticalRecovering" :loading="v2OpticalRecovering===row.opticalRecoveryBatchId" data-testid="v2-optical-preparation-recover" @click="recoverV2OpticalPreparation(row)">确认原批次结束</el-button></td>
                 <td><el-button v-if="row.replayRaw" link type="primary" :loading="v2RawDownloading === row.taskId" @click="replayV2Raw(row)">回放 Raw</el-button><span v-else-if="row.unmountedPreparation">未采集（无 Raw / Facts）</span><span v-else>专用 Facts</span></td>
               </tr></tbody>
