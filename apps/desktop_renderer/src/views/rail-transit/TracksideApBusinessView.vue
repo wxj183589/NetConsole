@@ -871,6 +871,7 @@ const nativeAcLoading = ref(false)
 const nativeAcError = ref('')
 let nativeAcController: AbortController | undefined
 const nativeOpticalAddress = ref('')
+const nativeOpticalHistoryTarget = ref<{ addressId: string; label: string }>()
 const nativeOpticalPage = ref<FitApOpticalPage>()
 const nativeOpticalLoading = ref(false)
 const nativeOpticalError = ref('')
@@ -1087,6 +1088,7 @@ function closeNativeDetail(): void {
   nativeDetailLoading.value = false
   nativeDetailError.value = ''
   nativeOpticalAddress.value = ''
+  nativeOpticalHistoryTarget.value = undefined
   invalidateNativeOptical()
 }
 async function loadNativeOptical(after?: string): Promise<void> {
@@ -1102,6 +1104,8 @@ async function loadNativeOptical(after?: string): Promise<void> {
     return
   }
   const expectedAc = tracksideApId(row.ac_id)
+  nativeOpticalHistoryTarget.value = { addressId: String(address.address_id),
+    label: `${address.role === 'PRIMARY' ? '主管理' : '备用'} · ${address.address}` }
   const current = nativeOpticalController = new AbortController()
   nativeOpticalLoading.value = true
   try {
@@ -1297,6 +1301,7 @@ function openNativeDetail(row: NativeTracksideRow, preferredAddress = ''): void 
 function selectNativeOpticalAddress(): void {
   nativeCollectionStatus.value = ''
   nativeCollectionError.value = ''
+  nativeOpticalHistoryTarget.value = undefined
   invalidateNativeOptical()
   if (nativeOpticalAddress.value) void loadNativeOptical()
 }
@@ -3101,11 +3106,13 @@ onBeforeUnmount(() => {
             <el-button @click="loadNativeOptical()">返回首页</el-button>
             <el-button :disabled="nativeOpticalPage.next_cursor === null" @click="nativeOpticalPage.next_cursor !== null && loadNativeOptical(nativeOpticalPage.next_cursor)">下一页</el-button>
           </div>
+        </template>
+        <template v-if="nativeHistorySiteId && nativeOpticalHistoryTarget">
+          <p>历史核对地址：{{ nativeOpticalHistoryTarget.label }}</p>
           <V2CollectionHistoryPanel
-            v-if="nativeHistorySiteId && nativeOpticalAddress"
-            :key="`trackside-optical-${nativeOpticalAddress}-${nativeOpticalHistoryRevision}`"
+            :key="`trackside-optical-${nativeOpticalHistoryTarget.addressId}-${nativeOpticalHistoryRevision}`"
             :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="FIT_AP_OPTICAL"
-            :device-id="nativeDetailRow.fit_ap_id" :address-id="nativeOpticalAddress" />
+            :device-id="nativeDetailRow.fit_ap_id" :address-id="nativeOpticalHistoryTarget.addressId" />
         </template>
       </div>
     </NcFloatingWindow>
