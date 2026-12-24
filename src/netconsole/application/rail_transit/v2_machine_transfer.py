@@ -2086,6 +2086,41 @@ def _plan_resource_address_additions(site,source_id,generation_id,resources):
     return additions
 
 
+def _preflight_return_fact_targets(site, source_id, generation_id, resources, facts):
+    """Prove all ordinary Fact target claims before starting a new revision.
+
+    The resource preflight already checks every proposed role and binding.
+    Use that projected Static scope without allocating identities or resolving
+    an unrelated host integer as a source-local ID.
+    """
+    incoming = {item["local_id"]: item for item in resources}
+    with closing(site._open("static")) as db:
+        for fact in facts:
+            if fact["operation"] == "SYSLOG":
+                continue  # Site-wide Syslog has its own per-message mapping.
+            remote = fact["device_local_id"]
+            item = incoming.get(remote)
+            if item is not None and item["op"] == "upsert":
+                expected = item["primary_address" if fact["role"] == "PRIMARY" else "backup_address"]
+                if expected != fact["address"]:
+                    raise ValueError("returned fact address has no exact host Static match")
+                continue
+            mapped = db.execute(
+                "SELECT device_id FROM source_device_bindings "
+                "WHERE source_id=? AND generation_id=? AND local_device_id=?",
+                (source_id, generation_id, remote),
+            ).fetchone()
+            if mapped is None:
+                raise ValueError("returned fact references an unknown source device")
+            address = db.execute(
+                "SELECT address_id FROM management_addresses WHERE device_id=? AND role=? AND address=?",
+                (require_id(mapped[0]), fact["role"], fact["address"]),
+            ).fetchone()
+            if address is None:
+                raise ValueError("returned fact address has no exact host Static match")
+
+
+
 def _resource_bindings(site, source_id: int, generation_id: int, resources: list[dict[str, object]]) -> dict[int, int]:
     additions=_plan_resource_address_additions(site,source_id,generation_id,resources)
     result: dict[int, int] = {}
@@ -3634,6 +3669,7 @@ def import_machine_return(
     _preflight_machine_metadata(site, source_id, generation_id, resources)
     if not (ledger_path.parent/"import-pending.json").exists():
         _plan_resource_address_additions(site,source_id,generation_id,resources)
+        _preflight_return_fact_targets(site,source_id,generation_id,resources,facts)
     with _hold_import_checkpoint(ledger_path, manifest, package_id, empty_static=not resources) as checkpoint:
         if checkpoint.record["bindings"] is None:
             def publish_resources(candidate):

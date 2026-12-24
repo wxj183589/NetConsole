@@ -4243,3 +4243,66 @@ def test_machine_import_command_reports_exact_pending_after_real_write_then_reco
     assert command("one.zip")=="imported"
     with closing(site._open("static")) as db:
         assert db.execute("SELECT device_id,name FROM devices ORDER BY device_id").fetchall()==first
+
+
+@pytest.mark.parametrize("missing", ["source_binding", "backup_role"])
+def test_machine_native_fact_targets_preflight_before_static_or_task_publication(isolated, missing):
+    """An otherwise valid return must not reserve a revision before all target identities are known."""
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+
+    (isolated / "sender").mkdir()
+    (isolated / "host").mkdir()
+    sender = foundation.initialize_integer_site(isolated / "sender", 526)
+    site = foundation.initialize_integer_site(isolated / "host", 526)
+    source = sender.register_source("peer")
+    generation = sender.enroll_source_generation(source)
+    assert source == site.register_source("peer")
+    assert generation == site.enroll_source_generation(source)
+    site.register_device("unrelated host ID", kind="switch")
+    first = sender.save_device("first", kind="switch", primary_address="192.0.2.1")
+    second = sender.save_device("second", kind="switch", primary_address="192.0.2.2", backup_address="192.0.2.3")
+    if missing == "backup_role":
+        mapped = site.save_device("second", kind="switch", primary_address="192.0.2.2")
+        site.bind_source_device(SourceDeviceKey(source, generation, second), mapped)
+    _native_collection_fixture(sender, source, generation, first, "SWITCH_PORT_INVENTORY", "PRIMARY", 100, native_projection=True)
+    _native_collection_fixture(sender, source, generation, second, "SWITCH_PORT_INVENTORY", "BACKUP", 200, native_projection=True)
+
+    def read_pair(item):
+        path = sender.directory / "raw" / item.raw_locator
+        return path.read_bytes(), path.with_suffix(".receipt").read_bytes()
+
+    facts, raw, _ = transfer.capture_machine_return_facts(
+        sender, source_id=source, generation_id=generation, exported_task_ids=[],
+        read_raw_pair=read_pair,
+    )
+    assert len(facts) == 2
+    resource = _resource(first, "first", "switch", "192.0.2.1")
+
+    def snapshot():
+        with closing(site._open("static")) as static, closing(site._open("dynamic")) as dynamic, closing(site._open("tasks")) as tasks, closing(site._open("history")) as history:
+            return [tuple(db.iterdump()) for db in (static, dynamic, tasks, history)]
+
+    before = snapshot()
+    invalid = isolated / "invalid-fact-targets.zip"
+    export_machine_return(invalid, site_id=526, source_id=source, generation_id=generation,
+        base_revision=0, revision=1, resources=[resource], facts=facts, raw=raw)
+    with pytest.raises(ValueError, match="unknown source device|address has no exact host Static match"):
+        import_machine_return(site, invalid, source_id=source, generation_id=generation)
+    assert snapshot() == before
+    ledger = transfer._ledger_path(site)
+    assert not ledger.exists()
+    assert not ledger.with_name("import-pending.json").exists()
+    assert not list((site.directory / "raw" / "machine-transfer").glob("*"))
+
+    valid = isolated / "corrected-fact-targets.zip"
+    second_resource = {**_resource(second, "second", "switch", "192.0.2.2"), "backup_address": "192.0.2.3"}
+    export_machine_return(valid, site_id=526, source_id=source, generation_id=generation,
+        base_revision=0, revision=1, resources=[resource, second_resource], facts=facts, raw=raw)
+    report = import_machine_return(site, valid, source_id=source, generation_id=generation)
+    assert report.imported and len(report.task_bindings) == 2
+    assert not import_machine_return(site, valid, source_id=source, generation_id=generation).imported
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT role,outcome FROM collection_history_index ORDER BY observed_at_ns").fetchall() == [
+            ("PRIMARY", "OBSERVED"), ("BACKUP", "OBSERVED"),
+        ]
