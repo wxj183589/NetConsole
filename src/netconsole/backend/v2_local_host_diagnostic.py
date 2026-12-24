@@ -181,11 +181,32 @@ class LocalHostDiagnostic:
         return self.stop(kind,token)=="drained"
 
 
+def _wireless_observations(result):
+    # The existing netsh parser is pure. Only explicitly reported fields
+    # are returned; no RSSI/frequency approximation or inferred AP identity.
+    if result["status"] != "completed":
+        return {"status":"unavailable","rows":[]}
+    if result["output_truncated"]:
+        return {"status":"truncated","rows":[]}
+    from netconsole.services.network_tools.netsh_wireless_scanner import parse_netsh_networks
+    rows=[]
+    for item in parse_netsh_networks(result["output"]):
+        if not re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}",item.bssid):
+            continue
+        if len(rows)>=256:
+            return {"status":"truncated","rows":rows}
+        rows.append({
+            "ssid":item.ssid,"bssid":item.bssid,"quality":item.quality if item.quality is not None and 0 <= item.quality <= 100 else None,
+            "channel":item.raw.get("channel"),"phy_type":item.phy_type,"auth":item.auth,"encryption":item.encryption,
+        })
+    return {"status":"observed" if rows else "not_parsed","rows":rows}
+
+
 def install_local_host_diagnostic(app:FastAPI,site,launch_id:str):
     owner=LocalHostDiagnostic()
     def scope(request,response,site_id,requested_launch_id,kind,payload,keys):
         response.headers["Cache-Control"]="no-store"
-        if kind not in ("dns","traceroute","single_ping","interfaces","iperf_client"):
+        if kind not in ("dns","traceroute","single_ping","interfaces","iperf_client","wireless_scan"):
             raise HTTPException(404,"未接管的网络诊断")
         if not site.active() or site_id!=str(site.site_id) or requested_launch_id!=launch_id or sorted(key for key,_ in request.query_params.multi_items())!=["requested_launch_id","site_id"]:
             raise HTTPException(409,"本机诊断会话范围已变化")
@@ -207,13 +228,15 @@ def install_local_host_diagnostic(app:FastAPI,site,launch_id:str):
                 address=ipaddress.ip_address(target)
                 if "%" in target or address.is_unspecified or address.is_multicast or str(address)=="255.255.255.255":
                     raise ValueError("请输入单个有效 IP 地址")
-            if kind=="interfaces" and target!="local":
-                raise ValueError("网卡诊断仅支持本机")
+            if kind in ("interfaces","wireless_scan") and target!="local":
+                raise ValueError("本机诊断不允许指定远程目标")
             result=owner.run(kind,token,target)
         except ValueError as exc:
             raise HTTPException(422,str(exc)) from None
         except RuntimeError as exc:
             raise HTTPException(409,str(exc)) from None
+        if kind=="wireless_scan":
+            result["wireless"]=_wireless_observations(result)
         return {"site_id":site_id,"launch_id":launch_id,"request_token":token,"kind":kind,"target":target,"result":result}
 
     @app.post("/api/v2/integer/local-diagnostic/host/{kind}/stop")
