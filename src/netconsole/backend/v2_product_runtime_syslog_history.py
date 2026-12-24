@@ -15,7 +15,7 @@ from netconsole.backend.v2_product_syslog_evidence import ProtectedSyslogSegment
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, finish_collection_task, read_completed_syslog_raw_binding,
-    read_latest_native_syslog_raw_only_run, read_syslog_finalization_binding,
+    read_native_syslog_raw_only_runs, read_syslog_finalization_binding,
 )
 from netconsole.repositories.v2_persistent_syslog_facts import read_stopped_copy_syslog_facts
 from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogRawAdmission
@@ -58,18 +58,52 @@ def _runtime_run_evidence(runtime, control, held, site, run_id, session_id, stre
     return (*result,(value["source_id"],value["generation_id"])) if include_source else result
 
 
-def recover_latest_closed_syslog_finalization(runtime):
-    """Promote only existing immutable Facts after a verified interrupted close.
+class _RecoveryPageExhausted(Exception):
+    pass
 
-    Recovery never republishes absent Facts from current Static. The complete
-    original close chain, every Raw pair and every persisted task/fact binding
-    must reconcile before any terminal status changes.
-    """
+
+def recover_latest_closed_syslog_finalization(runtime, *, before_run_id=None):
+    """Reconcile a bounded distinct-run page, never remap or reconstruct Facts."""
     with runtime.hold_site() as (site, _, __):
-        run_id = read_latest_native_syslog_raw_only_run(site)
-    if run_id is None:
-        return {"state":"NONE", "promoted_segments":0}
+        candidates, next_before = read_native_syslog_raw_only_runs(site,before_run_id=before_run_id)
+        if not candidates and before_run_id is not None:
+            # The earlier page was exhausted by successful recovery. Cycle
+            # back once to look for remaining candidates in a newer run.
+            candidates, next_before = read_native_syslog_raw_only_runs(site)
+    if not candidates:
+        return {"state":"NONE","promoted_segments":0}
+    budget=[4096]
+    promoted=missing=unconfirmed=examined=0
+    previous=before_run_id
+    for number,run_id in candidates:
+        if run_id is None:
+            unconfirmed+=1
+        else:
+            try:
+                result=_recover_closed_syslog_run(runtime,run_id,budget)
+            except _RecoveryPageExhausted:
+                # Resume before this candidate on the next user start; the
+                # budget is a shared bound, not a reason to discard its work.
+                next_before=previous
+                break
+            except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError):
+                unconfirmed+=1
+            else:
+                promoted+=result["promoted_segments"]
+                missing+=result.get("missing_facts_segments",0)
+                if result["state"]!="RECOVERED":
+                    unconfirmed+=1
+        examined+=1
+        previous=number
+    incomplete=unconfirmed>0 or next_before is not None
+    return {"state":"PARTIAL" if promoted and incomplete else "RECOVERED" if promoted else "UNCONFIRMED",
+            "promoted_segments":promoted,"missing_facts_segments":missing,
+            "examined_runs":examined,"unconfirmed_runs":unconfirmed,
+            "more_candidates":next_before is not None,"next_before_run_id":next_before}
 
+
+def _recover_closed_syslog_run(runtime, run_id, budget):
+    """Verify one full independent close chain, then promote only existing Facts."""
     with runtime.hold_site(exclusive=True) as (site, root, _), _protected_profile(runtime._selection.location.directory) as control, ExitStack() as proof_pins:
         location = runtime._selection.location
         if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
@@ -79,6 +113,9 @@ def recover_latest_closed_syslog_finalization(runtime):
         # unconfirmed rather than blocking a new capture indefinitely.
         if not 1 <= closed.segments <= 4096:
             raise ValueError("Syslog recovery exceeds bounded run verification")
+        if closed.segments > budget[0]:
+            raise _RecoveryPageExhausted
+        budget[0] -= closed.segments
         plans = []
         chain = _INITIAL_CHAIN
         count = 0

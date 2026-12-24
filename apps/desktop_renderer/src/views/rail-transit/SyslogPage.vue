@@ -91,9 +91,14 @@ const nativeRecoveryMessage = computed(() => {
   const recovery = nativeStatusCurrent.value && nativeStatus.value?.runtime_owner === true
     ? nativeStatus.value.finalization_recovery : undefined
   if (!recovery || !Number.isSafeInteger(recovery.promoted_segments) || recovery.promoted_segments < 0) return ''
-  if (recovery.state === 'RECOVERED') return `上次归档已恢复 ${recovery.promoted_segments} 段原有事实的任务状态。`
-  if (recovery.state === 'PARTIAL') return `上次归档仅恢复 ${recovery.promoted_segments} 段，其他未确认段仍保留原始数据。`
-  if (recovery.state === 'UNCONFIRMED') return '上次归档尚未确认；保留原始数据，不将缺少证据的记录视为已恢复。'
+  const examined = recovery.examined_runs
+  const pending = recovery.unconfirmed_runs
+  const bounded = Number.isSafeInteger(examined) && examined! >= 0 && Number.isSafeInteger(pending) && pending! >= 0 && pending! <= examined!
+  const scope = bounded ? `本轮核查 ${examined} 个历史运行，仍未确认 ${pending} 个。` : ''
+  const continuation = recovery.more_candidates === true ? '还有更早候选，下次启动继续核查；不重算缺失事实。' : ''
+  if (recovery.state === 'RECOVERED') return `${scope}本轮已恢复 ${recovery.promoted_segments} 段原有事实的任务状态。${continuation}`
+  if (recovery.state === 'PARTIAL') return `${scope}本轮仅恢复 ${recovery.promoted_segments} 段，其他未确认段仍保留原始数据。${continuation}`
+  if (recovery.state === 'UNCONFIRMED') return `${scope}归档尚未确认；保留原始数据，不将缺少证据的记录视为已恢复。${continuation}`
   return ''
 })
 const nativeSavedListener = computed(() => nativeStatus.value?.runtime_owner === true ? nativeStatus.value.saved_listener : nativeConfig.value?.saved_listener || nativeStatus.value?.saved_listener)

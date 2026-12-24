@@ -302,8 +302,21 @@ describe('mature Syslog native page', () => {
     } finally { wrapper.unmount() }
   })
 
+  it('states the bounded older recovery continuation without claiming all prior runs recovered',async()=>{
+    nativeApi.status.mockResolvedValue({...readyStatus,runtime_owner:true,runtime_admission:true,
+      finalization_recovery:{state:'UNCONFIRMED',promoted_segments:0,examined_runs:4,unconfirmed_runs:4,more_candidates:true}})
+    const wrapper=shallowMount(SyslogPage)
+    try {
+      await flushPromises()
+      const message=wrapper.get('[data-testid="mature-syslog-finalization-recovery"]').text()
+      expect(message).toContain('本轮核查 4 个历史运行，仍未确认 4 个')
+      expect(message).toContain('还有更早候选，下次启动继续核查')
+      expect(message).not.toContain('本轮已恢复')
+    } finally {wrapper.unmount()}
+  })
+
   it.each([
-    ['RECOVERED', '上次归档已恢复 1 段'],
+    ['RECOVERED', '本轮已恢复 1 段'],
     ['PARTIAL', '其他未确认段仍保留原始数据'],
     ['UNCONFIRMED', '不将缺少证据的记录视为已恢复'],
   ])('shows prior finalization recovery %s independently from current run', async (state, text) => {

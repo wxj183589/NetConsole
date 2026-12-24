@@ -1314,3 +1314,100 @@ def test_live_syslog_reconfigure_explicit_drain_commit_restart(monkeypatch,tmp_p
         assert len({row["run_id"] for row in rows})==(2 if case in {"success","partial"} else 1)
         assert len({row["session_id"] for row in rows})==(2 if case in {"success","partial"} else 1)
         assert all(str(row["device_id"])=="11" and str(row["address_id"])=="22" for row in rows)
+
+
+@pytest.mark.parametrize("newer_missing,damaged",[(1,False),(1,True),(4,False)])
+def test_native_syslog_recovery_does_not_starve_older_verified_run(monkeypatch,tmp_path,enrolled,newer_missing,damaged):
+    from netconsole.backend import v2_product_runtime_syslog_history as replay
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
+    from netconsole.repositories import v2_persistent_syslog_facts as facts_repo
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (raw,history,segment):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (raw,evidence):
+        monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    for module in (evidence,replay):
+        monkeypatch.setattr(module,"_protected_profile",protected)
+    monkeypatch.setattr(segment,"_publish_approved_empty_pair",lambda *a,**kw:
+        pair._publish_approved_empty_pair(*a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
+    token="a"*32;headers={"x-netconsole-session":token};url="/api/v2/integer/syslog"
+    runs=[]
+    def fail(*_a,**_kw): raise OSError("fixture interrupted close")
+    # Build actual V2 closed runs with one original committed Fact and newer
+    # runs that retain Raw but have no Facts. Earlier recovery unavailable.
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(replay,"recover_latest_closed_syslog_finalization",
+                            lambda *a,**kw:{"state":"UNCONFIRMED","promoted_segments":0})
+        for index in range(newer_missing+1):
+            runtime=ProductRuntimeAdmission(owned._selection,owned._receipt,format(index+1,"x")*32) if index else owned
+            scope={"site_id":str(runtime.enrollment.site_id),"launch_id":runtime.launch_id}
+            config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
+            parent=leaf/"raw"/"syslog"
+            before=set(parent.glob("run-*"))
+            with pytest.raises(RuntimeError,match="Syslog owner drain remains unconfirmed"),catalog.open_v2_persistent_catalog(
+                    runtime.enrollment,session_token=token,launch_id=runtime.launch_id,runtime_admission=runtime,
+                    live_static_enrollment=runtime.live_static_enrollment) as app,TestClient(app) as client:
+                status=lambda:client.get(url+"/status",params=scope,headers=headers).json()
+                if not status()["runtime_admission"]:
+                    assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
+                rev=status()["saved_listener"]["revision"]
+                assert client.put(url+"/config",params=scope,headers=headers,json={**config.as_settings(),"expected_revision":rev}).status_code==200
+                assert client.post(url+"/reopen",params=scope,headers=headers).status_code==200
+                with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+                    udp.sendto(f"<34>Dec 22 12:00:00 host evidence-{index}".encode(),("127.0.0.1",config.port))
+                _wait(lambda:status()["storage"]["sealed_records"]==1)
+                with monkeypatch.context() as interruption:
+                    interception="_promote_collection_task" if index==0 else "history"
+                    interruption.setattr(desktop._NativeRunHandoff,interception,fail)
+                    assert client.post(url+"/stop",params=scope,headers=headers).status_code==503
+                    assert runtime.collector_guard_drained
+            run,=set(parent.glob("run-*"))-before
+            assert (run/"run.closed").exists()
+            runs.append(run)
+    if damaged:
+        receipt=runs[-1]/"1.receipt"
+        receipt.write_bytes(receipt.read_bytes()+b"fixture damage")
+    original={path:path.read_bytes() for run in runs for path in run.iterdir()}
+    old_rows,old_tasks=runtime_syslog_finalization_rows(leaf)
+    assert len(old_rows)==1 and len(old_tasks)==newer_missing+1 and all(row[0]=="RAW_ONLY" for row in old_tasks)
+    current=ProductRuntimeAdmission(owned._selection,owned._receipt,"c"*32)
+    scope={"site_id":str(current.enrollment.site_id),"launch_id":current.launch_id}
+    with catalog.open_v2_persistent_catalog(current.enrollment,session_token=token,launch_id=current.launch_id,
+            runtime_admission=current,live_static_enrollment=current.live_static_enrollment) as app,TestClient(app) as client:
+        def launch_new():
+            status=client.get(url+"/status",params=scope,headers=headers).json()
+            if not status["runtime_admission"]:
+                assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
+                status=client.get(url+"/status",params=scope,headers=headers).json()
+            config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
+            assert client.put(url+"/config",params=scope,headers=headers,json={**config.as_settings(),"expected_revision":status["saved_listener"]["revision"]}).status_code==200
+            with monkeypatch.context() as forbid_remap:
+                forbid_remap.setattr(facts_repo,"_map_approved_static",lambda *_:pytest.fail("old recovery must not remap Facts"))
+                started=client.post(url+"/reopen",params=scope,headers=headers)
+            assert started.status_code==200,started.text
+            return started.json()["finalization_recovery"]
+        result=launch_new()
+        if newer_missing==4:
+            assert result["state"]=="UNCONFIRMED" and result["examined_runs"]==4 and result["promoted_segments"]==0 and result["more_candidates"]
+            assert client.post(url+"/stop",params=scope,headers=headers).status_code==200
+            result=launch_new()
+            assert result["state"]=="RECOVERED" and result["examined_runs"]==1
+        else:
+            assert result["state"]=="PARTIAL" and result["examined_runs"]==2 and result["unconfirmed_runs"]==1
+        assert result["promoted_segments"]==1
+        rows,after=runtime_syslog_finalization_rows(leaf)
+        assert rows==old_rows
+        assert after==[("OBSERVED",old_tasks[0][1]),*old_tasks[1:]]
+        assert client.post(url+"/stop",params=scope,headers=headers).status_code==200
+    assert all(path.read_bytes()==data for path,data in original.items())
+    cold=ProductRuntimeAdmission(owned._selection,owned._receipt,"d"*32)
+    low,high=runtime_syslog_test_receive_bounds(leaf)
+    query={"site_id":str(cold.enrollment.site_id),"requested_launch_id":cold.launch_id,"device_id":"11",
+           "address_id":"22","received_from_ns":str(low),"received_before_ns":str(high+1),"limit":32}
+    with catalog.open_v2_persistent_catalog(cold.enrollment,session_token=token,launch_id=cold.launch_id,
+            runtime_admission=cold,live_static_enrollment=cold.live_static_enrollment) as app,TestClient(app) as client:
+        page=client.get("/api/v2/integer/history-index/syslog-facts",params=query,headers=headers)
+        assert page.status_code==200,page.text
+        assert [row["message"] for row in page.json()["items"]]==["evidence-0"]

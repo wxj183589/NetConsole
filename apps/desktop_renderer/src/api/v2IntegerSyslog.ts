@@ -44,6 +44,9 @@ export interface IntegerSyslogStatus {
     state: 'NOT_CHECKED' | 'NONE' | 'RECOVERED' | 'PARTIAL' | 'UNCONFIRMED'
     promoted_segments: number
     missing_facts_segments?: number
+    examined_runs?: number
+    unconfirmed_runs?: number
+    more_candidates?: boolean
   }
   runtime_owner?: boolean
   runtime_admission?: boolean

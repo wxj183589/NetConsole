@@ -12,7 +12,7 @@ import re
 import sqlite3
 from time import time_ns
 
-from netconsole.core.v2_integer_identity import require_id
+from netconsole.core.v2_integer_identity import SQLITE_MAX_ID, require_id
 from netconsole.repositories.v2_integer_foundation import (
     _SCHEMA_VERSION, _verify_collection_schema, _COLLECTION_HISTORY_RAW_LOCATOR_DDL,
 )
@@ -822,9 +822,16 @@ def read_syslog_finalization_binding(site, *, locator, fact_count, receipt_sha25
     )
 
 
-def read_latest_native_syslog_raw_only_run(site):
-    """Bounded candidate discovery, never a recovery or grant by filename."""
+def read_native_syslog_raw_only_runs(site, *, before_run_id=None, limit=4):
+    """Bounded numeric-run keyset discovery, not a recovery grant by locator."""
     _require_collection_read_domains(site, "history")
+    if type(limit) is not int or not 1 <= limit <= 4:
+        raise ValueError("Syslog recovery run page outside bound")
+    if before_run_id is not None:
+        before_run_id=require_id(before_run_id)
+    # Numeric extraction is only a paging hint. Every returned candidate's
+    # full locator and ordinary equal integer scope are checked below.
+    expression="CAST(substr(raw_locator,12,instr(raw_locator,'-session-')-12) AS INTEGER)"
     with site.transaction_guard(), closing(site._open("history")) as db:
         _verify_collection_schema(db, "history")
         work = 0
@@ -834,17 +841,30 @@ def read_latest_native_syslog_raw_only_run(site):
             return int(work > 2000 or not site.active())
         db.set_progress_handler(bounded, 1000)
         try:
-            rows = db.execute("SELECT raw_locator FROM collection_history_index WHERE operation='SYSLOG' "
-                "AND device_id IS NULL AND address_id IS NULL AND outcome='RAW_ONLY' "
-                "AND raw_locator LIKE 'syslog/run-%' ORDER BY observed_at_ns DESC,task_id DESC LIMIT 1").fetchall()
+            rows=db.execute(
+                f"""SELECT {expression} AS run_number, MIN(raw_locator)
+                    FROM collection_history_index WHERE operation='SYSLOG'
+                    AND device_id IS NULL AND address_id IS NULL AND outcome='RAW_ONLY'
+                    AND raw_locator LIKE 'syslog/run-%'
+                    AND (? IS NULL OR {expression} < ?)
+                    GROUP BY run_number ORDER BY run_number DESC LIMIT ?""",
+                (before_run_id,before_run_id,limit+1)).fetchall()
         finally:
             db.set_progress_handler(None, 0)
-    if not rows:
-        return None
-    match = re.fullmatch(r"syslog/run-([1-9][0-9]{0,18})-session-([1-9][0-9]{0,18})-stream-([1-9][0-9]{0,18})/[1-9][0-9]{0,18}\.raw", rows[0][0] or "")
-    if match is None or len(set(match.groups())) != 1:
-        raise ValueError("native Syslog recovery candidate differs from runtime identity")
-    return require_id(int(match[1]))
+    candidates=[]
+    for number,locator in rows[:limit]:
+        match=re.fullmatch(r"syslog/run-([1-9][0-9]{0,18})-session-([1-9][0-9]{0,18})-stream-([1-9][0-9]{0,18})/[1-9][0-9]{0,18}\.raw",locator or "")
+        if (match is None or len(set(match.groups()))!=1 or type(number) is not int
+                or not 0<number<=SQLITE_MAX_ID or int(match[1])!=number):
+            # Do not infer an ordinary allocation from ambiguous locators.
+            candidates.append((number,None))
+        else:
+            candidates.append((number,require_id(number)))
+    more=len(rows)>limit
+    before=rows[limit-1][0] if more else None
+    if before is not None:
+        before=require_id(before)
+    return tuple(candidates),before
 
 
 def _read_completed_raw_binding(site, *, operation, locator, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256, allow_raw_only=False):
