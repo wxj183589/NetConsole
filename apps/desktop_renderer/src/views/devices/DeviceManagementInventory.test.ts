@@ -7,7 +7,7 @@ import { routerKey } from 'vue-router'
 import { ApiRequestError } from '../../api/client'
 
 const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(),
-  lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
+  download: vi.fn(), lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp, getSwitchLldpCollectionStatus: m.lldpStatus, collectSwitchLldp: m.lldpCollect }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail,moveDeviceOrganizations:m.moveBatch,retireDeviceSelection:m.retireSelection }))
@@ -15,7 +15,7 @@ vi.mock('../../api/v2IntegerCatalog', () => ({
   listIntegerCatalogOrganizations: m.organizations, getIntegerRuntimeReady: m.ready,
   createIntegerCatalogDevice: m.create, updateIntegerCatalogDevice: m.update, retireIntegerCatalogDevice: m.retire,
 }))
-vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: m.runtime, getPlatformAdapter: () => ({ requestV2NativeCollection: m.nativeCollect, configureV2Ssh: m.configureSsh }) }))
+vi.mock('../../platform/runtime', () => ({ downloadBackendResource: m.download, getRuntimeConfig: m.runtime, getPlatformAdapter: () => ({ requestV2NativeCollection: m.nativeCollect, configureV2Ssh: m.configureSsh }) }))
 vi.mock('../../components/feedback/useConfirm', () => ({ useConfirm: () => ({ confirm: m.confirm }) }))
 vi.mock('element-plus', async importOriginal => ({
   ...(await importOriginal<typeof import('element-plus')>()),
@@ -68,6 +68,7 @@ describe('mature persistent inventory', () => {
     m.create.mockReset(); m.update.mockReset(); m.retire.mockReset(); m.routePush.mockReset().mockResolvedValue(undefined)
     m.confirm.mockReset().mockResolvedValue(true); m.success.mockReset(); m.warning.mockReset()
     m.list.mockReset().mockResolvedValue(page())
+    m.download.mockReset().mockResolvedValue({ status: 'saved' })
     m.organizations.mockReset().mockResolvedValue(orgPage)
     m.detail.mockReset().mockResolvedValue({ site_id: 8, launch_id: launch, device,
       controller_id: null, controller_name: null,
@@ -394,6 +395,90 @@ describe('mature persistent inventory', () => {
     resolveRestore(second); await flushPromises()
     expect(wrapper.find('.device-detail-drawer').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('Later AP')
+    wrapper.unmount()
+  })
+
+  it('exports the applied device filter through the existing native CSV download without paging or draft search', async () => {
+    const wrapper = open(); await flushPromises()
+    expect(m.download).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid=station]').trigger('click'); await flushPromises()
+    await wrapper.get('input').setValue('applied search')
+    await clickText(wrapper, '搜索'); await flushPromises()
+    await wrapper.get('input').setValue('unapplied draft')
+    await clickText(wrapper, '导出 CSV'); await flushPromises()
+    expect(m.download).toHaveBeenCalledExactlyOnceWith({ apiPath: '/api/v2/integer/catalog/device-archive/export',
+      query: { site_id: '8', requested_launch_id: launch, org_id: '2', search: 'applied search' },
+      suggestedName: 'NetConsole-V2-设备档案.csv', filters: [{ name: 'CSV 文件', extensions: ['csv'] }] })
+    expect(wrapper.text()).toContain('已保存当前筛选范围的设备档案 CSV')
+    wrapper.unmount()
+  })
+
+  it.each(['cancelled', 'started', 'failed'])('reports native CSV %s without claiming a saved file', async status => {
+    m.download.mockResolvedValue({ status })
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '导出 CSV'); await flushPromises()
+    expect(wrapper.text()).not.toContain('已保存当前筛选范围的设备档案 CSV')
+    if (status === 'started') expect(wrapper.text()).toContain('浏览器已开始下载')
+    if (status === 'failed') expect(wrapper.text()).toContain('CSV 导出未确认')
+    if (status === 'cancelled') expect(wrapper.text()).not.toContain('CSV 导出未确认')
+    wrapper.unmount()
+  })
+
+  it('prevents duplicate downloads and discards feedback after an applied filter changes away and back', async () => {
+    let resolveDownload!: (value: { status: string }) => void
+    m.download.mockImplementation(() => new Promise(resolve => { resolveDownload = resolve }))
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '导出 CSV')
+    await clickText(wrapper, '导出 CSV')
+    expect(m.download).toHaveBeenCalledTimes(1)
+    await wrapper.get('input').setValue('other')
+    await clickText(wrapper, '搜索'); await flushPromises()
+    await wrapper.get('input').setValue('')
+    await clickText(wrapper, '搜索'); await flushPromises()
+    resolveDownload({ status: 'saved' }); await flushPromises()
+    expect(wrapper.text()).not.toContain('已保存当前筛选范围的设备档案 CSV')
+    wrapper.unmount()
+  })
+
+  it('refuses CSV download when the runtime binding no longer matches the visible site', async () => {
+    const wrapper = open(); await flushPromises()
+    m.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { siteId: '9', launchId: launch } })
+    await clickText(wrapper, '导出 CSV'); await flushPromises()
+    expect(m.download).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('exports exact unassigned and type filters without an organization ID', async () => {
+    const wrapper = open(); await flushPromises()
+    const group = wrapper.getComponent('#device-group-pane') as VueWrapper
+    const deviceKind = wrapper.getComponent('el-select-stub[placeholder="全部类型"]') as VueWrapper
+    group.vm.$emit('select', ['__ungrouped__'])
+    deviceKind.vm.$emit('update:modelValue', 'ac')
+    await flushPromises()
+    await clickText(wrapper, '导出 CSV'); await flushPromises()
+    expect(m.download.mock.lastCall?.[0].query).toEqual({ site_id: '8', requested_launch_id: launch, unassigned: 'true', kind: 'ac' })
+    wrapper.unmount()
+  })
+
+  it('ignores completed CSV feedback when the runtime changes before component props', async () => {
+    let resolveDownload!: (value: { status: string }) => void
+    m.download.mockImplementation(() => new Promise(resolve => { resolveDownload = resolve }))
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '导出 CSV')
+    m.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { siteId: '9', launchId: launch } })
+    resolveDownload({ status: 'saved' }); await flushPromises()
+    expect(wrapper.text()).not.toContain('已保存当前筛选范围的设备档案 CSV')
+    wrapper.unmount()
+  })
+
+  it.each(['empty', 'failed'])('keeps export unavailable for an %s inventory', async state => {
+    if (state === 'empty') m.list.mockResolvedValue(page([], null))
+    else m.list.mockRejectedValue(new Error('inventory unavailable'))
+    const wrapper = open(); await flushPromises()
+    const button = wrapper.findAll('button').find(item => item.text() === '导出 CSV')!
+    expect(button.attributes('disabled')).toBeDefined()
+    await button.trigger('click'); await flushPromises()
+    expect(m.download).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 

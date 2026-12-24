@@ -112,6 +112,65 @@ def test_native_import_selects_one_visible_sheet_and_commits_only_its_rows(admit
     assert all(p.read_bytes() == raw for p, raw in before.items() if p.name != "static.sqlite3")
 
 
+def test_native_workbook_import_preserves_address_roles_and_rejects_reimport_without_overwrite(admitted):
+    import csv
+    from io import StringIO
+
+    owner = admitted.owner
+    headers = {'x-netconsole-session': 'a' * 32}
+    scope = {'site_id': '8', 'requested_launch_id': owner.launch_id}
+    destination = {'org_id': str(admitted.line), 'name': 'line', 'kind': 'line', 'parent_org_id': None}
+    workbook = Workbook()
+    workbook.active.append(('名称', '类型', '主地址', '备用地址'))
+    workbook.active.append(('Shared role AC', 'AC', '192.0.2.60', '192.0.2.60'))
+    workbook.active.append(('IPv6 MR', 'MR', '2001:0db8:0000::a', '2001:db8::b'))
+    output = BytesIO()
+    workbook.save(output)
+    workbook.close()
+    before = {p: p.read_bytes() for p in admitted.site.directory.glob('*.sqlite3') if p.name != 'static.sqlite3'}
+    path = '/api/v2/integer/catalog/devices/batch-create'
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token='a' * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        loaded = client.post(path + '/workbook', params=scope | {'filename': 'roles.xlsx'}, content=output.getvalue(),
+                             headers=headers | {'content-type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'})
+        assert loaded.status_code == 200, loaded.text
+        payload = {'text': loaded.json()['text'], 'destination': destination}
+        preview = client.post(path + '/preview', params=scope, headers=headers, json=payload).json()
+        assert preview['errors'] == []
+        created = client.post(path, params=scope, headers=headers, json=payload | {'preview_digest': preview['preview_digest']})
+        assert created.status_code == 200, created.text
+        receipts = created.json()['rows']
+        assert [(row['primary_address'], row['backup_address']) for row in receipts] == [
+            ('192.0.2.60', '192.0.2.60'), ('2001:db8::a', '2001:db8::b')]
+        exported = client.get('/api/v2/integer/catalog/device-archive/export', params=scope, headers=headers)
+        assert exported.status_code == 200, exported.text
+        rows = {row['设备名称']: row for row in csv.DictReader(StringIO(exported.content.decode('utf-8-sig')))}
+        for receipt in receipts:
+            assert (rows[receipt['name']]['管理 IP'], rows[receipt['name']]['备用地址']) == (
+                receipt['primary_address'], receipt['backup_address'])
+        with owner.hold_site() as (site, _, __):
+            static_before_conflict = (site.directory / 'static.sqlite3').read_bytes()
+        # Changing the backup does not turn an existing identity into a new device.
+        changed = payload | {'text': payload['text'].replace('2001:db8::b', '2001:db8::c')}
+        conflict = client.post(path + '/preview', params=scope, headers=headers, json=changed).json()
+        assert conflict['preview_digest'] is None
+        assert [error['line'] for error in conflict['errors']] == [2, 3]
+        assert all('相同名称、类型、组织及主地址已存在' in error['message'] for error in conflict['errors'])
+        rejected = client.post(path, params=scope, headers=headers, json=changed | {'preview_digest': preview['preview_digest']})
+        assert rejected.status_code == 409 and rejected.json()['detail']['code'] == 'DEVICE_IMPORT_REJECTED'
+        with owner.hold_site() as (site, _, __):
+            assert (site.directory / 'static.sqlite3').read_bytes() == static_before_conflict
+    restarted = admitted.admission()
+    with restarted.hold_site() as (site, _, __), closing(site._open('static')) as db:
+        for receipt in receipts:
+            assert db.execute('SELECT role,address FROM management_addresses WHERE device_id=? ORDER BY address_id',
+                              (receipt['device_id'],)).fetchall() == [
+                ('PRIMARY', receipt['primary_address']), ('BACKUP', receipt['backup_address'])]
+    assert all(p.read_bytes() == raw for p, raw in before.items())
+
+
 def test_native_import_preview_atomic_create_and_duplicate_rejection(admitted):
     owner=admitted.owner;headers={"x-netconsole-session":"a"*32};scope={"site_id":"8","requested_launch_id":owner.launch_id}
     path="/api/v2/integer/catalog/devices/batch-create";head="名称\t类型\t主地址\t备用地址\n"
