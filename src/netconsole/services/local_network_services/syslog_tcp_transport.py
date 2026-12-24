@@ -159,9 +159,8 @@ class _IntegerSyslogTcpHandler(SyslogTcpHandler):
     exact_application_boundary = True
 
     def setup(self):
-        if self.server.submit_syslog_batch is None:
-            super().setup()
-            return
+        # The integer adapter owns both single-receipt and native batch reads.
+        # Keep the shared SyslogTcpHandler/parser and legacy servers unchanged.
         self.rbufsize = 0
         super().setup()
         try:

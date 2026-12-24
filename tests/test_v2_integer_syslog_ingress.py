@@ -174,7 +174,8 @@ def test_dual_listener_routes_udp_octet_counted_tcp_and_lf_tcp_through_one_hando
     assert ingress.udp_address is None
 
 
-def test_stop_closes_an_owned_tcp_handler_within_the_bound() -> None:
+@pytest.mark.parametrize("partial_at_stop", [b"", b"unfinished line"])
+def test_stop_closes_an_owned_tcp_handler_within_the_bound(partial_at_stop) -> None:
     durable = MemoryIntegerRaw()
     published: list[tuple[IntegerSyslogEnvelope, IntegerSyslogDurableReceipt]] = []
     ingress = IntegerSyslogIngress(
@@ -188,9 +189,13 @@ def test_stop_closes_an_owned_tcp_handler_within_the_bound() -> None:
     try:
         client.sendall(b"<13>active handler\n")
         _wait_for(lambda: len(published) == 1)
+        if partial_at_stop:
+            client.sendall(partial_at_stop)
+            sleep(.3)
         assert ingress.stop(timeout=1)
         client.settimeout(1)
         assert client.recv(1) == b""
+        assert [envelope.payload for envelope, _ in published] == [b"<13>active handler"]
     finally:
         client.close()
         ingress.stop()
