@@ -1003,6 +1003,38 @@ it('uses enrolled Syslog History across pages without copy or per-segment approv
   wrapper.unmount()
 })
 
+it.each(['QUICK_PING', 'HEARTBEAT'] as const)('does not reuse a %s collection ID across the combined history sources', async (kind) => {
+  mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
+  mocks.index.mockResolvedValue({items:[],has_more:false,next_cursor:null})
+  mocks.enrolledSyslog.mockResolvedValue({items:[],has_more:false,next_cursor:null})
+  const wrapper = open()
+  try {
+    await flushPromises()
+    const selectors = wrapper.findAllComponents({name:'ElSelect'})
+    selectors[0]!.vm.$emit('update:modelValue',kind)
+    selectors[1]!.vm.$emit('update:modelValue','17');await flushPromises()
+    selectors[2]!.vm.$emit('update:modelValue','13')
+    const from='2026-12-21T00:00:00.000Z', before='2026-12-22T00:00:00.000Z'
+    wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date(from),new Date(before)])
+    const input = wrapper.findAllComponents({name:'ElInput'}).find(item=>item.attributes('aria-label')===(kind==='HEARTBEAT'?'运行 ID':'会话 ID'))!
+    const collectionId = '9007199254740993'
+    input.vm.$emit('update:modelValue',collectionId);await flushPromises()
+    const button = (label:string) => wrapper.findAll('button').find(item=>item.text()===label)!
+    await button('多来源时间轴').trigger('click');await flushPromises()
+    expect(mocks.index).not.toHaveBeenCalled()
+    expect(mocks.enrolledSyslog).not.toHaveBeenCalled()
+    expect(button('多来源时间轴').attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('清空 ID 后可打开多来源时间轴')
+    await button('查询回放').trigger('click');await flushPromises()
+    expect(mocks.index).toHaveBeenCalledExactlyOnceWith({...binding,kind,deviceId:'17',addressId:'13',role:'BACKUP',from,before,collectionId},expect.anything())
+    mocks.index.mockClear()
+    input.vm.$emit('update:modelValue','');await flushPromises()
+    await button('多来源时间轴').trigger('click');await flushPromises()
+    expect(mocks.index.mock.calls.map(([selection])=>selection)).toEqual(['QUICK_PING','HEARTBEAT'].map(probe=>({...binding,kind:probe,deviceId:'17',addressId:'13',role:'BACKUP',from,before})))
+    expect(mocks.enrolledSyslog).toHaveBeenCalledExactlyOnceWith({...binding,kind:'SYSLOG',deviceId:'17',addressId:'13',from,before},expect.anything())
+  } finally { wrapper.unmount() }
+})
+
 it('queries three independent native history sources over the same selected address and exact interval, with separate page and detail evidence', async () => {
   mocks.ready.mockResolvedValue({ ...wire, status:'ready', profile:'persistent-readonly', model:'netconsole-v2-integer', schema_version:1, enrolled_history_read:true })
   const hb = {...row, session_id:null, run_id:10, task_id:null, capture_launch_id:null, sequence:1}

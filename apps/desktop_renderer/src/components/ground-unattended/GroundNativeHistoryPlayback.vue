@@ -263,11 +263,11 @@ const selection = computed<HistorySelection | SyslogReplaySelection | undefined>
 })
 const combinedTarget = computed(() => {
   const requested = selection.value, address = selectedAddress.value
-  if (!requested || !address || (address.role !== 'PRIMARY' && address.role !== 'BACKUP') || syslogFilterActive.value) return undefined
+  if (!requested || !address || (address.role !== 'PRIMARY' && address.role !== 'BACKUP') || syslogFilterActive.value || (requested.kind !== 'SYSLOG' && requested.collectionId)) return undefined
   const {kind: _kind, ...target} = requested
   return {...target, role: address.role as 'PRIMARY' | 'BACKUP'}
 })
-function openCombined() { clearHistory(); if (combinedTarget.value && pagedSyslog.value) combined.value = true }
+function openCombined() { if (!combinedTarget.value || !pagedSyslog.value) return; clearHistory(); combined.value = true }
 const singleReplayTargets=computed(()=>{
   const requested=selection.value,device=selectedDevice.value,address=selectedAddress.value
   if(!enrolledHistory.value||!requested||!device||!address||(address.role!=='PRIMARY'&&address.role!=='BACKUP')||unassociatedMode.value||syslogFilterActive.value)return []
@@ -848,6 +848,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-button v-if="exportSelection" :disabled="catalogLoading || exporting || (exportSelection.operation === 'SYSLOG' && !syslogSiteExportConfirmed)" :loading="exporting" @click="exportV2History">{{ exportSelection.operation === 'SYSLOG' ? '导出整站 Syslog Raw/Facts' : '导出 V2 Raw/Facts' }}</el-button>
       <el-button v-if="canRestoreQueriedRange" :disabled="loading" @click="restoreQueriedRange">返回上次查询区间</el-button>
     </div>
+    <p v-if="pagedSyslog && kind !== 'SYSLOG' && collectionId" class="playback-boundary" role="status">{{ t('ground.history.combined_collection_scope', '运行或会话 ID 仅筛选当前探测来源。清空 ID 后可打开多来源时间轴。') }}</p>
     <p v-if="exporting" class="playback-boundary" role="status" data-testid="ground-history-export-pending">{{ t('ground.history.export_pending', '导出仍在进行。如已打开保存对话框，请先完成或取消。') }}</p>
     <section v-if="multiEnabled" class="playback-boundary" aria-label="多地址连续时间范围导出">
       <el-button :disabled="!canAddMulti" @click="addMultiTarget">加入多地址范围</el-button>
