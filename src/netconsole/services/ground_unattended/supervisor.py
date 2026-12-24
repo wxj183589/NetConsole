@@ -750,6 +750,23 @@ class GroundUnattendedSupervisor:
             candidate = self.repository.get_run(run_id)
             if not candidate:
                 continue
+            # A daily active directory can contain more than one stopped run
+            # after a same-day restart.  Retrying an older failed catalog while
+            # a newer run exists can publish a partial archive or reassign raw
+            # ownership across the day's runs.  Wait until the newer run has
+            # reached its own terminal boundary.
+            list_runs = getattr(self.repository, "list_runs", None)
+            if callable(list_runs):
+                newer_same_day = any(
+                    str(row.get("run_id") or "") != run_id
+                    and str(row.get("run_date") or "")
+                    == str(candidate.get("run_date") or "")
+                    and str(row.get("updated_at") or "")
+                    > str(candidate.get("updated_at") or "")
+                    for row in list_runs(limit=500)
+                )
+                if newer_same_day:
+                    continue
             active_dir = self.paths.ground_unattended_active_dir(
                 self.site_id, str(candidate["run_date"])
             )
@@ -765,6 +782,55 @@ class GroundUnattendedSupervisor:
                 )
                 continue
             if result.success:
+                operation = self.repository.latest_operation(run_id=run_id)
+                archive_row = self.repository.get_archive(result.archive_id) or {}
+                result_summary = dict(
+                    (operation or {}).get("result_summary") or {}
+                )
+                result_summary.update(
+                    {
+                        "archive_id": result.archive_id,
+                        "archive_status": str(
+                            archive_row.get("archive_status") or "READY"
+                        ),
+                        "archive_relative_path": str(
+                            archive_row.get("relative_path") or ""
+                        ),
+                        "archive_size_bytes": int(
+                            archive_row.get("archive_size_bytes") or 0
+                        ),
+                        "archive_sha256": str(archive_row.get("sha256") or ""),
+                        "active_cleanup_pending": bool(
+                            result.active_cleanup_pending
+                        ),
+                    }
+                )
+                now = self._now().isoformat(timespec="milliseconds")
+                self.repository.update_run(
+                    run_id,
+                    state="COMPLETED",
+                    error_code="",
+                    error_message="",
+                    summary_json=result_summary,
+                )
+                if (
+                    operation
+                    and str(operation.get("operation_type") or "").upper()
+                    == "STOP_AND_ARCHIVE"
+                    and str(operation.get("operation_state") or "").upper()
+                    == "FAILED"
+                ):
+                    self.repository.update_operation(
+                        str(operation["operation_id"]),
+                        operation_state="COMPLETED",
+                        operation_stage="COMPLETED",
+                        progress_percent=100,
+                        message="归档重试完成",
+                        completed_at=now,
+                        failure_code="",
+                        failure_reason="",
+                        result_summary=result_summary,
+                    )
                 self.repository.add_event(
                     run_id=run_id,
                     event_type="archive_retry_succeeded",
@@ -1369,8 +1435,6 @@ class GroundUnattendedSupervisor:
         profile = self.repository.get_profile()
         now = self._now()
         run = self.repository.get_active_run()
-        if run is None:
-            self._retry_pending_archives()
         self._schedule_arp_poll(profile, run)
 
         # An explicit per-AC start is allowed to run without a ground run;
