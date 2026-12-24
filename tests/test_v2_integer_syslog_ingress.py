@@ -667,3 +667,32 @@ def test_real_socket_pressure_limits_pending_native_group_and_drains_received_wo
     finally:
         durable.release.set()
         ingress.stop(timeout=5)
+
+
+def test_native_tcp_keeps_idle_connection_and_delayed_frame_until_explicit_stop():
+    class NativeBatch(MemoryIntegerRaw):
+        def persist_batch(self, envelopes):
+            return tuple(self.persist(item) for item in envelopes)
+
+    durable = NativeBatch()
+    published = []
+    ingress = IntegerSyslogIngress(site_id=SITE_ID, run_id=RUN_ID, durable=durable,
+                                   publish=lambda env, receipt: published.append((env, receipt)))
+    address = ingress.start()
+    try:
+        with socket.create_connection(address, timeout=2) as tcp:
+            tcp.sendall(b"5 first")
+            _wait_for(lambda: len(published) == 1)
+            sleep(.3)  # beyond the receive/listener polling interval, not the TCP idle timeout
+            tcp.sendall(b"6 sec")
+            sleep(.3)  # incomplete octet frame is not an admitted payload
+            assert len(published) == 1
+            tcp.sendall(b"ond")
+            _wait_for(lambda: len(published) == 2)
+            assert [env.payload for env, _ in published] == [b"first", b"second"]
+            assert [receipt.sequence for _, receipt in published] == [1, 2]
+            # A long-idle socket must still be interrupted by explicit shutdown.
+            assert ingress.stop(timeout=1)
+            assert tcp.recv(1) == b""
+    finally:
+        ingress.stop()
