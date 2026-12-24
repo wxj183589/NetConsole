@@ -8,6 +8,8 @@ const request=vi.hoisted(()=>vi.fn())
 const logs=vi.hoisted(()=>vi.fn())
 const mesh=vi.hoisted(()=>vi.fn())
 const chartProof=vi.hoisted(()=>vi.fn())
+const download=vi.hoisted(()=>vi.fn())
+vi.mock('../../platform/runtime',async original=>({...await original<typeof import('../../platform/runtime')>(),downloadBackendResource:download}))
 vi.mock('./nativeHistoryPageProbeEvidence',()=>({verifyPageProbeChart:chartProof}))
 vi.mock('../../api/v2NativeMrHistory',async original=>({...await original<typeof import('../../api/v2NativeMrHistory')>(),getNativeMrHistory:mesh}))
 vi.mock('../../api/v2CopySyslogHistory',async original=>({...await original<typeof import('../../api/v2CopySyslogHistory')>(),getEnrolledSyslogHistory:logs}))
@@ -125,6 +127,45 @@ it('merges independent local and peer Mesh commands by original receive nanoseco
   expect(mesh).toHaveBeenCalledWith(expect.objectContaining({deviceId:'17',addressId:'13',role:'BACKUP'}),expect.objectContaining({operation:'MR_MESH_LINK',peer:false}))
   expect(mesh).toHaveBeenCalledWith(expect.objectContaining({deviceId:'17',addressId:'13',role:'BACKUP'}),expect.objectContaining({operation:'MR_MESH_LINK',peer:true}))
   wrapper.unmount()
+})
+
+it('exports only the explicitly selected Mesh lane over the current zoom window, and suppresses stale completion',async()=>{
+  const local={...targets[0]!,kind:'MR_MESH_LINK' as const,peer:false}
+  const returned={...targets[1]!,kind:'AC_MESH_LINK' as const,peer:true}
+  const log={...targets[0]!,kind:'SYSLOG' as const}
+  mesh.mockResolvedValue({items:[],has_more:false,next_cursor:null})
+  logs.mockResolvedValue({items:[],has_more:false,next_cursor:null})
+  let finish!:(result:{status:string})=>void
+  download.mockReset().mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve})).mockResolvedValueOnce({status:'cancelled'})
+  const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets:[local,returned,log]},global:{stubs:{ElButton:button,HistoryV2TimeNavigator:true}}})
+  try{
+    await flushPromises()
+    const source=()=>wrapper.get('[data-testid="mesh-export-source"]')
+    const action=()=>wrapper.findAll('button').find(item=>item.text()==='导出此来源的时间窗口')!
+    const nav=wrapper.findComponent({name:'HistoryV2TimeNavigator'})
+    expect(source().findAll('option').map(option=>option.text())).toEqual([
+      '请选择一个来源',expect.stringContaining('本机 · #17/13 · BACKUP'),expect.stringContaining('其他电脑回传 · #17/14 · PRIMARY'),
+    ])
+    expect(action().attributes('disabled')).toBeDefined()
+    expect(download).not.toHaveBeenCalled()
+    const zoom={start_time:'2026-12-21T02:00:00.000Z',end_time:'2026-12-21T03:00:00.000Z'}
+    nav.vm.$emit('update:viewport',zoom);await flushPromises()
+    await source().setValue('1');await action().trigger('click');await flushPromises()
+    expect(download).toHaveBeenLastCalledWith(expect.objectContaining({apiPath:'/api/v2/integer/history-index/mesh-observation-export',query:{
+      site_id:binding.siteId,requested_launch_id:binding.launchId,device_id:'17',address_id:'14',role:'PRIMARY',
+      from_at:zoom.start_time,before_at:zoom.end_time,operation:'AC_MESH_LINK',origin:'MACHINE_RETURN',format:'json',
+    }}))
+    nav.vm.$emit('update:viewport',{start_time:binding.from,end_time:binding.before});await flushPromises()
+    finish({status:'saved'});await flushPromises()
+    expect(wrapper.find('[data-testid="multi-mesh-export-status"]').exists()).toBe(false)
+    await source().setValue('0');await action().trigger('click');await flushPromises()
+    expect(download).toHaveBeenLastCalledWith(expect.objectContaining({query:expect.objectContaining({
+      address_id:'13',role:'BACKUP',from_at:binding.from,before_at:binding.before,operation:'MR_MESH_LINK',origin:'NATIVE_CAPTURE',
+    })}))
+    expect(wrapper.get('[data-testid="multi-mesh-export-status"]').text()).toBe('已取消保存。')
+    await wrapper.setProps({targets:[returned,local]})
+    expect(action().attributes('disabled')).toBeDefined()
+  }finally{wrapper.unmount()}
 })
 
 it('plays the actual receive-time cursor only to the verified page frontier, waits, pauses and re-queries a new window',async()=>{
