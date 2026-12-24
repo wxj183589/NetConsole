@@ -1157,7 +1157,7 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
             items.append(dict(session_id=sid, task_id=tid, operation=op, state=persisted, device_id=device,
                               address_id=address, role=role, admitted_at_ns=admitted, completed_at_ns=completed,
                               outcome=outcome, fact_count=facts, raw_receipt_sha256=None))
-            if (ct is not None and op!="SYSLOG" and ((persisted,outcome) in {("COMPLETED","OBSERVED"),("RAW_ONLY","RAW_ONLY")} or (op=="FIT_AP_OPTICAL" and (persisted,outcome)==("FAILED","FAILED")))
+            if (ct is not None and ((persisted,outcome) in {("COMPLETED","OBSERVED"),("RAW_ONLY","RAW_ONLY")} or (op=="FIT_AP_OPTICAL" and (persisted,outcome)==("FAILED","FAILED")))
                     and completed is not None and _HEX64.fullmatch(receipt or "") and _HEX32.fullmatch(raw_file or "")
                     and _HEX32.fullmatch(receipt_file or "") and bool(locator)):
                 raw_candidates[tid]=(sid,site.site_id,op,source,generation,device,address,role,completed,outcome,facts,receipt,raw_file,receipt_file,locator)
