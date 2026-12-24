@@ -1,4 +1,4 @@
-import { getIntegerRuntimeReady, integerQuickPingIdText } from '../../api/v2IntegerCatalog'
+import { getIntegerRuntimeReady, integerQuickPingIdText, validStoppedCopyVerification } from '../../api/v2IntegerCatalog'
 import { getIntegerUnattendedStatus, UNATTENDED_OWNERS, type IntegerUnattendedScope } from '../../api/v2IntegerUnattended'
 import { getPlatformAdapter } from '../../platform/runtime'
 import type { RuntimeSelfCheckItem, RuntimeSelfCheckSnapshot } from '../../types/systemSettings'
@@ -11,10 +11,9 @@ const check = (check_id: string, title: string, status: RuntimeSelfCheckItem['st
 
 /** Read only the existing scoped product owners. Not a database/field/longevity acceptance run. */
 export async function readV2RuntimeSelfCheck(scope: IntegerUnattendedScope, signal: AbortSignal): Promise<RuntimeSelfCheckSnapshot> {
-  const [app, readiness, aggregate] = await Promise.allSettled([
+  const [app, readiness] = await Promise.allSettled([
     getPlatformAdapter().getAppInfo(),
     getIntegerRuntimeReady(signal),
-    getIntegerUnattendedStatus(scope, signal),
   ])
   if (signal.aborted) throw new DOMException('自检已取消','AbortError')
   const items: RuntimeSelfCheckItem[] = []
@@ -26,6 +25,24 @@ export async function readV2RuntimeSelfCheck(scope: IntegerUnattendedScope, sign
   const bound = ready?.model === 'netconsole-v2-integer' && ready.schema_version === 1 &&
     ready.profile === 'persistent-readonly' && ready.status === 'ready' &&
     integerQuickPingIdText(ready.site_id) === String(scope.siteId) && ready.launch_id === scope.launchId
+  if (ready?.stopped_copy_readonly === true) {
+    items.push(bound
+      ? check('copy_site','独立整站副本运行绑定','normal','当前窗口与已经独立打开的只读副本绑定一致。')
+      : check('copy_site','独立整站副本运行绑定','error','副本运行绑定不一致，无法核实本次打开。','请核对当前局点与后端状态。'))
+    items.push(bound&&validStoppedCopyVerification(ready.copy_verification)
+      ? check('copy_manifest','副本源清单核验','normal','已取得本次打开时的真实源清单核验证据。','详细文件摘要见局点与数据管理。')
+      : check('copy_manifest','副本源清单核验','error','未取得当前副本有效源清单核验证据，不认定核验成功。','请检查独立源清单和副本打开结果。'))
+    items.push(check('copy_live_owners','原电脑实时采集及资源压力','not_applicable',
+      '独立只读副本没有采集或停止权限；不连接原采集电脑，不读取原机实时状态、调度预算或排空状态。'))
+    items.push(check('database_integrity','四库与业务事实对账','warning',
+      '打开时完成的副本清单文件核验不等于四库逻辑一致性、Raw/Facts 业务完整性或源电脑备份恢复验收。','本次自检不重新扫描或写入副本。'))
+    const status=items.some(item=>item.status==='error')?'error':'warning'
+    return {status,checked_at:new Date().toISOString(),packaged:appInfo?.isPackaged===true,unicode_sample:'',items}
+  }
+  // Live owner queries are meaningful only for an exactly bound normal
+  // product. No attempt to contact a live owner on a mismatched runtime.
+  const aggregate = bound ? await getIntegerUnattendedStatus(scope, signal).catch(()=>undefined) : undefined
+  if (signal.aborted) throw new DOMException('自检已取消','AbortError')
   items.push(bound
     ? check('native_site','V2 局点运行绑定','normal','已确认当前正式整数后端与窗口局点绑定一致。','仅表示运行入口可读，不替代数据库完整性校验。')
     : check('native_site','V2 局点运行绑定','error','未取得当前正式整数后端的有效绑定。','请核对局点切换及后端状态。'))
@@ -52,7 +69,7 @@ export async function readV2RuntimeSelfCheck(scope: IntegerUnattendedScope, sign
       `${labels[action]}。可用磁盘 ${mib(resource.free_bytes)}，规定保留 ${mib(resource.minimum_remaining_bytes)}，主机 CPU ${cpu}，当前后端 RSS ${mib(resource.backend_rss_bytes)}。`,
       '单时刻后端观测；不代表完整进程树、长期稳定性或实际设备性能。'))
   } else items.push(check('capture_resources','当前数据卷与采集压力','warning','未取得有效资源压力证据。'))
-  const status = bound && aggregate.status === 'fulfilled' ? aggregate.value : undefined
+  const status = bound ? aggregate : undefined
   if (status) {
     const configured = UNATTENDED_OWNERS.filter(name => status.owners[name].configured)
     const unconfirmed = configured.filter(name => ['UNCONFIRMED','FINALIZATION_FAILED'].includes(status.owners[name].drain)

@@ -137,8 +137,8 @@ function aggregateSelfCheckStatus(items: RuntimeSelfCheckItem[]): RuntimeSelfChe
   return 'normal'
 }
 
-function selfCheckTagType(status: RuntimeSelfCheckItem['status']): 'success' | 'warning' | 'danger' {
-  return status === 'normal' ? 'success' : status === 'warning' ? 'warning' : 'danger'
+function selfCheckTagType(status: RuntimeSelfCheckItem['status']): 'success' | 'warning' | 'danger' | 'info' {
+  return status === 'not_applicable' ? 'info' : status === 'normal' ? 'success' : status === 'warning' ? 'warning' : 'danger'
 }
 
 </script>
@@ -155,7 +155,7 @@ function selfCheckTagType(status: RuntimeSelfCheckItem['status']): 'success' | '
       <el-alert v-if="selfCheckError" :title="selfCheckError" type="error" :closable="false" />
       <div v-if="selfCheck" class="self-check-grid">
         <article v-for="item in selfCheck.items" :key="item.check_id">
-          <div><strong>{{ item.title }}</strong><el-tag :type="selfCheckTagType(item.status)" size="small">{{ item.status === 'normal' ? '正常' : item.status === 'warning' ? '警告' : '错误' }}</el-tag></div>
+          <div><strong>{{ item.title }}</strong><el-tag :type="selfCheckTagType(item.status)" size="small">{{ item.status === 'not_applicable' ? '不适用' : item.status === 'normal' ? '正常' : item.status === 'warning' ? '警告' : '错误' }}</el-tag></div>
           <p>{{ item.message }}</p><small v-if="item.suggestion">{{ item.suggestion }}</small>
         </article>
       </div>

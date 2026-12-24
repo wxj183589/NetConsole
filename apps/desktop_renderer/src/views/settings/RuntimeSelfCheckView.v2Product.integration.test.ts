@@ -66,3 +66,46 @@ it('invalidates an in-flight native refresh after runtime switch, never revives 
     expect(m.old).not.toHaveBeenCalled()
   }finally{view.unmount()}
 })
+
+it('checks independently opened manifest-bound copies without contacting or claiming live acquisition owners',async()=>{
+  m.api.mockImplementation(async(path:string)=>{
+    if(!path.endsWith('/ready'))throw Error('copy cannot call a live owner')
+    return {...binding(),status:'ready',profile:'persistent-readonly',stopped_copy_readonly:true,
+      copy_verification:{scope:'STOPPED_SOURCE_MANIFEST_VERIFIED_ON_OPEN',manifest_sha256:'c'.repeat(64),file_count:9,directory_count:4,total_bytes:1024}}
+  })
+  const view=wrapper()
+  try{
+    await flushPromises()
+    expect(m.api.mock.calls.map(call=>call[0])).toEqual(['/api/v2/integer/ready'])
+    expect(view.text()).toContain('独立整站副本运行绑定')
+    expect(view.text()).toContain('已经独立打开的只读副本')
+    expect(view.text()).toContain('已取得本次打开时的真实源清单核验证据')
+    expect(view.text()).toContain('不适用')
+    expect(view.text()).toContain('不连接原采集电脑')
+    expect(view.text()).toContain('不等于四库逻辑一致性')
+    expect(view.text()).not.toContain('未取得当前局点的有效采集状态')
+    expect(view.text()).not.toContain('错误')
+    expect(m.old).not.toHaveBeenCalled()
+    expect(m.websocket).not.toHaveBeenCalled()
+  }finally{view.unmount()}
+})
+
+it('reports incorrect copy scope or malformed manifest evidence as an actual error without live fallback',async()=>{
+  m.api.mockImplementation(async()=>({...binding(),site_id:4,status:'ready',profile:'persistent-readonly',stopped_copy_readonly:true,
+    copy_verification:{scope:'STOPPED_SOURCE_MANIFEST_VERIFIED_ON_OPEN',manifest_sha256:'c'.repeat(64),file_count:9,directory_count:4,total_bytes:1024}}))
+  const view=wrapper()
+  try {
+    await flushPromises()
+    expect(view.text()).toContain('副本运行绑定不一致')
+    expect(view.text()).toContain('不认定核验成功')
+    expect(view.text()).toContain('错误')
+    expect(view.text()).not.toContain('已取得本次打开时的真实源清单核验证据')
+    m.api.mockResolvedValue({...binding(),status:'ready',profile:'persistent-readonly',stopped_copy_readonly:true,
+      copy_verification:{scope:'STOPPED_SOURCE_MANIFEST_VERIFIED_ON_OPEN',manifest_sha256:'bad',file_count:0,directory_count:0,total_bytes:-1}})
+    await view.get('[data-testid="runtime-self-check"]').trigger('click');await flushPromises()
+    expect(view.text()).toContain('当前窗口与已经独立打开的只读副本绑定一致')
+    expect(view.text()).toContain('不认定核验成功')
+    expect(view.text()).toContain('错误')
+    expect(m.api.mock.calls.map(call=>call[0])).toEqual(['/api/v2/integer/ready','/api/v2/integer/ready'])
+  }finally{view.unmount()}
+})

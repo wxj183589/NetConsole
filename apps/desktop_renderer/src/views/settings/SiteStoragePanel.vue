@@ -6,7 +6,7 @@ import { ArrowDown, MoreFilled } from '@element-plus/icons-vue'
 import { activateSite, applySiteCleanup, applySiteRetention, auditSite, createSite, exportSite, exportLightweightBundle, getDataRoot, getLatestSiteAudit, getLatestSiteRetention, getSiteReturnImportReceipt, importSite, inspectSitePackage, listSites, migrateDataRoot, migrateSite, preflightSiteActivation, prepareSiteCleanup, rebuildDemoSite, scanSiteRetention, trashSite, updateSite, validateDataRoot, type DataRootSnapshot, type SiteCollectionReturnAuthority, type SiteConflictChoice, type SiteConflictResolution, type SitePackageInspection, type SitePackageType, type SiteRecord, type SiteRetentionCandidate, type SiteRetentionReport, type SiteReturnLldpCounts } from '../../api/siteStorage'
 import { ApiRequestError, apiErrorDetail } from '../../api/client'
 import { getPlatformAdapter, getRuntimeConfig, getPlatformRuntimeStatus, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
-import { createIntegerProductSite, renameIntegerProductSite, checkIntegerSiteDatabaseHealth, type IntegerSiteDatabaseHealthResult, type IntegerStoppedCopyVerification, getIntegerCatalogSiteProfile, getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
+import { createIntegerProductSite, renameIntegerProductSite, checkIntegerSiteDatabaseHealth, type IntegerSiteDatabaseHealthResult, type IntegerStoppedCopyVerification, validStoppedCopyVerification, getIntegerCatalogSiteProfile, getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
 import { identity } from '../devices/deviceInventoryIdentity'
 import { getTask } from '../../api/tasks'
 import { changeTerminalMigrationDisplay, previewTerminalMigrationDisplay, type TerminalMigrationDisplay } from '../../api/terminal'
@@ -281,12 +281,7 @@ async function reloadProductSite(): Promise<void> {
       || !profile.site_profile.display_name.trim()) throw new Error('局点已变更，请重新读取')
     const copyReadonly=ready.stopped_copy_readonly===true
     const verification=ready.copy_verification
-    const validVerification=copyReadonly&&verification?.scope==='STOPPED_SOURCE_MANIFEST_VERIFIED_ON_OPEN'
-      &&typeof verification.manifest_sha256==='string'&&/^[a-f0-9]{64}$/.test(verification.manifest_sha256)
-      &&Number.isSafeInteger(verification.file_count)&&verification.file_count>=5
-      &&Number.isSafeInteger(verification.directory_count)&&verification.directory_count>=4
-      &&verification.file_count+verification.directory_count<=8192
-      &&Number.isSafeInteger(verification.total_bytes)&&verification.total_bytes>=0&&verification.total_bytes<=2**40
+    const validVerification=copyReadonly&&validStoppedCopyVerification(verification)
     productSite.value = { ...binding, displayName: profile.site_profile.display_name, copyReadonly,
       copyVerification:validVerification?verification:undefined,canCreate:!copyReadonly&&ready.site_create_enabled===true,
       canRename:!copyReadonly&&ready.site_rename_enabled===true,canHealthCheck:!copyReadonly&&ready.site_health_check_enabled===true }

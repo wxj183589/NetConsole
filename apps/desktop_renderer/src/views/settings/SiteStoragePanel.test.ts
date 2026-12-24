@@ -175,8 +175,10 @@ async function emitSiteCommand(wrapper: VueWrapper, siteId: string, command: str
   await flushPromises()
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.clearAllMocks()
+  const actual=await vi.importActual<typeof import('../../api/v2IntegerCatalog')>('../../api/v2IntegerCatalog')
+  vi.mocked(integer.validStoppedCopyVerification).mockImplementation(actual.validStoppedCopyVerification)
   setSiteContextMode('legacy')
   clearSiteContext()
   runtimeState = 'ready'

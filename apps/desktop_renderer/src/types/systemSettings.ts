@@ -142,7 +142,7 @@ export interface FeatureRuntimeStatus {
 export interface RuntimeSelfCheckItem {
   check_id: string
   title: string
-  status: 'normal' | 'warning' | 'error'
+  status: 'normal' | 'warning' | 'error' | 'not_applicable'
   message: string
   suggestion: string
 }

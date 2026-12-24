@@ -10,6 +10,17 @@ export interface IntegerStoppedCopyVerification {
   total_bytes: number
 }
 
+export function validStoppedCopyVerification(value: unknown): value is IntegerStoppedCopyVerification {
+  if(!value||typeof value!=='object')return false
+  const verification=value as IntegerStoppedCopyVerification
+  return verification.scope==='STOPPED_SOURCE_MANIFEST_VERIFIED_ON_OPEN'
+    &&typeof verification.manifest_sha256==='string'&&/^[a-f0-9]{64}$/.test(verification.manifest_sha256)
+    &&Number.isSafeInteger(verification.file_count)&&verification.file_count>=5
+    &&Number.isSafeInteger(verification.directory_count)&&verification.directory_count>=4
+    &&verification.file_count+verification.directory_count<=8192
+    &&Number.isSafeInteger(verification.total_bytes)&&verification.total_bytes>=0&&verification.total_bytes<=2**40
+}
+
 export interface IntegerRuntimeReady {
   model: 'netconsole-v2-integer'
   schema_version: 1
