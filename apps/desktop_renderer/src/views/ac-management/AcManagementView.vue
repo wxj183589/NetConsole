@@ -311,18 +311,21 @@ async function exportNativeAcObservation(){
       ||String(current.site_id)!==scope.siteId||current.launch_id!==scope.launchId||nativeId(current.ac_id)!==nativeId(controller.device_id)
       ||nativeId(current.address_id)!==nativeId(address.address_id))return
   nativeReportBusy.value=true
-  const key=nativeReportScope.value
+  const key=nativeKey.value
+  // Let the requested save finish. Feedback belongs to the displayed observation.
+  const stillCurrent=()=>viewMounted&&key===nativeKey.value&&nativeAcResourceAddress.value===address
+    &&nativeAcResourceCurrent.value===current
   try{
     const result=await downloadBackendResource({apiPath:'/api/v2/integer/catalog/ac-fit-ap-resources/export',
       query:{site_id:scope.siteId,requested_launch_id:scope.launchId,ac_id:nativeId(current.ac_id),address_id:nativeId(current.address_id),
         role:address.role,address:address.address,source_id:nativeId(current.source_id),generation_id:nativeId(current.generation_id),
         observed_at_ns:current.observed_at_ns,evidence:current.evidence},
       suggestedName:'NetConsole-V2-AC采集资源快照-'+exportTimestamp()+'.xlsx',filters:[{name:'Excel 工作簿',extensions:['xlsx']}]})
-    if(key!==nativeReportScope.value)return
+    if(!stillCurrent())return
     if(result.status==='saved')ElMessage.success('已保存完整 AC 采集快照，非 Static 基础资源。')
     else if(result.status==='started')ElMessage.info('已请求下载所选采集快照。')
     else if(result.status==='failed')ElMessage.error('采集快照可能已更新或导出失败，请刷新后选择新文件名。')
-  }catch{if(key===nativeReportScope.value)ElMessage.error('采集快照导出失败')}
+  }catch{if(stillCurrent())ElMessage.error('采集快照导出失败')}
   finally{nativeReportBusy.value=false}
 }
 async function exportNativeApInventory(mode:'filtered'|'selected'|'all'){

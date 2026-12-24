@@ -3,6 +3,7 @@
 import { defineComponent, h, reactive, useAttrs, type Component } from 'vue'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { ElMessage } from 'element-plus'
 
 const mocks = vi.hoisted(() => ({
   routerPush: vi.fn(),
@@ -1251,6 +1252,75 @@ it('mounts the actual WirelessWorkbench route in V2 without legacy feature loadi
     wrapper.unmount()
     clearSiteContext()
     mocks.nativeBinding = undefined
+  }
+})
+
+it.each(['unchanged', 'address', 'return', 'new observation'] as const)('keeps AC snapshot export feedback scoped after %s', async (transition) => {
+  const scope = { siteId: '12', launchId: 'a'.repeat(32) }
+  const wire = { site_id: scope.siteId, launch_id: scope.launchId }
+  const ac = { device_id: 21, name: 'Controller A', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.1', backup_address: '192.0.2.2' }
+  const empty = { items: [], next_cursor: null, has_more: false }
+  const addresses = [
+    { address_id: 31, role: 'PRIMARY', address: ac.primary_address },
+    { address_id: 32, role: 'BACKUP', address: ac.backup_address },
+  ]
+  let observedAt = '100'
+  mocks.nativeBinding = scope
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ ...wire, revision: scope.launchId, display_name: 'Fixture' })
+  mocks.listInventory.mockReset().mockResolvedValue({ ...wire, ...empty, items: [ac] })
+  mocks.listNativeOrgs.mockReset().mockResolvedValue({ ...wire, ...empty })
+  mocks.getInventoryDetail.mockReset().mockResolvedValue({ ...wire, device: ac, ports: empty,
+    addresses: { ...empty, items: addresses }, fit_aps: empty,
+    fit_ap_summary: { total: 0, retired: 0, unassigned: 0, segment_unrecorded: 0 } })
+  mocks.getNativeAcResourceCurrent.mockReset().mockImplementation(async (target: { addressId: number }) => ({
+    ...wire, ac_id: ac.device_id, address_id: target.addressId, status: 'observed', source_id: 1,
+    generation_id: 2, observed_at_ns: observedAt, evidence: observedAt === '100' ? 'a'.repeat(64) : 'b'.repeat(64),
+    items: [{ ap_name: 'Sample AP' }], total_count: 1, next_cursor: null,
+  }))
+  let finishDownload!: (value: { status: 'saved' }) => void
+  mocks.download.mockReset().mockImplementationOnce(() => new Promise(resolve => { finishDownload = resolve }))
+  const message = vi.spyOn(ElMessage, 'success').mockImplementation(() => ({ close: () => undefined }))
+  const wrapper = mountView(optical(), '', WirelessWorkbenchView, { RouterLink: passthrough })
+  const button = (label: string) => wrapper.findAll('button').find(candidate => candidate.text() === label)!
+  try {
+    await vi.dynamicImportSettled(); await flushPromises()
+    await button(ac.name).trigger('click'); await flushPromises()
+    await button('AC 详情').trigger('click'); await flushPromises()
+    const exportButton = () => button('导出本次完整采集快照 Excel')
+    await exportButton().trigger('click'); await flushPromises()
+    expect(mocks.download).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      apiPath: '/api/v2/integer/catalog/ac-fit-ap-resources/export',
+      query: { site_id: scope.siteId, requested_launch_id: scope.launchId, ac_id: '21', address_id: '31',
+        role: 'PRIMARY', address: ac.primary_address, source_id: '1', generation_id: '2',
+        observed_at_ns: '100', evidence: 'a'.repeat(64) },
+    }))
+    if (transition === 'address' || transition === 'return') {
+      const address = wrapper.get('select[data-native-select="选择 AC 资源管理地址"]')
+      await address.setValue('32'); await flushPromises()
+      if (transition === 'return') { await address.setValue('31'); await flushPromises() }
+      expect(mocks.getNativeAcResourceCurrent).toHaveBeenLastCalledWith(
+        expect.objectContaining({ addressId: transition === 'return' ? 31 : 32 }), expect.any(AbortSignal),
+      )
+    } else if (transition === 'new observation') {
+      observedAt = '101'
+      await button('重新读取 AC 资源首页').trigger('click'); await flushPromises()
+      expect(mocks.getNativeAcResourceCurrent).toHaveBeenCalledTimes(2)
+    }
+    expect(exportButton().attributes('disabled')).toBeDefined()
+    finishDownload({ status: 'saved' }); await flushPromises()
+    if (transition === 'unchanged') expect(message).toHaveBeenCalledOnce()
+    else expect(message).not.toHaveBeenCalled()
+    expect(exportButton().attributes('disabled')).toBeUndefined()
+  } finally {
+    finishDownload?.({ status: 'saved' })
+    wrapper.unmount()
+    message.mockRestore()
+    mocks.download.mockReset()
+    mocks.nativeBinding = undefined
+    clearSiteContext()
+    setSiteContextMode('legacy')
+    await flushPromises()
   }
 })
 
