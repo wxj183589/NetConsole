@@ -2619,9 +2619,13 @@ class OnlineMrQueryService:
         handle.seek(start)
         data = handle.read(maximum)
         offsets = [index + 1 for index, value in enumerate(data) if value == 10]
-        if len(offsets) <= line_count:
+        lines_in_data = len(offsets)
+        if data and not data.endswith(b"\n"):
+            lines_in_data += 1
+        if lines_in_data <= line_count:
             return start
-        return start + offsets[-line_count - 1]
+        line_starts = [0, *offsets]
+        return start + line_starts[lines_in_data - line_count]
 
     @staticmethod
     def _zip_info_time(info: zipfile.ZipInfo) -> str:
