@@ -75,6 +75,19 @@ class ProductRuntimeSyslog:
         return self._owner.udp_address if self._owner is not None else None
 
     @property
+    def bind_errors(self):
+        return self._owner.bind_errors if self._owner is not None else {}
+
+    def retry_missing_listener(self):
+        with self._lock:
+            if self._owner is None or self._held is None or self._stopping.is_set():
+                raise RuntimeError("no live Syslog run")
+            # Retain the existing runtime and collector ownership. The same
+            # approved owner uses its original immutable listener settings.
+            self._runtime._check_receipt()
+            return self._owner.retry_missing_listener()
+
+    @property
     def saved_listener(self):
         return self._config
 

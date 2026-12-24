@@ -1318,6 +1318,7 @@ def open_v2_persistent_catalog(
                 "loss": dict(loss),
                 **({"runtime_owner": True, "runtime_admission": application.runtime_admission,
                     "storage": application.storage_snapshot,
+                    "bind_errors": application.bind_errors,
                     "confirmed_facts": application.confirmed_fact_count,
                     "finalization_recovery": application.finalization_recovery}
                    if type(application) is ProductRuntimeSyslog else {}),
@@ -1418,6 +1419,21 @@ def open_v2_persistent_catalog(
                     raise HTTPException(503, "integer Syslog reopen failed", headers=_NO_STORE) from None
             response.headers.update(_NO_STORE)
             return {**payload, "reopened": True}
+
+        if runtime_admission is not None:
+            @app.post("/api/v2/integer/syslog/retry-missing")
+            def syslog_retry_missing(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
+                require_runtime_syslog_request(request)
+                with syslog_application_for(response, site_id, launch_id) as application:
+                    if type(application) is not ProductRuntimeSyslog:
+                        raise HTTPException(403, "ordinary Syslog owner required", headers=_NO_STORE)
+                    try:
+                        recovered = application.retry_missing_listener()
+                        payload = syslog_status(application)
+                    except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                        raise HTTPException(409, "current Syslog listener retry unavailable", headers=_NO_STORE) from None
+                response.headers.update(_NO_STORE)
+                return {**payload, "recovered": recovered}
 
         def quick_ping_status_payload() -> dict[str, object]:
             payload: dict[str, object] = {

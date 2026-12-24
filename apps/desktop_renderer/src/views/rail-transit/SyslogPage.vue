@@ -6,7 +6,7 @@ import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import {
   getIntegerSyslogConfig, getIntegerSyslogHistory, getIntegerSyslogHistoryScope, getIntegerSyslogStatus,
-  reopenIntegerSyslog, saveIntegerSyslogConfig, stopIntegerSyslog,
+  reopenIntegerSyslog, retryMissingIntegerSyslog, saveIntegerSyslogConfig, stopIntegerSyslog,
   type IntegerSyslogConfig, type IntegerSyslogHistoryFact, type IntegerSyslogHistoryPage,
   type IntegerSyslogHistoryScope, type IntegerSyslogHistoryScopeDiscovery, type IntegerSyslogStatus,
 } from '../../api/v2IntegerSyslog'
@@ -33,7 +33,7 @@ const nativeStatus = ref<IntegerSyslogStatus>()
 const nativeConfig = ref<IntegerSyslogConfig>()
 const nativeStatusCurrent = ref(false)
 const nativeMayNeedStop = ref(false)
-const nativeBusy = ref<'status' | 'start' | 'stop' | 'save' | ''>('')
+const nativeBusy = ref<'status' | 'start' | 'stop' | 'retry' | 'save' | ''>('')
 const nativeError = ref('')
 const nativeConfigError = ref('')
 const nativeDraft = ref<{address:string;port:number;tcp_enabled:boolean;udp_enabled:boolean}>()
@@ -59,6 +59,9 @@ const nativeCanStart = computed(() => !props.nativeStartBlocked && !nativeBusy.v
     ? nativeStatus.value.runtime_admission === true && ['READY','STOPPED'].includes(nativeStatus.value.state)
     : nativeStatus.value?.state === 'READY'))
 const nativeCanStop = computed(() => !nativeBusy.value && nativeMayNeedStop.value)
+const nativeCanRetry = computed(() => !props.nativeStartBlocked && !nativeBusy.value && nativeStatusCurrent.value
+  && nativeMayNeedStop.value && nativeStatus.value?.runtime_owner === true && nativeStatus.value.state === 'PARTIAL'
+  && Object.keys(nativeStatus.value.bind_errors || {}).length === 1)
 const nativeProtocols = computed(() => [
   { key: 'tcp', label: 'TCP', enabled: nativeStatus.value?.saved_listener.tcp_enabled ?? nativeConfig.value?.saved_listener.tcp_enabled ?? false,
     address: nativeStatusCurrent.value ? nativeStatus.value?.tcp_address ?? null : null },
@@ -68,7 +71,10 @@ const nativeProtocols = computed(() => [
 const nativeProtocolSummary = computed(() => {
   if (!nativeStatusCurrent.value) return '监听状态未确认'
   const active = nativeProtocols.value.filter((protocol) => protocol.address !== null).map((protocol) => protocol.label)
-  return active.length === 2 ? 'TCP / UDP 均监听' : active.length ? `部分协议监听：${active.join(' / ')}` : '无协议监听'
+  const enabledCount = nativeProtocols.value.filter(protocol => protocol.enabled).length
+  if (active.length === 2) return 'TCP / UDP 均监听'
+  if (!active.length) return '无协议监听'
+  return active.length === enabledCount ? `${active.join(' / ')} 正在监听` : `部分协议监听：${active.join(' / ')}`
 })
 const nativeRunStorage = computed(() => {
   const storage = nativeStatusCurrent.value && nativeStatus.value?.runtime_owner === true ? nativeStatus.value.storage : undefined
@@ -148,11 +154,12 @@ function applyNativeStatus(result: IntegerSyslogStatus, scope: NativeSyslogScope
     || status.address !== null || status.tcp_address !== null || status.udp_address !== null
 }
 
-function nativeErrorText(cause: unknown, operation: 'status' | 'start' | 'stop' | 'history'): string {
+function nativeErrorText(cause: unknown, operation: 'status' | 'start' | 'stop' | 'retry' | 'history'): string {
   const detail = apiErrorDetail(cause)
   if (detail.status === 401) return '当前会话未认证，未读取 Syslog 数据。'
   if (detail.status === 403) return operation === 'history' ? '当前工作区暂未授权 Syslog History。' : '当前工作区暂未授权 Syslog。'
   if (detail.status === 409) return 'Syslog 当前范围已变化，请刷新局点后重试。'
+  if (operation === 'retry') return '故障协议重试状态未确认，请刷新当前监听状态。'
   if (operation === 'start') return '监听启动状态未确认，请刷新状态或停止确认。'
   if (operation === 'stop') return '停止尚未确认完成，请刷新状态后重试。'
   if (detail.status === 503) return 'Syslog 当前不可用，请稍后重试。'
@@ -300,11 +307,12 @@ async function saveNativeConfig(): Promise<void> {
   } finally { if (nativeRequest === request) { nativeRequest = undefined; nativeBusy.value = '' } }
 }
 
-async function performNative(operation: 'status' | 'start' | 'stop'): Promise<void> {
+async function performNative(operation: 'status' | 'start' | 'stop' | 'retry'): Promise<void> {
   const scope = nativeScope.value
   if (!scope || !isCurrentNativeScope(scope) || nativeBusy.value) return
   if (operation === 'start' && !nativeCanStart.value) return
   if (operation === 'stop' && !nativeCanStop.value) return
+  if (operation === 'retry' && !nativeCanRetry.value) return
   nativeRequest?.abort()
   const request = nativeRequest = new AbortController()
   const generation = nativeGeneration
@@ -316,7 +324,9 @@ async function performNative(operation: 'status' | 'start' | 'stop'): Promise<vo
       ? await reopenIntegerSyslog(scope.siteId, scope.launchId, request.signal)
       : operation === 'stop'
         ? await stopIntegerSyslog(scope.siteId, scope.launchId, request.signal)
-        : await getIntegerSyslogStatus(scope.siteId, scope.launchId, request.signal)
+        : operation === 'retry'
+          ? await retryMissingIntegerSyslog(scope.siteId, scope.launchId, request.signal)
+          : await getIntegerSyslogStatus(scope.siteId, scope.launchId, request.signal)
     if (request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
     applyNativeStatus(result, scope)
     if (operation === 'stop') await refreshNativeHistoryScope(scope, request.signal, generation)
@@ -429,6 +439,9 @@ function changeCategoryPageSize(page: { page: number }): void {
   <div class="native-syslog-actions">
     <el-button type="primary" :loading="nativeBusy === 'start'" :disabled="!nativeCanStart" data-testid="mature-syslog-start" @click="performNative('start')">启动监听</el-button>
     <el-button type="danger" plain :loading="nativeBusy === 'stop'" :disabled="!nativeCanStop" data-testid="mature-syslog-stop" @click="performNative('stop')">停止监听</el-button>
+    <el-button v-if="nativeStatus?.runtime_owner && nativeStatus.state === 'PARTIAL'" type="warning" plain
+      :loading="nativeBusy === 'retry'" :disabled="!nativeCanRetry" data-testid="mature-syslog-retry-missing"
+      @click="performNative('retry')">恢复故障协议（不中断正常监听）</el-button>
     <el-button :loading="nativeBusy === 'status'" :disabled="Boolean(nativeBusy)" data-testid="mature-syslog-status" @click="performNative('status')">刷新状态</el-button>
   </div>
   <el-alert v-if="nativeError" :title="nativeError" type="error" :closable="false" />
@@ -460,7 +473,10 @@ function changeCategoryPageSize(page: { page: number }): void {
       <thead><tr><th>协议</th><th>配置</th><th>实际状态</th><th>实际地址</th></tr></thead>
       <tbody><tr v-for="protocol in nativeProtocols" :key="protocol.key">
         <th>{{ protocol.label }}</th><td>{{ protocol.enabled ? '已启用' : '已禁用' }}</td>
-        <td>{{ !nativeStatusCurrent ? '未确认' : protocol.address ? '正在监听' : '未监听' }}</td><td>{{ nativeAddressLabel(protocol.address) }}</td>
+        <td>{{ !nativeStatusCurrent ? '未确认' : protocol.address ? '正在监听' : '未监听' }}
+          <span v-if="nativeStatusCurrent && Object.prototype.hasOwnProperty.call(nativeStatus?.bind_errors || {}, protocol.label)">
+            （绑定失败，错误码 {{ nativeStatus?.bind_errors?.[protocol.label as 'TCP' | 'UDP'] ?? '未知' }}）
+          </span></td><td>{{ nativeAddressLabel(protocol.address) }}</td>
       </tr></tbody>
     </table>
     <p class="muted">{{ nativeProtocolSummary }} · 丢失/容量证据：{{ nativeStatusCurrent ? nativeLossLabel(nativeStatus?.loss || {}) : '未确认' }}</p>

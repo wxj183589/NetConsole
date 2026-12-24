@@ -1022,3 +1022,73 @@ def test_runtime_syslog_bounded_preview_retains_every_fact_for_cold_paging(monke
             cursor={f"after_{key}":str(value) for key,value in body["next_cursor"].items()}
         assert [row["message"] for row in rows]==messages
         assert [int(row["sequence"]) for row in rows]==list(range(1,amount+1))
+
+
+@pytest.mark.parametrize("missing", ["TCP", "UDP"])
+def test_runtime_syslog_retries_only_missing_protocol_on_live_admitted_run(monkeypatch,tmp_path,enrolled,missing):
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (raw,history,segment):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (raw,evidence):
+        monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    monkeypatch.setattr(evidence,"_protected_profile",protected)
+    monkeypatch.setattr(segment,"_publish_approved_empty_pair",lambda *a,**kw:
+        pair._publish_approved_empty_pair(*a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
+    token="a"*32; headers={"x-netconsole-session":token}
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    url="/api/v2/integer/syslog"
+    port=_port()
+    config=SyslogListenerConfig("127.0.0.1",port,True,True)
+    address=("127.0.0.1",port)
+    from contextlib import ExitStack
+    with ExitStack() as sockets:
+        obstacle=sockets.enter_context(socket.socket(socket.AF_INET,socket.SOCK_STREAM if missing=="TCP" else socket.SOCK_DGRAM))
+        obstacle.bind(address)
+        if missing=="TCP": obstacle.listen()
+        with catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
+                runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+            assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
+            rev=client.get(url+"/config",params=scope,headers=headers).json()["saved_listener"]["revision"]
+            assert client.put(url+"/config",params=scope,headers=headers,json={**config.as_settings(),"expected_revision":rev}).status_code==200
+            started=client.post(url+"/reopen",params=scope,headers=headers)
+            assert started.status_code==200,started.text
+            state=started.json()
+            assert state["state"]=="PARTIAL" and set(state["bind_errors"])=={missing}
+            assert state[missing.lower()+"_address"] is None
+            parent=leaf/"raw"/"syslog"
+            directories=set(parent.glob("run-*"))
+            assert len(directories)==1
+            healthy=sockets.enter_context(socket.socket(socket.AF_INET,socket.SOCK_DGRAM) if missing=="TCP" else socket.create_connection(address,timeout=2))
+            def send(peer,payload,transport):
+                if transport=="TCP": peer.sendall(str(len(payload)).encode()+b" "+payload)
+                else: peer.sendto(payload,address)
+            healthy_protocol="UDP" if missing=="TCP" else "TCP"
+            status=lambda:client.get(url+"/status",params=scope,headers=headers).json()
+            send(healthy,b"<34>Dec 22 12:00:00 host before",healthy_protocol)
+            _wait(lambda:status()["storage"]["sealed_records"]==1)
+            assert client.post(url+"/retry-missing",params=scope|{"port":"514"},headers=headers).status_code==400
+            blocked=client.post(url+"/retry-missing",params=scope,headers=headers).json()
+            assert blocked["recovered"] is False and blocked["state"]=="PARTIAL" and set(blocked["bind_errors"])=={missing}
+            obstacle.close()
+            retried=client.post(url+"/retry-missing",params=scope,headers=headers)
+            assert retried.status_code==200,retried.text
+            state=retried.json()
+            assert state["state"]=="RUNNING" and state["recovered"] is True and state["bind_errors"]=={}
+            assert state["tcp_address"]==state["udp_address"]=={"host":address[0],"port":port}
+            assert set(parent.glob("run-*"))==directories
+            assert client.post(url+"/retry-missing",params=scope,headers=headers).status_code==409
+            # The original TCP connection in UDP-failure case, or the same
+            # healthy UDP socket in TCP-failure case, remains usable.
+            send(healthy,b"<34>Dec 22 12:00:00 host after",healthy_protocol)
+            restored=sockets.enter_context(socket.create_connection(address,timeout=2) if missing=="TCP" else socket.socket(socket.AF_INET,socket.SOCK_DGRAM))
+            send(restored,b"<34>Dec 22 12:00:00 host recovered",missing)
+            _wait(lambda:status()["storage"]["sealed_records"]==3)
+            stopped=client.post(url+"/stop",params=scope,headers=headers)
+            assert stopped.status_code==200,stopped.text
+            assert stopped.json()["storage"]["closed"] and stopped.json()["confirmed_facts"]==3
+            assert client.post(url+"/retry-missing",params=scope,headers=headers).status_code==409
+            assert set(parent.glob("run-*"))==directories
+            readback=client.get(url+"/readback",params=scope,headers=headers).json()["readback"]
+            assert sorted((row["message"],row["transport"]) for row in readback)==sorted([
+                ("before",healthy_protocol),("after",healthy_protocol),("recovered",missing)])
