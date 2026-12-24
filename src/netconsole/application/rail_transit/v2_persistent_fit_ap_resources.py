@@ -15,11 +15,16 @@ from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, decide_pressure
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.parsers.h3c.ac.wlan_ap_parser import parse_wlan_ap_list
 from netconsole.services.h3c_ac_collect_service import (
     FIT_AP_RESOURCE_COMMANDS, parse_ac_resource_outputs,
 )
 
 _MAX_RAW_BYTES = 4 * 1024 * 1024
+_REPORTED_TOTAL = re.compile(
+    r"(?im)^[ \t]*total[ \t]+(?:number[ \t]+of[ \t]+)?(?:configured[ \t]+)?aps"
+    r"(?:[ \t]+configured)?[ \t]*:[ \t]*(\d+)[ \t]*\r?$"
+)
 _COMMAND_REJECTION = re.compile(
     r"(?im)^[ \t]*(?:%[ \t]*(?:unrecognized command|incomplete command|ambiguous command|"
     r"wrong parameter|too many parameters|permission denied|invalid input)\b|error:[ \t]+)"
@@ -81,10 +86,19 @@ def _resource_rows(outputs: dict[str, str], ac_id: int, observed_at_ns: int) -> 
         raise ValueError("AC resource capture did not return every required command")
     if any(_COMMAND_REJECTION.search(outputs[command]) for command in FIT_AP_RESOURCE_COMMANDS):
         raise ValueError("AC resource capture contains a command rejection")
+    inventory = outputs["display wlan ap all"]
+    reported_totals = {int(value) for value in _REPORTED_TOTAL.findall(inventory)}
+    has_primary_rows = bool(parse_wlan_ap_list(inventory))
+    if len(reported_totals) > 1 or (not has_primary_rows and reported_totals != {0}):
+        raise ValueError("AC primary FIT-AP inventory is not confirmed")
     _summary, rows = parse_ac_resource_outputs(
         outputs, str(ac_id), f"v2-{observed_at_ns}", "",
         collected_at=str(observed_at_ns),
     )
+    if reported_totals == {0} and (has_primary_rows or rows):
+        raise ValueError("AC reported empty inventory contradicts captured AP rows")
+    if reported_totals and len(rows) < next(iter(reported_totals)):
+        raise ValueError("AC FIT-AP resources are fewer than the reported inventory total")
     # Legacy parser metadata uses its wall clock for updated_at. A V2
     # immutable Fact must reparse identically after restart or delayed
     # concurrent capture. Use the exact retained observation clock instead.
