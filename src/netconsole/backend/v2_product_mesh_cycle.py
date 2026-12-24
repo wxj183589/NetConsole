@@ -60,6 +60,7 @@ class ProductMeshCycle:
         self._last=None
         self._current=None
         self._parked=None
+        self._failure_reason=None
 
     @property
     def active(self):
@@ -70,7 +71,7 @@ class ProductMeshCycle:
             return {"cycle_id":self._cycle_id,"state":self._state,"active":self._active,
                     "target":asdict(self._target) if self._target else None,"period_seconds":self._period,
                     "rounds_started":self._started,"rounds_completed":self._completed,
-                    "last":self._last.copy() if self._last else None}
+                    "failure_reason":self._failure_reason,"last":self._last.copy() if self._last else None}
 
     def _credential(self,store,target):
         device,address=int(target.device_id),int(target.address_id)
@@ -97,12 +98,12 @@ class ProductMeshCycle:
             self._seen.add(cycle_id)
             self._cycle_id,self._target,self._period,self._token=cycle_id,target,period,token
             self._active=True;self._state="starting";self._stop.clear()
-            self._started=0;self._completed=0;self._last=None
+            self._started=0;self._completed=0;self._last=None;self._failure_reason=None
         try:
             Thread(target=self._run,args=(target,period,store,key,token),name="v2-mesh-observation-cycle",daemon=False).start()
         except BaseException:
             with self._lock:
-                self._active=False;self._state="failed"
+                self._active=False;self._state="failed";self._failure_reason="WORKER_START_FAILED"
                 self.coordinator.release_cycle(token)
             raise
 
@@ -152,14 +153,16 @@ class ProductMeshCycle:
 
     def _run(self,target,period,store,key,token):
         final="stopped"
+        failure=None
         device,address=int(target.device_id),int(target.address_id)
         try:
             for _ in range(_MAX_ROUNDS-self._lifetime_rounds):
                 if not self._running():break
-                dispatch=token_hex(16);owner=None
+                dispatch=token_hex(16);owner=None;stage="TARGET_OR_CREDENTIAL_CHANGED"
                 try:
                     with self._lock:self._state="preparing"
                     if self._credential(store,target)!=key:raise PermissionError("Mesh-Link cycle credential scope changed")
+                    stage="TASK_PREPARATION_FAILED"
                     with self._lock:
                         if not self._running():break
                         scope,owner=self.coordinator.prepare_cycle(token,device,address,dispatch)
@@ -168,6 +171,7 @@ class ProductMeshCycle:
                         self._lifetime_rounds+=1
                     if not self._running():raise InterruptedError("Mesh-Link cycle stopped")
                     if (scope["role"],scope["address"])!=(target.role,target.address):raise PermissionError("Mesh-Link cycle prepared address differs")
+                    stage="CREDENTIAL_DELIVERY_FAILED"
                     credentials=store.resolve(device,address,expected_scope=key)
                     if credentials is None:raise PermissionError("Mesh-Link cycle credential unavailable")
                     self.coordinator.provide(dispatch,scope,credentials.port,credentials.username,credentials.password)
@@ -175,6 +179,7 @@ class ProductMeshCycle:
                     with self._lock:
                         if not self._running():raise InterruptedError("Mesh-Link cycle stopped")
                         self._state="running"
+                    stage="COLLECTION_OR_TERMINAL_CHECK_FAILED"
                     result=run_native_finite_ssh_collection(self.scheduler,site=self.site,operation=self.coordinator.operation,
                         device_id=device,address_id=address,dispatch_id=dispatch,runtime_owner=self.coordinator)
                     evidence=self._prove_terminal(owner,target)
@@ -183,21 +188,27 @@ class ProductMeshCycle:
                         raise RuntimeError("Mesh-Link cycle returned evidence differs")
                     with self._lock:
                         self._last=evidence;self._completed+=1
-                    if evidence["outcome"]!="OBSERVED":final="partial" if self._running() else "stopped";break
+                    if evidence["outcome"]!="OBSERVED":
+                        final="partial" if self._running() else "stopped"
+                        failure="ROUND_NOT_OBSERVED" if final=="partial" else None
+                        break
                 except Exception:
                     # A worker exception must never present a falsely drained
                     # cycle. Keep its exact owner until terminal evidence.
                     if owner is None:
                         final="failed" if self._running() else "stopped"
+                        failure=stage if final=="failed" else None
                     else:
                         try:
                             self._cancel((dispatch,owner,target))
                             evidence=self._prove_terminal(owner,target)
                             with self._lock:self._last=evidence;self._completed+=1
                             final="stopped" if not self._running() else "partial"
+                            failure=stage if final=="partial" else None
                         except Exception:
                             with self._lock:self._parked=(owner,target,token)
                             final="drain_unconfirmed"
+                            failure="DRAIN_UNCONFIRMED"
                     break
                 finally:
                     with self._lock:self._current=None
@@ -206,10 +217,10 @@ class ProductMeshCycle:
                     self._state="waiting"
                 if self._stop.wait(period):break
             else:
-                final="round_limit"
+                final="round_limit";failure="ROUND_LIMIT"
         finally:
             with self._lock:
-                self._state=final;self._active=False
+                self._state=final;self._active=False;self._failure_reason=failure
                 if self._parked is None:self.coordinator.release_cycle(token)
 
     def observe_recovery(self):
@@ -223,7 +234,7 @@ class ProductMeshCycle:
         with self._lock:
             if self._parked is parked:
                 self._last=evidence;self._completed+=1;self._parked=None
-                self._state="partial"
+                self._state="partial";self._failure_reason="DRAIN_RECOVERED"
                 self.coordinator.release_cycle(token)
         return True
 

@@ -6,9 +6,12 @@ export type MeshCycleOperation=V2MeshCycleRequest['operation']
 export interface MeshCycleState {
   site_id:string;launch_id:string;cycle_id:string|null
   state:'idle'|'starting'|'preparing'|'running'|'waiting'|'stopping'|'stopped'|'failed'|'partial'|'drain_unconfirmed'|'round_limit'
+  failure_reason:MeshCycleFailure|null
   active:boolean;target:V2MeshCycleRequest['target']|null;period_seconds:number|null;rounds_started:number;rounds_completed:number
   last:{task_id:string;session_id:string;outcome:'OBSERVED'|'RAW_ONLY'|'FAILED'|'CANCELLED';fact_count:number|null;raw_receipt_sha256:string|null;observed_at_ns:string|null}|null
 }
+export type MeshCycleFailure='WORKER_START_FAILED'|'TARGET_OR_CREDENTIAL_CHANGED'|'TASK_PREPARATION_FAILED'|'CREDENTIAL_DELIVERY_FAILED'|'COLLECTION_OR_TERMINAL_CHECK_FAILED'|'ROUND_NOT_OBSERVED'|'DRAIN_UNCONFIRMED'|'DRAIN_RECOVERED'|'ROUND_LIMIT'
+const failures=['WORKER_START_FAILED','TARGET_OR_CREDENTIAL_CHANGED','TASK_PREPARATION_FAILED','CREDENTIAL_DELIVERY_FAILED','COLLECTION_OR_TERMINAL_CHECK_FAILED','ROUND_NOT_OBSERVED','DRAIN_UNCONFIRMED','DRAIN_RECOVERED','ROUND_LIMIT']
 const validId=(value:unknown)=>typeof value==='string'&&/^[1-9][0-9]{0,18}$/.test(value)&&BigInt(value)<=9223372036854775807n
 const validCycle=(value:unknown)=>typeof value==='string'&&/^[0-9a-f]{32}$/.test(value)
 function ensure(scope:MeshCycleScope,operation:MeshCycleOperation){
@@ -19,6 +22,8 @@ function verify(scope:MeshCycleScope,operation:MeshCycleOperation,v:MeshCycleSta
   ensure(scope,operation)
   if(v?.site_id!==scope.siteId||v.launch_id!==scope.launchId||
     !['idle','starting','preparing','running','waiting','stopping','stopped','failed','partial','drain_unconfirmed','round_limit'].includes(v.state)||
+    (v.failure_reason!==null&&!failures.includes(v.failure_reason))||
+    (['failed','partial','drain_unconfirmed','round_limit'].includes(v.state)!==(v.failure_reason!==null))||
     typeof v.active!=='boolean'||!Number.isSafeInteger(v.rounds_started)||!Number.isSafeInteger(v.rounds_completed)||
     v.rounds_completed<0||v.rounds_started<v.rounds_completed||
     v.active!==['starting','preparing','running','waiting','stopping'].includes(v.state)||
