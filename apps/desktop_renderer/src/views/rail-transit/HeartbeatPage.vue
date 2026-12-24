@@ -596,7 +596,9 @@ const metrics = computed(() => {
             <template v-else><td colspan="5">已保留原始证据，暂无可显示事实</td></template>
           </tr></tbody>
         </table>
-        <p v-else-if="nativeHistoryState === 'ready'" class="empty">所选时间范围没有可显示的历史记录。</p>
+        <p v-else-if="nativeHistoryState === 'ready'" class="empty">{{ nativeHistoryHasMore
+          ? t('ground.heartbeat.history_no_match_yet', '当前已读取的记录中没有匹配项，可继续加载。')
+          : t('ground.heartbeat.history_no_match', '已读取的记录中没有匹配的已验证事实。') }}</p>
       </template>
       <p v-else class="muted">当前没有可读取的已授权历史记录。</p>
     </section>

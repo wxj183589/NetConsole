@@ -181,6 +181,36 @@ describe('persisted heartbeat UI', () => {
     } finally { wrapper.unmount() }
   })
 
+  it('does not report no Heartbeat history for a date filter while a matching later page is unread', async () => {
+    const scope = { siteId: '41', launchId: 'a'.repeat(32) }
+    const binding = { site_id: scope.siteId, launch_id: scope.launchId, prior_launch_id: 'b'.repeat(32), run_id: '8' }
+    const fact = { ...binding, sequence: '33', source_id: '2', generation_id: '3', device_id: '4', address_id: '5',
+      role: 'PRIMARY', received_at: '2026-12-22T12:34:56Z', probe_sequence: 0, outcome: 'REPLY', rtt_ms: 4, timeout_ms: 100 }
+    runtime.config = { integerPersistentReadOnly: scope }
+    setActiveSiteContext({ site_id: scope.siteId, display_name: 'Synthetic site', revision: 'r1' })
+    nativeApi.status.mockResolvedValue({ ...binding, state: 'READY', drained: true, drain_unconfirmed: false })
+    nativeApi.historyScope.mockResolvedValue(binding)
+    nativeApi.history.mockReset()
+      .mockResolvedValueOnce({ items: Array.from({length: 32}, (_unused, index) => ({
+        sequence: String(index + 1), projection: 'RAW_ONLY', fact: null,
+      })), has_more: true, next_cursor: '32' })
+      .mockResolvedValueOnce({ items: [{ sequence: '33', projection: 'FACT', fact }], has_more: false, next_cursor: null })
+    const wrapper = shallowMount(HeartbeatPage, { props: props as never, global })
+    const vm = wrapper.vm as unknown as { nativeHistoryRange: Date[]; loadNativeHistory: (after?: string) => Promise<void> }
+    try {
+      await flushPromises()
+      vm.nativeHistoryRange = [new Date('2026-12-22T12:00:00Z'), new Date('2026-12-22T13:00:00Z')]
+      await vm.loadNativeHistory(); await flushPromises()
+      expect(wrapper.text()).toContain('当前已读取的记录中没有匹配项，可继续加载。')
+      expect(wrapper.text()).not.toContain('所选时间范围没有可显示的历史记录。')
+      await vm.loadNativeHistory('32'); await flushPromises()
+      expect(wrapper.get('[data-testid="mature-heartbeat-history"]').text()).toContain('成功')
+      vm.nativeHistoryRange = [new Date('2026-12-22T13:00:00Z'), new Date('2026-12-22T14:00:00Z')]
+      await flushPromises()
+      expect(wrapper.text()).toContain('已读取的记录中没有匹配的已验证事实。')
+    } finally { wrapper.unmount() }
+  })
+
   it('preserves verified native status and a completed drain when History discovery or Facts readback is unavailable', async () => {
     const scope = { siteId: '41', launchId: 'a'.repeat(32) }
     const binding = { model: 'netconsole-v2-integer', schema_version: 1, site_id: scope.siteId, launch_id: scope.launchId, run_id: '7' }
