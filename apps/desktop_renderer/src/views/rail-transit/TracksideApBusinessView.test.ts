@@ -1096,7 +1096,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
-  it.each(['raw-only', 'operator-stop', 'site-change','drain-unconfirmed','start-unconfirmed','start-old-batch','reopen-active'] as const)('uses ordinary runtime selected AP collection, exact readback and safe queue stop (%s)', async scenario => {
+  it.each(['raw-only', 'operator-stop', 'site-change','drain-unconfirmed','start-unconfirmed','start-old-batch','reopen-active','target-drift'] as const)('uses ordinary runtime selected AP collection, exact readback and safe queue stop (%s)', async scenario => {
     const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const base: NativeRow = {
       fit_ap_id: '9007199254740995', ac_id: 3, planning_state: 'not_recorded', association_state: 'unavailable',
@@ -1205,6 +1205,21 @@ describe('TracksideApBusinessView mounted behavior', () => {
     } else if (scenario === 'site-change') {
       markSiteContextSwitching()
       await flushPromises()
+    }
+    if (scenario==='target-drift') {
+      finish({site_id:scope.siteId,launch_id:scope.launchId,batch_id:batchId,status:'partial',
+        items:targets.map((target,index)=>({...target,name:rows[index].ap_name,state:index===0?'failed':index===1?'cancelled':'not_submitted',
+          task_id:index===1?'12':null,session_id:index===1?'22':null,raw_receipt_sha256:null,fact_count:null,
+          reason:index===0?'target_scope_changed_before_admission':index===1?'target_scope_changed_after_admission':null}))})
+      await flushPromises()
+      const basket=wrapper.get('[aria-label="AP 原生批量任务"]')
+      expect(basket.text()).toContain('目标资料已变化，未创建采集任务，请重新核对')
+      expect(basket.text()).toContain('目标资料已变化，已取消原任务，未执行采集')
+      expect(basket.text()).toContain('Task 12 · Session 22')
+      expect(buttons(wrapper,'查看该地址采集历史')).toHaveLength(0)
+      expect(platformMocks.startOpticalBatch).toHaveBeenCalledTimes(1)
+      wrapper.unmount()
+      return
     }
     finish({site_id:scope.siteId,launch_id:scope.launchId,batch_id:batchId,status:scenario==='drain-unconfirmed'?'drain_unconfirmed':scenario==='raw-only'?'partial':'cancelled',
       items:targets.map((target,index)=>({...target,name:rows[index].ap_name,

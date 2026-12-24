@@ -841,3 +841,94 @@ def test_optical_job_center_direct_native_drain_preserves_ap_and_controller_fenc
         proof=f.coordinator.read_collection_evidence(int(row["task_id"]))
         assert proof.task.state=="FAILED" and proof.payload==f.payload
         assert client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["state"]=="OPEN"
+
+
+@pytest.mark.parametrize("drift",["before-ac","before-address","after-admission-ac","after-admission-address","after-registered-ac"])
+def test_optical_batch_rejects_changed_selected_scope_and_keeps_admitted_task(ordinary,monkeypatch,drift):
+    from time import monotonic,sleep
+    from netconsole.backend import v2_product_ssh_credentials as credentials
+    from netconsole.backend.v2_product_optical_batch import optical_batch_private_command
+    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task,read_collection_history_task
+    f=ordinary
+    with f.runtime.hold_site() as (site,_,__):
+        detail=IntegerCatalog(site).get_device(f.ap)
+        address=next(a for a in detail.addresses.items if a.address_id==f.backup)
+        with closing(site._open("tasks")) as db:
+            original_count=db.execute("SELECT count(*) FROM collection_admissions").fetchone()[0]
+    replacement=f.site.register_device("TEST replacement AC",kind="ac")
+    f.site.register_management_address(replacement,"PRIMARY","192.0.2.199")
+    monkeypatch.setattr(credentials,"_protected_profile",profile._protected_profile)
+    monkeypatch.setattr(credentials,"_write_marker_handle",lambda handle,data:handle.write_bytes(data))
+    vault={}
+    def protect(raw,entropy):
+        token=sha256(raw+entropy).digest();vault[(token,entropy)]=raw;return token
+    monkeypatch.setattr(credentials,"protect_windows_data",protect)
+    monkeypatch.setattr(credentials,"unprotect_windows_data",lambda cipher,entropy:vault[(cipher,entropy)])
+    credentials.ProductSshCredentialStore(f.runtime).save(f.ap,f.backup,credentials.SshConfiguration(22,"fixture","synthetic-secret"))
+    original_make=f.coordinator._make_owner
+    entered=[]
+    def change_scope():
+        with closing(f.site._open("static",writable=True)) as db,db:
+            if drift.endswith("ac"):
+                db.execute("UPDATE fit_ap_ac SET ac_id=? WHERE fit_ap_id=?",(replacement,f.ap))
+            else:
+                db.execute("UPDATE management_addresses SET address=? WHERE address_id=?",("192.0.2.198",f.backup))
+    def make_after_preflight(device_id,address_id,**kwargs):
+        assert (device_id,address_id)==(f.ap,f.backup)
+        entered.append(True)
+        if drift.startswith("before"):change_scope()
+        owner=original_make(device_id,address_id,**kwargs)
+        if drift.startswith("after"):change_scope()
+        return owner
+    monkeypatch.setattr(f.coordinator,"_make_owner",make_after_preflight)
+    if drift=="after-registered-ac":
+        # A retained exact owner must be discoverable even when an exceptional
+        # scope response occurs before the batch receives its return value.
+        from netconsole.backend.v2_product_runtime_optical import OpticalBatchScopeChanged
+        original_prepare=f.coordinator.prepare_batch_target
+        def exceptional_prepare(*args,**kwargs):
+            original_prepare(*args,**kwargs)
+            raise OpticalBatchScopeChanged("controlled scope response rejected after owner registration")
+        monkeypatch.setattr(f.coordinator,"prepare_batch_target",exceptional_prepare)
+    target={"device_id":str(f.ap),"address_id":str(f.backup),"ac_id":str(detail.controller_id),"role":address.role,"address":address.address}
+    with open_catalog_collection_scheduler(runtime_shared=True) as scheduler:
+        app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token="b"*32)
+        view=_ReadOnlySite(f.site.directory,f.site.site_id,Event(),domains=("static",))
+        install_persistent_fit_ap_optical_route(app,view,f.launch,runtime_owner=f.coordinator,scheduler=scheduler)
+        query={"site_id":str(f.site.site_id),"requested_launch_id":f.launch}
+        headers={DESKTOP_SESSION_HEADER:"b"*32}
+        msg={"command":"start-fit-ap-batch","site_id":query["site_id"],"launch_id":f.launch,"request_id":"d"*32,"targets":[target]}
+        out=StringIO()
+        assert optical_batch_private_command(msg,coordinator=f.coordinator,site_id=f.site.site_id,launch_id=f.launch,running=lambda:True,output=out)
+        assert json.loads(out.getvalue())["status"]=="accepted"
+        with TestClient(app) as client:
+            deadline=monotonic()+10
+            while monotonic()<deadline:
+                response=client.get("/api/v2/integer/catalog/fit-ap-optical/batch/status",params=query,headers=headers)
+                assert response.status_code==200
+                state=response.json()
+                if state["status"] not in ("running","preflight"):break
+                sleep(.01)
+            else:pytest.fail("scope-drift optical task did not terminate")
+        row=state["items"][0]
+        assert entered==[True] and not f.calls
+        assert all(row[key]==value for key,value in target.items())
+        assert state["status"]=="partial" and row["raw_receipt_sha256"] is None and row["fact_count"] is None
+        with f.runtime.hold_site() as (site,_,__):
+            with closing(site._open("tasks")) as db:
+                count=db.execute("SELECT count(*) FROM collection_admissions").fetchone()[0]
+            if drift.startswith("before"):
+                assert count==original_count and row["task_id"] is None and row["state"]=="failed"
+                assert row["reason"]=="target_scope_changed_before_admission"
+            else:
+                assert count==original_count+1 and row["state"]=="cancelled"
+                assert row["reason"]=="target_scope_changed_after_admission"
+                actual=read_collection_task(site,int(row["task_id"]))
+                assert actual.state==actual.outcome=="CANCELLED" and str(actual.session_id)==str(row["session_id"])
+                history=read_collection_history_task(site,actual.task_id)
+                assert history.outcome=="CANCELLED" and history.raw_receipt_sha256 is None
+        assert scheduler.budget_snapshot()["dispatched_slots"]==0 and scheduler.budget_snapshot()["parked_native_slots"]==0
+        assert f.runtime.collector_guard_drained
+    f.coordinator.request_shutdown()
+    assert f.coordinator.shutdown_drained

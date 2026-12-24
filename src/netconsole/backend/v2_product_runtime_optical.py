@@ -18,6 +18,10 @@ from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequ
 from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current
 
 
+class OpticalBatchScopeChanged(PermissionError):
+    """The operator-selected AP/controller/address no longer matches Static."""
+
+
 @dataclass(frozen=True, slots=True)
 class RuntimeOpticalBinding:
     slot: ApprovedFitApOpticalSlot
@@ -226,7 +230,7 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 raise RuntimeError("optical owner not drained")
             return super().prepare(device_id,address_id,request_id)
 
-    def prepare_batch_target(self, device_id,address_id,request_id,expected_ac_id):
+    def prepare_batch_target(self, device_id,address_id,request_id,expected_ac_id,expected_role,expected_address):
         from netconsole.backend.v2_product_runtime_mesh import _MAX_RETAINED, _Prepared, _TERMINAL
         from netconsole.storage.v2_catalog_operator_receipt import _hex
         from netconsole.core.v2_integer_identity import require_id
@@ -248,11 +252,11 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                     raise RuntimeError("optical owner retention full")
                 del self._prepared[stale_id]
             self._seen_requests.add(request_id)
-            owner = self._make_owner(device_id,address_id)
+            owner = self._make_owner(device_id,address_id,expected_scope=(expected_ac_id,expected_role,expected_address))
             self._prepared[request_id] = _Prepared(request_id,owner,device_id,address_id)
-            if owner._runtime_binding.slot.capture.target.ac_id != expected_ac_id:
-                owner.request_shutdown()
-                raise PermissionError("optical controller changed before native admission")
+            # Return the exact mounted owner scope. The batch compares it and
+            # retains/cancels an actual admission if Static subsequently
+            # changes; do not throw away a mounted admission in this layer.
             return owner.pending.scope
 
     def batch_owner_token(self, dispatch, device_id=None, address_id=None):
@@ -368,7 +372,7 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 raise PermissionError("runtime optical controller local binding cannot be safely allocated")
             return controller_id, None, addresses[0][0]
 
-    def _make_owner(self, device_id: int, address_id: int):
+    def _make_owner(self, device_id: int, address_id: int, *, expected_scope:tuple[int,str,str]|None=None):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
 
         runtime = self._admission
@@ -378,11 +382,17 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
         preview = runtime.preview_target(device_id, address_id)
         if preview.kind != "fit_ap":
             raise PermissionError("runtime optical target is not FIT-AP")
+        if expected_scope is not None and (preview.role,preview.address)!=expected_scope[1:]:
+            raise OpticalBatchScopeChanged("selected optical management address changed before admission")
         ap = runtime.allocate_target(device_id, address_id, "FIT_AP_OPTICAL")
         if ap.kind != preview.kind or (ap.address, ap.role) != (preview.address, preview.role):
+            if expected_scope is not None:
+                raise OpticalBatchScopeChanged("selected optical management address changed during binding")
             raise PermissionError("runtime optical selected address changed during binding")
         with runtime.hold_site() as (site, _, __):
             controller_id, controller_local, controller_address = self._controller_identity(site, ap)
+        if expected_scope is not None and controller_id!=expected_scope[0]:
+            raise OpticalBatchScopeChanged("selected optical AC changed before admission")
         if controller_local is None:
             controller = runtime.allocate_target(controller_id, controller_address, "AC_FIT_AP_RESOURCES")
             if controller.kind != "ac" or (ap.source_id, ap.generation_id) != (controller.source_id, controller.generation_id):
@@ -396,13 +406,21 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 SourceDeviceKey(ap.source_id, ap.generation_id, ap.local_device_id),
                 controller_id, ap.device_id, ap.address_id, ap.role,
             )
-            if _read_current_fit_ap_address(site, target) != ap.address:
-                raise PermissionError("runtime optical Static relation changed")
-            approved = TrustedFitApTargetApproval(p.reservation, target, ap.address)
-            admitted = admit_collection_task(
-                site, operation=self.operation, session_id=None, source_id=ap.source_id,
-                generation_id=ap.generation_id, device_id=ap.device_id, address_id=ap.address_id, role=ap.role,
-            )
+            # Keep the final Static relationship read and Tasks admission in
+            # the same existing short runtime gate. No native I/O is begun
+            # from a stale role, address or AC; Raw allocation occurs later.
+            with site.transaction_guard():
+                if _read_current_fit_ap_address(site, target) != ap.address:
+                    if expected_scope is not None:
+                        raise OpticalBatchScopeChanged("selected optical Static relation changed before admission")
+                    raise PermissionError("runtime optical Static relation changed")
+                if expected_scope is not None and (target.ac_id,target.role,ap.address)!=expected_scope:
+                    raise OpticalBatchScopeChanged("selected optical scope changed before admission")
+                approved = TrustedFitApTargetApproval(p.reservation, target, ap.address)
+                admitted = admit_collection_task(
+                    site, operation=self.operation, session_id=None, source_id=ap.source_id,
+                    generation_id=ap.generation_id, device_id=ap.device_id, address_id=ap.address_id, role=ap.role,
+                )
             try:
                 directory_id, raw_id, receipt_id = provision_finite_raw(
                     root, site, held, operation_directory="fit_ap_optical", session_id=admitted.session_id,

@@ -12,6 +12,7 @@ import re
 from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import NativeFitApOpticalDeferred
 from netconsole.backend.v2_persistent_collection_admission import _RAW_LIMIT, _QUEUE_START_SECONDS, catalog_collection_job_id
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
+from netconsole.backend.v2_product_runtime_optical import OpticalBatchScopeChanged
 from netconsole.core.v2_collection_scheduler import ScheduleAdmission, CollectionPrelaunchResourceBlocked
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
@@ -198,10 +199,10 @@ class ProductOpticalBatch:
                 detail = IntegerCatalog(site).get_device(int(target.device_id), limit=500)
             if (detail is None or detail.device.kind != "fit_ap" or detail.device.retired
                 or detail.controller_id != int(target.ac_id) or detail.addresses.has_more):
-                raise PermissionError("optical target relationship changed")
+                raise OpticalBatchScopeChanged("optical target relationship changed")
             addresses = [a for a in detail.addresses.items if a.role == target.role]
             if len(addresses) != 1 or (addresses[0].address_id, addresses[0].address) != (int(target.address_id),target.address):
-                raise PermissionError("optical target address changed")
+                raise OpticalBatchScopeChanged("optical target address changed")
             return detail.device.name
 
     def _credential_key(self, store, target):
@@ -355,15 +356,17 @@ class ProductOpticalBatch:
             if self._credential_key(store,target)[0] != key or self._stop.is_set():
                 raise PermissionError("optical selected credential changed")
             self._change(index,state="preparing")
-            scope = self.coordinator.prepare_batch_target(device,address,dispatch,int(target.ac_id))
+            scope = self.coordinator.prepare_batch_target(device,address,dispatch,int(target.ac_id),target.role,target.address)
             prepared = True
             owner_token = self.coordinator.batch_owner_token(dispatch)
             with self._lock:
                 self._dispatch[index] = dispatch
             if (scope.get("fit_ap_id"),scope.get("address_id"),scope.get("ac_id"),scope.get("role"),scope.get("address")) != (
                 target.device_id,target.address_id,target.ac_id,target.role,target.address
-            ) or not self.lease_active():
-                raise PermissionError("prepared optical scope changed")
+            ):
+                raise OpticalBatchScopeChanged("prepared optical scope changed")
+            if not self.lease_active():
+                raise PermissionError("optical batch lease ended")
             self._validate_target(target)
             config = store.resolve(device,address,expected_scope=key)
             if config is None or self._stop.is_set():
@@ -384,8 +387,17 @@ class ProductOpticalBatch:
                          fact_count=item.fact_count,raw_receipt_sha256=item.raw_receipt_sha256)
             with self._lock:individual=index in self._individual_cancelled
             return item.outcome == "OBSERVED" or individual and item.outcome=="RAW_ONLY"
-        except (OSError, RuntimeError, ValueError, DatabaseError):
+        except (OSError, RuntimeError, ValueError, DatabaseError) as exc:
             state, facts = "failed", {}
+            changed_scope=isinstance(exc,OpticalBatchScopeChanged)
+            if not prepared:
+                # If an exceptional return occurred after registration, find
+                # only this exact dispatch owner and retain its actual Task.
+                try:
+                    owner_token=self.coordinator.batch_owner_token(dispatch,device,address)
+                    prepared=True
+                except (OSError,RuntimeError,ValueError,DatabaseError):
+                    pass
             if prepared:
                 # Discard any pending credential and close the admitted task
                 # before reading its terminal state. An unstarted admission
@@ -413,8 +425,10 @@ class ProductOpticalBatch:
                     state = "readback_unconfirmed"
                 else:
                     with self._lock:individual=index in self._individual_cancelled
-                    if (self._stop.is_set() or individual) and task["state"]=="CANCELLED":state="cancelled"
-            self._change(index,state=state,reason="task_stopped" if state=="cancelled" else "capture_or_verified_readback_failed",**facts)
+                    if (self._stop.is_set() or individual or changed_scope) and task["state"]=="CANCELLED":state="cancelled"
+            reason=("target_scope_changed_after_admission" if prepared else "target_scope_changed_before_admission") if changed_scope else (
+                "task_stopped" if state=="cancelled" else "capture_or_verified_readback_failed")
+            self._change(index,state=state,reason=reason,**facts)
             with self._lock:individual=index in self._individual_cancelled
             return individual and state=="cancelled"
         finally:

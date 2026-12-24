@@ -532,9 +532,13 @@ function applyOpticalBatchStatus(result: OpticalBatchStatus, known: NativeApSele
   nativeBatchResults.value = result.items.map(row => {
     const [state,status] = batchStatusLabels[row.state]
     const name = row.name ?? known.find(t => t.deviceId === row.device_id)?.name ?? row.address
+    const displayStatus=row.reason==='target_scope_changed_before_admission' ? '目标资料已变化，未创建采集任务，请重新核对'
+      : row.reason==='target_scope_changed_after_admission'
+        ? (row.state==='cancelled' ? '目标资料已变化，已取消原任务，未执行采集' : `${status} · 目标资料已变化，请核对原任务`)
+        : row.state === 'observed' ? `${status} · ${row.fact_count} 条`
+          : row.state === 'failed' && row.raw_receipt_sha256 ? `${status} · 原始数据已核证` : status
     return { target:{deviceId:row.device_id,addressId:row.address_id,acId:row.ac_id,role:row.role,address:row.address,name},
-      state, status: row.state === 'observed' ? `${status} · ${row.fact_count} 条`
-        : row.state === 'failed' && row.raw_receipt_sha256 ? `${status} · 原始数据已核证` : status,
+      state, status:displayStatus,
       fact_count: row.fact_count,
       task_id: row.task_id, session_id: row.session_id, raw_receipt_sha256: row.raw_receipt_sha256 }
   })
