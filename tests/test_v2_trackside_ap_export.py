@@ -21,6 +21,23 @@ _HEADERS = (
 )
 
 
+def test_workbook_suppresses_unverified_switch_ports_without_losing_independent_facts(inventory):  # noqa: F811
+    from test_v2_persistent_trackside_ap import publish_trackside_switch_port
+
+    _, scope, *_ = inventory
+    publish_trackside_switch_port(inventory, ports=[{"interface_name": "GE1/0/1", "link_status": "UP", "rx_power": "-3"}])
+    result = export.build_trackside_ap_workbook(scope, launch_id=_LAUNCH, _verify_ports=lambda row: False)
+    workbook = load_workbook(BytesIO(result.data), data_only=False)
+    try:
+        sheet = workbook["轨旁AP业务"]
+        row = tuple(cell.value for cell in sheet[2])
+        assert sheet.max_column == 12 and row[1] == "TEST switch" and row[3] == "GE1/0/1"
+        assert row[4] == "未知" and row[7] is None and row[9] == -7.5 and row[11] == "101"
+        assert workbook["观测证据"].cell(2, 9).value is None
+    finally:
+        workbook.close()
+
+
 def test_actual_workbook_all_pages_unplanned_station_depot_parking_and_exact_values(inventory):  # noqa: F811
     site, scope, ap, missing, *_ = inventory
     optics = inventory[-1]

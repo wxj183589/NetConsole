@@ -586,6 +586,137 @@ def publish_trackside_switch_port(inventory, *, ports, stamp=103, task=901, back
     )
 
 
+def test_port_proof_rejection_preserves_lldp_and_independent_ap_optical(inventory):
+    from netconsole.repositories.v2_persistent_trackside_ap import iter_trackside_ap_snapshot_pages
+
+    _, scope, *_ = inventory
+    publish_trackside_switch_port(inventory, ports=[{"interface_name": "GE1/0/1", "link_status": "UP", "rx_power": "-3"}])
+    calls = []
+
+    def reject(row):
+        calls.append(row)
+        return False
+
+    before = read_trackside_ap_business(scope)["items"][0]
+    page = read_trackside_ap_business(scope, _verify_ports=reject)
+    after = page["items"][0]
+    assert before["switch_rx_power"] == -3 and before["link_status"] == "UP"
+    assert after["switch_rx_power"] is after["link_status"] is after["switch_port_observed_at_ns"] is None
+    assert after["association_state"] == "reported_ip_match" and after["ap_rx_power"] == -7.5
+    assert page["facts_status"] == "available"
+    assert list(iter_trackside_ap_snapshot_pages(scope, _verify_ports=reject))[0] == page
+    assert read_trackside_ap_business(scope, ap_name="unplanned", association_state="reported_ip_match",
+        _verify_ports=reject)["items"][0] == after
+    assert len(calls) == 3 and all(row[4] == 103 and row[5] == "d"*64 for row in calls)
+
+
+@pytest.mark.parametrize("failure", [None, "profile_missing", "generation_changed", "wrong_kind", "raw_missing"])
+def test_port_proof_helper_reuses_native_verifier_and_checks_each_snapshot_once(inventory, monkeypatch, failure):
+    from netconsole.backend import v2_persistent_trackside_ap as routes
+
+    site, _, _, _, _, _, source, *_ = inventory
+    local = SimpleNamespace(source_id=source, generation_id=1, name="TEST local", state="COMMITTED")
+    runtime = SimpleNamespace(_local_profile_id="profile-id")
+
+    @contextmanager
+    def profile(_):
+        yield None, None, None if failure == "profile_missing" else local, "profile-id"
+
+    calls = []
+
+    def native(*args, **kwargs):
+        calls.append((args, kwargs))
+        if failure == "raw_missing":
+            raise ValueError("native receipt differs")
+
+    monkeypatch.setattr(routes, "hold_profile", profile)
+    monkeypatch.setattr(routes, "read_local_source_identity", lambda *args: True)
+    monkeypatch.setattr(routes, "preview_runtime_target", lambda *args: SimpleNamespace(
+        kind="ac" if failure == "wrong_kind" else "switch", role="PRIMARY", address="192.0.2.10"))
+    monkeypatch.setattr(routes, "_verified_native_port_current", native)
+    raw = json.dumps([{"interface_name": "GE1/0/1", "link_status": "UP"}])
+    row = (1, 1, source, 2 if failure == "generation_changed" else 1, 103, "d"*64, raw)
+    root = object()
+    with routes._hold_native_trackside_port_verifier(runtime, site, root) as verify:
+        assert verify(row) is (failure is None)
+        assert verify(row) is (failure is None)
+    if failure in (None, "raw_missing"):
+        assert len(calls) == 1
+        args, kwargs = calls[0]
+        assert args[:2] == (site, root) and args[2]["observed_at_ns"] == "103"
+        assert args[2]["items"][0]["link_status"] == "UP"
+        assert kwargs == {"device_id": 1, "address_id": 1, "role": "PRIMARY",
+                          "address": "192.0.2.10", "source": source, "generation": 1}
+    else:
+        assert calls == []
+
+
+def test_native_page_and_export_use_same_port_proof_callback(inventory, monkeypatch):
+    from io import BytesIO
+    from openpyxl import load_workbook
+    from netconsole.backend import v2_persistent_trackside_ap as routes
+
+    site, scope, *_ = inventory
+    publish_trackside_switch_port(inventory, ports=[{"interface_name": "GE1/0/1", "link_status": "UP", "rx_power": "-3"}])
+    live = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+    calls = []
+    optical_calls = []
+    active_verifiers = set()
+
+    @contextmanager
+    def hold_site(**kwargs):
+        yield scope, None, None
+
+    @contextmanager
+    def port_verifier(*args):
+        def reject(row):
+            assert active_verifiers == {"optical", "ports"}
+            calls.append(row[:6])
+            return False
+        active_verifiers.add("ports")
+        try:
+            yield reject
+        finally:
+            active_verifiers.remove("ports")
+
+    @contextmanager
+    def optical_verifier(*args):
+        def verify(ap, address, observations):
+            assert active_verifiers == {"optical", "ports"}
+            optical_calls.append((ap, address, observations))
+            return True
+        active_verifiers.add("optical")
+        try:
+            yield verify
+        finally:
+            active_verifiers.remove("optical")
+
+    monkeypatch.setattr(routes, "_hold_native_trackside_optical_verifier", optical_verifier)
+    monkeypatch.setattr(routes, "_hold_native_trackside_port_verifier", port_verifier)
+    runtime = SimpleNamespace(enrollment=SimpleNamespace(site_id=site.site_id, root=site.directory.parent),
+        matches=lambda *_: True, hold_site=hold_site, collector_guard_drained=True)
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+    install_persistent_trackside_ap_route(app, live, _LAUNCH, runtime=runtime)
+    params = {"site_id": str(site.site_id), "requested_launch_id": _LAUNCH}
+    headers = {DESKTOP_SESSION_HEADER: _TOKEN}
+    with TestClient(app) as client:
+        page = client.get(_PATH, params=params, headers=headers)
+        assert page.status_code == 200 and page.json()["items"][0]["switch_rx_power"] is None
+        assert page.json()["items"][0]["ap_rx_power"] == -7.5
+        workbook = client.get(_PATH + "/export", params=params | {"mode": "filtered", "ap_name": "unplanned"}, headers=headers)
+        assert workbook.status_code == 200
+        loaded = load_workbook(BytesIO(workbook.content))
+        try:
+            assert loaded["轨旁AP业务"].cell(2, 8).value is None
+            assert loaded["轨旁AP业务"].cell(2, 10).value == -7.5
+        finally:
+            loaded.close()
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert len(optical_calls) == 2 and optical_calls[0] == optical_calls[1]
+    assert not active_verifiers
+
+
 def test_current_native_port_fact_projects_only_exact_unique_verified_switch_address_and_interface(inventory):
     site, scope, ap, missing, *_ = inventory
     rows = [
