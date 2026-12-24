@@ -3,6 +3,7 @@ from contextlib import closing
 from dataclasses import replace
 from hashlib import sha256
 import json
+import os
 import sqlite3
 
 import pytest
@@ -130,3 +131,117 @@ def test_absent_scope_column_cannot_be_replaced_by_path_or_device_name(legacy):
     approved = replace(identity, source_sha256=sha256(source.read_bytes()).hexdigest())
     with pytest.raises(ValueError, match="explicit scope"):
         query.query_switch_observations(source, approved, device_id=7, stream="lldp-history")
+
+
+@pytest.fixture
+def raw_legacy(legacy):
+    source, identity = legacy
+    reference = "files/config_center/raw_logs/collect/run-1/switch-uuid.log"
+    with closing(sqlite3.connect(source)) as db, db:
+        for table, *_ in query._STREAMS.values():
+            db.execute(f"ALTER TABLE {table} ADD COLUMN collect_run_uuid TEXT")
+            db.execute(f"UPDATE {table} SET raw_log_path=?,collect_run_uuid=? WHERE id=1", (reference, "run-1"))
+    raw = source.parent.parent / reference
+    raw.parent.mkdir(parents=True)
+    raw.write_bytes(b"display lldp neighbor-information\r\n" + bytes(range(256)) * 100)
+    return source, replace(identity, source_sha256=sha256(source.read_bytes()).hexdigest()), raw
+
+
+@pytest.mark.parametrize("stream", tuple(query._STREAMS))
+def test_raw_pages_preserve_bytes_hash_without_native_or_historical_authority(raw_legacy, stream):
+    source, identity, raw = raw_legacy
+    before = source.read_bytes(), raw.read_bytes()
+    first = query.read_switch_raw_page(source, identity, device_id=7, stream=stream, observation_id=1)
+    second = query.read_switch_raw_page(source, identity, device_id=7, stream=stream, observation_id=1,
+                                      offset=first["next_offset"], expected_raw_sha256=first["raw_sha256"])
+    assert first["raw_bytes"] + second["raw_bytes"] == before[1]
+    assert first["raw_sha256"] == sha256(before[1]).hexdigest() and second["next_offset"] is None
+    assert first["evidence_basis"] == "legacy_local_raw_read"
+    assert not any(first[key] for key in ("native_raw_verified", "event_importable", "historical_raw_provenance_verified"))
+    assert before == (source.read_bytes(), raw.read_bytes())
+    assert not any(key in first for key in ("raw_log_path", "device_uuid", "collect_run_uuid"))
+
+
+@pytest.mark.parametrize("options", [
+    {"offset": -1}, {"offset": True}, {"limit": 16385}, {"limit": False},
+    {"offset": 1}, {"expected_raw_sha256": "A" * 64}, {"observation_id": 43}, {"observation_id": 42},
+])
+def test_raw_refuses_unbounded_reads_missing_cursor_digest_or_foreign_observation(raw_legacy, options):
+    source, identity, _ = raw_legacy
+    with pytest.raises(ValueError):
+        query.read_switch_raw_page(source, identity, **({"device_id": 7, "stream": "lldp-current", "observation_id": 1} | options))
+
+
+@pytest.mark.parametrize("reference,run", [
+    ("D:/NetConsoleData/sites/source/files/raw.log", "run-1"),
+    ("../other/files/raw.log", "run-1"),
+    ("files/config_center/raw_logs/collect/run-2/switch-uuid.log", "run-1"),
+    ("files/config_center/raw_logs/collect/run-1/other-switch-uuid.log", "run-1"),
+    ("files/config_center/raw_logs/collect/run-1/switch-uuid.log:secret", "run-1"),
+    ("files/config_center/raw_logs/collect/run-1/switch-uuid.log", None),
+])
+def test_raw_never_follows_external_paths_or_infers_run_and_device(raw_legacy, reference, run):
+    source, identity, _ = raw_legacy
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("UPDATE device_lldp_neighbors SET raw_log_path=?,collect_run_uuid=? WHERE id=1", (reference, run))
+    identity = replace(identity, source_sha256=sha256(source.read_bytes()).hexdigest())
+    with pytest.raises(ValueError, match="exact selected-site"):
+        query.read_switch_raw_page(source, identity, device_id=7, stream="lldp-current", observation_id=1)
+
+
+def test_raw_missing_file_is_unknown_and_never_reconstructed(raw_legacy):
+    source, identity, raw = raw_legacy
+    raw.unlink()
+    with pytest.raises((FileNotFoundError, ValueError)):
+        query.read_switch_raw_page(source, identity, device_id=7, stream="lldp-current", observation_id=1)
+    assert not raw.exists()
+
+
+def test_raw_second_page_rejects_changed_file_without_reusing_old_digest(raw_legacy):
+    source, identity, raw = raw_legacy
+    first = query.read_switch_raw_page(source, identity, device_id=7, stream="lldp-current", observation_id=1)
+    raw.write_bytes(b"different")
+    with pytest.raises(ValueError, match="digest differs"):
+        query.read_switch_raw_page(source, identity, device_id=7, stream="lldp-current", observation_id=1,
+                                  offset=1, expected_raw_sha256=first["raw_sha256"])
+
+
+@pytest.mark.parametrize("size", [0, 1048577])
+def test_raw_size_budget_and_empty_original(raw_legacy, size):
+    source, identity, raw = raw_legacy
+    raw.write_bytes(b"x" * size)
+    if size:
+        with pytest.raises(ValueError, match="one MiB"):
+            query.read_switch_raw_page(source, identity, device_id=7, stream="lldp-current", observation_id=1)
+    else:
+        page = query.read_switch_raw_page(source, identity, device_id=7, stream="lldp-current", observation_id=1)
+        assert page["raw_bytes"] == b"" and page["next_offset"] is None
+        assert not page["historical_raw_provenance_verified"]
+
+
+def test_raw_rejects_hardlinks_without_reading_an_alias(raw_legacy):
+    source, identity, raw = raw_legacy
+    os.link(raw, raw.with_suffix(".alias"))
+    with pytest.raises(ValueError):
+        query.read_switch_raw_page(source, identity, device_id=7, stream="lldp-current", observation_id=1)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows write/delete sharing pins")
+def test_raw_refuses_an_active_windows_writer(raw_legacy):
+    source, identity, raw = raw_legacy
+    with raw.open("ab"):
+        with pytest.raises((ValueError, OSError)):
+            query.read_switch_raw_page(source, identity, device_id=7, stream="lldp-current", observation_id=1)
+
+
+def test_raw_rechecks_source_digest_after_observation_lookup(raw_legacy, monkeypatch):
+    source, identity, _ = raw_legacy
+    original = query.query_switch_observations
+    def lookup(*args, **kwargs):
+        page = original(*args, **kwargs)
+        with closing(sqlite3.connect(source)) as db, db:
+            db.execute("UPDATE devices SET name=? WHERE id=7", ("different",))
+        return page
+    monkeypatch.setattr(query, "query_switch_observations", lookup)
+    with pytest.raises(ValueError, match="source digest changed before raw read"):
+        query.read_switch_raw_page(source, identity, device_id=7, stream="lldp-current", observation_id=1)
