@@ -4,6 +4,7 @@ import type {
   V2SwitchBatchResult,
   V2SwitchBatchTarget,
   V2SwitchBatchOperation,
+  V2MeshBatchOperation,
 } from '../shared/bridge'
 import type { OwnedPersistentCatalog, LocalSshCredentialScope } from '../../scripts/persistent-catalog-launch.mjs'
 
@@ -61,7 +62,7 @@ export async function runSwitchBatchInWaves(
  * local credentials only. No fallback address, modal, or duplicate scheduler.
  */
 export async function runConfirmedSwitchTarget(
-  operation: V2SwitchBatchOperation, target: V2SwitchBatchTarget,
+  operation: V2SwitchBatchOperation | V2MeshBatchOperation, target: V2SwitchBatchTarget,
   owned: Pick<OwnedPersistentCatalog, 'siteId' | 'launchId' | 'localSshStatus' | 'prepareRuntimeCollection'>,
   isCurrent: () => boolean, captureStarted?: (recover?: () => Promise<boolean>) => void,
 ): Promise<V2NativeCollectionResult & { reason?: V2SwitchBatchItemResult['reason'] }> {

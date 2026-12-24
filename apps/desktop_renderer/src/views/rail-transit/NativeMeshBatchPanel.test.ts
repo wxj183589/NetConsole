@@ -101,7 +101,7 @@ it('stops later targets through the formal bridge and keeps completed evidence',
 
     resolveBatch({ status: 'cancelled', items: [{ device_id: '41', address_id: '61', role: 'PRIMARY', address: '192.0.2.41', status: 'observed', task_id: '71', session_id: '81', fact_count: 1, raw_receipt_sha256: 'a'.repeat(64) }] })
     await flushPromises()
-    expect(wrapper.text()).toContain('已完成 1 个目标，保留其 Raw / Facts / Tasks / History 证据。')
+    expect(wrapper.text()).toContain('已返回 1 个目标各自的真实执行结果，请核对证据。')
   } finally { wrapper.unmount() }
 })
 

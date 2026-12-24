@@ -967,7 +967,7 @@ async function presentPersistentCatalog(
   const requestNativeCollection = async (request: ProductNativeCollectionRequest, captureStarted?: (recover?: () => Promise<boolean>) => void,
     confirmedSwitchTarget?: V2SwitchBatchTarget): Promise<V2NativeCollectionResult> => {
     if (confirmedSwitchTarget) {
-      if ((request.operation !== 'switch-lldp' && request.operation !== 'switch-port-inventory')
+      if ((request.operation!=='switch-lldp'&&request.operation!=='switch-port-inventory'&&request.operation!=='mr-mesh-link'&&request.operation!=='ac-mesh-link')
         || request.deviceId !== confirmedSwitchTarget.device_id || request.addressId !== confirmedSwitchTarget.address_id) return { status: 'failed' }
       return runConfirmedSwitchTarget(request.operation, confirmedSwitchTarget, owned, isCurrent, captureStarted)
     }
@@ -1301,9 +1301,9 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
       let cancelled = false
       cancelMeshBatch = () => { cancelled = true }
       try {
-        return await runMeshBatchInWaves(targets, target => runOrdinaryNativeCollection({
+        return await runMeshBatchInWaves(targets, (target, admitted) => runOrdinaryNativeCollection({
           operation, deviceId: target.device_id, addressId: target.address_id,
-        }), () => cancelled)
+        }, target, admitted), () => cancelled, true)
       } finally {
         cancelMeshBatch = undefined
       }

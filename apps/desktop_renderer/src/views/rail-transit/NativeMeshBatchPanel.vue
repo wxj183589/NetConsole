@@ -152,11 +152,11 @@ async function collect() {
       ? '批量采集完成；每个目标的 Raw / Facts / Tasks / History 由正式 owner 独立保留'
       : result.status === 'cancelled'
         ? result.items.length
-          ? `已停止后续目标；已完成 ${result.items.length} 个目标，保留其 Raw / Facts / Tasks / History 证据。`
+          ? `已停止后续目标；已返回 ${result.items.length} 个目标各自的真实执行结果，请核对证据。`
           : '已取消，未提交任何 MESH 采集目标。'
       : result.status === 'unconfirmed'
-        ? '批量存在未确认目标；已保留各目标 Raw / Tasks / History 证据，未自动重试'
-        : '批量已返回逐目标结果；请按目标核对 Raw / Facts / Tasks / History'
+        ? '批量存在未确认目标；不能确认其事实或排空，未自动重试'
+        : '批量已返回逐目标结果；仅原始记录未确认结构化事实，请按目标核对证据'
   } catch (cause) {
     error.value = String(cause)
   } finally {
@@ -214,6 +214,8 @@ watch(() => props.devices, () => {
       <div v-for="item in items" :key="`${item.device_id}/${item.address_id}`" class="mesh-batch-result">
         <span>{{ deviceName(item.device_id) }} · {{ item.address }} · {{ item.role }} · Task {{ item.task_id ?? '—' }} · Session {{ item.session_id ?? '—' }} · Facts {{ item.fact_count ?? '—' }} · Raw {{ item.raw_receipt_sha256 ?? '—' }}</span>
         <el-tag :type="item.status === 'observed' ? 'success' : item.status === 'raw_only' ? 'warning' : 'danger'">{{ item.status }}</el-tag>
+        <span v-if="item.reason==='target_changed'">管理地址或角色已变化，未继续采集</span>
+        <span v-else-if="item.reason==='saved_credential_unavailable'">所选地址本机凭据不可用</span>
         <el-button v-if="item.status === 'observed' || item.status === 'raw_only'" link size="small" data-testid="native-mesh-batch-history" @click="openHistory(item)">读取该目标 History / Raw</el-button>
         <el-button v-else-if="item.status === 'unconfirmed'" link size="small" data-testid="native-mesh-batch-recover" :disabled="recoveryKey !== ''" @click="recover(item)">确认该目标排空</el-button>
       </div>
