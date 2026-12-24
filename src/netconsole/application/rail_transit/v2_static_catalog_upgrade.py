@@ -68,10 +68,16 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
                 if row["org_id"] in retired_previous_orgs:
                     raise ValueError("retired organization cannot be renamed")
                 delta.setdefault("organization_renames",[]).append(after)
-            elif allow_existing and table=="devices" and not row["retired"] and {**row,"name":after["name"]}==after:
-                delta.setdefault("device_renames",[]).append(after)
-            elif allow_existing and table=="devices" and not row["retired"] and after["retired"] and {**row,"retired":after["retired"]}==after:
-                delta.setdefault("device_retirements",[]).append(after)
+            elif (allow_existing and table=="devices" and not row["retired"]
+                  and {**row,"name":after["name"],"retired":after["retired"]}==after):
+                # An active source device may be renamed and then retired
+                # between two exported versions. Review and apply both
+                # existing safe operations; never edit a previously retired
+                # identity or change kind, organization, address or relation.
+                if after["name"]!=row["name"]:
+                    delta.setdefault("device_renames",[]).append(after)
+                if after["retired"]:
+                    delta.setdefault("device_retirements",[]).append(after)
             else:
                 raise ValueError("Static upgrade cannot modify an existing identity, association or protected resource")
         delta[table]=[row for key,row in new.items() if key not in old]
