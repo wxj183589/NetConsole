@@ -21,7 +21,11 @@ it('uses only proven attempts, preserves true zero RTT, and keeps missing backup
   ])
   expect(rows[0]).toMatchObject({ missingReplies:1, lossRate:25, min:0, p50:10, p95:80, max:80, rttCount:3 })
   expect(rows[1]).toMatchObject({ lossRate:null, min:null, missingSequences:null, runs:[] })
-  expect(rows[2]).toMatchObject({ lossRate:100, min:null, rttCount:0 })
+  expect(rows[2]).toMatchObject({ lossRate:100, min:null, rttCount:0, rttBins:[] })
+  expect(rows[0]!.lossEvents.map(event => event.sequence)).toEqual([4n])
+  expect(rows[1]!.lossEvents).toEqual([])
+  expect(rows[0]!.rttBins.map(bin => bin.count)).toEqual([1,1,1,0,0])
+  expect(rows[3]!.rttBins.map(bin => bin.count)).toEqual([0,0,0,1,0])
 })
 
 it('does not count missing sequence numbers as loss or join streaks across source, generation, run, address or origin', () => {

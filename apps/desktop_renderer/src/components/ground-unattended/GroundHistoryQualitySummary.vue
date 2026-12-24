@@ -4,7 +4,7 @@ import { t } from '../../i18n/runtime'
 import { formatBusinessDateTime } from '../../utils/dateTime'
 import type { VerifiedPageProbe, VerifiedProbeChartRow } from './nativeHistoryPageProbeEvidence'
 import type { SyslogContextSide } from './nativeHistoryNeighbors'
-import { summarizeHistoryQuality, type QualityTarget } from './nativeHistoryQuality'
+import { qualityProbeKey, summarizeHistoryQuality, type QualityTarget } from './nativeHistoryQuality'
 
 const props = defineProps<{ targets: QualityTarget[]; rows: VerifiedProbeChartRow[]; contextDisabled: boolean }>()
 const emit = defineEmits<{ context: [probe: VerifiedPageProbe, side: SyslogContextSide] }>()
@@ -26,8 +26,8 @@ const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slic
           <th scope="col">{{ t('ground.quality.gaps', '本页序号缺口') }}</th>
           <th scope="col">{{ t('ground.quality.streaks', '连续未回复（≥2）') }}</th>
         </tr></thead>
-        <tbody><tr v-for="entry in quality" :key="entry.key">
-          <th scope="row">{{ entry.target.name }} (#{{ entry.target.deviceId }}) · {{ entry.target.address }}</th>
+        <tbody v-for="entry in quality" :key="entry.key"><tr>
+          <th scope="row">{{ entry.target.name }} (#{{ entry.target.deviceId }}) · {{ entry.target.address }} (#{{ entry.target.addressId }})</th>
           <td>{{ entry.target.kind === 'HEARTBEAT' ? 'Heartbeat' : t('ground.quality.quick', '快速 Ping') }} · {{ entry.target.role }}</td>
           <td data-testid="quality-loss">{{ entry.lossRate === null ? t('ground.quality.no_samples', '无本页样本') : `${entry.missingReplies} / ${entry.total} (${entry.lossRate.toFixed(1)}%)` }}</td>
           <td data-testid="quality-rtt">{{ entry.min === null ? t('ground.quality.no_rtt', '无 RTT 样本') : `${entry.rttCount} · ${entry.min} / ${entry.p50} / ${entry.p95} / ${entry.max}` }}</td>
@@ -44,7 +44,31 @@ const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slic
             </template>
             <template v-else>{{ entry.total ? '0' : '—' }}</template>
           </td>
-        </tr></tbody>
+        </tr>
+          <tr v-if="entry.total"><td colspan="6">
+            <details v-if="entry.rttBins.length" data-testid="quality-rtt-distribution">
+              <summary>{{ t('ground.quality.rtt_distribution', 'RTT 分布（ms，仅已回复样本）') }}</summary>
+              <dl class="quality-bins">
+                <div v-for="bin in entry.rttBins" :key="bin.lower">
+                  <dt>{{ bin.upper === Infinity ? `≥ ${bin.lower}` : `[${bin.lower}, ${bin.upper})` }}</dt>
+                  <dd>{{ bin.count }} / {{ entry.rttCount }}</dd>
+                </div>
+              </dl>
+            </details>
+            <details v-if="entry.lossEvents.length" data-testid="quality-loss-events">
+              <summary>{{ t('ground.quality.loss_events', '已核证未回复事件') }} ({{ entry.lossEvents.length }})</summary>
+              <p>{{ t('ground.quality.event_identity', '按接收时间列出；身份依次为来源／代次／运行或会话／序号。') }}</p>
+              <ul>
+                <li v-for="probe in entry.lossEvents" :key="qualityProbeKey(probe)">
+                  <time :datetime="probe.receivedAt">{{ time(probe.receivedAt) }}</time>
+                  · {{ probe.source }}/{{ probe.generation }}/{{ probe.collection }}/{{ probe.sequence.toString() }}
+                  · {{ probe.returned ? t('ground.quality.returned', '其他电脑回传') : t('ground.quality.local', '本机') }}
+                  · {{ probe.observedAddress ?? t('ground.quality.no_observed_address', '未记录实际探测地址') }}
+                </li>
+              </ul>
+            </details>
+          </td></tr>
+        </tbody>
       </table>
     </div>
     <p>{{ t('ground.quality.method', 'RTT 百分位采用最近秩。连续未回复仅在本页同一来源、代次、运行和实际探测地址的相邻序号内计算；页边界不续接，序号缺口不计为丢包。') }}</p>
@@ -59,4 +83,7 @@ const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slic
 .quality-table table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
 .quality-table th, .quality-table td { border-bottom: 1px solid var(--el-border-color-light); padding: 8px; text-align: left; vertical-align: top; }
 .quality-streak { white-space: nowrap; }
+.quality-bins { display: flex; flex-wrap: wrap; gap: 8px 20px; }
+.quality-bins dd { margin: 0; }
+.quality-table summary { cursor: pointer; }
 </style>
