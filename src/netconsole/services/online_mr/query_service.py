@@ -901,7 +901,11 @@ class OnlineMrQueryService:
             data = handle.read(size)
         if start:
             separator = data.find(b"\n")
-            data = data[separator + 1 :] if separator >= 0 else b""
+            # Keep the tail of an unbroken oversized record. Returning an
+            # empty payload hides real archived data when a single CLI/JSON
+            # line exceeds the bounded preview window.
+            if separator >= 0:
+                data = data[separator + 1 :]
         return data.decode("utf-8", errors="replace")
 
     def read_raw_tail(self, site_id: str, session_id: str, name: str, *, tail: int = 200) -> OnlineMrRawTailDTO:
@@ -2600,7 +2604,8 @@ class OnlineMrQueryService:
             data = handle.read(max(1, int(maximum_bytes)))
             if size > len(data):
                 separator = data.find(b"\n")
-                data = data[separator + 1 :] if separator >= 0 else b""
+                if separator >= 0:
+                    data = data[separator + 1 :]
             return (
                 data.decode("utf-8", errors="replace"),
                 size,
