@@ -16,6 +16,7 @@ function terminalStatus(items: readonly V2MeshBatchItemResult[], total: number):
   if (items.length === total && items.every(item => item.status === 'observed')) return 'completed'
   return items.some(item => item.status === 'observed' || item.status === 'raw_only') ? 'partial' : 'failed'
 }
+type SetMeshBatchCancellation = (cancel: (() => void) | undefined) => void
 
 /** Keep MESH admission bounded while each target remains owned by the existing
  * native owner and scheduler. An unconfirmed/failed target is retained in the
@@ -53,4 +54,24 @@ export async function runMeshBatchInWaves(
     if(results.some(item=>item===undefined)||(offset + wave.length < targets.length && shouldCancel()))return cancelled()
   }
   return { status: terminalStatus(items, targets.length), items }
+}
+
+export async function runMeshBatchAfterConfirmation(
+  targets: readonly V2MeshBatchTarget[],
+  confirm: () => Promise<boolean>,
+  isCurrent: () => boolean,
+  setCancellation: SetMeshBatchCancellation,
+  runTarget: RunMeshTarget,
+): Promise<V2MeshBatchResult> {
+  let cancelled = false
+  setCancellation(() => { cancelled = true })
+  try {
+    const confirmed = await confirm()
+    if (cancelled) return { status: 'cancelled', items: [] }
+    if (!isCurrent()) return { status: 'unconfirmed', items: [] }
+    if (!confirmed) return { status: 'cancelled', items: [] }
+    return await runMeshBatchInWaves(targets, (target, admitted) => runTarget(target, admitted), () => cancelled, true)
+  } finally {
+    setCancellation(undefined)
+  }
 }

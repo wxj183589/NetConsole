@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { runMeshBatchInWaves } from '../src/main/mesh-batch'
+import { runMeshBatchAfterConfirmation, runMeshBatchInWaves } from '../src/main/mesh-batch'
 import { runConfirmedSwitchTarget } from '../src/main/switch-batch'
 import { createPersistentNativeCollectionScope } from '../scripts/persistent-shell-scope.mjs'
 
@@ -11,6 +11,23 @@ const targets = [
 ]
 
 describe('MESH batch Electron admission waves', () => {
+  it('cancels during operator confirmation without starting a target', async () => {
+    let resolveConfirmation!: (confirmed: boolean) => void
+    const confirmation = new Promise<boolean>(resolve => { resolveConfirmation = resolve })
+    let cancel: (() => void) | undefined
+    const runTarget = vi.fn(async () => ({ status: 'observed' as const }))
+    const pending = runMeshBatchAfterConfirmation(
+      targets, () => confirmation, () => true, handler => { cancel = handler }, runTarget,
+    )
+
+    cancel?.()
+    resolveConfirmation(true)
+
+    await expect(pending).resolves.toEqual({ status: 'cancelled', items: [] })
+    expect(runTarget).not.toHaveBeenCalled()
+    expect(cancel).toBeUndefined()
+  })
+
   it('enters two targets together and retains each target result', async () => {
     let active = 0
     let maximumActive = 0
