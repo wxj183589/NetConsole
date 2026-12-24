@@ -185,6 +185,14 @@ export function getIntegerSyslogHistory(
   scope: IntegerSyslogHistoryScope,
   options: { afterSequence?: IntegerWireId; limit?: number; signal?: AbortSignal } = {},
 ): Promise<IntegerSyslogHistoryPage> {
+  const limit = options.limit ?? 32
+  const after = options.afterSequence === undefined ? null : String(options.afterSequence)
+  if (!/^[0-9a-f]{32}$/.test(launchId) || !/^[0-9a-f]{32}$/.test(scope.captureLaunchId)
+    || !/^[0-9]+$/.test(String(scope.runId)) || !/^[0-9]+$/.test(String(scope.sessionId))
+    || !/^[0-9]+$/.test(String(scope.rawStreamId)) || !/^[0-9]+$/.test(String(scope.segmentId))
+    || (after !== null && !/^[0-9]+$/.test(after)) || !Number.isInteger(limit) || limit < 1 || limit > 64) {
+    throw new Error('Syslog History 范围或游标无效')
+  }
   const params = new URLSearchParams({
     site_id: siteId,
     requested_launch_id: launchId,
@@ -194,10 +202,31 @@ export function getIntegerSyslogHistory(
     raw_stream_id: String(scope.rawStreamId),
     segment_id: String(scope.segmentId),
   })
-  if (options.afterSequence !== undefined) params.set('after_sequence', String(options.afterSequence))
-  if (options.limit !== undefined) params.set('limit', String(options.limit))
+  if (options.afterSequence !== undefined) params.set('after_sequence', after!)
+  if (options.limit !== undefined) params.set('limit', String(limit))
   return apiRequest<IntegerSyslogHistoryPage>(
     `/api/v2/integer/syslog/history?${params}`,
     readOptions(options.signal),
-  )
+  ).then(page => {
+    if (String(page.site_id) !== String(siteId) || page.launch_id !== launchId
+      || page.capture_launch_id !== scope.captureLaunchId
+      || String(page.run_id) !== String(scope.runId) || String(page.session_id) !== String(scope.sessionId)
+      || String(page.raw_stream_id) !== String(scope.rawStreamId) || String(page.segment_id) !== String(scope.segmentId)
+      || !Array.isArray(page.items) || page.items.length > limit || typeof page.has_more !== 'boolean') {
+      throw new Error('Host 返回的 Syslog History 范围不匹配')
+    }
+    let last = BigInt(after ?? '-1')
+    for (const item of page.items) {
+      if (!item || !/^[0-9]+$/.test(String(item.sequence)) || BigInt(String(item.sequence)) <= last
+        || typeof item.message !== 'string' || typeof item.transport !== 'string'
+        || typeof item.source_ip !== 'string' || !Number.isInteger(item.source_port)
+        || typeof item.received_ns !== 'string' || !/^\d+$/.test(item.received_ns)
+        || !Number.isInteger(item.priority)) throw new Error('Host 返回的 Syslog History 记录无效')
+      last = BigInt(String(item.sequence))
+    }
+    if (page.has_more ? page.items.length !== limit || String(page.next_cursor) !== String(last) : page.next_cursor !== null) {
+      throw new Error('Host 返回的 Syslog History 游标不匹配')
+    }
+    return page
+  })
 }
