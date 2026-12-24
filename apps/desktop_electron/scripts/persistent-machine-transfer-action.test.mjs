@@ -224,3 +224,46 @@ test('MR switch-history transfer is independently selected and never falls back 
   assert.equal(await runMachineTransferImport({owned,isCurrent:()=>true,choose:select,confirm,mrSwitchHistory:true}),'imported')
   assert.deepEqual(calls,['switch.zip','switch.zip'])
 })
+
+test('native import notice names only the confirmed file, site and chosen business scope; no invented counts', async () => {
+  const { runMachineTransferImportWithNotice } = await import('./persistent-machine-transfer-action.mjs')
+  const calls = []
+  const opts = {
+    owned: { ...owned, importMachineRuntimeOpticalReturn: async name => {calls.push(name);return 'imported'} },
+    isCurrent: () => true, choose: async () => ({canceled:false,filePaths:['D:\\exchange\\field-optical.zip']}),
+    confirm: async () => true, runtimeOptical: true, siteLabel: '杭州9号线', operationLabel: 'FIT-AP 光衰',
+  }
+  const notice = await runMachineTransferImportWithNotice(opts)
+  assert.deepEqual(calls,['field-optical.zip'])
+  assert.equal(notice.type,'info')
+  assert.match(notice.detail,/当前选定局点：杭州9号线/)
+  assert.match(notice.detail,/所选导入入口：FIT-AP 光衰/)
+  assert.match(notice.detail,/确认的文件：field-optical\.zip/)
+  assert.match(notice.detail,/未区分首次导入与重复核对/)
+  assert.match(notice.detail,/未报告记录数/)
+  assert.doesNotMatch(notice.detail,/D:\\exchange/)
+  assert.equal(await runMachineTransferImportWithNotice({...opts,confirm:async()=>false}),undefined)
+  assert.deepEqual(calls,['field-optical.zip'])
+  const multiple=await runMachineTransferImportWithNotice({...opts,choose:async()=>({canceled:false,filePaths:['D:\\exchange\\one.zip','D:\\exchange\\two.zip']})})
+  assert.equal(multiple.type,'warning')
+  assert.match(multiple.detail,/没有提交导入/)
+  assert.doesNotMatch(multiple.detail,/确认的文件/)
+  assert.deepEqual(calls,['field-optical.zip'])
+})
+
+test('native import notice retains exact original file on unknown result, not a false failure or success', async () => {
+  const { runMachineTransferImportWithNotice } = await import('./persistent-machine-transfer-action.mjs')
+  let current=true
+  const opts={
+    owned:{...owned,importMachineHeartbeatReturn:async()=>{throw Error('lost acknowledgement')}},
+    isCurrent:()=>current,choose:async()=>({canceled:false,filePaths:['D:\\exchange\\heartbeat.zip']}),
+    confirm:async()=>true,heartbeat:true,siteLabel:'杭州10号线',operationLabel:'Heartbeat',
+  }
+  const notice=await runMachineTransferImportWithNotice(opts)
+  assert.equal(notice.type,'warning')
+  assert.match(notice.message,/不能认定成功或失败/)
+  assert.match(notice.detail,/确认的文件：heartbeat\.zip/)
+  assert.match(notice.detail,/保留所选原始文件和现有检查点/)
+  assert.match(notice.detail,/不要换包、修改原文件、删除检查点或盲目重试/)
+  assert.equal(await runMachineTransferImportWithNotice({...opts,owned:{...opts.owned,importMachineHeartbeatReturn:async()=>{current=false;return 'imported'}}}),undefined)
+})
