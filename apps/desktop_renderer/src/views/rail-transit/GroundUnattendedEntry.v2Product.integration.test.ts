@@ -20,6 +20,7 @@ const runtime = vi.hoisted(() => ({
   stopResults: [] as Array<'DRAIN_PENDING' | 'DRAINED' | 'DRAIN_FAILED'>,
   stopGate: undefined as Promise<void> | undefined,
   failTasks: false,
+  failCatalog:false,failListener:false,catalogGate:undefined as Promise<void>|undefined,
   aggregateAvailable: false,
   aggregateRequestPending: false,
   planBody: undefined as unknown,
@@ -125,6 +126,13 @@ function installTransport() {
       case 'unattended/start': {
         runtime.planBody = JSON.parse(String(options.body))
         await runtime.startGate
+        const selected=runtime.planBody as {quick_ping_targets:unknown[];heartbeat_targets:unknown[];syslog:boolean}
+        if(!selected.quick_ping_targets.length && !selected.heartbeat_targets.length || !selected.syslog) return response({
+          ...aggregateSnapshot(),start_results:[
+            ...(selected.quick_ping_targets.length?[{owner:'quick_ping',status:'QUEUED'}]:[]),
+            ...(selected.heartbeat_targets.length?[{owner:'heartbeat',status:'QUEUED'}]:[]),
+            ...(selected.syslog?[{owner:'syslog',status:'ACCEPTED'}]:[]),
+          ]},202)
         runtime.cycle={active:true,state:'WAITING',period_seconds:7,rounds_started:1,rounds_completed:1,
           last_results:[{owner:'heartbeat',status:'PARTIAL'},{owner:'quick_ping',status:'COMPLETED'}],fault:null}
         runtime.liveTargets=[{kind:'QUICK_PING',device_id:4,address_id:5,role:'PRIMARY',address:'192.0.2.10'}, {kind:'HEARTBEAT',device_id:4,address_id:5,role:'PRIMARY',address:'192.0.2.10'}]
@@ -149,7 +157,7 @@ function installTransport() {
         role: 'PRIMARY', received_at: '2026-12-22T05:00:00Z', probe_sequence: 0, outcome: 'REPLY', rtt_ms: 4, timeout_ms: 100,
       }] })
       case 'syslog/status': return response({ ...binding, state: 'READY', saved_listener: listener, address: null, tcp_address: null, udp_address: null, loss: {} })
-      case 'syslog/config': return response({ ...binding, saved_listener: listener })
+      case 'syslog/config': return runtime.failListener?response({detail:'listener unavailable'},503):response({ ...binding, saved_listener: listener })
       case 'syslog/history/scope': return response({})
       case 'syslog/reopen': return response({ ...binding, state: 'RUNNING', saved_listener: listener, address: null,
         tcp_address: { host: '0.0.0.0', port: 5514 }, udp_address: { host: '0.0.0.0', port: 5514 }, loss: {} })
@@ -162,7 +170,7 @@ function installTransport() {
       case 'quick-ping/history': return response({ ...binding, task_id: 8, session_id: 9,
         target: { device_id: 4, address_id: 5, role: 'PRIMARY', approved_address: '192.0.2.10' }, has_more: false, next_cursor: null,
         facts: [0, 1, 2].map(probe_sequence => ({ probe_sequence, received_at: '2026-12-22T05:00:00Z', outcome: 'REPLY', rtt_ms: 4 })) })
-      case 'catalog/devices': return response({ ...binding, items: [device], has_more: false, next_cursor: null })
+      case 'catalog/devices': await runtime.catalogGate;return runtime.failCatalog?response({detail:'Catalog unavailable'},503):response({ ...binding, items: [device], has_more: false, next_cursor: null })
       case 'catalog/devices/4': return response({ ...binding, device, controller_id: null, ports: { items: [], has_more: false, next_cursor: null },
         addresses: { items: [{ address_id: 5, role: 'PRIMARY', address: '192.0.2.10' }], has_more: false, next_cursor: null } })
       default: return response({ detail: 'unexpected native API' }, 403)
@@ -204,7 +212,7 @@ beforeEach(() => {
   runtime.config.integerPersistentReadOnly = scope
   runtime.requests.length = 0
   runtime.taskRuns = []
-  runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false
+  runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false; runtime.failCatalog=false;runtime.failListener=false;runtime.catalogGate=undefined
   runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.ownerStates={};runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined
   runtime.listeners.clear()
   setSiteContextMode('v2-product')
@@ -298,6 +306,55 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       expect(plan.get('[data-testid="ground-plan-start"]').attributes('disabled')).toBeDefined()
       assertNoLegacy()
     } finally { release();wrapper.unmount() }
+  })
+
+  it.each([true,false])('independent plan source remains usable when other read fails (catalog failure: %s)', async (catalogFailure) => {
+    runtime.aggregateAvailable=true
+    runtime.failCatalog=catalogFailure;runtime.failListener=!catalogFailure
+    const wrapper=await openPage('heartbeat')
+    try{
+      await vi.waitFor(()=>expect(wrapper.find('.ground-plan').exists()).toBe(true))
+      const plan=wrapper.get('.ground-plan')
+      await plan.findAll('button').find(button=>button.text()==='统一采集配置')!.trigger('click')
+      if(catalogFailure){
+        await vi.waitFor(()=>expect(plan.text()).toContain('设备目录读取失败'))
+        expect(plan.text()).toContain('5514')
+        await plan.get('input[type="checkbox"]').setValue(true)
+      }else{
+        await vi.waitFor(()=>expect(plan.text()).toContain('Syslog 配置未能读取'))
+        const selector=wrapper.getComponent({name:'GroundNativeStartPlan'})
+        selector.findComponent({name:'ElSelect'}).vm.$emit('update:modelValue','4')
+        await flushPromises()
+        await plan.findAll('button').find(button=>button.text()==='加入快速 Ping')!.trigger('click')
+        expect(plan.text()).toContain('已登记检测设备 · 主 192.0.2.10')
+      }
+      const start=plan.get('[data-testid="ground-plan-start"]')
+      expect(start.attributes('disabled')).toBeUndefined()
+      await start.trigger('click')
+      await vi.waitFor(()=>expect(runtime.planBody).toEqual(catalogFailure
+        ? {quick_ping_targets:[],heartbeat_targets:[],syslog:true,syslog_revision:listener.revision}
+        : {quick_ping_targets:[{device_id:'4',address_id:'5'}],heartbeat_targets:[],syslog:false,syslog_revision:null,period_seconds:5}))
+      assertNoLegacy()
+    }finally{wrapper.unmount()}
+  })
+
+  it('starts explicitly selected Syslog while the unrelated device directory is still waiting',async()=>{
+    runtime.aggregateAvailable=true
+    let release!:()=>void
+    runtime.catalogGate=new Promise<void>(resolve=>release=resolve)
+    const wrapper=await openPage('heartbeat')
+    try{
+      await vi.waitFor(()=>expect(wrapper.find('.ground-plan').exists()).toBe(true))
+      const plan=wrapper.get('.ground-plan')
+      await plan.findAll('button').find(button=>button.text()==='统一采集配置')!.trigger('click')
+      await vi.waitFor(()=>expect(plan.text()).toContain('5514'))
+      await plan.get('input[type="checkbox"]').setValue(true)
+      const start=plan.get('[data-testid="ground-plan-start"]')
+      expect(start.attributes('disabled')).toBeUndefined()
+      await start.trigger('click')
+      await vi.waitFor(()=>expect(runtime.planBody).toEqual({quick_ping_targets:[],heartbeat_targets:[],syslog:true,syslog_revision:listener.revision}))
+      assertNoLegacy()
+    }finally{release();wrapper.unmount()}
   })
 
   it.each([

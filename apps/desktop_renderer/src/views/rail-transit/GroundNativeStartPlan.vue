@@ -12,17 +12,18 @@ const props = defineProps<{ scope?: IntegerUnattendedScope; available: boolean }
 const emit = defineEmits<{ pending: [value: boolean]; changed: [] }>()
 type Address = {id: string; role: 'PRIMARY' | 'BACKUP'; address: string}
 type Selected = {device_id: string; address_id: string; label: string}
-const open = ref(false), loading = ref(false), addressLoading = ref(false), starting = ref(false)
+const open = ref(false), loading = ref(false), addressLoading = ref(false), listenerLoading = ref(false), starting = ref(false)
 const search = ref(''), devices = ref<IntegerCatalogDevice[]>([]), next = ref<IntegerWireId | null>(null)
 const deviceId = ref(''), addresses = ref<Address[]>([]), addressId = ref('')
 const pingTargets = ref<Selected[]>([]), heartbeatTargets = ref<Selected[]>([])
 const useSyslog = ref(false), listener = ref<IntegerSyslogSavedListener>(), error = ref(''), message = ref('')
+const catalogError = ref(''), listenerError = ref('')
 const result = ref<IntegerUnattendedStartResult['start_results']>([])
 const reviewRequired = ref(false)
 const repeat = ref(true), periodSeconds = ref(5)
 const finiteSelected = computed(() => pingTargets.value.length > 0 || heartbeatTargets.value.length > 0)
 const validPeriod = computed(() => Number.isInteger(periodSeconds.value) && periodSeconds.value>=1 && periodSeconds.value<=3600)
-let catalogRequest: AbortController | undefined, addressRequest: AbortController | undefined, startRequest: AbortController | undefined
+let catalogRequest: AbortController | undefined, listenerRequest: AbortController | undefined, addressRequest: AbortController | undefined, startRequest: AbortController | undefined
 const scopeKey = computed(() => props.scope ? String(props.scope.siteId)+'/'+props.scope.launchId : '')
 const selected = computed<Selected | undefined>(() => {
   const device = devices.value.find(row => integerQuickPingIdText(row.device_id) === deviceId.value)
@@ -31,8 +32,9 @@ const selected = computed<Selected | undefined>(() => {
 })
 const heartbeatContains = computed(() => !!selected.value && heartbeatTargets.value.some(row=>row.device_id===selected.value!.device_id && row.address_id===selected.value!.address_id))
 const pingContains = computed(() => !!selected.value && pingTargets.value.some(row => row.device_id===selected.value!.device_id && row.address_id===selected.value!.address_id))
-const canStart = computed(() => props.available && !starting.value && !reviewRequired.value && !loading.value && !addressLoading.value
-  && (finiteSelected.value || useSyslog.value) && (!useSyslog.value || !!listener.value)
+const canStart = computed(() => props.available && !starting.value && !reviewRequired.value
+  && (finiteSelected.value || useSyslog.value) && (!finiteSelected.value || !loading.value && !addressLoading.value)
+  && (!useSyslog.value || !!listener.value && !listenerLoading.value)
   && (!finiteSelected.value || !repeat.value || validPeriod.value))
 function matches(scope: IntegerUnattendedScope, response: {site_id:IntegerWireId;launch_id:string}) {
   return String(scope.siteId) === String(response.site_id) && scope.launchId === response.launch_id
@@ -43,7 +45,7 @@ async function loadDevices(append=false) {
   if (!scope) return
   catalogRequest?.abort()
   const request=catalogRequest=new AbortController()
-  loading.value=true;error.value='';listener.value=undefined
+  loading.value=true;catalogError.value=''
   if (!append) { devices.value=[]; next.value=null; deviceId.value=''; addresses.value=[]; addressId.value='' }
   try {
     const page=await listIntegerCatalogDevices(String(scope.siteId),{limit:100,afterId:append ? next.value ?? undefined : undefined,
@@ -52,16 +54,26 @@ async function loadDevices(append=false) {
     if (!Array.isArray(page.items) || page.items.some(row=>integerQuickPingIdText(row.device_id)===null)) throw new Error('设备目录不可用')
     devices.value=[...(append ? devices.value : []),...page.items.filter(row=>!row.retired)]
     next.value=page.has_more ? page.next_cursor : null
+  } catch { if (request===catalogRequest && !request.signal.aborted) catalogError.value='设备目录读取失败，可刷新设备或单独使用已核实的 Syslog 配置。' }
+  finally { if (request===catalogRequest) { loading.value=false;catalogRequest=undefined } }
+}
+async function loadListener() {
+  const scope=props.scope
+  if(!scope)return
+  listenerRequest?.abort()
+  const request=listenerRequest=new AbortController()
+  listenerLoading.value=true;listenerError.value='';listener.value=undefined
+  try {
     const saved=await getIntegerSyslogConfig(String(scope.siteId),scope.launchId,request.signal)
-    if (request!==catalogRequest || !matches(scope,saved)) return
+    if (request!==listenerRequest || !matches(scope,saved)) return
     const config=saved.saved_listener
     if (!config || !/^[a-f0-9]{64}$/.test(config.revision) || typeof config.address!=='string'
       || !Number.isInteger(config.port) || config.port<1 || config.port>65535
       || typeof config.tcp_enabled!=='boolean' || typeof config.udp_enabled!=='boolean'
       || !(config.tcp_enabled || config.udp_enabled)) throw new Error('监听配置不可用')
     listener.value=config
-  } catch { if (request===catalogRequest && !request.signal.aborted) error.value='设备或 Syslog 配置未能读取，请刷新。' }
-  finally { if (request===catalogRequest) { loading.value=false;catalogRequest=undefined } }
+  } catch { if (request===listenerRequest && !request.signal.aborted) listenerError.value='Syslog 配置未能读取，可刷新监听配置或单独选择已核实的设备采集。' }
+  finally { if (request===listenerRequest) { listenerLoading.value=false;listenerRequest=undefined } }
 }
 watch(deviceId, async value=>{
   addressRequest?.abort(); addresses.value=[];addressId.value='';addressLoading.value=false
@@ -84,11 +96,11 @@ watch(deviceId, async value=>{
   finally {if(request===addressRequest){addressLoading.value=false;addressRequest=undefined}}
 })
 function reset() {
-  catalogRequest?.abort();addressRequest?.abort();startRequest?.abort()
-  catalogRequest=undefined;addressRequest=undefined;startRequest=undefined
+  catalogRequest?.abort();listenerRequest?.abort();addressRequest?.abort();startRequest?.abort()
+  catalogRequest=undefined;listenerRequest=undefined;addressRequest=undefined;startRequest=undefined
   devices.value=[];next.value=null;deviceId.value='';addressId.value='';addresses.value=[]
   pingTargets.value=[];heartbeatTargets.value=[];listener.value=undefined;useSyslog.value=false
-  result.value=[];error.value='';message.value='';open.value=false;loading.value=false;addressLoading.value=false;reviewRequired.value=false;repeat.value=true;periodSeconds.value=5
+  result.value=[];error.value='';catalogError.value='';listenerError.value='';message.value='';open.value=false;loading.value=false;listenerLoading.value=false;addressLoading.value=false;reviewRequired.value=false;repeat.value=true;periodSeconds.value=5
   starting.value=false;emit('pending',false)
 }
 watch(scopeKey,reset)
@@ -120,8 +132,9 @@ async function start() {
     if(startRequest===request){startRequest=undefined;starting.value=false;emit('pending',false);emit('changed')}
   }
 }
-function showConfiguration() { open.value=!open.value;if(open.value) void loadDevices() }
-function newSelection(){pingTargets.value=[];heartbeatTargets.value=[];useSyslog.value=false;result.value=[];message.value='';reviewRequired.value=false;void loadDevices()}
+function refreshSources(){void loadDevices();void loadListener()}
+function showConfiguration() { open.value=!open.value;if(open.value) refreshSources() }
+function newSelection(){pingTargets.value=[];heartbeatTargets.value=[];useSyslog.value=false;result.value=[];message.value='';reviewRequired.value=false;refreshSources()}
 const sourceNames={quick_ping:'快速 Ping',heartbeat:'Heartbeat',syslog:'Syslog'}
 const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部分启动或完成',CANCELLED:'已取消',NOT_STARTED:'未启动',UNCONFIRMED:'未确认，请核对状态',QUEUED:'已提交续轮，等候实际采集'}
 </script>
@@ -143,6 +156,7 @@ const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部�
         <el-button :disabled="starting || !selected || pingContains || pingTargets.length>=64" @click="addPing">加入快速 Ping</el-button>
         <el-button :disabled="starting || !selected || heartbeatContains || heartbeatTargets.length>=64" @click="addHeartbeat">加入 Heartbeat</el-button>
       </div>
+      <p v-if="catalogError" role="alert">{{catalogError}}</p>
       <div class="ground-plan-row"><strong>快速 Ping（{{pingTargets.length}}/64）</strong>
         <el-tag v-for="(target,index) in pingTargets" :key="target.device_id+'/'+target.address_id" :closable="!starting" @close="pingTargets.splice(index,1)">{{target.label}}</el-tag>
       </div>
@@ -153,8 +167,10 @@ const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部�
       <div class="ground-plan-row">
         <el-checkbox v-model="useSyslog" :disabled="starting || !listener">同时启动 Syslog</el-checkbox>
         <span v-if="listener">{{listener.address}}:{{listener.port}} · {{[listener.tcp_enabled?'TCP':'',listener.udp_enabled?'UDP':''].filter(Boolean).join(' / ')}}</span>
-        <span v-else>尚未读取已保存的监听配置</span>
+        <span v-else>{{listenerLoading?'读取监听配置中':'尚未读取已保存的监听配置'}}</span>
+        <el-button :disabled="starting || listenerLoading" @click="loadListener">刷新监听配置</el-button>
       </div>
+      <p v-if="listenerError" role="alert">{{listenerError}}</p>
       <div v-if="finiteSelected" class="ground-plan-row">
         <el-checkbox v-model="repeat" :disabled="starting">持续监测</el-checkbox>
         <label v-if="repeat">每轮结束后等待 <input v-model.number="periodSeconds" type="number" min="1" max="3600" step="1" :disabled="starting" data-testid="ground-plan-period"/> 秒</label>
