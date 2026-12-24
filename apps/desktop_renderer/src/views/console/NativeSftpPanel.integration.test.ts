@@ -166,3 +166,39 @@ it('stops a bounded selection on scope drift and does not present a stale save r
     expect(table.props('selected')).toEqual([])
   }finally{wrapper.unmount()}
 })
+
+it('reads back the actual uploaded directory under the current scope, preserving truthful outcomes on readback failure or scope change',async()=>{
+  vi.clearAllMocks()
+  const scope={siteId:'7',launchId:m.launch}
+  const session={session_handle:9,device_id:12,address_id:13,deviceName:'Synthetic',role:'PRIMARY' as const,address:'192.0.2.1',protocol:'SSH' as const,state:'OPEN' as const}
+  const file={name:'uploaded.cfg',remote_path:'/home/uploaded.cfg',is_dir:false,file_type:'file',size:4,modified_time:null,permissions:'-rw-------'}
+  const binding={site_id:'7',launch_id:m.launch,root_path:'/home',path:'/home'}
+  m.api.mockResolvedValueOnce({...binding,items:[]}).mockResolvedValueOnce({...binding,items:[file]})
+  m.upload.mockResolvedValueOnce({status:'uploaded'})
+  const wrapper=mount(NativeSftpPanel,{props:{scope,session},global:{stubs:{'el-button':Button,'el-input':true,'el-table':true,'el-table-column':true}}})
+  const upload=()=>wrapper.findAll('button').find(item=>item.text()==='上传新文件')!.trigger('click')
+  try{
+    await flushPromises()
+    await upload();await flushPromises()
+    expect(m.api).toHaveBeenCalledTimes(2)
+    expect(wrapper.getComponent(SftpFileTable).props('entries')).toEqual([{...file,category:'file'}])
+    expect(wrapper.text()).toContain('远程新文件已上传并校验')
+    m.upload.mockResolvedValueOnce({status:'uploaded'})
+    m.api.mockRejectedValueOnce(new Error('readback unavailable'))
+    await upload();await flushPromises()
+    expect(wrapper.text()).toContain('远程新文件已上传并校验')
+    expect(wrapper.text()).toContain('目录读取失败')
+    expect(wrapper.getComponent(SftpFileTable).props('entries')).toEqual([])
+    m.upload.mockResolvedValueOnce({status:'cancelled'})
+    await upload();await flushPromises()
+    expect(wrapper.text()).toContain('已取消上传')
+    expect(m.api).toHaveBeenCalledTimes(3)
+    let complete!:(value:{status:string})=>void
+    m.upload.mockImplementationOnce(()=>new Promise(resolve=>{complete=resolve}))
+    await upload();await flushPromises()
+    await wrapper.setProps({session:{...session,session_handle:10}})
+    complete({status:'uploaded'});await flushPromises()
+    expect(m.api).toHaveBeenCalledTimes(3)
+    expect(wrapper.text()).not.toContain('远程新文件已上传并校验')
+  }finally{wrapper.unmount()}
+})
