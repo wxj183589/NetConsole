@@ -2,6 +2,12 @@ import { getIntegerQuickPingHistory, integerQuickPingIdText, quickPingHistoryTar
 import { exactHistoryReceiptTime, getEnrolledHeartbeatFact, historyReceiptUtc, historyScopeMatches, type HistoryIndexItem, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
 
 export type PageProbe = {target:HistorySelection & {name:string};item:HistoryIndexItem}
+export type VerifiedPageProbe = {
+  target: PageProbe['target']; source: string; generation: string; collection: string; sequence: bigint
+  observedAddress: string | null; returned: boolean; receivedAt: string
+  outcome: 'REPLY' | 'NO_REPLY'; rttMs: number | null
+}
+export type VerifiedProbeChartRow = Record<string, unknown> & { proof: VerifiedPageProbe }
 const native='ENROLLED_TASKS_RAW_FACTS_RECONCILED',peer='ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED'
 function inputId(value:unknown){
   const id=integerQuickPingIdText(value)
@@ -15,9 +21,9 @@ function validOutcome(fact:{outcome:string;rtt_ms:number|null}){
 /** Only the exact already-loaded metadata page is eligible for plotting.
  * Reconcile every selected observation independently; do not use the other
  * probes returned in a complete QP run to extend the page or time scope. */
-export async function verifyPageProbeChart(rows:PageProbe[],signal:AbortSignal):Promise<Array<Record<string,unknown>>>{
+export async function verifyPageProbeChart(rows:PageProbe[],signal:AbortSignal):Promise<VerifiedProbeChartRow[]>{
   if(rows.length>32)throw Error('本页探测数量超出上限')
-  const chart:Array<Record<string,unknown>>=[]
+  const chart:VerifiedProbeChartRow[]=[]
   const qp=new Map<string,IntegerQuickPingHistory>(),seen=new Set<string>(),labels=new Map<string,Map<string,string>>()
   for(const {target,item} of rows){
     signal.throwIfAborted()
@@ -25,7 +31,9 @@ export async function verifyPageProbeChart(rows:PageProbe[],signal:AbortSignal):
     const device=inputId(item.device_id),address=inputId(item.address_id),source=inputId(item.source_id),generation=inputId(item.generation_id)
     if(device!==selection.deviceId||address!==selection.addressId||item.role!==selection.role
       ||!exactHistoryReceiptTime(item.received_at,item.received_utc)||item.received_utc<selection.from||item.received_utc>=selection.before)throw Error('本页探测与所选范围不匹配')
-    const identity=[selection.kind,device,address,item.run_id??item.session_id,item.sequence].join(':')
+    const collection=inputId(item.run_id??item.session_id)
+    const sequence=selection.kind==='QUICK_PING' && item.sequence===0 ? 0n : BigInt(inputId(item.sequence))
+    const identity=[selection.kind,device,address,item.role,source,generation,collection,sequence].join(':')
     if(seen.has(identity))throw Error('本页重复探测身份')
     seen.add(identity)
     let fact:{received_at:string;outcome:string;rtt_ms:number|null},observedAddress:string|null,returned=false
@@ -66,7 +74,9 @@ export async function verifyPageProbeChart(rows:PageProbe[],signal:AbortSignal):
     const targetKey=device+':'+address
     if(!identities.has(targetKey))identities.set(targetKey,identities.size?baseLabel+'（另一登记地址 '+(identities.size+1)+'）':baseLabel)
     chart.push({target_ip:identities.get(targetKey)!,received_at:fact.received_at,status:fact.outcome==='REPLY'?'SUCCESS':'PACKET_LOSS',
-      rtt_display_ms:fact.rtt_ms,loss_percent:fact.outcome==='REPLY'?0:100})
+      rtt_display_ms:fact.rtt_ms,loss_percent:fact.outcome==='REPLY'?0:100,
+      proof:{target,source,generation,collection,sequence,observedAddress,returned,receivedAt:item.received_utc,
+        outcome:fact.outcome==='REPLY'?'REPLY':'NO_REPLY',rttMs:fact.rtt_ms}})
   }
   return chart
 }

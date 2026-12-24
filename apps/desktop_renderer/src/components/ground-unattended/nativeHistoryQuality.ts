@@ -1,0 +1,50 @@
+import type { VerifiedPageProbe } from './nativeHistoryPageProbeEvidence'
+
+export type QualityTarget = VerifiedPageProbe['target'] & { address: string }
+const laneKey = (t: VerifiedPageProbe['target']) => JSON.stringify([t.siteId, t.deviceId, t.addressId, t.role, t.kind])
+
+/** Page-local statistics, not an estimate of vehicle availability or schedule coverage. */
+export function summarizeHistoryQuality(targets: readonly QualityTarget[], probes: readonly VerifiedPageProbe[]) {
+  const byLane = new Map<string, VerifiedPageProbe[]>()
+  for (const probe of probes) {
+    const key = laneKey(probe.target)
+    const lane = byLane.get(key) ?? []
+    lane.push(probe)
+    byLane.set(key, lane)
+  }
+  return [...new Map(targets.map(target => [laneKey(target), target] as const))].map(([key, target]) => {
+    const lane = byLane.get(key) ?? []
+    const rtts = lane.flatMap(probe => probe.rttMs === null ? [] : [probe.rttMs]).sort((a, b) => a - b)
+    const percentile = (fraction: number) => rtts[Math.ceil(fraction * rtts.length) - 1] ?? null
+    const missingReplies = lane.filter(probe => probe.outcome === 'NO_REPLY').length
+    const streams = new Map<string, VerifiedPageProbe[]>()
+    for (const probe of lane) {
+      const stream = JSON.stringify([probe.source, probe.generation, probe.collection, probe.observedAddress, probe.returned])
+      const entries = streams.get(stream) ?? []
+      entries.push(probe)
+      streams.set(stream, entries)
+    }
+    let missingSequences = 0n
+    const runs: { first: VerifiedPageProbe; last: VerifiedPageProbe; count: number }[] = []
+    for (const entries of streams.values()) {
+      entries.sort((a, b) => a.sequence < b.sequence ? -1 : a.sequence > b.sequence ? 1 : 0)
+      let previous: VerifiedPageProbe | undefined
+      let streak: typeof runs[number] | undefined
+      for (const probe of entries) {
+        if (previous && probe.sequence > previous.sequence + 1n) missingSequences += probe.sequence - previous.sequence - 1n
+        if (!previous || probe.sequence !== previous.sequence + 1n || probe.receivedAt < previous.receivedAt) streak = undefined
+        if (probe.outcome === 'REPLY') streak = undefined
+        else if (streak) {
+          streak.last = probe
+          if (++streak.count === 2) runs.push(streak)
+        } else streak = { first: probe, last: probe, count: 1 }
+        previous = probe
+      }
+    }
+    return { key, target, total: lane.length, missingReplies, rttCount: rtts.length,
+      lossRate: lane.length ? missingReplies / lane.length * 100 : null,
+      min: rtts[0] ?? null, p50: percentile(0.5), p95: percentile(0.95), max: rtts.at(-1) ?? null,
+      missingSequences: lane.length ? missingSequences : null, runs }
+  }).sort((a, b) => a.target.deviceId.localeCompare(b.target.deviceId) || a.target.kind.localeCompare(b.target.kind)
+    || Number(a.target.role === 'BACKUP') - Number(b.target.role === 'BACKUP'))
+}

@@ -1,0 +1,35 @@
+import { expect, it } from 'vitest'
+import { summarizeHistoryQuality, type QualityTarget } from './nativeHistoryQuality'
+import type { VerifiedPageProbe } from './nativeHistoryPageProbeEvidence'
+
+const stamp = '2026-12-21T00:00:00.000Z'
+const primary: QualityTarget = { siteId:'19', launchId:'a'.repeat(32), deviceId:'17', name:'列车同名', addressId:'13',
+  address:'192.0.2.1', role:'PRIMARY', kind:'HEARTBEAT', from:stamp, before:'2026-12-21T01:00:00.000Z' }
+const backup = {...primary, addressId:'14', address:'192.0.2.2', role:'BACKUP' as const }
+const quick = {...primary, kind:'QUICK_PING' as const }
+const other = {...primary, deviceId:'18'}
+function probe(target: QualityTarget, sequence: bigint, rttMs: number | null, extra: Partial<VerifiedPageProbe> = {}): VerifiedPageProbe {
+  return { target, sequence, source:'1', generation:'2', collection:'3', observedAddress:target.address, returned:false,
+    receivedAt:stamp, outcome:rttMs === null ? 'NO_REPLY' : 'REPLY', rttMs, ...extra }
+}
+
+it('uses only proven attempts, preserves true zero RTT, and keeps missing backup, other devices and Quick Ping separate', () => {
+  const rows = summarizeHistoryQuality([backup, primary, quick, other], [probe(primary, 1n, 0), probe(primary, 2n, 10),
+    probe(primary, 3n, 80), probe(primary, 4n, null), probe(quick, 0n, null), probe(other, 1n, 100)])
+  expect(rows.map(row => [row.target.deviceId, row.target.kind, row.target.role, row.total])).toEqual([
+    ['17','HEARTBEAT','PRIMARY',4], ['17','HEARTBEAT','BACKUP',0], ['17','QUICK_PING','PRIMARY',1], ['18','HEARTBEAT','PRIMARY',1],
+  ])
+  expect(rows[0]).toMatchObject({ missingReplies:1, lossRate:25, min:0, p50:10, p95:80, max:80, rttCount:3 })
+  expect(rows[1]).toMatchObject({ lossRate:null, min:null, missingSequences:null, runs:[] })
+  expect(rows[2]).toMatchObject({ lossRate:100, min:null, rttCount:0 })
+})
+
+it('does not count missing sequence numbers as loss or join streaks across source, generation, run, address or origin', () => {
+  const [row] = summarizeHistoryQuality([primary], [probe(primary, 3n, null), probe(primary, 1n, null),
+    probe(primary, 2n, null), probe(primary, 6n, null), probe(primary, 7n, null, {returned:true}),
+    probe(primary, 7n, null, {source:'2'}), probe(primary, 8n, null, {generation:'3'}),
+    probe(primary, 9n, null, {collection:'4'}), probe(primary, 10n, null, {observedAddress:'192.0.2.90'}),
+    probe(primary, 7n, 0), probe(primary, 8n, null),
+  ])
+  expect(row).toMatchObject({ total:11, missingReplies:10, missingSequences:2n, runs:[{count:3, first:{sequence:1n}, last:{sequence:3n}}] })
+})
