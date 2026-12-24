@@ -5,10 +5,12 @@ import { getNativeMrHistory, meshObservationDownloadRequest, type MrHistoryTarge
 import type { HistoryV2Event } from '../../types/historyV2'
 import { formatBusinessDateTime } from '../../utils/dateTime'
 import { t } from '../../i18n/runtime'
+import GroundNativeMrRssi from './GroundNativeMrRssi.vue'
 const props=defineProps<{target:MrHistoryTarget;focused:string|null;ac?:boolean;peer?:boolean;copied?:boolean}>()
 const emit=defineEmits<{markers:[events:HistoryV2Event[]]}>()
 const commands=ref<MrCommand[]>([]), loading=ref(false), error=ref(false), cancelled=ref(false), loaded=ref(false)
 const index=ref(0), next=ref<MrHistoryCursor|null>(null), cursors=ref<(MrHistoryCursor|undefined)[]>([undefined])
+const chartFocused=ref<string|null>(null)
 let controller:AbortController|undefined
 const attempted=ref<{page:number;after?:MrHistoryCursor}>()
 let visible=true
@@ -26,7 +28,7 @@ async function load(page=0,after?:MrHistoryCursor){
     const result=await getNativeMrHistory(props.target,{after,signal:request.signal,...(props.ac?{operation:'AC_MESH_LINK' as const}:{}),...(props.peer?{peer:true}:{}),...(props.copied?{copied:true}:{})})
     if(controller!==request||request.signal.aborted)return
     attempted.value=undefined
-    commands.value=result.items;next.value=result.next_cursor;loaded.value=true;index.value=page;cursors.value[page]=after;cursors.value.splice(page+1)
+    chartFocused.value=null;commands.value=result.items;next.value=result.next_cursor;loaded.value=true;index.value=page;cursors.value[page]=after;cursors.value.splice(page+1)
     emit('markers',result.items.map(item=>({event_id:key(item),timestamp:utc(item.received_ns),event_type:props.ac?'AC_COMMAND_OBSERVATION':'MR_COMMAND_OBSERVATION',
       label:(props.copied?'副本 ':props.peer?'回传 ':'本机 ')+(props.ac?'AC':'MR')+' 已核证命令观测',severity:'info',source_id:String(item.source_id),time_semantic:'receive_time'})))
   }catch{if(controller===request&&!request.signal.aborted)error.value=true}
@@ -50,7 +52,7 @@ async function exportObservations(){
   }catch{if(visible&&generation===exportGeneration)exportNotice.value=failed()}
   finally{exporting.value=false}
 }
-watch(()=>[props.target,props.ac,props.peer,props.copied],()=>{exportGeneration++;exportNotice.value='';stop();commands.value=[];loaded.value=false;next.value=null;index.value=0;cursors.value=[undefined];emit('markers',[]);void load()},{immediate:true})
+watch(()=>[props.target,props.ac,props.peer,props.copied],()=>{exportGeneration++;exportNotice.value='';stop();chartFocused.value=null;commands.value=[];loaded.value=false;next.value=null;index.value=0;cursors.value=[undefined];emit('markers',[]);void load()},{immediate:true})
 onBeforeUnmount(()=>{visible=false;stop();emit('markers',[])})
 defineExpose({stop,restart:()=>load(),loading})
 </script>
@@ -66,8 +68,9 @@ defineExpose({stop,restart:()=>load(),loading})
   <el-button v-if="!copied" :disabled="exporting" :loading="exporting" @click="exportObservations">导出所选范围全部{{peer?'回传':'本机'}}观测及原始回显</el-button>
   <p v-if="!copied">导出需停止采集，最多256个完整命令、16384条观测、32 MiB；超过上限不保存部分文件。</p>
   <p v-if="exporting || exportNotice" role="status" data-testid="mesh-observation-export-status">{{ exporting ? t('ground.history.export_pending', '导出仍在进行。如已打开保存对话框，请先完成或取消。') : exportNotice }}</p>
-  <div v-for="item in commands" :key="key(item)" :class="{focused:focused===key(item)}">
-    <details :open="focused===key(item)"><summary>{{stamp(item.received_ns)}} · {{item.observed_address}} · 来源 {{item.source_id}} / 代次 {{item.generation_id}} · {{item.observations.length}} 条真实观测</summary>
+  <GroundNativeMrRssi v-if="!ac&&!peer&&!copied&&loaded&&!loading&&!error&&!cancelled" :commands="commands" :from="target.from" :before="target.before" :page="index+1" @select="chartFocused=$event" />
+  <div v-for="item in commands" :key="key(item)" :class="{focused:focused===key(item)||chartFocused===String(item.task_id)}">
+    <details :open="focused===key(item)||chartFocused===String(item.task_id)"><summary>{{stamp(item.received_ns)}} · {{item.observed_address}} · 来源 {{item.source_id}} / 代次 {{item.generation_id}} · {{item.observations.length}} 条真实观测</summary>
       <p v-if="item.terminal_at_ns">原接收时间见标题，任务终态记录：{{stamp(item.terminal_at_ns)}}</p>
       <ul><li v-for="row in item.observations" :key="row.ordinal">{{row.peer_name || row.peer_mac}} · {{row.reported_link_state}} · RSSI {{row.rssi ?? '未报告'}} ·
         <template v-if="'local_ap_name' in row">本端 {{row.local_ap_name}} · MAC {{row.local_mac}} · RX {{row.rx_packets}} / TX {{row.tx_packets}} · 设备报告时间 {{row.device_clock ?? '未报告'}}</template>
