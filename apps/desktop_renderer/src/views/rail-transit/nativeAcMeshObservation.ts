@@ -59,7 +59,7 @@ function validCollectionHistoryItem(value: unknown, snapshot: { siteId: string; 
 }
 export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () => boolean) {
   const target = ref<Target>(), observations = ref<Observation[] | null>(null), evidence = ref<NativeAcMeshEvidence | null>(null), error = ref(''), feedback = ref('')
-  const busy = ref(false), loading = ref(false), consumed = ref(false), runtimeRevision = ref(0)
+  const busy = ref(false), collecting=ref(false),stopping=ref(false), loading = ref(false), consumed = ref(false), runtimeRevision = ref(0)
   const historyItems = ref<V2CollectionHistoryItem[]>([]), historyFacts = ref<AcMeshHistoryFact[]>([]), historyLoading = ref(false)
   const currentTask = ref<AcMeshTaskState | null>(null), taskLoading = ref(false), taskError = ref('')
   const recoveryAvailable = ref(false), rawLoading = ref(false), rawError = ref(''), rawEvidence = ref<{ taskId: string; text: string } | null>(null)
@@ -70,6 +70,8 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
   let request: AbortController | undefined
   let generation = 0
   let autoRefreshTimer: ReturnType<typeof setInterval> | undefined
+  let collectionPollTimer:ReturnType<typeof setInterval>|undefined
+  let taskRequest:AbortController|undefined,stopRequest:AbortController|undefined
   const binding = computed(() => {
     if (!enabled()) return undefined
     void runtimeRevision.value
@@ -141,6 +143,8 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
     && scope.value.deviceId === snapshot.deviceId && scope.value.addressId === snapshot.addressId
   function reset() {
     if (autoRefreshTimer !== undefined) { clearInterval(autoRefreshTimer); autoRefreshTimer = undefined }
+    stopCollectionPoll();taskRequest?.abort();stopRequest?.abort();taskRequest=stopRequest=undefined
+    collecting.value=false;stopping.value=false;taskLoading.value=false
     generation++; request?.abort(); request = undefined
     target.value = undefined; observations.value = null; evidence.value = null; error.value = ''; feedback.value = ''; busy.value = false; loading.value = false; consumed.value = false
     historyItems.value = []; historyFacts.value = []; historyLoading.value = false; currentTask.value = null; taskLoading.value = false; taskError.value = ''
@@ -236,15 +240,16 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
   async function refreshCurrentTask() {
     const snapshot = scope.value, selected = target.value, revision = generation
     if (!runtimeMode.value || !snapshot || !selected) return
+    taskRequest?.abort();const controller=taskRequest=new AbortController()
     taskLoading.value = true; taskError.value = ''
     try {
-      const tasks = await getIntegerUnattendedTasks({ siteId: snapshot.siteId, launchId: snapshot.launchId } satisfies IntegerUnattendedScope)
-      if (!same(snapshot, revision)) return
+      const tasks = await getIntegerUnattendedTasks({ siteId: snapshot.siteId, launchId: snapshot.launchId } satisfies IntegerUnattendedScope,controller.signal)
+      if (!same(snapshot, revision)||taskRequest!==controller||controller.signal.aborted) return
       const run = tasks.other_runs.find(item => item.owner === 'ac_mesh_link')
       const task = tasks.mesh_tasks!==undefined
         ? tasks.mesh_tasks.find(item => item.operation === 'AC_MESH_LINK' && String(item.target.device_id)===selected.deviceId
           && String(item.target.address_id)===selected.addressId && item.target.address===selected.address && item.target.role===selected.role)
-        : run?.tasks.find(item => item.operation === 'AC_MESH_LINK')
+        : runtimeMode.value?undefined:run?.tasks.find(item => item.operation === 'AC_MESH_LINK')
       currentTask.value = task ? {
         taskId: String(task.task_id), sessionId: String(task.session_id), state: task.state, outcome: task.outcome,
         factCount: task.fact_count, rawReceiptSha256: historyItems.value.find(item => item.task_id === String(task.task_id))?.raw_receipt_sha256
@@ -252,26 +257,31 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
         individualCancelAvailable: task.individual_cancel_available === true,
       } : null
     } catch (cause) {
-      if (same(snapshot, revision)) { currentTask.value = null; taskError.value = String(cause) }
+      if (same(snapshot, revision)&&taskRequest===controller&&!controller.signal.aborted) { currentTask.value = null; taskError.value = String(cause) }
     } finally {
-      if (same(snapshot, revision)) taskLoading.value = false
+      if (same(snapshot, revision)&&taskRequest===controller) taskLoading.value = false
     }
   }
   async function stopCurrentTask() {
     const snapshot = scope.value, task = currentTask.value, revision = generation
-    if (!snapshot || !task || !task.individualCancelAvailable || busy.value) return
-    busy.value = true; taskError.value = ''; feedback.value = ''
+    if (!snapshot || !task || !task.individualCancelAvailable || stopping.value || (busy.value&&!collecting.value)) return
+    busy.value=true;stopping.value=true;taskError.value='';feedback.value=''
+    const controller=stopRequest=new AbortController()
     try {
       const result = await cancelIntegerFiniteTask({ siteId: snapshot.siteId, launchId: snapshot.launchId }, {
         taskId: task.taskId, sessionId: task.sessionId, operation: 'AC_MESH_LINK',
-      })
-      if (!same(snapshot, revision)) return
-      feedback.value = result.drain === 'DRAINED' ? 'AC Mesh-Link 任务已停止并完成排空' : 'AC Mesh-Link 已请求停止，仍在排空；请稍后读取状态'
-      await refreshCurrentTask(); await loadHistory()
+      },controller.signal)
+      if (!same(snapshot, revision)||controller.signal.aborted) return
+      await refreshCurrentTask()
+      if(!same(snapshot,revision)||controller.signal.aborted)return
+      if(result.drain==='DRAINED')feedback.value='AC Mesh-Link 任务已停止并完成排空'
+      else if(collecting.value||!currentTask.value||currentTask.value.taskId===task.taskId&&
+        !['COMPLETED','RAW_ONLY','FAILED','CANCELLED'].includes(currentTask.value.state))
+        feedback.value='AC Mesh-Link 已请求停止，仍在排空；请稍后读取状态'
     } catch (cause) {
       if (same(snapshot, revision)) taskError.value = String(cause)
     } finally {
-      if (same(snapshot, revision)) busy.value = false
+      if (same(snapshot, revision)) {stopping.value=false;busy.value=collecting.value;stopRequest=undefined}
     }
   }
   async function recoverCurrent() {
@@ -315,12 +325,21 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
     if (!runtimeMode.value || autoRefreshTimer !== undefined) return
     autoRefreshTimer = setInterval(() => { void refreshReadback() }, 10_000)
   }
+  function stopCollectionPoll(){
+    if(collectionPollTimer!==undefined){clearInterval(collectionPollTimer);collectionPollTimer=undefined}
+  }
+  function startCollectionPoll(){
+    if(!runtimeMode.value||collectionPollTimer!==undefined)return
+    collectionPollTimer=setInterval(()=>{
+      if(collecting.value&&!stopping.value&&!taskLoading.value)void refreshCurrentTask()
+    },1000)
+  }
   const canCollect = computed(() => !!target.value && !!scope.value && observations.value !== null && !error.value && !blocked() && !busy.value && !consumed.value
-    && !recoveryAvailable.value && canRequestV2NativeCollection('ac-mesh-link', target.value.deviceId, target.value.addressId))
+    && !recoveryAvailable.value && (!runtimeMode.value||!currentTask.value?.individualCancelAvailable) && canRequestV2NativeCollection('ac-mesh-link', target.value.deviceId, target.value.addressId))
   async function collect() {
     const snapshot = scope.value, selected = target.value, revision = generation
     if (!snapshot || !selected || !canCollect.value) return
-    busy.value = true; error.value = ''; feedback.value = ''
+    busy.value=true;collecting.value=true;error.value='';feedback.value='';startCollectionPoll()
     try {
       const result = await requestV2NativeCollection({ operation: 'ac-mesh-link', deviceId: selected.deviceId, addressId: selected.addressId }) as NativeAcMeshCollectionResult
       if (!same(snapshot, revision)) return
@@ -337,7 +356,7 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
         raw_receipt_sha256: evidenceDigest(result.raw_receipt_sha256),
       }
     } catch (cause) { if (same(snapshot, revision)) { consumed.value = true; recoveryAvailable.value = true; error.value = String(cause) } }
-    finally { if (same(snapshot, revision)) busy.value = false }
+    finally { if (same(snapshot, revision)) {collecting.value=false;stopCollectionPoll();busy.value=stopping.value} }
   }
   async function refreshAfterBatch(result: V2MeshBatchResult): Promise<void> {
     const selected = target.value
@@ -358,7 +377,7 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
   watch(() => { const value = scope.value; return value ? [value.siteId,value.launchId,value.deviceId,value.addressId].join('/') : '' }, () => { void loadTarget() }, { immediate: true })
   const remove = onPlatformRuntimeStatusChanged(() => { runtimeRevision.value++ })
   onBeforeUnmount(() => { remove(); resetCatalog(); reset() })
-  return { target, observations, evidence, error, feedback, busy, loading, canCollect, collect, loadObservations, refreshAfterBatch, runtimeMode,
+  return { target, observations, evidence, error, feedback, busy, collecting, stopping, loading, canCollect, collect, loadObservations, refreshAfterBatch, runtimeMode,
     controllers, addresses, controllerId, addressId, search, cursor, catalogLoading, catalogError, loadControllers, selectController,
     historyItems, historyFacts, historyLoading, loadHistory, currentTask, taskLoading, taskError, stopCurrentTask, recoveryAvailable, recoverCurrent,
     rawLoading, rawError, rawEvidence, loadRaw, refreshReadback }

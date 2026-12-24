@@ -88,7 +88,7 @@ function validCollectionHistoryItem(value: unknown, snapshot: { siteId: string; 
 
 export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () => boolean) {
   const target = ref<Target>(), observations = ref<MrMeshObservation[] | null>(null), error = ref(''), feedback = ref('')
-  const busy = ref(false), loading = ref(false), consumed = ref(false), runtimeRevision = ref(0)
+  const busy = ref(false), collecting=ref(false),stopping=ref(false), loading = ref(false), consumed = ref(false), runtimeRevision = ref(0)
   const devices = ref<IntegerCatalogDevice[]>([]), addresses = ref<IntegerCatalogDeviceDetail['addresses']['items']>([])
   const deviceId = ref(''), addressId = ref(''), search = ref(''), cursor = ref<IntegerWireId | null>(null), catalogLoading = ref(false), catalogError = ref('')
   const historyItems = ref<V2CollectionHistoryItem[]>([]), historyLoading = ref(false)
@@ -102,6 +102,8 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
   let generation = 0
   let historyRange: { fromNs: string; beforeNs: string } | undefined
   let autoRefreshTimer: ReturnType<typeof setInterval> | undefined
+  let collectionPollTimer:ReturnType<typeof setInterval>|undefined
+  let taskRequest:AbortController|undefined,stopRequest:AbortController|undefined
 
   const binding = computed(() => {
     if (!enabled()) return undefined
@@ -188,6 +190,8 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
 
   function reset() {
     if (autoRefreshTimer !== undefined) { clearInterval(autoRefreshTimer); autoRefreshTimer = undefined }
+    stopCollectionPoll();taskRequest?.abort();stopRequest?.abort();taskRequest=stopRequest=undefined
+    collecting.value=false;stopping.value=false;taskLoading.value=false
     generation++; request?.abort(); request = undefined
     target.value = undefined; observations.value = null; error.value = ''; feedback.value = ''; busy.value = false; loading.value = false
     consumed.value = false; historyItems.value = []; historyLoading.value = false; historyHasMore.value = false; historyCursor.value = null
@@ -284,15 +288,16 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
   async function refreshCurrentTask() {
     const snapshot = scope.value, selected = target.value, revision = generation
     if (!snapshot || !selected) return
+    taskRequest?.abort();const controller=taskRequest=new AbortController()
     taskLoading.value = true; taskError.value = ''
     try {
-      const tasks = await getIntegerUnattendedTasks({ siteId: snapshot.siteId, launchId: snapshot.launchId } satisfies IntegerUnattendedScope)
-      if (!same(snapshot, revision)) return
+      const tasks = await getIntegerUnattendedTasks({ siteId: snapshot.siteId, launchId: snapshot.launchId } satisfies IntegerUnattendedScope,controller.signal)
+      if (!same(snapshot, revision)||taskRequest!==controller||controller.signal.aborted) return
       const run = tasks.other_runs.find(item => item.owner === 'mr_mesh_link')
       const task = tasks.mesh_tasks!==undefined
         ? tasks.mesh_tasks.find(item => item.operation === 'MR_MESH_LINK' && String(item.target.device_id)===selected.deviceId
           && String(item.target.address_id)===selected.addressId && item.target.address===selected.address && item.target.role===selected.role)
-        : run?.tasks.find(item => item.operation === 'MR_MESH_LINK')
+        : runtimeMode.value?undefined:run?.tasks.find(item => item.operation === 'MR_MESH_LINK')
       currentTask.value = task ? {
         taskId: String(task.task_id), sessionId: String(task.session_id), state: task.state, outcome: task.outcome,
         factCount: task.fact_count,
@@ -301,28 +306,32 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
         individualCancelAvailable: task.individual_cancel_available === true,
       } : null
     } catch (cause) {
-      if (same(snapshot, revision)) { currentTask.value = null; taskError.value = String(cause) }
+      if (same(snapshot, revision)&&taskRequest===controller&&!controller.signal.aborted) { currentTask.value = null; taskError.value = String(cause) }
     } finally {
-      if (same(snapshot, revision)) taskLoading.value = false
+      if (same(snapshot, revision)&&taskRequest===controller) taskLoading.value = false
     }
   }
 
   async function stopCurrentTask() {
     const snapshot = scope.value, task = currentTask.value, revision = generation
-    if (!snapshot || !task || !task.individualCancelAvailable || busy.value) return
-    busy.value = true; taskError.value = ''; feedback.value = ''
+    if (!snapshot || !task || !task.individualCancelAvailable || stopping.value || (busy.value&&!collecting.value)) return
+    busy.value=true;stopping.value=true;taskError.value='';feedback.value=''
+    const controller=stopRequest=new AbortController()
     try {
       const result = await cancelIntegerFiniteTask({ siteId: snapshot.siteId, launchId: snapshot.launchId }, {
         taskId: task.taskId, sessionId: task.sessionId, operation: 'MR_MESH_LINK',
-      })
-      if (!same(snapshot, revision)) return
-      feedback.value = result.drain === 'DRAINED' ? 'MR Mesh-Link 任务已停止并完成排空' : 'MR Mesh-Link 已请求停止，仍在排空；请稍后读取状态'
+      },controller.signal)
+      if (!same(snapshot, revision)||controller.signal.aborted) return
       await refreshCurrentTask()
-      await loadHistory()
+      if(!same(snapshot,revision)||controller.signal.aborted)return
+      if(result.drain==='DRAINED')feedback.value='MR Mesh-Link 任务已停止并完成排空'
+      else if(collecting.value||!currentTask.value||currentTask.value.taskId===task.taskId&&
+        !['COMPLETED','RAW_ONLY','FAILED','CANCELLED'].includes(currentTask.value.state))
+        feedback.value='MR Mesh-Link 已请求停止，仍在排空；请稍后读取状态'
     } catch (cause) {
       if (same(snapshot, revision)) taskError.value = String(cause)
     } finally {
-      if (same(snapshot, revision)) busy.value = false
+      if (same(snapshot, revision)) {stopping.value=false;busy.value=collecting.value;stopRequest=undefined}
     }
   }
 
@@ -375,14 +384,24 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
     autoRefreshTimer = setInterval(() => { void refreshReadback() }, 10_000)
   }
 
+  function stopCollectionPoll(){
+    if(collectionPollTimer!==undefined){clearInterval(collectionPollTimer);collectionPollTimer=undefined}
+  }
+  function startCollectionPoll(){
+    if(!runtimeMode.value||collectionPollTimer!==undefined)return
+    collectionPollTimer=setInterval(()=>{
+      if(collecting.value&&!stopping.value&&!taskLoading.value)void refreshCurrentTask()
+    },1000)
+  }
   const canCollect = computed(() => !!target.value && !!scope.value && observations.value !== null && !error.value
     && !blocked() && !busy.value && !consumed.value && !recoveryAvailable.value
+    && (!runtimeMode.value||!currentTask.value?.individualCancelAvailable)
     && canRequestV2NativeCollection(operation, target.value.deviceId, target.value.addressId))
 
   async function collect() {
     const snapshot = scope.value, selected = target.value, revision = generation
     if (!snapshot || !selected || !canCollect.value) return
-    busy.value = true; error.value = ''; feedback.value = ''
+    busy.value=true;collecting.value=true;error.value='';feedback.value='';startCollectionPoll()
     try {
       const result = await requestV2NativeCollection({ operation, deviceId: selected.deviceId, addressId: selected.addressId })
       if (!same(snapshot, revision)) return
@@ -394,7 +413,7 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
     } catch (cause) {
       if (same(snapshot, revision)) { consumed.value = !runtimeMode.value; recoveryAvailable.value = true; error.value = String(cause) }
     } finally {
-      if (same(snapshot, revision)) busy.value = false
+      if (same(snapshot, revision)) {collecting.value=false;stopCollectionPoll();busy.value=stopping.value}
     }
   }
 
@@ -414,7 +433,7 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
   }, { immediate: true })
   const remove = onPlatformRuntimeStatusChanged(() => { runtimeRevision.value++ })
   onBeforeUnmount(() => { remove(); resetCatalog(); reset() })
-  return { target, observations, error, feedback, busy, loading, canCollect, collect, loadHistory, loadMoreHistory, refreshAfterBatch, runtimeMode, devices, addresses,
+  return { target, observations, error, feedback, busy, collecting, stopping, loading, canCollect, collect, loadHistory, loadMoreHistory, refreshAfterBatch, runtimeMode, devices, addresses,
     deviceId, addressId, search, cursor, catalogLoading, catalogError, loadDevices, selectDevice, historyItems, historyLoading,
     historyHasMore, currentTask, taskLoading, taskError, stopCurrentTask, recoveryAvailable, recoverCurrent, rawLoading, rawError, rawEvidence, loadRaw, refreshReadback }
 }

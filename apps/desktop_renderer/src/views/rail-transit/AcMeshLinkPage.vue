@@ -96,7 +96,7 @@ onBeforeUnmount(() => { generation++; request?.abort(); apRequest?.abort() })
       <span v-if="native.target.value">{{ native.target.value.name }} · {{ native.target.value.address }} ({{ native.target.value.role }})</span>
       <el-button type="primary" :icon="Refresh" :loading="native.busy.value" :disabled="!native.canCollect.value" @click="native.collect">{{ t('ground.v2.refresh_mesh', '刷新 Mesh-Link') }}</el-button>
       <el-button :disabled="!native.target.value || native.busy.value || native.historyLoading.value" @click="native.runtimeMode.value ? native.loadHistory() : native.loadObservations()">{{ native.runtimeMode.value ? '读取 History' : '读取已确认观测' }}</el-button>
-      <el-button v-if="native.currentTask.value?.individualCancelAvailable" data-testid="ac-mesh-stop" :disabled="native.busy.value" @click="native.stopCurrentTask">停止当前任务</el-button>
+      <el-button v-if="native.currentTask.value?.individualCancelAvailable" data-testid="ac-mesh-stop" :disabled="native.stopping.value || (native.busy.value && !native.collecting.value)" :loading="native.stopping.value" @click="native.stopCurrentTask">停止当前任务</el-button>
       <el-button v-if="native.recoveryAvailable.value" data-testid="ac-mesh-recover" type="warning" :disabled="native.busy.value" @click="native.recoverCurrent">确认恢复/排空</el-button>
     </div>
   </div>
