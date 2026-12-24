@@ -19,8 +19,10 @@ import { loadUiPreference, readUiPreference, saveUiPreference } from '../../plat
 import type { InventoryDevice } from '../../api/v2DeviceInventory'
 import { useDeviceInventory, type InventoryDetailPosition } from './useDeviceInventory'
 import { useDeviceInventoryWrite } from './useDeviceInventoryWrite'
+import { t } from '../../i18n/runtime'
 import { identity } from './deviceInventoryIdentity'
-import { getRuntimeConfig, getPlatformAdapter } from '../../platform/runtime'
+import { downloadBackendResource, getRuntimeConfig, getPlatformAdapter } from '../../platform/runtime'
+import { exportDefinition } from '../../platform/exportActionRegistry'
 
 const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string }>()
 const inventory = useDeviceInventory(props)
@@ -42,7 +44,7 @@ const consoleMenu: NcDataTableContextMenuItem<InventoryDevice>[] = [{
 }]
 const router = inject(routerKey, undefined)
 const {
-  rows, tree, organizations, names, searchInput, group, kind, size, page, next, loading, loaded, error, organizationError,
+  rows, tree, organizations, names, searchInput, search, group, kind, size, page, next, loading, loaded, error, organizationError,
   selected, detail, detailLoading, detailError, load, loadOrganizations, searchDevices, selectGroup,
   previousPage, nextPage, showDetail, closeDetail, presentVerifiedDetail,
   fitApSearchInput, fitApSearch, searchFitAps,
@@ -319,6 +321,38 @@ function refresh() { void loadOrganizations(); void load(true); void refreshCapa
 function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
   if (currentDetailScope() && detail.value) void showDetail(detail.value.device, part)
 }
+const exportBusy = ref(false)
+const exportMessage = ref('')
+let exportRevision = 0
+watch(() => [props.expectedSiteId, props.expectedLaunchId, group.value, kind.value, search.value], () => {
+  exportRevision++; exportMessage.value = ''
+}, { flush: 'sync' })
+onBeforeUnmount(() => exportRevision++)
+function currentInventoryScope() {
+  const runtime = getRuntimeConfig().integerPersistentReadOnly
+  return runtime?.siteId === props.expectedSiteId && runtime.launchId === props.expectedLaunchId
+}
+async function exportInventory() {
+  if (exportBusy.value || busy.value || loading.value || !loaded.value || error.value || !rows.value.length) return
+  if (!currentInventoryScope()) return
+  const revision = exportRevision
+  const query: Record<string, string> = { site_id: props.expectedSiteId, requested_launch_id: props.expectedLaunchId }
+  if (group.value === '__ungrouped__') query.unassigned = 'true'
+  else if (group.value) query.org_id = group.value
+  if (kind.value) query.kind = kind.value
+  if (search.value) query.search = search.value
+  exportBusy.value = true; exportMessage.value = ''
+  try {
+    const result = await downloadBackendResource({ apiPath: '/api/v2/integer/catalog/device-archive/export', query,
+      suggestedName: 'NetConsole-V2-设备档案.csv', filters: exportDefinition('devices.csv').filters })
+    if (revision !== exportRevision || !currentInventoryScope()) return
+    if (result.status === 'saved') exportMessage.value = t('devices.inventory.csv_saved', '已保存当前筛选范围的设备档案 CSV。')
+    else if (result.status === 'started') exportMessage.value = t('devices.inventory.csv_started', '浏览器已开始下载，尚未确认本地保存。')
+    else if (result.status === 'failed') exportMessage.value = t('devices.inventory.csv_failed', 'CSV 导出未确认。请检查保存位置。范围超过 5000 台或 16 MiB 时请缩小筛选。')
+  } catch {
+    if (revision === exportRevision && currentInventoryScope()) exportMessage.value = t('devices.inventory.csv_failed', 'CSV 导出未确认。请检查保存位置。范围超过 5000 台或 16 MiB 时请缩小筛选。')
+  } finally { exportBusy.value = false }
+}
 </script>
 
 <template>
@@ -343,7 +377,9 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
             <el-button data-testid="inventory-create" type="primary" :icon="Plus" :disabled="!capability.create || busy" @click="openCreate(group)">新建设备</el-button>
             <el-button :icon="Refresh" :loading="loading" @click="refresh">刷新</el-button>
             <el-button data-testid="inventory-batch-import" :disabled="!batchCreateAllowed||busy" @click="importOpen=true">导入</el-button>
-            <el-button disabled title="当前运行范围未授权导出">导出</el-button>
+            <el-button :loading="exportBusy" :disabled="exportBusy || busy || loading || !loaded || !!error || !rows.length"
+              :title="t('devices.inventory.csv_help', '导出当前筛选范围的只读档案，包含全部管理地址。不是四列 Excel 导入模板，也不是完整备份。')"
+              @click="exportInventory">{{ t('devices.inventory.csv_export', '导出 CSV') }}</el-button>
             <el-dropdown trigger="click">
               <el-button :icon="MoreFilled">更多操作</el-button>
               <template #dropdown><el-dropdown-menu>
@@ -355,6 +391,7 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
             </el-dropdown>
           </div>
         </div>
+        <p v-if="exportMessage" class="content-card device-batch-bar" role="status">{{ exportMessage }}</p>
         <p v-if="batchOrganizationSummary" class="content-card device-batch-bar" role="status">{{batchOrganizationSummary}}</p>
         <p v-if="batchRetireSummary" class="content-card device-batch-bar" role="status">{{ batchRetireSummary }}</p>
         <div v-if="selection.length" class="content-card device-batch-bar" role="group" aria-label="已选设备操作">

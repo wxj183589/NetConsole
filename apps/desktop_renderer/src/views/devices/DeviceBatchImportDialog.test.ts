@@ -67,6 +67,12 @@ it('clears picker on cancel and accepts the same xlsx again before native enroll
   expect(m.create).toHaveBeenCalledExactlyOnceWith('8',m.scope.launchId,text,{org_id:'1',name:'Line',kind:'line',parent_org_id:null},'1'.repeat(64))
   w.unmount()
 })
+it('states that four-column Excel imports only add one primary and one backup address',async()=>{
+  const w=await open()
+  expect(w.text()).toContain('每台设备仅支持一主一备，不覆盖既有设备')
+  expect(w.text()).toContain('档案 CSV 不能直接导入，也不能作为完整备份')
+  w.unmount()
+})
 
 it('requires explicit sheet selection and clears a previous preview when changing sheets',async()=>{
   const w=await open()

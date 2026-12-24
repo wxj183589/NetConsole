@@ -112,6 +112,16 @@ const LOCAL_PATH_SELECTION_ENTRIES = [
 ] as const
 
 describe('visible import/export entry audit', () => {
+  it('uses the existing bounded archive response for explicit device inventory CSV saves', () => {
+    const source = readSource('views/devices/DeviceManagementInventory.vue')
+    const body = functionBody(source, 'exportInventory')
+    expect(body).toContain("downloadBackendResource({ apiPath: '/api/v2/integer/catalog/device-archive/export'")
+    expect(body).toContain("exportDefinition('devices.csv').filters")
+    expect(body).not.toContain('destinationPath')
+    expect(source).toContain('@click="exportInventory"')
+    expect(source).not.toContain('chooseSavePath(')
+    expect(source).not.toContain('anchor.download')
+  })
   it('saves existing service-root files only on explicit user action through the fixed bridge request', () => {
     const source = readSource('views/file-management/FileWorkspacePanel.vue')
     const body = functionBody(source, 'download')
