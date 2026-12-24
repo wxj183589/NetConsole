@@ -1034,6 +1034,11 @@ def test_quick_ping_checkpoint_recovers_exact_admission_after_checkpoint_gap(mon
 
 
 def test_completed_ac_resource_import_recovers_missing_history_raw_binding(isolated):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
     from threading import Event
     from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
@@ -1075,8 +1080,32 @@ def test_completed_ac_resource_import_recovers_missing_history_raw_binding(isola
         assert original is not None
         db.execute("DELETE FROM collection_history_index WHERE task_id=?", (task_id,))
         db.commit()
-    duplicate = import_machine_return(site, package, source_id=source, generation_id=generation)
-    assert not duplicate.imported and duplicate.task_bindings == first.task_bindings
+    repo_root = Path(__file__).resolve().parents[1]
+    child_code = """
+import json
+import sys
+from pathlib import Path
+from netconsole.application.rail_transit.v2_machine_transfer import import_machine_return
+from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
+site = PersistentIntegerSite(Path(sys.argv[1]), int(sys.argv[2]))
+result = import_machine_return(site, Path(sys.argv[5]), source_id=int(sys.argv[3]), generation_id=int(sys.argv[4]))
+print(json.dumps({"imported": result.imported, "task_bindings": result.task_bindings}))
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        str(path) for path in (repo_root / "src", repo_root / "tests", env.get("PYTHONPATH", "")) if path
+    )
+    env["NETCONSOLE_RUNTIME_MODE"] = "test"
+    env["NETCONSOLE_ALLOW_PRODUCTION_WRITE"] = "0"
+    env.pop("NETCONSOLE_DEV_REAL_DATA", None)
+    child = subprocess.run(
+        [sys.executable, "-c", child_code, str(site.directory.parent), str(site.site_id), str(source),
+         str(generation), str(package)],
+        cwd=repo_root, env=env, capture_output=True, text=True, encoding="utf-8", timeout=30, check=True,
+    )
+    duplicate = json.loads(child.stdout)
+    assert not duplicate["imported"]
+    assert duplicate["task_bindings"] == [list(pair) for pair in first.task_bindings]
     view = _ReadOnlySite(site.directory, site.site_id, Event())
     bound, restored_payload, restored_receipt = read_collection_raw_evidence(view, task_id)
     assert restored_payload == payload
