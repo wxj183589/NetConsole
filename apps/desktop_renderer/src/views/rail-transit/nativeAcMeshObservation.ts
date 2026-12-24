@@ -69,7 +69,7 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
     controllerId.value='';addressId.value='';addresses.value=[];controllers.value=[];cursor.value=null;catalogError.value=''
     catalogLoading.value=true
     try {
-      const page=await listIntegerCatalogDevices(snapshot.siteId,{limit:100,afterId:after,signal:controller.signal,
+      const page=await listIntegerCatalogDevices(snapshot.siteId,{limit:100,afterId:after,kind:'ac',signal:controller.signal,
         ...(search.value.trim() ? {search:{field:'name' as const,value:search.value.trim()}} : {})})
       if (!sameCatalog(snapshot,revision) || controller.signal.aborted) return
       if (String(page.site_id)!==snapshot.siteId || page.launch_id!==snapshot.launchId || !Array.isArray(page.items)
