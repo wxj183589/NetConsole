@@ -92,6 +92,20 @@ def test_parser_waits_for_writer_during_stop(tmp_path, monkeypatch):
     assert receiver.health_snapshot()["parsed"] == 1
 
 
+def test_non_native_stop_respects_deadline_waiting_for_ingress_lock(tmp_path):
+    receiver = _receiver(tmp_path)
+    assert receiver._ingress_lock.acquire()
+    try:
+        started = time.monotonic()
+        stopped = receiver.stop(timeout_seconds=0.1)
+        assert not stopped["success"]
+        assert stopped["drain_timed_out"]
+        assert time.monotonic() - started < 1.0
+    finally:
+        receiver._ingress_lock.release()
+    assert receiver.stop(timeout_seconds=5)["success"]
+
+
 def test_compression_registration_has_bounded_sqlite_lock_wait(tmp_path):
     path = tmp_path / "index.sqlite"
     repository = GroundUnattendedRepository(path, site_id="site-a")
