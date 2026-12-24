@@ -179,7 +179,11 @@ export function useOrganizationInventoryCreate(
           expected_parent_id: previous.parent_org_id,
         })
         : editing && previous
-          ? await updateIntegerCatalogOrganization(site, identity(previous.org_id), { name, parent_id: parent ? wireParent(parent) : null })
+          ? await updateIntegerCatalogOrganization(site, identity(previous.org_id), {
+            name, parent_id: parent ? wireParent(parent) : null,
+            expected_name: previous.name, expected_kind: previous.kind,
+            expected_parent_id: previous.parent_org_id,
+          })
           : await createIntegerCatalogOrganization(site, { name, kind: kind as IntegerOrganizationKind, parent_id: wireParent(parent) })
       receivedReceipt = true
       if (!active(site, launch, stamp)) return

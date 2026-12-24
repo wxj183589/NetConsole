@@ -1139,7 +1139,9 @@ class IntegerSite:
                 "INSERT INTO organizations(name,kind,parent_org_id) VALUES (?, ?, ?)", (name, kind, parent_id),
             ).lastrowid)
 
-    def update_organization(self, org_id: int, name: str, parent_id: int | None = None) -> int:
+    def update_organization(self, org_id: int, name: str, parent_id: int | None = None, *,
+                            expected_name: str | None = None, expected_kind: str | None = None,
+                            expected_parent_id: int | None = None) -> int:
         """Rename or move one organization without changing its stable identity."""
         org_id = require_id(org_id)
         name = _name(name)
@@ -1147,10 +1149,14 @@ class IntegerSite:
         with closing(self._open("static", writable=True)) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT kind FROM organizations WHERE org_id = ?", (org_id,),
+                "SELECT name,kind,parent_org_id FROM organizations WHERE org_id = ?", (org_id,),
             ).fetchone()
             if row is None:
                 raise ValueError("V2 organization does not exist")
+            if expected_name is not None or expected_kind is not None:
+                if (type(expected_name) is not str or type(expected_kind) is not str
+                        or expected_parent_id != row[2] or (expected_name, expected_kind) != row[:2]):
+                    raise ValueError("organization metadata changed; refresh before editing")
             if parent_id == org_id:
                 raise ValueError("organization cannot be its own parent")
             seen = {org_id}
@@ -1169,7 +1175,7 @@ class IntegerSite:
                 """SELECT 1 FROM organizations
                    WHERE org_id <> ? AND name = ? AND kind = ?
                      AND ((parent_org_id = ?) OR (parent_org_id IS NULL AND ? IS NULL))""",
-                (org_id, name, row[0], parent_id, parent_id),
+                (org_id, name, row[1], parent_id, parent_id),
             ).fetchone()
             if duplicate is not None:
                 raise ValueError("duplicate organization under the same parent")

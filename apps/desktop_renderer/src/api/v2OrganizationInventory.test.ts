@@ -18,7 +18,7 @@ describe('native organization creation', () => {
     request.mockClear()
     const id = '9007199254740999'
     const receipt = { site_id: '9007199254740997', launch_id: 'a'.repeat(32), org_id: id }
-    const payload = { name: 'Moved station', parent_id: null }
+    const payload = { name: 'Moved station', parent_id: null, expected_name: 'Station', expected_kind: 'station', expected_parent_id: '7' }
     request.mockResolvedValue(receipt)
     expect(await updateIntegerCatalogOrganization(receipt.site_id, id, payload)).toEqual(receipt)
     expect(request).toHaveBeenCalledTimes(1)

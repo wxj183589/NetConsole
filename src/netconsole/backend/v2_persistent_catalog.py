@@ -2399,14 +2399,21 @@ def open_v2_persistent_catalog(
         @app.put("/api/v2/integer/catalog/organizations/{org_id}")
         def update_organization(response: Response, site_id: str, org_id: str, payload: object = Body(...)) -> dict:
             writer = write_scope(site_id, response)
-            if type(payload) is not dict or set(payload) != {"name", "parent_id"}:
+            if type(payload) is not dict or set(payload) not in ({"name", "parent_id"},
+                                                                  {"name", "parent_id", "expected_name", "expected_kind", "expected_parent_id"}):
                 raise HTTPException(422, "organization edits require name and parent_id", headers=_NO_STORE)
             identity = _optional_id(org_id)
             if identity is None:
                 raise HTTPException(400, "persistent V2 organization identity is required", headers=_NO_STORE)
             try:
                 parent = _wire_optional_id(payload["parent_id"], allow_none=True)
-                saved_id = mutate(writer, lambda site: site.update_organization(identity, payload["name"], parent))
+                expected = {}
+                if "expected_name" in payload:
+                    if type(payload["expected_name"] ) is not str or type(payload["expected_kind"]) is not str:
+                        raise ValueError("exact organization metadata snapshot required")
+                    expected_parent = _wire_optional_id(payload["expected_parent_id"], allow_none=True)
+                    expected = {"expected_name": payload["expected_name"], "expected_kind": payload["expected_kind"], "expected_parent_id": expected_parent}
+                saved_id = mutate(writer, lambda site: site.update_organization(identity, payload["name"], parent, **expected))
             except (OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(409, "persistent V2 Catalog write could not be committed", headers=_NO_STORE) from exc
             except ValueError as exc:
