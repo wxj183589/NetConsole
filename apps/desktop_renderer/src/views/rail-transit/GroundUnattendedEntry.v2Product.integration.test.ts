@@ -325,6 +325,26 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
     }finally{wrapper.unmount()}
   })
 
+  it.each([['NONE',true],['RETAINED_INDEPENDENT',true],['OWNED',false],[undefined,false]])(
+    'starts only a verified independent Syslog owner during an active finite plan (%s)',async(ownership,allowed)=>{
+      runtime.cycle={active:true,state:'WAITING',period_seconds:7,rounds_started:1,rounds_completed:1,last_results:[{owner:'quick_ping',status:'COMPLETED'}],
+        fault:null,generation:7,local_stop_available:true,local_stop_pending:false,...(ownership?{syslog_ownership:ownership}:{})}
+      runtime.reservedOwners=['quick_ping'];runtime.ownerStates.syslog='READY'
+      const wrapper=await openPage('syslog')
+      try{
+        await waitPage(wrapper,'.native-syslog-page')
+        await vi.waitFor(()=>expect(wrapper.text()).toContain('5514'))
+        const start=wrapper.get('[data-testid="mature-syslog-start"]')
+        expect(start.attributes('disabled')===undefined).toBe(allowed)
+        if(allowed){
+          await start.trigger('click')
+          await vi.waitFor(()=>expect(countPath('/syslog/reopen')).toBe(1))
+          expect(runtime.cycle?.active).toBe(true)
+          expect(countPath('/unattended/stop')).toBe(0)
+        }else expect(countPath('/syslog/reopen')).toBe(0)
+        assertNoLegacy()
+      }finally{wrapper.unmount()}
+    })
   it.each(['OWNED','RETAINED_INDEPENDENT'])('stops only the verified finite monitoring generation (%s Syslog), retries its real pending drain without closing the site',async(ownership)=>{
     runtime.aggregateAvailable=true
     runtime.cycle={active:true,state:'WAITING',period_seconds:7,rounds_started:1,rounds_completed:1,last_results:[{owner:'quick_ping',status:'COMPLETED'}],
@@ -613,6 +633,7 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       await stop.trigger('click')
       await vi.waitFor(()=>expect(wrapper.text()).toContain('V2 无人值守：已停止'))
       expect(stop.attributes('disabled')).toBeDefined()
+      expect(wrapper.get('[data-testid="v2-reopen-current-site-hint"]').text()).toContain('局点 → 重新打开当前局点（已停止采集）')
       expect(countPath('/unattended/stop')).toBe(2)
       expect(countPath('/unattended/start')).toBe(0)
       release();await flushPromises()
