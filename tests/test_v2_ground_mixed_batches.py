@@ -11,11 +11,11 @@ from netconsole.backend import v2_persistent_catalog as catalog
 from test_v2_product_runtime_heartbeat import runtime_site_fixture, enrolled  # noqa: F401
 from test_v2_product_heartbeat_approval import _wait
 
-@pytest.mark.parametrize("continuous,cancel,partial_failure,external_slot,benchmark",[
-    (False,False,False,False,False),(False,True,False,False,False),(True,False,False,False,False),(True,True,False,False,False),
-    (True,False,True,False,False),(True,False,False,True,False),(True,False,False,True,True),
+@pytest.mark.parametrize("continuous,cancel,partial_failure,external_slot,benchmark,local_stop",[
+    (False,False,False,False,False,False),(False,True,False,False,False,False),(True,False,False,False,False,False),(True,True,False,False,False,False),
+    (True,False,True,False,False,False),(True,False,False,True,False,False),(True,False,False,True,True,False),(True,True,False,False,False,True),
 ])
-def test_continuous_mixed_finite_batches_overlap_only_independent_device(monkeypatch,tmp_path,enrolled,cancel,continuous,partial_failure,external_slot,benchmark):
+def test_continuous_mixed_finite_batches_overlap_only_independent_device(monkeypatch,tmp_path,enrolled,cancel,continuous,partial_failure,external_slot,benchmark,local_stop):
     """Real native QP/HB owners share two slots, but never submit colliding devices concurrently."""
     import json
     from time import monotonic,sleep
@@ -147,7 +147,18 @@ def test_continuous_mixed_finite_batches_overlap_only_independent_device(monkeyp
                 assert status["heartbeat_batch"]["items"][1]["state"]=="NOT_STARTED"
                 assert status["heartbeat_batch"]["items"][1]["reason"]=="WAITING_FOR_QUICK_PING_DEVICE"
             if cancel:
-                if continuous:
+                if local_stop:
+                    generation=status["cycle"]["generation"]
+                    def stop_local():
+                        result=client.post("/api/v2/integer/unattended/cycle/stop",params=scope,headers=headers,json={"generation":generation})
+                        assert result.status_code in (200,202),result.text
+                        return result.status_code==200
+                    _wait(stop_local)
+                    result=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
+                    assert result["state"]=="OPEN" and result["cycle"]["state"]=="STOPPED" and not result["cycle"]["local_stop_pending"]
+                    assert result["aggregate_reserved_owners"]==[] and not active
+                    assert result["heartbeat_batch"]["items"][0]["observed"]==1
+                elif continuous:
                     # A failing single-owner stop request must not keep the
                     # actual independent native Heartbeat batch running or
                     # let the aggregate claim a clean shutdown.
@@ -518,8 +529,8 @@ def test_shared_device_heartbeat_releases_after_all_its_verified_quick_ping_addr
             release44.set();release_hb.set();release_second.set()
             _wait(lambda:client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200)
 
-@pytest.mark.parametrize("same_device",[False,True])
-def test_quick_ping_only_continuation_allows_independent_heartbeat_without_bypassing_device_fence(monkeypatch,tmp_path,enrolled,same_device):
+@pytest.mark.parametrize("same_device,local_stop",[(False,False),(True,False),(False,True)])
+def test_quick_ping_only_continuation_allows_independent_heartbeat_without_bypassing_device_fence(monkeypatch,tmp_path,enrolled,same_device,local_stop):
     import json
     from threading import Event
     from concurrent.futures import ThreadPoolExecutor
@@ -592,6 +603,27 @@ def test_quick_ping_only_continuation_allows_independent_heartbeat_without_bypas
             result=hb.result(timeout=8)
             assert result.status_code==202,result.text
             assert hb_entered.wait(5)
+            if local_stop:
+                generation=owner_status["cycle"]["generation"]
+                assert owner_status["cycle"]["local_stop_available"]
+                assert client.post("/api/v2/integer/unattended/cycle/stop",params=scope,headers=headers,json={"generation":generation+1}).status_code==409
+                def local_drain():
+                    result=client.post("/api/v2/integer/unattended/cycle/stop",params=scope,headers=headers,json={"generation":generation})
+                    assert result.status_code in (200,202),result.text
+                    return result.status_code==200
+                _wait(local_drain)
+                status=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
+                assert status["state"]=="OPEN" and status["cycle"]["state"]=="STOPPED" and not status["cycle"]["local_stop_pending"]
+                assert status["aggregate_reserved_owners"]==[]
+                assert qp_exited.is_set()
+                assert not client.get("/api/v2/integer/heartbeat/status",params=scope,headers=headers).json()["drained"]
+                # Independent Heartbeat still owns its actual device and
+                # a new user start on the same live launch can collect.
+                assert client.post("/api/v2/integer/unattended/start",params=scope,headers=headers,json=plan).status_code==202
+                _wait(lambda:client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["cycle"]["rounds_completed"]==1)
+                assert client.post("/api/v2/integer/unattended/cycle/stop",params=scope,headers=headers,json={"generation":generation}).status_code==409
+                assert client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["cycle"]["active"]
+                return
             stopped=client.post("/api/v2/integer/heartbeat/stop",params=scope,headers=headers)
             assert stopped.status_code==200 and stopped.json()["drained"],stopped.text
             if not same_device:

@@ -512,7 +512,7 @@ def open_v2_persistent_catalog(
         def aggregate_owns_quick_ping():
             # Caller holds quick_ping_scope_lock.  Only plans actually
             # selecting Quick Ping reserve its singleton request owner.
-            return aggregate_quick_ping_selected and (aggregate_start_lock.locked() or unattended_cycles.active)
+            return aggregate_quick_ping_selected and (aggregate_start_lock.locked() or unattended_cycles.reserved)
 
         def acquire_quick_ping_request(*, aggregate=False, direct_batch=None):
             nonlocal direct_batch_request
@@ -524,7 +524,7 @@ def open_v2_persistent_catalog(
                 direct_batch_request = direct_batch
                 return True
         def heartbeat_aggregate_owns():
-            return aggregate_heartbeat_selected and (aggregate_start_lock.locked() or unattended_cycles.active)
+            return aggregate_heartbeat_selected and (aggregate_start_lock.locked() or unattended_cycles.reserved)
 
         def heartbeat_direct_available():
             return not (quick_ping_stopping.is_set() or heartbeat_aggregate_owns()
@@ -567,6 +567,7 @@ def open_v2_persistent_catalog(
             runtime_admission=runtime_admission,scheduler=collection_scheduler,
             acquire_start=acquire_heartbeat_request, release_start=runtime_heartbeat_request.release,
             acquire_stop=acquire_heartbeat_stop_request, release_stop=runtime_heartbeat_stop_request.release,
+            launch_stopping=quick_ping_stopping.is_set,
         )
         install_persistent_heartbeat_history_route(
             app, enrollment, launch_id, lease_active=site.active, reader=heartbeat_history_reader,
@@ -1828,7 +1829,7 @@ def open_v2_persistent_catalog(
                 raise HTTPException(400,"invalid Quick Ping request token",headers=_NO_STORE)
             return run_quick_ping_batch(response,site_id,launch_id,payload,aggregate=False,request_token=request_token)
 
-        def run_quick_ping_batch(response,site_id,launch_id,payload,*,peer_complete=None,aggregate=False,on_device_complete=None,request_token=None):
+        def run_quick_ping_batch(response,site_id,launch_id,payload,*,peer_complete=None,aggregate=False,on_device_complete=None,request_token=None,plan_stop=None):
             nonlocal direct_batch_request
             batch = batch_scope(site_id,launch_id,response)
             pending = None if aggregate else (request_token, Event())
@@ -1841,7 +1842,7 @@ def open_v2_persistent_catalog(
                 try:
                     return {**binding,**batch.start(payload,peer_complete=peer_complete,
                         **({"on_device_complete":on_device_complete} if on_device_complete is not None else {}),
-                        **({"cancel_before_start":pending[1]} if pending is not None else {}))}
+                        **({"cancel_before_start":pending[1] if pending is not None else plan_stop} if pending is not None or plan_stop is not None else {}))}
                 except ValueError:
                     raise HTTPException(400,"select valid distinct management addresses",headers=_NO_STORE) from None
                 except RuntimeError:
@@ -2267,7 +2268,7 @@ def open_v2_persistent_catalog(
             def idle():
                 budget=collection_scheduler.budget_snapshot() if collection_scheduler is not None else {}
                 return (not any(budget.get(key,0) for key in ("dispatched_slots","pending_tickets","parked_native_slots"))
-                        and not unattended_cycles.active and site.active())
+                        and not unattended_cycles.reserved and site.active())
             try:
                 report=check_stopped_database_health(runtime_admission,idle)
             except (OSError,ValueError,RuntimeError,sqlite3.DatabaseError) as exc:
@@ -2589,6 +2590,7 @@ def open_v2_persistent_catalog(
                 return "pending"
             if not config_closed or not ac_mesh_closed or not mr_mesh_closed or not ping_closed or not (syslog_closed or syslog_released) or not heartbeat_closed or not optical_closed or not switch_closed or not switch_port_closed or not ac_resource_closed:
                 return "pending"
+            unattended_cycles.confirm_local_stop()
             shutdown_result = "closed" if syslog_closed else "failed"
             return shutdown_result
 
@@ -2722,7 +2724,7 @@ def open_v2_persistent_catalog(
                 aggregate_pending = result is None and aggregate_start_lock.locked()
                 cycle_status = unattended_cycles.snapshot()
                 reserved_owners = []
-                if aggregate_pending or cycle_status["active"]:
+                if aggregate_pending or cycle_status["active"] or cycle_status["local_stop_pending"]:
                     if aggregate_quick_ping_selected:
                         reserved_owners.append("quick_ping")
                     if aggregate_heartbeat_selected:
@@ -2731,7 +2733,7 @@ def open_v2_persistent_catalog(
                 "state": state, "terminal_for_launch": stopping,
                 "aggregate_request_pending": aggregate_pending,
                 "aggregate_start_available": (runtime_admission is not None and state == "OPEN"
-                    and not aggregate_pending and not cycle_status["active"]
+                    and not aggregate_pending and not cycle_status["active"] and not cycle_status["local_stop_pending"]
                     and not runtime_heartbeat_batch.busy and runtime_admission.local_source_state() == "READY"),
                 **({"cycle": cycle_status, "heartbeat_batch": hb_batch_state,
                     "live_targets": live_scope_targets, "aggregate_reserved_owners": reserved_owners}
@@ -3038,7 +3040,7 @@ def open_v2_persistent_catalog(
 
         aggregate_start_lock = Lock()
 
-        def mixed_finite_batches(response,site_id,requested_launch,targets,heartbeat_targets):
+        def mixed_finite_batches(response,site_id,requested_launch,targets,heartbeat_targets,*,plan_stop=None):
             """Reuse existing batch owners, with one shared scheduler slot each
             while independent devices overlap. Colliding Heartbeat device IDs
             wait for all selected Quick Ping addresses on that device to
@@ -3049,14 +3051,15 @@ def open_v2_persistent_catalog(
             hb_devices=frozenset(t.device_id for t in heartbeat_targets)
             parallel=len(qp_devices|hb_devices)>1 and collection_scheduler.max_active==2
             def attempt_qp(peer_complete=None,on_device_complete=None):
-                if quick_ping_stopping.is_set():return None
-                try:return run_quick_ping_batch(response,site_id,requested_launch,wire,peer_complete=peer_complete,aggregate=True,on_device_complete=on_device_complete)
+                if quick_ping_stopping.is_set() or plan_stop is not None and plan_stop.is_set():return None
+                try:return run_quick_ping_batch(response,site_id,requested_launch,wire,peer_complete=peer_complete,aggregate=True,on_device_complete=on_device_complete,plan_stop=plan_stop)
                 except (HTTPException,OSError,RuntimeError,TypeError,ValueError,sqlite3.DatabaseError):return None
             def attempt_hb(peer_complete=None,release_peer_slot=None,peer_device_ready=None,yield_peer_slot=None):
-                if quick_ping_stopping.is_set():return None
+                if quick_ping_stopping.is_set() or plan_stop is not None and plan_stop.is_set():return None
                 try:return runtime_heartbeat_batch.run(heartbeat_targets,
                     defer_devices=qp_devices&hb_devices if peer_complete is not None else frozenset(),
                     peer_complete=peer_complete,release_peer_slot=release_peer_slot,
+                    **({"cancel_before_start":plan_stop} if plan_stop is not None else {}),
                     **({"peer_device_ready":peer_device_ready,"yield_peer_slot":yield_peer_slot} if peer_device_ready is not None else {}))
                 except (HTTPException,OSError,RuntimeError,TypeError,ValueError,sqlite3.DatabaseError):return None
             if not parallel:
@@ -3106,13 +3109,13 @@ def open_v2_persistent_catalog(
             nonlocal aggregate_quick_ping_selected, aggregate_heartbeat_selected
             with quick_ping_scope_lock:
                 if (runtime_admission is None or quick_ping_stopping.is_set()
-                        or unattended_cycles.active or runtime_plan_write.locked() or ((heartbeat is not None or heartbeat_targets) and (runtime_heartbeat_request.locked() or runtime_heartbeat_stop_request.locked()))
+                        or unattended_cycles.reserved or runtime_plan_write.locked() or ((heartbeat is not None or heartbeat_targets) and (runtime_heartbeat_request.locked() or runtime_heartbeat_stop_request.locked()))
                         or not aggregate_start_lock.acquire(blocking=False)):
                     raise HTTPException(409, "unattended start unavailable or already pending", headers=_NO_STORE)
                 aggregate_quick_ping_selected = bool(targets)
                 aggregate_heartbeat_selected = heartbeat is not None or bool(heartbeat_targets)
             try:
-                if quick_ping_stopping.is_set() or not site.active() or unattended_cycles.active:
+                if quick_ping_stopping.is_set() or not site.active() or unattended_cycles.reserved:
                     raise HTTPException(409, "unattended launch is stopping or continuation already active", headers=_NO_STORE)
                 if targets and runtime_quick_ping_request.locked():
                     raise HTTPException(409, "Quick Ping owner is already admitted", headers=_NO_STORE)
@@ -3236,10 +3239,14 @@ def open_v2_persistent_catalog(
                     wire_targets = {"targets": [{"device_id":str(target.device_id),"address_id":str(target.address_id)}
                                                 for target in targets]}
 
+                    plan_stop = Event() if syslog_revision is None and heartbeat is None else None
+                    def round_stopping():
+                        return quick_ping_stopping.is_set() or plan_stop is not None and plan_stop.is_set()
+
                     def execute_round():
                         outcomes = []
                         fault = None
-                        if quick_ping_stopping.is_set() or not site.active():
+                        if round_stopping() or not site.active():
                             return outcomes, "LEASE_ENDED"
                         if collection_resources.status()["action"] in {"STOP_CAPTURE", "HOLD_NEW_CAPTURE"}:
                             return outcomes, "RESOURCE_HOLD"
@@ -3257,33 +3264,33 @@ def open_v2_persistent_catalog(
                             if not heartbeat_started:
                                 outcomes.append({"owner":"heartbeat","status":"UNCONFIRMED"})
                         if targets and heartbeat_targets:
-                            batch,result=mixed_finite_batches(Response(),site_id,requested_launch,targets,heartbeat_targets)
-                            qp_state=batch.get("status") if batch else "cancelled" if quick_ping_stopping.is_set() else None
+                            batch,result=mixed_finite_batches(Response(),site_id,requested_launch,targets,heartbeat_targets,plan_stop=plan_stop)
+                            qp_state=batch.get("status") if batch else "cancelled" if round_stopping() else None
                             outcomes.append({"owner":"quick_ping","status":"COMPLETED" if qp_state=="completed" else
                                              "CANCELLED" if qp_state=="cancelled" else "PARTIAL" if qp_state=="partial" else "UNCONFIRMED"})
-                            if qp_state!="completed" and not quick_ping_stopping.is_set():
+                            if qp_state!="completed" and not round_stopping():
                                 fault=fault or "QUICK_PING_ROUND_INCOMPLETE"
-                            hb_state=result.get("state") if result else "CANCELLED" if quick_ping_stopping.is_set() else None
+                            hb_state=result.get("state") if result else "CANCELLED" if round_stopping() else None
                             hb_complete=bool(result and result["complete_windows"])
                             outcomes.append({"owner":"heartbeat","status":"COMPLETED" if hb_state=="COMPLETED" else
                                              "PARTIAL" if hb_complete else "CANCELLED" if hb_state=="CANCELLED" else "UNCONFIRMED"})
-                            if not hb_complete and not quick_ping_stopping.is_set():
+                            if not hb_complete and not round_stopping():
                                 fault=fault or "HEARTBEAT_WINDOW_FAILED"
-                        elif targets and not quick_ping_stopping.is_set():
+                        elif targets and not round_stopping():
                             try:
                                 # Existing batch scheduler and durable native run;
                                 # this call waits until its own jobs terminate.
-                                batch = run_quick_ping_batch(Response(), site_id, requested_launch, wire_targets,aggregate=True)
+                                batch = run_quick_ping_batch(Response(), site_id, requested_launch, wire_targets,aggregate=True,plan_stop=plan_stop)
                                 state = batch["status"]
                                 outcomes.append({"owner":"quick_ping","status":(
                                     "COMPLETED" if state == "completed" else "CANCELLED" if state == "cancelled"
                                     else "PARTIAL" if state == "partial" else "UNCONFIRMED")})
-                                if state != "completed" and not quick_ping_stopping.is_set():
+                                if state != "completed" and not round_stopping():
                                     fault = fault or "QUICK_PING_ROUND_INCOMPLETE"
                             except (HTTPException, OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                                 outcomes.append({"owner":"quick_ping","status":"UNCONFIRMED"})
                                 fault = fault or "QUICK_PING_ROUND_INCOMPLETE"
-                        if heartbeat_collides and not quick_ping_stopping.is_set():
+                        if heartbeat_collides and not round_stopping():
                             try:
                                 hb = heartbeat_owner.start(heartbeat)
                                 heartbeat_started = hb["state"] in {"RUNNING", "COMPLETED", "STOPPED"}
@@ -3294,16 +3301,16 @@ def open_v2_persistent_catalog(
                             if not heartbeat_started:
                                 outcomes.append({"owner":"heartbeat","status":"UNCONFIRMED"})
                         if heartbeat_targets and not targets:
-                            if quick_ping_stopping.is_set():
+                            if round_stopping():
                                 outcomes.append({"owner":"heartbeat","status":"CANCELLED"})
                             else:
                                 try:
-                                    result = runtime_heartbeat_batch.run(heartbeat_targets)
+                                    result = runtime_heartbeat_batch.run(heartbeat_targets,cancel_before_start=plan_stop)
                                     state = result["state"]
                                     outcomes.append({"owner":"heartbeat","status":(
                                         "COMPLETED" if state=="COMPLETED" else "PARTIAL" if result["complete_windows"]
                                         else "CANCELLED" if state=="CANCELLED" else "UNCONFIRMED")})
-                                    if not result["complete_windows"] and not quick_ping_stopping.is_set():
+                                    if not result["complete_windows"] and not round_stopping():
                                         fault=fault or "HEARTBEAT_WINDOW_FAILED"
                                 except (OSError,RuntimeError,TypeError,ValueError,sqlite3.DatabaseError,HTTPException):
                                     outcomes.append({"owner":"heartbeat","status":"UNCONFIRMED"})
@@ -3311,7 +3318,7 @@ def open_v2_persistent_catalog(
                         if heartbeat_started:
                             try:
                                 deadline = monotonic() + 45.0
-                                while not quick_ping_stopping.is_set():
+                                while not round_stopping():
                                     hb = heartbeat_owner.status()
                                     if hb["drained"]:
                                         break
@@ -3319,7 +3326,7 @@ def open_v2_persistent_catalog(
                                         hb = heartbeat_owner.stop()
                                         break
                                     quick_ping_stopping.wait(0.25)
-                                if quick_ping_stopping.is_set():
+                                if round_stopping():
                                     outcomes.append({"owner":"heartbeat","status":"CANCELLED"})
                                 elif not hb["drained"] or hb["state"] not in {"COMPLETED","STOPPED"}:
                                     outcomes.append({"owner":"heartbeat","status":"UNCONFIRMED"})
@@ -3343,7 +3350,7 @@ def open_v2_persistent_catalog(
 
                     names = (["heartbeat"] if heartbeat is not None or heartbeat_targets else []) + (["quick_ping"] if targets else [])
                     try:
-                        unattended_cycles.start(period, execute_round)
+                        unattended_cycles.start(period, execute_round,local_stop=plan_stop)
                         results.extend({"owner":name,"status":"QUEUED"} for name in names)
                     except (RuntimeError, ValueError, OSError):
                         results.extend({"owner":name,"status":"UNCONFIRMED"} for name in names)
@@ -3497,7 +3504,7 @@ def open_v2_persistent_catalog(
             from netconsole.backend.v2_unattended_plan import reviewed_unattended_plan
             from netconsole.repositories.v2_persistent_unattended_plan import save_unattended_plan,read_unattended_plan,plan_digest
             with quick_ping_scope_lock:
-                if (quick_ping_stopping.is_set() or aggregate_start_lock.locked() or unattended_cycles.active
+                if (quick_ping_stopping.is_set() or aggregate_start_lock.locked() or unattended_cycles.reserved
                         or (collection_scheduler is not None and (collection_scheduler.active_count or collection_scheduler.pending_count))
                         or not runtime_plan_write.acquire(blocking=False)):
                     raise HTTPException(409,"stop current unattended capture before saving its configuration",headers=_NO_STORE)
@@ -3538,10 +3545,40 @@ def open_v2_persistent_catalog(
             finally:
                 runtime_plan_write.release()
 
+        finite_plan_stop_lock=Lock()
+        def stop_finite_unattended_plan(generation):
+            if not finite_plan_stop_lock.acquire(blocking=False):
+                raise HTTPException(409,"finite plan stop already being checked",headers=_NO_STORE)
+            try:
+                with quick_ping_scope_lock:
+                    if aggregate_start_lock.locked():
+                        raise HTTPException(409,"finite plan start pending",headers=_NO_STORE)
+                    try:unattended_cycles.request_local_stop(generation)
+                    except ValueError:
+                        raise HTTPException(409,"exact active finite plan unavailable",headers=_NO_STORE) from None
+                    ping_selected=aggregate_quick_ping_selected
+                    hb_selected=aggregate_heartbeat_selected
+                # The selected owners remain reserved until both real native
+                # drain and the continuation thread's exit are confirmed.
+                if ping_selected:runtime_quick_ping_batch.request_stop()
+                if hb_selected:runtime_heartbeat_batch.request_stop()
+                if unattended_cycles.active:return False
+                ping_drained = not ping_selected or (not runtime_quick_ping_request.locked()
+                    and drain_confirmed(runtime_quick_ping_batch.shutdown_drained))
+                hb_drained = not hb_selected or drain_confirmed(runtime_heartbeat_batch.shutdown_drained)
+                if not ping_drained or not hb_drained:return False
+                with quick_ping_scope_lock:
+                    return unattended_cycles.confirm_local_stop()
+            except (OSError,RuntimeError,ValueError,sqlite3.DatabaseError):
+                raise HTTPException(503,"finite plan drain remains unconfirmed",headers=_NO_STORE) from None
+            finally:
+                finite_plan_stop_lock.release()
+
         install_persistent_unattended_routes(
             app, binding, lease_active=site.active, snapshot=unattended_snapshot, drain=probe_shutdown,
             tasks_snapshot=unattended_tasks_snapshot,
             start_plan=start_unattended_plan if runtime_admission is not None else None,
+            stop_finite_plan=stop_finite_unattended_plan if runtime_admission is not None else None,
             read_saved_plan=read_saved_unattended_plan if runtime_metadata is not None else None,
             save_saved_plan=save_saved_unattended_plan if runtime_metadata is not None else None,
         )

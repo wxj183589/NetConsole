@@ -91,8 +91,12 @@ class ProductHeartbeatBatch:
     def request_shutdown(self):
         with self._lock:
             self._closed = True
-            pending, owners = tuple(self._pending.items()), tuple(self._owners.values())
+        self.request_stop()
+
+    def request_stop(self):
         self._stop.set()
+        with self._lock:
+            pending, owners = tuple(self._pending.items()), tuple(self._owners.values())
         for job_id, future in pending:
             self._scheduler.cancel_pending(job_id,future)
         for owner, _row in owners:
@@ -175,7 +179,7 @@ class ProductHeartbeatBatch:
                 self._scheduler.park_device(f"{self._runtime.enrollment.site_id}:{target.device_id}",owner)
                 self._update(row,state="DRAIN_UNCONFIRMED",reason="NATIVE_EXIT_UNCONFIRMED")
 
-    def run(self,targets,*,defer_devices=frozenset(),peer_complete:Event|None=None,release_peer_slot:Event|None=None,peer_device_ready=None,yield_peer_slot=None):
+    def run(self,targets,*,defer_devices=frozenset(),peer_complete:Event|None=None,release_peer_slot:Event|None=None,peer_device_ready=None,yield_peer_slot=None,cancel_before_start:Event|None=None):
         if (defer_devices and peer_complete is None or peer_device_ready is not None and not callable(peer_device_ready)
                 or yield_peer_slot is not None and not callable(yield_peer_slot)):
             raise ValueError('deferred Heartbeat devices require an exact finite peer completion event')
@@ -188,6 +192,8 @@ class ProductHeartbeatBatch:
             if self._closed or self._running or self._owners or not self._lease_active():
                 raise RuntimeError("Heartbeat batch already active or stopped")
             self._running=True
+            self._stop.clear()
+            if cancel_before_start is not None and cancel_before_start.is_set():self._stop.set()
             self._round+=1
             self._individual_stopping.clear();self._drained_runs.clear()
             self._rows=[{"device_id":encode_id(target.device_id),"address_id":encode_id(target.address_id),
