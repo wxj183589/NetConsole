@@ -801,6 +801,7 @@ function toggleUnassociatedMode() {
   if (!pagedSyslog.value || !scope.value || kind.value !== 'SYSLOG') return
   clearHistory(); unassociatedMode.value = !unassociatedMode.value
 }
+watch([kind, deviceId, addressId], () => { collectionId.value = '' }, { flush: 'sync' })
 watch(deviceId, value => { if (!prefilling) { approvedPrefilled.value = false; void loadDevice(value) } }, { flush: 'sync' })
 watch(selection, () => { if (!prefilling) approvedPrefilled.value = false; if (!changingDrillRange) priorQueriedRange.value = undefined; clearHistory() }, { flush: 'sync' })
 watch(() => [activeSiteContext.value?.siteId, activeSiteContext.value?.revision, siteContextState.value], () => { if (visible) void refresh() }, { flush: 'sync' })

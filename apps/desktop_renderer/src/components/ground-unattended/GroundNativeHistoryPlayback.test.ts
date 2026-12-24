@@ -126,6 +126,44 @@ it('exports only the supported Heartbeat V2 range through the native download ca
   wrapper.unmount()
 })
 
+it('drops probe collection identifiers on target or operation changes and keeps them for the same target and a new time range', async () => {
+  mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
+  mocks.devices.mockResolvedValue({...wire,items:[device,{...device,device_id:18,name:'另一站控设备'}],has_more:false,next_cursor:null})
+  mocks.detail.mockImplementation(async (_scope, deviceId) => ({...wire,device:{...device,device_id:Number(deviceId)},addresses:{items:[
+    {address_id:13,address:'10.0.0.3',role:'BACKUP'},{address_id:14,address:'10.0.0.4',role:'PRIMARY'},
+  ],has_more:false,next_cursor:null}}))
+  mocks.index.mockResolvedValue({items:[],has_more:false,next_cursor:null})
+  const wrapper = open()
+  try {
+    await flushPromises()
+    const select = (label: string, value: string) => wrapper.findAllComponents({name:'ElSelect'}).find(entry=>entry.attributes('aria-label')===label)!.vm.$emit('update:modelValue', value)
+    const field = (label: string) => wrapper.findAllComponents({name:'ElInput'}).find(entry=>entry.attributes('aria-label')===label)!
+    const range = (begin: string) => wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date(begin),new Date('2026-12-22T00:00:00Z')])
+    const query = async () => {
+      await wrapper.findAll('button').find(item=>item.text()==='查询回放')!.trigger('click');await flushPromises()
+      return mocks.index.mock.calls.at(-1)?.[0]
+    }
+    select('设备','17');await flushPromises()
+    select('管理地址','13');range('2026-12-21T00:00:00Z');await flushPromises()
+    field('会话 ID').vm.$emit('update:modelValue','9007199254740993')
+    range('2026-12-21T00:00:01Z');await flushPromises()
+    expect(await query()).toMatchObject({kind:'QUICK_PING',addressId:'13',from:'2026-12-21T00:00:01.000Z',collectionId:'9007199254740993'})
+    select('管理地址','14');await flushPromises()
+    expect(await query()).toMatchObject({kind:'QUICK_PING',addressId:'14'})
+    expect(mocks.index.mock.calls.at(-1)?.[0]).not.toHaveProperty('collectionId')
+    field('会话 ID').vm.$emit('update:modelValue','9007199254740994');await flushPromises()
+    wrapper.findAllComponents({name:'ElSelect'})[0]!.vm.$emit('update:modelValue','HEARTBEAT');await flushPromises()
+    expect(await query()).toMatchObject({kind:'HEARTBEAT',addressId:'14'})
+    expect(mocks.index.mock.calls.at(-1)?.[0]).not.toHaveProperty('collectionId')
+    expect(field('运行 ID').props('modelValue')).toBe('')
+    field('运行 ID').vm.$emit('update:modelValue','9007199254740995');await flushPromises()
+    select('设备','18');await flushPromises()
+    select('管理地址','14');await flushPromises()
+    expect(await query()).toMatchObject({kind:'HEARTBEAT',deviceId:'18',addressId:'14'})
+    expect(mocks.index.mock.calls.at(-1)?.[0]).not.toHaveProperty('collectionId')
+  } finally { wrapper.unmount() }
+})
+
 it.each([undefined, '9007199254740993'])('exports Quick Ping only from enrolled history with the selected target, interval and session %s', async (session) => {
   mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1, enrolled_history_read: true })
   const wrapper = open(); await flushPromises()
