@@ -66,6 +66,14 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
       return { site_id: 41, launch_id: binding.launchId, device: { device_id: 31, name: 'MR-CT', kind: 'mr', retired: false },
         addresses: { items: [{ address_id: 41, role: 'PRIMARY', address: '192.0.2.41' }], has_more: false, next_cursor: null } }
     }
+    if(path.startsWith('/api/v2/integer/history-index/mr-mesh/latest?'))return {
+      site_id:41,launch_id:binding.launchId,device_id:31,address_id:41,role:'PRIMARY',operation:'MR_MESH_LINK',
+      coverage:'LATEST_NATIVE_OBSERVED_OR_RAW_ONLY_COMMAND_NOT_LIVE_LINK_STATE',outcome:'OBSERVED',fact_count:1,
+      evidence:'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED',command:{site_id:41,device_id:31,address_id:41,historical_role:'PRIMARY',
+        observed_address:'192.0.2.41',task_id:71,session_id:72,source_id:1,generation_id:2,origin:'NATIVE_CAPTURE',
+        observation_semantics:'OBSERVATION_ONLY',received_ns:'1797897600123456789',terminal_at_ns:'1797897600123456789',raw_sha256:rawDigest,
+        raw_receipt_sha256:'e'.repeat(64),original_receipt_sha256:'e'.repeat(64),observations:[{ordinal:1,peer_name:'LATEST-AP',peer_mac:'00:11:22:33:44:55',bssid:'66:77:88:99:aa:bb',interface:'WLAN0',reported_link_state:'UP',rssi:-42,radio_mode:'11ac',reported_online_time:'1d'}]}
+    }
     if (path.startsWith('/api/v2/integer/history-index/mr-mesh?')) {
       const query = new URL(path, 'http://localhost').searchParams
       expect(query.get('role')).toBe('PRIMARY')
@@ -104,6 +112,7 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     ElButton: { props: ['disabled'], template: '<button :disabled="disabled"><slot /></button>' },
     ElInput: { template: '<input />' }, ElSelect: { props: ['modelValue'], template: '<div><slot /></div>' },
     ElOption: { props: ['label'], template: '<span>{{ label }}</span>' },
+    NativeMeshLatestObservation:false,
     NcDataTable: { props: ['data'], template: '<div class="facts">{{ data[0].peer_name }} {{ data[0].received_time }}</div>' },
   } } })
   try {
@@ -127,10 +136,14 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     expect(wrapper.find('[data-testid="mr-mesh-history-next"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="mr-mesh-current-task-evidence"]').text()).toContain(`Task 51 · Session 52 · RUNNING · Facts — · Raw receipt SHA-256 ${'b'.repeat(64)}`)
     expect(vm.native.canCollect.value).toBe(true)
+    expect(wrapper.get('[data-testid="mesh-latest-summary"]').text()).toContain('1 条设备报告观测')
+    const historyCallsBefore=api.mock.calls.filter(([path])=>path.startsWith('/api/v2/integer/history-index/mr-mesh?')).length
     const callsBeforeAutoRefresh = api.mock.calls.length
     await vi.advanceTimersByTimeAsync(10_000)
     await flushPromises()
     expect(api.mock.calls.length).toBeGreaterThan(callsBeforeAutoRefresh)
+    expect(vm.native.observations.value.map(row=>row.peer_name)).toEqual(['AP-1','AP-2'])
+    expect(api.mock.calls.filter(([path])=>path.startsWith('/api/v2/integer/history-index/mr-mesh?')).length).toBe(historyCallsBefore)
     await vm.native.collect()
     await flushPromises()
     expect(runtime.collect).toHaveBeenCalledWith({ operation: 'mr-mesh-link', deviceId: '31', addressId: '41' })

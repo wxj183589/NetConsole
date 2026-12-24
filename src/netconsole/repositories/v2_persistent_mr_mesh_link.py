@@ -194,3 +194,34 @@ def read_native_mesh_history_page(site, *, operation, device_id, address_id, rol
     if not site.active():
         raise PermissionError("Mesh-Link history lease ended")
     return tuple(CollectionHistoryItem(*row) for row in rows[:limit]), len(rows)>limit
+
+
+def read_latest_native_mesh_history(site, *, operation, device_id, address_id, role, source_id, generation_id):
+    """One most recent native command, including the latest verified Raw-only result.
+
+    Scan the existing target/time index backwards and fail closed on budget
+    exhaustion; never return an older observation as the latest on a partial scan.
+    """
+    from netconsole.repositories.v2_persistent_collection_tasks import CollectionHistoryItem, _verify_collection_schema
+    if operation not in {"MR_MESH_LINK", "AC_MESH_LINK"} or role not in {"PRIMARY", "BACKUP"} or not site.active():
+        raise ValueError("invalid native Mesh-Link latest target")
+    with site.transaction_guard(), closing(site._open("history")) as db:
+        _verify_collection_schema(db, "history")
+        remaining=1000
+        def budget():
+            nonlocal remaining
+            remaining-=1
+            return remaining<=0
+        db.set_progress_handler(budget,1000)
+        row=db.execute(
+            "SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,"
+            "observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator "
+            "FROM collection_history_index INDEXED BY collection_history_target_time "
+            "WHERE operation=? AND device_id=? AND address_id=? AND site_id=? AND role=? "
+            "AND source_id=? AND generation_id=? AND outcome IN ('OBSERVED','RAW_ONLY') "
+            "ORDER BY observed_at_ns DESC,task_id DESC LIMIT 1",
+            (operation,device_id,address_id,site.site_id,role,source_id,generation_id),
+        ).fetchone()
+    if not site.active():
+        raise PermissionError("Mesh-Link history lease ended")
+    return CollectionHistoryItem(*row) if row is not None else None

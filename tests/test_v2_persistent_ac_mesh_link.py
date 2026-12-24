@@ -828,6 +828,9 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
         live_static_enrollment=admission.live_static_enrollment,runtime_admission=admission,
         runtime_finite_owners={"AC_MESH_LINK":owner}) as app:
         client=TestClient(app)
+        empty_latest=client.get("/api/v2/integer/history-index/ac-mesh/latest",params=params|{"role":"BACKUP"},headers=headers)
+        assert empty_latest.status_code==200 and empty_latest.json()["command"] is None
+        assert empty_latest.json()["evidence"]=="NATIVE_LOCAL_SOURCE_NO_VERIFIED_COMMAND"
         assert client.post(path+"/collect",params=params,headers={**headers,"x-netconsole-ac-mesh-request":"1"*32}).status_code==403
         second_params={**params,"device_id":str(second_ac),"address_id":str(second_address)}
         with ThreadPoolExecutor(2) as pool:
@@ -856,6 +859,9 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
         assert result_body["outcome"]=="OBSERVED" and result_body["fact_count"]==len(result_body["command"]["observations"])
         assert result_body["command"]["task_id"]==second.json()["task_id"]
         assert result_body["command"]["raw_sha256"]==sha256(_RESPONSE.encode()).hexdigest()
+        latest=client.get("/api/v2/integer/history-index/ac-mesh/latest",params=second_params|{"role":"PRIMARY"},headers=headers)
+        assert latest.status_code==200,latest.text
+        assert latest.json()["outcome"]=="OBSERVED" and latest.json()["command"]["task_id"]==second.json()["task_id"]
         assert client.get(second_exact+"/raw",params=second_selection,headers=headers).content==_RESPONSE.encode()
         assert client.get(second_exact,params=second_selection|{"device_id":str(old_slot.target.ac_id)},headers=headers).status_code==403
         assert str(result.json()["task_id"])!=str(old_slot.task_id)

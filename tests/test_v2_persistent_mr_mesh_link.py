@@ -1399,6 +1399,26 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                 indexed,payload,_receipt=read_collection_raw_evidence(held_site,int(owned_result.json()["task_id"]))
                 assert indexed.outcome==expect and payload==_RESPONSE
         assert owner.cancel_exact_task(scheduler,int(selected["task_id"]),int(selected["session_id"]))["drain"]=="DRAINED"
+        # Same address and identical receive nanoseconds: a later RAW_ONLY
+        # command must win by task ID, never fall back to obsolete Facts.
+        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+        with admission.hold_site() as (held_site,_,__):
+            previous=read_collection_history_task(held_site,int(one_result.json()["task_id"]))
+        monkeypatch.setattr(dispatch,"time_ns",lambda:previous.observed_at_ns)
+        unsupported=f"<MR>{mesh.mr_command_contract('MR_MESH_LINK')[2]}\n% Unrecognized command\n<MR>\n".encode()
+        class UnsupportedHost:
+            host=old_slot.address
+            def send_command_timing(self,actual,**kwargs):return unsupported.decode()
+        @contextmanager
+        def open_unsupported(slot,*,credential_provider,budget,sample,stop):
+            assert credential_provider(slot).slot==slot
+            yield UnsupportedHost()
+        monkeypatch.setattr(approvals,"open_native_mr_mesh_ssh_session",open_unsupported)
+        newest_ticket="9"*32
+        newest_scope=owner.prepare(old_slot.target.device_id,old_slot.target.address_id,newest_ticket)
+        owner.provide(newest_ticket,newest_scope,22,"fixture","secret")
+        newest_result=TestClient(app).post(f"/api/v2/integer/catalog/{route}/collect",params=params,headers={header:newest_ticket})
+        assert newest_result.status_code==200 and newest_result.json()["status"]=="raw_only",newest_result.text
         owner.request_shutdown();assert owner.shutdown_drained
         # A fresh launch must show the exact selected recent command even if
         # the first command at that same device address is old/tampered.
@@ -1407,6 +1427,18 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         cold_app=FastAPI();cold_app.middleware("http")(desktop)
         install_runtime_mr_history(cold_app,cold_admission,lease_active=lambda:True)
         with TestClient(cold_app) as cold:
+            latest_scope=params|{"requested_launch_id":cold_launch,"role":"BACKUP"}
+            latest_path=history_url+"/latest"
+            latest=cold.get(latest_path,params=latest_scope)
+            assert latest.status_code==200,latest.text
+            last=latest.json();last_command=last["command"]
+            assert last["coverage"]=="LATEST_NATIVE_OBSERVED_OR_RAW_ONLY_COMMAND_NOT_LIVE_LINK_STATE"
+            assert last["outcome"]=="RAW_ONLY" and last["fact_count"] is None and last_command["observations"]==[]
+            assert last_command["task_id"]==newest_result.json()["task_id"] and last_command["received_ns"]==str(previous.observed_at_ns)
+            assert last_command["raw_sha256"]==sha256(unsupported).hexdigest()
+            assert cold.get(latest_path,params=latest_scope|{"role":"PRIMARY"}).status_code==403
+            (site.directory/"raw"/last_command["raw_locator"]).write_bytes(b"changed")
+            assert cold.get(latest_path,params=latest_scope).status_code==503
             for capture,scope_,role_,outcome_,count_ in ((one_result,params,"BACKUP","OBSERVED",2),
                                                            (two_result,second_params,"PRIMARY","RAW_ONLY",None)):
                 result_=capture.json()

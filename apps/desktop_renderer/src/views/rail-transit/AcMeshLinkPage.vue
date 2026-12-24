@@ -6,6 +6,7 @@ import { useGroundContext } from './useGroundUnattended'
 import { useNativeAcMeshObservation } from './nativeAcMeshObservation'
 import { wmeshReceivedUtc } from './nativeWmeshHistory'
 import NativeMeshBatchPanel from './NativeMeshBatchPanel.vue'
+import NativeMeshLatestObservation from './NativeMeshLatestObservation.vue'
 import { t } from '../../i18n/runtime'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import AcMeshRssiChart from '../../components/ground-unattended/AcMeshRssiChart.vue'
@@ -100,6 +101,8 @@ onBeforeUnmount(() => { generation++; request?.abort(); apRequest?.abort() })
     </div>
   </div>
   <NativeMeshBatchPanel operation="ac-mesh-link" kind="ac" :devices="native.controllers.value" :runtime-mode="native.runtimeMode.value" :disabled="native.busy.value || nativeStartBlocked" @finished="native.refreshAfterBatch" />
+  <NativeMeshLatestObservation v-if="native.runtimeMode.value" operation="AC_MESH_LINK" :target="native.target.value"
+      :refresh-key="native.currentTask.value?[native.currentTask.value.taskId,native.currentTask.value.state,native.currentTask.value.rawReceiptSha256].join('/'):''" />
   <el-alert v-if="native.catalogError.value" :title="native.catalogError.value" type="error" :closable="false" />
   <el-alert v-if="!native.target.value && !native.loading.value" :title="native.runtimeMode.value ? '请选择 AC 与独立管理地址' : '当前局点没有独立批准的 AC Mesh-Link 目标'" type="info" :closable="false" />
   <el-alert v-if="native.error.value" :title="native.error.value" type="error" :closable="false" />
@@ -108,7 +111,7 @@ onBeforeUnmount(() => { generation++; request?.abort(); apRequest?.abort() })
   <el-alert v-if="native.feedback.value" :title="native.feedback.value" type="info" :closable="false" />
   <div v-if="native.evidence.value" class="data-bar" data-testid="native-ac-mesh-evidence">Task {{ native.evidence.value.task_id || '—' }} · Session {{ native.evidence.value.session_id || '—' }} · Facts {{ native.evidence.value.fact_count ?? '—' }} · Raw receipt SHA-256 {{ native.evidence.value.raw_receipt_sha256 || '—' }}</div>
   <div class="data-bar">
-    <span>Current / Facts · {{ native.observations.value?.length ?? '—' }} 条 · Raw / Tasks / History 由后端正式证据链确认</span>
+    <span>{{native.runtimeMode.value?'本次启动后的运行观测（重启前数据见最近一次核证）':'Current / Facts'}} · {{ native.observations.value?.length ?? '—' }} 条 · Raw / Tasks / History 由后端正式证据链确认</span>
     <span v-if="native.currentTask.value" data-testid="ac-mesh-current-task-evidence">Task {{ native.currentTask.value.taskId }} · Session {{ native.currentTask.value.sessionId }} · {{ native.currentTask.value.state }} · Facts {{ native.currentTask.value.factCount ?? '—' }} · Raw receipt SHA-256 {{ native.currentTask.value.rawReceiptSha256 ?? '—' }}</span>
   </div>
   <el-empty v-if="!native.observations.value?.length" description="暂无已确认 AC 观测" />
