@@ -4,6 +4,7 @@ import { Refresh } from '@element-plus/icons-vue'
 import { useNativeMrMeshObservation } from './nativeMrMeshObservation'
 import { wmeshReceivedUtc } from './nativeWmeshHistory'
 import NativeMeshBatchPanel from './NativeMeshBatchPanel.vue'
+import NativeMeshLatestObservation from './NativeMeshLatestObservation.vue'
 import MrReportedSwitchHistory from './MrReportedSwitchHistory.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 
@@ -44,6 +45,8 @@ const columns = [
       </div>
     </div>
     <NativeMeshBatchPanel operation="mr-mesh-link" kind="mr" :devices="native.devices.value" :runtime-mode="native.runtimeMode.value" :disabled="native.busy.value || nativeStartBlocked || switchFenced" @finished="native.refreshAfterBatch" />
+    <NativeMeshLatestObservation v-if="native.runtimeMode.value" operation="MR_MESH_LINK" :target="native.target.value"
+      :refresh-key="native.currentTask.value?[native.currentTask.value.taskId,native.currentTask.value.state,native.currentTask.value.rawReceiptSha256].join('/'):''" />
     <el-alert v-if="native.catalogError.value" :title="native.catalogError.value" type="error" :closable="false" />
     <el-alert v-if="!native.target.value && !native.loading.value" :title="native.runtimeMode.value ? '请选择 MR 与独立管理地址' : '当前局点没有独立批准的 MR Mesh-Link 目标'" type="info" :closable="false" />
     <el-alert v-if="native.error.value" :title="native.error.value" type="error" :closable="false" />
@@ -51,7 +54,7 @@ const columns = [
     <el-alert v-if="native.rawError.value" :title="native.rawError.value" type="error" :closable="false" />
     <el-alert v-if="native.feedback.value" :title="native.feedback.value" type="info" :closable="false" />
     <div class="data-bar">
-      <span>已对账 History · {{ native.observations.value?.length ?? '—' }} 条 · Raw / Facts / Tasks 由后端正式证据链确认</span>
+      <span>24 小时已对账 History（最近一次见上方） · {{ native.observations.value?.length ?? '—' }} 条 · Raw / Facts / Tasks 由后端正式证据链确认</span>
       <span v-if="native.currentTask.value" data-testid="mr-mesh-current-task-evidence">Task {{ native.currentTask.value.taskId }} · Session {{ native.currentTask.value.sessionId }} · {{ native.currentTask.value.state }} · Facts {{ native.currentTask.value.factCount ?? '—' }} · Raw receipt SHA-256 {{ native.currentTask.value.rawReceiptSha256 ?? '—' }}</span>
     </div>
     <el-empty v-if="!native.observations.value?.length" description="暂无已确认 MR Mesh-Link 观测" />

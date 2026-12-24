@@ -162,6 +162,8 @@ def verified_peer_command(site,root,item,received,*,operation,include_raw=False)
 
 
 def install_runtime_mr_history(app, runtime, *, lease_active):
+    from netconsole.backend.v2_native_mesh_latest import install_native_mesh_latest
+    install_native_mesh_latest(app,runtime,lease_active=lease_active,verify_command=_verified_command)
     from netconsole.backend.v2_mesh_observation_export import install_mesh_observation_export
     install_mesh_observation_export(app,runtime,lease_active=lease_active)
     @app.get(_PATH)

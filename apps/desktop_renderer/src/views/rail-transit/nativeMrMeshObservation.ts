@@ -367,7 +367,7 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
 
   async function refreshReadback() {
     if (!runtimeMode.value || !target.value || busy.value || loading.value || historyLoading.value || taskLoading.value) return
-    await Promise.all([loadHistory(), refreshCurrentTask()])
+    await refreshCurrentTask()
   }
 
   function startAutoRefresh() {
@@ -389,7 +389,7 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
       consumed.value = !runtimeMode.value
       recoveryAvailable.value = result.status === 'unconfirmed'
       feedback.value = result.status === 'observed' ? '已确认持久化观测' : result.status === 'raw_only' ? '仅保留原始数据，未确认解析' : '采集结果未确认，请核对任务中心'
-      await loadHistory()
+      if(!runtimeMode.value)await loadHistory()
       await refreshCurrentTask()
     } catch (cause) {
       if (same(snapshot, revision)) { consumed.value = !runtimeMode.value; recoveryAvailable.value = true; error.value = String(cause) }
@@ -403,7 +403,6 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
     if (!selected || !result.items.some(item => String(item.device_id) === selected.deviceId
       && String(item.address_id) === selected.addressId
       && (item.status === 'observed' || item.status === 'raw_only'))) return
-    await loadHistory()
     await refreshCurrentTask()
   }
 

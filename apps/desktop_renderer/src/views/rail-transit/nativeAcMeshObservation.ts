@@ -309,7 +309,7 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
   }
   async function refreshReadback() {
     if (!runtimeMode.value || !target.value || busy.value || loading.value || historyLoading.value || taskLoading.value) return
-    await loadObservations(); await Promise.all([loadHistory(), refreshCurrentTask()])
+    await loadObservations(); await refreshCurrentTask()
   }
   function startAutoRefresh() {
     if (!runtimeMode.value || autoRefreshTimer !== undefined) return
@@ -328,7 +328,7 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
       recoveryAvailable.value = result.status === 'unconfirmed'
       feedback.value = result.status === 'observed' ? '已确认持久化观测' : result.status === 'raw_only' ? '仅保留原始数据，未确认解析' : '采集结果未确认，请核对任务中心'
       await loadObservations()
-      if (runtimeMode.value) { await loadHistory(); await refreshCurrentTask() }
+      if (runtimeMode.value) { await refreshCurrentTask() }
       if (!same(snapshot, revision)) return
       evidence.value = {
         task_id: evidenceId(result.task_id),
@@ -352,7 +352,7 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
       raw_receipt_sha256: evidenceDigest(item.raw_receipt_sha256),
     }
     await loadObservations()
-    if (runtimeMode.value) { await loadHistory(); await refreshCurrentTask() }
+    if (runtimeMode.value) { await refreshCurrentTask() }
   }
   watch(() => { const value=binding.value; return value ? [value.siteId,value.launchId,runtimeMode.value].join('/') : '' }, () => { resetCatalog(); if (runtimeMode.value) void loadControllers() }, { immediate: true })
   watch(() => { const value = scope.value; return value ? [value.siteId,value.launchId,value.deviceId,value.addressId].join('/') : '' }, () => { void loadTarget() }, { immediate: true })

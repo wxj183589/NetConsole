@@ -184,6 +184,14 @@ it('reads AC MESH Current/Facts/Raw/Tasks/History, stops the task, and recovers 
         task_state: 'COMPLETED', items: [{ received_ns: '1797897600123456789', device_clock: null, local_ap_name: 'AP-1', peer_name: 'MR-2',
           peer_mac: '00:11:22:33:44:55', local_mac: '66:77:88:99:aa:bb', reported_state: 'Forwarding', rssi: -52, rx_packets: '123', tx_packets: '456' }] }
     }
+    if(path.startsWith('/api/v2/integer/history-index/ac-mesh/latest?'))return {
+      site_id:41,launch_id:binding.launchId,device_id:21,address_id:23,role:'PRIMARY',operation:'AC_MESH_LINK',
+      coverage:'LATEST_NATIVE_OBSERVED_OR_RAW_ONLY_COMMAND_NOT_LIVE_LINK_STATE',outcome:'OBSERVED',fact_count:1,
+      evidence:'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED',command:{site_id:41,device_id:21,address_id:23,historical_role:'PRIMARY',
+        observed_address:'192.0.2.23',task_id:71,session_id:72,source_id:1,generation_id:2,origin:'NATIVE_CAPTURE',
+        observation_semantics:'OBSERVATION_ONLY',received_ns:'1797897600123456789',terminal_at_ns:'1797897600123456789',raw_sha256:rawDigest,
+        raw_receipt_sha256:'e'.repeat(64),original_receipt_sha256:'e'.repeat(64),observations:[{ordinal:1,device_clock:null,local_ap_name:'AP-1',peer_name:'LATEST-MR',peer_mac:'00:11:22:33:44:55',local_mac:'66:77:88:99:aa:bb',reported_link_state:'UP',rssi:-42,rx_packets:123,tx_packets:456}]}
+    }
     if (path.startsWith('/api/v2/integer/history-index/ac-mesh?')) {
       return { site_id: '41', launch_id: binding.launchId, device_id: '21', address_id: '23', role: 'PRIMARY', operation: 'AC_MESH_LINK',
         evidence: 'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED', has_more: false,
@@ -211,6 +219,7 @@ it('reads AC MESH Current/Facts/Raw/Tasks/History, stops the task, and recovers 
     ElButton: { props: ['disabled'], template: '<button :disabled="disabled"><slot /></button>' },
     ElInput: { template: '<input />' }, ElSelect: { props: ['modelValue'], template: '<div><slot /></div>' },
     ElOption: { props: ['label'], template: '<span>{{ label }}</span>' },
+    NativeMeshLatestObservation:false,
     NcDataTable: { props: ['data'], template: '<div class="facts">{{ data[0].peer_name }} {{ data[0].received_time }}</div>' },
   } } })
   try {
@@ -226,10 +235,13 @@ it('reads AC MESH Current/Facts/Raw/Tasks/History, stops the task, and recovers 
     expect(wrapper.text()).toContain('MR-2')
     expect(wrapper.get('[data-testid="ac-mesh-current-task-evidence"]').text()).toContain(`Task 51 · Session 52 · RUNNING · Facts — · Raw receipt SHA-256 ${'b'.repeat(64)}`)
     expect(vm.native.canCollect.value).toBe(true)
+    expect(wrapper.get('[data-testid="mesh-latest-summary"]').text()).toContain('1 条设备报告观测')
+    const historyCallsBefore=api.mock.calls.filter(([path])=>path.startsWith('/api/v2/integer/history-index/ac-mesh?')).length
     const callsBeforeRefresh = api.mock.calls.length
     await vi.advanceTimersByTimeAsync(10_000)
     await flushPromises()
     expect(api.mock.calls.length).toBeGreaterThan(callsBeforeRefresh)
+    expect(api.mock.calls.filter(([path])=>path.startsWith('/api/v2/integer/history-index/ac-mesh?')).length).toBe(historyCallsBefore)
     await vm.native.collect()
     await flushPromises()
     expect(runtime.collect).toHaveBeenCalledWith({ operation: 'ac-mesh-link', deviceId: '21', addressId: '23' })

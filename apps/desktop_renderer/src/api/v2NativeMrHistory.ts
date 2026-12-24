@@ -40,6 +40,9 @@ function exactMeshPath(target:ExactMeshResultTarget,raw=false){
 export async function getNativeMeshExactResult(target:ExactMeshResultTarget,signal:AbortSignal):Promise<ExactMeshResult>{
   const result=await apiRequest<ExactMeshResult>(exactMeshPath(target),{signal,coalesce:false})
   signal.throwIfAborted()
+  return validateNativeMeshExactResult(result,target)
+}
+function validateNativeMeshExactResult(result:ExactMeshResult,target:ExactMeshResultTarget){
   const c=result?.command,rawOnly=target.outcome==='RAW_ONLY'
   if(!c||integerQuickPingIdText(result.site_id)!==target.siteId||result.launch_id!==target.launchId||
     integerQuickPingIdText(result.device_id)!==target.deviceId||integerQuickPingIdText(result.address_id)!==target.addressId||
@@ -56,6 +59,28 @@ export async function getNativeMeshExactResult(target:ExactMeshResultTarget,sign
       !Number.isSafeInteger(target.factCount)||c.observations.length!==target.factCount||!c.observations.length||c.observations.length>256||
       c.observations.some((row,i)=>!validMeshObservation(row,i,target.operation))))throw Error('本次批次原始回显或事实证据不一致')
   return result
+}
+export type NativeMeshLatestTarget=Omit<ExactMeshResultTarget,'taskId'|'sessionId'|'receiptSha256'|'outcome'|'factCount'>
+interface LatestMeshResponse extends Omit<ExactMeshResult,'command'|'outcome'>{
+  command:ExactMeshCommand|null;outcome:'OBSERVED'|'RAW_ONLY'|null;coverage:string
+}
+export async function getNativeMeshLatest(target:NativeMeshLatestTarget,signal:AbortSignal):Promise<{result:ExactMeshResult;exact:ExactMeshResultTarget}|null>{
+  const query=new URLSearchParams({site_id:target.siteId,requested_launch_id:target.launchId,device_id:target.deviceId,address_id:target.addressId,role:target.role})
+  const page=await apiRequest<LatestMeshResponse>('/api/v2/integer/history-index/'+(target.operation==='AC_MESH_LINK'?'ac':'mr')+'-mesh/latest?'+query,{signal,coalesce:false})
+  signal.throwIfAborted()
+  if(!page||integerQuickPingIdText(page.site_id)!==target.siteId||page.launch_id!==target.launchId||
+    integerQuickPingIdText(page.device_id)!==target.deviceId||integerQuickPingIdText(page.address_id)!==target.addressId||
+    page.role!==target.role||page.operation!==target.operation||page.coverage!=='LATEST_NATIVE_OBSERVED_OR_RAW_ONLY_COMMAND_NOT_LIVE_LINK_STATE')
+    throw Error('最近一次 MESH 核证结果范围无效')
+  if(page.command===null){
+    if(page.outcome!==null||page.fact_count!==null||page.evidence!=='NATIVE_LOCAL_SOURCE_NO_VERIFIED_COMMAND')throw Error('最近一次 MESH 证据无效')
+    return null
+  }
+  if(!page.command)throw Error("最近一次 MESH 证据无效")
+  const taskId=integerQuickPingIdText(page.command.task_id),sessionId=integerQuickPingIdText(page.command.session_id)
+  if(!taskId||!sessionId||!(page.outcome==='OBSERVED'||page.outcome==='RAW_ONLY'))throw Error('最近一次 MESH 任务身份无效')
+  const exact:ExactMeshResultTarget={...target,taskId,sessionId,receiptSha256:page.command.raw_receipt_sha256,outcome:page.outcome,factCount:page.fact_count}
+  return {result:validateNativeMeshExactResult({...page,command:page.command,outcome:page.outcome},exact),exact}
 }
 export function meshExactRawDownloadRequest(target:ExactMeshResultTarget):BackendDownloadRequest{
   const url=new URL(exactMeshPath(target,true),'http://localhost')
