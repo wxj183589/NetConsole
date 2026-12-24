@@ -1398,6 +1398,7 @@ def collect_h3c_fit_ap_optical(
             raw_capture_store, site_name, diagnostic_task_id, diagnostic_session_id, ac_device,
             collect_run_uuid, enable_results, [], "CANCELLED",
             requested_concurrency, 0, platform_concurrency_limit,
+            progress=progress,
         )
         progress("\u5df2\u53d6\u6d88")
         return _fit_ap_optical_result(
@@ -1423,6 +1424,7 @@ def collect_h3c_fit_ap_optical(
             raw_capture_store, site_name, diagnostic_task_id, diagnostic_session_id, ac_device,
             collect_run_uuid, enable_results, [], "FAILED",
             requested_concurrency, 0, platform_concurrency_limit,
+            progress=progress,
         )
         return _fit_ap_optical_result(
             success=False,
@@ -1473,6 +1475,7 @@ def collect_h3c_fit_ap_optical(
             raw_capture_store, site_name, diagnostic_task_id, diagnostic_session_id, ac_device,
             collect_run_uuid, enable_results, rows, "SUCCESS",
             requested_concurrency, worker_count, platform_concurrency_limit,
+            progress=progress,
         )
         _safe_log_info("FIT_AP_OPTICAL_SKIPPED_NO_CONNECTABLE_TARGET", _detail(ac_device, collect_run_uuid))
         progress("\u66f4\u65b0\u5b8c\u6210\uff1a\u6210\u529f 0\uff0c\u5931\u8d25 0\uff0c\u79bb\u7ebf 0")
@@ -1585,6 +1588,7 @@ def collect_h3c_fit_ap_optical(
             raw_capture_store, site_name, diagnostic_task_id, diagnostic_session_id, ac_device,
             collect_run_uuid, enable_results, rows, "CANCELLED",
             requested_concurrency, worker_count, platform_concurrency_limit,
+            progress=progress,
         )
         progress("\u5df2\u53d6\u6d88")
         return _fit_ap_optical_result(
@@ -1613,6 +1617,7 @@ def collect_h3c_fit_ap_optical(
             raw_capture_store, site_name, diagnostic_task_id, diagnostic_session_id, ac_device,
             collect_run_uuid, enable_results, rows, "FAILED",
             requested_concurrency, worker_count, platform_concurrency_limit,
+            progress=progress,
         )
         return _fit_ap_optical_result(
             success=False,
@@ -1639,6 +1644,7 @@ def collect_h3c_fit_ap_optical(
         raw_capture_store, site_name, diagnostic_task_id, diagnostic_session_id, ac_device,
         collect_run_uuid, enable_results, rows, "SUCCESS" if status == "success" else "PARTIAL" if status == "partial_success" else "FAILED",
         requested_concurrency, worker_count, platform_concurrency_limit,
+        progress=progress,
     )
     fact_repository.update_collect_run_status(collect_run_uuid, status, error_message=error_message)
     if status == "success":
@@ -3037,6 +3043,36 @@ def _select_fit_ap_neighbor_match(
     return direct_match, conflict
 
 
+def _gb_text(value: object) -> str:
+    try:
+        number = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return ""
+    return f"{number / 1024**3:.1f} GB" if number > 0 else ""
+
+
+def _raw_capture_skip_message(result: Mapping[str, object]) -> str:
+    """User-visible reason when the diagnostic archive was not stored.
+
+    ``disabled`` is an explicit operator choice and stays silent; every
+    capacity-driven skip must reach the task log instead of vanishing.
+    """
+
+    reason = str(result.get("reason") or "")
+    if reason.startswith("minimum_free_space"):
+        free = _gb_text(result.get("free_bytes"))
+        suffix = f"（剩余 {free}）" if free else ""
+        return f"警告：原始采集归档未保存——磁盘剩余空间低于保留下限{suffix}，请清理磁盘空间后重新采集"
+    if reason.startswith("capacity_limit"):
+        used = _gb_text(result.get("used_bytes"))
+        maximum = _gb_text(result.get("max_bytes"))
+        detail = f"（已用 {used} / 上限 {maximum}）" if used and maximum else ""
+        return f"警告：原始采集归档未保存——归档用量已达上限{detail}，请清理旧归档或调高归档上限"
+    if reason == "disabled":
+        return ""
+    return f"警告：原始采集归档未保存（{reason or 'unknown'}）"
+
+
 def _persist_fit_ap_raw_capture(
     store: RawCaptureStore,
     site_name: str,
@@ -3050,6 +3086,7 @@ def _persist_fit_ap_raw_capture(
     requested_concurrency: int = 0,
     effective_concurrency: int = 0,
     platform_concurrency_limit: int = 0,
+    progress: Callable[[str], None] | None = None,
 ) -> None:
     if not store.settings()["enabled"]:
         return
@@ -3103,7 +3140,7 @@ def _persist_fit_ap_raw_capture(
             )
         })
     try:
-        store.record_batch(
+        result = store.record_batch(
             site_name=site_name,
             task_id=task_id,
             session_id=session_id,
@@ -3129,6 +3166,16 @@ def _persist_fit_ap_raw_capture(
             "FIT_AP_RAW_CAPTURE_WRITE_FAILED",
             _detail(ac_device, collect_run_uuid, error=sanitize_sensitive_text(str(exc), ac_device)),
         )
+        return
+    if isinstance(result, Mapping) and not result.get("stored"):
+        message = _raw_capture_skip_message(result)
+        if message:
+            _safe_log_warning(
+                "FIT_AP_RAW_CAPTURE_SKIPPED",
+                _detail(ac_device, collect_run_uuid, error=f"reason={result.get('reason')}; {message}"),
+            )
+            if progress is not None:
+                progress(message)
 
 
 def _run_command(

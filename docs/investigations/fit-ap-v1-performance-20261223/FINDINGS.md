@@ -16,7 +16,7 @@
 | N05 | P2 | 已复现 · 本分支已修复 | 每 AP 约 3 个事件，每个事件一次读 + 一次写事务 | F05 |
 | N06 | P2 | 已复现 | `/ws/tasks` 重复推送事件 | F06/F07 |
 | N11 | P2 | 源码确认 | 每台交换机/AC 完成后在写事务内加载全站数据做组织同步 | 新 |
-| N14 | P2 | 源码确认 | 磁盘低于阈值时 Raw 归档静默跳过 | 新 |
+| N14 | P2 | 源码确认 · 本分支已修复 | 磁盘低于阈值时 Raw 归档静默跳过 | 新 |
 | N17 | P2 | 源码检索确认 | 单 AP 原始日志目录没有保留期/清理 | 新 |
 | N03 | P2 | 源码确认 | AP 连接许可持有到落盘、DB 匹配结束 | 新 |
 | N07 | P3 | 源码确认 | 重试覆盖同名单 AP 原始日志 | 新 |
@@ -263,9 +263,13 @@ AOCI 索引中 `ap_identity_repository.py` 条目仍写“漂移即整体失败�
 
 `trackside_optical_collection.py:2072` 每台交换机落库后调用 `AutomaticApOrganizationService.sync`。`auto_ap_organization.py:87` 起，每次都加载全站身份行与车站归属，并在 `BEGIN IMMEDIATE` 内读取整张 `ac_fit_ap_resources`。交换机越多、AP 越多，代价按乘积增长；本次合成数据没有组织主数据，**耗时未量化**。建议任务末尾合并执行一次。
 
-## N14 · P2 · 源码确认：低磁盘时 Raw 归档静默跳过
+## N14 · P2 · 源码确认 · 本分支已修复：低磁盘时 Raw 归档静默跳过
 
 `raw_capture.py:519` 在剩余空间低于 `min_free_gb`（默认 20 GB）时返回 `{"stored": False, "reason": "minimum_free_space"}`；`h3c_ac_collect_service.py:3059` 丢弃返回值，任务结果和日志都不提示。建议写入任务 warning。
+
+**正式修复（本分支）**：`_persist_fit_ap_raw_capture` 接收 `record_batch` 返回值；当 `stored` 为假且原因为容量类（`minimum_free_space*` / `capacity_limit*`，含写入后复检拒绝）时，映射成用户可见文案（含剩余/已用/上限数值）并双通道提示——任务进度事件（`progress(...)`，6 个调用点全部接线，落入任务日志）与应用日志 `FIT_AP_RAW_CAPTURE_SKIPPED`。`disabled` 为操作者显式关闭，保持静默；未知原因给通用警告而非吞没。
+
+**验证证据**：新增测试覆盖磁盘不足、容量上限、已保存、已禁用四种返回值（warning 仅在前两类出现）；`test_raw_capture.py` 30 全过；消费者集合（AC 管理 + 轨旁 Web + FIT-AP 部分成功 + ground unattended raw 生命周期）358 全过；变更文件 Ruff 与基线一致。
 
 ## N17 · P2 · 源码检索确认：单 AP 原始日志无清理
 

@@ -351,6 +351,48 @@ def test_fit_ap_raw_capture_keeps_ap_identity_and_skips_disabled_serialization()
     assert enabled.payload["context"]["effective_concurrency"] == 2
 
 
+def test_fit_ap_raw_capture_skip_surfaces_task_warning() -> None:
+    class SkipStore:
+        def __init__(self, result) -> None:
+            self.result = result
+
+        def settings(self):
+            return {"enabled": True}
+
+        def record_batch(self, **payload):
+            return self.result
+
+    device = SimpleNamespace(device_uuid="ac-1", name="AC-1", primary_address="10.0.0.1")
+
+    def persist(result, messages: list[str]) -> None:
+        _persist_fit_ap_raw_capture(
+            SkipStore(result), "demo", "task", "session", device, "run", [], [], "SUCCESS",
+            progress=messages.append,
+        )
+
+    low_disk: list[str] = []
+    persist({"stored": False, "reason": "minimum_free_space", "free_bytes": 5 * 1024**3}, low_disk)
+    assert len(low_disk) == 1
+    assert "原始采集归档未保存" in low_disk[0]
+    assert "磁盘剩余空间低于保留下限" in low_disk[0]
+
+    capacity: list[str] = []
+    persist(
+        {"stored": False, "reason": "capacity_limit", "used_bytes": 49 * 1024**3, "max_bytes": 50 * 1024**3},
+        capacity,
+    )
+    assert len(capacity) == 1
+    assert "归档用量已达上限" in capacity[0]
+
+    stored: list[str] = []
+    persist({"stored": True}, stored)
+    assert stored == []
+
+    disabled: list[str] = []
+    persist({"stored": False, "reason": "disabled"}, disabled)
+    assert disabled == []
+
+
 def test_raw_capture_checks_minimum_free_space_after_estimated_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     paths = PathResolver(data_root=tmp_path)
     _settings(paths).update_explicit({RAW_CAPTURE_MIN_FREE_GB_KEY: 1})
