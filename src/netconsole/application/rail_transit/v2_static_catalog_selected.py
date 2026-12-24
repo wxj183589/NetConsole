@@ -17,7 +17,9 @@ from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import 
 from netconsole.application.rail_transit.v2_static_catalog_import import (
     StaticCatalogImportPreview, _snapshot_preview, validate_static_snapshot_filename,
 )
-from netconsole.application.rail_transit.v2_static_catalog_publish import publish_static_catalog_export
+from netconsole.application.rail_transit.v2_static_catalog_publish import (
+    StaticExportPublicationUnconfirmed, publish_static_catalog_export,
+)
 from netconsole.core.v2_integer_identity import decode_id, encode_id
 from netconsole.core.v2_static_snapshot_validation import MAX_SNAPSHOT_BYTES, preflight_static_snapshot
 from netconsole.storage.v2_persistent_bootstrap import pin_selected_windows_directory
@@ -39,14 +41,21 @@ def _selected_parent(path: Path, *, operator: Path, data_root: Path):
 
 def export_selected_static(path: Path, *, operator: Path, data_root: Path, site_id: int, capture,
                            expected_digest: str, verify_current):
-    with _selected_parent(path, operator=operator, data_root=data_root) as (parent, filename):
-        raw=capture()
-        # A syntactically valid same-site snapshot is not proof of the
-        # enrolled revision. Verify the actual bytes and re-read the protected
-        # owner after capture, before creating any stage or output file.
-        if (sha256(raw).hexdigest()!=expected_digest or not verify_current()):
-            raise PermissionError("selected Static export revision is no longer independently confirmed")
-        publish_static_catalog_export(parent, filename, raw, site_id=site_id)
+    published = False
+    try:
+        with _selected_parent(path, operator=operator, data_root=data_root) as (parent, filename):
+            raw=capture()
+            # A syntactically valid same-site snapshot is not proof of the
+            # enrolled revision. Verify the actual bytes and re-read the protected
+            # owner after capture, before creating any stage or output file.
+            if (sha256(raw).hexdigest()!=expected_digest or not verify_current()):
+                raise PermissionError("selected Static export revision is no longer independently confirmed")
+            publish_static_catalog_export(parent, filename, raw, site_id=site_id)
+            published = True
+    except (OSError, ValueError, RuntimeError, TypeError) as exc:
+        if published:
+            raise StaticExportPublicationUnconfirmed("published Static export parent release not confirmed") from exc
+        raise
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,14 +216,21 @@ def export_selected_upgrade(base_path,path,*,operator,runtime,capture):
     from netconsole.application.rail_transit.v2_static_catalog_publish import _publish_approved_export_bytes,verify_published_static_export
     if path==base_path:
         raise FileExistsError("upgrade output cannot overwrite its base")
-    with _read_selected(base_path,operator=operator,data_root=runtime.enrollment.root) as (selected,base):
-        if selected.preview.site_id!=runtime.enrollment.site_id:
-            raise ValueError("upgrade base belongs to a different site")
-        target=capture()
-        if sha256(target).hexdigest()!=runtime.static_receipt.static_snapshot_sha256:
-            raise PermissionError("upgrade target is not current enrolled Static")
-        raw=create_static_upgrade(base,target,site_id=runtime.enrollment.site_id)
-        read_static_upgrade(raw,site_id=runtime.enrollment.site_id)
-        with _selected_parent(path,operator=operator,data_root=runtime.enrollment.root) as (folder,filename):
-            _publish_approved_export_bytes(folder,filename,raw,site_id=runtime.enrollment.site_id)
-            verify_published_static_export(folder,filename,raw)
+    published = False
+    try:
+        with _read_selected(base_path,operator=operator,data_root=runtime.enrollment.root) as (selected,base):
+            if selected.preview.site_id!=runtime.enrollment.site_id:
+                raise ValueError("upgrade base belongs to a different site")
+            target=capture()
+            if sha256(target).hexdigest()!=runtime.static_receipt.static_snapshot_sha256:
+                raise PermissionError("upgrade target is not current enrolled Static")
+            raw=create_static_upgrade(base,target,site_id=runtime.enrollment.site_id)
+            read_static_upgrade(raw,site_id=runtime.enrollment.site_id)
+            with _selected_parent(path,operator=operator,data_root=runtime.enrollment.root) as (folder,filename):
+                _publish_approved_export_bytes(folder,filename,raw,site_id=runtime.enrollment.site_id)
+                verify_published_static_export(folder,filename,raw)
+                published = True
+    except (OSError, ValueError, RuntimeError, TypeError) as exc:
+        if published:
+            raise StaticExportPublicationUnconfirmed("published Static upgrade selection release not confirmed") from exc
+        raise

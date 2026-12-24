@@ -175,3 +175,24 @@ def test_selected_static_export_readback_uncertainty_preserves_published_file(se
     assert path.read_bytes()==session.original
     assert session.command("export-selected-static",path=str(path))["status"]=="exists"
     assert path.read_bytes()==session.original
+
+
+def test_selected_static_export_parent_release_failure_preserves_published_result(session,monkeypatch):
+    from contextlib import contextmanager
+    path=session.folder/"PublishedThenReleaseFailed.json"
+    original=selected._selected_parent
+
+    @contextmanager
+    def parent_with_release_failure(target, **kwargs):
+        with original(target, **kwargs) as hold:
+            yield hold
+        if target == path:
+            assert path.read_bytes()==session.original
+            raise FileExistsError("injected post-publication parent release collision")
+
+    monkeypatch.setattr(selected, "_selected_parent", parent_with_release_failure)
+    assert session.command("export-selected-static",path=str(path))["status"]=="unconfirmed"
+    assert path.read_bytes()==session.original
+    assert session.command("export-selected-static",path=str(path))["status"]=="exists"
+    assert path.read_bytes()==session.original
+    assert all((session.root/file).read_bytes()==data for file,data in session.before.items())

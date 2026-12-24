@@ -1278,6 +1278,29 @@ def test_exact_full_static_version_upgrade_adds_resources_and_keeps_real_history
         patch.setattr(publisher,"verify_published_static_export",fail_final)
         assert command("export-selected-static-upgrade",base_path=str(base_path),path=str(uncertain_path))["status"]=="unconfirmed"
     assert uncertain_path.read_bytes()==package
+    release_path=download/"uncertain-release.json"
+    held_base=files._read_selected
+    @contextmanager
+    def fail_after_base_release(path, **kwargs):
+        with held_base(path, **kwargs) as hold:
+            yield hold
+        if path==base_path and release_path.exists():
+            assert release_path.read_bytes()==package
+            raise FileExistsError("injected post-publication base release collision")
+    with monkeypatch.context() as patch:
+        patch.setattr(files,"_read_selected",fail_after_base_release)
+        assert command("export-selected-static-upgrade",base_path=str(base_path),path=str(release_path))["status"]=="unconfirmed"
+    assert release_path.read_bytes()==package
+    real_rename=publisher._rename_no_replace
+    def refuse_existing(a,b):
+        if b.exists():
+            raise FileExistsError("existing destination must not be replaced")
+        return real_rename(a,b)
+    with monkeypatch.context() as patch:
+        patch.setattr(publisher,"_rename_no_replace",refuse_existing)
+        assert command("export-selected-static-upgrade",base_path=str(base_path),path=str(release_path))["status"]=="exists"
+    assert release_path.read_bytes()==package
+    assert base_path.read_bytes()==base
     assert owner.static_receipt.static_snapshot_sha256==sha256(target).hexdigest()
     reopened=admitted.admission()
     with reopened.hold_site() as (site,_,__):
