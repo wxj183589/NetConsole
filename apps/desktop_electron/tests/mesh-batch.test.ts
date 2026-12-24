@@ -97,7 +97,7 @@ describe('confirmed mature MESH private admission',()=>{
     const saved={...target,site_id:siteId,configured:true,unreadable:false,scope_key:'saved'}
     const scope={...target,site_id:siteId,launch_id:launchId,source_id:'1',generation_id:'2',local_device_id:'3'}
     const prepared={scope,provide:vi.fn(async()=> 'accepted' as const),provideSaved:vi.fn(async()=> 'accepted' as const),
-      cancel:vi.fn(async()=> 'cancelled' as const),collect:vi.fn(async()=>({status:'observed' as const,task_id:target.device_id,session_id:target.address_id,count:1,raw_receipt_sha256:'a'.repeat(64)}))}
+      cancel:vi.fn(async():Promise<'cancelled'|'unconfirmed'>=> 'cancelled'),recover:vi.fn(async(_allowPrepared?:boolean)=>false),collect:vi.fn(async()=>({status:'observed' as const,task_id:target.device_id,session_id:target.address_id,count:1,raw_receipt_sha256:'a'.repeat(64)}))}
     const owned={siteId,launchId,localSshStatus:vi.fn(async()=>saved),prepareRuntimeCollection:vi.fn(async()=>prepared)}
     return {owned,prepared,saved}
   }
@@ -153,6 +153,32 @@ describe('confirmed mature MESH private admission',()=>{
       expect(max).toBe(2)
       expect(native.busyForFile()).toBe(false)
     }finally{clearTimeout(timer)}
+  })
+  it('binds the original prepared credential cancellation recovery before any capture',async()=>{
+    const f=fixtures()
+    f.prepared.scope={...f.prepared.scope,address:'192.0.2.99'}
+    f.prepared.cancel.mockResolvedValue('unconfirmed')
+    const native=createPersistentNativeCollectionScope()
+    const context={operation:'mr-mesh-link',addressId:selected.address_id}
+    const ticket=native.reserve(selected.device_id,context)
+    const capture=vi.fn()
+    const pending=runConfirmedSwitchTarget('mr-mesh-link',selected,f.owned,()=>true,capture,recover=>ticket.bindPreparedRecovery(recover))
+    ticket.attach(pending)
+    const result=await pending
+    ticket.finish(result.status)
+    expect(result).toEqual({status:'unconfirmed',reason:'target_changed'})
+    expect(capture).not.toHaveBeenCalled()
+    expect(f.prepared.collect).not.toHaveBeenCalled()
+    expect(f.prepared.provideSaved).not.toHaveBeenCalled()
+    expect(native.busyForFile()).toBe(true)
+    expect(await native.recover(selected.device_id,{...context,addressId:'999'})).toBe(false)
+    expect(f.prepared.recover).not.toHaveBeenCalled()
+    expect(await native.recover(selected.device_id,context)).toBe(false)
+    expect(native.busyForFile()).toBe(true)
+    f.prepared.recover.mockResolvedValue(true)
+    expect(await native.recover(selected.device_id,context)).toBe(true)
+    expect(f.prepared.recover).toHaveBeenCalledWith(true)
+    expect(native.busyForFile()).toBe(false)
   })
   it('cancels not-yet-prepared targets without misreporting prior unconfirmed drain as cancelled',async()=>{
     let stop=false

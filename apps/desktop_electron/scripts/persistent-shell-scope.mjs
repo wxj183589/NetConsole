@@ -47,13 +47,22 @@ export function createPersistentNativeCollectionScope(limit = 2) {
           if (!owned()) throw new Error('Native collection admission lost')
           ticket.pending = pending
         },
+        bindPreparedRecovery(proveExit) {
+          if (!owned() || prompting !== ticket || ticket.capturing || typeof proveExit !== 'function' || ticket.proveExit !== undefined)
+            throw new Error('Native prepared recovery scope changed')
+          // Keep the preparation fence until actual capture or terminal
+          // outcome. Merely holding a private token does not start capture.
+          ticket.proveExit = proveExit
+        },
         captureStarted(proveExit) {
           if (!owned() || prompting !== ticket || (proveExit !== undefined && typeof proveExit !== 'function'))
             throw new Error('Native collection prompt scope changed')
+          if (proveExit !== undefined && ticket.proveExit !== undefined && ticket.proveExit !== proveExit)
+            throw new Error("Native recovery token already bound")
           ticket.capturing = true
           // Only the original prepared private action can carry the
           // exact request-token-bound backend recovery callback.
-          ticket.proveExit = proveExit
+          if (proveExit !== undefined) ticket.proveExit = proveExit
           prompting = undefined
         },
         finish(status) {

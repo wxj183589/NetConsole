@@ -118,3 +118,29 @@ test('only the original exact token-bound recovery closure clears its uncertain 
   const retry = scope.reserve('11',context)
   retry.finish('failed')
 })
+
+test('exact prepared recovery binds without claiming capture and remains fenced until proven',async()=>{
+  const scope=createPersistentNativeCollectionScope()
+  const context={operation:'mr-mesh-link',addressId:'22'}
+  const prepared=scope.reserve('11',context)
+  let proved=false,calls=0
+  const proof=async()=>{calls++;return proved}
+  prepared.bindPreparedRecovery(proof)
+  assert.throws(()=>scope.reserve('33'),/凭据操作/)
+  assert.throws(()=>prepared.bindPreparedRecovery(async()=>true),/scope changed/)
+  prepared.finish('unconfirmed')
+  assert.equal(scope.busyForFile(),true)
+  assert.equal(await scope.recover('11',{operation:'ac-mesh-link',addressId:'22'}),false)
+  assert.equal(await scope.recover('11',{operation:'mr-mesh-link',addressId:'23'}),false)
+  assert.equal(calls,0)
+  assert.equal(await scope.recover('11',context),false)
+  assert.equal(scope.busyForFile(),true)
+  proved=true
+  assert.equal(await scope.recover('11',context),true)
+  assert.equal(scope.busyForFile(),false)
+  const next=scope.reserve('11',context)
+  next.bindPreparedRecovery(proof)
+  next.captureStarted(proof)
+  next.finish('observed')
+  assert.equal(scope.busyForFile(),false)
+})

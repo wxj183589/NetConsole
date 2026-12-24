@@ -965,15 +965,18 @@ async function presentPersistentCatalog(
     finally{if(fileActionPending===pending)fileActionPending=undefined}
   })
   const requestNativeCollection = async (request: ProductNativeCollectionRequest, captureStarted?: (recover?: () => Promise<boolean>) => void,
-    confirmedSwitchTarget?: V2SwitchBatchTarget): Promise<V2NativeCollectionResult> => {
+    confirmedSwitchTarget?: V2SwitchBatchTarget, bindPreparedRecovery?: (recover:()=>Promise<boolean>)=>void): Promise<V2NativeCollectionResult> => {
     if (confirmedSwitchTarget) {
       if ((request.operation!=='switch-lldp'&&request.operation!=='switch-port-inventory'&&request.operation!=='mr-mesh-link'&&request.operation!=='ac-mesh-link')
         || request.deviceId !== confirmedSwitchTarget.device_id || request.addressId !== confirmedSwitchTarget.address_id) return { status: 'failed' }
-      return runConfirmedSwitchTarget(request.operation, confirmedSwitchTarget, owned, isCurrent, captureStarted)
+      return runConfirmedSwitchTarget(request.operation, confirmedSwitchTarget, owned, isCurrent, captureStarted, bindPreparedRecovery)
     }
     if (owned.runtimeCollectionOperations?.includes(request.operation) && owned.prepareRuntimeCollection) {
       const prepared = await owned.prepareRuntimeCollection(request.operation, request.deviceId, request.addressId)
       if (typeof prepared === 'string') return { status: prepared }
+      const mesh=['mr-mesh-link','mr-mesh-switch-history','ac-mesh-link'].includes(request.operation)
+      const recover=prepared.recover?()=>prepared.recover!(mesh):undefined
+      if(mesh&&recover)bindPreparedRecovery?.(recover)
       if (!isCurrent()) { await prepared.cancel(); return { status: 'unconfirmed' } }
       let credentials: 'accepted' | 'failed' | 'unconfirmed' | 'cancelled'
       const saved = owned.localSshStatus ? await owned.localSshStatus(request.deviceId,request.addressId) : 'failed'
@@ -995,7 +998,7 @@ async function presentPersistentCatalog(
         return { status: cancelled === 'cancelled' && credentials !== 'unconfirmed' ? 'failed' : 'unconfirmed' }
       }
       const capture = prepared.collect()
-      captureStarted?.(prepared.recover ? () => prepared.recover!() : undefined)
+      captureStarted?.(recover)
       const result = await capture
       // A non-success HTTP after dispatch does not prove that the native
       // owner never admitted a task or has already drained its resources.
@@ -1024,7 +1027,7 @@ async function presentPersistentCatalog(
     const pending = requestNativeCollection(request, recover => {
       admission.captureStarted(recover)
       admitted?.()
-    }, confirmedSwitchTarget)
+    }, confirmedSwitchTarget, recover=>admission.bindPreparedRecovery(recover))
     admission.attach(pending)
     try {
       const result = await pending
@@ -1361,7 +1364,7 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
         // The private child prompt/credential protocol is still single-flight.
         // Its HTTP collection now has its own exact per-device ownership.
         if (fileActionPending === pending) fileActionPending = undefined
-      })
+      }, undefined, recover=>admission.bindPreparedRecovery(recover))
       admission.attach(pending)
       fileActionPending = pending
       try {
