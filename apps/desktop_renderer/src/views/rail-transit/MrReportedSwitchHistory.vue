@@ -18,8 +18,12 @@ const operation='mr-mesh-switch-history' as const
 const revision=ref(0), rows=ref<Array<Row&{received_time:string;record_key:string;source_label:string}>>([]), hours=ref(24)
 const origin=ref<"NATIVE_CAPTURE"|"MACHINE_RETURN"|"NATIVE_RAW_ONLY">("NATIVE_CAPTURE")
 const loading=ref(false), busy=ref(false), stopping=ref(false), unconfirmed=ref(false), message=ref('')
-watch([busy,unconfirmed],()=>emit('fence',busy.value||unconfirmed.value))
 const currentTask=ref<IntegerUnattendedTasks['other_runs'][number]['tasks'][number]>()
+const taskReady=ref(false),taskLoading=ref(false),taskError=ref(''),ownerOccupied=ref(false)
+let taskRequest:AbortController|undefined,stopRequest:AbortController|undefined
+const terminal=(state:string)=>['COMPLETED','RAW_ONLY','FAILED','CANCELLED'].includes(state)
+const currentActive=computed(()=>!!currentTask.value&&(!terminal(currentTask.value.state)||currentTask.value.individual_cancel_available===true))
+watch([busy,unconfirmed,currentActive],()=>emit('fence',busy.value||unconfirmed.value||currentActive.value))
 const more=ref(false), commands=ref<Command[]>([]), rawPreview=ref(""), rawLoading=ref(false)
 let rawRequest:AbortController|undefined
 let range:{start:string;end:string}|undefined, cursor:Page['next_cursor']=null, request:AbortController|undefined, generation=0
@@ -31,7 +35,7 @@ const binding=computed(()=>{
 })
 const capable=computed(()=>{void revision.value;return getRuntimeConfig().v2RuntimeCollectionOperations?.includes(operation)===true})
 const key=computed(()=>{const scope=binding.value;return scope?[scope.siteId,scope.launchId,scope.deviceId,scope.addressId,scope.role].join('/'):''})
-const canCollect=computed(()=>{const s=binding.value;return !!s&&capable.value&&origin.value==="NATIVE_CAPTURE"&&!props.blocked&&!busy.value&&!unconfirmed.value&&canRequestV2NativeCollection(operation,s.deviceId,s.addressId)})
+const canCollect=computed(()=>{const s=binding.value;return !!s&&capable.value&&origin.value==="NATIVE_CAPTURE"&&!props.blocked&&!busy.value&&!stopping.value&&!unconfirmed.value&&taskReady.value&&!taskLoading.value&&!ownerOccupied.value&&canRequestV2NativeCollection(operation,s.deviceId,s.addressId)})
 const validId=(id:unknown)=>typeof id==='string'?/^[1-9][0-9]{0,18}$/.test(id)&&BigInt(id)<=9223372036854775807n:typeof id==='number'&&Number.isSafeInteger(id)&&id>0
 const validRow=(row:Row)=>row&&Number.isSafeInteger(row.ordinal)&&row.ordinal>0&&['peer_name','peer_mac','reported_role','reported_reason','reported_switched_at','reported_active_time'].every(k=>typeof row[k as keyof Row]==='string')
  &&Number.isSafeInteger(row.in_rssi)&&Number.isSafeInteger(row.out_rssi)&&row.event_at_ns===null&&row.ap_device_id===null&&row.ap_identity_state==='UNKNOWN'
@@ -77,14 +81,31 @@ async function readRaw(command:Command){
   }catch(e){if(key.value===k&&rawRequest===controller&&!controller.signal.aborted)message.value=String(e)}
   finally{if(rawRequest===controller)rawLoading.value=false}
 }
+function cancelTaskRead(){
+  taskRequest?.abort();taskRequest=undefined;taskLoading.value=false
+}
 async function pollTask(){
-  const s=binding.value,k=key.value;if(!s||!capable.value)return
+  const s=binding.value,k=key.value;if(!s||!capable.value||taskLoading.value)return
+  const controller=taskRequest=new AbortController();taskLoading.value=true;taskError.value=''
   try{
-    const data=await getIntegerUnattendedTasks({siteId:s.siteId,launchId:s.launchId})
-    if(key.value!==k)return
-    const run=data.other_runs.find(r=>r.owner==='mr_mesh_switch_history'&&String(r.selected_target?.device_id)===s.deviceId&&String(r.selected_target?.address_id)===s.addressId)
-    currentTask.value=run?.tasks.find(t=>t.operation==='MR_MESH_SWITCH_HISTORY')
-  }catch{/* Never infer a task from UI state. */}
+    const data=await getIntegerUnattendedTasks({siteId:s.siteId,launchId:s.launchId},controller.signal)
+    if(key.value!==k||taskRequest!==controller||controller.signal.aborted)return
+    const run=data.other_runs.find(r=>r.owner==='mr_mesh_switch_history')
+    const task=run?.tasks.find(t=>t.operation==='MR_MESH_SWITCH_HISTORY')
+    const exact=run&&String(run.selected_target?.device_id)===s.deviceId&&String(run.selected_target?.address_id)===s.addressId
+    // The owner for reported switch history is singular. A prepared or
+    // unreadable run is not evidence that it is safe to start a new one.
+    taskReady.value=!(run&&run.tasks_binding==='UNAVAILABLE')
+    ownerOccupied.value=!!run&&(!task||!terminal(task.state)||task.individual_cancel_available===true)
+    currentTask.value=exact?task:undefined
+    if(!taskReady.value)taskError.value='当前任务证据暂不可读，请重新查询。'
+    else if(ownerOccupied.value&&!exact)taskError.value='另一管理地址正在使用切换记录采集，请在其所属地址或任务中心停止。'
+    else if(exact&&task?.state==='DRAIN_UNCONFIRMED')unconfirmed.value=true
+  }catch{
+    if(key.value===k&&taskRequest===controller&&!controller.signal.aborted){
+      taskReady.value=false;taskError.value='当前任务状态未确认，请重新查询后采集。'
+    }
+  }finally{if(taskRequest===controller){taskRequest=undefined;taskLoading.value=false}}
 }
 async function collect(){
   const s=binding.value,k=key.value;if(!s||!canCollect.value)return
@@ -95,30 +116,50 @@ async function collect(){
     unconfirmed.value=result.status==='unconfirmed'
     message.value=result.status==='observed'?'设备报告记录已持久化':result.status==='raw_only'?'原始响应已保存，未确认结构化记录':'采集结果未确认，请核对任务状态'
     if(result.status==='raw_only')origin.value='NATIVE_RAW_ONLY'
-    await history();await pollTask()
+    await history();cancelTaskRead();await pollTask()
   }catch(e){if(key.value===k){unconfirmed.value=true;message.value=String(e)}}
   finally{if(key.value===k)busy.value=false}
 }
 async function stop(){
-  const s=binding.value,t=currentTask.value,k=key.value;if(!s||!t?.individual_cancel_available||stopping.value)return
-  stopping.value=true
-  try{const result=await cancelIntegerFiniteTask({siteId:s.siteId,launchId:s.launchId},{taskId:String(t.task_id),sessionId:String(t.session_id),operation:'MR_MESH_SWITCH_HISTORY'})
-    if(key.value===k){message.value=result.drain==='DRAINED'?'已停止并排空':'正在排空，请勿重复采集';unconfirmed.value=result.drain!=='DRAINED';await pollTask()}
-  }catch(e){if(key.value===k)message.value=String(e)}finally{if(key.value===k)stopping.value=false}
+  const s=binding.value,t=currentTask.value,k=key.value
+  if(!s||!t?.individual_cancel_available||stopping.value||!taskReady.value||!currentActive.value)return
+  stopping.value=true;cancelTaskRead()
+  const controller=stopRequest=new AbortController()
+  try{
+    const result=await cancelIntegerFiniteTask({siteId:s.siteId,launchId:s.launchId},{taskId:String(t.task_id),sessionId:String(t.session_id),operation:'MR_MESH_SWITCH_HISTORY'},controller.signal)
+    if(key.value!==k||stopRequest!==controller||controller.signal.aborted)return
+    message.value=result.drain==='DRAINED'?'已停止并排空':'正在排空，请勿重复采集'
+    unconfirmed.value=result.drain!=='DRAINED'
+    await pollTask()
+  }catch(e){
+    if(key.value===k&&stopRequest===controller&&!controller.signal.aborted){
+      taskReady.value=false;unconfirmed.value=true;message.value=String(e)
+    }
+  }finally{if(stopRequest===controller){stopRequest=undefined;stopping.value=false}}
 }
 async function recover(){
   const s=binding.value,k=key.value;if(!s||!unconfirmed.value||busy.value)return
   const action=getPlatformAdapter().recoverV2NativeCollection;if(!action)return
   busy.value=true
   try{const result=await action({operation,deviceId:s.deviceId,addressId:s.addressId})
-    if(key.value===k){unconfirmed.value=result.status!=='drained';message.value=unconfirmed.value?'仍未确认排空':'已确认排空';await pollTask();await history()}}
+    if(key.value===k){unconfirmed.value=result.status!=='drained';message.value=unconfirmed.value?'仍未确认排空':'已确认排空';cancelTaskRead();await pollTask();await history()}}
   catch(e){if(key.value===k)message.value=String(e)}finally{if(key.value===k)busy.value=false}
 }
 const columns=[{key:'source_label',label:'记录来源',minWidth:130},{key:'reported_switched_at',label:'设备报告时间（无年份/时区）',minWidth:200},{key:'peer_name',label:'对端名称',minWidth:130},{key:'peer_mac',label:'对端 MAC',minWidth:145},{key:'reported_reason',label:'报告切换原因',minWidth:145},{key:'in_rssi',label:'In RSSI',width:85},{key:'out_rssi',label:'Out RSSI',width:90},{key:'reported_active_time',label:'报告持续时间',minWidth:150},{key:'received_time',label:'采集接收时间 (UTC)',minWidth:180}]
-watch(key,()=>{generation++;request?.abort();rawRequest?.abort();range=undefined;cursor=null;rows.value=[];commands.value=[];rawPreview.value="";rawLoading.value=false;more.value=false;message.value='';currentTask.value=undefined;loading.value=false;busy.value=false;stopping.value=false;unconfirmed.value=false;if(key.value&&capable.value)void history()},{immediate:true})
+watch(key,()=>{
+  generation++;request?.abort();rawRequest?.abort();cancelTaskRead();stopRequest?.abort();stopRequest=undefined
+  range=undefined;cursor=null;rows.value=[];commands.value=[];rawPreview.value="";rawLoading.value=false;more.value=false;message.value='';
+  currentTask.value=undefined;ownerOccupied.value=false;taskReady.value=false;taskError.value='';loading.value=false;busy.value=false;stopping.value=false;unconfirmed.value=false
+  if(key.value&&capable.value){void history();void pollTask()}
+},{immediate:true,flush:'sync'})
 const remove=onPlatformRuntimeStatusChanged(()=>revision.value++)
-const timer=setInterval(()=>{if(busy.value||unconfirmed.value)void pollTask()},1000)
-onBeforeUnmount(()=>{generation++;request?.abort();rawRequest?.abort();remove();clearInterval(timer);emit('fence',false)})
+let idleTick=0
+const timer=setInterval(()=>{
+  if(!key.value||!capable.value||stopping.value)return
+  if(busy.value||ownerOccupied.value||unconfirmed.value||!taskReady.value){idleTick=0;void pollTask()}
+  else if(++idleTick>=10){idleTick=0;void pollTask()}
+},1000)
+onBeforeUnmount(()=>{generation++;request?.abort();rawRequest?.abort();cancelTaskRead();stopRequest?.abort();stopRequest=undefined;remove();clearInterval(timer);emit('fence',false)})
 </script>
 <template>
   <section v-if="capable" class="switch-history">
@@ -127,12 +168,15 @@ onBeforeUnmount(()=>{generation++;request?.abort();rawRequest?.abort();remove();
     <div class="switch-actions">
       <el-select v-model="origin" :disabled="loading||busy||rawLoading" aria-label="记录来源" style="width:160px" @change="history()"><el-option label="本机采集" value="NATIVE_CAPTURE"/><el-option label="本机仅原始（未解析）" value="NATIVE_RAW_ONLY"/><el-option label="其他电脑回传" value="MACHINE_RETURN"/></el-select>
       <el-button type="primary" data-testid="mr-switch-history-collect" :disabled="!canCollect" :loading="busy" @click="collect">采集切换记录</el-button>
-      <el-button v-if="currentTask?.individual_cancel_available" :disabled="stopping" @click="stop">停止当前采集</el-button>
-      <el-button v-if="unconfirmed" :disabled="busy" @click="recover">确认排空</el-button>
+      <el-button v-if="currentTask?.individual_cancel_available && currentActive" data-testid="mr-switch-history-stop" :disabled="stopping||!taskReady" @click="stop">停止当前采集</el-button>
+      <el-button v-if="unconfirmed" :disabled="busy||stopping||currentActive&&currentTask?.state!=='DRAIN_UNCONFIRMED'" @click="recover">确认排空</el-button>
+      <el-button data-testid="mr-switch-history-task-refresh" :disabled="taskLoading||stopping" @click="pollTask">查询当前任务</el-button>
       <el-select v-model="hours" :disabled="loading||busy" aria-label="接收时间范围" style="width:160px" @change="history()"><el-option :value="1" label="最近 1 小时"/><el-option :value="6" label="最近 6 小时"/><el-option :value="24" label="最近 24 小时"/></el-select>
       <el-button :disabled="!binding||loading||busy" @click="history()">读取切换历史</el-button>
       <el-button v-if="more" :disabled="loading||busy" @click="history(true)">下一页</el-button>
     </div>
+    <p v-if="currentTask" data-testid="mr-switch-history-task-status" role="status">当前采集任务：{{currentTask.state}}{{currentTask.outcome?' · '+currentTask.outcome:''}}</p>
+    <el-alert v-if="taskError" :title="taskError" type="warning" :closable="false" />
     <el-alert v-if="message" :title="message" type="info" :closable="false" />
     <NcDataTable v-if="rows.length" table-id="mr-reported-switch-history" route-key="ground-mr" :data="rows" :columns="columns" compact />
     <el-empty v-else :description="origin==='NATIVE_RAW_ONLY'?commands.length?'仅原始响应，未确认结构化记录':'暂无核证的仅原始响应':'暂无核证的设备报告切换记录'" />
