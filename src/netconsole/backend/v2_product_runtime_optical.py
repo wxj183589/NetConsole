@@ -1,21 +1,25 @@
 """Ordinary authenticated FIT-AP optical selection on the enrolled V2 site."""
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
+from hashlib import sha256
+import json
+import re
 from dataclasses import dataclass
 from sqlite3 import DatabaseError
 
-from netconsole.application.rail_transit.v2_persistent_fit_ap import FitApOpticalCapture, TrustedFitApTargetApproval
-from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import ApprovedFitApOpticalSlot
+from netconsole.application.rail_transit.v2_persistent_fit_ap import FitApOpticalCapture, TrustedFitApTargetApproval, _fit_ap_optical_rows, _MAX_OPTICAL_BYTES
+from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import ApprovedFitApOpticalSlot, _fit_ap_optical_receipt, _power, _RECEIPT_LIMIT
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.backend.v2_product_fit_ap_credentials import PendingFitApCredential
 from netconsole.backend.v2_product_fit_ap_optical_approval import ProductFitApOpticalOwner
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
 from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
-from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id
+from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task, read_collection_tasks, read_failed_optical_raw_binding,
+    CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task, read_collection_tasks, read_failed_optical_raw_binding, read_collection_history, _read_completed_raw_binding,
 )
 from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest, _read_current_fit_ap_address
-from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current
+from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current, _qualify
 
 
 class OpticalBatchScopeChanged(PermissionError):
@@ -192,6 +196,87 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
             return snapshot
         finally:
             self._lock.release()
+
+
+def _verify_native_optical_page(site,root,rows,*,fit_ap_id,address_id,target,local):
+    """Verify each distinct original receipt once per bounded native page.
+
+    Dynamic stores capture time; terminal History records task completion
+    time. Seek on the existing target/time index from capture time, then
+    require an exact unique receipt digest rather than equating timestamps.
+    Never scan beyond the bounded candidate page or invent a terminal result.
+    """
+    from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
+    local_rows=[row for row in rows if row[2]==local.source_id]
+    if not local_rows:
+        return
+    if any(row[3]!=local.generation_id for row in local_rows):
+        raise ValueError("optical Current local generation differs")
+    interfaces=[row[0] for row in local_rows]
+    with closing(site._open("dynamic")) as db:
+        _qualify(db,site.site_id)
+        physical=db.execute("SELECT interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,evidence "
+            "FROM fit_ap_optical_current WHERE fit_ap_id=? AND address_id=? AND interface IN ("
+            + ",".join("?" for _ in interfaces)+")",(fit_ap_id,address_id,*interfaces)).fetchall()
+    by_interface={row[0]:row for row in physical}
+    groups={}
+    for row in local_rows:
+        matched=by_interface.get(row[0])
+        if matched is None or matched[:-1]!=row or type(matched[-1]) is not str or re.fullmatch(r"[0-9a-f]{64}",matched[-1]) is None:
+            raise ValueError("optical Current changed during verification")
+        key=(row[1],row[2],row[3],row[4],matched[-1])
+        groups.setdefault(key,[]).append(row)
+    ap=resolve_runtime_target(site,fit_ap_id,address_id,source_id=local.source_id,generation_id=local.generation_id)
+    if (ap.kind,ap.role,ap.address)!=("fit_ap",target.role,target.address):
+        raise ValueError("optical Current target changed")
+    for (ac_id,source,generation,stamp,digest),selected in groups.items():
+        candidates=read_collection_history(site,operation="FIT_AP_OPTICAL",device_id=fit_ap_id,address_id=address_id,
+            after_observed_at_ns=stamp,limit=32)
+        matches=[item for item in candidates if item.raw_receipt_sha256==digest]
+        if len(matches)!=1:
+            raise ValueError("optical Current terminal receipt unavailable or ambiguous")
+        item=matches[0]
+        if (item.source_id,item.generation_id,item.role,item.outcome)!=(source,generation,target.role,"OBSERVED") or type(item.fact_count) is not int or not 1<=item.fact_count<=128:
+            raise ValueError("optical Current terminal History unconfirmed")
+        match=re.fullmatch(r"fit_ap_optical/session-([1-9][0-9]{0,18})/([1-9][0-9]{0,18})\.raw",item.raw_locator or "")
+        if match is None or int(match[1])!=item.session_id:
+            raise ValueError("optical Current native Raw locator differs")
+        sequence=require_id(int(match[2]))
+        exact=_read_completed_raw_binding(site,operation=item.operation,locator=item.raw_locator,source_id=source,generation_id=generation,
+            device_id=fit_ap_id,address_id=address_id,role=target.role,fact_count=item.fact_count,receipt_sha256=digest)
+        if exact!=item:
+            raise ValueError("optical Current Tasks/History binding changed")
+        with closing(site._open("static")) as db:
+            bindings=db.execute("SELECT local_device_id FROM source_device_bindings WHERE device_id=? AND source_id=? AND generation_id=? LIMIT 2",
+                (ac_id,source,generation)).fetchall()
+        if len(bindings)!=1:
+            raise ValueError("optical Current controller source identity is ambiguous")
+        request=IntegerFitApRequest(site.site_id,SourceDeviceKey(source,generation,bindings[0][0]),
+            SourceDeviceKey(source,generation,ap.local_device_id),ac_id,fit_ap_id,address_id,target.role)
+        if _read_current_fit_ap_address(site,request)!=target.address:
+            raise ValueError("optical Current registered parent/address changed")
+        capture=FitApOpticalCapture(request,item.session_id,sequence)
+        # Hold only this actual Raw pair; page handles do not accumulate.
+        with ExitStack() as held:
+            folder=site.directory/"raw"/"fit_ap_optical"/f"session-{item.session_id}"
+            _pin_raw_object(root,folder.parent,held,directory=True)
+            _pin_raw_object(root,folder,held,directory=True)
+            raw,raw_id=_pin_raw_object(root,folder/f"{sequence}.raw",held)
+            receipt,receipt_id=_pin_raw_object(root,folder/f"{sequence}.receipt",held)
+            if (raw_id,receipt_id)!=(item.raw_file_id,item.receipt_file_id):
+                raise ValueError("optical Current native Raw identities differ")
+            payload=root.api.read_snapshot(raw,root.api.snapshot_length(raw,_MAX_OPTICAL_BYTES))
+            body=root.api.read_snapshot(receipt,root.api.snapshot_length(receipt,_RECEIPT_LIMIT))
+            if sha256(body).hexdigest()!=digest or body!=_fit_ap_optical_receipt(capture,target.address,payload,stamp):
+                raise ValueError("optical Current native receipt/Raw scope differs")
+            parsed=_fit_ap_optical_rows(payload)
+            expected={row["optical_interface_normalized"]:(
+                row["optical_interface_normalized"],ac_id,source,generation,stamp,_power(row["rx_power"]),_power(row["tx_power"]))
+                for row in parsed}
+            if len(expected)!=len(parsed) or len(parsed)!=item.fact_count or any(expected.get(row[0])!=row for row in selected):
+                raise ValueError("optical Current differs from verified original interface Facts")
+    if not site.active():
+        raise ValueError("optical Current lease ended")
 
 
 class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
@@ -531,8 +616,26 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
         # Exact current registered device/address under the same enrolled
         # runtime root/index/guard. Reading existing observations never
         # allocates a new machine-local binding or authorizes a command.
-        with self._admission.hold_site() as (site, _, __):
-            target = preview_runtime_target(site, fit_ap_id, address_id)
-            if target.kind != "fit_ap":
+        from netconsole.backend.v2_product_local_source import hold_profile
+        from netconsole.repositories.v2_persistent_collector_source import read_local_source_identity
+        runtime=self._admission
+        with runtime.hold_site() as (site,root,held),site.transaction_guard():
+            target=preview_runtime_target(site,fit_ap_id,address_id)
+            if target.kind!="fit_ap":
                 raise PermissionError("runtime optical read is not FIT-AP")
-            return read_fit_ap_optical_current(site, fit_ap_id=fit_ap_id, address_id=address_id, after=after, limit=limit)
+            rows,cursor=read_fit_ap_optical_current(site,fit_ap_id=fit_ap_id,address_id=address_id,after=after,limit=limit)
+            if not rows:
+                return rows,cursor
+            with hold_profile(runtime) as (_,__,local,file_id):
+                if local is None:
+                    if runtime._local_profile_id is not None:
+                        raise ValueError("optical Current local source profile disappeared")
+                elif (local.state!="COMMITTED" or file_id!=runtime._local_profile_id
+                      or not read_local_source_identity(site,local.source_id,local.generation_id,local.name)):
+                    raise ValueError("optical Current local source profile differs")
+                else:
+                    try:
+                        _verify_native_optical_page(site,root,rows,fit_ap_id=fit_ap_id,address_id=address_id,target=target,local=local)
+                    except PermissionError as exc:
+                        raise ValueError("optical Current terminal evidence unconfirmed") from exc
+            return rows,cursor
