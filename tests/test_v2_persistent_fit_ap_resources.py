@@ -439,6 +439,9 @@ def test_ac_resource_pagination_reports_total_and_never_mixes_replaced_snapshot(
         workbook=load_workbook(BytesIO(response.content),read_only=True)
         rows=list(workbook["AC采集资源快照"].values)
         assert len(rows)==1002 and rows[-1][0]=="AP-1000"
+        last_export=dict(zip(rows[0],rows[-1],strict=True))
+        assert last_export["报告 AP 型号"] is None and last_export["Radio 3 客户端数"] is None
+        assert last_export["报告 AP 状态"]=="R/B"
         workbook.close()
 
         assert client.get(uri, params=params | {"cursor": "invalid"}, headers=headers).status_code == 400

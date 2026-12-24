@@ -728,7 +728,11 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
       generation_id: '1',
       observed_at_ns: '101',
       evidence: 'a'.repeat(64),
-      items: [{ ap_name: 'TEST AP', ap_mac: '00:11:22:33:44:55', online: true }], total_count: 1, reported_states:{running:1,offline:0,other_known:0,unknown:0}, next_cursor: null,
+      items: [{ ap_name: 'TEST AP', ap_mac: '00:11:22:33:44:55', ap_ip:'192.0.2.41',model:'WA6624X',serial_number:'SN-01',group_name:'default',
+        state_raw:'R/M',state_display:'运行(主)',online_time:'1:00:00',
+        rid1_status:'Up',rid1_channel:'149',rid1_bandwidth:'40',rid1_usage:'27',rid1_tx_power:'17',rid1_clients:'0',
+        rid2_status:'Down',rid2_channel:'36',rid2_bandwidth:'20',rid2_usage:'0',rid2_tx_power:'12',rid2_clients:'0',
+        rid3_status:'Up',rid3_channel:'52',rid3_bandwidth:'80',rid3_usage:'11',rid3_tx_power:'18',rid3_clients:'4' }], total_count: 1, reported_states:{running:1,offline:0,other_known:0,unknown:0}, next_cursor: null,
     }
     const resourceReadsBeforeCollect = mocks.getNativeAcResourceCurrent.mock.calls.length
     mocks.getNativeAcResourceCurrent.mockResolvedValueOnce(refreshedResourceCurrent)
@@ -745,6 +749,11 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).toContain('最近完整 AC/FIT-AP 资源快照：1 条')
     expect(wrapper.get('[data-testid="native-ac-resource-snapshot"]').text()).toContain('TEST AP')
     expect(wrapper.get('[data-testid="native-ac-resource-snapshot"]').text()).toContain('00:11:22:33:44:55')
+    const observation=wrapper.get('[data-testid="native-ac-resource-snapshot"]')
+    for(const value of ['WA6624X','SN-01','default','R/M','运行(主)','1:00:00','状态 Up · 信道 149 · 带宽 40 · 利用率 27 · 发送功率 17 · 客户端 0',
+      '状态 Down · 信道 36 · 带宽 20 · 利用率 0 · 发送功率 12 · 客户端 0','状态 Up · 信道 52 · 带宽 80 · 利用率 11 · 发送功率 18 · 客户端 4']) {
+      expect(observation.text()).toContain(value)
+    }
     expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).toContain('备用 192.0.2.9')
     expect(wrapper.get('[data-testid="native-ac-reported-states"]').text()).toContain('运行 1')
     expect(wrapper.get('[data-testid="native-ac-reported-states"]').text()).toContain('未认证 AP 请单独读取')
@@ -826,6 +835,8 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(wrapper.get('[data-testid="native-ac-reported-states"]').text()).toContain('运行 1')
     expect(wrapper.get('[data-testid="native-ac-reported-states"]').text()).toContain('状态未知 1')
     expect(wrapper.get('[data-testid="native-ac-resource-snapshot"]').text()).toContain('Page two')
+    const unknownRow=wrapper.get('[data-testid="native-ac-resource-snapshot"]').get('tbody tr')
+    expect(unknownRow.findAll('td').slice(1).every(cell=>cell.text()==='—')).toBe(true)
 
     await findButton('详情').trigger('click')
     await flushPromises()

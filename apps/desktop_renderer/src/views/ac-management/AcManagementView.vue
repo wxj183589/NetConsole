@@ -243,14 +243,29 @@ async function readNativeUnauthenticated(offset=0):Promise<void> {
   }
 }
 
+function nativeReportedField(value:unknown):string {
+  return (typeof value==='string'&&value.length||typeof value==='number'&&Number.isFinite(value)||typeof value==='boolean')
+    ? String(value) : '—'
+}
+function nativeReportedRadio(item:Record<string,unknown>,rid:number):string {
+  const fields=[['status','状态'],['channel','信道'],['bandwidth','带宽'],['usage','利用率'],['tx_power','发送功率'],['clients','客户端']]
+    .map(([key,label])=>({label,value:nativeReportedField(item[`rid${rid}_${key}`])}))
+  return fields.every(field=>field.value==='—')?'—':fields.map(field=>`${field.label} ${field.value}`).join(' · ')
+}
 const nativeAcResourceRows = computed(() => (nativeAcResourceCurrent.value?.status === 'observed'
   ? nativeAcResourceCurrent.value.items
   : []).map((item, index) => ({
   row: index + 1,
-  name: String(item.ap_name ?? item.name ?? '未命名 AP'),
-  mac: String(item.ap_mac ?? item.mac ?? '—'),
-  address: String(item.ap_ip ?? item.ap_address ?? item.ip ?? '—'),
-  state: String(item.online ?? item.state ?? item.status ?? '未知'),
+  name:nativeReportedField(item.ap_name),
+  mac:nativeReportedField(item.ap_mac),
+  address:nativeReportedField(item.ap_ip),
+  model:nativeReportedField(item.model),
+  serial:nativeReportedField(item.serial_number),
+  group:nativeReportedField(item.group_name),
+  state:nativeReportedField(item.state_raw),
+  stateDisplay:nativeReportedField(item.state_display),
+  onlineTime:nativeReportedField(item.online_time),
+  radio1:nativeReportedRadio(item,1),radio2:nativeReportedRadio(item,2),radio3:nativeReportedRadio(item,3),
 })))
 const nativeAcResourceBusy = ref(false)
 const nativeAcResourceError = ref('')
@@ -1995,14 +2010,19 @@ function formatBytes(value: number): string {
         </template>
       </section>
       <div v-if="nativeAcResourceRows.length" class="content-card" data-testid="native-ac-resource-snapshot">
-        <table class="nc-native-resource-table">
-          <thead><tr><th>FIT-AP</th><th>MAC</th><th>管理地址</th><th>采集状态</th></tr></thead>
-          <tbody>
-            <tr v-for="item in nativeAcResourceRows" :key="item.row">
-              <td>{{ item.name }}</td><td>{{ item.mac }}</td><td>{{ item.address }}</td><td>{{ item.state }}</td>
-            </tr>
-          </tbody>
-        </table>
+        <p>以下均为所选 AC 地址本次原始观测已解析的字段，不是 Static 登记资料；缺失保持空缺。</p>
+        <div class="native-ac-observation-scroll">
+          <table class="nc-native-resource-table">
+            <thead><tr><th>FIT-AP</th><th>MAC</th><th>报告 IP</th><th>型号</th><th>序列号</th><th>报告分组</th><th>报告状态</th><th>报告在线时长</th><th>Radio 1</th><th>Radio 2</th><th>Radio 3</th></tr></thead>
+            <tbody>
+              <tr v-for="item in nativeAcResourceRows" :key="item.row">
+                <td>{{ item.name }}</td><td>{{ item.mac }}</td><td>{{ item.address }}</td><td>{{ item.model }}</td><td>{{ item.serial }}</td><td>{{ item.group }}</td>
+                <td>{{ item.state }}<template v-if="item.stateDisplay!=='—'&&item.stateDisplay!==item.state"> · {{ item.stateDisplay }}</template></td><td>{{ item.onlineTime }}</td>
+                <td>{{ item.radio1 }}</td><td>{{ item.radio2 }}</td><td>{{ item.radio3 }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
       <div v-if="nativeFitApSummary" class="summary-grid summary-grid--compact">
         <article><span>筛选关联记录总数</span><strong>{{ nativeFitApSummary.total }}</strong></article>
@@ -2023,7 +2043,7 @@ function formatBytes(value: number): string {
           </el-select>
           <el-button :disabled="!nativeController || nativeApBusy" @click="queryNativeAps">应用筛选</el-button>
           <small v-if="nativeOrgIncomplete">部分组织可能尚未加载。</small>
-          <span>FIT-AP 资源 · 仅登记关联，不代表在线率。分组、Radio、在线统计仍不可用；已批准目标可执行一次现场采集。</span>
+          <span>FIT-AP 资源 · 此列表仅登记关联，不代表在线率；采集后的分组、Radio 和状态在上方独立观测快照中显示，不猜测合并。</span>
         </div>
         <NcDataTable v-loading="nativeApBusy" table-id="ac-fit-ap-resources" route-key="/ac-management"
           :data="nativeApRows" :columns="nativeApColumns" :row-key="nativeRowKey" height="calc(100vh - 365px)"
@@ -2580,4 +2600,9 @@ function formatBytes(value: number): string {
   .toolbar-actions { justify-content: flex-start; }
   .toolbar-separator { display: none; }
 }
+
+.native-ac-observation-scroll { max-width: 100%; max-height: 55vh; overflow: auto; }
+.native-ac-observation-scroll .nc-native-resource-table { min-width: max-content; }
+.native-ac-observation-scroll th { position: sticky; top: 0; background: var(--nc-table-header-bg); }
+.native-ac-observation-scroll td { max-width: 440px; overflow-wrap: anywhere; }
 </style>

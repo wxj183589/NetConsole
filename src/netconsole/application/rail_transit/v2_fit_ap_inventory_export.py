@@ -1,4 +1,5 @@
 """Native AC resource workbook using the same Static filter as mature FIT-AP pages."""
+from datetime import datetime, timezone
 from io import BytesIO
 
 from openpyxl import Workbook
@@ -40,13 +41,16 @@ def build_fit_ap_inventory_workbook(catalog,ac_id,*,mode,search=None,org_id=None
     return data.getvalue()
 
 
+# The native resource parser stores model/state_raw/group_name and ridN_*
+# fields. Export those actual observed values, never Static or name joins.
 _OBSERVATION_COLUMNS=(
     ("ap_name","AP 名称"),("ap_mac","AP MAC"),("ap_ip","报告 AP IP"),
-    ("ap_model","报告 AP 型号"),("serial_number","报告序列号"),
-    ("ap_state","报告 AP 状态"),("online_status","报告在线状态"),("online","报告在线（布尔）"),
-    ("radio_count","报告 Radio 数"),("radio1_status","Radio 1 状态"),("radio1_channel","Radio 1 信道"),
-    ("radio1_power","Radio 1 功率"),("radio2_status","Radio 2 状态"),("radio2_channel","Radio 2 信道"),
-    ("radio2_power","Radio 2 功率"),
+    ("model","报告 AP 型号"),("serial_number","报告序列号"),("group_name","报告 AP 分组"),
+    ("state_raw","报告 AP 状态"),("state_display","报告 AP 状态说明"),("online_time","报告在线时长"),
+    *((f"rid{rid}_{field}",f"Radio {rid} {label}") for rid in (1,2,3) for field,label in (
+        ("status","状态"),("channel","信道"),("bandwidth","带宽"),("usage","利用率"),
+        ("tx_power","发送功率"),("clients","客户端数"),
+    )),
 )
 
 
@@ -71,9 +75,12 @@ def build_fit_ap_observation_workbook(current,*,site_name,ac_name,role,address):
     apply_worksheet_autofit(sheet)
     note=book.create_sheet("导出说明")
     _literal(note,["项目","范围及数据完整性"])
+    stamp=current["observed_at_ns"]
+    second,nanosecond=divmod(stamp,1_000_000_000)
+    stamp_utc=f"{datetime.fromtimestamp(second,timezone.utc).strftime('%Y-%m-%dT%H:%M:%S')}.{nanosecond:09d}Z"
     for pair in (
         ("局点",site_name),("采集 AC",ac_name),("采集管理地址",address),("地址角色",role),
-        ("采集时间（Unix ns）",str(current["observed_at_ns"])),
+        ("采集时间（UTC）",stamp_utc),("采集时间（Unix ns）",str(stamp)),
         ("来源编号/代次",f'{current["source_id"]}/{current["generation_id"]}'),
         ("本次 Current 观测证据",current["evidence"]),("观测记录数",len(items)),
         ("范围","本次已登记 AC 指定管理地址完整 Current 快照；不是当前在线探测"),
