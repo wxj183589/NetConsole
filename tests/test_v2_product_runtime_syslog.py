@@ -1446,15 +1446,12 @@ def test_native_syslog_recovery_does_not_starve_older_verified_run(monkeypatch,t
 
 def test_native_syslog_complete_history_keeps_primary_backup_and_cross_run_cursors_separate(monkeypatch,tmp_path,enrolled):
     """Two actual closed native runs from distinct registered addresses, then cold query."""
-    import sqlite3
     from test_v2_product_runtime_heartbeat import seed_runtime_heartbeat_catalog as seed
     from netconsole.backend import v2_product_runtime_syslog_history as replay
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 
     def two_loopbacks(directory):
-        seed(directory)
-        with sqlite3.connect(directory/"static.sqlite3") as db:
-            db.execute("UPDATE management_addresses SET address='127.0.0.2' WHERE address_id=21")
+        seed(directory,first_primary="127.0.0.2")
     monkeypatch.setattr("test_v2_product_runtime_heartbeat.seed_runtime_heartbeat_catalog",two_loopbacks)
     owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
