@@ -9,6 +9,8 @@ export interface IntegerRuntimeReady {
   launch_id: string
   status: 'ready'
   profile?: 'persistent-readonly'
+  /** Diagnostic for this bound launch. It confers no capability. */
+  launch_fallback_reason?: 'PRIOR_LAUNCH_CLOSE_PROOF_MISSING'
   write_enabled?: boolean
   enrolled_history_read?: boolean
   /** Ordinary enrolled product can edit names and organization, not IDs/addresses/type. */

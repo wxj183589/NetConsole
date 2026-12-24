@@ -1,5 +1,6 @@
 import { getIntegerRuntimeReady, integerQuickPingIdText } from '../../api/v2IntegerCatalog'
 import { getIntegerUnattendedStatus, UNATTENDED_OWNERS, type IntegerUnattendedScope } from '../../api/v2IntegerUnattended'
+import { t } from '../../i18n/runtime'
 import { getPlatformAdapter } from '../../platform/runtime'
 import type { RuntimeSelfCheckItem, RuntimeSelfCheckSnapshot } from '../../types/systemSettings'
 
@@ -29,6 +30,13 @@ export async function readV2RuntimeSelfCheck(scope: IntegerUnattendedScope, sign
   items.push(bound
     ? check('native_site','V2 局点运行绑定','normal','已确认当前正式整数后端与窗口局点绑定一致。','仅表示运行入口可读，不替代数据库完整性校验。')
     : check('native_site','V2 局点运行绑定','error','未取得当前正式整数后端的有效绑定。','请核对局点切换及后端状态。'))
+  if (bound && ready.launch_fallback_reason === 'PRIOR_LAUNCH_CLOSE_PROOF_MISSING') {
+    items.push(check(
+      'prior_launch_close_proof', t('runtime_self_check.prior_launch_title', '局点只读模式'), 'warning',
+      t('runtime_self_check.prior_launch_missing', '缺少上一次正式运行的停机证明，当前局点只能读取。'),
+      t('runtime_self_check.prior_launch_action', '如果上一次会话仍在运行，请从应用正常退出后重新打开。若提示仍存在，请保留数据和日志，并联系维护人员。'),
+    ))
+  }
   const budget = bound ? ready?.collection_finite_budget : undefined
   const budgetValid = budget && count(budget.dispatched_slots) && count(budget.pending_tickets)
     && count(budget.max_active_slots) && count(budget.max_admitted_tickets)

@@ -56,7 +56,9 @@ from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialSt
 from netconsole.backend.v2_product_runtime_terminal import runtime_terminal_private_command
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.backend.v2_product_native_launch import consume_product_native_launch, persist_product_native_launch_closed
-from netconsole.backend.v2_product_launch_rotation import rotate_stopped_product_native_launch
+from netconsole.backend.v2_product_launch_rotation import (
+    PriorLaunchCloseProofMissing, rotate_stopped_product_native_launch,
+)
 from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import decode_id
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
@@ -1078,6 +1080,7 @@ def serve_from_parent(
             host_approval = host_approval_supplier.supply(selection)
         runtime_admission = None
         live_catalog = None
+        prior_launch_close_proof_missing = False
 
         if product_approval_provider is not None and site_id == selection.site_id and not selection.additive:
             renewed_identity = False
@@ -1101,6 +1104,8 @@ def serve_from_parent(
                         approved_launch = None
                     else:
                         renewed_identity = True
+                except PriorLaunchCloseProofMissing:
+                    prior_launch_close_proof_missing = True
                 except (OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
                     pass
             if approved_launch is not None:
@@ -1280,6 +1285,8 @@ def serve_from_parent(
                     request["launch_id"] = launch
                     runtime_admission = ProductRuntimeAdmission(additive_runtime_selection, receipt, launch, **anchor_options)
                     live_catalog = runtime_admission.live_static_enrollment
+                except PriorLaunchCloseProofMissing:
+                    prior_launch_close_proof_missing = True
                 except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
                     # Retain read-only registered Catalog if lifecycle or native
                     # identities cannot prove a writable selected-site runtime.
@@ -1328,6 +1335,8 @@ def serve_from_parent(
             ac_mesh_prompt = None
         with ExitStack() as held:
             owner_kwargs = {"session_token": request["session_token"], "launch_id": request["launch_id"]}
+            if prior_launch_close_proof_missing:
+                owner_kwargs["prior_launch_close_proof_missing"] = True
             if runtime_admission is not None:
                 from netconsole.backend.v2_product_runtime_terminal import ProductRuntimeTerminal, ProductTerminalPrivateRequests
                 runtime_terminal = ProductRuntimeTerminal(
