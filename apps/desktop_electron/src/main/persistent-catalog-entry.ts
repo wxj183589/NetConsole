@@ -28,7 +28,7 @@ import { runPersistentFirstImport } from '../../scripts/persistent-first-run.mjs
 import { runStaticCatalogImport, runSelectedStaticImport } from '../../scripts/persistent-catalog-import-action.mjs'
 import { runStaticCatalogExport, runSelectedStaticExport } from '../../scripts/persistent-catalog-export-action.mjs'
 import { runMachineReturnExport, runMachineTransferExport, runMachineTransferImport } from '../../scripts/persistent-machine-transfer-action.mjs'
-import { runCopyRecovery } from '../../scripts/persistent-copy-recovery-action.mjs'
+import { runCopyRecovery, runSelectedStoppedCopy } from '../../scripts/persistent-copy-recovery-action.mjs'
 import { runTracksideApExcelExport } from '../../scripts/persistent-trackside-ap-export-action.mjs'
 import { bindCatalogWindowTitle, catalogSiteLabel, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, requestReturnFromStoppedCopy, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
 import { promptFitApCredential } from './fit-ap-credential-dialog'
@@ -607,26 +607,22 @@ async function presentPersistentCatalog(
     const prepare=owned.prepareSelectedStoppedCopy
     fileMenu.push({label:'停止并复制整站 Data…',click:()=>{
       if(fileActionBusy()||!isCurrent())return
-      fileActionPending=(async()=>{
-        const picked=await dialog.showOpenDialog(window,{title:'选择独立整站复制父目录',properties:['openDirectory','dontAddToRecent']})
-        if(picked.canceled||picked.filePaths.length!==1||!isCurrent())return
-        const prepared=await prepare(picked.filePaths[0]!)
-        if(typeof prepared==='string'){
-          await dialog.showMessageBox(window,{type:'warning',message:'无法确认独立复制目录。未停止采集、未修改数据。'})
-          return
-        }
-        const confirmed=await dialog.showMessageBox(window,{type:'question',title:'停止并复制整站 Data',
-          message:'停止当前局点全部任务、排空数据、关闭后端后复制？',
-          detail:`复制至：${prepared.target}\n不会覆盖已有目录，不修改原始数据。大数据量核验可能需要较长时间。`,
-          buttons:['取消','停止并复制'],defaultId:0,cancelId:0,noLink:true})
-        if(confirmed.response!==1||!isCurrent())return
-        const result=await prepared.run().catch(()=> 'unconfirmed' as const)
-        if(!window.isDestroyed()){
-          const messages={saved:'整站复制及源清单已核验。请将同级 .manifest.json 源清单和完整 Data 文件夹一起复制至目标电脑。',exists:'目标已有文件，不会覆盖。',failed:'复制前置条件未确认。',unconfirmed:'复制结果尚未确认，请保留证据，不要重复执行。'}
-          await dialog.showMessageBox(window,{type:result==='saved'?'info':'warning',message:messages[result]})
-          window.close()
-        }
-      })().catch(()=>undefined).finally(()=>{fileActionPending=undefined})
+      fileActionPending=runSelectedStoppedCopy({
+        prepare,isCurrent,isWindowAlive:()=>!window.isDestroyed(),
+        choose:async()=>{
+          const picked=await dialog.showOpenDialog(window,{title:'选择独立整站复制父目录',properties:['openDirectory','dontAddToRecent']})
+          return !picked.canceled&&picked.filePaths.length===1?picked.filePaths[0]:undefined
+        },
+        confirm:async prepared=>{
+          const confirmed=await dialog.showMessageBox(window,{type:'question',title:'停止并复制整站 Data',
+            message:'停止当前局点全部任务、排空数据、关闭后端后复制？',
+            detail:`复制至：${prepared.target}\n不会覆盖已有目录，不修改原始数据。大数据量核验可能需要较长时间。停止后将关闭本窗口，不自动重启。`,
+            buttons:['取消','停止并复制'],defaultId:0,cancelId:0,noLink:true})
+          return confirmed.response===1
+        },
+        report:message=>dialog.showMessageBox(window,message),
+        getBackendStatus:owned.getBackendStatus,closeWindow:()=>window.close(),
+      }).catch(()=>undefined).finally(()=>{fileActionPending=undefined})
     }})
   }
   if (surface === 'product' && !owned.prepareSelectedStoppedCopy && owned.stoppedSiteCopyTarget && owned.copyStoppedSite) {
