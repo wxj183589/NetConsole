@@ -483,3 +483,54 @@ it('reads ordinary enrolled WMESH histories by exact mapped address and bounded 
     expect(exportAction().attributes('disabled')).toBeUndefined()
   }finally{wrapper.unmount()}
 })
+
+it('opens independent V2 MR archive, reuses the mature verified Raw workspace, and never calls legacy sessions or live acquisition',async()=>{
+  const {default:OnlineMrAnalysisEntry}=await import('./OnlineMrAnalysisEntry.vue')
+  runtime.binding=binding;runtime.mrApproved=true;setSiteContextMode('v2-product')
+  setActiveSiteContext({site_id:'41',revision:binding.launchId,display_name:'isolated'})
+  const device={device_id:21,name:'MR-A',kind:'mr',org_id:null,retired:false},address={address_id:23,role:'BACKUP',address:'192.0.2.2'}
+  const token={site_id:41,launch_id:binding.launchId}
+  let requested:URLSearchParams|undefined
+  api.mockImplementation(async path=>{
+    if(path.startsWith('/api/v2/integer/catalog/devices?'))return {...token,items:[device],has_more:false,next_cursor:null}
+    if(path.startsWith('/api/v2/integer/catalog/devices/21?'))return {...token,device,controller_id:null,addresses:{items:[address],has_more:false,next_cursor:null},ports:{items:[],has_more:false,next_cursor:null}}
+    if(path.startsWith('/api/v2/integer/collection-history?')){
+      requested=new URL(path,'http://localhost').searchParams
+      return {...token,operation:'MR_MESH_LINK',device_id:21,address_id:23,evidence:'COMMITTED_RAW_AND_CURRENT_INDEX',items:[{
+        task_id:'11',session_id:'12',site_id:'41',operation:'MR_MESH_LINK',source_id:'1',generation_id:'2',device_id:'21',address_id:'23',role:'BACKUP',observed_at_ns:String(BigInt(requested.get('after_observed_at_ns')!)+1n),outcome:'RAW_ONLY',fact_count:null,
+        raw_receipt_sha256:'a'.repeat(64),raw_file_id:'c'.repeat(32),receipt_file_id:'d'.repeat(32),raw_locator:'mr_mesh_link/session-12/1.raw'
+      }]}
+    }
+    throw Error('unexpected '+path)
+  })
+  const wrapper=shallowMount(OnlineMrAnalysisEntry,{global:{stubs:{NativeMrArchiveWorkspace:false,GroundArchiveWmeshSwitches:false,GroundNativeMrHistory:true,ElDatePicker:true}}})
+  try{
+    await vi.waitFor(()=>expect(wrapper.findComponent(GroundArchiveWmeshSwitches).exists()).toBe(true))
+    await flushPromises()
+    const pane=wrapper.findComponent(GroundArchiveWmeshSwitches)
+    expect(wrapper.text()).toContain('车载 MR 归档回放')
+    expect(pane.props('historyOnly')).toBe(true)
+    const from=String(BigInt(Date.parse(pane.props('startTime')))*1000000n),before=String(BigInt(Date.parse(pane.props('endTime')))*1000000n)
+    const vm=pane.vm as unknown as {nativeDevice:string;nativeAddress:string;collectNativeMrMesh:()=>Promise<void>}
+    vm.nativeDevice='21';await flushPromises();vm.nativeAddress='23';await flushPromises()
+    expect(pane.find('[data-testid="native-mr-mesh-collect"]').exists()).toBe(false)
+    await vm.collectNativeMrMesh()
+    expect(runtime.collect).not.toHaveBeenCalled()
+    await pane.get('[data-testid="native-mr-mesh-history"]').trigger('click');await flushPromises()
+    expect(requested?.get('after_observed_at_ns')).toBe(from)
+    expect(requested?.get('before_observed_at_ns')).toBe(before)
+    expect(requested?.get('address_id')).toBe('23')
+    expect(pane.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain('Facts：未生成')
+    runtime.download.mockResolvedValueOnce({status:'saved'})
+    await pane.get('[data-testid="local-mr-mesh-raw-save"]').trigger('click');await flushPromises()
+    expect(runtime.download).toHaveBeenCalledWith(expect.objectContaining({apiPath:'/api/v2/integer/history-index/mr-mesh/11/result/raw',
+      query:expect.objectContaining({session_id:'12',role:'BACKUP',receipt_sha256:'a'.repeat(64)})}))
+    await pane.get('[data-testid="mr-complete-local-history"]').trigger('click');await flushPromises()
+    expect(pane.findComponent(GroundNativeMrHistory).props('target')).toEqual({...binding,deviceId:'21',addressId:'23',role:'BACKUP',from:pane.props('startTime'),before:pane.props('endTime')})
+    expect(api.mock.calls.every(([path])=>String(path).startsWith('/api/v2/integer/'))).toBe(true)
+    setActiveSiteContext({site_id:'42',revision:'c'.repeat(32)});await flushPromises()
+    expect(wrapper.findComponent(GroundArchiveWmeshSwitches).exists()).toBe(false)
+    expect(wrapper.text()).toContain('当前正式 V2 局点读回尚未就绪')
+    expect(api.mock.calls.every(([path])=>String(path).startsWith('/api/v2/integer/'))).toBe(true)
+  }finally{wrapper.unmount()}
+})

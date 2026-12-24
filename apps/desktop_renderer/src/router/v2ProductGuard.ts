@@ -46,6 +46,12 @@ export function enforceV2ProductRoute(
     if (to.query.view === undefined || to.query.view === 'sftp') return undefined
     return { name: 'v2-product-unavailable', query: { feature: '文件管理 / 本地目录与历史下载尚未接管' }, hash: to.hash }
   }
+  if (String(to.name) === 'online-mr-analysis') {
+    // V2 archive is site/address scoped. Never restore a legacy session
+    // selector (including stale saved workspace URLs) into the native page.
+    if(Object.keys(to.query).length)return {name:'online-mr-analysis',query:{},hash:to.hash}
+    return undefined
+  }
   if (String(to.name) === 'logs') {
     const tab = to.query.tab
     if (tab === undefined || tab === 'logs' || tab === 'about' || tab === 'command-reference') return undefined

@@ -8,7 +8,7 @@ describe('V2 product route guard', () => {
   it('keeps the native integer product route and blocks unsupported mature pages', () => {
     for (const name of [
       'device-management', 'device-archives', 'device-console', 'config-collection', 'ac-controllers', 'rail-transit-infrastructure', 'rail-trackside-ap-business',
-      'ground-unattended-replay', 'rail-history-v2', 'site-storage', 'tasks', 'system-settings', 'runtime-self-check', 'tools-traffic', 'tools-wireless-scan', 'device-file-manager',
+      'ground-unattended-replay', 'rail-history-v2', 'online-mr-analysis', 'site-storage', 'tasks', 'system-settings', 'runtime-self-check', 'tools-traffic', 'tools-wireless-scan', 'device-file-manager',
     ]) expect(enforceV2ProductRoute(route(name), true)).toBeUndefined()
     for (const name of ['device-detail', 'tasks-backup']) {
       expect(enforceV2ProductRoute(route(name), true)).toEqual({
@@ -31,6 +31,11 @@ describe('V2 product route guard', () => {
     for(const tab of ['cleanup','task-logs','service-logs','changelog','open-source']){
       expect(enforceV2ProductRoute(route('logs','设备档案',{tab}),true)).toMatchObject({name:'v2-product-unavailable'})
     }
+  })
+  it('removes old session and UUID selectors from the native archive without unlocking offline analysis',()=>{
+    expect(enforceV2ProductRoute(route('online-mr-analysis','MR',{session_id:'old',device_uuid:'legacy'}),true)).toEqual({name:'online-mr-analysis',query:{},hash:''})
+    expect(enforceV2ProductRoute(route('mesh-analysis','offline'),true)).toMatchObject({name:'v2-product-unavailable'})
+    expect(enforceV2ProductRoute(route('online-mr-analysis','MR',{session_id:'old'}),false)).toBeUndefined()
   })
   it('does not affect the mature non-V2 renderer', () => {
     expect(enforceV2ProductRoute(route('device-archives'), false)).toBeUndefined()

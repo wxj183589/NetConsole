@@ -29,7 +29,7 @@ interface SwitchPage {
   truncated: boolean; items: WmeshSwitch[]
 }
 const props = defineProps<{ siteId: string; mrId: string; startTime: string; endTime: string;
-  nativeMode?: boolean; nativeScope?: NativeWmeshBinding }>()
+  nativeMode?: boolean; nativeScope?: NativeWmeshBinding; historyOnly?: boolean }>()
 const scope = computed(() => {
   if (props.nativeMode) return null
   const { siteId, mrId, startTime, endTime } = props
@@ -253,7 +253,7 @@ function validMrMeshHistory(page: unknown, key: NativeWmeshBinding, selection: N
 }
 function nativeMrMeshCanCollect() {
   const key = props.nativeScope; const selection = nativeSelection.value
-  return !!key && !!selection && currentBinding(key) && canRequestV2NativeCollection('mr-mesh-link', selection.deviceId, selection.addressId)
+  return !props.historyOnly && !!key && !!selection && currentBinding(key) && canRequestV2NativeCollection('mr-mesh-link', selection.deviceId, selection.addressId)
 }
 async function collectNativeMrMesh() {
   const key = props.nativeScope; const selection = nativeSelection.value
