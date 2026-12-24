@@ -765,6 +765,38 @@ def _machine_export_command(
     return True
 
 
+class _MachineImportUnconfirmed(OSError):
+    """An exact selected import may have published data before its receipt failed."""
+
+
+def _import_machine_with_checkpoint_evidence(site, path, *, expected_package_id, manifest, **kwargs):
+    from netconsole.application.rail_transit.v2_machine_transfer import (
+        MAX_TRANSFER_BYTES, MachineMetadataUpgradeRequired, MachineMetadataConflict, _canonical,
+    )
+    try:
+        return import_machine_return(site, path, expected_package_id=expected_package_id, **kwargs)
+    except (MachineMetadataUpgradeRequired, MachineMetadataConflict):
+        raise
+    except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError, BadZipFile) as exc:
+        # The held writer already owns this exact site. Do not create or
+        # repair a marker here: only report possible progress of THIS package.
+        marker = site.directory / "raw" / "machine-transfer" / "import-pending.json"
+        try:
+            if marker.is_symlink() or not marker.is_file() or safe_path(marker) != marker or marker.stat().st_size > MAX_TRANSFER_BYTES:
+                raise ValueError("no exact readable import checkpoint")
+            raw = marker.read_bytes()
+            record = json.loads(raw)
+            scope = {key: manifest[key] for key in ("site_id", "source_id", "generation_id", "revision")}
+            scope["package_id"] = expected_package_id
+            exact = (type(record) is dict and record.get("schema") == 2
+                     and raw == _canonical(record) and all(record.get(k) == v for k,v in scope.items()))
+        except (OSError, ValueError, RuntimeError, TypeError):
+            exact = False
+        if exact:
+            raise _MachineImportUnconfirmed("selected machine import may have committed; preserve checkpoint") from exc
+        raise
+
+
 def _machine_import_command(
     message, *, destination, write_owner, site_id, launch_id, source_id, generation_id, output,
     hold_return=None, hold_lldp_return=None, hold_optical_return=None,
@@ -774,6 +806,7 @@ def _machine_import_command(
     from netconsole.application.rail_transit.v2_machine_transfer import MachineMetadataUpgradeRequired, MachineMetadataConflict
     request_id = message.get("request_id")
     result = "failed"
+    imported = False
     try:
         filename = _machine_filename(message.get("filename"))
         if (
@@ -784,7 +817,7 @@ def _machine_import_command(
         ):
             raise ValueError("machine transfer import owner scope declined")
         path = destination.canonical_root / filename
-        expected_package_id, *_ = _read_package(path)
+        expected_package_id, manifest, *_ = _read_package(path)
         with ExitStack() as held:
             operations = frozenset({"AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY"})
             if callable(hold_return):
@@ -806,19 +839,24 @@ def _machine_import_command(
                 except (OSError, ValueError, RuntimeError, TypeError):
                     pass
             with write_owner.open() as session:
-                session.mutate(lambda site: import_machine_return(
-                    site, path, source_id=source_id, generation_id=generation_id, allowed_operations=operations,
-                    expected_package_id=expected_package_id,
-                ))
+                def apply(site):
+                    nonlocal imported
+                    report = _import_machine_with_checkpoint_evidence(
+                        site, path, source_id=source_id, generation_id=generation_id, allowed_operations=operations,
+                        expected_package_id=expected_package_id, manifest=manifest,
+                    )
+                    imported = True
+                    return report
+                session.mutate(apply)
         result = "imported"
     except MachineMetadataUpgradeRequired:
         result = "metadata_upgrade_required"
     except MachineMetadataConflict:
         result = "metadata_conflict"
-    except FileNotFoundError:
-        result = "failed"
+    except _MachineImportUnconfirmed:
+        result = "unconfirmed"
     except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError, BadZipFile):
-        result = "failed"
+        result = "unconfirmed" if imported else "failed"
     _event(output, "machine-transfer-import", request_id=request_id, status=result)
     return True
 
@@ -832,6 +870,7 @@ def _runtime_collection_transfer_command(message, *, runtime, destination, site_
     allowed_operations = frozenset({"AC_FIT_AP_RESOURCES","SWITCH_PORT_INVENTORY"}) if operation=="BASE_COLLECTION" else frozenset({operation})
     event = "machine-transfer-export" if export else "machine-transfer-import"
     request_id = message.get("request_id")
+    imported = False
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
     from netconsole.application.rail_transit.v2_machine_transfer import MachineMetadataUpgradeRequired, MachineMetadataConflict
@@ -897,17 +936,20 @@ def _runtime_collection_transfer_command(message, *, runtime, destination, site_
                         with closing(candidate._open("static")) as db:
                             if db.execute("SELECT 1 FROM source_generations WHERE source_id=? AND generation_id=? AND generation_id=(SELECT max(generation_id) FROM source_generations WHERE source_id=?)", (source,generation,source)).fetchone() is None:
                                 raise PermissionError("selected peer generation is not currently enrolled")
-                        import_machine_return(candidate,path,source_id=source,generation_id=generation,
-                            allowed_operations=allowed_operations,expected_package_id=package,
+                        _import_machine_with_checkpoint_evidence(candidate,path,source_id=source,generation_id=generation,
+                            allowed_operations=allowed_operations,expected_package_id=package,manifest=manifest,
                             static_stage=lambda operation: session.mutate(operation,managed_transfer=True),
                             require_native_base_projection=operation=="BASE_COLLECTION")
+                        imported = True
         _event(output,event,request_id=request_id,status=status if export else "imported")
     except MachineMetadataUpgradeRequired:
         _event(output,event,request_id=request_id,status="metadata_upgrade_required")
     except MachineMetadataConflict:
         _event(output,event,request_id=request_id,status="metadata_conflict")
+    except _MachineImportUnconfirmed:
+        _event(output,event,request_id=request_id,status="unconfirmed")
     except (OSError,ValueError,RuntimeError,sqlite3.DatabaseError,TypeError,BadZipFile):
-        _event(output,event,request_id=request_id,status="failed")
+        _event(output,event,request_id=request_id,status="unconfirmed" if imported else "failed")
     return True
 
 

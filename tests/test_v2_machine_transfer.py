@@ -4018,3 +4018,48 @@ def test_machine_static_preflight_rejects_invalid_incoming_scope_before_any_publ
         assert db.execute("SELECT name FROM ports WHERE device_id=?", (new,)).fetchall() == [("Gi1/0/1",)]
         assert not db.execute("SELECT 1 FROM ports WHERE name='Gi1/0/3'").fetchall()
     assert not import_machine_return(site, good, source_id=source, generation_id=generation).imported
+
+
+def test_machine_import_command_reports_exact_pending_after_real_write_then_recovers(isolated,monkeypatch):
+    from contextlib import nullcontext
+    from io import StringIO
+    from types import SimpleNamespace
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+
+    root=isolated/"host";root.mkdir()
+    site=foundation.initialize_integer_site(root,505)
+    source=site.register_source("slave");generation=site.enroll_source_generation(source)
+    folder=isolated/"exchange";folder.mkdir()
+    destination=SimpleNamespace(canonical_root=folder)
+    path=folder/"one.zip"
+    export_machine_return(path,site_id=505,source_id=source,generation_id=generation,
+        base_revision=0,revision=1,resources=[_resource(91,"new switch","switch","192.0.2.91")],facts=[],raw={})
+
+    class Session:
+        def mutate(self, operation):
+            return operation(site)
+    class Owner:
+        def open(self):
+            return nullcontext(Session())
+    def command(filename):
+        output=StringIO()
+        child._machine_import_command({"command":"import-machine-transfer","request_id":"1"*32,
+            "site_id":505,"launch_id":"launch","filename":filename},destination=destination,
+            write_owner=Owner(),site_id=505,launch_id="launch",source_id=source,generation_id=generation,output=output)
+        return json.loads(output.getvalue())["status"]
+
+    assert command("missing.zip")=="failed"
+    with monkeypatch.context() as patch:
+        patch.setattr(transfer,"_write_ledger",lambda *a: (_ for _ in ()).throw(OSError("injected interruption before ledger receipt")))
+        assert command("one.zip")=="unconfirmed"
+    marker=site.directory/"raw"/"machine-transfer"/"import-pending.json"
+    observed=json.loads(marker.read_bytes())
+    assert observed["package_id"]==transfer._read_package(path)[0]
+    with closing(site._open("static")) as db:
+        first=db.execute("SELECT device_id,name FROM devices ORDER BY device_id").fetchall()
+    assert len(first)==1 and first[0][1]=="new switch"
+    assert command("one.zip")=="imported" and not marker.exists()
+    assert command("one.zip")=="imported"
+    with closing(site._open("static")) as db:
+        assert db.execute("SELECT device_id,name FROM devices ORDER BY device_id").fetchall()==first
