@@ -1065,14 +1065,37 @@ def test_runtime_syslog_bounded_preview_retains_every_fact_for_cold_paging(monke
         expected=client.get(endpoint+"/config",params=scope,headers=headers).json()["saved_listener"]["revision"]
         assert client.put(endpoint+"/config",params=scope,headers=headers,json={**config.as_settings(),"expected_revision":expected}).status_code==200
         assert client.post(endpoint+"/reopen",params=scope,headers=headers).status_code==200
-        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
-            for payload in payloads:
-                udp.sendto(payload,("127.0.0.1",config.port))
         status=lambda:client.get(endpoint+"/status",params=scope,headers=headers).json()
-        _wait(lambda:status()["storage"]["sealed_records"]==amount)
+        def current_tasks():
+            response=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers)
+            assert response.status_code==200,response.text
+            return next(run for run in response.json()["other_runs"] if run["owner"]=="syslog")
+        first_ids=[]
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+            for i,payload in enumerate(payloads,1):
+                udp.sendto(payload,("127.0.0.1",config.port))
+                # One actual durable segment per send: emulate sparse long-running
+                # capture rather than one burst coalesced into a handful of tasks.
+                _wait(lambda:status()["storage"]["sealed_segments"]==i)
+                if i in (1,128,129,amount):
+                    preview=current_tasks()
+                    assert preview["tasks_total_count"]==i
+                    assert preview["tasks_has_more"]==(i>128)
+                    assert len(preview["tasks"])==min(i,128)
+                    assert all(row["state"]=="RUNNING" for row in preview["tasks"])
+                    if i==128:first_ids=[row["task_id"] for row in preview["tasks"]]
+                    if i==129:assert [row["task_id"] for row in preview["tasks"][:-1]]==first_ids[1:]
         stopped=client.post(endpoint+"/stop",params=scope,headers=headers)
         assert stopped.status_code==200,stopped.text
         assert stopped.json()["confirmed_facts"]==amount
+        preview=current_tasks()
+        assert preview["tasks_total_count"]==amount and preview["tasks_has_more"]
+        assert len(preview["tasks"])==128 and all(row["outcome"]=="OBSERVED" for row in preview["tasks"])
+        assert first_ids[0] not in [row["task_id"] for row in preview["tasks"]]
+        # Hidden older tasks were not discarded: exact durable rows survive.
+        all_facts,all_tasks=runtime_syslog_finalization_rows(leaf)
+        assert len(all_facts)==len(all_tasks)==amount
+        assert all(outcome=="OBSERVED" for outcome,_locator in all_tasks)
         data=client.get(endpoint+"/readback",params=scope,headers=headers).json()
         assert data["coverage"]=="LATEST_COMMITTED_PREVIEW" and data["has_more"]
         assert data["count"]==desktop._READBACK_PREVIEW_LIMIT and data["total_count"]==amount
@@ -1582,6 +1605,13 @@ def test_native_syslog_live_protocol_traffic_remains_readable_while_raw_flush_bl
                 assert pending["traffic"]["UDP"]=={"received_records":1,"received_payload_bytes":len(udp_first),
                     "raw_confirmed_records":0,"raw_confirmed_payload_bytes":0,"rejected_before_admission":0}
                 assert pending["storage"]["sealed_records"]==0
+                def read_tasks():
+                    response=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers)
+                    assert response.status_code==200,response.text
+                    return next(row for row in response.json()["other_runs"] if row["owner"]=="syslog")
+                tasks=worker.submit(read_tasks).result(timeout=2)
+                assert tasks["tasks_total_count"]==1 and not tasks["tasks_has_more"]
+                assert len(tasks["tasks"])==1 and tasks["tasks"][0]["state"]=="RUNNING"
             finally:
                 release.set()
             _wait(lambda:all(status()["traffic"][p]["raw_confirmed_records"]==1 for p in ("TCP","UDP")))

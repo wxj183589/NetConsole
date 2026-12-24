@@ -325,11 +325,14 @@ describe('JobCenterView V2 product integration', () => {
   it('stops unified TCP/UDP Syslog run, not a segment or unrelated owner',async()=>{
     const live=snapshot()
     live.other_runs.push({owner:'syslog',identity_origin:'HOST_BOUND_RUN',run_id:'30',session_id:'31',tasks_binding:'READ',tasks:[{task_id:'32',session_id:'31',operation:'SYSLOG',state:'RUNNING',outcome:null,fact_count:null}]} as any)
-    Object.assign(live.other_runs.at(-1)!,{individual_stop_available:true})
+    Object.assign(live.other_runs.at(-1)!,{individual_stop_available:true,tasks_total_count:160,tasks_has_more:true,
+      tasks:Array.from({length:128},(_,i)=>({task_id:String(33+i),session_id:'31',operation:'SYSLOG',state:'RUNNING',outcome:null,fact_count:null}))})
     mocks.getIntegerUnattendedTasks.mockResolvedValue(live)
     mocks.stopIntegerSyslogRun.mockResolvedValue({drain:'DRAIN_PENDING',archive_confirmed:false})
     const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
     await flushPromises()
+    expect(wrapper.get('[data-testid="v2-syslog-task-preview"]').text()).toContain('160 条')
+    expect(wrapper.get('[data-testid="v2-syslog-task-preview"]').text()).toContain('最近 128 条')
     await wrapper.get('[data-testid="v2-syslog-run-stop"]').trigger('click')
     await flushPromises()
     expect(mocks.stopIntegerSyslogRun).toHaveBeenCalledExactlyOnceWith(scope,'30','31')

@@ -190,6 +190,8 @@ export interface IntegerUnattendedTasks extends IntegerUnattendedStatus {
     session_id: IntegerWireId | null
     selected_target?: {device_id:IntegerWireId; address_id:IntegerWireId}
     tasks_binding: 'NOT_STARTED' | 'READ' | 'UNAVAILABLE'
+    tasks_total_count?: number
+    tasks_has_more?: boolean
     individual_stop_available?: boolean
     target?: {address:string;role:'PRIMARY'|'BACKUP'}
     tasks: Array<{
@@ -264,6 +266,10 @@ export async function getIntegerUnattendedTasks(
       || !['NOT_STARTED', 'READ', 'UNAVAILABLE'].includes(run.tasks_binding)
       || (run.individual_stop_available!==undefined&&(!['heartbeat','syslog'].includes(run.owner)||typeof run.individual_stop_available!=='boolean'||run.owner==='heartbeat'&&(!run.target||typeof run.target.address!=='string'||!['PRIMARY','BACKUP'].includes(run.target.role))))
       || !Array.isArray(run.tasks) || (run.tasks_binding !== 'READ' && run.tasks.length !== 0)
+      || ((run.tasks_total_count !== undefined || run.tasks_has_more !== undefined)
+        && (run.owner !== 'syslog' || run.tasks_binding !== 'READ' || !Number.isSafeInteger(run.tasks_total_count)
+          || run.tasks_total_count! < run.tasks.length || run.tasks.length !== Math.min(128, run.tasks_total_count!)
+          || run.tasks_has_more !== (run.tasks_total_count! > run.tasks.length)))
       || (['mr_mesh_link', 'mr_mesh_switch_history', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources', 'switch_lldp', 'switch_port_inventory', 'config_snapshot'].includes(run.owner) ? run.run_id !== null || run.tasks.length !== (run.tasks_binding === 'READ' ? 1 : 0) : integerQuickPingIdText(run.run_id) === null)
       || (run.owner === 'heartbeat' ? run.session_id !== null : integerQuickPingIdText(run.session_id) === null)
       || run.tasks.some(task => integerQuickPingIdText(task.task_id) === null

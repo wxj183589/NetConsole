@@ -307,3 +307,15 @@ it.each([[[]],[['syslog']],[['quick_ping','quick_ping']],[['heartbeat']]])(
     await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('预约所有者')
   },
 )
+
+it('validates the bounded Syslog task preview without mistaking it for complete History', async () => {
+  const tasks=Array.from({length:128},(_,i)=>({task_id:i+10,session_id:i+200,operation:'SYSLOG',state:'RUNNING',outcome:null,fact_count:null}))
+  const run={owner:'syslog',identity_origin:'HOST_BOUND_RUN',run_id:1,session_id:2,tasks_binding:'READ',tasks,tasks_total_count:160,tasks_has_more:true}
+  const snapshot={...ready,coverage:'CURRENT_HOST_BOUND_ONLY',quick_ping_task:{status:'NOT_BOUND',task:null},other_runs:[run]}
+  vi.stubGlobal('fetch',vi.fn(async()=>json(snapshot)))
+  expect((await getIntegerUnattendedTasks(scope)).other_runs[0]?.tasks_total_count).toBe(160)
+  for(const invalid of [{...run,tasks_has_more:false},{...run,tasks_total_count:127},{...run,tasks:tasks.slice(1)},{...run,tasks_total_count:undefined}]) {
+    vi.stubGlobal('fetch',vi.fn(async()=>json({...snapshot,other_runs:[invalid]})))
+    await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('Host')
+  }
+})

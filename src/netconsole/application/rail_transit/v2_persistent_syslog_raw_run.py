@@ -3,6 +3,7 @@
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
+from itertools import islice
 import re
 from threading import Lock
 
@@ -30,6 +31,15 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     admit_running_native_syslog_segment, finish_collection_task, finish_native_syslog_raw_batch,
 )
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+
+NATIVE_SYSLOG_TASK_PREVIEW_LIMIT = 128
+
+def collection_task_preview(rows):
+    # Dict insertion order is admission order; reverse iteration costs O(limit),
+    # independent of run duration. Full entries remain for verified finalization.
+    keys = tuple(islice(reversed(rows), NATIVE_SYSLOG_TASK_PREVIEW_LIMIT))
+    return tuple(dict(rows[key]) for key in reversed(keys)), len(rows)
+
 
 _CLOSE_FILE = "run.closed"
 _CLOSE_LIMIT = 4096
@@ -163,11 +173,12 @@ class _PersistentSyslogRawRun:
             admission = None
             if self._collection_enabled:
                 admission = admit_running_native_syslog_segment(self._collection_site)
-                self._collection_tasks[admission.task_id] = {
-                    "task_id": admission.task_id, "session_id": admission.session_id,
-                    "operation": admission.operation, "state": "RUNNING", "outcome": None,
-                    "fact_count": None,
-                }
+                with self._storage_lock:
+                    self._collection_tasks[admission.task_id] = {
+                        "task_id": admission.task_id, "session_id": admission.session_id,
+                        "operation": admission.operation, "state": "RUNNING", "outcome": None,
+                        "fact_count": None,
+                    }
             try:
                 with ExitStack() as previous:
                     forbidden = self._pin_tail(previous)
@@ -247,8 +258,9 @@ class _PersistentSyslogRawRun:
                             f"syslog/run-{slot.scope.run_id}-session-{slot.scope.session_id}-stream-{slot.scope.raw_stream_id}/{slot.segment_id}.raw")
                         for admission,slot,seal,count in chunk
                     ))
-                    for admission,_slot,_seal,count in chunk:
-                        self._collection_tasks[admission.task_id].update(state="RAW_ONLY",outcome="RAW_ONLY",fact_count=count)
+                    with self._storage_lock:
+                        for admission,_slot,_seal,count in chunk:
+                            self._collection_tasks[admission.task_id].update(state="RAW_ONLY",outcome="RAW_ONLY",fact_count=count)
             except BaseException:
                 self._state = "FAILED"
                 raise
@@ -285,6 +297,11 @@ class _PersistentSyslogRawRun:
         with self._lock:
             return tuple(dict(row) for row in self._collection_tasks.values())
 
+    def collection_tasks_preview(self):
+        # Do not wait for the Raw file flush or copy the entire running run.
+        with self._storage_lock:
+            return collection_task_preview(self._collection_tasks)
+
     def collection_entries(self):
         with self._lock:
             return tuple(
@@ -313,8 +330,9 @@ class _PersistentSyslogRawRun:
             "OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED",
             "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED",
         }
-        row = self._collection_tasks[admission.task_id]
-        row.update(state=states[outcome], outcome=outcome, fact_count=fact_count)
+        with self._storage_lock:
+            row = self._collection_tasks[admission.task_id]
+            row.update(state=states[outcome], outcome=outcome, fact_count=fact_count)
 
     def _invalidate(self) -> None:
         with self._lock:
