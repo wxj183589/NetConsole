@@ -338,6 +338,25 @@ describe('ConfigCollectionView mounted workflow', () => {
     wrapper.unmount()
   })
 
+  it('serializes snapshot deletion preview and confirmation while the request is pending', async () => {
+    const wrapper = await mountView()
+    wrapper.findAllComponents(TableStub)[1].vm.$emit('selection-change', [snapshotA])
+    await wrapper.vm.$nextTick()
+    let resolvePreview!: (value: ConfigConfirmation) => void
+    api.issueSnapshotDelete.mockReturnValueOnce(new Promise((resolve) => { resolvePreview = resolve }))
+    const remove = button(wrapper, '删除历史')
+    await remove.trigger('click')
+    await remove.trigger('click')
+    expect(api.issueSnapshotDelete).toHaveBeenCalledTimes(1)
+    expect(remove.attributes('disabled')).toBeDefined()
+
+    resolvePreview(confirmation('delete_snapshots'))
+    await flushPromises()
+    expect(confirmDialog).toHaveBeenCalledTimes(1)
+    expect(api.confirmSnapshotDelete).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
   it('keeps independent cross-device choices, navigates diff, exports Artifact and opens the shared task window', async () => {
     const openTaskWindow = vi.fn().mockResolvedValue({ success: true })
     Object.defineProperty(window, 'netconsoleDesktop', {
