@@ -182,7 +182,7 @@ class _SelectedStaticActions:
 
     def upgrade_command(self,message,*,site_id,launch_id,output):
         from netconsole.application.rail_transit.v2_static_catalog_selected import (
-            apply_selected_upgrade,export_selected_upgrade,preview_selected_upgrade,
+            apply_selected_upgrade,export_selected_upgrade,preview_selected_upgrade,StaticUpgradeAlreadyCurrent,
         )
         from netconsole.backend.v2_persistent_catalog_writer import PersistentCatalogWriteBlocked
         from netconsole.application.rail_transit.v2_static_catalog_publish import StaticExportPublicationUnconfirmed
@@ -223,6 +223,8 @@ class _SelectedStaticActions:
 
         except (PersistentCatalogWriteBlocked,StaticExportPublicationUnconfirmed):
             result="unconfirmed"
+        except StaticUpgradeAlreadyCurrent:
+            result="unchanged" if command=="preview-selected-static-upgrade" else "failed"
         except FileExistsError:
             result="exists"
         except (OSError,ValueError,RuntimeError,TypeError,sqlite3.DatabaseError):

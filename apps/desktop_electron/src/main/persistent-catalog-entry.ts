@@ -402,7 +402,8 @@ async function presentPersistentCatalog(
           const result=await owned.previewSelectedStaticUpgrade!(chosen.filePaths[0])
           if (!isCurrent()) return
           if (typeof result==='string') {
-            await dialog.showMessageBox(window,{type:'warning',message:'无法预览：必须与当前局点及前一版资料完全一致，仅允许新增、首次确认 AP 关联、改名、档案字段更新和安全软退役；普通轻量包不作为升级凭证。'})
+            await dialog.showMessageBox(window,{type:result==='unchanged'?'info':'warning',
+              message:result==='unchanged'?'当前基础资料已与所选升级包的目标版本完全一致，未执行任何写入。':'无法预览：必须与当前局点及前一版资料完全一致，仅允许新增、首次确认 AP 关联、改名、档案字段更新和安全软退役；普通轻量包不作为升级凭证。'})
             return
           }
           const labels:Record<string,string>={organizations:'组织',devices:'设备',management_addresses:'管理地址',ports:'端口',

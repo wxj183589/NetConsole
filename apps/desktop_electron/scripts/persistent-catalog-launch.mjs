@@ -1292,7 +1292,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
                   Object.keys(p.counts).length===0 || Object.keys(p.counts).some(k=>!allowed.includes(k) || !Number.isSafeInteger(p.counts[k]) || p.counts[k]<1) ||
                   Object.values(p.counts).reduce((a,b)=>a+b,0)>50000 || (p.review!==undefined&&(!Array.isArray(p.review)||p.review.length>8||p.review.some(r=>!Array.isArray(r)||r.length!==3||!['device_renames','device_retirements','organization_renames','organization_retirements','site_renames','device_metadata_confirmations','device_metadata_updates','fit_ap_ac_confirmations','fit_ap_segment_confirmations'].includes(r[0])||!r.slice(1).every(n=>typeof n==='string'&&[...n].length<=255))))) throw new Error('Invalid selected Static upgrade preview')
               settleAction(Object.freeze({previewId:msg.preview_id,preview:Object.freeze({...p,counts:Object.freeze({...p.counts})})}))
-            } else if (['exists','failed'].includes(msg.status)&&Object.keys(msg).length===3) settleAction(msg.status)
+            } else if (['exists','failed','unchanged'].includes(msg.status)&&Object.keys(msg).length===3) settleAction(msg.status)
             else protocolFailure=true
           } else if (!actionUncertain) protocolFailure=true
         } else if (msg?.event === 'static-selected-preview') {
