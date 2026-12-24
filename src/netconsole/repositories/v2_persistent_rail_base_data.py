@@ -15,7 +15,9 @@ _MAX=5000
 def read_rail_base_data(site):
     with closing(site._open("static")) as db:
         db.execute("PRAGMA query_only=ON");db.execute("BEGIN")
-        homes=db.execute("SELECT org_id,name,kind,parent_org_id FROM organizations WHERE kind IN ('depot','parking_yard') ORDER BY org_id LIMIT ?",(_MAX+1,)).fetchall()
+        homes=db.execute("""SELECT h.org_id,h.name,h.kind,h.parent_org_id,p.name FROM organizations h
+            LEFT JOIN organizations p ON p.org_id=h.parent_org_id
+            WHERE h.kind IN ('depot','parking_yard') ORDER BY h.org_id LIMIT ?""",(_MAX+1,)).fetchall()
         stations=db.execute("SELECT s.org_id,s.name,s.parent_org_id,p.name FROM organizations s LEFT JOIN organizations p ON p.org_id=s.parent_org_id WHERE s.kind='station' ORDER BY s.org_id LIMIT ?",(_MAX+1,)).fetchall()
         profile=db.execute("SELECT display_name FROM site_profile WHERE site_id=?",(site.site_id,)).fetchone()
         segments=db.execute("SELECT segment_id,from_org_id,to_org_id,direction FROM rail_segments ORDER BY segment_id LIMIT ?",(_MAX+1,)).fetchall()
@@ -28,7 +30,7 @@ def read_rail_base_data(site):
     parent_names={r[0]:r[3] for r in stations}
     return {"site_name":None if profile is None else profile[0],"stations":[{"org_id":encode_id(i),"name":n,"parent_org_id":None if p is None else encode_id(p),"parent_name":pname} for i,n,p,pname in stations],
         "segments":[{"segment_id":encode_id(i),"from_org_id":encode_id(a),"to_org_id":encode_id(b),"from_station":names[a],"from_parent":parent_names[a],"to_station":names[b],"to_parent":parent_names[b],"direction":d} for i,a,b,d in segments],
-        "homes":[{"org_id":encode_id(i),"name":n,"kind":k,"parent_org_id":None if p is None else encode_id(p)} for i,n,k,p in homes],
+        "homes":[{"org_id":encode_id(i),"name":n,"kind":k,"parent_org_id":None if p is None else encode_id(p),"parent_name":pname} for i,n,k,p,pname in homes],
         "vehicles":[{"vehicle_id":encode_id(i),"fleet_code":code,"home_org_id":None if h is None else encode_id(h),"home_name":home_names.get(h)} for i,code,h in vehicles]}
 
 def add_registered_vehicle(site,fleet_code,home):
