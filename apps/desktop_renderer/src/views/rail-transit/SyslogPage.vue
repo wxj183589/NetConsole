@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { t } from '../../i18n/runtime'
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { apiErrorDetail } from '../../api/client'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
@@ -8,7 +8,7 @@ import {
   getIntegerSyslogConfig, getIntegerSyslogHistory, getIntegerSyslogHistoryScope, getIntegerSyslogStatus,
   reopenIntegerSyslog, restartIntegerSyslogConfig, retryMissingIntegerSyslog, saveIntegerSyslogConfig, stopIntegerSyslog,
   type IntegerSyslogConfig, type IntegerSyslogHistoryFact, type IntegerSyslogHistoryPage,
-  type IntegerSyslogHistoryScope, type IntegerSyslogHistoryScopeDiscovery, type IntegerSyslogStatus,
+  type IntegerSyslogHistoryScope, type IntegerSyslogHistoryScopeDiscovery, type IntegerSyslogStatus, type IntegerSyslogProtocolTraffic,
 } from '../../api/v2IntegerSyslog'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import { useGroundContext } from './useGroundUnattended'
@@ -37,6 +37,7 @@ const nativeMayNeedStop = ref(false)
 const nativeBusy = ref<'status' | 'start' | 'stop' | 'retry' | 'save' | 'restart-config' | ''>('')
 const nativeError = ref('')
 const nativeConfigError = ref('')
+const nativePollError = ref('')
 const nativeDraft = ref<{address:string;port:number;tcp_enabled:boolean;udp_enabled:boolean}>()
 const nativeConfigEditable = computed(() => nativeStatusCurrent.value && nativeStatus.value?.runtime_owner === true
   && !nativeMayNeedStop.value && ['READY','STOPPED'].includes(nativeStatus.value.state) && !nativeBusy.value && !props.nativeStartBlocked)
@@ -50,6 +51,9 @@ const nativeDeviceId = ref('all')
 const fullNativeHistoryOpen = ref(false)
 let nativeRequest: AbortController | undefined
 let nativeHistoryRequest: AbortController | undefined
+let nativeTrafficRequest: AbortController | undefined
+let nativeTrafficTimer: ReturnType<typeof setInterval> | undefined
+let nativeTrafficVisible = false
 let removeNativeRuntimeListener: (() => void) | undefined
 let nativeGeneration = 0
 
@@ -81,6 +85,16 @@ const nativeProtocolSummary = computed(() => {
   if (active.length === 2) return 'TCP / UDP 均监听'
   if (!active.length) return '无协议监听'
   return active.length === enabledCount ? `${active.join(' / ')} 正在监听` : `部分协议监听：${active.join(' / ')}`
+})
+const nativeTraffic = computed(() => {
+  const traffic = nativeStatusCurrent.value && nativeStatus.value?.runtime_owner === true ? nativeStatus.value.traffic : undefined
+  const valid = (row?: IntegerSyslogProtocolTraffic) => !!row && [row.received_records, row.received_payload_bytes,
+    row.raw_confirmed_records, row.raw_confirmed_payload_bytes, row.rejected_before_admission].every(n => Number.isSafeInteger(n) && n >= 0)
+    && row.raw_confirmed_records + row.rejected_before_admission <= row.received_records
+    && row.raw_confirmed_payload_bytes <= row.received_payload_bytes
+  if (!traffic || !traffic.TCP || !traffic.UDP || !valid(traffic.TCP) || !valid(traffic.UDP)) return undefined
+  const {active_connections:active, accepted_connections:accepted} = traffic.TCP
+  return Number.isSafeInteger(active) && active >= 0 && Number.isSafeInteger(accepted) && accepted >= active ? traffic : undefined
 })
 const nativeRunStorage = computed(() => {
   const storage = nativeStatusCurrent.value && nativeStatus.value?.runtime_owner === true ? nativeStatus.value.storage : undefined
@@ -169,7 +183,7 @@ function requireNativeBinding<T extends { site_id: IntegerWireId; launch_id: str
 
 function applyNativeStatus(result: IntegerSyslogStatus, scope: NativeSyslogScope): void {
   const status = requireNativeBinding(result, scope)
-  nativeStatus.value = status; nativeStatusCurrent.value = true
+  nativeStatus.value = status; nativeStatusCurrent.value = true; nativePollError.value = ''
   // UNAVAILABLE can mean Raw finalization failed; it is not positive proof
   // of release. An explicit READY/STOPPED without any listener addresses is.
   nativeMayNeedStop.value = !['READY', 'STOPPED'].includes(status.state)
@@ -218,13 +232,39 @@ function validateNativeHistory(result: IntegerSyslogHistoryPage, scope: NativeSy
   return result
 }
 
+function cancelNativeTrafficPoll(): void {
+  nativeTrafficRequest?.abort()
+  nativeTrafficRequest = undefined
+}
+
+async function pollNativeTraffic(): Promise<void> {
+  const scope = nativeScope.value
+  if (!nativeTrafficVisible || !nativeMode.value || (props.nativeOnly && props.active === false) || !scope || !isCurrentNativeScope(scope)
+    || nativeBusy.value || nativeTrafficRequest || nativeStatus.value?.runtime_owner !== true || !nativeMayNeedStop.value) return
+  const request = nativeTrafficRequest = new AbortController()
+  const generation = nativeGeneration
+  try {
+    const result = await getIntegerSyslogStatus(scope.siteId,scope.launchId,request.signal)
+    if (nativeTrafficRequest !== request || request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
+    const wasRunning = nativeMayNeedStop.value
+    applyNativeStatus(result,scope)
+    if (wasRunning && result.state === 'STOPPED' && !nativeMayNeedStop.value) await refreshNativeHistoryScope(scope,request.signal,generation)
+  } catch (cause) {
+    if (nativeTrafficRequest === request && !request.signal.aborted && generation === nativeGeneration && isCurrentNativeScope(scope)) {
+      nativeStatusCurrent.value = false
+      nativePollError.value = nativeErrorText(cause,'status')
+    }
+  } finally { if (nativeTrafficRequest === request) nativeTrafficRequest = undefined }
+}
+
 function resetNative(message = ''): void {
   nativeGeneration += 1
+  cancelNativeTrafficPoll()
   nativeRequest?.abort(); nativeHistoryRequest?.abort()
   nativeRequest = undefined; nativeHistoryRequest = undefined
   fullNativeHistoryOpen.value = false
   nativeScope.value = undefined; nativeStatus.value = undefined; nativeConfig.value = undefined
-  nativeStatusCurrent.value = false; nativeMayNeedStop.value = false; nativeBusy.value = ''; nativeError.value = message; nativeConfigError.value = ''
+  nativeStatusCurrent.value = false; nativeMayNeedStop.value = false; nativeBusy.value = ''; nativeError.value = message; nativeConfigError.value = ''; nativePollError.value = ''
   nativeHistory.value = []; nativeHistoryScope.value = undefined; nativeHistoryState.value = message ? 'failed' : 'idle'
   nativeHistoryError.value = ''; nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null; nativeDeviceId.value = 'all'
 }
@@ -260,11 +300,12 @@ async function initializeNative(): Promise<void> {
   if (!scope) { resetNative(siteContextState.value === 'switching' ? '正在切换局点，请稍候。' : '当前局点暂时无法进行 Syslog。'); return }
   const generation = ++nativeGeneration
   fullNativeHistoryOpen.value = false
+  cancelNativeTrafficPoll()
   nativeRequest?.abort(); nativeHistoryRequest?.abort()
   const request = nativeRequest = new AbortController()
   if (nativeScope.value?.siteId !== scope.siteId || nativeScope.value?.launchId !== scope.launchId) nativeMayNeedStop.value = false
   nativeScope.value = scope; nativeStatus.value = undefined; nativeConfig.value = undefined; nativeDraft.value = undefined; nativeStatusCurrent.value = false
-  nativeBusy.value = 'status'; nativeError.value = ''; nativeConfigError.value = ''; nativeHistory.value = []; nativeHistoryScope.value = undefined
+  nativeBusy.value = 'status'; nativeError.value = ''; nativeConfigError.value = ''; nativePollError.value = ''; nativeHistory.value = []; nativeHistoryScope.value = undefined
   nativeHistoryState.value = 'idle'; nativeHistoryError.value = ''; nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null; nativeDeviceId.value = 'all'
   try {
     const [statusResult, configResult, historyResult] = await Promise.allSettled([
@@ -305,6 +346,7 @@ async function saveNativeConfig(): Promise<void> {
     nativeConfigError.value = '请输入有效监听地址、1～65535 端口及至少一种协议。'; return
   }
   const generation = nativeGeneration
+  cancelNativeTrafficPoll()
   nativeRequest?.abort()
   const request = nativeRequest = new AbortController()
   nativeBusy.value = 'save'; nativeConfigError.value = ''
@@ -343,6 +385,7 @@ async function restartNativeConfig(): Promise<void> {
     nativeConfigError.value = '监听配置未变更，无需停止正在运行的任务。'; return
   }
   const generation = nativeGeneration
+  cancelNativeTrafficPoll()
   nativeRequest?.abort()
   const request = nativeRequest = new AbortController()
   nativeBusy.value = 'restart-config'; nativeConfigError.value = ''; nativeStatusCurrent.value = false
@@ -395,6 +438,7 @@ async function performNative(operation: 'status' | 'start' | 'stop' | 'retry'): 
   if (operation === 'start' && !nativeCanStart.value) return
   if (operation === 'stop' && !nativeCanStop.value) return
   if (operation === 'retry' && !nativeCanRetry.value) return
+  cancelNativeTrafficPoll()
   nativeRequest?.abort()
   const request = nativeRequest = new AbortController()
   const generation = nativeGeneration
@@ -455,6 +499,8 @@ watch([nativeMode, () => activeSiteContext.value?.siteId, () => activeSiteContex
 })
 watch(() => props.active, () => { if (props.nativeOnly) void initializeNative() })
 onMounted(() => {
+  nativeTrafficVisible = true
+  nativeTrafficTimer = setInterval(() => { void pollNativeTraffic() }, 2000)
   removeNativeRuntimeListener = onPlatformRuntimeStatusChanged((status) => {
     nativeRuntimeRevision.value += 1
     nativeRuntimeAvailable.value = !status || status.state === 'ready'
@@ -463,7 +509,13 @@ onMounted(() => {
   })
   void initializeNative()
 })
-onBeforeUnmount(() => { resetNative(); removeNativeRuntimeListener?.() })
+onActivated(() => { nativeTrafficVisible = true })
+onDeactivated(() => { nativeTrafficVisible = false; cancelNativeTrafficPoll() })
+onBeforeUnmount(() => {
+  nativeTrafficVisible = false
+  if (nativeTrafficTimer !== undefined) clearInterval(nativeTrafficTimer)
+  resetNative(); removeNativeRuntimeListener?.()
+})
 
 const syslogTableDefinitions: Array<{ key: GroundSyslogTableKey; title: string; fields: string[] }> = [
   { key: 'active-link-switch', title: 'WMESH 主链路切换', fields: ['receive_time', 'device_time', 'train_no', 'mr_name', 'source_ip', 'system_name', 'previous_peer_name', 'previous_rssi', 'peer_name', 'rssi', 'parsed_details', 'reason_text', 'identity_status'] },
@@ -527,6 +579,7 @@ function changeCategoryPageSize(page: { page: number }): void {
     <el-button :loading="nativeBusy === 'status'" :disabled="Boolean(nativeBusy)" data-testid="mature-syslog-status" @click="performNative('status')">刷新状态</el-button>
   </div>
   <el-alert v-if="nativeError" :title="nativeError" type="error" :closable="false" />
+  <el-alert v-if="nativePollError" :title="nativePollError" type="warning" :closable="false" />
   <el-alert v-if="nativeConfigError" :title="nativeConfigError" type="warning" :closable="false" />
   <div class="native-syslog-state" :class="`state-${(nativeStatusCurrent && nativeStatus?.state || 'unknown').toLowerCase()}`">
     <strong>当前状态：{{ nativeStatusLabel }}</strong>
@@ -567,6 +620,18 @@ function changeCategoryPageSize(page: { page: number }): void {
       </tr></tbody>
     </table>
     <p class="muted">{{ nativeProtocolSummary }} · 丢失/容量证据：{{ nativeStatusCurrent ? nativeLossLabel(nativeStatus?.loss || {}) : '未确认' }} · 未观测链路/系统丢失未知</p>
+    <div v-if="nativeTraffic" data-testid="mature-syslog-traffic">
+      <p><strong>本次监听应用层统计</strong> · TCP 活动接收连接 {{ nativeTraffic.TCP.active_connections }} / 累计接纳 {{ nativeTraffic.TCP.accepted_connections }}</p>
+      <table class="native-syslog-table">
+        <thead><tr><th>协议</th><th>已接收完整载荷</th><th>已确认 Raw 回执</th><th>准入前拒绝</th></tr></thead>
+        <tbody><tr v-for="protocol in (['TCP','UDP'] as const)" :key="protocol">
+          <th>{{ protocol }}</th><td>{{ nativeTraffic[protocol].received_records }} 条 / {{ nativeTraffic[protocol].received_payload_bytes }} B</td>
+          <td>{{ nativeTraffic[protocol].raw_confirmed_records }} 条 / {{ nativeTraffic[protocol].raw_confirmed_payload_bytes }} B</td>
+          <td>{{ nativeTraffic[protocol].rejected_before_admission }} 条</td>
+        </tr></tbody>
+      </table>
+      <p class="muted">TCP 完整消息与 UDP 数据报统计应用层载荷，不含分帧及网络头。Raw 回执未确认不等于丢失；活动连接包括正在排空的接收处理。</p>
+    </div>
     <p v-if="nativeRecoveryMessage" data-testid="mature-syslog-finalization-recovery">{{ nativeRecoveryMessage }}</p>
     <div v-if="nativeRunStorage" data-testid="mature-syslog-sealed-storage">
       <p><strong>本次采集已确认落盘</strong> · {{ nativeRunStorage.closed ? 'Raw 已封存' : 'Raw 已验证前缀' }}</p>

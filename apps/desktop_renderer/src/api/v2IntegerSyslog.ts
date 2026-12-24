@@ -26,6 +26,19 @@ export interface IntegerSyslogRunStorage {
   closed: boolean
 }
 
+export interface IntegerSyslogProtocolTraffic {
+  received_records: number
+  received_payload_bytes: number
+  raw_confirmed_records: number
+  raw_confirmed_payload_bytes: number
+  rejected_before_admission: number
+}
+
+export interface IntegerSyslogTraffic {
+  TCP: IntegerSyslogProtocolTraffic & { active_connections:number; accepted_connections:number }
+  UDP: IntegerSyslogProtocolTraffic
+}
+
 export interface IntegerSyslogStatus {
   model: 'netconsole-v2-integer'
   schema_version: 1
@@ -39,6 +52,7 @@ export interface IntegerSyslogStatus {
   loss: Record<string, number | string>
   bind_errors?: Partial<Record<'TCP' | 'UDP', number | null>>
   storage?: IntegerSyslogRunStorage | Record<string, never>
+  traffic?: IntegerSyslogTraffic | Record<string, never>
   confirmed_facts?: number
   finalization_recovery?: {
     state: 'NOT_CHECKED' | 'NONE' | 'RECOVERED' | 'PARTIAL' | 'UNCONFIRMED'

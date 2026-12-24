@@ -40,6 +40,7 @@ def bind_syslog_listeners(
     stop_requested: Event,
     submit: Callable[[bytes, tuple[str, int], str], bool],
     report_rejection: Callable[[tuple[str, int], str], None],
+    report_connection: Callable[[bool], None] | None = None,
     submit_batch: Callable[[tuple[tuple[bytes, int], ...], tuple[str, int]], bool] | None = None,
     batch_limit: int = 1,
 ) -> BoundSyslogListeners:
@@ -51,6 +52,7 @@ def bind_syslog_listeners(
             try:
                 bound.tcp = open_integer_syslog_tcp(
                     address, stop_requested=stop_requested, submit=submit, report_rejection=report_rejection,
+                    **({"report_connection":report_connection} if report_connection is not None else {}),
                     **({"submit_batch": submit_batch, "batch_limit": batch_limit} if submit_batch is not None else {}),
                 )
             except OSError as exc:
@@ -93,6 +95,7 @@ def bind_integer_test_ephemeral_syslog_listeners(
     stop_requested: Event,
     submit: Callable[[bytes, tuple[str, int], str], bool],
     report_rejection: Callable[[tuple[str, int], str], None],
+    report_connection: Callable[[bool], None] | None = None,
     submit_batch: Callable[[tuple[tuple[bytes, int], ...], tuple[str, int]], bool] | None = None,
     batch_limit: int = 1,
 ) -> BoundSyslogListeners:
@@ -103,6 +106,7 @@ def bind_integer_test_ephemeral_syslog_listeners(
         try:
             tcp = open_integer_syslog_tcp(
                 (_LOOPBACK, 0), stop_requested=stop_requested, submit=submit, report_rejection=report_rejection,
+                    **({"report_connection":report_connection} if report_connection is not None else {}),
                     **({"submit_batch": submit_batch, "batch_limit": batch_limit} if submit_batch is not None else {}),
             )
         except OSError as exc:

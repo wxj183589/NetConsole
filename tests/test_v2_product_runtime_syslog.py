@@ -1140,7 +1140,8 @@ def test_runtime_syslog_retries_only_missing_protocol_on_live_admitted_run(monke
             healthy_protocol="UDP" if missing=="TCP" else "TCP"
             status=lambda:client.get(url+"/status",params=scope,headers=headers).json()
             send(healthy,b"<34>Dec 22 12:00:00 host before",healthy_protocol)
-            _wait(lambda:status()["storage"]["sealed_records"]==1)
+            _wait(lambda:status()["traffic"][healthy_protocol]["raw_confirmed_records"]==1)
+            assert status()["storage"]["sealed_records"]==1
             assert client.post(url+"/retry-missing",params=scope|{"port":"514"},headers=headers).status_code==400
             blocked=client.post(url+"/retry-missing",params=scope,headers=headers).json()
             assert blocked["recovered"] is False and blocked["state"]=="PARTIAL" and set(blocked["bind_errors"])=={missing}
@@ -1150,6 +1151,8 @@ def test_runtime_syslog_retries_only_missing_protocol_on_live_admitted_run(monke
             state=retried.json()
             assert state["state"]=="RUNNING" and state["recovered"] is True and state["bind_errors"]=={}
             assert state["tcp_address"]==state["udp_address"]=={"host":address[0],"port":port}
+            assert state["traffic"][healthy_protocol]["raw_confirmed_records"]==1
+            assert state["traffic"][missing]["received_records"]==0
             assert set(parent.glob("run-*"))==directories
             assert client.post(url+"/retry-missing",params=scope,headers=headers).status_code==409
             with socket.create_connection(address,timeout=2) as malformed:
@@ -1168,6 +1171,10 @@ def test_runtime_syslog_retries_only_missing_protocol_on_live_admitted_run(monke
             assert stopped.status_code==200,stopped.text
             assert stopped.json()["storage"]["closed"] and stopped.json()["confirmed_facts"]==3
             assert stopped.json()["loss"]["tcp_framing_rejections"]==1
+            traffic=stopped.json()["traffic"]
+            assert traffic[healthy_protocol]["received_records"]==traffic[healthy_protocol]["raw_confirmed_records"]==2
+            assert traffic[missing]["received_records"]==traffic[missing]["raw_confirmed_records"]==1
+            assert traffic["TCP"]["accepted_connections"]==2 and traffic["TCP"]["active_connections"]==0
             assert client.post(url+"/retry-missing",params=scope,headers=headers).status_code==409
             assert set(parent.glob("run-*"))==directories
             readback=client.get(url+"/readback",params=scope,headers=headers).json()["readback"]
@@ -1508,3 +1515,92 @@ def test_native_syslog_complete_history_keeps_primary_backup_and_cross_run_curso
             assert len({row["run_id"] for row in rows})==2
             assert all(str(row["address_id"])==address_id and row["transport"]==transport and row["source_ip"]==ip
                        and row["origin"]=="NATIVE_CAPTURE" for row in rows)
+
+
+def test_native_syslog_live_protocol_traffic_remains_readable_while_raw_flush_blocks(monkeypatch,tmp_path,enrolled):
+    """Application counts must advance before disk receipt, not wait behind its lock."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from netconsole.backend import v2_product_runtime_syslog_history as replay
+
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (raw,history,segment):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (raw,evidence):
+        monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    for module in (evidence,replay):
+        monkeypatch.setattr(module,"_protected_profile",protected)
+    monkeypatch.setattr(segment,"_publish_approved_empty_pair",lambda *a,**kw:
+        pair._publish_approved_empty_pair(*a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
+    entered,release=Event(),Event()
+    original=raw._seal_prepared_segment
+    def slow(*a,**kw):
+        if not entered.is_set():
+            entered.set()
+            if not release.wait(10): raise RuntimeError("fixture flush not released")
+        return original(*a,**kw)
+    monkeypatch.setattr(raw,"_seal_prepared_segment",slow)
+    token="a"*32;headers={"x-netconsole-session":token};url="/api/v2/integer/syslog"
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    tcp_first=b"<34>Dec 22 12:00:00 host TCP-first"
+    tcp_second=b"<34>Dec 22 12:00:00 host TCP-reconnect"
+    udp_first=b"<34>Dec 22 12:00:00 host UDP-first"
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
+            runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        def status():
+            response=client.get(url+"/status",params=scope,headers=headers)
+            assert response.status_code==200,response.text
+            return response.json()
+        def bind_new():
+            config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
+            saved=client.put(url+"/config",params=scope,headers=headers,json={**config.as_settings(),
+                "expected_revision":status()["saved_listener"]["revision"]})
+            assert saved.status_code==200,saved.text
+            started=client.post(url+"/reopen",params=scope,headers=headers)
+            assert started.status_code==200,started.text
+            assert started.json()["traffic"]["TCP"]["accepted_connections"]==0
+            assert all(started.json()["traffic"][protocol]["received_records"]==0 for protocol in ("TCP","UDP"))
+            return ("127.0.0.1",config.port)
+        assert status()["traffic"]=={}
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
+        addr=bind_new()
+        with socket.create_connection(addr,timeout=2) as tcp,socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp,ThreadPoolExecutor(max_workers=1) as worker:
+            tcp.sendall(str(len(tcp_first)).encode()+b" "+tcp_first)
+            assert entered.wait(2)
+            udp.sendto(udp_first,addr)
+            def wait_observed():
+                _wait(lambda:status()["traffic"]["UDP"]["received_records"]==1)
+                return status()
+            read=worker.submit(wait_observed)
+            try:
+                pending=read.result(timeout=2)
+                assert pending["traffic"]["TCP"]=={"received_records":1,"received_payload_bytes":len(tcp_first),
+                    "raw_confirmed_records":0,"raw_confirmed_payload_bytes":0,"rejected_before_admission":0,
+                    "active_connections":1,"accepted_connections":1}
+                assert pending["traffic"]["UDP"]=={"received_records":1,"received_payload_bytes":len(udp_first),
+                    "raw_confirmed_records":0,"raw_confirmed_payload_bytes":0,"rejected_before_admission":0}
+                assert pending["storage"]["sealed_records"]==0
+            finally:
+                release.set()
+            _wait(lambda:all(status()["traffic"][p]["raw_confirmed_records"]==1 for p in ("TCP","UDP")))
+        _wait(lambda:status()["traffic"]["TCP"]["active_connections"]==0)
+        with socket.create_connection(addr,timeout=2) as tcp:
+            tcp.sendall(str(len(tcp_second)).encode()+b" "+tcp_second)
+            _wait(lambda:status()["traffic"]["TCP"]["raw_confirmed_records"]==2)
+            assert status()["traffic"]["TCP"]["accepted_connections"]==2
+            stopped=client.post(url+"/stop",params=scope,headers=headers)
+            assert stopped.status_code==200,stopped.text
+            terminal=stopped.json()
+            assert terminal["traffic"]["TCP"]["active_connections"]==0
+            assert terminal["traffic"]["TCP"]["raw_confirmed_payload_bytes"]==len(tcp_first)+len(tcp_second)
+            assert terminal["traffic"]["UDP"]["raw_confirmed_payload_bytes"]==len(udp_first)
+            assert terminal["storage"]["sealed_records"]==terminal["confirmed_facts"]==3
+            assert terminal["storage"]["message_payload_bytes"]==len(tcp_first)+len(tcp_second)+len(udp_first)
+        addr=bind_new()
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+            udp.sendto(udp_first,addr)
+            _wait(lambda:status()["traffic"]["UDP"]["raw_confirmed_records"]==1)
+        stopped=client.post(url+"/stop",params=scope,headers=headers)
+        assert stopped.status_code==200 and stopped.json()["confirmed_facts"]==1
+        assert stopped.json()["traffic"]["TCP"]["accepted_connections"]==0
