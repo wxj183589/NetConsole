@@ -1463,6 +1463,60 @@ describe('mature site storage in V2 product', () => {
     expect(wrapper.text()).not.toContain('杭州10号线')
     expect(api.listSites).not.toHaveBeenCalled()
   })
+  it('shows actual verified copy inventory separately from writable source and copies a scoped receipt',async()=>{
+    setSiteContextMode('v2-product')
+    bind(siteA,launchA,'杭州9号线')
+    const copyVerification={scope:'STOPPED_SOURCE_MANIFEST_VERIFIED_ON_OPEN' as const,
+      manifest_sha256:'c'.repeat(64),file_count:9,directory_count:4,total_bytes:172045}
+    vi.mocked(integer.getIntegerRuntimeReady).mockResolvedValue({
+      model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',
+      site_id:siteA,launch_id:launchA,stopped_copy_readonly:true,copy_verification:copyVerification,
+      // A contradictory writer flag must not turn a copy into a writable product.
+      site_create_enabled:true,site_rename_enabled:true,site_health_check_enabled:true,
+    })
+    const wrapper=mountPanel({global:{directives:{loading:()=>undefined}}})
+    await flushPromises()
+    expect(wrapper.text()).toContain('独立整站只读副本')
+    expect(wrapper.text()).toContain('9 个文件、4 个目录')
+    expect(wrapper.text()).toContain('172045 字节')
+    expect(wrapper.text()).toContain(copyVerification.manifest_sha256)
+    expect(wrapper.text()).toContain('不代表全部业务采集事实完整')
+    expect(wrapper.text()).not.toContain('停止后复制整站 Data')
+    expect(wrapper.text()).not.toContain('切换已登记局点')
+    expect(wrapper.find('[data-testid="create-product-site"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="rename-product-site"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="check-product-databases"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="copy-stopped-copy-verification"]').trigger('click')
+    await flushPromises()
+    expect(JSON.parse(adapter.writeClipboardText.mock.lastCall![0])).toMatchObject({site_name:'杭州9号线',...copyVerification})
+    expect(JSON.parse(adapter.writeClipboardText.mock.lastCall![0]).site_id).toBeUndefined()
+    const calls=adapter.writeClipboardText.mock.calls.length
+    emitRuntimeState('starting')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="stopped-copy-verification"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain(copyVerification.manifest_sha256)
+    bind(siteB,launchB,'杭州10号线')
+    emitRuntimeState('ready')
+    await flushPromises()
+    expect(wrapper.text()).toContain('杭州10号线')
+    expect(wrapper.text()).not.toContain('独立整站只读副本')
+    expect(wrapper.find('[data-testid="copy-stopped-copy-verification"]').exists()).toBe(false)
+    expect(adapter.writeClipboardText.mock.calls.length).toBe(calls)
+  })
+  it('does not present an invented verified file inventory when a copy summary is malformed',async()=>{
+    setSiteContextMode('v2-product')
+    bind(siteA,launchA,'杭州9号线')
+    vi.mocked(integer.getIntegerRuntimeReady).mockResolvedValue({
+      model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',
+      site_id:siteA,launch_id:launchA,stopped_copy_readonly:true,
+      copy_verification:{scope:'STOPPED_SOURCE_MANIFEST_VERIFIED_ON_OPEN',manifest_sha256:'bad',file_count:1,directory_count:1,total_bytes:-1},
+    })
+    const wrapper=mountPanel({global:{directives:{loading:()=>undefined}}})
+    await flushPromises()
+    expect(wrapper.text()).toContain('当前副本核验摘要未能确认')
+    expect(wrapper.text()).not.toContain('打开时已按独立源清单逐文件核验')
+    expect(wrapper.find('[data-testid="copy-stopped-copy-verification"]').exists()).toBe(false)
+  })
   it('creates a new integer site from name only and confirmed active primary without legacy calls',async()=>{
     setSiteContextMode('v2-product')
     bind(siteA,launchA,'杭州9号线')

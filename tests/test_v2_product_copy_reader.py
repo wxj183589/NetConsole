@@ -81,6 +81,19 @@ def test_copy_read_requires_separate_receipt_and_real_http_catalog_and_history(r
                 assert client.get(_PREFIX + "/ready").status_code == 401
                 ready = client.get(_PREFIX + "/ready", headers=_HEADERS)
                 assert ready.json()["site_id"] == str(result.site_id) and ready.json()["launch_id"] == _LAUNCH
+                manifest_entries=json.loads(result.manifest)["entries"]
+                manifest_files=[entry for entry in manifest_entries if "bytes" in entry]
+                assert ready.json()["stopped_copy_readonly"] is True
+                assert ready.json()["copy_verification"]=={
+                    "scope":"STOPPED_SOURCE_MANIFEST_VERIFIED_ON_OPEN",
+                    "manifest_sha256":result.manifest_sha256,
+                    "file_count":len(manifest_files),
+                    "directory_count":len(manifest_entries)-len(manifest_files),
+                    "total_bytes":sum(entry["bytes"] for entry in manifest_files),
+                }
+                assert ready.headers["cache-control"]=="no-store"
+                assert "source_file_id" not in ready.json()["copy_verification"]
+                assert "path" not in ready.json()["copy_verification"]
                 devices = client.get(_PREFIX + "/catalog/devices", params=query, headers=_HEADERS)
                 assert devices.json()["items"][0]["name"] == "Copied switch"
                 detail = client.get(f"{_PREFIX}/catalog/devices/{device}", params=query, headers=_HEADERS)

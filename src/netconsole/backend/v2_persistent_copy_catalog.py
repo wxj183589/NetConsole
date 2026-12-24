@@ -7,6 +7,7 @@ shared with the normal product; only the HTTP read surface is bound here.
 
 from contextlib import ExitStack, closing, contextmanager
 from ipaddress import ip_address
+import json
 import re
 import sqlite3
 import socket
@@ -84,6 +85,19 @@ def open_v2_stopped_copy_catalog(
         profile=IntegerCatalog(site).get_site_profile()
         if profile is not None and isinstance(profile.display_name,str) and profile.display_name.strip() and len(profile.display_name)<=255 and all(ord(c)>=32 and ord(c)!=127 for c in profile.display_name):
             app.state.verified_site_label=profile.display_name
+        # The existing lease has already validated the exact canonical source
+        # manifest and pinned every destination entry. This is a bounded
+        # aggregate of that immutable input, not another filesystem scan or
+        # a claim that all historical business records were collected.
+        entries = json.loads(manifest)["entries"]
+        files = [entry for entry in entries if "bytes" in entry]
+        copy_verification = {
+            "scope": "STOPPED_SOURCE_MANIFEST_VERIFIED_ON_OPEN",
+            "manifest_sha256": enrollment.approved_manifest_sha256,
+            "file_count": len(files),
+            "directory_count": len(entries) - len(files),
+            "total_bytes": sum(entry["bytes"] for entry in files),
+        }
         binding = {
             "model": "netconsole-v2-integer", "schema_version": 1,
             "site_id": encode_id(site.site_id), "launch_id": launch_id,
@@ -100,7 +114,8 @@ def open_v2_stopped_copy_catalog(
         @app.get("/api/v2/integer/ready")
         def ready(response: Response):
             scope(str(site.site_id), response)
-            return {**binding, "status": "ready", "profile": "persistent-readonly", "stopped_copy_readonly": True}
+            return {**binding, "status": "ready", "profile": "persistent-readonly", "stopped_copy_readonly": True,
+                    "copy_verification": copy_verification}
 
         _install_catalog_device_reads(app, scope, binding)
 

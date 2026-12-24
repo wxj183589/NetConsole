@@ -6,7 +6,7 @@ import { ArrowDown, MoreFilled } from '@element-plus/icons-vue'
 import { activateSite, applySiteCleanup, applySiteRetention, auditSite, createSite, exportSite, exportLightweightBundle, getDataRoot, getLatestSiteAudit, getLatestSiteRetention, getSiteReturnImportReceipt, importSite, inspectSitePackage, listSites, migrateDataRoot, migrateSite, preflightSiteActivation, prepareSiteCleanup, rebuildDemoSite, scanSiteRetention, trashSite, updateSite, validateDataRoot, type DataRootSnapshot, type SiteCollectionReturnAuthority, type SiteConflictChoice, type SiteConflictResolution, type SitePackageInspection, type SitePackageType, type SiteRecord, type SiteRetentionCandidate, type SiteRetentionReport, type SiteReturnLldpCounts } from '../../api/siteStorage'
 import { ApiRequestError, apiErrorDetail } from '../../api/client'
 import { getPlatformAdapter, getRuntimeConfig, getPlatformRuntimeStatus, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
-import { createIntegerProductSite, renameIntegerProductSite, checkIntegerSiteDatabaseHealth, type IntegerSiteDatabaseHealthResult, getIntegerCatalogSiteProfile, getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
+import { createIntegerProductSite, renameIntegerProductSite, checkIntegerSiteDatabaseHealth, type IntegerSiteDatabaseHealthResult, type IntegerStoppedCopyVerification, getIntegerCatalogSiteProfile, getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
 import { identity } from '../devices/deviceInventoryIdentity'
 import { getTask } from '../../api/tasks'
 import { changeTerminalMigrationDisplay, previewTerminalMigrationDisplay, type TerminalMigrationDisplay } from '../../api/terminal'
@@ -233,7 +233,7 @@ const selectedRetentionBytes = computed(() => selectedRetentionCandidates.value.
 // a V2 site through legacy API or manufacture a roster from arbitrary IDs.
 const productMode = ref(Boolean(getRuntimeConfig().integerPersistentReadOnly)
   || siteContextMode.value === 'v2-product')
-const productSite = ref<{ siteId: string; launchId: string; displayName: string; canCreate:boolean; canRename:boolean; canHealthCheck:boolean }>()
+const productSite = ref<{ siteId: string; launchId: string; displayName: string; copyReadonly:boolean; copyVerification?:IntegerStoppedCopyVerification; canCreate:boolean; canRename:boolean; canHealthCheck:boolean }>()
 const productHealth=ref<IntegerSiteDatabaseHealthResult>()
 const productHealthChecking=ref(false)
 let healthRead:AbortController|undefined
@@ -279,7 +279,17 @@ async function reloadProductSite(): Promise<void> {
       || identity(profile.site_id) !== binding.siteId || profile.launch_id !== binding.launchId
       || identity(profile.site_profile.site_id) !== binding.siteId
       || !profile.site_profile.display_name.trim()) throw new Error('局点已变更，请重新读取')
-    productSite.value = { ...binding, displayName: profile.site_profile.display_name, canCreate:ready.site_create_enabled === true,canRename:ready.site_rename_enabled===true,canHealthCheck:ready.site_health_check_enabled===true }
+    const copyReadonly=ready.stopped_copy_readonly===true
+    const verification=ready.copy_verification
+    const validVerification=copyReadonly&&verification?.scope==='STOPPED_SOURCE_MANIFEST_VERIFIED_ON_OPEN'
+      &&typeof verification.manifest_sha256==='string'&&/^[a-f0-9]{64}$/.test(verification.manifest_sha256)
+      &&Number.isSafeInteger(verification.file_count)&&verification.file_count>=5
+      &&Number.isSafeInteger(verification.directory_count)&&verification.directory_count>=4
+      &&verification.file_count+verification.directory_count<=8192
+      &&Number.isSafeInteger(verification.total_bytes)&&verification.total_bytes>=0&&verification.total_bytes<=2**40
+    productSite.value = { ...binding, displayName: profile.site_profile.display_name, copyReadonly,
+      copyVerification:validVerification?verification:undefined,canCreate:!copyReadonly&&ready.site_create_enabled===true,
+      canRename:!copyReadonly&&ready.site_rename_enabled===true,canHealthCheck:!copyReadonly&&ready.site_health_check_enabled===true }
   } catch {
     if (!request.signal.aborted) error.value = '当前局点读取失败，请刷新或检查局点菜单'
   } finally {
@@ -404,6 +414,19 @@ async function checkProductDatabases():Promise<void>{
 const healthStatusLabels={OK:'结构与本地外键正常',ISSUES:'发现结构或外键问题（未修复）',TIMEOUT:'检查超时（未验收）',UNCONFIRMED:'检查未确认'}
 const healthDomainLabels={static:'Static 静态库',dynamic:'Dynamic 动态库',tasks:'Tasks 任务库',history:'History 历史库'}
 const productHealthBytes=computed(()=>productHealth.value?.databases.reduce((sum,row)=>sum+row.bytes,0)??0)
+async function copyStoppedCopyVerification():Promise<void>{
+  const site=productSite.value,current=getRuntimeConfig().integerPersistentReadOnly
+  if(!site?.copyReadonly||!site.copyVerification||!productRuntimeReady.value||getPlatformRuntimeStatus().state!=='ready'
+    ||current?.siteId!==site.siteId||current.launchId!==site.launchId)return
+  const text=JSON.stringify({kind:'netconsole-v2-copy-verification-report',schema:1,site_name:site.displayName,
+    ...site.copyVerification,note:'副本成功打开时按独立源清单逐文件核验，属于只读副本文件完整性证据；不是对原采集电脑或全部业务采集完整性的重新验收。'},null,2)
+  try{
+    const result=await getPlatformAdapter().writeClipboardText(text)
+    if(productSite.value!==site)return
+    if(result.success)ElMessage.success('已复制整站副本核验摘要。')
+    else ElMessage.warning('复制摘要失败。')
+  }catch{if(productSite.value===site)ElMessage.warning('复制摘要失败。')}
+}
 async function copyProductHealth():Promise<void>{
   const report=productHealth.value,site=productSite.value
   const current=getRuntimeConfig().integerPersistentReadOnly
@@ -1407,7 +1430,7 @@ function displayValue(value: unknown): string { if (value === null || value === 
     v-loading="loading"
   >
     <div class="panel-heading">
-      <div><h2>局点与数据管理</h2><p>当前局点使用 V2 独立业务数据。</p></div>
+      <div><h2>局点与数据管理</h2><p v-if="productSite?.copyReadonly">当前打开独立整站只读副本。</p><p v-else>当前局点使用 V2 独立业务数据。</p></div>
       <div class="actions">
         <el-button v-if="productSite?.canHealthCheck" data-testid="check-product-databases" :loading="productHealthChecking" :disabled="busy || productHealthChecking || !productRuntimeReady" @click="checkProductDatabases">检查数据库</el-button>
         <el-button v-if="productSite?.canRename" data-testid="rename-product-site" :disabled="busy || productHealthChecking || !productRuntimeReady" @click="renameProductSite">重命名局点</el-button>
@@ -1422,13 +1445,27 @@ function displayValue(value: unknown): string { if (value === null || value === 
         <div class="site-content">
           <div class="site-main">
             <strong>{{ productSite.displayName }}</strong>
-            <el-tag type="success">当前</el-tag>
+            <el-tag v-if="productSite.copyReadonly" type="info">独立只读副本</el-tag>
+            <el-tag v-else type="success">当前</el-tag>
           </div>
           <div class="site-facts"><span>已读取当前局点基础资料</span></div>
         </div>
       </article>
     </div>
+    <section v-if="productSite?.copyReadonly" class="site-facts" data-testid="stopped-copy-verification">
+      <p>已独立只读打开；不可启动采集、修改基础资料或覆盖原局点。</p>
+      <template v-if="productSite.copyVerification">
+        <p>打开时已按独立源清单逐文件核验。</p>
+        <p>源清单 SHA-256：<code style="overflow-wrap:anywhere">{{productSite.copyVerification.manifest_sha256}}</code></p>
+        <p>已核验 {{productSite.copyVerification.file_count}} 个文件、{{productSite.copyVerification.directory_count}} 个目录，共 {{formatBytes(productSite.copyVerification.total_bytes)}}（{{productSite.copyVerification.total_bytes}} 字节）。</p>
+        <p>以上为清单文件完整性，不代表全部业务采集事实完整，也未重新核验原电脑。</p>
+        <el-button data-testid="copy-stopped-copy-verification" :disabled="!productRuntimeReady" @click="copyStoppedCopyVerification">复制核验摘要</el-button>
+      </template>
+      <p v-else>当前副本核验摘要未能确认；不会用普通局点数据替代，请刷新。</p>
+      <p>可在设备管理、历史回放等已开放只读工作区核对具体业务数据。若窗口“文件”菜单提供返回原局点操作，请由该菜单关闭副本并独立核验原局点。</p>
+    </section>
     <el-alert
+      v-else
       title="切换已登记局点，请使用窗口顶部“局点”菜单。"
       description="菜单由程序核验可用局点，切换后重新打开对应业务数据。当前页仅显示已核验的当前局点。"
       type="info" :closable="false" show-icon style="margin-top:16px"
@@ -1442,7 +1479,7 @@ function displayValue(value: unknown): string { if (value === null || value === 
       <p v-for="row in productHealth.databases" :key="row.domain">{{ healthDomainLabels[row.domain] }} · {{ formatBytes(row.bytes) }} · {{ healthStatusLabels[row.status] }}</p>
       <el-button data-testid="copy-product-db-health" :disabled="busy || productHealthChecking || !productRuntimeReady" @click="copyProductHealth">复制检查报告</el-button>
     </section>
-    <p class="product-storage-note">基础资料导入、导出及停止后复制整站 Data，请使用窗口顶部“文件”菜单中已开放的操作。</p>
+    <p v-if="!productSite?.copyReadonly" class="product-storage-note">基础资料导入、导出及停止后复制整站 Data，请使用窗口顶部“文件”菜单中已开放的操作。</p>
   </section>
   <section
     v-else-if="desktopOnly"

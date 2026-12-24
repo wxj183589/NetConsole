@@ -2,6 +2,14 @@ import { apiRequest } from './client'
 
 export type IntegerWireId = number | string
 
+export interface IntegerStoppedCopyVerification {
+  scope: 'STOPPED_SOURCE_MANIFEST_VERIFIED_ON_OPEN'
+  manifest_sha256: string
+  file_count: number
+  directory_count: number
+  total_bytes: number
+}
+
 export interface IntegerRuntimeReady {
   model: 'netconsole-v2-integer'
   schema_version: 1
@@ -9,6 +17,8 @@ export interface IntegerRuntimeReady {
   launch_id: string
   status: 'ready'
   profile?: 'persistent-readonly'
+  stopped_copy_readonly?: boolean
+  copy_verification?: IntegerStoppedCopyVerification
   write_enabled?: boolean
   enrolled_history_read?: boolean
   /** Ordinary enrolled product can edit names and organization, not IDs/addresses/type. */
