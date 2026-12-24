@@ -937,7 +937,6 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
         monkeypatch.setattr(module,"_protected_profile",protected)
     monkeypatch.setattr(segment,"_publish_approved_empty_pair",lambda *a,**kw:
         pair._publish_approved_empty_pair(*a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
-    real_promote=desktop._NativeRunHandoff._promote_collection_task
     def fail_promotion(*_a,**_kw):
         raise OSError("simulated exit after Facts publication and before terminal task")
     token="a"*32
@@ -959,11 +958,18 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
             if case=="partial":
                 tcp.sendall(b"7 missing")
                 _wait(lambda:status()["storage"]["sealed_records"]==2)
-        monkeypatch.setattr(desktop._NativeRunHandoff,"_promote_collection_task",fail_promotion)
-        assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code==503
-        assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code==503
-        assert owned.collector_guard_drained
-    monkeypatch.setattr(desktop._NativeRunHandoff,"_promote_collection_task",real_promote)
+        with monkeypatch.context() as interruption:
+            interruption.setattr(desktop._NativeRunHandoff,"_promote_collection_task",fail_promotion)
+            if case=="partial":
+                # Reproduce an existing V2 pre-batch interrupted close: the
+                # first exact segment committed, second never reached Facts.
+                def prior_single_segment_interruption(approvals):
+                    desktop.publish_closed_syslog_history(approvals[0])
+                    raise OSError("fixture older V2 close interrupted between segment commits")
+                interruption.setattr(desktop,"publish_closed_syslog_history_group",prior_single_segment_interruption)
+            assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code==503
+            assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code==503
+            assert owned.collector_guard_drained
     old_run,=(leaf/"raw"/"syslog").glob("run-*")
     assert (old_run/"run.closed").exists()
     assert len(list(control.glob("syslog-runtime-*-closed.proof")))==1
