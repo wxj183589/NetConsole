@@ -6,14 +6,15 @@ import { startSwitchBatch, type V2SwitchBatchItemResult, type V2SwitchBatchOpera
 import { getPlatformAdapter, getRuntimeConfig } from '../../platform/runtime'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
 
-type SwitchRow = { device_id: string; name: string; kind: string; state: string }
+type SwitchRow = { device_id: string; name: string; kind: string; state: string; associatedAddressId?: string }
 
 const props = defineProps<{
   siteId: string
   launchId: string
   rows: readonly SwitchRow[]
+  blocked?: boolean
 }>()
-const emit = defineEmits<{ (event: 'finished', result: V2SwitchBatchResult): void }>()
+const emit = defineEmits<{ (event: 'finished', result: V2SwitchBatchResult): void; (event: 'busyChanged', busy: boolean): void }>()
 
 const selectedIds = ref<string[]>([])
 const operation = ref<V2SwitchBatchOperation>('switch-port-inventory')
@@ -47,9 +48,10 @@ watch(() => [props.siteId, props.launchId], resetScope)
 onBeforeUnmount(resetScope)
 
 const switchRows = computed(() => props.rows.filter(row => row.kind === 'switch' && row.state !== '已退役'))
-const canStart = computed(() => getRuntimeConfig().v2SwitchBatch === true && selectedRows().length > 0
-  && selectedRows().every(row => selectedAddress(row.device_id)) && selectedRows().length <= 64
-  && state.value !== 'loading' && recoveryKey.value === '')
+const batchBusy = computed(() => state.value === 'loading' || state.value === 'unconfirmed' || recoveryKey.value !== '')
+watch(batchBusy, busy => emit('busyChanged', busy), { flush: 'sync' })
+const canStart = computed(() => !props.blocked && !batchBusy.value && getRuntimeConfig().v2SwitchBatch === true && selectedRows().length > 0
+  && selectedRows().every(row => selectedAddress(row.device_id)) && selectedRows().length <= 64)
 
 watch(switchRows, rows => {
   const available = new Set(rows.map(row => row.device_id))
@@ -81,7 +83,11 @@ function exactAddresses(detail: IntegerCatalogDeviceDetail, id: string, siteId: 
   if (!items.length || items.some(item => !/^[1-9][0-9]{0,18}$/.test(item.address_id) || !item.address)
     || new Set(items.map(item => item.address_id)).size !== items.length
     || new Set(items.map(item => item.role)).size !== items.length) throw new Error('没有唯一可核验的管理地址')
-  return items
+  const associatedAddressId = switchRows.value.find(row => row.device_id === id)?.associatedAddressId
+  if (associatedAddressId === undefined) return items
+  const exact = items.filter(item => item.address_id === associatedAddressId)
+  if (exact.length !== 1) throw new Error('原 LLDP 观测管理地址已变化，请重新核对 AP 关联')
+  return exact
 }
 
 async function loadAddresses(id: string): Promise<void> {
@@ -97,7 +103,7 @@ async function loadAddresses(id: string): Promise<void> {
     addresses.value[id] = items
     // One unambiguous address is displayed for confirmation; multiple
     // addresses require selection. A refresh conflict never picks a replacement.
-    if (items.length === 1) selectedAddresses.value[id] = items[0]!.address_id
+    if (items.length === 1 && switchRows.value.find(row => row.device_id === id)?.associatedAddressId === undefined) selectedAddresses.value[id] = items[0]!.address_id
   } catch {
     if (current()) message.value = '无法读取选定交换机的管理地址，请重新选择设备。'
   } finally {
@@ -209,14 +215,14 @@ function openHistory(item: V2SwitchBatchItemResult): void {
     </header>
     <label>
       采集类型
-      <select v-model="operation" aria-label="交换机批量采集类型" :disabled="state === 'loading'">
+      <select v-model="operation" aria-label="交换机批量采集类型" :disabled="batchBusy || blocked">
         <option value="switch-port-inventory">交换机端口</option>
         <option value="switch-lldp">LLDP 邻居</option>
       </select>
     </label>
     <label>
       交换机（可多选）
-      <select v-model="selectedIds" aria-label="选择交换机" multiple size="5" :disabled="state === 'loading'">
+      <select v-model="selectedIds" aria-label="选择交换机" multiple size="5" :disabled="batchBusy || blocked">
         <option v-for="row in switchRows" :key="row.device_id" :value="row.device_id">
           {{ row.name }}
         </option>
@@ -224,7 +230,7 @@ function openHistory(item: V2SwitchBatchItemResult): void {
     </label>
     <label v-for="row in selectedRows()" :key="row.device_id">
       {{ row.name }} · 管理地址
-      <select v-model="selectedAddresses[row.device_id]" :aria-label="row.name + ' 管理地址'" :disabled="state === 'loading' || !(addresses[row.device_id]?.length)">
+      <select v-model="selectedAddresses[row.device_id]" :aria-label="row.name + ' 管理地址'" :disabled="batchBusy || blocked || !(addresses[row.device_id]?.length)">
         <option value="">请选择管理地址</option>
         <option v-for="item in addresses[row.device_id] || []" :key="item.address_id" :value="item.address_id">
           {{ item.address }} · {{ item.role === 'PRIMARY' ? '主用' : '备用' }}

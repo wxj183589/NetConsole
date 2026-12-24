@@ -194,3 +194,26 @@ it('binds a failed batch result and recovery to the actual operation, not a late
   await flushPromises()
   expect(mocks.recover).toHaveBeenCalledExactlyOnceWith({operation:'switch-port-inventory',deviceId:'11',addressId:'21'})
 })
+
+it('keeps an AP-linked switch restricted to its exact observed address across fresh catalog drift',async()=>{
+  const constrained={...props,rows:[{...props.rows[0]!,associatedAddressId:'25'}]}
+  let removed=false
+  mocks.getDetail.mockImplementation(()=>Promise.resolve({...detail('11','21','PRIMARY','192.0.2.21'),
+    addresses:{items:[{address_id:'21',role:'PRIMARY',address:'192.0.2.21'},
+      ...removed?[]:[{address_id:'25',role:'BACKUP',address:'192.0.2.25'}]],has_more:false,next_cursor:null}}))
+  const wrapper=mount(Panel,{props:constrained})
+  await wrapper.get('select[aria-label="选择交换机"]').setValue(['11'])
+  await flushPromises()
+  const selector=wrapper.get('select[aria-label="Switch A 管理地址"]')
+  expect(selector.findAll('option').map(option=>option.attributes('value'))).toEqual(['','25'])
+  expect(wrapper.get('button').attributes('disabled')).toBeDefined()
+  await selector.setValue('25')
+  removed=true
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  expect(mocks.start).not.toHaveBeenCalled()
+  expect(wrapper.text()).toContain('未提交任何采集任务')
+  expect(selector.findAll('option').map(option=>option.attributes('value'))).toEqual([''])
+  expect(wrapper.get('button').attributes('disabled')).toBeDefined()
+  wrapper.unmount()
+})
