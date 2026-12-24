@@ -1910,6 +1910,48 @@ def _apply_machine_metadata(site, bindings, resources, *, verify_only=False):
                 raise ValueError("machine device archive readback differs")
 
 
+def _validate_incoming_fit_ap_associations(db, source_id, generation_id, resources):
+    """Prove controller relationships before any Static successor is written.
+
+    Incoming controller IDs identify the enrolled peer, not the host's local
+    IDs. New controllers may appear anywhere in the delta; otherwise the
+    target must already have a current exact source binding.
+    """
+    incoming = {item["local_id"]: item for item in resources}
+
+    def bound_device(remote_id):
+        return db.execute(
+            "SELECT d.device_id,d.kind,d.retired FROM source_device_bindings b "
+            "JOIN devices d ON d.device_id=b.device_id "
+            "WHERE b.source_id=? AND b.generation_id=? AND b.local_device_id=?",
+            (source_id, generation_id, remote_id),
+        ).fetchone()
+
+    for item in resources:
+        controller = item["controller_local_id"]
+        if item["op"] == "retire" or controller is None:
+            continue
+        if item["kind"] != "fit_ap" or controller == item["local_id"]:
+            raise ValueError("FIT-AP association needs a FIT-AP and an AC")
+        proposed = incoming.get(controller)
+        target = bound_device(controller)
+        if proposed is not None:
+            if proposed["op"] != "upsert" or proposed["kind"] != "ac":
+                raise ValueError("FIT-AP controller must remain a current AC")
+        elif target is None:
+            raise ValueError("FIT-AP controller has no exact source binding or incoming resource")
+        if target is not None and (target[1], target[2]) != ("ac", 0):
+            raise ValueError("FIT-AP controller must remain a current AC")
+        child = bound_device(item["local_id"])
+        if child is None:
+            continue
+        relation = db.execute(
+            "SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (child[0],),
+        ).fetchone()
+        if relation is not None and (target is None or relation != (target[0],)):
+            raise ValueError("FIT-AP is already associated with a different AC")
+
+
 def _plan_resource_address_additions(site,source_id,generation_id,resources):
     """Only add missing roles to a proven mapped device; never overwrite or remove one.
 
@@ -1919,6 +1961,7 @@ def _plan_resource_address_additions(site,source_id,generation_id,resources):
     claims={}; additions={}
     with closing(site._open("static")) as db,db:
         db.execute("BEGIN")
+        _validate_incoming_fit_ap_associations(db, source_id, generation_id, resources)
         for item in resources:
             remote=item["local_id"]
             binding=db.execute("SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=?",

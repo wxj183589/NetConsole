@@ -3814,3 +3814,73 @@ def test_machine_transfer_rejects_two_remote_resources_bound_to_one_host_id(isol
             site, source, generation, resources,
             [[10, host_device], [20, host_device]],
         )
+
+
+@pytest.mark.parametrize("conflict", ["unknown", "host_integer", "switch", "retiring", "different_ac", "not_fit_ap"])
+def test_machine_fit_ap_controller_preflight_preserves_static_and_allows_corrected_delta(isolated, conflict):
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 515)
+    source = site.register_source("peer")
+    generation = site.enroll_source_generation(source)
+    first_ac = site.save_device("existing AC", kind="ac", primary_address="192.0.2.10")
+    second_ac = site.save_device("other AC", kind="ac", primary_address="192.0.2.11")
+    switch = site.save_device("existing switch", kind="switch", primary_address="192.0.2.12")
+    fit_ap = site.save_device("existing AP", kind="fit_ap", primary_address="192.0.2.20")
+    site.enroll_fit_ap(fit_ap, first_ac)
+    for remote, local in [(10, first_ac), (11, second_ac), (12, switch), (20, fit_ap)]:
+        site.bind_source_device(SourceDeviceKey(source, generation, remote), local)
+
+    # A known-independent addition must not become permanent on rejected input.
+    additional = _resource(30, "new AP", "fit_ap", "192.0.2.30", controller=10, ports=["radio-1"])
+    corrected = [additional]
+    if conflict == "unknown":
+        invalid = [{**additional, "controller_local_id": 999}]
+    elif conflict == "host_integer":
+        # This numeric ID exists in the host, but not in this peer's identity space.
+        invalid = [{**additional, "controller_local_id": first_ac}]
+    elif conflict == "switch":
+        invalid = [{**additional, "controller_local_id": 12}]
+    elif conflict == "retiring":
+        invalid = [{**additional, "controller_local_id": 11}, {
+            **_resource(11, None, None, None), "op": "retire",
+        }]
+    elif conflict == "different_ac":
+        changed = _resource(20, "existing AP", "fit_ap", "192.0.2.20", controller=11, ports=["radio-2"])
+        invalid = [additional, changed]
+        corrected += [{**changed, "controller_local_id": 10}]
+    else:
+        invalid = [{**additional, "kind": "switch"}]
+
+    def snapshot():
+        dumps = []
+        for domain in ("static", "dynamic", "tasks", "history"):
+            with closing(site._open(domain)) as db:
+                dumps.append(tuple(db.iterdump()))
+        return dumps
+
+    before = snapshot()
+    path = isolated / "exchange" / "invalid-association.zip"
+    export_machine_return(path, site_id=515, source_id=source, generation_id=generation,
+                          base_revision=0, revision=1, resources=invalid, facts=[], raw={})
+    with pytest.raises(ValueError):
+        import_machine_return(site, path, source_id=source, generation_id=generation)
+    assert snapshot() == before
+    ledger = transfer._ledger_path(site)
+    assert not ledger.exists()
+    assert not ledger.with_name("import-pending.json").exists()
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT count(*) FROM tasks").fetchone() == (0,)
+
+    valid = isolated / "exchange" / "corrected-association.zip"
+    export_machine_return(valid, site_id=515, source_id=source, generation_id=generation,
+                          base_revision=0, revision=1, resources=corrected, facts=[], raw={})
+    result = import_machine_return(site, valid, source_id=source, generation_id=generation)
+    assert result.imported
+    mapped_ap = dict(result.device_bindings)[30]
+    with closing(site._open("static")) as db:
+        assert db.execute("SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (mapped_ap,)).fetchone() == (first_ac,)
+        assert db.execute("SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (fit_ap,)).fetchone() == (first_ac,)
+    assert not import_machine_return(site, valid, source_id=source, generation_id=generation).imported
