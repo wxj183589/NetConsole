@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from netconsole.application.rail_transit import v2_legacy_wmesh_conversion as conversion
 from netconsole.application.rail_transit.v2_legacy_wmesh_conversion import prepare_legacy_wmesh_conversion
 from netconsole.storage.quiescent_sqlite import QuiescentSqliteError
 
@@ -22,7 +23,7 @@ _PARTIAL = b"<189>Dec 22 12:00:00 host WMESH/5/MESH_LINKUP: peer TEST-PEER_0200-
 def _raw(payload=_UP, **changes):
     record = {
         "site_id": "fixture", "device_uuid": "mr-fixture", "device_id": 17,
-        "train_id": "fixture-train", "mr_role": "CW", "source_ip": "192.0.2.10",
+        "train_id": "fixture-train", "mr_role": "CW", "source_ip": "192.0.2.10", "identity_status": "VERIFIED",
         "receive_time": _WHEN, "source_port": 6349, "transport": "UDP",
         "raw_bytes_base64": base64.b64encode(payload).decode("ascii"),
         "raw_text": _UP.decode("utf-8"),
@@ -31,7 +32,8 @@ def _raw(payload=_UP, **changes):
 
 
 def _index(root):
-    index = root / "index.sqlite"
+    index = root / "sites/fixture/files/rail_transit/ground_unattended/index.sqlite"
+    index.parent.mkdir(parents=True)
     with closing(sqlite3.connect(index)) as conn, conn:
         conn.executescript("""
             CREATE TABLE ground_unattended_wmesh_events (
@@ -90,6 +92,7 @@ def test_converts_exact_plain_and_registered_gzip_originals_with_nanosecond_rece
     assert first.raw_file_sha256 == first.raw_line_sha256 == sha256(line).hexdigest()
     assert first.source_ip == "192.0.2.10" and first.source_port == 6349 and first.transport.value == "UDP"
     assert first.radio_event.state == "PARSED" and first.radio_event.event_type == "MESH_LINKUP"
+    assert (first.legacy_device_id, first.legacy_mr_position, first.legacy_identity_status) == (17, "CW", "VERIFIED")
     assert second.payload == _PARTIAL and second.radio_event.state == "PARTIAL" and second.transport.value == "TCP"
     assert [(row.legacy_event_id, row.reason) for row in result.excluded] == [(3, "NOT_A_WMESH_CONNECTION_REPORT")]
     assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == files_before
@@ -144,3 +147,38 @@ def test_refuses_to_read_an_uncheckpointed_source(tmp_path):
             conn.execute("INSERT INTO ground_unattended_wmesh_events(id) VALUES (1)")
         with pytest.raises(QuiescentSqliteError, match="sidecar"):
             prepare_legacy_wmesh_conversion(index, site_id="fixture")
+
+
+def test_only_selected_development_or_isolated_fixture_paths_can_reach_sqlite(tmp_path, monkeypatch):
+    index = _index(tmp_path)
+    accessed = []
+    monkeypatch.setattr(conversion, "read_quiescent_sqlite", lambda path, reader: accessed.append(path))
+    root = Path(tmp_path.anchor)
+    tail = Path("sites/fixture/files/rail_transit/ground_unattended/index.sqlite")
+    for unapproved in (root / "NetConsoleData" / tail, root / "NetConsoleData-dev-v2" / tail,
+                       root / "other" / tail, tmp_path / "index.sqlite", tmp_path / ".." / tail):
+        with pytest.raises(ValueError, match="explicit absolute|selected V1"):
+            prepare_legacy_wmesh_conversion(unapproved, site_id="fixture")
+    with pytest.raises(ValueError, match="selected V1"):
+        prepare_legacy_wmesh_conversion(index, site_id="another")
+    with pytest.raises(ValueError, match="site ID"):
+        prepare_legacy_wmesh_conversion(index, site_id="../fixture")
+    assert accessed == []
+    assert prepare_legacy_wmesh_conversion(index, site_id="fixture") is None
+    if conversion._DEVELOPMENT_ROOT.is_absolute():
+        assert prepare_legacy_wmesh_conversion(conversion._DEVELOPMENT_ROOT / tail, site_id="fixture") is None
+    assert accessed[0] == index
+
+
+@pytest.mark.parametrize(("budget", "limit", "message"), [
+    ("_MAX_BATCH_PAYLOAD", len(_UP), "retained payload budget"),
+    ("_MAX_BATCH_RAW", len(_raw()), "total Raw scan budget"),
+    ("_MAX_ROW_METADATA", 12, "metadata budget"),
+])
+def test_batch_budget_rejects_the_whole_read_instead_of_silently_truncating(tmp_path, monkeypatch, budget, limit, message):
+    index = _index(tmp_path)
+    for name in ("first", "second"):
+        _event(index, _segment(index, name, [_raw()]), 1)
+    monkeypatch.setattr(conversion, budget, limit)
+    with pytest.raises(ValueError, match=message):
+        prepare_legacy_wmesh_conversion(index, site_id="fixture")

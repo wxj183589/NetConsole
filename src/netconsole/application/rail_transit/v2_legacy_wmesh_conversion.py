@@ -24,6 +24,7 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 
+from netconsole.core.runtime_environment import test_data_root_base
 from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogTransport
 from netconsole.services.local_network_services.syslog_facts_parser import _payload_fields
 from netconsole.services.local_network_services.v2_syslog_radio_event import (
@@ -40,6 +41,12 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _MAX_EVENTS = 10_000
 _MAX_FILE = 40 * 1024 * 1024  # Existing V1 recovered segment ceiling.
 _MAX_LINE = 1024 * 1024
+_MAX_BATCH_PAYLOAD = 32 * 1024 * 1024
+_MAX_BATCH_RAW = 256 * 1024 * 1024
+_MAX_ROW_METADATA = 2048
+_DEVELOPMENT_ROOT = Path("D:/NetConsoleData-dev")
+_INDEX_TAIL = ("files", "rail_transit", "ground_unattended", "index.sqlite")
+_SITE_ID = re.compile(r"[a-zA-Z0-9_-]{1,100}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +55,9 @@ class LegacyWmeshCandidate:
     legacy_event_id: int
     legacy_run_id: str
     legacy_device_uuid: str
+    legacy_device_id: int | None
+    legacy_mr_position: str | None
+    legacy_identity_status: str | None
     raw_file_id: str
     raw_relative_path: str
     raw_line_number: int
@@ -224,9 +234,16 @@ def _candidate(row: sqlite3.Row, line: bytes) -> LegacyWmeshCandidate:
     event = classify_verified_syslog_radio_event(payload, parsed=True)
     if event.family != "WMESH" or event.event_type != row["event_type"]:
         raise _EvidenceUnavailable("PAYLOAD_EVENT_TYPE_MISMATCH")
+    device_id, position, identity_status = row["device_id"], row["mr_role"], raw.get("identity_status")
     return LegacyWmeshCandidate(
         legacy_site_id=row["site_id"], legacy_event_id=row["id"], legacy_run_id=row["run_id"],
-        legacy_device_uuid=row["device_uuid"], raw_file_id=row["raw_file_id"], raw_relative_path=row["relative_path"],
+        legacy_device_uuid=row["device_uuid"],
+        legacy_device_id=device_id if type(device_id) is int and device_id > 0 and type(raw.get("device_id")) is int else None,
+        legacy_mr_position=position if position in ("CT", "CW") else None,
+        legacy_identity_status=identity_status if identity_status in (
+            "VERIFIED", "UNCONFIRMED_SOURCE_IP", "UNCONFIRMED_HOSTNAME", "UNIDENTIFIED", "IDENTITY_CONFLICT",
+        ) else None,
+        raw_file_id=row["raw_file_id"], raw_relative_path=row["relative_path"],
         raw_line_number=row["raw_line_number"], raw_file_sha256=row["sha256"], raw_line_sha256=sha256(line).hexdigest(),
         payload=payload, payload_sha256=sha256(payload).hexdigest(), received_ns=timestamp,
         original_receive_time=raw["receive_time"], source_ip=row["source_ip"], source_port=port,
@@ -236,7 +253,7 @@ def _candidate(row: sqlite3.Row, line: bytes) -> LegacyWmeshCandidate:
 
 def _read_candidates(conn: sqlite3.Connection, root: Path, site_id: str) -> LegacyWmeshConversion:
     conn.row_factory = sqlite3.Row
-    rows = conn.execute(
+    cursor = conn.execute(
         """
         SELECT e.id, e.site_id, e.run_id, e.device_uuid, e.device_id, e.train_id, e.mr_role,
                e.event_type, e.receive_time, e.source_ip, e.raw_file_id, e.raw_line_number,
@@ -247,9 +264,14 @@ def _read_candidates(conn: sqlite3.Connection, root: Path, site_id: str) -> Lega
           LEFT JOIN ground_unattended_raw_files AS r ON r.file_id = e.raw_file_id
          ORDER BY e.id LIMIT ?
         """, (_MAX_EVENTS + 1,),
-    ).fetchall()
-    if len(rows) > _MAX_EVENTS:
-        raise ValueError("legacy WMESH source exceeds the bounded conversion size")
+    )
+    rows = []
+    for row in cursor:
+        if len(rows) == _MAX_EVENTS:
+            raise ValueError("legacy WMESH source exceeds the bounded conversion size")
+        if sum(len(value) for value in row if isinstance(value, (str, bytes))) > _MAX_ROW_METADATA:
+            raise ValueError("legacy WMESH index row exceeds the metadata budget")
+        rows.append(row)
     excluded = []
     candidates = []
     groups = defaultdict(list)
@@ -273,7 +295,13 @@ def _read_candidates(conn: sqlite3.Connection, root: Path, site_id: str) -> Lega
             exclude(row, "RAW_EVENT_SCOPE_MISMATCH")
         else:
             groups[locator[0]].append(row)
+    raw_bytes = payload_bytes = 0
     for group in groups.values():
+        declared = group[0]["size_bytes"]
+        if type(declared) is int and 0 < declared <= _MAX_FILE:
+            raw_bytes += declared
+            if raw_bytes > _MAX_BATCH_RAW:
+                raise ValueError("legacy WMESH source exceeds the total Raw scan budget")
         try:
             lines = _verified_lines(root, group[0], {row["raw_line_number"] for row in group})
         except _EvidenceUnavailable as exc:
@@ -285,9 +313,15 @@ def _read_candidates(conn: sqlite3.Connection, root: Path, site_id: str) -> Lega
                 exclude(row, "RAW_LINE_NOT_FOUND")
                 continue
             try:
-                candidates.append(_candidate(row, line))
+                item = _candidate(row, line)
             except _EvidenceUnavailable as exc:
                 exclude(row, str(exc))
+            else:
+                payload_bytes += len(item.payload)
+                if payload_bytes > _MAX_BATCH_PAYLOAD:
+                    raise ValueError("legacy WMESH source exceeds the retained payload budget")
+                candidates.append(item)
+        del lines
     return LegacyWmeshConversion(
         tuple(sorted(candidates, key=lambda item: (item.received_ns, item.legacy_event_id))),
         tuple(sorted(excluded, key=lambda item: item.legacy_event_id)),
@@ -295,12 +329,20 @@ def _read_candidates(conn: sqlite3.Connection, root: Path, site_id: str) -> Lega
 
 
 def prepare_legacy_wmesh_conversion(index: Path, *, site_id: str) -> LegacyWmeshConversion:
-    """Read one explicit stopped V1 index and its sealed registered Syslog files.
+    """Read one selected stopped V1 development site or an isolated fixture.
 
     Candidates must be mapped to an approved V2 site/device/address and committed
     through a migration-aware receipt path before any formal V2 event readback.
     Partial or malformed report details remain original Raw evidence only.
     """
-    if index.name != "index.sqlite" or not isinstance(site_id, str) or not site_id.strip():
-        raise ValueError("one explicit V1 Ground index and site ID required")
+    if not isinstance(site_id, str) or _SITE_ID.fullmatch(site_id) is None or _WINDOWS_DEVICE.fullmatch(site_id):
+        raise ValueError("one explicit V1 site ID required")
+    if not isinstance(index, Path) or not index.is_absolute() or ".." in index.parts:
+        raise ValueError("an explicit absolute V1 Ground index path is required")
+    expected = Path("sites", site_id, *_INDEX_TAIL)
+    if not _DEVELOPMENT_ROOT.is_absolute() or index != _DEVELOPMENT_ROOT / expected:
+        test_runs = test_data_root_base(Path(__file__).parents[4]) / "_runs"
+        if (not index.is_relative_to(test_runs) or len(index.relative_to(test_runs).parts) < 2 + len(expected.parts)
+                or Path(*index.parts[-len(expected.parts):]) != expected):
+            raise ValueError("source must be the selected V1 development site or an isolated Workspace fixture")
     return read_quiescent_sqlite(index, lambda conn: _read_candidates(conn, index.parent, site_id))
