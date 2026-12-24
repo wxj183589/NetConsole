@@ -441,12 +441,21 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     const summary=retiring?batchRetireSummary:batchOrganizationSummary
     summary.value='';busy.value=true
     let dispatched=false
+    let confirmed=false
     try{
       if(!await confirm({type:"WARNING",title:retiring?"批量退役设备（保留历史）":"批量调整设备组织",message:(retiring?`一次性退役所选 ${selection.length} 台？含AC时必须明确选择全部仍在役FIT-AP。`:`将所选 ${selection.length} 台调整至「${label}」？`)
         +selection.map(r=>`
 ${r.name}（${r.primary_address??r.backup_address??"无管理地址"}）`).join("")
         +"。保留整数身份、地址、端口、工程关联和历史。任一资料不匹配则整批不写入。",confirmText:retiring?"确认批量退役":"确认调整"}))return false
-      if(!active(site,launch,stamp)||!await refreshCapability()||!active(site,launch,stamp)||!permitted())return false
+      confirmed=true
+      if(!active(site,launch,stamp))return false
+      const ready = await refreshCapability()
+      if(!active(site,launch,stamp))return false
+      if (!ready || !permitted()) {
+        summary.value = t('devices.batch.preflight_unconfirmed', '当前运行状态或批量操作权限未确认，未执行写入。请刷新后重新选择设备。')
+        ElMessage.warning(summary.value)
+        return false
+      }
       dispatched=true
       const receipt=retiring?await retireDeviceSelection(site,launch,selection):await moveDeviceOrganizations(site,launch,selection,target)
       if(!active(site,launch,stamp))return false
@@ -473,7 +482,7 @@ ${r.name}（${r.primary_address??r.backup_address??"无管理地址"}）`).join(
         ElMessage.warning(summary.value);if(dispatched)await reload().catch(()=>undefined)
       }
       return false
-    }finally{if(active(site,launch,stamp)){busy.value=false;void refreshCapability()}}
+    }finally{if(active(site,launch,stamp)){busy.value=false;if(confirmed)void refreshCapability()}}
   }
 
   function reset() {

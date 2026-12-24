@@ -721,6 +721,103 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
+  it.each(['organization', 'retirement'] as const)('reports %s preflight failure without dispatching a write', async action => {
+    const enabled = { ...ready, metadata_edit_enabled: true, device_retire_enabled: true,
+      device_batch_organization_enabled: true, device_batch_retire_enabled: true }
+    m.ready.mockResolvedValue(enabled)
+    m.moveBatch.mockReset(); m.retireSelection.mockReset()
+    m.list.mockResolvedValue(page([device, second], null))
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    if (action === 'organization') {
+      const destination = wrapper.findComponent('[data-testid="inventory-batch-destination"]')
+      ;(destination as VueWrapper).vm.$emit('update:modelValue', '1'); await flushPromises()
+    }
+    m.ready.mockRejectedValueOnce(new Error('readiness connection lost'))
+    if (action === 'organization') await wrapper.get('[data-testid="inventory-batch-organization"]').trigger('click')
+    else await clickText(wrapper, '批量退役')
+    await flushPromises()
+    expect(m.confirm).toHaveBeenCalledTimes(1)
+    expect(m.moveBatch).not.toHaveBeenCalled()
+    expect(m.retireSelection).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('当前运行状态或批量操作权限未确认，未执行写入。请刷新后重新选择设备。')
+    expect(m.warning).toHaveBeenCalledTimes(1)
+    expect(m.success).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each(['organization', 'retirement'] as const)('reports revoked %s permission after confirmation without writing', async action => {
+    const enabled = { ...ready, metadata_edit_enabled: true, device_retire_enabled: true,
+      device_batch_organization_enabled: true, device_batch_retire_enabled: true }
+    m.ready.mockResolvedValue(enabled)
+    m.moveBatch.mockReset(); m.retireSelection.mockReset()
+    m.list.mockResolvedValue(page([device, second], null))
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    if (action === 'organization') {
+      const destination = wrapper.findComponent('[data-testid="inventory-batch-destination"]')
+      ;(destination as VueWrapper).vm.$emit('update:modelValue', '1'); await flushPromises()
+    }
+    m.ready.mockResolvedValueOnce({ ...enabled, device_batch_organization_enabled: false, device_batch_retire_enabled: false })
+    if (action === 'organization') await wrapper.get('[data-testid="inventory-batch-organization"]').trigger('click')
+    else await clickText(wrapper, '批量退役')
+    await flushPromises()
+    expect(m.confirm).toHaveBeenCalledTimes(1)
+    expect(m.moveBatch).not.toHaveBeenCalled()
+    expect(m.retireSelection).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('当前运行状态或批量操作权限未确认，未执行写入。请刷新后重新选择设备。')
+    expect(m.warning).toHaveBeenCalledTimes(1)
+    expect(m.success).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each(['organization', 'retirement'] as const)('keeps cancellation of atomic %s silent without preflight or writes', async action => {
+    m.ready.mockResolvedValue({ ...ready, metadata_edit_enabled: true, device_retire_enabled: true,
+      device_batch_organization_enabled: true, device_batch_retire_enabled: true })
+    m.moveBatch.mockReset(); m.retireSelection.mockReset()
+    m.list.mockResolvedValue(page([device, second], null))
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    if (action === 'organization') {
+      const destination = wrapper.findComponent('[data-testid="inventory-batch-destination"]')
+      ;(destination as VueWrapper).vm.$emit('update:modelValue', '1'); await flushPromises()
+    }
+    m.confirm.mockResolvedValueOnce(false)
+    const readinessCalls = m.ready.mock.calls.length
+    if (action === 'organization') await wrapper.get('[data-testid="inventory-batch-organization"]').trigger('click')
+    else await clickText(wrapper, '批量退役')
+    await flushPromises()
+    expect(m.moveBatch).not.toHaveBeenCalled()
+    expect(m.retireSelection).not.toHaveBeenCalled()
+    expect(m.warning).not.toHaveBeenCalled()
+    expect(m.success).not.toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain('未执行写入')
+    expect(m.ready).toHaveBeenCalledTimes(readinessCalls)
+    expect(wrapper.text()).toContain('已选 2 台')
+    wrapper.unmount()
+  })
+
+  it('ignores a failed batch preflight from the previous site', async () => {
+    const enabled = { ...ready, metadata_edit_enabled: true, device_batch_organization_enabled: true }
+    m.ready.mockResolvedValue(enabled)
+    m.moveBatch.mockReset(); m.retireSelection.mockReset()
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    const destination = wrapper.findComponent('[data-testid="inventory-batch-destination"]')
+    ;(destination as VueWrapper).vm.$emit('update:modelValue', '1'); await flushPromises()
+    let rejectPreflight!: (reason: Error) => void
+    m.ready.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectPreflight = reject }))
+    await wrapper.get('[data-testid="inventory-batch-organization"]').trigger('click'); await flushPromises()
+    m.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { siteId: '9', launchId: 'b'.repeat(32) } })
+    await wrapper.setProps({ expectedSiteId: '9', expectedLaunchId: 'b'.repeat(32) }); await flushPromises()
+    rejectPreflight(new Error('late readiness failure')); await flushPromises()
+    expect(m.moveBatch).not.toHaveBeenCalled()
+    expect(m.retireSelection).not.toHaveBeenCalled()
+    expect(m.warning).not.toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain('未执行写入')
+    wrapper.unmount()
+  })
+
   it('reports a definitive rejection when a batch move would duplicate device identity', async () => {
     m.ready.mockResolvedValue({...ready, metadata_edit_enabled:true, device_batch_organization_enabled:true})
     m.moveBatch.mockReset().mockRejectedValue(new ApiRequestError('batch destination device identity conflict', 409))
