@@ -153,6 +153,9 @@ def run_fping_v5_json(
     process_done = threading.Event()
     stop_watcher: threading.Thread | None = None
     try:
+        # Tool resolution and output setup can outlast an admitted stop.
+        if stop_event.is_set():
+            return
         process = subprocess.Popen(
             args,
             **({"env": {**os.environ, "NETCONSOLE_FPING_HEARTBEAT": "1"}} if native_timestamps else {}),
