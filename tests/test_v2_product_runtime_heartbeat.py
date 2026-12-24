@@ -599,6 +599,11 @@ def test_heartbeat_machine_return_reconciles_native_capture_and_host_ids(monkeyp
 
 def test_heartbeat_duplicate_import_recovers_missing_facts(monkeypatch,tmp_path,enrolled):
     from contextlib import ExitStack, closing
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
     from netconsole.application.rail_transit import v2_machine_transfer as transfer
     from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence, read_collection_task
@@ -713,14 +718,33 @@ def test_heartbeat_duplicate_import_recovers_missing_facts(monkeypatch,tmp_path,
         db.execute("DELETE FROM heartbeat_facts WHERE run_id=?", (bound.session_id,))
         db.commit()
 
-    duplicate = transfer.import_machine_return(
-        receiver,
-        package,
-        source_id=target.source_id,
-        generation_id=target.generation_id,
-        allowed_operations=operation,
+    repo_root = Path(__file__).resolve().parents[1]
+    child_code = """
+import json
+import sys
+from pathlib import Path
+from netconsole.application.rail_transit.v2_machine_transfer import import_machine_return
+from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
+site = PersistentIntegerSite(Path(sys.argv[1]), int(sys.argv[2]))
+result = import_machine_return(site, Path(sys.argv[5]), source_id=int(sys.argv[3]),
+                               generation_id=int(sys.argv[4]), allowed_operations=frozenset({"HEARTBEAT"}))
+print(json.dumps({"imported": result.imported, "task_bindings": result.task_bindings}))
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        str(path) for path in (repo_root / "src", repo_root / "tests", env.get("PYTHONPATH", "")) if path
     )
-    assert not duplicate.imported and duplicate.task_bindings == imported.task_bindings
+    env["NETCONSOLE_RUNTIME_MODE"] = "test"
+    env["NETCONSOLE_ALLOW_PRODUCTION_WRITE"] = "0"
+    env.pop("NETCONSOLE_DEV_REAL_DATA", None)
+    child = subprocess.run(
+        [sys.executable, "-c", child_code, str(receiver.directory.parent), str(receiver.site_id),
+         str(target.source_id), str(target.generation_id), str(package)],
+        cwd=repo_root, env=env, capture_output=True, text=True, encoding="utf-8", timeout=30, check=True,
+    )
+    duplicate = json.loads(child.stdout)
+    assert not duplicate["imported"]
+    assert duplicate["task_bindings"] == [list(pair) for pair in imported.task_bindings]
     with closing(receiver._open("history")) as db:
         assert db.execute(
             "SELECT * FROM heartbeat_facts WHERE run_id=? AND sequence=1", (bound.session_id,),
