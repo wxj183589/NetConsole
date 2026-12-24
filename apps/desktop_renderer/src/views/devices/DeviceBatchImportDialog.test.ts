@@ -93,6 +93,26 @@ it('requires explicit sheet selection and clears a previous preview when changin
   w.unmount()
 })
 
+it('locates a field in the original reordered sheet only while the source text is unchanged',async()=>{
+  const w=await open()
+  m.workbook.mockResolvedValueOnce({...singleSheet,source_columns:['B','D','C','A']})
+  await chooseFile(w.get<HTMLInputElement>('[data-testid="batch-import-file"]'),new File([], 'devices.xlsx'))
+  await flushPromises()
+  const invalid={...binding,rows:[],errors:[{line:4,field:'backup_address',message:'非法地址'},{line:5,message:'重复'}],preview_digest:null}
+  m.preview.mockResolvedValue(invalid)
+  const preview=w.get('[data-testid="batch-import-preview"]')
+  await preview.trigger('click');await flushPromises()
+  expect(w.text()).toContain('Sheet!A4（备用地址）：非法地址')
+  expect(w.text()).toContain('第 5 行：重复')
+  expect(w.get<HTMLButtonElement>('[data-testid="batch-import-confirm"]').element.disabled).toBe(true)
+  await w.get('[data-testid="batch-import-text"]').setValue(text+'\n')
+  expect(w.text()).not.toContain('Sheet!A4')
+  await preview.trigger('click');await flushPromises()
+  expect(w.text()).toContain('第 4 行（备用地址）：非法地址')
+  expect(w.text()).not.toContain('Sheet!A4')
+  w.unmount()
+})
+
 it('does not upload a cancelled picker or a locally rejected file',async()=>{
   const w=await open()
   const input=w.get<HTMLInputElement>('[data-testid="batch-import-file"]')

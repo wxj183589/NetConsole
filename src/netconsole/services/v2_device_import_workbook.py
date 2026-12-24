@@ -50,7 +50,9 @@ def _check_archive(content: bytes) -> None:
         raise ValueError("工作簿 ZIP 结构无效") from exc
 
 
-def read_device_workbook(filename: str, content: bytes, sheet_name: str | None = None) -> tuple[list[str], str | None]:
+def read_device_workbook(
+    filename: str, content: bytes, sheet_name: str | None = None,
+) -> tuple[list[str], str | None, tuple[str, ...] | None]:
     if not filename.lower().endswith(".xlsx") or any(sep in filename for sep in ("/", "\\")):
         raise ValueError("请选择 .xlsx 工作簿")
     try:
@@ -61,7 +63,7 @@ def read_device_workbook(filename: str, content: bytes, sheet_name: str | None =
             if not visible:
                 raise ValueError("工作簿没有可见的设备工作表")
             if sheet_name is None and len(visible) > 1:
-                return list(visible), None
+                return list(visible), None, None
             if sheet_name is not None and sheet_name not in visible:
                 raise ValueError("所选设备工作表不存在或不可见")
             sheet = visible[sheet_name] if sheet_name is not None else next(iter(visible.values()))
@@ -76,13 +78,14 @@ def read_device_workbook(filename: str, content: bytes, sheet_name: str | None =
                 if any(cell.value is not None for cell in cells[4:]):
                     raise ValueError(f"第 {line} 行只能填写四列")
                 values = []
-                for cell in cells[:4]:
+                for column, cell in enumerate(cells[:4]):
+                    coordinate = f"{'ABCD'[column]}{line}"
                     value = cell.value
                     if value is not None and (cell.data_type in ("f", "e") or not isinstance(value, str)):
-                        raise ValueError(f"第 {line} 行仅支持文本单元格，不支持公式")
+                        raise ValueError(f"第 {line} 行 {coordinate} 仅支持文本单元格，不支持公式")
                     # Embedded line breaks would shift later TSV source line numbers.
                     if value is not None and ("\r" in value or "\n" in value):
-                        raise ValueError(f"第 {line} 行不支持单元格内换行")
+                        raise ValueError(f"第 {line} 行 {coordinate} 不支持单元格内换行")
                     values.append(value or "")
                 values.extend([""] * (4 - len(values)))
                 if line == 1:
@@ -95,7 +98,7 @@ def read_device_workbook(filename: str, content: bytes, sheet_name: str | None =
             text = output.getvalue()
             if not text or len(text.encode("utf-8")) > 65536:
                 raise ValueError("工作表为空或超过 64 KiB")
-            return list(visible), text
+            return list(visible), text, tuple("ABCD"[index] for index in column_order)
         finally:
             workbook.close()
     except (BadZipFile, InvalidFileException, ParseError, UnicodeError, KeyError, IndexError, TypeError, OSError) as exc:

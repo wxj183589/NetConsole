@@ -30,11 +30,22 @@ def _preview(db,text,d):
             if not cells or all(not c.strip() for c in cells):continue
             count+=1
             if count>100:errors.append({"line":line,"message":"每批最多100条"});break
+            field = None
             try:
                 if len(cells)!=4 or any(any(ord(ch)<32 or ord(ch)==127 for ch in c) for c in cells):raise ValueError("必须为4列，禁止控制字符")
-                name=_name(cells[0]);kind=_KIND.get(cells[1].strip())
-                if not kind:raise ValueError("未知设备类型")
-                primary,backup=_management_address(cells[2]),_management_address(cells[3])
+                field = "name"
+                name = _name(cells[0])
+                field = "kind"
+                kind = _KIND.get(cells[1].strip())
+                if not kind:
+                    raise ValueError("未知设备类型")
+                field = "primary_address"
+                primary = _management_address(cells[2])
+                if primary is None:
+                    raise ValueError("主管理地址必填")
+                field = "backup_address"
+                backup = _management_address(cells[3])
+                field = None  # Identity conflicts describe the row, not an individual cell.
                 _validate_managed_device_target(db,name,kind,org,primary,backup)
                 key=(name,kind,primary)
                 if key in seen:raise ValueError("批内重复设备身份")
@@ -45,7 +56,10 @@ def _preview(db,text,d):
                     "ordinary device creation requires a primary management address":"主管理地址必填",
                     "ordinary device creation requires usable management addresses":"禁止未指定/组播/广播地址",
                     "ordinary device identity already exists; reconcile before new allocation":"相同名称、类型、组织及主地址已存在（包括退役）"}
-                errors.append({"line":line,"message":values.get(message,message)})
+                error = {"line": line, "message": values.get(message, message)}
+                if field is not None:
+                    error["field"] = field
+                errors.append(error)
     except csv.Error:errors.append({"line":reader.line_num,"message":"表格格式无法解析"})
     if not count:errors.append({"line":2,"message":"没有设备记录"})
     digest=sha256(json.dumps({"rows":rows,"destination":d},ensure_ascii=False,separators=(",",":"),sort_keys=True).encode()).hexdigest() if not errors else None
