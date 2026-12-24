@@ -55,10 +55,11 @@ it('resolves selected switch addresses then submits one batch request', async ()
   const wrapper = mount(Panel, { props, global: { stubs: { V2CollectionHistoryPanel: HistoryStub } } })
 
   await wrapper.get('select[aria-label="选择交换机"]').setValue(['11', '12'])
+  await flushPromises()
   await wrapper.get('button').trigger('click')
   await flushPromises()
 
-  expect(mocks.getDetail).toHaveBeenCalledTimes(2)
+  expect(mocks.getDetail).toHaveBeenCalledTimes(4)
   expect(mocks.start).toHaveBeenCalledExactlyOnceWith({
     operation: 'switch-port-inventory',
     targets: [
@@ -67,8 +68,8 @@ it('resolves selected switch addresses then submits one batch request', async ()
     ],
   })
   expect(wrapper.get('[role="status"]').text()).toContain('已完成 2 台交换机采集')
-  expect(wrapper.text()).toContain('Task 101 · Session 201 · Facts 2 · Raw receipt SHA-256 ' + 'a'.repeat(64))
-  expect(wrapper.text()).toContain('Task 102 · Session 202 · Facts — · Raw receipt SHA-256 ' + 'b'.repeat(64))
+  expect(wrapper.text()).toContain('记录数 2 · 原始数据已确认')
+  expect(wrapper.text()).toContain('记录数 — · 原始数据已确认')
   expect(wrapper.emitted('finished')?.[0]?.[0]).toMatchObject({ status: 'completed' })
   expect(wrapper.getComponent(HistoryStub).props('autoLoad')).toBe(true)
   await wrapper.findAll('[data-testid="native-switch-batch-history"]')[0]!.trigger('click')
@@ -85,11 +86,12 @@ it('maps LLDP batch results to the exact target History and Raw entry', async ()
 
   await wrapper.get('select[aria-label="交换机批量采集类型"]').setValue('switch-lldp')
   await wrapper.get('select[aria-label="选择交换机"]').setValue(['11'])
+  await flushPromises()
   await wrapper.get('button').trigger('click')
   await flushPromises()
   await wrapper.get('[data-testid="native-switch-batch-history"]').trigger('click')
 
-  expect(wrapper.text()).toContain('Task 301 · Session 401')
+  expect(wrapper.text()).toContain('已发布')
   expect(wrapper.get('[data-testid="history-stub"]').text()).toContain('9 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa SWITCH_LLDP 11 21 PRIMARY')
 })
 
@@ -103,6 +105,7 @@ it('confirms an unconfirmed target drain without retrying it', async () => {
   const wrapper = mount(Panel, { props, global: { stubs: { V2CollectionHistoryPanel: HistoryStub } } })
 
   await wrapper.get('select[aria-label="选择交换机"]').setValue(['11'])
+  await flushPromises()
   await wrapper.get('button').trigger('click')
   await flushPromises()
   await wrapper.get('[data-testid="native-switch-batch-recover"]').trigger('click')
@@ -120,6 +123,7 @@ it('shows operator cancellation separately from a failed batch', async () => {
   const wrapper = mount(Panel, { props, global: { stubs: { V2CollectionHistoryPanel: HistoryStub } } })
 
   await wrapper.get('select[aria-label="选择交换机"]').setValue(['11'])
+  await flushPromises()
   await wrapper.get('button').trigger('click')
   await flushPromises()
 
@@ -144,4 +148,49 @@ it('drops selections removed by a catalog refresh before allowing a new batch', 
   expect(wrapper.get('button').attributes('disabled')).toBeDefined()
   expect(wrapper.findAll('select[aria-label="选择交换机"] option:checked')).toHaveLength(0)
   expect(mocks.start).not.toHaveBeenCalled()
+})
+
+it('requires an exact explicit role for dual-address devices and rejects fresh drift without fallback', async()=>{
+  let changed=false
+  const both=()=>({...detail('11','21','PRIMARY','192.0.2.11'),addresses:{items:[
+    {address_id:'21',role:'PRIMARY',address:'192.0.2.11'},
+    {address_id:'25',role:'BACKUP',address:changed?'192.0.2.99':'192.0.2.25'},
+  ],has_more:false,next_cursor:null}})
+  mocks.getDetail.mockImplementation((_,id:string)=>Promise.resolve(id==='11'?both():detail('12','22','PRIMARY','192.0.2.12')))
+  mocks.start.mockResolvedValue({status:'partial',items:[]})
+  const wrapper=mount(Panel,{props,global:{stubs:{V2CollectionHistoryPanel:HistoryStub}}})
+  await wrapper.get('select[aria-label="选择交换机"]').setValue(['11','12'])
+  await flushPromises()
+  expect(wrapper.get('button').attributes('disabled')).toBeDefined()
+  await wrapper.get('select[aria-label="Switch A 管理地址"]').setValue('25')
+  changed=true
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  expect(mocks.start).not.toHaveBeenCalled()
+  expect(wrapper.text()).toContain('未提交任何采集任务')
+  expect((wrapper.get('select[aria-label="Switch B 管理地址"]').element as HTMLSelectElement).value).toBe('22')
+  expect(wrapper.get('button').attributes('disabled')).toBeDefined()
+  await wrapper.get('select[aria-label="Switch A 管理地址"]').setValue('25')
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  expect(mocks.start).toHaveBeenCalledExactlyOnceWith({operation:'switch-port-inventory',targets:[
+    {device_id:'11',address_id:'25',role:'BACKUP',address:'192.0.2.99'},
+    {device_id:'12',address_id:'22',role:'PRIMARY',address:'192.0.2.12'},
+  ]})
+})
+
+it('binds a failed batch result and recovery to the actual operation, not a later changed selector',async()=>{
+  mocks.getDetail.mockResolvedValue(detail('11','21','PRIMARY','192.0.2.11'))
+  mocks.start.mockResolvedValue({status:'unconfirmed',items:[{device_id:'11',address_id:'21',role:'PRIMARY',address:'192.0.2.11',status:'unconfirmed',reason:'saved_credential_unavailable'}]})
+  mocks.recover.mockResolvedValue({status:'drained'})
+  const wrapper=mount(Panel,{props,global:{stubs:{V2CollectionHistoryPanel:HistoryStub}}})
+  await wrapper.get('select[aria-label="选择交换机"]').setValue(['11'])
+  await flushPromises()
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('已保存凭据不可用')
+  await wrapper.get('select[aria-label="交换机批量采集类型"]').setValue('switch-lldp')
+  await wrapper.get('[data-testid="native-switch-batch-recover"]').trigger('click')
+  await flushPromises()
+  expect(mocks.recover).toHaveBeenCalledExactlyOnceWith({operation:'switch-port-inventory',deviceId:'11',addressId:'21'})
 })

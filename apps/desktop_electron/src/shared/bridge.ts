@@ -70,6 +70,7 @@ export interface V2SwitchBatchRequest {
 }
 export interface V2SwitchBatchItemResult extends V2SwitchBatchTarget {
   readonly status: V2NativeCollectionResult['status']
+  readonly reason?: 'target_changed' | 'saved_credential_unavailable' | 'cancelled' | 'parse_failed' | 'not_published'
   readonly task_id?: V2NativeCollectionResult['task_id']
   readonly session_id?: V2NativeCollectionResult['session_id']
   readonly fact_count?: V2NativeCollectionResult['fact_count']

@@ -20,6 +20,7 @@ function assertSwitchBatchResult(value: V2SwitchBatchResult, request: V2SwitchBa
         seen.add(key)
         return duplicate
       })()
+      || (item.reason !== undefined && !['target_changed', 'saved_credential_unavailable', 'cancelled', 'parse_failed', 'not_published'].includes(item.reason))
       || (item.task_id !== undefined && !(typeof item.task_id === 'string' || Number.isSafeInteger(item.task_id)))
       || (item.session_id !== undefined && !(typeof item.session_id === 'string' || Number.isSafeInteger(item.session_id)))
       || (item.fact_count !== undefined && item.fact_count !== null

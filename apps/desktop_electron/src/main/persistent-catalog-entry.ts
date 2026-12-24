@@ -44,7 +44,7 @@ import { BackendDownloadManager } from './backend-download'
 import { GrantedPathRegistry } from './path-access'
 import { validatePersistentArtifactRequest } from './persistent-artifact-download'
 import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } from './security'
-import { runSwitchBatchInWaves } from './switch-batch'
+import { runConfirmedSwitchTarget, runSwitchBatchInWaves } from './switch-batch'
 import { runMeshBatchInWaves } from './mesh-batch'
 
 /** Both source and packaged launchers use the fixed per-user operator authority.
@@ -977,7 +977,13 @@ async function presentPersistentCatalog(
     try{return await pending}
     finally{if(fileActionPending===pending)fileActionPending=undefined}
   })
-  const requestNativeCollection = async (request: ProductNativeCollectionRequest, captureStarted?: (recover?: () => Promise<boolean>) => void): Promise<V2NativeCollectionResult> => {
+  const requestNativeCollection = async (request: ProductNativeCollectionRequest, captureStarted?: (recover?: () => Promise<boolean>) => void,
+    confirmedSwitchTarget?: V2SwitchBatchTarget): Promise<V2NativeCollectionResult> => {
+    if (confirmedSwitchTarget) {
+      if ((request.operation !== 'switch-lldp' && request.operation !== 'switch-port-inventory')
+        || request.deviceId !== confirmedSwitchTarget.device_id || request.addressId !== confirmedSwitchTarget.address_id) return { status: 'failed' }
+      return runConfirmedSwitchTarget(request.operation, confirmedSwitchTarget, owned, isCurrent, captureStarted)
+    }
     if (owned.runtimeCollectionOperations?.includes(request.operation) && owned.prepareRuntimeCollection) {
       const prepared = await owned.prepareRuntimeCollection(request.operation, request.deviceId, request.addressId)
       if (typeof prepared === 'string') return { status: prepared }
@@ -1024,10 +1030,14 @@ async function presentPersistentCatalog(
     }
     return await collector.collect()
   }
-  const runOrdinaryNativeCollection = async (request: ProductNativeCollectionRequest): Promise<V2NativeCollectionResult> => {
+  const runOrdinaryNativeCollection = async (request: ProductNativeCollectionRequest, confirmedSwitchTarget?: V2SwitchBatchTarget,
+    admitted?: () => void): Promise<V2NativeCollectionResult> => {
     const admission = nativeCollectionScope.reserve(request.deviceId, { operation: request.operation, addressId: request.addressId })
     let status: V2NativeCollectionResult['status'] = 'unconfirmed'
-    const pending = requestNativeCollection(request, recover => admission.captureStarted(recover))
+    const pending = requestNativeCollection(request, recover => {
+      admission.captureStarted(recover)
+      admitted?.()
+    }, confirmedSwitchTarget)
     admission.attach(pending)
     try {
       const result = await pending
@@ -1248,9 +1258,9 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
       })
       if (!isCurrent()) return { status: 'unconfirmed', items: [] }
       if (choice.response !== 0) return { status: 'cancelled', items: [] }
-      return runSwitchBatchInWaves(targets, target => runOrdinaryNativeCollection({
+      return runSwitchBatchInWaves(targets, (target, admitted) => runOrdinaryNativeCollection({
         operation, deviceId: target.device_id, addressId: target.address_id,
-      }))
+      }, target, admitted), true)
     })()
     collectionBatchPending.add('switch')
     try { return await pending }

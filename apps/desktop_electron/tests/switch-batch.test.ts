@@ -66,3 +66,72 @@ describe('switch batch Electron admission waves', () => {
     expect(result.items.map(item => item.status)).toEqual(['unconfirmed', 'observed', 'observed'])
   })
 })
+
+import { runConfirmedSwitchTarget } from '../src/main/switch-batch'
+import { createPersistentNativeCollectionScope } from '../scripts/persistent-shell-scope.mjs'
+import type { LocalSshCredentialScope, SwitchCredentialScope } from '../scripts/persistent-catalog-launch.mjs'
+
+const siteId='9',launchId='a'.repeat(32)
+const selected={...targets[0]!,role:'BACKUP' as const}
+function fixtures(){
+  const saved:LocalSshCredentialScope={...selected,site_id:siteId,configured:true,unreadable:false,scope_key:'scope'}
+  const scope:SwitchCredentialScope={...selected,site_id:siteId,launch_id:launchId,source_id:'1',generation_id:'2',local_device_id:'3'}
+  const prepared={scope,provide:vi.fn(async()=> 'accepted' as const),
+    provideSaved:vi.fn(async()=> 'accepted' as const),cancel:vi.fn(async()=> 'cancelled' as const),
+    collect:vi.fn(async()=>({status:'observed' as const,task_id:'101',session_id:'201',fact_count:1,raw_receipt_sha256:'a'.repeat(64)}))}
+  const owned={siteId,launchId,localSshStatus:vi.fn(async()=>saved),prepareRuntimeCollection:vi.fn(async()=>prepared)}
+  return {owned,prepared,saved}
+}
+
+it('does not prepare or execute a stale confirmed switch address or missing saved credential', async()=>{
+  for (const changed of [{role:'PRIMARY' as const}, {address:'192.0.2.99'}, {configured:false}, {unreadable:true}]) {
+    const {owned,prepared,saved}=fixtures()
+    owned.localSshStatus.mockResolvedValue({...saved,...changed})
+    const result=await runConfirmedSwitchTarget('switch-lldp',selected,owned,()=>true)
+    expect(result).toMatchObject({status:'failed',reason:('role' in changed || 'address' in changed)?'target_changed':'saved_credential_unavailable'})
+    expect(owned.prepareRuntimeCollection).not.toHaveBeenCalled()
+    expect(prepared.collect).not.toHaveBeenCalled()
+  }
+})
+
+it('cancels a prepared target that changed before supplying credentials; exact target uses only saved credentials',async()=>{
+  const first=fixtures()
+  first.prepared.scope={...first.prepared.scope,address:'192.0.2.99'}
+  expect(await runConfirmedSwitchTarget('switch-lldp',selected,first.owned,()=>true)).toEqual({status:'failed',reason:'target_changed'})
+  expect(first.prepared.cancel).toHaveBeenCalledOnce()
+  expect(first.prepared.provideSaved).not.toHaveBeenCalled()
+  expect(first.prepared.collect).not.toHaveBeenCalled()
+  const second=fixtures()
+  const started=vi.fn()
+  expect(await runConfirmedSwitchTarget('switch-lldp',selected,second.owned,()=>true,started)).toMatchObject({status:'observed'})
+  expect(second.prepared.provide).not.toHaveBeenCalled()
+  expect(second.prepared.provideSaved).toHaveBeenCalledExactlyOnceWith(second.saved)
+  expect(second.prepared.collect).toHaveBeenCalledOnce()
+  expect(started).toHaveBeenCalledOnce()
+})
+
+it('keeps original single private preparation fence while two actual captures overlap',async()=>{
+  const scope=createPersistentNativeCollectionScope()
+  let inFlight=0,max=0
+  let release!:()=>void
+  const gate=new Promise<void>(resolve=>{release=resolve})
+  const results=await runSwitchBatchInWaves(targets.slice(0,2),async(target,admitted)=>{
+    const ticket=scope.reserve(target.device_id,{operation:'switch-lldp',addressId:target.address_id})
+    await Promise.resolve()
+    const pending=(async()=>{
+      inFlight++;max=Math.max(max,inFlight)
+      ticket.captureStarted()
+      admitted?.()
+      if(inFlight===2)release()
+      await gate
+      inFlight--
+      return {status:'observed' as const}
+    })()
+    ticket.attach(pending)
+    try{return await pending}
+    finally{ticket.finish('observed')}
+  },true)
+  expect(max).toBe(2)
+  expect(results.status).toBe('completed')
+  expect(scope.busyForFile()).toBe(false)
+})

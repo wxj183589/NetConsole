@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
-import { getIntegerCatalogDevice } from '../../api/v2IntegerCatalog'
+import { getIntegerCatalogDevice, type IntegerCatalogDeviceDetail } from '../../api/v2IntegerCatalog'
 import { startSwitchBatch, type V2SwitchBatchItemResult, type V2SwitchBatchOperation, type V2SwitchBatchResult, type V2SwitchBatchTarget } from '../../api/v2SwitchBatch'
 import { getPlatformAdapter, getRuntimeConfig } from '../../platform/runtime'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
@@ -22,15 +22,88 @@ const message = ref('')
 const result = ref<V2SwitchBatchResult>()
 const historyTarget = ref<V2SwitchBatchItemResult>()
 const recoveryKey = ref('')
+const selectedAddresses = ref<Record<string, string>>({})
+type BatchAddress = Omit<V2SwitchBatchTarget, 'device_id'>
+const addresses = ref<Record<string, BatchAddress[]>>({})
+const pendingAddresses = new Map<string, AbortController>()
+const resultOperation = ref<V2SwitchBatchOperation>()
+let generation = 0
+
+function resetScope(): void {
+  generation++
+  for (const request of pendingAddresses.values()) request.abort()
+  pendingAddresses.clear()
+  selectedIds.value = []
+  selectedAddresses.value = {}
+  addresses.value = {}
+  result.value = undefined
+  resultOperation.value = undefined
+  historyTarget.value = undefined
+  state.value = 'idle'
+  recoveryKey.value = ''
+  message.value = ''
+}
+watch(() => [props.siteId, props.launchId], resetScope)
+onBeforeUnmount(resetScope)
 
 const switchRows = computed(() => props.rows.filter(row => row.kind === 'switch' && row.state !== '已退役'))
-const canStart = computed(() => getRuntimeConfig().v2SwitchBatch === true && selectedRows().length > 0 && state.value !== 'loading')
+const canStart = computed(() => getRuntimeConfig().v2SwitchBatch === true && selectedRows().length > 0
+  && selectedRows().every(row => selectedAddress(row.device_id)) && selectedRows().length <= 64
+  && state.value !== 'loading' && recoveryKey.value === '')
 
 watch(switchRows, rows => {
   const available = new Set(rows.map(row => row.device_id))
   const next = selectedIds.value.filter(deviceId => available.has(deviceId))
   if (next.length !== selectedIds.value.length) selectedIds.value = next
 })
+
+watch(selectedIds, ids => {
+  for (const id of Object.keys(addresses.value)) {
+    if (!ids.includes(id)) { delete addresses.value[id]; delete selectedAddresses.value[id] }
+  }
+  for (const [id, request] of pendingAddresses) {
+    if (!ids.includes(id)) { request.abort(); pendingAddresses.delete(id) }
+  }
+  for (const id of ids) if (!(id in addresses.value) && !pendingAddresses.has(id)) void loadAddresses(id)
+})
+
+function selectedAddress(id: string): BatchAddress | undefined {
+  const found = (addresses.value[id] || []).filter(item => item.address_id === selectedAddresses.value[id])
+  return found.length === 1 ? found[0] : undefined
+}
+
+function exactAddresses(detail: IntegerCatalogDeviceDetail, id: string, siteId: string, launchId: string): BatchAddress[] {
+  if (String(detail.site_id) !== siteId || detail.launch_id !== launchId
+    || String(detail.device.device_id) !== id || detail.device.kind !== 'switch'
+    || detail.device.retired || detail.addresses.has_more) throw new Error('交换机或管理地址范围已变化')
+  const items = detail.addresses.items.filter(item => item.role === 'PRIMARY' || item.role === 'BACKUP')
+    .map(item => ({ address_id: String(item.address_id), role: item.role as BatchAddress['role'], address: item.address }))
+  if (!items.length || items.some(item => !/^[1-9][0-9]{0,18}$/.test(item.address_id) || !item.address)
+    || new Set(items.map(item => item.address_id)).size !== items.length
+    || new Set(items.map(item => item.role)).size !== items.length) throw new Error('没有唯一可核验的管理地址')
+  return items
+}
+
+async function loadAddresses(id: string): Promise<void> {
+  const siteId = props.siteId, launchId = props.launchId
+  const request = new AbortController()
+  pendingAddresses.set(id, request)
+  const current = () => !request.signal.aborted && pendingAddresses.get(id) === request
+    && selectedIds.value.includes(id) && props.siteId === siteId && props.launchId === launchId
+  try {
+    const detail = await getIntegerCatalogDevice(siteId, id, { signal: request.signal })
+    if (!current()) return
+    const items = exactAddresses(detail, id, siteId, launchId)
+    addresses.value[id] = items
+    // One unambiguous address is displayed for confirmation; multiple
+    // addresses require selection. A refresh conflict never picks a replacement.
+    if (items.length === 1) selectedAddresses.value[id] = items[0]!.address_id
+  } catch {
+    if (current()) message.value = '无法读取选定交换机的管理地址，请重新选择设备。'
+  } finally {
+    if (pendingAddresses.get(id) === request) pendingAddresses.delete(id)
+  }
+}
 
 function selectedRows(): SwitchRow[] {
   const ids = new Set(selectedIds.value)
@@ -39,27 +112,39 @@ function selectedRows(): SwitchRow[] {
 
 async function start(): Promise<void> {
   if (!canStart.value) return
+  const siteId = props.siteId, launchId = props.launchId, op = operation.value, attempt = generation
+  const targets: V2SwitchBatchTarget[] = selectedRows().map(row => ({ device_id: row.device_id, ...selectedAddress(row.device_id)! }))
+  const currentScope = () => generation === attempt && props.siteId === siteId && props.launchId === launchId
   state.value = 'loading'
   message.value = ''
   result.value = undefined
+  resultOperation.value = undefined
   historyTarget.value = undefined
   try {
-    // Only catalog detail resolution happens here. Collection itself is one
-    // batch bridge call; Renderer never invokes one collection per row.
-    const details = await Promise.all(selectedRows().map(row => getIntegerCatalogDevice(props.siteId, row.device_id)))
-    const targets: V2SwitchBatchTarget[] = details.map(detail => {
-      if (String(detail.site_id) !== props.siteId || detail.launch_id !== props.launchId || detail.device.kind !== 'switch') {
-        throw new Error('交换机批量范围与当前局点不一致')
+    // Refresh only to validate the exact visible operator selection. Never
+    // select another role or address if any target changed since confirmation.
+    const checks = await Promise.all(targets.map(async target => {
+      try {
+        const detail = await getIntegerCatalogDevice(siteId, target.device_id)
+        const items = exactAddresses(detail, target.device_id, siteId, launchId)
+        return { target, items, valid: items.some(item => item.address_id === target.address_id
+          && item.role === target.role && item.address === target.address) }
+      } catch { return { target, items: [], valid: false } }
+    }))
+    if (!currentScope()) return
+    const conflicts = checks.filter(check => !check.valid || !selectedIds.value.includes(check.target.device_id))
+    if (conflicts.length) {
+      for (const check of conflicts) {
+        addresses.value[check.target.device_id] = check.items
+        delete selectedAddresses.value[check.target.device_id]
       }
-      const address = detail.addresses.items.find(item => item.role === 'PRIMARY')
-        ?? detail.addresses.items.find(item => item.role === 'BACKUP')
-      if (!address) throw new Error(`交换机 ${detail.device.name} 没有可用管理地址`)
-      return {
-        device_id: String(detail.device.device_id), address_id: String(address.address_id),
-        role: address.role === 'PRIMARY' ? 'PRIMARY' : 'BACKUP', address: address.address,
-      }
-    })
-    const current = await startSwitchBatch({ operation: operation.value, targets })
+      state.value = 'failed'
+      message.value = '选定管理地址已变化，未提交任何采集任务。请重新选择有变化的地址。'
+      return
+    }
+    const current = await startSwitchBatch({ operation: op, targets })
+    if (!currentScope()) return
+    resultOperation.value = op
     result.value = current
     state.value = current.status
     historyTarget.value = current.items.find(item => item.status === 'observed' || item.status === 'raw_only')
@@ -74,13 +159,14 @@ async function start(): Promise<void> {
           ? '批量采集存在未确认目标，禁止自动重试，请先按目标恢复并核对任务历史。'
           : '批量采集未完成，未自动重试。'
   } catch (cause) {
+    if (!currentScope()) return
     state.value = 'failed'
     message.value = cause instanceof Error ? cause.message : '交换机批量采集失败'
   }
 }
 
 async function recover(item: V2SwitchBatchItemResult): Promise<void> {
-  if (item.status !== 'unconfirmed' || recoveryKey.value) return
+  if (item.status !== 'unconfirmed' || recoveryKey.value || !resultOperation.value) return
   const key = `${item.device_id}:${item.address_id}`
   const adapter = getPlatformAdapter()
   if (!adapter.recoverV2NativeCollection) {
@@ -88,10 +174,12 @@ async function recover(item: V2SwitchBatchItemResult): Promise<void> {
     return
   }
   recoveryKey.value = key
+  const attempt = generation
   try {
     const proof = await adapter.recoverV2NativeCollection({
-      operation: operation.value, deviceId: item.device_id, addressId: item.address_id,
+      operation: resultOperation.value, deviceId: item.device_id, addressId: item.address_id,
     })
+    if (attempt !== generation) return
     if (proof.status !== 'drained') {
       message.value = `${item.address} 仍未确认排空，禁止自动重试。`
       return
@@ -104,7 +192,7 @@ async function recover(item: V2SwitchBatchItemResult): Promise<void> {
     state.value = nextStatus
     message.value = `${item.address} 已确认上次采集排空；原结果保持不变，可重新发起批量采集。`
   } finally {
-    recoveryKey.value = ''
+    if (attempt === generation) recoveryKey.value = ''
   }
 }
 
@@ -130,7 +218,16 @@ function openHistory(item: V2SwitchBatchItemResult): void {
       交换机（可多选）
       <select v-model="selectedIds" aria-label="选择交换机" multiple size="5" :disabled="state === 'loading'">
         <option v-for="row in switchRows" :key="row.device_id" :value="row.device_id">
-          {{ row.name }} · ID {{ row.device_id }}
+          {{ row.name }}
+        </option>
+      </select>
+    </label>
+    <label v-for="row in selectedRows()" :key="row.device_id">
+      {{ row.name }} · 管理地址
+      <select v-model="selectedAddresses[row.device_id]" :aria-label="row.name + ' 管理地址'" :disabled="state === 'loading' || !(addresses[row.device_id]?.length)">
+        <option value="">请选择管理地址</option>
+        <option v-for="item in addresses[row.device_id] || []" :key="item.address_id" :value="item.address_id">
+          {{ item.address }} · {{ item.role === 'PRIMARY' ? '主用' : '备用' }}
         </option>
       </select>
     </label>
@@ -141,16 +238,16 @@ function openHistory(item: V2SwitchBatchItemResult): void {
     <p v-if="message" role="status">{{ message }}</p>
     <ul v-if="result?.items.length" aria-label="交换机批量采集结果">
       <li v-for="item in result.items" :key="`${item.device_id}:${item.address_id}`">
-        <span>{{ item.address }}：{{ item.status === 'observed' ? '已发布' : item.status === 'raw_only' ? '已保存原始数据' : item.status === 'unconfirmed' ? '未确认' : '失败' }} · Task {{ item.task_id ?? '—' }} · Session {{ item.session_id ?? '—' }} · Facts {{ item.fact_count ?? '—' }} · Raw receipt SHA-256 {{ item.raw_receipt_sha256 ?? '—' }}</span>
+        <span>{{ item.address }}：{{ item.status === 'observed' ? '已发布' : item.status === 'raw_only' ? '已保存原始数据' : item.status === 'unconfirmed' ? '未确认' : '失败' }} · 记录数 {{ item.fact_count ?? '—' }} · {{ item.raw_receipt_sha256 ? '原始数据已确认' : '原始数据未确认' }}<template v-if="item.reason === 'target_changed'"> · 目标已变化，请重新选择管理地址</template><template v-else-if="item.reason === 'saved_credential_unavailable'"> · 已保存凭据不可用，请配置后重试</template><template v-else-if="item.reason === 'cancelled'"> · 已停止，保留收到的原始数据</template><template v-else-if="item.reason === 'parse_failed' || item.reason === 'not_published'"> · 事实未发布</template></span>
         <button v-if="item.status === 'observed' || item.status === 'raw_only'" type="button" data-testid="native-switch-batch-history" @click="openHistory(item)">读取该目标 History / Raw</button>
         <button v-else-if="item.status === 'unconfirmed'" type="button" data-testid="native-switch-batch-recover" :disabled="recoveryKey !== ''" @click="recover(item)">确认该目标排空</button>
       </li>
     </ul>
     <section v-if="historyTarget" data-testid="native-switch-batch-history-panel">
       <V2CollectionHistoryPanel
-        :key="`${operation}-${historyTarget.device_id}-${historyTarget.address_id}`"
+        :key="`${resultOperation}-${historyTarget.device_id}-${historyTarget.address_id}`"
         :site-id="props.siteId" :launch-id="props.launchId"
-        :operation="operation === 'switch-lldp' ? 'SWITCH_LLDP' : 'SWITCH_PORT_INVENTORY'"
+        :operation="resultOperation === 'switch-lldp' ? 'SWITCH_LLDP' : 'SWITCH_PORT_INVENTORY'"
         :device-id="historyTarget.device_id" :address-id="historyTarget.address_id" :address-role="historyTarget.role" auto-load />
     </section>
   </section>
