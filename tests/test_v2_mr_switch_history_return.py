@@ -148,6 +148,26 @@ def test_native_mr_switch_history_peer_return(tmp_path,monkeypatch,native_mr,sta
             raw_result=client.get(url+f"/{item2.task_id}/raw",params=params,headers=headers)
             assert raw_result.status_code==200 and raw_result.content==PAYLOAD
             assert raw_result.headers["x-netconsole-raw-payload-sha256"]==sha256(PAYLOAD).hexdigest()
+            report_url="/api/v2/integer/history-index/ap-connection-command-reports"
+            report_scope=params|{"role":"BACKUP","origin":"MACHINE_RETURN","received_from_ns":str(received-1),
+                                 "received_before_ns":str(received+1),"source_id":str(source),"generation_id":str(generation)}
+            report=client.get(report_url,params=report_scope,headers=headers)
+            assert report.status_code==200,report.text
+            page=report.json()
+            assert page["command_count"]==1 and page["cursor_scope"]=="VERIFIED_COMMAND_RECEIVED_NS_TASK_ID_NOT_REPORT_TIME"
+            assert [r["reported_time_text"] for r in page["items"]]==["01-01 00:00:01","12-31 23:59:59"]
+            assert [r["reported_ordinal"] for r in page["items"]]==[1,2]
+            for r in page["items"]:
+                assert r["origin"]=="MACHINE_RETURN" and r["source_id"]==source and r["generation_id"]==generation
+                assert r["received_ns"]==str(received) and r["terminal_at_ns"]==str(received+1_000_000_000)
+                assert r["event_kind"] is None and r["event_at_ns"] is None and r["ap_device_id"] is None
+                assert r["original_receipt_sha256"]==sha256(receipt.read_bytes()).hexdigest()
+                assert r["raw_sha256"]==sha256(PAYLOAD).hexdigest()
+            missing=client.get(report_url,params=report_scope|{"source_id":"999"},headers=headers)
+            assert missing.status_code==200 and missing.json()["items"]==[]
+            assert client.get(report_url,params=report_scope|{"role":"PRIMARY"},headers=headers).status_code==403
+            assert client.get(report_url,params=report_scope|{"after_received_ns":str(received),"after_task_id":"999"},headers=headers).status_code==503
+
     changed=tmp_path/"forged.zip"
     facts[0]["items"][0]["reported_switched_at"]="01-02 00:00:01"
     with pytest.raises(ValueError,match="Facts differ"):

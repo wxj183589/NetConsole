@@ -6,7 +6,7 @@ from netconsole.repositories.v2_persistent_mr_mesh_link import _qualify as quali
 from netconsole.repositories.v2_persistent_ac_mesh_link import _qualify as qualify_ac
 
 
-def read_imported_mesh_timeline(site, *, operation, device_id, address_id, role, start, before, after=None, limit=4):
+def read_imported_mesh_timeline(site, *, operation, device_id, address_id, role, start, before, after=None, limit=4, source=None):
     if operation not in {"MR_MESH_LINK","MR_MESH_SWITCH_HISTORY","AC_MESH_LINK"} or role not in {"PRIMARY","BACKUP"} or not site.active() or not 1<=limit<=4 or not 0<start<before:
         raise ValueError("invalid imported Mesh-Link timeline")
     ac=operation=="AC_MESH_LINK"
@@ -24,6 +24,13 @@ def read_imported_mesh_timeline(site, *, operation, device_id, address_id, role,
            "AND h.outcome='OBSERVED' AND h.raw_locator LIKE 'machine-transfer/%' "
            "AND o.ordinal=1 AND o.received_ns>=? AND o.received_ns<?")
     args=(site.site_id,operation,device_id,address_id,role,start,before)
+    if source is not None:
+        from netconsole.core.v2_integer_identity import require_id
+        if type(source) is not tuple or len(source)!=2:
+            raise ValueError("complete peer source and generation required")
+        source_id,generation_id=map(require_id,source)
+        where+=" AND h.source_id=? AND h.generation_id=?"
+        args+=(source_id,generation_id)
     with site.transaction_guard(),closing(site._open("history")) as db:
         _verify_collection_schema(db,"history")
         (qualify_ac if ac else qualify_mr)(db,site.site_id,**({} if ac else {"operation":operation}))

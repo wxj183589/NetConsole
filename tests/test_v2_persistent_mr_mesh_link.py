@@ -1250,6 +1250,24 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert [row["reported_switched_at"] for row in item["observations"]]==["01-01 00:00:01","12-31 23:59:59"]
             assert all(row["event_at_ns"] is None and row["ap_device_id"] is None for row in item["observations"])
             assert owner.read_collection_evidence(int(result.json()["task_id"])).payload==payload
+            report_url="/api/v2/integer/history-index/ap-connection-command-reports"
+            report_scope=params|{"role":"BACKUP","origin":"NATIVE_CAPTURE","received_from_ns":str(observed-1),
+                                 "received_before_ns":str(observed+1),"source_id":str(local_source),"generation_id":str(local_generation)}
+            reported=TestClient(app).get(report_url,params=report_scope)
+            assert reported.status_code==200,reported.text
+            page=reported.json()
+            assert page["projection"]=="DEVICE_REPORTED_ROWS_ONLY_NOT_DATED_TRANSITIONS_OR_CONNECTION_STATE"
+            assert page["command_count"]==1 and not page["has_more"]
+            assert [row["reported_time_text"] for row in page["items"]]==["01-01 00:00:01","12-31 23:59:59"]
+            for report in page["items"]:
+                assert report["report_kind"]=="DEVICE_REPORTED_SWITCH_HISTORY"
+                assert report["event_kind"] is None and report["event_at_ns"] is None and report["ap_device_id"] is None
+                assert report["previous_peer_mac"] is None and report["previous_ap_device_id"] is None
+                assert report["received_ns"]==str(observed) and report["reported_time_basis"]=="MONTH_DAY_CLOCK_WITHOUT_YEAR_OR_TIMEZONE"
+                assert report["source_id"]==local_source and report["raw_sha256"]==sha256(payload).hexdigest()
+            assert TestClient(app).get(report_url,params=report_scope|{"source_id":"999"}).status_code==403
+            assert TestClient(app).get(report_url,params=report_scope|{"after_task_id":"1"}).status_code==400
+
             raw_url=f"{history_url}/{item['task_id']}/raw"
             raw_params=params|{"role":"BACKUP"}
             raw_response=TestClient(app).get(raw_url,params=raw_params)
@@ -1260,6 +1278,23 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert TestClient(app).get(raw_url,params=raw_params|{"device_id":"999"}).status_code==403
             assert TestClient(app).get(history_url,params=history_params|{"role":"PRIMARY"}).status_code==403
             assert TestClient(app).post(f"/api/v2/integer/catalog/{route}/collect",params=params,headers={header:dispatch_id}).status_code in (403,503)
+            # Two independent verified commands with identical receipt time
+            # and identical reported device rows remain distinct by task/ordinal.
+            monkeypatch.setattr(dispatch,"time_ns",lambda:observed)
+            second_dispatch="e"*32
+            second_scope=owner.prepare(old_slot.target.device_id,old_slot.target.address_id,second_dispatch)
+            owner.provide(second_dispatch,second_scope,22,"fixture","secret")
+            second=TestClient(app).post(f"/api/v2/integer/catalog/{route}/collect",params=params,headers={header:second_dispatch})
+            assert second.status_code==200 and second.json()["task_id"]!=result.json()["task_id"]
+            first_page=TestClient(app).get(report_url,params=report_scope|{"limit":1}).json()
+            assert first_page["has_more"] and len(first_page["items"])==2
+            cursor=first_page["next_cursor"]
+            second_page=TestClient(app).get(report_url,params=report_scope|{"limit":1,
+                "after_received_ns":cursor["received_ns"],"after_task_id":str(cursor["task_id"])}).json()
+            assert not second_page["has_more"] and len(second_page["items"])==2
+            assert [r["task_id"] for r in first_page["items"]]==[result.json()["task_id"]]*2
+            assert [r["task_id"] for r in second_page["items"]]==[second.json()["task_id"]]*2
+            assert [r["reported_time_text"] for r in first_page["items"]]==[r["reported_time_text"] for r in second_page["items"]]
             return
         assert [row["reported_link_state"] for row in item["observations"]]==["Active(ax)","Standby(a)"]
         assert history.json()["has_more"] is False
