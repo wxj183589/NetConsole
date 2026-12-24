@@ -12,10 +12,11 @@ import re
 from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import NativeFitApOpticalDeferred
 from netconsole.backend.v2_persistent_collection_admission import _RAW_LIMIT, _QUEUE_START_SECONDS, catalog_collection_job_id
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
-from netconsole.backend.v2_product_runtime_optical import OpticalBatchScopeChanged
+from netconsole.backend.v2_product_runtime_optical import OpticalBatchScopeChanged, OpticalBatchPreparationFailed
 from netconsole.core.v2_collection_scheduler import ScheduleAdmission, CollectionPrelaunchResourceBlocked
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+from netconsole.repositories.v2_persistent_collection_tasks import finish_collection_task, read_collection_task, read_collection_history_task
 
 _MAX_TARGETS = 1000
 
@@ -68,6 +69,7 @@ class ProductOpticalBatch:
         self._pending = {}
         self._dispatch = {}
         self._parked = {}
+        self._unmounted = {} # exact admitted Tasks with no native owner and unresolved terminal evidence
         self._individual_cancelled=set()
 
     @property
@@ -86,7 +88,7 @@ class ProductOpticalBatch:
         if type(group) is not str or not re.fullmatch("[0-9a-f]{32}", group):
             raise ValueError("invalid private optical group identity")
         with self._lock:
-            if self._active or self._parked or self._status == "drain_unconfirmed" or group in self._seen or not self.lease_active():
+            if self._active or self._parked or self._unmounted or self._status == "drain_unconfirmed" or group in self._seen or not self.lease_active():
                 raise PermissionError("optical group active, stopped or duplicate")
             self._seen.add(group)
             self._group, self._status, self._active = group, "preflight", True
@@ -149,14 +151,47 @@ class ProductOpticalBatch:
             if self._active:
                 return False
             parked=tuple(self._parked.items())
+            unmounted=tuple(self._unmounted.items())
         for index,owner in parked:
             device=self._rows[index]["device_id"]
             if self.coordinator.recover_parked_owner(owner, self.scheduler, int(device)):
                 self._mark_recovered(index,owner)
+        for index,preparation in unmounted:
+            if self._confirm_unmounted_failure(*preparation):
+                with self._lock:
+                    if self._unmounted.get(index) is preparation:
+                        self._unmounted.pop(index)
+                        self._rows[index].update(state="failed",reason="native_preparation_failed")
         with self._lock:
-            if self._status=="drain_unconfirmed" and not self._parked and all(row["state"]!="drain_unconfirmed" for row in self._rows):
+            if self._status=="drain_unconfirmed" and not self._parked and not self._unmounted and all(row["state"]!="drain_unconfirmed" for row in self._rows):
                 self._status="partial"
             return self._status!="drain_unconfirmed"
+
+    def _confirm_unmounted_failure(self,admission,error_code):
+        """No owner was mounted and no native dispatch could have started.
+
+        Read the original Task/History; a still-unstarted ADMITTED row can
+        safely be finalized as FAILED. Never reinterpret any other outcome.
+        """
+        try:
+            with self.runtime.hold_site() as (site,_,__),site.transaction_guard():
+                task=read_collection_task(site,admission.task_id)
+                if task is None or (task.session_id,task.operation)!=(admission.session_id,admission.operation):
+                    return False
+                if task.state=="ADMITTED":
+                    finish_collection_task(site,admission,outcome="FAILED",error_code=error_code)
+                    task=read_collection_task(site,admission.task_id)
+                item=read_collection_history_task(site,admission.task_id)
+                return task is not None and item is not None and (
+                    task.task_id,task.session_id,task.operation,task.state,task.outcome,task.fact_count,task.completed_at_ns
+                )==(admission.task_id,admission.session_id,admission.operation,"FAILED","FAILED",None,item.observed_at_ns) and (
+                    item.task_id,item.session_id,item.site_id,item.operation,item.source_id,item.generation_id,
+                    item.device_id,item.address_id,item.role,item.outcome,item.fact_count,item.raw_receipt_sha256,
+                    item.raw_file_id,item.receipt_file_id,item.raw_locator
+                )==(admission.task_id,admission.session_id,admission.site_id,admission.operation,admission.source_id,admission.generation_id,
+                    admission.device_id,admission.address_id,admission.role,"FAILED",None,None,None,None,None)
+        except (OSError,RuntimeError,ValueError,DatabaseError):
+            return False
 
     def _mark_recovered(self,index,owner):
         """Preserve the exact failed owner's sealed Raw without claiming Facts."""
@@ -387,6 +422,19 @@ class ProductOpticalBatch:
                          fact_count=item.fact_count,raw_receipt_sha256=item.raw_receipt_sha256)
             with self._lock:individual=index in self._individual_cancelled
             return item.outcome == "OBSERVED" or individual and item.outcome=="RAW_ONLY"
+        except OpticalBatchPreparationFailed as error:
+            admission=error.admission
+            preparation=(admission,error.error_code)
+            verified=self._confirm_unmounted_failure(*preparation)
+            if not verified:
+                with self._lock:
+                    # Retain only the immutable admission/error code, not a
+                    # traceback that could retain native handles or frames.
+                    self._unmounted[index]=preparation
+            self._change(index,state="failed" if verified else "drain_unconfirmed",
+                reason="native_preparation_failed" if verified else "admission_terminal_unconfirmed",
+                task_id=str(admission.task_id),session_id=str(admission.session_id))
+            return False
         except (OSError, RuntimeError, ValueError, DatabaseError) as exc:
             state, facts = "failed", {}
             changed_scope=isinstance(exc,OpticalBatchScopeChanged)

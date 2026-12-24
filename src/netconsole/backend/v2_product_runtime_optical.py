@@ -22,6 +22,15 @@ class OpticalBatchScopeChanged(PermissionError):
     """The operator-selected AP/controller/address no longer matches Static."""
 
 
+class OpticalBatchPreparationFailed(RuntimeError):
+    """An exact Task was admitted, but no native owner could be constructed."""
+
+    def __init__(self,admission:CollectionAdmission,error_code:str):
+        super().__init__("optical native preparation failed after admission")
+        self.admission=admission
+        self.error_code=error_code
+
+
 @dataclass(frozen=True, slots=True)
 class RuntimeOpticalBinding:
     slot: ApprovedFitApOpticalSlot
@@ -339,7 +348,7 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
             for owner,device in uncertain:
                 if not self.batch.owns_parked_owner(owner):
                     self.recover_parked_owner(owner,self.batch.scheduler,device)
-        return (self.batch is None or not self.batch.busy) and super().shutdown_drained
+        return (self.batch is None or (not self.batch.busy and self.batch.snapshot(summary=True)["status"]!="drain_unconfirmed")) and super().shutdown_drained
 
     @staticmethod
     def _controller_identity(site, ap):
@@ -431,11 +440,26 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 )
                 binding = RuntimeOpticalBinding(slot, runtime.launch_id, admitted)
             except BaseException as exc:
+                if expected_scope is not None and isinstance(exc,(OSError,RuntimeError,ValueError,DatabaseError)):
+                    error=OpticalBatchPreparationFailed(admitted,type(exc).__name__)
+                    try:
+                        finish_collection_task(site,admitted,outcome="FAILED",error_code=error.error_code)
+                    except (OSError,RuntimeError,ValueError,DatabaseError) as terminal_error:
+                        raise error from terminal_error
+                    raise error from exc
                 finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
                 raise
         try:
             return RuntimeFitApOpticalOwner(runtime, binding, budget=self._budget, sample=self._sample)
         except BaseException as exc:
+            if expected_scope is not None and isinstance(exc,(OSError,RuntimeError,ValueError,DatabaseError)):
+                error=OpticalBatchPreparationFailed(admitted,type(exc).__name__)
+                try:
+                    with runtime.hold_site() as (site,_,__):
+                        finish_collection_task(site,admitted,outcome="FAILED",error_code=error.error_code)
+                except (OSError,RuntimeError,ValueError,DatabaseError) as terminal_error:
+                    raise error from terminal_error
+                raise error from exc
             with runtime.hold_site() as (site, _, __):
                 finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
             raise

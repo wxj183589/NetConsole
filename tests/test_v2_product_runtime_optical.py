@@ -932,3 +932,88 @@ def test_optical_batch_rejects_changed_selected_scope_and_keeps_admitted_task(or
         assert f.runtime.collector_guard_drained
     f.coordinator.request_shutdown()
     assert f.coordinator.shutdown_drained
+
+
+@pytest.mark.parametrize("terminal_uncertain",[False,True])
+def test_optical_batch_reports_exact_admitted_failure_when_raw_slot_cannot_be_provisioned(ordinary,monkeypatch,terminal_uncertain):
+    from time import monotonic,sleep
+    from netconsole.backend import v2_product_ssh_credentials as credentials
+    from netconsole.backend.v2_product_optical_batch import optical_batch_private_command
+    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task,read_collection_history_task
+    f=ordinary
+    with f.runtime.hold_site() as (site,_,__):
+        detail=IntegerCatalog(site).get_device(f.ap)
+        address=next(a for a in detail.addresses.items if a.address_id==f.backup)
+    monkeypatch.setattr(credentials,"_protected_profile",profile._protected_profile)
+    monkeypatch.setattr(credentials,"_write_marker_handle",lambda handle,data:handle.write_bytes(data))
+    vault={}
+    def protect(raw,entropy):
+        token=sha256(raw+entropy).digest();vault[(token,entropy)]=raw;return token
+    monkeypatch.setattr(credentials,"protect_windows_data",protect)
+    monkeypatch.setattr(credentials,"unprotect_windows_data",lambda cipher,entropy:vault[(cipher,entropy)])
+    credentials.ProductSshCredentialStore(f.runtime).save(f.ap,f.backup,credentials.SshConfiguration(22,"fixture","synthetic-secret"))
+    provisioned=[]
+    def fail_slot(root,site,held,*,operation_directory,session_id):
+        provisioned.append(session_id)
+        raise OSError("controlled raw-slot I/O failure")
+    monkeypatch.setattr(admission_module,"provision_finite_raw",fail_slot)
+    terminal_ready=Event()
+    if terminal_uncertain:
+        from netconsole.backend import v2_product_runtime_optical as runtime_optical, v2_product_optical_batch as batch_optical
+        original_finish=runtime_optical.finish_collection_task
+        def gated_finish(*args,**kwargs):
+            if not terminal_ready.is_set():
+                raise OSError("controlled terminal Tasks write unavailable")
+            return original_finish(*args,**kwargs)
+        monkeypatch.setattr(runtime_optical,"finish_collection_task",gated_finish)
+        monkeypatch.setattr(batch_optical,"finish_collection_task",gated_finish)
+    target={"device_id":str(f.ap),"address_id":str(f.backup),"ac_id":str(detail.controller_id),"role":address.role,"address":address.address}
+    with open_catalog_collection_scheduler(runtime_shared=True) as scheduler:
+        app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token="b"*32)
+        view=_ReadOnlySite(f.site.directory,f.site.site_id,Event(),domains=("static",))
+        install_persistent_fit_ap_optical_route(app,view,f.launch,runtime_owner=f.coordinator,scheduler=scheduler)
+        query={"site_id":str(f.site.site_id),"requested_launch_id":f.launch}
+        headers={DESKTOP_SESSION_HEADER:"b"*32}
+        msg={"command":"start-fit-ap-batch","site_id":query["site_id"],"launch_id":f.launch,"request_id":"d"*32,"targets":[target]}
+        out=StringIO()
+        assert optical_batch_private_command(msg,coordinator=f.coordinator,site_id=f.site.site_id,launch_id=f.launch,running=lambda:True,output=out)
+        with TestClient(app) as client:
+            deadline=monotonic()+10
+            while monotonic()<deadline:
+                state=client.get("/api/v2/integer/catalog/fit-ap-optical/batch/status",params=query,headers=headers).json()
+                if state["status"] not in ("running","preflight"):break
+                sleep(.01)
+            else:pytest.fail("failed raw slot admission did not finalize")
+        row=state["items"][0]
+        assert len(provisioned)==1 and not f.calls
+        if terminal_uncertain:
+            assert state["status"]=="drain_unconfirmed" and row["state"]=="drain_unconfirmed"
+            assert row["reason"]=="admission_terminal_unconfirmed"
+            with f.runtime.hold_site() as (site,_,__):
+                assert read_collection_task(site,int(row["task_id"])).state=="ADMITTED"
+            f.coordinator.request_shutdown()
+            assert not f.coordinator.shutdown_drained
+            with TestClient(app) as client:
+                stop="/api/v2/integer/catalog/fit-ap-optical/batch/stop"
+                blocked=client.post(stop,params=query|{"batch_id":"d"*32},headers=headers)
+                assert blocked.json()["status"]=="drain_unconfirmed"
+                terminal_ready.set()
+                recovered=client.post(stop,params=query|{"batch_id":"d"*32},headers=headers)
+                assert recovered.status_code==200,recovered.text
+                state=recovered.json()
+                new_row=state["items"][0]
+                assert (new_row["task_id"],new_row["session_id"])==(row["task_id"],row["session_id"])
+                row=new_row
+        assert state["status"]=="partial" and row["state"]=="failed" and row["reason"]=="native_preparation_failed"
+        assert str(row["session_id"])==str(provisioned[0]) and row["task_id"] is not None
+        with f.runtime.hold_site() as (site,_,__):
+            actual=read_collection_task(site,int(row["task_id"]))
+            history=read_collection_history_task(site,actual.task_id)
+            assert actual.state==actual.outcome=="FAILED" and history.outcome=="FAILED"
+            assert history.address_id==f.backup and history.role==address.role and history.raw_receipt_sha256 is None
+        assert row["raw_receipt_sha256"] is None and row["fact_count"] is None
+        assert scheduler.budget_snapshot()["dispatched_slots"]==0 and scheduler.budget_snapshot()["parked_native_slots"]==0
+        assert f.runtime.collector_guard_drained
+    f.coordinator.request_shutdown()
+    assert f.coordinator.shutdown_drained
