@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
-import { DESKTOP_IPC, type BackendStatus, type BackendDownloadRequest, type V2NativeCollectionRequest, type V2NativeTerminalRequest, type V2OpticalBatchTarget, type V2AcResourceBatchTarget, type V2ConfigExportRequest, type V2ConfigBatchTarget, type V2SwitchBatchRequest, type V2MeshBatchRequest } from '../shared/bridge'
+import { DESKTOP_IPC, type BackendStatus, type BackendDownloadRequest, type V2NativeCollectionRequest, type V2NativeTerminalRequest, type V2NativeTerminalSnapshotRequest, type V2OpticalBatchTarget, type V2AcResourceBatchTarget, type V2ConfigExportRequest, type V2ConfigBatchTarget, type V2SwitchBatchRequest, type V2MeshBatchRequest } from '../shared/bridge'
 
 import { validateClipboardText } from '../shared/validation'
 
@@ -24,6 +24,7 @@ contextBridge.exposeInMainWorld('netconsoleDesktop', Object.freeze({
   exportV2ConfigSnapshot: (request:V2ConfigExportRequest) => ipcRenderer.invoke('netconsole:v2-catalog:config-export',request),
   requestV2NativeTerminal: (request: V2NativeTerminalRequest) => ipcRenderer.invoke('netconsole:v2-catalog:native-terminal',request),
   downloadV2NativeSftp: (request: {handle:string;remotePath:string}) => ipcRenderer.invoke('netconsole:v2-catalog:sftp-download',request),
+  saveV2NativeTerminalSnapshot: (request:V2NativeTerminalSnapshotRequest) => ipcRenderer.invoke('netconsole:v2-catalog:terminal-snapshot',request),
   mkdirV2NativeSftp: (request:{handle:string;remoteDirectory:string;name:string}) => ipcRenderer.invoke('netconsole:v2-catalog:sftp-mkdir',request),
   renameV2NativeSftp: (request:{handle:string;remoteSource:string;name:string}) => ipcRenderer.invoke('netconsole:v2-catalog:sftp-rename',request),
   deleteV2NativeSftp: (request:{handle:string;remoteSource:string}) => ipcRenderer.invoke('netconsole:v2-catalog:sftp-delete',request),

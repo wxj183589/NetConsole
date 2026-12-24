@@ -11,7 +11,7 @@ import type {
   NativeActionResult,
   V2NativeCollectionRequest,
   V2NativeCollectionResult,
-  V2NativeTerminalRequest, V2NativeTerminalResult,
+  V2NativeTerminalRequest, V2NativeTerminalResult, V2NativeTerminalSnapshotRequest,
   V2ConfigBatchTarget, V2OpticalBatchTarget, V2AcResourceBatchTarget, V2OpticalBatchResult,
   V2SwitchBatchRequest, V2SwitchBatchResult, V2MeshBatchRequest, V2MeshBatchResult,
   SelectDirectoryResult,
@@ -54,6 +54,7 @@ export interface PlatformAdapter {
   cancelV2MeshBatch?(): Promise<{status: 'requested' | 'idle'}>
   recoverV2NativeCollection?(request: V2NativeCollectionRequest): Promise<{status:"drained"|"unconfirmed"}>
   configureV2Ssh?(request: {deviceId:string,addressId:string}): Promise<{status:'accepted' | 'cancelled' | 'failed' | 'unconfirmed'}>
+  saveV2NativeTerminalSnapshot?(request:V2NativeTerminalSnapshotRequest):Promise<{status:'saved'|'cancelled'|'exists'|'failed'}>
   requestV2NativeTerminal?(request: V2NativeTerminalRequest): Promise<V2NativeTerminalResult>
   exportV2ConfigSnapshot?(request:V2ConfigExportRequest):Promise<V2ConfigExportResult>
   downloadV2NativeSftp?(request:{handle:string;remotePath:string}):Promise<{status:'saved'|'cancelled'|'exists'|'failed'}>

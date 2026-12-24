@@ -109,6 +109,14 @@ export interface V2NativeTerminalRequest {
   readonly addressId: string
   readonly protocol: 'SSH' | 'TELNET'
 }
+export interface V2NativeTerminalSnapshotRequest extends V2NativeTerminalRequest {
+  readonly siteId:string
+  readonly launchId:string
+  readonly handle:string
+  readonly role:'PRIMARY'|'BACKUP'
+  readonly text:string
+  readonly truncated:boolean
+}
 export interface V2NativeTerminalSession {
   readonly session_handle: number | string
   readonly device_id: number | string
@@ -594,6 +602,7 @@ export interface NetConsoleDesktopBridge {
   cancelV2MeshBatch?(): Promise<V2MeshBatchCancelResult>
   recoverV2NativeCollection?(request: V2NativeCollectionRequest): Promise<{status:"drained"|"unconfirmed"}>
   configureV2Ssh?(request: {deviceId:string,addressId:string}): Promise<{status:'accepted' | 'cancelled' | 'failed' | 'unconfirmed'}>
+  saveV2NativeTerminalSnapshot?(request:V2NativeTerminalSnapshotRequest):Promise<{status:'saved'|'cancelled'|'exists'|'failed'}>
   requestV2NativeTerminal?(request: V2NativeTerminalRequest): Promise<V2NativeTerminalResult>
   exportV2ConfigSnapshot?(request:V2ConfigExportRequest):Promise<V2ConfigExportResult>
   downloadV2NativeSftp?(request:{handle:string;remotePath:string}):Promise<{status:'saved'|'cancelled'|'exists'|'failed'}>
