@@ -57,6 +57,8 @@ const batchAvailable=computed(()=>getRuntimeConfig().v2ConfigBatch===true&&!!con
 const groupSelection=ref<InventoryDevice[]>([]),groupRole=ref<"PRIMARY"|"BACKUP">("PRIMARY")
 const previewBusy=ref(false);let previewRequest:AbortController|undefined
 const groupTargets=ref<BatchTarget[]>([]),group=ref<ConfigBatchStatus>(),groupPending=ref(false)
+const groupStatusVerified=ref(false)
+const groupStatusError=ref('')
 const groupBusy=computed(()=>groupPending.value||['preflight','running','drain_unconfirmed'].includes(group.value?.status??''))
 let groupRequest:AbortController|undefined,groupTimer:ReturnType<typeof setTimeout>|undefined
 function addGroupTarget(){
@@ -93,24 +95,27 @@ function removeGroupTarget(index:number){
   cancelGroupPreview();groupTargets.value.splice(index,1)
 }
 function resetGroup(){
-  groupRequest?.abort();cancelGroupPreview();clearTimeout(groupTimer);groupSelection.value=[];groupTargets.value=[];group.value=undefined;groupPending.value=false
+  groupRequest?.abort();cancelGroupPreview();clearTimeout(groupTimer);groupSelection.value=[];groupTargets.value=[];group.value=undefined;groupPending.value=false;groupStatusVerified.value=false;groupStatusError.value=''
 }
 async function refreshGroup(expected?:string,stop=false){
   const scope=context()
   if(!scope||!batchAvailable.value||disposed)return
   groupRequest?.abort();clearTimeout(groupTimer)
+  groupStatusVerified.value=false
   const call=groupRequest=new AbortController()
   try{
     const value=await readConfigBatch(scope,call.signal,stop?expected:undefined)
     if(!scopeSame(scope)||call.signal.aborted||groupRequest!==call)return
     if(expected&&value.batch_id!==expected)throw new Error('批次已变化')
     group.value=value
+    groupStatusVerified.value=true
+    groupStatusError.value=''
     if(['preflight','running','drain_unconfirmed'].includes(value.status))groupTimer=setTimeout(()=>void refreshGroup(value.batch_id??undefined),1000)
-  }catch{if(scopeSame(scope)&&!call.signal.aborted)error.value='配置批次状态未确认；请刷新核验，不重复提交'}
+  }catch{if(scopeSame(scope)&&!call.signal.aborted)groupStatusError.value='配置批次状态未确认；请刷新核验，不重复提交'}
 }
 async function startGroup(){
   const scope=context(),start=getPlatformAdapter().startV2ConfigBatch
-  if(!scope||!batchAvailable.value||!start||!groupTargets.value.length||busy.value||groupBusy.value||previewBusy.value)return
+  if(!scope||!batchAvailable.value||!start||!groupTargets.value.length||busy.value||groupBusy.value||previewBusy.value||!groupStatusVerified.value)return
   const selected=groupTargets.value.map(({name,...t})=>t)
   groupPending.value=true
   try{
@@ -336,10 +341,11 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
   <div v-if="available&&batchAvailable" class="content-card" data-testid="config-batch">
     <div class="card-heading"><div><h2>批量只读配置采集</h2><p>逐项选择已登记设备地址，使用各地址本机已保存的凭据；全部预检通过才采集。</p></div>
       <div class="heading-actions"><el-select v-model="groupRole" aria-label="勾选设备管理地址角色"><el-option label="主管理地址" value="PRIMARY"/><el-option label="备用管理地址" value="BACKUP"/></el-select><el-button :disabled="!groupSelection.length||groupSelection.length>64||groupBusy" :loading="previewBusy" @click="addCheckedGroup">加入勾选设备（{{groupSelection.length}}）</el-button><el-button :disabled="!target()||groupBusy||groupTargets.length>=64" @click="addGroupTarget">将当前设备地址加入批次</el-button>
-      <el-button type="primary" :disabled="!groupTargets.length||busy||groupBusy||previewBusy" :loading="groupPending" @click="startGroup">批量只读采集（{{groupTargets.length}}）</el-button>
+      <el-button type="primary" :disabled="!groupTargets.length||busy||groupBusy||previewBusy||!groupStatusVerified" :loading="groupPending" @click="startGroup">批量只读采集（{{groupTargets.length}}）</el-button>
       <el-button :disabled="groupBusy" @click="clearGroupTargets">清空范围</el-button>
       <el-button @click="refreshGroup()">刷新批次状态</el-button>
       <el-button type="warning" :disabled="!group?.batch_id||!['preflight','running'].includes(group.status)" @click="refreshGroup(group?.batch_id??undefined,true)">停止批次</el-button></div></div>
+    <el-alert v-if="groupStatusError" :title="groupStatusError" type="warning" :closable="false"/>
     <div v-for="(item,index) in groupTargets" :key="item.device_id+':'+item.address_id">{{item.name}} · {{item.role==='PRIMARY'?'主':'备'}} {{item.address}} <el-button link :disabled="groupBusy" @click="removeGroupTarget(index)">移除</el-button></div>
     <el-alert v-if="group?.status==='drain_unconfirmed'" title="原采集资源尚未确认关闭，不能继续提交，请在任务中心核验。" type="warning" :closable="false"/>
     <div v-for="item in group?.items??[]" :key="item.device_id+':'+item.address_id">{{item.role==='PRIMARY'?'主':'备'}} {{item.address}} · {{batchStateLabel[item.state]}} · Task {{item.task_id||'—'}} · Session {{item.session_id||'—'}} · Facts {{item.fact_count??'—'}} · Raw receipt {{item.raw_receipt_sha256||'—'}}
