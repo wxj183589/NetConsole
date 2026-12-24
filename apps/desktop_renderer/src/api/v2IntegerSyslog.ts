@@ -47,6 +47,7 @@ export interface IntegerSyslogStatus {
     examined_runs?: number
     unconfirmed_runs?: number
     more_candidates?: boolean
+    checkpoint_state?: 'VERIFIED' | 'RESET' | 'UNCONFIRMED'
   }
   runtime_owner?: boolean
   runtime_admission?: boolean

@@ -12,7 +12,7 @@ from netconsole.application.rail_transit.v2_persistent_syslog_history import (
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import TrustedPersistentSyslogRawRun, _INITIAL_CHAIN
 from netconsole.application.rail_transit.v2_persistent_syslog_segment import _canonical
 from netconsole.backend.v2_product_syslog_evidence import ProtectedSyslogSegmentEvidence
-from netconsole.core.v2_integer_identity import require_id
+from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, finish_collection_task, read_completed_syslog_raw_binding,
     read_native_syslog_raw_only_runs, read_syslog_finalization_binding,
@@ -62,7 +62,117 @@ class _RecoveryPageExhausted(Exception):
     pass
 
 
-def recover_latest_closed_syslog_finalization(runtime, *, before_run_id=None):
+def _checkpoint_scope(runtime, identity):
+    pins = runtime.pins
+    location = runtime._selection.location
+    return dict(kind="netconsole-v2-syslog-recovery-checkpoint", schema=1,
+                site_id=encode_id(runtime.enrollment.site_id), source_id=encode_id(identity.source_id),
+                generation_id=encode_id(identity.generation_id), control_volume_id=location.volume_id,
+                control_file_id=location.file_id, root_volume_id=runtime.enrollment.approved_root_volume_id,
+                root_file_id=runtime.enrollment.approved_root_file_id, guard_file_id=pins.reservation.guard_file_id,
+                static_file_id=pins.static_file_id, dynamic_file_id=pins.dynamic_file_id,
+                tasks_file_id=pins.tasks_file_id, history_file_id=pins.history_file_id, raw_layer_id=pins.raw_layer_id)
+
+
+def _checkpoint_image(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+
+def _checkpoint_observation(runtime, control, path, held):
+    """A protected cursor is only a paging hint, never Raw or Facts authority."""
+    try:
+        handle, file_id = _pin_raw_object(control, path, held)
+    except FileNotFoundError:
+        return None
+    p = runtime.pins
+    forbidden = {control.file_id, runtime._local_profile_id, p.static_file_id, p.dynamic_file_id,
+                 p.history_file_id, p.tasks_file_id, p.raw_layer_id, p.reservation.guard_file_id,
+                 runtime.enrollment.approved_root_file_id}
+    if file_id in forbidden:
+        raise PermissionError("Syslog recovery checkpoint aliases a protected object")
+    return file_id, control.api.read_snapshot(handle, control.api.snapshot_length(handle,4096))
+
+
+def _read_recovery_checkpoint(runtime):
+    with runtime.hold_site(exclusive=True) as (site, _, __), runtime.hold_local_source(site) as identity, \
+            _protected_profile(runtime._selection.location.directory) as control, ExitStack() as held:
+        scope = _checkpoint_scope(runtime, identity)
+        if (control.volume_id,control.file_id)!=(scope["control_volume_id"],scope["control_file_id"]):
+            raise PermissionError("Syslog recovery checkpoint CONTROL changed")
+        path = control.canonical_root / f"syslog-recovery-site-{site.site_id}.json"
+        prior = _checkpoint_observation(runtime,control,path,held)
+        if prior is None:
+            return None, scope, prior, False
+        try:
+            value = json.loads(prior[1])
+            if (type(value) is not dict or set(value)!=set(scope)|{"before_run_id"}
+                    or _checkpoint_image(value)!=prior[1] or type(value["schema"]) is not int
+                    or any(type(value[k]) is not type(v) or value[k]!=v for k,v in scope.items())):
+                raise ValueError("Syslog recovery checkpoint scope differs")
+            before = value["before_run_id"]
+            return None if before is None else decode_id(before), scope, prior, False
+        except (ValueError, TypeError):
+            # Interrupted or stale checkpoint is not used to skip any run.
+            # The exact protected file can be reset to a new verified cursor
+            # after a fresh bounded scan. Original evidence remains untouched.
+            return None, scope, prior, True
+
+
+def _save_recovery_checkpoint(runtime, scope, prior, before):
+    from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
+    from netconsole.backend import v2_product_runtime_heartbeat as native_io
+    if prior is None and before is None:
+        return
+    value = _checkpoint_image({**scope,"before_run_id":None if before is None else encode_id(before)})
+    with runtime.hold_site(exclusive=True) as (site, _, __), runtime.hold_local_source(site) as identity, \
+            _protected_profile(runtime._selection.location.directory) as control:
+        if _checkpoint_scope(runtime,identity)!=scope or (control.volume_id,control.file_id)!=(scope["control_volume_id"],scope["control_file_id"]):
+            raise PermissionError("Syslog recovery checkpoint scope changed")
+        path = control.canonical_root / f"syslog-recovery-site-{site.site_id}.json"
+        with ExitStack() as held:
+            if _checkpoint_observation(runtime,control,path,held)!=prior:
+                raise PermissionError("Syslog recovery checkpoint changed before publish")
+            if prior is not None and prior[1]==value:
+                return
+        with ExitStack() as held:
+            if prior is None:
+                p=runtime.pins
+                handle,file_id=_create_file(control,path,held,{control.file_id,runtime._local_profile_id,
+                    p.static_file_id,p.dynamic_file_id,p.tasks_file_id,p.history_file_id,p.raw_layer_id,
+                    p.reservation.guard_file_id,runtime.enrollment.approved_root_file_id})
+            else:
+                handle,file_id=_pin_raw_object(control,path,held,write=True)
+                if file_id!=prior[0] or control.api.read_snapshot(handle,control.api.snapshot_length(handle,4096))!=prior[1]:
+                    raise PermissionError("Syslog recovery checkpoint write target differs")
+            native_io._write_marker_handle(handle,value)
+        with ExitStack() as held:
+            if _checkpoint_observation(runtime,control,path,held)!=(file_id,value):
+                raise PermissionError("Syslog recovery checkpoint durable readback differs")
+
+
+def recover_latest_closed_syslog_finalization(runtime):
+    """Resume bounded recovery across independent product launches."""
+    try:
+        before,scope,prior,reset = _read_recovery_checkpoint(runtime)
+    except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError):
+        # Unsafe alias or unavailable native pin: never trust a cursor, nor
+        # overwrite the unknown object. Scan conservatively from newest.
+        result=_recover_finalization_page(runtime)
+        result.pop("next_before_run_id",None)
+        result["checkpoint_state"]="UNCONFIRMED"
+        return result
+    result=_recover_finalization_page(runtime,before_run_id=before)
+    cursor=result.pop("next_before_run_id",None)
+    try:
+        _save_recovery_checkpoint(runtime,scope,prior,cursor)
+    except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError):
+        result["checkpoint_state"]="UNCONFIRMED"
+    else:
+        result["checkpoint_state"]="RESET" if reset else "VERIFIED"
+    return result
+
+
+def _recover_finalization_page(runtime, *, before_run_id=None):
     """Reconcile a bounded distinct-run page, never remap or reconstruct Facts."""
     with runtime.hold_site() as (site, _, __):
         candidates, next_before = read_native_syslog_raw_only_runs(site,before_run_id=before_run_id)
@@ -70,6 +180,7 @@ def recover_latest_closed_syslog_finalization(runtime, *, before_run_id=None):
             # The earlier page was exhausted by successful recovery. Cycle
             # back once to look for remaining candidates in a newer run.
             candidates, next_before = read_native_syslog_raw_only_runs(site)
+            before_run_id=None
     if not candidates:
         return {"state":"NONE","promoted_segments":0}
     budget=[4096]

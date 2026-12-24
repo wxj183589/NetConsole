@@ -1,4 +1,5 @@
 """Ordinary product Syslog dual-protocol sockets, native Raw/Facts and restart."""
+import json
 import socket
 import pytest
 
@@ -1316,8 +1317,8 @@ def test_live_syslog_reconfigure_explicit_drain_commit_restart(monkeypatch,tmp_p
         assert all(str(row["device_id"])=="11" and str(row["address_id"])=="22" for row in rows)
 
 
-@pytest.mark.parametrize("newer_missing,damaged",[(1,False),(1,True),(4,False)])
-def test_native_syslog_recovery_does_not_starve_older_verified_run(monkeypatch,tmp_path,enrolled,newer_missing,damaged):
+@pytest.mark.parametrize("newer_missing,damaged,checkpoint_fault",[(1,False,None),(1,True,None),(4,False,None),(4,True,"torn"),(4,False,"generation"),(4,False,"write")])
+def test_native_syslog_recovery_does_not_starve_older_verified_run(monkeypatch,tmp_path,enrolled,newer_missing,damaged,checkpoint_fault):
     from netconsole.backend import v2_product_runtime_syslog_history as replay
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
@@ -1372,11 +1373,11 @@ def test_native_syslog_recovery_does_not_starve_older_verified_run(monkeypatch,t
     original={path:path.read_bytes() for run in runs for path in run.iterdir()}
     old_rows,old_tasks=runtime_syslog_finalization_rows(leaf)
     assert len(old_rows)==1 and len(old_tasks)==newer_missing+1 and all(row[0]=="RAW_ONLY" for row in old_tasks)
-    current=ProductRuntimeAdmission(owned._selection,owned._receipt,"c"*32)
-    scope={"site_id":str(current.enrollment.site_id),"launch_id":current.launch_id}
-    with catalog.open_v2_persistent_catalog(current.enrollment,session_token=token,launch_id=current.launch_id,
-            runtime_admission=current,live_static_enrollment=current.live_static_enrollment) as app,TestClient(app) as client:
-        def launch_new():
+    def launch_new(launch_id):
+        current=ProductRuntimeAdmission(owned._selection,owned._receipt,launch_id)
+        scope={"site_id":str(current.enrollment.site_id),"launch_id":current.launch_id}
+        with catalog.open_v2_persistent_catalog(current.enrollment,session_token=token,launch_id=current.launch_id,
+                runtime_admission=current,live_static_enrollment=current.live_static_enrollment) as app,TestClient(app) as client:
             status=client.get(url+"/status",params=scope,headers=headers).json()
             if not status["runtime_admission"]:
                 assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
@@ -1387,20 +1388,50 @@ def test_native_syslog_recovery_does_not_starve_older_verified_run(monkeypatch,t
                 forbid_remap.setattr(facts_repo,"_map_approved_static",lambda *_:pytest.fail("old recovery must not remap Facts"))
                 started=client.post(url+"/reopen",params=scope,headers=headers)
             assert started.status_code==200,started.text
-            return started.json()["finalization_recovery"]
-        result=launch_new()
-        if newer_missing==4:
-            assert result["state"]=="UNCONFIRMED" and result["examined_runs"]==4 and result["promoted_segments"]==0 and result["more_candidates"]
             assert client.post(url+"/stop",params=scope,headers=headers).status_code==200
-            result=launch_new()
-            assert result["state"]=="RECOVERED" and result["examined_runs"]==1
-        else:
-            assert result["state"]=="PARTIAL" and result["examined_runs"]==2 and result["unconfirmed_runs"]==1
-        assert result["promoted_segments"]==1
-        rows,after=runtime_syslog_finalization_rows(leaf)
-        assert rows==old_rows
-        assert after==[("OBSERVED",old_tasks[0][1]),*old_tasks[1:]]
-        assert client.post(url+"/stop",params=scope,headers=headers).status_code==200
+            return started.json()["finalization_recovery"]
+    checkpoint=control/f"syslog-recovery-site-{owned.enrollment.site_id}.json"
+    if checkpoint_fault=="write":
+        from netconsole.backend import v2_product_runtime_heartbeat as native_io
+        writer=native_io._write_marker_handle
+        def interrupted(path,value):
+            if path==checkpoint:
+                path.write_bytes(value[:14])
+                raise OSError("fixture interrupted checkpoint write")
+            return writer(path,value)
+        with monkeypatch.context() as stop_checkpoint:
+            stop_checkpoint.setattr(native_io,"_write_marker_handle",interrupted)
+            result=launch_new("c"*32)
+        assert result["checkpoint_state"]=="UNCONFIRMED"
+    else:
+        result=launch_new("c"*32)
+        assert result["checkpoint_state"]=="VERIFIED"
+    if newer_missing==4:
+        assert result["state"]=="UNCONFIRMED" and result["examined_runs"]==4 and result["promoted_segments"]==0 and result["more_candidates"]
+        if checkpoint_fault=="torn":
+            checkpoint.write_bytes(b'{"schema":')
+        elif checkpoint_fault=="generation":
+            stale=json.loads(checkpoint.read_bytes())
+            stale["generation_id"]=str(int(stale["generation_id"])+1)
+            checkpoint.write_bytes(json.dumps(stale,sort_keys=True,separators=(",",":")).encode())
+        if checkpoint_fault:
+            # Bad/partial checkpoint cannot skip anything or hide uncertainty;
+            # an independent launch repeats only the bounded first page.
+            retry=launch_new("f"*32)
+            assert retry["checkpoint_state"]=="RESET" and retry["examined_runs"]==4 and retry["more_candidates"]
+            assert retry["promoted_segments"]==0 and retry["state"]=="UNCONFIRMED"
+        assert json.loads(checkpoint.read_bytes())["before_run_id"] is not None
+        # Process-owned runtime is destroyed, not a second call on the same object.
+        result=launch_new("e"*32)
+        assert result["checkpoint_state"]=="VERIFIED"
+        assert json.loads(checkpoint.read_bytes())["before_run_id"] is None
+        assert result["state"]=="RECOVERED" and result["examined_runs"]==1
+    else:
+        assert result["state"]=="PARTIAL" and result["examined_runs"]==2 and result["unconfirmed_runs"]==1
+    assert result["promoted_segments"]==1
+    rows,after=runtime_syslog_finalization_rows(leaf)
+    assert rows==old_rows
+    assert after==[("OBSERVED",old_tasks[0][1]),*old_tasks[1:]]
     assert all(path.read_bytes()==data for path,data in original.items())
     cold=ProductRuntimeAdmission(owned._selection,owned._receipt,"d"*32)
     low,high=runtime_syslog_test_receive_bounds(leaf)

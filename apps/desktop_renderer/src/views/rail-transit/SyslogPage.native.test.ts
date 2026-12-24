@@ -304,14 +304,30 @@ describe('mature Syslog native page', () => {
 
   it('states the bounded older recovery continuation without claiming all prior runs recovered',async()=>{
     nativeApi.status.mockResolvedValue({...readyStatus,runtime_owner:true,runtime_admission:true,
-      finalization_recovery:{state:'UNCONFIRMED',promoted_segments:0,examined_runs:4,unconfirmed_runs:4,more_candidates:true}})
+      finalization_recovery:{state:'UNCONFIRMED',promoted_segments:0,examined_runs:4,unconfirmed_runs:4,more_candidates:true,checkpoint_state:'VERIFIED'}})
     const wrapper=shallowMount(SyslogPage)
     try {
       await flushPromises()
       const message=wrapper.get('[data-testid="mature-syslog-finalization-recovery"]').text()
       expect(message).toContain('本轮核查 4 个历史运行，仍未确认 4 个')
-      expect(message).toContain('还有更早候选，同一软件会话下次启动监听时继续核查')
+      expect(message).toContain('还有更早候选，下次启动监听时继续核查')
       expect(message).not.toContain('本轮已恢复')
+    } finally {wrapper.unmount()}
+  })
+
+  it.each([
+    ['UNCONFIRMED','恢复续页状态尚未确认'],
+    ['RESET','旧恢复进度无效'],
+  ] as const)('shows checkpoint %s without false recovery',async(checkpoint_state,text)=>{
+    nativeApi.status.mockResolvedValue({...readyStatus,runtime_owner:true,runtime_admission:true,
+      finalization_recovery:{state:'UNCONFIRMED',promoted_segments:0,examined_runs:4,unconfirmed_runs:4,more_candidates:true,checkpoint_state}})
+    const wrapper=shallowMount(SyslogPage)
+    try {
+      await flushPromises()
+      const message=wrapper.get('[data-testid="mature-syslog-finalization-recovery"]').text()
+      expect(message).toContain(text)
+      expect(message).not.toContain('本轮已恢复')
+      if (checkpoint_state==='UNCONFIRMED') expect(message).not.toContain('下次启动监听时继续核查')
     } finally {wrapper.unmount()}
   })
 
