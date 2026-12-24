@@ -85,3 +85,31 @@ def test_duplicate_transfer_does_not_hide_another_unconfirmed_import(tmp_path, m
         )
 
     assert marker.exists()
+
+def test_machine_ledger_huge_revision_is_rejected_before_checkpoint_changes(tmp_path, monkeypatch):
+    from netconsole.core.v2_integer_identity import SQLITE_MAX_ID
+
+    ledger_path = tmp_path / "raw" / "machine-transfer" / "import-ledger.json"
+    ledger_path.parent.mkdir(parents=True)
+    package_id = "a" * 64
+    manifest = {"site_id": 503, "source_id": 17, "generation_id": 23, "revision": SQLITE_MAX_ID}
+    ledger_path.write_bytes(_canonical({"schema": 1, "packages": [{
+        "package_id": package_id, "source_id": 17, "generation_id": 23,
+        "revision": SQLITE_MAX_ID, "device_bindings": [], "task_bindings": [],
+    }]}))
+    marker = ledger_path.with_name("import-pending.json")
+    marker.write_bytes(_canonical({
+        **manifest, "package_id": package_id, "schema": 2,
+        "bindings": [], "tasks": [], "inflight": None,
+    }))
+    monkeypatch.setattr(transfer, "_read_package", lambda _: (package_id, manifest, [], [], {}))
+
+    ledger_before = ledger_path.read_bytes()
+    marker_before = marker.read_bytes()
+    with pytest.raises(ValueError, match="revision sequence"):
+        transfer.import_machine_return(
+            SimpleNamespace(site_id=503, directory=tmp_path), tmp_path / "return.zip",
+            source_id=17, generation_id=23,
+        )
+    assert ledger_path.read_bytes() == ledger_before
+    assert marker.read_bytes() == marker_before

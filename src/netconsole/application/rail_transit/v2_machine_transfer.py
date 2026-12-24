@@ -1455,7 +1455,9 @@ def _read_ledger(path: Path) -> list[dict[str, object]]:
                         raise ValueError("machine transfer import ledger contains duplicate task identity")
                     tasks.add(remote)
     for scope, revisions in revisions_by_source.items():
-        if revisions != set(range(1, max(revisions) + 1)):
+        # Positive unique revisions must fill [1, max] exactly. Never allocate
+        # a range proportional to an untrusted revision from a tiny ledger.
+        if len(revisions) != max(revisions):
             raise ValueError(f"machine transfer import ledger revision sequence is invalid for {scope}")
     return packages
 
