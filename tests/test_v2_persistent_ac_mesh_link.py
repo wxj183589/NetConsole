@@ -847,6 +847,17 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
         assert result.json()["task_id"]!=second.json()["task_id"]
         second_original=client.get(f"/api/v2/integer/collection-history/{second.json()['task_id']}/raw",params={"site_id":"8","requested_launch_id":launch},headers=headers)
         assert second_original.status_code==200 and second_original.content==_RESPONSE.encode()
+        second_selection=second_params|{"role":"PRIMARY","session_id":str(second.json()["session_id"]),
+                                       "receipt_sha256":second.json()["raw_receipt_sha256"]}
+        second_exact=f"/api/v2/integer/history-index/ac-mesh/{second.json()['task_id']}/result"
+        exact_result=client.get(second_exact,params=second_selection,headers=headers)
+        assert exact_result.status_code==200,exact_result.text
+        result_body=exact_result.json()
+        assert result_body["outcome"]=="OBSERVED" and result_body["fact_count"]==len(result_body["command"]["observations"])
+        assert result_body["command"]["task_id"]==second.json()["task_id"]
+        assert result_body["command"]["raw_sha256"]==sha256(_RESPONSE.encode()).hexdigest()
+        assert client.get(second_exact+"/raw",params=second_selection,headers=headers).content==_RESPONSE.encode()
+        assert client.get(second_exact,params=second_selection|{"device_id":str(old_slot.target.ac_id)},headers=headers).status_code==403
         assert str(result.json()["task_id"])!=str(old_slot.task_id)
         with closing(site._open("tasks")) as db:
             assert db.execute("SELECT source_id FROM collection_admissions WHERE task_id=?",(result.json()["task_id"],)).fetchone()==(local_source,)

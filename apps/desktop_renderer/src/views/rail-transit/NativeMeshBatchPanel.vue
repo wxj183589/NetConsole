@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { getIntegerCatalogDevice, validIntegerId, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail } from '../../api/v2IntegerCatalog'
 import { cancelMeshBatch, startMeshBatch, type V2MeshBatchItemResult, type V2MeshBatchOperation, type V2MeshBatchResult } from '../../api/v2MeshBatch'
 import { activeSiteContext } from '../../stores/siteContext'
 import { getPlatformAdapter, getRuntimeConfig } from '../../platform/runtime'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
+import { getNativeMeshExactResult,getNativeMeshExactRaw,type ExactMeshResult,type ExactMeshResultTarget } from '../../api/v2NativeMrHistory'
+import { wmeshReceivedUtc } from './nativeWmeshHistory'
 
 const props = withDefaults(defineProps<{
   operation: V2MeshBatchOperation
@@ -31,6 +33,53 @@ const historyScope = computed(() => {
   const site = activeSiteContext.value
   return binding && site && site.siteId === binding.siteId && site.revision === binding.launchId ? binding : undefined
 })
+const exactResult=ref<ExactMeshResult>(),exactError=ref(''),exactLoading=ref(false)
+const rawPreview=ref(''),rawLoading=ref(false)
+let evidenceRequest:AbortController|undefined,rawRequest:AbortController|undefined
+const exactTarget=computed<ExactMeshResultTarget|undefined>(()=>{
+  const scope=historyScope.value,item=historyTarget.value
+  if(!scope||!item||!['observed','raw_only'].includes(item.status)||!validIntegerId(String(item.task_id))||
+     !validIntegerId(String(item.session_id))||!item.raw_receipt_sha256||!/^[0-9a-f]{64}$/.test(item.raw_receipt_sha256)||
+     (item.status==='observed'?typeof item.fact_count!=='number'||!Number.isSafeInteger(item.fact_count)||item.fact_count<1:item.fact_count!==null))return
+  return {siteId:scope.siteId,launchId:scope.launchId,deviceId:item.device_id,addressId:item.address_id,address:item.address,role:item.role,
+    operation:props.operation==='ac-mesh-link'?'AC_MESH_LINK':'MR_MESH_LINK',taskId:String(item.task_id),sessionId:String(item.session_id),
+    receiptSha256:item.raw_receipt_sha256,outcome:item.status==='observed'?'OBSERVED':'RAW_ONLY',factCount:item.fact_count??null}
+})
+function resetEvidence(){
+  evidenceRequest?.abort();rawRequest?.abort();evidenceRequest=rawRequest=undefined
+  exactResult.value=undefined;exactError.value='';exactLoading.value=false;rawLoading.value=false;rawPreview.value=''
+}
+async function readBatchResult(){
+  resetEvidence()
+  const target=exactTarget.value
+  if(!target){if(historyTarget.value)exactError.value='本批次尚无可精确核证的任务回执；可单独查询该设备历史。';return}
+  const controller=evidenceRequest=new AbortController()
+  exactLoading.value=true
+  try{
+    const result=await getNativeMeshExactResult(target,controller.signal)
+    if(evidenceRequest===controller&&!controller.signal.aborted)exactResult.value=result
+  }catch(cause){if(evidenceRequest===controller&&!controller.signal.aborted)exactError.value=String(cause)}
+  finally{if(evidenceRequest===controller)exactLoading.value=false}
+}
+async function readBatchRaw(){
+  const target=exactTarget.value,result=exactResult.value
+  if(!target||!result||rawLoading.value)return
+  rawRequest?.abort();const controller=rawRequest=new AbortController()
+  rawPreview.value='';rawLoading.value=true;exactError.value=''
+  try{
+    const bytes=await getNativeMeshExactRaw(target,result.command.raw_sha256,controller.signal)
+    if(rawRequest===controller&&!controller.signal.aborted){
+      const limit=64*1024
+      rawPreview.value=new TextDecoder().decode(bytes.slice(0,limit))+(bytes.length>limit?'\n【仅显示前64 KiB，完整原始响应已核证】':'')
+    }
+  }catch(cause){if(rawRequest===controller&&!controller.signal.aborted)exactError.value=String(cause)}
+  finally{if(rawRequest===controller)rawLoading.value=false}
+}
+watch(historyTarget,()=>void readBatchResult(),{flush:'sync'})
+watch([()=>historyScope.value?.siteId,()=>historyScope.value?.launchId],()=>{
+  historyTarget.value=undefined;items.value=[];resetEvidence()
+},{flush:'sync'})
+onBeforeUnmount(resetEvidence)
 const canStart = computed(() => props.runtimeMode && !props.disabled && !resolving.value && !busy.value
   && selectedIds.value.length > 0 && selectedIds.value.length <= 64
   && selectedIds.value.every(id => {
@@ -145,6 +194,7 @@ async function collect() {
   busy.value = true; error.value = ''; feedback.value = ''; items.value = []
   try {
     const result = await startMeshBatch({ operation: props.operation, targets })
+    if(historyScope.value?.siteId!==scope.siteId||historyScope.value?.launchId!==scope.launchId)return
     items.value = [...result.items]
     historyTarget.value = result.items.find(item => item.status === 'observed' || item.status === 'raw_only')
     emit('finished', result)
@@ -216,16 +266,34 @@ watch(() => props.devices, () => {
         <el-tag :type="item.status === 'observed' ? 'success' : item.status === 'raw_only' ? 'warning' : 'danger'">{{ item.status }}</el-tag>
         <span v-if="item.reason==='target_changed'">管理地址或角色已变化，未继续采集</span>
         <span v-else-if="item.reason==='saved_credential_unavailable'">所选地址本机凭据不可用</span>
-        <el-button v-if="item.status === 'observed' || item.status === 'raw_only'" link size="small" data-testid="native-mesh-batch-history" @click="openHistory(item)">读取该目标 History / Raw</el-button>
+        <el-button v-if="item.status === 'observed' || item.status === 'raw_only'" link size="small" data-testid="native-mesh-batch-history" @click="openHistory(item)">查看本次采集结果</el-button>
         <el-button v-else-if="item.status === 'unconfirmed'" link size="small" data-testid="native-mesh-batch-recover" :disabled="recoveryKey !== ''" @click="recover(item)">确认该目标排空</el-button>
       </div>
     </div>
     <section v-if="historyTarget && historyScope" class="mesh-batch-history" data-testid="native-mesh-batch-history-panel">
+      <h4>本次批次 · {{deviceName(historyTarget.device_id)}} · {{historyTarget.address}}（{{historyTarget.role==='BACKUP'?'备用':'主用'}}）</h4>
+      <el-button size="small" :disabled="exactLoading" data-testid="native-mesh-batch-exact-refresh" @click="readBatchResult">读取本次核证结果</el-button>
+      <p v-if="exactLoading" role="status">正在核对本次任务、原始响应及事实…</p>
+      <el-alert v-if="exactError" :title="exactError" type="warning" :closable="false"/>
+      <template v-if="exactResult">
+        <p data-testid="native-mesh-batch-exact-summary">接收时间 {{wmeshReceivedUtc(exactResult.command.received_ns)}} ·
+          {{exactResult.outcome==='RAW_ONLY'?'仅原始响应已核证，未确认结构化事实':`${exactResult.fact_count} 条已核证链路观察（非连接或切换事件）`}}</p>
+        <ul v-if="exactResult.command.observations.length" data-testid="native-mesh-batch-exact-facts">
+          <li v-for="row in exactResult.command.observations" :key="row.ordinal">
+            {{row.peer_name||row.peer_mac}} · MAC {{row.peer_mac}} · {{row.reported_link_state}} · RSSI {{row.rssi??'未报告'}} ·
+            <template v-if="'local_ap_name' in row">本端 {{row.local_ap_name}} · MAC {{row.local_mac}} · RX {{row.rx_packets}} / TX {{row.tx_packets}}</template>
+            <template v-else>{{row.interface}} · {{row.radio_mode}} · 在线时长 {{row.reported_online_time}} · BSSID {{row.bssid}}</template>
+          </li>
+        </ul>
+        <el-button size="small" :disabled="rawLoading" data-testid="native-mesh-batch-exact-raw" @click="readBatchRaw">回放本次核证原始响应</el-button>
+        <pre v-if="rawPreview" class="mesh-batch-raw" data-testid="native-mesh-batch-exact-raw-preview">{{rawPreview}}</pre>
+      </template>
+      <h4>更多该设备历史（不限本批次）</h4>
       <V2CollectionHistoryPanel
         :key="`${operation}-${historyTarget.device_id}-${historyTarget.address_id}`"
         :site-id="historyScope.siteId" :launch-id="historyScope.launchId"
         :operation="operation === 'mr-mesh-link' ? 'MR_MESH_LINK' : 'AC_MESH_LINK'"
-        :device-id="historyTarget.device_id" :address-id="historyTarget.address_id" :address-role="historyTarget.role" auto-load />
+        :device-id="historyTarget.device_id" :address-id="historyTarget.address_id" :address-role="historyTarget.role" :auto-load="false" />
     </section>
   </section>
 </template>
@@ -235,4 +303,5 @@ watch(() => props.devices, () => {
 .mesh-batch-heading,.mesh-batch-controls,.mesh-batch-target,.mesh-batch-result{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .mesh-batch-heading{justify-content:space-between}.mesh-batch-actions{display:flex;gap:8px}.mesh-batch-heading strong{display:block}.mesh-batch-heading span,.mesh-batch-controls>span{font-size:12px;color:var(--el-text-color-secondary)}
 .mesh-batch-controls .el-select{min-width:320px}.mesh-batch-targets,.mesh-batch-results{display:flex;flex-direction:column;gap:8px}.mesh-batch-target{justify-content:space-between;padding:8px;background:var(--el-bg-color);border-radius:6px}.mesh-batch-target .el-select{min-width:260px}.mesh-batch-result{justify-content:space-between;padding:8px;background:var(--el-bg-color);border-radius:6px}.mesh-batch-result-title{font-size:12px;color:var(--el-text-color-secondary)}
+.mesh-batch-history ul{max-height:240px;overflow:auto}.mesh-batch-raw{max-height:300px;overflow:auto;white-space:pre-wrap;background:var(--el-fill-color-light);padding:10px}
 </style>
