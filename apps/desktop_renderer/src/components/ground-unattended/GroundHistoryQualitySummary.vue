@@ -71,7 +71,7 @@ const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slic
         </tbody>
       </table>
     </div>
-    <p>{{ t('ground.quality.method', 'RTT 百分位采用最近秩。连续未回复仅在本页同一来源、代次、运行和实际探测地址的相邻序号内计算。回传 Heartbeat 使用原运行和原槽位；缺少原身份或原槽位重复时，连续段与缺口不可判定。页边界不续接，序号缺口不计为丢包。') }}</p>
+    <p>{{ t('ground.quality.method', 'RTT 百分位采用最近秩。序号缺口和连续未回复至少需要同一采集身份的两条本页观测。仅比较相同来源、代次和探测地址下的同一运行或快速 Ping 任务。回传 Heartbeat 使用原运行与原槽位，缺少原身份或槽位重复时无法判定。页边界不续接，序号缺口不计为丢包。') }}</p>
   </div>
 </template>
 

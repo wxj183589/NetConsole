@@ -56,7 +56,7 @@ it('does not present unknown returned Heartbeat continuity as zero', async () =>
   heartbeat.mockReset().mockResolvedValue({received_at:stamp,probe_sequence:1,outcome:'REPLY',rtt_ms:3,observed_target:hb.address,timeout_ms:1000,machine_return:true})
   const chart=await verifyPageProbeChart([{target:hb,item}],new AbortController().signal)
   expect(summarizeHistoryQuality([hb],chart.map(r=>r.proof))[0]).toMatchObject({
-    total:1,lossRate:0,rttCount:1,p50:3,missingSequences:null,continuityKnown:false,
+    total:1,missingReplies:0,rttCount:1,p50:3,missingSequences:null,continuityKnown:false,
   })
 })
 it('rejects wrong source identity, missing proof, duplicate or absent observation and cancellation',async()=>{
