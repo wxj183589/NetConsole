@@ -79,8 +79,8 @@ class LocalHostDiagnostic:
             return process.poll() is not None
         return process.poll() is not None and capture.join()
 
-    def run(self,kind,token,target):
-        command=host_diagnostic_command(kind,target)
+    def run(self,kind,token,target,count=None):
+        command=host_diagnostic_command(kind,target,count=count) if kind=="repeat_ping" else host_diagnostic_command(kind,target)
         with self.lock:
             if self.closing or self.request is not None:
                 raise RuntimeError("已有本机诊断尚未结束")
@@ -231,7 +231,7 @@ def install_local_host_diagnostic(app:FastAPI,site,launch_id:str):
     owner=LocalHostDiagnostic()
     def scope(request,response,site_id,requested_launch_id,kind,payload,keys):
         response.headers["Cache-Control"]="no-store"
-        if kind not in ("dns","traceroute","single_ping","interfaces","iperf_client","wireless_scan"):
+        if kind not in ("dns","traceroute","single_ping","repeat_ping","interfaces","iperf_client","wireless_scan"):
             raise HTTPException(404,"未接管的网络诊断")
         if not site.active() or site_id!=str(site.site_id) or requested_launch_id!=launch_id or sorted(key for key,_ in request.query_params.multi_items())!=["requested_launch_id","site_id"]:
             raise HTTPException(409,"本机诊断会话范围已变化")
@@ -241,7 +241,7 @@ def install_local_host_diagnostic(app:FastAPI,site,launch_id:str):
 
     @app.post("/api/v2/integer/local-diagnostic/host/{kind}")
     def run(kind:str,request:Request,response:Response,site_id:str,requested_launch_id:str,payload:object=Body(...)):
-        keys={"request_token","target","authorized"} if kind=="iperf_client" else {"request_token","target"}
+        keys={"request_token","target","authorized"} if kind=="iperf_client" else {"request_token","target","count"} if kind=="repeat_ping" else {"request_token","target"}
         token=scope(request,response,site_id,requested_launch_id,kind,payload,keys)
         if kind=="iperf_client" and payload["authorized"] is not True:
             raise HTTPException(422,"请确认已获得目标流量测试授权")
@@ -249,20 +249,23 @@ def install_local_host_diagnostic(app:FastAPI,site,launch_id:str):
         if type(target) is not str or not target or target.strip()!=target or len(target)>253 or any(ord(c)<32 or ord(c)==127 for c in target):
             raise HTTPException(422,"请输入单个明确诊断目标")
         try:
-            if kind in ("traceroute","single_ping"):
+            if kind in ("traceroute","single_ping","repeat_ping"):
                 address=ipaddress.ip_address(target)
                 if "%" in target or address.is_unspecified or address.is_multicast or str(address)=="255.255.255.255":
                     raise ValueError("请输入单个有效 IP 地址")
             if kind in ("interfaces","wireless_scan") and target!="local":
                 raise ValueError("本机诊断不允许指定远程目标")
-            result=owner.run(kind,token,target)
+            count=payload.get("count")
+            if kind=="repeat_ping" and (type(count) is not int or not 2<=count<=10):
+                raise ValueError("有限连续 Ping 次数须为 2–10")
+            result=owner.run(kind,token,target,count)
         except ValueError as exc:
             raise HTTPException(422,str(exc)) from None
         except RuntimeError as exc:
             raise HTTPException(409,str(exc)) from None
         if kind=="wireless_scan" and "wireless" not in result:
             result["wireless"]=_wireless_observations(result)
-        return {"site_id":site_id,"launch_id":launch_id,"request_token":token,"kind":kind,"target":target,"result":result}
+        return {"site_id":site_id,"launch_id":launch_id,"request_token":token,"kind":kind,"target":target,**({"count":count} if kind=="repeat_ping" else {}),"result":result}
 
     @app.post("/api/v2/integer/local-diagnostic/host/{kind}/stop")
     def stop(kind:str,request:Request,response:Response,site_id:str,requested_launch_id:str,payload:object=Body(...)):

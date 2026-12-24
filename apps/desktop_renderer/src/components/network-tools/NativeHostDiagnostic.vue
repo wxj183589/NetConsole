@@ -5,9 +5,9 @@ import { getRuntimeConfig,getPlatformAdapter,onPlatformRuntimeStatusChanged,down
 import { ApiRequestError } from '../../api/client'
 import { runLocalHostDiagnostic,stopLocalHostDiagnostic,type HostDiagnosticKind,type HostDiagnosticResult } from '../../api/v2LocalHostDiagnostic'
 type Scope=NonNullable<ActiveRuntimeConfig['integerPersistentReadOnly']>
-type Running={scope:Scope;kind:HostDiagnosticKind;token:string;target:string}
+type Running={scope:Scope;kind:HostDiagnosticKind;token:string;target:string;count?:number}
 const props=withDefaults(defineProps<{trafficOnly?:boolean;wirelessOnly?:boolean}>(),{trafficOnly:false,wirelessOnly:false})
-const kind=ref<HostDiagnosticKind>(props.trafficOnly?'iperf_client':props.wirelessOnly?'wireless_scan':'dns'),target=ref(props.trafficOnly?'127.0.0.1':'localhost'),port=ref(5201),authorized=ref(false)
+const kind=ref<HostDiagnosticKind>(props.trafficOnly?'iperf_client':props.wirelessOnly?'wireless_scan':'dns'),target=ref(props.trafficOnly?'127.0.0.1':'localhost'),port=ref(5201),authorized=ref(false),pingCount=ref(4)
 watch([target,port],()=>{authorized.value=false})
 const running=shallowRef<Running>(),result=shallowRef<HostDiagnosticResult>(),error=ref(''),stopping=ref(false)
 const resultRun=shallowRef<Running>(),copyStatus=ref('')
@@ -34,14 +34,15 @@ async function start() {
   if(!scope||running.value||exportBusy.value)return
   const address=(kind.value==='interfaces'||kind.value==='wireless_scan')?'local':target.value.trim()
   if(kind.value==='iperf_client'&&(!authorized.value||!Number.isInteger(port.value)||port.value<1||port.value>65535)){error.value='请填写有效端口并确认目标授权';return}
+  if(kind.value==='repeat_ping'&&(!Number.isInteger(pingCount.value)||pingCount.value<2||pingCount.value>10)){error.value='请输入2–10次有限连续 Ping';return}
   const value=kind.value==='iperf_client'?`${address}:${port.value}`:address
   if(!value||value.length>253||/\s/.test(value)){error.value='请输入单个明确目标';return}
-  const run=running.value={scope,kind:kind.value,token:token(),target:value}
+  const run=running.value={scope,kind:kind.value,token:token(),target:value,...(kind.value==='repeat_ping'?{count:pingCount.value}:{})}
   result.value=undefined;resultRun.value=undefined;copyStatus.value='';selectedRows.value=[];exportStatus.value='';error.value='';stopping.value=false
   try{
     const approved=authorized.value
     authorized.value=false
-    const answer=await runLocalHostDiagnostic(scope,run.kind,run.token,value,approved)
+    const answer=await runLocalHostDiagnostic(scope,run.kind,run.token,value,approved,run.count)
     if(running.value!==run||!sameScope(scope))return
     resultRun.value=run
     result.value=answer
@@ -86,7 +87,7 @@ async function copyResult(){
   const run=resultRun.value, value=result.value
   if(!run||!value||!sameScope(run.scope))return
   copyStatus.value=''
-  const text=[`诊断类型：${run.kind}`,`目标：${(run.kind==='interfaces'||run.kind==='wireless_scan')?'本机':run.target}`,`状态：${statusNames[value.status]}`,`退出码：${value.returncode??'未确认'}`,`输出截断：${value.output_truncated?'是（非完整）':'否'}`,'',value.output].join('\n')
+  const text=[`诊断类型：${run.kind}`,...(run.count!==undefined?[`计划请求次数：${run.count}`]:[]),`目标：${(run.kind==='interfaces'||run.kind==='wireless_scan')?'本机':run.target}`,`状态：${statusNames[value.status]}`,`退出码：${value.returncode??'未确认'}`,`输出截断：${value.output_truncated?'是（非完整）':'否'}`,'',value.output].join('\n')
   try{
     const answer=await getPlatformAdapter().writeClipboardText(text)
     if(resultRun.value===run&&result.value===value&&sameScope(run.scope))copyStatus.value=answer.success?'已复制诊断结果':'复制失败'
@@ -122,13 +123,14 @@ onBeforeUnmount(()=>{unsubscribe();invalidate()})
 </script>
 <template>
   <el-card shadow="never">
-    <template #header><h2 v-if="trafficOnly">流量测试 · iPerf TCP 客户端</h2><h2 v-else-if="wirelessOnly">无线扫描 · 本机当前观测</h2><h2 v-else>网络诊断 · 单个 Ping / DNS 查询 / Traceroute / 本机网卡</h2></template>
+    <template #header><h2 v-if="trafficOnly">流量测试 · iPerf TCP 客户端</h2><h2 v-else-if="wirelessOnly">无线扫描 · 本机当前观测</h2><h2 v-else>网络诊断 · 单个/有限连续 Ping / DNS 查询 / Traceroute / 本机网卡</h2></template>
     <p v-if="trafficOnly">当前已接管本机 iPerf TCP 客户端，单流上传 3 秒、目标速率 1 Mbps；仅向明确授权的 IPv4 服务端发起测试。服务端启动、高频 Ping、UDP、历史流量任务尚未接管。</p>
     <p v-else-if="wirelessOnly">仅在点击后使用本机 Windows 无线网络工具读取当前可见 BSSID；不连接或配置无线网络。显示系统实际返回的字段，不推断轨旁 AP 归属。项目、历史、自动刷新、AP 身份关联尚未接管。</p>
-    <p v-else>仅在开始后使用 Windows 标准系统工具处理单个明确目标。DNS 为主机名，单个 Ping 与 Traceroute 为单个 IP。Ping 仅发送一次请求（等待上限 1 秒），不启动采集任务、不生成历史记录。本机网卡仅读取本机当前配置，不修改网卡或连接设备。诊断命令最长 25 秒，不执行扫描。只检测有权限的目标。</p>
+    <p v-else>仅在开始后使用 Windows 标准系统工具处理单个明确目标。DNS 为主机名，单个 Ping 与 Traceroute 为单个 IP。单个 Ping 发送一次请求；有限连续 Ping 对同一目标发送 2–10 次（每次等待上限 1 秒），不启动采集任务、不生成历史记录。本机网卡仅读取本机当前配置，不修改网卡或连接设备。诊断命令最长 25 秒，不执行扫描。只检测有权限的目标。</p>
     <div class="host-controls">
-      <label v-if="!trafficOnly&&!wirelessOnly">类型 <select v-model="kind" :disabled="Boolean(running)" @change="target=kind==='dns'?'localhost':'127.0.0.1'"><option value="dns">DNS 查询</option><option value="single_ping">单个 Ping</option><option value="interfaces">本机网卡</option><option value="traceroute">Traceroute</option></select></label>
+      <label v-if="!trafficOnly&&!wirelessOnly">类型 <select v-model="kind" :disabled="Boolean(running)" @change="target=kind==='dns'?'localhost':'127.0.0.1'"><option value="dns">DNS 查询</option><option value="single_ping">单个 Ping</option><option value="repeat_ping">有限连续 Ping</option><option value="interfaces">本机网卡</option><option value="traceroute">Traceroute</option></select></label>
       <label v-if="kind!=='interfaces'&&!wirelessOnly">目标 <el-input v-model="target" :disabled="Boolean(running)"/></label>
+      <label v-if="kind==='repeat_ping'">请求次数 <input aria-label="请求次数" type="number" v-model.number="pingCount" min="2" max="10" :disabled="Boolean(running)" /></label>
       <label v-if="trafficOnly">端口 <input type="number" min="1" max="65535" v-model.number="port" :disabled="Boolean(running)" /></label>
       <label v-if="trafficOnly"><input type="checkbox" v-model="authorized" :disabled="Boolean(running)" />我确认目标及流量测试已获授权</label>
       <el-button type="primary" :disabled="Boolean(running)||exportBusy||(trafficOnly&&!authorized)" data-testid="native-host-start" @click="start">{{trafficOnly?'开始 iPerf Client':wirelessOnly?'扫描本机无线网络':'开始诊断'}}</el-button>
@@ -146,6 +148,7 @@ onBeforeUnmount(()=>{unsubscribe();invalidate()})
     </div>
     <el-alert v-if="error" :title="error" type="error" :closable="false"/>
     <template v-if="result">
+      <p v-if="resultRun?.count!==undefined">目标 {{resultRun.target}} · 计划请求 {{resultRun.count}} 次；实际成功、失败及中止数量以系统原始输出为准。</p>
       <p>{{statusNames[result.status]}}<span v-if="result.returncode!==null">（退出码 {{result.returncode}}）</span>。{{trafficOnly?'请依据实际输出判断带宽测试结果。':wirelessOnly?'请依据实际输出判断扫描结果。':'请依据实际输出判断解析或路径结果。'}}</p>
       <el-button data-testid="native-host-copy" @click="copyResult">复制诊断结果</el-button><span role="status">{{copyStatus}}</span>
       <template v-if="wirelessOnly&&result.wireless">

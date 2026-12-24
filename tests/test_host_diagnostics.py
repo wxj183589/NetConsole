@@ -51,3 +51,16 @@ def test_iperf_client_uses_only_bundled_tool_and_fixed_bounded_arguments(monkeyp
     for invalid in ("localhost:5201","0.0.0.0:5201","224.0.0.1:5201","255.255.255.255:5201","127.0.0.1:0","127.0.0.1:65536","127.0.0.1:5201 -t 999","127.0.0.1:5201:1"):
         with pytest.raises(ValueError):
             host_diagnostics.host_diagnostic_command("iperf_client",invalid)
+
+
+def test_repeat_ping_uses_fixed_single_target_and_bounded_count(monkeypatch):
+    monkeypatch.setattr(host_diagnostics, "os", SimpleNamespace(name="nt", environ={}))
+    monkeypatch.setattr(host_diagnostics.Path, "is_file", lambda _: True)
+    assert host_diagnostics.host_diagnostic_command("repeat_ping","::1",count=10)[1:]==["-6","-n","10","-w","1000","::1"]
+    assert host_diagnostics.host_diagnostic_command("repeat_ping","127.0.0.1",count=2)[1:]==["-4","-n","2","-w","1000","127.0.0.1"]
+    for count in (None,True,1,11,2.5,"4"):
+        with pytest.raises(ValueError):
+            host_diagnostics.host_diagnostic_command("repeat_ping","127.0.0.1",count=count)
+    for target in ("127.0.0.0/24","127.0.0.1 -n 9","255.255.255.255","224.0.0.1","::","fe80::1%1"):
+        with pytest.raises(ValueError):
+            host_diagnostics.host_diagnostic_command("repeat_ping",target,count=4)
