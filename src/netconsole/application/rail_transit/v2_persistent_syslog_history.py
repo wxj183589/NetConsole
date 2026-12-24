@@ -143,8 +143,9 @@ def _verify_closed_marker(root, run, held, slot, closed):
         raise ValueError("Syslog run is not the independently approved closed run")
 
 
-def read_held_closed_syslog_rows(site, root, held, approval, *, include_raw=False, include_radio_events=False, include_original_payloads=False, allow_missing_facts=False):
-    """Cold-read one exact closed segment using the caller's already pinned site."""
+def _read_held_closed_syslog_segment(site,root,held,approval):
+    """Exact immutable native Raw and receipt, independent of Facts."""
+
     if type(approval) is not TrustedPersistentSyslogHistory or not site.active():
         raise PermissionError("exact closed Syslog read authority required")
     slot, seal, closed = approval.slot, approval.seal, approval.close
@@ -156,6 +157,21 @@ def read_held_closed_syslog_rows(site, root, held, approval, *, include_raw=Fals
     run = _pin_segment_directory(site, root, held, slot)
     _verify_closed_marker(root, run, held, slot, closed)
     verified, payload, receipt = _read_held_segment_evidence(root, run, held, slot, seal)
+    if not site.active():
+        raise PermissionError("Syslog History lease ended")
+    return verified,payload,receipt
+
+
+def read_held_closed_syslog_raw(site,root,held,approval):
+    """Read exact independently sealed Raw without attempting Facts reconstruction."""
+    _verified,payload,receipt=_read_held_closed_syslog_segment(site,root,held,approval)
+    return payload,receipt
+
+
+def read_held_closed_syslog_rows(site, root, held, approval, *, include_raw=False, include_radio_events=False, include_original_payloads=False, allow_missing_facts=False):
+    """Cold-read one exact closed segment using the caller's already pinned site."""
+    verified,payload,receipt=_read_held_closed_syslog_segment(site,root,held,approval)
+    slot,seal=approval.slot,approval.seal
     rows = _read_verified_syslog_facts(site, _base_rows(slot, seal, verified), required=not allow_missing_facts)
     if not site.active():
         raise PermissionError("Syslog History lease ended")
