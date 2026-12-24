@@ -2067,16 +2067,21 @@ def _plan_resource_address_additions(site,source_id,generation_id,resources):
             for role,address in proposed.items():
                 if mapped is not None and role in existing:
                     continue  # Exact already-bound role is unchanged.
-                # Distinct slots/roles and devices cannot claim the same new
-                # management address during the same import. Historical
-                # already-bound addresses are never silently repurposed.
+                # Native Static allows PRIMARY and BACKUP of the same
+                # device to share a literal IP; their role-scoped integer IDs
+                # remain distinct. A different device still cannot acquire
+                # an already claimed IP through peer resource publication.
                 previous=claims.get(address)
-                key=(mapped if mapped is not None else ("new",remote),role)
+                key=mapped if mapped is not None else ("new",remote)
                 if previous is not None and previous!=key:
                     raise ValueError("incoming resource address claims conflict")
                 claims[address]=key
-                rows=db.execute("SELECT device_id,role FROM management_addresses WHERE address=? LIMIT 2",(address,)).fetchall()
-                if rows:
+                if mapped is None:
+                    conflict=db.execute("SELECT 1 FROM management_addresses WHERE address=? LIMIT 1",(address,)).fetchone()
+                else:
+                    conflict=db.execute("SELECT 1 FROM management_addresses WHERE address=? AND device_id<>? LIMIT 1",
+                                        (address,mapped)).fetchone()
+                if conflict:
                     raise ValueError("incoming resource address conflicts with an existing host address role")
     return additions
 

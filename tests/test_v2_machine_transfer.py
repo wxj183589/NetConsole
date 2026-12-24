@@ -2987,7 +2987,7 @@ def test_opaque_v2_resource_raw_is_not_reprojection_evidence():
         _verify_native_base_return_projection(fact,b'{"kind":"switch-port-inventory"}',site_id=8,source_id=1,generation_id=1)
 
 
-@pytest.mark.parametrize("stage",["normal","before_raw","after_facts"])
+@pytest.mark.parametrize("stage",["normal","before_raw","after_facts","shared_address"])
 def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,enrolled,stage):
     from io import StringIO
     from types import SimpleNamespace
@@ -3006,13 +3006,17 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
     sender,_leaf,_control,pin,_protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
     site=foundation.PersistentIntegerSite(sender.enrollment.root,sender.enrollment.site_id)
     ac=site.save_device("new AC",kind="ac",primary_address="192.0.2.77")
-    switch=site.save_device("new switch",kind="switch",primary_address="192.0.2.78",backup_address="192.0.2.79")
+    backup_ip="192.0.2.78" if stage=="shared_address" else "192.0.2.79"
+    switch=site.save_device("new switch",kind="switch",primary_address="192.0.2.78",backup_address=backup_ip)
     sender_addr=_address_id(site,ac,"PRIMARY","192.0.2.77")
     sender.register_local_source(ac,sender_addr)
     selected=sender.resolve_target(ac,sender_addr)
     source,generation=selected.source_id,selected.generation_id
     first,ac_raw,_=_native_collection_fixture(site,source,generation,ac,"AC_FIT_AP_RESOURCES","PRIMARY",100,native_path_ids=True,native_projection=True)
     second,sw_raw,_=_native_collection_fixture(site,source,generation,switch,"SWITCH_PORT_INVENTORY","BACKUP",110,native_path_ids=True,native_projection=True)
+    if stage=="shared_address":
+        third,sw_primary_raw,_=_native_collection_fixture(site,source,generation,switch,"SWITCH_PORT_INVENTORY","PRIMARY",120,native_path_ids=True,native_projection=True)
+
     exchange=tmp_path/"base-exchange";exchange.mkdir()
     with pin(sender.enrollment.root) as root:
         destination=SimpleNamespace(canonical_root=exchange,api=root.api,acl=root.acl,volume_id=root.volume_id,file_id="f"*32)
@@ -3026,7 +3030,7 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
     from netconsole.application.rail_transit import v2_machine_transfer as transfer
     with sender.hold_site(exclusive=True) as (view,root,held),transfer.native_machine_return_raw_reader(site,root_volume_id=root.volume_id,root_file_id=root.file_id) as reader:
         facts,_,_=transfer.capture_machine_return_facts(view,source_id=source,generation_id=generation,exported_task_ids=[],read_raw_pair=reader,require_native_base_projection=True)
-        assert len(facts)==2
+        assert len(facts)==(3 if stage=="shared_address" else 2)
     assert action(sender,"export-base-collection-transfer")=="saved"
     assert action(sender,"export-base-collection-transfer","again.zip")=="unchanged"
     assert action(sender,"import-base-collection-transfer")=="failed"
@@ -3041,7 +3045,7 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
     receiver.register_local_source(11,21)
     prior=receiver.static_receipt
     assert action(receiver,"import-lldp-transfer")=="failed"
-    if stage!="normal":
+    if stage not in {"normal","shared_address"}:
         helper="_write_raw" if stage=="before_raw" else "finish_collection_task"
         original=getattr(transfer,helper)
         def fail(*_a,**_k):
@@ -3076,8 +3080,17 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
     host_ac=recipient.resolve_source_device(SourceDeviceKey(source,generation,ac))
     host_sw=recipient.resolve_source_device(SourceDeviceKey(source,generation,switch))
     ac_addr=_address_id(recipient,host_ac,"PRIMARY","192.0.2.77")
-    sw_addr=_address_id(recipient,host_sw,"BACKUP","192.0.2.79")
+    sw_addr=_address_id(recipient,host_sw,"BACKUP",backup_ip)
+    if stage=="shared_address":
+        sw_primary_addr=_address_id(recipient,host_sw,"PRIMARY","192.0.2.78")
+        assert sw_primary_addr!=sw_addr
     with host.hold_site() as (site,root,held):
+        if stage=="shared_address":
+            # The Syslog mapper uses only source IP. Two role-scoped IDs for
+            # one device remain ambiguous; never synthesize a role from it.
+            from netconsole.repositories.v2_persistent_syslog_facts import _map_approved_static
+            base=(None,)*6+(backup_ip,)
+            assert _map_approved_static(site,(base,))[0][-3:]==(None,None,"AMBIGUOUS")
         for operation,device,address,expected in (("AC_FIT_AP_RESOURCES",host_ac,ac_addr,ac_raw),("SWITCH_PORT_INVENTORY",host_sw,sw_addr,sw_raw)):
             item,=read_collection_history(site,operation=operation,device_id=device,address_id=address)
             bound,data,_=read_collection_raw_evidence(site,item.task_id)
@@ -3099,6 +3112,9 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
 
         _assert_resource_peer_history(client,host,host_ac,ac_addr,"AC_FIT_AP_RESOURCES",100,100,ac_raw,"COMMITTED_FACTS_NATIVE_RAW_REPARSED",source)
         _assert_resource_peer_history(client,host,host_sw,sw_addr,"SWITCH_PORT_INVENTORY",110,110,sw_raw,"COMMITTED_FACTS_NATIVE_RAW_REPARSED",source)
+        if stage=="shared_address":
+            _assert_resource_peer_history(client,host,host_sw,sw_primary_addr,"SWITCH_PORT_INVENTORY",120,120,sw_primary_raw,"COMMITTED_FACTS_NATIVE_RAW_REPARSED",source)
+
 
 
 def _assert_resource_peer_history(client,host,device,address,operation,capture_at,terminal_at,payload,evidence,source):
@@ -3161,7 +3177,8 @@ def _assert_resource_peer_history(client,host,device,address,operation,capture_a
                 db.execute(f"UPDATE {table} SET {field}=? WHERE task_id=?",(original,int(item["task_id"])))
 
 
-def test_peer_incremental_new_fitap_and_added_backup_preserve_old_history(monkeypatch,tmp_path,enrolled):
+@pytest.mark.parametrize("backup_ip", ["192.0.2.79", "192.0.2.78"])
+def test_peer_incremental_new_fitap_and_added_backup_preserve_old_history(monkeypatch,tmp_path,enrolled,backup_ip):
     """Two genuine protected Static successors and independent optical Raw histories."""
     from io import StringIO
     from types import SimpleNamespace
@@ -3228,7 +3245,7 @@ def test_peer_incremental_new_fitap_and_added_backup_preserve_old_history(monkey
     assert action(sender,"export-optical-transfer","first.zip")=="saved"
     def add_static(site):
         site.add_managed_device_address(ap,"AP primary and backup",kind="fit_ap",org_id=None,
-            primary_address="192.0.2.78",backup_address="192.0.2.79",expected_role="BACKUP")
+            primary_address="192.0.2.78",backup_address=backup_ip,expected_role="BACKUP")
         ap2=site.save_device("newly discovered FIT-AP",kind="fit_ap",primary_address="192.0.2.80")
         site.enroll_fit_ap(ap2,ac)
         return ap2
@@ -3237,7 +3254,7 @@ def test_peer_incremental_new_fitap_and_added_backup_preserve_old_history(monkey
     site.bind_source_device(SourceDeviceKey(source,generation,ap2),ap2)
     backup_payload=base_payload.replace(b"-7.55",b"-8.55")
     new_payload=base_payload.replace(b"-7.55",b"-9.55")
-    capture(ap,"BACKUP","192.0.2.79",200,backup_payload)
+    capture(ap,"BACKUP",backup_ip,200,backup_payload)
     capture(ap2,"PRIMARY","192.0.2.80",300,new_payload)
     assert action(sender,"export-optical-transfer","second.zip")=="saved"
     receiver_tmp=tmp_path/"incremental-host";receiver_tmp.mkdir()
@@ -3265,7 +3282,7 @@ def test_peer_incremental_new_fitap_and_added_backup_preserve_old_history(monkey
     assert transfer._address_id(recipient,first_ap,"PRIMARY","192.0.2.78")==address_before
     new_host=recipient.resolve_source_device(SourceDeviceKey(source,generation,ap2))
     assert new_host not in {None,first_ac,first_ap}
-    backup_address=transfer._address_id(recipient,first_ap,"BACKUP","192.0.2.79")
+    backup_address=transfer._address_id(recipient,first_ap,"BACKUP",backup_ip)
     assert backup_address!=address_before
     # An old, durably committed package must remain a no-op when a newer
     # revision from exactly the same peer has added a management address.
@@ -3281,7 +3298,7 @@ def test_peer_incremental_new_fitap_and_added_backup_preserve_old_history(monkey
     for domain,original_state in snapshots.items():
         with closing(recipient._open(domain)) as db:
             assert tuple(db.iterdump())==original_state
-    assert transfer._address_id(recipient,first_ap,"BACKUP","192.0.2.79")==backup_address
+    assert transfer._address_id(recipient,first_ap,"BACKUP",backup_ip)==backup_address
     # Superseded does not mean the old identity/role can be changed; verify the
     # actual immutable original PRIMARY still fails closed even with BACKUP.
     with closing(recipient._open("static",writable=True)) as db,db:
@@ -3303,7 +3320,7 @@ def test_peer_incremental_new_fitap_and_added_backup_preserve_old_history(monkey
             db.execute("UPDATE management_addresses SET address=? WHERE address_id=?",("192.0.2.78",address_before))
     reopened=ProductRuntimeAdmission(receiver._selection,receiver._receipt,"b"*32)
     with reopened.hold_site() as (view,root,held):
-        for device,role,ip,payload in ((first_ap,"PRIMARY","192.0.2.78",base_payload),(first_ap,"BACKUP","192.0.2.79",backup_payload),(new_host,"PRIMARY","192.0.2.80",new_payload)):
+        for device,role,ip,payload in ((first_ap,"PRIMARY","192.0.2.78",base_payload),(first_ap,"BACKUP",backup_ip,backup_payload),(new_host,"PRIMARY","192.0.2.80",new_payload)):
             address=transfer._address_id(recipient,device,role,ip)
             item,=read_collection_history(view,operation="FIT_AP_OPTICAL",device_id=device,address_id=address)
             assert transfer.verify_imported_resource_history(view,root,held,item)[0]==payload
