@@ -272,7 +272,12 @@ def test_two_selected_switches_share_finite_scheduler_and_exact_task_ownership(o
         if stop_first:
             first_owner=owner.exact_dispatch_owner(device_a,a,"a"*32)
             stopped=first_owner.task_snapshot()["tasks"][0]
-            assert stopped["state"] in {"RAW_ONLY","CANCELLED"},stopped
+            assert stopped["state"]=="RAW_ONLY",stopped
+            proof=first_owner.read_collection_evidence(first_owner.last_task_id)
+            assert proof.task.state=="RAW_ONLY" and proof.item.outcome=="RAW_ONLY" and proof.item.fact_count is None
+            assert proof.item.address_id==a and proof.item.device_id==device_a and proof.payload
+            cold=client.get(f"/api/v2/integer/collection-history/{first_owner.last_task_id}/raw",params=query,headers=headers)
+            assert cold.status_code==200 and cold.content==proof.payload
         else:
             assert results[0].status_code==200 and results[0].json()["status"]=="observed",results[0].text
             evidence=owner.read_collection_evidence(int(results[0].json()["task_id"]))

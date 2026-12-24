@@ -375,7 +375,9 @@ class ProductSwitchPortOwner:
             proof = self._readback
             if (
                 proof is None or proof.admission.task_id != task_id
-                or self._stop.is_set() or self._close_unconfirmed
+                # Stopping forbids new execution and OBSERVED publication,
+                # not exact readback of the already sealed RAW_ONLY result.
+                or (self._stop.is_set() and proof.outcome != "RAW_ONLY") or self._close_unconfirmed
             ):
                 raise PermissionError("finite collection readback requires exact current owner result")
             with self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant:
