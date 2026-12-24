@@ -154,10 +154,11 @@ class _RecoveryPageExhausted(Exception):
     pass
 
 
-def _checkpoint_scope(runtime, identity):
+def _checkpoint_scope(runtime, identity, *, abandoned=False):
     pins = runtime.pins
     location = runtime._selection.location
-    return dict(kind="netconsole-v2-syslog-recovery-checkpoint", schema=1,
+    kind = "netconsole-v2-syslog-abandoned-checkpoint" if abandoned else "netconsole-v2-syslog-recovery-checkpoint"
+    return dict(kind=kind, schema=1,
                 site_id=encode_id(runtime.enrollment.site_id), source_id=encode_id(identity.source_id),
                 generation_id=encode_id(identity.generation_id), control_volume_id=location.volume_id,
                 control_file_id=location.file_id, root_volume_id=runtime.enrollment.approved_root_volume_id,
@@ -185,13 +186,18 @@ def _checkpoint_observation(runtime, control, path, held):
     return file_id, control.api.read_snapshot(handle, control.api.snapshot_length(handle,4096))
 
 
-def _read_recovery_checkpoint(runtime):
+def _checkpoint_path(control, site, abandoned):
+    purpose = "abandoned" if abandoned else "recovery"
+    return control.canonical_root / f"syslog-{purpose}-site-{site.site_id}.json"
+
+
+def _read_recovery_checkpoint(runtime, *, abandoned=False):
     with runtime.hold_site(exclusive=True) as (site, _, __), runtime.hold_local_source(site) as identity, \
             _protected_profile(runtime._selection.location.directory) as control, ExitStack() as held:
-        scope = _checkpoint_scope(runtime, identity)
+        scope = _checkpoint_scope(runtime, identity, abandoned=abandoned)
         if (control.volume_id,control.file_id)!=(scope["control_volume_id"],scope["control_file_id"]):
             raise PermissionError("Syslog recovery checkpoint CONTROL changed")
-        path = control.canonical_root / f"syslog-recovery-site-{site.site_id}.json"
+        path = _checkpoint_path(control, site, abandoned)
         prior = _checkpoint_observation(runtime,control,path,held)
         if prior is None:
             return None, scope, prior, False
@@ -210,7 +216,7 @@ def _read_recovery_checkpoint(runtime):
             return None, scope, prior, True
 
 
-def _save_recovery_checkpoint(runtime, scope, prior, before):
+def _save_recovery_checkpoint(runtime, scope, prior, before, *, abandoned=False):
     from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
     from netconsole.backend import v2_product_runtime_heartbeat as native_io
     if prior is None and before is None:
@@ -218,9 +224,9 @@ def _save_recovery_checkpoint(runtime, scope, prior, before):
     value = _checkpoint_image({**scope,"before_run_id":None if before is None else encode_id(before)})
     with runtime.hold_site(exclusive=True) as (site, _, __), runtime.hold_local_source(site) as identity, \
             _protected_profile(runtime._selection.location.directory) as control:
-        if _checkpoint_scope(runtime,identity)!=scope or (control.volume_id,control.file_id)!=(scope["control_volume_id"],scope["control_file_id"]):
+        if _checkpoint_scope(runtime,identity,abandoned=abandoned)!=scope or (control.volume_id,control.file_id)!=(scope["control_volume_id"],scope["control_file_id"]):
             raise PermissionError("Syslog recovery checkpoint scope changed")
-        path = control.canonical_root / f"syslog-recovery-site-{site.site_id}.json"
+        path = _checkpoint_path(control, site, abandoned)
         with ExitStack() as held:
             if _checkpoint_observation(runtime,control,path,held)!=prior:
                 raise PermissionError("Syslog recovery checkpoint changed before publish")

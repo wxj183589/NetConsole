@@ -2589,7 +2589,8 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
     assert rows==[] and [item[0] for item in history_rows]==(["DRAIN_UNCONFIRMED"]*(2 if case=="bounded" else 1) if case in {"bound","bounded"} else [])
 
 
-def test_native_syslog_abandoned_recovery_skips_damaged_newer_run(monkeypatch, tmp_path, enrolled):
+@pytest.mark.parametrize("paging", ["same_page", "next_launch", "torn_cursor"])
+def test_native_syslog_abandoned_recovery_skips_damaged_newer_run(monkeypatch, tmp_path, enrolled, paging):
     from hashlib import sha256
 
     from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
@@ -2674,6 +2675,26 @@ def test_native_syslog_abandoned_recovery_skips_damaged_newer_run(monkeypatch, t
     newer_proof.write_bytes(segment._canonical(bad_image))
     before = {path: path.read_bytes() for path in (*old.iterdir(), *newer.iterdir(), old_proof, newer_proof)}
 
+    def check_newest(launch):
+        first = ProductRuntimeAdmission(owned._selection, owned._receipt, launch)
+        with open_catalog(first) as app, TestClient(app) as client:
+            started = client.post(url + "/reopen", params=scope(first), headers=headers)
+            assert started.status_code == 200, started.text
+            page = started.json()["finalization_recovery"]
+            assert page["abandoned_more_segments"] and page["abandoned_confirmed_segments"] == 0
+            assert synthetic_syslog_task_state(leaf, old_task) == "RUNNING"
+            assert client.post(url + "/stop", params=scope(first), headers=headers).status_code == 200
+
+    checkpoint = control / f"syslog-abandoned-site-{owned.enrollment.site_id}.json"
+    if paging != "same_page":
+        from netconsole.backend import v2_product_runtime_syslog as listener
+        monkeypatch.setattr(listener, "_ABANDONED_RUN_BUDGET", 1)
+        check_newest("d" * 32)
+        assert json.loads(checkpoint.read_bytes())["before_run_id"] == newer_id
+        if paging == "torn_cursor":
+            checkpoint.write_bytes(b'{"schema":')
+            check_newest("e" * 32)
+
     restarted = ProductRuntimeAdmission(owned._selection, owned._receipt, "c" * 32)
     with open_catalog(restarted) as app, TestClient(app) as client:
         started = client.post(url + "/reopen", params=scope(restarted), headers=headers)
@@ -2697,7 +2718,9 @@ def test_native_syslog_abandoned_recovery_skips_damaged_newer_run(monkeypatch, t
     assert all(path.read_bytes() == data for path, data in before.items())
     rows, history_rows = runtime_syslog_finalization_rows(leaf)
     assert rows == [] and [item[0] for item in history_rows] == ["DRAIN_UNCONFIRMED"]
-    assert len(tuple((leaf / "raw" / "syslog").glob("run-*"))) == 3
+    if paging != "same_page":
+        assert json.loads(checkpoint.read_bytes())["before_run_id"] is None
+    assert len(tuple((leaf / "raw" / "syslog").glob("run-*"))) == {"same_page": 3, "next_launch": 4, "torn_cursor": 5}[paging]
 
 
 @pytest.mark.parametrize("one_shot,independent_during_cycle",[(False,False),(True,False),(False,True)])
