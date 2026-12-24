@@ -38,3 +38,16 @@ def test_sqlite_synchronous_paths_are_observed_without_global_override(
         "wal_initialized_connection": 1,
         "reopened_connection": 2,
     }
+
+
+def test_connect_sqlite_synchronous_normal_is_opt_in_only(tmp_path: Path) -> None:
+    path = tmp_path / "synchronous-normal.db"
+
+    with connect_sqlite(path, synchronous_normal=True) as connection:
+        initialize_sqlite_wal(connection)
+        assert _synchronous_value(connection) == 1
+
+    # The opt-in stays local to the connection that asked for it; the
+    # repository-wide default above is unchanged.
+    with connect_sqlite(path) as connection:
+        assert _synchronous_value(connection) == 2

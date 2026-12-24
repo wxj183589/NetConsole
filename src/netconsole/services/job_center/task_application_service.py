@@ -5,6 +5,7 @@ import os
 import sqlite3
 import uuid
 import threading
+import time
 from collections.abc import Callable, Collection
 from dataclasses import asdict, replace
 from typing import Any
@@ -40,6 +41,13 @@ _ACTIVE_TASK_STATES = frozenset(
     {TaskState.PENDING, TaskState.STARTING, TaskState.RUNNING, TaskState.STOPPING}
 )
 
+# Rapid progress events are coalesced into one database write per window:
+# the first event in a window persists immediately (read-your-writes for
+# API readers), later ones only replace the pending payload broadcast live,
+# and the latest is flushed when the window expires or any non-progress
+# event for the task arrives. Terminal and integrity events never defer.
+PROGRESS_PERSIST_COALESCE_WINDOW_SECONDS = 1.0
+
 
 class TaskResourceConflictError(RuntimeError):
     def __init__(self, message: str, *, task: TaskSnapshot, resource_keys: list[str]) -> None:
@@ -72,6 +80,9 @@ class TaskApplicationService:
         self._reconcile_on_start = bool(reconcile_on_start)
         self._shutdown_lock = threading.RLock()
         self._resource_guard = threading.Lock()
+        # task_id -> [pending progress envelope or None, window start monotonic]
+        self._progress_coalesce: dict[str, list[object]] = {}
+        self._progress_coalesce_lock = threading.RLock()
         build_metadata = current_build_metadata(self.paths.app_root)
         self._producer_commit = str(
             build_metadata.get("git_commit_full") or "unknown"
@@ -346,6 +357,8 @@ class TaskApplicationService:
     ) -> TaskSnapshot:
         """先持久化外部任务事件，再广播同一事件；持久化失败会直接上抛。"""
 
+        with self._progress_coalesce_lock:
+            self._flush_pending_progress(task_id)
         selected_site = self._task_site(task_id, site_name)
         repository = self.repository(selected_site)
         snapshot = repository.get(task_id)
@@ -1119,6 +1132,37 @@ class TaskApplicationService:
         return None
 
     def _persist_event(self, envelope: dict[str, object]) -> bool:
+        with self._progress_coalesce_lock:
+            task_id = str(envelope.get("task_id") or "")
+            if not task_id:
+                return False
+            payload = dict(envelope.get("payload") or {})
+            source = str(envelope.get("source") or "service")
+            corrupted = source == "worker" and _contains_replacement_character(payload)
+            if str(envelope.get("type") or "") == "progress" and not corrupted:
+                now = time.monotonic()
+                state = self._progress_coalesce.get(task_id)
+                if state is not None and now - float(state[1]) < PROGRESS_PERSIST_COALESCE_WINDOW_SECONDS:
+                    state[0] = dict(envelope)
+                    return True
+                if state is not None and state[0] is not None:
+                    self._flush_pending_progress(task_id)
+                persisted = self._persist_event_now(envelope)
+                if persisted:
+                    self._progress_coalesce[task_id] = [None, now]
+                else:
+                    self._progress_coalesce.pop(task_id, None)
+                return persisted
+            self._flush_pending_progress(task_id)
+            return self._persist_event_now(envelope)
+
+    def _flush_pending_progress(self, task_id: str) -> None:
+        state = self._progress_coalesce.pop(task_id, None)
+        if state is not None and state[0] is not None:
+            # Already broadcast live at arrival; persist without re-broadcast.
+            self._persist_event_now(dict(state[0]))  # type: ignore[arg-type]
+
+    def _persist_event_now(self, envelope: dict[str, object]) -> bool:
         try:
             task_id = str(envelope.get("task_id") or "")
             if not task_id:

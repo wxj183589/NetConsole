@@ -48,6 +48,7 @@ def connect_sqlite(
     row_factory: bool = True,
     foreign_keys: bool = False,
     temp_store_memory: bool = False,
+    synchronous_normal: bool = False,
 ) -> sqlite3.Connection:
     db_path = Path(path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -59,6 +60,7 @@ def connect_sqlite(
         busy_timeout_ms=busy_timeout_ms,
         foreign_keys=foreign_keys,
         temp_store_memory=temp_store_memory,
+        synchronous_normal=synchronous_normal,
     )
     return conn
 
@@ -69,8 +71,14 @@ def configure_sqlite_connection(
     busy_timeout_ms: int = DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
     foreign_keys: bool = False,
     temp_store_memory: bool = False,
+    synchronous_normal: bool = False,
 ) -> None:
     conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
+    if synchronous_normal:
+        # Opt-in per connection (WAL databases only): commits stop paying a
+        # full fsync each, at the cost of the last transactions on OS crash.
+        # The repository-wide default stays SQLite FULL.
+        conn.execute("PRAGMA synchronous = NORMAL")
     if foreign_keys:
         conn.execute("PRAGMA foreign_keys = ON")
     if temp_store_memory:

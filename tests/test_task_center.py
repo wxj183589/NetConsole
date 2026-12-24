@@ -5,6 +5,7 @@ import json
 import queue
 import sqlite3
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -674,6 +675,92 @@ def test_structured_progress_details_persist_and_can_cap_running_progress(tmp_pa
     service.complete(task_id, 0)
     finished = service.get_task(task_id)
     assert finished is not None and finished.progress == 100
+
+
+def _feed_progress(service: TaskApplicationService, task_id: str, current: int, total: int = 100) -> None:
+    service.feed_stdout(
+        task_id,
+        encode_event(progress_event(task_id, "collect", current, total, f"AP {current}")).encode("utf-8"),
+    )
+
+
+def _persisted_progress_currents(service: TaskApplicationService, task_id: str) -> list[object]:
+    return [
+        event["payload"].get("current")
+        for event in service.list_events(task_id)
+        if event["type"] == "progress"
+    ]
+
+
+def test_progress_persistence_coalesces_rapid_events_after_first_write(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    task_id = "progress-coalesce"
+    service.prepare(BackgroundJob(job_id=task_id, task_type="demo_task", params={"site_name": "demo"}))
+    service.mark_running(task_id)
+    live: list[dict[str, object]] = []
+    service.events.subscribe(lambda event: live.append(event))
+
+    _feed_progress(service, task_id, 1)
+    snapshot = service.get_task(task_id)
+    assert snapshot is not None and snapshot.current == 1
+
+    for current in (2, 3, 4, 5):
+        _feed_progress(service, task_id, current)
+    snapshot = service.get_task(task_id)
+    assert snapshot is not None and snapshot.current == 1
+    assert _persisted_progress_currents(service, task_id) == [1]
+    assert [event["payload"].get("current") for event in live if event.get("type") == "progress"] == [1, 2, 3, 4, 5]
+
+    service.feed_stdout(task_id, encode_event(finished_event(task_id, {"success_count": 5})).encode("utf-8"))
+    service.complete(task_id, 0)
+    assert _persisted_progress_currents(service, task_id) == [1, 5]
+    finished = service.get_task(task_id)
+    assert finished is not None and finished.status is TaskState.COMPLETED and finished.current == 5
+
+
+def test_progress_persistence_flushes_pending_after_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import netconsole.services.job_center.task_application_service as service_module
+
+    monkeypatch.setattr(service_module, "PROGRESS_PERSIST_COALESCE_WINDOW_SECONDS", 0.05)
+    service = _service(tmp_path)
+    task_id = "progress-window"
+    service.prepare(BackgroundJob(job_id=task_id, task_type="demo_task", params={"site_name": "demo"}))
+    service.mark_running(task_id)
+
+    _feed_progress(service, task_id, 1)
+    _feed_progress(service, task_id, 2)
+    assert _persisted_progress_currents(service, task_id) == [1]
+
+    time.sleep(0.06)
+    _feed_progress(service, task_id, 3)
+
+    assert _persisted_progress_currents(service, task_id) == [1, 2, 3]
+    snapshot = service.get_task(task_id)
+    assert snapshot is not None and snapshot.current == 3
+
+
+def test_external_event_flushes_pending_progress(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    task_id = "progress-external-flush"
+    service.prepare(BackgroundJob(job_id=task_id, task_type="demo_task", params={"site_name": "demo"}))
+    service.mark_running(task_id)
+    _feed_progress(service, task_id, 1)
+    _feed_progress(service, task_id, 2)
+    assert _persisted_progress_currents(service, task_id) == [1]
+
+    service.record_external_event(task_id, "log", {"message": "external marker"})
+
+    assert _persisted_progress_currents(service, task_id) == [1, 2]
+    types = [event["type"] for event in service.list_events(task_id)]
+    assert types.index("progress") < types.index("log")
+
+
+def test_task_repository_connections_use_wal_normal_synchronous(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+
+    with service.repository("demo")._connect() as connection:
+        assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert connection.execute("PRAGMA synchronous").fetchone()[0] == 1
 
 
 def test_trackside_business_result_is_exposed_in_task_detail_without_raw_result_leak(tmp_path: Path) -> None:

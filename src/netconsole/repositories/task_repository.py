@@ -316,7 +316,11 @@ class TaskRepository:
         self.initialize()
 
     def _connect(self):
-        return connect_sqlite(self.db_path, foreign_keys=True)
+        # Task events are high-frequency writes (several per device/AP); the
+        # database is always WAL (see initialize), so NORMAL synchronous
+        # keeps the file durable across application crashes without an
+        # fsync per event commit.
+        return connect_sqlite(self.db_path, foreign_keys=True, synchronous_normal=True)
 
     @staticmethod
     def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
