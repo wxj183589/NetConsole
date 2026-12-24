@@ -1315,6 +1315,7 @@ def open_v2_persistent_catalog(
                 "tcp_address": _syslog_address(getattr(application, "tcp_address", None)),
                 "udp_address": _syslog_address(getattr(application, "udp_address", None)),
                 "loss": dict(loss),
+                **(application.desktop_stop_status() if type(application) is IntegerSyslogDesktopRuntime else {}),
                 **({"runtime_owner": True, "runtime_admission": application.runtime_admission,
                     "storage": application.storage_snapshot,
                     "finalization_recovery": application.finalization_recovery}
@@ -2490,6 +2491,7 @@ def open_v2_persistent_catalog(
                     ping = "BUSY"
                 elif batch_status["batch_sequence"]:
                     ping = "ATTEMPTED"
+            syslog_drain = None
             if syslog_lock.acquire(blocking=False):
                 try:
                     if syslog_application is None:
@@ -2499,6 +2501,9 @@ def open_v2_persistent_catalog(
                         syslog = getattr(state, "value", state)
                         if not isinstance(syslog, str):
                             syslog = "UNKNOWN"
+                        if (type(syslog_application) is IntegerSyslogDesktopRuntime
+                                and syslog_application.desktop_stop_status().get("resources_released") is True):
+                            syslog_drain = ("FINALIZATION_FAILED" if syslog_application.loss_snapshot.get("failure_code") else "DRAINED")
                 finally:
                     syslog_lock.release()
             else:
@@ -2529,6 +2534,8 @@ def open_v2_persistent_catalog(
             stopping = quick_ping_stopping.is_set()
             result = shutdown_result
             observations = dict(drain_observations)
+            if not stopping and syslog_drain is not None:
+                observations["syslog"] = syslog_drain
             configured_count = sum(configured.values())
             state = (
                 "EMPTY" if configured_count == 0 else

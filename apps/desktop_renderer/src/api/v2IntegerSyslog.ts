@@ -37,6 +37,9 @@ export interface IntegerSyslogStatus {
   tcp_address: IntegerSyslogAddress | null
   udp_address: IntegerSyslogAddress | null
   loss: Record<string, number | string>
+  resources_released?: boolean
+  restart_available?: boolean
+  previous_stop_failure?: Record<string, number | string>
   storage?: IntegerSyslogRunStorage | Record<string, never>
   finalization_recovery?: {
     state: 'NOT_CHECKED' | 'NONE' | 'RECOVERED' | 'PARTIAL' | 'UNCONFIRMED'

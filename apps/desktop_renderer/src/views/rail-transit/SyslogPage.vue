@@ -57,7 +57,7 @@ const nativeStatusLabel = computed(() => !nativeStatusCurrent.value
 const nativeCanStart = computed(() => !props.nativeStartBlocked && !nativeBusy.value && nativeStatusCurrent.value
   && !nativeMayNeedStop.value && !nativeDraft.value && (nativeStatus.value?.runtime_owner === true
     ? nativeStatus.value.runtime_admission === true && ['READY','STOPPED'].includes(nativeStatus.value.state)
-    : nativeStatus.value?.state === 'READY'))
+    : nativeStatus.value?.state === 'READY' || nativeStatus.value?.restart_available === true))
 const nativeCanStop = computed(() => !nativeBusy.value && nativeMayNeedStop.value)
 const nativeProtocols = computed(() => [
   { key: 'tcp', label: 'TCP', enabled: nativeStatus.value?.saved_listener.tcp_enabled ?? nativeConfig.value?.saved_listener.tcp_enabled ?? false,
@@ -137,13 +137,17 @@ function requireNativeBinding<T extends { site_id: IntegerWireId; launch_id: str
   return payload
 }
 
+function nativeResourcesReleased(status: IntegerSyslogStatus): boolean {
+  return status.resources_released === true && ['UNAVAILABLE', 'STOPPED', 'READY'].includes(status.state)
+    && status.address === null && status.tcp_address === null && status.udp_address === null
+}
+
 function applyNativeStatus(result: IntegerSyslogStatus, scope: NativeSyslogScope): void {
   const status = requireNativeBinding(result, scope)
   nativeStatus.value = status; nativeStatusCurrent.value = true
-  // UNAVAILABLE can mean Raw finalization failed; it is not positive proof
-  // of release. An explicit READY/STOPPED without any listener addresses is.
-  nativeMayNeedStop.value = !['READY', 'STOPPED'].includes(status.state)
-    || status.address !== null || status.tcp_address !== null || status.udp_address !== null
+  // UNAVAILABLE requires explicit release evidence from the current owner.
+  nativeMayNeedStop.value = !nativeResourcesReleased(status) && (!['READY', 'STOPPED'].includes(status.state)
+    || status.address !== null || status.tcp_address !== null || status.udp_address !== null)
 }
 
 function nativeErrorText(cause: unknown, operation: 'status' | 'start' | 'stop' | 'history'): string {
@@ -324,6 +328,20 @@ async function performNative(operation: 'status' | 'start' | 'stop'): Promise<vo
       nativeStatusCurrent.value = false
       if (operation === 'start' && (code === 401 || code === 403)) nativeMayNeedStop.value = false
       nativeError.value = nativeErrorText(cause, operation)
+      if (operation === 'stop' && code === 503) {
+        try {
+          const status = await getIntegerSyslogStatus(scope.siteId, scope.launchId, request.signal)
+          if (request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
+          applyNativeStatus(status, scope)
+          if (nativeResourcesReleased(status)) {
+            nativeError.value = '监听已停止，持久化收尾未确认。'
+          } else {
+            nativeMayNeedStop.value = true
+          }
+        } catch {
+          // Keep the stop result unconfirmed without current Host evidence.
+        }
+      }
     }
   } finally {
     if (nativeRequest === request) { nativeRequest = undefined; nativeBusy.value = '' }
@@ -462,6 +480,9 @@ function changeCategoryPageSize(page: { page: number }): void {
       </tr></tbody>
     </table>
     <p class="muted">{{ nativeProtocolSummary }} · 丢失/容量证据：{{ nativeStatusCurrent ? nativeLossLabel(nativeStatus?.loss || {}) : '未确认' }}</p>
+    <p v-if="nativeStatusCurrent && nativeStatus?.previous_stop_failure && !nativeStatus.loss.failure_code" class="muted">
+      上次停止的持久化收尾未确认（{{ nativeLossLabel(nativeStatus.previous_stop_failure) }}）
+    </p>
     <p v-if="nativeRecoveryMessage" data-testid="mature-syslog-finalization-recovery">{{ nativeRecoveryMessage }}</p>
     <div v-if="nativeRunStorage" data-testid="mature-syslog-sealed-storage">
       <p><strong>本次采集已确认落盘</strong> · {{ nativeRunStorage.closed ? 'Raw 已封存' : 'Raw 已验证前缀' }}</p>
