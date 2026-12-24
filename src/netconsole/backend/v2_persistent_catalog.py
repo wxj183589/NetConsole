@@ -971,6 +971,9 @@ def open_v2_persistent_catalog(
         install_persistent_mr_mesh_collect_route(app, site, launch_id, owner=mr_mesh_owner, scheduler=collection_scheduler, runtime_owner=runtime_mr)
         install_persistent_mr_switch_history_collect_route(app, site, launch_id, scheduler=collection_scheduler, runtime_owner=runtime_mr_switch)
         install_persistent_ac_mesh_collect_route(app, site, launch_id, owner=ac_mesh_owner, scheduler=collection_scheduler, runtime_owner=runtime_ac)
+        if runtime_mr is not None or runtime_ac is not None:
+            from netconsole.backend.v2_product_mesh_cycle import install_runtime_mesh_cycles
+            install_runtime_mesh_cycles(app,site,launch_id,scheduler=collection_scheduler,mr=runtime_mr,ac=runtime_ac)
         from netconsole.backend.v2_persistent_config_snapshot import install_persistent_config_snapshot_routes
         install_persistent_config_snapshot_routes(app, site, launch_id, owner=runtime_config_snapshot, scheduler=collection_scheduler)
         install_persistent_trackside_ap_route(app, site, launch_id,runtime=runtime_admission)

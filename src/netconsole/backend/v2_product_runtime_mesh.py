@@ -270,10 +270,65 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
 
     operations = frozenset({"AC_MESH_LINK", "MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY"})
 
+    def __init__(self,*args,**kwargs):
+        super().__init__(*args,**kwargs)
+        self._cycle_reservation=None
+        self.cycle=None
+
+    def reserve_cycle(self,token,device_id):
+        require_id(device_id)
+        with self._lock:
+            if self.operation not in {"AC_MESH_LINK","MR_MESH_LINK"} or self._stopping or self._cycle_reservation is not None:
+                raise PermissionError("runtime Mesh-Link cycle already owned or unsupported")
+            # Same bounded native preparation policy as normal finite tasks.
+            # No additional scheduler; reserve one of two preparation slots
+            # while the cycle waits, leaving the unrelated device slot free.
+            self._check_preparation(device_id)
+            self._cycle_reservation=(token,device_id)
+
+    def release_cycle(self,token):
+        with self._lock:
+            if self._cycle_reservation is None or self._cycle_reservation[0] is not token:
+                raise PermissionError("runtime Mesh-Link cycle ownership differs")
+            self._cycle_reservation=None
+
     def prepare(self, device_id, address_id, request_id):
-        if self.operation == "MR_MESH_SWITCH_HISTORY":
-            return RuntimeFiniteSshDrainCoordinator.prepare(self,device_id,address_id,request_id)
-        return super().prepare(device_id,address_id,request_id)
+        with self._lock:
+            if self.operation == "MR_MESH_SWITCH_HISTORY":
+                return RuntimeFiniteSshDrainCoordinator.prepare(self,device_id,address_id,request_id)
+            if self._cycle_reservation is not None:
+                reserved=self._cycle_reservation[1]
+                if reserved==device_id:
+                    raise PermissionError("runtime Mesh-Link cycle owns this device")
+                if any(self._prepared[key].device_id!=reserved and self._is_live(self._prepared[key])
+                       for key in self._unresolved_preparations):
+                    raise RuntimeError("runtime Mesh-Link unrelated preparation budget occupied")
+            return super().prepare(device_id,address_id,request_id)
+
+    def prepare_cycle(self,token,device_id,address_id,request_id):
+        with self._lock:
+            if self._cycle_reservation is None or self._cycle_reservation[0] is not token or self._cycle_reservation[1]!=device_id:
+                raise PermissionError("runtime Mesh-Link cycle device ownership differs")
+            scope=super().prepare(device_id,address_id,request_id)
+            return scope,self._get(request_id,device_id,address_id).owner
+
+    def request_shutdown(self):
+        with self._lock:
+            self._stopping=True
+        if self.cycle is not None:
+            self.cycle.stop()
+        super().request_shutdown()
+
+    @property
+    def shutdown_drained(self):
+        return (self.cycle is None or self.cycle.shutdown_drained) and super().shutdown_drained
+
+    @property
+    def unattended_state(self):
+        state=super().unattended_state
+        if self.cycle is not None and self.cycle.active and state not in {"BUSY","DRAIN_UNCONFIRMED"}:
+            return "OWNED"
+        return state
 
     def _check_preparation(self, device_id):
         if self.operation == "MR_MESH_SWITCH_HISTORY":

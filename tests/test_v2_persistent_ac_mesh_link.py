@@ -962,6 +962,43 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
         assert repeated_command["raw_receipt_sha256"]!=command["raw_receipt_sha256"]
         with pytest.raises(PermissionError):
             owner.prepare(old_slot.target.ac_id,old_slot.target.address_id,dispatch)
+        from netconsole.backend import v2_product_mesh_cycle as cycles
+        from types import SimpleNamespace
+        from time import monotonic,sleep
+        class Store:
+            def __init__(self,runtime):assert runtime is admission
+            def status(self,device,address):
+                assert (device,address)==(old_slot.target.ac_id,old_slot.target.address_id)
+                return {"configured":True,"unreadable":False,"role":"BACKUP","address":old_slot.address,"scope_key":"private"}
+            def resolve(self,*args,expected_scope):
+                assert expected_scope=="private"
+                return SimpleNamespace(port=22,username="fixture",password="secret")
+        monkeypatch.setattr(cycles,"ProductSshCredentialStore",Store)
+        @contextmanager
+        def cycle_session(slot,*,credential_provider,budget,sample,stop):
+            assert credential_provider(slot).slot==slot
+            yield host
+        monkeypatch.setattr(approvals,"open_native_ac_mesh_ssh_session",cycle_session)
+        assert cycles.runtime_mesh_cycle_private_command({"command":"start-mesh-cycle","operation":"ac-mesh-link",
+            "request_id":"3"*32,"site_id":"8","launch_id":launch,"period_seconds":5,
+            "target":{"device_id":params["device_id"],"address_id":params["address_id"],"role":"BACKUP","address":old_slot.address}},
+            coordinators={"AC_MESH_LINK":owner},site_id=8,launch_id=launch,running=lambda:True,output=output)
+        assert json.loads(output.getvalue().splitlines()[-1])["status"]=="accepted"
+        cycle_path="/api/v2/integer/catalog/mesh-cycle/ac-mesh-link"
+        cycle_params={"site_id":"8","requested_launch_id":launch}
+        deadline=monotonic()+4
+        while monotonic()<deadline:
+            state=client.get(cycle_path,params=cycle_params,headers=headers).json()
+            if state["state"]=="waiting":break
+            if state["state"] in {"failed","partial","drain_unconfirmed"}:pytest.fail(str(state))
+            sleep(.02)
+        assert state["rounds_completed"]==1 and state["state"]=="waiting"
+        observed_cycle=owner.read_collection_evidence(int(state["last"]["task_id"]))
+        assert observed_cycle.payload==_RESPONSE.encode() and observed_cycle.item.outcome=="OBSERVED" and state["last"]["raw_receipt_sha256"]==observed_cycle.item.raw_receipt_sha256
         stopped=client.post("/api/v2/integer/unattended/stop",params={"site_id":"8","launch_id":launch},headers=headers)
+        deadline=monotonic()+4
+        while stopped.status_code==202 and monotonic()<deadline:
+            sleep(.02);stopped=client.post("/api/v2/integer/unattended/stop",params={"site_id":"8","launch_id":launch},headers=headers)
         assert stopped.status_code==200 and stopped.json()["owners"]["ac_mesh_link"]["drain"]=="DRAINED"
+        assert not owner.cycle.active and owner.cycle.shutdown_drained
     assert owner.shutdown_drained
