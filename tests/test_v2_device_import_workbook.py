@@ -82,6 +82,20 @@ def test_rejects_archive_with_unsafe_member_names(name):
         _check_archive(stream.getvalue())
 
 
+@pytest.mark.parametrize("separator", [b"\\", b"\x00"], ids=["backslash", "nul"])
+def test_rejects_original_member_name_before_platform_normalization(separator):
+    stream = BytesIO()
+    with ZipFile(stream, "w", ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>")
+        archive.writestr("xl/workbook.xml", "<workbook/>")
+        archive.writestr("xl/extra.xml", "<x/>")
+    # The ZIP writer itself normalizes separators on Windows. Preserve the raw name in both headers.
+    content = stream.getvalue().replace(b"xl/extra.xml", b"xl" + separator + b"extra.xml")
+
+    with pytest.raises(ValueError, match="内部条目"):
+        _check_archive(content)
+
+
 def test_rejects_archive_with_too_many_parts():
     stream = BytesIO()
     with ZipFile(stream, "w", ZIP_DEFLATED) as archive:
