@@ -975,7 +975,7 @@ def test_closed_raw_task_publication_group_rolls_back_only_failed_group(monkeypa
         assert sha256((run/f"{segment_id}.receipt").read_bytes()).hexdigest()==batch.seal.receipt_sha256
 
 
-@pytest.mark.parametrize("fault",["raw","mapping","promotion"])
+@pytest.mark.parametrize("fault",["raw","mapping","promotion","missing-facts"])
 def test_verified_native_facts_group_only_publishes_complete_verified_unit(monkeypatch,tmp_path,fault):
     from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
     from netconsole.repositories import v2_persistent_syslog_facts as repo
@@ -1009,13 +1009,28 @@ def test_verified_native_facts_group_only_publishes_complete_verified_unit(monke
                     raise OSError("fixture second group mapping interruption")
                 return mapping(current,base)
             patch.setattr(repo,"_map_approved_static",fail_last)
+        elif fault=="missing-facts":
+            promote=handoff._promote_collection_group
+            def missing_last(entries):
+                if entries[-1][1].slot.segment_id==8:
+                    db_path=site/"history.sqlite3"
+                    with closing(sqlite3.connect(db_path)) as db, db:
+                        missing=db.execute("SELECT * FROM syslog_facts WHERE sequence=8").fetchone()
+                        db.execute("DELETE FROM syslog_facts WHERE sequence=8")
+                    try: return promote(entries)
+                    finally:
+                        with closing(sqlite3.connect(db_path)) as db, db:
+                            db.execute("INSERT INTO syslog_facts VALUES ("+",".join("?" for _ in missing)+")",missing)
+                return promote(entries)
+            patch.setattr(handoff,"_promote_collection_group",missing_last)
         else:
-            promote=handoff._promote_collection_task
-            def fail_first_second_group(admission,batch,count):
-                if batch.slot.segment_id==5:
-                    raise OSError("fixture after committed group before Tasks promotion")
-                return promote(admission,batch,count)
-            patch.setattr(handoff,"_promote_collection_task",fail_first_second_group)
+            from netconsole.repositories import v2_persistent_collection_tasks as tasks_repo
+            promote=tasks_repo._commit_collection_finish
+            def fail_last_second_group(db,current,admission,**kwargs):
+                if kwargs["outcome"]=="OBSERVED" and kwargs["raw_locator"].endswith("/8.raw"):
+                    raise OSError("fixture after committed Facts, during second Tasks group")
+                return promote(db,current,admission,**kwargs)
+            patch.setattr(tasks_repo,"_commit_collection_finish",fail_last_second_group)
         with pytest.raises((ValueError,OSError)):
             handoff.finish(clean=True)
     assert handoff.stop_failed and not leased
@@ -1023,7 +1038,7 @@ def test_verified_native_facts_group_only_publishes_complete_verified_unit(monke
     assert [row["state"] for row in handoff.collection_tasks()]==["COMPLETED"]*4+["RAW_ONLY"]*4
     with closing(sqlite3.connect(site/"history.sqlite3")) as db:
         facts=db.execute("SELECT sequence FROM syslog_facts ORDER BY sequence").fetchall()
-        assert facts==[(i,) for i in range(1,9 if fault=="promotion" else 5)]
+        assert facts==[(i,) for i in range(1,9 if fault in {"promotion","missing-facts"} else 5)]
         assert db.execute("SELECT outcome FROM collection_history_index ORDER BY task_id").fetchall()==[("OBSERVED",)]*4+[("RAW_ONLY",)]*4
     # The unknown second group is still independently recoverable under the
     # original closed run/segment evidence; not a guessed source mapping.

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 import hashlib
 from heapq import nsmallest
@@ -21,7 +21,9 @@ from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import (
     open_persistent_syslog_raw_run,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
-from netconsole.repositories.v2_persistent_collection_tasks import finish_collection_task, read_collection_task
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    NativeSyslogRawFinalization, finish_collection_task, finish_native_syslog_observed_batch, read_collection_task,
+)
 
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
@@ -183,8 +185,13 @@ class _NativeRunHandoff:
                     # History is durable and independently cold-read before
                     # any Tasks OBSERVED promotion. Interruption still leaves
                     # a recoverable RAW_ONLY task with its committed Facts.
-                    for (admission,segment),facts in zip(group,facts_group,strict=True):
-                        observed = self._promote_collection_task(admission, segment, len(facts))
+                    if len(group)==1:
+                        observed_times=(self._promote_collection_task(group[0][0],group[0][1],len(facts_group[0])),)
+                    else:
+                        observed_times=self._promote_collection_group(tuple(
+                            (admission,segment,len(facts)) for (admission,segment),facts in zip(group,facts_group,strict=True)
+                        ))
+                    for (admission,segment),facts,observed in zip(group,facts_group,observed_times,strict=True):
                         self._collection_entries[admission.task_id] = (observed, admission, segment)
                         self._facts_preview.extend(facts)
                         self._facts_total += len(facts)
@@ -195,7 +202,8 @@ class _NativeRunHandoff:
                 self.stop_failed = True
                 raise
 
-    def _promote_collection_task(self, admission, segment, fact_count: int) -> None:
+    @contextmanager
+    def _held_promotion_site(self):
         raw = self.approval.raw
         if self._collection_index_ids is None:
             raise PermissionError("Syslog collection index was not pinned under actual writer")
@@ -211,16 +219,29 @@ class _NativeRunHandoff:
                 if raw_run._pin_collection_indexes(root, site, held, {root.file_id, raw.reservation.guard_file_id,
                         raw.raw_layer_id, self.approval.static_file_id}) != self._collection_index_ids:
                     raise PermissionError("Syslog Tasks/History identities changed before completion")
-                finish_collection_task(
-                    site, admission, outcome="OBSERVED", fact_count=fact_count,
-                    raw_receipt_sha256=segment.seal.receipt_sha256, raw_file_id=segment.slot.raw_file_id,
-                    receipt_file_id=segment.slot.receipt_file_id,
-                    raw_locator=f"syslog/run-{segment.slot.scope.run_id}-session-{segment.slot.scope.session_id}-stream-{segment.slot.scope.raw_stream_id}/{segment.slot.segment_id}.raw",
-                )
-                completed = read_collection_task(site, admission.task_id)
-                if completed is None or completed.state != "COMPLETED" or completed.outcome != "OBSERVED" or completed.fact_count != fact_count or completed.completed_at_ns is None:
-                    raise ValueError("Syslog completed task cold readback unconfirmed")
-                return completed.completed_at_ns
+                yield site
+
+    def _promote_collection_group(self, entries):
+        with self._held_promotion_site() as site:
+            return finish_native_syslog_observed_batch(site,tuple(
+                NativeSyslogRawFinalization(admission,count,segment.seal.receipt_sha256,segment.slot.raw_file_id,
+                    segment.slot.receipt_file_id,
+                    f"syslog/run-{segment.slot.scope.run_id}-session-{segment.slot.scope.session_id}-stream-{segment.slot.scope.raw_stream_id}/{segment.slot.segment_id}.raw")
+                for admission,segment,count in entries
+            ))
+
+    def _promote_collection_task(self, admission, segment, fact_count: int) -> int:
+        with self._held_promotion_site() as site:
+            finish_collection_task(
+                site, admission, outcome="OBSERVED", fact_count=fact_count,
+                raw_receipt_sha256=segment.seal.receipt_sha256, raw_file_id=segment.slot.raw_file_id,
+                receipt_file_id=segment.slot.receipt_file_id,
+                raw_locator=f"syslog/run-{segment.slot.scope.run_id}-session-{segment.slot.scope.session_id}-stream-{segment.slot.scope.raw_stream_id}/{segment.slot.segment_id}.raw",
+            )
+            completed = read_collection_task(site, admission.task_id)
+            if completed is None or completed.state != "COMPLETED" or completed.outcome != "OBSERVED" or completed.fact_count != fact_count or completed.completed_at_ns is None:
+                raise ValueError("Syslog completed task cold readback unconfirmed")
+            return completed.completed_at_ns
 
     def closed_collection_entries(self, *, task_id=None, after=0, before=None, limit=100, after_task_id=None):
         if self.closed is None or self.stop_failed or self._collection_index_ids is None:

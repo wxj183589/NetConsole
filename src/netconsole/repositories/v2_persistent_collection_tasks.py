@@ -498,8 +498,16 @@ def finish_native_syslog_raw_batch(site, entries: tuple[NativeSyslogRawFinalizat
     no Facts claim is made. A failure rolls back this entire bounded group.
     The normal task transition and persisted admission checks are unchanged.
     """
-    if type(entries) is not tuple or not 1 <= len(entries) <= NATIVE_SYSLOG_RAW_FINALIZATION_BATCH:
-        raise ValueError("native Syslog Raw completion group outside the bound")
+    plans = _prepare_native_syslog_finalization_group(
+        site,entries,outcome="RAW_ONLY",limit=NATIVE_SYSLOG_RAW_FINALIZATION_BATCH)
+    with _tasks_history_transaction(site) as db:
+        for admission,prepared in plans:
+            _commit_collection_finish(db,site,admission,**prepared)
+
+
+def _prepare_native_syslog_finalization_group(site, entries, *, outcome, limit):
+    if type(entries) is not tuple or not 1 <= len(entries) <= limit:
+        raise ValueError("native Syslog completion group outside the bound")
     plans = []
     prior = None
     ids = set()
@@ -516,7 +524,7 @@ def finish_native_syslog_raw_batch(site, entries: tuple[NativeSyslogRawFinalizat
         if entry.admission.task_id in ids:
             raise ValueError("duplicate native Syslog Raw completion task")
         ids.add(entry.admission.task_id)
-        prepared = _prepare_collection_finish(site,entry.admission,outcome="RAW_ONLY",fact_count=entry.fact_count,
+        prepared = _prepare_collection_finish(site,entry.admission,outcome=outcome,fact_count=entry.fact_count,
             raw_receipt_sha256=entry.raw_receipt_sha256,raw_file_id=entry.raw_file_id,
             receipt_file_id=entry.receipt_file_id,raw_locator=entry.raw_locator)
         if (not _HEX64.fullmatch(entry.raw_receipt_sha256 or "") or not _HEX32.fullmatch(entry.raw_file_id or "")
@@ -525,9 +533,59 @@ def finish_native_syslog_raw_batch(site, entries: tuple[NativeSyslogRawFinalizat
             raise ValueError("native Syslog Raw completion identities differ")
         file_ids.update((entry.raw_file_id,entry.receipt_file_id))
         plans.append((entry.admission,prepared))
+    return tuple(plans)
+
+
+def finish_native_syslog_observed_batch(site, entries: tuple[NativeSyslogRawFinalization, ...]):
+    """Advance only the exact Raw-only group with previously verified committed Facts."""
+    from netconsole.repositories.v2_persistent_syslog_facts import NATIVE_SYSLOG_FACTS_GROUP
+    plans = _prepare_native_syslog_finalization_group(
+        site,entries,outcome="OBSERVED",limit=NATIVE_SYSLOG_FACTS_GROUP)
+    from netconsole.repositories.v2_integer_foundation import _verify_exact_table, _SYSLOG_FACTS_DDL
     with _tasks_history_transaction(site) as db:
+        _verify_exact_table(db,"syslog_facts",_SYSLOG_FACTS_DDL,"Syslog Facts",schema="history_db")
         for admission,prepared in plans:
+            current=db.execute(
+                "SELECT t.state,ca.outcome,ca.fact_count FROM tasks AS t JOIN collection_admissions AS ca USING(task_id) WHERE task_id=?",
+                (admission.task_id,),
+            ).fetchone()
+            prior=db.execute(
+                "SELECT outcome,fact_count FROM history_db.collection_history_index WHERE task_id=?",
+                (admission.task_id,),
+            ).fetchone()
+            if current != ("RAW_ONLY","RAW_ONLY",prepared["fact_count"]) or prior != ("RAW_ONLY",prepared["fact_count"]):
+                raise ValueError("Syslog observed group requires prior exact Raw-only task")
+            match=re.fullmatch(r"syslog/run-(\d+)-session-(\d+)-stream-(\d+)/(\d+)\.raw",prepared["raw_locator"])
+            run,session,stream,segment=(_positive(int(value),"Syslog segment locator identity") for value in match.groups())
+            # The owner already cold-read exact Facts with original Raw; also
+            # require all rows and receipt identity inside the promotion unit.
+            count=db.execute(
+                """SELECT count(*),sum(CASE WHEN receipt_sha256=? AND run_id=? THEN 1 ELSE 0 END)
+                   FROM history_db.syslog_facts WHERE session_id=? AND raw_stream_id=? AND segment_id=?""",
+                (prepared["raw_receipt_sha256"],run,session,stream,segment),
+            ).fetchone()
+            if count != (prepared["fact_count"],prepared["fact_count"]):
+                raise ValueError("Syslog observed group committed Facts differ")
             _commit_collection_finish(db,site,admission,**prepared)
+    # One independent cold Tasks reader, exact per segment before returning
+    # timestamps to the runtime. No uncommitted promotion is reported.
+    _require_collection_read_domains(site,"tasks")
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        _verify_collection_schema(db,"tasks")
+        completed=[]
+        for admission,prepared in plans:
+            row=db.execute(
+                "SELECT ca.session_id,ca.operation,t.state,ca.outcome,ca.fact_count,ca.completed_at_ns "
+                "FROM collection_admissions AS ca JOIN tasks AS t USING(task_id) WHERE ca.task_id=?",
+                (admission.task_id,),
+            ).fetchone()
+            if row != (admission.session_id,"SYSLOG","COMPLETED","OBSERVED",prepared["fact_count"],prepared["completed"]):
+                raise ValueError("Syslog observed group cold Tasks readback unconfirmed")
+            completed.append(row[-1])
+    if not site.active():
+        raise ValueError("Syslog observed group Tasks lease ended during query")
+    return tuple(completed)
 
 
 def confirm_collection_drain(site: _ReadOnlySite, admission: CollectionAdmission, *, confirmed_at_ns: int) -> int:
