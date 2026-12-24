@@ -1,6 +1,10 @@
 /** English labels for Ground V2. Chinese fallbacks live beside each control. */
 export const groundUnattendedEn: Record<string, string> = {
   'ground.quality.title': 'Communication quality on this page',
+  'ground.quality.logs_before': 'Syslog before the streak',
+  'ground.quality.logs_after': 'Syslog at and after the last loss',
+  'ground.quality.logs_empty_scope': 'Nothing to query on this side within the selected time range.',
+  'ground.quality.logs_scope': 'Only reads the same saved device and address in this clipped receive-time window (end excluded). Syslog has no historical address role; proximity does not imply causation.',
   'ground.quality.boundary': 'Compares verified probes on this page by catalog device, management address and historical role. Gaps do not mean offline. Uptime, downtime and sample coverage are unavailable without complete state boundaries and expected sample counts. MR/MESH and Syslog observations are excluded from probe totals.',
   'ground.quality.device': 'Device / management address',
   'ground.quality.source': 'Probe / role',
