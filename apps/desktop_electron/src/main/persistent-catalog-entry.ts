@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, type IpcMainInvokeEvent } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, shell, type IpcMainInvokeEvent } from 'electron'
 import {
   DESKTOP_IPC,
   type V2NativeCollectionOperation,
@@ -34,7 +34,7 @@ import { bindCatalogWindowTitle, catalogSiteLabel, catalogCollectorSourcePrepara
 import { promptFitApCredential } from './fit-ap-credential-dialog'
 import { savePeerDescriptor } from '../../scripts/persistent-peer-descriptor-save.mjs'
 import { saveNativeTerminalSnapshot } from '../../scripts/persistent-terminal-snapshot.mjs'
-import { saveNativeSftpDownload } from '../../scripts/persistent-sftp-download.mjs'
+import { saveNativeSftpDownload, createNativeSftpSavedReceipts } from '../../scripts/persistent-sftp-download.mjs'
 import { uploadNativeSftpFile } from '../../scripts/persistent-sftp-upload.mjs'
 import { deleteNativeSftpFile } from '../../scripts/persistent-sftp-delete.mjs'
 import { renameNativeSftpFile } from '../../scripts/persistent-sftp-rename.mjs'
@@ -66,6 +66,7 @@ const localSshChannel = 'netconsole:v2-catalog:configure-ssh'
 const peerDescriptorSaveChannel = 'netconsole:v2-catalog:peer-descriptor-save'
 const nativeTerminalSnapshotChannel = 'netconsole:v2-catalog:terminal-snapshot'
 const nativeTerminalChannel = 'netconsole:v2-catalog:native-terminal'
+const nativeSftpRevealChannel = 'netconsole:v2-catalog:sftp-reveal'
 const nativeSftpDownloadChannel = 'netconsole:v2-catalog:sftp-download'
 const nativeSftpUploadChannel = 'netconsole:v2-catalog:sftp-upload'
 const nativeSftpDeleteChannel = 'netconsole:v2-catalog:sftp-delete'
@@ -256,6 +257,7 @@ async function presentPersistentCatalog(
   const partition = window.webContents.session
   let nextSite: string | undefined
   let fileActionPending: Promise<unknown> | undefined
+  const savedSftpReceipts=createNativeSftpSavedReceipts()
   const nativeCollectionScope = createPersistentNativeCollectionScope()
   let configBatchFenced = false
   let opticalBatchFenced = false
@@ -1459,10 +1461,22 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     const request=value as {handle:string;remotePath:string}
     if (!request||typeof request!=='object'||Object.keys(request).length!==2||typeof request.handle!=='string'||typeof request.remotePath!=='string')
       throw new Error('SFTP 下载选择无效')
+    let receipt:string|undefined
     const pending=saveNativeSftpDownload({owned,handle:request.handle,remotePath:request.remotePath,isCurrent,
+      onPublished:proof=>{receipt=savedSftpReceipts.remember(request.handle,proof)},
       choose:suggested=>dialog.showSaveDialog(window,{title:'保存远程文件',defaultPath:suggested})})
     fileActionPending=pending
-    try{return {status:await pending}}
+    try{const status=await pending;return {status,...(status==='saved'&&receipt?{receipt}:{})}}
+    finally{if(fileActionPending===pending)fileActionPending=undefined}
+  })
+  ipcMain.handle(nativeSftpRevealChannel,async(event,value:unknown)=>{
+    requireShell(event)
+    if(surface!=='product'||owned.copyReadonly||!owned.runtimeTerminalEnabled||fileActionBusy())return {revealed:false}
+    const request=value as {handle:string;receipt:string}
+    if(!request||typeof request!=='object'||Object.keys(request).sort().join(',')!=='handle,receipt'||typeof request.handle!=='string'||typeof request.receipt!=='string')return {revealed:false}
+    const pending=savedSftpReceipts.reveal(request.handle,request.receipt,isCurrent,path=>shell.showItemInFolder(path))
+    fileActionPending=pending
+    try{return {revealed:await pending}}
     finally{if(fileActionPending===pending)fileActionPending=undefined}
   })
   ipcMain.handle(nativeSftpDirectoryChannel,async(event,value:unknown)=>{
@@ -1600,6 +1614,7 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     ipcMain.removeHandler(peerDescriptorSaveChannel)
     ipcMain.removeHandler(nativeTerminalSnapshotChannel)
     ipcMain.removeHandler(nativeSftpDownloadChannel)
+    ipcMain.removeHandler(nativeSftpRevealChannel)
     ipcMain.removeHandler(nativeSftpUploadChannel)
     ipcMain.removeHandler(nativeSftpDirectoryChannel)
     ipcMain.removeHandler(nativeSftpRenameChannel)

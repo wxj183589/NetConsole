@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld('netconsoleDesktop', Object.freeze({
     ipcRenderer.invoke('netconsole:v2-catalog:configure-ssh',request),
   exportV2ConfigSnapshot: (request:V2ConfigExportRequest) => ipcRenderer.invoke('netconsole:v2-catalog:config-export',request),
   requestV2NativeTerminal: (request: V2NativeTerminalRequest) => ipcRenderer.invoke('netconsole:v2-catalog:native-terminal',request),
+  revealV2NativeSftp:(request:{handle:string;receipt:string})=>ipcRenderer.invoke('netconsole:v2-catalog:sftp-reveal',request),
   downloadV2NativeSftp: (request: {handle:string;remotePath:string}) => ipcRenderer.invoke('netconsole:v2-catalog:sftp-download',request),
   saveV2PeerDescriptor: (request:{siteId:string;launchId:string;descriptor:Record<string,unknown>}) => ipcRenderer.invoke('netconsole:v2-catalog:peer-descriptor-save',request),
   saveV2NativeTerminalSnapshot: (request:V2NativeTerminalSnapshotRequest) => ipcRenderer.invoke('netconsole:v2-catalog:terminal-snapshot',request),
