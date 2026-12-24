@@ -38,8 +38,8 @@ const input = defineComponent({ name: 'ElInput', props: ['modelValue'], emits: [
 const picker = defineComponent({ name: 'ElDatePicker', props: ['modelValue'], emits: ['update:modelValue'], setup() { return () => h('div') } })
 const button = defineComponent({ props: { disabled: Boolean }, emits: ['click'], setup(props, { emit, slots }) { return () => h('button', { disabled: props.disabled, onClick: (event: MouseEvent) => emit('click', event) }, slots.default?.()) } })
 const alert = defineComponent({ name:'ElAlert', props:['title'], setup(props) { return () => h('div', {role:'alert'}, props.title) } })
-function open() {
-  return mount(GroundNativeHistoryPlayback, { global: { stubs: { ElSelect: select, ElOption: true, ElDatePicker: picker, ElInput: input, ElButton: button, ElAlert: alert, ElTable: true, ElTableColumn: true } } })
+function open(syslogOnly = false) {
+  return mount(GroundNativeHistoryPlayback, { props: {syslogOnly}, global: { stubs: { ElSelect: select, ElOption: true, ElDatePicker: picker, ElInput: input, ElButton: button, ElAlert: alert, ElTable: true, ElTableColumn: true } } })
 }
 beforeEach(() => {
   activeSiteContext.value = { siteId: binding.siteId, displayName: '站点', revision: binding.launchId }
@@ -859,6 +859,45 @@ it('displays verified enrolled Quick Ping historical facts with original probe a
     facts:[{probe_sequence:0,received_at:row.received_at,outcome:'REPLY',rtt_ms:3}] })
   await wrapper.findAll('button').find(item => item.text() === '查看采样')!.trigger('click'); await flushPromises()
   expect(wrapper.text()).toContain('非本机原生采集')
+  wrapper.unmount()
+})
+
+it('fixed Syslog workspace uses actual registered address and cross-run cursor, never prefilled developer scope or live fallback', async () => {
+  mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
+  mocks.detail.mockResolvedValue({...wire,device,addresses:{items:[{address_id:13,address:'10.0.0.3',role:'BACKUP'},{address_id:14,address:'10.0.0.4',role:'PRIMARY'}],has_more:false,next_cursor:null}})
+  const cursor={received_ns:'1797811200000000000',session_id:1,raw_stream_id:1,sequence:1}
+  mocks.enrolledSyslog.mockResolvedValueOnce({items:[],has_more:true,next_cursor:cursor,evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED'})
+    .mockResolvedValue({items:[],has_more:false,next_cursor:null,evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED'})
+  const wrapper=open(true); await flushPromises()
+  expect(wrapper.find('[aria-label="完整 Syslog 历史查询"]').exists()).toBe(true)
+  expect(wrapper.find('[aria-label="采集来源"]').exists()).toBe(false)
+  expect(mocks.scope).not.toHaveBeenCalled()
+  const select=(label:string)=>wrapper.findAllComponents({name:'ElSelect'}).find(w=>w.attributes('aria-label')===label)!
+  select('设备').vm.$emit('update:modelValue','17');await flushPromises()
+  select('管理地址').vm.$emit('update:modelValue','13')
+  wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
+  const button=(label:string)=>wrapper.findAll('button').find(item=>item.text()===label)!
+  await button('查询回放').trigger('click');await flushPromises()
+  const wanted={...binding,deviceId:'17',addressId:'13',kind:'SYSLOG',from:'2026-12-21T00:00:00.000Z',before:'2026-12-22T00:00:00.000Z'}
+  expect(mocks.enrolledSyslog).toHaveBeenLastCalledWith(wanted,expect.objectContaining({signal:expect.anything()}))
+  await button('下一页').trigger('click');await flushPromises()
+  expect(mocks.enrolledSyslog).toHaveBeenLastCalledWith(wanted,expect.objectContaining({after:cursor}))
+  select('管理地址').vm.$emit('update:modelValue','14');await flushPromises()
+  await button('查询回放').trigger('click');await flushPromises()
+  expect(mocks.enrolledSyslog).toHaveBeenLastCalledWith({...wanted,addressId:'14'},expect.objectContaining({after:undefined}))
+  expect(mocks.syslog).not.toHaveBeenCalled();expect(mocks.liveSyslog).not.toHaveBeenCalled()
+  siteContextState.value='switching';await flushPromises()
+  expect(wrapper.text()).not.toContain('第 2 页')
+  expect(mocks.scope).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('fixed Syslog workspace rejects non-enrolled History rather than showing a single development segment',async()=>{
+  const wrapper=open(true);await flushPromises()
+  expect(wrapper.text()).toContain('当前未确认正式 Syslog 历史读取')
+  expect(mocks.devices).not.toHaveBeenCalled()
+  expect(mocks.scope).not.toHaveBeenCalled()
+  expect(mocks.liveSyslog).not.toHaveBeenCalled()
   wrapper.unmount()
 })
 

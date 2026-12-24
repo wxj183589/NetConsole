@@ -28,6 +28,8 @@ import type { VerifiedPageProbe } from './nativeHistoryPageProbeEvidence'
 import { v2UnattendedHistoryDownloadRequest } from '../../api/v2UnattendedExport'
 import {readHistoryLocations,readHistoryLocationDevices,readHistoryLocationAddresses,historyLocationKey,type HistoryLocation,type HistoryLocationAddress,type HistoryLocationAddressRole} from '../../api/v2HistoryLocationScope'
 
+const props = defineProps<{ syslogOnly?: boolean }>()
+
 type Scope = { siteId: string; launchId: string }
 const scope = ref<Scope>()
 const devices = ref<IntegerCatalogDevice[]>([])
@@ -46,7 +48,7 @@ const deviceId = ref('')
 const addresses = ref<IntegerCatalogDeviceDetail['addresses']['items']>([])
 const addressNext = ref<IntegerWireId | null>(null)
 const addressId = ref('')
-const kind = ref<HistoryKind | 'SYSLOG'>('QUICK_PING')
+const kind = ref<HistoryKind | 'SYSLOG'>(props.syslogOnly ? 'SYSLOG' : 'QUICK_PING')
 const range = ref<Date[]>([])
 const page = ref<HistoryIndexPage>()
 const syslogPage = ref<CopySyslogPage | LiveSyslogReplayPage>()
@@ -306,7 +308,7 @@ function reset() {
   clearLocationAddresses();multiTargets.value=[];multiOtherProbe.value=false;multiSyslog.value=false;multiMeshLocal.value=false;multiMeshPeer.value=false
   locationRequest?.abort();locationRequest=undefined;locationChoices.value=undefined;locationKey.value='';locationLoading.value=false;locationError.value=''
   priorQueriedRange.value = undefined
-  catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; enrolledHistory.value = false; unassociatedMode.value = false; approvedPrefilled.value = false; range.value = []; if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
+  catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; enrolledHistory.value = false; unassociatedMode.value = false; approvedPrefilled.value = false; range.value = []; if (props.syslogOnly) kind.value = 'SYSLOG'; else if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
   deviceSearch.value = ''; activeDeviceSearch.value = ''; devicePage.value = 0; deviceCursors.value = [undefined]
   deviceId.value = ''; addressId.value = ''; addresses.value = []; addressNext.value = null; catalogLoading.value = false; clearHistory()
 }
@@ -366,7 +368,10 @@ async function refresh() {
     if (!scopeMatches(ready, binding) || ready.model !== 'netconsole-v2-integer' || ready.status !== 'ready' || ready.schema_version !== 1 || ready.profile !== 'persistent-readonly') throw new Error('局点不匹配')
     scope.value = binding; stoppedCopy.value = (ready as typeof ready & { stopped_copy_readonly?: unknown }).stopped_copy_readonly === true
     enrolledHistory.value = !stoppedCopy.value && (ready as typeof ready & { enrolled_history_read?: unknown }).enrolled_history_read === true
-    if (!stoppedCopy.value && await prefillApproved(binding, controller)) return
+    if (props.syslogOnly && !enrolledHistory.value) {
+      scope.value = undefined; error.value = '当前未确认正式 Syslog 历史读取，未回退到最近封段。'; return
+    }
+    if (!props.syslogOnly && !stoppedCopy.value && await prefillApproved(binding, controller)) return
     if (catalogRequest === controller && current(binding, controller)) await loadDevices(binding)
   } catch { if (catalogRequest === controller && current(binding, controller)) error.value = '当前局点历史目录尚不可用。' }
   finally { if (catalogRequest === controller) catalogLoading.value = false }
@@ -766,11 +771,12 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
 </script>
 
 <template>
-  <section class="playback-workspace" aria-label="历史回放">
-    <header class="playback-heading"><h2>运行回放</h2><el-button :icon="Refresh" :loading="catalogLoading" @click="refresh">刷新</el-button></header>
+  <section class="playback-workspace" :aria-label="props.syslogOnly ? '完整 Syslog 历史查询' : '历史回放'">
+    <header class="playback-heading"><h2>{{ props.syslogOnly ? '完整 Syslog 历史查询' : '运行回放' }}</h2><el-button :icon="Refresh" :loading="catalogLoading" @click="refresh">刷新</el-button></header>
     <div class="playback-toolbar">
       <span>{{ siteName }}</span>
-      <el-select v-model="kind" aria-label="采集来源"><el-option label="快速 Ping" value="QUICK_PING" /><el-option label="Heartbeat" value="HEARTBEAT" /><el-option label="Syslog" value="SYSLOG" /></el-select>
+      <el-select v-if="!props.syslogOnly" v-model="kind" aria-label="采集来源"><el-option label="快速 Ping" value="QUICK_PING" /><el-option label="Heartbeat" value="HEARTBEAT" /><el-option label="Syslog" value="SYSLOG" /></el-select>
+      <span v-else>Syslog · 按设备、管理地址及时间范围查询</span>
       <el-button v-if="pagedSyslog && kind === 'SYSLOG'" @click="toggleUnassociatedMode">{{ unassociatedMode ? '返回已关联设备' : '查询未关联来源' }}</el-button>
       <template v-if="!unassociatedMode">
       <el-button v-if="enrolledHistory" :loading="locationLoading" :disabled="locationLoading" @click="loadLocationChoices">工程位置筛选</el-button>
