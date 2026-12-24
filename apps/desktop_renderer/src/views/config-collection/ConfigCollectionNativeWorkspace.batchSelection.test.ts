@@ -17,7 +17,7 @@ import ConfigCollectionNativeWorkspace from './ConfigCollectionNativeWorkspace.v
 
 afterEach(() => { setSiteContextMode('legacy'); clearSiteContext(); vi.clearAllMocks() })
 
-function open() {
+function open(initialBatchReadFailure = false) {
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: site, display_name: '批量测试局点', revision: launch })
   const devices = [1, 2].map(index => ({ device_id: String(index), name: 'Synthetic switch ' + index,
@@ -27,6 +27,7 @@ function open() {
   let finishPreview!: (value: unknown) => void
   let previewSignal!: AbortSignal
   let running = false
+  let batchReadFailure = initialBatchReadFailure
   m.start.mockReset().mockResolvedValue({ status: 'cancelled' })
   m.api.mockReset().mockImplementation(async (path: string, options?: { signal: AbortSignal }) => {
     if (path.includes('/catalog/devices?')) return { ...scope, ...empty, items: devices }
@@ -37,8 +38,10 @@ function open() {
       previewSignal = options!.signal
       return new Promise(resolve => { finishPreview = resolve })
     }
-    if (path.includes('/config-snapshot/batch?')) return { ...scope, batch_id: running ? 'b'.repeat(32) : null,
-      status: running ? 'running' : 'idle', items: [] }
+    if (path.includes('/config-snapshot/batch?')) {
+      if (batchReadFailure) throw new Error('batch status unreachable')
+      return { ...scope, batch_id: running ? 'b'.repeat(32) : null, status: running ? 'running' : 'idle', items: [] }
+    }
     if (path.includes('/config-snapshot?')) return { ...scope, device_id: '1', address_id: '11', items: [] }
     throw new Error('unexpected ' + path)
   })
@@ -52,6 +55,7 @@ function open() {
   } })
   const button = (text: string) => wrapper.findAll('button').find(value => value.text() === text)!
   return { wrapper, button, devices,
+    setBatchReadFailure: (value: boolean) => { batchReadFailure = value },
     markBatchRunning: () => { running = true },
     previewSignal: () => previewSignal,
     resolvePreview: () => finishPreview({ ...scope, items: [{ device_id: '2', name: devices[1]!.name,
@@ -115,5 +119,33 @@ it('does not append a late preview when a refreshed real batch is already runnin
     expect(button('批量只读采集（1）').attributes('disabled')).toBeDefined()
     expect(wrapper.findAll('button').some(value => value.text() === '批量只读采集（2）')).toBe(false)
     expect(m.start).not.toHaveBeenCalled()
+  } finally { wrapper.unmount() }
+})
+
+it.each(['initial status missing', 'start result missing'])('requires a verified batch status after %s before any explicit new submission', async scenario => {
+  const { wrapper, button, setBatchReadFailure } = open(scenario === 'initial status missing')
+  try {
+    await flushPromises()
+    await button('Synthetic switch 1').trigger('click'); await flushPromises()
+    await button('将当前设备地址加入批次').trigger('click')
+    let submitted = 0
+    if (scenario === 'start result missing') {
+      m.start.mockRejectedValueOnce(new Error('IPC result lost'))
+      setBatchReadFailure(true)
+      await button('批量只读采集（1）').trigger('click'); await flushPromises()
+      submitted = 1
+    }
+    expect(button('批量只读采集（1）').attributes('disabled')).toBeDefined()
+    wrapper.findAllComponents({ name: 'ElButton' }).find(value => value.text() === '批量只读采集（1）')!.vm.$emit('click')
+    await flushPromises()
+    expect(m.start).toHaveBeenCalledTimes(submitted)
+    expect(wrapper.text()).toContain('配置批次状态未确认')
+
+    setBatchReadFailure(false)
+    await button('刷新批次状态').trigger('click'); await flushPromises()
+    expect(button('批量只读采集（1）').attributes('disabled')).toBeUndefined()
+    expect(m.start).toHaveBeenCalledTimes(submitted)
+    await button('批量只读采集（1）').trigger('click'); await flushPromises()
+    expect(m.start).toHaveBeenCalledTimes(submitted + 1)
   } finally { wrapper.unmount() }
 })
