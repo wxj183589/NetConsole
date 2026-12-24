@@ -14,6 +14,7 @@ const entries=ref<TerminalSftpEntry[]>([]),selected=ref<string[]>([])
 const search=ref(''),fileType=ref('all'),showHidden=ref(false),loading=ref(false),saving=ref(false),uploading=ref(false),creating=ref(false),renaming=ref(false),deleting=ref(false),error=ref(''),notice=ref('')
 let request:AbortController|undefined
 let disposed=false
+let scopeRevision=0
 const busy=computed(()=>loading.value||saving.value||uploading.value||creating.value||renaming.value||deleting.value)
 watch(busy,value=>emit('busy',value),{flush:'sync'})
 const filtered=computed(()=>entries.value.filter(item=>(showHidden.value||!item.name.startsWith('.'))
@@ -32,12 +33,13 @@ watch(filtered,visible=>{
 },{flush:'sync'})
 const scopeKey=computed(()=>JSON.stringify([props.scope.siteId,props.scope.launchId,props.session.session_handle]))
 watch(scopeKey,()=>{
+  scopeRevision++
   request?.abort();request=undefined;loading.value=false
   entries.value=[];selected.value=[];downloadReport.value=[];root.value=path.value=pathInput.value='';error.value=notice.value=''
 },{flush:'sync'})
 function formatBytes(size:number){return size>=1024*1024?`${(size/1024/1024).toFixed(1)} MiB`:size>=1024?`${(size/1024).toFixed(1)} KiB`:`${size} B`}
-async function refresh(target=pathInput.value){
-  if(props.closing||saving.value||uploading.value)return
+async function refresh(target=pathInput.value,afterUpload=false){
+  if(props.closing||saving.value||(uploading.value&&!afterUpload))return
   request?.abort()
   const call=request=new AbortController()
   loading.value=true;error.value='';downloadReport.value=[]
@@ -45,7 +47,11 @@ async function refresh(target=pathInput.value){
     const result=await listNativeSftp(props.scope,props.session.session_handle,target,call.signal)
     if(disposed||call.signal.aborted||request!==call)return
     root.value=result.root_path;path.value=result.path;pathInput.value=result.path;entries.value=result.items;selected.value=[]
-  }catch{if(!call.signal.aborted)error.value='远程目录读取失败、超出范围或超过数量限制'}
+  }catch{
+    if(disposed||call.signal.aborted||request!==call)return
+    if(afterUpload){entries.value=[];selected.value=[]}
+    error.value='远程目录读取失败、超出范围或超过数量限制'
+  }
   finally{if(request===call)loading.value=false}
 }
 function parent(){if(!busy.value&&!props.closing&&path.value!==root.value){const next=path.value.slice(0,path.value.lastIndexOf('/'))||'/';void refresh(next)}}
@@ -94,18 +100,22 @@ async function download(){
 const downloadStatusLabels={pending:'未开始',saved:'已校验保存',cancelled:'已取消',exists:'目标已存在',failed:'失败',unconfirmed:'保存未确认'}
 async function upload(){
   if(!path.value||busy.value||props.closing)return
+  const directory=path.value,scope={...props.scope},handle=props.session.session_handle,key=scopeKey.value,revision=scopeRevision
+  const current=()=>!disposed&&!props.closing&&scopeRevision===revision&&scopeKey.value===key&&path.value===directory
   uploading.value=true;notice.value='';error.value=''
-  const directory=path.value
   try {
-    const result=await uploadNativeSftp(props.scope,props.session.session_handle,directory)
-    if(disposed)return
+    const result=await uploadNativeSftp(scope,handle,directory)
+    if(!current())return
     if(result==='uploaded'){
-      if(path.value===directory)await refresh(directory)
-      if(!disposed)notice.value='远程新文件已上传并校验'
+      // Keep the busy guard through the exact original directory readback.
+      // The native upload integrity receipt is distinct from directory visibility.
+      await refresh(directory,true)
+      if(current())notice.value=error.value?'远程新文件已上传并校验，目录尚未读回，请刷新核对。':'远程新文件已上传并校验'
     }else if(result==='exists')error.value='远程目标已存在，没有覆盖。'
     else if(result==='unconfirmed')error.value='上传未确认。远程可能存在不完整的新文件，请核对后再操作。'
     else if(result==='failed')error.value='上传条件未确认，未开始写入。'
-  }catch{if(!disposed)error.value='上传状态未确认，请核对远程文件。'}
+    else if(result==='cancelled')notice.value='已取消上传'
+  }catch{if(current())error.value='上传状态未确认，请核对远程文件。'}
   finally{uploading.value=false}
 }
 async function mkdir(){
