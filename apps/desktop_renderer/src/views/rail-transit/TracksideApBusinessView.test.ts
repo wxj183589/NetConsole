@@ -1698,6 +1698,11 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.text()).toContain('当前所属 AC：Registered AC')
     expect(wrapper.text()).toContain('AC 备用 · 192.0.2.81')
     expect(wrapper.text()).toContain('已验证 LLDP 关联：TEST switch / GE1/0/1')
+    const initialPortHistory = wrapper.findAllComponents(HistoryStub).filter(panel => panel.props('operation') === 'SWITCH_PORT_INVENTORY')
+    expect(initialPortHistory).toHaveLength(1)
+    expect(initialPortHistory[0].attributes('device-id')).toBe(String(row.switch_device_id))
+    expect(initialPortHistory[0].attributes('address-id')).toBe(String(row.switch_address_id))
+    expect(buttons(wrapper, '采集交换机端口')).toHaveLength(0)
     expect(wrapper.text()).toContain('单任务采集')
     await buttons(wrapper, '复制本页表格')[0].trigger('click')
     await flushPromises()
@@ -1724,7 +1729,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(nativeApi.getSwitchLldpPage).toHaveBeenCalledTimes(3)
     expect(nativeApi.getTracksideApBusinessPage).toHaveBeenCalledTimes(2)
     expect(historyMounts.filter((operation) => operation === 'SWITCH_LLDP')).toHaveLength(2)
-    expect(wrapper.get('[data-testid="trackside-history-stub"]').text()).toContain('SWITCH_LLDP')
+    expect(wrapper.findAllComponents(HistoryStub).find(panel => panel.props('operation') === 'SWITCH_LLDP')!.text()).toContain('SWITCH_LLDP')
     const neighborDeviceId = '9007199254741010'
     const neighborAddressId = '9007199254741011'
     const rawNeighbors = [
@@ -1771,6 +1776,10 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(lldpHistory[0].attributes('device-id')).toBe(String(row.switch_device_id))
     expect(lldpHistory[0].attributes('address-id')).toBe(String(row.switch_address_id))
     expect(wrapper.text()).toContain('此前已核实的 LLDP 历史目标：TEST switch')
+    const previousPortHistory = wrapper.findAllComponents(HistoryStub).filter(panel => panel.props('operation') === 'SWITCH_PORT_INVENTORY')
+    expect(previousPortHistory).toHaveLength(1)
+    expect(previousPortHistory[0].attributes('device-id')).toBe(String(row.switch_device_id))
+    expect(previousPortHistory[0].attributes('address-id')).toBe(String(row.switch_address_id))
     expect(wrapper.text()).not.toContain('已验证本次观测为零邻居')
     expect(wrapper.text()).not.toContain('Registered TEST neighbor')
     expect(wrapper.text()).not.toContain(String(row.fit_ap_id))
@@ -1816,6 +1825,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('没有可确认的当前 LLDP 关联')
     expect(wrapper.findAllComponents(HistoryStub).filter(panel => panel.props('operation') === 'SWITCH_LLDP')).toHaveLength(0)
+    expect(wrapper.findAllComponents(HistoryStub).filter(panel => panel.props('operation') === 'SWITCH_PORT_INVENTORY')).toHaveLength(0)
     wrapper.unmount()
   })
 

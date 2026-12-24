@@ -3022,11 +3022,12 @@ onBeforeUnmount(() => {
         </p>
 
         <el-button v-if="nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && canRequestV2NativeCollection('switch-port-inventory', String(nativeDetailRow.switch_device_id), String(nativeDetailRow.switch_address_id))" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy || nativeOpticalReviewBusy" @click="collectNativeSwitchPort">采集交换机端口</el-button>
+        <p v-if="nativeHistorySiteId && nativeLldpHistoryTarget && nativeDetailRow.association_state !== 'reported_ip_match'">此前已核实的 LLDP 历史目标：{{ nativeLldpHistoryTarget.name }}</p>
         <V2CollectionHistoryPanel
-          v-if="nativeHistorySiteId && nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && (nativeDetailRow.switch_port_observed_at_ns || canRequestV2NativeCollection('switch-port-inventory', String(nativeDetailRow.switch_device_id), String(nativeDetailRow.switch_address_id)))"
-          :key="`trackside-switch-port-${nativeDetailRow.switch_device_id}-${nativeDetailRow.switch_address_id}-${nativeSwitchPortHistoryRevision}`"
+          v-if="nativeHistorySiteId && nativeLldpHistoryTarget"
+          :key="`trackside-switch-port-${nativeLldpHistoryTarget.deviceId}-${nativeLldpHistoryTarget.addressId}-${nativeSwitchPortHistoryRevision}`"
           :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="SWITCH_PORT_INVENTORY"
-          :device-id="nativeDetailRow.switch_device_id" :address-id="nativeDetailRow.switch_address_id" />
+          :device-id="nativeLldpHistoryTarget.deviceId" :address-id="nativeLldpHistoryTarget.addressId" />
         <NativeSwitchOpticalHistory v-if="nativeHistorySiteId && nativeDetailRow.association_state === 'reported_ip_match' && nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && nativeDetailRow.interface_name"
           :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" :device-id="nativeDetailRow.switch_device_id"
           :address-id="nativeDetailRow.switch_address_id" :interface-name="nativeDetailRow.interface_name" />
@@ -3052,7 +3053,6 @@ onBeforeUnmount(() => {
           <el-button :disabled="nativeLldpPage.next_cursor === null" @click="nativeLldpPage.next_cursor !== null && loadNativeLldp(nativeLldpPage.next_cursor)">下一页</el-button>
         </template>
         <template v-if="nativeHistorySiteId && nativeLldpHistoryTarget">
-          <p v-if="nativeDetailRow.association_state !== 'reported_ip_match'">此前已核实的 LLDP 历史目标：{{ nativeLldpHistoryTarget.name }}</p>
           <V2CollectionHistoryPanel
             :key="`trackside-switch-lldp-${nativeLldpHistoryTarget.deviceId}-${nativeLldpHistoryTarget.addressId}-${nativeLldpHistoryRevision}`"
             :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="SWITCH_LLDP"
