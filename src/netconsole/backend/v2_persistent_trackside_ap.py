@@ -8,8 +8,10 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from netconsole.application.rail_transit.v2_trackside_ap_export import build_trackside_ap_workbook
 from netconsole.application.rail_transit.v2_persistent_ac_resources import verify_native_ac_current
 from netconsole.backend.v2_product_local_source import hold_profile
+from netconsole.backend.v2_product_runtime_switch_ports import _verified_native_port_current
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_collector_source import read_local_source_identity
+from netconsole.repositories.v2_persistent_switch_ports import _read_ports
 from netconsole.repositories.v2_persistent_trackside_ap import (read_trackside_ap_business, read_trackside_ap_inventory_summary,
     read_trackside_ap_placement, read_trackside_ap_selection, TracksideEvidenceScopeLimit, validate_trackside_ap_evidence_filters)
 from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
@@ -48,6 +50,48 @@ def _hold_native_trackside_status_verifier(runtime, site, root, raw_handles):
             except _STATUS_PROOF_ERRORS:
                 return False
             return True
+
+        yield verify
+
+
+@contextmanager
+def _hold_native_trackside_port_verifier(runtime, site, root):
+    """Retain only bounded proof results inside this held site snapshot."""
+    with ExitStack() as held:
+        try:
+            _, _, local, file_id = held.enter_context(hold_profile(runtime))
+            if (local is None or local.state != "COMMITTED" or file_id != runtime._local_profile_id
+                  or not read_local_source_identity(site, local.source_id, local.generation_id, local.name)):
+                raise ValueError("trackside port source profile unavailable")
+        except _STATUS_PROOF_ERRORS:
+            yield lambda *_: False
+            return
+        checked = {}
+
+        def verify(row):
+            device, address, source, generation, stamp, evidence, raw = row
+            if source != local.source_id:
+                return True  # Imported sources retain their own reader contract.
+            identity = row[:6]
+            if identity in checked:
+                return checked[identity]
+            valid = False
+            try:
+                if generation != local.generation_id:
+                    return False
+                target = preview_runtime_target(site, device, address)
+                if target.kind != "switch":
+                    return False
+                current = {"status": "observed", "observed_at_ns": str(stamp),
+                    "evidence": evidence, "items": list(_read_ports(raw))}
+                _verified_native_port_current(site, root, current, device_id=device, address_id=address,
+                    role=target.role, address=target.address, source=source, generation=generation)
+                valid = True
+            except _STATUS_PROOF_ERRORS:
+                pass
+            if len(checked) < 128:
+                checked[identity] = valid
+            return valid
 
         yield verify
 
@@ -150,8 +194,9 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
                 organization_id=organization,include_descendants=descendants,optical_state=optical_state,association_state=association_state)
             if runtime is not None and "dynamic" not in site.domains:
                 try:
-                    with runtime.hold_site() as (native,_,__),native.transaction_guard():
-                        page=read_trackside_ap_business(native,**options)
+                    with runtime.hold_site() as (native,root,_),native.transaction_guard():
+                        with _hold_native_trackside_port_verifier(runtime,native,root) as verify:
+                            page=read_trackside_ap_business(native,_verify_ports=verify,**options)
                 except TracksideEvidenceScopeLimit:
                     raise
                 except (OSError,ValueError,RuntimeError,sqlite3.DatabaseError):
@@ -200,10 +245,12 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
                 # A full multi-page Current report is a point-in-time read.
                 # Acquire exclusive native scope; never stop another owner.
                 if not runtime.collector_guard_drained:raise PermissionError("active native capture prevents consistent export")
-                with runtime.hold_site(exclusive=True) as (native,_,__),native.transaction_guard():
-                    workbook=build_trackside_ap_workbook(native,launch_id=launch_id,ap_name=ap_name,station=station,
-                        station_id=station_key,organization_id=organization,include_descendants=descendants,selected_ids=selected,
-                        optical_state=optical_state,association_state=association_state)
+                with runtime.hold_site(exclusive=True) as (native,root,_),native.transaction_guard():
+                    with ExitStack() as held:
+                        verify = held.enter_context(_hold_native_trackside_port_verifier(runtime,native,root)) if "dynamic" not in site.domains else None
+                        workbook=build_trackside_ap_workbook(native,launch_id=launch_id,ap_name=ap_name,station=station,
+                            station_id=station_key,organization_id=organization,include_descendants=descendants,selected_ids=selected,
+                            optical_state=optical_state,association_state=association_state,_verify_ports=verify)
                 if not site.active():raise PermissionError("trackside AP export lease ended")
             except (OSError,ValueError,RuntimeError,sqlite3.DatabaseError):
                 raise HTTPException(409,"trackside AP export requires consistent available Current data; stop active capture if needed",headers=_NO_STORE) from None
