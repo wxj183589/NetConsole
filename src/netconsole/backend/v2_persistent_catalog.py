@@ -2417,6 +2417,8 @@ def open_v2_persistent_catalog(
             except (OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(409, "persistent V2 Catalog write could not be committed", headers=_NO_STORE) from exc
             except ValueError as exc:
+                if "metadata changed" in str(exc):
+                    raise HTTPException(409, str(exc), headers=_NO_STORE) from None
                 raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
             return {**binding, "org_id": encode_id(saved_id)}
 
