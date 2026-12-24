@@ -33,6 +33,10 @@ _COMMANDS = (
     "display lldp neighbor-information list",
     "display transceiver diagnosis interface",
 )
+_ZTE_COMMANDS = (
+    "show version", "show interface brief", "show opticalinfo brief",
+    "show lldp neighbor brief", "show lldp entry",
+)
 _CLI_ERROR_RE = re.compile(
     r"(?i)(?:invalid input|unrecognized command|unknown command|command not found|%\s*error|error:)",
 )
@@ -55,8 +59,11 @@ class IntegerSwitchPortCapture:
     device_id: int
     address_id: int
     approved_address: str
+    vendor: str = "H3C"
 
     def __post_init__(self) -> None:
+        if self.vendor not in ("H3C", "ZTE"):
+            raise ValueError("unsupported switch port capture vendor")
         for value, label in (
             (self.site_id, "site_id"), (self.source_id, "source_id"),
             (self.generation_id, "generation_id"), (self.device_id, "device_id"),
@@ -89,14 +96,41 @@ class SwitchPortCapture:
         _canonical_ports(self.ports)
 
 
+def confirmed_switch_port_vendor(site, device_id: int) -> str:
+    from netconsole.repositories.v2_persistent_device_metadata import read_device_metadata
+    metadata = read_device_metadata(site, device_id)
+    vendor = metadata.vendor.casefold() if metadata and metadata.vendor else None
+    if vendor in ("h3c", "华三"):
+        return "H3C"
+    if vendor in ("zte", "中兴"):
+        # Actual show version identifies family/version before any port query.
+        return "ZTE"
+    raise PermissionError("switch vendor is unknown or unsupported; confirm device archive vendor")
+
+
+def _capture_scope(target: IntegerSwitchPortCapture) -> dict:
+    scope = asdict(target)
+    if target.vendor == "H3C":
+        scope.pop("vendor")
+    return scope
+
+
+def _capture_commands(target: IntegerSwitchPortCapture) -> tuple[str, ...]:
+    return _ZTE_COMMANDS if target.vendor == "ZTE" else _COMMANDS
+
+
 def _canonical_ports(rows: object) -> tuple[dict[str, object | None], ...]:
     return canonicalize_switch_ports(rows)
 
 
-def parse_switch_port_outputs(outputs: Mapping[str, str]) -> tuple[dict[str, object | None], ...]:
+def parse_switch_port_outputs(outputs: Mapping[str, str], *, vendor: str = "H3C") -> tuple[dict[str, object | None], ...]:
     """Merge H3C interface, LLDP and optical evidence by normalized interface name."""
     if not isinstance(outputs, Mapping):
         raise ValueError("switch port outputs must be a mapping")
+    if vendor == "ZTE":
+        return _parse_zte_switch_port_outputs(outputs)
+    if vendor != "H3C":
+        raise ValueError("unsupported switch port projection vendor")
     values = {command: outputs.get(command, "") for command in _COMMANDS}
     if any(type(value) is not str or len(value.encode("utf-8")) > _COMMAND_LIMIT for value in values.values()):
         raise ValueError("switch port command output exceeds its byte bound")
@@ -136,14 +170,74 @@ def parse_switch_port_outputs(outputs: Mapping[str, str]) -> tuple[dict[str, obj
     return _canonical_ports(tuple(merged.values()))
 
 
-def _reject_cli_error(command: str, output: str) -> None:
+def _parse_zte_switch_port_outputs(outputs: Mapping[str, str]):
+    """Project the already-supported 5960X-ES profile; never infer another vendor."""
+    from netconsole.parsers.zte import zxr10
+    values = [outputs.get(command, "") for command in _ZTE_COMMANDS]
+    if any(type(value) is not str or len(value.encode("utf-8")) > _COMMAND_LIMIT for value in values):
+        raise ValueError("ZTE switch command output exceeds its byte bound")
+    identity = zxr10.parse_device_identity(values[0])
+    if (identity.status != "OK" or identity.value.get("product_family") != "5960X-ES"
+            or identity.value.get("base_version") != "V2.00.20.03"):
+        raise ValueError("ZTE switch model/version is not supported by the native port profile")
+    interfaces = zxr10.parse_interfaces(values[1])
+    optical = zxr10.parse_optical_summary(values[2])
+    brief = zxr10.parse_lldp_brief(values[3])
+    entry = zxr10.parse_lldp_entries(values[4])
+    if interfaces.status != "OK" or not interfaces.value or interfaces.warnings:
+        raise ValueError("ZTE interface inventory is incomplete")
+    if optical.status not in ("OK", "EMPTY") or optical.warnings:
+        raise ValueError("ZTE optical inventory is incomplete")
+    for evidence, value in ((brief, values[3]), (entry, values[4])):
+        if evidence.warnings or evidence.status not in ("OK", "NO_NEIGHBOR"):
+            raise ValueError("ZTE LLDP inventory is incomplete")
+        if evidence.status == "NO_NEIGHBOR" and not re.search(
+            r"(?i)no neighbor|no lldp entry|neighbor number:\s*0|Local\s+Interface\s+Scope", value
+        ):
+            raise ValueError("ZTE LLDP absence is not explicitly reported")
+    merged = {}
+    allowed = ("link_status", "protocol_status", "description", "speed", "duplex",
+               "module_model", "wavelength", "rx_power", "tx_power", "rx_low_alarm",
+               "rx_high_alarm", "tx_low_alarm", "tx_high_alarm", "status")
+    for result in (interfaces, optical):
+        for raw in result.value:
+            name = str(raw["interface_name"])
+            item = merged.setdefault(name.casefold(), {"interface_name": name})
+            for field in allowed:
+                if raw.get(field) is not None:
+                    item[field] = str(raw[field])
+    # Only exact chassis/port identity can combine observations from two commands.
+    peers = {}
+    for result in (brief, entry):
+        for raw in result.value:
+            name = str(raw["local_interface"]).casefold()
+            peer_key = (str(raw.get("chassis_id") or "").casefold(),
+                        str(raw.get("neighbor_interface") or "").casefold())
+            if not all(peer_key):
+                raise ValueError("ZTE LLDP identity is incomplete")
+            observation = peers.setdefault(name, {}).setdefault(peer_key, {})
+            for field in ("neighbor_ip", "neighbor_mac", "neighbor_interface", "neighbor_sysname"):
+                value = raw.get(field)
+                if value is not None:
+                    value = str(value)
+                    if field in observation and observation[field] != value:
+                        raise ValueError("ZTE LLDP peer evidence conflicts")
+                    observation[field] = value
+            merged.setdefault(name, {"interface_name": str(raw["local_interface"])})
+    for name, observations in peers.items():
+        if len(observations) == 1:
+            merged[name].update(next(iter(observations.values())))
+    return _canonical_ports(tuple(merged.values()))
+
+
+def _reject_cli_error(command: str, output: str, vendor: str = "H3C") -> None:
     if _CLI_ERROR_RE.search(output):
-        raise ValueError(f"H3C switch command failed: {command}")
+        raise ValueError(f"{vendor} switch command failed: {command}")
 
 
 def _raw_envelope(target: IntegerSwitchPortCapture, stamp: int, outputs: Mapping[str, str]) -> bytes:
     commands = []
-    for command in _COMMANDS:
+    for command in _capture_commands(target):
         if command not in outputs:
             continue
         raw = outputs[command].encode("utf-8", errors="strict")
@@ -154,7 +248,7 @@ def _raw_envelope(target: IntegerSwitchPortCapture, stamp: int, outputs: Mapping
             "output": outputs[command],
         })
     envelope = json.dumps({
-        "kind": "switch-port-inventory", "schema": 1, "scope": asdict(target),
+        "kind": "switch-port-inventory", "schema": 1 if target.vendor == "H3C" else 2, "scope": _capture_scope(target),
         "observed_at_ns": require_id(stamp), "commands": commands,
     }, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
     if len(envelope) > _RAW_LIMIT:
@@ -179,7 +273,7 @@ def capture_h3c_switch_ports(
     payload = b""
     stamp = 0
     try:
-        for command in _COMMANDS:
+        for command in _capture_commands(target):
             if stop.is_set():
                 raise InterruptedError("switch port capture cancelled")
             if not decide_pressure(sample(), budget).may_start_capture:
@@ -188,12 +282,18 @@ def capture_h3c_switch_ports(
                 command, read_timeout=30, last_read=2, strip_prompt=False, strip_command=False,
             )
             if type(output) is not str or len(output.encode("utf-8")) > _COMMAND_LIMIT:
-                raise ValueError(f"H3C switch command output exceeds its byte bound: {command}")
+                raise ValueError(f"{target.vendor} switch command output exceeds its byte bound: {command}")
             candidate = {**outputs, command: output}
             candidate_stamp = require_id(time_ns())
             bounded = _raw_envelope(target, candidate_stamp, candidate)
             outputs, payload, stamp = candidate, bounded, candidate_stamp
-            _reject_cli_error(command, output)
+            _reject_cli_error(command, output, target.vendor)
+            if target.vendor == "ZTE" and command == "show version":
+                from netconsole.parsers.zte import zxr10
+                identity = zxr10.parse_device_identity(output)
+                if (identity.status != "OK" or identity.value.get("product_family") != "5960X-ES"
+                        or identity.value.get("base_version") != "V2.00.20.03"):
+                    raise ValueError("ZTE switch model/version is not supported by the native port profile")
     except BaseException:
         if payload and persist_raw is not None:
             persist_raw(payload, stamp)
@@ -202,7 +302,7 @@ def capture_h3c_switch_ports(
         persist_raw(payload, stamp)
     if stop.is_set() or not decide_pressure(sample(), budget).may_start_analysis:
         raise InterruptedError("switch port capture cancelled or analysis deferred after read")
-    ports = parse_switch_port_outputs(outputs)
+    ports = parse_switch_port_outputs(outputs, vendor=target.vendor)
     return SwitchPortCapture(target, stamp, payload, sha256(payload).hexdigest(), ports)
 
 

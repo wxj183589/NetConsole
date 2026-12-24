@@ -46,7 +46,7 @@ HostSwitchCredentialProvider = Callable[[ApprovedSwitchLldpSlot], HostSwitchSshC
 @contextmanager
 def open_native_switch_ssh_session(
     slot: ApprovedSwitchLldpSlot, *, credential_provider: HostSwitchCredentialProvider,
-    budget: ResourceBudget, sample: Callable[[], ResourceSample], stop: Event, connector=None,
+    budget: ResourceBudget, sample: Callable[[], ResourceSample], stop: Event, connector=None, vendor="H3C",
 ) -> Iterator:
     if (
         runtime_mode() is not RuntimeMode.DESKTOP or type(slot) is not ApprovedSwitchLldpSlot
@@ -54,6 +54,10 @@ def open_native_switch_ssh_session(
         or type(budget) is not ResourceBudget or not callable(sample) or type(stop) is not Event
     ):
         raise PermissionError("switch SSH requires exact native Host scope")
+    from netconsole.services.netmiko_connection import H3C_NETMIKO_DEVICE_TYPE, ZTE_NETMIKO_DEVICE_TYPE
+    device_type = {"H3C": H3C_NETMIKO_DEVICE_TYPE, "ZTE": ZTE_NETMIKO_DEVICE_TYPE}.get(vendor)
+    if device_type is None:
+        raise PermissionError("switch SSH vendor is unsupported")
     if connector is None:
         from netmiko import ConnectHandler
 
@@ -74,7 +78,7 @@ def open_native_switch_ssh_session(
                 raise PermissionError("switch SSH credential differs from approved request")
             _check_start(stop, budget, sample)
             try:
-                session, owned = _open_direct(slot.approved_address, credential, stop, connector=connector)
+                session, owned = _open_direct(slot.approved_address, credential, stop, connector=connector, device_type=device_type)
                 # Netmiko timing acquisition starts with any pending bytes.
                 # Drain setup-only prompt fragments before issuing the first
                 # LLDP command; captured command text stays unmodified.
