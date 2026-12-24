@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { ref,shallowRef,onBeforeUnmount } from 'vue'
 import type { ActiveRuntimeConfig } from '../../platform/types'
-import { getRuntimeConfig,onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { getRuntimeConfig,getPlatformAdapter,onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { ApiRequestError } from '../../api/client'
 import { runLocalHostDiagnostic,stopLocalHostDiagnostic,type HostDiagnosticKind,type HostDiagnosticResult } from '../../api/v2LocalHostDiagnostic'
 type Scope=NonNullable<ActiveRuntimeConfig['integerPersistentReadOnly']>
-type Running={scope:Scope;kind:HostDiagnosticKind;token:string}
+type Running={scope:Scope;kind:HostDiagnosticKind;token:string;target:string}
 const kind=ref<HostDiagnosticKind>('dns'),target=ref('localhost')
 const running=shallowRef<Running>(),result=shallowRef<HostDiagnosticResult>(),error=ref(''),stopping=ref(false)
+const resultRun=shallowRef<Running>(),copyStatus=ref('')
 const statusNames={completed:'系统命令已退出',failed:'系统命令失败',timeout:'已超时并结束',cancelled:'已取消并结束',drain_unconfirmed:'原进程退出尚未确认'}
 function sameScope(scope:Scope) {
   const current=getRuntimeConfig().integerPersistentReadOnly
@@ -19,18 +20,19 @@ async function start() {
   if(!scope||running.value)return
   const value=target.value.trim()
   if(!value||value.length>253||/\s/.test(value)){error.value='请输入单个明确目标';return}
-  const run=running.value={scope,kind:kind.value,token:token()}
-  result.value=undefined;error.value='';stopping.value=false
+  const run=running.value={scope,kind:kind.value,token:token(),target:value}
+  result.value=undefined;resultRun.value=undefined;copyStatus.value='';error.value='';stopping.value=false
   try{
     const answer=await runLocalHostDiagnostic(scope,run.kind,run.token,value)
     if(running.value!==run||!sameScope(scope))return
+    resultRun.value=run
     result.value=answer
     if(answer.status!=='drain_unconfirmed') running.value=undefined
   }catch(cause){
     if(running.value===run&&sameScope(scope)){
       error.value=String(cause)
       if(cause instanceof ApiRequestError&&[400,401,403,404,409,422].includes(cause.status))running.value=undefined
-      else result.value={status:'drain_unconfirmed',returncode:null,output:'诊断响应未核实，请确认原进程退出。',output_truncated:false}
+      else { resultRun.value=run;result.value={status:'drain_unconfirmed',returncode:null,output:'诊断响应未核实，请确认原进程退出。',output_truncated:false} }
     }
   }finally{if(running.value===run||!running.value)stopping.value=false}
 }
@@ -43,6 +45,7 @@ async function stop() {
     if(running.value!==run)return
     if(status==='drained'){
       running.value=undefined
+      resultRun.value=run
       result.value={status:'cancelled',returncode:null,output:'原进程退出及输出排空已确认；不代表目标诊断成功。',output_truncated:false}
     }else if(status!=='requested'){
       stopping.value=false
@@ -53,9 +56,21 @@ async function stop() {
 function invalidate(){
   const run=running.value
   if(run&&sameScope(run.scope))void stopLocalHostDiagnostic(run.scope,run.kind,run.token).catch(()=>undefined)
-  running.value=undefined;result.value=undefined;stopping.value=false
+  running.value=undefined;result.value=undefined;resultRun.value=undefined;copyStatus.value='';error.value='';stopping.value=false
 }
-const unsubscribe=onPlatformRuntimeStatusChanged(status=>{if(status.state!=='ready'||(running.value&&!sameScope(running.value.scope)))invalidate()})
+const unsubscribe=onPlatformRuntimeStatusChanged(status=>{if(status.state!=='ready'||(running.value&&!sameScope(running.value.scope))||(resultRun.value&&!sameScope(resultRun.value.scope)))invalidate()})
+async function copyResult(){
+  const run=resultRun.value, value=result.value
+  if(!run||!value||!sameScope(run.scope))return
+  copyStatus.value=''
+  const text=[`诊断类型：${run.kind}`,`目标：${run.target}`,`状态：${statusNames[value.status]}`,`退出码：${value.returncode??'未确认'}`,`输出截断：${value.output_truncated?'是（非完整）':'否'}`,'',value.output].join('\n')
+  try{
+    const answer=await getPlatformAdapter().writeClipboardText(text)
+    if(resultRun.value===run&&result.value===value&&sameScope(run.scope))copyStatus.value=answer.success?'已复制诊断结果':'复制失败'
+  }catch{
+    if(resultRun.value===run&&result.value===value&&sameScope(run.scope))copyStatus.value='复制失败'
+  }
+}
 onBeforeUnmount(()=>{unsubscribe();invalidate()})
 </script>
 <template>
@@ -71,6 +86,7 @@ onBeforeUnmount(()=>{unsubscribe();invalidate()})
     <el-alert v-if="error" :title="error" type="error" :closable="false"/>
     <template v-if="result">
       <p>{{statusNames[result.status]}}<span v-if="result.returncode!==null">（退出码 {{result.returncode}}）</span>。请依据实际输出判断解析或路径结果。</p>
+      <el-button data-testid="native-host-copy" @click="copyResult">复制诊断结果</el-button><span role="status">{{copyStatus}}</span>
       <pre class="host-output">{{result.output}}</pre>
       <p v-if="result.output_truncated">显示已达 64 KiB 上限，其余输出已排空，不伪造完整结果。</p>
     </template>

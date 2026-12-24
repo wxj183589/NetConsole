@@ -2,8 +2,8 @@
 import { mount,flushPromises } from '@vue/test-utils'
 import { it,expect,vi } from 'vitest'
 import NativeHostDiagnostic from './NativeHostDiagnostic.vue'
-const mocks=vi.hoisted(()=>({request:vi.fn(),scope:{siteId:'8',launchId:'a'.repeat(32)}}))
-vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({integerPersistentReadOnly:mocks.scope}),onPlatformRuntimeStatusChanged:()=>()=>undefined}))
+const mocks=vi.hoisted(()=>({request:vi.fn(),clipboard:vi.fn(),statusListener:undefined as undefined|((status:{state:string})=>void),scope:{siteId:'8',launchId:'a'.repeat(32)}}))
+vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({integerPersistentReadOnly:mocks.scope}),getPlatformAdapter:()=>({writeClipboardText:mocks.clipboard}),onPlatformRuntimeStatusChanged:(fn:(status:{state:string})=>void)=>{mocks.statusListener=fn;return ()=>{mocks.statusListener=undefined}}}))
 vi.mock('../../api/client',()=>({apiRequest:mocks.request,ApiRequestError:class extends Error{status=422}}))
 it('executes explicit DNS and preserves exact process-stop scope until drain is confirmed',async()=>{
   let finish!:()=>void
@@ -49,5 +49,17 @@ it('runs one explicit ping at a single IP and shows actual output without treati
   expect(wrapper.text()).toContain('Destination host unreachable')
   expect(wrapper.text()).toContain('系统命令已退出')
   expect(wrapper.text()).toContain('请依据实际输出判断')
+  mocks.clipboard.mockResolvedValueOnce({success:false}).mockResolvedValueOnce({success:true})
+  await wrapper.get('[data-testid="native-host-copy"]').trigger('click');await flushPromises()
+  expect(wrapper.text()).toContain('复制失败')
+  await wrapper.get('[data-testid="native-host-copy"]').trigger('click');await flushPromises()
+  expect(mocks.clipboard.mock.calls.at(-1)?.[0]).toContain('目标：127.0.0.1')
+  expect(mocks.clipboard.mock.calls.at(-1)?.[0]).toContain('Destination host unreachable')
+  expect(wrapper.text()).toContain('已复制诊断结果')
+  mocks.scope={siteId:'9',launchId:'b'.repeat(32)}
+  mocks.statusListener?.({state:'ready'});await flushPromises()
+  expect(wrapper.text()).not.toContain('Destination host unreachable')
+  expect(wrapper.find('[data-testid="native-host-copy"]').exists()).toBe(false)
   wrapper.unmount()
+  mocks.scope={siteId:'8',launchId:'a'.repeat(32)}
 })
