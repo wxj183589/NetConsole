@@ -119,7 +119,7 @@ function toggleLocationAddress(row:HistoryLocationAddress){
 
 const multiExportSelection = computed(() => {
   const binding=scope.value,[start,end]=range.value||[]
-  if(!binding||!multiEnabled.value||!multiTargets.value.length||!(start instanceof Date)||!(end instanceof Date)
+  if(!binding||!multiEnabled.value||collectionId.value||!multiTargets.value.length||!(start instanceof Date)||!(end instanceof Date)
     ||!Number.isFinite(start.getTime())||!Number.isFinite(end.getTime())||end<=start||end.getTime()-start.getTime()>31*86_400_000
     ||kind.value==='SYSLOG')return undefined
   return {...binding,operation:kind.value,from:start.toISOString(),before:end.toISOString(),
@@ -149,7 +149,7 @@ const multiQueryTargets=computed(() => {
     return probes
   })
 })
-function queryMulti(){clearHistory();if(multiQueryTargets.value.length)multiQueryOpen.value=true}
+function queryMulti(){if(!multiQueryTargets.value.length)return;clearHistory();multiQueryOpen.value=true}
 async function exportMultiHistory(combinedProbes=false){
   const requested=multiExportSelection.value
   if(!requested||!visible||exporting.value||catalogLoading.value)return
@@ -888,6 +888,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
         </template>
         <p>附加 Syslog 和 Mesh-Link 仅影响查询时间轴，不会纳入探测导出。快速 Ping 与 Heartbeat 可选择联合完整范围导出。</p>
       </template>
+      <p v-if="multiTargets.length && collectionId" role="status">{{ t('ground.history.multi_collection_scope', '运行或会话 ID 仅用于单地址。清空 ID 后可查询或导出多地址。') }}</p>
       <el-button v-if="multiTargets.length" :disabled="!multiExportSelection || catalogLoading || meshBudgetExceeded" @click="queryMulti">查询多地址时间轴</el-button>
       <el-button v-if="multiTargets.length" :disabled="!multiExportSelection || catalogLoading || exporting" :loading="exporting" @click="exportMultiHistory(false)">导出所选多地址 Raw/Facts</el-button>
       <el-button v-if="multiTargets.length" :disabled="!multiExportSelection || catalogLoading || exporting" :loading="exporting" @click="exportMultiHistory(true)">联合导出快速 Ping + Heartbeat</el-button>

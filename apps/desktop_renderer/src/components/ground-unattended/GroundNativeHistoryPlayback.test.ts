@@ -1160,6 +1160,53 @@ it('uses actual registered segment device candidates then the exact native addre
  wrapper.unmount()
 })
 
+it.each(['QUICK_PING', 'HEARTBEAT'] as const)('blocks multi-address actions while an exact %s collection is selected', async (kind) => {
+  mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
+  mocks.detail.mockResolvedValue({...wire,device,addresses:{items:[{address_id:13,address:'10.0.0.3',role:'BACKUP'},{address_id:14,address:'10.0.0.4',role:'PRIMARY'}],has_more:false,next_cursor:null}})
+  mocks.index.mockResolvedValue({items:[],has_more:false,next_cursor:null})
+  const wrapper = open()
+  try {
+    await flushPromises()
+    const selectors = wrapper.findAllComponents({name:'ElSelect'})
+    selectors[0]!.vm.$emit('update:modelValue', kind)
+    selectors[1]!.vm.$emit('update:modelValue','17');await flushPromises()
+    const button = (label:string) => wrapper.findAll('button').find(item=>item.text()===label)!
+    selectors[2]!.vm.$emit('update:modelValue','13');await flushPromises()
+    await button('加入多地址范围').trigger('click')
+    selectors[2]!.vm.$emit('update:modelValue','14');await flushPromises()
+    await button('加入多地址范围').trigger('click')
+    wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
+    const input = wrapper.findAllComponents({name:'ElInput'}).find(item=>item.attributes('aria-label')===(kind==='HEARTBEAT'?'运行 ID':'会话 ID'))!
+    const collectionId = '9007199254740993'
+    input.vm.$emit('update:modelValue', collectionId);await flushPromises()
+    const area = () => wrapper.get('[aria-label="多地址连续时间范围导出"]')
+    expect(area().text()).toContain('运行或会话 ID 仅用于单地址')
+    const actions = ['查询多地址时间轴','导出所选多地址 Raw/Facts','联合导出快速 Ping + Heartbeat']
+    for (const action of actions) {
+      expect(button(action).attributes('disabled')).toBeDefined()
+      await button(action).trigger('click')
+    }
+    expect(mocks.index).not.toHaveBeenCalled()
+    expect(mocks.download).not.toHaveBeenCalled()
+    await button('查询回放').trigger('click');await flushPromises()
+    expect(mocks.index).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({kind,addressId:'14',collectionId}),expect.anything())
+    await button('导出 V2 Raw/Facts').trigger('click');await flushPromises()
+    expect(mocks.download).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({query:expect.objectContaining({operation:kind,address_id:'14',collection_id:collectionId})}))
+    mocks.index.mockClear();mocks.download.mockClear()
+    input.vm.$emit('update:modelValue', '');await flushPromises()
+    expect(area().text()).not.toContain('运行或会话 ID 仅用于单地址')
+    for (const action of actions) expect(button(action).attributes('disabled')).toBeUndefined()
+    await button(actions[0]!).trigger('click');await flushPromises()
+    expect(mocks.index.mock.calls.map(([selection])=>[selection.addressId,selection.collectionId])).toEqual([['13',undefined],['14',undefined]])
+    await button(actions[1]!).trigger('click');await flushPromises()
+    await button(actions[2]!).trigger('click');await flushPromises()
+    expect(mocks.download.mock.calls.map(([request])=>[request.query.operation,request.query.targets,request.query.collection_id])).toEqual([
+      [kind,'[["17","13"],["17","14"]]',undefined],['PROBE_COMBINED','[["17","13"],["17","14"]]',undefined],
+    ])
+  } finally { wrapper.unmount() }
+})
+
+
 it('retains two explicitly selected addresses for one exact multi-address save, not the visible page', async()=>{
   mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
   mocks.detail.mockResolvedValue({...wire,device,addresses:{items:[{address_id:13,address:'10.0.0.3',role:'BACKUP'},{address_id:14,address:'10.0.0.4',role:'PRIMARY'}],has_more:false,next_cursor:null}})
