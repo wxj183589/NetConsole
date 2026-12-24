@@ -126,6 +126,36 @@ describe('persisted heartbeat UI', () => {
     }finally{wrapper.unmount()}
   })
 
+  it('allows a pending native start to be cancelled immediately and ignores its late running response',async()=>{
+    const scope={siteId:'41',launchId:'a'.repeat(32)}
+    const binding={model:'netconsole-v2-integer',schema_version:1,site_id:scope.siteId,launch_id:scope.launchId,run_id:'7'}
+    runtime.config={integerPersistentReadOnly:scope}
+    setActiveSiteContext({site_id:scope.siteId,display_name:'Synthetic site',revision:'r1'})
+    nativeApi.status.mockResolvedValue({...binding,run_id:null,state:'READY',drained:true,drain_unconfirmed:false})
+    nativeApi.historyScope.mockResolvedValue(binding)
+    let release!:(value:unknown)=>void
+    nativeApi.start.mockReturnValueOnce(new Promise(resolve=>release=resolve))
+    nativeApi.stop.mockResolvedValueOnce({...binding,state:'STOPPED',drained:true,drain_unconfirmed:false})
+    const wrapper=shallowMount(HeartbeatPage,{props:props as never,global})
+    try{
+      await flushPromises()
+      const vm=wrapper.vm as unknown as {nativeCanStop:boolean;nativeStatus:{state:string};nativeMayNeedStop:boolean;performNative:(operation:'start'|'stop')=>Promise<void>}
+      const starting=vm.performNative('start')
+      await flushPromises()
+      expect(nativeApi.start).toHaveBeenCalledTimes(1)
+      expect(vm.nativeCanStop).toBe(true)
+      const signal=nativeApi.start.mock.calls[0]![1] as AbortSignal
+      await vm.performNative('stop')
+      expect(signal.aborted).toBe(true)
+      expect(nativeApi.stop).toHaveBeenCalledTimes(1)
+      expect(vm.nativeStatus.state).toBe('STOPPED')
+      release({...binding,state:'RUNNING',drained:false,drain_unconfirmed:false})
+      await starting
+      expect(vm.nativeStatus.state).toBe('STOPPED')
+      expect(vm.nativeMayNeedStop).toBe(false)
+    }finally{release?.({...binding,state:'RUNNING',drained:false});wrapper.unmount()}
+  })
+
   it('uses the mature Heartbeat page for trusted native start, stop, facts and filtered history', async () => {
     const scope = { siteId: '41', launchId: 'a'.repeat(32) }
     const binding = { model: 'netconsole-v2-integer', schema_version: 1, site_id: scope.siteId, launch_id: scope.launchId, run_id: '7' }
