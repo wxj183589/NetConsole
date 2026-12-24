@@ -836,6 +836,8 @@ const nativeTime = (value: string | null): string => {
   const stamp = new Date(Number(BigInt(value) / 1000000n))
   return Number.isNaN(stamp.getTime()) ? '未知' : stamp.toLocaleString()
 }
+const nativeObservationHint = (label: string, stamp: string | null): string =>
+  stamp === null ? `${label}：无已核实时间` : `${label}：${nativeTime(stamp)} · ${stamp} ns`
 const opticalPower = (value: number | null): string =>
   typeof value === 'number' && Number.isFinite(value) ? String(value) : '未知'
 const nativeOpticalColumns: NcTableColumn<FitApOpticalPage['items'][number]>[] = [
@@ -2750,6 +2752,15 @@ onBeforeUnmount(() => {
       <div class="business-table-host">
         <NcDataTable v-loading="nativeLoading" :key="nativeScopeKey" table-id="trackside-ap-business" route-key="/rail-transit/trackside-ap-business"
           :data="nativeVisibleRows" :columns="nativeColumns" :context-menu-items="nativeConsoleMenu" :row-key="nativeRowKey" class="business-table" height="100%" :empty-text="nativeLoading ? '正在查询…' : nativePage?.items.length ? '本页没有匹配当前事实筛选的 AP' : '当前范围暂无 AP 资源'">
+          <template #cell-switch_rx_power="{ row }">
+            <span :title="nativeObservationHint('交换机端口观测', row.switch_port_observed_at_ns ?? null)">{{ tracksideApDisplayValue(row, 'switch_rx_power') }}</span>
+          </template>
+          <template #cell-ap_rx_power="{ row }">
+            <span :title="nativeObservationHint('AP 光衰观测', row.ap_optical_observed_at_ns)">{{ tracksideApDisplayValue(row, 'ap_rx_power') }}</span>
+          </template>
+          <template #cell-updated_at="{ row }">
+            <span :title="'已显示观测中最新时间，不代表各项同时采集。' + nativeObservationHint('LLDP', row.lldp_observed_at_ns) + '；' + nativeObservationHint('交换机端口', row.switch_port_observed_at_ns ?? null) + '；' + nativeObservationHint('AP 光衰', row.ap_optical_observed_at_ns)">{{ nativeTime(row.updated_at) }}</span>
+          </template>
           <template #cell-ap_name="{ row }">
             <el-checkbox :model-value="nativeSelectedApIds.has(String(row.fit_ap_id))"
               :aria-label="`选择 ${row.ap_name}`"
@@ -2877,6 +2888,10 @@ onBeforeUnmount(() => {
           </template>
         </p>
         <p v-if="nativeDetailRow.switch_port_observed_at_ns">已核实交换机端口观测：链路 {{ nativeDetailRow.link_status ?? '未知' }} · 收光 {{ opticalPower(nativeDetailRow.switch_rx_power) }} dBm · {{ nativeTime(nativeDetailRow.switch_port_observed_at_ns) }}。不代表 AP 在线。</p>
+        <p v-if="nativeDetailRow.ap_optical_observed_at_ns">
+          AP 业务表收光：{{ opticalPower(nativeDetailRow.ap_rx_power) }}<template v-if="nativeDetailRow.ap_rx_power !== null"> dBm</template>
+          · {{ nativeObservationHint('AP 光衰观测', nativeDetailRow.ap_optical_observed_at_ns) }}，与交换机端口独立。
+        </p>
 
         <el-button v-if="nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && canRequestV2NativeCollection('switch-port-inventory', String(nativeDetailRow.switch_device_id), String(nativeDetailRow.switch_address_id))" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy || nativeOpticalReviewBusy" @click="collectNativeSwitchPort">采集交换机端口</el-button>
         <V2CollectionHistoryPanel

@@ -63,6 +63,14 @@ it('requires exact LLDP switch/address scope and independent non-older timestamp
   }
   const current: TracksideApBusinessPage = { ...page, facts_status: 'available', verified_zero_switch_observations: 0, items: [row] }
   expect(() => assertTracksideApPage(scope, current)).not.toThrow()
+  // Business time is exactly the newest independently displayed observation,
+  // never a later archive confirmation or unrelated collection time.
+  for (const updated_at of ['100', '103', null]) {
+    expect(() => assertTracksideApPage(scope, {...current, items:[{...row, updated_at}]})).toThrow()
+  }
+  const independent = {...row, ap_optical_state:'observed' as const, ap_optical_observed_at_ns:'104', ap_rx_power:-7.5}
+  expect(() => assertTracksideApPage(scope, {...current,items:[{...independent, updated_at:'104'}]})).not.toThrow()
+  expect(() => assertTracksideApPage(scope, {...current,items:[independent]})).toThrow()
   const confirmed={...row,switch_vendor:'Verified vendor',switch_vendor_source:'USER_CONFIRMED' as const,switch_vendor_updated_at_ns:'500'}
   expect(()=>assertTracksideApPage(scope,{...current,items:[confirmed]})).not.toThrow()
   expect(tracksideApPageTsv([confirmed]).split('\r\n')[1].split('\t')[2]).toBe('Verified vendor')
