@@ -210,7 +210,7 @@ it('refuses to display MR Mesh-Link Raw when authenticated payload digest does n
   } finally { wrapper.unmount() }
 })
 
-it('reads reconciled peer MR history in the selected visible window and verifies its separate Raw route', async () => {
+it('reads peer MR history and verified Raw in the selected window independently of WMESH log filters', async () => {
   runtime.binding = binding; setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: '41', revision: binding.launchId })
   const token = { site_id: 41, launch_id: binding.launchId }
@@ -232,8 +232,14 @@ it('reads reconciled peer MR history in the selected visible window and verifies
   const wrapper=shallowMount(GroundArchiveWmeshSwitches,{props:{nativeMode:true,nativeScope:binding,siteId:'41',mrId:'',startTime:'2026-12-22T00:00:00Z',endTime:'2026-12-22T00:01:00Z'}})
   try {
     await flushPromises()
-    const vm=wrapper.vm as unknown as {nativeDevice:string;nativeAddress:string}
+    const vm=wrapper.vm as unknown as {nativeDevice:string;nativeAddress:string;nativeMac:string;nativeKeyword:string}
     vm.nativeDevice='21';await flushPromises();vm.nativeAddress='23';await flushPromises()
+    vm.nativeMac='02:00';await flushPromises()
+    expect(wrapper.get('[data-testid="native-wmesh-enrolled"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="imported-mr-mesh-history"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="native-mr-mesh-history"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[data-testid="mr-complete-local-history"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="mr-complete-peer-history"]').exists()).toBe(true)
     await wrapper.get('[data-testid="imported-mr-mesh-history"]').trigger('click');await flushPromises()
     expect(wrapper.text()).toContain('其他电脑回传 MR 事实与原始证据已核对')
     expect(wrapper.get('[data-testid="native-mr-mesh-history-source"]').text()).toContain('其他电脑回传（MACHINE_RETURN_RECONCILED）')
@@ -241,13 +247,25 @@ it('reads reconciled peer MR history in the selected visible window and verifies
     expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain('Session ID：4')
     expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain('Facts：2')
     expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain(`Raw receipt SHA-256：${row.raw_receipt_sha256}`)
-    const rawFetch=vi.fn(async (_input:RequestInfo|URL)=>new Response('verified mr mesh raw',{status:200,headers:{
+    let finishRaw!:()=>void
+    const pendingRaw=new Promise<void>(resolve=>{finishRaw=resolve})
+    const rawFetch=vi.fn(async (_input:RequestInfo|URL,options?:RequestInit)=>{
+      await pendingRaw
+      expect(options?.signal?.aborted).toBe(false)
+      return new Response('verified mr mesh raw',{status:200,headers:{
       'cache-control':'no-store','x-netconsole-raw-receipt-sha256':row.raw_receipt_sha256,
-      'x-netconsole-raw-payload-sha256':'58cbf88e24c2a314a45dd2fe5e730496420c90c33fed00c6d8458c2026817161'}}))
+      'x-netconsole-raw-payload-sha256':'58cbf88e24c2a314a45dd2fe5e730496420c90c33fed00c6d8458c2026817161'}})
+    })
     vi.stubGlobal('fetch',rawFetch)
     await wrapper.get('[data-testid="native-mr-mesh-raw"]').trigger('click');await flushPromises()
     expect(String(rawFetch.mock.calls[0]?.[0])).toContain('/history-index/mr-mesh-return/9007199254740993/raw?')
+    vm.nativeKeyword='only WMESH logs';await flushPromises()
+    finishRaw()
     await vi.waitFor(()=>expect(wrapper.text()).toContain('verified mr mesh raw'))
+    vm.nativeMac='0200-0000-0001';await flushPromises()
+    expect(wrapper.text()).toContain('verified mr mesh raw')
+    await wrapper.setProps({endTime:'2026-12-22T00:02:00Z'});await flushPromises()
+    expect(wrapper.text()).not.toContain('verified mr mesh raw')
     await wrapper.setProps({nativeScope:undefined});await flushPromises()
     expect(wrapper.text()).not.toContain('verified mr mesh raw')
   } finally {wrapper.unmount()}
