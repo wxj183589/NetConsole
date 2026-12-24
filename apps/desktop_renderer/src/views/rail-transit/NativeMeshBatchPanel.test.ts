@@ -274,3 +274,58 @@ it('opens just the selected recent batch command, shows observations or only Raw
     expect(wrapper.getComponent(HistoryStub).props('deviceId')).toBe('2')
   }finally{wrapper.unmount()}
 })
+
+it('retains a cross-page 100+ device selection and checks current exact management addresses before submitting',async()=>{
+  setSiteContextMode('v2-product')
+  const launch='a'.repeat(32)
+  setActiveSiteContext({site_id:'41',revision:launch,display_name:'fixture'})
+  const device=(id:number)=>({device_id:String(id),name:'MR-'+id,kind:'mr' as const,org_id:null,retired:false})
+  const pageOne=Array.from({length:100},(_,i)=>device(i+1))
+  const pageTwo=[device(101),device(102)]
+  let drift=false
+  mocks.getDetail.mockImplementation(async(_site,id)=>({site_id:'41',launch_id:launch,device:device(Number(id)),
+    addresses:{items:[{address_id:String(Number(id)+1000+(drift&&id==='1'?1:0)),role:drift&&id==='1'?'BACKUP':'PRIMARY',
+      address:drift&&id==='1'?'192.0.2.201':'192.0.2.'+id}],has_more:false,next_cursor:null}}))
+  mocks.start.mockResolvedValue({status:'cancelled',items:[]})
+  const wrapper=shallowMount(NativeMeshBatchPanel,{props:{operation:'mr-mesh-link',kind:'mr',runtimeMode:true,devices:pageOne},
+    global:{stubs:{ElSelect,ElButton,ElOption,ElAlert,ElTag,V2CollectionHistoryPanel:HistoryStub}}})
+  try{
+    await wrapper.findAllComponents(ElSelect)[0]!.vm.$emit('update:modelValue',['1']);await flushPromises()
+    expect(wrapper.text()).toContain('已选 1 / 64')
+    // During native directory query the current page becomes empty; it is
+    // not evidence of device removal. Then another page is displayed.
+    await wrapper.setProps({devices:[]})
+    expect(wrapper.text()).toContain('已选 1 / 64')
+    await wrapper.setProps({devices:pageTwo})
+    expect(wrapper.text()).toContain('MR-1 · 1')
+    await wrapper.findAllComponents(ElSelect)[0]!.vm.$emit('update:modelValue',['1','101']);await flushPromises()
+    expect(wrapper.text()).toContain('已选 2 / 64')
+    expect(wrapper.text()).toContain('MR-101 · 101')
+    drift=true
+    await wrapper.get('[data-testid="native-mesh-batch-start"]').trigger('click');await flushPromises()
+    expect(mocks.start).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('所选管理地址已变化，请重新选择：MR-1')
+    expect(wrapper.get('[data-testid="native-mesh-batch-start"]').attributes('disabled')).toBeDefined()
+    await wrapper.findAllComponents(ElSelect)[1]!.vm.$emit('update:modelValue','1002')
+    await flushPromises()
+    await wrapper.get('[data-testid="native-mesh-batch-start"]').trigger('click');await flushPromises()
+    expect(mocks.start).toHaveBeenCalledExactlyOnceWith({operation:'mr-mesh-link',targets:[
+      {device_id:'1',address_id:'1002',role:'BACKUP',address:'192.0.2.201'},
+      {device_id:'101',address_id:'1101',role:'PRIMARY',address:'192.0.2.101'},
+    ]})
+    await wrapper.findAll('[data-testid="native-mesh-batch-remove"]')[0]!.trigger('click');await flushPromises()
+    expect(wrapper.text()).toContain('已选 1 / 64')
+    await wrapper.get('[data-testid="native-mesh-batch-clear"]').trigger('click');await flushPromises()
+    expect(wrapper.find('[data-testid="native-mesh-batch-clear"]').exists()).toBe(false)
+    await wrapper.setProps({devices:pageOne})
+    await wrapper.findAllComponents(ElSelect)[0]!.vm.$emit('update:modelValue',pageOne.slice(0,65).map(row=>row.device_id))
+    await flushPromises()
+    expect(wrapper.text()).toContain('每批最多选择 64')
+    await wrapper.findAllComponents(ElSelect)[0]!.vm.$emit('update:modelValue',['2']);await flushPromises()
+    expect(wrapper.text()).toContain('已选 1 / 64')
+    setActiveSiteContext({site_id:'42',revision:'b'.repeat(32),display_name:'different'})
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('已选 1 / 64')
+    expect(wrapper.get('[data-testid="native-mesh-batch-start"]').attributes('disabled')).toBeDefined()
+  }finally{wrapper.unmount()}
+})
