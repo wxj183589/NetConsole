@@ -258,6 +258,7 @@ def open_v2_stopped_copy_catalog(
         def syslog_facts(
             request: Request, response: Response, site_id: str, requested_launch_id: str,
             device_id: str, address_id: str, received_from_ns: str, received_before_ns: str,
+            run_id: str | None = None, session_id: str | None = None,
             after_received_ns: str | None = None, after_session_id: str | None = None,
             after_raw_stream_id: str | None = None, after_sequence: str | None = None,
             limit: int = Query(32, ge=1, le=64),
@@ -269,11 +270,12 @@ def open_v2_stopped_copy_catalog(
             if len(keys) != len(set(keys)) or set(keys) - {
                 "site_id", "requested_launch_id", "device_id", "address_id", "received_from_ns",
                 "received_before_ns", "after_received_ns", "after_session_id", "after_raw_stream_id",
-                "after_sequence", "limit",
+                "after_sequence", "limit", "run_id", "session_id",
             }:
                 raise HTTPException(400, "invalid copied Syslog Facts query", headers=_NO_STORE)
             try:
                 device, address = _id(device_id), _id(address_id)
+                run, session = (_id(value) if value is not None else None for value in (run_id, session_id))
                 start, end = (_id(value, zero=True) for value in (received_from_ns, received_before_ns))
                 if not 0 <= start < end or end - start > 31 * 86_400 * 10**9:
                     raise ValueError("invalid copied Syslog range")
@@ -289,6 +291,8 @@ def open_v2_stopped_copy_catalog(
                 rows, more = read_stopped_copy_syslog_facts(
                     site, device_id=device, address_id=address, received_from_ns=start,
                     received_before_ns=end, after=after, limit=limit,
+                    max_work=2000 if run is not None or session is not None else None,
+                    run_id=run, session_id=session,
                 )
             except PermissionError:
                 if not site.active():
@@ -303,6 +307,8 @@ def open_v2_stopped_copy_catalog(
 
             return {**binding, "device_id": encode_id(device), "address_id": encode_id(address),
                     "received_from_ns": str(start), "received_before_ns": str(end),
+                    **({"run_id": encode_id(run)} if run is not None else {}),
+                    **({"session_id": encode_id(session)} if session is not None else {}),
                     "evidence": "MANIFEST_BOUND_COMMITTED_FACTS", "coverage": "MAPPED_COMMITTED_FACTS_ONLY",
                     "items": [{**cursor_for(row), "run_id": encode_id(row[3]), "segment_id": encode_id(row[4]),
                                "transport": row[5], "source_ip": row[6], "source_port": row[7],

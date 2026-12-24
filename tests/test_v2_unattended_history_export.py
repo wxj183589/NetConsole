@@ -24,6 +24,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 from netconsole.repositories.v2_persistent_history_index import MeshHistoryIndexItem
 from netconsole.repositories.v2_persistent_heartbeat_facts import publish_native_heartbeat_fact
 from netconsole.repositories.v2_persistent_syslog_facts import _publish_verified_syslog_facts
+from netconsole.repositories.v2_persistent_syslog_facts import read_stopped_copy_syslog_facts
 from netconsole.services.ground_unattended.integer_syslog_ingress import (
     IntegerSyslogRawAdmission, IntegerSyslogEnvelope, IntegerSyslogTransport,
 )
@@ -113,6 +114,26 @@ def test_export_reconciles_actual_tasks_history_raw_receipt_and_facts(site, oper
         assert item["facts"][0]["mapping_state"] == "UNMAPPED"
         assert item["facts"][0]["transport"] == "TCP"
         assert item["facts"][1]["transport"] == "UDP"
+
+
+def test_stopped_copy_syslog_query_filters_exact_run_and_session(site):
+    _seed(site, "SYSLOG")
+    with closing(sqlite3.connect(site.directory / "history.sqlite3")) as db, db:
+        db.execute("UPDATE syslog_facts SET device_id=17,address_id=13,mapping_state='MAPPED'")
+
+    rows, more = read_stopped_copy_syslog_facts(
+        site, device_id=17, address_id=13, run_id=111, session_id=222,
+        received_from_ns=_OBSERVED, received_before_ns=_OBSERVED + 1_000_000, limit=64, max_work=2000,
+    )
+    assert len(rows) == 64 and not more
+    assert {row[3] for row in rows} == {111}
+    assert {row[0] for row in rows} == {222}
+
+    rows, more = read_stopped_copy_syslog_facts(
+        site, device_id=17, address_id=13, run_id=112, received_from_ns=_OBSERVED,
+        received_before_ns=_OBSERVED + 1_000_000, limit=64, max_work=2000,
+    )
+    assert rows == () and not more
 
 
 @pytest.mark.parametrize("operation", ["HEARTBEAT", "SYSLOG"])

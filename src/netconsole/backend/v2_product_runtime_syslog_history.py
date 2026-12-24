@@ -131,7 +131,8 @@ def recover_latest_closed_syslog_finalization(runtime):
 
 
 def read_enrolled_syslog_page(runtime, *, device_id=None, address_id=None, source_ip=None, mapping_state=None, received_from_ns, received_before_ns,
-                              after=None, limit=32, include_origins=False, include_radio_events=False):
+                              after=None, limit=32, include_origins=False, include_radio_events=False,
+                              run_id=None, session_id=None):
     """Bounded mapped page; every returned segment has independent native Raw and terminal Tasks proof."""
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     if type(runtime) is not ProductRuntimeAdmission:
@@ -139,12 +140,13 @@ def read_enrolled_syslog_page(runtime, *, device_id=None, address_id=None, sourc
     with runtime.hold_site() as (site,root,_held):
         return read_held_enrolled_syslog_page(runtime,site,root,device_id=device_id,address_id=address_id,
             source_ip=source_ip,mapping_state=mapping_state,received_from_ns=received_from_ns,received_before_ns=received_before_ns,
-            after=after,limit=limit,include_origins=include_origins,include_radio_events=include_radio_events)
+            after=after,limit=limit,include_origins=include_origins,include_radio_events=include_radio_events,
+            run_id=run_id,session_id=session_id)
 
 
 def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id=None,source_ip=None,mapping_state=None,
                                   received_from_ns,received_before_ns,after=None,limit=32,include_origins=False,
-                                  include_radio_events=False,include_original_payloads=False):
+                                  include_radio_events=False,include_original_payloads=False,run_id=None,session_id=None):
     """Same bounded exact reader under caller-held native lease; export keeps one stopped lease across every page."""
     from netconsole.repositories.v2_integer_catalog import IntegerCatalog
     if not site.active() or include_original_payloads and not include_radio_events:
@@ -155,7 +157,7 @@ def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id
             raise PermissionError("Syslog CONTROL profile identity changed")
         if source_ip is not None or mapping_state is not None:
             from netconsole.repositories.v2_persistent_syslog_facts import read_stopped_copy_unassociated_syslog_facts
-            if device_id is not None or address_id is not None:
+            if any(value is not None for value in (device_id, address_id, run_id, session_id)):
                 raise ValueError("cannot mix associated and unassociated Syslog selection")
             rows, more = read_stopped_copy_unassociated_syslog_facts(site,source_ip=source_ip,mapping_state=mapping_state,
                 received_from_ns=received_from_ns,received_before_ns=received_before_ns,after=after,limit=limit,max_work=2000)
@@ -167,6 +169,7 @@ def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id
             rows, more = read_stopped_copy_syslog_facts(
                 site, device_id=device_id, address_id=address_id, received_from_ns=received_from_ns,
                 received_before_ns=received_before_ns, after=after, limit=limit, max_work=2000,
+                run_id=run_id, session_id=session_id,
             )
         runs = {}
         groups = {}

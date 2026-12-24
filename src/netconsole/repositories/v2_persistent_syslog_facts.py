@@ -169,24 +169,30 @@ _COPY_COLUMNS = (
     "format,priority,message,reported_time_text,device_time_with_offset,device_id,address_id,mapping_state"
 )
 _COPY_MAPPED_IDENTITY = " FROM syslog_facts WHERE device_id=? AND address_id=? AND mapping_state='MAPPED'"
-_COPY_SCOPE = _COPY_MAPPED_IDENTITY + " AND received_ns>=? AND received_ns<?"
 
 
 _COPY_UNASSOCIATED_SCOPE = (
     " FROM syslog_facts WHERE source_ip=? AND mapping_state=? AND device_id IS NULL AND address_id IS NULL"
-    " AND received_ns>=? AND received_ns<?"
 )
 
 
 def read_stopped_copy_syslog_facts(site, *, device_id, address_id, received_from_ns,
-                                  received_before_ns, after=None, limit=32, max_work=None):
+                                  received_before_ns, after=None, limit=32, max_work=None,
+                                  run_id=None, session_id=None):
     """One bounded committed mapped page; never reconstruct identities or read Raw."""
     require_id(device_id)
     require_id(address_id)
+    scope = _COPY_MAPPED_IDENTITY
+    identity = [device_id, address_id]
+    for column, value in (("run_id", run_id), ("session_id", session_id)):
+        if value is not None:
+            identity.append(require_id(value))
+            scope += f" AND {column}=?"
     return _read_copy_syslog_scoped(
-        site, _COPY_SCOPE, (device_id, address_id),
-        lambda row: row[-3:] == (device_id, address_id, "MAPPED"),
-        received_from_ns, received_before_ns, after, limit, max_work=max_work,
+        site, scope, identity,
+        lambda row: row[-3:] == (device_id, address_id, "MAPPED")
+        and (run_id is None or row[3] == run_id) and (session_id is None or row[0] == session_id),
+        received_from_ns, received_before_ns, after, limit, max_work=max_work, mapped=True,
     )
 
 
@@ -203,7 +209,8 @@ def read_stopped_copy_unassociated_syslog_facts(site, *, source_ip, mapping_stat
     )
 
 
-def _read_copy_syslog_scoped(site, scope, identity, matches, received_from_ns, received_before_ns, after, limit, *, max_work=None):
+def _read_copy_syslog_scoped(site, scope, identity, matches, received_from_ns, received_before_ns, after, limit, *,
+                            max_work=None, mapped=False):
     if (type(received_from_ns) is not int or type(received_before_ns) is not int
             or not 0 <= received_from_ns < received_before_ns <= (1 << 63) - 1
             or received_before_ns - received_from_ns > 31 * 86_400 * 10**9
@@ -223,16 +230,16 @@ def _read_copy_syslog_scoped(site, scope, identity, matches, received_from_ns, r
                 callbacks += 1
                 return int(callbacks > max_work or not site.active())
             db.set_progress_handler(check_progress, 1000)
-        where = scope
         mapped_index = False
-        if scope == _COPY_SCOPE:
+        if mapped:
             index = db.execute("SELECT type,tbl_name,sql FROM sqlite_schema WHERE name='syslog_facts_mapped_history_range'").fetchone()
             if index is not None:
                 if (index[:2] != ("index", "syslog_facts")
                         or " ".join((index[2] or "").split()) != " ".join(_SYSLOG_HISTORY_RANGE_DDL.split())):
                     raise ValueError("mapped Syslog History index differs from canonical V2 contract")
                 mapped_index = True
-                where = scope.replace("FROM syslog_facts", "FROM syslog_facts INDEXED BY syslog_facts_mapped_history_range", 1)
+                scope = scope.replace("FROM syslog_facts", "FROM syslog_facts INDEXED BY syslog_facts_mapped_history_range", 1)
+        where = scope + " AND received_ns>=? AND received_ns<?"
         rows = []
         if after is not None:
             if (type(after) is not tuple or len(after) != 4
@@ -249,16 +256,13 @@ def _read_copy_syslog_scoped(site, scope, identity, matches, received_from_ns, r
                 # prefix on SQLite's composite index. For equal-ns groups it
                 # rescans all previously delivered integer identities. Seek
                 # the same-ns suffix directly then fill from later timestamps.
-                identity_scope = _COPY_MAPPED_IDENTITY.replace(
-                    "FROM syslog_facts", "FROM syslog_facts INDEXED BY syslog_facts_mapped_history_range", 1,
-                )
                 rows = db.execute(
-                    "SELECT " + _COPY_COLUMNS + identity_scope
+                    "SELECT " + _COPY_COLUMNS + scope
                     + " AND received_ns=? AND (session_id,raw_stream_id,sequence)>(?,?,?)"
                     + " ORDER BY session_id,raw_stream_id,sequence LIMIT ?",
                     (*identity, *after, limit + 1),
                 ).fetchall()
-                where = identity_scope + " AND received_ns>? AND received_ns<?"
+                where = scope + " AND received_ns>? AND received_ns<?"
                 params = (*identity, after[0], received_before_ns)
             else:
                 # Old read-only copies without the optional mapped index and
