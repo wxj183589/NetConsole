@@ -126,22 +126,29 @@ describe('Quick Ping chart semantics', () => {
   })
 })
 
-it('discrete native replay renders only actual per-probe points, including zero RTT and failed reply', () => {
+it('discrete native replay renders only actual per-probe points, including zero RTT and no reply across an unobserved gap', () => {
   const time = Date.parse('2026-12-21T00:00:00Z')
   const rows = [
     { target_ip: '备用管理地址', received_at: new Date(time).toISOString(), status: 'SUCCESS', rtt_display_ms: 0, loss_percent: 0 },
+    { target_ip: '备用管理地址', received_at: new Date(time + 5_000).toISOString(), status: 'ERROR', rtt_display_ms: null, loss_percent: null },
     { target_ip: '备用管理地址', received_at: new Date(time + 10_000).toISOString(), status: 'PACKET_LOSS', rtt_display_ms: null, loss_percent: 100 },
     { target_ip: '备用管理地址', received_at: new Date(time + 11_000).toISOString(), status: 'PACKET_LOSS', rtt_display_ms: null, loss_percent: 100 },
     { target_ip: '主管理地址', received_at: new Date(time + 12_000).toISOString(), status: 'SUCCESS', rtt_display_ms: 5, loss_percent: 0 },
   ]
   const option = quickPingChartOption(rows, 0, readNetConsoleChartTokens(), { connectNulls: false }, undefined, '', undefined, [], true) as {
     series: Array<{id: string; type: string; data: unknown[]; markArea?: unknown}>
+    yAxis: unknown[]
   }
   expect(option.series.every(series => series.type === 'scatter' && series.markArea === undefined)).toBe(true)
   expect(option.series.find(series => series.id === 'ping_rtt:备用管理地址')?.data).toEqual([[time, 0]])
-  expect(option.series.find(series => series.id === 'ping_failure:备用管理地址')?.data).toEqual([[time + 10_000, 100], [time + 11_000, 100]])
+  expect(option.series.find(series => series.id === 'ping_success:备用管理地址')?.data).toEqual([[time, '收到回复']])
+  expect(option.series.find(series => series.id === 'ping_failure:备用管理地址')?.data).toEqual([[time + 10_000, '未收到回复'], [time + 11_000, '未收到回复']])
   expect(option.series.find(series => series.id === 'ping_rtt:主管理地址')?.data).toEqual([[time + 12_000, 5]])
   expect(option.series.some(series => series.id.startsWith('ping_loss_second'))).toBe(false)
+  expect(option.yAxis).toEqual([
+    expect.objectContaining({ name: 'ms' }),
+    expect.objectContaining({ type: 'category', data: ['收到回复', '未收到回复'] }),
+  ])
 })
 it('discrete mode without facts has no series and no fabricated loss', () => {
   const option = quickPingChartOption([], 0, readNetConsoleChartTokens(), { connectNulls: false }, undefined, '', undefined, [], true)
@@ -154,11 +161,14 @@ it('discrete history tooltip preserves differing verified outcomes at the exact 
     {target_ip:'actual',received_at:stamp,status:'SUCCESS',rtt_display_ms:0,loss_percent:0},
     {target_ip:'actual',received_at:stamp,status:'PACKET_LOSS',rtt_display_ms:null,loss_percent:100},
   ],0,readNetConsoleChartTokens(),{connectNulls:false},undefined,stamp,undefined,[],true) as {
-    tooltip:{formatter:(p:unknown)=>string};series:Array<{type:string;markLine?:{data:unknown[]};markArea?:unknown}>}
+    tooltip:{formatter:(p:unknown)=>string;axisPointer:{axis:string}};series:Array<{type:string;markLine?:{data:unknown[]};markArea?:unknown}>}
+  expect(option.tooltip.axisPointer).toEqual({ axis: 'x' })
   const text=option.tooltip.formatter([{axisValue:time,seriesName:'actual'}])
   expect(text).toContain('0 ms')
-  expect(text).toContain('单包丢失')
-  expect(text).toContain('100%')
+  expect(text).toContain('状态：收到回复')
+  expect(text).toContain('状态：未收到回复')
+  expect(text).not.toContain('%')
+  expect(option.tooltip.formatter([{axisValue:time + 1,seriesName:'actual'}])).not.toContain('状态：')
   expect(option.series[0]?.markLine?.data).toEqual([{xAxis:time}])
   expect(option.series.every(s=>s.type==='scatter'&&s.markArea===undefined)).toBe(true)
 })
