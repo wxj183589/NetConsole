@@ -1,12 +1,14 @@
 """Actual managed product child loopback and durable launch closure, synthetic DATA only."""
 
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import asdict
 from hashlib import sha256
 import http.client
 import json
 import os
 from pathlib import Path
 from queue import Queue
+import sqlite3
 import subprocess
 import sys
 from threading import Event, Thread
@@ -20,8 +22,12 @@ from netconsole.backend import v2_persistent_catalog_child as managed
 from netconsole.backend import v2_persistent_product_child as product
 from netconsole.backend import v2_product_native_launch as launch
 from netconsole.backend import v2_product_launch_rotation as rotation
+from netconsole.core.v2_integer_identity import SourceDeviceKey
 from netconsole.storage import v2_catalog_operator_receipt as controls, v2_host_operator_approval as approval_storage
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
+from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task, transition_collection_task
+from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget
+from netconsole.services.online_mr.v2_native_mesh_projection import MR_MESH_COMMAND
 from test_v2_persistent_syslog_raw_run import RunDriver
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.storage import v2_persistent_bootstrap as storage
@@ -32,11 +38,39 @@ _TOKEN = "synthetic-launch-lifecycle-child-token"
 _HEADERS = {"x-netconsole-session": _TOKEN}
 
 
-def _serve_fixture(folder: Path, pending=False, expired=False):
+def _seed_running_mr(directory: Path) -> None:
+    with closing(sqlite3.connect(directory / "static.sqlite3")) as db, db:
+        db.executescript("""
+            INSERT INTO devices(device_id,name,kind,retired) VALUES (11,'synthetic MR','mr',0);
+            INSERT INTO management_addresses(address_id,device_id,role,address) VALUES (22,11,'BACKUP','192.0.2.11');
+            INSERT INTO source_device_bindings VALUES (3,4,11,11);
+        """)
+    site = _ReadOnlySite(directory, 12, Event())
+    task = admit_collection_task(
+        site, operation="MR_MESH_LINK", session_id=31, source_id=3, generation_id=4,
+        device_id=11, address_id=22, role="BACKUP", admitted_at_ns=1,
+    )
+    transition_collection_task(site, task, expected="ADMITTED", state="RUNNING")
+    target = IntegerMrMeshTarget(12, SourceDeviceKey(3, 4, 11), 11, 22, "BACKUP")
+    payload = f"<MR>{MR_MESH_COMMAND}\n<MR>\n".encode("ascii")
+    raw = directory / "raw" / "mr_mesh_link" / "session-31" / "1.raw"
+    raw.parent.mkdir(parents=True)
+    raw.write_bytes(payload)
+    raw.with_suffix(".receipt").write_text(json.dumps({
+        "kind": "mr-mesh-link-command", "schema": 1, "target": asdict(target),
+        "address": "192.0.2.11", "task_id": task.task_id, "session_id": task.session_id,
+        "sequence": 1, "command": MR_MESH_COMMAND, "received_ns": 2,
+        "size": len(payload), "raw_sha256": sha256(payload).hexdigest(),
+    }, sort_keys=True, separators=(",", ":")), encoding="ascii")
+
+
+def _serve_fixture(folder: Path, pending=False, expired=False, running_mr=False):
     assert "test-data" in folder.parts and os.environ["NETCONSOLE_RUNTIME_MODE"] == "test"
     with pytest.MonkeyPatch.context() as mp:
         f = _product_fixture(mp, folder, native=False)
         enrollment = f.slot.reservation.enrollment
+        if running_mr:
+            _seed_running_mr(f.directory)
         record = launch_record(f.receipt)
         if expired:
             record.update(issued_at_unix=1, expires_at_unix=2)
@@ -198,11 +232,11 @@ def _serve_reopened_fixture(folder: Path, active=False):
 
 
 @contextmanager
-def _process(folder, source, first, *, pending=False, active=False, expired=False):
+def _process(folder, source, first, *, pending=False, active=False, expired=False, running_mr=False):
     env = os.environ.copy()
     env["PYTHONPATH"] = os.pathsep.join((str(source / "src"), str(source / "tests"), env.get("PYTHONPATH", "")))
     helper = "_serve_fixture" if first else "_serve_reopened_fixture"
-    arguments = f"{pending!r}, {expired!r}" if first else f"{active!r}"
+    arguments = f"{pending!r}, {expired!r}, {running_mr!r}" if first else f"{active!r}"
     command = [sys.executable, "-c", f"from pathlib import Path; from test_v2_native_launch_lifecycle_child import {helper}; "
                f"import sys; raise SystemExit({helper}(Path(sys.argv[1]), {arguments}))", str(folder)]
     events = Queue()
@@ -253,7 +287,8 @@ def test_managed_child_close_evidence_requires_positive_owned_exit(tmp_path, cas
     folder = tmp_path / "child"
     folder.mkdir()
     source = Path(__file__).resolve().parents[1]
-    with _process(folder, source, True, pending=case == "pending", expired=case == "expired") as (process, events, event):
+    with _process(folder, source, True, pending=case == "pending", expired=case == "expired",
+                  running_mr=case == "abrupt") as (process, events, event):
         assert event["launch_id"] == ("b"*32 if case == "expired" else _LAUNCH)
         profile = folder / "synthetic-operator-control"
         intent = (profile / launch._FILENAME).read_bytes()
@@ -263,6 +298,10 @@ def test_managed_child_close_evidence_requires_positive_owned_exit(tmp_path, cas
         assert not closed.exists()
         database = folder / "fixture" / "12" / "history.sqlite3"
         before = database.read_bytes()
+        if case == "abrupt":
+            site = database.parent
+            raw = site / "raw" / "mr_mesh_link" / "session-31" / "1.raw"
+            retained = {path: path.read_bytes() for path in (*site.glob("*.sqlite3"), raw, raw.with_suffix(".receipt"))}
         if case in {"abrupt", "corrupt-consumed"}:
             process.kill()
             assert process.wait(timeout=20) != 0
@@ -315,8 +354,15 @@ def test_managed_child_close_evidence_requires_positive_owned_exit(tmp_path, cas
                 assert ready["launch_fallback_reason"] == "PRIOR_LAUNCH_CLOSE_PROOF_MISSING"
                 assert not ready["write_enabled"] and not ready["metadata_edit_enabled"]
                 assert "quick_ping_runtime_admission" not in ready
+                _assert_read_only_tasks_after_exit(connection, event["launch_id"], retained[raw.with_suffix(".receipt")])
             else:
                 assert "launch_fallback_reason" not in ready
+                if case in {"corrupt-consumed", "pending", "active"}:
+                    path = f"/api/v2/integer/tasks/history?site_id=12&requested_launch_id={event['launch_id']}"
+                    connection.request("GET", path, headers=_HEADERS)
+                    unavailable = connection.getresponse()
+                    assert unavailable.status == 404
+                    unavailable.read()
             connection.request("GET", "/api/v2/integer/heartbeat/status?site_id=12&launch_id=" + event["launch_id"], headers=_HEADERS)
             assert connection.getresponse().status == 403
         finally:
@@ -324,6 +370,37 @@ def test_managed_child_close_evidence_requires_positive_owned_exit(tmp_path, cas
         process.stdin.close()
         assert process.wait(timeout=20) == 0
         assert json.loads(events.get(timeout=5)) == {"event": "closed"}
+    if case == "abrupt":
+        for path, expected in retained.items():
+            assert path.read_bytes() == expected
+        assert not closed.exists()
+
+
+def _assert_read_only_tasks_after_exit(connection, launch_id, receipt):
+    def request(method, path, headers=_HEADERS):
+        connection.request(method, path, headers=headers)
+        response = connection.getresponse()
+        return response, json.loads(response.read())
+
+    path = "/api/v2/integer/tasks/history"
+    scope = f"site_id=12&requested_launch_id={launch_id}"
+    assert request("GET", f"{path}?{scope}", {})[0].status == 401
+    assert request("GET", f"{path}?site_id=13&requested_launch_id={launch_id}")[0].status == 409
+    assert request("GET", f"{path}?site_id=12&requested_launch_id={_LAUNCH}")[0].status == 409
+    response, page = request("GET", f"{path}?{scope}&operation=MR_MESH_LINK&state=RUNNING")
+    assert response.status == 200, page
+    assert response.getheader("Cache-Control") == "no-store"
+    assert (page["site_id"], page["launch_id"], page["next_cursor"]) == ("12", launch_id, None)
+    task, = page["items"]
+    assert (task["session_id"], task["operation"], task["state"], task["device_id"], task["address_id"]) == (
+        31, "MR_MESH_LINK", "RUNNING", 11, 22,
+    )
+    assert task["outcome"] is task["completed_at_ns"] is task["fact_count"] is task.get("raw_receipt_sha256") is None
+    raw_query = f"{scope}&session_id=31&receipt_sha256={sha256(receipt).hexdigest()}"
+    assert request("GET", f"{path}/{task['task_id']}/raw?{raw_query}")[0].status == 404
+    assert request("GET", f"{path}/{task['task_id']}/switch-port-facts?{raw_query}")[0].status == 404
+    recover = "/api/v2/integer/catalog/mr-mesh-link/collect/recover"
+    assert request("POST", f"{recover}?{scope}&device_id=11&address_id=22")[0].status == 403
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows protected file rename and root marker exclusion")

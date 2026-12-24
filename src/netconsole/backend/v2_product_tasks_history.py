@@ -1,4 +1,5 @@
-"""Read-only persisted task history for the normal enrolled product."""
+"""Persisted task summaries for the enrolled product and its closed read-only fallback."""
+from contextlib import nullcontext
 from sqlite3 import DatabaseError
 from hashlib import sha256
 import re
@@ -11,10 +12,12 @@ from netconsole.repositories.v2_persistent_collection_tasks import read_persiste
 _NO_STORE = {"Cache-Control": "no-store"}
 
 
-def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime):
-    if runtime is None:
-        return
+def install_closed_task_summaries(app: FastAPI, site, launch_id: str):
+    """Register the list only for the existing closed lease."""
+    _install_task_summary_page(app, site, launch_id, runtime=None)
 
+
+def _install_task_summary_page(app: FastAPI, site, launch_id: str, runtime):
     @app.get("/api/v2/integer/tasks/history")
     def task_history(request: Request, response: Response, site_id: str, requested_launch_id: str,
                      operation: str | None = None, state: str | None = None,
@@ -43,7 +46,8 @@ def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime):
                     raise ValueError("invalid target identity")
                 return require_id(int(value))
             target_device,target_address=exact_id(device_id),exact_id(address_id)
-            with runtime.hold_site() as (owned, _, __):
+            scope = runtime.hold_site() if runtime is not None else nullcontext((site, None, None))
+            with scope as (owned, _, __):
                 rows, next_cursor, unknown_time_count = read_persisted_task_page(
                     owned, operation=operation, state=state, before_session_id=cursor, limit=limit,
                     time_kind=time_kind, from_at=from_at, before_at=before_at,
@@ -54,11 +58,20 @@ def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime):
         if not site.active():
             raise HTTPException(409, "selected site/runtime changed", headers=_NO_STORE)
         for row in rows:
+            if runtime is None:
+                # The closed lease authorizes summaries only. Do not advertise exact Raw lookup.
+                row["raw_receipt_sha256"] = None
             for name in ("task_id", "session_id", "device_id", "address_id", "admitted_at_ns", "completed_at_ns"):
                 if row[name] is not None:
                     row[name] = encode_id(row[name])
         return {"site_id": site_id, "launch_id": launch_id, "items": rows, "unknown_time_count": unknown_time_count,
                 "next_cursor": None if next_cursor is None else encode_id(next_cursor)}
+
+
+def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime):
+    if runtime is None:
+        return
+    _install_task_summary_page(app, site, launch_id, runtime)
 
     @app.get("/api/v2/integer/tasks/history/{task_id}/switch-lldp-neighbors")
     @app.get("/api/v2/integer/tasks/history/{task_id}/switch-port-facts")
