@@ -1,0 +1,153 @@
+<script setup lang="ts">
+import { computed,onBeforeUnmount,onMounted,ref,watch } from 'vue'
+import { getRuntimeConfig,getPlatformRuntimeStatus,onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { activeSiteContext,siteContextState } from '../../stores/siteContext'
+import { getIntegerInventoryDetail,listIntegerInventory,type InventoryDevice,type InventoryDetail } from '../../api/v2DeviceInventory'
+import {readMeshCycle,startMeshCycle,stopMeshCycle,type MeshCycleOperation,type MeshCycleState} from '../../api/v2MeshCycle'
+import type { IntegerWireId } from '../../api/v2IntegerCatalog'
+import type { ExactMeshResultTarget } from '../../api/v2NativeMrHistory'
+import NativeMeshLatestObservation from './NativeMeshLatestObservation.vue'
+const operation=ref<MeshCycleOperation>('mr-mesh-link')
+const query=ref(''),devices=ref<InventoryDevice[]>([]),cursor=ref<IntegerWireId|null>(null)
+const detail=ref<InventoryDetail>(),deviceId=ref(''),addressId=ref(''),period=ref(30)
+const cycle=ref<MeshCycleState>(),history=ref<ExactMeshResultTarget>()
+const busy=ref(false),catalogLoading=ref(false),error=ref('')
+const supported=()=>getRuntimeConfig().v2RuntimeCollectionOperations??[]
+const kind=()=>operation.value==='mr-mesh-link'?'mr':'ac'
+const scope=()=>{
+  const runtime=getRuntimeConfig(),binding=runtime.integerPersistentReadOnly
+  if(getPlatformRuntimeStatus().state!=='ready'||runtime.v2MeshCycle!==true||!binding||!supported().includes(operation.value)||siteContextState.value!=='ready'||
+    activeSiteContext.value?.siteId!==binding.siteId||activeSiteContext.value.revision!==binding.launchId)return
+  return binding
+}
+const available=ref(false),statusVerified=ref(false),locked=computed(()=>busy.value||cycle.value?.active===true||cycle.value?.state==='drain_unconfirmed')
+const address=computed(()=>detail.value?.addresses.items.find(row=>String(row.address_id)===addressId.value))
+const selected=computed(()=>devices.value.find(row=>String(row.device_id)===deviceId.value))
+const canStart=computed(()=>available.value&&statusVerified.value&&!locked.value&&!!cycle.value&&!!address.value&&!!selected.value&&Number.isInteger(period.value)&&period.value>=5&&period.value<=3600)
+const states:Record<MeshCycleState['state'],string>={idle:'未启动',starting:'准备中',preparing:'核对身份及创建任务',running:'实际调度/采集',waiting:'等待下一周期',stopping:'停止并排空',stopped:'已停止',failed:'启动失败或未完成',partial:'部分完成，请检查已保存结果',drain_unconfirmed:'排空未确认',round_limit:'达到本次运行累计轮数上限'}
+let generation=0,request:AbortController|undefined,detailRequest:AbortController|undefined,pollRequest:AbortController|undefined,stopRequest:AbortController|undefined,timer:ReturnType<typeof setTimeout>|undefined
+let removeStatus:(()=>void)|undefined,disposed=false
+function clear(){
+  generation++;request?.abort();detailRequest?.abort();cancelPoll();stopRequest?.abort();stopRequest=undefined
+  devices.value=[];cursor.value=null;detail.value=undefined;deviceId.value='';addressId.value='';cycle.value=undefined;history.value=undefined
+  busy.value=false;catalogLoading.value=false;error.value='';available.value=false;statusVerified.value=false
+}
+async function load(append=false){
+  const binding=scope(),mode=operation.value,epoch=generation
+  if(!binding)return
+  request?.abort();const call=request=new AbortController();catalogLoading.value=true
+  try{
+    const page=await listIntegerInventory(binding.siteId,{search:query.value.trim(),organization:'',kind:kind()},{limit:100,signal:call.signal,...(append&&cursor.value!==null?{afterId:cursor.value}:{})})
+    if(epoch!==generation||request!==call||mode!==operation.value)return
+    if(String(page.site_id)!==binding.siteId||page.launch_id!==binding.launchId||page.items.some(row=>row.kind!==kind()))throw Error('scope')
+    const rows=page.items.filter(row=>!row.retired)
+    devices.value=append?[...devices.value,...rows]:rows
+    cursor.value=page.has_more?page.next_cursor:null
+    if(!append&&!locked.value){detail.value=undefined;deviceId.value='';addressId.value=''}
+  }catch{if(!call.signal.aborted&&epoch===generation)error.value='登记设备读取失败'}
+  finally{if(request===call)catalogLoading.value=false}
+}
+async function choose(value:string){
+  const binding=scope(),epoch=generation
+  if(!binding||locked.value)return
+  detail.value=undefined;deviceId.value=value;addressId.value=''
+  if(!selected.value)return
+  detailRequest?.abort();const call=detailRequest=new AbortController();catalogLoading.value=true
+  try{
+    const found=await getIntegerInventoryDetail(binding.siteId,value,{signal:call.signal})
+    if(epoch!==generation||detailRequest!==call)return
+    if(String(found.site_id)!==binding.siteId||found.launch_id!==binding.launchId||String(found.device.device_id)!==value||found.device.kind!==kind()||found.device.retired)throw Error('scope')
+    detail.value=found
+    if(found.addresses.has_more||found.addresses.items.some(row=>!['PRIMARY','BACKUP'].includes(row.role)))throw Error('地址目录范围未确认')
+    const first=found.addresses.items.length===1?found.addresses.items[0]:undefined
+    addressId.value=first?String(first.address_id):''
+  }catch{if(!call.signal.aborted&&epoch===generation)error.value='登记管理地址读取失败'}
+  finally{if(detailRequest===call)catalogLoading.value=false}
+}
+function showLatest(binding:{siteId:string;launchId:string},state:MeshCycleState){
+  const last=state.last,target=state.target
+  if(!last||!target||(last.outcome!=='OBSERVED'&&last.outcome!=='RAW_ONLY')||!last.raw_receipt_sha256){history.value=undefined;return}
+  history.value={...binding,deviceId:target.device_id,addressId:target.address_id,address:target.address,role:target.role,
+    operation:operation.value==='ac-mesh-link'?'AC_MESH_LINK':'MR_MESH_LINK',taskId:last.task_id,sessionId:last.session_id,
+    receiptSha256:last.raw_receipt_sha256,outcome:last.outcome,factCount:last.fact_count}
+}
+function cancelPoll(){
+  pollRequest?.abort();pollRequest=undefined
+  if(timer)clearTimeout(timer);timer=undefined
+}
+async function poll(){
+  const binding=scope(),epoch=generation,mode=operation.value
+  if(!binding||pollRequest)return
+  if(timer)clearTimeout(timer);timer=undefined
+  const call=pollRequest=new AbortController()
+  try{
+    const state=await readMeshCycle(binding,mode,call.signal)
+    if(epoch!==generation||pollRequest!==call||call.signal.aborted)return
+    const changed=!history.value||cycle.value?.last?.task_id!==state.last?.task_id||cycle.value?.last?.raw_receipt_sha256!==state.last?.raw_receipt_sha256
+    cycle.value=state;statusVerified.value=true
+    if(changed)showLatest(binding,state)
+  }catch{if(!call.signal.aborted&&epoch===generation){statusVerified.value=false;error.value='周期采集状态未确认，请核对任务中心；不会自动重试启动'}}
+  finally{
+    if(epoch===generation&&pollRequest===call&&!disposed){
+      pollRequest=undefined;timer=setTimeout(()=>void poll(),cycle.value?.active||cycle.value?.state==='drain_unconfirmed'||busy.value?1500:10000)
+    }
+  }
+}
+async function start(){
+  const binding=scope(),target=address.value,device=selected.value,epoch=generation,mode=operation.value
+  if(!binding||!target||!device||!canStart.value||(target.role!=='PRIMARY'&&target.role!=='BACKUP'))return
+  busy.value=true;error.value='';history.value=undefined;cancelPoll()
+  try{
+    const result=await startMeshCycle(binding,{operation:mode,target:{device_id:String(device.device_id),address_id:String(target.address_id),role:target.role,address:target.address},periodSeconds:period.value})
+    if(epoch!==generation)return
+    if(result.status!=='accepted'&&result.status!=='cancelled')error.value='启动未确认，请检查所选目标的本机 SSH 配置和当前资源'
+  }catch{if(epoch===generation)error.value='启动未确认，请先核对状态'}
+  finally{if(epoch===generation){busy.value=false;cancelPoll();void poll()}}
+}
+async function stop(){
+  const binding=scope(),current=cycle.value,epoch=generation
+  if(!binding||!current?.cycle_id||busy.value)return
+  busy.value=true;cancelPoll();const signal=(stopRequest=new AbortController()).signal
+  try{
+    const result=await stopMeshCycle(binding,operation.value,current.cycle_id,signal)
+    if(epoch===generation&&!signal.aborted){if(cycle.value?.last?.task_id!==result.last?.task_id)showLatest(binding,result);cycle.value=result;statusVerified.value=true}
+  }catch{if(epoch===generation)error.value='停止未确认，请再次检查；没有标记已排空'}
+  finally{if(epoch===generation){busy.value=false;stopRequest=undefined;cancelPoll();void poll()}}
+}
+function initialize(){
+  clear();available.value=!!scope()
+  if(available.value){void load();void poll()}
+}
+watch(operation,initialize)
+watch([activeSiteContext,siteContextState],initialize)
+onMounted(()=>{removeStatus=onPlatformRuntimeStatusChanged(initialize);initialize()})
+onBeforeUnmount(()=>{disposed=true;clear();removeStatus?.()})
+</script>
+<template>
+  <section class="mr-workspace">
+    <header><h1>车载 MR / 地面 AC Mesh-Link 周期采集</h1><p>独立读取已登记设备的实际 Mesh-Link 命令回显，每轮 Raw/Facts 持久化后等待设定时间再采集。当前不提供其它车载 MR 实时命令或推测 AP 切换事件。</p></header>
+    <div class="toolbar">
+      <el-select v-model="operation" :disabled="busy" aria-label="设备类别"><el-option label="车载 MR" value="mr-mesh-link"/><el-option label="地面 AC" value="ac-mesh-link"/></el-select>
+      <el-input v-model="query" placeholder="搜索登记设备" :disabled="locked" @keyup.enter="load()"/>
+      <el-button :disabled="locked||catalogLoading" @click="load()">查询</el-button>
+      <el-button :disabled="locked||catalogLoading||cursor===null" @click="load(true)">下一页</el-button>
+      <el-select :model-value="deviceId" aria-label="选择登记设备" :disabled="locked" @update:model-value="choose(String($event))"><el-option v-for="row in devices" :key="String(row.device_id)" :label="row.name" :value="String(row.device_id)"/></el-select>
+      <el-select v-model="addressId" aria-label="选择管理地址" :disabled="locked"><el-option v-for="row in detail?.addresses.items||[]" :key="String(row.address_id)" :label="`${row.role==='PRIMARY'?'主管理':'备用'} ${row.address}`" :value="String(row.address_id)"/></el-select>
+      <label>轮次间隔（秒） <el-input-number v-model="period" :min="5" :max="3600" :step="5" :disabled="locked"/></label>
+      <el-button type="primary" :disabled="!canStart" @click="start">启动周期采集</el-button>
+      <el-button type="danger" :disabled="busy||!(cycle?.active||cycle?.state==='drain_unconfirmed')" @click="stop">停止并排空</el-button>
+    </div>
+    <p v-if="!available">当前局点未开放此类别的正式周期采集。请检查局点和运行能力。</p>
+    <p v-else>需先在设备对应管理地址的 SSH 配置中保存本机凭据。切换此类别或离开页面不会自动停止另一类别已启动的后台周期；请使用明确停止操作或任务中心。</p>
+    <el-alert v-if="error" :title="error" type="warning" :closable="false"/>
+    <section v-if="cycle" class="status"><strong>{{states[cycle.state]}}</strong>
+      <span v-if="cycle.target">{{cycle.target.address}} · {{cycle.target.role==='PRIMARY'?'主管理':'备用'}}</span>
+      <span>已创建轮次 {{cycle.rounds_started}}，已核对终态 {{cycle.rounds_completed}}</span>
+      <span v-if="cycle.last">最近终态 {{cycle.last.outcome}} · Facts {{cycle.last.fact_count??'未确认'}} · {{cycle.last.raw_receipt_sha256?'Raw 回执已核证':'无 Raw 回执证据'}}</span>
+    </section>
+    <NativeMeshLatestObservation v-if="history" :operation="history.operation" :exact="history"/>
+  </section>
+</template>
+<style scoped>
+.mr-workspace{padding:16px;display:flex;flex-direction:column;gap:12px}.toolbar,.status{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.toolbar .el-select,.toolbar .el-input{width:210px}.status{padding:10px;border:1px solid var(--el-border-color-light)}header p{color:var(--nc-text-secondary)}
+</style>

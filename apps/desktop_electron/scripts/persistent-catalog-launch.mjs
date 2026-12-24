@@ -437,6 +437,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let acMeshCredentialScope
   let runtimeCollectionOperations = []
   let localSshConfiguration = false
+  let meshCycleAvailable = false
   let runtimeTerminalEnabled = false
   let siteId = fixedSelection ? undefined : validated.siteId
   const requestedLaunchId = randomBytes(16).toString('hex')
@@ -876,6 +877,17 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     // request. Never recover by adopting whichever older group is visible.
     return result === 'unconfirmed' ? Object.freeze({status:'unconfirmed',batchId:requestId}) : result
   }
+  async function startMeshCycle(request) {
+    if (!meshCycleAvailable || !localSshConfiguration || !runtimeCollectionOperations.includes(request.operation)) return 'failed'
+    const requestId=randomBytes(16).toString('hex')
+    const line=JSON.stringify({command:'start-mesh-cycle',request_id:requestId,site_id:siteId,launch_id:launchId,
+      operation:request.operation,target:request.target,period_seconds:request.periodSeconds})+'\n'
+    if(line.length>2048)return 'failed'
+    return runtimePrivateAction(line,'mesh-cycle-start',requestId,15000,msg=>{
+      if(!['accepted','failed'].includes(msg.status))throw new Error('Invalid Mesh-Link cycle start response')
+      return msg.status==='accepted'?Object.freeze({status:'accepted',cycleId:requestId}):'failed'
+    })
+  }
   async function startConfigBatch(targets) {
     if (!runtimeCollectionOperations.includes('config-snapshot') || !localSshConfiguration || !Array.isArray(targets)
       || !targets.length || targets.length > 64) return 'failed'
@@ -1207,6 +1219,11 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               }
               runtimeCollectionOperations = Object.freeze([...operations])
             }
+            if (msg.runtime_mesh_cycle !== undefined) {
+              if (surface!=='product'||copyReadonly||msg.runtime_mesh_cycle!==true||!localSshConfiguration||
+                !runtimeCollectionOperations.some(operation=>['mr-mesh-link','ac-mesh-link'].includes(operation))) throw new Error('Invalid trusted Mesh-Link cycle capability')
+              meshCycleAvailable=true
+            }
             if (msg.import_site_id !== undefined || msg.import_preview !== undefined) {
               if (!canonicalSite(msg.import_site_id) || choices.includes(msg.import_site_id)) {
                 throw new Error('Invalid approved Static import target')
@@ -1323,7 +1340,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         } else if (['static-export', 'static-selected-export', 'static-upgrade-export','static-upgrade-apply','trackside-ap-export', 'static-import', 'static-selected-import', 'machine-transfer-export',
           'machine-transfer-import', 'fit-ap-credential', 'switch-lldp-credential',
           'switch-port-inventory-credential', 'ac-fit-ap-resources-credential', 'mr-mesh-link-credential', 'mr-mesh-switch-history-credential', 'ac-mesh-link-credential', 'config-snapshot-credential',
-          'runtime-collection-prepare', 'runtime-collection-cancel', 'config-schema-prepare', 'selected-stopped-copy-prepare', 'selected-copy-reader-preview','copy-recovery-preview','copy-recovery-apply', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'runtime-sftp-upload-prepare', 'runtime-sftp-directory-prepare','runtime-sftp-rename-prepare','runtime-sftp-delete-prepare', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared', 'start-fit-ap-batch', 'config-batch-start', 'ac-resource-batch-start'].includes(msg?.event)) {
+          'runtime-collection-prepare', 'runtime-collection-cancel', 'config-schema-prepare', 'selected-stopped-copy-prepare', 'selected-copy-reader-preview','copy-recovery-preview','copy-recovery-apply', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'runtime-sftp-upload-prepare', 'runtime-sftp-directory-prepare','runtime-sftp-rename-prepare','runtime-sftp-delete-prepare', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared', 'start-fit-ap-batch', 'config-batch-start', 'mesh-cycle-start', 'ac-resource-batch-start'].includes(msg?.event)) {
           const success = ['static-export', 'static-selected-export', 'static-upgrade-export', 'trackside-ap-export', 'machine-transfer-export'].includes(msg.event)
             ? 'saved' : ['static-import', 'static-selected-import', 'static-upgrade-apply', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
           const runtimeStatuses = msg.event==='copy-recovery-preview'?['prepared','exists','failed']:msg.event==='copy-recovery-apply'?['saved','exists','failed','unconfirmed']:['runtime-sftp-upload-prepare','runtime-sftp-directory-prepare','runtime-sftp-rename-prepare','runtime-sftp-delete-prepare'].includes(msg.event)?['prepared','exists','failed']:['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare','selected-stopped-copy-prepare','selected-copy-reader-preview'].includes(msg.event) ? ['prepared','failed']
@@ -1459,6 +1476,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             ...(localSshConfiguration && runtimeCollectionOperations.includes('fit-ap') ? { startOpticalBatch } : {}),
             ...(localSshConfiguration && runtimeCollectionOperations.includes('ac-fit-ap-resources') ? { startAcResourceBatch } : {}),
             ...(localSshConfiguration && runtimeCollectionOperations.includes('config-snapshot') ? { startConfigBatch } : {}),
+            ...(meshCycleAvailable ? { startMeshCycle } : {}),
             ...(localSshConfiguration ? {
               localSshStatus: (deviceId,addressId) => localSshAction('local-ssh-status',deviceId,addressId),
               saveLocalSsh: (scope,credentials) => localSshAction('local-ssh-save',scope.device_id,scope.address_id,{

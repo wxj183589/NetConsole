@@ -2,13 +2,17 @@
 import { computed,onBeforeUnmount,ref,watch } from 'vue'
 import { activeSiteContext,siteContextState } from '../../stores/siteContext'
 import { getRuntimeConfig,downloadBackendResource } from '../../platform/runtime'
-import { getNativeMeshLatest,getNativeMeshExactRaw,meshExactRawDownloadRequest,type NativeMeshLatestTarget } from '../../api/v2NativeMrHistory'
+import { getNativeMeshLatest,getNativeMeshExactResult,getNativeMeshExactRaw,meshExactRawDownloadRequest,type NativeMeshLatestTarget,type ExactMeshResultTarget } from '../../api/v2NativeMrHistory'
 import { wmeshReceivedUtc } from './nativeWmeshHistory'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 
-const props=defineProps<{operation:'MR_MESH_LINK'|'AC_MESH_LINK';target?:{deviceId:string;addressId:string;address:string;name:string;role:string};refreshKey?:string}>()
+const props=defineProps<{operation:'MR_MESH_LINK'|'AC_MESH_LINK';target?:{deviceId:string;addressId:string;address:string;name:string;role:string};refreshKey?:string;exact?:ExactMeshResultTarget}>()
 const selected=computed<NativeMeshLatestTarget|undefined>(()=>{
   const scope=getRuntimeConfig().integerPersistentReadOnly,site=activeSiteContext.value,t=props.target
+  if(props.exact){
+    const e=props.exact
+    return scope&&site&&siteContextState.value==='ready'&&site.siteId===scope.siteId&&site.revision===scope.launchId&&e.siteId===scope.siteId&&e.launchId===scope.launchId&&e.operation===props.operation?e:undefined
+  }
   if(!scope||!site||siteContextState.value!=='ready'||site.siteId!==scope.siteId||site.revision!==scope.launchId||!t||
     (t.role!=='PRIMARY'&&t.role!=='BACKUP'))return
   return {siteId:scope.siteId,launchId:scope.launchId,deviceId:t.deviceId,addressId:t.addressId,address:t.address,role:t.role,operation:props.operation}
@@ -23,7 +27,8 @@ async function load(){
   if(!target)return
   const controller=request=new AbortController();loading.value=true
   try{
-    const result=await getNativeMeshLatest(target,controller.signal)
+    const exact=props.exact
+    const result=exact?{result:await getNativeMeshExactResult(exact,controller.signal),exact}:await getNativeMeshLatest(target,controller.signal)
     if(request===controller&&!controller.signal.aborted)current.value=result
   }catch(cause){if(request===controller&&!controller.signal.aborted)error.value=String(cause)}
   finally{if(request===controller)loading.value=false}
@@ -63,8 +68,8 @@ onBeforeUnmount(reset)
 </script>
 <template>
   <section v-if="selected" class="mesh-latest" data-testid="mesh-latest">
-    <h3>最近一次已核证采集</h3>
-    <p>读取本机当前登记来源的最近已保存命令（含仅原始响应）；这是采集时设备报告，不代表此刻实时链路。</p>
+    <h3>{{exact?'本周期最近已核证命令':'最近一次已核证采集'}}</h3>
+    <p>{{exact?'按该周期实际 Task、Session 及收据读取已保存命令（含仅原始响应）':'读取本机当前登记来源的最近已保存命令（含仅原始响应）'}}；这是采集时设备报告，不代表此刻实时链路。</p>
     <el-button size="small" :disabled="loading" data-testid="mesh-latest-refresh" @click="load">刷新最近一次采集</el-button>
     <p v-if="loading" role="status">正在核证最近保存的命令…</p>
     <el-alert v-if="error" :title="error" type="warning" :closable="false"/>

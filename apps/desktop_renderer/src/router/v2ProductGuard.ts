@@ -27,6 +27,10 @@ export function enforceV2ProductRoute(
       hash: to.hash,
     }
   }
+  if (String(to.name) === 'online-mr-realtime') {
+    if(Object.keys(to.query).length)return {name:'online-mr-realtime',query:{},hash:to.hash}
+    return undefined
+  }
   if (String(to.name) === 'ground-unattended') {
     const tab = typeof to.query.tab === 'string' ? to.query.tab : ''
     if (['quick-ping', 'heartbeat', 'syslog', 'ac-mesh-link', 'mr-mesh-link'].includes(tab)) return undefined

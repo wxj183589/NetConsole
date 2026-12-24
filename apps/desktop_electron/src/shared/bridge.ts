@@ -16,6 +16,7 @@ export interface DesktopRuntimeConfig {
   readonly integerPersistentReadOnly?: { readonly siteId: string; readonly launchId: string }
   readonly v2NativeCollectionScopes?: readonly V2NativeCollectionScope[]
   readonly v2LocalSshConfiguration?: true
+  readonly v2MeshCycle?: true
   readonly v2ConfigBatch?: true
   readonly v2OpticalBatch?: true
   readonly v2AcResourceBatch?: true
@@ -89,6 +90,12 @@ export interface V2MeshBatchTarget {
   readonly role: 'PRIMARY' | 'BACKUP'
   readonly address: string
 }
+export interface V2MeshCycleRequest {
+  readonly operation:V2MeshBatchOperation
+  readonly target:V2MeshBatchTarget
+  readonly periodSeconds:number
+}
+export type V2MeshCycleResult = {status:'accepted';cycleId:string}|{status:'failed'|'cancelled'|'unconfirmed'}
 export interface V2MeshBatchRequest {
   readonly operation: V2MeshBatchOperation
   readonly targets: readonly V2MeshBatchTarget[]
@@ -597,6 +604,7 @@ export interface NetConsoleDesktopBridge {
   getBackendStatus(): Promise<BackendStatus>
   getRuntimeConfig(): Promise<DesktopRuntimeConfig>
   requestV2NativeCollection?(request: V2NativeCollectionRequest): Promise<V2NativeCollectionResult>
+  startV2MeshCycle?(request:V2MeshCycleRequest):Promise<V2MeshCycleResult>
   startV2ConfigBatch?(targets: readonly V2ConfigBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2OpticalBatch?(targets: readonly V2OpticalBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2AcResourceBatch?(targets: readonly V2AcResourceBatchTarget[]): Promise<V2OpticalBatchResult>

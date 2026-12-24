@@ -145,3 +145,12 @@ it('preserves only exact approved V2 native collection scopes', async () => {
     operation: 'fit-ap' as const, deviceId: '0', addressId: '43',
   }] })).getRuntimeConfig()).rejects.toThrow()
 })
+
+it('accepts Mesh-Link cycle capability only alongside trusted integer runtime owner and local SSH configuration',async()=>{
+  const runtime={apiBaseUrl:'http://127.0.0.1:43123',apiToken:'electron-test-token-abcdefghijklmnopqrstuvwxyz',integerPersistentReadOnly:{siteId:'8',launchId:'a'.repeat(32)},
+    v2MeshCycle:true as const,v2LocalSshConfiguration:true as const,v2RuntimeCollectionOperations:['mr-mesh-link' as const]}
+  await expect(createElectronAdapter(bridge(runtime)).getRuntimeConfig()).resolves.toEqual(runtime)
+  await expect(createElectronAdapter(bridge({...runtime,v2RuntimeCollectionOperations:['fit-ap' as const]})).getRuntimeConfig()).rejects.toThrow()
+  await expect(createElectronAdapter(bridge({...runtime,v2LocalSshConfiguration:undefined})).getRuntimeConfig()).rejects.toThrow()
+  await expect(createElectronAdapter(bridge({...runtime,integerPersistentReadOnly:undefined})).getRuntimeConfig()).rejects.toThrow()
+})

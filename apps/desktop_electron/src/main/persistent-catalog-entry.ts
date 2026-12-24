@@ -12,6 +12,7 @@ import {
   type V2SwitchBatchRequest,
   type V2SwitchBatchResult,
   type V2SwitchBatchTarget,
+  type V2MeshCycleRequest, type V2MeshCycleResult,
   type V2MeshBatchRequest,
   type V2MeshBatchResult,
   type V2MeshBatchTarget,
@@ -60,6 +61,7 @@ const opticalBatchChannel = 'netconsole:v2-catalog:optical-batch'
 const acResourceBatchChannel = 'netconsole:v2-catalog:ac-resource-batch'
 const switchBatchChannel = 'netconsole:v2-catalog:switch-batch'
 const switchBatchCancelChannel = 'netconsole:v2-catalog:switch-batch-cancel'
+const meshCycleChannel = 'netconsole:v2-catalog:mesh-cycle'
 const meshBatchChannel = 'netconsole:v2-catalog:mesh-batch'
 const meshBatchCancelChannel = 'netconsole:v2-catalog:mesh-batch-cancel'
 const recoverNativeCollectionChannel = 'netconsole:v2-catalog:recover-collection'
@@ -263,7 +265,7 @@ async function presentPersistentCatalog(
   let configBatchFenced = false
   let opticalBatchFenced = false
   let acResourceBatchFenced = false
-  type CollectionBatchKind = 'optical' | 'ac-resource' | 'config' | 'switch' | 'mesh'
+  type CollectionBatchKind = 'optical' | 'ac-resource' | 'config' | 'switch' | 'mesh' | 'mesh-cycle'
   const collectionBatchPending = new Set<CollectionBatchKind>()
   let cancelMeshBatch: (() => void) | undefined
   let activeSwitchBatch:{id:string;controller:AbortController}|undefined
@@ -896,6 +898,7 @@ async function presentPersistentCatalog(
       integerPersistentReadOnly: { siteId: owned.siteId, launchId: owned.launchId },
       ...(surface === 'product' ? {
         ...(owned.localSshStatus && owned.saveLocalSsh && owned.resetLocalSsh ? { v2LocalSshConfiguration: true } : {}),
+        ...(owned.startMeshCycle ? {v2MeshCycle:true as const} : {}),
         ...(owned.startConfigBatch ? { v2ConfigBatch: true as const } : {}),
         ...(owned.startOpticalBatch ? { v2OpticalBatch: true as const } : {}),
         ...(owned.startAcResourceBatch ? { v2AcResourceBatch: true as const } : {}),
@@ -1189,6 +1192,33 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
     collectionBatchPending.add('ac-resource')
     try { return await pending }
     finally { collectionBatchPending.delete('ac-resource') }
+  })
+  ipcMain.handle(meshCycleChannel,async(event,value:unknown):Promise<V2MeshCycleResult>=>{
+    requireShell(event)
+    if(surface!=='product'||owned.copyReadonly||!owned.startMeshCycle||fileActionPending||collectionBatchPending.has('mesh-cycle'))return {status:'failed'}
+    const request=value as V2MeshCycleRequest
+    const validId=(id:unknown)=>typeof id==='string'&&/^[1-9][0-9]{0,18}$/.test(id)&&BigInt(id)<=9223372036854775807n
+    if(!request||typeof request!=='object'||Object.keys(request).sort().join(',')!=='operation,periodSeconds,target'||
+       !['mr-mesh-link','ac-mesh-link'].includes(request.operation)||!owned.runtimeCollectionOperations?.includes(request.operation)||
+       !Number.isInteger(request.periodSeconds)||request.periodSeconds<5||request.periodSeconds>3600||
+       !request.target||typeof request.target!=='object'||Object.keys(request.target).sort().join(',')!=='address,address_id,device_id,role'||
+       !validId(request.target.device_id)||!validId(request.target.address_id)||!['PRIMARY','BACKUP'].includes(request.target.role)||
+       typeof request.target.address!=='string'||request.target.address.length>45||!/^[0-9a-fA-F:.]+$/.test(request.target.address))return {status:'failed'}
+    // The explicit user confirmation and private launch request are fenced
+    // briefly; the actual cycle executes in the existing shared native owner.
+    const pending=(async():Promise<V2MeshCycleResult>=>{
+      const choice=await dialog.showMessageBox(window,{type:'question',title:'Mesh-Link 周期只读采集',
+        message:`${request.operation==='mr-mesh-link'?'车载 MR':'地面 AC'} · ${request.target.address} · ${request.target.role==='PRIMARY'?'主管理':'备用'}`,
+        detail:`使用该地址本机已保存的加密 SSH 凭据。每轮实际采集并持久化后等待 ${request.periodSeconds} 秒再执行下一轮；不补跑或自动替换目标。`,
+        buttons:['确认启动','取消'],defaultId:1,cancelId:1})
+      if(!isCurrent())return {status:'unconfirmed'}
+      if(choice.response!==0)return {status:'cancelled'}
+      const result=await owned.startMeshCycle!(request)
+      return typeof result==='string'?{status:result}:result
+    })()
+    collectionBatchPending.add('mesh-cycle')
+    try{return await pending}
+    finally{collectionBatchPending.delete('mesh-cycle')}
   })
   ipcMain.handle(configBatchChannel, async (event,value:unknown): Promise<V2OpticalBatchResult> => {
     requireShell(event)
@@ -1638,6 +1668,7 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     ipcMain.removeHandler(switchBatchCancelChannel)
     ipcMain.removeHandler(meshBatchChannel)
     ipcMain.removeHandler(meshBatchCancelChannel)
+    ipcMain.removeHandler(meshCycleChannel)
     ipcMain.removeHandler(configBatchChannel)
     ipcMain.removeHandler(recoverNativeCollectionChannel)
     ipcMain.removeHandler(localSshChannel)
