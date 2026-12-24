@@ -67,10 +67,16 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
         station_key = require_filters(ap_name, station, station_id)
         organization, descendants = require_organization(station, station_id, organization_id, include_descendants)
         try:
-            summary = read_trackside_ap_inventory_summary(
-                site, ap_name=ap_name, station=station, station_id=station_key,
-                organization_id=organization, include_descendants=descendants,
-            )
+            options = dict(ap_name=ap_name, station=station, station_id=station_key,
+                organization_id=organization, include_descendants=descendants)
+            if runtime is not None and "dynamic" not in site.domains:
+                try:
+                    with runtime.hold_site() as (native, _, __), native.transaction_guard():
+                        summary = read_trackside_ap_inventory_summary(native, **options)
+                except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+                    summary = read_trackside_ap_inventory_summary(site, **options)
+            else:
+                summary = read_trackside_ap_inventory_summary(site, **options)
         except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
             raise HTTPException(503, "persistent V2 trackside AP summary unavailable", headers=_NO_STORE) from None
         return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **summary}

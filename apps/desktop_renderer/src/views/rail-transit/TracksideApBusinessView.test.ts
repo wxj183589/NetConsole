@@ -765,6 +765,32 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
+  it('shows verified last collection states and real sample time without inferring planning or live reachability', async () => {
+    const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+    platformMocks.hostType = 'electron'
+    platformMocks.runtimeBinding = scope
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
+    nativeApi.getTracksideApBusinessPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
+      items: [], next_cursor: null, facts_status: 'available', verified_zero_switch_observations: 0 })
+    nativeApi.getTracksideApInventorySummary.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
+      inventory_count: 3, planned_count: 0, assigned_station_count: 3, linked_ac_count: 3,
+      status_basis: 'last_verified_observation', status_facts: 'available',
+      last_reported_online_count: 1, last_reported_offline_count: 1, unknown_count: 1,
+      oldest_status_observed_at_ns: '100', newest_status_observed_at_ns: '110',
+      planning_target_count: null, completion_rate: null })
+    const wrapper = await mountView()
+    const summary = wrapper.get('[data-testid="native-trackside-inventory-summary"]')
+    expect(summary.text()).toContain('最近采集在线1')
+    expect(summary.text()).toContain('最近采集离线1')
+    expect(summary.text()).toContain('状态未知1')
+    expect(summary.text()).toContain('最近一次采集状态')
+    expect(summary.find('small[title]').attributes('title')).toContain('110 ns')
+    expect(summary.text()).toContain('规划目标及完成率未知')
+    expect(api.listTracksideApBusiness).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('runs the original mature workspace on scoped integer inventory, real global filters and no legacy calls', async () => {
     const a = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const b = { siteId: '9007199254740994', launchId: 'b'.repeat(32) }
