@@ -266,8 +266,18 @@ def test_native_sftp_real_ssh_sidecar_browse_download_and_close(tmp_path,ordinar
             assert (home/"sub").is_dir() and (root/"outside.txt").read_bytes()==b"outside"
             assert client.delete(path,params=params,headers=headers).json()["status"]=="closed"
             assert transport._sftp is None and not shell_channel.closed
+            # Unused private approvals must not survive actual owner closure.
+            assert client.get(path,params=params|{"remote_path":""},headers=headers).status_code==200
+            assert prepare_rename("c1"*16,name="after-close.bin",source="/home/raced.bin")["status"]=="prepared"
+            assert prepare_delete("c2"*16,source="/home/race-at-operation.bin")["status"]=="prepared"
+            assert client.delete(path,params=params,headers=headers).json()["status"]=="busy"
             assert client.delete("/api/v2/integer/terminal/sessions/1",params=params,headers=headers).json()["status"]=="closed"
             assert client.get(path,params=params|{"remote_path":""},headers=headers).status_code==403
+            assert client.post(rename_path,params=params,headers=headers|{"x-netconsole-sftp-rename-request":"c1"*16}).status_code==403
+            assert client.post(delete_path,params=params,headers=headers|{"x-netconsole-sftp-delete-request":"c2"*16}).status_code==403
+            assert not (home/"after-close.bin").exists()
+            assert (home/"raced.bin").read_bytes()==b"preserve" and (home/"race-at-operation.bin").read_bytes()==b"other remote creator"
+            assert transport._sftp is None and shell_channel.closed
     finally:
         owner.request_shutdown()
         assert owner.shutdown_drained
