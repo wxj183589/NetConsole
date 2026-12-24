@@ -711,6 +711,15 @@ def test_batch_completed_target_history_does_not_wait_for_unrelated_slow_target(
     monkeypatch.setattr(qp_desktop,"runtime_mode",lambda:qp_desktop.RuntimeMode.DESKTOP)
     monkeypatch.setattr(qp_native,"runtime_mode",lambda:qp_desktop.RuntimeMode.DESKTOP)
     slow_entered,slow_release,slow_exited=Event(),Event(),Event()
+    proof_entered,proof_release=Event(),Event()
+    from netconsole.backend.v2_product_quick_ping_batch import ProductQuickPingBatch
+    original_record=ProductQuickPingBatch._record_persisted
+    def delayed_record(owner,application,row):
+        if row.device_id==11:
+            proof_entered.set()
+            assert proof_release.wait(5)
+        return original_record(owner,application,row)
+    monkeypatch.setattr(ProductQuickPingBatch,"_record_persisted",delayed_record)
     class QuickChild:
         def __init__(self,target):self.target=target
         def records(self):
@@ -740,6 +749,10 @@ def test_batch_completed_target_history_does_not_wait_for_unrelated_slow_target(
             assert slow_entered.wait(5)
             def snapshot():
                 return client.get("/api/v2/integer/quick-ping/batch/status",params=scope,headers=headers).json()
+            assert proof_entered.wait(5)
+            provisional=next(row for row in snapshot()["items"] if row["device_id"]==11)
+            assert provisional["state"]=="RUNNING" and provisional["persisted_state"] is None
+            proof_release.set()
             _wait(lambda:any(row["device_id"]==11 and row["state"]=="COMPLETED" for row in snapshot()["items"]))
             live=snapshot()
             assert live["status"]=="running" and not future.done() and not slow_exited.is_set()
@@ -755,6 +768,7 @@ def test_batch_completed_target_history_does_not_wait_for_unrelated_slow_target(
             assert client.get(path,params=query(slow),headers=headers).status_code==403
             assert not future.done() and not slow_exited.is_set()
         finally:
+            proof_release.set()
             slow_release.set()
             result=future.result(timeout=8)
             executor.shutdown(wait=True)

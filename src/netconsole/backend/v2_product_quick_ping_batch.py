@@ -401,6 +401,8 @@ class ProductQuickPingBatch:
     def _capture(self, row, stop):
         application = None
         completed = None
+        completion_verified = False
+        durable_readback = False
         drained = True
         try:
             with self._runtime.hold_site(), hold_profile(self._runtime) as (_, __, identity, file_id):
@@ -443,7 +445,9 @@ class ProductQuickPingBatch:
                             or completed.launch_id != self._runtime.launch_id
                             or completed.probes != quick_ping_configuration()["probe_count"]):
                         raise RuntimeError("native Quick Ping completion evidence differs")
-                    self._update(row,facts=completed.probes,state="COMPLETED")
+                    # Do not expose a terminal row while the independent
+                    # persisted Task/Raw readback and owner drain are pending.
+                    completion_verified = True
                 except QuickPingStopped:
                     self._update(row,state="CANCELLED",reason="OWNER_STOPPED")
                 except Exception:
@@ -461,7 +465,7 @@ class ProductQuickPingBatch:
                             self.request_stop()
                         else:
                             persisted = self._record_persisted(application,row)
-                            if row.state == "COMPLETED":
+                            if completion_verified and row.state == "RUNNING":
                                 if persisted != "COMPLETED":
                                     self._update(row,state="FAILED_UNCONFIRMED",reason="COMMITTED_TASK_READBACK_UNCONFIRMED")
                                 else:
@@ -473,12 +477,17 @@ class ProductQuickPingBatch:
                                             )
                                         if ((target.device_id,target.address_id,target.role,address)
                                                 != (row.device_id,row.address_id,row.role,row.address)
-                                                or len(probes) != row.facts):
+                                                or len(probes) != completed.probes):
                                             raise PermissionError("Quick Ping batch durable proof projection differs")
+                                        durable_readback = True
                                     except (OSError, ValueError, RuntimeError, TypeError, DatabaseError):
                                         self._update(row,state="FAILED_UNCONFIRMED",reason="COMPLETION_PROOF_UNAVAILABLE")
                             with self._lock:
                                 self._active.pop((row.device_id,row.address_id), None)
+            if durable_readback:
+                # The surrounding site/profile holds have also exited cleanly.
+                # A single lock publishes facts and the final state together.
+                self._update(row,facts=completed.probes,state="COMPLETED")
         except Exception:
             # The after-owner identity verification also matters. Preserve
             # task/session and raw/fact counts even if it now fails closed.
