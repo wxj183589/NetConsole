@@ -40,6 +40,7 @@ export function createElectronAdapter(bridge: NetConsoleDesktopBridge): Platform
       if (!bridge.startV2SwitchBatch) throw new Error('当前 Electron 不支持正式交换机批量采集')
       return bridge.startV2SwitchBatch(request)
     },
+    cancelV2SwitchBatch: async requestId => bridge.cancelV2SwitchBatch?.(requestId) ?? {status:'idle'},
     startV2MeshBatch: async (request: V2MeshBatchRequest) => {
       if (!bridge.startV2MeshBatch) throw new Error('当前 Electron 不支持正式 MESH 批量采集')
       return bridge.startV2MeshBatch(request)

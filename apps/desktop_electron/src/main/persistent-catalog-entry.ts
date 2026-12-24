@@ -59,6 +59,7 @@ const configBatchChannel = 'netconsole:v2-catalog:config-batch'
 const opticalBatchChannel = 'netconsole:v2-catalog:optical-batch'
 const acResourceBatchChannel = 'netconsole:v2-catalog:ac-resource-batch'
 const switchBatchChannel = 'netconsole:v2-catalog:switch-batch'
+const switchBatchCancelChannel = 'netconsole:v2-catalog:switch-batch-cancel'
 const meshBatchChannel = 'netconsole:v2-catalog:mesh-batch'
 const meshBatchCancelChannel = 'netconsole:v2-catalog:mesh-batch-cancel'
 const recoverNativeCollectionChannel = 'netconsole:v2-catalog:recover-collection'
@@ -265,6 +266,7 @@ async function presentPersistentCatalog(
   type CollectionBatchKind = 'optical' | 'ac-resource' | 'config' | 'switch' | 'mesh'
   const collectionBatchPending = new Set<CollectionBatchKind>()
   let cancelMeshBatch: (() => void) | undefined
+  let activeSwitchBatch:{id:string;controller:AbortController}|undefined
   const fileActionBusy = () => Boolean(fileActionPending) || collectionBatchPending.size > 0
     || nativeCollectionScope.busyForFile() || opticalBatchFenced || acResourceBatchFenced || configBatchFenced
   const menu: Electron.MenuItemConstructorOptions[] = []
@@ -969,7 +971,7 @@ async function presentPersistentCatalog(
   const requestNativeCollection = async (request: ProductNativeCollectionRequest, captureStarted?: (recover?: () => Promise<boolean>) => void,
     confirmedSwitchTarget?: V2SwitchBatchTarget, bindPreparedRecovery?: (recover:()=>Promise<boolean>)=>void): Promise<V2NativeCollectionResult> => {
     if (confirmedSwitchTarget) {
-      if ((request.operation!=='switch-lldp'&&request.operation!=='switch-port-inventory'&&request.operation!=='mr-mesh-link'&&request.operation!=='ac-mesh-link')
+      if ((request.operation!=='mr-mesh-link'&&request.operation!=='ac-mesh-link')
         || request.deviceId !== confirmedSwitchTarget.device_id || request.addressId !== confirmedSwitchTarget.address_id) return { status: 'failed' }
       return runConfirmedSwitchTarget(request.operation, confirmedSwitchTarget, owned, isCurrent, captureStarted, bindPreparedRecovery)
     }
@@ -1038,6 +1040,23 @@ async function presentPersistentCatalog(
     } finally {
       admission.finish(status)
     }
+  }
+  const runSwitchBatchTarget=async(operation:V2SwitchBatchRequest['operation'],target:V2SwitchBatchTarget,
+      admitted:(()=>void)|undefined,signal:AbortSignal)=>{
+    if(signal.aborted)return {status:'not_submitted' as const}
+    const ticket=nativeCollectionScope.reserve(target.device_id,{operation,addressId:target.address_id})
+    let status='unconfirmed',confirmed=false
+    const pending=runConfirmedSwitchTarget(operation,target,owned,isCurrent,recover=>{
+      ticket.captureStarted(recover)
+      admitted?.()
+    },signal)
+    ticket.attach(pending)
+    try{
+      const result=await pending
+      status=result.status
+      confirmed=result.drainConfirmed===true
+      return result
+    }finally{ticket.finish(status,confirmed)}
   }
   async function monitorOpticalBatchFence(batchId:string) {
     // A private accepted group outlives its start IPC. Keep file/copy/site
@@ -1211,7 +1230,8 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
       return { status: 'failed', items: [] }
     }
     const request = value as Record<string, unknown>
-    if (Object.keys(request).sort().join(',') !== 'operation,targets'
+    if (Object.keys(request).sort().join(',') !== 'operation,request_id,targets'
+      || typeof request.request_id!=='string'||!/^[a-f0-9]{32}$/.test(request.request_id)
       || (request.operation !== 'switch-lldp' && request.operation !== 'switch-port-inventory')
       || !owned.runtimeCollectionOperations?.includes(request.operation)
       || !Array.isArray(request.targets) || request.targets.length < 1 || request.targets.length > 64) {
@@ -1239,6 +1259,8 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
       })
     }
     const operation = request.operation as V2SwitchBatchRequest['operation']
+    const dispatch={id:request.request_id as string,controller:new AbortController()}
+    activeSwitchBatch=dispatch
     const pending = (async (): Promise<V2SwitchBatchResult> => {
       const choice = await dialog.showMessageBox(window, {
         type: 'question', title: operation === 'switch-lldp' ? '交换机 LLDP 批量采集' : '交换机端口批量采集',
@@ -1250,13 +1272,19 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
       })
       if (!isCurrent()) return { status: 'unconfirmed', items: [] }
       if (choice.response !== 0) return { status: 'cancelled', items: [] }
-      return runSwitchBatchInWaves(targets, (target, admitted) => runOrdinaryNativeCollection({
-        operation, deviceId: target.device_id, addressId: target.address_id,
-      }, target, admitted), true)
+      return runSwitchBatchInWaves(targets,(target,admitted)=>runSwitchBatchTarget(operation,target,admitted,dispatch.controller.signal),
+        true,dispatch.controller.signal)
     })()
     collectionBatchPending.add('switch')
     try { return await pending }
-    finally { collectionBatchPending.delete('switch') }
+    finally { collectionBatchPending.delete('switch'); if(activeSwitchBatch===dispatch)activeSwitchBatch=undefined }
+  })
+  ipcMain.handle(switchBatchCancelChannel,(event,requestId:unknown)=>{
+    requireShell(event)
+    if(surface!=='product'||!isCurrent()||typeof requestId!=='string'||!activeSwitchBatch||activeSwitchBatch.id!==requestId)
+      return {status:'idle' as const}
+    activeSwitchBatch.controller.abort()
+    return {status:'requested' as const}
   })
   ipcMain.handle(meshBatchChannel, async (event, value: unknown): Promise<V2MeshBatchResult> => {
     requireShell(event)
@@ -1604,7 +1632,9 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     ipcMain.removeHandler(channel)
     ipcMain.removeHandler(nativeCollectionChannel)
     ipcMain.removeHandler(opticalBatchChannel)
+    activeSwitchBatch?.controller.abort()
     ipcMain.removeHandler(switchBatchChannel)
+    ipcMain.removeHandler(switchBatchCancelChannel)
     ipcMain.removeHandler(meshBatchChannel)
     ipcMain.removeHandler(meshBatchCancelChannel)
     ipcMain.removeHandler(configBatchChannel)

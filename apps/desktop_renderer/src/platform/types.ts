@@ -50,6 +50,7 @@ export interface PlatformAdapter {
   startV2OpticalBatch?(targets: readonly V2OpticalBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2AcResourceBatch?(targets: readonly V2AcResourceBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2SwitchBatch?(request: V2SwitchBatchRequest): Promise<V2SwitchBatchResult>
+  cancelV2SwitchBatch?(requestId:string):Promise<{status:'requested'|'idle'}>
   startV2MeshBatch?(request: V2MeshBatchRequest): Promise<V2MeshBatchResult>
   cancelV2MeshBatch?(): Promise<{status: 'requested' | 'idle'}>
   recoverV2NativeCollection?(request: V2NativeCollectionRequest): Promise<{status:"drained"|"unconfirmed"}>

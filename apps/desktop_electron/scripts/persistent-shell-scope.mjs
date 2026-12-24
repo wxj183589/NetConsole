@@ -65,11 +65,12 @@ export function createPersistentNativeCollectionScope(limit = 2) {
           if (proveExit !== undefined) ticket.proveExit = proveExit
           prompting = undefined
         },
-        finish(status) {
+        finish(status, exactDrainConfirmed = false) {
           if (!owned()) return
           if (prompting === ticket) prompting = undefined
           active.delete(deviceId)
-          if (status !== 'observed' && status !== 'raw_only' && (status !== 'failed' || ticket.capturing)) uncertain.set(deviceId,ticket)
+          if (!(exactDrainConfirmed === true && ['cancelled','failed','not_submitted'].includes(status))
+              && status !== 'observed' && status !== 'raw_only' && (status !== 'failed' || ticket.capturing)) uncertain.set(deviceId,ticket)
         },
       }
     },
