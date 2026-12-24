@@ -355,7 +355,7 @@ class RailInfrastructureRepository:
             entities = {
                 str(row["entity_id"]): dict(row)
                 for row in conn.execute(
-                    "SELECT entity_id, ac_ap_uuid, ac_device_uuid, effective_ap_name, "
+                "SELECT entity_id, identity_status, ac_ap_uuid, ac_device_uuid, effective_ap_name, "
                     "effective_ap_mac_display, effective_ap_mac_key, effective_serial_number "
                     f"FROM ap_identity_entities WHERE entity_id IN ({placeholders})",
                     entity_ids,
@@ -398,6 +398,8 @@ class RailInfrastructureRepository:
                 # business projection, so fail closed instead of returning a
                 # row with blank AP fields.
                 if not entity:
+                    continue
+                if status == "current" and str(entity.get("identity_status") or "").strip().casefold() != "matched":
                     continue
                 target_uid = str(state.get("target_uid") or "").strip()
                 if status == "current" and (
