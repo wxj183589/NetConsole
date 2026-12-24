@@ -3,6 +3,7 @@ import { onBeforeUnmount, onDeactivated, ref } from 'vue'
 import { apiErrorDetail } from '../../api/client'
 import { readPersistedTaskHistory, taskHistoryOperations, taskHistoryStates, taskHistoryTimeKinds, type TaskHistoryTimeKind, type PersistedTaskRow } from '../../api/v2PersistentTaskHistory'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
+import { scopedDeviceArchiveRoute } from '../devices/deviceInventoryIdentity'
 
 const props = defineProps<{siteId: string; launchId: string}>()
 const operation = ref<keyof typeof taskHistoryOperations | ''>('')
@@ -98,7 +99,7 @@ onDeactivated(reset)
       <thead><tr><th>采集业务</th><th>设备 / 地址</th><th>持久状态</th><th>提交结果</th><th>接纳时间</th><th>完成时间</th></tr></thead>
       <tbody><tr v-for="row in rows" :key="String(row.session_id)">
         <td>{{taskHistoryOperations[row.operation]}}</td>
-        <td>{{row.device_name || (row.device_id === null ? '局点' : '无当前设备登记')}}<span v-if="row.current_address"> · {{row.current_address}}</span>
+        <td><RouterLink v-if="row.device_name && row.device_id!==null" :to="scopedDeviceArchiveRoute(siteId,row.device_id)">{{row.device_name}}</RouterLink><template v-else>{{row.device_name || (row.device_id === null ? '局点' : '无当前设备登记')}}</template><span v-if="row.current_address"> · {{row.current_address}}</span>
           <span v-if="row.role"> · {{row.role==='BACKUP'?'备用':'主用'}}</span></td>
         <td>{{taskHistoryStates[row.state]}}</td><td>{{row.outcome || (row.quick_ping_fact_evidence==='COMMITTED_HISTORY'?'已提交 History':row.quick_ping_fact_evidence==='UNAVAILABLE'?'Facts 证据缺失或不一致':'—')}}<span v-if="row.fact_count!==null"> · Facts {{row.fact_count}}</span></td>
         <td>{{displayTime(row.admitted_at_ns)}}<small v-if="row.first_probe_received_at">首条探测：{{row.first_probe_received_at}}</small></td>

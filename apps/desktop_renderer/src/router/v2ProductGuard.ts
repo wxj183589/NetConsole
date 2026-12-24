@@ -1,6 +1,7 @@
 import type { RouteLocationNormalized, RouteLocationRaw } from 'vue-router'
 
 import { getRuntimeConfig } from '../platform/runtime'
+import { scopedDeviceArchiveIdentity } from '../views/devices/deviceInventoryIdentity'
 
 // These original business routes now have concrete integer-native product branches.
 const V2_PRODUCT_ROUTES = new Set([
@@ -42,6 +43,7 @@ export function enforceV2ProductRoute(
       hash: to.hash,
     }
   }
+  if (String(to.name) === 'device-detail' && scopedDeviceArchiveIdentity(to.query.site_id,to.params?.deviceId) && Object.keys(to.query).length===1) return undefined
   if (String(to.name) === 'device-file-manager') {
     if (to.query.view === undefined || to.query.view === 'sftp') return undefined
     return { name: 'v2-product-unavailable', query: { feature: '文件管理 / 本地目录与历史下载尚未接管' }, hash: to.hash }

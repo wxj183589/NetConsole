@@ -13,16 +13,19 @@ import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
 import { useDeviceInventory } from './useDeviceInventory'
 import type { InventoryDevice } from '../../api/v2DeviceInventory'
-import { identity } from './deviceInventoryIdentity'
+import { identity, scopedDeviceArchiveRoute } from './deviceInventoryIdentity'
+import { useRouter } from 'vue-router'
 import DeviceGroupPanel from './DeviceGroupPanel.vue'
 import PeerSourceEnrollmentPanel from './PeerSourceEnrollmentPanel.vue'
 import { getV2CollectionHistory, getV2CollectionHistoryRawEvidence, type V2CollectionHistoryItem, type V2CollectionHistoryOperation } from '../../api/v2CollectionHistory'
 
-const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string;archiveEditable?:boolean; peerSourceEnabled?:boolean;portCreateEnabled?:boolean;fitApControllerCreateEnabled?:boolean }>()
+const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string; focusedDeviceId?:string;archiveEditable?:boolean; peerSourceEnabled?:boolean;portCreateEnabled?:boolean;fitApControllerCreateEnabled?:boolean }>()
 const {
   rows, tree, names, group, kind, size, page, next, loading, loaded, error, organizationError, selected, detail, detailLoading, detailError,
   load, loadOrganizations, searchDevices, searchInput, search, selectGroup, previousPage, nextPage, showDetail, closeDetail,
 } = useDeviceInventory(props)
+const router=useRouter()
+function closeArchiveDetail(){ if(props.focusedDeviceId) void router.push({name:'device-archives'}); else closeDetail() }
 const kinds: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', fit_ap: 'FIT-AP', mr: 'MR', other: '其他设备' }
 const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(identity(row.org_id)) ?? '组织待核实'
 const archiveColumns: NcTableColumn<InventoryDevice>[] = [
@@ -64,7 +67,7 @@ async function loadArchiveMetadata() {
     if(!request.signal.aborted && revision===archiveMetadataRevision) archiveMetadataError.value='设备资料未能核实，请重试。'
   } finally { if(request===archiveMetadataRead) {archiveMetadataRead=undefined;archiveMetadataBusy.value=false} }
 }
-watch(archiveMetadataKey,()=>{void loadArchiveMetadata();if(!selected.value)invalidateArchiveMetadata()},{flush:'sync'})
+watch(archiveMetadataKey,()=>{void loadArchiveMetadata();if(!selected.value)invalidateArchiveMetadata()},{flush:'sync',immediate:true})
 onBeforeUnmount(invalidateArchiveMetadata)
 const canEditArchiveMetadata=computed(()=>Boolean(props.archiveEditable && detail.value && !detail.value.device.retired
   && identity(detail.value.device.device_id)===selected.value && archiveMetadata.value!==undefined && !archiveMetadataBusy.value && !archiveMetadataSaving.value))
@@ -247,14 +250,14 @@ async function readRaw(item: V2CollectionHistoryItem) {
 </script>
 
 <template>
-  <div class="archive-workspace" aria-label="V2 原生设备档案">
-    <DeviceGroupPanel :groups="[]" :counts="[]" :selection="group ? [group] : []" :organization-tree="tree"
+  <div class="archive-workspace" :class="{'archive-focused':focusedDeviceId}" aria-label="V2 原生设备档案">
+    <DeviceGroupPanel v-if="!focusedDeviceId" :groups="[]" :counts="[]" :selection="group ? [group] : []" :organization-tree="tree"
       :manage-disabled="true" @select="selectGroup">
       <el-alert v-if="organizationError" type="error" :closable="false" :title="organizationError">
         <el-button link @click="loadOrganizations">重试</el-button>
       </el-alert>
     </DeviceGroupPanel>
-    <main class="archive-main" :aria-busy="loading">
+    <main v-if="!focusedDeviceId" class="archive-main" :aria-busy="loading">
       <header class="content-card archive-heading">
         <div><h1>设备档案</h1><small>{{ siteName }} · 已登记基础资料与真实采集档案</small></div>
         <div><el-button :icon="Download" :loading="exportBusy" :disabled="loading || !loaded || !!error || !rows.length"
@@ -294,8 +297,12 @@ async function readRaw(item: V2CollectionHistoryItem) {
       </section>
     </main>
     <div v-if="selected" class="archive-detail-drawer">
-      <ContextPanel id="archive-detail-panel" title="设备档案详情" kind="device" mode="open" @update:mode="mode => { if (mode === 'closed') closeDetail() }">
+      <component :is="focusedDeviceId ? 'section' : ContextPanel" id="archive-detail-panel"
+        v-bind="focusedDeviceId ? { class: 'archive-detail-page', 'aria-label': '设备档案详情' } : { title: '设备档案详情', kind: 'device', mode: 'open' }"
+        @update:mode="(mode:string) => { if (mode === 'closed') closeArchiveDetail() }">
         <div class="archive-detail-body">
+          <div v-if="focusedDeviceId"><RouterLink :to="{name:'device-archives'}">返回档案列表</RouterLink> · {{siteName}}</div>
+          <RouterLink v-else-if="detail" :to="scopedDeviceArchiveRoute(expectedSiteId,detail.device.device_id)">独立打开设备档案</RouterLink>
           <el-skeleton v-if="detailLoading && !detail" :rows="9" animated />
           <el-alert v-if="detailError" :title="detailError" type="error" :closable="false" />
           <template v-if="detail">
@@ -374,9 +381,13 @@ async function readRaw(item: V2CollectionHistoryItem) {
             </section>
           </template>
         </div>
-      </ContextPanel>
+      </component>
     </div>
   </div>
 </template>
 
 <style scoped src="./deviceArchiveWorkspace.css"></style>
+
+<style scoped>
+.archive-focused{display:flex;width:100%;min-width:0;overflow:auto}.archive-focused .archive-detail-drawer{display:flex;flex:1;width:100%;max-width:none;position:relative}.archive-detail-page{width:100%;min-width:0;overflow:auto}
+</style>
