@@ -7,8 +7,10 @@ import sqlite3
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id
 from netconsole.repositories.v2_integer_foundation import _MR_MESH_LINK_DDL, _MR_SWITCH_HISTORY_FACTS_DDL, _SCHEMA_VERSION
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
-from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
-
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    CollectionAdmission, _commit_collection_finish, _prepare_collection_finish, _tasks_history_transaction,
+    read_collection_task,
+)
 
 
 _COLUMNS = ("session_id,sequence,ordinal,device_id,address_id,source_id,generation_id,received_ns,"
@@ -101,21 +103,42 @@ def _observation_contract(operation):
     raise ValueError("unsupported MR observation operation")
 
 
-def _qualify(db, site_id, operation="MR_MESH_LINK"):
+def _qualify(db, site_id, operation="MR_MESH_LINK", *, schema="main"):
     table, ddl, _ = _observation_contract(operation)
-    if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [(site_id, "history", _SCHEMA_VERSION)]:
+    if db.execute(f"SELECT site_id,domain,version FROM {schema}.site_meta LIMIT 2").fetchall() != [(site_id, "history", _SCHEMA_VERSION)]:
         raise ValueError("MR Mesh-Link native History identity mismatch")
-    if db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone() != (ddl,) or db.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=?", (table,),
+    if db.execute(f"SELECT sql FROM {schema}.sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone() != (ddl,) or db.execute(
+        f"SELECT 1 FROM {schema}.sqlite_schema WHERE type='trigger' AND tbl_name=?", (table,),
     ).fetchone() is not None:
         raise ValueError("MR Mesh-Link History schema was not independently provisioned")
 
 
-def publish_mr_mesh_observations(site, rows, *, operation="MR_MESH_LINK"):
-    table, _, columns = _observation_contract(operation)
-    read = f"SELECT {columns} FROM {table} WHERE session_id=? AND sequence=? ORDER BY ordinal"
+def _validate_observations(site, rows):
     if not site.active() or not 1 <= len(rows) <= 256 or any(row[:2] != rows[0][:2] for row in rows):
         raise ValueError("MR Mesh-Link publication requires one bounded verified command response")
+
+
+def _write_observations(db, site, rows, *, operation, schema="main"):
+    _qualify(db, site.site_id, operation=operation, schema=schema)
+    table, _, columns = _observation_contract(operation)
+    table = f"{schema}.{table}"
+    select = f"SELECT {columns} FROM {table} WHERE session_id=? AND sequence=? ORDER BY ordinal"
+    existing = tuple(db.execute(select, rows[0][:2]))
+    expected_by_key = {row[:3]: row for row in rows}
+    existing_by_key = {row[:3]: row for row in existing}
+    if len(expected_by_key) != len(rows) or len(existing_by_key) != len(existing):
+        raise ValueError("MR Mesh-Link response contains duplicate observation identity")
+    if any(expected_by_key.get(key) != row for key, row in existing_by_key.items()):
+        raise ValueError("MR Mesh-Link immutable response conflicts with earlier observations")
+    missing = [row for key, row in expected_by_key.items() if key not in existing_by_key]
+    if missing:
+        db.executemany(f"INSERT INTO {table} ({columns}) VALUES ({','.join('?' for _ in range(17))})", missing)
+    if tuple(db.execute(select, rows[0][:2])) != rows:
+        raise ValueError("MR Mesh-Link committed observations differ from exact verified Raw")
+
+
+def publish_mr_mesh_observations(site, rows, *, operation="MR_MESH_LINK"):
+    _validate_observations(site, rows)
     with site.transaction_guard():
         path = site.directory / "history.sqlite3"
         _no_live_journals(path)
@@ -126,17 +149,7 @@ def publish_mr_mesh_observations(site, rows, *, operation="MR_MESH_LINK"):
                 raise ValueError("MR Mesh-Link requires rollback-format History")
             db.execute("BEGIN IMMEDIATE")
             try:
-                _qualify(db, site.site_id, operation)
-                existing = tuple(db.execute(read, rows[0][:2]).fetchall())
-                expected_by_key = {row[:3]: row for row in rows}
-                existing_by_key = {row[:3]: row for row in existing}
-                if len(expected_by_key) != len(rows) or len(existing_by_key) != len(existing):
-                    raise ValueError("MR Mesh-Link response contains duplicate observation identity")
-                if any(expected_by_key.get(key) != row for key, row in existing_by_key.items()):
-                    raise ValueError("MR Mesh-Link immutable response conflicts with earlier observations")
-                missing = [row for key, row in expected_by_key.items() if key not in existing_by_key]
-                if missing:
-                    db.executemany(f"INSERT INTO {table} ({columns}) VALUES ({','.join('?' for _ in range(17))})", missing)
+                _write_observations(db, site, rows, operation=operation)
                 if not site.active():
                     raise PermissionError("MR Mesh-Link collector reservation ended")
                 db.execute("COMMIT")
@@ -145,6 +158,42 @@ def publish_mr_mesh_observations(site, rows, *, operation="MR_MESH_LINK"):
                     db.execute("ROLLBACK")
                 raise
     return len(read_mr_mesh_observations(site, rows, operation=operation))
+
+
+def commit_terminal_mr_mesh_observations(
+    site: _ReadOnlySite, admission: CollectionAdmission, rows: tuple, *,
+    raw_receipt_sha256: str, raw_file_id: str, receipt_file_id: str,
+    recovering_raw_only: bool = False,
+) -> int:
+    """Commit exact verified Facts, History index and Tasks in one transaction."""
+    _validate_observations(site, rows)
+    operation = admission.operation
+    _observation_contract(operation)
+    if any(
+        row[0] != admission.session_id or row[3:8] != (
+            admission.device_id, admission.address_id, admission.source_id, admission.generation_id, rows[0][7],
+        ) or row[-1] != raw_receipt_sha256 for row in rows
+    ):
+        raise PermissionError("MR Mesh-Link observations differ from the exact admission")
+    prepared = _prepare_collection_finish(
+        site, admission, outcome="OBSERVED", fact_count=len(rows), raw_receipt_sha256=raw_receipt_sha256,
+        raw_file_id=raw_file_id, receipt_file_id=receipt_file_id,
+        raw_locator=f"{operation.lower()}/session-{admission.session_id}/{require_id(rows[0][1])}.raw",
+        observed_at_ns=rows[0][7],
+    )
+    prior = "RAW_ONLY" if recovering_raw_only else "RUNNING"
+    with _tasks_history_transaction(site) as db:
+        state = db.execute("SELECT state FROM tasks WHERE task_id=?", (admission.task_id,)).fetchone()
+        if state != (prior,):
+            raise PermissionError("MR Mesh-Link terminal publication requires the exact prior task")
+        if recovering_raw_only and db.execute(
+            "SELECT outcome,observed_at_ns,fact_count FROM history_db.collection_history_index WHERE task_id=?",
+            (admission.task_id,),
+        ).fetchone() != ("RAW_ONLY", rows[0][7], None):
+            raise PermissionError("MR Mesh-Link recovery History index changed before promotion")
+        _write_observations(db, site, rows, operation=operation, schema="history_db")
+        _commit_collection_finish(db, site, admission, **prepared)
+    return len(rows)
 
 
 def read_mr_mesh_observations(site, expected, *, operation="MR_MESH_LINK"):

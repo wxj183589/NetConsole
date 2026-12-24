@@ -444,6 +444,7 @@ class _ProductMeshOwner:
 class ProductMrMeshOwner(_ProductMeshOwner):
     """One finite exact MR command from its own independent protected grant."""
     _operation = "MR_MESH_LINK"
+    _closed_dispatch_finalizes_task = True
     _raw_domain = "mr_mesh_link"
     _pending_type = PendingMrMeshCredential
     _retained_errors = (MrMeshDispatchUnconfirmed,)

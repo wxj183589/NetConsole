@@ -595,6 +595,47 @@ def test_formal_mr_owner_route_exact_scope_durable_completion_and_no_replay(form
     assert client.post(url, params=params, headers=headers).status_code == 403
 
 
+def test_mr_atomic_terminal_failure_retains_raw_without_facts(formal_mr_owner, monkeypatch):
+    from netconsole.repositories import v2_persistent_mr_mesh_link as repository
+
+    site, slot, raw, receipt, events, record, host, bind = formal_mr_owner
+    commit = repository._commit_collection_finish
+
+    def fail_after_writes(db, *args, **kwargs):
+        commit(db, *args, **kwargs)
+        assert db.execute("SELECT state FROM tasks WHERE task_id=?", (slot.task_id,)).fetchone() == ("COMPLETED",)
+        assert db.execute("SELECT count(*) FROM history_db.mr_mesh_link_observations").fetchone() == (2,)
+        raise RuntimeError("interrupted before terminal commit")
+
+    monkeypatch.setattr(repository, "_commit_collection_finish", fail_after_writes)
+    assert bind().run()["status"] == "raw_only"
+    assert raw.read_bytes() == _RESPONSE and receipt.read_bytes() and host.calls == 1
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT state FROM tasks WHERE task_id=?", (slot.task_id,)).fetchone() == ("RAW_ONLY",)
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone() == (0,)
+        assert db.execute("SELECT outcome,fact_count FROM collection_history_index").fetchone() == ("RAW_ONLY", None)
+
+
+def test_mr_atomic_terminal_is_visible_before_owner_readback(formal_mr_owner, monkeypatch):
+    from netconsole.backend.v2_product_mr_mesh_dispatch import HostMrMeshDispatch
+
+    site, slot, raw, receipt, events, record, host, bind = formal_mr_owner
+
+    def interrupt_owner_readback(_dispatch, _outcome):
+        raise RuntimeError("interrupted before owner readback")
+
+    monkeypatch.setattr(HostMrMeshDispatch, "verify_owner_completed", interrupt_owner_readback)
+    with pytest.raises(RuntimeError, match="interrupted before owner readback"):
+        bind().run()
+    assert raw.read_bytes() == _RESPONSE and host.calls == 1
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT state FROM tasks WHERE task_id=?", (slot.task_id,)).fetchone() == ("COMPLETED",)
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone() == (2,)
+        assert db.execute("SELECT outcome,fact_count FROM collection_history_index").fetchone() == ("OBSERVED", 2)
+
+
 def test_formal_mr_owner_raw_only_preserves_failed_parse_and_rejects_changed_grant(formal_mr_owner):
     site, slot, raw, receipt, events, record, host, bind = formal_mr_owner
     owner = bind()
@@ -920,7 +961,7 @@ def test_mr_queued_scheduler_visible_with_prepared_task_and_stop_cancels_without
         assert host.calls==0 and raw.read_bytes()==receipt.read_bytes()==b""
 
 
-def test_raw_only_exact_index_recovery_promotes_without_recapture_and_is_idempotent(formal_mr_owner):
+def test_raw_only_exact_index_recovery_promotes_without_recapture_and_is_idempotent(formal_mr_owner, monkeypatch):
     import json
     site, slot, raw, receipt, events, record, host, bind = formal_mr_owner
     owner=bind()
@@ -941,6 +982,22 @@ def test_raw_only_exact_index_recovery_promotes_without_recapture_and_is_idempot
     with closing(site._open("history",writable=True)) as db,db:
         assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone()==(0,)
         db.execute("UPDATE collection_history_index SET raw_receipt_sha256=? WHERE task_id=11",(projection.receipt_sha256,))
+    from netconsole.repositories import v2_persistent_mr_mesh_link as repository
+    commit = repository._commit_collection_finish
+
+    def fail_promotion_after_writes(db, *args, **kwargs):
+        commit(db, *args, **kwargs)
+        assert db.execute("SELECT count(*) FROM history_db.mr_mesh_link_observations").fetchone() == (2,)
+        raise RuntimeError("interrupted recovery before terminal commit")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(repository, "_commit_collection_finish", fail_promotion_after_writes)
+        with pytest.raises(RuntimeError, match="interrupted recovery before terminal commit"):
+            mesh.promote_mr_mesh_raw_only(projection)
+    assert mesh.preview_mr_mesh_raw_only(projection) == ("RAW_ONLY", 2)
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone() == (0,)
+
     # An interrupted projection may already have committed the exact fact
     # rows before the shared Tasks/History transaction; replay is safe.
     with mesh._held_verified_mr_observations(projection,publish=True,allow_raw_only=True) as (view,rows,state):
