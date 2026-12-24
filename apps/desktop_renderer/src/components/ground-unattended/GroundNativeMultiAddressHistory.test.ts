@@ -141,9 +141,12 @@ it('resumes across midnight at the exact first nanosecond of the next address pa
     expect([selection.from, selection.before]).toEqual([start, end])
     return { items: Array.from({ length: count }, (_, index) => ({
       device_id: 17, address_id: Number(selection.addressId), session_id: 9, raw_stream_id: tail ? 4 : 3,
+      run_id: 1, segment_id: 1, source_port: 514, mapping_state: 'MAPPED',
       sequence: index + 1, received_ns: String(ns + BigInt(tail ? index + 1 : index - 32)),
       source_ip: tail ? '10.0.0.4' : '10.0.0.3', transport: 'TCP', origin: 'NATIVE_CAPTURE',
-      parse_state: tail ? 'UNPARSED' : 'PARSED', message: tail ? null : '跨日前日志',
+      parse_state: tail ? 'UNINTERPRETED' : 'PARSED', format: tail ? null : 'rfc3164',
+      priority: tail ? null : 13, message: tail ? null : '跨日前日志', reported_time_text: null,
+      device_time_with_offset: null, radio_event: null,
     })), has_more: false, next_cursor: null }
   })
   const wrapper = mount(GroundNativeMultiAddressHistory, { props: { targets: logTargets }, global: {
