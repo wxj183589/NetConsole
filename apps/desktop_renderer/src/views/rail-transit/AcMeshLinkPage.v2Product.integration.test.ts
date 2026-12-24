@@ -4,19 +4,141 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { apiRequest } from '../../api/client'
 import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
 import AcMeshLinkPage from './AcMeshLinkPage.vue'
+import type { useNativeAcMeshObservation } from './nativeAcMeshObservation'
 
 const binding = { siteId: '41', launchId: 'a'.repeat(32) }
-const runtime = vi.hoisted(() => ({ collect: vi.fn(async () => ({status: 'observed'})), recover: vi.fn(), approved: true, ordinary: false }))
+const runtime = vi.hoisted(() => ({ collect: vi.fn(async () => ({status: 'observed'})), recover: vi.fn(), approved: true, ordinary: false,
+  scope: undefined as { siteId: string; launchId: string } | undefined }))
 vi.mock('../../platform/runtime', async original => ({
   ...await original<typeof import('../../platform/runtime')>(),
-  getRuntimeConfig: () => ({ integerPersistentReadOnly: binding, v2RuntimeCollectionOperations: runtime.ordinary ? ['ac-mesh-link'] : [], v2NativeCollectionScopes: runtime.approved ? [{ operation: 'ac-mesh-link', deviceId: '21', addressId: '23' }] : [] }),
+  getRuntimeConfig: () => ({ integerPersistentReadOnly: runtime.scope ?? binding, v2RuntimeCollectionOperations: runtime.ordinary ? ['ac-mesh-link'] : [], v2NativeCollectionScopes: runtime.approved ? [{ operation: 'ac-mesh-link', deviceId: '21', addressId: '23' }] : [] }),
   getPlatformRuntimeStatus: () => ({ state: 'ready' }), getPlatformAdapter: () => ({ requestV2NativeCollection: runtime.collect, recoverV2NativeCollection: runtime.recover }),
   onPlatformRuntimeStatusChanged: () => () => undefined,
 }))
 vi.mock('../../api/client', async original => ({ ...await original<typeof import('../../api/client')>(), apiRequest: vi.fn() }))
 vi.mock('./useGroundUnattended', () => ({ useGroundContext: () => ({}) }))
 const api = vi.mocked(apiRequest)
-afterEach(() => { vi.useRealTimers(); clearSiteContext(); setSiteContextMode('legacy'); vi.resetAllMocks(); runtime.approved = true; runtime.ordinary = false })
+afterEach(() => { vi.useRealTimers(); clearSiteContext(); setSiteContextMode('legacy'); vi.resetAllMocks(); vi.unstubAllGlobals(); runtime.approved = true; runtime.ordinary = false; runtime.scope = undefined })
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: Error) => void
+  const promise = new Promise<T>((accept, decline) => { resolve = accept; reject = decline })
+  return { promise, resolve, reject }
+}
+
+it('isolates late history and Raw responses when changing AC, address, site, and Raw task', async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date('2026-12-24T12:00:00Z'))
+  runtime.approved = false; runtime.ordinary = true
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: binding.siteId, revision: binding.launchId })
+  const receipt = 'b'.repeat(64)
+  const historyRequests: Array<{ signal: AbortSignal; complete: () => void; reject: (error: Error) => void }> = []
+  api.mockImplementation(async (path, options) => {
+    const { pathname, searchParams: p } = new URL(path, 'http://localhost')
+    const scope = { site_id: p.get('site_id'), launch_id: p.get('requested_launch_id') ?? (runtime.scope ?? binding).launchId }
+    const devices = [21, 22].map(device_id => ({ device_id, name: 'AC-' + device_id, kind: 'ac', retired: false }))
+    if (pathname.endsWith('/catalog/devices')) return { ...scope, items: devices, has_more: false, next_cursor: null }
+    const device = devices.find(item => pathname.endsWith('/catalog/devices/' + item.device_id))
+    if (device) return { ...scope, device, addresses: { has_more: false, items: [
+      { address_id: 23, role: 'PRIMARY', address: '192.0.2.23' }, { address_id: 24, role: 'BACKUP', address: '192.0.2.24' },
+    ] } }
+    const target = { ...scope, device_id: p.get('device_id'), address_id: p.get('address_id') }
+    if (pathname.endsWith('/observations')) return { ...target, source_mode: 'ac-mesh-link-verified-observations', task_state: 'NOT_STARTED', items: [] }
+    const received_ns = String((BigInt(Date.now()) - 60_000n) * 1_000_000n)
+    const role = target.address_id === '23' ? 'PRIMARY' : 'BACKUP'
+    const firstTask = target.site_id === '42' ? 91 : target.device_id === '22' ? target.address_id === '24' ? 81 : 71 : 51
+    if (pathname.endsWith('/history-index/ac-mesh')) {
+      const cursor = p.get('after_task_id')
+      const page = { ...target, role, from_ns: p.get('from_ns'), before_ns: p.get('before_ns'), operation: 'AC_MESH_LINK',
+        evidence: 'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED', has_more: !cursor,
+        next_cursor: cursor ? null : { received_ns, task_id: String(firstTask + 7) },
+        items: Array.from({ length: cursor ? 1 : 8 }, (_, i) => ({ task_id: String(firstTask + (cursor ? 8 : i)),
+          session_id: '61', received_ns, observations: [{ local_ap_name: 'AP', peer_name: 'MR', peer_mac: '', local_mac: '',
+            reported_link_state: 'UP', device_clock: null, rssi: null, rx_packets: '0', tx_packets: '0' }] })),
+      }
+      if (!cursor) return page
+      const pending = deferred<typeof page>()
+      historyRequests.push({ signal: options!.signal!, complete: () => pending.resolve(page), reject: pending.reject })
+      return pending.promise
+    }
+    if (pathname.endsWith('/collection-history')) return { ...target, operation: 'AC_MESH_LINK', evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX',
+      items: [firstTask, firstTask + 1].map(task => ({ ...target, task_id: String(task), session_id: '61', operation: 'AC_MESH_LINK',
+        source_id: null, generation_id: null, role, observed_at_ns: received_ns, outcome: 'OBSERVED', fact_count: 1,
+        raw_receipt_sha256: receipt, raw_file_id: 'c'.repeat(32), receipt_file_id: 'd'.repeat(32), raw_locator: null })),
+    }
+    throw new Error(`unexpected API path: ${path}`)
+  })
+  const rawRequests: Array<{ signal: AbortSignal; request: ReturnType<typeof deferred<Response>> }> = []
+  vi.stubGlobal('fetch', vi.fn((_url: string, options: RequestInit) => {
+    const request = deferred<Response>()
+    rawRequests.push({ signal: options.signal!, request })
+    return request.promise
+  }))
+  const wrapper = shallowMount(AcMeshLinkPage, { props: { nativeOnly: true }, global: { stubs: {
+    ElButton: { props: ['disabled', 'loading'], template: '<button :disabled="disabled || loading"><slot /></button>' },
+  } } })
+  try {
+    const { native } = wrapper.vm as unknown as { native: ReturnType<typeof useNativeAcMeshObservation> }
+    const select = async (ac: string, address: string) => {
+      await native.selectController(ac); native.addressId.value = address; await flushPromises()
+    }
+    const nextPage = () => wrapper.get('[data-testid="ac-mesh-history-next"]').trigger('click')
+    const rawButtons = () => wrapper.findAll('[data-testid="ac-mesh-history-raw"]')
+    await flushPromises(); await select('21', '23')
+    expect(native.catalogError.value).toBe('')
+    expect(native.error.value).toBe('')
+    expect(native.historyError.value).toBe('')
+    expect(native.historyFacts.value[0]?.task_id).toBe('51')
+    await rawButtons()[0]!.trigger('click')
+    expect(rawButtons()[1]!.attributes('disabled')).toBeUndefined()
+    await rawButtons()[1]!.trigger('click')
+    expect(rawRequests[0]!.signal.aborted).toBe(true)
+    rawRequests[0]!.request.reject(new Error('late first Raw'))
+    await flushPromises()
+    expect(native.loadingRawTaskId.value).toBe('52')
+    expect(native.rawError.value).toBe('')
+    await nextPage()
+    await select('22', '23')
+    expect(rawRequests[1]!.signal.aborted).toBe(true)
+    expect(historyRequests[0]!.signal.aborted).toBe(true)
+    rawRequests[1]!.request.reject(new Error('late previous AC Raw'))
+    historyRequests[0]!.complete()
+    await flushPromises()
+    expect(native.historyFacts.value.map(row => row.task_id)).toEqual(['71', '72', '73', '74', '75', '76', '77', '78'])
+    expect(native.rawError.value).toBe('')
+    expect(native.loadingRawTaskId.value).toBeNull()
+    await nextPage()
+    native.addressId.value = '24'; await flushPromises()
+    expect(historyRequests[1]!.signal.aborted).toBe(true)
+    historyRequests[1]!.reject(new Error('late previous address page'))
+    await flushPromises()
+    expect(native.historyError.value).toBe('')
+    expect(native.historyFacts.value[0]?.task_id).toBe('81')
+    await nextPage()
+    runtime.scope = { siteId: '42', launchId: 'b'.repeat(32) }
+    setActiveSiteContext({ site_id: runtime.scope.siteId, revision: runtime.scope.launchId })
+    await flushPromises(); await select('22', '24')
+    expect(historyRequests[2]!.signal.aborted).toBe(true)
+    await nextPage()
+    historyRequests[2]!.complete(); await flushPromises()
+    expect(native.historyLoading.value).toBe(true)
+    expect(native.historyFacts.value.map(row => row.task_id)).toEqual(['91', '92', '93', '94', '95', '96', '97', '98'])
+    await native.loadHistory()
+    expect(historyRequests[3]!.signal.aborted).toBe(true)
+    await nextPage()
+    historyRequests[3]!.reject(new Error('late superseded page')); await flushPromises()
+    expect(native.historyLoading.value).toBe(true)
+    expect(native.historyError.value).toBe('')
+    historyRequests[4]!.complete(); await flushPromises()
+    expect(native.historyLoading.value).toBe(false)
+    expect(native.historyFacts.value.at(-1)?.task_id).toBe('99')
+    expect(native.historyError.value).toBe('')
+    expect(native.controllerId.value).toBe('22')
+    expect(native.addressId.value).toBe('24')
+  } finally { wrapper.unmount() }
+})
 
 it('uses actual AC name and backup address, one exact collection and observed rows without legacy queries or invented grouping', async () => {
   setSiteContextMode('v2-product')
@@ -133,6 +255,8 @@ it('reads the matching AC MESH batch receipt into the formal page evidence bar',
 
 it('reads AC MESH Current/Facts/Raw/Tasks/History, stops the task, and recovers unconfirmed work', async () => {
   vi.useFakeTimers()
+  const receivedNs = '1797897600123456789'
+  vi.setSystemTime(new Date(Number(BigInt(receivedNs) / 1_000_000n) + 60_000))
   runtime.approved = false; runtime.ordinary = true
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: binding.siteId, revision: binding.launchId, display_name: 'fixture' })
@@ -143,6 +267,8 @@ it('reads AC MESH Current/Facts/Raw/Tasks/History, stops the task, and recovers 
   const rawDigest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', rawPayload)), b => b.toString(16).padStart(2, '0')).join('')
   let taskState: 'RUNNING' | 'CANCELLED' = 'RUNNING'
   let cancelAvailable = true
+  let invalidNextPage = true
+  let firstRange: string[] = []
   const owners = () => ({
     quick_ping: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
     heartbeat: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
@@ -177,11 +303,22 @@ it('reads AC MESH Current/Facts/Raw/Tasks/History, stops the task, and recovers 
           peer_mac: '00:11:22:33:44:55', local_mac: '66:77:88:99:aa:bb', reported_state: 'Forwarding', rssi: -52, rx_packets: '123', tx_packets: '456' }] }
     }
     if (path.startsWith('/api/v2/integer/history-index/ac-mesh?')) {
+      const params = new URL(path, 'http://localhost').searchParams
+      const from_ns = params.get('from_ns')!, before_ns = params.get('before_ns')!
+      const next = params.has('after_task_id')
+      if (next) {
+        expect([from_ns, before_ns]).toEqual(firstRange)
+        expect(params.get('after_ns')).toBe(receivedNs)
+        expect(params.get('after_task_id')).toBe('58')
+      } else firstRange = [from_ns, before_ns]
       return { site_id: '41', launch_id: binding.launchId, device_id: '21', address_id: '23', role: 'PRIMARY', operation: 'AC_MESH_LINK',
-        evidence: 'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED', has_more: false,
-        items: [{ task_id: '51', session_id: '52', received_ns: '1797897600123456789', observations: [{ device_clock: null, local_ap_name: 'AP-1',
-          peer_name: 'MR-2', peer_mac: '00:11:22:33:44:55', local_mac: '66:77:88:99:aa:bb', reported_link_state: 'UP', rssi: -52,
-          rx_packets: '123', tx_packets: '456' }] }] }
+        from_ns, before_ns, evidence: 'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED', has_more: !next,
+        next_cursor: next ? null : { received_ns: receivedNs, task_id: '58' },
+        items: (next ? [invalidNextPage ? 58 : 59] : [51, 52, 53, 54, 55, 56, 57, 58]).map(task => ({
+          task_id: String(task), session_id: '52', received_ns: receivedNs, observations: [{ device_clock: null, local_ap_name: 'AP-1',
+            peer_name: 'MR-2', peer_mac: '00:11:22:33:44:55', local_mac: '66:77:88:99:aa:bb', reported_link_state: 'UP', rssi: -52,
+            rx_packets: '123', tx_packets: '456' }],
+        })) }
     }
     if (path.startsWith('/api/v2/integer/collection-history?')) return {
       site_id: 41, launch_id: binding.launchId, operation: 'AC_MESH_LINK', device_id: 21, address_id: 23,
@@ -212,6 +349,7 @@ it('reads AC MESH Current/Facts/Raw/Tasks/History, stops the task, and recovers 
       stopCurrentTask: () => Promise<void>; recoverCurrent: () => Promise<void>; canCollect: { value: boolean }
       currentTask: { value: { taskId: string; individualCancelAvailable: boolean } | null }; historyItems: { value: unknown[] }
       rawEvidence: { value: { text: string } | null }; recoveryAvailable: { value: boolean }
+      historyFacts: { value: { task_id: string }[] }; historyError: { value: string }
     } }
     await vm.native.selectController('21')
     await flushPromises()
@@ -228,6 +366,19 @@ it('reads AC MESH Current/Facts/Raw/Tasks/History, stops the task, and recovers 
     expect(vm.native.historyItems.value).toHaveLength(1)
     await vm.native.loadRaw(vm.native.historyItems.value[0])
     expect(vm.native.rawEvidence.value?.text).toBe(rawText)
+    const next = '[data-testid="ac-mesh-history-next"]'
+    expect(vm.native.historyFacts.value).toHaveLength(8)
+    await wrapper.get(next).trigger('click'); await flushPromises()
+    expect(vm.native.historyError.value).toContain('范围无效')
+    expect(vm.native.historyFacts.value).toHaveLength(8)
+    invalidNextPage = false
+    await wrapper.get(next).trigger('click'); await flushPromises()
+    expect(vm.native.historyFacts.value.map(row => row.task_id)).toEqual(['51', '52', '53', '54', '55', '56', '57', '58', '59'])
+    expect(wrapper.find(next).exists()).toBe(false)
+    expect(vm.native.rawEvidence.value?.text).toBe(rawText)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(vm.native.historyFacts.value).toHaveLength(9)
+    expect(wrapper.text()).toContain('192.0.2.23 (PRIMARY)')
     expect(vm.native.currentTask.value?.individualCancelAvailable).toBe(true)
     await vm.native.stopCurrentTask()
     await flushPromises()

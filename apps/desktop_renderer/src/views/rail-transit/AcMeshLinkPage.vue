@@ -95,6 +95,7 @@ onBeforeUnmount(() => { generation++; request?.abort(); apRequest?.abort() })
       <span v-if="native.target.value">{{ native.target.value.name }} · {{ native.target.value.address }} ({{ native.target.value.role }})</span>
       <el-button type="primary" :icon="Refresh" :loading="native.busy.value" :disabled="!native.canCollect.value" @click="native.collect">{{ t('ground.v2.refresh_mesh', '刷新 Mesh-Link') }}</el-button>
       <el-button :disabled="!native.target.value || native.busy.value || native.historyLoading.value" @click="native.runtimeMode.value ? native.loadHistory() : native.loadObservations()">{{ native.runtimeMode.value ? '读取 History' : '读取已确认观测' }}</el-button>
+      <el-button v-if="native.historyCursor.value" data-testid="ac-mesh-history-next" :disabled="native.busy.value || native.historyLoading.value" @click="native.loadHistory(true)">读取更多 History</el-button>
       <el-button v-if="native.currentTask.value?.individualCancelAvailable" data-testid="ac-mesh-stop" :disabled="native.busy.value" @click="native.stopCurrentTask">停止当前任务</el-button>
       <el-button v-if="native.recoveryAvailable.value" data-testid="ac-mesh-recover" type="warning" :disabled="native.busy.value" @click="native.recoverCurrent">确认恢复/排空</el-button>
     </div>
@@ -104,6 +105,7 @@ onBeforeUnmount(() => { generation++; request?.abort(); apRequest?.abort() })
   <el-alert v-if="!native.target.value && !native.loading.value" :title="native.runtimeMode.value ? '请选择 AC 与独立管理地址' : '当前局点没有独立批准的 AC Mesh-Link 目标'" type="info" :closable="false" />
   <el-alert v-if="native.error.value" :title="native.error.value" type="error" :closable="false" />
   <el-alert v-if="native.taskError.value" :title="native.taskError.value" type="error" :closable="false" />
+  <el-alert v-if="native.historyError.value" :title="native.historyError.value" type="error" :closable="false" />
   <el-alert v-if="native.rawError.value" :title="native.rawError.value" type="error" :closable="false" />
   <el-alert v-if="native.feedback.value" :title="native.feedback.value" type="info" :closable="false" />
   <div v-if="native.evidence.value" class="data-bar" data-testid="native-ac-mesh-evidence">Task {{ native.evidence.value.task_id || '—' }} · Session {{ native.evidence.value.session_id || '—' }} · Facts {{ native.evidence.value.fact_count ?? '—' }} · Raw receipt SHA-256 {{ native.evidence.value.raw_receipt_sha256 || '—' }}</div>
@@ -114,12 +116,12 @@ onBeforeUnmount(() => { generation++; request?.abort(); apRequest?.abort() })
   <el-empty v-if="!native.observations.value?.length" description="暂无已确认 AC 观测" />
   <NcDataTable v-else table-id="ground-ac-v2-observations" route-key="ground-ac" :data="native.observations.value.map(row => ({ ...row, received_time: wmeshReceivedUtc(row.received_ns) }))"
     :columns="[{key:'local_ap_name',label:'区间 AP',minWidth:160},{key:'peer_name',label:'MR / 对端',minWidth:150},{key:'peer_mac',label:'对端 MAC',minWidth:150},{key:'local_mac',label:'本端 MAC',minWidth:150},{key:'reported_state',label:'报告链路状态',minWidth:120},{key:'rssi',label:'RSSI',width:80},{key:'rx_packets',label:'Rx',width:80},{key:'tx_packets',label:'Tx',width:80},{key:'device_clock',label:'设备原始时间',minWidth:120},{key:'received_time',label:'接收时间',minWidth:200}]" compact />
-  <section v-if="native.historyItems.value.length" class="history-panel">
+  <section v-if="native.historyItems.value.length || native.historyFacts.value.length" class="history-panel">
     <div class="history-title">采集 History / Raw</div>
     <article v-for="item in native.historyItems.value" :key="item.task_id" class="history-item">
       <div>Task {{ item.task_id }} · {{ item.outcome }} · Facts {{ item.fact_count ?? '—' }} · {{ item.observed_at_ns }}</div>
       <div class="history-meta">Raw 收据 {{ item.raw_receipt_sha256 ?? '未登记' }}</div>
-      <el-button v-if="item.raw_receipt_sha256" data-testid="ac-mesh-history-raw" size="small" :loading="native.rawLoading.value && native.rawEvidence.value?.taskId !== item.task_id" @click="native.loadRaw(item)">读取已验证 Raw</el-button>
+      <el-button v-if="item.raw_receipt_sha256" data-testid="ac-mesh-history-raw" size="small" :loading="native.loadingRawTaskId.value === item.task_id" @click="native.loadRaw(item)">读取已验证 Raw</el-button>
       <pre v-if="native.rawEvidence.value?.taskId === item.task_id" class="raw-evidence">{{ native.rawEvidence.value.text }}</pre>
     </article>
     <NcDataTable v-if="native.historyFacts.value.length" table-id="ground-ac-history-facts" route-key="ground-ac" :data="native.historyFacts.value.map(row => ({ ...row, received_time: wmeshReceivedUtc(row.received_ns) }))"
