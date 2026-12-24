@@ -4,15 +4,15 @@ import { Back, Download, Refresh, Close, Upload, FolderAdd } from '@element-plus
 import { ElMessageBox } from 'element-plus'
 import SftpFileTable from './SftpFileTable.vue'
 import type { TerminalSftpEntry } from '../../api/terminal'
-import {listNativeSftp,downloadNativeSftp,uploadNativeSftp,mkdirNativeSftp,type NativeTerminalScope,type NativeTerminalViewSession} from '../../api/v2NativeTerminal'
+import {listNativeSftp,downloadNativeSftp,uploadNativeSftp,mkdirNativeSftp,renameNativeSftp,type NativeTerminalScope,type NativeTerminalViewSession} from '../../api/v2NativeTerminal'
 const props=defineProps<{scope:NativeTerminalScope;session:NativeTerminalViewSession;closing?:boolean}>()
 const emit=defineEmits<{close:[];busy:[value:boolean]}>()
 const root=ref(''),path=ref(''),pathInput=ref('')
 const entries=ref<TerminalSftpEntry[]>([]),selected=ref<string[]>([])
-const search=ref(''),fileType=ref('all'),showHidden=ref(false),loading=ref(false),saving=ref(false),uploading=ref(false),creating=ref(false),error=ref(''),notice=ref('')
+const search=ref(''),fileType=ref('all'),showHidden=ref(false),loading=ref(false),saving=ref(false),uploading=ref(false),creating=ref(false),renaming=ref(false),error=ref(''),notice=ref('')
 let request:AbortController|undefined
 let disposed=false
-const busy=computed(()=>loading.value||saving.value||uploading.value||creating.value)
+const busy=computed(()=>loading.value||saving.value||uploading.value||creating.value||renaming.value)
 watch(busy,value=>emit('busy',value),{flush:'sync'})
 const filtered=computed(()=>entries.value.filter(item=>(showHidden.value||!item.name.startsWith('.'))
   &&(fileType.value==='all'||item.file_type===fileType.value)&&item.name.toLowerCase().includes(search.value.trim().toLowerCase())))
@@ -32,7 +32,7 @@ async function refresh(target=pathInput.value){
   finally{if(request===call)loading.value=false}
 }
 function parent(){if(!busy.value&&!props.closing&&path.value!==root.value){const next=path.value.slice(0,path.value.lastIndexOf('/'))||'/';void refresh(next)}}
-function toggle(row:TerminalSftpEntry,checked:boolean){selected.value=checked?[row.remote_path]:[]}
+function toggle(row:TerminalSftpEntry,checked:boolean){if(busy.value||props.closing)return;selected.value=checked?[row.remote_path]:[]}
 function open(row:TerminalSftpEntry){if(row.is_dir&&!busy.value&&!props.closing)void refresh(row.remote_path)}
 async function download(){
   const file=selectedFile.value
@@ -82,6 +82,27 @@ async function mkdir(){
   }catch(reason){if(!disposed&&reason!=='cancel'&&reason!=='close')error.value='新建目录状态未确认，请核对远程目录。'}
   finally{creating.value=false}
 }
+async function rename(){
+  const file=selectedFile.value
+  if(!file)return
+  if(!path.value||busy.value||props.closing)return
+  const directory=path.value,scope={...props.scope},handle=props.session.session_handle
+  renaming.value=true;notice.value='';error.value=''
+  try{
+    const choice=await ElMessageBox.prompt('输入单个新文件名称','改名文件',{inputValidator:value=>
+      Boolean(value&&!value.startsWith('.')&&!/[\/\\\p{Cc}\p{Cf}]/u.test(value)&&new TextEncoder().encode(value).length<=255)||'请输入单个有效文件名称'})
+    if(disposed||props.closing||selectedFile.value?.remote_path!==file.remote_path||path.value!==directory||props.scope.siteId!==scope.siteId||props.scope.launchId!==scope.launchId||props.session.session_handle!==handle)return
+    const result=await renameNativeSftp(scope,handle,file.remote_path,choice.value)
+    if(disposed||props.scope.siteId!==scope.siteId||props.scope.launchId!==scope.launchId||props.session.session_handle!==handle)return
+    if(result==='renamed'){
+      if(path.value===directory)await refresh(directory)
+      if(!disposed)notice.value='远程文件已改名并确认'
+    }else if(result==='exists')error.value='目标已存在，没有覆盖。'
+    else if(result==='unconfirmed')error.value='文件改名未确认，请先刷新核对；不会自动重复或清理。'
+    else if(result==='failed')error.value='改名条件未确认。'
+  }catch(reason){if(!disposed&&reason!=='cancel'&&reason!=='close')error.value='改名状态未确认，请核对远程文件。'}
+  finally{renaming.value=false}
+}
 onMounted(()=>void refresh(''))
 onBeforeUnmount(()=>{disposed=true;request?.abort()})
 </script>
@@ -89,7 +110,7 @@ onBeforeUnmount(()=>{disposed=true;request?.abort()})
   <section class="sftp-panel" aria-label="SFTP 远程文件">
     <header class="sftp-header"><strong>SFTP · {{session.deviceName}} · {{session.address}}</strong><el-button link aria-label="关闭文件面板" :disabled="busy||closing" @click="emit('close')"><Close/></el-button></header>
     <div class="sftp-toolbar"><el-button title="上级目录" :disabled="path===root||busy||closing" @click="parent"><Back/></el-button><el-input v-model="pathInput" aria-label="远程路径"  :disabled="busy||closing" @keyup.enter="refresh()"/><el-button title="刷新"  :disabled="busy||closing" @click="refresh()"><Refresh/></el-button></div>
-    <div class="sftp-actions"><el-button :loading="saving" :disabled="!eligible||busy||closing" @click="download"><Download/>下载选中文件</el-button><el-button :loading="uploading" :disabled="!path||busy||closing" @click="upload"><Upload/>上传新文件</el-button><el-button :loading="creating" :disabled="!path||busy||closing" @click="mkdir"><FolderAdd/>新建目录</el-button><small>单文件读写 ≤16 MiB；上传及新建目录需明确确认，禁止覆盖。改名和删除尚未接管。</small></div>
+    <div class="sftp-actions"><el-button :loading="saving" :disabled="!eligible||busy||closing" @click="download"><Download/>下载选中文件</el-button><el-button :loading="uploading" :disabled="!path||busy||closing" @click="upload"><Upload/>上传新文件</el-button><el-button :loading="creating" :disabled="!path||busy||closing" @click="mkdir"><FolderAdd/>新建目录</el-button><el-button :loading="renaming" :disabled="!selectedFile||busy||closing" @click="rename">改名选中文件</el-button><small>单文件读写 ≤16 MiB；上传、新建目录和改名需明确确认，禁止覆盖。删除尚未接管。</small></div>
     <div class="sftp-toolbar"><el-input v-model="search" placeholder="文件名搜索" clearable/><select v-model="fileType" aria-label="文件类型"><option value="all">全部</option><option value="directory">目录</option><option value="file">文件</option></select><label><input v-model="showHidden" type="checkbox"/>隐藏文件</label></div>
     <SftpFileTable :entries="filtered" :selected="selected" :loading="loading" :format-bytes="formatBytes" @select="toggle" @open="open" />
     <small>{{filtered.length}} 项</small><p v-if="error" role="alert">{{error}}</p><p v-if="notice" role="status">{{notice}}</p>

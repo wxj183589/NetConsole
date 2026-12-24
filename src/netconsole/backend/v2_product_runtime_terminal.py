@@ -86,6 +86,8 @@ class ProductRuntimeTerminal:
         self._sftp_write_active = {}
         self._sftp_directories={}
         self._sftp_directory_seen=set()
+        self._sftp_renames={}
+        self._sftp_rename_seen=set()
 
     def selection(self, device_id, address_id, protocol):
         require_id(device_id); require_id(address_id)
@@ -224,7 +226,8 @@ class ProductRuntimeTerminal:
                 now=monotonic()
                 if (any(item[1]==handle and item[0]>now for item in self._sftp_uploads.values())
                         or handle in self._sftp_write_active.values()
-                        or any(item[1]==handle and item[0]>now for item in self._sftp_directories.values())):
+                        or any(item[1]==handle and item[0]>now for item in self._sftp_directories.values())
+                        or any(item[1]==handle and item[0]>now for item in self._sftp_renames.values())):
                     return "busy"
             close=getattr(session.transport,"close_sftp_channel",None)
             session.sftp_release_unconfirmed=True
@@ -358,6 +361,48 @@ class ProductRuntimeTerminal:
         finally:
             with self._lock:self._sftp_write_active.pop(id(prepared),None)
 
+    def prepare_sftp_rename(self,request_id,handle,source,name):
+        if type(request_id) is not str or re.fullmatch("[a-f0-9]{32}",request_id) is None:
+            raise ValueError("private rename request invalid")
+        session=self._session(handle)
+        with session.lock:
+            if not decide_pressure(self._sample(),self._budget).may_start_capture or self.selection(session.selection.device_id,session.selection.address_id,session.selection.protocol)!=session.selection:
+                raise PermissionError("native SFTP rename session changed")
+            target=self._sftp(session).rename_target(source,name)
+            with self._lock:
+                now=monotonic()
+                self._sftp_renames={key:value for key,value in self._sftp_renames.items() if value[0]>now}
+                if self._stopping or request_id in self._sftp_rename_seen or len(self._sftp_rename_seen)>=10000 or len(self._sftp_renames)>=8:
+                    raise PermissionError("private SFTP rename unavailable")
+                self._sftp_rename_seen.add(request_id)
+                self._sftp_renames[request_id]=(now+30,handle,session.selection,source,name,target)
+            return {"source":target[0],"target":target[1],"session":session.snapshot()}
+
+    def rename_sftp_file(self,request_id,handle):
+        from netconsole.application.rail_transit.v2_native_sftp import NativeSftpRenameUnconfirmed
+        if type(request_id) is not str or re.fullmatch("[a-f0-9]{32}",request_id) is None:
+            raise PermissionError("private SFTP rename approval required")
+        with self._lock:
+            prepared=self._sftp_renames.pop(request_id,None)
+            if prepared is None or prepared[0]<=monotonic() or prepared[1]!=handle:
+                raise PermissionError("private SFTP rename approval unavailable or expired")
+            self._sftp_write_active[id(prepared)]=handle
+        try:
+            session=self._session(handle)
+            with session.lock:
+                if (not decide_pressure(self._sample(),self._budget).may_start_capture or prepared[2]!=session.selection
+                    or self.selection(session.selection.device_id,session.selection.address_id,session.selection.protocol)!=session.selection):
+                    raise PermissionError("native SFTP rename exact session changed")
+                try:
+                    browser=self._sftp(session)
+                    if browser.rename_target(prepared[3],prepared[4])!=prepared[5]:
+                        raise PermissionError("native SFTP rename target changed")
+                    return browser.rename_file(prepared[3],prepared[4],prepared[5],session.stop)
+                except FileExistsError:return {"status":"exists"}
+                except NativeSftpRenameUnconfirmed:return {"status":"unconfirmed"}
+        finally:
+            with self._lock:self._sftp_write_active.pop(id(prepared),None)
+
     def _close_locked(self,session):
         session.stop.set()
         session.state="CLOSING"
@@ -372,6 +417,7 @@ class ProductRuntimeTerminal:
             self._sessions.pop(session.handle,None)
             self._sftp_uploads={key:value for key,value in self._sftp_uploads.items() if value[1]!=session.handle}
             self._sftp_directories={key:value for key,value in self._sftp_directories.items() if value[1]!=session.handle}
+            self._sftp_renames={key:value for key,value in self._sftp_renames.items() if value[1]!=session.handle}
         return True
 
     def close(self,handle):
@@ -400,6 +446,7 @@ class ProductRuntimeTerminal:
             self._stopping=True
             self._sftp_uploads.clear()
             self._sftp_directories.clear()
+            self._sftp_renames.clear()
             sessions=list(self._sessions.values())
         for session in sessions:
             session.stop.set()
@@ -488,7 +535,7 @@ def runtime_terminal_private_command(message, *, requests, site_id, launch_id, r
     if type(message) is not dict:
         return False
     command=message.get("command")
-    if command not in {"prepare-runtime-terminal","provide-runtime-terminal-credential","cancel-runtime-terminal","runtime-terminal-use-saved","prepare-runtime-sftp-upload","prepare-runtime-sftp-directory"}:
+    if command not in {"prepare-runtime-terminal","provide-runtime-terminal-credential","cancel-runtime-terminal","runtime-terminal-use-saved","prepare-runtime-sftp-upload","prepare-runtime-sftp-directory","prepare-runtime-sftp-rename"}:
         return False
     request_id=message.get("request_id")
     if type(request_id) is not str or re.fullmatch("[a-f0-9]{32}",request_id) is None:
@@ -497,7 +544,7 @@ def runtime_terminal_private_command(message, *, requests, site_id, launch_id, r
     event={"prepare-runtime-terminal":"runtime-terminal-prepare",
            "provide-runtime-terminal-credential":"runtime-terminal-open",
            "cancel-runtime-terminal":"runtime-terminal-cancel","runtime-terminal-use-saved":"runtime-terminal-open",
-           "prepare-runtime-sftp-upload":"runtime-sftp-upload-prepare","prepare-runtime-sftp-directory":"runtime-sftp-directory-prepare"}[command]
+           "prepare-runtime-sftp-upload":"runtime-sftp-upload-prepare","prepare-runtime-sftp-directory":"runtime-sftp-directory-prepare","prepare-runtime-sftp-rename":"runtime-sftp-rename-prepare"}[command]
     result={"event":event,"request_id":request_id,"status":"failed"}
     try:
         if (type(requests) is not ProductTerminalPrivateRequests or not running()
@@ -510,6 +557,15 @@ def runtime_terminal_private_command(message, *, requests, site_id, launch_id, r
                 raise PermissionError("private SFTP directory request scope differs")
             try:
                 result["scope"]=requests.owner.prepare_sftp_directory(request_id,require_id(int(message["handle"])),message["directory"],message["name"])
+                result["status"]="prepared"
+            except FileExistsError:result["status"]="exists"
+        elif command=="prepare-runtime-sftp-rename":
+            if (message.keys()!={"command","request_id","site_id","launch_id","handle","source","name"}
+                  or (message["site_id"],message["launch_id"])!=(str(site_id),launch_id)
+                  or type(message["handle"]) is not str or re.fullmatch("[1-9][0-9]{0,18}",message["handle"]) is None):
+                raise PermissionError("private SFTP rename request scope differs")
+            try:
+                result["scope"]=requests.owner.prepare_sftp_rename(request_id,require_id(int(message["handle"])),message["source"],message["name"])
                 result["status"]="prepared"
             except FileExistsError:result["status"]="exists"
         elif command=="prepare-runtime-sftp-upload":
