@@ -282,8 +282,7 @@ def _bounded_runner(approval, stop, observe, persist):
         raise
     holder = _PinnedHeartbeatChild(tools)
     observe(holder)
-    timer = Timer(durable.approval.window_ms / 1000, stop.set)
-    timer.daemon = True
+    timer = None
 
     def on_output(payload, stamp, timeout):
         persist(payload, stamp, timeout)
@@ -292,8 +291,11 @@ def _bounded_runner(approval, stop, observe, persist):
 
     try:
         try:
+            timer = Timer(durable.approval.window_ms / 1000, stop.set)
+            timer.daemon = True
             timer.start()
         except BaseException:
+            # The native runner has not been called, so no fping child exists.
             holder.no_spawn = True
             raise
         for _ in run_fping_v5_json(
@@ -308,9 +310,10 @@ def _bounded_runner(approval, stop, observe, persist):
         holder.unconfirmed_cleanup = True
         raise
     finally:
-        timer.cancel()
-        if timer.ident is not None:
-            timer.join()
+        if timer is not None:
+            timer.cancel()
+            if timer.ident is not None:
+                timer.join()
         holder.finished = True
 
 

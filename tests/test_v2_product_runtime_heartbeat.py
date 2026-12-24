@@ -1346,6 +1346,62 @@ def test_unattended_stop_after_heartbeat_worker_never_started(monkeypatch, tmp_p
         assert db.execute("SELECT state, count(*) FROM tasks GROUP BY state").fetchall() == [("CANCELLED", 16)]
 
 
+@pytest.mark.parametrize("timer_failure", ["construction", "start"])
+def test_unattended_stop_after_heartbeat_native_timer_failure(monkeypatch, tmp_path, enrolled, timer_failure):
+    import sqlite3
+    from threading import Timer
+
+    owned, leaf, _, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    constructing, tools_released = Event(), Event()
+    spawn_attempts = []
+
+    def pin_tools(held):
+        held.callback(tools_released.set)
+        return tmp_path / "synthetic-fping.exe"
+
+    class NeverStartedTimer(Timer):
+        def start(self):
+            raise RuntimeError("injected Heartbeat timer start failure")
+
+    def construct_timer(*args, **kwargs):
+        constructing.set()
+        if timer_failure == "construction":
+            raise RuntimeError("injected Heartbeat timer construction failure")
+        return NeverStartedTimer(*args, **kwargs)
+
+    def unexpected_spawn(**kwargs):
+        spawn_attempts.append(kwargs["target"])
+        raise RuntimeError("the timer failure must precede fping execution")
+
+    monkeypatch.setattr(adapter, "_pin_tools", pin_tools)
+    monkeypatch.setattr(adapter, "Timer", construct_timer)
+    monkeypatch.setattr(adapter, "run_fping_v5_json", unexpected_spawn)
+    token = "a" * 32
+    headers = {"x-netconsole-session": token}
+    params = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    chosen = {"device_id": "11", "address_id": "22"}
+    base = "/api/v2/integer/"
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token=token, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.post(base + "runtime/local-source", params=params, headers=headers, json=chosen).status_code == 200
+        started = client.post(base + "heartbeat/start", params=params, headers=headers, json=chosen)
+        assert started.status_code == 202, started.text
+        assert constructing.wait(3)
+        for _ in range(2):
+            stopped = client.post(base + "unattended/stop", params=params, headers=headers)
+            assert stopped.status_code == 200 and stopped.json()["state"] == "DRAINED", stopped.text
+        assert tools_released.is_set() and owned.collector_guard_drained
+        assert spawn_attempts == []
+
+    with sqlite3.connect(leaf / "history.sqlite3") as db:
+        assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (0,)
+        assert db.execute("SELECT outcome, count(*) FROM collection_history_index GROUP BY outcome").fetchall() == [("CANCELLED", 16)]
+    with sqlite3.connect(leaf / "tasks.sqlite3") as db:
+        assert db.execute("SELECT state, count(*) FROM tasks GROUP BY state").fetchall() == [("CANCELLED", 16)]
+
+
 def _heartbeat_exit_after_fact(tmp_path, reservation, leaf, guard):
     import os
 
