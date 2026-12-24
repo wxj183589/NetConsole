@@ -1780,7 +1780,8 @@ def _recover_unconfirmed_collection_admission(site, fact, *, source_id, generati
     return [fact["remote_task_id"], task, session]
 
 
-def _validate_import_bindings(site, source_id, generation_id, resources, saved, *, restore_missing=False):
+def _validate_import_bindings(site, source_id, generation_id, resources, saved, *, restore_missing=False,
+                              superseded_remotes=frozenset()):
     if type(saved) is not list or any(type(row) is not list or len(row) != 2 for row in saved):
         raise ValueError("machine transfer completed Static bindings are invalid")
     bindings = {_positive(remote, "remote device"): _positive(local, "host device") for remote, local in saved}
@@ -1799,8 +1800,34 @@ def _validate_import_bindings(site, source_id, generation_id, resources, saved, 
             raise ValueError("machine transfer completed Static retirement state differs")
         if by_remote[remote]["op"] == "upsert" and device[2]:
             raise ValueError("machine transfer completed Static resource is retired")
+    # A later committed delta from the same enrolled source can add a role
+    # without changing the original identity. The old package is historical
+    # evidence, not an authoritative specification of the successor Static.
+    # Verify the original edges first; never restore old Static over a
+    # superseding resource or accept drift in an originally claimed role.
+    if superseded_remotes:
+        with closing(site._open("static")) as db:
+            for remote in superseded_remotes:
+                local, item = bindings[remote], by_remote[remote]
+                if item["op"] == "retire":
+                    continue
+                if db.execute("SELECT kind FROM devices WHERE device_id=?", (local,)).fetchone() != (item["kind"],):
+                    raise ValueError("machine transfer completed Static device kind differs")
+                rows = db.execute("SELECT role,address FROM management_addresses WHERE device_id=?", (local,)).fetchall()
+                expected = {role: address for role, address in (("PRIMARY", item["primary_address"]), ("BACKUP", item["backup_address"])) if address is not None}
+                actual = dict(rows)
+                if len(actual) != len(rows) or any(actual.get(role) != address for role,address in expected.items()):
+                    raise ValueError("machine transfer completed Static address binding differs")
+                if any(db.execute("SELECT 1 FROM ports WHERE device_id=? AND name=?", (local, port)).fetchone() is None for port in item["ports"]):
+                    raise ValueError("machine transfer completed Static port binding differs")
+                controller = item["controller_local_id"]
+                if controller is not None:
+                    controller_id = site.resolve_source_device(SourceDeviceKey(source_id, generation_id, controller))
+                    if controller_id is None or db.execute("SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (local,)).fetchone() != (controller_id,):
+                        raise ValueError("machine transfer completed Static FIT-AP controller differs")
     if restore_missing:
-        _ensure_imported_static_increment(site, source_id, generation_id, resources, bindings)
+        _ensure_imported_static_increment(site, source_id, generation_id,
+            [item for item in resources if item["local_id"] not in superseded_remotes], bindings)
     with closing(site._open("static")) as db:
         for remote, local in bindings.items():
             item = by_remote[remote]
@@ -1817,7 +1844,12 @@ def _validate_import_bindings(site, source_id, generation_id, resources, saved, 
                 "SELECT role,address FROM management_addresses WHERE device_id=? ORDER BY address_id",
                 (local,),
             ).fetchall()
-            if len(actual_rows) != len(set(actual_rows)) or dict(actual_rows) != expected or len(actual_rows) != len(expected):
+            actual = dict(actual_rows)
+            if (
+                len(actual_rows) != len(actual)
+                or any(actual.get(role) != address for role,address in expected.items())
+                or remote not in superseded_remotes and actual != expected
+            ):
                 raise ValueError("machine transfer completed Static address binding differs")
     return bindings
 
@@ -3495,7 +3527,8 @@ def _resume_unfinished_exact_return(site,host,publication,package_id,fact,payloa
     _check_completed_return(site,host,package_id,fact,payload,record,source_id=source_id,generation_id=generation_id)
 
 
-def _reconcile_completed_package(site,package_id,manifest,resources,facts,raw,entry,*,source_id,generation_id,checkpoint_tasks=None):
+def _reconcile_completed_package(site,package_id,manifest,resources,facts,raw,entry,*,source_id,generation_id,checkpoint_tasks=None,
+                                 superseded_remotes=frozenset()):
     if (type(entry) is not dict or entry.keys()!={"package_id","source_id","generation_id","revision","device_bindings","task_bindings"}
             or (entry["package_id"],entry["source_id"],entry["generation_id"],entry["revision"])!=(package_id,source_id,generation_id,manifest["revision"])):
         raise ValueError("completed machine transfer ledger scope differs")
@@ -3522,7 +3555,8 @@ def _reconcile_completed_package(site,package_id,manifest,resources,facts,raw,en
         raise ValueError("completed machine transfer sessions overlap")
     if checkpoint_tasks is not None and records != checkpoint_tasks:
         raise ValueError("completed machine transfer final checkpoint session proof differs")
-    bindings=_validate_import_bindings(site,source_id,generation_id,resources,entry["device_bindings"],restore_missing=True)
+    bindings=_validate_import_bindings(site,source_id,generation_id,resources,entry["device_bindings"],restore_missing=True,
+        superseded_remotes=superseded_remotes)
     for fact,record in zip(facts,records):
         _check_completed_return(site,host,package_id,fact,raw[fact["raw_member"]],record,source_id=source_id,generation_id=generation_id)
     return MachineImportReport(package_id,False,manifest["revision"],tuple(sorted(bindings.items())),tuple(tuple(pair) for pair in task_bindings))
@@ -3583,8 +3617,12 @@ def import_machine_return(
         if len(same)!=1:
             raise ValueError("completed machine transfer ledger contains duplicate package identity")
         final_checkpoint = _read_final_import_checkpoint(ledger_path, same[0], manifest, package_id)
+        old_bindings = {tuple(pair) for pair in same[0]["device_bindings"]}
+        superseded = frozenset(remote for entry in ledger
+            if (entry["source_id"],entry["generation_id"])==(source_id,generation_id) and entry["revision"]>manifest["revision"]
+            for remote,local in entry["device_bindings"] if (remote,local) in old_bindings)
         report = _reconcile_completed_package(site,package_id,manifest,resources,facts,raw,same[0],source_id=source_id,generation_id=generation_id,
-            checkpoint_tasks=None if final_checkpoint is None else final_checkpoint[2])
+            checkpoint_tasks=None if final_checkpoint is None else final_checkpoint[2], superseded_remotes=superseded)
         if final_checkpoint is not None:
             marker, observed, _ = final_checkpoint
             if marker.is_symlink() or marker.read_bytes() != observed:
