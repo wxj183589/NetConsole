@@ -792,6 +792,45 @@ def test_private_runtime_heartbeat_transfer_selected_peer_roundtrip(monkeypatch,
     host=runtime.ProductRuntimeAdmission(host._selection,host._receipt,"b"*32)
     assert action(host,"import-heartbeat-transfer","first.zip")=="imported"
     assert action(host,"import-heartbeat-transfer","first.zip")=="imported"
+    # The second package carries only new observations (no Static resources).
+    # Interrupt immediately after the durable empty-phase marker is created,
+    # before publishing even the empty bindings list.
+    assert transfer._read_package(directory/"second.zip")[2]==[]
+    original_update=transfer._ImportCheckpoint.update
+    def fail_empty_bindings(self,**changes):
+        if changes.get("bindings")==[]:
+            raise OSError("before empty Static binding checkpoint")
+        return original_update(self,**changes)
+    ledger_before=(pending.parent/"import-ledger.json").read_bytes()
+    snapshots={}
+    from contextlib import closing
+    for domain in ("static","dynamic","tasks","history"):
+        with closing(host_site._open(domain)) as db:
+            snapshots[domain]=tuple(db.iterdump())
+    monkeypatch.setattr(transfer._ImportCheckpoint,"update",fail_empty_bindings)
+    assert action(host,"import-heartbeat-transfer","second.zip")=="failed"
+    monkeypatch.setattr(transfer._ImportCheckpoint,"update",original_update)
+    empty_pending=json.loads(pending.read_bytes())
+    assert empty_pending["bindings"] is None and empty_pending["tasks"]==[] and empty_pending["inflight"] is None
+    assert (pending.parent/"import-ledger.json").read_bytes()==ledger_before
+    for domain,original_state in snapshots.items():
+        with closing(host_site._open(domain)) as db:
+            assert tuple(db.iterdump())==original_state
+    host=runtime.ProductRuntimeAdmission(host._selection,host._receipt,"e"*32)
+    pending_bytes=pending.read_bytes()
+    for malformed in ({**empty_pending,"tasks":[[999,999,999]]},
+                      {**empty_pending,"inflight":[999,None,None]}):
+        pending.write_bytes(transfer._canonical(malformed))
+        malformed_bytes=pending.read_bytes()
+        try:
+            assert action(host,"import-heartbeat-transfer","second.zip")=="failed"
+            assert pending.read_bytes()==malformed_bytes
+            assert (pending.parent/"import-ledger.json").read_bytes()==ledger_before
+            for domain,original_state in snapshots.items():
+                with closing(host_site._open(domain)) as db:
+                    assert tuple(db.iterdump())==original_state
+        finally:
+            pending.write_bytes(pending_bytes)
     original_finish=transfer.finish_collection_task
     monkeypatch.setattr(transfer,"finish_collection_task",lambda *a,**kw: (_ for _ in ()).throw(OSError("after HB Facts before terminal")))
     assert action(host,"import-heartbeat-transfer","second.zip")=="unconfirmed"

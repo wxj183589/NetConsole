@@ -1570,7 +1570,7 @@ def _read_final_import_checkpoint(ledger_path: Path, entry, manifest, package_id
 
 
 @contextmanager
-def _hold_import_checkpoint(ledger_path: Path, manifest, package_id):
+def _hold_import_checkpoint(ledger_path: Path, manifest, package_id, *, empty_static=False):
     """Resume only exact, durable package boundaries under the held write owner."""
     marker = ledger_path.with_name("import-pending.json")
     scope = {
@@ -1591,7 +1591,15 @@ def _hold_import_checkpoint(ledger_path: Path, manifest, package_id):
         old_scope = {key: previous.get(key) for key in scope}
         if (
             old_scope == scope and previous.keys() == scope.keys() | {"schema", "bindings", "tasks", "inflight"}
-            and previous["schema"] == 2 and type(previous["bindings"]) is list and type(previous["tasks"]) is list
+            and previous["schema"] == 2 and type(previous["tasks"]) is list
+            and (
+                type(previous["bindings"]) is list
+                # A fact-only package cannot have allocated a Static resource.
+                # Its empty Static phase may be recorded again, but never infer
+                # an unfinished resource binding or ignore a task checkpoint.
+                or empty_static and previous["bindings"] is None
+                and previous["tasks"] == [] and previous["inflight"] is None
+            )
             and (previous["inflight"] is None or type(previous["inflight"]) is list)
         ):
             record = previous
@@ -3583,7 +3591,7 @@ def import_machine_return(
     _preflight_machine_metadata(site, source_id, generation_id, resources)
     if not (ledger_path.parent/"import-pending.json").exists():
         _plan_resource_address_additions(site,source_id,generation_id,resources)
-    with _hold_import_checkpoint(ledger_path, manifest, package_id) as checkpoint:
+    with _hold_import_checkpoint(ledger_path, manifest, package_id, empty_static=not resources) as checkpoint:
         if checkpoint.record["bindings"] is None:
             def publish_resources(candidate):
                 # Exact candidate is the same stopped-site owner throughout;
