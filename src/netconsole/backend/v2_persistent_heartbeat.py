@@ -359,6 +359,7 @@ class _HeartbeatProductOwner:
 def install_persistent_heartbeat_routes(
     app: FastAPI, enrollment: TrustedV2CatalogEnrollment, launch_id: str, *,
     lease_active: Callable[[], bool], factory: ProductHeartbeatFactory | None, runtime_admission=None, start_available=lambda: True, scheduler=None,
+    acquire_start=lambda: True, release_start=lambda: None,
 ) -> _HeartbeatProductOwner:
     if factory is not None and (
         type(factory) is not ProductHeartbeatFactory or not factory.matches(enrollment, launch_id)
@@ -414,7 +415,12 @@ def install_persistent_heartbeat_routes(
                 selection = tuple(require_id(int(value)) for value in supplied)
             except (ValueError, TypeError):
                 raise HTTPException(400, "invalid Heartbeat target", headers=_NO_STORE) from None
-        return {**binding, **owner.start(selection)}
+        if not acquire_start():
+            raise HTTPException(409,"Heartbeat request already admitted or stopping",headers=_NO_STORE)
+        try:
+            return {**binding, **owner.start(selection)}
+        finally:
+            release_start()
 
     @app.get(f"{_PATH}/readback")
     def readback(request: Request, response: Response, site_id: str, launch_id: str) -> dict:

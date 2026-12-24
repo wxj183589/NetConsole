@@ -325,6 +325,7 @@ def test_heartbeat_only_continuation_does_not_reserve_quick_ping(monkeypatch,tmp
         assert client.post("/api/v2/integer/unattended/start",params=scope,headers=headers,json=plan).status_code==202
         try:
             _wait(lambda:client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["cycle"]["rounds_completed"]==1)
+            assert client.post("/api/v2/integer/heartbeat/start",params=scope,headers=headers,json=chosen).status_code==409
             # Reach the independent batch's real input validation, rather
             # than an erroneous 409 from the unrelated Heartbeat cycle.
             assert client.post("/api/v2/integer/quick-ping/batch/start",params=scope,headers=headers,json={"targets":[]}).status_code==400
@@ -515,3 +516,122 @@ def test_shared_device_heartbeat_releases_after_all_its_verified_quick_ping_addr
         finally:
             release44.set();release_hb.set();release_second.set()
             _wait(lambda:client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200)
+
+@pytest.mark.parametrize("same_device",[False,True])
+def test_quick_ping_only_continuation_allows_independent_heartbeat_without_bypassing_device_fence(monkeypatch,tmp_path,enrolled,same_device):
+    import json
+    from threading import Event
+    from concurrent.futures import ThreadPoolExecutor
+    from netconsole.application.rail_transit import (
+        v2_persistent_heartbeat_desktop as adapter, v2_persistent_quick_ping_facts as qp_facts,
+        v2_persistent_quick_ping_raw as qp_raw,v2_persistent_quick_ping_runner as qp_runner,
+        v2_persistent_quick_ping_raw_provision as qp_provision,v2_persistent_quick_ping_native as qp_native,
+    )
+    from netconsole.backend import electron_integer_quick_ping as qp_desktop
+    from test_v2_product_heartbeat_approval import _Child
+    from test_v2_persistent_heartbeat import _STAMP
+    from test_v2_persistent_collector_lease import _RAW_TIME
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,extra_devices=True)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (raw,history,segment,qp_facts,qp_raw,qp_runner,qp_provision):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (raw,evidence,qp_raw,qp_provision):
+        monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    monkeypatch.setattr(qp_desktop,"runtime_mode",lambda:qp_desktop.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(qp_native,"runtime_mode",lambda:qp_desktop.RuntimeMode.DESKTOP)
+    qp_entered,qp_release,qp_exited,hb_entered=Event(),Event(),Event(),Event()
+    class QuickChild:
+        def __init__(self,target):self.target=target
+        def records(self):
+            try:
+                qp_entered.set()
+                assert qp_release.wait(10)
+                for seq in range(3):
+                    yield (json.dumps({"resp":{"host":self.target,"seq":seq,"size":72,"rtt":.1}})+"\n").encode(),_RAW_TIME,100
+                yield (json.dumps({"summary":{"host":self.target,"xmt":3,"rcv":3,"loss":0}})+"\n").encode(),"2026-12-21T00:01:01.123+08:00",100
+            finally:qp_exited.set()
+        def request_stop(self):qp_release.set()
+        def finish(self):return 0
+    monkeypatch.setattr(qp_native,"_spawn_desktop",lambda target,*_:QuickChild(target))
+    def fping(**kwargs):
+        kwargs["process_observer"](_Child())
+        if same_device:assert qp_exited.is_set()
+        else:assert not qp_exited.is_set()
+        kwargs["persist_timed_output"](json.dumps({"resp":{"host":kwargs["target"],"seq":1,"rtt":4.25}}).encode(),_STAMP,kwargs["timeout_ms"])
+        hb_entered.set()
+        return iter(())
+    monkeypatch.setattr(adapter,"run_fping_v5_json",fping)
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    chosen={"device_id":"11","address_id":"22"}
+    target={"device_id":"11","address_id":"21"} if same_device else {"device_id":"33","address_id":"23"}
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,
+        runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
+        plan={"quick_ping_targets":[chosen],"heartbeat_targets":[],"syslog":False,"syslog_revision":None,"period_seconds":3600}
+        assert client.post("/api/v2/integer/unattended/start",params=scope,headers=headers,json=plan).status_code==202
+        executor=ThreadPoolExecutor(max_workers=1)
+        try:
+            assert qp_entered.wait(5)
+            hb=executor.submit(client.post,"/api/v2/integer/heartbeat/start",params=scope,headers=headers,json=target)
+            if same_device:
+                denied=hb.result(timeout=3)
+                assert denied.status_code==503 and "ALREADY_ACTIVE" in denied.text,denied.text
+                assert not hb_entered.is_set()
+                assert not any(run["owner"]=="heartbeat" for run in client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()["other_runs"])
+                qp_release.set()
+                _wait(lambda:client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["cycle"]["rounds_completed"]==1)
+                hb=executor.submit(client.post,"/api/v2/integer/heartbeat/start",params=scope,headers=headers,json=target)
+            else:
+                assert hb_entered.wait(5)
+                assert not qp_exited.is_set()
+                qp_release.set()
+            result=hb.result(timeout=8)
+            assert result.status_code==202,result.text
+            assert hb_entered.wait(5)
+            _wait(lambda:client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["cycle"]["rounds_completed"]==1)
+            _wait(lambda:client.get("/api/v2/integer/heartbeat/status",params=scope,headers=headers).json()["drained"])
+            facts=client.get("/api/v2/integer/heartbeat/facts",params=scope,headers=headers)
+            assert facts.status_code==200 and facts.json()["count"]==1
+        finally:
+            qp_release.set()
+            executor.shutdown(wait=True)
+            _wait(lambda:client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200)
+        terminal=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
+        assert terminal["state"]=="DRAINED" and not terminal["cycle"]["active"]
+
+
+def test_heartbeat_request_claim_blocks_aggregate_heartbeat_and_waits_for_shutdown(monkeypatch,tmp_path,enrolled):
+    from threading import Event
+    from concurrent.futures import ThreadPoolExecutor
+    from netconsole.backend.v2_persistent_heartbeat import _HeartbeatProductOwner
+    owned,_,__,___,____=runtime_site_fixture(monkeypatch,tmp_path,enrolled,extra_devices=True)
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    chosen={"device_id":"11","address_id":"22"}
+    entered,release=Event(),Event()
+    original=_HeartbeatProductOwner.start
+    def delayed_start(owner,*args,**kwargs):
+        entered.set()
+        assert release.wait(8)
+        return original(owner,*args,**kwargs)
+    monkeypatch.setattr(_HeartbeatProductOwner,"start",delayed_start)
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,
+        runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
+        executor=ThreadPoolExecutor(max_workers=1)
+        future=executor.submit(client.post,"/api/v2/integer/heartbeat/start",params=scope,headers=headers,json=chosen)
+        try:
+            assert entered.wait(5)
+            plan={"quick_ping_targets":[],"heartbeat_targets":[{"device_id":"33","address_id":"23"}],"syslog":False,"syslog_revision":None}
+            assert client.post("/api/v2/integer/unattended/start",params=scope,headers=headers,json=plan).status_code==409
+            stopped=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
+            assert stopped.status_code==202 and stopped.json()["state"]=="DRAIN_PENDING" and not future.done(),stopped.text
+        finally:
+            release.set()
+            result=future.result(timeout=8)
+            executor.shutdown(wait=True)
+        assert result.status_code==503,result.text
+        _wait(lambda:client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200)
+        tasks=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()
+        assert not tasks["other_runs"] and not tasks["heartbeat_batch_windows"]
