@@ -2474,6 +2474,9 @@ def open_v2_persistent_catalog(
             if aggregate_start_lock.locked():
                 shutdown_error = "unattended aggregate request exit remains unconfirmed"
                 return "pending"
+            if runtime_quick_ping_request.locked():
+                shutdown_error = "Quick Ping native request exit remains unconfirmed"
+                return "pending"
             if unattended_cycles.active:
                 shutdown_error = "unattended cycle worker exit remains unconfirmed"
                 return "pending"

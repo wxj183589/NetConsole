@@ -172,3 +172,38 @@ def test_aggregate_stop_waits_for_unadmitted_preflight_request(monkeypatch,tmp_p
         assert terminal["state"]=="DRAINED" and not terminal["live_targets"]
         tasks=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()
         assert tasks["quick_ping_task"]=={"status":"NOT_BOUND","task":None} and not tasks["quick_ping_batch_tasks"] and not tasks["other_runs"]
+
+def test_aggregate_stop_waits_for_direct_batch_request_before_admission(monkeypatch,tmp_path,enrolled):
+    """Direct Quick Ping owns the actual request even before native batch entry."""
+    from threading import Event
+    from concurrent.futures import ThreadPoolExecutor
+    from netconsole.backend.v2_product_quick_ping_batch import ProductQuickPingBatch
+    owned,_,__,___,____=runtime_site_fixture(monkeypatch,tmp_path,enrolled,extra_devices=True)
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    chosen={"device_id":"11","address_id":"22"}
+    entered,release=Event(),Event()
+    original=ProductQuickPingBatch.start
+    def delayed_start(batch,*args,**kwargs):
+        entered.set()
+        assert release.wait(8)
+        return original(batch,*args,**kwargs)
+    monkeypatch.setattr(ProductQuickPingBatch,"start",delayed_start)
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,
+        runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
+        executor=ThreadPoolExecutor(max_workers=1)
+        future=executor.submit(client.post,"/api/v2/integer/quick-ping/batch/start",params=scope,headers=headers,json={"targets":[chosen]})
+        try:
+            assert entered.wait(5)
+            stopped=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
+            assert stopped.status_code==202,stopped.text
+            assert stopped.json()["state"]=="DRAIN_PENDING" and not future.done()
+        finally:
+            release.set()
+            result=future.result(timeout=8)
+            executor.shutdown(wait=True)
+        assert result.status_code==409,result.text
+        _wait(lambda:client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200)
+        tasks=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()
+        assert tasks["quick_ping_task"]=={"status":"NOT_BOUND","task":None} and not tasks["quick_ping_batch_tasks"]
