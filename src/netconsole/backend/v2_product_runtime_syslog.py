@@ -216,6 +216,8 @@ class ProductRuntimeSyslog:
             return "RESTARTED" if self.state == "RUNNING" else "RESTARTED_PARTIAL"
 
     def _prepare(self, *, before_unclosed=None):
+        from netconsole.backend.v2_product_runtime_syslog_history import has_runtime_syslog_close_hint
+
         runtime, p = self._runtime, self._runtime.pins
         with runtime.hold_site() as (site, root, held), runtime.hold_local_source(site) as identity, hold_profile(runtime) as (control, _, local, profile_id):
             if identity != local or profile_id != runtime._local_profile_id:
@@ -253,10 +255,15 @@ class ProductRuntimeSyslog:
                             # The page cursor never limits allocation high-water discovery.
                             if before_unclosed is not None and ids[0] >= before_unclosed:
                                 continue
-                            # Candidate only; later recheck allocation, old
-                            # launch, bound Task, receipt, marker absence under
-                            # the exclusive native lease before any update.
-                            if ids[0] == ids[1] == ids[2] and not os.path.lexists(os.path.join(entry.path, "run.closed")):
+                            # The Raw marker is flushed before the Task batch
+                            # and independent stop proof. With only that marker,
+                            # this run still needs abandoned-run reconciliation.
+                            # Recovery verifies the exact allocation, proof and
+                            # Task before any update under the exclusive lease.
+                            if ids[0] == ids[1] == ids[2] and (
+                                not os.path.lexists(os.path.join(entry.path, "run.closed"))
+                                or not has_runtime_syslog_close_hint(runtime, control, site, ids[0])
+                            ):
                                 if len(unclosed) < _ABANDONED_RUN_BUDGET:
                                     heappush(unclosed, ids[0])
                                 else:

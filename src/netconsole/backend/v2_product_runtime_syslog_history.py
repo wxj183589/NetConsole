@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 from hashlib import sha256
 import json
+import os
 import re
 import sqlite3
 
@@ -14,7 +15,7 @@ from netconsole.application.rail_transit.v2_persistent_syslog_history import (
 )
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import TrustedPersistentSyslogRawRun, _INITIAL_CHAIN
 from netconsole.application.rail_transit.v2_persistent_syslog_segment import _canonical, _pin_segment_directory, _read_held_segment_evidence
-from netconsole.backend.v2_product_syslog_evidence import ProtectedSyslogSegmentEvidence
+from netconsole.backend.v2_product_syslog_evidence import ProtectedSyslogSegmentEvidence, _runtime_syslog_proof_prefix
 from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, finish_collection_task, read_completed_syslog_raw_binding,
@@ -26,11 +27,7 @@ from netconsole.services.ground_unattended.integer_syslog_ingress import Integer
 from netconsole.storage.v2_catalog_operator_receipt import _protected_profile
 
 
-def _runtime_allocation_evidence(runtime, control, held, site, run_id, session_id, stream_id):
-    # Ordinary runtime allocation uses equal separately scoped integers. Never
-    # infer a legacy/independently staged run's grant from a matching filename.
-    if (session_id, stream_id) != (run_id, run_id):
-        raise PermissionError("Syslog row lacks an ordinary runtime allocation")
+def _read_runtime_allocation(runtime, control, held, site, run_id):
     location, pins = runtime._selection.location, runtime.pins
     path = location.directory / f"syslog-runtime-site-{site.site_id}-run-{run_id}-allocated.proof"
     handle, file_id = _pin_raw_object(control, path, held)
@@ -52,6 +49,28 @@ def _runtime_allocation_evidence(runtime, control, held, site, run_id, session_i
         raise PermissionError("Syslog original runtime allocation evidence differs")
     for key in ("source_id", "generation_id"):
         require_id(int(value[key]))
+    return value
+
+
+def has_runtime_syslog_close_hint(runtime, control, site, run_id):
+    """Probe one exact CONTROL path for paging only, with no retained run index."""
+    try:
+        with ExitStack() as held:
+            value = _read_runtime_allocation(runtime, control, held, site, run_id)
+    except (OSError, ValueError, RuntimeError, TypeError):
+        # Leave uncertain allocations eligible for independent recovery checks.
+        return False
+    prefix = _runtime_syslog_proof_prefix(site.site_id, run_id, value["launch_id"])
+    return os.path.lexists(control.canonical_root / f"{prefix}-closed.proof")
+
+
+def _runtime_allocation_evidence(runtime, control, held, site, run_id, session_id, stream_id):
+    # Ordinary runtime allocation uses equal separately scoped integers. Never
+    # infer a legacy/independently staged run's grant from a matching filename.
+    if (session_id, stream_id) != (run_id, run_id):
+        raise PermissionError("Syslog row lacks an ordinary runtime allocation")
+    location, pins = runtime._selection.location, runtime.pins
+    value = _read_runtime_allocation(runtime, control, held, site, run_id)
     raw = TrustedPersistentSyslogRawRun(
         pins.reservation, IntegerSyslogRawAdmission(site.site_id, run_id, session_id, stream_id),
         value["revision"], pins.raw_layer_id,
@@ -129,12 +148,9 @@ def _recover_unclosed_syslog_tasks(runtime, control, held, site, root, identity,
         with ExitStack() as pins:
             slot,seal=witness.slot,witness.seal
             run=_pin_segment_directory(site,root,pins,slot)
-            try:
-                _pin_raw_object(root,run/"run.closed",pins)
-            except FileNotFoundError:
-                pass
-            else:
-                raise PermissionError("Syslog abandoned run gained a close marker")
+            # A Raw close marker can be left behind before Task finalization.
+            # The independent close proof is still missing under the exclusive
+            # site lease, so use only the individually proved segment here.
             _verified,_payload,_receipt=_read_held_segment_evidence(root,run,pins,slot,seal)
             status=read_collection_task(site,admission.task_id)
             if status is None or (status.task_id,status.session_id,status.operation)!=(admission.task_id,admission.session_id,"SYSLOG"):

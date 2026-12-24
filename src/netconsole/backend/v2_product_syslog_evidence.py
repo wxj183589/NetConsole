@@ -29,6 +29,10 @@ from netconsole.storage.v2_catalog_operator_receipt import (
 _LIMIT = 2048
 
 
+def _runtime_syslog_proof_prefix(site_id, run_id, launch_id):
+    return f"syslog-runtime-site-{site_id}-run-{run_id}-{launch_id}"
+
+
 def verify_native_syslog_enrollment(raw: TrustedPersistentSyslogRawRun, receipt: ApprovedCatalogReceipt, *, runtime_namespace: bool = False) -> None:
     enrollment = raw.reservation.enrollment
     if (
@@ -62,7 +66,7 @@ class ProtectedSyslogSegmentEvidence:
         if type(runtime_namespace) is not bool:
             raise ValueError("invalid runtime proof namespace")
         self._runtime_namespace = runtime_namespace
-        self._prefix = (f"syslog-runtime-site-{raw.scope.site_id}-run-{raw.scope.run_id}-{launch_id}"
+        self._prefix = (_runtime_syslog_proof_prefix(raw.scope.site_id, raw.scope.run_id, launch_id)
                         if runtime_namespace else f"syslog-{launch_id}")
 
     def _file(self, batch, *, admission=None):
