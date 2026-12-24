@@ -303,6 +303,91 @@ def test_formal_collection_preserves_prelaunch_resource_admission(monkeypatch, t
         assert first.result(timeout=2) is not None
 
 
+def test_formal_collection_lease_expiry_while_queued_never_starts_owner(monkeypatch, tmp_path):
+    from threading import Event, Thread
+    from time import monotonic, sleep
+    from types import SimpleNamespace
+
+    from netconsole.backend import v2_persistent_collection_admission as formal
+    from netconsole.backend.v2_persistent_collection_admission import (
+        CatalogCollectionNotStarted,
+    )
+
+    monkeypatch.setattr(formal, "disk_usage", lambda root: SimpleNamespace(free=2 * 1024**3))
+    entered, release, owner_started, lease = Event(), Event(), Event(), Event()
+    lease.set()
+    with formal.open_catalog_collection_scheduler(runtime_shared=False, data_root=tmp_path) as scheduler:
+        _, blocker = scheduler.submit("blocker", "site:1", lambda stop: (entered.set(), release.wait(2)))
+        assert entered.wait(2)
+        errors = []
+
+        def invoke():
+            try:
+                formal.run_catalog_collection(
+                    scheduler, operation="QUICK_PING", site_id=1, device_id=2,
+                    lease_active=lease.is_set, run=lambda: owner_started.set(),
+                )
+            except CatalogCollectionNotStarted as exc:
+                errors.append(exc)
+
+        caller = Thread(target=invoke)
+        caller.start()
+        deadline = monotonic() + 2
+        while scheduler.pending_count != 1 and monotonic() < deadline:
+            sleep(.01)
+        assert scheduler.pending_count == 1
+        lease.clear()
+        release.set()
+        caller.join(2)
+        assert not caller.is_alive()
+        assert len(errors) == 1 and "expired or stopped" in str(errors[0].detail)
+        assert not owner_started.is_set()
+        assert blocker.result(timeout=2) is not None
+        assert scheduler.active_count == scheduler.pending_count == 0
+
+
+def test_formal_collection_started_owner_is_joined_after_lease_expiry(monkeypatch, tmp_path):
+    from threading import Event, Thread
+    from time import monotonic, sleep
+    from types import SimpleNamespace
+
+    from netconsole.backend import v2_persistent_collection_admission as formal
+
+    monkeypatch.setattr(formal, "disk_usage", lambda root: SimpleNamespace(free=2 * 1024**3))
+    entered, release, lease = Event(), Event(), Event()
+    lease.set()
+    with formal.open_catalog_collection_scheduler(runtime_shared=False, data_root=tmp_path) as scheduler:
+        _, blocker = scheduler.submit("blocker", "site:1", lambda stop: (entered.set(), release.wait(2)))
+        assert entered.wait(2)
+        owner_started, owner_release = Event(), Event()
+        caller_result = []
+
+        def owner():
+            owner_started.set()
+            assert owner_release.wait(2)
+            return "durable owner result"
+
+        caller = Thread(target=lambda: caller_result.append(formal.run_catalog_collection(
+            scheduler, operation="QUICK_PING", site_id=1, device_id=2,
+            lease_active=lease.is_set, run=owner,
+        )))
+        caller.start()
+        deadline = monotonic() + 2
+        while scheduler.pending_count != 1 and monotonic() < deadline:
+            sleep(.01)
+        assert scheduler.pending_count == 1
+        release.set()
+        assert owner_started.wait(2)
+        lease.clear()
+        assert caller.is_alive()
+        owner_release.set()
+        caller.join(2)
+        assert not caller.is_alive()
+        assert caller_result == ["durable owner result"]
+        assert blocker.result(timeout=2) is not None
+        assert scheduler.active_count == scheduler.pending_count == 0
+
+
 def test_formal_resource_probe_labels_observed_cpu_rss_and_soft_pressure(monkeypatch, tmp_path):
     from types import SimpleNamespace
     from netconsole.backend import v2_persistent_collection_admission as formal
