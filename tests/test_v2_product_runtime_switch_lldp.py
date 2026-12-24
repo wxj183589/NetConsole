@@ -215,6 +215,38 @@ def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary
             stop=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
             assert stop.status_code==200 and stop.json()["owners"]["switch_lldp"]["drain"]=="DRAINED"
     assert owner.shutdown_drained
+    # New formal launch with no original mounted LLDP owner. The cancelled
+    # record has independently preserved Raw but must never regain Facts.
+    restarted=admission.ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,"8"*32)
+    history_path="/api/v2/integer/tasks/history"
+    query={"site_id":str(site.site_id),"requested_launch_id":restarted.launch_id}
+    with product.open_v2_persistent_catalog(restarted.enrollment,session_token="b"*32,launch_id=restarted.launch_id,
+        live_static_enrollment=restarted.live_static_enrollment,runtime_admission=restarted) as cold_app, TestClient(cold_app) as client:
+        assert client.get("/api/v2/integer/unattended/tasks",params={"site_id":query["site_id"],"launch_id":restarted.launch_id},headers=headers).json()["other_runs"]==[]
+        page=client.get(history_path,params=query|{"operation":"SWITCH_LLDP"},headers=headers)
+        assert page.status_code==200,page.text
+        rows=page.json()["items"]
+        selected=next(row for row in rows if str(row["task_id"])==str(proof.item.task_id))
+        assert selected["state"]==selected["outcome"]=="CANCELLED" and selected["fact_count"] is None and selected["role"]=="BACKUP"
+        assert selected["raw_receipt_sha256"]==proof.item.raw_receipt_sha256
+        for captured in (selected,next(row for row in rows if row["outcome"]=="OBSERVED"),next(row for row in rows if row["outcome"]=="RAW_ONLY")):
+            raw_path=f"{history_path}/{captured['task_id']}/raw"
+            raw_query=query|{"session_id":str(captured["session_id"]),"receipt_sha256":captured["raw_receipt_sha256"]}
+            saved=client.get(raw_path,params=raw_query,headers=headers)
+            assert saved.status_code==200,saved.text
+            assert saved.headers["x-netconsole-raw-payload-sha256"]==sha256(saved.content).hexdigest()
+            if captured is selected:
+                assert saved.content==proof.payload
+                assert client.get(raw_path,params=raw_query|{"session_id":"999999"},headers=headers).status_code==409
+                with closing(site._open("tasks",writable=True)) as db,db:
+                    db.execute("UPDATE collection_admissions SET role='PRIMARY' WHERE task_id=?",(proof.item.task_id,))
+                try:
+                    assert client.get(raw_path,params=raw_query,headers=headers).status_code==409
+                    blocked=client.get(history_path,params=query|{"operation":"SWITCH_LLDP"},headers=headers).json()["items"]
+                    assert next(row for row in blocked if str(row["task_id"])==str(proof.item.task_id))["raw_receipt_sha256"] is None
+                finally:
+                    with closing(site._open("tasks",writable=True)) as db,db:
+                        db.execute("UPDATE collection_admissions SET role='BACKUP' WHERE task_id=?",(proof.item.task_id,))
 
 
 def test_runtime_lldp_capability_requires_actual_dynamic_schema(ordinary):

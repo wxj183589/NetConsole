@@ -102,7 +102,7 @@ def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime, 
                     if result is None:
                         raise LookupError("persisted Syslog task evidence not found")
                     evidence,payload=result
-                expected_state={"OBSERVED":"COMPLETED","RAW_ONLY":"RAW_ONLY","FAILED":"FAILED"}.get(evidence.outcome)
+                expected_state={"OBSERVED":"COMPLETED","RAW_ONLY":"RAW_ONLY","FAILED":"FAILED","CANCELLED":"CANCELLED"}.get(evidence.outcome)
                 if (evidence!=selected or expected_state is None or status is None or
                     (status.task_id,status.session_id,status.operation,status.state,status.outcome,status.fact_count,status.completed_at_ns)
                     !=(task,session,evidence.operation,expected_state,evidence.outcome,evidence.fact_count,evidence.observed_at_ns)):

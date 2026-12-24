@@ -1002,3 +1002,26 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
         assert stopped.status_code==200 and stopped.json()["owners"]["ac_mesh_link"]["drain"]=="DRAINED"
         assert not owner.cycle.active and owner.cycle.shutdown_drained
     assert owner.shutdown_drained
+    # Fresh trusted launch, no installed cycle/finite owner; same exact
+    # cycle task is independently queryable through persistent Tasks.
+    from netconsole.backend.v2_product_tasks_history import install_persisted_task_history
+    new_launch="7"*32
+    cold_runtime=runtime.ProductRuntimeAdmission(selection,receipt,new_launch)
+    cold_site=_ReadOnlySite(site.directory,site.site_id,Event(),domains=("static",))
+    cold_app=FastAPI()
+    @cold_app.middleware("http")
+    async def trusted_cold(request,call_next):
+        request.state.desktop_session_authenticated=True
+        return await call_next(request)
+    install_persisted_task_history(cold_app,cold_site,new_launch,cold_runtime)
+    with TestClient(cold_app) as cold:
+        query={"site_id":"8","requested_launch_id":new_launch}
+        history="/api/v2/integer/tasks/history"
+        page=cold.get(history,params=query|{"operation":"AC_MESH_LINK"})
+        assert page.status_code==200,page.text
+        item=observed_cycle.item
+        row=next(row for row in page.json()["items"] if str(row["task_id"])==str(item.task_id))
+        assert row["raw_receipt_sha256"]==item.raw_receipt_sha256 and row["state"]=="COMPLETED"
+        response=cold.get(f"{history}/{item.task_id}/raw",params=query|{"session_id":str(item.session_id),"receipt_sha256":item.raw_receipt_sha256})
+        assert response.status_code==200 and response.content==observed_cycle.payload
+    cold_site.closed.set()

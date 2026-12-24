@@ -755,4 +755,27 @@ it('uses the independently sealed Syslog task exact historical endpoint and neve
   }finally{wrapper.unmount()}
 })
 
+it('displays cancelled Raw evidence without changing the task outcome or offering data for a task with no retained Raw',async()=>{
+  const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+  try{
+    await flushPromises()
+    const row={session_id:29,task_id:28,operation:'SWITCH_LLDP',state:'CANCELLED',device_id:11,address_id:22,role:'BACKUP',
+      device_name:'已取消采集',current_address:'192.0.2.9',admitted_at_ns:null,completed_at_ns:null,outcome:'CANCELLED',fact_count:null,
+      raw_receipt_sha256:'b'.repeat(64),quick_ping_fact_evidence:null,first_probe_received_at:null,last_probe_received_at:null}
+    mocks.apiRequest.mockResolvedValueOnce({site_id:scope.siteId,launch_id:scope.launchId,items:[row,{...row,task_id:26,session_id:27,device_name:'未保存Raw',raw_receipt_sha256:null}],next_cursor:null,unknown_time_count:0})
+    const history=wrapper.get('[data-testid="v2-task-history"]')
+    await history.get('[data-testid="v2-task-history-query"]').trigger('click');await flushPromises()
+    expect(history.text()).toContain('已取消')
+    expect(history.text()).not.toContain('Facts 0')
+    expect(history.findAll('[data-testid="v2-persisted-task-raw"]')).toHaveLength(1)
+    expect(history.text()).toContain('未登记可核证 Raw')
+    mocks.downloadBackendResource.mockResolvedValueOnce({status:'saved'})
+    await history.get('[data-testid="v2-persisted-task-raw"]').trigger('click');await flushPromises()
+    expect(mocks.downloadBackendResource).toHaveBeenLastCalledWith({apiPath:'/api/v2/integer/tasks/history/28/raw',
+      query:{site_id:scope.siteId,requested_launch_id:scope.launchId,session_id:'29',receipt_sha256:'b'.repeat(64)},suggestedName:'NetConsole-V2-SWITCH_LLDP-28.raw'})
+    expect(history.text()).toContain('已取消')
+    expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+  }finally{wrapper.unmount()}
+})
+
 })

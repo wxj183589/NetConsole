@@ -925,7 +925,9 @@ def read_failed_optical_raw_binding(site, *, admission:CollectionAdmission, loca
     return item
 
 
-def _read_completed_raw_binding(site, *, operation, locator, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256, allow_raw_only=False, allow_failed_optical=False):
+def _read_completed_raw_binding(site, *, operation, locator, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256, allow_raw_only=False, allow_failed_optical=False, allow_cancelled=False):
+    if allow_cancelled and (operation=="SYSLOG" or fact_count is not None or allow_raw_only or allow_failed_optical):
+        raise ValueError("cancelled Raw binding requires independently completed cancellation without Facts")
     if allow_failed_optical and (operation!="FIT_AP_OPTICAL" or fact_count is not None or allow_raw_only):
         raise ValueError("failed Raw binding is restricted to native optical without Facts")
     with site.transaction_guard(), closing(site._open("history")) as db:
@@ -974,7 +976,7 @@ def _read_completed_raw_binding(site, *, operation, locator, source_id, generati
         (item.site_id, item.operation, item.source_id, item.generation_id, item.device_id, item.address_id,
          item.role, item.fact_count, item.raw_receipt_sha256)
         != (site.site_id, operation, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256)
-        or item.outcome not in ({"FAILED"} if allow_failed_optical else {"OBSERVED","RAW_ONLY"} if allow_raw_only else {"OBSERVED"})
+        or item.outcome not in ({"CANCELLED"} if allow_cancelled else {"FAILED"} if allow_failed_optical else {"OBSERVED","RAW_ONLY"} if allow_raw_only else {"OBSERVED"})
         or any(type(value) is not str or not _HEX32.fullmatch(value) for value in (item.raw_file_id, item.receipt_file_id))
         or item.raw_file_id == item.receipt_file_id
     ):
@@ -990,7 +992,7 @@ def _read_completed_raw_binding(site, *, operation, locator, source_id, generati
         ).fetchall()
     if task != [(
         item.session_id,item.operation,item.source_id,item.generation_id,item.device_id,item.address_id,item.role,
-        "FAILED" if allow_failed_optical else "RAW_ONLY" if item.outcome=="RAW_ONLY" else "COMPLETED",
+        "CANCELLED" if allow_cancelled else "FAILED" if allow_failed_optical else "RAW_ONLY" if item.outcome=="RAW_ONLY" else "COMPLETED",
         item.observed_at_ns,item.outcome,item.fact_count,
         item.raw_receipt_sha256,item.raw_file_id,item.receipt_file_id,item.raw_locator,
     )] or not site.active():
@@ -1074,7 +1076,7 @@ def read_exact_persisted_task_raw(site, task_id:int, session_id:int, receipt_sha
     else:
         verified=_read_completed_raw_binding(site,operation=item.operation,locator=item.raw_locator,
             source_id=item.source_id,generation_id=item.generation_id,device_id=item.device_id,address_id=item.address_id,
-            role=item.role,fact_count=item.fact_count,receipt_sha256=receipt_sha256,allow_raw_only=True)
+            role=item.role,fact_count=item.fact_count,receipt_sha256=receipt_sha256,allow_raw_only=item.outcome!="CANCELLED",allow_cancelled=item.outcome=="CANCELLED")
     if verified!=item:
         raise PermissionError("persisted Raw original binding changed")
     return item,payload
@@ -1157,7 +1159,7 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
             items.append(dict(session_id=sid, task_id=tid, operation=op, state=persisted, device_id=device,
                               address_id=address, role=role, admitted_at_ns=admitted, completed_at_ns=completed,
                               outcome=outcome, fact_count=facts, raw_receipt_sha256=None))
-            if (ct is not None and ((persisted,outcome) in {("COMPLETED","OBSERVED"),("RAW_ONLY","RAW_ONLY")} or (op=="FIT_AP_OPTICAL" and (persisted,outcome)==("FAILED","FAILED")))
+            if (ct is not None and ((persisted,outcome) in {("COMPLETED","OBSERVED"),("RAW_ONLY","RAW_ONLY")} or (op=="FIT_AP_OPTICAL" and (persisted,outcome)==("FAILED","FAILED")) or (op!="SYSLOG" and facts is None and (persisted,outcome)==("CANCELLED","CANCELLED")))
                     and completed is not None and _HEX64.fullmatch(receipt or "") and _HEX32.fullmatch(raw_file or "")
                     and _HEX32.fullmatch(receipt_file or "") and bool(locator)):
                 raw_candidates[tid]=(sid,site.site_id,op,source,generation,device,address,role,completed,outcome,facts,receipt,raw_file,receipt_file,locator)
