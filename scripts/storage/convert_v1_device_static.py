@@ -7,11 +7,14 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from hashlib import file_digest
+from dataclasses import dataclass, field
+from hashlib import file_digest, sha256
 from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
+from types import MappingProxyType
+from typing import Mapping
 
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
@@ -81,7 +84,7 @@ def metadata_site_id(metadata):
     return value.get("site_id")
 
 
-def convert(source: Path, *, source_site: str, target_site: int, display_name: str):
+def _convert_inventory(source: Path, *, source_site: str, target_site: int, display_name: str):
     """Return deterministic validated bytes and credential-free reconciliation."""
     source = checked_path(source)
     if not (source.is_relative_to(checked_path(DEV_SITES)) or source.is_relative_to(output_base())):
@@ -134,7 +137,64 @@ def convert(source: Path, *, source_site: str, target_site: int, display_name: s
                   target_groups=len(checked.records["organizations"])-1, addresses=address_id,
                   types_without_exact_target=dict(sorted(Counter(row[3] for row in devices if row[3] not in TYPE_MAP).items())),
                   source_sha256=before, credentials_exported=False, inferred_associations=0, source_modified=False)
+    return raw, report, devices
+
+
+def convert(source: Path, *, source_site: str, target_site: int, display_name: str):
+    """Return deterministic Static bytes without exposing legacy UUIDs."""
+    raw, report, _ = _convert_inventory(
+        source, source_site=source_site, target_site=target_site, display_name=display_name,
+    )
     return raw, report
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceIdentityReconciliation:
+    """In-memory device identity proof only, without History or role authority."""
+
+    source_site: str
+    target_site: int
+    source_sha256: str
+    target_static_sha256: str
+    device_ids: Mapping[str, int] = field(repr=False)
+
+    def device_id_for_uuid(self, *, source_site: str, device_uuid: str) -> int:
+        if source_site != self.source_site:
+            raise ValueError("observation source site differs from reconciled source")
+        try:
+            return self.device_ids[device_uuid]
+        except KeyError:
+            raise ValueError("device UUID is absent from the reconciled source") from None
+
+
+def reconcile_device_identities(
+    source: Path, *, source_site: str, target_site: int, display_name: str,
+    expected_source_sha256: str, target_snapshot: bytes,
+) -> DeviceIdentityReconciliation:
+    """Re-read an explicitly authorized source and prove exact Static equality.
+
+    Callers supply the digest from their approved conversion and a fresh target
+    Static export including site profile. No target database is opened here.
+    Returned UUIDs stay in memory and grant no source/generation registration,
+    sampled-address role, or formal History import permission.
+    """
+    if (not isinstance(expected_source_sha256, str) or len(expected_source_sha256) != 64
+            or any(char not in "0123456789abcdef" for char in expected_source_sha256)):
+        raise ValueError("expected source SHA-256 must be an explicit lowercase digest")
+    raw, report, devices = _convert_inventory(
+        source, source_site=source_site, target_site=target_site, display_name=display_name,
+    )
+    if report["source_sha256"] != expected_source_sha256:
+        raise ValueError("source digest differs from the approved conversion")
+    expected = preflight_static_snapshot(raw, expected_site_id=target_site)
+    target = preflight_static_snapshot(target_snapshot, expected_site_id=target_site)
+    if target.records != expected.records:
+        raise ValueError("target Static records differ from the converted source")
+    return DeviceIdentityReconciliation(
+        source_site=source_site, target_site=target_site, source_sha256=expected_source_sha256,
+        target_static_sha256=sha256(target_snapshot).hexdigest(),
+        device_ids=MappingProxyType({row[1]: require_id(row[0]) for row in devices}),
+    )
 
 
 def main():
