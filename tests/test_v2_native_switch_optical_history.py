@@ -67,6 +67,11 @@ def test_port_optical_history_exact_cold_original_and_missing(ordinary,monkeypat
         install_persistent_switch_ports_route(app,view,f.launch,runtime_owner=owner,scheduler=scheduler,runtime=f.runtime)
         with TestClient(app) as client:
             for i in range(9):
+                if i==7:
+                    # Synthetic fixture only: exhaust the compact task ID range
+                    # before a real admission to exercise exact decimal wire IDs.
+                    with closing(site._open("tasks",writable=True)) as db,db:
+                        db.execute("UPDATE sqlite_sequence SET seq=? WHERE name='tasks'",(9007199254740993,))
                 outputs[ports._COMMANDS[2]]=_OPTICAL.replace("-2.10",f"-{i+2}.10")
                 token=f"{i+1:032x}"
                 prepared=private({"command":"prepare-runtime-collection","operation":"switch-port-inventory","request_id":token,
@@ -97,9 +102,12 @@ def test_port_optical_history_exact_cold_original_and_missing(ordinary,monkeypat
         assert [row["rx_dbm"] for row in data["items"]]==[-(i+2.1) for i in range(8)]
         assert all(row["role"]=="BACKUP" and row["captured_address"]=="192.0.2.82" for row in data["items"])
         cursor=data["next_cursor"]
+        assert type(data["items"][0]["task_id"]) is int
+        assert cursor["task_id"]=="9007199254740994"
         result=client.get(route,params=query|{"cursor_ns":str(cursor["observed_at_ns"]),"cursor_task":str(cursor["task_id"])},headers=headers)
         assert result.status_code==200,result.text
         assert result.json()["next_cursor"] is None and result.json()["items"][0]["rx_dbm"]==-10.1
+        assert result.json()["items"][0]["task_id"]=="9007199254740995"
         missing=client.get(route,params=query|{"interface":"GE2/0/9"},headers=headers).json()
         assert all(row["rx_dbm"] is None and row["state"]=="MISSING_PORT" for row in missing["items"])
         assert client.get(route,params=query|{"address_id":str(primary)},headers=headers).json()["items"]==[]
