@@ -1157,6 +1157,8 @@ class IntegerSite:
                 if (type(expected_name) is not str or type(expected_kind) is not str
                         or expected_parent_id != row[2] or (expected_name, expected_kind) != row[:2]):
                     raise ValueError("organization metadata changed; refresh before editing")
+            if row[1] == "line" and parent_id is not None:
+                raise ValueError("line organization must remain a root")
             if parent_id == org_id:
                 raise ValueError("organization cannot be its own parent")
             seen = {org_id}

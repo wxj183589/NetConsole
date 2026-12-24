@@ -165,6 +165,16 @@ def test_organization_edit_rejects_stale_snapshot(isolated):
         assert db.execute("SELECT name,parent_org_id FROM organizations WHERE org_id=?", (first,)).fetchone() == ("renamed", line)
 
 
+def test_line_organization_cannot_be_moved_under_a_child(isolated):
+    site = foundation.initialize_integer_site(isolated, 75)
+    line = site.register_organization("line", "line")
+    station = site.register_organization("station", "station", line)
+    with pytest.raises(ValueError, match="line organization must remain a root"):
+        site.update_organization(line, "line", station, expected_name="line", expected_kind="line", expected_parent_id=None)
+    with closing(site._open("static")) as db:
+        assert db.execute("SELECT parent_org_id FROM organizations WHERE org_id=?", (line,)).fetchone() == (None,)
+
+
 def test_native_unused_address_correction_keeps_primary_backup_identity_separate(isolated):
     site = foundation.initialize_integer_site(isolated, 73)
     device = site.save_device("switch", kind="switch", primary_address="192.0.2.20", backup_address="192.0.2.20")
