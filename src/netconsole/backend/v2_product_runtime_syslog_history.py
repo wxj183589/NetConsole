@@ -446,12 +446,16 @@ def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id
                             site_id=site.site_id, run_id=run_id, history_id=runtime.pins.history_file_id,
                             raw_layer_id=runtime.pins.raw_layer_id)
                         if grant is not None:
-                            if (session_id, stream_id, segment_id) != (run_id, run_id, 1) or include_original_payloads:
+                            if ((session_id, stream_id, segment_id) != (run_id, run_id, 1)
+                                    or include_collection_evidence or (include_original_payloads and not include_origins)):
                                 raise PermissionError("legacy WMESH requires its exact unassociated history scope")
                             legacy = read_held_legacy_wmesh_segment(site, root, grant)
                 if legacy is not None:
                     full, events = legacy.rows, legacy.radio_events
                     origins[key] = legacy.origin
+                    if include_original_payloads:
+                        # Imported evidence has no native collector allocation or task.
+                        payloads, source = legacy.payloads, (None, None)
                 elif imported is not None:
                     _bound,full,_payload,_receipt=imported[:4]
                     events=imported[4] if include_radio_events else None

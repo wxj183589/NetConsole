@@ -12,6 +12,7 @@ from tempfile import TemporaryFile
 from fastapi import HTTPException,Request
 from starlette.background import BackgroundTask
 from starlette.responses import StreamingResponse
+from netconsole.application.rail_transit.v2_legacy_wmesh_history import ORIGIN as LEGACY_WMESH_ORIGIN
 from netconsole.application.rail_transit.v2_persistent_history_index import _require_enrolled_history_target
 from netconsole.backend.v2_product_runtime_syslog_history import read_held_enrolled_syslog_page
 from netconsole.backend.v2_unattended_history_export import iter_enrolled_export
@@ -101,6 +102,10 @@ def build_wmesh_event_export(runtime,*,device_id=None,address_id=None,role=None,
                     "evidence":"SELECTED_COMMITTED_UNASSOCIATED_TASKS_RAW_FACTS_RECONCILED" if unassociated else "SELECTED_COMMITTED_MAPPED_TASKS_RAW_FACTS_RECONCILED",
                     "coverage":"ALL_MATCHING_COMMITTED_UNASSOCIATED_ROWS_ONLY_RAW_ONLY_OR_MISSING_NOT_ENUMERATED" if unassociated else "ALL_MATCHING_COMMITTED_MAPPED_ROWS_ONLY_RAW_ONLY_OR_MISSING_NOT_ENUMERATED",
                     "note":("Role and device/address identities are unknown; saved mapping state is not recomputed. " if unassociated else "Syslog role is current Catalog selection, not historical role. ")+"Raw bytes are the exact selected message or frame payload, not the entire mixed-device segment. Segment receipt digest is local native receipt or peer import wrapper digest."}
+            # A later page may contain V1 evidence without a native Tasks record.
+            if unassociated:
+                evidence, note = header.pop("evidence"), header.pop("note")
+            has_legacy = False
             write(encoded(header)[:-1]+b',"items":[')
             while True:
                 rows,more,origins,events,originals=read_held_enrolled_syslog_page(runtime,site,root,**selection,
@@ -111,6 +116,10 @@ def build_wmesh_event_export(runtime,*,device_id=None,address_id=None,role=None,
                 for row,origin,event,(payload,source) in zip(rows,origins,events,originals,strict=True):
                     if not _matches(event,row[15],event_type,normalized,mac_field,keyword):
                         continue
+                    if origin == LEGACY_WMESH_ORIGIN:
+                        if not unassociated or source != (None, None) or row[20] != "UNMAPPED":
+                            raise ValueError("legacy WMESH requires unassociated evidence")
+                        has_legacy = True
                     # page omits parser column; [15] is actual message, [14] priority.
                     item={"session_id":encode_id(row[0]),"raw_stream_id":encode_id(row[1]),"sequence":encode_id(row[2]),
                           "run_id":encode_id(row[3]),"segment_id":encode_id(row[4]),"transport":row[5],"source_ip":row[6],"source_port":row[7],
@@ -131,7 +140,14 @@ def build_wmesh_event_export(runtime,*,device_id=None,address_id=None,role=None,
                 last=rows[-1];cursor=(last[8],*last[:3])
             if not site.active():
                 raise PermissionError("event export lease ended")
-            write(b'],"summary":'+encoded({"scanned_committed_rows":scanned,"matched_rows":count,"complete_selected_committed_range":True})+b"}")
+            if has_legacy:
+                evidence = "SELECTED_COMMITTED_UNASSOCIATED_RAW_FACTS_RECONCILED"
+                note = ("Only selected message payloads are included. Device and address identities remain unknown. "
+                        "V1 conversions carry the approved conversion receipt digest and no native task or collector identity.")
+            write(b']')
+            if unassociated:
+                write(b',"evidence":'+encoded(evidence)+b',"note":'+encoded(note))
+            write(b',"summary":'+encoded({"scanned_committed_rows":scanned,"matched_rows":count,"complete_selected_committed_range":True})+b"}")
         spool.seek(0)
         return spool
     except BaseException:

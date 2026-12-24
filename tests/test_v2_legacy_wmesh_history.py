@@ -2,6 +2,7 @@
 
 import os
 import sqlite3
+from base64 import b64decode
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from hashlib import sha256
@@ -54,8 +55,11 @@ def _assert_product_route(monkeypatch, tmp_path, site, root, enrollment, grant, 
         assert path == directory
         yield SimpleNamespace(api=root.api, acl=root.acl, volume_id=root.volume_id, file_id=control_id)
 
+    lease_modes = []
+
     @contextmanager
-    def hold_site():
+    def hold_site(*, exclusive=False):
+        lease_modes.append(exclusive)
         yield site, root, None
 
     monkeypatch.setattr(replay, "_protected_profile", protected)
@@ -78,6 +82,9 @@ def _assert_product_route(monkeypatch, tmp_path, site, root, enrollment, grant, 
              "source_ip": "192.0.2.9", "mapping_state": "UNMAPPED",
              "received_from_ns": str(_UTC_NS), "received_before_ns": str(_UTC_NS + 1)}
     headers = {"x-fixture-session": "allowed"}
+    export = "/api/v2/integer/history-index/syslog-unassociated-export"
+    selection = {key: query[key] for key in ("site_id", "requested_launch_id", "source_ip", "mapping_state")}
+    selection.update(from_at="2026-12-22T04:00:00.123Z", before_at="2026-12-22T04:00:00.124Z")
 
     def approve(value):
         proof.write_bytes(history.encode_legacy_wmesh_control_approval(location, value))
@@ -87,6 +94,7 @@ def _assert_product_route(monkeypatch, tmp_path, site, root, enrollment, grant, 
         assert client.get(endpoint, params=query, headers=headers).status_code == 503
         approve(replace(grant, target_site=13))
         assert client.get(endpoint, params=query, headers=headers).status_code == 403
+        assert client.get(export, params=selection, headers=headers).status_code == 403
         approve(replace(grant, approved_receipt_sha256="f" * 64))
         assert client.get(endpoint, params=query, headers=headers).status_code == 503
         approve(grant)
@@ -106,6 +114,30 @@ def _assert_product_route(monkeypatch, tmp_path, site, root, enrollment, grant, 
         assert not tail.json()["has_more"]
         wrong_scope = client.get(endpoint, params=query | {"site_id": "13"}, headers=headers)
         assert wrong_scope.status_code == 409
+        assert client.get(export, params=selection).status_code == 401
+        lease_modes.clear()
+        monkeypatch.setattr("netconsole.backend.v2_wmesh_event_export._PAGE", 1)
+        response = client.get(export, params=selection, headers=headers)
+        assert response.status_code == 200, response.text
+        assert lease_modes == [True]
+        document = response.json()
+        assert document["evidence"] == "SELECTED_COMMITTED_UNASSOCIATED_RAW_FACTS_RECONCILED"
+        assert [b64decode(item["original_payload_base64"]) for item in document["items"]] == [_UP, _PARTIAL]
+        for item in document["items"]:
+            assert item["origin"] == history.ORIGIN and item["received_ns"] == str(_UTC_NS)
+            assert item["source_id"] is item["generation_id"] is None
+            assert item["device_id"] is item["address_id"] is None and item["mapping_state"] == "UNMAPPED"
+            assert item["segment_receipt_sha256"] == grant.approved_receipt_sha256
+        approve(replace(grant, approved_receipt_sha256="f" * 64))
+        rejected = client.get(export, params=selection, headers=headers)
+        assert rejected.status_code == 409 and "content-disposition" not in rejected.headers
+        approve(grant)
+        with pytest.raises(PermissionError):
+            replay.read_held_enrolled_syslog_page(
+                runtime, site, root, source_ip=query["source_ip"], mapping_state="UNMAPPED",
+                received_from_ns=_UTC_NS, received_before_ns=_UTC_NS+1, include_origins=True,
+                include_radio_events=True, include_original_payloads=True, include_collection_evidence=True,
+            )
 
 
 @pytest.mark.parametrize("native", [False, pytest.param(True, marks=pytest.mark.skipif(os.name != "nt", reason="Windows handles"))])
