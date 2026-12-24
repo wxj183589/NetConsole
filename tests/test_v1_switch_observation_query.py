@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 import os
 import sqlite3
+import sys
 
 import pytest
 
@@ -50,6 +51,74 @@ def legacy(tmp_path, monkeypatch):
     identity = conversion.reconcile_device_identities(source, source_site="source", target_site=12,
         display_name="line", expected_source_sha256=report["source_sha256"], target_snapshot=snapshot)
     return source, identity
+
+
+def test_cli_default_snapshot_needs_no_fit_ap_tables(legacy, tmp_path, monkeypatch, capsys):
+    source, identity = legacy
+    snapshot, _ = conversion.convert(source, source_site="source", target_site=12, display_name="line")
+    target = tmp_path / "static.json"
+    target.write_bytes(snapshot)
+    monkeypatch.setattr(sys, "argv", [
+        "query_v1_switch_observations", str(source), "--source-site", "source",
+        "--target-site", "12", "--display-name", "line",
+        "--source-sha256", identity.source_sha256, "--target-snapshot", str(target),
+        "--stream", "lldp-current", "--device-id", "7", "--limit", "1",
+    ])
+    query.main()
+    page = json.loads(capsys.readouterr().out)
+    assert [row["id"] for row in page["items"]] == [1] and page["next_cursor"] == 1
+
+
+@pytest.mark.parametrize("stream", tuple(query._STREAMS))
+def test_cli_fit_ap_snapshot_requires_opt_in_and_keeps_switch_identity(legacy, tmp_path, monkeypatch, capsys, stream):
+    source, original = legacy
+    with closing(sqlite3.connect(source)) as db, db:
+        db.executescript(
+            "CREATE TABLE ac_fit_ap_resources(id INTEGER,ap_uuid TEXT,ac_device_uuid TEXT,"
+            "ap_name TEXT,ap_mac TEXT,site_key TEXT);"
+            "CREATE TABLE ap_entities(id INTEGER,ap_uuid TEXT,ac_device_uuid TEXT,"
+            "ap_name TEXT,ap_mac TEXT,site_key TEXT,site_id TEXT);"
+            "INSERT INTO ac_fit_ap_resources VALUES"
+            "(1,'derived-ap-uuid','ac-uuid','Derived AP','02:11:22:33:44:55','source');"
+            "INSERT INTO ap_entities VALUES"
+            "(1,'derived-ap-uuid','ac-uuid','Derived AP','02:11:22:33:44:55','source','source');"
+        )
+    snapshot, report = conversion.convert(
+        source, source_site="source", target_site=12, display_name="line", include_fit_aps=True,
+    )
+    assert report["fit_aps"]["included"] == 1
+    records = json.loads(snapshot)["records"]
+    assert records["devices"][-1]["device_id"] == 10
+    identity = conversion.reconcile_device_identities(
+        source, source_site="source", target_site=12, display_name="line",
+        expected_source_sha256=report["source_sha256"], target_snapshot=snapshot, include_fit_aps=True,
+    )
+    assert dict(identity.device_ids) == dict(original.device_ids)
+    assert "derived-ap-uuid" not in identity.device_ids
+    target = tmp_path / "static.json"
+    target.write_bytes(snapshot)
+    argv = [
+        "query_v1_switch_observations", str(source), "--source-site", "source",
+        "--target-site", "12", "--display-name", "line",
+        "--source-sha256", report["source_sha256"], "--target-snapshot", str(target),
+        "--stream", stream, "--after-id", "40", "--limit", "1", "--device-id", "7",
+    ]
+    before = source.read_bytes(), target.read_bytes()
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(ValueError, match="target Static records differ"):
+        query.main()
+    assert capsys.readouterr().out == ""
+    monkeypatch.setattr(sys, "argv", [*argv, "--include-fit-aps"])
+    query.main()
+    page = json.loads(capsys.readouterr().out)
+    assert page["device_id"] == 7 and [row["id"] for row in page["items"]] == [41]
+    assert page["next_cursor"] is None
+    assert not page["native_raw_verified"] and not page["event_importable"]
+    monkeypatch.setattr(sys, "argv", [*argv[:-1], "10", "--include-fit-aps"])
+    with pytest.raises(ValueError, match="target device is absent or ambiguous"):
+        query.main()
+    assert capsys.readouterr().out == ""
+    assert before == (source.read_bytes(), target.read_bytes())
 
 
 @pytest.mark.parametrize("stream", tuple(query._STREAMS))

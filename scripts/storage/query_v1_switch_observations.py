@@ -204,6 +204,8 @@ def main():
     parser.add_argument("--display-name", required=True)
     parser.add_argument("--source-sha256", required=True)
     parser.add_argument("--target-snapshot", required=True, type=Path)
+    parser.add_argument("--include-fit-aps", action="store_true",
+                        help="Reconcile a Static snapshot converted with --include-fit-aps.")
     parser.add_argument("--device-id", required=True, type=int)
     parser.add_argument("--stream", required=True, choices=tuple(_STREAMS))
     parser.add_argument("--after-id", type=int)
@@ -215,7 +217,8 @@ def main():
     with snapshot_path.open("rb") as handle:
         snapshot = handle.read(16 * 1024 * 1024 + 1)
     identity = reconcile_device_identities(args.source, source_site=args.source_site, target_site=args.target_site,
-        display_name=args.display_name, expected_source_sha256=args.source_sha256, target_snapshot=snapshot)
+        display_name=args.display_name, expected_source_sha256=args.source_sha256, target_snapshot=snapshot,
+        include_fit_aps=args.include_fit_aps)
     result = query_switch_observations(args.source, identity, device_id=args.device_id, stream=args.stream,
                                        after_id=args.after_id, limit=args.limit)
     print(json.dumps(result, ensure_ascii=False, allow_nan=False))
