@@ -1385,7 +1385,8 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     const request = value as Record<string,unknown>
     if (Object.keys(request).sort().join(',') !== 'addressId,deviceId'
       || typeof request.deviceId !== 'string' || typeof request.addressId !== 'string'
-      || !/^[1-9][0-9]{0,18}$/.test(request.deviceId) || !/^[1-9][0-9]{0,18}$/.test(request.addressId)) return { status: 'failed' }
+      || !/^[1-9][0-9]{0,18}$/.test(request.deviceId) || !/^[1-9][0-9]{0,18}$/.test(request.addressId)
+      || BigInt(request.deviceId) > 9223372036854775807n || BigInt(request.addressId) > 9223372036854775807n) return { status: 'failed' }
     const pending = (async () => {
       const scope = await owned.localSshStatus!(request.deviceId as string,request.addressId as string)
       if (typeof scope === 'string' || !isCurrent()) return { status: typeof scope === 'string' ? scope : 'unconfirmed' }
