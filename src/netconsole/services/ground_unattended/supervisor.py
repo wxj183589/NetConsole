@@ -621,7 +621,21 @@ class GroundUnattendedSupervisor:
         return bool(self._thread and self._thread.is_alive())
 
     def _run(self) -> None:
-        self._recover_on_start()
+        try:
+            self._recover_on_start()
+        except Exception as exc:
+            run = self.repository.get_active_run()
+            try:
+                self.repository.add_event(
+                    run_id=str((run or {}).get("run_id") or ""),
+                    event_type="supervisor_recovery_failed",
+                    severity="error",
+                    title="无人值守启动恢复失败",
+                    message=f"{exc.__class__.__name__}: {exc}",
+                )
+            except Exception:
+                LOGGER.exception("记录地面无人值守启动恢复失败事件时出错：site=%s", self.site_id)
+            LOGGER.exception("地面无人值守启动恢复失败：site=%s", self.site_id)
         while not self._stop_event.is_set():
             try:
                 self._tick()
