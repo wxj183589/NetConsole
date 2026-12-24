@@ -19,9 +19,9 @@ it('uses only proven attempts, preserves true zero RTT, and keeps missing backup
   expect(rows.map(row => [row.target.deviceId, row.target.kind, row.target.role, row.total])).toEqual([
     ['17','HEARTBEAT','PRIMARY',4], ['17','HEARTBEAT','BACKUP',0], ['17','QUICK_PING','PRIMARY',1], ['18','HEARTBEAT','PRIMARY',1],
   ])
-  expect(rows[0]).toMatchObject({ missingReplies:1, lossRate:25, min:0, p50:10, p95:80, max:80, rttCount:3 })
-  expect(rows[1]).toMatchObject({ returned:null, lossRate:null, min:null, missingSequences:null, runs:[] })
-  expect(rows[2]).toMatchObject({ lossRate:100, min:null, rttCount:0, rttBins:[] })
+  expect(rows[0]).toMatchObject({ missingReplies:1, min:0, p50:10, p95:80, max:80, rttCount:3 })
+  expect(rows[1]).toMatchObject({ returned:null, min:null, missingSequences:null, runs:[] })
+  expect(rows[2]).toMatchObject({ missingReplies:1, min:null, rttCount:0, rttBins:[] })
   expect(rows[0]!.lossEvents.map(event => event.sequence)).toEqual([4n])
   expect(rows[1]!.lossEvents).toEqual([])
   expect(rows[0]!.rttBins.map(bin => bin.count)).toEqual([1,1,1,0,0])
@@ -39,11 +39,11 @@ it('does not count missing sequence numbers as loss or join streaks across sourc
   expect(returned).toMatchObject({ returned:true, total:1, missingReplies:1, missingSequences:0n, runs:[] })
 })
 
-it('keeps RTT, loss denominators and colliding probe identities separate across origins', () => {
+it('keeps RTT and verified counts separate across origins even when probe identities collide', () => {
   const rows = summarizeHistoryQuality([primary, backup], [probe(primary, 1n, 80, {returned:true}),
     probe(primary, 1n, 0), probe(primary, 2n, null, {returned:true}), probe(backup, 1n, null, {returned:true})])
-  expect(rows.map(row => [row.target.role, row.returned, row.lossRate, row.p95])).toEqual([
-    ['PRIMARY',false,0,0], ['PRIMARY',true,50,80], ['BACKUP',true,100,null],
+  expect(rows.map(row => [row.target.role, row.returned, row.missingReplies, row.total, row.p95])).toEqual([
+    ['PRIMARY',false,0,1,0], ['PRIMARY',true,1,2,80], ['BACKUP',true,1,1,null],
   ])
   expect(new Set(rows.map(row => row.key)).size).toBe(3)
   expect(rows.slice(0, 2).map(row => row.rttBins.map(bin => bin.count))).toEqual([[1,0,0,0,0],[0,0,1,0,0]])
