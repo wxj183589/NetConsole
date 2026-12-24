@@ -165,15 +165,34 @@ it('maps the mature MR entry to the installed V2 collection History route withou
     expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain('Facts：2')
     expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain(`Raw receipt SHA-256：${historyItem.raw_receipt_sha256}`)
     expect(wrapper.text()).toContain('MR Mesh-Link 历史索引')
-    const rawFetch = vi.fn(async (_input: RequestInfo | URL) => new Response('verified mr mesh raw', { status: 200, headers: {
+    const rawPayload='verified mr mesh raw\n'.repeat(4100)
+    const rawSha=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(rawPayload))),x=>x.toString(16).padStart(2,'0')).join('')
+    const rawFetch = vi.fn(async (_input: RequestInfo | URL) => new Response(rawPayload, { status: 200, headers: {
       'cache-control': 'no-store', 'x-netconsole-raw-receipt-sha256': historyItem.raw_receipt_sha256,
-      'x-netconsole-raw-payload-sha256': '58cbf88e24c2a314a45dd2fe5e730496420c90c33fed00c6d8458c2026817161',
+      'x-netconsole-raw-payload-sha256': rawSha,
     } }))
     vi.stubGlobal('fetch', rawFetch)
     await wrapper.get('[data-testid="native-mr-mesh-raw"]').trigger('click'); await flushPromises()
     expect(String(rawFetch.mock.calls[0]?.[0])).toContain('/api/v2/integer/collection-history/9007199254740993/raw?')
     await vi.waitFor(() => expect(wrapper.text()).toContain('SHA-256 已验证'))
     expect(wrapper.text()).toContain('verified mr mesh raw')
+    expect(wrapper.get('.raw-output').text()).toContain('仅显示前64 KiB')
+    expect(wrapper.get('.raw-output').text().length).toBeLessThan(rawPayload.length)
+    const save='[data-testid="local-mr-mesh-raw-save"]'
+    runtime.download.mockResolvedValueOnce({status:'saved'})
+    await wrapper.get(save).trigger('click');await flushPromises()
+    expect(runtime.download).toHaveBeenLastCalledWith({apiPath:'/api/v2/integer/history-index/mr-mesh/9007199254740993/result/raw',
+      query:{site_id:'41',requested_launch_id:binding.launchId,device_id:'21',address_id:'23',role:'BACKUP',session_id:'9007199254740994',receipt_sha256:historyItem.raw_receipt_sha256},
+      suggestedName:'NetConsole-V2-MR-Mesh-21-9007199254740993.raw',filters:[{name:'原始命令响应',extensions:['raw']}]})
+    expect(wrapper.get('[data-testid="local-mr-raw-save-status"]').text()).toContain('完整原始响应已保存')
+    let finishSave!:(value:{status:'saved'})=>void
+    runtime.download.mockImplementationOnce(()=>new Promise(resolve=>{finishSave=resolve}))
+    await wrapper.get(save).trigger('click');await flushPromises()
+    await wrapper.setProps({endTime:'2026-12-22T00:03:00Z'});await flushPromises()
+    finishSave({status:'saved'});await flushPromises()
+    expect(wrapper.find(save).exists()).toBe(false)
+    expect(wrapper.find('[data-testid="local-mr-raw-save-status"]').exists()).toBe(false)
+
   } finally { wrapper.unmount() }
 })
 
@@ -220,8 +239,8 @@ it('pages local MR Raw task history within the selected receive window without d
   const before=String(BigInt(Date.parse('2026-12-22T00:01:00Z'))*1000000n)
   const ns=String(BigInt(from)+1n),first=9007199254740993n
   const rows=Array.from({length:52},(_,i)=>({task_id:String(first+BigInt(i)),session_id:String(first+101n+BigInt(i)),site_id:'41',operation:'MR_MESH_LINK',
-    source_id:'2',generation_id:'1',device_id:'21',address_id:'23',role:'BACKUP',observed_at_ns:ns,outcome:i===50?'RAW_ONLY':'OBSERVED',
-    fact_count:i===50?null:2,raw_receipt_sha256:'a'.repeat(64),raw_file_id:'c'.repeat(32),receipt_file_id:'d'.repeat(32),raw_locator:'mr_mesh_link/session-2/1.raw'}))
+    source_id:'2',generation_id:'1',device_id:'21',address_id:'23',role:'BACKUP',observed_at_ns:ns,outcome:i===50?'RAW_ONLY':i===51?'FAILED':'OBSERVED',
+    fact_count:i>=50?null:2,raw_receipt_sha256:i===51?null:'a'.repeat(64),raw_file_id:'c'.repeat(32),receipt_file_id:'d'.repeat(32),raw_locator:'mr_mesh_link/session-2/1.raw'}))
   let pending=false,finish!:()=>void,oldSignal:AbortSignal|undefined
   api.mockImplementation(async (path,options) => {
     if(path.startsWith('/api/v2/integer/catalog/devices?'))return {...token,items:[device],has_more:false,next_cursor:null}
@@ -254,6 +273,13 @@ it('pages local MR Raw task history within the selected receive window without d
     expect(wrapper.findAll(evidence)[0].text()).toContain(rows[50].task_id)
     expect(wrapper.findAll(evidence)[0].text()).toContain('未生成')
     expect(wrapper.findAll(evidence)[1].text()).toContain(rows[51].task_id)
+    expect(wrapper.findAll('[data-testid="local-mr-mesh-raw-save"]')).toHaveLength(1)
+    runtime.download.mockResolvedValueOnce({status:'saved'})
+    await wrapper.findAll('[data-testid="local-mr-mesh-raw-save"]')[0].trigger('click');await flushPromises()
+    expect(runtime.download).toHaveBeenLastCalledWith(expect.objectContaining({
+      apiPath:'/api/v2/integer/history-index/mr-mesh/'+rows[50].task_id+'/result/raw',
+      query:expect.objectContaining({session_id:rows[50].session_id,receipt_sha256:rows[50].raw_receipt_sha256,role:'BACKUP'})}))
+
     expect(wrapper.get('[data-testid="local-mr-mesh-next"]').attributes('disabled')).toBeDefined()
     await wrapper.get('[data-testid="local-mr-mesh-previous"]').trigger('click');await flushPromises()
     expect(wrapper.findAll(evidence)).toHaveLength(50)
