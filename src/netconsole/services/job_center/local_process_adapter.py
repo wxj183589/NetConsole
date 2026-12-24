@@ -466,7 +466,14 @@ class LocalProcessAdapter:
             daemon=True,
         )
         state.cancel_thread = thread
-        thread.start()
+        try:
+            thread.start()
+        except Exception as exc:
+            app_logger.log_error(
+                "LOCAL_WORKER_CANCEL_DISPATCH_FAILED",
+                f"job_id={state.job_id} error={exc}",
+            )
+            self.force_stop_job(state.job_id)
         return True
 
     def is_running(self, job_id: str) -> bool:
