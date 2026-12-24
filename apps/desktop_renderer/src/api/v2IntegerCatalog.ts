@@ -162,8 +162,10 @@ export interface IntegerDeviceWritePayload {
 }
 
 type IntegerDeviceEditMetadata = Pick<IntegerDeviceWritePayload, 'name' | 'kind' | 'org_id'>
-export type IntegerDeviceUpdatePayload = IntegerDeviceEditMetadata
-  | (IntegerDeviceEditMetadata & Pick<IntegerDeviceWritePayload, 'primary_address' | 'backup_address'>)
+type IntegerDeviceEditBaseline = { expected_name: string; expected_kind: string; expected_org_id: IntegerWireId | null }
+export type IntegerDeviceUpdatePayload = IntegerDeviceEditMetadata & IntegerDeviceEditBaseline
+  & (Partial<Pick<IntegerDeviceWritePayload, 'primary_address' | 'backup_address'>>
+    & Partial<{ expected_primary_address: string | null; expected_backup_address: string | null }>)
 
 export interface IntegerDeviceWriteResult {
   launch_id: string

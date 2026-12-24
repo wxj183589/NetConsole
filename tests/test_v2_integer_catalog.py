@@ -127,6 +127,32 @@ def test_native_device_metadata_edit_preserves_address_ids_and_history(isolated)
 
 
 
+def test_native_device_edit_rejects_stale_metadata_and_address_snapshots(isolated):
+    site = foundation.initialize_integer_site(isolated, 72)
+    first = site.register_organization("first", "station")
+    second = site.register_organization("second", "station")
+    device_id = site.save_device("switch", kind="switch", org_id=first, primary_address="192.0.2.20")
+
+    site.save_device("new name", kind="switch", org_id=first, device_id=device_id)
+    with pytest.raises(foundation.DeviceEditConflict, match="metadata changed"):
+        site.save_device(
+            "stale name", kind="switch", org_id=second, device_id=device_id,
+            expected_metadata=("switch", "switch", first),
+        )
+    current = catalog.IntegerCatalog(site).get_device(device_id)
+    assert current is not None and current.device.name == "new name" and current.device.org_id == first
+
+    with pytest.raises(foundation.DeviceEditConflict, match="addresses changed"):
+        site.save_device(
+            "new name", kind="switch", org_id=first, device_id=device_id,
+            primary_address="192.0.2.21", backup_address=None,
+            expected_metadata=("new name", "switch", first),
+            expected_addresses=("192.0.2.19", None),
+        )
+    current = catalog.IntegerCatalog(site).get_device(device_id)
+    assert current is not None and current.addresses.items[0].address == "192.0.2.20"
+
+
 def test_native_unused_address_correction_keeps_primary_backup_identity_separate(isolated):
     site = foundation.initialize_integer_site(isolated, 73)
     device = site.save_device("switch", kind="switch", primary_address="192.0.2.20", backup_address="192.0.2.20")

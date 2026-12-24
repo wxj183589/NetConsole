@@ -800,6 +800,10 @@ _STATIC_COLLECTION_PROJECTIONS = (
 _UNCHANGED_ADDRESS = object()
 
 
+class DeviceEditConflict(ValueError):
+    """The editable device snapshot changed after the caller read it."""
+
+
 def _scoped(root: Path) -> Path:
     approved = safe_path(test_data_root_base() / "_runs")
     if (
@@ -1336,6 +1340,8 @@ class IntegerSite:
         primary_address: str | None | object = _UNCHANGED_ADDRESS,
         backup_address: str | None | object = _UNCHANGED_ADDRESS,
         device_id: int | None = None,
+        expected_metadata: tuple[str, str, int | None] | None = None,
+        expected_addresses: tuple[str | None, str | None] | None = None,
         _ordinary_create: bool = False,
     ) -> int:
         """Create a device or safely edit metadata without changing address identity."""
@@ -1371,6 +1377,12 @@ class IntegerSite:
                     raise ValueError("V2 device does not exist")
                 if row[0]:
                     raise ValueError("retired V2 device cannot be edited")
+                if expected_metadata is not None:
+                    actual_metadata = connection.execute(
+                        "SELECT name, kind, org_id FROM devices WHERE device_id = ?", (device_id,),
+                    ).fetchone()
+                    if actual_metadata is None or tuple(actual_metadata) != expected_metadata:
+                        raise DeviceEditConflict("device metadata changed; refresh before editing")
                 if kind != row[1] and connection.execute(
                     "SELECT 1 FROM fit_ap_ac WHERE fit_ap_id = ? OR ac_id = ? LIMIT 1",
                     (device_id, device_id),
@@ -1387,6 +1399,19 @@ class IntegerSite:
                         "SELECT address_id, role, address FROM management_addresses WHERE device_id = ?",
                         (device_id,),
                     ).fetchall()
+                    if expected_addresses is not None:
+                        actual_by_role = {role: None for role in ("PRIMARY", "BACKUP")}
+                        for _, role, address in current_addresses:
+                            if role in actual_by_role:
+                                if actual_by_role[role] is not None:
+                                    raise DeviceEditConflict("management address roles changed; refresh before editing")
+                                actual_by_role[role] = address
+                        expected_by_role = tuple(
+                            _management_address(address)
+                            for address in expected_addresses
+                        )
+                        if (actual_by_role["PRIMARY"], actual_by_role["BACKUP"]) != expected_by_role:
+                            raise DeviceEditConflict("management addresses changed; refresh before editing")
                     by_role = {role: [] for role in requested_addresses}
                     for address_id, role, address in current_addresses:
                         if role in by_role:
