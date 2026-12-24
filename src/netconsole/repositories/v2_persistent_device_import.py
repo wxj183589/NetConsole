@@ -3,6 +3,7 @@ import csv,json
 from contextlib import closing
 from hashlib import sha256
 from io import StringIO
+from ipaddress import ip_address
 from netconsole.core.v2_integer_identity import require_id,encode_id
 from netconsole.repositories.v2_integer_foundation import _name,_management_address,_validate_managed_device_target
 from netconsole.repositories.v2_persistent_device_batch import _validate_destination,_id,BatchScopeChanged
@@ -52,6 +53,13 @@ def _preview(db,text,d):
                 seen.add(key);rows.append({"line":line,"name":name,"kind":kind,"primary_address":primary,"backup_address":backup})
             except ValueError as exc:
                 message=str(exc)
+                if message == "ordinary device creation requires usable management addresses":
+                    for candidate, address in (("primary_address", primary), ("backup_address", backup)):
+                        if address is not None:
+                            ip = ip_address(address)
+                            if ip.is_unspecified or ip.is_multicast or address == "255.255.255.255":
+                                field = candidate
+                                break
                 values={"invalid resource name":"设备名称无效","expected a concrete IP address":"管理地址必须为合法单个IP",
                     "ordinary device creation requires a primary management address":"主管理地址必填",
                     "ordinary device creation requires usable management addresses":"禁止未指定/组播/广播地址",
