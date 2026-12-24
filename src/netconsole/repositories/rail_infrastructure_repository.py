@@ -392,6 +392,13 @@ class RailInfrastructureRepository:
             output: list[dict[str, Any]] = []
             for state in states:
                 entity = entities.get(str(state["source_uid"]), {})
+                # A refreshed AP identity index may retire an entity while
+                # the durable physical relation state is still present.  A
+                # relation without its stable AP identity is not a trustworthy
+                # business projection, so fail closed instead of returning a
+                # row with blank AP fields.
+                if not entity:
+                    continue
                 resource = resources.get(str(entity.get("ac_ap_uuid") or ""), {})
                 output.append(
                     {

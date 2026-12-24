@@ -118,6 +118,20 @@ def test_interface_aliases_share_one_stable_physical_relation(tmp_path: Path) ->
     assert _state(database)["interface_name"] == "Ten-GigabitEthernet1/0/1"
 
 
+def test_physical_relation_is_hidden_when_ap_identity_is_retired(tmp_path: Path) -> None:
+    database, _entity, switch, _other = _fixture(tmp_path)
+    service = AutomaticApOrganizationService(database)
+    service.sync("hzl10", device_uuid=switch, complete_snapshot=True)
+
+    with database.connect() as conn:
+        conn.execute("DELETE FROM ap_identity_entities WHERE entity_id='entity-1'")
+        conn.commit()
+
+    assert RailInfrastructureRepository(database).ap_physical_relations(
+        statuses={"current"}
+    ) == []
+
+
 def test_depot_lldp_is_included_in_physical_relation_scope(tmp_path: Path) -> None:
     database, _entity, _switch, other = _fixture(tmp_path)
     now = "2026-12-10T00:00:00Z"
