@@ -3,7 +3,7 @@ import { exactHistoryReceiptTime, getEnrolledHeartbeatFact, historyReceiptUtc, h
 
 export type PageProbe = {target:HistorySelection & {name:string};item:HistoryIndexItem}
 export type VerifiedPageProbe = {
-  target: PageProbe['target']; source: string; generation: string; collection: string; sequence: bigint
+  target: PageProbe['target']; source: string; generation: string; collection: string; task?: string; sequence: bigint
   observedAddress: string | null; returned: boolean; receivedAt: string
   outcome: 'REPLY' | 'NO_REPLY'; rttMs: number | null
 }
@@ -33,12 +33,13 @@ export async function verifyPageProbeChart(rows:PageProbe[],signal:AbortSignal):
       ||!exactHistoryReceiptTime(item.received_at,item.received_utc)||item.received_utc<selection.from||item.received_utc>=selection.before)throw Error('本页探测与所选范围不匹配')
     const collection=inputId(item.run_id??item.session_id)
     const sequence=selection.kind==='QUICK_PING' && item.sequence===0 ? 0n : BigInt(inputId(item.sequence))
-    const identity=[selection.kind,device,address,item.role,source,generation,collection,sequence].join(':')
+    const taskIdentity=selection.kind==='QUICK_PING'?inputId(item.task_id):undefined
+    const identity=[selection.kind,device,address,item.role,source,generation,collection,taskIdentity??'',sequence].join(':')
     if(seen.has(identity))throw Error('本页重复探测身份')
     seen.add(identity)
     let fact:{received_at:string;outcome:string;rtt_ms:number|null},observedAddress:string|null,returned=false
     if(selection.kind==='QUICK_PING'){
-      const task=inputId(item.task_id),session=inputId(item.session_id),capture=item.capture_launch_id
+      const task=taskIdentity!,session=inputId(item.session_id),capture=item.capture_launch_id
       if(item.run_id!==null||!capture||!/^[a-f0-9]{32}$/.test(capture)||typeof item.sequence!=='number'||![0,1,2].includes(item.sequence))throw Error('本页快速 Ping 身份无效')
       const key=[selection.siteId,selection.launchId,task,session,capture,device,address,item.role,source,generation,selection.from,selection.before].join(':')
       const prior=capture===selection.launchId?undefined:capture
@@ -76,7 +77,7 @@ export async function verifyPageProbeChart(rows:PageProbe[],signal:AbortSignal):
     chart.push({target_ip:identities.get(targetKey)!,received_at:fact.received_at,status:fact.outcome==='REPLY'?'SUCCESS':'PACKET_LOSS',
       rtt_display_ms:fact.rtt_ms,loss_percent:fact.outcome==='REPLY'?0:100,
       proof:{target,source,generation,collection,sequence,observedAddress,returned,receivedAt:item.received_utc,
-        outcome:fact.outcome==='REPLY'?'REPLY':'NO_REPLY',rttMs:fact.rtt_ms}})
+        ...(taskIdentity ? {task:taskIdentity} : {}),outcome:fact.outcome==='REPLY'?'REPLY':'NO_REPLY',rttMs:fact.rtt_ms}})
   }
   return chart
 }

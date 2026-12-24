@@ -48,3 +48,13 @@ it('keeps RTT, loss denominators and colliding probe identities separate across 
   expect(new Set(rows.map(row => row.key)).size).toBe(3)
   expect(rows.slice(0, 2).map(row => row.rttBins.map(bin => bin.count))).toEqual([[1,0,0,0,0],[0,0,1,0,0]])
 })
+
+it('does not join repeated Quick Ping sequence numbers across tasks in one session', () => {
+  const quickTask = { ...primary, kind:'QUICK_PING' as const }
+  const rows = summarizeHistoryQuality([quickTask], [
+    probe(quickTask, 0n, null, { task:'6' }), probe(quickTask, 2n, null, { task:'6' }),
+    probe(quickTask, 1n, null, { task:'7' }), probe(quickTask, 2n, null, { task:'7' }),
+  ])
+  expect(rows).toHaveLength(1)
+  expect(rows[0]).toMatchObject({ missingSequences:1n, runs:[{count:2,first:{task:'7',sequence:1n},last:{task:'7',sequence:2n}}] })
+})

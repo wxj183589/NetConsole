@@ -39,3 +39,15 @@ it('rejects wrong source identity, missing proof, duplicate or absent observatio
   quick.mockImplementation(async()=>{controller.abort();return proof})
   await expect(verifyPageProbeChart([{target,item:row}],controller.signal)).rejects.toThrow()
 })
+
+it('keeps equal per-task probe sequences distinct inside one Quick Ping session',async()=>{
+  quick.mockReset()
+  quick.mockImplementation(async(_site:string,_launch:string,task:string)=>({...proof,task_id:Number(task),
+    facts:[{probe_sequence:0,received_at:stamp,outcome:'REPLY',rtt_ms:1}]}))
+  const result=await verifyPageProbeChart([
+    {target,item:row},
+    {target,item:{...row,sequence:0,task_id:7}},
+  ],new AbortController().signal)
+  expect(result.map(item=>item.proof.task)).toEqual(['6','7'])
+  expect(quick.mock.calls.map(call=>call[2])).toEqual(['6','7'])
+})

@@ -3,7 +3,7 @@ import type { VerifiedPageProbe } from './nativeHistoryPageProbeEvidence'
 export type QualityTarget = VerifiedPageProbe['target'] & { address: string }
 const laneKey = (t: VerifiedPageProbe['target']) => JSON.stringify([t.siteId, t.launchId, t.deviceId, t.addressId, t.role, t.kind])
 export const qualityProbeKey = (p: VerifiedPageProbe) => JSON.stringify([
-  p.source, p.generation, p.collection, p.sequence.toString(), p.observedAddress, p.returned,
+  p.source, p.generation, p.collection, p.task ?? null, p.sequence.toString(), p.observedAddress, p.returned,
 ])
 
 const rttCutoffs = [10, 50, 100, 250, Infinity] as const
@@ -44,7 +44,7 @@ function summarizeLane(key: string, target: QualityTarget, returned: boolean | n
   const missingReplies = lossEvents.length
   const streams = new Map<string, VerifiedPageProbe[]>()
   for (const probe of lane) {
-    const stream = JSON.stringify([probe.source, probe.generation, probe.collection, probe.observedAddress])
+    const stream = JSON.stringify([probe.source, probe.generation, probe.collection, probe.task ?? null, probe.observedAddress])
     const entries = streams.get(stream) ?? []
     entries.push(probe)
     streams.set(stream, entries)
