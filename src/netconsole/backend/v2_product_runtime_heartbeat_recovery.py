@@ -1,0 +1,127 @@
+"""Recover exact Heartbeat Tasks from a prior admitted runtime's committed Facts."""
+
+from contextlib import ExitStack
+import json
+import sqlite3
+
+from netconsole.application.rail_transit.v2_persistent_heartbeat import (
+    HeartbeatNativeSeal, TrustedHeartbeatNativeRead, TrustedHeartbeatNativeSlot, _cold_project,
+)
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.backend.v2_product_local_source import hold_profile
+from netconsole.backend.v2_product_runtime_heartbeat import _SLOT_COUNT
+from netconsole.core.v2_integer_identity import require_id
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    CollectionAdmission, finish_collection_task, read_collection_task,
+)
+from netconsole.repositories.v2_persistent_heartbeat_facts import read_recent_heartbeat_recovery_candidates
+from netconsole.storage.v2_catalog_operator_receipt import _hex
+
+_ERRORS = (OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError)
+
+
+def _read_proof(control, path, held, forbidden):
+    handle, file_id = _pin_raw_object(control, path, held)
+    if file_id in forbidden:
+        raise PermissionError("Heartbeat recovery proof aliases an enrolled object")
+    forbidden.add(file_id)
+    data = control.api.read_snapshot(handle, control.api.snapshot_length(handle, 4096))
+    value = json.loads(data)
+    if type(value) is not dict or json.dumps(value, sort_keys=True, separators=(",", ":")).encode() != data:
+        raise ValueError("Heartbeat recovery proof is not canonical")
+    return value
+
+
+def _proof_id(value):
+    if type(value) is not str or not value.isascii() or not value.isdecimal() or len(value) > 19:
+        raise ValueError("Heartbeat recovery proof ID is not canonical")
+    result = require_id(int(value))
+    if str(result) != value:
+        raise ValueError("Heartbeat recovery proof ID is not canonical")
+    return result
+
+
+def _recover_slot(runtime, site, root, control, row):
+    run, sequence, site_id, source, generation, device, address, role, target = row[:9]
+    require_id(run)
+    if require_id(sequence) > _SLOT_COUNT:
+        return False
+    p = runtime.pins
+    prefix = f"heartbeat-runtime-site-{site_id}-run-{run}"
+    forbidden = {root.file_id, p.reservation.guard_file_id, p.static_file_id, p.history_file_id,
+                 p.tasks_file_id, p.dynamic_file_id, p.raw_layer_id, control.file_id, runtime._local_profile_id}
+    with ExitStack() as held:
+        try:
+            task = _read_proof(control, control.canonical_root / f"{prefix}-task-{sequence}.proof", held, forbidden)
+        except FileNotFoundError:
+            # Earlier releases did not prove the original task to slot relation.
+            return False
+        launch = task.get("launch_id")
+        if not _hex(launch, 32):
+            raise ValueError("Heartbeat recovery proof has no original launch")
+        if launch == runtime.launch_id:
+            return False
+        scope = dict(schema=1, site_id=str(site_id), launch_id=launch, run_id=str(run),
+                     sequence=str(sequence), source_id=str(source), generation_id=str(generation),
+                     device_id=str(device), address_id=str(address), role=role)
+        if (type(task.get("schema")) is not int or not _hex(task.get("directory_id"), 32)
+                or task != {**scope, "kind": "netconsole-v2-runtime-heartbeat-task",
+                            "task_id": task.get("task_id"), "session_id": task.get("session_id"),
+                            "tasks_file_id": p.tasks_file_id, "history_file_id": p.history_file_id,
+                            "raw_layer_id": p.raw_layer_id, "directory_id": task.get("directory_id"),
+                            "source_profile_file_id": runtime._local_profile_id, "receipt_sha256": row[-1]}):
+            raise PermissionError("Heartbeat recovery task binding differs from the original slot")
+        task_id, session_id = (_proof_id(task[key]) for key in ("task_id", "session_id"))
+        status = read_collection_task(site, task_id)
+        if status is None or (status.session_id, status.operation) != (session_id, "HEARTBEAT"):
+            raise PermissionError("Heartbeat recovery task or session is missing")
+        if status.state == "COMPLETED" and status.outcome == "OBSERVED" and status.fact_count == 1:
+            return False
+        if (status.state, status.outcome, status.fact_count, status.completed_at_ns) != ("RUNNING", None, None, None):
+            raise PermissionError("Heartbeat recovery requires the original pending task")
+
+        seal = _read_proof(control, control.canonical_root / f"{prefix}-slot-{sequence}.proof", held, forbidden)
+        fields = ("raw_file_id", "receipt_file_id", "raw_sha256", "receipt_sha256")
+        if (type(seal.get("schema")) is not int or not all(key in seal for key in fields)
+                or seal != {**scope, "kind": "netconsole-v2-runtime-heartbeat-seal",
+                            **{key: seal[key] for key in fields}} or seal["receipt_sha256"] != row[-1]):
+            raise PermissionError("Heartbeat recovery seal differs from the committed Fact")
+        slot = TrustedHeartbeatNativeSlot(
+            p.reservation, run, sequence, source, generation, device, address, role, target,
+            p.static_file_id, p.history_file_id, p.raw_layer_id, task["directory_id"],
+            seal["raw_file_id"], seal["receipt_file_id"],
+        )
+        if {slot.directory_id, slot.raw_file_id, slot.receipt_file_id} & forbidden:
+            raise PermissionError("Heartbeat recovery Raw evidence aliases an enrolled object")
+        proof = TrustedHeartbeatNativeRead(slot, HeartbeatNativeSeal(seal["raw_sha256"], seal["receipt_sha256"]))
+        capture = site.directory / "raw" / "heartbeat"
+        _, container_id = _pin_raw_object(root, capture, held, directory=True)
+        folder = capture / f"run-{run}"
+        _, directory_id = _pin_raw_object(root, folder, held, directory=True)
+        if directory_id != slot.directory_id or container_id in forbidden | {directory_id, slot.raw_file_id, slot.receipt_file_id}:
+            raise PermissionError("Heartbeat recovery Raw folder differs from original task binding")
+        if _cold_project(root, folder, held, proof.slot, proof.seal) != row:
+            raise ValueError("Heartbeat recovery requires the existing exact Raw-derived Fact")
+        admission = CollectionAdmission(site_id, task_id, session_id, "HEARTBEAT", source, generation, device, address, role)
+        finish_collection_task(
+            site, admission, outcome="OBSERVED", fact_count=1, raw_receipt_sha256=proof.seal.receipt_sha256,
+            raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id, raw_locator=f"heartbeat/run-{run}/{sequence}.raw",
+        )
+        return True
+
+
+def recover_prior_heartbeat_completions(runtime):
+    """Use only existing Facts in the active site's local source and generation."""
+    recovered = unconfirmed = 0
+    with (runtime.hold_site(exclusive=True) as (site, root, _), runtime.hold_local_source(site) as identity,
+          hold_profile(runtime) as (control, _, profile, file_id), site.transaction_guard()):
+        if identity != profile or file_id != runtime._local_profile_id:
+            raise PermissionError("Heartbeat recovery local source provenance changed")
+        for row in read_recent_heartbeat_recovery_candidates(site):
+            if row[2:5] != (site.site_id, identity.source_id, identity.generation_id):
+                continue
+            try:
+                recovered += _recover_slot(runtime, site, root, control, row)
+            except _ERRORS:
+                unconfirmed += 1
+    return recovered, unconfirmed

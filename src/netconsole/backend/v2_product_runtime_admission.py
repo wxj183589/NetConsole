@@ -5,6 +5,7 @@ only integer resource selectors, never paths, credentials, source or grant IDs.
 One parent-owned physical guard excludes external maintenance; short SQLite writes are serialized.
 """
 from contextlib import ExitStack, closing, contextmanager
+import logging
 from sqlite3 import DatabaseError
 from dataclasses import dataclass, replace
 
@@ -24,9 +25,7 @@ from netconsole.backend.v2_product_local_source import (
     LocalSourceIdentity, hold_profile, local_source_name, begin_profile, finish_profile,
 )
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
-from netconsole.repositories.v2_persistent_catalog import (
-    TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment,
-)
+from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment
 from netconsole.repositories.v2_product_runtime_targets import (admit_runtime_quick_ping, resolve_runtime_target, preview_runtime_target)
 from netconsole.repositories.v2_persistent_collector_source import (
     read_local_source_identity, write_local_source_binding, require_fresh_local_source_site,
@@ -79,6 +78,22 @@ class ProductRuntimeAdmission:
         with hold_profile(self) as (_, __, identity, file_id):
             if identity is not None:
                 self._local_profile_id = file_id
+        if identity is not None and identity.state == "COMMITTED":
+            self._recover_heartbeat_completions()
+
+    def _recover_heartbeat_completions(self):
+        from netconsole.backend.v2_product_runtime_heartbeat_recovery import recover_prior_heartbeat_completions
+
+        logger = logging.getLogger(__name__)
+        try:
+            recovered, unconfirmed = recover_prior_heartbeat_completions(self)
+        except (OSError, ValueError, TypeError, RuntimeError, DatabaseError) as exc:
+            logger.warning("Heartbeat terminal recovery unavailable: %s", type(exc).__name__)
+            return
+        if unconfirmed:
+            logger.warning("Heartbeat terminal recovery incomplete: recovered=%d unconfirmed=%d", recovered, unconfirmed)
+        elif recovered:
+            logger.info("Heartbeat terminal recovery restored %d task(s)", recovered)
 
     @staticmethod
     def _pin_index(root, path, held):

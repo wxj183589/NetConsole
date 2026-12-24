@@ -187,6 +187,18 @@ def read_native_heartbeat_high_water(site) -> int:
     return max(values)
 
 
+def read_recent_heartbeat_recovery_candidates(site):
+    """Read a bounded tail by the native (run_id, sequence) primary key."""
+    with closing(site._open("history")) as db:
+        _verify_formal_heartbeat_schema(db)
+        rows = db.execute(
+            "SELECT * FROM heartbeat_facts ORDER BY run_id DESC, sequence DESC LIMIT 256"
+        ).fetchall()
+    if not site.active():
+        raise PermissionError("Heartbeat recovery lease ended")
+    return tuple(rows)
+
+
 def require_unused_native_heartbeat_run(site, run_id: int) -> None:
     """Reject any previously published fact for this integer run, even out of slot range."""
     with closing(site._open("history")) as db:

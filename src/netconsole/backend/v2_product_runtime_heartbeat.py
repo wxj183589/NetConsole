@@ -96,9 +96,23 @@ class RuntimeHeartbeatFactory:
         })
         return True
 
+    def _retain_task_binding(self, slot, seal, admission):
+        if (not self._claimed or slot not in self.slots or admission.operation != "HEARTBEAT"
+                or (admission.site_id, admission.source_id, admission.generation_id,
+                    admission.device_id, admission.address_id, admission.role) != slot.scope()[2:8]):
+            raise PermissionError("Heartbeat task differs from the consumed slot")
+        self._publish(f"task-{slot.sequence}", {
+            **self._record("netconsole-v2-runtime-heartbeat-task"), "sequence": str(slot.sequence),
+            "task_id": str(admission.task_id), "session_id": str(admission.session_id),
+            "tasks_file_id": self.runtime.pins.tasks_file_id, "history_file_id": slot.history_file_id,
+            "raw_layer_id": slot.raw_layer_id, "directory_id": slot.directory_id,
+            "source_profile_file_id": self.runtime._local_profile_id, "receipt_sha256": seal.receipt_sha256,
+        })
+
     def __call__(self):
         return IntegerHeartbeatDesktopApplication.from_native_run(TrustedHeartbeatNativeRun(
             self.slots, _PERIOD_MS, _TIMEOUT_MS, _WINDOW_MS, self._retain, self._hold, self._claim,
+            retain_task_binding=self._retain_task_binding,
         ))
 
 
