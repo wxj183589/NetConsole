@@ -23,9 +23,9 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path, PurePosixPath
+from typing import Literal
 
-from netconsole.core.runtime_environment import test_data_root_base
-from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogTransport
+from netconsole.core.runtime_environment import repository_workspace_root
 from netconsole.services.local_network_services.syslog_facts_parser import _payload_fields
 from netconsole.services.local_network_services.v2_syslog_radio_event import (
     SyslogRadioEvent,
@@ -43,6 +43,7 @@ _MAX_FILE = 40 * 1024 * 1024  # Existing V1 recovered segment ceiling.
 _MAX_LINE = 1024 * 1024
 _MAX_BATCH_PAYLOAD = 32 * 1024 * 1024
 _MAX_BATCH_RAW = 256 * 1024 * 1024
+_MAX_GZIP_OVERHEAD = 64 * 1024
 _MAX_ROW_METADATA = 2048
 _DEVELOPMENT_ROOT = Path("D:/NetConsoleData-dev")
 _INDEX_TAIL = ("files", "rail_transit", "ground_unattended", "index.sqlite")
@@ -69,7 +70,7 @@ class LegacyWmeshCandidate:
     original_receive_time: str
     source_ip: str
     source_port: int
-    transport: IntegerSyslogTransport
+    transport: Literal["UDP", "TCP"]
     radio_event: SyslogRadioEvent
 
 
@@ -123,7 +124,7 @@ def _archive_path(root: Path, row: sqlite3.Row) -> tuple[Path, bool]:
     return root / (name + ".gz" if compressed else name), compressed
 
 
-def _read_regular_file(path: Path) -> bytes:
+def _read_regular_file(path: Path, maximum: int) -> bytes:
     if os.name == "nt":
         from netconsole.storage.v2_windows_capture_probe import _Win32
 
@@ -132,13 +133,13 @@ def _read_regular_file(path: Path) -> bytes:
             for parent in reversed(path.parents):
                 api.open_checked(parent, held, directory=True)
             handle, _identity = api.open_checked(path, held, directory=False, snapshot_reader=True)
-            return api.read_snapshot(handle, api.snapshot_length(handle, _MAX_FILE))
+            return api.read_snapshot(handle, api.snapshot_length(handle, maximum))
 
     for parent in reversed(path.parents):
         if not stat.S_ISDIR(parent.lstat().st_mode):
             raise ValueError("unsafe Raw ancestor")
     named = path.lstat()
-    if not stat.S_ISREG(named.st_mode) or named.st_nlink != 1 or named.st_size > _MAX_FILE:
+    if not stat.S_ISREG(named.st_mode) or named.st_nlink != 1 or named.st_size > maximum:
         raise ValueError("unsafe or excessive Raw file")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(path, flags), "rb") as stream:
@@ -161,7 +162,7 @@ def _verified_lines(root: Path, row: sqlite3.Row, numbers: set[int]) -> dict[int
             or not isinstance(target_hash, str) or _DIGEST.fullmatch(target_hash) is None):
         raise _EvidenceUnavailable("RAW_SEAL_UNAVAILABLE")
     try:
-        original = _read_regular_file(path)
+        original = _read_regular_file(path, target_size + (_MAX_GZIP_OVERHEAD if compressed else 0))
     except FileNotFoundError as exc:
         raise _EvidenceUnavailable("RAW_FILE_MISSING") from exc
     except (OSError, ValueError) as exc:
@@ -218,7 +219,9 @@ def _candidate(row: sqlite3.Row, line: bytes) -> LegacyWmeshCandidate:
         port = raw["source_port"]
         if type(port) is not int or not 1 <= port <= 65_535:
             raise ValueError("invalid source port")
-        transport = IntegerSyslogTransport(raw["transport"])
+        transport = raw["transport"]
+        if transport not in ("UDP", "TCP"):
+            raise ValueError("invalid transport")
     except (KeyError, ValueError, TypeError) as exc:
         raise _EvidenceUnavailable("TRANSPORT_METADATA_UNVERIFIED") from exc
     encoded = raw.get("raw_bytes_base64")
@@ -299,7 +302,7 @@ def _read_candidates(conn: sqlite3.Connection, root: Path, site_id: str) -> Lega
     for group in groups.values():
         declared = group[0]["size_bytes"]
         if type(declared) is int and 0 < declared <= _MAX_FILE:
-            raw_bytes += declared
+            raw_bytes += declared + (_MAX_GZIP_OVERHEAD if group[0]["raw_status"] == "RAW_PURGED" else 0)
             if raw_bytes > _MAX_BATCH_RAW:
                 raise ValueError("legacy WMESH source exceeds the total Raw scan budget")
         try:
@@ -341,7 +344,7 @@ def prepare_legacy_wmesh_conversion(index: Path, *, site_id: str) -> LegacyWmesh
         raise ValueError("an explicit absolute V1 Ground index path is required")
     expected = Path("sites", site_id, *_INDEX_TAIL)
     if not _DEVELOPMENT_ROOT.is_absolute() or index != _DEVELOPMENT_ROOT / expected:
-        test_runs = test_data_root_base(Path(__file__).parents[4]) / "_runs"
+        test_runs = repository_workspace_root(Path(__file__).parents[4]) / "test-data" / "NetConsole" / "_runs"
         if (not index.is_relative_to(test_runs) or len(index.relative_to(test_runs).parts) < 2 + len(expected.parts)
                 or Path(*index.parts[-len(expected.parts):]) != expected):
             raise ValueError("source must be the selected V1 development site or an isolated Workspace fixture")
