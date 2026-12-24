@@ -18,11 +18,20 @@
 | Syslog 收取与历史 | GroundNativeHistoryPlayback → syslog_control、history_index | 原始封段、按地址过滤的事实 | PARTIAL | TCP/UDP 跨启动查询、未解析原文与导出 |
 | 任务中心只读副本历史 | JobCenterView → PersistentTaskHistory | 允许历史读，限制原件操作 | INTEGRATED | Windows 桌面实测副本与正式局点切换 |
 | 车辆通信质量与历史 | GroundNativeCombinedHistory、nativeHistoryQuality | 采样时间、区间与分母 | PARTIAL | 对账站间区间、丢包和缺采，不推算在线率 |
-| 真实历史逐站导入并在正式页面回读 | 一次性工具与产品查询分开验收 | 清单、来源、逐站转换、重复与失败数 | PARTIAL | 验证四库写入、幂等重试、中断恢复和页面对账 |
+| 真实历史逐站导入并在正式页面回读 | 一次性工具与产品查询分开验收 | 四站 Static 转换、设备与 AC 分页核对、探测原文对账、WMESH 隔离导入 | PARTIAL | 完成正式启动及 History 回读，验证中断恢复与局点切换。隔离证据见下节 |
 
 本表长期滚动维护产品阶段 R0–R3，不是发布证书，也不是[原始架构矩阵](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md)的原 R0–R9 路线编号。唯一交付分支为 GitHub nc-v2；main 保留、不合并、不改。既有 [C15 34 项模块清单](C15-module-migration.md#34-项台账)覆盖 M01–M34（KEEP 6、REUSE 13、REFACTOR 13、REPLACE 0、DEPRECATE 2），是旧路径、长期处置及逐模块原验收条件的权威。本表按 ID 连接，不重做 G03 全量审计，只补最新证据、缺口和依赖，迁移决策不是切换授权。
 
 状态：NOT_STARTED 未开始，IN_PROGRESS 进行中，ISOLATED 仅隔离入口，PARTIAL 局部接入，PASS_WITH_EVIDENCE_CAVEATS 指定证据边界下通过，PASS 指定验收通过，BLOCKED 有先决阻塞，ACCEPTED 完整产品/现场验收已签，LEGACY_RETIRED 旧入口确已退役。默认、Windows、现场、退役各自取证；无证据不推断通过，不以提交数估算进度。
+
+## 四站真实数据隔离验证
+
+- **Static 与 FIT-AP**。`5885a4300` 完成四站隔离转换，纳入 298 台旧版设备。2,629 条 FIT-AP 资源中，1,633 条纳入，993 条因局点冲突隔离，3 条因缺少物理 MAC 证据隔离。重复导入被拒绝，四库 `quick_check` 和外键检查通过。
+- **设备及 AC 管理页面**。用 `10dd5c56d` 构建 Renderer 和 Electron，在真实隐藏窗口中使用 TEST 只读租约。设备页此前在 8 页逐台核对了 298 台设备及其 453 个地址。本次在有 950 条 FIT-AP 关联的局点复验，重开后保留已浏览的 600 条，续读 950 条顺序一致；仅从首批 100 条开始时，仍能精确搜索第 950 条，返回时保留查询条件。设备页 30 次 API GET，四站 AC 管理 88 次 API GET，AC 管理 22 页逐页同序核对全部 1,633 条关联，在线状态仍为未知。四库字节未改变。链路经过正式 preload、路由、IPC、API 和 SQLite，窗口及租约由测试注入。完整正式启动仍待验收。
+- **Quick Ping 与 Heartbeat**。Quick Ping 6,184 条原文完成精确地址对账。Heartbeat 744 条没有可核验的历史地址角色，保留原文。这两类对账均未写入原生 History。
+- **WMESH**。四站隔离 TEST 导入 2,258 条记录，全部保留为 `UNMAPPED`，覆盖 37 段、74 页。独立进程冷读确认原文、来源和纳秒时间一致，幂等重放未修改 History。去敏报告摘要为 `8a0a22964510d241ea7ce73bafba2482bb82f305fd1236f090b7e798d2678b54`。未验证正式 CONTROL 运行及正式 GUI。
+
+一次性工具及适用边界见[存储维护说明](../../../scripts/storage/README.md)。上述结果保留逐站隔离和来源限制，尚未覆盖完整正式启动、全部历史页面或现场验收。
 
 ## 长期研发执行规则
 
