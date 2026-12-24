@@ -5,6 +5,7 @@ import { identity, organizationTree } from './deviceInventoryIdentity'
 export { organizationTree } from './deviceInventoryIdentity'
 
 export interface InventoryScope { expectedSiteId: string; expectedLaunchId: string }
+export interface InventoryDetailPosition { fitApSearch: string; fitApCount: number }
 export function useDeviceInventory(scope: InventoryScope) {
   const rows = ref<InventoryDevice[]>([])
   const organizations = ref<IntegerCatalogOrganization[]>([])
@@ -27,6 +28,8 @@ export function useDeviceInventory(scope: InventoryScope) {
   const detail = ref<InventoryDetail>()
   const detailLoading = ref(false)
   const detailError = ref('')
+  const fitApSearchInput = ref('')
+  const fitApSearch = ref('')
   let rowRequest: AbortController | undefined
   let orgRequest: AbortController | undefined
   let detailRequest: AbortController | undefined
@@ -42,6 +45,7 @@ export function useDeviceInventory(scope: InventoryScope) {
     detail.value = undefined
     detailLoading.value = false
     detailError.value = ''
+    fitApSearchInput.value = ''; fitApSearch.value = ''
   }
 
   async function loadOrganizations() {
@@ -115,10 +119,11 @@ export function useDeviceInventory(scope: InventoryScope) {
     }
   }
 
-  async function showDetail(row: Pick<InventoryDevice, 'device_id'>, part?: 'addresses' | 'ports' | 'fit_aps') {
+  async function showDetail(row: Pick<InventoryDevice, 'device_id'>, part?: 'addresses' | 'ports' | 'fit_aps', position?: InventoryDetailPosition) {
     const id = identity(row.device_id)
     if (part && selected.value !== id) return
     if (!part) closeDetail()
+    if (position) fitApSearchInput.value = fitApSearch.value = position.fitApSearch
     selected.value = id
     detailRequest?.abort()
     const request = detailRequest = new AbortController()
@@ -129,12 +134,27 @@ export function useDeviceInventory(scope: InventoryScope) {
     try {
       const cursor = part ? prior?.[part].next_cursor : undefined
       if (part && (cursor == null || !prior?.[part].has_more)) return
-      const result = await getIntegerInventoryDetail(site, id, {
+      let result = await getIntegerInventoryDetail(site, id, {
         ...(part === 'addresses' ? { afterAddressId: cursor! } : part === 'ports' ? { afterPortId: cursor! }
-          : part === 'fit_aps' ? { afterFitApId: cursor! } : {}), signal: request.signal,
+          : part === 'fit_aps' ? { afterFitApId: cursor! } : {}), fitApSearch: fitApSearch.value, signal: request.signal,
       })
       if (request.signal.aborted || request !== detailRequest || selected.value !== id) return
       if (!sameScope(result, site, launch) || identity(result.device.device_id) !== id) throw new Error('设备详情身份已变更')
+      if (part === 'fit_aps' && result.device.kind !== 'ac') throw new Error('设备详情身份已变更')
+      if (result.device.kind === 'ac' && (!part || part === 'fit_aps')) {
+        validateFitApPage(result, part === 'fit_aps' ? cursor : undefined)
+        // Re-read previously viewed pages from Static instead of restoring stale facts.
+        while (position && result.fit_aps.items.length < position.fitApCount && result.fit_aps.has_more) {
+          const after = result.fit_aps.next_cursor!
+          const more = await getIntegerInventoryDetail(site, id, { afterFitApId: after,
+            fitApSearch: position.fitApSearch, signal: request.signal })
+          if (request.signal.aborted || request !== detailRequest || selected.value !== id) return
+          if (!sameScope(more, site, launch) || identity(more.device.device_id) !== id || more.device.kind !== 'ac') throw new Error('设备详情身份已变更')
+          validateFitApPage(more, after)
+          result = { ...result, fit_aps: { ...more.fit_aps, items: [...result.fit_aps.items, ...more.fit_aps.items] },
+            fit_ap_summary: more.fit_ap_summary }
+        }
+      }
       if (prior && part) {
         if (part === 'addresses') detail.value = { ...prior, addresses: { ...result.addresses, items: [...prior.addresses.items, ...result.addresses.items] } }
         else if (part === 'ports') detail.value = { ...prior, ports: { ...result.ports, items: [...prior.ports.items, ...result.ports.items] } }
@@ -144,6 +164,18 @@ export function useDeviceInventory(scope: InventoryScope) {
       if (!request.signal.aborted && request === detailRequest) detailError.value = cause instanceof Error ? cause.message : '设备详情读取失败'
     } finally {
       if (request === detailRequest) detailLoading.value = false
+    }
+  }
+
+  function validateFitApPage(result: InventoryDetail, after?: IntegerWireId | null) {
+    const ids = result.fit_aps.items.map(item => identity(item.device_id))
+    if (ids.some((id, index) => index ? BigInt(id) <= BigInt(ids[index - 1]) : after != null && BigInt(id) <= BigInt(after))
+      || (result.fit_aps.has_more && (!ids.length || result.fit_aps.next_cursor === null
+        || identity(result.fit_aps.next_cursor) !== ids.at(-1)))) throw new Error('关联 FIT-AP 分页状态无效')
+  }
+  function searchFitAps() {
+    if (!detailLoading.value && detail.value?.device.kind === 'ac') {
+      void showDetail(detail.value.device, undefined, { fitApSearch: fitApSearchInput.value.trim(), fitApCount: 0 })
     }
   }
 
@@ -168,7 +200,7 @@ export function useDeviceInventory(scope: InventoryScope) {
 
   return {
     rows, organizations, organizationsLoaded, tree, names, searchInput, search, group, kind, size, page, next, loading, loaded, error, organizationError,
-    selected, detail, detailLoading, detailError, load, loadOrganizations, searchDevices, selectGroup,
+    selected, detail, detailLoading, detailError, fitApSearchInput, fitApSearch, searchFitAps, load, loadOrganizations, searchDevices, selectGroup,
     previousPage, nextPage, showDetail, closeDetail, presentVerifiedDetail,
   }
 }

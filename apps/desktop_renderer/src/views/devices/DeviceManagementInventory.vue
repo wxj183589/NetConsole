@@ -17,7 +17,7 @@ import DeviceInventoryFacts from './DeviceInventoryFacts.vue'
 import { deviceDensityOptions, deviceLayoutKey, devicePaneLimits, readDeviceLayout } from './deviceLayout'
 import { loadUiPreference, readUiPreference, saveUiPreference } from '../../platform/uiPreferences'
 import type { InventoryDevice } from '../../api/v2DeviceInventory'
-import { useDeviceInventory } from './useDeviceInventory'
+import { useDeviceInventory, type InventoryDetailPosition } from './useDeviceInventory'
 import { useDeviceInventoryWrite } from './useDeviceInventoryWrite'
 import { identity } from './deviceInventoryIdentity'
 import { getRuntimeConfig, getPlatformAdapter } from '../../platform/runtime'
@@ -45,6 +45,7 @@ const {
   rows, tree, organizations, names, searchInput, group, kind, size, page, next, loading, loaded, error, organizationError,
   selected, detail, detailLoading, detailError, load, loadOrganizations, searchDevices, selectGroup,
   previousPage, nextPage, showDetail, closeDetail, presentVerifiedDetail,
+  fitApSearchInput, fitApSearch, searchFitAps,
 } = inventory
 const assignableTree = computed(() => {
   const disabled = new Set(organizations.value.filter(item=>item.retired).map(item=>String(item.org_id)))
@@ -243,7 +244,7 @@ async function saveAndPresent() {
   } catch { /* Never present malformed or stale readback. */ }
 }
 watch(selected, id => { if (id !== savedDetailId.value) savedDetailId.value = '' })
-const detailTrail = ref<string[]>([])
+const detailTrail = ref<({ deviceId: string } & InventoryDetailPosition)[]>([])
 function openDetail(row: InventoryDevice) {
   detailTrail.value = []
   void showDetail(row)
@@ -271,18 +272,19 @@ function openRelatedDevice(id: string, role: 'controller' | 'fit_ap') {
       ? record.device.kind === 'fit_ap' && record.controller_id !== null && identity(record.controller_id) === id
       : record.device.kind === 'ac' && record.fit_aps.items.some(item => identity(item.device_id) === id)
     if (!linked) return
-    detailTrail.value = [...detailTrail.value, selected.value]
+    detailTrail.value = [...detailTrail.value, { deviceId: selected.value, fitApSearch: fitApSearch.value,
+      fitApCount: record.fit_aps.items.length }]
     void showDetail({ device_id: id })
   } catch { /* Invalid relationship evidence cannot navigate. */ }
 }
 function returnToPreviousDevice() {
-  const id = detailTrail.value.at(-1)
-  if (!id || detailLoading.value) return
+  const previous = detailTrail.value.at(-1)
+  if (!previous || detailLoading.value) return
   const runtime = getRuntimeConfig()
   if (runtime.hostType !== 'electron' || runtime.integerPersistentReadOnly?.siteId !== props.expectedSiteId
     || runtime.integerPersistentReadOnly?.launchId !== props.expectedLaunchId) return
   detailTrail.value = detailTrail.value.slice(0, -1)
-  void showDetail({ device_id: id })
+  void showDetail({ device_id: previous.deviceId }, undefined, previous)
 }
 watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { detailTrail.value = [] }, { flush: 'sync' })
 watch(selected, value => { if (!value) detailTrail.value = [] })
@@ -446,7 +448,11 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
                 <DevicePortRegistration v-if="portCreateAllowed" :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :disabled="busy||detailLoading" @created="()=>detail&&showDetail(detail.device)"/>
               </section>
               <section v-if="detail.device.kind === 'ac'" class="device-detail-section"><h3>关联 FIT-AP</h3>
-                <p v-if="!detail.fit_aps.items.length">暂无关联 FIT-AP</p>
+                <el-input v-model="fitApSearchInput" data-testid="fit-ap-search" maxlength="100" clearable
+                  aria-label="查找关联 FIT-AP 名称或地址" placeholder="搜索名称或地址" :disabled="detailLoading"
+                  @keydown.enter="currentDetailScope() && searchFitAps()" />
+                <el-button link :disabled="detailLoading" @click="currentDetailScope() && searchFitAps()">查找 FIT-AP</el-button>
+                <p v-if="!detail.fit_aps.items.length">{{ fitApSearch ? '没有匹配的 FIT-AP' : '暂无关联 FIT-AP' }}</p>
                 <ul class="inventory-related-list"><li v-for="ap in detail.fit_aps.items" :key="String(ap.device_id)">
                   <el-button link type="primary" :disabled="detailLoading || detailTrail.length >= 20" @click="openRelatedDevice(String(ap.device_id), 'fit_ap')">{{ ap.name }}</el-button><span v-if="ap.retired"> · 已退役</span>
                 </li></ul>
