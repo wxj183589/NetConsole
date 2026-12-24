@@ -795,6 +795,9 @@ function residentProgressLabel(task: TaskItem): string {
             <p v-if="v2SyslogRun">Syslog TCP/UDP 统一采集
               <el-button link type="danger" :loading="v2SyslogStopping" :disabled="v2SyslogStopping || !v2CanIndividualStop || hasIndividualReceipt(syslogStopKey(v2SyslogRun.run_id,v2SyslogRun.session_id))" data-testid="v2-syslog-run-stop" @click="stopV2SyslogRun">{{ hasIndividualReceipt(syslogStopKey(v2SyslogRun.run_id,v2SyslogRun.session_id)) ? '归档已确认' : '停止并归档 Syslog' }}</el-button>
             </p>
+            <p v-if="v2Snapshot?.other_runs.find(run=>run.owner==='syslog')?.tasks_has_more" data-testid="v2-syslog-task-preview">
+              Syslog 当前运行仅展示最近 128 条任务，共 {{ v2Snapshot.other_runs.find(run=>run.owner==='syslog')?.tasks_total_count }} 条；完整记录请使用历史查询。
+            </p>
             <table v-if="v2TaskRows.length" class="v2-task-table">
               <thead><tr><th>任务</th><th>Task</th><th>Session</th><th>状态</th><th>Facts</th><th>Raw receipt SHA-256</th><th>结果</th><th>历史证据</th></tr></thead>
               <tbody><tr v-for="row in v2TaskRows" :key="row.taskId">

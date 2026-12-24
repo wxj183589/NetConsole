@@ -286,6 +286,11 @@ class _NativeRunHandoff:
             return self.writer.collection_tasks()
         return tuple(dict(row) for row in self._collection_tasks.values())
 
+    def collection_tasks_preview(self):
+        if self.writer is not None:
+            return self.writer.collection_tasks_preview()
+        return raw_run.collection_task_preview(self._collection_tasks)
+
     def readback_summary(self):
         return tuple(asdict(item) for item in self._facts_preview), self._facts_total
 
@@ -494,6 +499,10 @@ class IntegerSyslogDesktopRuntime:
             if self._native is None:
                 return ()
             return tuple(dict(item) for item in self._native.collection_tasks())
+
+    def collection_tasks_preview(self):
+        with self._lock:
+            return self._native.collection_tasks_preview() if self._native is not None else ((), 0)
 
     def closed_collection_entries(self, **selection):
         with self._lock:

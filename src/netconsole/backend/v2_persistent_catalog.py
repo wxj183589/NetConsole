@@ -2887,12 +2887,17 @@ def open_v2_persistent_catalog(
                         syslog_tasks = {"status": "NOT_STARTED", "tasks": []}
                         if syslog_application is not None:
                             try:
+                                if type(syslog_application) is ProductRuntimeSyslog:
+                                    rows, total = syslog_application.collection_tasks_preview()
+                                else:
+                                    rows = syslog_application.collection_tasks()
+                                    total = len(rows)
                                 syslog_tasks = {
-                                    "status": "READ",
+                                    "status": "READ", "total_count": total,
                                     "tasks": [
                                         {**row, "task_id": encode_id(row["task_id"]),
                                          "session_id": encode_id(row["session_id"])}
-                                        for row in syslog_application.collection_tasks()
+                                        for row in rows
                                     ],
                                 }
                             except (OSError, RuntimeError, TypeError, ValueError, KeyError):
@@ -2901,6 +2906,9 @@ def open_v2_persistent_catalog(
                             "owner": "syslog", "identity_origin": "HOST_BOUND_RUN",
                             "run_id": encode_id(raw_scope.run_id), "session_id": encode_id(raw_scope.session_id),
                             "tasks_binding": syslog_tasks["status"], "tasks": syslog_tasks["tasks"],
+                            **({"tasks_total_count": syslog_tasks["total_count"],
+                                "tasks_has_more": syslog_tasks["total_count"] > len(syslog_tasks["tasks"])}
+                               if type(syslog_application) is ProductRuntimeSyslog and syslog_tasks["status"] == "READ" else {}),
                             **({"individual_stop_available":not syslog_application.shutdown_resources_released} if type(syslog_application) is ProductRuntimeSyslog else {}),
                         })
                 finally:

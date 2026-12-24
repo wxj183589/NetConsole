@@ -142,6 +142,10 @@ class ProductRuntimeSyslog:
     def collection_tasks(self):
         return self._owner.collection_tasks() if self._owner is not None else ()
 
+    def collection_tasks_preview(self):
+        owner = self._owner
+        return owner.collection_tasks_preview() if owner is not None else ((), 0)
+
     def save_config(self, config, expected_revision):
         # Do not stop another live or unresolved owner just because settings
         # were edited. GUI controls ordered stop, confirmation and fresh start.

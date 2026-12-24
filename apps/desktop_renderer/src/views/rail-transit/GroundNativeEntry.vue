@@ -344,6 +344,9 @@ async function changeTab(tab: string | number) {
     <p v-if="unattendedStatus?.state === 'OPEN' && !unattendedStatus.aggregate_start_available && !unattendedStatus.aggregate_request_pending && !unattendedStatus?.cycle?.active" class="v2-unattended-boundary">
       当前请在各业务页分别启动，尚不支持全部业务一次启动。采集资源占用、等待及失败按实际状态显示。
     </p>
+    <p v-if="unattendedTasks?.other_runs.find(run=>run.owner==='syslog')?.tasks_has_more" data-testid="v2-unattended-syslog-task-preview">
+      Syslog 当前运行仅展示最近 128 条任务，共 {{ unattendedTasks.other_runs.find(run=>run.owner==='syslog')?.tasks_total_count }} 条；完整记录请使用历史查询。
+    </p>
     <div v-if="unattendedHistoryTasks.length" class="v2-unattended-history" data-testid="v2-unattended-history-feedback" aria-label="已持久化无人值守任务">
       <span v-for="task in unattendedHistoryTasks" :key="`${task.owner}-${task.taskId}-${task.sessionId}`">
         {{ task.owner }} · {{ task.state }} · {{ task.outcome }} · 事实 {{ task.factCount ?? '—' }}

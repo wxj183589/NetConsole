@@ -166,6 +166,7 @@ onBeforeUnmount(reset)
             <span v-if="run.session_id !== null"> · Session ID {{ run.session_id }}</span>
             · {{ taskBindingLabels[run.tasks_binding] }}
           </p>
+          <p v-if="run.tasks_has_more">当前运行仅展示最近 128 条任务，共 {{ run.tasks_total_count }} 条；完整记录请使用历史查询。</p>
           <ul v-if="run.tasks.length">
             <li v-for="task in run.tasks" :key="task.task_id">
               Task {{ task.task_id }} · Session {{ task.session_id }} · {{ task.state }}
