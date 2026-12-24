@@ -72,6 +72,7 @@ const groupFilter = ref<string[]>([])
 const snapshotType = ref('')
 const loading = ref(false)
 const saveSubmitting = ref(false)
+const snapshotDeleteSubmitting = ref(false)
 const snapshotQuery = usePageQuery(async (scope: string, signal) => {
   const [id, type] = JSON.parse(scope) as [number, string]
   return listConfigSnapshots(id, type, signal)
@@ -418,10 +419,12 @@ async function compareDevices(): Promise<void> {
 }
 
 async function deleteSelectedSnapshots(): Promise<void> {
+  if (snapshotDeleteSubmitting.value) return
   if (!selectedSnapshots.value.length) {
     ElMessage.info('请先选择快照')
     return
   }
+  snapshotDeleteSubmitting.value = true
   try {
     const deletedIds = new Set(selectedSnapshots.value.map((snapshot) => snapshot.id))
     const preview = await issueSnapshotDelete([...deletedIds])
@@ -434,6 +437,8 @@ async function deleteSelectedSnapshots(): Promise<void> {
     ElMessage.success('快照删除任务已提交')
   } catch (cause) {
     if (cause !== 'cancel' && cause !== 'close') ElMessage.error(cause instanceof Error ? cause.message : '快照删除任务提交失败')
+  } finally {
+    snapshotDeleteSubmitting.value = false
   }
 }
 
@@ -728,7 +733,7 @@ function formatBytes(value: number | null): string {
       </div>
 
       <div class="content-card snapshot-card">
-        <div class="card-heading"><div><h2>快照历史</h2><p>{{ selectedDevice?.name || '请选择设备' }} · 左右选择在切换设备或类型后仍保留</p></div><div class="heading-actions"><el-select v-model="snapshotType" clearable placeholder="配置类型" @change="loadSnapshots"><el-option label="运行配置" value="running" /><el-option label="保存配置" value="saved" /><el-option label="差异" value="diff" /></el-select><el-button :disabled="!selectedDevice || !isFeatureEnabled('capability.config_collection.diff')" @click="compareLatest">最新差异</el-button><el-button :disabled="!selectedSnapshots.length || !isFeatureEnabled('capability.config_collection.export')" @click="exportSelectedSnapshots">导出 ZIP</el-button><el-button :icon="Delete" :disabled="!selectedSnapshots.length || !isFeatureEnabled('capability.config_collection.delete')" @click="deleteSelectedSnapshots">删除历史</el-button></div></div>
+        <div class="card-heading"><div><h2>快照历史</h2><p>{{ selectedDevice?.name || '请选择设备' }} · 左右选择在切换设备或类型后仍保留</p></div><div class="heading-actions"><el-select v-model="snapshotType" clearable placeholder="配置类型" @change="loadSnapshots"><el-option label="运行配置" value="running" /><el-option label="保存配置" value="saved" /><el-option label="差异" value="diff" /></el-select><el-button :disabled="!selectedDevice || !isFeatureEnabled('capability.config_collection.diff')" @click="compareLatest">最新差异</el-button><el-button :disabled="!selectedSnapshots.length || !isFeatureEnabled('capability.config_collection.export')" @click="exportSelectedSnapshots">导出 ZIP</el-button><el-button :icon="Delete" :disabled="!selectedSnapshots.length || snapshotDeleteSubmitting || !isFeatureEnabled('capability.config_collection.delete')" @click="deleteSelectedSnapshots">删除历史</el-button></div></div>
         <div class="comparison-basket" aria-label="配置快照左右选择篮">
           <div class="snapshot-choice" data-testid="left-snapshot-choice"><span>左侧快照</span><strong>{{ snapshotChoiceLabel(effectiveLeftSnapshotChoice) }}</strong><small>{{ comparisonPairSource }}</small><el-button v-if="comparisonPairSource === '手动指定'" link :disabled="!leftSnapshotChoice" @click="clearSnapshotChoice('left')">清除</el-button></div>
           <div class="snapshot-choice" data-testid="right-snapshot-choice"><span>右侧快照</span><strong>{{ snapshotChoiceLabel(effectiveRightSnapshotChoice) }}</strong><small>{{ comparisonPairSource }}</small><el-button v-if="comparisonPairSource === '手动指定'" link :disabled="!rightSnapshotChoice" @click="clearSnapshotChoice('right')">清除</el-button></div>
