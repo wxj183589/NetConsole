@@ -297,6 +297,31 @@ describe('JobCenterView V2 product integration', () => {
     }finally{confirmRelease?.(false);evidenceRelease?.(live);wrapper.unmount()}
   })
 
+  it('does not let delayed task evidence re-enable a verified stopped target or disable its sibling',async()=>{
+    const live={...snapshot(),heartbeat_batch_windows:[
+      {run_id:'55',address:'192.0.2.55',role:'PRIMARY',state:'RUNNING',individual_stop_available:true},
+      {run_id:'56',address:'192.0.2.56',role:'BACKUP',state:'RUNNING',individual_stop_available:true},
+    ]}
+    mocks.getIntegerUnattendedTasks.mockResolvedValue(live)
+    mocks.stopIntegerHeartbeatWindow.mockResolvedValue({drain:'DRAINED',native_state:'STOPPED'})
+    let release!:(value:typeof live)=>void
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    try{
+      await flushPromises()
+      mocks.getIntegerUnattendedTasks.mockReturnValueOnce(new Promise(resolve=>release=resolve))
+      const controls=wrapper.findAll('[data-testid="v2-heartbeat-batch-window-stop"]')
+      await controls[0]!.trigger('click');await flushPromises()
+      expect(controls[0]!.attributes('disabled')).toBeDefined()
+      expect(controls[0]!.text()).toBe('退出已确认')
+      expect(controls[1]!.attributes('disabled')).toBeUndefined()
+      release(live);await flushPromises()
+      expect(controls[0]!.attributes('disabled')).toBeDefined()
+      await controls[0]!.trigger('click');await controls[1]!.trigger('click');await flushPromises()
+      expect(mocks.stopIntegerHeartbeatWindow).toHaveBeenCalledTimes(2)
+      expect(mocks.stopIntegerHeartbeatWindow).toHaveBeenLastCalledWith(scope,'56')
+    }finally{release?.(live);wrapper.unmount()}
+  })
+
   it('stops unified TCP/UDP Syslog run, not a segment or unrelated owner',async()=>{
     const live=snapshot()
     live.other_runs.push({owner:'syslog',identity_origin:'HOST_BOUND_RUN',run_id:'30',session_id:'31',tasks_binding:'READ',tasks:[{task_id:'32',session_id:'31',operation:'SYSLOG',state:'RUNNING',outcome:null,fact_count:null}]} as any)
