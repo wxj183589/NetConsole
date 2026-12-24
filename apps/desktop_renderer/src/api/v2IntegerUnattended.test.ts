@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import {
-  getIntegerUnattendedStatus, stopIntegerUnattended, getIntegerUnattendedTasks, getIntegerSavedUnattendedPlan, saveIntegerUnattendedPlan, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, stopIntegerSyslogRun, type IntegerUnattendedStatus,
+  getIntegerUnattendedStatus, startIntegerUnattended, stopIntegerUnattended, getIntegerUnattendedTasks, getIntegerSavedUnattendedPlan, saveIntegerUnattendedPlan, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, stopIntegerSyslogRun, type IntegerUnattendedStatus,
 } from './v2IntegerUnattended'
 
 const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
@@ -347,4 +347,16 @@ it('saves only exact plan and CAS witness, and refuses mismatched fresh return e
   await expect(saveIntegerUnattendedPlan(scope,chosen,'b'.repeat(64),'c'.repeat(64))).rejects.toThrow('回读未确认')
   await expect(saveIntegerUnattendedPlan(scope,{...chosen,quick_ping_targets:[{device_id:'4\n',address_id:'5'}]},null,'c'.repeat(64))).rejects.toThrow('有效')
   expect(fetchMock).toHaveBeenCalledTimes(2)
+})
+
+
+it.each(['RETAINED','RETAINED_PARTIAL'])('accepts explicit existing Syslog owner result %s but never from a finite owner',async reused=>{
+  const selection={quick_ping_targets:[{device_id:'4',address_id:'5'}],heartbeat_targets:[],syslog:true,syslog_revision:'c'.repeat(64)}
+  const response={...ready,owners:{...ready.owners,quick_ping:{configured:true,state:'READY',drain:'NOT_PROBED'}},
+    start_results:[{owner:'quick_ping',status:'QUEUED'},{owner:'syslog',status:reused}]}
+  const fetchMock=vi.fn(async()=>json(response,202))
+  vi.stubGlobal('fetch',fetchMock)
+  expect(await startIntegerUnattended(scope,selection)).toEqual(response)
+  fetchMock.mockResolvedValueOnce(json({...response,start_results:[{owner:'quick_ping',status:reused},{owner:'syslog',status:'ACCEPTED'}]},202))
+  await expect(startIntegerUnattended(scope,selection)).rejects.toThrow('启动结果未确认')
 })

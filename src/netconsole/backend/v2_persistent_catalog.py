@@ -3124,10 +3124,39 @@ def open_v2_persistent_catalog(
                             raise HTTPException(409, "Quick Ping owner is already admitted", headers=_NO_STORE)
                 if (heartbeat is not None or heartbeat_targets) and (runtime_heartbeat_batch.busy or heartbeat_owner.status()["drained"] is not True):
                     raise HTTPException(409, "Heartbeat owner is already admitted", headers=_NO_STORE)
+                retained_instance = retained_scope = None
+
+                def verified_retained_syslog(application):
+                    # Reuse is only an explicit finite-work recovery with the
+                    # already pinned current launch's live Syslog run. Never
+                    # reopen it or allocate a new Raw run.
+                    if (type(application) is not ProductRuntimeSyslog or application.shutdown_resources_released
+                            or application.current_scope is None or application.current_scope.site_id != site.site_id
+                            or application.saved_revision != syslog_revision or application.saved_listener != config):
+                        return None
+                    try:
+                        status = syslog_status(application)
+                    except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                        return None
+                    if (status["state"] not in {"RUNNING","PARTIAL"} or status["storage"].get("closed") is not False
+                            or status["loss"].get("failure_code")):
+                        return None
+                    actual = ((config.tcp_enabled,status["tcp_address"]), (config.udp_enabled,status["udp_address"]))
+                    expected = {"host":config.address,"port":config.port}
+                    if any(address is not None and (not enabled or address != expected) for enabled,address in actual):
+                        return None
+                    live = sum(address is not None for _,address in actual)
+                    if not live or (status["state"] == "RUNNING" and live != sum(enabled for enabled,_ in actual)):
+                        return None
+                    return "RETAINED" if status["state"] == "RUNNING" else "RETAINED_PARTIAL"
+
                 if syslog_revision is not None:
                     with syslog_lock:
                         if syslog_application is not None and not syslog_application.shutdown_resources_released:
-                            raise HTTPException(409, "Syslog owner is already admitted", headers=_NO_STORE)
+                            if (not (targets or heartbeat is not None or heartbeat_targets)
+                                    or verified_retained_syslog(syslog_application) is None):
+                                raise HTTPException(409, "Syslog owner is already admitted or unconfirmed", headers=_NO_STORE)
+                            retained_instance,retained_scope=syslog_application,syslog_application.current_scope
 
                 with live_targets_lock:
                     if quick_ping_stopping.is_set() or not site.active():
@@ -3154,6 +3183,15 @@ def open_v2_persistent_catalog(
                     except (HTTPException, OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                         results.append({"owner": name, "status": "UNCONFIRMED"})
 
+                if retained_scope is not None:
+                    with syslog_lock:
+                        retained=(verified_retained_syslog(syslog_application)
+                                  if syslog_application is retained_instance and syslog_application.current_scope==retained_scope
+                                  and not syslog_stopping.is_set() and not quick_ping_stopping.is_set() else None)
+                        if retained is None:
+                            raise HTTPException(409,"existing Syslog owner changed before resuming selected finite capture",headers=_NO_STORE)
+                        results.append({"owner":"syslog","status":retained})
+
                 def start_saved_syslog():
                     with syslog_application_for(response, site_id, requested_launch) as application:
                         application.refresh_idle_config()
@@ -3165,7 +3203,7 @@ def open_v2_persistent_catalog(
                 if period is not None:
                     # Start the saved listener only once. Its actual Raw
                     # owner remains live while finite sibling windows renew.
-                    if syslog_revision is not None:
+                    if syslog_revision is not None and retained_scope is None:
                         attempt("syslog", start_saved_syslog)
                     wire_targets = {"targets": [{"device_id":str(target.device_id),"address_id":str(target.address_id)}
                                                 for target in targets]}
@@ -3285,7 +3323,7 @@ def open_v2_persistent_catalog(
 
                 if heartbeat is not None and not heartbeat_collides:
                     attempt("heartbeat", lambda: heartbeat_owner.start(heartbeat))
-                if syslog_revision is not None:
+                if syslog_revision is not None and retained_scope is None:
                     attempt("syslog", start_saved_syslog)
                 # The existing batch endpoint waits for its native scheduler
                 # jobs; start the persistent sources first so they actually

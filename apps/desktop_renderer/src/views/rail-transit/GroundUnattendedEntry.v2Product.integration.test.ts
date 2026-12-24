@@ -32,7 +32,7 @@ const runtime = vi.hoisted(() => ({
   heartbeatBatch: undefined as Record<string,unknown> | undefined,
   liveTargets: undefined as Array<Record<string,unknown>> | undefined,
   reservedOwners: undefined as string[] | undefined, heartbeatReady:false, heartbeatStartBody:undefined as unknown,
-  planCapability:false, savedPlan:undefined as Record<string,unknown>|undefined, savedPutBody:undefined as unknown,
+  planCapability:false, savedPlan:undefined as Record<string,unknown>|undefined, savedPutBody:undefined as unknown,syslogStartResult:"PARTIAL",
 }))
 vi.mock('../../router/v2ProductGuard', () => ({ isV2ProductMode: () => runtime.product }))
 vi.mock('../../platform/runtime', async importOriginal => ({
@@ -188,7 +188,7 @@ function installTransport() {
            task_count:16,observed:1,raw_only:0,unobserved:15,failed:0,pending:0},
         ]}
         return response({...aggregateSnapshot(),start_results:[
-          {owner:'heartbeat',status:'QUEUED'},{owner:'syslog',status:'PARTIAL'},{owner:'quick_ping',status:'QUEUED'},
+          {owner:'heartbeat',status:'QUEUED'},{owner:'syslog',status:runtime.syslogStartResult},{owner:'quick_ping',status:'QUEUED'},
         ]},202)
       }
       case 'unattended/stop': {
@@ -266,7 +266,7 @@ beforeEach(() => {
   runtime.requests.length = 0
   runtime.taskRuns = []
   runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false;runtime.taskGate=undefined;runtime.failStatus=false;runtime.loseStopResponse=false; runtime.failCatalog=false;runtime.failListener=false;runtime.catalogGate=undefined;runtime.batchMode=false
-  runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.ownerStates={};runtime.resourceAction=undefined;runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined;runtime.reservedOwners=undefined;runtime.heartbeatReady=false;runtime.heartbeatStartBody=undefined;runtime.planCapability=false;runtime.savedPlan=undefined;runtime.savedPutBody=undefined
+  runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.ownerStates={};runtime.resourceAction=undefined;runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined;runtime.reservedOwners=undefined;runtime.heartbeatReady=false;runtime.heartbeatStartBody=undefined;runtime.planCapability=false;runtime.savedPlan=undefined;runtime.savedPutBody=undefined;runtime.syslogStartResult="PARTIAL"
   runtime.listeners.clear()
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: siteId, display_name: 'Synthetic site', revision: launchId })
@@ -381,8 +381,8 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
     } finally { wrapper.unmount() }
   })
 
-  it('starts selected current Catalog addresses and saved listener through one native plan while stop stays available', async () => {
-    runtime.aggregateAvailable=true
+  it.each([['PARTIAL','部分启动或完成'],['RETAINED','保留正在运行的原采集任务（未重新监听）'],['RETAINED_PARTIAL','保留部分可用的原采集任务（未重新监听）']])('starts selected addresses and displays actual Syslog result %s without another listener start', async (syslogResult,label) => {
+    runtime.aggregateAvailable=true;runtime.syslogStartResult=syslogResult
     let release!:()=>void
     runtime.startGate=new Promise<void>(resolve=>{release=resolve})
     const wrapper=await openPage('heartbeat')
@@ -408,7 +408,7 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       expect(countPath('/heartbeat/start')).toBe(0)
       expect(countPath('/syslog/reopen')).toBe(0)
       release();await flushPromises()
-      expect(plan.text()).toContain('Syslog · 部分启动或完成')
+      expect(plan.text()).toContain('Syslog · '+label)
       await vi.waitFor(()=>expect(wrapper.get('[data-testid="v2-unattended-cycle"]').text()).toContain('已结束 1 轮'))
       expect(wrapper.get('[data-testid="v2-unattended-cycle"]').text()).toContain('快速 Ping · 轮次已完成')
       expect(wrapper.get('[data-testid="v2-heartbeat-batch"]').text()).toContain('主 192.0.2.10 · 已结束部分窗口')
