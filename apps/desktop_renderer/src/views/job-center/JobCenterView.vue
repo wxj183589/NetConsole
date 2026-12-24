@@ -170,7 +170,8 @@ const v2TaskRows = computed<V2TaskRow[]>(() => {
       label:'FIT-AP 光衰'+(preparation?` · ${preparation.address}（${preparation.role==='BACKUP'?'备用':'主用'}）`:''),
       state:task.state,result:preparation?(preparation.terminal_unconfirmed?'准备失败，原任务结束待确认':'准备失败，未执行采集'):task.outcome||'NOT_COMPLETED',
       factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,
-      replayRaw:!preparation&&(task.outcome==='OBSERVED'||task.outcome==='RAW_ONLY'),
+      replayRaw:!preparation&&(task.outcome==='OBSERVED'||task.outcome==='RAW_ONLY'||
+        task.state==='FAILED'&&task.outcome==='FAILED'&&typeof task.raw_receipt_sha256==='string'&&/^[a-f0-9]{64}$/.test(task.raw_receipt_sha256)),
       cancelable:!preparation&&task.individual_cancel_available,
       unmountedPreparation:!!preparation,opticalRecoveryBatchId:preparation?.recovery_available?preparation.batch_id:undefined})
   }

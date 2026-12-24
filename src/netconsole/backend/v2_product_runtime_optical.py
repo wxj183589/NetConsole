@@ -12,7 +12,7 @@ from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoord
 from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
 from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task, read_collection_tasks,
+    CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task, read_collection_tasks, read_failed_optical_raw_binding,
 )
 from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest, _read_current_fit_ap_address
 from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current
@@ -143,6 +143,35 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
         state = super().unattended_state
         return "STOPPED" if state == "NOT_STARTED" and self._cancelled_unstarted else state
 
+    def failed_raw_receipt(self,site,task):
+        """A stopped FAILED owner may advertise only its exact sealed receipt.
+
+        Drain confirmation already independently verified the original pinned
+        Raw pair. Polling checks only its mirrored Tasks/History index; the
+        ordinary replay route revalidates and reads the actual Raw bytes.
+        """
+        if (task.state,task.outcome,task.fact_count)!=("FAILED","FAILED",None):
+            return None
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            proof=self._readback
+            admission=self._runtime_binding.admission
+            if (proof is None or proof is not self._drain_readback or proof.admission!=admission
+                or proof.outcome!="FAILED" or proof.count is not None or self._close_unconfirmed
+                or not self._stop.is_set() or (task.task_id,task.session_id,task.operation)!=(admission.task_id,admission.session_id,admission.operation)):
+                return None
+            item=read_failed_optical_raw_binding(site,admission=admission,locator=proof.raw_locator,
+                receipt_sha256=proof.receipt_sha256,raw_file_id=proof.raw_file_id,receipt_file_id=proof.receipt_file_id)
+            if item.observed_at_ns!=task.completed_at_ns:
+                return None
+            return item.raw_receipt_sha256
+        except (OSError,RuntimeError,ValueError,DatabaseError):
+            # Receipt readback uncertainty must not hide the real FAILED task.
+            return None
+        finally:
+            self._lock.release()
+
     def task_snapshot(self):
         item = self._runtime_binding.admission
         snapshot = {"session_id": encode_id(item.session_id), "status": "UNAVAILABLE", "tasks": []}
@@ -178,16 +207,17 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
 
     def _control_row(self,item,scheduler,site):
         task=read_collection_task(site,item.owner._runtime_binding.admission.task_id)
-        return self._control_row_from_status(item,scheduler,task)
+        return self._control_row_from_status(item,scheduler,site,task)
 
-    def _control_row_from_status(self,item,scheduler,task):
+    def _control_row_from_status(self,item,scheduler,site,task):
         owner=item.owner;a=owner._runtime_binding.admission
         if task is None or (task.task_id,task.session_id,task.operation)!=(a.task_id,a.session_id,"FIT_AP_OPTICAL"):
             raise PermissionError("exact optical persisted task unavailable")
         key=catalog_collection_job_id(self.operation,a.site_id,item.device_id)
         active=scheduler.owns_job(key,owner) or self.batch is not None and self.batch.owns_active_dispatch(item.request_id)
         return {"task_id":encode_id(task.task_id),"session_id":encode_id(task.session_id),"operation":task.operation,"state":task.state,
-                "outcome":task.outcome,"fact_count":task.fact_count,"individual_cancel_available":active or task.state in {"ADMITTED","DISPATCH_CLAIMED","RUNNING","DRAIN_UNCONFIRMED"}}
+                "outcome":task.outcome,"fact_count":task.fact_count,"individual_cancel_available":active or task.state in {"ADMITTED","DISPATCH_CLAIMED","RUNNING","DRAIN_UNCONFIRMED"},
+                **({"raw_receipt_sha256":owner.failed_raw_receipt(site,task)} if task.state=="FAILED" else {})}
 
     def control_tasks(self,scheduler):
         from netconsole.backend.v2_product_runtime_mesh import _MAX_RETAINED
@@ -202,7 +232,7 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
             with self._admission.hold_site() as (site,_,__):
                 statuses=read_collection_tasks(site,ids)
                 for item in items:
-                    try:rows.append(self._control_row_from_status(item,scheduler,statuses.get(item.owner._runtime_binding.admission.task_id)))
+                    try:rows.append(self._control_row_from_status(item,scheduler,site,statuses.get(item.owner._runtime_binding.admission.task_id)))
                     except (OSError,RuntimeError,ValueError,DatabaseError):continue
                 if candidates is not None:
                     active_count=sum(row["individual_cancel_available"] for row in rows)

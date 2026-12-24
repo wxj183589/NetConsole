@@ -840,7 +840,60 @@ def test_optical_job_center_direct_native_drain_preserves_ap_and_controller_fenc
         assert result.status_code==200 and result.json()["state"]=="FAILED" and result.json()["drain"]=="DRAINED" and f.runtime.collector_guard_drained
         proof=f.coordinator.read_collection_evidence(int(row["task_id"]))
         assert proof.task.state=="FAILED" and proof.payload==f.payload
+        from netconsole.repositories import v2_persistent_collection_tasks as repository
+        def no_raw_scan(*args,**kwargs):
+            pytest.fail("TaskCenter summary must not reread Raw payload")
+        with monkeypatch.context() as check:
+            check.setattr(repository,"_read_bounded",no_raw_scan)
+            shown=next(task for task in client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()["optical_tasks"]
+                       if str(task["task_id"])==str(row["task_id"]))
+        assert shown["state"]=="FAILED" and shown["outcome"]=="FAILED" and shown["individual_cancel_available"] is False
+        assert shown["fact_count"] is None and shown["raw_receipt_sha256"]==proof.item.raw_receipt_sha256
+        raw_query={"site_id":scope["site_id"],"requested_launch_id":scope["launch_id"]}
+        raw=client.get(f"/api/v2/integer/collection-history/{row['task_id']}/raw",params=raw_query,headers=headers)
+        assert raw.status_code==200 and raw.content==f.payload and raw.headers["x-netconsole-raw-receipt-sha256"]==shown["raw_receipt_sha256"]
+        # Metadata drift must not erase the real FAILED Task, nor advertise a
+        # receipt that no longer matches its original verified owner proof.
+        with closing(f.site._open("history",writable=True)) as db,db:
+            db.execute("UPDATE collection_history_index SET raw_receipt_sha256=? WHERE task_id=?",("0"*64,int(row["task_id"])))
+        tampered=next(task for task in client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()["optical_tasks"]
+                      if str(task["task_id"])==str(row["task_id"]))
+        assert tampered["state"]=="FAILED" and tampered.get("raw_receipt_sha256") is None
+        raw=client.get(f"/api/v2/integer/collection-history/{row['task_id']}/raw",params=raw_query,headers=headers)
+        assert raw.status_code in (403,503)
+        with closing(f.site._open("history",writable=True)) as db,db:
+            db.execute("UPDATE collection_history_index SET raw_receipt_sha256=? WHERE task_id=?",(proof.item.raw_receipt_sha256,int(row["task_id"])))
+        with closing(f.site._open("tasks",writable=True)) as db,db:
+            db.execute("UPDATE collection_admissions SET raw_receipt_sha256=? WHERE task_id=?",("0"*64,int(row["task_id"])))
+        tampered=next(task for task in client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()["optical_tasks"]
+                      if str(task["task_id"])==str(row["task_id"]))
+        assert tampered["state"]=="FAILED" and tampered.get("raw_receipt_sha256") is None
+        raw=client.get(f"/api/v2/integer/collection-history/{row['task_id']}/raw",params=raw_query,headers=headers)
+        assert raw.status_code in (403,503)
+        with closing(f.site._open("tasks",writable=True)) as db,db:
+            db.execute("UPDATE collection_admissions SET raw_receipt_sha256=? WHERE task_id=?",(proof.item.raw_receipt_sha256,int(row["task_id"])))
+        raw=client.get(f"/api/v2/integer/collection-history/{row['task_id']}/raw",params=raw_query,headers=headers)
+        assert raw.status_code==200 and raw.content==f.payload
         assert client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["state"]=="OPEN"
+    cold=_ReadOnlySite(f.site.directory,f.site.site_id,Event())
+    try:
+        item,payload,_receipt=repository.read_collection_raw_evidence(cold,int(row["task_id"]))
+        assert item==proof.item and payload==f.payload
+        assert repository.read_collection_task(cold,int(row["task_id"])).state=="FAILED"
+        with closing(f.site._open("tasks",writable=True)) as db,db:
+            db.execute("UPDATE collection_admissions SET raw_receipt_sha256=? WHERE task_id=?",("0"*64,int(row["task_id"])))
+        try:
+            with pytest.raises(PermissionError):
+                repository.read_collection_raw_evidence(cold,int(row["task_id"]))
+        finally:
+            with closing(f.site._open("tasks",writable=True)) as db,db:
+                db.execute("UPDATE collection_admissions SET raw_receipt_sha256=? WHERE task_id=?",(proof.item.raw_receipt_sha256,int(row["task_id"])))
+        with pytest.raises((PermissionError,ValueError)):
+            repository._read_completed_raw_binding(cold,operation=item.operation,locator=item.raw_locator,
+                source_id=item.source_id,generation_id=item.generation_id,device_id=item.device_id,address_id=item.address_id,
+                role=item.role,fact_count=None,receipt_sha256=item.raw_receipt_sha256)
+    finally:
+        cold.closed.set()
 
 
 @pytest.mark.parametrize("drift",["before-ac","before-address","after-admission-ac","after-admission-address","after-registered-ac"])

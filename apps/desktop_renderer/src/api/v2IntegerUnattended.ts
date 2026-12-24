@@ -223,6 +223,8 @@ export async function getIntegerUnattendedTasks(
       task.operation!=='FIT_AP_OPTICAL'||!['ADMITTED','DISPATCH_CLAIMED','RUNNING','COMPLETED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(task.state)||
       !(task.outcome===null||['OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(task.outcome))||
       !(task.fact_count===null||Number.isSafeInteger(task.fact_count)&&task.fact_count>=0)||typeof task.individual_cancel_available!=='boolean'||
+      (task.raw_receipt_sha256!=null&&(typeof task.raw_receipt_sha256!=='string'||!/^[a-f0-9]{64}$/.test(task.raw_receipt_sha256)||
+        task.state==='FAILED'&&(task.outcome!=='FAILED'||task.fact_count!==null||task.individual_cancel_available)))||
       (task.preparation!==undefined&&(!task.preparation||typeof task.preparation.batch_id!=='string'||!/^[a-f0-9]{32}$/.test(task.preparation.batch_id)||
         typeof task.preparation.address!=='string'||task.preparation.address.length>45||!/^[0-9a-fA-F:.]+$/.test(task.preparation.address)||
         !['PRIMARY','BACKUP'].includes(task.preparation.role)||typeof task.preparation.terminal_unconfirmed!=='boolean'||typeof task.preparation.recovery_available!=='boolean'||

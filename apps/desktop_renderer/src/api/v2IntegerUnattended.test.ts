@@ -284,3 +284,15 @@ it('validates the independent MESH current tasks and rejects wrong target/owner 
     await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('MESH')
   }
 })
+
+it('accepts FAILED optical Raw only with exact digest and no verified Facts or cancellation',async()=>{
+  const task={task_id:31,session_id:32,operation:'FIT_AP_OPTICAL',state:'FAILED',outcome:'FAILED',fact_count:null,raw_receipt_sha256:'a'.repeat(64),individual_cancel_available:false}
+  const snapshot={...ready,coverage:'CURRENT_HOST_BOUND_ONLY',quick_ping_task:{status:'NOT_BOUND',task:null},other_runs:[],optical_tasks:[task]}
+  const fetchMock=vi.fn().mockResolvedValueOnce(json(snapshot))
+  vi.stubGlobal('fetch',fetchMock)
+  expect((await getIntegerUnattendedTasks(scope)).optical_tasks).toEqual([task])
+  for(const invalid of [{...task,raw_receipt_sha256:'wrong'},{...task,fact_count:1},{...task,individual_cancel_available:true},{...task,outcome:'OBSERVED'}]){
+    fetchMock.mockResolvedValueOnce(json({...snapshot,optical_tasks:[invalid]}))
+    await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('FIT-AP 光衰持久任务范围未确认')
+  }
+})

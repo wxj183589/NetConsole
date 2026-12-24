@@ -900,7 +900,34 @@ def read_native_syslog_raw_only_runs(site, *, before_run_id=None, limit=4):
     return tuple(candidates),before
 
 
-def _read_completed_raw_binding(site, *, operation, locator, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256, allow_raw_only=False):
+def read_failed_optical_raw_binding(site, *, admission:CollectionAdmission, locator:str,
+                                    receipt_sha256:str, raw_file_id:str, receipt_file_id:str) -> CollectionHistoryItem:
+    """Index-only check of one previously verified FAILED native optical Raw.
+
+    The caller retains the independently pinned original admission/receipt.
+    This never reads Raw bytes or permits a failed record in normal return/
+    observation paths. Actual replay must still verify the physical pair.
+    """
+    _require_collection_read_domains(site,"tasks","history")
+    if (type(admission) is not CollectionAdmission or admission.site_id!=site.site_id
+        or admission.operation!="FIT_AP_OPTICAL" or admission.role not in _ROLES
+        or type(locator) is not str or re.fullmatch(r"fit_ap_optical/session-[1-9][0-9]{0,18}/[1-9][0-9]{0,18}\.raw",locator) is None
+        or not locator.startswith(f"fit_ap_optical/session-{admission.session_id}/")
+        or type(receipt_sha256) is not str or not _HEX64.fullmatch(receipt_sha256)
+        or any(type(value) is not str or not _HEX32.fullmatch(value) for value in (raw_file_id,receipt_file_id))
+        or raw_file_id==receipt_file_id):
+        raise ValueError("exact failed native optical Raw selection required")
+    item=_read_completed_raw_binding(site,operation=admission.operation,locator=locator,
+        source_id=admission.source_id,generation_id=admission.generation_id,device_id=admission.device_id,
+        address_id=admission.address_id,role=admission.role,fact_count=None,receipt_sha256=receipt_sha256,allow_failed_optical=True)
+    if (item.task_id,item.session_id,item.raw_file_id,item.receipt_file_id)!=(admission.task_id,admission.session_id,raw_file_id,receipt_file_id):
+        raise PermissionError("failed optical Raw differs from original owner admission")
+    return item
+
+
+def _read_completed_raw_binding(site, *, operation, locator, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256, allow_raw_only=False, allow_failed_optical=False):
+    if allow_failed_optical and (operation!="FIT_AP_OPTICAL" or fact_count is not None or allow_raw_only):
+        raise ValueError("failed Raw binding is restricted to native optical without Facts")
     with site.transaction_guard(), closing(site._open("history")) as db:
         db.execute("BEGIN")
         _verify_collection_schema(db, "history")
@@ -947,7 +974,7 @@ def _read_completed_raw_binding(site, *, operation, locator, source_id, generati
         (item.site_id, item.operation, item.source_id, item.generation_id, item.device_id, item.address_id,
          item.role, item.fact_count, item.raw_receipt_sha256)
         != (site.site_id, operation, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256)
-        or item.outcome not in ({"OBSERVED","RAW_ONLY"} if allow_raw_only else {"OBSERVED"})
+        or item.outcome not in ({"FAILED"} if allow_failed_optical else {"OBSERVED","RAW_ONLY"} if allow_raw_only else {"OBSERVED"})
         or any(type(value) is not str or not _HEX32.fullmatch(value) for value in (item.raw_file_id, item.receipt_file_id))
         or item.raw_file_id == item.receipt_file_id
     ):
@@ -963,7 +990,8 @@ def _read_completed_raw_binding(site, *, operation, locator, source_id, generati
         ).fetchall()
     if task != [(
         item.session_id,item.operation,item.source_id,item.generation_id,item.device_id,item.address_id,item.role,
-        "RAW_ONLY" if item.outcome=="RAW_ONLY" else "COMPLETED",item.observed_at_ns,item.outcome,item.fact_count,
+        "FAILED" if allow_failed_optical else "RAW_ONLY" if item.outcome=="RAW_ONLY" else "COMPLETED",
+        item.observed_at_ns,item.outcome,item.fact_count,
         item.raw_receipt_sha256,item.raw_file_id,item.receipt_file_id,item.raw_locator,
     )] or not site.active():
         raise PermissionError("committed Tasks and History binding differs")
@@ -977,6 +1005,15 @@ def read_collection_raw_evidence(site: _ReadOnlySite, task_id: int) -> tuple[Col
         raise LookupError("collection History task was not indexed")
     if item.raw_locator is None or item.raw_receipt_sha256 is None:
         raise LookupError("collection History has no committed Raw evidence")
+    if item.operation == "FIT_AP_OPTICAL" and item.outcome == "FAILED":
+        # The stopped/cold History route can operate without a mounted owner.
+        # It still must not bypass the original durable Tasks receipt.
+        admission = CollectionAdmission(item.site_id,item.task_id,item.session_id,item.operation,
+            item.source_id,item.generation_id,item.device_id,item.address_id,item.role)
+        indexed = read_failed_optical_raw_binding(site,admission=admission,locator=item.raw_locator,
+            receipt_sha256=item.raw_receipt_sha256,raw_file_id=item.raw_file_id,receipt_file_id=item.receipt_file_id)
+        if indexed != item:
+            raise PermissionError("cold failed optical Raw binding changed")
     raw_root = site.directory.resolve() / "raw"
     if raw_root.resolve() != raw_root:
         raise ValueError("collection History Raw layer is redirected")
