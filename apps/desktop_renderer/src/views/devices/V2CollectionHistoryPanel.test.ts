@@ -261,3 +261,17 @@ it('rejects contradictory local optical numeric evidence and scope',async()=>{
   expect(()=>assertLocalOpticalHistoryPage(scope,range,{...page,items:[{...row,observations:[{interface:'GE1/0/2',rx_dbm:null,tx_dbm:null}]}]})).toThrow()
   expect(()=>assertLocalOpticalHistoryPage(scope,range,{...page,items:[{...row,completed_at_ns:'2000'}]})).toThrow()
 })
+
+it('includes current minute in default exclusive historical window',async()=>{
+  const now=new Date('2026-12-23T12:42:11.123')
+  vi.setSystemTime(now)
+  opticalMocks.getLocalOpticalHistory.mockResolvedValueOnce({items:[],scanned_count:0,next_cursor:null})
+  const wrapper=mount(Panel,{props})
+  try{
+    await wrapper.get('[data-testid="local-optical-history"]').trigger('click')
+    await flushPromises()
+    const range=opticalMocks.getLocalOpticalHistory.mock.lastCall?.[1]
+    expect(range.beforeNs).toBe(String(BigInt(new Date('2026-12-23T12:43:00').getTime())*1000000n))
+    expect(BigInt(range.beforeNs)-BigInt(range.fromNs)).toBe(23n*3600000n*1000000n)
+  }finally{wrapper.unmount();vi.useRealTimers()}
+})

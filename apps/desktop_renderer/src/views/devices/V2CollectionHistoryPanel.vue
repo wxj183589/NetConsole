@@ -51,9 +51,11 @@ function localTime(ms:number) {
   const date=new Date(ms)
   return new Date(ms-date.getTimezoneOffset()*60000).toISOString().slice(0,16)
 }
-const now=Date.now()
-const rangeStart=ref(localTime(now-23*3600000))
-const rangeEnd=ref(localTime(now))
+// Minute-precision datetime-local must include the current partial minute
+// because formal History treats the upper timestamp as exclusive.
+const endOfCurrentMinute=Math.floor(Date.now()/60000)*60000+60000
+const rangeStart=ref(localTime(endOfCurrentMinute-23*3600000))
+const rangeEnd=ref(localTime(endOfCurrentMinute))
 const meshMode=ref<'local'|'peer'|null>(null)
 const meshTarget=computed<MrHistoryTarget|undefined>(()=>{
   const role=props.addressRole,start=Date.parse(rangeStart.value),end=Date.parse(rangeEnd.value)

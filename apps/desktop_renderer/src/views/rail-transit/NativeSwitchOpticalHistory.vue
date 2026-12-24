@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { apiRequest } from '../../api/client'
-import type { IntegerWireId } from '../../api/v2IntegerCatalog'
+import { integerQuickPingIdText, type IntegerWireId } from '../../api/v2IntegerCatalog'
 
 const props=defineProps<{siteId:IntegerWireId;launchId:string;deviceId:IntegerWireId;addressId:IntegerWireId;interfaceName:string}>()
-interface Cursor {observed_at_ns:string;task_id:string}
+interface Cursor {observed_at_ns:IntegerWireId;task_id:IntegerWireId}
 interface Point extends Cursor {
   captured_address:string;role:'PRIMARY'|'BACKUP';vendor:'H3C'|'ZTE';rx_dbm:number|null
   state:'OBSERVED'|'MISSING_PORT'|'AMBIGUOUS_PORT'|'MISSING_RX';receipt_sha256:string
@@ -17,14 +17,16 @@ function localTime(ms:number) {
   const value=new Date(ms)
   return new Date(ms-value.getTimezoneOffset()*60000).toISOString().slice(0,16)
 }
-const now=Date.now(),from=ref(localTime(now-24*3600000)),before=ref(localTime(now))
+// datetime-local has minute precision; the backend uses an exclusive end.
+const endOfCurrentMinute=Math.floor(Date.now()/60000)*60000+60000
+const from=ref(localTime(endOfCurrentMinute-24*3600000)),before=ref(localTime(endOfCurrentMinute))
 const page=ref<Page>(),busy=ref(false),error=ref('')
 let epoch=0,controller:AbortController|undefined
 function clear(){++epoch;controller?.abort();page.value=undefined;busy.value=false;error.value=''}
 watch(()=>[props.siteId,props.launchId,props.deviceId,props.addressId,props.interfaceName,from.value,before.value],clear,{flush:'sync'})
 onBeforeUnmount(clear)
-const validId=(value:unknown):value is string=>typeof value==='string'&&/^[1-9][0-9]{0,18}$/.test(value)&&BigInt(value)<=9223372036854775807n
-const later=(a:Cursor,b:Cursor)=> BigInt(a.observed_at_ns)>BigInt(b.observed_at_ns)||(a.observed_at_ns===b.observed_at_ns&&BigInt(a.task_id)>BigInt(b.task_id))
+const validId=(value:unknown)=>integerQuickPingIdText(value)!==null
+const later=(a:Cursor,b:Cursor)=> BigInt(a.observed_at_ns)>BigInt(b.observed_at_ns)||(BigInt(a.observed_at_ns)===BigInt(b.observed_at_ns)&&BigInt(a.task_id)>BigInt(b.task_id))
 async function load(next=false){
   const cursor=next?page.value?.next_cursor:null
   if(next&&!cursor)return
@@ -34,7 +36,7 @@ async function load(next=false){
   const lower=BigInt(start)*1000000n,upper=BigInt(end)*1000000n
   const params=new URLSearchParams({site_id:String(props.siteId),requested_launch_id:props.launchId,device_id:String(props.deviceId),
     address_id:String(props.addressId),interface:props.interfaceName,from_ns:String(lower),before_ns:String(upper)})
-  if(cursor){params.set('cursor_ns',cursor.observed_at_ns);params.set('cursor_task',cursor.task_id)}
+  if(cursor){params.set('cursor_ns',String(cursor.observed_at_ns));params.set('cursor_task',String(cursor.task_id))}
   const current=epoch,signal=(controller=new AbortController()).signal
   busy.value=true
   try {
@@ -63,7 +65,7 @@ async function load(next=false){
   finally{if(current===epoch)busy.value=false}
 }
 const labels={OBSERVED:'已核实',MISSING_PORT:'原观测无该接口',AMBIGUOUS_PORT:'原接口匹配不唯一',MISSING_RX:'原观测未报告收光'}
-function displayTime(ns:string){return new Date(Number(BigInt(ns)/1000000n)).toLocaleString()}
+function displayTime(ns:IntegerWireId){return new Date(Number(BigInt(ns)/1000000n)).toLocaleString()}
 const plot=computed(()=>{
   const rows=page.value?.items.filter(row=>row.rx_dbm!==null)??[]
   if(!rows.length)return []

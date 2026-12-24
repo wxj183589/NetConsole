@@ -7,11 +7,11 @@ import Panel from './NativeSwitchOpticalHistory.vue'
 const props={siteId:'901',launchId:'a'.repeat(32),deviceId:'902',addressId:'903',interfaceName:'GE1/0/1'}
 const stamp=String(BigInt(Date.parse('2026-12-20T10:10:00'))*1000000n)
 const later=String(BigInt(Date.parse('2026-12-20T10:20:00'))*1000000n)
-const item={task_id:'12',observed_at_ns:stamp,captured_address:'192.0.2.82',role:'BACKUP',vendor:'H3C',rx_dbm:-2.1,
+const item={task_id:12,observed_at_ns:stamp,captured_address:'192.0.2.82',role:'BACKUP',vendor:'H3C',rx_dbm:-2.1,
   state:'OBSERVED',receipt_sha256:'b'.repeat(64)}
 const page={site_id:'901',launch_id:props.launchId,device_id:'902',address_id:'903',interface:'GE1/0/1',
- evidence:'NATIVE_RAW_REPARSED_COMMITTED_FACTS',scanned_count:8,items:[item,{...item,task_id:'13',observed_at_ns:later,rx_dbm:null,state:'MISSING_RX'}],
- next_cursor:{task_id:'14',observed_at_ns:later}}
+ evidence:'NATIVE_RAW_REPARSED_COMMITTED_FACTS',scanned_count:8,items:[item,{...item,task_id:"9007199254740994",observed_at_ns:later,rx_dbm:null,state:'MISSING_RX'}],
+ next_cursor:{task_id:"9007199254740995",observed_at_ns:later}}
 it('plots only real physical-port readings, explains no historical AP association and pages the exact window',async()=>{
   mocks.apiRequest.mockReset().mockResolvedValueOnce(page).mockResolvedValueOnce({...page,items:[],scanned_count:0,next_cursor:null})
   const wrapper=mount(Panel,{props})
@@ -27,7 +27,7 @@ it('plots only real physical-port readings, explains no historical AP associatio
   expect(wrapper.text()).toContain('原观测未报告收光')
   expect(wrapper.findAll('circle')).toHaveLength(1)
   await wrapper.findAll('button')[1]!.trigger('click');await flushPromises()
-  expect(new URL(mocks.apiRequest.mock.calls[1]![0],'http://localhost').searchParams.get('cursor_task')).toBe('14')
+  expect(new URL(mocks.apiRequest.mock.calls[1]![0],'http://localhost').searchParams.get('cursor_task')).toBe('9007199254740995')
   expect(wrapper.text()).toContain('本页没有本机完整端口观测')
   wrapper.unmount()
 })
@@ -43,6 +43,29 @@ it('rejects wrong scope and hides obsolete in-flight result on changed port',asy
   await wrapper.get('button').trigger('click')
   await wrapper.setProps({interfaceName:'GE1/0/2'})
   resolve(page);await flushPromises()
+  expect(wrapper.find('table').exists()).toBe(false)
+  wrapper.unmount()
+})
+
+it('default exclusive upper minute includes the just-collected sample',async()=>{
+  const now=new Date('2026-12-20T10:10:42.123')
+  vi.setSystemTime(now)
+  mocks.apiRequest.mockReset().mockResolvedValueOnce({...page,scanned_count:1,items:[{...item,observed_at_ns:String(BigInt(now.getTime())*1000000n)}],next_cursor:null})
+  const wrapper=mount(Panel,{props})
+  try{
+    await wrapper.get('button').trigger('click');await flushPromises()
+    const url=new URL(mocks.apiRequest.mock.calls[0]![0],'http://localhost')
+    expect(url.searchParams.get('before_ns')).toBe(String(BigInt(new Date('2026-12-20T10:11:00').getTime())*1000000n))
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+  }finally{wrapper.unmount();vi.useRealTimers()}
+})
+it.each([Number.MAX_SAFE_INTEGER+1,'12','9223372036854775808','+12'])('rejects noncanonical wire task identity %s',async(task_id)=>{
+  mocks.apiRequest.mockReset().mockResolvedValueOnce({...page,items:[{...item,task_id}]})
+  const wrapper=mount(Panel,{props})
+  await wrapper.get('[aria-label="收光历史开始"]').setValue('2026-12-20T09:00')
+  await wrapper.get('[aria-label="收光历史结束"]').setValue('2026-12-20T11:00')
+  await wrapper.get('button').trigger('click');await flushPromises()
+  expect(wrapper.get('[role="alert"]').text()).toContain('观测无效')
   expect(wrapper.find('table').exists()).toBe(false)
   wrapper.unmount()
 })
