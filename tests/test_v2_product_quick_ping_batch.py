@@ -89,14 +89,20 @@ def test_exact_batch_cancel_before_native_launch_never_starts_child(monkeypatch,
         assert completed.status_code == 200, completed.text
         assert not launches, "an already-cancelled probe must not launch a native child"
         item, = completed.json()["items"]
-        assert item["state"] == "CANCELLED" and item["raw_records"] == 0
+        expected = "FAILED_UNCONFIRMED" if during_claim else "CANCELLED"
+        assert item["state"] == expected and item["raw_records"] == 0
+        if during_claim:
+            assert item["reason"] == "CANCELLATION_TASK_READBACK_UNCONFIRMED"
         persisted = "DISPATCH_CLAIMED" if during_claim else "PREPARATION_ABANDONED"
         assert item["persisted_state"] == persisted
         cancelled = client.post(cancel_path, params=cancel_scope, headers=headers)
         assert cancelled.status_code == 200 and cancelled.json()["drain"] == "DRAINED", cancelled.text
+        assert cancelled.json()["state"] == persisted and cancelled.json()["native_outcome"] == expected
         assert owned.collector_guard_drained
         with sqlite3.connect(leaf / "tasks.sqlite3") as db:
             assert db.execute("SELECT state FROM tasks WHERE task_id=?", (int(item["task_id"]),)).fetchone() == (persisted,)
+        with sqlite3.connect(leaf / "history.sqlite3") as db:
+            assert db.execute("SELECT count(*) FROM collection_history_index WHERE task_id=?", (int(item["task_id"]),)).fetchone() == (0,)
 
 
 def test_batch_continues_after_one_scheduler_admission_rejection(monkeypatch):

@@ -429,6 +429,10 @@ class ProductQuickPingBatch:
                             self.request_stop()
                         else:
                             persisted = self._record_persisted(application,row)
+                            if row.state == "CANCELLED" and persisted != "PREPARATION_ABANDONED":
+                                # Native exit only confirms resource release. A
+                                # claimed dispatch has no durable cancellation.
+                                self._update(row,state="FAILED_UNCONFIRMED",reason="CANCELLATION_TASK_READBACK_UNCONFIRMED")
                             if row.state == "COMPLETED":
                                 if persisted != "COMPLETED":
                                     self._update(row,state="FAILED_UNCONFIRMED",reason="COMMITTED_TASK_READBACK_UNCONFIRMED")
