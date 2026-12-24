@@ -26,11 +26,17 @@ const mrLane=ref<InstanceType<typeof GroundNativeMrHistory>>()
 const peerLane=ref<InstanceType<typeof GroundNativeMrHistory>>()
 const peerMarkers=ref<HistoryV2Event[]>([])
 const peerOpen=ref(false)
-const markers = computed(() => [...kinds.flatMap(kind => observationPageMarkers(kind, lanes[kind].rows, lanes[kind].logs)
+const markers = computed(() => [...kinds.flatMap(kind => lanes[kind].loading ? [] : observationPageMarkers(kind, lanes[kind].rows, lanes[kind].logs)
   .map(event => ({ ...event, event_id: kind + ':' + event.event_id }))),...mrMarkers.value,...peerMarkers.value].sort((a,b) => a.timestamp.localeCompare(b.timestamp) || a.event_id.localeCompare(b.event_id)))
 const focusedTime = computed(() => markers.value.find(event => event.event_id === focused.value)?.timestamp)
 function selectEvent(key: string) {
   if (markers.value.some(event => event.event_id === key)) focused.value = key
+}
+function showProbe(kind: HistoryKind, row: HistoryIndexItem) {
+  const lane = lanes[kind]
+  if (lane.loading || !lane.rows.includes(row)) return
+  selectEvent(kind + ':' + historyObservationKey(row, kind))
+  emit('detail', row, { ...props.target, kind })
 }
 function stop() {
   mrLane.value?.stop(); peerLane.value?.stop()
@@ -98,7 +104,7 @@ function logTime(ns: string) { const n=BigInt(ns); return time(new Date(Number(n
       <ul v-if="kind !== 'SYSLOG'">
         <li v-for="row in lanes[kind].rows" :key="historyObservationKey(row,kind)" :class="{focused: focused===kind+':'+historyObservationKey(row,kind)}">
           {{time(row.received_utc)}} · 来源 {{row.source_id}} / 代次 {{row.generation_id}} · {{row.role === 'PRIMARY' ? '主管理地址' : '备用管理地址'}}
-          <el-button link @click="selectEvent(kind+':'+historyObservationKey(row,kind)); emit('detail',row,{...target,kind})">查看采样证据</el-button>
+          <el-button link :disabled="lanes[kind].loading" @click="showProbe(kind, row)">查看采样证据</el-button>
         </li>
       </ul>
       <ul v-else>
