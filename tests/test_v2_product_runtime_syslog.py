@@ -1697,13 +1697,8 @@ def test_native_syslog_live_protocol_traffic_remains_readable_while_raw_flush_bl
         stopped=client.post(url+"/stop",params=scope,headers=headers)
         assert stopped.status_code==200 and stopped.json()["confirmed_facts"]==1
         assert stopped.json()["traffic"]["TCP"]["accepted_connections"]==0
-    from collections import Counter
-    from hashlib import sha256
-    from contextlib import closing
-    import sqlite3
-    with closing(sqlite3.connect(leaf/"history.sqlite3")) as db:
-        assert Counter(row[0] for row in db.execute("SELECT raw_sha256 FROM syslog_facts"))==Counter(
-            sha256(payload).hexdigest() for payload in (tcp_first,tcp_second,udp_first,udp_first))
+    from test_v2_persistent_syslog_raw_run import assert_synthetic_syslog_raw_hashes
+    assert_synthetic_syslog_raw_hashes(leaf,(tcp_first,tcp_second,udp_first,udp_first))
 
 
 @pytest.mark.parametrize("boundary",["native-msg-trunc","winsock-size-error","invalid-source"])
@@ -2139,9 +2134,7 @@ def test_enrolled_syslog_literal_protocol_filters_paginate_exact_cold_committed_
     from netconsole.services.ground_unattended import integer_syslog_ingress as ingress
     from netconsole.services.local_network_services import syslog_tcp_transport as tcp_transport
     def two_loopbacks(directory):
-        seed(directory)
-        with sqlite3.connect(directory/"static.sqlite3") as db:
-            db.execute("UPDATE management_addresses SET address='127.0.0.2' WHERE address_id=21")
+        seed(directory,first_primary="127.0.0.2")
     monkeypatch.setattr("test_v2_product_runtime_heartbeat.seed_runtime_heartbeat_catalog",two_loopbacks)
     owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
@@ -2236,8 +2229,8 @@ def test_selected_unassociated_export_keeps_source_and_saved_state_independent(m
             if expected=="AMBIGUOUS":
                 # Only synthetic isolated fixture; same observed source now
                 # has two candidate device addresses, without changing local source.
-                with sqlite3.connect(leaf/"static.sqlite3") as db:
-                    db.execute("UPDATE management_addresses SET address='127.0.0.3' WHERE address_id IN (21,23)")
+                from test_v2_persistent_syslog_raw_run import set_synthetic_syslog_ambiguous_source
+                set_synthetic_syslog_ambiguous_source(leaf)
             status=lambda:client.get(url+"/status",params=scope,headers=headers).json()
             config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
             assert client.put(url+"/config",params=scope,headers=headers,json={**config.as_settings(),
