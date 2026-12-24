@@ -20,6 +20,7 @@ def workbook_bytes_for_device_import(*, multiple=False, invalid_row=False):
         if invalid_row:
             second.append(())
             second.append((None, "Invalid Switch", "not an address", "switch"))
+            second.append(("bad backup", "Invalid Backup", "192.0.2.47", "switch"))
         workbook.create_sheet("Hidden").sheet_state = "hidden"
     stream = BytesIO()
     workbook.save(stream)
@@ -76,15 +77,21 @@ def test_native_import_selects_one_visible_sheet_and_commits_only_its_rows(admit
         loaded = client.post(path, params=params | {"sheet_name": "设备二组 + B"}, content=content, headers=upload_headers)
         assert loaded.status_code == 200, loaded.text
         assert loaded.json()["sheet_name"] == "设备二组 + B"
+        assert loaded.json()["source_columns"] == ["B", "D", "C", "A"]
+        assert listed.json()["source_columns"] is None
         bad = client.post(path, params=params | {"sheet_name": "设备二组 + B"},
                           content=workbook_bytes_for_device_import(multiple=True, invalid_row=True), headers=upload_headers)
         assert bad.status_code == 200, bad.text
         bad_payload = {"text": bad.json()["text"], "destination": None}
         invalid = client.post(prefix + "/preview", params=scope, headers=headers, json=bad_payload).json()
-        assert invalid["errors"] == [{"line": 4, "message": "管理地址必须为合法单个IP"}]
+        assert invalid["errors"] == [
+            {"line": 4, "field": "primary_address", "message": "管理地址必须为合法单个IP"},
+            {"line": 5, "field": "backup_address", "message": "管理地址必须为合法单个IP"},
+        ]
         assert invalid["preview_digest"] is None
         rejected = client.post(prefix, params=scope, headers=headers, json=bad_payload | {"preview_digest": "0" * 64})
         assert rejected.status_code == 409
+        assert rejected.json()["detail"]["details"]["errors"] == invalid["errors"]
         assert all(p.read_bytes() == raw for p, raw in before.items())
         payload = {"text": loaded.json()["text"], "destination": None}
         preview = client.post(prefix + "/preview", params=scope, headers=headers, json=payload).json()

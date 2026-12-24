@@ -2004,11 +2004,11 @@ def open_v2_persistent_catalog(
                     raise HTTPException(413, "工作簿超过 1 MiB", headers=_NO_STORE)
                 content.extend(chunk)
             try:
-                sheets, table = await run_in_threadpool(read_device_workbook, filename, bytes(content), sheet_name)
+                sheets, table, source_columns = await run_in_threadpool(read_device_workbook, filename, bytes(content), sheet_name)
             except ValueError as exc:
                 raise HTTPException(400, str(exc), headers=_NO_STORE) from None
             return {**binding, "sheets": sheets, "sheet_name": None if table is None else sheet_name or sheets[0],
-                    "text": table}
+                    "text": table, "source_columns": source_columns}
 
         @app.post("/api/v2/integer/catalog/devices/batch-create/preview")
         @app.post("/api/v2/integer/catalog/devices/batch-create")

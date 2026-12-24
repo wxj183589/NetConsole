@@ -31,7 +31,8 @@ def workbook_bytes(rows=(), *, headers=HEADERS, extra_columns=False, formula=Fal
 def test_reads_exact_device_rows_and_normalizes_empty_cells():
     content = workbook_bytes([("交换机A", "switch", "192.0.2.1", None)])
 
-    sheets, text = read_device_workbook("devices.XLSX", content)
+    sheets, text, columns = read_device_workbook("devices.XLSX", content)
+    assert columns == ("A", "B", "C", "D")
     assert sheets == ["Sheet"]
 
     assert text == "名称\t类型\t主地址\t备用地址\n交换机A\tswitch\t192.0.2.1\t\n"
@@ -42,9 +43,9 @@ def test_maps_reordered_headers_without_losing_blank_source_rows():
         [(), ("192.0.2.2", "switch", "192.0.2.1", "交换机A")],
         headers=("备用地址", "类型", "主地址", "名称"),
     )
-    assert read_device_workbook("devices.xlsx", content)[1] == (
-        "名称\t类型\t主地址\t备用地址\n\t\t\t\n交换机A\tswitch\t192.0.2.1\t192.0.2.2\n"
-    )
+    _, text, columns = read_device_workbook("devices.xlsx", content)
+    assert columns == ("D", "B", "C", "A")
+    assert text == "名称\t类型\t主地址\t备用地址\n\t\t\t\n交换机A\tswitch\t192.0.2.1\t192.0.2.2\n"
 
 
 @pytest.mark.parametrize("headers", [("名称", "名称", "主地址", "备用地址"), ("名称", "类型", "主地址"),
@@ -56,7 +57,7 @@ def test_rejects_duplicate_missing_or_unknown_headers(headers):
 
 def test_rejects_embedded_line_break_at_the_original_row():
     content = workbook_bytes([(), ("A\nB", "switch", "192.0.2.1", None)])
-    with pytest.raises(ValueError, match="第 3 行.*换行"):
+    with pytest.raises(ValueError, match="第 3 行 A3.*换行"):
         read_device_workbook("devices.xlsx", content)
 
 
@@ -96,7 +97,7 @@ def test_lists_visible_sheets_and_parses_only_the_named_sheet():
     workbook.close()
     content = stream.getvalue()
 
-    assert read_device_workbook("devices.xlsx", content) == (["Not a template", "设备二组"], None)
+    assert read_device_workbook("devices.xlsx", content) == (["Not a template", "设备二组"], None, None)
     assert read_device_workbook("devices.xlsx", content, "设备二组")[1].endswith("交换机\tswitch\t192.0.2.2\t\n")
     for name in ("Hidden", "Missing", ""):
         with pytest.raises(ValueError, match="不存在或不可见"):

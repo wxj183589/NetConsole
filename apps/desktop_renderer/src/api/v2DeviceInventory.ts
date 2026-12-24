@@ -69,11 +69,12 @@ export function retireDeviceSelection(siteId:string,launchId:string,targets:Devi
 }
 
 export interface DeviceImportRow {line:number;name:string;kind:string;primary_address:string;backup_address:string|null}
-export interface DeviceImportPreview {site_id:IntegerWireId;launch_id:string;rows:DeviceImportRow[];errors:{line:number;message:string}[];preview_digest:string|null}
+export interface DeviceImportError {line:number;message:string;field?:'name'|'kind'|'primary_address'|'backup_address'}
+export interface DeviceImportPreview {site_id:IntegerWireId;launch_id:string;rows:DeviceImportRow[];errors:DeviceImportError[];preview_digest:string|null}
 export function readDeviceImportWorkbook(siteId:string,launchId:string,file:File,sheetName?:string) {
   const params=new URLSearchParams({site_id:siteId,requested_launch_id:launchId,filename:file.name})
   if(sheetName!==undefined)params.set('sheet_name',sheetName)
-  return apiRequest<{site_id:IntegerWireId;launch_id:string;sheets:string[];sheet_name:string|null;text:string|null}>(`/api/v2/integer/catalog/devices/batch-create/workbook?${params}`,{
+  return apiRequest<{site_id:IntegerWireId;launch_id:string;sheets:string[];sheet_name:string|null;text:string|null;source_columns?:string[]|null}>(`/api/v2/integer/catalog/devices/batch-create/workbook?${params}`,{
     method:'POST',headers:{'Content-Type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'},body:file,coalesce:false,
   })
 }

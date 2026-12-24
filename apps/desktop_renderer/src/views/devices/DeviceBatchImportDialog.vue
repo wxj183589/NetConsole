@@ -2,7 +2,7 @@
 import { computed,ref,shallowRef,watch,onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
 import { ApiRequestError } from '../../api/client'
-import { createDeviceBatchImport,previewDeviceBatchImport,readDeviceImportWorkbook,type DeviceBatchDestination,type DeviceImportPreview,type DeviceImportRow } from '../../api/v2DeviceInventory'
+import { createDeviceBatchImport,previewDeviceBatchImport,readDeviceImportWorkbook,type DeviceBatchDestination,type DeviceImportError,type DeviceImportPreview,type DeviceImportRow } from '../../api/v2DeviceInventory'
 import { getIntegerRuntimeReady,type IntegerCatalogOrganization } from '../../api/v2IntegerCatalog'
 import { getRuntimeConfig } from '../../platform/runtime'
 import { identity,inventoryDeviceBatchCreateReady } from './deviceInventoryIdentity'
@@ -17,6 +17,19 @@ const emptyTable='名称\t类型\t主地址\t备用地址\n'
 const text=ref(emptyTable),destination=ref(''),sourceFile=ref('')
 const workbookFile=shallowRef<File>(),sheets=ref<string[]>([]),selectedSheet=ref('')
 const fileInput=ref<HTMLInputElement>()
+const source=shallowRef<{text:string;columns:string[]}>()
+const importFields=['name','kind','primary_address','backup_address'] as const
+function errorLocation(e:DeviceImportError){
+  if(e.line<=0)return ''
+  const row=`第 ${e.line} 行`
+  const index=e.field===undefined?-1:importFields.indexOf(e.field)
+  if(index<0)return row+'：'
+  const label=[t('devices.fields.name','名称'),t('devices.fields.kind','类型'),t('devices.fields.primary_address','主地址'),t('devices.fields.backup_address','备用地址')][index]
+  const original=source.value
+  return original&&original.text===text.value
+    ? `${selectedSheet.value}!${original.columns[index]}${e.line}（${label}）：`
+    : `${row}（${label}）：`
+}
 const result=shallowRef<DeviceImportPreview>(),busy=ref(false),error=ref(''),notice=ref('')
 const snapshot=shallowRef<{site:string;launch:string;text:string;destination:DeviceBatchDestination|null;label:string;digest:string;inputKey:string}>()
 type ReceiptRow=DeviceImportRow&{device_id:string}
@@ -29,7 +42,7 @@ const receiptColumns=computed<NcTableColumn<ReceiptRow>[]>(()=>[
 ])
 let generation=0
 function active(site:string,launch:string,stamp:number){const r=getRuntimeConfig().integerPersistentReadOnly;return props.modelValue&&generation===stamp&&props.expectedSiteId===site&&props.expectedLaunchId===launch&&r?.siteId===site&&r.launchId===launch}
-function reset(){generation++;busy.value=false;confirmed.value=undefined;result.value=undefined;snapshot.value=undefined;text.value=emptyTable;sourceFile.value='';workbookFile.value=undefined;sheets.value=[];selectedSheet.value='';if(fileInput.value)fileInput.value.value='';destination.value='';error.value='';notice.value=''}
+function reset(){generation++;busy.value=false;confirmed.value=undefined;result.value=undefined;snapshot.value=undefined;text.value=emptyTable;sourceFile.value='';workbookFile.value=undefined;sheets.value=[];selectedSheet.value='';source.value=undefined;if(fileInput.value)fileInput.value.value='';destination.value='';error.value='';notice.value=''}
 watch(()=>[props.modelValue,props.expectedSiteId,props.expectedLaunchId],reset)
 onBeforeUnmount(()=>generation++)
 function chosen(){
@@ -55,13 +68,13 @@ async function loadWorkbook(event:Event){
   await readWorkbook()
 }
 function clearWorkbook(){
-  workbookFile.value=undefined;sheets.value=[];selectedSheet.value='';sourceFile.value='';text.value=emptyTable
+  workbookFile.value=undefined;sheets.value=[];selectedSheet.value='';sourceFile.value='';source.value=undefined;text.value=emptyTable
   result.value=undefined;snapshot.value=undefined;error.value='';notice.value=''
 }
 async function readWorkbook(sheetName?:string){
   const file=workbookFile.value,site=props.expectedSiteId,launch=props.expectedLaunchId,stamp=generation
   if(!file||busy.value||!active(site,launch,stamp))return
-  busy.value=true;selectedSheet.value='';sourceFile.value='';text.value=emptyTable
+  busy.value=true;selectedSheet.value='';sourceFile.value='';source.value=undefined;text.value=emptyTable
   result.value=undefined;snapshot.value=undefined;error.value='';notice.value=''
   try{
     const loaded=await readDeviceImportWorkbook(site,launch,file,sheetName)
@@ -74,6 +87,9 @@ async function readWorkbook(sheetName?:string){
     if(typeof loaded.text!=='string'||new TextEncoder().encode(loaded.text).length>65536||loaded.sheet_name===null||
        !loaded.sheets.includes(loaded.sheet_name)||loaded.sheet_name!==(sheetName??loaded.sheets[0])||
        (sheetName===undefined&&loaded.sheets.length!==1))throw Error('工作簿导入范围未核实')
+    const columns=loaded.source_columns
+    if(Array.isArray(columns)&&columns.length===4&&new Set(columns).size===4&&columns.every(c=>typeof c==='string'&&/^[A-D]$/.test(c)))
+      source.value={text:loaded.text,columns}
     sheets.value=loaded.sheets;selectedSheet.value=loaded.sheet_name;text.value=loaded.text;sourceFile.value=file.name
     notice.value=t('devices.batch.sheet_loaded','已读取 {file}，工作表：{sheet}。请确认目标组织并预览校验。').replace(/\{(file|sheet)\}/g,(_,key)=>key==='file'?file.name:loaded.sheet_name!)
   }catch(cause){if(active(site,launch,stamp))error.value=String(cause)}
@@ -119,7 +135,7 @@ async function submit(){
   }catch(cause){if(active(saved.site,saved.launch,stamp)){
     if(cause instanceof ApiRequestError&&cause.code==='DEVICE_IMPORT_REJECTED'&&Array.isArray(cause.details.errors)){
       error.value='表格或局点资料变化，整批未写入，请重新预览。'
-      result.value={...prior,errors:cause.details.errors.filter((item):item is {line:number;message:string}=>Boolean(item&&typeof item==='object'&&typeof item.line==='number'&&typeof item.message==='string')),preview_digest:null}
+      result.value={...prior,errors:cause.details.errors.filter((item):item is DeviceImportError=>Boolean(item&&typeof item==='object'&&typeof item.line==='number'&&typeof item.message==='string')),preview_digest:null}
     }else error.value=(dispatched?'新增结果未确认，刷新核对后重新预览，不要重复提交。':'未执行新建。')+' '+String(cause)
     if(dispatched)snapshot.value=undefined
   }}finally{if(active(saved.site,saved.launch,stamp))busy.value=false}
@@ -136,7 +152,7 @@ async function submit(){
     <el-input v-model="text" data-testid="batch-import-text" type="textarea" :maxlength="65536" :rows="8" :disabled="busy||Boolean(workbookFile&&!selectedSheet)"/>
     <el-alert v-if="error" :title="error" type="error" :closable="false"/><el-alert v-if="notice" :title="notice" type="success" :closable="false"/>
     <template v-if="result"><p>可新增 {{result.rows.length}} 条；错误 {{result.errors.length}} 条。</p>
-      <ul><li v-for="(e,i) in result.errors" :key="i">第 {{e.line}} 行：{{e.message}}</li></ul>
+      <ul><li v-for="(e,i) in result.errors" :key="i">{{errorLocation(e)}}{{e.message}}</li></ul>
       <el-table v-if="result.rows.length" :data="result.rows" max-height="320"><el-table-column prop="line" label="来源行"/><el-table-column prop="name" label="名称"/><el-table-column prop="kind" label="类型"/><el-table-column prop="primary_address" label="主地址"/><el-table-column prop="backup_address" label="备用地址"/></el-table>
     </template>
     <section v-if="confirmed" data-testid="batch-import-receipt">
