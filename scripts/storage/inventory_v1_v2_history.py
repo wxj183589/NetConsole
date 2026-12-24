@@ -5,8 +5,9 @@ create files below either data root.  It records source tables and V2 target
 tables so a later controlled migration can bind each source to an explicit
 contract instead of guessing from directory names.
 
-Stop writers before running. Metadata checks detect observed drift but do not
-lock the data roots or provide a cross-database snapshot.
+Stop writers before running. Each database is checked separately. Windows
+also denies concurrent write access while reading a database. This does not
+provide a cross-database snapshot.
 """
 
 from __future__ import annotations
@@ -18,12 +19,12 @@ import sqlite3
 import stat
 from collections import Counter
 from collections.abc import Iterator
-from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from netconsole.core.data_root_configuration import read_machine_data_root
+from netconsole.storage.quiescent_sqlite import QuiescentSqliteError, read_quiescent_sqlite
 
 V2_DATABASES = ("static.sqlite3", "dynamic.sqlite3", "tasks.sqlite3", "history.sqlite3")
 V1_DATABASES = ("devices.db", "tasks.db")
@@ -124,58 +125,29 @@ def _inventory_files(directory: Path, site: Path) -> list[str]:
     return sorted(files)
 
 
-def _fingerprint(metadata: os.stat_result) -> tuple[int, ...]:
-    return (
-        metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_nlink,
-        metadata.st_mtime_ns, metadata.st_ctime_ns,
-    )
-
-
-def _database_snapshot(path: Path) -> tuple[int, tuple[tuple[int, ...] | None, ...]] | None:
-    database = _path_stat(path)
-    if database is None:
-        return None
-    if not stat.S_ISREG(database.st_mode) or database.st_nlink != 1:
-        raise HistoryInventoryError(f"expected a regular database without hard links: {path.name}")
-    snapshot: list[tuple[int, ...] | None] = [_fingerprint(database)]
-    for suffix in ("-wal", "-journal", "-shm"):
-        sidecar = _path_stat(path.with_name(path.name + suffix))
-        if sidecar is not None and (
-            not stat.S_ISREG(sidecar.st_mode) or sidecar.st_nlink != 1 or sidecar.st_size
-        ):
-            raise HistoryInventoryError(f"SQLite sidecar blocks immutable inventory: {path.name}{suffix}")
-        snapshot.append(_fingerprint(sidecar) if sidecar is not None else None)
-    return database.st_size, tuple(snapshot)
-
-
 def _quote_identifier(value: str) -> str:
     return '"' + value.replace('"', '""') + '"'
 
 
 def _read_database(path: Path) -> dict[str, Any]:
+    def collect(connection: sqlite3.Connection) -> dict[str, Any]:
+        tables: list[dict[str, Any]] = []
+        names = sorted(
+            str(row[1]) for row in connection.execute("PRAGMA main.table_list")
+            if row[2] == "table" and not row[1].startswith("sqlite_")
+        )
+        for name in names:
+            identifier = _quote_identifier(name)
+            columns = [str(item[1]) for item in connection.execute(f"PRAGMA table_info({identifier})")]
+            count = int(connection.execute(f"SELECT COUNT(*) FROM {identifier}").fetchone()[0])
+            tables.append({"name": name, "rows": count, "columns": columns})
+        return {"path": path.name, "status": "PASS", "bytes": path.stat().st_size, "tables": tables}
+
     try:
-        before = _database_snapshot(path)
-        if before is None:
-            return {"path": path.name, "status": "MISSING", "tables": []}
-        uri = f"{path.as_uri()}?mode=ro&immutable=1"
-        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
-            connection.execute("PRAGMA query_only=ON")
-            connection.execute("PRAGMA temp_store=MEMORY")
-            connection.execute("PRAGMA trusted_schema=OFF")
-            tables: list[dict[str, Any]] = []
-            names = sorted(
-                str(row[1]) for row in connection.execute("PRAGMA main.table_list")
-                if row[2] == "table" and not row[1].startswith("sqlite_")
-            )
-            for name in names:
-                identifier = _quote_identifier(name)
-                columns = [str(item[1]) for item in connection.execute(f"PRAGMA table_info({identifier})")]
-                count = int(connection.execute(f"SELECT COUNT(*) FROM {identifier}").fetchone()[0])
-                tables.append({"name": name, "rows": count, "columns": columns})
-        if _database_snapshot(path) != before:
-            raise HistoryInventoryError(f"database or sidecar changed during inventory: {path.name}")
-        return {"path": path.name, "status": "PASS", "bytes": before[0], "tables": tables}
-    except HistoryInventoryError as exc:
+        return read_quiescent_sqlite(path, collect)
+    except FileNotFoundError:
+        return {"path": path.name, "status": "MISSING", "tables": []}
+    except QuiescentSqliteError as exc:
         return {"path": path.name, "status": "BLOCKED", "error": str(exc), "tables": []}
     except (OSError, sqlite3.Error) as exc:
         return {"path": path.name, "status": "ERROR", "error": f"{type(exc).__name__}: {exc}", "tables": []}

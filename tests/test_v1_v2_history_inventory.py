@@ -12,6 +12,9 @@ import pytest
 from scripts.storage import inventory_v1_v2_history as inventory
 from scripts.storage.inventory_v1_v2_history import HistoryInventoryError, inventory_v1_v2_history
 
+from netconsole.storage import quiescent_sqlite
+from netconsole.storage.quiescent_sqlite import QuiescentSqliteError, read_quiescent_sqlite
+
 
 def _database(path: Path, schema: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -199,8 +202,14 @@ def test_linked_inventory_subtree_is_rejected(roots, tmp_path, subtree) -> None:
         link = v1 / subtree
     link.parent.mkdir(parents=True, exist_ok=True)
     with _directory_link(link, outside):
-        with pytest.raises(HistoryInventoryError, match="symlink or reparse point"):
-            inventory_v1_v2_history(v1, v2)
+        if subtree == "sites/two/db":
+            with pytest.raises(HistoryInventoryError, match="symlink or reparse point"):
+                inventory_v1_v2_history(v1, v2)
+            with pytest.raises(QuiescentSqliteError, match="symlink or reparse point"):
+                read_quiescent_sqlite(link / "devices.db", lambda _conn: pytest.fail("opened alias"))
+        else:
+            with pytest.raises(HistoryInventoryError, match="symlink or reparse point"):
+                inventory_v1_v2_history(v1, v2)
 
 
 def test_production_overlap_is_rejected_before_directory_inspection(roots, monkeypatch) -> None:
@@ -215,7 +224,10 @@ def _database_result(v1, v2):
     return inventory_v1_v2_history(v1, v2)["legacy_sites"][0]["databases"]["devices.db"]
 
 
-@pytest.mark.parametrize("suffix", ["-wal", "-journal", "-shm"])
+@pytest.mark.parametrize("suffix", [
+    "-wal", "-journal",
+    pytest.param("-shm", marks=pytest.mark.skipif(os.name == "nt", reason="Windows pins SHM")),
+])
 def test_nonempty_sidecars_block_sqlite_open(roots, monkeypatch, suffix) -> None:
     v1, v2, database = roots
     sidecar = database.with_name(database.name + suffix)
@@ -271,17 +283,25 @@ def test_live_wal_is_not_mistaken_for_checkpointed_history(roots) -> None:
 
 def test_database_change_during_read_discards_all_rows(roots, monkeypatch) -> None:
     v1, v2, database = roots
+    snapshot = quiescent_sqlite._snapshot
+    read_started = False
     connect = sqlite3.connect
 
-    def change(filename, **kwargs):
-        with closing(connect(database)) as writer, writer:
-            writer.execute("INSERT INTO device_facts_history VALUES (1)")
-        metadata = database.stat()
-        os.utime(database, ns=(metadata.st_atime_ns, metadata.st_mtime_ns + 2_000_000_000))
-        return connect(filename, **kwargs)
+    def mark_read_started(*args, **kwargs):
+        nonlocal read_started
+        read_started = True
+        return connect(*args, **kwargs)
 
-    monkeypatch.setattr(sqlite3, "connect", change)
+    def drift(path, *, windows):
+        observed = snapshot(path, windows=windows)
+        if read_started:
+            stamp = observed[database]
+            observed[database] = (*stamp[:-1], stamp[-1] + 1)
+        return observed
+
+    monkeypatch.setattr(sqlite3, "connect", mark_read_started)
+    monkeypatch.setattr(quiescent_sqlite, "_snapshot", drift)
     result = _database_result(v1, v2)
     assert result["status"] == "BLOCKED"
-    assert "changed during inventory" in result["error"]
+    assert "changed during read" in result["error"]
     assert result["tables"] == []
