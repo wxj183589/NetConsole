@@ -167,7 +167,8 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             assert status["storage"] == {**active_storage, "closed": True,
                 "close_marker_bytes": (run_directory / "run.closed").stat().st_size}
             assert status["loss"] == {"capacity_rejections": 0, "rejected_before_admission": 0, "tcp_connections_rejected_at_capacity": 0,
-                "tcp_framing_rejections": 0, "tcp_truncated_octet_frames": 0, "tcp_receive_errors": 0}
+                "tcp_framing_rejections": 0, "tcp_truncated_octet_frames": 0, "tcp_receive_errors": 0,
+                "udp_truncated_datagrams":0,"udp_invalid_source_datagrams":0}
             assert client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["state"]=="OPEN"
             rows=client.get(url+"/readback",params=scope,headers=headers).json()["readback"]
             assert {row["transport"] for row in rows}=={"UDP","TCP"}
@@ -1604,3 +1605,93 @@ def test_native_syslog_live_protocol_traffic_remains_readable_while_raw_flush_bl
         stopped=client.post(url+"/stop",params=scope,headers=headers)
         assert stopped.status_code==200 and stopped.json()["confirmed_facts"]==1
         assert stopped.json()["traffic"]["TCP"]["accepted_connections"]==0
+
+
+@pytest.mark.parametrize("boundary",["native-msg-trunc","winsock-size-error","invalid-source"])
+def test_native_syslog_rejects_incomplete_udp_input_without_disrupting_other_protocol(monkeypatch,tmp_path,enrolled,boundary):
+    from netconsole.backend import v2_product_runtime_syslog_history as replay
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.services.ground_unattended import integer_syslog_ingress as ingress_module
+    from netconsole.services.ground_unattended import syslog_udp_transport as udp_transport
+
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (raw,history,segment):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (raw,evidence):
+        monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    for module in (evidence,replay):
+        monkeypatch.setattr(module,"_protected_profile",protected)
+    monkeypatch.setattr(segment,"_publish_approved_empty_pair",lambda *a,**kw:
+        pair._publish_approved_empty_pair(*a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
+    # Actual socket traffic. Deliberately reduce the receive boundary for this
+    # isolated fixture only; production still receives IPv4 max-size datagrams.
+    monkeypatch.setattr(ingress_module,"UDP_MAX_PAYLOAD",32)
+    if boundary=="winsock-size-error":
+        class WinsockReceive:
+            def __init__(self,sock): self.sock=sock
+            def recvfrom(self,limit):
+                payload,address=self.sock.recvfrom(limit+1)
+                if len(payload)>limit:
+                    raise OSError(10040,"fixture Winsock WSAEMSGSIZE")
+                return payload,address
+        monkeypatch.setattr(ingress_module,"receive_complete_udp_datagram",lambda sock,limit:
+            udp_transport.receive_complete_udp_datagram(WinsockReceive(sock),limit))
+    elif boundary=="invalid-source":
+        def invalid_source(sock,limit):
+            payload,address=udp_transport.receive_complete_udp_datagram(sock,limit)
+            return (payload,(address[0],0)) if payload==b"invalid-source" else (payload,address)
+        monkeypatch.setattr(ingress_module,"receive_complete_udp_datagram",invalid_source)
+    elif not hasattr(socket.socket,"recvmsg") or not hasattr(socket,"MSG_TRUNC"):
+        pytest.skip("real MSG_TRUNC requires platform recvmsg; Winsock boundary separately injected")
+    token="a"*32;headers={"x-netconsole-session":token};url="/api/v2/integer/syslog"
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    good_udp=b"<34>Dec 22 12:00:00 h UDP-ok"
+    good_tcp=b"<34>Dec 22 12:00:00 h TCP-ok"
+    bad=b"invalid-source" if boundary=="invalid-source" else b"x"*64
+    count_key="udp_invalid_source_datagrams" if boundary=="invalid-source" else "udp_truncated_datagrams"
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
+            runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
+        status=lambda:client.get(url+"/status",params=scope,headers=headers).json()
+        config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
+        saved=client.put(url+"/config",params=scope,headers=headers,json={**config.as_settings(),
+            "expected_revision":status()["saved_listener"]["revision"]})
+        assert saved.status_code==200,saved.text
+        assert client.post(url+"/reopen",params=scope,headers=headers).status_code==200
+        addr=("127.0.0.1",config.port)
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp,socket.create_connection(addr,timeout=2) as tcp:
+            udp.sendto(good_udp,addr)
+            udp.sendto(bad,addr)
+            tcp.sendall(str(len(good_tcp)).encode()+b" "+good_tcp)
+            _wait(lambda:status()["loss"][count_key]==1)
+            _wait(lambda:status()["traffic"]["TCP"]["raw_confirmed_records"]==1
+                and status()["traffic"]["UDP"]["raw_confirmed_records"]==1)
+            # Recovery does not create a new run or require rebind: the next
+            # valid payload from the same actual UDP socket is persisted.
+            udp.sendto(good_udp,addr)
+            _wait(lambda:status()["traffic"]["UDP"]["raw_confirmed_records"]==2)
+            assert status()["state"]=="RUNNING"
+        stopped=client.post(url+"/stop",params=scope,headers=headers)
+        assert stopped.status_code==200,stopped.text
+        end=stopped.json()
+        assert end["loss"][count_key]==1 and "failure_code" not in end["loss"]
+        assert end["storage"]["sealed_records"]==end["confirmed_facts"]==3
+        assert end["storage"]["message_payload_bytes"]==2*len(good_udp)+len(good_tcp)
+        assert end["traffic"]["UDP"]["received_records"]==2
+    cold=ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
+    low,high=runtime_syslog_test_receive_bounds(leaf)
+    query={"site_id":str(cold.enrollment.site_id),"requested_launch_id":cold.launch_id,"device_id":"11",
+        "address_id":"22","received_from_ns":str(low),"received_before_ns":str(high+1),"limit":32}
+    with catalog.open_v2_persistent_catalog(cold.enrollment,session_token=token,launch_id=cold.launch_id,
+            runtime_admission=cold,live_static_enrollment=cold.live_static_enrollment) as app,TestClient(app) as client:
+        result=client.get("/api/v2/integer/history-index/syslog-facts",params=query,headers=headers)
+        assert result.status_code==200,result.text
+        from hashlib import sha256
+        from collections import Counter
+        assert Counter((row["message"],row["transport"]) for row in result.json()["items"])==Counter(
+            [("UDP-ok","UDP"),("TCP-ok","TCP"),("UDP-ok","UDP")])
+        import sqlite3
+        with sqlite3.connect(leaf/"history.sqlite3") as db:
+            assert Counter(row[0] for row in db.execute("SELECT raw_sha256 FROM syslog_facts"))==Counter(
+                [sha256(good_udp).hexdigest(),sha256(good_tcp).hexdigest(),sha256(good_udp).hexdigest()])

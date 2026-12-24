@@ -866,3 +866,54 @@ def test_accept_stop_race_never_starts_untracked_handler(monkeypatch):
     finally:
         release.set()
         ingress.stop()
+
+
+def test_native_udp_truncation_never_publishes_prefix_or_stops_tcp(monkeypatch):
+    from netconsole.services.ground_unattended import integer_syslog_ingress as module
+    # Real IPv4 max payload remains 65535 in production. Force a small receive
+    # buffer only here so the OS produces a real truncation event on loopback.
+    monkeypatch.setattr(module,"UDP_MAX_PAYLOAD",32)
+    class NativeBatch(MemoryIntegerRaw):
+        def persist_batch(self,envelopes):
+            return tuple(self.persist(item) for item in envelopes)
+    durable=NativeBatch(); published=[]
+    ingress=IntegerSyslogIngress(site_id=SITE_ID,run_id=RUN_ID,durable=durable,
+        publish=lambda envelope,receipt:published.append((envelope,receipt)))
+    address=ingress.start()
+    try:
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp,socket.create_connection(address,timeout=2) as tcp:
+            udp.sendto(b"x"*64,address)
+            udp.sendto(b"intact-udp",address)
+            tcp.sendall(b"10 intact-tcp")
+            _wait_for(lambda:any(env.payload==b"intact-udp" for env,_ in published)
+                and any(env.payload==b"intact-tcp" for env,_ in published))
+            assert {env.payload for env,_ in published}=={b"intact-udp",b"intact-tcp"}
+            assert ingress.loss_snapshot()["udp_truncated_datagrams"]==1
+            assert ingress.state is IntegerSyslogIngressState.RUNNING
+            assert ingress.stop(timeout=2)
+            assert ingress.traffic_snapshot()["UDP"]["raw_confirmed_records"]==1
+            assert ingress.traffic_snapshot()["TCP"]["raw_confirmed_records"]==1
+    finally:
+        ingress.stop()
+
+
+def test_native_udp_preserves_full_ipv4_max_payload_and_empty_datagram():
+    class NativeBatch(MemoryIntegerRaw):
+        def persist_batch(self,envelopes):
+            return tuple(self.persist(item) for item in envelopes)
+    records=[];ingress=IntegerSyslogIngress(site_id=SITE_ID,run_id=RUN_ID,durable=NativeBatch(),
+        publish=lambda env,receipt:records.append((env,receipt)))
+    address=ingress.start()
+    payload=b"\x00\xff\r\n"+b"x"*(65507-4)
+    try:
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+            udp.sendto(payload,address)
+            udp.sendto(b"",address)
+            _wait_for(lambda:len(records)==2)
+        assert ingress.stop(timeout=2)
+        assert [env.payload for env,_ in records]==[payload,b""]
+        assert all(receipt.raw_sha256==hashlib.sha256(env.payload).hexdigest() for env,receipt in records)
+        assert ingress.loss_snapshot()["udp_truncated_datagrams"]==0
+        assert ingress.traffic_snapshot()["UDP"]["raw_confirmed_payload_bytes"]==len(payload)
+    finally:
+        ingress.stop()

@@ -154,6 +154,8 @@ function nativeLossLabel(loss: Record<string, number | string>): string {
     tcp_framing_rejections: 'TCP 已观测分帧拒绝',
     tcp_truncated_octet_frames: '其中明确截断的计数字节帧',
     tcp_receive_errors: 'TCP 接收异常（未知消息数）',
+    udp_truncated_datagrams: 'UDP 已检测截断数据报（未作为完整 Raw 保存）',
+    udp_invalid_source_datagrams: 'UDP 来源无效拒绝数据报',
   }
   return entries.length ? entries.map(([key, value]) => key === 'tcp_connections_rejected_at_capacity'
     ? `TCP 容量拒绝连接 ${value} 个（非日志丢失计数）`
