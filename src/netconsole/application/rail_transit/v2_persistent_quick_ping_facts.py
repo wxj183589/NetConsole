@@ -335,27 +335,31 @@ def recover_local_quick_ping_completions(site, root, *, source_id, generation_id
     """Repair exact prior native completions under the selected site's exclusive guard."""
     if site.runtime_shared or not site.active() or not {"static", "tasks", "history"}.issubset(site.domains):
         raise PermissionError("Quick Ping recovery requires exclusive native site scope")
-    candidates, more_claims = _quick_ping_recovery_candidates(
-        site, source_id=source_id, generation_id=generation_id, current_launch_id=current_launch_id, limit=32,
-    )
     recovered = unconfirmed = 0
-    for task_id, session_id, launch_id in candidates:
-        try:
-            with ExitStack() as raw_pins:
-                target, _, rows, payload = _read_quick_ping_completion_evidence(
-                    site, task_id=task_id, session_id=session_id, launch_id=launch_id, expected_state="DISPATCH_CLAIMED",
-                )
-                if (target.source_id, target.generation_id) != (source_id, generation_id):
-                    raise PermissionError("Quick Ping recovery source scope differs")
-                admitted = AdmittedQuickPing(site.site_id, target.admission_id, task_id, session_id)
-                proof = json.loads(payload, object_pairs_hook=_unique)
-                _verify_native_quick_ping_completion(site, root, raw_pins, admitted, target, rows, payload, proof, launch_id)
-                _mark_exact_quick_ping_complete(site, admitted, target)
-        except (OSError, ValueError, RuntimeError, TypeError, DatabaseError):
-            unconfirmed += 1
-        else:
-            recovered += 1
-    return recovered, unconfirmed, more_claims
+    cursor = None
+    while True:
+        candidates, cursor = _quick_ping_recovery_candidates(
+            site, source_id=source_id, generation_id=generation_id, current_launch_id=current_launch_id,
+            before_session_id=cursor, limit=32,
+        )
+        for task_id, session_id, launch_id in candidates:
+            try:
+                with ExitStack() as raw_pins:
+                    target, _, rows, payload = _read_quick_ping_completion_evidence(
+                        site, task_id=task_id, session_id=session_id, launch_id=launch_id, expected_state="DISPATCH_CLAIMED",
+                    )
+                    if (target.source_id, target.generation_id) != (source_id, generation_id):
+                        raise PermissionError("Quick Ping recovery source scope differs")
+                    admitted = AdmittedQuickPing(site.site_id, target.admission_id, task_id, session_id)
+                    proof = json.loads(payload, object_pairs_hook=_unique)
+                    _verify_native_quick_ping_completion(site, root, raw_pins, admitted, target, rows, payload, proof, launch_id)
+                    _mark_exact_quick_ping_complete(site, admitted, target)
+            except (OSError, ValueError, RuntimeError, TypeError, DatabaseError):
+                unconfirmed += 1
+            else:
+                recovered += 1
+        if cursor is None:
+            return recovered, unconfirmed
 
 
 @contextmanager

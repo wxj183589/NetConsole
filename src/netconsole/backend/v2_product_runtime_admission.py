@@ -88,16 +88,15 @@ class ProductRuntimeAdmission:
     def _recover_quick_ping_completions(self):
         try:
             with self.hold_site(exclusive=True) as (site, root, _), self.hold_local_source(site) as identity:
-                recovered, unconfirmed, more_claims = recover_local_quick_ping_completions(
+                recovered, unconfirmed = recover_local_quick_ping_completions(
                     site, root, source_id=identity.source_id, generation_id=identity.generation_id,
                     current_launch_id=self.launch_id,
                 )
         except (OSError, ValueError, TypeError, RuntimeError, DatabaseError) as exc:
             _logger.warning("Quick Ping terminal recovery unavailable: %s", type(exc).__name__)
             return
-        if unconfirmed or more_claims:
-            _logger.warning("Quick Ping terminal recovery incomplete: recovered=%d unconfirmed=%d more_claims=%s",
-                            recovered, unconfirmed, more_claims)
+        if unconfirmed:
+            _logger.warning("Quick Ping terminal recovery incomplete: recovered=%d unconfirmed=%d", recovered, unconfirmed)
         elif recovered:
             _logger.info("Quick Ping terminal recovery restored %d task(s)", recovered)
 

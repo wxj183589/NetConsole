@@ -277,32 +277,32 @@ def _mark_exact_quick_ping_complete(site, admitted: AdmittedQuickPing, request: 
             raise ValueError("Quick Ping terminal state or scope changed")
 
 
-def _quick_ping_recovery_candidates(site, *, source_id, generation_id, current_launch_id, limit):
-    """Enumerate a bounded page of local claimed tasks with earlier completion evidence."""
+def _quick_ping_recovery_candidates(site, *, source_id, generation_id, current_launch_id, before_session_id, limit):
+    """Page local claims and advance by the Tasks cursor even when History is empty."""
     with site.transaction_guard(), closing(site._open("tasks")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         if db.execute("SELECT 1 FROM sqlite_schema WHERE name='quick_ping_admissions'").fetchone() is None:
-            return [], False
+            return [], None
         _verify_formal_quick_ping_schema(db, "tasks")
+        cursor = "" if before_session_id is None else " AND s.session_id<?"
+        scope = (source_id, generation_id) if before_session_id is None else (source_id, generation_id, before_session_id)
         claimed = db.execute(
-            """WITH recent AS (
-                   SELECT session_id,task_id,source_id,generation_id FROM sessions ORDER BY session_id DESC LIMIT 128
-               )
-               SELECT s.session_id,t.task_id FROM recent AS s
+            """SELECT s.session_id,t.task_id FROM sessions AS s
                JOIN quick_ping_admissions AS a USING(session_id) JOIN tasks AS t USING(task_id)
-               WHERE t.state='DISPATCH_CLAIMED' AND s.source_id=? AND s.generation_id=?
-               ORDER BY s.session_id DESC LIMIT ?""", (source_id, generation_id, limit + 1),
+               WHERE t.state='DISPATCH_CLAIMED' AND s.source_id=? AND s.generation_id=?"""
+            + cursor + " ORDER BY s.session_id DESC LIMIT ?", (*scope, limit + 1),
         ).fetchall()
     if not claimed:
-        return [], False
+        return [], None
     task_by_session = dict(claimed[:limit])
+    next_cursor = claimed[limit - 1][0] if len(claimed) > limit else None
     with site.transaction_guard(), closing(site._open("history")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         if not _has_completion_evidence(db):
-            return [], False
+            return [], None
         placeholders = ",".join("?" for _ in task_by_session)
         evidence = db.execute(
             "SELECT session_id,launch_id FROM quick_ping_completion_evidence WHERE session_id IN ("
             + placeholders + ") AND launch_id<>? ORDER BY session_id DESC", (*task_by_session, current_launch_id),
         ).fetchall()
-    return [(task_by_session[session], session, launch) for session, launch in evidence], len(claimed) > limit
+    return [(task_by_session[session], session, launch) for session, launch in evidence], next_cursor

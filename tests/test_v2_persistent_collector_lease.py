@@ -1780,17 +1780,36 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             assert len(spawned) == 5
     if mode == "completion-gap":
         history = leaf / "history.sqlite3"
+        blocked_local_ids = tuple(range(100, 168))
+        unrelated_ids = tuple(range(200, 330))
         with closing(sqlite3.connect(history)) as db, db:
             assert db.execute("SELECT session_id FROM quick_ping_completion_evidence ORDER BY session_id").fetchall() == [
                 (1,), (2,), (3,), (4,), (5,),
             ]
             db.execute("DELETE FROM quick_ping_completion_evidence WHERE session_id=5")
+            db.executemany(
+                "INSERT INTO quick_ping_completion_evidence VALUES (?,?,?,?,?,?)",
+                [(i, i, launch, "0" * 64, hashlib.sha256(b"{}").hexdigest(), b"{}") for i in blocked_local_ids[:36]],
+            )
         bad_raw = leaf / "raw" / "quick_ping" / "task-4-session-4" / "1.raw"
         bad_raw.write_bytes(bad_raw.read_bytes() + b"x")
         with closing(sqlite3.connect(tasks)) as db:
             assert db.execute("SELECT state FROM tasks WHERE task_id>2 ORDER BY task_id").fetchall() == [
                 ("DISPATCH_CLAIMED",), ("DISPATCH_CLAIMED",), ("DISPATCH_CLAIMED",),
             ]
+            with db:
+                db.executemany(
+                    "INSERT INTO tasks(task_id,state) VALUES (?,'DISPATCH_CLAIMED')",
+                    [(i,) for i in blocked_local_ids + unrelated_ids],
+                )
+                db.executemany(
+                    "INSERT INTO sessions(session_id,task_id,source_id,generation_id) VALUES (?,?,?,1)",
+                    [(i, i, local_source) for i in blocked_local_ids] + [(i, i, 7) for i in unrelated_ids],
+                )
+                db.executemany(
+                    "INSERT INTO quick_ping_admissions VALUES (?,?,11,22,'BACKUP')",
+                    [(i, i) for i in blocked_local_ids + unrelated_ids],
+                )
         before = _snapshot(leaf)
         runtime.ProductRuntimeAdmission(selection, receipt, launch)
         assert _snapshot(leaf) == before
@@ -1800,7 +1819,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             live_static_enrollment=reopened.live_static_enrollment,
         ) as app, TestClient(app) as client:
             task_params = {"site_id": str(enrollment.site_id), "requested_launch_id": reopened.launch_id,
-                           "operation": "QUICK_PING"}
+                           "operation": "QUICK_PING", "before_session_id": "6"}
             page = client.get("/api/v2/integer/tasks/history", params=task_params, headers=headers)
             assert page.status_code == 200, page.text
             states = {item["task_id"]: item["state"] for item in page.json()["items"]}
@@ -1815,6 +1834,10 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         after = _snapshot(leaf)
         assert {key for key in before if before[key] != after[key]} == {tasks.relative_to(leaf)}
         assert before.keys() == after.keys()
+        with closing(sqlite3.connect(tasks)) as db:
+            assert db.execute("SELECT COUNT(*) FROM tasks WHERE task_id>=100 AND state='DISPATCH_CLAIMED'").fetchone() == (
+                len(blocked_local_ids) + len(unrelated_ids),
+            )
         runtime.ProductRuntimeAdmission(selection, receipt, "c" * 32)
         assert _snapshot(leaf) == after and len(spawned) == 5 and not exclusive
         return
