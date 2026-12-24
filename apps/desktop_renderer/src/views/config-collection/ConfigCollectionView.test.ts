@@ -319,6 +319,25 @@ describe('ConfigCollectionView mounted workflow', () => {
     wrapper.unmount()
   })
 
+  it('serializes save-force preview and confirmation while the request is pending', async () => {
+    const wrapper = await mountView()
+    wrapper.findAllComponents(TableStub)[0].vm.$emit('selection-change', [deviceA])
+    await wrapper.vm.$nextTick()
+    let resolvePreview!: (value: ConfigConfirmation) => void
+    api.previewSaveForce.mockReturnValueOnce(new Promise((resolve) => { resolvePreview = resolve }))
+    const save = button(wrapper, '保存配置')
+    await save.trigger('click')
+    await save.trigger('click')
+    expect(api.previewSaveForce).toHaveBeenCalledTimes(1)
+    expect(save.attributes('disabled')).toBeDefined()
+
+    resolvePreview(confirmation('save_force'))
+    await flushPromises()
+    expect(confirmDialog).toHaveBeenCalledTimes(1)
+    expect(api.confirmSaveForce).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
   it('keeps independent cross-device choices, navigates diff, exports Artifact and opens the shared task window', async () => {
     const openTaskWindow = vi.fn().mockResolvedValue({ success: true })
     Object.defineProperty(window, 'netconsoleDesktop', {
