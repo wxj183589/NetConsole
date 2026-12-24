@@ -2499,12 +2499,10 @@ def verify_imported_quick_ping_completion(site,root,held,*,target,probes,rows,pr
         raise PermissionError("imported Quick Ping source mapping differs")
     ledger_handle,_=_pin_raw_object(root,folder/"import-ledger.json",held)
     ledger=root.api.read_snapshot(ledger_handle,root.api.snapshot_length(ledger_handle,MAX_TRANSFER_BYTES))
-    value=json.loads(ledger)
-    if type(value) is not dict or value.keys()!={"schema","packages"} or value["schema"]!=1 or type(value["packages"]) is not list or _canonical(value)!=ledger:
-        raise ValueError("Quick Ping imported package ledger invalid")
-    matches=[entry for entry in value["packages"] if type(entry) is dict and entry.get("package_id")==proof["package_id"]
-             and (entry.get("source_id"),entry.get("generation_id"))==(target.source_id,target.generation_id)
-             and type(entry.get("task_bindings")) is list and [remote,task_id] in entry["task_bindings"]]
+    packages=_decode_import_ledger(ledger)
+    matches=[entry for entry in packages if entry["package_id"]==proof["package_id"]
+             and (entry["source_id"],entry["generation_id"])==(target.source_id,target.generation_id)
+             and [remote,task_id] in entry["task_bindings"]]
     if len(matches)!=1 or not site.active():
         raise PermissionError("Quick Ping imported package is not durably reconciled")
     return target,probes,meta["address"],rows,original,original_pairs

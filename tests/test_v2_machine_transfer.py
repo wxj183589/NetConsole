@@ -1442,6 +1442,19 @@ def test_private_runtime_quick_ping_transfer_selected_peer(monkeypatch,tmp_path,
             assert response.status_code==200,response.text
             assert response.json()["summary"]["facts"]==6
             assert [item["origin"] for item in response.json()["items"]]==["MACHINE_RETURN","MACHINE_RETURN"]
+            ledger_path=target_site.directory/"raw"/"machine-transfer"/"import-ledger.json"
+            original_ledger=ledger_path.read_bytes()
+            drift=json.loads(original_ledger)
+            assert len(drift["packages"])==1
+            drift["packages"][0]["revision"]=2
+            ledger_path.write_bytes(transfer._canonical(drift))
+            try:
+                invalid=client.get(endpoint,params=request,headers=headers)
+                assert invalid.status_code in (403,409,503),invalid.text
+                assert "items" not in invalid.json()
+            finally:
+                ledger_path.write_bytes(original_ledger)
+            assert client.get(endpoint,params=request,headers=headers).json()==response.json()
             started=client.post("/api/v2/integer/quick-ping/start",params={"site_id":request["site_id"],"launch_id":reopened.launch_id},
                                 headers=headers,json={"device_id":"11","address_id":"21"})
             assert started.status_code==200,started.text
