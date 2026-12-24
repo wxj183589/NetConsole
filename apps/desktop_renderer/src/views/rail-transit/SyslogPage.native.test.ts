@@ -310,7 +310,7 @@ describe('mature Syslog native page', () => {
       await flushPromises()
       const message=wrapper.get('[data-testid="mature-syslog-finalization-recovery"]').text()
       expect(message).toContain('本轮核查 4 个历史运行，仍未确认 4 个')
-      expect(message).toContain('还有更早候选，下次启动继续核查')
+      expect(message).toContain('还有更早候选，同一软件会话下次启动监听时继续核查')
       expect(message).not.toContain('本轮已恢复')
     } finally {wrapper.unmount()}
   })
