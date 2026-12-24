@@ -240,6 +240,13 @@ export function assertTracksideApPage(
       || (!available && (row.association_state !== 'unavailable' || row.ap_optical_state !== 'unavailable'
         || row.updated_at !== null || row.ap_optical_observed_at_ns !== null))
     ) throw new Error('轨旁 AP 记录的身份或事实状态无效')
+    // The business row timestamp is not a collection run or Static archive
+    // timestamp. It is precisely the newest independently displayed evidence.
+    const observations = [row.lldp_observed_at_ns, row.ap_optical_observed_at_ns, portTime]
+      .filter((stamp): stamp is string => stamp !== null)
+    const latest = observations.reduce<string | null>((previous, stamp) =>
+      previous === null || BigInt(stamp) > BigInt(previous) ? stamp : previous, null)
+    if (row.updated_at !== latest) throw new Error('轨旁 AP 业务更新时间与实际观测不一致')
     last = current
   }
   if (page.next_cursor !== null && (!page.items.length || BigInt(tracksideApId(page.next_cursor)) !== last)) {

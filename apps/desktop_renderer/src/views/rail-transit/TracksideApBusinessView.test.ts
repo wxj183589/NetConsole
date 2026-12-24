@@ -446,6 +446,7 @@ const NcDataTableStub = defineComponent({
         <slot name="cell-primary_reason_code" :row="row" />
         <slot name="cell-switch_optical_status" :row="row" />
         <slot name="cell-ap_rx_power" :row="row" />
+        <slot name="cell-updated_at" :row="row" />
         <slot name="cell-ap_tx_power" :row="row" />
         <slot name="cell-ap_device_optical_status" :row="row" />
         <slot name="cell-ap_optical_status" :row="row" />
@@ -1189,12 +1190,12 @@ describe('TracksideApBusinessView mounted behavior', () => {
     const row: NativeRow = {
       fit_ap_id: '9007199254740995', ac_id: 3, planning_state: 'not_recorded',
       switch_device_id: '9007199254740997', switch_address_id: '9007199254740998',
-      association_state: 'reported_ip_match', ap_optical_state: 'not_observed',
-      lldp_observed_at_ns: '100', ap_optical_observed_at_ns: null,
+      association_state: 'reported_ip_match', ap_optical_state: 'observed',
+      lldp_observed_at_ns: '100', ap_optical_observed_at_ns: '99',
       site: 'TEST station', device_name: 'TEST switch', switch_vendor: 'Verified Vendor',
       switch_vendor_source: 'USER_CONFIRMED', switch_vendor_updated_at_ns: '5000000000', interface_name: 'GE1/0/1',
       link_status: null, ap_mac: 'aa:bb:cc:dd:ee:ff', ap_name: 'TEST AP', switch_rx_power: null,
-      switch_optical_status: null, ap_rx_power: null, ap_optical_status: null, updated_at: '100',
+      switch_optical_status: null, ap_rx_power: -7.5, ap_optical_status: null, updated_at: '100',
     }
     const page: NativePage = { site_id: scope.siteId, launch_id: scope.launchId, items: [row], next_cursor: null,
       facts_status: 'available', verified_zero_switch_observations: 0 }
@@ -1221,6 +1222,10 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(buttons(wrapper, '采集当前 LLDP')).toHaveLength(0)
     expect(wrapper.text()).toContain('交换机厂商：Verified Vendor')
     expect(wrapper.text()).toContain('档案确认时间，非采集时间')
+    expect(wrapper.text()).toContain('AP 业务表收光：-7.5 dBm')
+    expect(wrapper.text()).toContain('99 ns，与交换机端口独立')
+    expect(wrapper.get('span[title^="AP 光衰观测："]').attributes('title')).toContain('99 ns')
+
     expect(wrapper.text()).not.toContain('已核实交换机端口观测：链路 UP')
     await buttons(wrapper, '采集交换机端口')[0].trigger('click')
     await flushPromises()
@@ -1229,6 +1234,11 @@ describe('TracksideApBusinessView mounted behavior', () => {
     })
     expect(nativeApi.getTracksideApBusinessPage).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).toContain('已核实交换机端口观测：链路 UP · 收光 0 dBm')
+    expect(wrapper.get('span[title^="交换机端口观测："]').attributes('title')).toContain('102 ns')
+    expect(wrapper.get('span[title^="AP 光衰观测："]').attributes('title')).toContain('99 ns')
+    expect(wrapper.get('span[title^="已显示观测中最新时间"]').attributes('title')).toContain('100 ns')
+    expect(wrapper.get('span[title^="已显示观测中最新时间"]').attributes('title')).not.toContain('5000000000')
+
     expect(wrapper.text()).toContain('SWITCH_PORT_INVENTORY')
     expect(api.startTracksideApUpdate).not.toHaveBeenCalled()
     expect(api.listTracksideApBusiness).not.toHaveBeenCalled()

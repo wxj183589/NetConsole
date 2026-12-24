@@ -144,12 +144,24 @@ def test_workbook_retains_native_switch_link_rx_and_independent_timestamp(invent
     workbook = load_workbook(BytesIO(result.data), data_only=True)
     try:
         row = list(workbook["轨旁AP业务"].values)[1]
-        assert (row[4], row[7], row[8], row[11]) == ("UP", -2.1, "未知", "103")
+        assert (row[4], row[7], row[8], row[9], row[10], row[11]) == ("UP", -2.1, "未知", -7.5, "未知", "103")
         evidence = list(workbook["观测证据"].values)
         assert evidence[0][8] == "交换机端口观测时间（Unix ns）"
         assert evidence[1][6:9] == ("100", "101", "103")
     finally:
         workbook.close()
+    # A later AP observation updates only its own side and the maximum
+    # business timestamp. It cannot freshen the independent switch evidence.
+    inventory[-1](stamp=104,rx=-9.5)
+    workbook=load_workbook(BytesIO(export.build_trackside_ap_workbook(scope,launch_id=_LAUNCH).data),data_only=True)
+    try:
+        row=list(workbook["轨旁AP业务"].values)[1]
+        evidence=list(workbook["观测证据"].values)[1]
+        assert (row[7],row[9],row[11])==(-2.1,-9.5,"104")
+        assert evidence[6:9]==("100","104","103")
+    finally:
+        workbook.close()
+
 
 
 def test_export_window_matches_original_pages_and_scans_once_per_window(inventory,monkeypatch):
