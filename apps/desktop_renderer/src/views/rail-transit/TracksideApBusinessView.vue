@@ -44,6 +44,7 @@ import type { SwitchLldpAssociation, SwitchLldpPage } from '../../api/v2SwitchLl
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
+import NativeSwitchOpticalHistory from './NativeSwitchOpticalHistory.vue'
 import V2SwitchBatchPanel from '../devices/V2SwitchBatchPanel.vue'
 import { getOpticalBatch, startOpticalBatch, stopOpticalBatch, type OpticalBatchStatus } from '../../api/v2OpticalBatch'
 import { getTracksideApBusinessPage, getTracksideApInventorySummary, getTracksideApReportedStates, getTracksideApPlacement, getTracksideApSelection } from '../../api/v2TracksideAp'
@@ -3071,6 +3072,9 @@ onBeforeUnmount(() => {
           :key="`trackside-switch-port-${nativeDetailRow.switch_device_id}-${nativeDetailRow.switch_address_id}-${nativeSwitchPortHistoryRevision}`"
           :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="SWITCH_PORT_INVENTORY"
           :device-id="nativeDetailRow.switch_device_id" :address-id="nativeDetailRow.switch_address_id" />
+        <NativeSwitchOpticalHistory v-if="nativeHistorySiteId && nativeDetailRow.association_state === 'reported_ip_match' && nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && nativeDetailRow.interface_name"
+          :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" :device-id="nativeDetailRow.switch_device_id"
+          :address-id="nativeDetailRow.switch_address_id" :interface-name="nativeDetailRow.interface_name" />
         <el-button v-if="nativeDetailRow.switch_address_id != null" :disabled="nativeLldpLoading" @click="loadNativeLldp()">查看交换机 LLDP</el-button>
         <el-button v-if="nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && canRequestV2NativeCollection('switch-lldp', String(nativeDetailRow.switch_device_id), String(nativeDetailRow.switch_address_id))" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy || nativeOpticalReviewBusy" @click="collectNativeSwitchLldp">采集当前 LLDP</el-button>
         <p v-else-if="nativeDetailRow.association_state === 'reported_ip_match'">有已验证关联，但未确认唯一观测地址，不能打开交换机邻居。</p>
