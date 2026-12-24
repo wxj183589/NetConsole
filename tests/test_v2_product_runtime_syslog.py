@@ -168,7 +168,7 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
                 "close_marker_bytes": (run_directory / "run.closed").stat().st_size}
             assert status["loss"] == {"capacity_rejections": 0, "rejected_before_admission": 0, "tcp_connections_rejected_at_capacity": 0,
                 "tcp_framing_rejections": 0, "tcp_truncated_octet_frames": 0, "tcp_receive_errors": 0,
-                "udp_truncated_datagrams":0,"udp_invalid_source_datagrams":0}
+                "udp_truncated_datagrams":0,"udp_invalid_source_datagrams":0,"udp_receive_errors":0}
             assert client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["state"]=="OPEN"
             rows=client.get(url+"/readback",params=scope,headers=headers).json()["readback"]
             assert {row["transport"] for row in rows}=={"UDP","TCP"}
@@ -1695,3 +1695,95 @@ def test_native_syslog_rejects_incomplete_udp_input_without_disrupting_other_pro
         with sqlite3.connect(leaf/"history.sqlite3") as db:
             assert Counter(row[0] for row in db.execute("SELECT raw_sha256 FROM syslog_facts"))==Counter(
                 [sha256(good_udp).hexdigest(),sha256(good_tcp).hexdigest(),sha256(good_udp).hexdigest()])
+
+
+@pytest.mark.parametrize("dual",[True,False])
+def test_native_syslog_runtime_udp_receive_fault_isolated_and_verified_prefix_archives(monkeypatch,tmp_path,enrolled,dual):
+    import errno
+    from netconsole.backend import v2_product_runtime_syslog_history as replay
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.services.ground_unattended import integer_syslog_ingress as ingress_module
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (raw,history,segment):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (raw,evidence):
+        monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    for module in (evidence,replay):
+        monkeypatch.setattr(module,"_protected_profile",protected)
+    monkeypatch.setattr(segment,"_publish_approved_empty_pair",lambda *a,**kw:
+        pair._publish_approved_empty_pair(*a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
+    recv=ingress_module.receive_complete_udp_datagram
+    def failed_receive(sock,limit):
+        result=recv(sock,limit)
+        if result[0]==b"fixture-receive-failure":
+            raise OSError(errno.EIO,"fixture UDP transport failure")
+        return result
+    monkeypatch.setattr(ingress_module,"receive_complete_udp_datagram",failed_receive)
+    token="a"*32;headers={"x-netconsole-session":token};url="/api/v2/integer/syslog"
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    udp_before=b"<34>Dec 22 12:00:00 host udp-before"
+    udp_after=b"<34>Dec 22 12:00:00 host udp-recovered"
+    tcp_during=b"<34>Dec 22 12:00:00 host tcp-during"
+    tcp_before=b"<34>Dec 22 12:00:00 host tcp-before"
+    expected=[("udp-before","UDP")]
+    from contextlib import ExitStack
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
+            runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client,ExitStack() as sockets:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
+        status=lambda:client.get(url+"/status",params=scope,headers=headers).json()
+        config=SyslogListenerConfig("127.0.0.1",_port(),dual,True)
+        addr=("127.0.0.1",config.port)
+        assert client.put(url+"/config",params=scope,headers=headers,json={**config.as_settings(),
+            "expected_revision":status()["saved_listener"]["revision"]}).status_code==200
+        assert client.post(url+"/reopen",params=scope,headers=headers).status_code==200
+        run_dirs=set((leaf/"raw"/"syslog").glob("run-*"))
+        udp=sockets.enter_context(socket.socket(socket.AF_INET,socket.SOCK_DGRAM))
+        if dual:
+            tcp=sockets.enter_context(socket.create_connection(addr,timeout=2))
+            tcp.sendall(str(len(tcp_before)).encode()+b" "+tcp_before)
+            _wait(lambda:status()["traffic"]["TCP"]["raw_confirmed_records"]==1)
+            expected.append(("tcp-before","TCP"))
+        udp.sendto(udp_before,addr)
+        _wait(lambda:status()["traffic"]["UDP"]["raw_confirmed_records"]==1)
+        udp.sendto(b"fixture-receive-failure",addr)
+        _wait(lambda:status()["state"]!="RUNNING")
+        failed=status()
+        assert failed["state"]==("PARTIAL" if dual else "UNAVAILABLE")
+        assert failed["udp_address"] is None and failed["receive_errors"]=={"UDP":errno.EIO}
+        assert failed["loss"]["udp_receive_errors"]==1 and "failure_code" not in failed["loss"]
+        if dual:
+            assert failed["tcp_address"]=={"host":addr[0],"port":addr[1]}
+            tcp.sendall(str(len(tcp_during)).encode()+b" "+tcp_during)
+            _wait(lambda:status()["traffic"]["TCP"]["raw_confirmed_records"]==2)
+            expected.append(("tcp-during","TCP"))
+            # A real independent UDP bind conflict must not interrupt healthy TCP.
+            with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as blocker:
+                blocker.bind(addr)
+                unavailable=client.post(url+"/retry-missing",params=scope,headers=headers)
+                assert unavailable.status_code==200 and unavailable.json()["recovered"] is False,unavailable.text
+                assert unavailable.json()["state"]=="PARTIAL" and unavailable.json()["traffic"]["TCP"]["raw_confirmed_records"]==2
+            restored=client.post(url+"/retry-missing",params=scope,headers=headers)
+            assert restored.status_code==200 and restored.json()["recovered"] is True,restored.text
+            assert restored.json()["receive_errors"]=={} and restored.json()["bind_errors"]=={}
+            udp.sendto(udp_after,addr)
+            _wait(lambda:status()["traffic"]["UDP"]["raw_confirmed_records"]==2)
+            expected.append(("udp-recovered","UDP"))
+        else:
+            assert client.post(url+"/retry-missing",params=scope,headers=headers).status_code==409
+        assert set((leaf/"raw"/"syslog").glob("run-*"))==run_dirs
+        stopped=client.post(url+"/stop",params=scope,headers=headers)
+        assert stopped.status_code==200,stopped.text
+        end=stopped.json()
+        assert end["state"]=="STOPPED" and end["confirmed_facts"]==len(expected)
+        assert end["storage"]["closed"] and end["storage"]["sealed_records"]==len(expected)
+        assert end["loss"]["udp_receive_errors"]==1
+    cold=ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
+    low,high=runtime_syslog_test_receive_bounds(leaf)
+    query={"site_id":str(cold.enrollment.site_id),"requested_launch_id":cold.launch_id,"device_id":"11",
+        "address_id":"22","received_from_ns":str(low),"received_before_ns":str(high+1),"limit":32}
+    with catalog.open_v2_persistent_catalog(cold.enrollment,session_token=token,launch_id=cold.launch_id,
+            runtime_admission=cold,live_static_enrollment=cold.live_static_enrollment) as app,TestClient(app) as client:
+        page=client.get("/api/v2/integer/history-index/syslog-facts",params=query,headers=headers)
+        assert page.status_code==200,page.text
+        assert sorted((row["message"],row["transport"]) for row in page.json()["items"])==sorted(expected)

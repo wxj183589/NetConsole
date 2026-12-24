@@ -380,6 +380,10 @@ class IntegerSyslogDesktopRuntime:
     def bind_errors(self):
         return self._ingress.bind_errors
 
+    @property
+    def receive_errors(self):
+        return self._ingress.receive_errors
+
     def retry_missing_listener(self) -> bool:
         with self._lock:
             if self._native is None or self._native.writer is None or self._native.stop_failed:

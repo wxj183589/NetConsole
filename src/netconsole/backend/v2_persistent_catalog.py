@@ -1345,6 +1345,7 @@ def open_v2_persistent_catalog(
                     "storage": application.storage_snapshot,
                     "traffic": application.traffic_snapshot,
                     "bind_errors": application.bind_errors,
+                    "receive_errors": application.receive_errors,
                     "confirmed_facts": application.confirmed_fact_count,
                     "finalization_recovery": application.finalization_recovery}
                    if type(application) is ProductRuntimeSyslog else {}),
