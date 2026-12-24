@@ -20,7 +20,7 @@ def test_host_diagnostic_native_http_owned_process_output_stop_timeout(admitted,
     spawned=Event()
     mode=["normal"]
     def fixture(kind,target):
-        assert (kind,target) in {("dns","localhost"),("traceroute","127.0.0.1"),("single_ping","127.0.0.1"),("interfaces","local")}
+        assert (kind,target) in {("dns","localhost"),("traceroute","127.0.0.1"),("single_ping","127.0.0.1"),("interfaces","local"),("iperf_client","127.0.0.1:5201")}
         if mode[0]=="pending":
             return [sys.executable,"-c","import time; print('pending',flush=True); time.sleep(20)"]
         if mode[0]=="fail":
@@ -55,6 +55,22 @@ def test_host_diagnostic_native_http_owned_process_output_stop_timeout(admitted,
         assert client.post(base+"interfaces",params=scope,headers=headers,json=trace).status_code==422
         local=client.post(base+"interfaces",params=scope,headers=headers,json=trace|{"target":"local"}).json()
         assert local["kind"]=="interfaces" and local["target"]=="local" and local["result"]["output"]=="isolated local fixture output"
+        traffic={"request_token":token,"target":"127.0.0.1:5201"}
+        count=len(processes)
+        for invalid in (traffic,traffic|{"authorized":False},traffic|{"authorized":1}):
+            assert client.post(base+"iperf_client",params=scope,headers=headers,json=invalid).status_code==422
+            assert len(processes)==count
+        actual=client.post(base+"iperf_client",params=scope,headers=headers,json=traffic|{"authorized":True}).json()
+        assert actual["kind"]=="iperf_client" and actual["target"]==traffic["target"] and actual["result"]["output"]=="isolated local fixture output"
+        mode[0]="pending";spawned.clear()
+        traffic_results=[]
+        traffic_thread=Thread(target=lambda:traffic_results.append(client.post(base+"iperf_client",params=scope,headers=headers,json=traffic|{"authorized":True})))
+        traffic_thread.start();assert spawned.wait(3)
+        assert client.post(base+"dns",params=scope,headers=headers,json=dns).status_code==409
+        assert client.post(base+"dns/stop",params=scope,headers=headers,json={"request_token":token}).json()["status"]=="not_owned"
+        assert client.post(base+"iperf_client/stop",params=scope,headers=headers,json={"request_token":token}).json()["status"]=="requested"
+        traffic_thread.join(4);assert not traffic_thread.is_alive()
+        assert traffic_results[0].json()["result"]["status"]=="cancelled" and processes[-1].poll() is not None and processes[-1].stdout.closed
         mode[0]="fail"
         failed=client.post(base+"dns",params=scope,headers=headers,json=dns).json()["result"]
         assert failed["status"]=="failed" and failed["returncode"]==2

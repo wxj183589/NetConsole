@@ -185,7 +185,7 @@ def install_local_host_diagnostic(app:FastAPI,site,launch_id:str):
     owner=LocalHostDiagnostic()
     def scope(request,response,site_id,requested_launch_id,kind,payload,keys):
         response.headers["Cache-Control"]="no-store"
-        if kind not in ("dns","traceroute","single_ping","interfaces"):
+        if kind not in ("dns","traceroute","single_ping","interfaces","iperf_client"):
             raise HTTPException(404,"未接管的网络诊断")
         if not site.active() or site_id!=str(site.site_id) or requested_launch_id!=launch_id or sorted(key for key,_ in request.query_params.multi_items())!=["requested_launch_id","site_id"]:
             raise HTTPException(409,"本机诊断会话范围已变化")
@@ -195,7 +195,10 @@ def install_local_host_diagnostic(app:FastAPI,site,launch_id:str):
 
     @app.post("/api/v2/integer/local-diagnostic/host/{kind}")
     def run(kind:str,request:Request,response:Response,site_id:str,requested_launch_id:str,payload:object=Body(...)):
-        token=scope(request,response,site_id,requested_launch_id,kind,payload,{"request_token","target"})
+        keys={"request_token","target","authorized"} if kind=="iperf_client" else {"request_token","target"}
+        token=scope(request,response,site_id,requested_launch_id,kind,payload,keys)
+        if kind=="iperf_client" and payload["authorized"] is not True:
+            raise HTTPException(422,"请确认已获得目标流量测试授权")
         target=payload["target"]
         if type(target) is not str or not target or target.strip()!=target or len(target)>253 or any(ord(c)<32 or ord(c)==127 for c in target):
             raise HTTPException(422,"请输入单个明确诊断目标")

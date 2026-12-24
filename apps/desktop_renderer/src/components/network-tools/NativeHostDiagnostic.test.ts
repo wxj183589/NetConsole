@@ -82,3 +82,27 @@ it('reads only explicit local configuration and never sends a former remote targ
   expect(wrapper.text()).toContain('isolated local configuration')
   wrapper.unmount()
 })
+
+it('traffic workspace requires explicit per-run authorization and sends only bounded native client scope',async()=>{
+  mocks.request.mockReset()
+  mocks.request.mockImplementation((path:string,opts:{body:string})=>{
+    const payload=JSON.parse(opts.body)
+    return Promise.resolve({site_id:'8',launch_id:mocks.scope.launchId,request_token:payload.request_token,
+      kind:'iperf_client',target:payload.target,result:{status:'failed',returncode:1,output:'connection refused',output_truncated:false}})
+  })
+  const wrapper=mount(NativeHostDiagnostic,{props:{trafficOnly:true},global:{stubs:{ElCard:{template:'<section><slot name="header"/><slot/></section>'},ElInput:{template:'<input/>'},ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},ElAlert:{template:'<p/>'}}}})
+  expect(wrapper.text()).toContain('历史流量任务尚未接管')
+  expect(wrapper.get('[data-testid="native-host-start"]').attributes('disabled')).toBeDefined()
+  expect(mocks.request).not.toHaveBeenCalled()
+  await wrapper.get('input[type="checkbox"]').setValue(true)
+  await wrapper.get('input[type="number"]').setValue(5202)
+  expect(wrapper.get('[data-testid="native-host-start"]').attributes('disabled')).toBeDefined()
+  await wrapper.get('input[type="checkbox"]').setValue(true)
+  await wrapper.get('[data-testid="native-host-start"]').trigger('click');await flushPromises()
+  expect(mocks.request.mock.calls[0][0]).toContain('/host/iperf_client?')
+  expect(JSON.parse(mocks.request.mock.calls[0][1].body)).toMatchObject({target:'127.0.0.1:5202',authorized:true})
+  expect(wrapper.text()).toContain('connection refused')
+  expect(wrapper.text()).toContain('系统命令失败')
+  expect(wrapper.get('[data-testid="native-host-start"]').attributes('disabled')).toBeDefined()
+  wrapper.unmount()
+})
