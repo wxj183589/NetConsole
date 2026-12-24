@@ -375,7 +375,8 @@ class IntegerSyslogDesktopRuntime:
                 return False
             if self._native is None:
                 self._shutdown_resources_released = True
-                return True
+                # A stopped listener cannot confirm persistence or publication.
+                return not self._ingress.loss_snapshot().get("failure_code")
             clean = not self._native.stop_failed and not self._ingress.loss_snapshot().get("failure_code")
             active = self._native.writer is not None
             try:
