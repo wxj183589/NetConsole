@@ -71,7 +71,7 @@ def test_inventory_binds_v1_sources_to_v2_four_database_targets_without_writes(
     assert product["target_contract"]["four_databases_present"] is True
     assert product["history_tables"] == ["collection_history_index"]
     assert product["raw_files"] == ["raw/syslog/r1.raw"]
-    assert report["summary"]["migration_entrypoint_present"] is False
+    assert report["summary"]["v1_to_v2_import_entrypoint_present"] is False
     assert report["read_only"] is True
     assert {path: _hash(path) for path in before} == before
 

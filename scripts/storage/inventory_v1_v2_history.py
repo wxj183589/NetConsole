@@ -179,7 +179,7 @@ def inventory_v1_v2_history(v1_root: Path | str, v2_root: Path | str) -> dict[st
             "v2_history_target_table_count": len(target_tables),
             "legacy_history_source_tables": source_tables,
             "v2_history_target_tables": target_tables,
-            "migration_entrypoint_present": False,
+            "v1_to_v2_import_entrypoint_present": False,
         },
     }
 
