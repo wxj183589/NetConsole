@@ -3066,6 +3066,23 @@ def _assert_resource_peer_history(client,host,device,address,operation,capture_a
     assert raw.headers["x-netconsole-raw-payload-sha256"]==sha256(payload).hexdigest()
     wrong=client.get(f"{url}/{item['task_id']}/raw",params=params|{"device_id":"99999"},headers=headers)
     assert wrong.status_code==503
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    site=foundation.PersistentIntegerSite(host.enrollment.root,host.enrollment.site_id)
+    ledger_path=site.directory/"raw"/"machine-transfer"/"import-ledger.json"
+    original_ledger=ledger_path.read_bytes()
+    drift=json.loads(original_ledger)
+    assert len(drift["packages"])==1
+    drift["packages"][0]["revision"]=2
+    ledger_path.write_bytes(transfer._canonical(drift))
+    try:
+        rejected=client.get(url,params=params|window,headers=headers)
+        assert rejected.status_code==503,rejected.text
+        assert "items" not in rejected.json()
+        rejected_raw=client.get(f"{url}/{item['task_id']}/raw",params=params,headers=headers)
+        assert rejected_raw.status_code==503 and rejected_raw.content!=payload
+    finally:
+        ledger_path.write_bytes(original_ledger)
+    assert client.get(url,params=params|window,headers=headers).json()==result
     path=host.enrollment.root/str(host.enrollment.site_id)/"raw"/item["raw_locator"]
     path.write_bytes(payload+b"tampered")
     try:
