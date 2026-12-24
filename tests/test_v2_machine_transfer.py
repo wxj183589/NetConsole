@@ -1716,6 +1716,22 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
             assert binding.raw_locator==observation["raw_locator"] and binding.raw_receipt_sha256==observation["segment_receipt_sha256"]
         no_local=client.get(ap_path,params=ap_query|{"source_id":str(receiver.resolve_target(11,21).source_id)},headers=headers)
         assert no_local.status_code==200 and not no_local.json()["items"] and no_local.json()["scanned_count"]==1
+        if stage == "after_terminal":
+            # Canonical JSON and a matching package/task alone are insufficient:
+            # the completed transfer ledger must also be a valid revision chain.
+            ledger_path = recipient.directory / "raw" / "machine-transfer" / "import-ledger.json"
+            original_ledger = ledger_path.read_bytes()
+            drift = json.loads(original_ledger)
+            assert len(drift["packages"]) == 1
+            drift["packages"][0]["revision"] = 2
+            ledger_path.write_bytes(transfer._canonical(drift))
+            try:
+                refused = client.get(ap_path, params=ap_query, headers=headers)
+                assert refused.status_code in (403, 503), refused.text
+                assert "items" not in refused.json()
+            finally:
+                ledger_path.write_bytes(original_ledger)
+            assert client.get(ap_path, params=ap_query, headers=headers).json() == ap
 
         path="/api/v2/integer/history-index/syslog-unassociated-facts"
         query=window|{"source_ip":"127.0.0.2","mapping_state":"UNMAPPED"}

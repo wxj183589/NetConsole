@@ -1419,10 +1419,20 @@ def _read_ledger(path: Path) -> list[dict[str, object]]:
         if path.is_symlink() or path.stat().st_size > MAX_TRANSFER_BYTES:
             raise ValueError("machine transfer import ledger exceeds bound")
         encoded = path.read_bytes()
+    except OSError as exc:
+        raise ValueError("machine transfer import ledger is invalid") from exc
+    return _decode_import_ledger(encoded)
+
+
+def _decode_import_ledger(encoded: bytes) -> list[dict[str, object]]:
+    """Validate identical ledger semantics for local imports and pinned readers."""
+    if type(encoded) is not bytes or len(encoded) > MAX_TRANSFER_BYTES:
+        raise ValueError("machine transfer import ledger exceeds bound")
+    try:
         value = json.loads(encoded)
         if encoded != _canonical(value):
             raise ValueError("machine transfer import ledger is not canonical")
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError("machine transfer import ledger is invalid") from exc
     if type(value) is not dict or set(value) != {"schema", "packages"} or value["schema"] != 1 or type(value["packages"]) is not list:
         raise ValueError("machine transfer import ledger is invalid")
@@ -2866,13 +2876,10 @@ def read_imported_syslog_segment(site,root,held,*,run_id,session_id,stream_id,se
         raise ValueError("imported Syslog original proof invalid") from exc
     ledger_handle,_=_pin_raw_object(root,folder/"import-ledger.json",held)
     ledger=root.api.read_snapshot(ledger_handle,root.api.snapshot_length(ledger_handle,MAX_TRANSFER_BYTES))
-    value=json.loads(ledger)
-    if type(value) is not dict or value.keys()!={"schema","packages"} or value["schema"]!=1 or type(value["packages"]) is not list or _canonical(value)!=ledger:
-        raise ValueError("imported Syslog package ledger invalid")
-    matches=[entry for entry in value["packages"] if type(entry) is dict and type(entry.get("package_id")) is str
-             and _HEX64.fullmatch(entry["package_id"]) and entry["package_id"].startswith(prefix)
-             and (entry.get("source_id"),entry.get("generation_id"))==(source,generation)
-             and type(entry.get("task_bindings")) is list and [remote,task] in entry["task_bindings"]]
+    packages=_decode_import_ledger(ledger)
+    matches=[entry for entry in packages if entry["package_id"].startswith(prefix)
+             and (entry["source_id"],entry["generation_id"])==(source,generation)
+             and [remote,task] in entry["task_bindings"]]
     if len(matches)!=1: raise PermissionError("imported Syslog package not reconciled")
     if _returned_raw_evidence(matches[0]["package_id"],fact,payload,syslog_mapping=mapping)!=(locator,receipt):
         raise ValueError("imported Syslog wrapper differs from its original segment")
