@@ -1380,11 +1380,12 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         from io import StringIO
         from time import monotonic,sleep
         import json
+        allowed_credential=True
         class Store:
             def __init__(self,runtime):assert runtime is admission
             def status(self,device,address):
                 assert (device,address)==(old_slot.target.device_id,old_slot.target.address_id)
-                return {"configured":True,"unreadable":False,"role":"BACKUP","address":old_slot.address,"scope_key":"private"}
+                return {"configured":allowed_credential,"unreadable":False,"role":"BACKUP","address":old_slot.address,"scope_key":"private"}
             def resolve(self,device,address,expected_scope):
                 assert expected_scope=="private"
                 return SimpleNamespace(port=22,username="fixture",password="secret")
@@ -1468,6 +1469,24 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert final["last"]["outcome"]=="RAW_ONLY"
             drain_evidence=owner.read_collection_evidence(int(final["last"]["task_id"]))
             assert drain_evidence.payload==_RESPONSE and drain_evidence.item.raw_receipt_sha256==final["last"]["raw_receipt_sha256"]
+
+        # The real next cycle revalidates the saved credential before creating
+        # a task. A user removing that credential after an observed round must
+        # see why the next round never started, without overwriting prior Raw.
+        assert start_cycle("BACKUP","c"*32)=="accepted"
+        before_revocation=wait_for(lambda snap:snap["rounds_completed"]==1 and snap["state"]=="waiting")
+        calls_before_revocation=host.calls
+        allowed_credential=False
+        try:
+            revoked=wait_for(lambda snap:not snap["active"])
+            assert revoked["state"]=="failed" and revoked["failure_reason"]=="TARGET_OR_CREDENTIAL_CHANGED"
+            assert revoked["rounds_started"]==revoked["rounds_completed"]==1 and revoked["last"]==before_revocation["last"]
+            assert host.calls==calls_before_revocation
+            assert owner.read_collection_evidence(int(revoked["last"]["task_id"])).payload==_RESPONSE
+            assert owner.cycle.shutdown_drained
+            assert "private" not in json.dumps(revoked) and "secret" not in json.dumps(revoked)
+        finally:
+            allowed_credential=True
 
         assert TestClient(app).get("/api/v2/integer/history-index/mr-mesh",params=history_params | {"role":"PRIMARY"}).status_code==403
         raw_path=site.directory/"raw"/f"mr_mesh_link/session-{item['session_id']}/1.raw"

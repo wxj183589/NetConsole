@@ -23,7 +23,7 @@ it('ordinary mature route selects registered backup, starts actual private cycle
   let state='idle'
   const evidence={task_id:'31',session_id:'32',outcome:'OBSERVED',fact_count:2,raw_receipt_sha256:'d'.repeat(64),observed_at_ns:'1766505600123456789'}
   const current=()=>({...binding,state,active:state==='waiting',cycle_id:state==='idle'?null:cycleId,target:state==='idle'?null:target,
-    period_seconds:state==='idle'?null:30,rounds_started:state==='idle'?0:1,rounds_completed:state==='idle'?0:1,last:state==='idle'?null:state==='stopped'?{...evidence,task_id:'33',session_id:'34',outcome:'RAW_ONLY',fact_count:null}:evidence})
+    period_seconds:state==='idle'?null:30,rounds_started:state==='idle'?0:1,rounds_completed:state==='idle'?0:1,failure_reason:state==='failed'?'TARGET_OR_CREDENTIAL_CHANGED':null,last:state==='idle'?null:state==='stopped'?{...evidence,task_id:'33',session_id:'34',outcome:'RAW_ONLY',fact_count:null}:evidence})
   m.start.mockImplementation(async()=>{state='waiting';return {status:'accepted',cycleId}})
   m.api.mockImplementation(async(path:string,options:RequestInit={})=>{
     if(path.includes('/catalog/devices?'))return {...binding,items:[device],has_more:false,next_cursor:null}
@@ -55,6 +55,11 @@ it('ordinary mature route selects registered backup, starts actual private cycle
     await flushPromises()
     expect(wrapper.text()).toContain('已停止')
     expect(wrapper.get('[data-testid="verified-history"]').text()).toContain('21 23 33 RAW_ONLY')
+    m.start.mockImplementationOnce(async()=>{state='failed';return {status:'accepted',cycleId}})
+    await wrapper.findAll('button').find(b=>b.text()==='启动周期采集')!.trigger('click');await flushPromises()
+    expect(wrapper.get('[data-testid="mesh-cycle-failure"]').text()).toContain('所选管理地址或本机 SSH 凭据已变化')
+    expect(wrapper.get('[data-testid="mesh-cycle-failure"]').text()).toContain('不代表本轮成功')
+    expect(wrapper.get('[data-testid="verified-history"]').text()).toContain('21 23 31 OBSERVED')
     expect(m.api.mock.calls.some(([path])=>path.includes('/online-mr/'))).toBe(false)
   }finally{wrapper.unmount()}
 })
@@ -63,9 +68,9 @@ it('reopens a running AC cycle from the same product page and cancels only its a
   setSiteContextMode('v2-product');setActiveSiteContext({site_id:'8',display_name:'Synthetic site',revision:m.launch})
   const cycleId='c'.repeat(32),binding={site_id:'8',launch_id:m.launch}
   const target={device_id:'31',address_id:'41',role:'PRIMARY',address:'192.0.2.41'}
-  const idle={...binding,state:'idle',active:false,cycle_id:null,target:null,period_seconds:null,rounds_started:0,rounds_completed:0,last:null}
+  const idle={...binding,state:'idle',active:false,cycle_id:null,target:null,period_seconds:null,rounds_started:0,rounds_completed:0,failure_reason:null,last:null}
   let acState='running',defer=false,finish!:()=>void,oldSignal:AbortSignal|undefined
-  const current=()=>({...binding,state:acState,active:acState==='running',cycle_id:cycleId,target,period_seconds:15,rounds_started:1,rounds_completed:0,last:null})
+  const current=()=>({...binding,state:acState,active:acState==='running',cycle_id:cycleId,target,period_seconds:15,rounds_started:1,rounds_completed:0,failure_reason:null,last:null})
   m.api.mockImplementation(async(path:string,options:RequestInit={})=>{
     if(path.includes('/catalog/devices?'))return {...binding,items:[],has_more:false,next_cursor:null}
     if(path.includes('/mesh-cycle/mr-mesh-link?'))return idle

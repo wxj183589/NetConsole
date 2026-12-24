@@ -3,7 +3,7 @@ import { computed,onBeforeUnmount,onMounted,ref,watch } from 'vue'
 import { getRuntimeConfig,getPlatformRuntimeStatus,onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { activeSiteContext,siteContextState } from '../../stores/siteContext'
 import { getIntegerInventoryDetail,listIntegerInventory,type InventoryDevice,type InventoryDetail } from '../../api/v2DeviceInventory'
-import {readMeshCycle,startMeshCycle,stopMeshCycle,type MeshCycleOperation,type MeshCycleState} from '../../api/v2MeshCycle'
+import {readMeshCycle,startMeshCycle,stopMeshCycle,type MeshCycleOperation,type MeshCycleState,type MeshCycleFailure} from '../../api/v2MeshCycle'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import type { ExactMeshResultTarget } from '../../api/v2NativeMrHistory'
 import NativeMeshLatestObservation from './NativeMeshLatestObservation.vue'
@@ -25,6 +25,8 @@ const address=computed(()=>detail.value?.addresses.items.find(row=>String(row.ad
 const selected=computed(()=>devices.value.find(row=>String(row.device_id)===deviceId.value))
 const canStart=computed(()=>available.value&&statusVerified.value&&!locked.value&&!!cycle.value&&!!address.value&&!!selected.value&&Number.isInteger(period.value)&&period.value>=5&&period.value<=3600)
 const states:Record<MeshCycleState['state'],string>={idle:'未启动',starting:'准备中',preparing:'核对身份及创建任务',running:'实际调度/采集',waiting:'等待下一周期',stopping:'停止并排空',stopped:'已停止',failed:'启动失败或未完成',partial:'部分完成，请检查已保存结果',drain_unconfirmed:'排空未确认',round_limit:'达到本次运行累计轮数上限'}
+const failureLabels:Record<MeshCycleFailure,string>={WORKER_START_FAILED:'周期工作线程未能启动',TARGET_OR_CREDENTIAL_CHANGED:'所选管理地址或本机 SSH 凭据已变化，请重新核对配置',TASK_PREPARATION_FAILED:'本轮任务准备失败，请核对当前采集资源',CREDENTIAL_DELIVERY_FAILED:'本轮 SSH 凭据未能交给采集任务，请核对配置',COLLECTION_OR_TERMINAL_CHECK_FAILED:'本轮采集或终态核验失败，请检查任务中心',ROUND_NOT_OBSERVED:'本轮未形成已解析观测，请检查保留的原始回显',DRAIN_UNCONFIRMED:'资源排空尚未确认，请再次检查停止状态',DRAIN_RECOVERED:'先前未确认的资源排空已核证，请核对保留的任务结果',ROUND_LIMIT:'达到周期执行上限，可重新启动'}
+const pollWarning='周期采集状态未确认，请核对任务中心；不会自动重试启动'
 let generation=0,request:AbortController|undefined,detailRequest:AbortController|undefined,pollRequest:AbortController|undefined,stopRequest:AbortController|undefined,timer:ReturnType<typeof setTimeout>|undefined
 let removeStatus:(()=>void)|undefined,disposed=false
 function clear(){
@@ -85,8 +87,9 @@ async function poll(){
     if(epoch!==generation||pollRequest!==call||call.signal.aborted)return
     const changed=!history.value||cycle.value?.last?.task_id!==state.last?.task_id||cycle.value?.last?.raw_receipt_sha256!==state.last?.raw_receipt_sha256
     cycle.value=state;statusVerified.value=true
+    if(error.value===pollWarning)error.value=''
     if(changed)showLatest(binding,state)
-  }catch{if(!call.signal.aborted&&epoch===generation){statusVerified.value=false;error.value='周期采集状态未确认，请核对任务中心；不会自动重试启动'}}
+  }catch{if(!call.signal.aborted&&epoch===generation){statusVerified.value=false;error.value=pollWarning}}
   finally{
     if(epoch===generation&&pollRequest===call&&!disposed){
       pollRequest=undefined;timer=setTimeout(()=>void poll(),cycle.value?.active||cycle.value?.state==='drain_unconfirmed'||busy.value?1500:10000)
@@ -143,6 +146,7 @@ onBeforeUnmount(()=>{disposed=true;clear();removeStatus?.()})
     <section v-if="cycle" class="status"><strong>{{states[cycle.state]}}</strong>
       <span v-if="cycle.target">{{cycle.target.address}} · {{cycle.target.role==='PRIMARY'?'主管理':'备用'}}</span>
       <span>已创建轮次 {{cycle.rounds_started}}，已核对终态 {{cycle.rounds_completed}}</span>
+      <span v-if="cycle.failure_reason" role="alert" data-testid="mesh-cycle-failure">{{failureLabels[cycle.failure_reason]}}；最近终态仅表示已完成的轮次，不代表本轮成功。</span>
       <span v-if="cycle.last">最近终态 {{cycle.last.outcome}} · Facts {{cycle.last.fact_count??'未确认'}} · {{cycle.last.raw_receipt_sha256?'Raw 回执已核证':'无 Raw 回执证据'}}</span>
     </section>
     <NativeMeshLatestObservation v-if="history" :operation="history.operation" :exact="history"/>
