@@ -2962,9 +2962,7 @@ def open_v2_persistent_catalog(
             wire={"targets":[{"device_id":str(t.device_id),"address_id":str(t.address_id)} for t in targets]}
             qp_devices=frozenset(t.device_id for t in targets)
             hb_devices=frozenset(t.device_id for t in heartbeat_targets)
-            budget=collection_scheduler.budget_snapshot()
-            parallel=(bool(hb_devices-qp_devices) and collection_scheduler.max_active==2
-                      and not budget["dispatched_slots"] and not budget["pending_tickets"] and not budget["parked_native_slots"])
+            parallel=bool(hb_devices-qp_devices) and collection_scheduler.max_active==2
             def attempt_qp(peer_complete=None):
                 if quick_ping_stopping.is_set():return None
                 try:return run_quick_ping_batch(response,site_id,requested_launch,wire,peer_complete=peer_complete,aggregate=True)

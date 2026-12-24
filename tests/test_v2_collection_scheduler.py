@@ -380,6 +380,9 @@ def test_native_unconfirmed_owner_parks_device_dependency_and_raw_until_exact_co
         _, barrier=scheduler.submit("barrier","site:B",lambda _:exclusive_started.set(),exclusive=True,priority=100)
         _, independent=scheduler.submit("independent","site:C",lambda _:"done",estimated_raw_bytes=4)
         assert independent.result(2)=="done" and not exclusive_started.is_set()
+        accepted, immediate=scheduler.submit("mixed-independent","site:D",lambda _:"done",estimated_raw_bytes=4,immediate_slot=True)
+        assert accepted==ScheduleAdmission.ACCEPTED and immediate.result(2)=="done" and not exclusive_started.is_set()
+        assert scheduler.submit("same-ap","site:AP",lambda _:None,immediate_slot=True)==(ScheduleAdmission.DRAIN_UNCONFIRMED,None)
         assert scheduler.release_parked_device("site:AP",token)
         barrier.result(2)
         assert exclusive_started.is_set()
@@ -407,3 +410,43 @@ def test_cancel_owned_never_cancels_other_or_reused_scheduler_ticket():
         assert new.result(timeout=2) is False and block.result(timeout=2)[2] is False
     finally:
         release.set();scheduler.shutdown()
+
+
+def test_immediate_mixed_ticket_waits_outside_admission_and_never_overtakes_external_barrier():
+    from netconsole.core.v2_collection_scheduler import CollectionScheduler, ScheduleAdmission
+    from threading import Event
+    scheduler=CollectionScheduler(max_active=2,max_queue=4,raw_budget_bytes=16)
+    first_entered,first_done=Event(),Event()
+    second_entered,second_done=Event(),Event()
+    barrier_entered,barrier_done=Event(),Event()
+    def native(entered,done):
+        def run(_):
+            entered.set()
+            assert done.wait(5)
+        return run
+    try:
+        a,first=scheduler.submit("first","site:1",native(first_entered,first_done),estimated_raw_bytes=4)
+        assert a==ScheduleAdmission.ACCEPTED and first_entered.wait(2)
+        a,second=scheduler.submit("second","site:2",native(second_entered,second_done),estimated_raw_bytes=4,immediate_slot=True)
+        assert a==ScheduleAdmission.ACCEPTED and second_entered.wait(2)
+        snap=scheduler.budget_snapshot()
+        assert scheduler.submit("third","site:3",lambda _:None,estimated_raw_bytes=4,immediate_slot=True)==(ScheduleAdmission.WAITING_CAPACITY,None)
+        assert scheduler.budget_snapshot()==snap
+        # Existing owner gets its ordinary admitted ticket and exact deadline.
+        a,barrier=scheduler.submit("barrier","site:4",native(barrier_entered,barrier_done),exclusive=True,estimated_raw_bytes=4)
+        assert a==ScheduleAdmission.ACCEPTED
+        first_done.set();first.result(2)
+        snap=scheduler.budget_snapshot()
+        assert snap["pending_tickets"]==1 and snap["dispatched_slots"]==1
+        assert scheduler.submit("third","site:3",lambda _:None,estimated_raw_bytes=4,immediate_slot=True)==(ScheduleAdmission.WAITING_CAPACITY,None)
+        assert scheduler.budget_snapshot()==snap
+        second_done.set();second.result(2)
+        assert barrier_entered.wait(2)
+        assert scheduler.submit("third","site:3",lambda _:None,estimated_raw_bytes=4,immediate_slot=True)==(ScheduleAdmission.WAITING_CAPACITY,None)
+        barrier_done.set();barrier.result(2)
+        a,third=scheduler.submit("third","site:3",lambda _:"done",estimated_raw_bytes=4,immediate_slot=True)
+        assert a==ScheduleAdmission.ACCEPTED and third.result(2)=="done"
+        assert scheduler.budget_snapshot()["reserved_raw_bytes"]==0
+    finally:
+        first_done.set();second_done.set();barrier_done.set()
+        scheduler.shutdown()

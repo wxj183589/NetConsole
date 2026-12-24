@@ -710,12 +710,15 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
 it('reports a colliding Heartbeat address as dependency waiting, not dispatched or timed out',async()=>{
   runtime.heartbeatBatch={active:true,state:'RUNNING',round:1,complete_windows:false,items:[
     {device_id:4,address_id:2,address:'192.0.2.4',role:'PRIMARY',state:'NOT_STARTED',reason:'WAITING_FOR_QUICK_PING_DEVICE',run_id:null,
+     task_count:null,observed:null,raw_only:null,unobserved:null,failed:null,pending:null},
+    {device_id:7,address_id:3,address:'192.0.2.7',role:'PRIMARY',state:'NOT_STARTED',reason:'WAITING_FOR_SHARED_SLOT',run_id:null,
      task_count:null,observed:null,raw_only:null,unobserved:null,failed:null,pending:null}
   ]}
   const wrapper=await openPage('quick-ping')
   try{
     await waitPage(wrapper,'.native-quick-ping-page')
     await vi.waitFor(()=>expect(wrapper.get('[data-testid="v2-heartbeat-batch"]').text()).toContain('等待同设备快速 Ping 完成（尚未接纳）'))
+    expect(wrapper.get('[data-testid="v2-heartbeat-batch"]').text()).toContain('等待共享采集资源（尚未接纳）')
     expect(wrapper.get('[data-testid="v2-heartbeat-batch"]').text()).not.toContain('排队超时')
   }finally{wrapper.unmount()}
 },15000)

@@ -254,14 +254,22 @@ class ProductQuickPingBatch:
                         continue
                     self._join_one(*ticket)
                     del inflight[device_id]
+                waiting_capacity=False
+                attempted_waiting=set()
                 while (remaining and not self._stop.is_set()
                        and self._lease_active() and len(inflight) < (
                            self._scheduler.max_active if peer_complete is None or peer_complete.is_set() else 1)):
-                    row = next((item for item in remaining if item.device_id not in inflight), None)
+                    row = next((item for item in remaining if item.device_id not in inflight and item.device_id not in attempted_waiting), None)
                     if row is None:
                         break
+                    ticket = self._submit_one(row, immediate_slot=peer_complete is not None)
+                    if ticket == ScheduleAdmission.WAITING_CAPACITY:
+                        # Keep this row outside the queue and try another
+                        # independent device (same mixed owner only).
+                        waiting_capacity=True
+                        attempted_waiting.add(row.device_id)
+                        continue
                     remaining.remove(row)
-                    ticket = self._submit_one(row)
                     if ticket is None:
                         # Record this target's admission failure and keep
                         # independent devices eligible for the same batch.
@@ -269,12 +277,15 @@ class ProductQuickPingBatch:
                     inflight[row.device_id] = ticket
                     ticket[2].add_done_callback(lambda _: wake.set())
                 if not inflight:
+                    if waiting_capacity and remaining and not self._stop.is_set() and self._lease_active():
+                        self._stop.wait(.05)
+                        continue
                     break
                 deadlines = [ticket[3] for ticket in inflight.values()
                              if not ticket[2].running() and not ticket[2].done()]
                 wait=max(0.0,min(deadlines)-monotonic()) if deadlines else None
-                if peer_complete is not None and not peer_complete.is_set() and remaining:
-                    wait=.1 if wait is None else min(wait,.1)
+                if waiting_capacity or peer_complete is not None and not peer_complete.is_set() and remaining:
+                    wait=.05 if wait is None else min(wait,.05)
                 wake.wait(wait)
         finally:
             with self._lock:
@@ -293,7 +304,7 @@ class ProductQuickPingBatch:
                 self._running = False
         return self.snapshot()
 
-    def _submit_one(self, row):
+    def _submit_one(self, row, *, immediate_slot=False):
         deadline = monotonic() + _QUEUE_START_SECONDS
         job_id = catalog_collection_job_id("QUICK_PING",self._runtime.enrollment.site_id,row.device_id)
 
@@ -304,14 +315,18 @@ class ProductQuickPingBatch:
             self._update(row,state="PREPARING",admission="DISPATCHED")
             self._capture(row,stop)
 
-        self._update(row,state="QUEUED",admission="SUBMITTING")
+        self._update(row,state="NOT_STARTED" if immediate_slot else "QUEUED",admission="SUBMITTING",reason=None)
         try:
             admission, future = self._scheduler.submit(
                 job_id,f"{self._runtime.enrollment.site_id}:{row.device_id}",dispatch,estimated_raw_bytes=_RAW_LIMIT,owner_token=row,
+                **({"immediate_slot": True} if immediate_slot else {}),
             )
         except (OSError, RuntimeError, TypeError, ValueError):
             self._update(row,state="NOT_STARTED",admission="SUBMISSION_FAILED",reason="ADMISSION_REJECTED")
             return None
+        if admission == ScheduleAdmission.WAITING_CAPACITY:
+            self._update(row,state="NOT_STARTED",admission="NOT_SUBMITTED",reason="WAITING_FOR_SHARED_SLOT")
+            return admission
         if admission != ScheduleAdmission.ACCEPTED or future is None:
             self._update(row,state="NOT_STARTED",admission=admission,
                          reason="RESOURCE_ADMISSION_REJECTED" if admission in (
@@ -321,6 +336,7 @@ class ProductQuickPingBatch:
         with self._lock:
             if row.admission == "SUBMITTING":
                 row.admission = "ACCEPTED"
+                row.state = "QUEUED"
             self._pending[job_id] = future
         if self._stop.is_set():
             self._scheduler.cancel_pending(job_id,future)

@@ -11,13 +11,14 @@ from netconsole.backend import v2_persistent_catalog as catalog
 from test_v2_product_runtime_heartbeat import runtime_site_fixture, enrolled  # noqa: F401
 from test_v2_product_heartbeat_approval import _wait
 
-@pytest.mark.parametrize("continuous,cancel,partial_failure",[
-    (False,False,False),(False,True,False),(True,False,False),(True,True,False),
-    (True,False,True),
+@pytest.mark.parametrize("continuous,cancel,partial_failure,external_slot,benchmark",[
+    (False,False,False,False,False),(False,True,False,False,False),(True,False,False,False,False),(True,True,False,False,False),
+    (True,False,True,False,False),(True,False,False,True,False),(True,False,False,True,True),
 ])
-def test_continuous_mixed_finite_batches_overlap_only_independent_device(monkeypatch,tmp_path,enrolled,cancel,continuous,partial_failure):
+def test_continuous_mixed_finite_batches_overlap_only_independent_device(monkeypatch,tmp_path,enrolled,cancel,continuous,partial_failure,external_slot,benchmark):
     """Real native QP/HB owners share two slots, but never submit colliding devices concurrently."""
     import json
+    from time import monotonic,sleep
     from threading import Event,Lock
     from concurrent.futures import ThreadPoolExecutor
     from netconsole.application.rail_transit import (
@@ -43,15 +44,26 @@ def test_continuous_mixed_finite_batches_overlap_only_independent_device(monkeyp
     active=set()
     lock=Lock()
     started=[]
+    timings={}
+    scheduled=[]
+    if external_slot:
+        from contextlib import contextmanager
+        original_scheduler=catalog.open_catalog_collection_scheduler
+        @contextmanager
+        def capture_scheduler(*args,**kwargs):
+            with original_scheduler(*args,**kwargs) as scheduler:
+                scheduled.append(scheduler)
+                yield scheduler
+        monkeypatch.setattr(catalog,"open_catalog_collection_scheduler",capture_scheduler)
     class QuickChild:
         def __init__(self,target):self.target=target
         def records(self):
             device=44 if self.target=="192.0.2.4" else 11
             with lock:
                 assert device not in active
-                active.add(device);started.append(("QP",device))
+                active.add(device);started.append(("QP",device));timings[("QP",device)]=[monotonic()]
                 if device==44:
-                    assert 11 in active and 33 not in active
+                    if not benchmark:assert 11 in active and 33 not in active
                     qp_refill_entered.set()
             try:
                 for i in range(3):
@@ -60,11 +72,14 @@ def test_continuous_mixed_finite_batches_overlap_only_independent_device(monkeyp
                         raise OSError("injected incomplete native capture")
                     if i==0 and device==11:
                         qp_entered.set()
-                        assert hb_independent_entered.wait(8),"independent HB was delayed behind QP"
-                        assert release_qp.wait(10)
+                        if benchmark:sleep(.7)
+                        else:
+                            assert hb_independent_entered.wait(8),"independent HB was delayed behind QP"
+                            assert release_qp.wait(10)
+                    if i==0 and device==44 and benchmark:sleep(.1)
                 yield (json.dumps({"summary":{"host":self.target,"xmt":3,"rcv":3,"loss":0}})+"\n").encode(),"2026-12-21T00:01:01.123+08:00",100
             finally:
-                with lock:active.remove(device)
+                with lock:active.remove(device);timings[("QP",device)].append(monotonic())
                 if device==11:qp_exited.set()
         def request_stop(self):release_qp.set()
         def finish(self):return 0
@@ -73,39 +88,64 @@ def test_continuous_mixed_finite_batches_overlap_only_independent_device(monkeyp
         target=kwargs["target"];device=33 if target=="192.0.2.3" else 11
         with lock:
             assert device not in active, "same device concurrent native owner"
-            active.add(device);started.append(("HB",device))
+            active.add(device);started.append(("HB",device));timings[("HB",device)]=[monotonic()]
         try:
             kwargs["process_observer"](_Child())
             if device==33:
                 hb_independent_entered.set()
-                assert qp_entered.wait(8),"QP did not overlap independent Heartbeat"
-                with lock:assert active=={11,33}
-            else:assert qp_exited.is_set(),"colliding Heartbeat started before QP exit"
+                if benchmark:sleep(.5)
+                else:
+                    assert qp_entered.wait(8),"QP did not overlap independent Heartbeat"
+                    with lock:assert active=={11,33}
+            else:
+                assert qp_exited.is_set(),"colliding Heartbeat started before QP exit"
+                if benchmark:sleep(.1)
             kwargs["persist_timed_output"](json.dumps({"resp":{"host":target,"seq":1,"rtt":4.25}}).encode(),_STAMP,kwargs["timeout_ms"])
             if device==33:overlap_verified.set()
             if cancel and device==33:assert kwargs["stop_event"].wait(10)
             return iter(())
         finally:
-            with lock:active.remove(device)
+            with lock:active.remove(device);timings[("HB",device)].append(monotonic())
     monkeypatch.setattr(adapter,"run_fping_v5_json",fping)
     scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
     headers={"x-netconsole-session":"a"*32}
     chosen={"device_id":"11","address_id":"22"}
+    external_entered,external_release=Event(),Event()
     with catalog.open_v2_persistent_catalog(owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,
         runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
         assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
+        external_future=None
+        if external_slot:
+            def external_capture(stop):
+                external_entered.set()
+                assert external_release.wait(12)
+                return {"status":"synthetic independent finite owner exited"}
+            admission,external_future=scheduled[0].submit("external-finite-owner",f"{owned.enrollment.site_id}:777",
+                external_capture,estimated_raw_bytes=1024,owner_token=external_entered)
+            assert admission=="ACCEPTED" and external_entered.wait(3)
+            assert scheduled[0].budget_snapshot()["dispatched_slots"]==1
         plan={"quick_ping_targets":[chosen] if cancel else [chosen,{"device_id":"44","address_id":"24"}],"heartbeat_targets":[{"device_id":"33","address_id":"23"},{"device_id":"11","address_id":"21"}],
               "syslog":False,"syslog_revision":None,**({"period_seconds":3600} if continuous else {})}
         executor=ThreadPoolExecutor(max_workers=1)
+        round_start=monotonic()
         future=executor.submit(client.post,"/api/v2/integer/unattended/start",params=scope,headers=headers,json=plan)
         try:
             if continuous:
                 accepted=future.result(timeout=5)
                 assert accepted.status_code==202,accepted.text
+            if external_slot:
+                # One actual scheduler slot is occupied by an independent
+                # controlled owner. Whichever mixed worker acquires the
+                # second slot, its sibling must not consume a queued ticket.
+                _wait(lambda: qp_entered.is_set() or hb_independent_entered.is_set())
+                if not benchmark:assert scheduled[0].budget_snapshot()["pending_tickets"]==0
+                external_release.set()
+                assert external_future.result(timeout=3)["status"].endswith("exited")
             assert qp_entered.wait(8) and hb_independent_entered.wait(8) and overlap_verified.wait(8)
             status=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
-            assert status["heartbeat_batch"]["items"][1]["state"]=="NOT_STARTED"
-            assert status["heartbeat_batch"]["items"][1]["reason"]=="WAITING_FOR_QUICK_PING_DEVICE"
+            if not benchmark:
+                assert status["heartbeat_batch"]["items"][1]["state"]=="NOT_STARTED"
+                assert status["heartbeat_batch"]["items"][1]["reason"]=="WAITING_FOR_QUICK_PING_DEVICE"
             if cancel:
                 if continuous:
                     # A failing single-owner stop request must not keep the
@@ -141,6 +181,13 @@ def test_continuous_mixed_finite_batches_overlap_only_independent_device(monkeyp
                 result=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
                 assert result["heartbeat_batch"]["complete_windows"]
                 assert [r["observed"] for r in result["heartbeat_batch"]["items"]]==[1,1]
+                if benchmark:
+                    batch=client.get("/api/v2/integer/quick-ping/batch/status",params=scope,headers=headers).json()
+                    assert [row["facts"] for row in batch["items"]]==[3,3]
+                    assert all(row["persisted_state"]=="COMPLETED" for row in batch["items"])
+                    qp,hb=timings[("QP",11)],timings[("HB",33)]
+                    overlap=max(0,min(qp[1],hb[1])-max(qp[0],hb[0]))
+                    print(f"MIXED_BENCH elapsed_ms={(monotonic()-round_start)*1000:.1f} independent_overlap_ms={overlap*1000:.1f} QP_facts=6 HB_observed=2")
                 if partial_failure:
                     assert not result["cycle"]["active"] and result["cycle"]["rounds_started"]==1 and result["cycle"]["rounds_completed"]==0
                     assert result["cycle"]["fault"]=="QUICK_PING_ROUND_INCOMPLETE"
@@ -165,6 +212,7 @@ def test_continuous_mixed_finite_batches_overlap_only_independent_device(monkeyp
                 else:
                     assert accepted.json()["start_results"]==[{"owner":"quick_ping","status":"ACCEPTED"},{"owner":"heartbeat","status":"PARTIAL"}]
         finally:
+            external_release.set()
             release_qp.set()
             _wait(lambda:client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200)
             executor.shutdown(wait=True)
@@ -335,3 +383,48 @@ def test_ground_real_disk_pressure_readback_refuses_new_batch_without_losing_sto
         tasks=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()
         assert not tasks["quick_ping_batch_tasks"] and not tasks["other_runs"]
         assert client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200
+
+
+def test_mixed_wait_outside_scheduler_is_cancellable_without_any_durable_task(monkeypatch,tmp_path,enrolled):
+    from contextlib import contextmanager
+    from threading import Event
+    owned,_,__,___,____=runtime_site_fixture(monkeypatch,tmp_path,enrolled,extra_devices=True)
+    captured=[]
+    original=catalog.open_catalog_collection_scheduler
+    @contextmanager
+    def capture(*args,**kwargs):
+        with original(*args,**kwargs) as scheduler:
+            captured.append(scheduler)
+            yield scheduler
+    monkeypatch.setattr(catalog,"open_catalog_collection_scheduler",capture)
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    chosen={"device_id":"11","address_id":"22"}
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,
+        runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
+        for i in range(2):
+            entered=Event()
+            def external(stop,entered=entered):
+                entered.set()
+                assert stop.wait(10)
+            assert captured[0].submit(f"external:{i}",f"{owned.enrollment.site_id}:{777+i}",external,estimated_raw_bytes=1024)[0]=="ACCEPTED"
+            assert entered.wait(3)
+        try:
+            plan={"quick_ping_targets":[chosen],"heartbeat_targets":[{"device_id":"33","address_id":"23"}],
+                  "syslog":False,"syslog_revision":None,"period_seconds":3600}
+            assert client.post("/api/v2/integer/unattended/start",params=scope,headers=headers,json=plan).status_code==202
+            def waiting():
+                qp=client.get("/api/v2/integer/quick-ping/batch/status",params=scope,headers=headers).json()["items"]
+                hb=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["heartbeat_batch"]["items"]
+                return qp and hb and qp[0]["reason"]==hb[0]["reason"]=="WAITING_FOR_SHARED_SLOT"
+            _wait(waiting)
+            snapshot=captured[0].budget_snapshot()
+            assert snapshot["dispatched_slots"]==2 and snapshot["pending_tickets"]==0 and snapshot["reserved_raw_bytes"]==2048
+        finally:
+            _wait(lambda:client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200)
+        tasks=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()
+        assert not tasks["quick_ping_batch_tasks"] and not tasks["heartbeat_batch_windows"] and not tasks["other_runs"]
+        qp=client.get("/api/v2/integer/quick-ping/batch/status",params=scope,headers=headers).json()["items"]
+        hb=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["heartbeat_batch"]["items"]
+        assert qp[0]["state"]=="NOT_STARTED" and qp[0]["task_id"] is None and hb[0]["state"]=="NOT_STARTED" and hb[0]["run_id"] is None

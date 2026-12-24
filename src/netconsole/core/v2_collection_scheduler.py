@@ -15,6 +15,7 @@ from netconsole.core.v2_collection_resources import Pressure, ResourceAction
 class ScheduleAdmission(str):
     ACCEPTED = "ACCEPTED"
     ALREADY_ACTIVE = "ALREADY_ACTIVE"
+    WAITING_CAPACITY = "WAITING_CAPACITY"
     SATURATED = "SATURATED"
     RESOURCE_HOLD = "RESOURCE_HOLD"
     RESOURCE_STOP = "RESOURCE_STOP"
@@ -106,6 +107,7 @@ class CollectionScheduler:
         exclusive: bool = False,
         dependency_keys: tuple[str,...] = (),
         owner_token: object | None = None,
+        immediate_slot: bool = False,
     ) -> tuple[str, Future[object] | None]:
         if not isinstance(job_id, str) or not job_id.strip():
             raise ValueError("job_id is required")
@@ -117,19 +119,31 @@ class CollectionScheduler:
             raise ValueError("priority must be between 0 and 100")
         if type(estimated_raw_bytes) is not int or not 0 <= estimated_raw_bytes <= self.raw_budget_bytes:
             raise ValueError("estimated raw bytes exceed the scheduler budget")
-        if type(exclusive) is not bool:
-            raise ValueError("exclusive scheduler admission must be boolean")
+        if type(exclusive) is not bool or type(immediate_slot) is not bool:
+            raise ValueError("scheduler admission flags must be boolean")
         if (type(dependency_keys) is not tuple or len(dependency_keys) > 4
                 or any(type(key) is not str or not key.strip() or len(key) > 128 for key in dependency_keys)
                 or len(set(dependency_keys)) != len(dependency_keys) or device_key in dependency_keys):
             raise ValueError("exact distinct scheduler dependency keys required")
         keys = {device_key, *dependency_keys}
+        # A mixed native owner may wait *outside* the admitted queue until
+        # a real slot is available. No raw bytes or five-second ticket are
+        # consumed by a queue already holding older independent work.
+        if immediate_slot:
+            with self._condition:
+                blocked = self._immediate_block_locked(job_id, keys, estimated_raw_bytes, exclusive)
+                if blocked is not None:
+                    return blocked, None
         pressure = self._pressure()
         if pressure is ResourceAction.STOP_CAPTURE:
             return ScheduleAdmission.RESOURCE_STOP, None
         if pressure is ResourceAction.HOLD_NEW_CAPTURE:
             return ScheduleAdmission.RESOURCE_HOLD, None
         with self._condition:
+            if immediate_slot:
+                blocked = self._immediate_block_locked(job_id, keys, estimated_raw_bytes, exclusive)
+                if blocked is not None:
+                    return blocked, None
             if self._closed:
                 return ScheduleAdmission.STOPPED, None
             if any(keys.intersection(parked[2]) for parked in self._parked_devices.values()):
@@ -151,6 +165,26 @@ class CollectionScheduler:
             self._reserved_bytes += estimated_raw_bytes
             self._condition.notify()
             return ScheduleAdmission.ACCEPTED, future
+
+    def _immediate_block_locked(self, job_id, keys, estimated_raw_bytes, exclusive):
+        if self._closed:
+            return ScheduleAdmission.STOPPED
+        if any(keys.intersection(parked[2]) for parked in self._parked_devices.values()):
+            return ScheduleAdmission.DRAIN_UNCONFIRMED
+        parked = self._parked_idle_locked()
+        # A parked native owner makes global-exclusive tickets ineligible;
+        # preserve _pick's existing policy that unrelated shared devices
+        # can still use the proven free slot without bypassing eligible work.
+        queued_eligible = any(not queue[0].exclusive or not self._parked_devices for queue in self._queues.values() if queue)
+        if (job_id in self._jobs
+                or any(keys.intersection((job.device_key,*job.dependency_keys)) for job in self._jobs.values())
+                or queued_eligible or self._active_exclusive
+                or (exclusive and (self._active_devices or self._parked_devices))
+                or len(self._active_devices)+len(parked)>=self.max_active
+                or len(self._jobs)+len(parked)>=self.max_queue
+                or self._reserved_bytes+sum(value[1] for value in parked)+estimated_raw_bytes>self.raw_budget_bytes):
+            return ScheduleAdmission.WAITING_CAPACITY
+        return None
 
     def cancel(self, job_id: str) -> bool:
         return self._cancel(job_id)

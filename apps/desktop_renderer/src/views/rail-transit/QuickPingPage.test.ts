@@ -257,15 +257,16 @@ describe('QuickPingPage', () => {
     const active={device_id:11,address_id:22,role:'PRIMARY',address:'127.0.0.1',state:'RUNNING',admission:'DURABLY_ADMITTED',
       task_id:101,session_id:201,persisted_state:null,facts:null,raw_records:null,reason:null}
     const later={device_id:11,address_id:33,role:null,address:null,state:'NOT_STARTED',admission:'NOT_SUBMITTED',
-      task_id:null,session_id:null,persisted_state:null,facts:null,raw_records:null,reason:null}
+      task_id:null,session_id:null,persisted_state:null,facts:null,raw_records:null,reason:'WAITING_FOR_SHARED_SLOT'}
     nativeApi.batchStatus.mockResolvedValue({...base,status:'running',items:[active,later]})
     nativeApi.batchStop.mockResolvedValue({...base,status:'cancelled',items:[
-      {...active,state:'CANCELLED',persisted_state:'DISPATCH_CLAIMED',raw_records:1,reason:'OWNER_STOPPED'},later,
+      {...active,state:'CANCELLED',persisted_state:'DISPATCH_CLAIMED',raw_records:1,reason:'OWNER_STOPPED'},{...later,reason:'STOPPED_BEFORE_ADMISSION'},
     ]})
     const wrapper=shallowMount(QuickPingPage,{props:{trains:[],active:true}})
     try{
       await flushPromises()
       const vm=wrapper.vm as unknown as {batchCanStop:boolean;stopNativeBatch:()=>Promise<void>}
+      expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('等待共享采集资源（尚未接纳）')
       expect(vm.batchCanStop).toBe(true);await vm.stopNativeBatch()
       expect(nativeApi.batchStop).toHaveBeenCalledWith(nativeScope.siteId,nativeScope.launchId)
       expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('已取消')

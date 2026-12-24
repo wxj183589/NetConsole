@@ -227,37 +227,50 @@ class ProductHeartbeatBatch:
                                 if next_target.device_id==device_id:
                                     remaining.remove(item)
                                     self._update(next_row,state="NOT_STARTED",reason="NATIVE_EXIT_UNCONFIRMED")
+                waiting_capacity=False
+                attempted_waiting=set()
                 while (remaining and not self._stop.is_set()
                        and self._lease_active()
-                       and len(inflight)+self._scheduler.budget_snapshot()["parked_native_slots"]<(
+                       and len(inflight)+(0 if peer_complete is not None else self._scheduler.budget_snapshot()["parked_native_slots"])<(
                            self._scheduler.max_active if peer_complete is None or peer_complete.is_set() else 1)):
                     # Independent devices stay eligible even if a shared
                     # device later has unconfirmed native exit.
-                    item=next((item for item in remaining if item[1].device_id not in inflight and item[1].device_id not in defer_devices),None)
+                    item=next((item for item in remaining if item[1].device_id not in inflight and item[1].device_id not in defer_devices and item[1].device_id not in attempted_waiting),None)
                     if item is None and (peer_complete is None or peer_complete.is_set()):
-                        item=next((item for item in remaining if item[1].device_id not in inflight),None)
+                        item=next((item for item in remaining if item[1].device_id not in inflight and item[1].device_id not in attempted_waiting),None)
                     if item is None:break
                     row,target=item
-                    remaining.remove(item)
                     job_id=catalog_collection_job_id("HEARTBEAT",self._runtime.enrollment.site_id,target.device_id)
-                    self._update(row,state="QUEUED",reason=None)
+                    self._update(row,state="NOT_STARTED" if peer_complete is not None else "QUEUED",reason=None)
                     try:
                         admission,future=self._scheduler.submit(job_id,f"{self._runtime.enrollment.site_id}:{target.device_id}",
                             lambda stop,row=row,target=target:self._dispatch(row,target,stop),
-                            estimated_raw_bytes=_RAW_LIMIT,exclusive=False,owner_token=row)
+                            estimated_raw_bytes=_RAW_LIMIT,exclusive=False,owner_token=row,
+                            **({"immediate_slot": True} if peer_complete is not None else {}))
                     except (OSError,RuntimeError,TypeError,ValueError):
                         self._update(row,state="NOT_STARTED",reason="ADMISSION_REJECTED")
+                        remaining.remove(item)
                         continue
+                    if admission==ScheduleAdmission.WAITING_CAPACITY:
+                        waiting_capacity=True;attempted_waiting.add(target.device_id)
+                        self._update(row,state="NOT_STARTED",reason="WAITING_FOR_SHARED_SLOT")
+                        continue
+                    remaining.remove(item)
                     if admission!=ScheduleAdmission.ACCEPTED or future is None:
                         self._update(row,state="NOT_STARTED",reason=str(admission))
                         continue
                     with self._lock:
                         self._pending[job_id]=future
+                        if row["state"]=="NOT_STARTED" and row["reason"] is None:
+                            row["state"]="QUEUED"
                     if self._stop.is_set():
                         self._scheduler.cancel_pending(job_id,future)
                     inflight[target.device_id]=(row,job_id,future,monotonic()+5)
                     future.add_done_callback(lambda _:wake.set())
                 if not inflight:
+                    if waiting_capacity and remaining and not self._stop.is_set() and self._lease_active():
+                        self._stop.wait(.05)
+                        continue
                     # Shared devices are explicitly dependent on the other
                     # selected finite batch, not competing scheduler tickets.
                     if (remaining and not self._stop.is_set()
@@ -270,11 +283,13 @@ class ProductHeartbeatBatch:
                         continue
                     break
                 deadlines=[ticket[3] for ticket in inflight.values() if not ticket[2].running() and not ticket[2].done()]
-                wake.wait(max(0,min(deadlines)-monotonic()) if deadlines else None)
+                delay=max(0,min(deadlines)-monotonic()) if deadlines else None
+                if waiting_capacity:delay=.05 if delay is None else min(delay,.05)
+                wake.wait(delay)
         finally:
             with self._lock:
                 for row in self._rows:
-                    if row["state"]=="NOT_STARTED" and row["reason"] in {None,"WAITING_FOR_QUICK_PING_DEVICE"}:
+                    if row["state"]=="NOT_STARTED" and row["reason"] in {None,"WAITING_FOR_QUICK_PING_DEVICE","WAITING_FOR_SHARED_SLOT"}:
                         row["reason"]="STOPPED_BEFORE_ADMISSION" if self._stop.is_set() else "BATCH_HALTED"
                 self._running=False
         return self.snapshot()
