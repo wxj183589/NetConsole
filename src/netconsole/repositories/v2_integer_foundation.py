@@ -1555,6 +1555,12 @@ class IntegerSite:
 
     def retire_device(self, device_id: int) -> bool:
         with closing(self._open("static", writable=True)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute(
+                """SELECT 1 FROM fit_ap_ac r JOIN devices d ON r.fit_ap_id=d.device_id
+                   WHERE r.ac_id=? AND d.retired=0 LIMIT 1""", (require_id(device_id),),
+            ).fetchone() is not None:
+                raise ValueError("current FIT-AP association must be reconciled before retiring AC")
             return bool(connection.execute(
                 "UPDATE devices SET retired=1 WHERE device_id=? AND retired=0", (require_id(device_id),),
             ).rowcount)
