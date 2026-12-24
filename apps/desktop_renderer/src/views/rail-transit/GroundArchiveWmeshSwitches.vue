@@ -58,6 +58,10 @@ const nativeMrMeshHistory = ref<V2CollectionHistoryItem[] | null>(null)
 const meshMode=ref<'local'|'peer'|null>(null)
 const importedMrMesh = ref(false)
 const importedMrMeshCursor = ref<{observed_at_ns:string;task_id:string}|null>(null)
+type LocalMrCursor={observed_at_ns:string;task_id:string}
+const localMrMeshCursor=ref<LocalMrCursor|null>(null),localMrMeshPage=ref(0)
+let localMrMeshStarts:Array<LocalMrCursor|undefined>=[undefined]
+const LOCAL_MR_PAGE=50
 const nativeMrMeshHistoryError = ref('')
 const nativeMrMeshHistoryLoading = ref(false)
 const nativeMrMeshCollecting = ref(false)
@@ -102,6 +106,7 @@ function clearMrMeshHistory() {
   mrMeshHistoryRequest?.abort(); mrMeshHistoryRequest=null; cancelMrMeshRaw()
   nativeMrMeshHistoryLoading.value=false; nativeMrMeshHistory.value=null; nativeMrMeshRaw.value=null; nativeMrMeshHistoryError.value=''
   importedMrMesh.value=false; importedMrMeshCursor.value=null
+  localMrMeshCursor.value=null;localMrMeshPage.value=0;localMrMeshStarts=[undefined]
 }
 function openMeshMode(mode:'local'|'peer'){
   if(!meshTarget.value)return
@@ -262,17 +267,44 @@ async function collectNativeMrMesh() {
       nativeMrMeshCollectStatus.value = cause instanceof Error ? cause.message : 'MR Mesh-Link 结果尚未确认。'
   } finally { nativeMrMeshCollecting.value = false }
 }
-async function readNativeMrMeshHistory() {
+async function readNativeMrMeshHistory(direction:'first'|'next'|'previous'='first') {
   const key = props.nativeScope; const selection = nativeSelection.value
   if (!key || !selection || nativeMrMeshHistoryLoading.value || !currentBinding(key)) return
-  meshMode.value=null; clearMrMeshHistory(); nativeMrMeshHistoryLoading.value=true
+  if(direction!=='first'&&(importedMrMesh.value||nativeMrMeshHistory.value===null))return
+  if(direction==='next'&&!localMrMeshCursor.value||direction==='previous'&&localMrMeshPage.value===0)return
+  const pageNumber=direction==='first'?0:direction==='next'?localMrMeshPage.value+1:localMrMeshPage.value-1
+  const start=direction==='next'?localMrMeshCursor.value!:direction==='previous'?localMrMeshStarts[pageNumber]:undefined
+  const from=BigInt(Date.parse(selection.startTime))*1000000n,to=BigInt(Date.parse(selection.endTime))*1000000n
+  meshMode.value=null
+  if(direction==='first')clearMrMeshHistory()
+  else {cancelMrMeshRaw();nativeMrMeshRaw.value=null}
+  nativeMrMeshHistoryLoading.value=true;nativeMrMeshHistoryError.value=''
   const signal = (mrMeshHistoryRequest = new AbortController()).signal
   try {
-    const page = await getV2CollectionHistory({ siteId: key.siteId, launchId: key.launchId, operation: 'MR_MESH_LINK', deviceId: selection.deviceId, addressId: selection.addressId }, { limit: 100, signal })
-    if (signal.aborted || !currentBinding(key) || nativeSelection.value !== selection) return
-    nativeMrMeshHistory.value = validMrMeshHistory(page, key, selection)
+    // The existing native index's lower time boundary is inclusive;
+    // continuation requires one previously committed exact (time,Task) key.
+    // Read one extra checked row so the Next button never implies a partial
+    // result is the entire selected time window.
+    const page = await getV2CollectionHistory({ siteId:key.siteId,launchId:key.launchId,operation:'MR_MESH_LINK',deviceId:selection.deviceId,addressId:selection.addressId },
+      {afterObservedAtNs:start?.observed_at_ns??String(from),beforeObservedAtNs:String(to),afterTaskId:start?.task_id,limit:LOCAL_MR_PAGE+1,signal})
+    if(signal.aborted||!currentBinding(key)||nativeSelection.value!==selection||mrMeshHistoryRequest?.signal!==signal)return
+    const rows=validMrMeshHistory(page,key,selection)
+    if(rows.length>LOCAL_MR_PAGE+1)throw Error('MR 历史页范围无效。')
+    let previous=start
+    for(const row of rows){
+      if(!/^[1-9][0-9]{0,18}$/.test(row.task_id)||!/^[1-9][0-9]{0,18}$/.test(row.session_id)||!/^[1-9][0-9]{0,18}$/.test(row.observed_at_ns)||
+        BigInt(row.observed_at_ns)<from||BigInt(row.observed_at_ns)>=to||
+        (previous&&(BigInt(row.observed_at_ns)<BigInt(previous.observed_at_ns)||row.observed_at_ns===previous.observed_at_ns&&BigInt(row.task_id)<=BigInt(previous.task_id))))
+        throw Error('MR 历史记录时间或分页游标不一致。')
+      previous={observed_at_ns:row.observed_at_ns,task_id:row.task_id}
+    }
+    const shown=rows.slice(0,LOCAL_MR_PAGE),last=shown.at(-1)
+    nativeMrMeshHistory.value=shown;localMrMeshPage.value=pageNumber
+    localMrMeshCursor.value=rows.length>LOCAL_MR_PAGE&&last?{observed_at_ns:last.observed_at_ns,task_id:last.task_id}:null
+    localMrMeshStarts[pageNumber]=start;localMrMeshStarts.splice(pageNumber+1)
   } catch (cause) {
-    if (!signal.aborted && currentBinding(key) && nativeSelection.value===selection) nativeMrMeshHistoryError.value = cause instanceof Error ? cause.message : 'MR Mesh-Link History 不可读。'
+    if(!signal.aborted&&currentBinding(key)&&nativeSelection.value===selection&&mrMeshHistoryRequest?.signal===signal)
+      nativeMrMeshHistoryError.value= cause instanceof Error ? cause.message : 'MR Mesh-Link History 不可读。'
   } finally {
     if (mrMeshHistoryRequest?.signal===signal) { mrMeshHistoryRequest=null; nativeMrMeshHistoryLoading.value=false }
   }
@@ -427,7 +459,7 @@ async function readSwitches() {
         <button type="button" data-testid="native-wmesh-enrolled" :disabled="!nativeSelection || loading || nativeCatalogLoading" @click="readEnrolledEvents()">查询当前局点已提交事件</button>
         <button type="button" data-testid="native-wmesh-export-range" :disabled="!nativeSelection || eventExporting || nativeCatalogLoading" @click="exportSelectedEvents">导出选定时间范围全部匹配事件及原始报文</button>
         <button v-if="nativeMrMeshCanCollect()" type="button" data-testid="native-mr-mesh-collect" :disabled="nativeMrMeshCollecting || nativeCatalogLoading" @click="collectNativeMrMesh">采集所选 MR Mesh-Link</button>
-        <button type="button" data-testid="native-mr-mesh-history" :disabled="!nativeSelection || nativeMrMeshHistoryLoading || nativeCatalogLoading" @click="readNativeMrMeshHistory">读取 V2 MR Mesh-Link 历史</button>
+        <button type="button" data-testid="native-mr-mesh-history" :disabled="!nativeSelection || nativeMrMeshHistoryLoading || nativeCatalogLoading" @click="readNativeMrMeshHistory()">读取 V2 MR Mesh-Link 历史（当前时间范围）</button>
         <button type="button" data-testid="imported-mr-mesh-history" :disabled="!nativeSelection || nativeMrMeshHistoryLoading || nativeCatalogLoading" @click="readImportedMrMeshHistory()">读取其他电脑回传 MR 历史（当前时间范围）</button>
       </div>
       <p v-else>当前局点尚未就绪，未读取数据。</p>
@@ -471,6 +503,10 @@ async function readSwitches() {
           <p v-if="importedMrMesh">其他电脑回传 MR 事实与原始证据已核对；每页只检查 16 个历史任务。</p>
           <p data-testid="native-mr-mesh-history-source">历史来源：{{ importedMrMesh ? '其他电脑回传（MACHINE_RETURN_RECONCILED）' : '本机采集（COMMITTED_RAW_AND_CURRENT_INDEX）' }}</p>
           <p v-if="!nativeMrMeshHistory.length">当前页没有已登记的 MR Mesh-Link History。</p>
+          <div v-if="!importedMrMesh" role="status" data-testid="local-mr-mesh-page">接收时间 {{startTime}} 至 {{endTime}}（不含结束） · 第 {{localMrMeshPage+1}} 页 · 本页 {{nativeMrMeshHistory.length}} 条任务证据
+            <button type="button" data-testid="local-mr-mesh-previous" :disabled="nativeMrMeshHistoryLoading || localMrMeshPage===0" @click="readNativeMrMeshHistory('previous')">上一页</button>
+            <button type="button" data-testid="local-mr-mesh-next" :disabled="nativeMrMeshHistoryLoading || !localMrMeshCursor" @click="readNativeMrMeshHistory('next')">下一页</button>
+          </div>
           <button v-if="importedMrMesh && importedMrMeshCursor" data-testid="imported-mr-mesh-next" type="button" :disabled="nativeMrMeshHistoryLoading" @click="readImportedMrMeshHistory(true)">下一页</button>
           <details v-for="row in nativeMrMeshHistory" :key="row.task_id">
             <summary>任务 {{ row.task_id }} · {{ row.outcome }} · {{ row.observed_at_ns }}</summary>

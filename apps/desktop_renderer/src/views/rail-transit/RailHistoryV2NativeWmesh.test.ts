@@ -134,7 +134,7 @@ it('maps the mature MR entry to the installed V2 collection History route withou
   const historyItem = {
     task_id: '9007199254740993', session_id: '9007199254740994', site_id: '41', operation: 'MR_MESH_LINK',
     source_id: '9007199254740995', generation_id: '9007199254740996', device_id: '21', address_id: '23', role: 'BACKUP',
-    observed_at_ns: '1734825600000000000', outcome: 'OBSERVED', fact_count: 2,
+    observed_at_ns: String(BigInt(Date.parse('2026-12-22T00:00:30Z'))*1000000n), outcome: 'OBSERVED', fact_count: 2,
     raw_receipt_sha256: 'a'.repeat(64), raw_file_id: '9007199254740997', receipt_file_id: '9007199254740998', raw_locator: 'mr_mesh_link/session-2/1.raw',
   }
   api.mockImplementation(async path => {
@@ -142,7 +142,7 @@ it('maps the mature MR entry to the installed V2 collection History route withou
     if (path.startsWith('/api/v2/integer/catalog/devices/21?')) return { ...token, device, controller_id: null, addresses: { items: [address], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null } }
     expect(path).toMatch(/^\/api\/v2\/integer\/collection-history\?/)
     const query = new URL(path, 'http://localhost').searchParams
-    expect(Object.fromEntries(query)).toMatchObject({ site_id: '41', requested_launch_id: binding.launchId, operation: 'MR_MESH_LINK', device_id: '21', address_id: '23', limit: '100' })
+    expect(Object.fromEntries(query)).toMatchObject({ site_id: '41', requested_launch_id: binding.launchId, operation: 'MR_MESH_LINK', device_id: '21', address_id: '23', limit: '51', after_observed_at_ns:String(BigInt(Date.parse('2026-12-22T00:00:00Z'))*1000000n),before_observed_at_ns:String(BigInt(Date.parse('2026-12-22T00:02:00Z'))*1000000n) })
     return { ...token, operation: 'MR_MESH_LINK', device_id: '21', address_id: '23', evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [historyItem] }
   })
   const wrapper = shallowMount(GroundArchiveWmeshSwitches, { props: { nativeMode: true, nativeScope: binding, siteId: '41', mrId: '', startTime: '2026-12-22T00:00:00Z', endTime: '2026-12-22T00:01:00Z' } })
@@ -189,7 +189,7 @@ it('refuses to display MR Mesh-Link Raw when authenticated payload digest does n
     return { ...token, operation: 'MR_MESH_LINK', device_id: '21', address_id: '23', evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [{
       task_id: '9007199254740993', session_id: '9007199254740994', site_id: '41', operation: 'MR_MESH_LINK',
       source_id: '9007199254740995', generation_id: '9007199254740996', device_id: '21', address_id: '23', role: 'PRIMARY',
-      observed_at_ns: '1734825600000000000', outcome: 'OBSERVED', fact_count: 1,
+      observed_at_ns: String(BigInt(Date.parse('2026-12-22T00:00:30Z'))*1000000n), outcome: 'OBSERVED', fact_count: 1,
       raw_receipt_sha256: 'a'.repeat(64), raw_file_id: '9007199254740997', receipt_file_id: '9007199254740998', raw_locator: 'mr_mesh_link/session-2/1.raw',
     }] }
   })
@@ -208,6 +208,62 @@ it('refuses to display MR Mesh-Link Raw when authenticated payload digest does n
     await vi.waitFor(() => expect(wrapper.text()).toContain('SHA-256 校验不匹配'))
     expect(wrapper.text()).not.toContain('tampered mr mesh raw')
   } finally { wrapper.unmount() }
+})
+
+it('pages local MR Raw task history within the selected receive window without dropping equal-time Tasks', async () => {
+  runtime.binding = binding; setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: '41', revision: binding.launchId })
+  const token={site_id:41,launch_id:binding.launchId}
+  const device={device_id:21,name:'MR-A',kind:'mr',org_id:null,retired:false}
+  const address={address_id:23,role:'BACKUP',address:'192.0.2.2'}
+  const from=String(BigInt(Date.parse('2026-12-22T00:00:00Z'))*1000000n)
+  const before=String(BigInt(Date.parse('2026-12-22T00:01:00Z'))*1000000n)
+  const ns=String(BigInt(from)+1n),first=9007199254740993n
+  const rows=Array.from({length:52},(_,i)=>({task_id:String(first+BigInt(i)),session_id:String(first+101n+BigInt(i)),site_id:'41',operation:'MR_MESH_LINK',
+    source_id:'2',generation_id:'1',device_id:'21',address_id:'23',role:'BACKUP',observed_at_ns:ns,outcome:i===50?'RAW_ONLY':'OBSERVED',
+    fact_count:i===50?null:2,raw_receipt_sha256:'a'.repeat(64),raw_file_id:'c'.repeat(32),receipt_file_id:'d'.repeat(32),raw_locator:'mr_mesh_link/session-2/1.raw'}))
+  let pending=false,finish!:()=>void,oldSignal:AbortSignal|undefined
+  api.mockImplementation(async (path,options) => {
+    if(path.startsWith('/api/v2/integer/catalog/devices?'))return {...token,items:[device],has_more:false,next_cursor:null}
+    if(path.startsWith('/api/v2/integer/catalog/devices/21?'))return {...token,device,controller_id:null,addresses:{items:[address],has_more:false,next_cursor:null},ports:{items:[],has_more:false,next_cursor:null}}
+    const q=new URL(path,'http://localhost').searchParams
+    expect(q.get('before_observed_at_ns')).toBe(before)
+    expect(q.get('limit')).toBe('51')
+    const after=q.get('after_task_id')
+    expect(q.get('after_observed_at_ns')).toBe(after?ns:from)
+    const response={...token,operation:'MR_MESH_LINK',device_id:'21',address_id:'23',evidence:'COMMITTED_RAW_AND_CURRENT_INDEX',
+      items:rows.filter(row=>!after||BigInt(row.task_id)>BigInt(after)).slice(0,51)}
+    if(pending){
+      oldSignal=options?.signal??undefined
+      await new Promise<void>(resolve=>{finish=resolve})
+    }
+    return response
+  })
+  const wrapper=shallowMount(GroundArchiveWmeshSwitches,{props:{nativeMode:true,nativeScope:binding,siteId:'41',mrId:'',startTime:'2026-12-22T00:00:00Z',endTime:'2026-12-22T00:01:00Z'}})
+  try{
+    await flushPromises()
+    const vm=wrapper.vm as unknown as {nativeDevice:string;nativeAddress:string}
+    vm.nativeDevice='21';await flushPromises();vm.nativeAddress='23';await flushPromises()
+    await wrapper.get('[data-testid="native-mr-mesh-history"]').trigger('click');await flushPromises()
+    const evidence='[data-testid="native-mr-mesh-history-evidence"]'
+    expect(wrapper.findAll(evidence)).toHaveLength(50)
+    expect(wrapper.get('[data-testid="local-mr-mesh-page"]').text()).toContain('第 1 页')
+    expect(wrapper.findAll(evidence).at(-1)?.text()).toContain(rows[49].task_id)
+    await wrapper.get('[data-testid="local-mr-mesh-next"]').trigger('click');await flushPromises()
+    expect(wrapper.findAll(evidence)).toHaveLength(2)
+    expect(wrapper.findAll(evidence)[0].text()).toContain(rows[50].task_id)
+    expect(wrapper.findAll(evidence)[0].text()).toContain('未生成')
+    expect(wrapper.findAll(evidence)[1].text()).toContain(rows[51].task_id)
+    expect(wrapper.get('[data-testid="local-mr-mesh-next"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="local-mr-mesh-previous"]').trigger('click');await flushPromises()
+    expect(wrapper.findAll(evidence)).toHaveLength(50)
+    pending=true
+    await wrapper.get('[data-testid="local-mr-mesh-next"]').trigger('click');await flushPromises()
+    await wrapper.setProps({endTime:'2026-12-22T00:02:00Z'});await flushPromises()
+    expect(oldSignal?.aborted).toBe(true)
+    finish();await flushPromises()
+    expect(wrapper.findAll(evidence)).toHaveLength(0)
+  }finally{wrapper.unmount()}
 })
 
 it('reads reconciled peer MR history in the selected visible window and verifies its separate Raw route', async () => {
