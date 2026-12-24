@@ -157,7 +157,8 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             assert status["runtime_admission"] and status["state"]=="STOPPED"
             assert status["storage"] == {**active_storage, "closed": True,
                 "close_marker_bytes": (run_directory / "run.closed").stat().st_size}
-            assert status["loss"] == {"capacity_rejections": 0, "rejected_before_admission": 0, "tcp_connections_rejected_at_capacity": 0}
+            assert status["loss"] == {"capacity_rejections": 0, "rejected_before_admission": 0, "tcp_connections_rejected_at_capacity": 0,
+                "tcp_framing_rejections": 0, "tcp_truncated_octet_frames": 0, "tcp_receive_errors": 0}
             assert client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["state"]=="OPEN"
             rows=client.get(url+"/readback",params=scope,headers=headers).json()["readback"]
             assert {row["transport"] for row in rows}=={"UDP","TCP"}
@@ -1078,6 +1079,12 @@ def test_runtime_syslog_retries_only_missing_protocol_on_live_admitted_run(monke
             assert state["tcp_address"]==state["udp_address"]=={"host":address[0],"port":port}
             assert set(parent.glob("run-*"))==directories
             assert client.post(url+"/retry-missing",params=scope,headers=headers).status_code==409
+            with socket.create_connection(address,timeout=2) as malformed:
+                malformed.sendall(b"10 abc")
+                malformed.shutdown(socket.SHUT_WR)
+                _wait(lambda:status()["loss"]["tcp_framing_rejections"]==1)
+                assert status()["loss"]["tcp_truncated_octet_frames"]==1
+                assert status()["storage"]["sealed_records"]==1
             # The original TCP connection in UDP-failure case, or the same
             # healthy UDP socket in TCP-failure case, remains usable.
             send(healthy,b"<34>Dec 22 12:00:00 host after",healthy_protocol)
@@ -1087,6 +1094,7 @@ def test_runtime_syslog_retries_only_missing_protocol_on_live_admitted_run(monke
             stopped=client.post(url+"/stop",params=scope,headers=headers)
             assert stopped.status_code==200,stopped.text
             assert stopped.json()["storage"]["closed"] and stopped.json()["confirmed_facts"]==3
+            assert stopped.json()["loss"]["tcp_framing_rejections"]==1
             assert client.post(url+"/retry-missing",params=scope,headers=headers).status_code==409
             assert set(parent.glob("run-*"))==directories
             readback=client.get(url+"/readback",params=scope,headers=headers).json()["readback"]

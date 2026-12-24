@@ -776,3 +776,50 @@ def test_retry_missing_listener_interrupted_by_shutdown_does_not_attach_new_sock
         release.set()
         blocker.close()
         ingress.stop()
+
+
+def test_native_tcp_boundary_and_rejected_framing_are_observed_not_inferred_loss():
+    class NativeBatch(MemoryIntegerRaw):
+        def persist_batch(self,envelopes):
+            return tuple(self.persist(item) for item in envelopes)
+
+    durable=NativeBatch()
+    published=[]
+    ingress=IntegerSyslogIngress(site_id=SITE_ID,run_id=RUN_ID,durable=durable,
+                                 publish=lambda env,receipt:published.append((env,receipt)))
+    address=ingress.start()
+    try:
+        maximum=65535
+        binary=b"X"*(maximum-3)+b"\x00\r\xff"
+        line=b"Y"*(maximum-1)+b"\r"
+        with socket.create_connection(address,timeout=2) as tcp:
+            tcp.sendall(str(maximum).encode()+b" "+binary+line+b"\r\n")
+            _wait_for(lambda:len(published)==2)
+            assert [env.payload for env,_ in published]==[binary,line]
+        for expected, broken in enumerate((b"65536 ",b"10 abc",b"Q"*(maximum+1)+b"\n"),1):
+            with socket.create_connection(address,timeout=2) as tcp:
+                tcp.sendall(broken)
+                tcp.shutdown(socket.SHUT_WR)
+                _wait_for(lambda:ingress.loss_snapshot().get("tcp_framing_rejections")==expected)
+            assert len(published)==2
+        # A clean idle connection closing is not a malformed message.
+        with socket.create_connection(address,timeout=2):
+            pass
+        with socket.create_connection(address,timeout=2) as tcp, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+            tcp.sendall(b"5 valid")
+            udp.sendto(b"other protocol",address)
+            _wait_for(lambda:len(published)==4)
+            tcp.sendall(b"7 xy")
+            sleep(.15)  # intentional shutdown while a final frame is incomplete
+            assert ingress.stop(timeout=2)
+        assert [env.sequence for env,_ in published]==[1,2,3,4]
+        assert {env.payload for env,_ in published[2:]}=={b"valid",b"other protocol"}
+        assert all(receipt.raw_sha256==hashlib.sha256(env.payload).hexdigest() for env,receipt in published)
+        loss=ingress.loss_snapshot()
+        assert loss["tcp_framing_rejections"]==3
+        assert loss["tcp_truncated_octet_frames"]==1
+        assert loss["tcp_receive_errors"]==0
+        assert loss["capacity_rejections"]==loss["rejected_before_admission"]==0
+        assert "failure_code" not in loss and "unconfirmed_records" not in loss
+    finally:
+        ingress.stop()

@@ -38,6 +38,16 @@ _RECEIVE_TIMEOUT_SECONDS = 0.1
 # Twelve maximum-length frames fit below the native 1 MiB Raw segment cap.
 _GROUP_RECORDS = 12
 _GROUP_WAIT_SECONDS = 0.005
+_TCP_TRUNCATED_FRAME_REASONS = {
+    "Syslog octet-counted frame prefix is truncated",
+    "Syslog octet-counted frame is truncated",
+}
+_TCP_FRAMING_REJECTION_REASONS = _TCP_TRUNCATED_FRAME_REASONS | {
+    "Syslog octet-counted frame size is invalid",
+    "Syslog octet-counted frame length is invalid",
+    "Syslog line frame is oversized or missing its terminator",
+    "Syslog message exceeded size limit",
+}
 
 
 def validate_integer_syslog_test_config(config: SyslogListenerConfig) -> None:
@@ -257,6 +267,9 @@ class IntegerSyslogIngress:
         self._unconfirmed_records = 0
         self._drain_timeout_count = 0
         self._tcp_connections_rejected_at_capacity = 0
+        self._tcp_framing_rejections = 0
+        self._tcp_truncated_octet_frames = 0
+        self._tcp_receive_errors = 0
         self._failure_code: str | None = None
         self._capacity_rejections = 0
         self._rejected_before_admission = 0
@@ -294,6 +307,9 @@ class IntegerSyslogIngress:
             return {
                 "capacity_rejections": self._capacity_rejections,
                 "tcp_connections_rejected_at_capacity": self._tcp_connections_rejected_at_capacity,
+                "tcp_framing_rejections": self._tcp_framing_rejections,
+                "tcp_truncated_octet_frames": self._tcp_truncated_octet_frames,
+                "tcp_receive_errors": self._tcp_receive_errors,
                 "rejected_before_admission": self._rejected_before_admission,
                 **({"failure_code": self._failure_code} if self._failure_code else {}),
                 **({"unconfirmed_records": self._unconfirmed_records} if self._unconfirmed_records else {}),
@@ -733,6 +749,15 @@ class IntegerSyslogIngress:
                 # messages might have been lost is not observable here.
                 self._tcp_connections_rejected_at_capacity += 1
                 return
+            # Explicit shutdown can interrupt an incomplete socket read. It
+            # does not tell us whether a remote sender's frame was truncated.
+            if not self._stop.is_set():
+                if reason in _TCP_FRAMING_REJECTION_REASONS:
+                    self._tcp_framing_rejections += 1
+                    if reason in _TCP_TRUNCATED_FRAME_REASONS:
+                        self._tcp_truncated_octet_frames += 1
+                elif reason == "Syslog TCP receive failed":
+                    self._tcp_receive_errors += 1
             if self._state in {
                 IntegerSyslogIngressState.RUNNING,
                 IntegerSyslogIngressState.PARTIAL,

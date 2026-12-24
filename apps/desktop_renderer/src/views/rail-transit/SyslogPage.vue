@@ -119,9 +119,14 @@ function nativeFormatReceivedTime(value: string): string {
 
 function nativeLossLabel(loss: Record<string, number | string>): string {
   const entries = Object.entries(loss)
+  const labels: Record<string, string> = {
+    tcp_framing_rejections: 'TCP 已观测分帧拒绝',
+    tcp_truncated_octet_frames: '其中明确截断的计数字节帧',
+    tcp_receive_errors: 'TCP 接收异常（未知消息数）',
+  }
   return entries.length ? entries.map(([key, value]) => key === 'tcp_connections_rejected_at_capacity'
     ? `TCP 容量拒绝连接 ${value} 个（非日志丢失计数）`
-    : `${key}=${value}`).join(' · ') : '无已报告丢失'
+    : `${labels[key] || key}=${value}`).join(' · ') : '无已报告丢失'
 }
 
 function currentNativeScope(): NativeSyslogScope | undefined {
@@ -479,7 +484,7 @@ function changeCategoryPageSize(page: { page: number }): void {
           </span></td><td>{{ nativeAddressLabel(protocol.address) }}</td>
       </tr></tbody>
     </table>
-    <p class="muted">{{ nativeProtocolSummary }} · 丢失/容量证据：{{ nativeStatusCurrent ? nativeLossLabel(nativeStatus?.loss || {}) : '未确认' }}</p>
+    <p class="muted">{{ nativeProtocolSummary }} · 丢失/容量证据：{{ nativeStatusCurrent ? nativeLossLabel(nativeStatus?.loss || {}) : '未确认' }} · 未观测链路/系统丢失未知</p>
     <p v-if="nativeRecoveryMessage" data-testid="mature-syslog-finalization-recovery">{{ nativeRecoveryMessage }}</p>
     <div v-if="nativeRunStorage" data-testid="mature-syslog-sealed-storage">
       <p><strong>本次采集已确认落盘</strong> · {{ nativeRunStorage.closed ? 'Raw 已封存' : 'Raw 已验证前缀' }}</p>
