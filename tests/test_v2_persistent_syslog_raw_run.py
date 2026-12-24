@@ -887,7 +887,9 @@ def test_slow_native_disk_stop_retry_distinguishes_timed_wait_from_actual_receip
         else:
             assert stopped and runtime.stop()
             assert "failure_code" not in runtime.loss_snapshot
-            assert runtime.storage_snapshot["closed"] and runtime.confirmed_fact_count==2
+            assert runtime.storage_snapshot["closed"]
+            with closing(sqlite3.connect(site/"history.sqlite3")) as db:
+                assert db.execute("SELECT count(*) FROM syslog_facts").fetchone()==(2,)
             assert [row["sequence"] for row in runtime.readback()]==[1,2]
     finally:
         release.set()
