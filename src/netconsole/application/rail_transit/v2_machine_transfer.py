@@ -2830,7 +2830,46 @@ def _check_completed_syslog_return(host,package_id,fact,payload,record,*,source_
     _ensure_completed_syslog_facts(host, rows)
 
 
-def read_imported_syslog_segment(site,root,held,*,run_id,session_id,stream_id,segment_id,include_radio_events=False,include_original_payloads=False):
+class _PinnedSyslogPageLedger:
+    """One lazily pinned import ledger for a single caller-held Syslog page.
+
+    It is never stored on a runtime or reused across pages. The actual Raw,
+    receipt and collection evidence for each segment still have their own pins.
+    """
+
+    def __init__(self, site, root, held):
+        self._site, self._root, self._held = site, root, held
+        self._handle = self._packages = self._digest = None
+
+    def read(self, site, root):
+        if site is not self._site or root is not self._root or not site.active():
+            raise PermissionError("peer Syslog page ledger scope differs")
+        if self._handle is None:
+            from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+            folder = site.directory / "raw" / "machine-transfer"
+            _pin_raw_object(root, folder, self._held, directory=True)
+            handle, _ = _pin_raw_object(root, folder / "import-ledger.json", self._held)
+            encoded = root.api.read_snapshot(handle, root.api.snapshot_length(handle, MAX_TRANSFER_BYTES))
+            self._packages = _decode_import_ledger(encoded)
+            self._digest = sha256(encoded).digest()
+            self._handle = handle
+        return self._packages
+
+    def verify_unchanged(self):
+        if self._handle is not None:
+            # The real snapshot_reader excludes write/delete while pinned.
+            # Recheck the same handle before returning any page to detect even
+            # an in-place source change in an imperfect storage driver.
+            root, handle = self._root, self._handle
+            root.api.rewind(handle)
+            digest = sha256()
+            for chunk in root.api.snapshot_chunks(handle, root.api.snapshot_length(handle, MAX_TRANSFER_BYTES)):
+                digest.update(chunk)
+            if not self._site.active() or digest.digest() != self._digest:
+                raise PermissionError("peer Syslog page ledger changed")
+
+
+def read_imported_syslog_segment(site,root,held,*,run_id,session_id,stream_id,segment_id,include_radio_events=False,include_original_payloads=False,_page_ledger=None):
     """Exact mapped host segment; never infer a local native Syslog allocation."""
     from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
     from netconsole.repositories.v2_persistent_collection_tasks import _read_completed_raw_binding
@@ -2874,9 +2913,14 @@ def read_imported_syslog_segment(site,root,held,*,run_id,session_id,stream_id,se
         mapping=meta["host_mapping"]
     except (TypeError,KeyError,ValueError) as exc:
         raise ValueError("imported Syslog original proof invalid") from exc
-    ledger_handle,_=_pin_raw_object(root,folder/"import-ledger.json",held)
-    ledger=root.api.read_snapshot(ledger_handle,root.api.snapshot_length(ledger_handle,MAX_TRANSFER_BYTES))
-    packages=_decode_import_ledger(ledger)
+    if _page_ledger is None:
+        ledger_handle,_=_pin_raw_object(root,folder/"import-ledger.json",held)
+        ledger=root.api.read_snapshot(ledger_handle,root.api.snapshot_length(ledger_handle,MAX_TRANSFER_BYTES))
+        packages=_decode_import_ledger(ledger)
+    else:
+        if type(_page_ledger) is not _PinnedSyslogPageLedger:
+            raise PermissionError("invalid peer Syslog page ledger")
+        packages=_page_ledger.read(site,root)
     matches=[entry for entry in packages if entry["package_id"].startswith(prefix)
              and (entry["source_id"],entry["generation_id"])==(source,generation)
              and [remote,task] in entry["task_bindings"]]

@@ -212,6 +212,8 @@ def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id
         radio = {}
         originals={}
         collections={}
+        from netconsole.application.rail_transit.v2_machine_transfer import _PinnedSyslogPageLedger, read_imported_syslog_segment
+        page_ledger = _PinnedSyslogPageLedger(site, root, proofs)
         for row in rows:
             session_id, stream_id, _sequence, run_id, segment_id = row[:5]
             groups.setdefault((run_id, session_id, stream_id, segment_id), []).append(row)
@@ -219,9 +221,8 @@ def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id
             run_id, session_id, stream_id, segment_id = key
             run = key[:3]
             if selected:
-                from netconsole.application.rail_transit.v2_machine_transfer import read_imported_syslog_segment
                 with ExitStack() as imported_pins:
-                    imported=read_imported_syslog_segment(site,root,imported_pins,run_id=run_id,session_id=session_id,stream_id=stream_id,segment_id=segment_id,include_radio_events=include_radio_events,include_original_payloads=include_original_payloads)
+                    imported=read_imported_syslog_segment(site,root,imported_pins,run_id=run_id,session_id=session_id,stream_id=stream_id,segment_id=segment_id,include_radio_events=include_radio_events,include_original_payloads=include_original_payloads,_page_ledger=page_ledger)
                 if imported is not None:
                     _bound,full,_payload,_receipt=imported[:4]
                     events=imported[4] if include_radio_events else None
@@ -258,6 +259,7 @@ def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id
                 if include_collection_evidence:
                     for row in selected: collections[row[:5]]=_bound
                 del full, by_sequence
+        page_ledger.verify_unchanged()
         result=(rows,more)
         if include_origins:
             result+= (tuple(origins[(row[3],row[0],row[1],row[4])] for row in rows),)
