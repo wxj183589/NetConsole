@@ -37,6 +37,7 @@ export interface IntegerSyslogStatus {
   tcp_address: IntegerSyslogAddress | null
   udp_address: IntegerSyslogAddress | null
   loss: Record<string, number | string>
+  bind_errors?: Partial<Record<'TCP' | 'UDP', number | null>>
   storage?: IntegerSyslogRunStorage | Record<string, never>
   confirmed_facts?: number
   finalization_recovery?: {
@@ -162,6 +163,13 @@ export function getIntegerSyslogReadback(siteId: string, launchId: string, signa
 export function reopenIntegerSyslog(siteId: string, launchId: string, signal?: AbortSignal): Promise<IntegerSyslogStatus & { reopened: true }> {
   return apiRequest<IntegerSyslogStatus & { reopened: true }>(
     `/api/v2/integer/syslog/reopen?${scopedParams(siteId, launchId)}`,
+    { method: 'POST', ...(signal ? { signal } : {}), coalesce: false },
+  )
+}
+
+export function retryMissingIntegerSyslog(siteId: string, launchId: string, signal?: AbortSignal): Promise<IntegerSyslogStatus & { recovered: boolean }> {
+  return apiRequest<IntegerSyslogStatus & { recovered: boolean }>(
+    `/api/v2/integer/syslog/retry-missing?${scopedParams(siteId, launchId)}`,
     { method: 'POST', ...(signal ? { signal } : {}), coalesce: false },
   )
 }

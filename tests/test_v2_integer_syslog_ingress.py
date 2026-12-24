@@ -733,3 +733,46 @@ def test_native_tcp_connection_capacity_is_reported_without_claiming_record_loss
             assert not ingress.loss_snapshot().get("failure_code")
     finally:
         ingress.stop()
+
+
+def test_retry_missing_listener_interrupted_by_shutdown_does_not_attach_new_socket(monkeypatch):
+    from netconsole.services.ground_unattended import integer_syslog_ingress as module
+
+    durable=MemoryIntegerRaw()
+    ingress=IntegerSyslogIngress(site_id=SITE_ID,run_id=RUN_ID,durable=durable,publish=lambda *_:None)
+    blocker=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+    blocker.bind(("127.0.0.1",0)); blocker.listen()
+    port=blocker.getsockname()[1]
+    config=listener_binding.SyslogListenerConfig("127.0.0.1",port,True,True)
+    entered,release=Event(),Event()
+    errors=[]
+    try:
+        assert ingress.start(port=port)==("127.0.0.1",port)
+        blocker.close()
+        original=module.bind_syslog_listeners
+        def delayed_bind(*a,**kw):
+            result=original(*a,**kw)
+            entered.set()
+            assert release.wait(2)
+            return result
+        monkeypatch.setattr(module,"bind_syslog_listeners",delayed_bind)
+        def retry():
+            try:
+                ingress.retry_missing_listener(config)
+            except RuntimeError as exc:
+                errors.append(str(exc))
+        worker=Thread(target=retry)
+        worker.start()
+        assert entered.wait(2)
+        ingress.request_shutdown()
+        release.set()
+        worker.join(timeout=2)
+        assert not worker.is_alive() and errors==["Syslog retry interrupted"]
+        assert ingress.tcp_address is None
+        assert ingress.stop(timeout=2)
+        with socket.socket() as replacement:
+            replacement.bind(("127.0.0.1",port))
+    finally:
+        release.set()
+        blocker.close()
+        ingress.stop()

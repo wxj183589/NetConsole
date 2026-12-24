@@ -6,7 +6,7 @@ import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext
 import SyslogPage from './SyslogPage.vue'
 
 const nativeApi = vi.hoisted(() => ({
-  config: vi.fn(), save: vi.fn(), status: vi.fn(), historyScope: vi.fn(), history: vi.fn(), reopen: vi.fn(), stop: vi.fn(),
+  config: vi.fn(), save: vi.fn(), status: vi.fn(), historyScope: vi.fn(), history: vi.fn(), reopen: vi.fn(), stop: vi.fn(), retry: vi.fn(),
 }))
 const runtime = vi.hoisted(() => ({
   config: {} as { integerPersistentReadOnly?: { siteId: string; launchId: string } },
@@ -23,6 +23,7 @@ vi.mock('../../api/v2IntegerSyslog', () => ({
   getIntegerSyslogHistory: nativeApi.history,
   reopenIntegerSyslog: nativeApi.reopen,
   stopIntegerSyslog: nativeApi.stop,
+  retryMissingIntegerSyslog: nativeApi.retry,
 }))
 vi.mock('../../platform/runtime', () => ({
   getRuntimeConfig: () => runtime.config,
@@ -189,6 +190,32 @@ describe('mature Syslog native page', () => {
     await vm.loadNativeHistory()
     expect(nativeApi.history).toHaveBeenLastCalledWith(scope.siteId, scope.launchId, expect.objectContaining({ segmentId: '11' }), expect.anything())
     wrapper.unmount()
+  })
+
+  it('retries only the faulted protocol while the same live run stays available', async () => {
+    const partial = {...readyStatus, runtime_owner:true, runtime_admission:false, state:'PARTIAL',
+      tcp_address:null, udp_address:{host:'0.0.0.0',port:5514}, bind_errors:{TCP:10048}}
+    nativeApi.status.mockResolvedValue(partial)
+    nativeApi.retry.mockResolvedValueOnce({...partial,recovered:false})
+      .mockResolvedValueOnce({...partial,state:'RUNNING',tcp_address:{host:'0.0.0.0',port:5514},bind_errors:{},recovered:true})
+    const wrapper = shallowMount(SyslogPage)
+    try {
+      await flushPromises()
+      expect(wrapper.get('[data-testid="mature-syslog-protocols"]').text()).toContain('绑定失败，错误码 10048')
+      expect(wrapper.find('[data-testid="mature-syslog-retry-missing"]').exists()).toBe(true)
+      const vm=wrapper.vm as unknown as {performNative:(operation:'retry')=>Promise<void>}
+      await vm.performNative('retry')
+      expect(nativeApi.retry).toHaveBeenCalledWith(scope.siteId,scope.launchId,expect.any(AbortSignal))
+      expect(wrapper.text()).toContain('部分协议监听：UDP')
+      await vm.performNative('retry')
+      await nextTick()
+      expect(wrapper.text()).toContain('TCP / UDP 均监听')
+      expect(wrapper.find('[data-testid="mature-syslog-retry-missing"]').exists()).toBe(false)
+      expect(nativeApi.stop).not.toHaveBeenCalled()
+      expect(nativeApi.reopen).not.toHaveBeenCalled()
+      await vm.performNative('retry')
+      expect(nativeApi.retry).toHaveBeenCalledTimes(2)
+    } finally { wrapper.unmount() }
   })
 
   it('displays only the current verified Raw storage counts and keeps them separate from reported loss', async () => {

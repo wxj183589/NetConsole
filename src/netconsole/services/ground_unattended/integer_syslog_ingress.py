@@ -355,6 +355,81 @@ class IntegerSyslogIngress:
         validate_integer_syslog_test_config(config)
         return self._start_listeners(config)
 
+    def _listener_callbacks(self):
+        callbacks = {
+            "stop_requested": self._stop,
+            "submit": self._submit_frame,
+            "report_rejection": self._report_rejection,
+        }
+        if callable(getattr(self._durable, "persist_batch", None)):
+            callbacks.update(submit_batch=self._submit_tcp_batch, batch_limit=_GROUP_RECORDS)
+        return callbacks
+
+    def retry_missing_listener(self, config: SyslogListenerConfig) -> bool:
+        """Rebind only the failed protocol of the admitted, current run."""
+        with self._lifecycle_lock:
+            with self._lock:
+                listeners = self._listeners
+                if (self._stop.is_set() or self._shutdown_requested.is_set()
+                        or self._state is not IntegerSyslogIngressState.PARTIAL
+                        or self._admission is None or listeners is None):
+                    raise RuntimeError("no current partially bound Syslog run")
+                if not config.tcp_enabled or not config.udp_enabled:
+                    raise ValueError("partial listener requires both configured protocols")
+                recover_tcp = listeners.tcp is None and listeners.udp is not None
+                recover_udp = listeners.udp is None and listeners.tcp is not None
+                if not (recover_tcp or recover_udp):
+                    raise RuntimeError("no failed Syslog protocol to retry")
+                address = listeners.udp.getsockname() if recover_tcp else listeners.tcp.server_address
+                if tuple(address[:2]) != (config.address, config.port):
+                    raise PermissionError("Syslog retry configuration changed")
+            missing = SyslogListenerConfig(config.address, config.port, recover_tcp, recover_udp)
+            recovered = bind_syslog_listeners(missing, **self._listener_callbacks())
+            with self._lock:
+                if (self._stop.is_set() or self._shutdown_requested.is_set()
+                        or self._state is not IntegerSyslogIngressState.PARTIAL):
+                    recovered.close()
+                    raise RuntimeError("Syslog retry interrupted")
+                if recovered.availability == "unavailable":
+                    listeners.bind_errors.update(recovered.bind_errors)
+                    self._last_error = self._partial_listener_reason(listeners)
+                    return False
+                if recover_tcp:
+                    worker = Thread(target=self._serve_tcp, args=(recovered.tcp,),
+                                    name="ground-integer-syslog-tcp", daemon=True)
+                    listeners.tcp = recovered.tcp
+                    listeners.bind_errors.pop("TCP", None)
+                else:
+                    worker = Thread(target=self._receive, args=(recovered.udp,),
+                                    name="ground-integer-syslog-udp", daemon=True)
+                    listeners.udp = recovered.udp
+                    self._socket = recovered.udp
+                    listeners.bind_errors.pop("UDP", None)
+                self._workers.append(worker)
+                self._state = IntegerSyslogIngressState.RUNNING
+                self._last_error = None
+                try:
+                    worker.start()
+                except RuntimeError:
+                    # The new socket cannot claim listening without a worker.
+                    self._workers.remove(worker)
+                    if recover_tcp:
+                        listeners.tcp = None
+                        listeners.bind_errors["TCP"] = None
+                    else:
+                        listeners.udp = None
+                        self._socket = None
+                        listeners.bind_errors["UDP"] = None
+                    recovered.close()
+                    self._state = IntegerSyslogIngressState.PARTIAL
+                    self._last_error = self._partial_listener_reason(listeners)
+                    return False
+                if self._stop.is_set() or self._shutdown_requested.is_set():
+                    # Keep the new socket and thread in the same owner's drain
+                    # set; do not report a recovered listener during shutdown.
+                    raise RuntimeError("Syslog retry interrupted")
+                return True
+
     def _start_listeners(self, config: SyslogListenerConfig | None) -> tuple[str, int]:
         with self._lifecycle_lock:
             with self._lock:
@@ -366,13 +441,7 @@ class IntegerSyslogIngress:
                     raise IntegerSyslogIngressUnavailable("integer Syslog owner shutdown requested")
             listeners: BoundSyslogListeners | None = None
             try:
-                callbacks = {
-                    "stop_requested": self._stop,
-                    "submit": self._submit_frame,
-                    "report_rejection": self._report_rejection,
-                }
-                if callable(getattr(self._durable, "persist_batch", None)):
-                    callbacks.update(submit_batch=self._submit_tcp_batch, batch_limit=_GROUP_RECORDS)
+                callbacks = self._listener_callbacks()
                 if config is None:
                     listeners = bind_integer_test_ephemeral_syslog_listeners(**callbacks)
                 else:
