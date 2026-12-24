@@ -4,7 +4,9 @@ import { routeLocationKey } from 'vue-router'
 import TerminalPane from './TerminalPane.vue'
 import NativeSftpPanel from './NativeSftpPanel.vue'
 import { currentNativeConsoleScope as scope } from '../../composables/useNativeDeviceConsole'
-import { activeSiteContext } from '../../stores/siteContext'
+import { activeSiteContext,siteContextState } from '../../stores/siteContext'
+import { getRuntimeConfig } from '../../platform/runtime'
+import { validIntegerId } from '../../api/v2IntegerCatalog'
 import { listIntegerInventory, getIntegerInventoryDetail, type InventoryDevice, type InventoryDetail } from '../../api/v2DeviceInventory'
 import { openNativeTerminal, closeNativeTerminal, releaseNativeSftp, type NativeTerminalScope, type NativeTerminalViewSession } from '../../api/v2NativeTerminal'
 
@@ -20,7 +22,7 @@ const search=ref('')
 const cursor=ref<string|number|null>(null)
 const loading=ref(false)
 const opening=ref(false)
-const error=ref('')
+const error=ref(''),targetError=ref('')
 const tabs=ref<Array<{id:string;scope:NativeTerminalScope;session:NativeTerminalViewSession;closing:boolean;disconnected:boolean}>>([])
 const activeTab=ref('')
 const sftpTab=ref('')
@@ -54,7 +56,7 @@ async function selectDevice(deviceId: string, preferredAddress?: string, preferr
   if (!current) return
   detailRequest?.abort()
   const call=detailRequest=new AbortController()
-  selected.value=undefined;selectedAddress.value='';error.value=''
+  selected.value=undefined;selectedAddress.value='';error.value='';targetError.value=''
   try {
     const detail=await getIntegerInventoryDetail(current.siteId,deviceId,{signal:call.signal})
     if (disposed || call.signal.aborted || detailRequest!==call || !same(current)) return
@@ -62,7 +64,7 @@ async function selectDevice(deviceId: string, preferredAddress?: string, preferr
       ||String(detail.device.device_id)!==deviceId||detail.device.retired) throw new Error('设备范围已变化')
     selected.value=detail
     const management = detail.addresses.items.filter(item => item.role === 'PRIMARY' || item.role === 'BACKUP')
-    const address = preferredAddress ? management.find(item => String(item.address_id) === preferredAddress)
+    const address = preferredAddress ? management.find(item => String(item.address_id) === preferredAddress && (!preferredRole || item.role === preferredRole))
       : preferredRole ? management.find(item => item.role === preferredRole)
       : management.find(item => item.role === 'PRIMARY') ?? management[0]
     selectedAddress.value = address ? String(address.address_id) : ''
@@ -70,16 +72,19 @@ async function selectDevice(deviceId: string, preferredAddress?: string, preferr
   } catch { if (!call.signal.aborted && same(current)) error.value='管理地址读取失败' }
 }
 const addresses = computed(() => selected.value?.addresses.items.filter(item => item.role === 'PRIMARY' || item.role === 'BACKUP') ?? [])
-const routeTarget = computed(() => {
+type RouteTarget={kind:'target';deviceId:string;address?:string;role?:'PRIMARY'|'BACKUP'}|{kind:'manual'|'invalid'}
+const routeTarget = computed<RouteTarget|undefined>(() => {
   if (route?.name !== (props.fileManager?'device-file-manager':'device-console') || !props.workspaceVisible) return
   const current = scope()
-  const { site_id, terminal_launch, terminal_device, terminal_address, terminal_role } = route.query
+  const { site_id, terminal_launch, terminal_device, terminal_address, terminal_role, device_uuid } = route.query
+  if([site_id,terminal_launch,terminal_device,terminal_address,terminal_role,device_uuid].every(value=>value===undefined))return {kind:'manual'}
   if (!current || site_id !== current.siteId || terminal_launch !== current.launchId
-    || typeof terminal_device !== 'string' || !/^[1-9]\d{0,18}$/.test(terminal_device)) return
-  if (terminal_address !== undefined && (typeof terminal_address !== 'string' || !/^[1-9]\d{0,18}$/.test(terminal_address))) return
+    || device_uuid!==undefined || typeof terminal_device !== 'string' || !validIntegerId(terminal_device)
+    || terminal_address !== undefined && (typeof terminal_address !== 'string' || !validIntegerId(terminal_address))
+    || terminal_role!==undefined&&terminal_role!=='PRIMARY'&&terminal_role!=='BACKUP') return {kind:'invalid'}
   const address = typeof terminal_address === 'string' ? terminal_address : undefined
   const role: 'PRIMARY' | 'BACKUP' | undefined = terminal_role === 'PRIMARY' || terminal_role === 'BACKUP' ? terminal_role : undefined
-  return { deviceId: terminal_device, address, role }
+  return {kind:'target', deviceId: terminal_device, address, role }
 })
 async function connect() {
   const current=scope(), device=selected.value?.device
@@ -149,7 +154,8 @@ async function closeTab(id: string, keepTab = false): Promise<boolean> {
   finally {tab.closing=false}
 }
 async function drainSession(current: NativeTerminalScope, id: string) {
-  for (let attempt = 0; attempt <= 10 && same(current); attempt++) {
+  const transportSame=()=>{const binding=getRuntimeConfig().integerPersistentReadOnly;return binding?.siteId===current.siteId&&binding.launchId===current.launchId}
+  for (let attempt = 0; attempt <= 10 && transportSame(); attempt++) {
     if (await closeNativeTerminal(current, id) === 'closed') return true
     await new Promise(resolve => setTimeout(resolve, 250))
   }
@@ -173,9 +179,22 @@ function discard() {
     if (!tab.disconnected) void drainSession(tab.scope, tab.id).catch(() => undefined)
   }
 }
-watch(() => activeSiteContext.value?.revision, () => { discard(); void load() })
+watch([()=>activeSiteContext.value?.siteId,()=>activeSiteContext.value?.revision],([site,launch])=>{
+  // A transient readiness check does not retire a live native terminal.
+  // Only a new actual site/launch replaces its workspace.
+  if(site&&launch){discard();void load()}
+})
+watch(siteContextState,status=>{
+  if(status==='ready')void load()
+  else{request?.abort();detailRequest?.abort();selected.value=undefined;selectedAddress.value='';available.value=false}
+},{flush:'sync'})
 watch(routeTarget, target => {
-  if (target) void selectDevice(target.deviceId, target.address, target.role)
+  if (!target) return // inactive workspace keeps existing sessions
+  if (target.kind==='target') void selectDevice(target.deviceId, target.address, target.role)
+  else {
+    detailRequest?.abort();detailRequest=undefined;selected.value=undefined;selectedAddress.value='';error.value=''
+    targetError.value=target.kind==='invalid'?'终端入口目标无效或局点已变化，请重新选择设备和管理地址。':''
+  }
 }, { immediate: true })
 onMounted(()=>void load())
 onBeforeUnmount(()=>{disposed=true;discard()})
@@ -213,7 +232,7 @@ onBeforeUnmount(()=>{disposed=true;discard()})
           <label v-if="!props.fileManager">协议<select v-model="protocol"><option>SSH</option><option value="TELNET">Telnet</option></select></label>
           <button type="button" :disabled="!selectedAddress||opening||(props.fileManager&&tabs.some(tab=>!tab.disconnected))" @click="connect">{{opening?'正在连接…':props.fileManager?'连接远程文件管理':'连接控制台'}}</button>
         </div>
-        <p v-if="error" role="alert">{{error}}</p>
+        <p v-if="targetError||error" role="alert">{{targetError||error}}</p>
       </aside>
       <div class="native-console-main">
         <div class="terminal-tabs">
