@@ -144,6 +144,35 @@ it('exports Quick Ping only from enrolled history with exact user-selected targe
   wrapper.unmount()
 })
 
+it('exports the selected Syslog address and multi-day interval without whole-site confirmation or stale completion',async()=>{
+  mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
+  const wrapper=open(true);await flushPromises()
+  const select=(label:string)=>wrapper.findAllComponents({name:'ElSelect'}).find(w=>w.attributes('aria-label')===label)!
+  select('设备').vm.$emit('update:modelValue','17');await flushPromises()
+  select('管理地址').vm.$emit('update:modelValue','13')
+  const picker=wrapper.findComponent({name:'ElDatePicker'})
+  picker.vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-23T00:00:00Z')]);await flushPromises()
+  const button=wrapper.get('[data-testid="export-selected-syslog-messages"]')
+  const siteButton=wrapper.findAll('button').find(w=>w.text()==='导出整站 Syslog Raw/Facts')!
+  expect(siteButton.attributes('disabled')).toBeDefined()
+  await button.trigger('click');await flushPromises()
+  expect(mocks.download).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    apiPath:'/api/v2/integer/history-index/wmesh-event-export',suggestedName:'netconsole-v2-syslog-messages.json',
+    query:{site_id:'19',requested_launch_id:binding.launchId,device_id:'17',address_id:'13',role:'BACKUP',
+      from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-23T00:00:00.000Z',event_type:'SYSLOG_ALL',format:'json'}}))
+  expect(wrapper.text()).toContain('所选地址原始日志及事实对账文件已保存')
+  expect((wrapper.get('[data-testid="confirm-site-syslog-export"]').element as HTMLInputElement).checked).toBe(false)
+  let finish!:(value:unknown)=>void
+  mocks.download.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+  await button.trigger('click');await flushPromises()
+  picker.vm.$emit('update:modelValue',[new Date('2026-12-22T00:00:00Z'),new Date('2026-12-24T00:00:00Z')]);await flushPromises()
+  finish({status:'saved'});await flushPromises()
+  expect(wrapper.text()).not.toContain('所选地址原始日志及事实对账文件已保存')
+  expect(mocks.download).toHaveBeenCalledTimes(2)
+  expect(siteButton.attributes('disabled')).toBeDefined()
+  wrapper.unmount()
+})
+
 it('requires explicit fresh confirmation before exporting site-wide Syslog instead of the selected device', async () => {
   const wrapper = open(); await flushPromises()
   wrapper.findAllComponents({ name: 'ElSelect' })[0]!.vm.$emit('update:modelValue', 'SYSLOG')
