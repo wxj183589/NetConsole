@@ -40,3 +40,32 @@ def test_rejects_invalid_saved_selection(mutation):
 def test_rejects_invalid_save_witness(expected,syslog):
     with pytest.raises(ValueError):
         parse_saved_unattended_write({"plan":sample(),"expected_revision":expected,"syslog_revision":syslog})
+
+
+@pytest.mark.parametrize("damage",["single","wrong_ddl","unknown","orphan_target"])
+def test_native_source_schema_gate_rejects_incomplete_corrupt_or_unknown_plan_extension(tmp_path,damage):
+    from contextlib import closing
+    from netconsole.repositories.v2_integer_foundation import initialize_integer_site
+    from netconsole.repositories.v2_persistent_collector_source import _validate
+    from netconsole.repositories.v2_persistent_unattended_plan import _OPTIONS_DDL,_TARGETS_DDL,_create_unattended_plan_schema
+    root=tmp_path/"schema7-gate";root.mkdir()
+    site=initialize_integer_site(root,8)
+    org=site.register_organization("line","line")
+    device=site.save_device("fixture",kind="switch",org_id=org,primary_address="192.0.2.1")
+    with closing(site._open("static",writable=True)) as db,db:
+        _validate(db,8,"static")
+        if damage=="single":
+            db.execute(_OPTIONS_DDL)
+        elif damage=="wrong_ddl":
+            db.execute(_OPTIONS_DDL.replace("1 AND 3600","1 AND 7200"))
+            db.execute(_TARGETS_DDL)
+        elif damage=="unknown":
+            _create_unattended_plan_schema(db)
+            _validate(db,8,"static")
+            db.execute("CREATE TABLE unexpected_new_table (id INTEGER)")
+        else:
+            _create_unattended_plan_schema(db)
+            addr=db.execute("SELECT address_id FROM management_addresses WHERE device_id=?",(device,)).fetchone()[0]
+            db.execute("INSERT INTO unattended_plan_targets VALUES ('QUICK_PING',0,?,?)",(device,addr))
+        with pytest.raises(ValueError):
+            _validate(db,8,"static")
