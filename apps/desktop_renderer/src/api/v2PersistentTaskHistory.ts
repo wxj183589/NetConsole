@@ -112,23 +112,25 @@ export interface ExactPortHistory {
   task_id:IntegerWireId; session_id:IntegerWireId; device_id:IntegerWireId; address_id:IntegerWireId
   site_id:string;launch_id:string;role:'PRIMARY'|'BACKUP'; observed_at_ns:IntegerWireId
   receipt_sha256:string;captured_address:string;vendor:'H3C'|'ZTE'
-  evidence:'NATIVE_RAW_REPARSED_COMMITTED_FACTS';items:Record<string,string>[]
+  evidence:'NATIVE_RAW_REPARSED_COMMITTED_FACTS'|'NATIVE_RAW_REPARSED_TERMINAL_NEIGHBORS';items:Record<string,string|null>[]
 }
-export async function readExactSwitchPortHistory(scope:{siteId:string;launchId:string;copyReadonly?:boolean},row:PersistedTaskRow,signal:AbortSignal):Promise<ExactPortHistory>{
+export async function readExactSwitchHistory(scope:{siteId:string;launchId:string;copyReadonly?:boolean},row:PersistedTaskRow,signal:AbortSignal):Promise<ExactPortHistory>{
+  const lldp=row.operation==='SWITCH_LLDP'
   if(scope.copyReadonly||!validIntegerId(scope.siteId)||! /^[a-f0-9]{32}$/.test(scope.launchId)||
-     row.operation!=='SWITCH_PORT_INVENTORY'||row.state!=='COMPLETED'||row.outcome!=='OBSERVED'||
+     !lldp&&row.operation!=='SWITCH_PORT_INVENTORY'||row.state!=='COMPLETED'||row.outcome!=='OBSERVED'||
      !row.raw_receipt_sha256||! /^[a-f0-9]{64}$/.test(row.raw_receipt_sha256)||!integerQuickPingIdText(row.task_id)||
      !integerQuickPingIdText(row.session_id))throw Error('交换机历史任务未核实')
   const params=new URLSearchParams({site_id:scope.siteId,requested_launch_id:scope.launchId,session_id:String(row.session_id),receipt_sha256:row.raw_receipt_sha256})
-  const result=await apiRequest<ExactPortHistory>(`/api/v2/integer/tasks/history/${row.task_id}/switch-port-facts?${params}`,{signal,coalesce:false})
+  const result=await apiRequest<ExactPortHistory>(`/api/v2/integer/tasks/history/${row.task_id}/${lldp?'switch-lldp-neighbors':'switch-port-facts'}?${params}`,{signal,coalesce:false})
   signal.throwIfAborted()
   if(!result||result.site_id!==scope.siteId||result.launch_id!==scope.launchId||
      String(result.task_id)!==String(row.task_id)||String(result.session_id)!==String(row.session_id)||
      String(result.device_id)!==String(row.device_id)||String(result.address_id)!==String(row.address_id)||result.role!==row.role||
      String(result.observed_at_ns)!==String(row.completed_at_ns)||result.receipt_sha256!==row.raw_receipt_sha256||
-     result.evidence!=='NATIVE_RAW_REPARSED_COMMITTED_FACTS'||!['H3C','ZTE'].includes(result.vendor)||
+     result.evidence!==(lldp?'NATIVE_RAW_REPARSED_TERMINAL_NEIGHBORS':'NATIVE_RAW_REPARSED_COMMITTED_FACTS')||!['H3C','ZTE'].includes(result.vendor)||
      typeof result.captured_address!=='string'||!result.captured_address||!Array.isArray(result.items)||
-     result.items.length!==row.fact_count||result.items.length>1000||result.items.some(item=>!item||typeof item.interface_name!=='string'||
-       !item.interface_name||Object.values(item).some(value=>typeof value!=='string'||value.length>1024)))throw Error('交换机历史 Facts 与所选任务不一致')
+     result.items.length!==row.fact_count||result.items.length>1000||result.items.some(item=>!item||(lldp?
+       typeof item.local_interface!=='string'||!item.local_interface||Object.entries(item).some(([key,value])=>!['local_interface','neighbor_interface','neighbor_mac','neighbor_ip','neighbor_sysname'].includes(key)||value!==null&&(typeof value!=='string'||value.length>1024)):
+       typeof item.interface_name!=='string'||!item.interface_name||Object.values(item).some(value=>typeof value!=='string'||value.length>1024))))throw Error('交换机历史 Facts 与所选任务不一致')
   return result
 }

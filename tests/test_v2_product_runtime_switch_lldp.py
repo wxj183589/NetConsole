@@ -235,6 +235,31 @@ def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary
             saved=client.get(raw_path,params=raw_query,headers=headers)
             assert saved.status_code==200,saved.text
             assert saved.headers["x-netconsole-raw-payload-sha256"]==sha256(saved.content).hexdigest()
+            detail_path=f"{history_path}/{captured['task_id']}/switch-lldp-neighbors"
+            detail=client.get(detail_path,params=raw_query,headers=headers)
+            if captured["outcome"]=="OBSERVED":
+                assert detail.status_code==200,detail.text
+                observed=detail.json()
+                assert observed["evidence"]=="NATIVE_RAW_REPARSED_TERMINAL_NEIGHBORS" and observed["vendor"]==vendor
+                assert observed["role"]=="BACKUP" and observed["captured_address"]=="192.0.2.82"
+                assert observed["items"]==list(raw._verified_switch_lldp_raw(saved.content,vendor))
+                assert observed["items"][0]["neighbor_sysname"]==expected_name
+                assert client.get(detail_path,params=raw_query).status_code==401
+                assert client.get(detail_path,params=raw_query|{"session_id":"999999"},headers=headers).status_code==409
+                assert client.get(detail_path,params=raw_query|{"requested_launch_id":f.launch},headers=headers).status_code==409
+                assert client.get(f"{history_path}/{captured['task_id']}/switch-port-facts",params=raw_query,headers=headers).status_code==409
+                with restarted.hold_site() as (native_site,_,__):
+                    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+                    original_item=read_collection_history_task(native_site,int(captured["task_id"]))
+                original_path=site.directory/"raw"/original_item.raw_locator
+                original_bytes=original_path.read_bytes()
+                try:
+                    original_path.write_bytes(original_bytes+b"tamper")
+                    assert client.get(detail_path,params=raw_query,headers=headers).status_code==409
+                finally:
+                    original_path.write_bytes(original_bytes)
+            else:
+                assert detail.status_code==409,detail.text
             if captured is selected:
                 assert saved.content==proof.payload
                 assert client.get(raw_path,params=raw_query|{"session_id":"999999"},headers=headers).status_code==409

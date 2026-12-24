@@ -2,7 +2,7 @@
 import { onBeforeUnmount, onDeactivated, ref } from 'vue'
 import { getRuntimeConfig,downloadBackendResource } from '../../platform/runtime'
 import { apiErrorDetail } from '../../api/client'
-import { readPersistedTaskHistory, readExactSwitchPortHistory, taskHistoryOperations, taskHistoryStates, taskHistoryTimeKinds, type TaskHistoryTimeKind, type PersistedTaskRow, type TaskHistoryTarget, type ExactPortHistory } from '../../api/v2PersistentTaskHistory'
+import { readPersistedTaskHistory, readExactSwitchHistory, taskHistoryOperations, taskHistoryStates, taskHistoryTimeKinds, type TaskHistoryTimeKind, type PersistedTaskRow, type TaskHistoryTarget, type ExactPortHistory } from '../../api/v2PersistentTaskHistory'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import { scopedDeviceArchiveRoute } from '../devices/deviceInventoryIdentity'
 
@@ -82,9 +82,9 @@ async function openPortHistory(row:PersistedTaskRow) {
   clearPortHistory();const request=portRequest=new AbortController()
   portLoading.value=true
   try {
-    const result=await readExactSwitchPortHistory(props,row,request.signal)
+    const result=await readExactSwitchHistory(props,row,request.signal)
     if(portRequest===request&&!request.signal.aborted)portHistory.value=result
-  } catch {if(portRequest===request&&!request.signal.aborted)portError.value='所选任务的端口 Facts 无法核实，未显示业务数据。'}
+  } catch {if(portRequest===request&&!request.signal.aborted)portError.value=row.operation==='SWITCH_LLDP'?'所选任务的 LLDP 原始邻居无法核实，未显示业务数据。':'所选任务的端口 Facts 无法核实，未显示业务数据。'}
   finally{if(portRequest===request)portLoading.value=false}
 }
 async function saveRaw(row:PersistedTaskRow){
@@ -156,18 +156,25 @@ onDeactivated(leave)
         <td>{{taskHistoryStates[row.state]}}</td><td>{{row.outcome || (row.quick_ping_fact_evidence==='COMMITTED_HISTORY'?'已提交 History':row.quick_ping_fact_evidence==='UNAVAILABLE'?'Facts 证据缺失或不一致':'—')}}<span v-if="row.fact_count!==null"> · {{row.operation==='SYSLOG'&&row.outcome==='DRAIN_UNCONFIRMED'?'已记录 Raw 条目数（未封存 / Facts 未确认）':row.operation==='SYSLOG'&&row.outcome==='RAW_ONLY'?'Raw 封段记录数（Facts 未确认）':'Facts'}} {{row.fact_count}}</span></td>
         <td>{{displayTime(row.admitted_at_ns)}}<small v-if="row.first_probe_received_at">首条探测：{{row.first_probe_received_at}}</small></td>
         <td>{{displayTime(row.completed_at_ns)}}<small v-if="row.last_probe_received_at">末条探测：{{row.last_probe_received_at}}</small></td>
-        <td v-if="!copyReadonly"><el-button v-if="row.operation==='SWITCH_PORT_INVENTORY'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.raw_receipt_sha256" data-testid="v2-task-switch-port-facts" :disabled="loading||portLoading" @click="openPortHistory(row)">查看端口明细</el-button><el-button v-if="row.raw_receipt_sha256" data-testid="v2-persisted-task-raw" :disabled="loading||!!savingRaw" :loading="savingRaw===String(row.task_id)" @click="saveRaw(row)">{{row.operation==='SYSLOG'?'校验并保存完整原始封段':row.state==='CANCELLED'?'校验并保存已取消任务 Raw':'校验并保存 Raw'}}</el-button><span v-else>{{row.operation==='QUICK_PING'?'专用探测 Facts':'未登记可核证 Raw'}}</span></td>
+        <td v-if="!copyReadonly"><el-button v-if="row.operation==='SWITCH_PORT_INVENTORY'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.raw_receipt_sha256" data-testid="v2-task-switch-port-facts" :disabled="loading||portLoading" @click="openPortHistory(row)">查看端口明细</el-button><el-button v-if="row.operation==='SWITCH_LLDP'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.raw_receipt_sha256" data-testid="v2-task-switch-lldp-neighbors" :disabled="loading||portLoading" @click="openPortHistory(row)">查看 LLDP 邻居</el-button><el-button v-if="row.raw_receipt_sha256" data-testid="v2-persisted-task-raw" :disabled="loading||!!savingRaw" :loading="savingRaw===String(row.task_id)" @click="saveRaw(row)">{{row.operation==='SYSLOG'?'校验并保存完整原始封段':row.state==='CANCELLED'?'校验并保存已取消任务 Raw':'校验并保存 Raw'}}</el-button><span v-else>{{row.operation==='QUICK_PING'?'专用探测 Facts':'未登记可核证 Raw'}}</span></td>
       </tr></tbody>
     </table>
     <p v-else-if="loaded">本页没有匹配记录。{{next!==null?'可继续查询下一页。':''}}</p>
     <p v-if="portError" role="alert">{{portError}}</p>
-    <section v-if="portHistory" data-testid="v2-task-switch-port-detail">
-      <h4>所选历史任务端口明细（非 Current）</h4>
-      <p>{{portHistory.vendor}} · 采集时地址 {{portHistory.captured_address}} · {{portHistory.role==='PRIMARY'?'主用':'备用'}} · {{displayTime(portHistory.observed_at_ns)}} · 已核对 {{portHistory.items.length}} 条 Facts</p>
+    <section v-if="portHistory" :data-testid="portHistory.evidence==='NATIVE_RAW_REPARSED_TERMINAL_NEIGHBORS'?'v2-task-switch-lldp-detail':'v2-task-switch-port-detail'">
+      <h4>{{portHistory.evidence==='NATIVE_RAW_REPARSED_TERMINAL_NEIGHBORS'?'所选历史任务 LLDP 原始邻居复核（非 Current）':'所选历史任务端口明细（非 Current）'}}</h4>
+      <p>{{portHistory.vendor}} · 采集时地址 {{portHistory.captured_address}} · {{portHistory.role==='PRIMARY'?'主用':'备用'}} · {{displayTime(portHistory.observed_at_ns)}} · 已核对 {{portHistory.items.length}} 条 {{portHistory.evidence==='NATIVE_RAW_REPARSED_TERMINAL_NEIGHBORS'?'原始邻居':'Facts'}}</p>
       <el-button @click="clearPortHistory">关闭明细</el-button>
-      <p v-if="!portHistory.items.length">原始回显确认零条端口观察。</p>
+      <template v-if="portHistory.evidence==='NATIVE_RAW_REPARSED_TERMINAL_NEIGHBORS'">
+        <p>原始命令回显重新解析并核对终态记录；不使用当前邻居或当前设备地址推定历史拓扑。</p>
+        <p v-if="!portHistory.items.length">原始回显确认零条邻居观察。</p>
+        <table v-else class="history-table"><thead><tr><th>本端接口</th><th>邻居设备</th><th>邻居接口</th><th>邻居 MAC</th><th>邻居管理地址</th></tr></thead><tbody>
+          <tr v-for="(neighbor,index) in portHistory.items" :key="index"><td>{{neighbor.local_interface}}</td><td>{{neighbor.neighbor_sysname??'未报告'}}</td><td>{{neighbor.neighbor_interface??'未报告'}}</td><td>{{neighbor.neighbor_mac??'未报告'}}</td><td>{{neighbor.neighbor_ip??'未报告'}}</td></tr>
+        </tbody></table>
+      </template>
+      <p v-else-if="!portHistory.items.length">原始回显确认零条端口观察。</p>
       <table v-else class="history-table"><thead><tr><th>接口</th><th>链路</th><th>协议</th><th>描述</th><th>接收光功率</th><th>发送光功率</th><th>邻居</th></tr></thead><tbody>
-        <tr v-for="port in portHistory.items" :key="port.interface_name"><td>{{port.interface_name}}</td><td>{{port.link_status??'未报告'}}</td><td>{{port.protocol_status??'未报告'}}</td><td>{{port.description??'未报告'}}</td><td>{{port.rx_power??'未报告'}}</td><td>{{port.tx_power??'未报告'}}</td><td>{{port.neighbor_sysname??'未报告'}} / {{port.neighbor_interface??'未报告'}}</td></tr>
+        <tr v-for="port in portHistory.items" :key="String(port.interface_name)"><td>{{port.interface_name}}</td><td>{{port.link_status??'未报告'}}</td><td>{{port.protocol_status??'未报告'}}</td><td>{{port.description??'未报告'}}</td><td>{{port.rx_power??'未报告'}}</td><td>{{port.tx_power??'未报告'}}</td><td>{{port.neighbor_sysname??'未报告'}} / {{port.neighbor_interface??'未报告'}}</td></tr>
       </tbody></table>
     </section>
   </section>
