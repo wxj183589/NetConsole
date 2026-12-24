@@ -71,6 +71,14 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
     elif domain=="static":
         optional={"device_metadata":_DEVICE_METADATA_DDL,"organization_retirements":_ORGANIZATION_RETIREMENT_DDL}
     expected = _expected_tables(domain)
+    if domain == "static":
+        # Schema 7 operator plan is a paired, exact and independently
+        # validated Static extension. It must not prevent fresh native
+        # source registration or authorize targets in its own right.
+        from netconsole.repositories.v2_persistent_unattended_plan import _unattended_schema_present, _read_plan
+        if _unattended_schema_present(db):
+            _read_plan(db,site_id,present=True)
+            expected.update({"unattended_plan_options","unattended_plan_targets"})
     for table, ddl in optional.items():
         if table in tables:
             stored = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone()

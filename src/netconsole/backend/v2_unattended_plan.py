@@ -86,7 +86,7 @@ def reviewed_unattended_plan(site, plan: dict | None, *, schema_ready: bool) -> 
         raise ValueError("saved plan scope unavailable")
 
     def wire_targets(rows):
-        if type(rows) is not list:
+        if type(rows) is not list or any(type(row) is not dict or set(row)!={"device_id","address_id"} for row in rows):
             raise ValueError("invalid stored target list")
         return [{"device_id":str(require_id(row["device_id"])),
                  "address_id":str(require_id(row["address_id"]))} for row in rows]
@@ -98,7 +98,9 @@ def reviewed_unattended_plan(site, plan: dict | None, *, schema_ready: bool) -> 
     ids=tuple(sorted({row.address_id for row in (*parsed.quick_ping_targets,*parsed.heartbeat_targets)}))
     evidence={}
     if ids:
-        with site.transaction_guard(), closing(site._open("static")) as db:
+        # The caller owns its native lease/transaction guard or the ordinary
+        # Static writer's exclusive pinned gate. No second owner is acquired.
+        with closing(site._open("static")) as db:
             rows=db.execute(
                 """SELECT d.device_id,a.address_id,d.name,d.retired,a.role,a.address
                    FROM management_addresses a JOIN devices d USING(device_id)
