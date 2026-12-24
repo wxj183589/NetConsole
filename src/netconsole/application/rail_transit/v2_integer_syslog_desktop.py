@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 import hashlib
 from heapq import nsmallest
 import json
-from threading import Event, RLock
+from threading import Event, Lock, RLock
 from typing import Callable
 
 from netconsole.application.rail_transit import v2_persistent_syslog_raw_run as raw_run
@@ -94,6 +94,20 @@ class NativeSyslogDesktopHandoff:
             raise ValueError("independently enrolled Syslog store identities required")
 
 
+_LIVE_RAW_PREVIEW_LIMIT = 32
+_LIVE_RAW_PREVIEW_BYTES = 256
+
+
+def _raw_preview_text(payload: bytes) -> str:
+    # The display is not a parser or a replacement for exact Raw bytes.
+    # Escape control/bidi characters visibly; use replacement for malformed
+    # UTF-8 and never interpolate log text as markup.
+    text = payload[:_LIVE_RAW_PREVIEW_BYTES].decode("utf-8", errors="replace")
+    return "".join(char if char.isprintable() else (
+        f"\\x{ord(char):02x}" if ord(char) <= 255 else f"\\u{ord(char):04x}"
+    ) for char in text)
+
+
 class _NativeRunHandoff:
     def __init__(self, approval: NativeSyslogDesktopHandoff):
         self.approval = approval
@@ -109,6 +123,9 @@ class _NativeRunHandoff:
         self._facts_preview: deque[PublishedSyslogFact] = deque(maxlen=_READBACK_PREVIEW_LIMIT)
         self._facts_total = 0
         self._terminal_storage: dict[str, int | bool] = {}
+        self._live_raw_lock = Lock()
+        self._live_raw_preview: deque[dict[str, object]] = deque(maxlen=_LIVE_RAW_PREVIEW_LIMIT)
+        self._live_raw_total = 0
 
     def begin(self):
         if self.used:
@@ -141,6 +158,19 @@ class _NativeRunHandoff:
     def persist_batch(self, envelopes):
         batch = self.writer.persist_batch(envelopes)
         self.approval.retain(batch)
+        # Only independently retained, already verified Raw receipts may be
+        # displayed. No disk scans, parsing, credentials, or extra I/O.
+        # Build the bounded display outside the short status lock.
+        rows = tuple({
+            "sequence": str(envelope.sequence), "received_ns": str(envelope.received_ns),
+            "transport": envelope.transport.value, "source_ip": envelope.source_ip,
+            "source_port": envelope.source_port, "raw_byte_length": len(envelope.payload),
+            "text_preview": _raw_preview_text(envelope.payload),
+            "truncated": len(envelope.payload) > _LIVE_RAW_PREVIEW_BYTES,
+        } for envelope in envelopes[-_LIVE_RAW_PREVIEW_LIMIT:])
+        with self._live_raw_lock:
+            self._live_raw_preview.extend(rows)
+            self._live_raw_total += len(envelopes)
         return batch.receipts
 
     def finish(self, *, clean: bool):
@@ -278,6 +308,13 @@ class _NativeRunHandoff:
     def history(self, batch: PersistedSyslogBatch | RetainedSyslogSegment, *, publish: bool):
         project = publish_closed_syslog_history if publish else read_closed_syslog_history
         return project(self._history_approval(batch))
+
+    def live_raw_preview(self):
+        with self._live_raw_lock:
+            rows = tuple(dict(row) for row in self._live_raw_preview)
+            return {"items": rows, "total_count": self._live_raw_total,
+                    "has_more": self._live_raw_total > len(rows),
+                    "coverage": "LATEST_CONFIRMED_RAW_PREVIEW"}
 
     def storage_snapshot(self):
         writer = self.writer
@@ -501,6 +538,10 @@ class IntegerSyslogDesktopRuntime:
             if self._native is None:
                 return ()
             return tuple(dict(item) for item in self._native.collection_tasks())
+
+    def live_raw_preview(self):
+        native = self._native
+        return native.live_raw_preview() if native is not None else None
 
     def collection_tasks_preview(self):
         with self._lock:

@@ -1418,6 +1418,8 @@ def open_v2_persistent_catalog(
                     if type(application) is ProductRuntimeSyslog:
                         application.refresh_idle_config()
                     payload = syslog_status(application)
+                    if type(application) is ProductRuntimeSyslog and payload["state"] not in {"READY", "STOPPED"}:
+                        payload["live_raw_preview"] = application.live_raw_preview()
                 except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                     raise HTTPException(503, "integer Syslog status unavailable", headers=_NO_STORE) from None
             response.headers.update(_NO_STORE)

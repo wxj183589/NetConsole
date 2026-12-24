@@ -96,6 +96,23 @@ const nativeTraffic = computed(() => {
   const {active_connections:active, accepted_connections:accepted} = traffic.TCP
   return Number.isSafeInteger(active) && active >= 0 && Number.isSafeInteger(accepted) && accepted >= active ? traffic : undefined
 })
+const nativeLiveRaw = computed(() => {
+  const status = nativeStatusCurrent.value && nativeStatus.value?.runtime_owner === true && nativeMayNeedStop.value
+    ? nativeStatus.value : undefined
+  const preview = status?.live_raw_preview
+  if (!preview || preview.coverage !== 'LATEST_CONFIRMED_RAW_PREVIEW'
+    || !Number.isSafeInteger(preview.total_count) || preview.total_count < 0 || !Array.isArray(preview.items)
+    || preview.items.length !== Math.min(32, preview.total_count) || preview.has_more !== (preview.total_count > preview.items.length)
+    || preview.items.some((row,index) => !row || typeof row.sequence !== 'string' || !/^[1-9][0-9]{0,18}$/.test(row.sequence)
+      || (index > 0 && BigInt(row.sequence) <= BigInt(preview.items[index-1]!.sequence))
+      || typeof row.received_ns !== 'string' || !/^[0-9]{1,19}$/.test(row.received_ns)
+      || !['TCP','UDP'].includes(row.transport) || typeof row.source_ip !== 'string' || !row.source_ip || row.source_ip.length > 64
+      || !Number.isInteger(row.source_port) || row.source_port < 1 || row.source_port > 65535
+      || !Number.isInteger(row.raw_byte_length) || row.raw_byte_length < 0 || row.raw_byte_length > 65535
+      || typeof row.text_preview !== 'string' || row.text_preview.length > 2048
+      || row.truncated !== (row.raw_byte_length > 256))) return undefined
+  return preview
+})
 const nativeRunStorage = computed(() => {
   const storage = nativeStatusCurrent.value && nativeStatus.value?.runtime_owner === true ? nativeStatus.value.storage : undefined
   if (!storage || typeof storage.closed !== 'boolean') return undefined
@@ -648,6 +665,19 @@ function changeCategoryPageSize(page: { page: number }): void {
       <p class="muted">仅统计本次已验证的逻辑文件字节，非局点总空间、物理磁盘占用或完整历史。</p>
     </div>
 
+    <div v-if="nativeLiveRaw" class="native-syslog-live-raw" data-testid="mature-syslog-live-raw">
+      <p><strong>实时已确认原始日志</strong> · 本次共 {{ nativeLiveRaw.total_count }} 条<span v-if="nativeLiveRaw.has_more">，仅展示最近 32 条</span></p>
+      <p class="muted">只显示 Raw 和独立回执已确认的日志文本预览（UTF-8 显示，最多 256 字节）；未识别设备身份，未确认 Facts 或历史归档。完整原文保留于 Raw。</p>
+      <table v-if="nativeLiveRaw.items.length" class="native-syslog-table">
+        <thead><tr><th>协议</th><th>来源</th><th>接收时间</th><th>原始字节</th><th>消息预览</th></tr></thead>
+        <tbody><tr v-for="row in nativeLiveRaw.items" :key="row.sequence">
+          <td>{{ row.transport }}</td><td>{{ nativeAddressLabel({ host: row.source_ip, port: row.source_port }) }}</td>
+          <td>{{ nativeFormatReceivedTime(row.received_ns) }}</td><td>{{ row.raw_byte_length }}</td>
+          <td class="native-syslog-raw-preview-text">{{ row.text_preview }}<span v-if="row.truncated">…（截断）</span></td>
+        </tr></tbody>
+      </table>
+      <p v-else class="muted">当前尚无已确认 Raw 消息。</p>
+    </div>
   </section>
   <section class="native-syslog-card native-syslog-history" aria-label="Syslog History">
     <header><h3>{{ nativeStatus?.runtime_owner === true ? '最近已封存日志' : '已授权 History' }}</h3><span class="muted">只读；当前封段的读取范围由 Host 自动提供</span></header>
@@ -830,6 +860,7 @@ function changeCategoryPageSize(page: { page: number }): void {
 
 <style scoped src="./groundUnattended.css"></style>
 <style scoped>
+.native-syslog-raw-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .statistics-note { color: var(--el-text-color-secondary); font-size: 12px; }
 .statistics-note { margin: 2px 0 8px; }
 .syslog-category-table{display:flex;flex-direction:column;gap:4px;margin-bottom:10px}.syslog-category-table>header{display:flex;align-items:center;justify-content:space-between;padding:4px 2px;color:var(--el-text-color-secondary)}.syslog-category-table h3{margin:0;font-size:13px;color:var(--el-text-color-primary)}
