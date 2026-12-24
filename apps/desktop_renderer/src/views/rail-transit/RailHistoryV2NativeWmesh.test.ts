@@ -6,6 +6,7 @@ import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../.
 import RailHistoryV2View from './RailHistoryV2View.vue'
 import GroundArchiveWmeshSwitches from './GroundArchiveWmeshSwitches.vue'
 import NativeApConnectionEvidence from './NativeApConnectionEvidence.vue'
+import MrReportedSwitchHistory from './MrReportedSwitchHistory.vue'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
 
 const binding = { siteId: '41', launchId: 'a'.repeat(32) }
@@ -516,6 +517,7 @@ it('opens independent V2 MR archive, reuses the mature verified Raw workspace, a
     vm.nativeDevice='21';await flushPromises();vm.nativeAddress='23';await flushPromises()
     expect(pane.find('[data-testid="native-mr-mesh-collect"]').exists()).toBe(false)
     expect(pane.findComponent(NativeApConnectionEvidence).props('target')).toEqual({...binding,deviceId:'21',addressId:'23',role:'BACKUP',from:pane.props('startTime'),before:pane.props('endTime')})
+    expect(pane.findComponent(MrReportedSwitchHistory).props()).toMatchObject({historyOnly:true,target:{deviceId:'21',addressId:'23',role:'BACKUP',name:'MR-A',address:'192.0.2.2'},fixedWindow:{from:pane.props('startTime'),before:pane.props('endTime')}})
 
     await vm.collectNativeMrMesh()
     expect(runtime.collect).not.toHaveBeenCalled()

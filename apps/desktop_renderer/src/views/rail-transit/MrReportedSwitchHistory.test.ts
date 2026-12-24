@@ -155,3 +155,50 @@ it('reopens an actual selected running switch-history task, stops exact identity
     expect(wrapper.get(start).attributes('disabled')).toBeDefined()
   }finally{wrapper.unmount()}
 })
+
+
+it('archive reads exact original command receive window and same-ns pages only, no collection or status polling, clears on stale scope',async()=>{
+  vi.useFakeTimers();setSiteContextMode('v2-product');setActiveSiteContext({site_id:binding.siteId,revision:binding.launchId})
+  const target={deviceId:'31',addressId:'44',role:'BACKUP',name:'MR',address:'192.0.2.44'}
+  const window={from:'2026-12-20T00:00:00.000Z',before:'2026-12-20T01:00:00.000Z'}
+  const ns=(iso:string)=>String(BigInt(Date.parse(iso))*1_000_000n)
+  let defer=false,finish!:()=>void,oldSignal:AbortSignal|undefined,tampered=false
+  vi.mocked(apiRequest).mockImplementation(async(path,options)=>{
+    const q=new URL(path,'http://localhost').searchParams
+    expect(path).toContain('/history-index/mr-mesh-switch-history?');expect(q.get('device_id')).toBe('31');expect(q.get('address_id')).toBe('44');expect(q.get('role')).toBe('BACKUP')
+    const from=q.get('from_ns')!,before=q.get('before_ns')!,received=String(BigInt(from)+1n),rawOnly=q.get('outcome')==='RAW_ONLY'
+    if(defer){oldSignal=options?.signal??undefined;await new Promise<void>(r=>{finish=r})}
+    const sameWindow=from===ns(window.from),next=q.has('after_task_id')
+    if(next){expect(q.get('after_ns')).toBe(received);expect(q.get('after_task_id')).toBe('4')}
+    const command=(task_id:number)=>({site_id:41,device_id:31,address_id:44,observed_address:target.address,task_id,session_id:10+task_id,received_ns:received,terminal_at_ns:received,historical_role:'BACKUP',origin:'NATIVE_CAPTURE',source_id:1,generation_id:1,raw_receipt_sha256:'a'.repeat(64),raw_sha256:'b'.repeat(64),
+      observation_semantics:rawOnly?'RAW_ONLY_UNPARSED':'DEVICE_REPORTED_SWITCH_HISTORY',observations:rawOnly?[]:[{ordinal:1,peer_name:'AP '+task_id,peer_mac:'bc5a-3457-cdef',reported_role:'A',reported_reason:'Better RSSI',in_rssi:54,out_rssi:0,reported_switched_at:'12-31 23:59:59',reported_active_time:'00h 00m 07s',event_at_ns:null,ap_device_id:null,ap_identity_state:'UNKNOWN'}]})
+    return {site_id:41,launch_id:binding.launchId,device_id:31,address_id:44,role:'BACKUP',operation:'MR_MESH_SWITCH_HISTORY',from_ns:tampered?String(BigInt(from)-1n):from,before_ns:before,evidence:rawOnly?'NATIVE_LOCAL_SOURCE_TASKS_RAW_ONLY_RECONCILED':'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED',
+      items:!sameWindow?[]:next?[command(5)]:[1,2,3,4].map(command),has_more:sameWindow&&!next,next_cursor:sameWindow&&!next?{received_ns:received,task_id:4}:null}
+  })
+  const wrapper=shallowMount(MrReportedSwitchHistory,{props:{target,historyOnly:true,fixedWindow:window},global:{stubs:{'el-button':{emits:['click'],template:'<button @click="$emit(\'click\')"><slot/></button>'},'el-alert':{props:['title'],template:'<p>{{title}}</p>'},'el-select':{props:['modelValue'],template:`<select :value="modelValue" @change="$emit('update:modelValue',$event.target.value);$emit('change')"><slot/></select>`},'el-option':{props:['label','value'],template:'<option :value="value">{{label}}</option>'},'el-empty':true}}})
+  try{
+    await flushPromises()
+    expect(wrapper.find('[data-testid="mr-switch-history-collect"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="mr-switch-history-task-refresh"]').exists()).toBe(false)
+    const initial=new URL(String(vi.mocked(apiRequest).mock.calls[0][0]),'http://localhost').searchParams
+    expect(initial.get('from_ns')).toBe(ns(window.from));expect(initial.get('before_ns')).toBe(ns(window.before))
+    const rows=()=>(wrapper.findComponent(NcDataTable) as unknown as {props(key:string):unknown[]}).props('data') as Array<{peer_name:string;reported_switched_at:string;event_at_ns:null}>
+    expect(rows().map(row=>row.peer_name)).toEqual(['AP 1','AP 2','AP 3','AP 4'])
+    expect(rows().every(row=>row.reported_switched_at==='12-31 23:59:59'&&row.event_at_ns===null)).toBe(true)
+    await wrapper.findAll('button').find(b=>b.text()==='下一页')!.trigger('click');await flushPromises()
+    expect(rows().map(row=>row.peer_name)).toEqual(['AP 5'])
+    await wrapper.findAll('button').find(b=>b.text()==='上一页')!.trigger('click');await flushPromises()
+    expect(rows()).toHaveLength(4)
+    const calls=vi.mocked(apiRequest).mock.calls.length
+    await vi.advanceTimersByTimeAsync(11000);expect(vi.mocked(apiRequest).mock.calls).toHaveLength(calls)
+    defer=true
+    await wrapper.findAll('button').find(b=>b.text()==='下一页')!.trigger('click');await flushPromises()
+    defer=false;await wrapper.setProps({fixedWindow:{from:'2026-12-21T00:00:00.000Z',before:'2026-12-21T01:00:00.000Z'}});await flushPromises()
+    expect(oldSignal?.aborted).toBe(true);finish();await flushPromises()
+    expect(wrapper.findComponent(NcDataTable).exists()).toBe(false)
+    tampered=true;await wrapper.setProps({fixedWindow:window});await flushPromises()
+    expect(wrapper.text()).toContain('归档接收时间范围不匹配')
+    expect(wrapper.findComponent(NcDataTable).exists()).toBe(false)
+    expect(runtime.collect).not.toHaveBeenCalled()
+  }finally{wrapper.unmount()}
+})
