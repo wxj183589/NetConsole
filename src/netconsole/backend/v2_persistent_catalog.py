@@ -505,6 +505,7 @@ def open_v2_persistent_catalog(
         aggregate_quick_ping_selected = False
         aggregate_heartbeat_selected = False
         runtime_heartbeat_request = Lock()
+        runtime_heartbeat_stop_request = Lock()
 
         def aggregate_owns_quick_ping():
             # Caller holds quick_ping_scope_lock.  Only plans actually
@@ -516,12 +517,25 @@ def open_v2_persistent_catalog(
                 if not aggregate and aggregate_owns_quick_ping():
                     return False
                 return not runtime_quick_ping_batch.busy and runtime_quick_ping_request.acquire(blocking=False)
+        def heartbeat_aggregate_owns():
+            return aggregate_heartbeat_selected and (aggregate_start_lock.locked() or unattended_cycles.active)
+
+        def heartbeat_direct_available():
+            return not (quick_ping_stopping.is_set() or heartbeat_aggregate_owns()
+                        or (runtime_heartbeat_batch is not None and runtime_heartbeat_batch.busy))
+
         def acquire_heartbeat_request():
             with quick_ping_scope_lock:
-                aggregate_owns = aggregate_heartbeat_selected and (aggregate_start_lock.locked() or unattended_cycles.active)
-                if quick_ping_stopping.is_set() or aggregate_owns or (runtime_heartbeat_batch is not None and runtime_heartbeat_batch.busy):
+                if not heartbeat_direct_available() or runtime_heartbeat_stop_request.locked():
                     return False
                 return runtime_heartbeat_request.acquire(blocking=False)
+
+        def acquire_heartbeat_stop_request():
+            with quick_ping_scope_lock:
+                if not heartbeat_direct_available():
+                    return False
+                # Explicit stop must still cancel a pending direct start.
+                return runtime_heartbeat_stop_request.acquire(blocking=False)
 
         runtime_quick_ping_cancel = Event()
         runtime_quick_ping_batch = (
@@ -546,6 +560,7 @@ def open_v2_persistent_catalog(
             app, enrollment, launch_id, lease_active=site.active, factory=heartbeat_application_factory,
             runtime_admission=runtime_admission,scheduler=collection_scheduler,
             acquire_start=acquire_heartbeat_request, release_start=runtime_heartbeat_request.release,
+            acquire_stop=acquire_heartbeat_stop_request, release_stop=runtime_heartbeat_stop_request.release,
         )
         install_persistent_heartbeat_history_route(
             app, enrollment, launch_id, lease_active=site.active, reader=heartbeat_history_reader,
@@ -2466,7 +2481,8 @@ def open_v2_persistent_catalog(
                             syslog_released = syslog_application.shutdown_resources_released
                 finally:
                     syslog_lock.release()
-            heartbeat_closed = drain_confirmed(heartbeat_owner.close) and not runtime_heartbeat_request.locked()
+            heartbeat_closed = (drain_confirmed(heartbeat_owner.close) and not runtime_heartbeat_request.locked()
+                                and not runtime_heartbeat_stop_request.locked())
             if runtime_heartbeat_batch is not None:
                 heartbeat_closed = drain_confirmed(runtime_heartbeat_batch.shutdown_drained) and heartbeat_closed
             optical_closed = (fit_ap_optical_owner is None or drain_confirmed(lambda: fit_ap_optical_owner.shutdown_drained)) and (runtime_optical is None or drain_confirmed(lambda: runtime_optical.shutdown_drained))
@@ -3038,7 +3054,7 @@ def open_v2_persistent_catalog(
             nonlocal aggregate_quick_ping_selected, aggregate_heartbeat_selected
             with quick_ping_scope_lock:
                 if (runtime_admission is None or quick_ping_stopping.is_set()
-                        or unattended_cycles.active or ((heartbeat is not None or heartbeat_targets) and runtime_heartbeat_request.locked())
+                        or unattended_cycles.active or ((heartbeat is not None or heartbeat_targets) and (runtime_heartbeat_request.locked() or runtime_heartbeat_stop_request.locked()))
                         or not aggregate_start_lock.acquire(blocking=False)):
                     raise HTTPException(409, "unattended start unavailable or already pending", headers=_NO_STORE)
                 aggregate_quick_ping_selected = bool(targets)

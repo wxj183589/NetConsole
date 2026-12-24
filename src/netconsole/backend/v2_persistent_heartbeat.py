@@ -360,6 +360,7 @@ def install_persistent_heartbeat_routes(
     app: FastAPI, enrollment: TrustedV2CatalogEnrollment, launch_id: str, *,
     lease_active: Callable[[], bool], factory: ProductHeartbeatFactory | None, runtime_admission=None, start_available=lambda: True, scheduler=None,
     acquire_start=lambda: True, release_start=lambda: None,
+    acquire_stop=lambda: True, release_stop=lambda: None,
 ) -> _HeartbeatProductOwner:
     if factory is not None and (
         type(factory) is not ProductHeartbeatFactory or not factory.matches(enrollment, launch_id)
@@ -439,6 +440,11 @@ def install_persistent_heartbeat_routes(
     @app.post(f"{_PATH}/stop")
     def stop(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
         require_scope(request, response, site_id, launch_id)
-        return {**binding, **owner.stop()}
+        if not acquire_stop():
+            raise HTTPException(409,"Heartbeat belongs to unattended capture or an existing stop; use the current task or unattended workspace",headers=_NO_STORE)
+        try:
+            return {**binding, **owner.stop()}
+        finally:
+            release_stop()
 
     return owner

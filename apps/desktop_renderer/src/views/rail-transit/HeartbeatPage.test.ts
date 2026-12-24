@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { setRendererFeaturesForTest } from '../../features'
 import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext'
 import HeartbeatPage from './HeartbeatPage.vue'
+import { ApiRequestError } from '../../api/client'
 import OverviewPage from './OverviewPage.vue'
 
 const api = vi.hoisted(() => ({ heartbeat: vi.fn(), timeline: vi.fn(), syslog: vi.fn() }))
@@ -103,6 +104,26 @@ describe('persisted heartbeat UI', () => {
       expect(wrapper.text()).toContain('当前已接纳目标：备用 · 127.0.0.2')
       expect(api.heartbeat).not.toHaveBeenCalled()
     } finally { wrapper.unmount() }
+  })
+
+  it('explains a rejected ordinary stop when the current window is controlled by unattended capture',async()=>{
+    const scope={siteId:'41',launchId:'a'.repeat(32)}
+    const binding={model:'netconsole-v2-integer',schema_version:1,site_id:scope.siteId,launch_id:scope.launchId,run_id:'7'}
+    runtime.config={integerPersistentReadOnly:scope}
+    setActiveSiteContext({site_id:scope.siteId,display_name:'Synthetic site',revision:'r1'})
+    nativeApi.status.mockResolvedValue({...binding,state:'RUNNING',drained:false,drain_unconfirmed:false})
+    nativeApi.historyScope.mockResolvedValue(binding)
+    nativeApi.stop.mockRejectedValueOnce(new ApiRequestError('Heartbeat belongs to unattended capture or an existing stop; use the current task or unattended workspace',409))
+    const wrapper=shallowMount(HeartbeatPage,{props:props as never,global})
+    try{
+      await flushPromises()
+      const vm=wrapper.vm as unknown as {nativeCanStop:boolean;nativeError:string;performNative:(operation:'stop')=>Promise<void>}
+      expect(vm.nativeCanStop).toBe(true)
+      await vm.performNative('stop')
+      expect(nativeApi.stop).toHaveBeenCalledTimes(1)
+      expect(vm.nativeError).toContain('请在任务中心或无人值守中确认')
+      expect(vm.nativeError).not.toContain('范围已变化')
+    }finally{wrapper.unmount()}
   })
 
   it('uses the mature Heartbeat page for trusted native start, stop, facts and filtered history', async () => {
