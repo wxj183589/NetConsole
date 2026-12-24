@@ -645,7 +645,7 @@ def test_independent_ac_optical_group_two_actual_workers_and_same_ac_exclusive(o
     assert f.coordinator.shutdown_drained
 
 
-@pytest.mark.parametrize("recover",[False,True])
+@pytest.mark.parametrize("recover",[False,True,"no-raw"])
 def test_optical_unconfirmed_transport_fences_exact_ap_and_parent_ac_in_shared_scheduler(ordinary, monkeypatch,recover):
     from time import monotonic,sleep
     from netconsole.backend import v2_product_ssh_credentials as credentials
@@ -667,11 +667,18 @@ def test_optical_unconfirmed_transport_fences_exact_ap_and_parent_ac_in_shared_s
     credentials.ProductSshCredentialStore(f.runtime).save(f.ap,f.backup,credentials.SshConfiguration(22,"fixture","synthetic-secret"))
     original=fixed.open_native_fit_ap_ssh_session
     confirmed=Event()
+    if recover=="no-raw":
+        def fail_receive(command,**kwargs):
+            f.calls.append(command)
+            raise ConnectionError("controlled receive failure before any Raw")
+        monkeypatch.setattr(f.host,"send_command_timing",fail_receive)
     @contextmanager
     def close_unconfirmed(slot,**kwargs):
-        with original(slot,**kwargs) as session:
-            yield session
-        raise HostFitApSshCloseUnconfirmed("synthetic native close not confirmed",confirmed.is_set)
+        try:
+            with original(slot,**kwargs) as session:
+                yield session
+        finally:
+            raise HostFitApSshCloseUnconfirmed("synthetic native close not confirmed",confirmed.is_set)
     monkeypatch.setattr(fixed,"open_native_fit_ap_ssh_session",close_unconfirmed)
     with open_catalog_collection_scheduler(runtime_shared=True) as scheduler:
         app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token="b"*32)
@@ -703,10 +710,15 @@ def test_optical_unconfirmed_transport_fences_exact_ap_and_parent_ac_in_shared_s
         assert f.coordinator.batch.snapshot()["status"]=="drain_unconfirmed"
         assert not f.runtime.collector_guard_drained
         task_id=int(state["items"][0]["task_id"])
-        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence, read_collection_history_task
         with f.runtime.hold_site() as (native,_,__):
-            indexed,original_raw,_=read_collection_raw_evidence(native,task_id)
-            assert indexed.outcome=="DRAIN_UNCONFIRMED" and original_raw==f.payload
+            if recover=="no-raw":
+                indexed=read_collection_history_task(native,task_id)
+                assert indexed.outcome=="DRAIN_UNCONFIRMED" and indexed.raw_receipt_sha256 is None
+                original_raw=None
+            else:
+                indexed,original_raw,_=read_collection_raw_evidence(native,task_id)
+                assert indexed.outcome=="DRAIN_UNCONFIRMED" and original_raw==f.payload
         if recover:
             stop="/api/v2/integer/catalog/fit-ap-optical/batch/stop"
             with TestClient(app) as client:
@@ -717,13 +729,24 @@ def test_optical_unconfirmed_transport_fences_exact_ap_and_parent_ac_in_shared_s
                 resolved=client.post(stop,params=query|{"batch_id":"d"*32},headers=headers)
                 assert resolved.status_code==200,resolved.text
                 assert resolved.json()["status"]=="partial" and resolved.json()["items"][0]["state"]=="failed"
+                restored=resolved.json()["items"][0]
+                assert str(restored["task_id"])==str(task_id) and str(restored["session_id"])==str(indexed.session_id)
+                assert restored["raw_receipt_sha256"]==indexed.raw_receipt_sha256 and restored["fact_count"] is None
             assert scheduler.budget_snapshot()["parked_native_slots"]==0
             assert f.runtime.collector_guard_drained
-            recovered_proof=f.coordinator.read_collection_evidence(task_id)
-            assert recovered_proof.task.state=="FAILED" and recovered_proof.payload==original_raw
+            if recover=="no-raw":
+                with pytest.raises(PermissionError):
+                    f.coordinator.read_collection_evidence(task_id)
+            else:
+                recovered_proof=f.coordinator.read_collection_evidence(task_id)
+                assert recovered_proof.task.state=="FAILED" and recovered_proof.payload==original_raw
             with f.runtime.hold_site() as (native,_,__):
-                item,raw,_=read_collection_raw_evidence(native,task_id)
-                assert item.outcome=="FAILED" and item.observed_at_ns==indexed.observed_at_ns and raw==original_raw
+                if recover=="no-raw":
+                    item=read_collection_history_task(native,task_id)
+                    assert item.outcome=="FAILED" and item.raw_receipt_sha256 is None
+                else:
+                    item,raw,_=read_collection_raw_evidence(native,task_id)
+                    assert item.outcome=="FAILED" and item.observed_at_ns==indexed.observed_at_ns and raw==original_raw
                 with closing(native._open("tasks")) as db:
                     code=db.execute("SELECT error_code FROM collection_admissions WHERE task_id=?",(task_id,)).fetchone()[0]
                     assert code.startswith("HOST_CLOSE_UNCONFIRMED;CONFIRMED_")
@@ -732,7 +755,7 @@ def test_optical_unconfirmed_transport_fences_exact_ap_and_parent_ac_in_shared_s
                 assert result==ScheduleAdmission.ACCEPTED and future.result()=="safe"
             assert f.calls==["display transceiver diagnosis interface","closed"]
         f.coordinator.request_shutdown()
-        assert f.coordinator.shutdown_drained is recover
+        assert f.coordinator.shutdown_drained is bool(recover)
 
 
 def test_single_optical_recovery_requires_original_private_dispatch_and_closed_native_handle(ordinary,monkeypatch):

@@ -132,10 +132,8 @@ class ProductOpticalBatch:
         if index is not None:
             self.scheduler.cancel_owned(catalog_collection_job_id("FIT_AP_OPTICAL",self.runtime.enrollment.site_id,device_id),token)
         if parked is not None and self.coordinator.recover_parked_owner(owner,self.scheduler,device_id):
+            self._mark_recovered(parked,owner)
             with self._lock:
-                if self._parked.get(parked) is owner:
-                    self._parked.pop(parked)
-                    self._rows[parked].update(state="failed",reason="native_exit_confirmed_after_prior_failure")
                 if self._status=="drain_unconfirmed" and not self._parked and all(row["state"]!="drain_unconfirmed" for row in self._rows):self._status="partial"
         return True
 
@@ -153,14 +151,37 @@ class ProductOpticalBatch:
         for index,owner in parked:
             device=self._rows[index]["device_id"]
             if self.coordinator.recover_parked_owner(owner, self.scheduler, int(device)):
-                with self._lock:
-                    if self._parked.get(index) is owner:
-                        self._parked.pop(index)
-                        self._rows[index].update(state="failed",reason="native_exit_confirmed_after_prior_failure")
+                self._mark_recovered(index,owner)
         with self._lock:
             if self._status=="drain_unconfirmed" and not self._parked and all(row["state"]!="drain_unconfirmed" for row in self._rows):
                 self._status="partial"
             return self._status!="drain_unconfirmed"
+
+    def _mark_recovered(self,index,owner):
+        """Preserve the exact failed owner's sealed Raw without claiming Facts."""
+        with self._lock:
+            if self._parked.get(index) is not owner:
+                return
+            row=self._rows[index].copy()
+        evidence={}
+        try:
+            proof=owner.read_collection_evidence(owner.last_task_id)
+            item=proof.item
+            request=owner._runtime_binding.slot.capture.target
+            if (proof.task.state,proof.task.outcome,item.outcome,item.fact_count)==("FAILED","FAILED","FAILED",None) and (
+                str(item.task_id),str(item.session_id),str(item.device_id),str(item.address_id),item.role,str(request.ac_id)
+            )==(
+                str(row["task_id"]),str(row["session_id"]),row["device_id"],row["address_id"],row["role"],row["ac_id"]
+            ) and type(item.raw_receipt_sha256) is str and re.fullmatch(r"[0-9a-f]{64}",item.raw_receipt_sha256):
+                # The original owner has reverified Tasks/History, source
+                # identity, pinned Raw/receipt bytes and the approved AC.
+                evidence={"raw_receipt_sha256":item.raw_receipt_sha256}
+        except (OSError,RuntimeError,ValueError,DatabaseError):
+            pass
+        with self._lock:
+            if self._parked.get(index) is owner:
+                self._parked.pop(index)
+                self._rows[index].update(state="failed",reason="native_exit_confirmed_after_prior_failure",**evidence)
 
     @staticmethod
     def _ids(row):

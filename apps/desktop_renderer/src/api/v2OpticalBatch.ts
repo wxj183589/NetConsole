@@ -24,6 +24,9 @@ function check(scope:TracksideApBusinessScope,v:OpticalBatchStatus,expected?:str
       || (row.name !== null && typeof row.name !== 'string')) throw new Error('AP 批量结果无效')
     if (row.task_id !== null) tracksideApId(row.task_id)
     if (row.session_id !== null) tracksideApId(row.session_id)
+    if (row.state === 'failed' && row.raw_receipt_sha256 !== null && (
+      !row.task_id || !row.session_id || typeof row.raw_receipt_sha256 !== 'string'
+      || !/^[a-f0-9]{64}$/.test(row.raw_receipt_sha256) || row.fact_count !== null)) throw new Error('AP 恢复原始证据无效')
     if (['observed','raw_only'].includes(row.state) && (!row.task_id || !row.session_id
       || typeof row.raw_receipt_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(row.raw_receipt_sha256)
       || (row.state === 'observed' ? !Number.isSafeInteger(row.fact_count) || row.fact_count! < 0 : row.fact_count !== null))) throw new Error('AP 批量持久证据无效')

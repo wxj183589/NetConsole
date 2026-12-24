@@ -533,7 +533,8 @@ function applyOpticalBatchStatus(result: OpticalBatchStatus, known: NativeApSele
     const [state,status] = batchStatusLabels[row.state]
     const name = row.name ?? known.find(t => t.deviceId === row.device_id)?.name ?? row.address
     return { target:{deviceId:row.device_id,addressId:row.address_id,acId:row.ac_id,role:row.role,address:row.address,name},
-      state, status: row.state === 'observed' ? `${status} · ${row.fact_count} 条` : status,
+      state, status: row.state === 'observed' ? `${status} · ${row.fact_count} 条`
+        : row.state === 'failed' && row.raw_receipt_sha256 ? `${status} · 原始数据已核证` : status,
       fact_count: row.fact_count,
       task_id: row.task_id, session_id: row.session_id, raw_receipt_sha256: row.raw_receipt_sha256 }
   })
@@ -665,10 +666,14 @@ async function stopNativeSelectedAp() {
   catch { if (nativeScopeKey.value===key && currentNativeBatchId.value===batchId) nativeBatchNotice.value = '停止未确认，请刷新批次状态。' }
   finally { if(nativeScopeKey.value===key) nativeBatchStop.value = false }
 }
+function canOpenNativeBatchHistory(result: NativeBatchResult):boolean {
+  return ['observed','raw_only','readback_unconfirmed','unconfirmed'].includes(result.state)
+    || (result.state==='failed' && Boolean(result.task_id && result.session_id && result.raw_receipt_sha256))
+}
 function openNativeBatchHistory(target: NativeApSelectionTarget): void {
   if (nativeBatchBusy.value || !nativeScope.value || !nativeBatchResults.value.some(result =>
     result.target.deviceId === target.deviceId && result.target.addressId === target.addressId
-    && ['observed', 'raw_only', 'readback_unconfirmed', 'unconfirmed'].includes(result.state))) return
+    && canOpenNativeBatchHistory(result))) return
   nativeBatchHistoryTarget.value = target
 }
 const nativeLoading = ref(false)
@@ -2877,7 +2882,7 @@ onBeforeUnmount(() => {
         </p>
         <div v-for="entry in nativeBatchResults" :key="entry.target.deviceId">
           <span>{{ entry.target.name }} · {{ entry.target.address }}：{{ entry.status }} · Task {{ entry.task_id || '—' }} · Session {{ entry.session_id || '—' }} · Facts {{ entry.fact_count ?? '—' }} · Raw {{ entry.raw_receipt_sha256 || '—' }}</span>
-          <el-button v-if="['observed', 'raw_only', 'readback_unconfirmed', 'unconfirmed'].includes(entry.state)"
+          <el-button v-if="canOpenNativeBatchHistory(entry)"
             link :disabled="nativeBatchBusy" @click="openNativeBatchHistory(entry.target)">查看该地址采集历史</el-button>
         </div>
         <section v-if="nativeBatchHistoryTarget && nativeScope" aria-label="所选 AP 地址采集历史">

@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
-const mocks = vi.hoisted(() => ({ start: vi.fn(), adapter: {} as Record<string, unknown> }))
+const mocks = vi.hoisted(() => ({ start: vi.fn(), request:vi.fn(), adapter: {} as Record<string, unknown> }))
 vi.mock('../platform/runtime', () => ({ getPlatformAdapter: () => mocks.adapter }))
+vi.mock('./client',()=>({apiRequest:mocks.request}))
 
-import { startOpticalBatch } from './v2OpticalBatch'
+import { getOpticalBatch, startOpticalBatch } from './v2OpticalBatch'
 
 const targets = [
   { device_id: '9007199254740995', address_id: '9007199254741001', ac_id: '9007199254741005', role: 'PRIMARY' as const, address: '192.0.2.11' },
@@ -38,4 +39,17 @@ it('preserves an exact group identity on uncertain private ACK and rejects malfo
   await expect(startOpticalBatch(targets)).resolves.toEqual({status:'unconfirmed',batchId})
   mocks.start.mockResolvedValueOnce({status:'unconfirmed',batchId:'wrong'})
   await expect(startOpticalBatch(targets)).rejects.toThrow('AP 批量启动返回无效结果')
+})
+
+it('accepts independently confirmed failed Raw without claiming Facts, rejects malformed evidence',async()=>{
+  const scope={siteId:'9',launchId:'c'.repeat(32)},batchId='d'.repeat(32)
+  const item={...targets[0],name:'AP',state:'failed',reason:'native_exit_confirmed_after_prior_failure',
+    task_id:'41',session_id:'42',fact_count:null,raw_receipt_sha256:'e'.repeat(64)}
+  const group={site_id:scope.siteId,launch_id:scope.launchId,batch_id:batchId,status:'partial',items:[item]}
+  mocks.request.mockResolvedValueOnce(group)
+  await expect(getOpticalBatch(scope,undefined,batchId)).resolves.toEqual(group)
+  for(const change of [{task_id:null},{fact_count:1},{raw_receipt_sha256:'invalid'}]){
+    mocks.request.mockResolvedValueOnce({...group,items:[{...item,...change}]})
+    await expect(getOpticalBatch(scope,undefined,batchId)).rejects.toThrow('AP 恢复原始证据无效')
+  }
 })

@@ -1222,11 +1222,15 @@ describe('TracksideApBusinessView mounted behavior', () => {
       expect(wrapper.text()).toContain('停止排空未确认')
       platformMocks.stopOpticalBatch.mockResolvedValueOnce({site_id:scope.siteId,launch_id:scope.launchId,batch_id:batchId,status:'partial',
         items:targets.map((target,index)=>({...target,name:rows[index].ap_name,state:index===0?'observed':index===1?'failed':'not_submitted',
-          task_id:index===0?'11':null,session_id:index===0?'21':null,raw_receipt_sha256:index===0?'a'.repeat(64):null,fact_count:index===0?1:null,reason:null}))})
+          task_id:index===0?'11':index===1?'12':null,session_id:index===0?'21':index===1?'22':null,
+          raw_receipt_sha256:index===0?'a'.repeat(64):index===1?'b'.repeat(64):null,fact_count:index===0?1:null,reason:null}))})
       await buttons(wrapper,'重新确认原任务排空')[0].trigger('click'); await flushPromises()
       expect(platformMocks.stopOpticalBatch).toHaveBeenCalledWith(scope,batchId)
-      expect(wrapper.text()).toContain('Second AP · 192.0.2.12：采集失败')
+      expect(wrapper.text()).toContain('Second AP · 192.0.2.12：采集失败 · 原始数据已核证')
       expect(wrapper.text()).toContain('Facts 1')
+      await buttons(wrapper,'查看该地址采集历史')[1].trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="batch-history-stub"]').text()).toContain('FIT_AP_OPTICAL 9007199254740997 42')
       expect(platformMocks.startOpticalBatch).toHaveBeenCalledTimes(1)
       expect(platformMocks.requestV2NativeCollection).not.toHaveBeenCalled()
       wrapper.unmount()
