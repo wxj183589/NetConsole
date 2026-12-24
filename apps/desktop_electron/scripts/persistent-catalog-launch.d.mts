@@ -180,6 +180,8 @@ export interface OwnedPersistentCatalog {
   readonly startOpticalBatch?: (targets: readonly V2OpticalBatchTarget[]) => Promise<'failed' | 'unconfirmed' | {status:'accepted',batchId:string}>
   readonly prepareRuntimeSftpDirectory?: (handle:string,directory:string,name:string)=>
     Promise<'failed'|'exists'|'unconfirmed'|{requestId:string;scope:{target:string;session:NativeTerminalSession}}>
+  readonly prepareRuntimeSftpRename?: (handle:string,source:string,name:string)=>
+    Promise<'failed'|'exists'|'unconfirmed'|{requestId:string;scope:{source:string;target:string;session:NativeTerminalSession}}>
   readonly prepareRuntimeSftpUpload?: (handle:string,directory:string,name:string,length:number,digest:string)=>
     Promise<'failed'|'exists'|'unconfirmed'|{requestId:string;scope:{target:string;session:NativeTerminalSession}}>
   readonly runtimeCollectionOperations?: readonly V2NativeCollectionOperation[]

@@ -46,6 +46,10 @@ class NativeSftpDirectoryUnconfirmed(RuntimeError):
     """Remote mkdir acknowledgement/readback uncertain; do not clean or retry."""
 
 
+class NativeSftpRenameUnconfirmed(RuntimeError):
+    """Remote rename acknowledgement/readback uncertain; never retry automatically."""
+
+
 class NativeSftpBrowser:
     """The server may only be accessed through the already approved SSH owner."""
 
@@ -137,6 +141,41 @@ class NativeSftpBrowser:
         else:
             raise FileExistsError("remote upload destination already exists")
         return target
+
+    def rename_target(self,source,name):
+        selected=self._path(source)
+        version=self._version(self._sftp.lstat(selected))
+        if not stat.S_ISREG(version[0]):
+            raise ValueError("only regular remote files may be renamed")
+        target=self.upload_target(posixpath.dirname(selected),name)
+        if not callable(getattr(self._sftp,"rename",None)):
+            raise PermissionError("standard SFTP rename unavailable")
+        return selected,target,version
+
+    def rename_file(self,source,name,expected,stop):
+        """Standard SFTP RENAME requires a nonexistent destination; never POSIX overwrite."""
+        if stop.is_set() or self.rename_target(source,name)!=expected:
+            raise PermissionError("remote rename selection changed")
+        selected,target,version=expected
+        if stop.is_set():
+            raise InterruptedError("remote rename stopped")
+        acknowledged=False
+        try:
+            self._sftp.rename(selected,target)  # SSH_FXP_RENAME, not posix_rename.
+            acknowledged=True
+            if stop.is_set() or self._path(target)!=target or self._version(self._sftp.lstat(target))!=version:
+                raise RuntimeError("remote rename readback unconfirmed")
+            try:
+                self._sftp.lstat(selected)
+            except OSError as exc:
+                if exc.errno!=errno.ENOENT:raise
+            else:
+                raise RuntimeError("original remote path still exists")
+            return {"status":"renamed","remote_path":target}
+        except BaseException as exc:
+            if not acknowledged and isinstance(exc,OSError) and exc.errno==errno.EEXIST:
+                raise FileExistsError("remote rename destination already exists") from None
+            raise NativeSftpRenameUnconfirmed("remote rename acknowledgement or readback unconfirmed") from None
 
     def create_directory(self,directory,name,stop):
         """Exact CREATE_NEW mkdir operation; no recursive creation/rename/delete."""

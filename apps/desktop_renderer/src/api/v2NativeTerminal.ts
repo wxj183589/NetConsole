@@ -140,3 +140,14 @@ export async function mkdirNativeSftp(scope:NativeTerminalScope,handle:number|st
   if(!['created','cancelled','exists','failed','unconfirmed'].includes(result.status))throw new Error('目录创建未确认')
   return result.status
 }
+
+export async function renameNativeSftp(scope:NativeTerminalScope,handle:number|string,remoteSource:string,name:string) {
+  ensureScope(scope)
+  if(!validId(handle))throw new Error('终端连接无效')
+  const action=getPlatformAdapter().renameV2NativeSftp
+  if(!action)throw new Error('原生SFTP改名不可用')
+  const result=await action({handle:String(handle),remoteSource,name})
+  ensureScope(scope)
+  if(!['renamed','cancelled','exists','failed','unconfirmed'].includes(result.status))throw new Error('文件改名未确认')
+  return result.status
+}

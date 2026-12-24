@@ -22,6 +22,24 @@ class LocalInterface(_LocalSftpInterface):
         import posixpath
         return posixpath.normpath("/home" if path=="." else path)
 
+    def rename(self,oldpath,newpath):
+        # Real localhost test server implements standard no-clobber RENAME.
+        # The legacy fixture's replace() intentionally uses overwrite semantics.
+        try:
+            old,new=self._path(oldpath),self._path(newpath)
+            if new.name=="race-at-operation.bin":new.write_bytes(b"other remote creator")
+            if os.name=="nt":
+                os.rename(old,new)
+            else:
+                import ctypes
+                libc=ctypes.CDLL(None,use_errno=True)
+                if libc.renameat2(-100,os.fsencode(old),-100,os.fsencode(new),1)!=0:
+                    code=ctypes.get_errno()
+                    raise OSError(code,os.strerror(code))
+            return paramiko.SFTP_OK
+        except OSError as exc:
+            return self._error(exc)
+
     def open(self,path,flags,attr):
         handle=super().open(path,flags,attr)
         if isinstance(handle,paramiko.SFTPHandle):
@@ -184,6 +202,44 @@ def test_native_sftp_real_ssh_sidecar_browse_download_and_close(tmp_path,ordinar
             assert not (home/"wrong-session").exists()
 
 
+            rename_path=path+"/rename"
+            def prepare_rename(request_id,name="renamed.bin",source="/home/fixture.bin",handle="1"):
+                assert runtime_terminal_private_command({"command":"prepare-runtime-sftp-rename","request_id":request_id,
+                    "site_id":str(site.site_id),"launch_id":ordinary.launch,"handle":handle,
+                    "source":source,"name":name},requests=requests,site_id=site.site_id,
+                    launch_id=ordinary.launch,running=lambda:True,output=output)
+                return json.loads(output.getvalue().splitlines()[-1])
+            assert client.post(rename_path,params=params,headers=headers).status_code==403
+            assert prepare_rename("7"*32,"../escape")["status"]=="failed"
+            assert prepare_rename("8"*32,source="/outside.txt")["status"]=="failed"
+            assert prepare_rename("9"*32,source="/home/sub")["status"]=="failed"
+            assert prepare_rename("a"*32,name="race.bin")["status"]=="exists"
+            rid="b7"*16
+            assert prepare_rename(rid)["scope"]["target"]=="/home/renamed.bin"
+            result=client.post(rename_path,params=params,headers=headers|{"x-netconsole-sftp-rename-request":rid})
+            assert result.status_code==200 and result.json()["status"]=="renamed"
+            assert not (home/"fixture.bin").exists() and (home/"renamed.bin").read_bytes()==payload
+            assert client.post(rename_path,params=params,headers=headers|{"x-netconsole-sftp-rename-request":rid}).status_code==403
+            rid="b8"*16
+            assert prepare_rename(rid,name="raced.bin",source="/home/renamed.bin")["status"]=="prepared"
+            (home/"raced.bin").write_bytes(b"preserve")
+            result=client.post(rename_path,params=params,headers=headers|{"x-netconsole-sftp-rename-request":rid})
+            assert result.status_code==200 and result.json()["status"]=="exists"
+            assert (home/"renamed.bin").read_bytes()==payload and (home/"raced.bin").read_bytes()==b"preserve"
+            rid="ba"*16
+            assert prepare_rename(rid,name="race-at-operation.bin",source="/home/renamed.bin")["status"]=="prepared"
+            result=client.post(rename_path,params=params,headers=headers|{"x-netconsole-sftp-rename-request":rid})
+            assert result.status_code==200 and result.json()["status"] in {"exists","unconfirmed"}
+            assert (home/"renamed.bin").read_bytes()==payload and (home/"race-at-operation.bin").read_bytes()==b"other remote creator"
+            rid="bb"*16
+            assert prepare_rename(rid,name="stale.bin",source="/home/renamed.bin")["status"]=="prepared"
+            (home/"renamed.bin").write_bytes(payload+b"changed")
+            result=client.post(rename_path,params=params,headers=headers|{"x-netconsole-sftp-rename-request":rid})
+            assert result.status_code==403 and not (home/"stale.bin").exists()
+            rid="b9"*16
+            assert prepare_rename(rid,name="wrong.bin",source="/home/renamed.bin")["status"]=="prepared"
+            assert client.post(rename_path.replace("/1/sftp/","/2/sftp/"),params=params,headers=headers|{"x-netconsole-sftp-rename-request":rid}).status_code==403
+            assert not (home/"wrong.bin").exists()
             assert client.delete(path,params=params,headers=headers).json()["status"]=="closed"
             assert transport._sftp is None and not shell_channel.closed
             assert client.delete("/api/v2/integer/terminal/sessions/1",params=params,headers=headers).json()["status"]=="closed"
@@ -214,3 +270,25 @@ def test_native_sftp_directory_lost_ack_preserves_remote_new_directory(tmp_path)
     with pytest.raises(NativeSftpDirectoryUnconfirmed):
         browser.create_directory("/home","new",Event())
     assert (root/"new"/"sentinel").read_bytes()==b"remote acknowledgement lost"
+
+
+def test_native_sftp_rename_lost_ack_does_not_retry_or_undo(tmp_path):
+    import posixpath
+    from types import SimpleNamespace
+    from netconsole.application.rail_transit.v2_native_sftp import NativeSftpRenameUnconfirmed
+    root=tmp_path/"home";root.mkdir();(root/"source").write_bytes(b"original")
+    class LostAck:
+        calls=0
+        def normalize(self,path):return "/home" if path=="." else posixpath.normpath(path)
+        def lstat(self,path):
+            result=(tmp_path/path.lstrip("/")).lstat()
+            return SimpleNamespace(st_mode=result.st_mode,st_size=result.st_size,st_mtime=int(result.st_mtime))
+        def rename(self,source,target):
+            self.calls+=1
+            (tmp_path/source.lstrip("/")).rename(tmp_path/target.lstrip("/"))
+            raise OSError("remote acknowledgement lost")
+    server=LostAck();browser=NativeSftpBrowser(server)
+    expected=browser.rename_target("/home/source","target")
+    with pytest.raises(NativeSftpRenameUnconfirmed):
+        browser.rename_file("/home/source","target",expected,Event())
+    assert server.calls==1 and not (root/"source").exists() and (root/"target").read_bytes()==b"original"

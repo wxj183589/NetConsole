@@ -34,6 +34,7 @@ import { bindCatalogWindowTitle, catalogSiteLabel, catalogCollectorSourcePrepara
 import { promptFitApCredential } from './fit-ap-credential-dialog'
 import { saveNativeSftpDownload } from '../../scripts/persistent-sftp-download.mjs'
 import { uploadNativeSftpFile } from '../../scripts/persistent-sftp-upload.mjs'
+import { renameNativeSftpFile } from '../../scripts/persistent-sftp-rename.mjs'
 import { createNativeSftpDirectory } from '../../scripts/persistent-sftp-directory.mjs'
 import { saveNativeConfigExport, validateNativeConfigExport } from '../../scripts/persistent-config-export.mjs'
 import { BackendDownloadManager } from './backend-download'
@@ -62,6 +63,7 @@ const localSshChannel = 'netconsole:v2-catalog:configure-ssh'
 const nativeTerminalChannel = 'netconsole:v2-catalog:native-terminal'
 const nativeSftpDownloadChannel = 'netconsole:v2-catalog:sftp-download'
 const nativeSftpUploadChannel = 'netconsole:v2-catalog:sftp-upload'
+const nativeSftpRenameChannel = 'netconsole:v2-catalog:sftp-rename'
 const nativeSftpDirectoryChannel = 'netconsole:v2-catalog:sftp-mkdir'
 const nativeConfigExportChannel = 'netconsole:v2-catalog:config-export'
 type ProductNativeCollectionOperation = V2NativeCollectionOperation | 'switch-port-inventory'
@@ -1429,6 +1431,21 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     try{return {status:await pending}}
     finally{if(fileActionPending===pending)fileActionPending=undefined}
   })
+  ipcMain.handle(nativeSftpRenameChannel,async(event,value:unknown)=>{
+    requireShell(event)
+    if(surface!=='product'||owned.copyReadonly||!owned.runtimeTerminalEnabled||!owned.prepareRuntimeSftpRename||fileActionBusy())
+      throw new Error('当前产品 SFTP 文件改名不可用')
+    const request=value as {handle:string;remoteSource:string;name:string}
+    if(!request||typeof request!=='object'||Object.keys(request).sort().join(',')!=='handle,name,remoteSource'
+      ||typeof request.handle!=='string'||typeof request.remoteSource!=='string'||typeof request.name!=='string')throw new Error('SFTP 文件选择无效')
+    const pending=renameNativeSftpFile({owned,handle:request.handle,remoteSource:request.remoteSource,name:request.name,isCurrent,
+      confirm:async({remoteSource,remotePath,address,role})=>(await dialog.showMessageBox(window,{type:'question',title:'改名远程文件',
+        message:`SSH ${address}（${role==='PRIMARY'?'主管理地址':'备用管理地址'}）`,detail:`将改名所选远程文件：\n${remoteSource}\n→ ${remotePath}\n不会覆盖或移动至其他目录。`,
+        buttons:['取消','确认改名'],defaultId:0,cancelId:0})).response===1})
+    fileActionPending=pending
+    try{return {status:await pending}}
+    finally{if(fileActionPending===pending)fileActionPending=undefined}
+  })
   ipcMain.handle(nativeSftpUploadChannel,async(event,value:unknown)=>{
     requireShell(event)
     if(surface!=='product'||owned.copyReadonly||!owned.runtimeTerminalEnabled||!owned.prepareRuntimeSftpUpload||fileActionBusy())
@@ -1519,6 +1536,7 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     ipcMain.removeHandler(nativeSftpDownloadChannel)
     ipcMain.removeHandler(nativeSftpUploadChannel)
     ipcMain.removeHandler(nativeSftpDirectoryChannel)
+    ipcMain.removeHandler(nativeSftpRenameChannel)
     ipcMain.removeHandler(nativeConfigExportChannel)
     ipcMain.removeHandler(DESKTOP_IPC.downloadBackendResource)
     ipcMain.removeHandler(DESKTOP_IPC.writeClipboardText)
