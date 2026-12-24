@@ -45,12 +45,12 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
         pytest.fail("ordinary AC resource must not open independently staged per-operation grant")
         yield
     monkeypatch.setattr(fixed,"_hold_native_grant",external)
-    calls=[]; reject=False
+    calls=[]; reject=False; override=None
     class Host:
         host="192.0.2.45"
         def send_command_timing(self,command,**kw):
             calls.append(command)
-            return "% Unrecognized command" if reject else _OUTPUTS[command]
+            return "% Unrecognized command" if reject else (override or _OUTPUTS)[command]
     host=Host()
     @contextmanager
     def session(slot,*,credential_provider,**kw):
@@ -148,6 +148,41 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             assert client.get(path,params=params,headers=headers).json()["items"][0]["ap_name"]=="AP-01"
             with closing(site._open("history")) as db:
                 assert db.execute("SELECT count(*) FROM fit_ap_resource_facts").fetchone()==(1,)
+            reject=False
+            bad_outputs=[
+                {**_OUTPUTS,"display wlan ap all":"AP inventory format not recognized by collector"},
+                {command:"unexpected firmware output" for command in _OUTPUTS},
+                {**_OUTPUTS,"display wlan ap all":"Total number of APs: 0\n"},
+                {**_OUTPUTS,"display wlan ap all":"Total number of APs: 2\n"+_OUTPUTS["display wlan ap all"]},
+            ]
+            for dispatch,override in zip(("e"*32,"f"*32,"9"*32,"7"*32),bad_outputs,strict=True):
+                candidate=prepare(dispatch)
+                assert candidate["status"]=="prepared"
+                assert private({"command":"provide-ac-fit-ap-resources-credential","request_id":dispatch,
+                    "scope":candidate["scope"],"port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+                result_bad=client.post(path+"/collect",params=params,headers={**headers,"x-netconsole-ac-resource-request":dispatch})
+                assert result_bad.status_code==200 and result_bad.json()["status"]=="raw_only",result_bad.text
+                bad_task=int(result_bad.json()["task_id"])
+                witness=owner.read_collection_evidence(bad_task)
+                assert witness.task.state=="RAW_ONLY" and witness.item.fact_count is None
+                assert json.loads(witness.payload)==override
+                assert client.get(path,params=params,headers=headers).json()==current
+                with closing(site._open("history")) as db:
+                    assert db.execute("SELECT count(*) FROM fit_ap_resource_facts").fetchone()==(1,)
+            override={
+                "display wlan ap all":"Total number of APs: 0\nAP name APID State Model Serial ID Group name Online time\n",
+                "display wlan ap all address":"AP name IP address MAC address\n",
+                "display wlan ap all radio":"AP name RID State Channel BW Usage TxPower Clients\n",
+            }
+            candidate=prepare("8"*32)
+            assert candidate["status"]=="prepared"
+            assert private({"command":"provide-ac-fit-ap-resources-credential","request_id":"8"*32,
+                "scope":candidate["scope"],"port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+            empty=client.post(path+"/collect",params=params,headers={**headers,"x-netconsole-ac-resource-request":"8"*32})
+            assert empty.status_code==200 and empty.json()["status"]=="observed" and empty.json()["count"]==0,empty.text
+            witness=owner.read_collection_evidence(int(empty.json()["task_id"]))
+            assert witness.task.state=="COMPLETED" and json.loads(witness.payload)==override
+            assert client.get(path,params=params,headers=headers).json()["items"]==[]
             # Previously published V2 records saved the parser's actual
             # processing timestamp. Do not rewrite it and do not treat it as
             # another device observation. Verify all Raw-derived fields.
