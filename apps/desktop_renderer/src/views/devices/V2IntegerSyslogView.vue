@@ -132,8 +132,26 @@ function validateReadback(result: IntegerSyslogReadback): IntegerSyslogReadback 
   return result
 }
 
-function validateHistory(result: IntegerSyslogHistoryPage, scope: IntegerSyslogHistoryScope, limit: number): IntegerSyslogHistoryPage {
+function validateHistory(result: IntegerSyslogHistoryPage, scope: IntegerSyslogHistoryScope, limit: number, afterSequence?: IntegerWireId): IntegerSyslogHistoryPage {
   requireScope(result)
+  const sequenceText = (value: unknown): string | null => {
+    if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? String(value) : null
+    if (typeof value !== 'string' || !/^[1-9][0-9]{0,18}$/.test(value)) return null
+    return BigInt(value) <= 9223372036854775807n ? value : null
+  }
+  const afterText = afterSequence === undefined ? undefined : sequenceText(afterSequence)
+  if (afterSequence !== undefined && afterText === null) throw new Error('Syslog History 请求游标无效')
+  let previous = afterText ?? undefined
+  let last: bigint | undefined
+  const sequences = Array.isArray(result.items) ? result.items.map((item) => {
+    const text = item && typeof item === 'object' ? sequenceText(item.sequence) : null
+    if (text === null) throw new Error('已批准 Syslog History scope 或分页元数据不匹配，未显示结果')
+    const sequence = BigInt(text)
+    if (previous !== undefined && sequence !== BigInt(previous) + 1n) throw new Error('已批准 Syslog History scope 或分页元数据不匹配，未显示结果')
+    previous = text
+    last = sequence
+    return sequence
+  }) : []
   if (
     result.capture_launch_id !== scope.captureLaunchId
     || String(result.run_id) !== String(scope.runId)
@@ -142,6 +160,8 @@ function validateHistory(result: IntegerSyslogHistoryPage, scope: IntegerSyslogH
     || String(result.segment_id) !== String(scope.segmentId)
     || !Array.isArray(result.items)
     || result.items.length > limit
+    || (result.has_more && result.items.length !== limit)
+    || (result.has_more && (!sequences.length || sequenceText(result.next_cursor) !== String(last)))
     || result.has_more !== (result.next_cursor !== null)
   ) throw new Error('已批准 Syslog History scope 或分页元数据不匹配，未显示结果')
   return result
@@ -305,7 +325,7 @@ async function loadHistory(afterSequence?: IntegerWireId): Promise<void> {
   try {
     const page = validateHistory(await getIntegerSyslogHistory(props.expectedSiteId, props.expectedLaunchId, scope, {
       afterSequence, limit, signal: controller.signal,
-    }), scope, limit)
+    }), scope, limit, afterSequence)
     if (controller.signal.aborted || generation !== requestGeneration) return
     history.value = afterSequence === undefined ? page.items : [...history.value, ...page.items]
     historyHasMore.value = page.has_more
