@@ -193,8 +193,15 @@ async function loadNativeHistory(afterSequence?: IntegerWireId): Promise<void> {
     nativeHistoryHasMore.value = result.has_more; nativeHistoryCursor.value = result.next_cursor; nativeHistoryState.value = 'ready'
   } catch (cause) {
     if (request.signal.aborted || !isCurrentNativeScope(scope)) return
-    nativeHistory.value = []; nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null
-    nativeHistoryState.value = 'failed'; nativeHistoryError.value = cause instanceof Error ? cause.message : '历史记录暂时不可用，请稍后重试。'
+    const { status } = apiErrorDetail(cause)
+    const canRetryPage = afterSequence !== undefined && (status === 0 || status >= 500)
+    if (!canRetryPage) {
+      nativeHistory.value = []; nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null
+    }
+    nativeHistoryState.value = 'failed'
+    nativeHistoryError.value = canRetryPage
+      ? t('ground.heartbeat.history_continue_failed', '继续加载失败，已读取记录保持不变。')
+      : cause instanceof Error ? cause.message : '历史记录暂时不可用，请稍后重试。'
   } finally { if (nativeHistoryRequest === request) nativeHistoryRequest = undefined }
 }
 async function readNativeFacts(scope: IntegerHeartbeatScope, request: AbortController): Promise<void> {
@@ -579,7 +586,7 @@ const metrics = computed(() => {
         <div class="native-heartbeat-history-toolbar">
           <el-date-picker v-model="nativeHistoryRange" type="datetimerange" start-placeholder="历史开始时间" end-placeholder="历史结束时间" />
           <el-button :loading="nativeHistoryState === 'loading'" @click="loadNativeHistory()">读取历史记录</el-button>
-          <el-button v-if="nativeHistoryHasMore && nativeHistoryCursor !== null" :loading="nativeHistoryState === 'loading'" @click="loadNativeHistory(nativeHistoryCursor)">继续加载</el-button>
+          <el-button v-if="nativeHistoryHasMore && nativeHistoryCursor !== null" :loading="nativeHistoryState === 'loading'" @click="loadNativeHistory(nativeHistoryCursor)">{{ nativeHistoryState === 'failed' ? t('ground.heartbeat.history_continue_retry', '重试继续加载') : '继续加载' }}</el-button>
         </div>
         <el-alert v-if="nativeHistoryError" :title="nativeHistoryError" type="error" :closable="false" />
         <table v-if="nativeVisibleHistory.length" class="native-heartbeat-table" data-testid="mature-heartbeat-history">

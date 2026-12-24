@@ -1,5 +1,7 @@
 /** English labels for Ground V2. Chinese fallbacks live beside each control. */
 export const groundUnattendedEn: Record<string, string> = {
+  'ground.heartbeat.history_continue_failed': 'Could not load more history. Previously loaded records are unchanged.',
+  'ground.heartbeat.history_continue_retry': 'Retry loading more',
   'ground.quality.title': 'Communication quality on this page',
   'ground.history.history_export_source': 'Export source',
   'ground.history.syslog_export_boundary': 'Exports committed original messages and facts for the selected address within the current zoom window (start included, end excluded), regardless of the cursor or page. Stop collection first.',

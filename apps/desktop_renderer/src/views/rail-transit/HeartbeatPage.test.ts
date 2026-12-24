@@ -4,6 +4,7 @@ import { ref } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { setRendererFeaturesForTest } from '../../features'
+import { ApiRequestError } from '../../api/client'
 import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext'
 import HeartbeatPage from './HeartbeatPage.vue'
 import OverviewPage from './OverviewPage.vue'
@@ -140,6 +141,44 @@ describe('persisted heartbeat UI', () => {
     expect(vm.nativeVisibleHistory).toHaveLength(0)
     expect(wrapper.text()).not.toContain('V2IntegerHeartbeatView')
     wrapper.unmount()
+  })
+
+  it('keeps verified Heartbeat history rows and retries the same continuation after a read error', async () => {
+    const scope = { siteId: '41', launchId: 'a'.repeat(32) }
+    const historyScope = { site_id: scope.siteId, launch_id: scope.launchId, prior_launch_id: 'b'.repeat(32), run_id: '8' }
+    runtime.config = { integerPersistentReadOnly: scope }
+    setActiveSiteContext({ site_id: scope.siteId, display_name: 'Synthetic site', revision: 'r1' })
+    nativeApi.status.mockResolvedValue({ ...historyScope, state: 'READY', drained: true, drain_unconfirmed: false })
+    nativeApi.historyScope.mockResolvedValue(historyScope)
+    const historyItems = (first: number) => Array.from({ length: 32 }, (_unused, index) => ({
+      sequence: String(first + index), projection: 'RAW_ONLY', fact: null,
+    }))
+    nativeApi.history.mockReset()
+      .mockResolvedValueOnce({ items: historyItems(1), has_more: true, next_cursor: '32' })
+      .mockRejectedValueOnce(new Error('历史暂时不可用'))
+      .mockResolvedValueOnce({ items: historyItems(33), has_more: true, next_cursor: '64' })
+      .mockRejectedValueOnce(new ApiRequestError('历史授权已撤销', 403))
+    const wrapper = shallowMount(HeartbeatPage, { props: props as never, global })
+    const action = (text: string) => wrapper.findAll('button').find(button => button.text() === text)!
+    const rows = () => wrapper.findAll('[data-testid="mature-heartbeat-history"] tbody tr')
+    try {
+      await flushPromises()
+      await action('读取历史记录').trigger('click'); await flushPromises()
+      expect(rows()).toHaveLength(32)
+      await action('继续加载').trigger('click'); await flushPromises()
+      expect(rows()).toHaveLength(32)
+      expect(wrapper.get('el-alert-stub').attributes('title')).toContain('已读取记录保持不变')
+      await action('重试继续加载').trigger('click'); await flushPromises()
+      expect(rows()).toHaveLength(64)
+      for (const call of nativeApi.history.mock.calls.slice(1)) {
+        expect(call).toEqual([scope, historyScope.prior_launch_id, '8', expect.objectContaining({ afterSequence: '32' })])
+      }
+      await action('继续加载').trigger('click'); await flushPromises()
+      expect(nativeApi.history).toHaveBeenLastCalledWith(scope, historyScope.prior_launch_id, '8', expect.objectContaining({ afterSequence: '64' }))
+      expect(rows()).toHaveLength(0)
+      expect(action('继续加载')).toBeUndefined()
+      expect(wrapper.get('el-alert-stub').attributes('title')).toBe('历史授权已撤销')
+    } finally { wrapper.unmount() }
   })
 
   it('preserves verified native status and a completed drain when History discovery or Facts readback is unavailable', async () => {
