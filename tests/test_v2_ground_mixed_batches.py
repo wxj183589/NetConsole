@@ -159,8 +159,8 @@ def test_aggregate_stop_waits_for_unadmitted_preflight_request(monkeypatch,tmp_p
             status=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
             stopped=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
             assert stopped.status_code==202,stopped.text
-            assert not status["aggregate_start_available"]
-            assert stopped.json()["state"]=="DRAIN_PENDING"
+            assert not status["aggregate_start_available"] and status["aggregate_request_pending"]
+            assert stopped.json()["state"]=="DRAIN_PENDING" and stopped.json()["aggregate_request_pending"]
             assert not future.done()
         finally:
             release.set()
@@ -169,7 +169,7 @@ def test_aggregate_stop_waits_for_unadmitted_preflight_request(monkeypatch,tmp_p
         assert result.status_code==409,result.text
         _wait(lambda:client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200)
         terminal=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
-        assert terminal["state"]=="DRAINED" and not terminal["live_targets"]
+        assert terminal["state"]=="DRAINED" and not terminal["aggregate_request_pending"] and not terminal["live_targets"]
         tasks=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()
         assert tasks["quick_ping_task"]=={"status":"NOT_BOUND","task":None} and not tasks["quick_ping_batch_tasks"] and not tasks["other_runs"]
 

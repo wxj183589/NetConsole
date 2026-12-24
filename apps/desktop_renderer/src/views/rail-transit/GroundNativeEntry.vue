@@ -139,12 +139,13 @@ const unattendedCanStop = computed(() => unattendedBusy.value === ''
 const aggregateScope = computed(() => unattendedScope())
 const unattendedStartBlocked = computed(() => {
   const status = unattendedStatus.value
-  return aggregatePending.value || !!status?.cycle?.active || unattendedBusy.value === 'stop' || status?.state !== 'OPEN'
+  return aggregatePending.value || !!status?.aggregate_request_pending || !!status?.cycle?.active || unattendedBusy.value === 'stop' || status?.state !== 'OPEN'
     || unattendedStopRequestedFor.value === `${status.site_id}/${status.launch_id}`
 })
 const unattendedStateLabel = computed(() => {
   const status = unattendedStatus.value
   if (status?.state === 'OPEN') {
+    if(status.aggregate_request_pending)return '统一采集启动处理中'
     const states = Object.values(status.owners).filter(owner => owner.configured).map(owner => owner.state)
     return states.includes('PARTIAL') ? '部分运行' : states.includes('RUNNING') ? '运行中'
       : states.includes('QUEUED') ? '等待采集资源' : states.includes('BUSY') || states.includes('OWNED') ? '任务处理中' : '任务准入开放'
@@ -250,7 +251,7 @@ async function changeTab(tab: string | number) {
       <span v-if="unattendedStatus?.state === 'DRAIN_FAILED'">排空或持久化终态未确认成功；不可重新启动此运行。</span>
       <button type="button" data-testid="v2-unattended-open-replay" @click="openHistoryReplay">打开 History / Raw 回放</button>
     </div>
-    <GroundNativeStartPlan v-if="unattendedStatus?.aggregate_start_available || aggregatePending || unattendedStatus?.cycle?.active"
+    <GroundNativeStartPlan v-if="unattendedStatus?.aggregate_start_available || aggregatePending || unattendedStatus?.aggregate_request_pending || unattendedStatus?.cycle?.active"
       :scope="aggregateScope" :available="!!unattendedStatus?.aggregate_start_available && unattendedBusy !== 'stop'"
       @pending="aggregatePending=$event" @changed="refreshUnattended"/>
     <div v-if="unattendedStatus?.cycle && unattendedStatus.cycle.state !== 'IDLE'" class="v2-unattended-owners" data-testid="v2-unattended-cycle" role="status">
@@ -272,7 +273,7 @@ async function changeTab(tab: string | number) {
         {{ owner.label }} · {{ owner.state }}<template v-if="unattendedStatus?.terminal_for_launch"> · {{ owner.drain }}</template>
       </span>
     </div>
-    <p v-if="unattendedStatus?.state === 'OPEN' && !unattendedStatus.aggregate_start_available && !unattendedStatus?.cycle?.active" class="v2-unattended-boundary">
+    <p v-if="unattendedStatus?.state === 'OPEN' && !unattendedStatus.aggregate_start_available && !unattendedStatus.aggregate_request_pending && !unattendedStatus?.cycle?.active" class="v2-unattended-boundary">
       当前请在各业务页分别启动，尚不支持全部业务一次启动。采集资源占用、等待及失败按实际状态显示。
     </p>
     <div v-if="unattendedHistoryTasks.length" class="v2-unattended-history" data-testid="v2-unattended-history-feedback" aria-label="已持久化无人值守任务">

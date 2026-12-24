@@ -21,6 +21,7 @@ const runtime = vi.hoisted(() => ({
   stopGate: undefined as Promise<void> | undefined,
   failTasks: false,
   aggregateAvailable: false,
+  aggregateRequestPending: false,
   planBody: undefined as unknown,
   startGate: undefined as Promise<void> | undefined,
   cycle: undefined as Record<string,unknown> | undefined,
@@ -72,7 +73,7 @@ function aggregateSnapshot() {
   const drained = state === 'DRAINED', failed = state === 'DRAIN_FAILED'
   const activeOwner = { configured: true, state: drained || failed ? 'STOPPED' : 'RUNNING', drain: drained || failed ? 'DRAINED' : 'UNCONFIRMED' }
   const readyOwner = { ...activeOwner, state: drained || failed ? 'STOPPED' : 'READY' }
-  return { ...binding, state, availability: 'ALL_CONFIGURED', terminal_for_launch: state !== 'OPEN', aggregate_start_available: runtime.aggregateAvailable && state === 'OPEN' && !runtime.cycle?.active,
+  return { ...binding, state, availability: 'ALL_CONFIGURED', terminal_for_launch: state !== 'OPEN', aggregate_start_available: runtime.aggregateAvailable && state === 'OPEN' && !runtime.cycle?.active && !runtime.aggregateRequestPending,aggregate_request_pending:runtime.aggregateRequestPending,
     ...(runtime.cycle ? {cycle:runtime.cycle} : {}),
     ...(runtime.heartbeatBatch ? {heartbeat_batch:runtime.heartbeatBatch} : {}),
     ...(runtime.liveTargets ? {live_targets:runtime.liveTargets} : {}),
@@ -203,7 +204,7 @@ beforeEach(() => {
   runtime.requests.length = 0
   runtime.taskRuns = []
   runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false
-  runtime.aggregateAvailable=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined
+  runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined
   runtime.listeners.clear()
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: siteId, display_name: 'Synthetic site', revision: launchId })
@@ -524,5 +525,20 @@ it('reports a colliding Heartbeat address as dependency waiting, not dispatched 
     await waitPage(wrapper,'.native-quick-ping-page')
     await vi.waitFor(()=>expect(wrapper.get('[data-testid="v2-heartbeat-batch"]').text()).toContain('等待同设备快速 Ping 完成（尚未接纳）'))
     expect(wrapper.get('[data-testid="v2-heartbeat-batch"]').text()).not.toContain('排队超时')
+  }finally{wrapper.unmount()}
+},15000)
+
+
+it('shows other in-flight aggregate requests and blocks duplicate mature start while stop remains available',async()=>{
+  runtime.aggregateAvailable=true
+  runtime.aggregateRequestPending=true
+  const wrapper=await openPage('syslog')
+  try{
+    await waitPage(wrapper,'.native-syslog-page')
+    await vi.waitFor(()=>expect(wrapper.text()).toContain('统一采集启动处理中'))
+    expect(wrapper.text()).not.toContain('尚不支持全部业务一次启动')
+    expect(wrapper.get('[data-testid="mature-syslog-start"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="v2-unattended-stop"]').attributes('disabled')).toBeUndefined()
+    assertNoLegacy()
   }finally{wrapper.unmount()}
 },15000)

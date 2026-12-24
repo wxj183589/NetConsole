@@ -2607,10 +2607,12 @@ def open_v2_persistent_catalog(
             )
             with live_targets_lock:
                 live_scope_targets = list(live_targets.values())
+            aggregate_pending = result is None and aggregate_start_lock.locked()
             return {
                 "state": state, "terminal_for_launch": stopping,
+                "aggregate_request_pending": aggregate_pending,
                 "aggregate_start_available": (runtime_admission is not None and state == "OPEN"
-                    and not aggregate_start_lock.locked() and not unattended_cycles.active
+                    and not aggregate_pending and not unattended_cycles.active
                     and not runtime_heartbeat_batch.busy and runtime_admission.local_source_state() == "READY"),
                 **({"cycle": unattended_cycles.snapshot(), "heartbeat_batch": hb_batch_state,
                     "live_targets": live_scope_targets} if runtime_admission is not None else {}),
@@ -2941,7 +2943,7 @@ def open_v2_persistent_catalog(
 
         def start_unattended_plan(response, site_id, requested_launch, targets, heartbeat, heartbeat_targets, syslog_revision, period):
             """Use existing admitted owners; never launch a duplicate scheduler or hidden test route."""
-            if runtime_admission is None or not aggregate_start_lock.acquire(blocking=False):
+            if runtime_admission is None or quick_ping_stopping.is_set() or not aggregate_start_lock.acquire(blocking=False):
                 raise HTTPException(409, "unattended start unavailable or already pending", headers=_NO_STORE)
             try:
                 if quick_ping_stopping.is_set() or not site.active() or unattended_cycles.active:

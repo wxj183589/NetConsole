@@ -31,6 +31,7 @@ export interface IntegerUnattendedStatus {
   availability: typeof AVAILABILITY[number]
   terminal_for_launch: boolean
   aggregate_start_available: boolean
+  aggregate_request_pending?: boolean
   live_targets?: IntegerUnattendedLiveTarget[]
   heartbeat_batch?: {
     active: boolean
@@ -71,6 +72,7 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     || integerQuickPingIdText(result.site_id) !== String(scope.siteId) || result.launch_id !== scope.launchId
     || !STATES.includes(result.state) || !AVAILABILITY.includes(result.availability)
     || typeof result.terminal_for_launch !== 'boolean' || typeof result.aggregate_start_available !== 'boolean'
+    || (result.aggregate_request_pending !== undefined && typeof result.aggregate_request_pending !== 'boolean')
     || !result.owners || Object.keys(result.owners).length !== UNATTENDED_OWNERS.length) {
     throw new Error('Host 返回的无人值守状态或作用域无效')
   }
@@ -86,7 +88,7 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     if (owner.configured) configured++
   }
   const availability = configured === 0 ? 'EMPTY' : configured === UNATTENDED_OWNERS.length ? 'ALL_CONFIGURED' : 'PARTIAL'
-  if ((result.aggregate_start_available && (result.state !== 'OPEN' || !result.owners.quick_ping.configured || !result.owners.heartbeat.configured || !result.owners.syslog.configured)) || result.availability !== availability || (configured === 0) !== (result.state === 'EMPTY')
+  if ((result.aggregate_request_pending && (result.aggregate_start_available || result.state==='DRAINED'||result.state==='DRAIN_FAILED')) || (result.aggregate_start_available && (result.state !== 'OPEN' || !result.owners.quick_ping.configured || !result.owners.heartbeat.configured || !result.owners.syslog.configured)) || result.availability !== availability || (configured === 0) !== (result.state === 'EMPTY')
     || (result.state !== 'EMPTY' && result.terminal_for_launch !== (result.state !== 'OPEN'))
     || (result.state === 'DRAINED' && UNATTENDED_OWNERS.some(name => {
       const owner = result.owners[name]
