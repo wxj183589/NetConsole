@@ -140,6 +140,20 @@ const nativeRecoveryMessage = computed(() => {
   if (recovery.state === 'UNCONFIRMED') return `${scope}归档尚未确认；保留原始数据，不将缺少证据的记录视为已恢复。${checkpoint}${continuation}`
   return checkpoint
 })
+const nativeAbandonedRecoveryMessage = computed(() => {
+  const recovery = nativeStatusCurrent.value && nativeStatus.value?.runtime_owner === true
+    ? nativeStatus.value.finalization_recovery : undefined
+  if (recovery?.abandoned_recovery_state !== 'UNCONFIRMED') return ''
+  const count = recovery.abandoned_confirmed_segments
+  const exact = Number.isSafeInteger(count) && count! >= 0
+  const update = !exact ? '本轮新增终态数量未核实。'
+    : count! > 0 ? `本轮已有独立 Raw 证据的旧任务封段 ${count} 个，已标记为排空未确认。`
+    : '本轮没有确认新增的旧任务终态；已有原始证据仍予保留。'
+  const remaining = recovery.abandoned_more_segments === true
+    ? '仍有候选未能核查或超过本次处理范围；下次启动按可核实的前缀尝试继续，其他未知。'
+    : '仅核查最近的未封存旧运行；其他未核证记录及接收损失仍未知。'
+  return `${update}${remaining} 不代表 Facts 已提交、采集完整或旧运行已归档。`
+})
 const nativeSavedListener = computed(() => nativeStatus.value?.runtime_owner === true ? nativeStatus.value.saved_listener : nativeConfig.value?.saved_listener || nativeStatus.value?.saved_listener)
 const nativeDeviceOptions = computed(() => Array.from(new Set(nativeHistory.value
   .map((fact) => fact.device_id === null ? '' : String(fact.device_id)).filter(Boolean))).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })))
@@ -657,6 +671,10 @@ function changeCategoryPageSize(page: { page: number }): void {
       <p class="muted">TCP 完整消息与 UDP 数据报统计应用层载荷，不含分帧及网络头。Raw 回执未确认不等于丢失；活动连接包括正在排空的接收处理。</p>
     </div>
     <p v-if="nativeRecoveryMessage" data-testid="mature-syslog-finalization-recovery">{{ nativeRecoveryMessage }}</p>
+    <div v-if="nativeAbandonedRecoveryMessage" data-testid="mature-syslog-abandoned-recovery" role="status">
+      <p><strong>异常退出的旧 Syslog 运行（未封存）</strong> · {{ nativeAbandonedRecoveryMessage }}</p>
+      <p class="muted">在任务中心的历史任务中选择 Syslog、排空未确认，核查已记录的任务；不要把它们当作正常历史归档。</p>
+    </div>
     <div v-if="nativeRunStorage" data-testid="mature-syslog-sealed-storage">
       <p><strong>本次采集已确认落盘</strong> · {{ nativeRunStorage.closed ? 'Raw 已封存' : 'Raw 已验证前缀' }}</p>
       <p>日志 {{ nativeRunStorage.sealed_records }} 条 / {{ nativeRunStorage.sealed_segments }} 段 · 消息 {{ nativeRunStorage.message_payload_bytes }} B<span v-if="Number.isSafeInteger(nativeStatus?.confirmed_facts) && (nativeStatus?.confirmed_facts ?? -1) >= 0"> · 已确认结构化事实 {{ nativeStatus?.confirmed_facts }} 条</span></p>

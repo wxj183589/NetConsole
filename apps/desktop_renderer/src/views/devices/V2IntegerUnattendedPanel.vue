@@ -171,7 +171,7 @@ onBeforeUnmount(reset)
             <li v-for="task in run.tasks" :key="task.task_id">
               Task {{ task.task_id }} · Session {{ task.session_id }} · {{ task.state }}
               <span v-if="task.outcome !== null"> · {{ task.outcome }}</span>
-              <span v-if="task.fact_count !== null"> · Facts {{ task.fact_count }}</span>
+              <span v-if="task.fact_count !== null"> · {{ task.operation==='SYSLOG' && task.outcome==='DRAIN_UNCONFIRMED' ? '已记录 Raw 条目（未封存 / Facts 未确认）' : task.operation==='SYSLOG' && task.outcome==='RAW_ONLY' ? 'Raw 封段记录（Facts 未确认）' : 'Facts' }} {{ task.fact_count }}</span>
             </li>
           </ul>
         </div>
