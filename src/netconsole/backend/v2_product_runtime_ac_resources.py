@@ -311,4 +311,10 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
 
     def read_unauthenticated(self, **selection):
         with self._admission.hold_site() as (site,root,held):
-            return read_current_ac_unauthenticated(site,root,held,**selection)
+            report=read_current_ac_unauthenticated(site,root,held,**selection)
+        if report["reason"]=="peer_evidence":
+            # Same exclusive admission as the existing resource-return reader.
+            # Re-read the exact selected Current after releasing shared holds.
+            with self._admission.hold_site(exclusive=True) as (site,root,held):
+                return read_current_ac_unauthenticated(site,root,held,allow_peer=True,**selection)
+        return report

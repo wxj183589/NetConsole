@@ -252,7 +252,7 @@ def verify_ac_resource_readback(site, item, payload: bytes):
 
 
 def read_current_ac_unauthenticated(site, root, held, *, ac_id, address_id, role, address,
-                                        source_id, generation_id, observed_at_ns, evidence):
+                                        source_id, generation_id, observed_at_ns, evidence, allow_peer=False):
     """Read one selected native resource observation's optional original command.
 
     The Current selector alone never grants arbitrary Raw access. Only the
@@ -272,7 +272,7 @@ def read_current_ac_unauthenticated(site, root, held, *, ac_id, address_id, role
     items = read_collection_history(site,operation="AC_FIT_AP_RESOURCES",device_id=ac_id,address_id=address_id,
         after_observed_at_ns=observed_at_ns,before_observed_at_ns=observed_at_ns+1,limit=2)
     if not items:
-        return {"status":"unknown","reason":"evidence_unavailable","items":[]}
+        return {"status":"unknown","reason":"evidence_unavailable","origin":"unknown","items":[]}
     if len(items)!=1:
         raise PermissionError("AC selected resource history is ambiguous")
     item=items[0]
@@ -281,10 +281,19 @@ def read_current_ac_unauthenticated(site, root, held, *, ac_id, address_id, role
         raise PermissionError("AC selected resource indexed observation differs")
     expected_locator=f"ac_fit_ap_resources/session-{item.session_id}/1.raw"
     if item.raw_locator != expected_locator:
-        # Imported peer evidence uses a different receipt identity. Never
-        # disguise that as a locally captured original or silently read it.
+        # Imported receipts have mapped identities rather than local native
+        # pin IDs. Reuse the existing exclusive peer-ledger verification; the
+        # initial shared scope only detects the necessary reader, not authority.
         if type(item.raw_locator) is str and item.raw_locator.startswith("machine-transfer/"):
-            return {"status":"unknown","reason":"peer_evidence","items":[]}
+            if not allow_peer:
+                return {"status":"unknown","reason":"peer_evidence","origin":"peer","items":[]}
+            from netconsole.application.rail_transit.v2_machine_transfer import verify_imported_resource_history
+            payload,_receipt,facts,qualification,_source_name,capture_at=verify_imported_resource_history(site,root,held,item)
+            if sha256(payload).hexdigest()!=evidence or capture_at!=observed_at_ns or current["items"]!=facts:
+                raise PermissionError("AC selected peer Current differs from mapped immutable observation")
+            if qualification!="COMMITTED_FACTS_NATIVE_RAW_REPARSED":
+                return {"status":"unknown","reason":"evidence_unavailable","origin":"peer","items":[]}
+            return {**derive_unauthenticated_ap_report(payload),"origin":"peer"}
         raise PermissionError("AC selected resource native Raw locator differs")
     bound=_read_completed_raw_binding(site,operation=item.operation,locator=expected_locator,
         source_id=source_id,generation_id=generation_id,device_id=ac_id,address_id=address_id,
@@ -306,4 +315,4 @@ def read_current_ac_unauthenticated(site, root, held, *, ac_id, address_id, role
         or body!=_receipt(capture,item.session_id,payload,observed_at_ns) or not site.active()):
         raise PermissionError("AC selected resource original receipt differs")
     verify_ac_resource_readback(site,item,payload)
-    return derive_unauthenticated_ap_report(payload)
+    return {**derive_unauthenticated_ap_report(payload),"origin":"native"}

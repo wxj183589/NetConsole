@@ -162,7 +162,7 @@ def test_machine_transfer_revision_conflict_and_switch_fact_return(isolated):
         import_machine_return(site, conflicting, source_id=source, generation_id=generation)
 
 
-def _native_collection_fixture(site, source, generation, device, operation, role, stamp, *, native_path_ids=False, native_projection=False):
+def _native_collection_fixture(site, source, generation, device, operation, role, stamp, *, native_path_ids=False, native_projection=False, native_unauthenticated=False):
     """Provision isolated, deterministic completed evidence, not actual Windows capture."""
     from threading import Event
     from netconsole.core.v2_integer_identity import SourceDeviceKey
@@ -193,6 +193,11 @@ def _native_collection_fixture(site, source, generation, device, operation, role
             outputs={"display wlan ap all":"AP name APID State Model Serial ID Group name Online time\nAP-01 1 R/M WA6624X SN-01 default 1:00:00\n",
                 "display wlan ap all address":"AP name IP address MAC address\nAP-01 192.0.2.41 0011-2233-4455\n",
                 "display wlan ap all radio":"AP name RID State Channel BW Usage TxPower Clients\nAP-01 1 Up 149 40 27 17 0\n"}
+            if native_unauthenticated:
+                outputs["display wlan ap unauthenticated"]=(
+                    "Total number of connected auto APs: 1\nAP information\n"
+                    "AP name APID State Model Serial ID Dev-type Work-mode\n"
+                    "0011-2233-4466 7 J WA6624X SN-07 Common Normal\n")
             raw_payload=_raw_payload(outputs)
             resource_items=list(_resource_rows(outputs,device,stamp))
         else:
@@ -2987,7 +2992,7 @@ def test_opaque_v2_resource_raw_is_not_reprojection_evidence():
         _verify_native_base_return_projection(fact,b'{"kind":"switch-port-inventory"}',site_id=8,source_id=1,generation_id=1)
 
 
-@pytest.mark.parametrize("stage",["normal","before_raw","after_facts","shared_address"])
+@pytest.mark.parametrize("stage",["normal","before_raw","after_facts","shared_address","normal_old"])
 def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,enrolled,stage):
     from io import StringIO
     from types import SimpleNamespace
@@ -3012,7 +3017,7 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
     sender.register_local_source(ac,sender_addr)
     selected=sender.resolve_target(ac,sender_addr)
     source,generation=selected.source_id,selected.generation_id
-    first,ac_raw,_=_native_collection_fixture(site,source,generation,ac,"AC_FIT_AP_RESOURCES","PRIMARY",100,native_path_ids=True,native_projection=True)
+    first,ac_raw,_=_native_collection_fixture(site,source,generation,ac,"AC_FIT_AP_RESOURCES","PRIMARY",100,native_path_ids=True,native_projection=True,native_unauthenticated=stage!='normal_old')
     second,sw_raw,_=_native_collection_fixture(site,source,generation,switch,"SWITCH_PORT_INVENTORY","BACKUP",110,native_path_ids=True,native_projection=True)
     if stage=="shared_address":
         third,sw_primary_raw,_=_native_collection_fixture(site,source,generation,switch,"SWITCH_PORT_INVENTORY","PRIMARY",120,native_path_ids=True,native_projection=True)
@@ -3045,7 +3050,7 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
     receiver.register_local_source(11,21)
     prior=receiver.static_receipt
     assert action(receiver,"import-lldp-transfer")=="failed"
-    if stage not in {"normal","shared_address"}:
+    if stage not in {"normal","shared_address","normal_old"}:
         helper="_write_raw" if stage=="before_raw" else "finish_collection_task"
         original=getattr(transfer,helper)
         def fail(*_a,**_k):
@@ -3109,6 +3114,31 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
             result=client.get(url,params=params,headers={"x-netconsole-session":token})
             assert result.status_code==200,result.text
             assert result.json()["status"]=="observed" and len(result.json()["items"])==(1 if route=="ac-fit-ap-resources" else 2)
+            if route=="ac-fit-ap-resources":
+                current=result.json()
+                unauth_params=params|{"role":"PRIMARY","address":"192.0.2.77",
+                    **{key:str(current[key]) for key in ("source_id","generation_id","observed_at_ns","evidence")}}
+                report=client.get(url+"/unauthenticated",params=unauth_params,headers={"x-netconsole-session":token})
+                assert report.status_code==200,report.text
+                assert report.json()["origin"]=="peer"
+                if stage=="normal_old":
+                    assert report.json()["status"]=="unknown" and report.json()["reason"]=="not_captured"
+                    assert report.json()["total_count"] is None and report.json()["items"]==[]
+                else:
+                    assert report.json()["status"]=="observed"
+                    assert report.json()["total_count"]==1 and report.json()["items"][0]["ap_name"]=="0011-2233-4466"
+                assert current["total_count"]==1 and current["items"][0]["ap_name"]=="AP-01"
+                assert client.get(url+"/unauthenticated",params={**unauth_params,"evidence":"0"*64},headers={"x-netconsole-session":token}).status_code==409
+                ledger_path=transfer._ledger_path(recipient)
+                prior_ledger=ledger_path.read_bytes()
+                try:
+                    ledger=json.loads(prior_ledger)
+                    ledger["packages"][0]["task_bindings"]=[]
+                    ledger_path.write_bytes(transfer._canonical(ledger))
+                    assert client.get(url+"/unauthenticated",params=unauth_params,headers={"x-netconsole-session":token}).status_code in (409,503)
+                finally:
+                    ledger_path.write_bytes(prior_ledger)
+                assert client.get(url+"/unauthenticated",params=unauth_params,headers={"x-netconsole-session":token}).json()==report.json()
 
         _assert_resource_peer_history(client,host,host_ac,ac_addr,"AC_FIT_AP_RESOURCES",100,100,ac_raw,"COMMITTED_FACTS_NATIVE_RAW_REPARSED",source)
         _assert_resource_peer_history(client,host,host_sw,sw_addr,"SWITCH_PORT_INVENTORY",110,110,sw_raw,"COMMITTED_FACTS_NATIVE_RAW_REPARSED",source)

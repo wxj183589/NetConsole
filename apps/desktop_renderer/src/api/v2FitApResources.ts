@@ -121,6 +121,7 @@ export interface FitApUnauthenticatedPage {
   observed_at_ns:string
   evidence:string
   status:'unknown'|'observed'
+  origin:'native'|'peer'|'unknown'
   reason:'not_captured'|'unsupported_or_rejected'|'unparseable'|'count_mismatch'|'evidence_unavailable'|'peer_evidence'|null
   items:FitApUnauthenticatedRow[]
   total_count:number|null
@@ -146,6 +147,7 @@ export async function getFitApUnauthenticatedCurrent(scope:FitApResourceScope, s
     ||exactId(value.ac_id)!==exactId(scope.acId)||exactId(value.address_id)!==exactId(scope.addressId)
     ||value.role!==selected.role||value.address!==selected.address||exactId(value.source_id)!==exactId(selected.sourceId)
     ||exactId(value.generation_id)!==exactId(selected.generationId)||value.observed_at_ns!==selected.observedAtNs||value.evidence!==selected.evidence
+    ||!['native','peer','unknown'].includes(value.origin)||value.status==='observed'&&value.origin==='unknown'
     ||!Array.isArray(value.items)||value.items.length>100
     ||(value.status==='unknown'
       ? !['not_captured','unsupported_or_rejected','unparseable','count_mismatch','evidence_unavailable','peer_evidence'].includes(value.reason||'')

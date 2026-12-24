@@ -1993,7 +1993,7 @@ function formatBytes(value: number): string {
         <p v-if="nativeUnauthenticatedBusy">正在核对原始报告…</p>
         <el-alert v-if="nativeUnauthenticatedError" :title="nativeUnauthenticatedError" type="warning" :closable="false" />
         <template v-if="nativeUnauthenticated">
-          <p>{{ nativeObservationTime(nativeUnauthenticated.observed_at_ns) }} · {{ nativeUnauthenticated.role==='PRIMARY'?'主管理':'备用' }} {{ nativeUnauthenticated.address }}</p>
+          <p>{{ nativeObservationTime(nativeUnauthenticated.observed_at_ns) }} · {{ nativeUnauthenticated.origin==='native'?'本机原始采集':nativeUnauthenticated.origin==='peer'?'回传原始采集':'来源未核实' }} · {{ nativeUnauthenticated.role==='PRIMARY'?'主管理':'备用' }} {{ nativeUnauthenticated.address }}</p>
           <p v-if="nativeUnauthenticated.status==='unknown'">数量未知：{{ unauthenticatedReason[nativeUnauthenticated.reason||''] }}</p>
           <template v-else>
             <p>原始报告未认证 AP：{{ nativeUnauthenticated.total_count }} 条 · 本页 {{ nativeUnauthenticated.items.length }} 条（非实时状态）。</p>

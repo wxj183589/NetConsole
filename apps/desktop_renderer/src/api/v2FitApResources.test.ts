@@ -50,7 +50,7 @@ it('enforces honest totals, exact cursor continuity and refuses silent truncatio
 
 it('accepts only the exact selected unauthenticated observation, and distinguishes unknown from zero',async()=>{
   const selected={role:'BACKUP' as const,address:'192.0.2.44',sourceId:'45',generationId:'46',observedAtNs:'47',evidence:'b'.repeat(64)}
-  const binding={site_id:41,launch_id:scope.launchId,ac_id:43,address_id:44,role:'BACKUP',address:selected.address,
+  const binding={site_id:41,launch_id:scope.launchId,ac_id:43,address_id:44,role:'BACKUP',address:selected.address,origin:'native',
     source_id:45,generation_id:46,observed_at_ns:'47',evidence:selected.evidence}
   const row={ap_name:'0011-2233-4455',apid:'7',state_raw:'J',model:'WA6624X',serial_number:'SN',dev_type:'Common',work_mode:'Normal',ap_mac:'001122334455'}
   const observed={...binding,status:'observed',reason:null,items:[row],total_count:2,next_offset:1}
@@ -66,7 +66,7 @@ it('accepts only the exact selected unauthenticated observation, and distinguish
   const zero={...binding,status:'observed',reason:null,items:[],total_count:0,next_offset:null}
   request.mockResolvedValueOnce(zero)
   expect(await getFitApUnauthenticatedCurrent(scope,selected)).toEqual(zero)
-  for(const invalid of [{...unknown,total_count:0},{...observed,evidence:'0'.repeat(64)},{...observed,role:'PRIMARY'},{...observed,next_offset:2}]){
+  for(const invalid of [{...unknown,total_count:0},{...observed,origin:"unknown"},{...observed,evidence:'0'.repeat(64)},{...observed,role:'PRIMARY'},{...observed,next_offset:2}]){
     request.mockResolvedValueOnce(invalid)
     await expect(getFitApUnauthenticatedCurrent(scope,selected)).rejects.toThrow('观测范围无效')
   }

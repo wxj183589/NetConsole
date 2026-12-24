@@ -759,7 +759,7 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(wrapper.get('[data-testid="native-ac-reported-states"]').text()).toContain('未认证 AP 请单独读取')
     const unauthSelection={role:'BACKUP',address:'192.0.2.9',sourceId:'1',generationId:'1',observedAtNs:'101',evidence:'a'.repeat(64)}
     const unauthPage={...wired,ac_id:ac.device_id,address_id:'99',role:'BACKUP',address:'192.0.2.9',source_id:'1',generation_id:'1',
-      observed_at_ns:'101',evidence:'a'.repeat(64),status:'observed',reason:null,total_count:2,next_offset:1,
+      observed_at_ns:'101',evidence:'a'.repeat(64),status:'observed',origin:'peer',reason:null,total_count:2,next_offset:1,
       items:[{ap_name:'0011-2233-4466',apid:'7',ap_mac:'001122334466',state_raw:'J',model:'WA6624X',serial_number:'SN-07',dev_type:'Common',work_mode:'Normal'}]}
     mocks.getNativeUnauthenticated.mockReset().mockResolvedValueOnce(unauthPage)
     expect(mocks.getNativeUnauthenticated).not.toHaveBeenCalled()
@@ -768,6 +768,7 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
       unauthSelection,0,expect.any(AbortSignal))
     expect(wrapper.get('[data-testid="native-ac-unauthenticated"]').text()).toContain('0011-2233-4466')
     expect(wrapper.get('[data-testid="native-ac-unauthenticated"]').text()).toContain('原始报告未认证 AP：2 条')
+    expect(wrapper.get('[data-testid="native-ac-unauthenticated"]').text()).toContain('回传原始采集')
     expect(wrapper.get('[data-testid="native-ac-resource-snapshot"]').text()).not.toContain('0011-2233-4466')
     mocks.getNativeUnauthenticated.mockResolvedValueOnce({...unauthPage,next_offset:null,items:[{...unauthPage.items[0],ap_name:'Second report AP'}]})
     await findButton('下一页未认证 AP').trigger('click');await flushPromises()

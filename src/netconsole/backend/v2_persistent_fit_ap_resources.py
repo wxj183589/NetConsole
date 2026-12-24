@@ -152,7 +152,7 @@ def install_persistent_fit_ap_resources_route(
         end=0 if total is None else min(offset+limit,total)
         return {"site_id":encode_id(site.site_id),"launch_id":launch_id,"ac_id":encode_id(ac),"address_id":encode_id(endpoint),
             "role":role,"address":address,"source_id":encode_id(source),"generation_id":encode_id(generation),
-            "observed_at_ns":str(stamp),"evidence":evidence,"status":report["status"],"reason":report["reason"],
+            "observed_at_ns":str(stamp),"evidence":evidence,"status":report["status"],"reason":report["reason"],"origin":report["origin"],
             "items":report["items"][offset:end],"total_count":total,"next_offset":end if total is not None and end<total else None}
 
     @app.get("/api/v2/integer/catalog/ac-fit-ap-resources")
