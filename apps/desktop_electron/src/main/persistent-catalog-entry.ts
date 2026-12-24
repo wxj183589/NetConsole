@@ -40,7 +40,7 @@ import { GrantedPathRegistry } from './path-access'
 import { validatePersistentArtifactRequest } from './persistent-artifact-download'
 import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } from './security'
 import { runSwitchBatchInWaves } from './switch-batch'
-import { runMeshBatchInWaves } from './mesh-batch'
+import { runMeshBatchAfterConfirmation } from './mesh-batch'
 
 /** Both source and packaged launchers use the fixed per-user operator authority.
  *  The packaged launcher receives only the fixed package-owned Backend path. */
@@ -1265,27 +1265,22 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
       })
     }
     const operation = request.operation as V2MeshBatchRequest['operation']
-    const pending = (async (): Promise<V2MeshBatchResult> => {
-      const choice = await dialog.showMessageBox(window, {
+    const pending = runMeshBatchAfterConfirmation(
+      targets,
+      async () => (await dialog.showMessageBox(window, {
         type: 'question', title: operation === 'mr-mesh-link' ? 'MR Mesh-Link 批量采集' : 'AC Mesh-Link 批量采集',
         message: `当前局点已选 ${targets.length} 个 ${operation === 'mr-mesh-link' ? 'MR' : 'AC'} 目标`,
         detail: `Renderer 将一次提交这些目标；每个目标仍由现有正式 native owner、Scheduler、Raw/Facts/Tasks/History 链路独立负责。
 仅使用所选管理地址的本机加密 SSH 凭据，不自动替换地址；批次由正式有界 Scheduler 负责跨设备并发。
 ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PRIMARY' ? '主用' : '备用'}`).join('\n')}${targets.length > 20 ? `\n另有 ${targets.length - 20} 个目标。` : ''}`,
         buttons: ['使用所选地址并采集', '取消'], defaultId: 1, cancelId: 1,
-      })
-      if (!isCurrent()) return { status: 'unconfirmed', items: [] }
-      if (choice.response !== 0) return { status: 'cancelled', items: [] }
-      let cancelled = false
-      cancelMeshBatch = () => { cancelled = true }
-      try {
-        return await runMeshBatchInWaves(targets, target => runOrdinaryNativeCollection({
-          operation, deviceId: target.device_id, addressId: target.address_id,
-        }), () => cancelled)
-      } finally {
-        cancelMeshBatch = undefined
-      }
-    })()
+      })).response === 0,
+      isCurrent,
+      cancel => { cancelMeshBatch = cancel },
+      target => runOrdinaryNativeCollection({
+        operation, deviceId: target.device_id, addressId: target.address_id,
+      }),
+    )
     collectionBatchPending.add('mesh')
     try { return await pending }
     finally { collectionBatchPending.delete('mesh') }
