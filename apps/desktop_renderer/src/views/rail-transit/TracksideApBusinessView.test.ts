@@ -765,6 +765,42 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
+  it('searches verified switch/interface/MAC globally and exports the same explicit query', async () => {
+    const a = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+    platformMocks.hostType = 'electron'
+    platformMocks.v2LocalSshConfiguration=true
+    platformMocks.runtimeBinding = a
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: a.siteId, revision: a.launchId })
+    const row: NativeRow = {
+      fit_ap_id: 80, ac_id: null, planning_state:'not_recorded', association_state:'reported_ip_match',
+      ap_optical_state:'not_observed', lldp_observed_at_ns:'101', ap_optical_observed_at_ns:null,
+      site:'TEST station',device_name:'TEST switch',switch_vendor:'ZTE',interface_name:'gei-0/3/0/9',
+      link_status:null,ap_mac:'aa:bb:cc:dd:ee:ff',ap_name:'Later AP',switch_rx_power:null,
+      switch_optical_status:null,ap_rx_power:null,ap_optical_status:null,updated_at:'101',
+    }
+    const result:NativePage={site_id:a.siteId,launch_id:a.launchId,items:[row],next_cursor:null,
+      facts_status:'available',verified_zero_switch_observations:0}
+    nativeApi.getTracksideApBusinessPage.mockResolvedValueOnce({...result,items:[]})
+      .mockResolvedValueOnce({...result,scanned_count:80})
+    nativeApi.getTracksideApInventorySummary.mockResolvedValue({site_id:a.siteId,launch_id:a.launchId,
+      inventory_count:80,planned_count:0,assigned_station_count:0,linked_ac_count:0})
+    const wrapper=await mountView()
+    const field=wrapper.get('input[placeholder="已核证交换机/接口/MAC（全局）"]')
+    await field.setValue('AABB.CCDD.EEFF')
+    await buttons(wrapper,'查询')[0].trigger('click')
+    await flushPromises()
+    expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1]).toMatchObject({reportedQuery:'AABB.CCDD.EEFF',after:undefined})
+    expect(wrapper.getComponent(NcDataTableStub).props('data')).toEqual([row])
+    expect(wrapper.get('[data-testid="native-trackside-page-evidence"]').text()).toContain('本次核查 80 个基础资料 AP')
+    await buttons(wrapper,'导出当前范围与观测筛选 Excel（跨页）')[0].trigger('click')
+    await flushPromises()
+    expect(platformMocks.downloadBackendResource).toHaveBeenLastCalledWith(expect.objectContaining({
+      query:{site_id:a.siteId,requested_launch_id:a.launchId,mode:'filtered',reported_query:'AABB.CCDD.EEFF'}}))
+    expect(api.listTracksideApBusiness).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('runs the original mature workspace on scoped integer inventory, real global filters and no legacy calls', async () => {
     const a = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const b = { siteId: '9007199254740994', launchId: 'b'.repeat(32) }

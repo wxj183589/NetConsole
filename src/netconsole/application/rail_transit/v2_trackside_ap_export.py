@@ -59,7 +59,7 @@ def _append_business(sheet, row):
 
 def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=None, station_id=None,
                                organization_id=None, include_descendants=False, selected_ids=(),
-                               optical_state=None, association_state=None) -> TracksideApWorkbook:
+                               optical_state=None, association_state=None, reported_query=None) -> TracksideApWorkbook:
     """Read all bounded pages only with a closed full native Catalog lease.
 
     The caller's read-only native share pins must remain held across all
@@ -73,9 +73,9 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
         or type(launch_id) is not str or re.fullmatch(r"[0-9a-f]{32}", launch_id) is None
     ):
         raise PermissionError("trackside AP workbook requires a closed exact site Catalog")
-    validate_trackside_ap_evidence_filters(optical_state, association_state)
-    bounded_scope = any(value is not None for value in (ap_name,station,station_id,organization_id))
-    evidence_filtered = optical_state is not None or association_state is not None
+    validate_trackside_ap_evidence_filters(optical_state, association_state, reported_query)
+    bounded_scope = any(value is not None for value in (ap_name,station,station_id,organization_id,reported_query))
+    evidence_filtered = optical_state is not None or association_state is not None or reported_query is not None
     if selected_ids and (bounded_scope or evidence_filtered):
         raise ValueError("explicit AP selection cannot be mixed with filters")
     if evidence_filtered and not bounded_scope:
@@ -115,7 +115,7 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
                 if scanned > _MAX_ROWS:
                     raise ValueError("trackside AP full export exceeds bounded row limit")
                 actual.add(ap_id)
-                if not matches_trackside_ap_evidence(row,optical_state,association_state):
+                if not matches_trackside_ap_evidence(row,optical_state,association_state,reported_query):
                     continue
                 total += 1
                 _append_business(business, row)
@@ -140,6 +140,7 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
             ("局点整数ID", str(site_id)), ("启动ID", launch_id), ("业务记录数", total),
             ("已核查范围内 AP 数", scanned),
             ("AP光衰观测状态筛选", optical_state or "全部"), ("LLDP关联状态筛选", association_state or "全部"),
+            ("已核证交换机/接口/MAC检索",reported_query),
             ("已验证零邻居交换机管理地址观测数", zero_count),
             ("导出范围", scope_description),
             ("AP名称筛选",ap_name),("站点名称筛选",station),("站点/组织整数编号",str(station_id or organization_id) if station_id or organization_id else None),

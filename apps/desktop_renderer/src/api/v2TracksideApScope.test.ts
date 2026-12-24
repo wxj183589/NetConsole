@@ -152,3 +152,13 @@ it('uses the same evidence filters for native page queries and validates scanned
   expect(()=>assertTracksideApPage(scope,{...result,next_cursor:3},undefined,filters)).toThrow()
   expect(()=>assertTracksideApPage(scope,result,undefined,{...filters,opticalState:'ambiguous'})).toThrow()
 })
+
+
+it('accepts a global exact reported switch/interface/MAC search and binds the same scoped workbook',()=>{
+  const filter={reportedQuery:'AABB.CCDD.EEFF'}
+  expect(new URL(tracksideApPath(scope,undefined,filter),'http://localhost').searchParams.get('reported_query')).toBe(filter.reportedQuery)
+  expect(tracksideApWorkbookQuery(scope,{filters:{},...filter})).toEqual({site_id:scope.siteId,requested_launch_id:scope.launchId,
+    reported_query:filter.reportedQuery,mode:'filtered'})
+  expect(()=>tracksideApWorkbookQuery(scope,{filters:{},reportedQuery:'  '})).toThrow()
+  expect(()=>assertTracksideApPage(scope,{...page,scanned_count:80},undefined,{reportedQuery:'does not match'})).toThrow()
+})

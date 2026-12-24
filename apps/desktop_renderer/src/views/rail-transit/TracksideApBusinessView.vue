@@ -251,9 +251,11 @@ const nativeScopeKey = computed(() => nativeScope.value ? `${nativeScope.value.s
 const nativePage = ref<NativeTracksidePage>()
 const nativeOpticalFilter = ref<NativeTracksideRow['ap_optical_state'] | ''>('')
 const nativeAssociationFilter = ref<NativeTracksideRow['association_state'] | ''>('')
+const nativeReportedDraft = ref('')
+const nativeReportedQuery = ref('')
 const nativeEvidenceCounts = computed(() => countTracksidePageEvidence(nativePage.value?.items || []))
 const nativeVisibleRows = computed(() => nativePage.value?.items || [])
-const nativeEvidenceFiltered = computed(() => !!(nativeOpticalFilter.value || nativeAssociationFilter.value))
+const nativeEvidenceFiltered = computed(() => !!(nativeOpticalFilter.value || nativeAssociationFilter.value || nativeReportedQuery.value))
 // Keep an explicit bounded basket across pages/station filters. The
 // normal runtime admission must receive only these exact checked identities;
 // selecting a station filter never silently authorizes every matching AP.
@@ -726,13 +728,13 @@ const nativeDraft = reactive({ apName: '', station: '', includeDescendants: fals
 const nativeApplied = ref<TracksideApFilters>({ apName: '', station: '' })
 const nativeWorkbookBusy=ref(false)
 const nativeWorkbookAvailable=computed(()=>!!nativeScope.value&&getRuntimeConfig().v2LocalSshConfiguration===true)
-const nativeWorkbookFiltered=computed(()=>!!(nativeApplied.value.apName||nativeApplied.value.station||nativeApplied.value.stationId!==undefined||nativeApplied.value.organizationId!==undefined))
+const nativeWorkbookFiltered=computed(()=>!!(nativeReportedQuery.value||nativeApplied.value.apName||nativeApplied.value.station||nativeApplied.value.stationId!==undefined||nativeApplied.value.organizationId!==undefined))
 async function exportNativeCurrentWorkbook(mode:'visible'|'selected'|'filtered'){
   const scope=nativeScope.value,key=nativeScopeKey.value
   if(!scope||!nativeWorkbookAvailable.value||nativeWorkbookBusy.value||nativeLoading.value)return
   try{
     const query=tracksideApWorkbookQuery(scope,mode==='filtered'?{filters:{...nativeApplied.value},opticalState:nativeOpticalFilter.value||undefined,
-      associationState:nativeAssociationFilter.value||undefined}:
+      associationState:nativeAssociationFilter.value||undefined,reportedQuery:nativeReportedQuery.value||undefined}:
       {ids:(mode==='visible'?nativeVisibleRows.value:nativeSelectedApRows.value).map(row=>row.fit_ap_id)})
     nativeWorkbookBusy.value=true
     const result=await downloadBackendResource({apiPath:'/api/v2/integer/catalog/trackside-ap/export',query,
@@ -1342,6 +1344,7 @@ function invalidateNative(clearFilters = false): void {
     nativeDraft.includeDescendants = false
     nativeOrganizationNavigationError.value = ''
     nativeOpticalFilter.value = nativeAssociationFilter.value = ''
+    nativeReportedDraft.value = nativeReportedQuery.value = ''
     nativeApplied.value = { apName: '', station: '' }
     nativeStationOptions.value = []
     nativeStationsIncomplete.value = false
@@ -1386,7 +1389,7 @@ async function loadNativeRows(cursors: (number | string | undefined)[] = [undefi
   try {
     const result = await getTracksideApBusinessPage(scope, {
       after: cursors[cursors.length - 1], ...nativeApplied.value,
-      opticalState:nativeOpticalFilter.value||undefined,associationState:nativeAssociationFilter.value||undefined,
+      opticalState:nativeOpticalFilter.value||undefined,associationState:nativeAssociationFilter.value||undefined,reportedQuery:nativeReportedQuery.value||undefined,
       signal: current.signal,
     })
     if (current.signal.aborted || nativeRowsController !== current || key !== nativeScopeKey.value) return
@@ -1492,6 +1495,7 @@ watch(() => [route?.query.org_id, route?.query.org_site, route?.query.org_launch
 }, { flush: 'post' })
 function queryNative(): void {
   closeNativeDetail()
+  nativeReportedQuery.value = nativeReportedDraft.value.trim()
   const station = (nativeDraft.station || '').trim()
   const choice = nativeStationOptions.value.find((option) => option.value === station)
   const apName = (nativeDraft.apName || '').trim()
@@ -2820,7 +2824,8 @@ onBeforeUnmount(() => {
         <el-alert v-if="nativeOrganizationNavigationError" :title="nativeOrganizationNavigationError" type="warning" :closable="false" />
         <span class="work-scope-filter-hint">按已登记直属组织筛选；包含子组织仅使用已登记父子关系，不按区间端点推断归属。</span>
         <span v-if="nativeStationsIncomplete" class="work-scope-filter-hint">组织列表可能未完整加载，也可输入站点完整名称（同名将全部匹配）。</span>
-        <span class="work-scope-filter-hint">交换机、接口、MAC 及光衰异常的全局检索尚未接管。</span>
+        <el-input v-model="nativeReportedDraft" maxlength="200" clearable placeholder="已核证交换机/接口/MAC（全局）" :disabled="!nativeScope || nativeLoading" @keyup.enter="queryNative" />
+        <span class="work-scope-filter-hint">交换机、接口、MAC 检索仅匹配已核证的 LLDP 报告；光衰阈值异常判定尚未接管。</span>
         <el-select v-model="nativeOpticalFilter" clearable placeholder="AP 光衰观测（跨页）" :disabled="!nativeScope || nativeLoading" @change="queryNativeEvidence">
           <el-option v-for="(label, state) in TRACKSIDE_OPTICAL_EVIDENCE_LABELS" :key="state" :label="label" :value="state" />
         </el-select>
@@ -2957,7 +2962,7 @@ onBeforeUnmount(() => {
         <span>第 {{ nativeCursors.length }} 页 · 本页显示 {{ nativePage ? nativeVisibleRows.length : '—' }} / {{ nativePage?.items.length ?? '—' }} 条</span>
         <div class="actions">
           <el-button :disabled="nativeLoading || nativeSelectionBusy || nativeBatchBusy || nativeOpticalReviewBusy || !nativeScope || !nativeVisibleRows.length" @click="selectNativeVisibleAp">选择本页 AP</el-button>
-          <el-button :disabled="nativeLoading || !nativeScope || !nativeVisibleRows.length" @click="copyNativePage">{{ nativeOpticalFilter || nativeAssociationFilter ? '复制本页筛选结果' : '复制本页表格' }}</el-button>
+          <el-button :disabled="nativeLoading || !nativeScope || !nativeVisibleRows.length" @click="copyNativePage">{{ nativeEvidenceFiltered ? '复制本页筛选结果' : '复制本页表格' }}</el-button>
           <template v-if="nativeWorkbookAvailable">
             <el-button :disabled="nativeLoading||nativeWorkbookBusy||!nativeVisibleRows.length" @click="exportNativeCurrentWorkbook('visible')">导出本页显示 Excel</el-button>
             <el-button :disabled="nativeLoading||nativeWorkbookBusy||!nativeSelectedApRows.length||nativeSelectedApRows.length>64" @click="exportNativeCurrentWorkbook('selected')">导出已选 AP Excel（最多64）</el-button>

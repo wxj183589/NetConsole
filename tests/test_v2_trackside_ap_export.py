@@ -332,3 +332,63 @@ def test_filtered_native_http_workbook_matches_evidence_across_pages_and_bounds_
         assert client.get(path,params={k:v for k,v in query.items() if k!="ap_name"},headers=headers).status_code==400
         assert client.get(path,params={**{k:v for k,v in query.items() if k!="ap_name"},"mode":"selected","selected_ids":str(ap)},headers=headers).status_code==400
     assert before=={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+
+
+def test_reported_switch_interface_mac_global_http_and_workbook_beyond_first_page(inventory, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.repositories import v2_persistent_trackside_ap as reader
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    site, scope, first, _, _, _, _, peer, lldp, _ = inventory
+    for index in range(55):
+        site.register_device(f"TEST unrelated AP {index:02}", kind="fit_ap")
+    late=site.register_device("TEST late AP",kind="fit_ap")
+    site.register_management_address(late,"PRIMARY","192.0.2.200")
+    lldp([peer, {"neighbor_ip":"192.0.2.200","neighbor_mac":"11:22:33:44:55:66","local_interface":"GE1/0/99"}],stamp=110)
+    before={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+    @contextmanager
+    def hold_site(*,exclusive):
+        assert exclusive
+        yield scope,None,None
+    runtime=SimpleNamespace(enrollment=SimpleNamespace(site_id=site.site_id,root=site.directory.parent),
+        matches=lambda enrollment,launch:launch==_LAUNCH,collector_guard_drained=True,hold_site=hold_site)
+    app=FastAPI(); token="c"*32
+    app.add_middleware(DesktopSessionMiddleware,token=token)
+    install_persistent_trackside_ap_route(app,scope,_LAUNCH,runtime=runtime)
+    catalog="/api/v2/integer/catalog/trackside-ap"
+    params={"site_id":str(site.site_id),"requested_launch_id":_LAUNCH}
+    with TestClient(app) as client:
+        headers={DESKTOP_SESSION_HEADER:token}
+        first_page=client.get(catalog,params=params|{"reported_query":"test SWITCH","limit":1},headers=headers)
+        assert first_page.status_code==200,first_page.text
+        a=first_page.json()
+        assert [row["fit_ap_id"] for row in a["items"]]==[first] and a["next_cursor"]==first
+        assert a["scanned_count"]==58
+        b=client.get(catalog,params=params|{"reported_query":"test SWITCH","limit":1,"after_id":str(first)},headers=headers).json()
+        assert [row["fit_ap_id"] for row in b["items"]]==[late] and b["next_cursor"] is None
+        for query in ("GE1/0/99","1122.3344.5566","11-22-33-44-55-66"):
+            match=client.get(catalog,params=params|{"reported_query":query},headers=headers)
+            assert match.status_code==200,match.text
+            assert [row["fit_ap_id"] for row in match.json()["items"]]==[late]
+        no=client.get(catalog,params=params|{"reported_query":"not observed"},headers=headers)
+        assert no.status_code==200 and no.json()["items"]==[]
+        response=client.get(catalog+"/export",params=params|{"mode":"filtered","reported_query":"test SWITCH"},headers=headers)
+        assert response.status_code==200,response.text
+        workbook=load_workbook(BytesIO(response.content),data_only=True)
+        try:
+            assert [row[6] for row in list(workbook["轨旁AP业务"].values)[1:]]==[row["ap_name"] for row in a["items"]+b["items"]]
+            assert dict(list(workbook["证据范围"].values)[1:])["已核证交换机/接口/MAC检索"]=="test SWITCH"
+        finally:
+            workbook.close()
+        assert client.get(catalog+"/export",params=params|{"mode":"selected","selected_ids":str(first),"reported_query":"switch"},headers=headers).status_code==400
+        assert client.get(catalog,params=params|{"reported_query":" switch"},headers=headers).status_code==400
+        monkeypatch.setattr(reader,"_MAX_FILTER_SCAN",40)
+        assert client.get(catalog,params=params|{"reported_query":"GE1/0/99"},headers=headers).status_code==409
+    static=FastAPI();static.add_middleware(DesktopSessionMiddleware,token=token)
+    install_persistent_trackside_ap_route(static,_ReadOnlySite(site.directory,site.site_id,scope.closed,domains=("static",)),_LAUNCH)
+    with TestClient(static) as client:
+        assert client.get(catalog,params=params|{"reported_query":"switch"},headers=headers).status_code==503
+    assert before=={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}

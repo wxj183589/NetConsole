@@ -209,6 +209,10 @@ describe('backend download manager', () => {
     const filtered={...trackside,query:{...query,mode:'filtered',organization_id:'21',
       optical_state:'not_observed',association_state:'ambiguous'}}
     expect(validatePersistentArtifactRequest(filtered,scope).query).toEqual(filtered.query)
+    const reported={...trackside,query:{...query,mode:'filtered',reported_query:'aa:bb:cc:dd:ee:ff'}}
+    expect(validatePersistentArtifactRequest(reported,scope).query).toEqual(reported.query)
+    expect(()=>validatePersistentArtifactRequest({...reported,query:{...reported.query,reported_query:' bad'}},scope)).toThrow()
+    expect(()=>validatePersistentArtifactRequest({...trackside,query:{...trackside.query,reported_query:'switch'}},scope)).toThrow()
     expect(()=>validatePersistentArtifactRequest({...trackside,query:{...trackside.query,optical_state:'observed'}},scope)).toThrow()
     expect(()=>validatePersistentArtifactRequest({...filtered,query:{...filtered.query,optical_state:'offline'}},scope)).toThrow()
     expect(()=>validatePersistentArtifactRequest({...filtered,query:{...query,mode:'filtered',optical_state:'observed'}},scope)).toThrow()

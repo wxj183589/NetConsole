@@ -34,15 +34,29 @@ class TracksideEvidenceScopeLimit(ValueError):
     """The requested evidence range exceeded bounded inventory traversal."""
 
 
-def validate_trackside_ap_evidence_filters(optical_state, association_state):
+def validate_trackside_ap_evidence_filters(optical_state, association_state, reported_query=None):
     if (optical_state is not None and optical_state not in {"observed", "rx_unavailable", "ambiguous", "not_observed", "unavailable"}
         or association_state is not None and association_state not in {"reported_ip_match", "ambiguous", "not_observed", "unavailable"}):
         raise ValueError("invalid trackside AP evidence filter")
+    if reported_query is not None and (type(reported_query) is not str or not 1 <= len(reported_query) <= 200
+            or reported_query.strip() != reported_query or any(ord(char) < 32 for char in reported_query)):
+        raise ValueError("invalid trackside AP reported query")
 
 
-def matches_trackside_ap_evidence(row, optical_state, association_state):
-    return ((optical_state is None or row["ap_optical_state"] == optical_state)
-        and (association_state is None or row["association_state"] == association_state))
+def matches_trackside_ap_evidence(row, optical_state, association_state, reported_query=None):
+    if not ((optical_state is None or row["ap_optical_state"] == optical_state)
+            and (association_state is None or row["association_state"] == association_state)):
+        return False
+    if reported_query is None:
+        return True
+    if row["association_state"] != "reported_ip_match":
+        return False
+    if _MAC.fullmatch(reported_query):
+        mac = row["ap_mac"]
+        return isinstance(mac, str) and re.sub(r"[-:.]", "", mac).lower() == re.sub(r"[-:.]", "", reported_query).lower()
+    return any(isinstance(row[key], str) and reported_query.lower() in row[key].lower()
+               for key in ("device_name", "interface_name", "ap_mac"))
+
 
 
 def _placeholders(values) -> str:
@@ -515,16 +529,16 @@ def read_trackside_ap_business(
     site, *, after_id: int | None = None, limit: int = _MAX_PAGE,
     ap_name: str | None = None, station: str | None = None, station_id: int | None = None,
     organization_id: int | None = None, include_descendants: bool = False, selected_ids: tuple[int,...] = (),
-    optical_state=None, association_state=None,
+    optical_state=None, association_state=None, reported_query=None,
 ) -> dict:
     """One exact site page. Static rows remain visible even if Dynamic is unavailable."""
-    validate_trackside_ap_evidence_filters(optical_state, association_state)
-    if optical_state is not None or association_state is not None:
+    validate_trackside_ap_evidence_filters(optical_state, association_state, reported_query)
+    if optical_state is not None or association_state is not None or reported_query is not None:
         if selected_ids:
             raise ValueError("explicit selected APs cannot be combined with evidence filters")
         return _read_filtered_trackside_ap_business(site,after_id=after_id,limit=limit,
             ap_name=ap_name,station=station,station_id=station_id,organization_id=organization_id,
-            include_descendants=include_descendants,optical_state=optical_state,association_state=association_state)
+            include_descendants=include_descendants,optical_state=optical_state,association_state=association_state,reported_query=reported_query)
     options=_read_options(site,after_id=after_id,limit=limit,ap_name=ap_name,station=station,station_id=station_id,
         organization_id=organization_id,include_descendants=include_descendants,selected_ids=selected_ids)
     with closing(site._open("static")) as static:
@@ -633,7 +647,7 @@ def iter_trackside_ap_snapshot_pages(site,*,ap_name=None,station=None,station_id
 
 
 
-def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state, association_state, **scope):
+def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state, association_state, reported_query, **scope):
     """Keyset paging of the same native projection as scoped workbook export.
 
     Within one request, all examined observations come from one bounded read
@@ -657,7 +671,7 @@ def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state
                     scanned+=1
                     if scanned>_MAX_FILTER_SCAN:
                         raise TracksideEvidenceScopeLimit("AP evidence filtering exceeds bounded scan; narrow inventory scope")
-                    if matches_trackside_ap_evidence(row,optical_state,association_state):
+                    if matches_trackside_ap_evidence(row,optical_state,association_state,reported_query):
                         items.append(row)
                         if len(items)>limit:
                             return {"items":items[:limit],"next_cursor":items[limit-1]["fit_ap_id"],
@@ -677,7 +691,7 @@ def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state
             pass
     # Do not present unobserved or offline as the outcome of an unavailable
     # read. Only an explicit unavailable-state query can show Static rows.
-    if optical_state not in (None,"unavailable") or association_state not in (None,"unavailable"):
+    if reported_query is not None or optical_state not in (None,"unavailable") or association_state not in (None,"unavailable"):
         raise ValueError("trackside AP evidence unavailable; selected observations cannot be verified")
 
     def static_pages():

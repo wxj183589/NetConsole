@@ -65,6 +65,7 @@ export interface TracksideApBusinessRow {
 export interface TracksideApEvidenceFilters {
   opticalState?: TracksideApBusinessRow['ap_optical_state']
   associationState?: TracksideApBusinessRow['association_state']
+  reportedQuery?: string
 }
 export interface TracksideApBusinessPage {
   site_id: IntegerWireId
@@ -106,7 +107,18 @@ function tracksideFilterParams(scope: TracksideApBusinessScope, filters: Tracksi
   if (filters.stationId !== undefined) params.set('station_id', tracksideApId(filters.stationId))
   return params
 }
+const FULL_MAC = /^(?:(?:[a-fA-F0-9]{2}[:-]){5}[a-fA-F0-9]{2}|(?:[a-fA-F0-9]{4}[-.]){2}[a-fA-F0-9]{4}|[a-fA-F0-9]{12})$/
+function reportedQueryMatches(row:TracksideApBusinessRow, query:string):boolean {
+  if(row.association_state!=='reported_ip_match')return false
+  if(FULL_MAC.test(query))return typeof row.ap_mac==='string'&&row.ap_mac.replace(/[-:.]/g,'').toLowerCase()===query.replace(/[-:.]/g,'').toLowerCase()
+  return [row.device_name,row.interface_name,row.ap_mac].some(value=>typeof value==='string'&&value.toLowerCase().includes(query.toLowerCase()))
+}
 function applyEvidenceFilters(params:URLSearchParams, filters:TracksideApEvidenceFilters) {
+  if(filters.reportedQuery!==undefined){
+    const value=filters.reportedQuery
+    if(typeof value!=='string'||!value||value.trim()!==value||[...value].length>200||/[\x00-\x1f]/.test(value))throw new Error('交换机/接口/MAC检索无效')
+    params.set('reported_query',value)
+  }
   if (filters.opticalState !== undefined) {
     if (!Object.hasOwn(TRACKSIDE_OPTICAL_EVIDENCE_LABELS, filters.opticalState)) throw new Error('光衰筛选无效')
     params.set('optical_state',filters.opticalState)
@@ -123,8 +135,8 @@ export function tracksideApWorkbookQuery(scope:TracksideApBusinessScope,selectio
     return Object.fromEntries([...tracksideFilterParams(scope,{}),['mode','selected'],['selected_ids',ids.join(',')]])
   }
   const params=tracksideFilterParams(scope,selection.filters)
-  if(!['ap_name','station','station_id','organization_id'].some(k=>params.has(k)))throw new Error('请先应用明确筛选范围')
   applyEvidenceFilters(params,selection)
+  if(!['ap_name','station','station_id','organization_id','reported_query'].some(k=>params.has(k)))throw new Error('请先应用明确筛选范围')
   params.set('mode','filtered')
   return Object.fromEntries(params)
 }
@@ -198,7 +210,7 @@ export function assertTracksideApPage(
   scope: TracksideApBusinessScope, page: TracksideApBusinessPage, after?: IntegerWireId,
   filters: TracksideApEvidenceFilters = {},
 ): void {
-  const filtered = filters.opticalState !== undefined || filters.associationState !== undefined
+  const filtered = filters.opticalState !== undefined || filters.associationState !== undefined || filters.reportedQuery !== undefined
   const available = page?.facts_status === 'available'
   if (
     !page || tracksideApId(page.site_id) !== tracksideApId(scope.siteId) || page.launch_id !== scope.launchId
@@ -207,6 +219,7 @@ export function assertTracksideApPage(
       || (page.verified_zero_switch_observations as number) < 0
       : page.facts_status !== 'unavailable' || page.verified_zero_switch_observations !== null)
   ) throw new Error('轨旁 AP 页面范围或事实状态无效')
+  if (filters.reportedQuery !== undefined && !available) throw new Error('已核证关联不可读取，不能报告零匹配')
   if (filtered && (!Number.isSafeInteger(page.scanned_count) || page.scanned_count! < page.items.length
     || page.scanned_count! > 10000 || (page.next_cursor !== null && (page.items.length !== PAGE_LIMIT || page.scanned_count! <= page.items.length))))
     throw new Error('轨旁 AP 观测筛选范围或分页不完整')
@@ -214,7 +227,8 @@ export function assertTracksideApPage(
   for (const row of page.items) {
     if (!row) throw new Error('轨旁 AP 记录无效')
     if ((filters.opticalState !== undefined && row.ap_optical_state !== filters.opticalState)
-      || (filters.associationState !== undefined && row.association_state !== filters.associationState))
+      || (filters.associationState !== undefined && row.association_state !== filters.associationState)
+      || (filters.reportedQuery !== undefined && !reportedQueryMatches(row,filters.reportedQuery)))
       throw new Error('轨旁 AP 观测状态与请求筛选不符')
     const current = BigInt(tracksideApId(row.fit_ap_id))
     if (row.organization != null) assertTracksideOrganization(row.organization)
