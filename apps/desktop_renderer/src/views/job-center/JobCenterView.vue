@@ -111,6 +111,7 @@ const v2Stopping = ref(false)
 const v2Confirming=ref(false)
 const v2StopRequested=ref(false)
 const v2StopReceipt=ref<IntegerUnattendedStatus>()
+const v2ObservedStatus=ref<IntegerUnattendedStatus>()
 const v2StatusReading=ref(false)
 let v2StatusVersion=0
 const v2Error = ref('')
@@ -201,7 +202,7 @@ const v2TaskEvidenceLabel = computed(() => {
   if (v2Task.value.fact_evidence === 'UNCONFIRMED') return '结果未确认'
   return '尚未完成'
 })
-const v2NativeStatus=computed(()=>v2ScopeMatches()?v2StopReceipt.value??v2Snapshot.value:undefined)
+const v2NativeStatus=computed(()=>v2ScopeMatches()?v2StopReceipt.value??v2Snapshot.value??v2ObservedStatus.value:undefined)
 const v2StateLabel=computed(()=>v2StopRequested.value&&!v2StopReceipt.value?'停止未确认'
   :v2NativeStatus.value?v2StateLabels[v2NativeStatus.value.state]:'未读取')
 const v2CanStop = computed(() => v2ScopeMatches()&&!v2Stopping.value&&!v2Confirming.value
@@ -362,13 +363,18 @@ function applyV2StopReceipt(status:IntegerUnattendedStatus):boolean {
   return true
 }
 async function refreshV2StopStatus():Promise<void>{
-  if(!v2StopRequested.value||v2Stopping.value||v2StatusReading.value||!v2ScopeMatches()
+  if((!v2StopRequested.value&&v2Snapshot.value)||v2Stopping.value||v2StatusReading.value||!v2ScopeMatches()
     ||['DRAINED','DRAIN_FAILED'].includes(v2StopReceipt.value?.state||''))return
   const scope={...v2Scope!},version=++v2StatusVersion
   v2StatusReading.value=true
   try{
     const status=await getIntegerUnattendedStatus(scope)
-    if(version===v2StatusVersion&&v2ScopeMatches())applyV2StopReceipt(status)
+    if(version!==v2StatusVersion||!v2ScopeMatches()||String(status.site_id)!==String(scope.siteId)||status.launch_id!==scope.launchId)return
+    if(status.terminal_for_launch){
+      if(applyV2StopReceipt(status)&&v2Snapshot.value&&!v2Snapshot.value.terminal_for_launch)v2Snapshot.value=undefined
+    }else if(!v2StopRequested.value&&!v2StopReceipt.value&&!v2Snapshot.value){
+      v2ObservedStatus.value=status
+    }
   }catch{/* The explicit stop can still be retried in this exact launch. */}
   finally{if(version===v2StatusVersion)v2StatusReading.value=false}
 }
@@ -389,12 +395,13 @@ async function refreshV2Tasks(): Promise<void> {
     if (ready.status === 'fulfilled') applyV2ResourceStatus(ready.value)
     else { v2Budget.value = undefined; v2Resources.value = undefined }
     if (tasks.status === 'rejected') throw tasks.reason
-    if(v2StopRequested.value&&v2StopReceipt.value&&!applyV2StopReceipt(tasks.value)){
+    if(v2StopReceipt.value&&!applyV2StopReceipt(tasks.value)){
       // An older OPEN or nonmatching terminal response is not current task
       // evidence after an independently witnessed stop receipt.
       return
     }
-    if(v2StopRequested.value&&tasks.value.terminal_for_launch)applyV2StopReceipt(tasks.value)
+    if(tasks.value.terminal_for_launch&&!applyV2StopReceipt(tasks.value))return
+    v2ObservedStatus.value=tasks.value
     v2Snapshot.value = tasks.value
   } catch (cause) {
     if (version === v2RequestVersion) {
@@ -562,6 +569,7 @@ watch([() => activeSiteContext.value?.siteId, siteContextState, () => activeSite
     v2RequestVersion+=1;v2Loading.value=false
     v2StatusVersion+=1;v2StatusReading.value=false
     v2Snapshot.value = undefined
+    v2ObservedStatus.value=undefined
     if(!v2ScopeMatches()){v2StopReceipt.value=undefined;v2StopRequested.value=false}
     v2Error.value = ''
     if (v2PollingTimer !== undefined) void refreshV2Tasks()
@@ -735,7 +743,7 @@ function residentProgressLabel(task: TaskItem): string {
             <span v-if="v2Resources">数据盘可用 {{ mib(v2Resources.free_bytes) }} · 主机 CPU {{ v2Resources.host_cpu_percent == null ? '未确认' : v2Resources.host_cpu_percent.toFixed(1) + '%' }} · 后端常驻内存 {{ mib(v2Resources.backend_rss_bytes) }}</span>
             <small>调度槽位和等待项不是已持久化任务；资源不足时仅阻止新增，已接收数据仍需排空。</small>
           </div>
-          <el-skeleton v-if="v2Loading && !v2Snapshot" class="job-error" :rows="4" aria-label="正在加载任务" />
+          <el-skeleton v-if="v2Loading && !v2Snapshot && !v2NativeStatus" class="job-error" :rows="4" aria-label="正在加载任务" />
           <template v-else>
             <p v-if="v2HeartbeatWindow">Heartbeat {{ v2HeartbeatWindow.target?.address }} · {{ v2HeartbeatWindow.target?.role==='BACKUP'?'备用地址':'主管理地址' }}
               <el-button link type="danger" :loading="v2HeartbeatStopping" :disabled="v2HeartbeatStopping" data-testid="v2-heartbeat-window-stop" @click="stopV2HeartbeatWindow()">停止此 Heartbeat 窗口</el-button>
@@ -760,13 +768,15 @@ function residentProgressLabel(task: TaskItem): string {
                 <td><el-button v-if="row.replayRaw" link type="primary" :loading="v2RawDownloading === row.taskId" @click="replayV2Raw(row)">回放 Raw</el-button><span v-else-if="row.unmountedPreparation">未采集（无 Raw / Facts）</span><span v-else>专用 Facts</span></td>
               </tr></tbody>
             </table>
-            <p v-else class="empty-state">当前范围没有可展示的持久任务证据。</p>
+            <p v-else-if="v2Loading && !v2Snapshot" class="empty-state">持久任务证据读取中</p>
+            <p v-else-if="v2Snapshot" class="empty-state">当前范围没有可展示的持久任务证据。</p>
+            <p v-else class="empty-state">持久任务证据尚未确认。</p>
 
             <h3 class="v2-task-section-title">后台采集状态</h3>
             <table class="v2-task-table">
               <thead><tr><th>采集</th><th>状态</th><th>停止状态</th></tr></thead>
               <tbody><tr v-for="row in v2OwnerRows" :key="row.owner">
-                <td>{{ row.label }}</td><td>{{ row.text }}</td><td>{{ row.drain === 'NOT_CONFIGURED' ? '—' : row.drain === 'DRAINED' ? '已排空' : '待确认' }}</td>
+                <td>{{ row.label }}</td><td>{{ row.text }}</td><td>{{ row.drain === 'NOT_CONFIGURED' ? '—' : row.drain === 'DRAINED' ? '已排空' : row.drain === 'FINALIZATION_FAILED' ? '归档未确认' : '待确认' }}</td>
               </tr></tbody>
             </table>
           </template>
