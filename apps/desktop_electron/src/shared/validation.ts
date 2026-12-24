@@ -1214,7 +1214,7 @@ function validateNativeUnattendedExportScope(query: Record<string, string>, allo
   if (!validId(query.site_id) || !/^[a-f0-9]{32}$/.test(query.requested_launch_id)
     || query.format !== 'json' || !Number.isFinite(from) || !Number.isFinite(before)
     || from < 0 || before > 9223372036854 || before <= from || before - from > 31 * 86_400_000
-    || ('collection_id' in query && (query.operation !== 'HEARTBEAT' || 'targets' in query || !validId(query.collection_id)))
+    || ('collection_id' in query && (!['HEARTBEAT', 'QUICK_PING'].includes(query.operation) || 'targets' in query || !validId(query.collection_id)))
     || (query.operation === 'PROBE_COMBINED' ? !validTargets : false)
     || (query.operation === 'HEARTBEAT' || query.operation === 'QUICK_PING' || query.operation === 'PROBE_COMBINED'
       ? ('targets' in query ? !validTargets : !validId(query.device_id) || !validId(query.address_id))

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import GroundNativeHistoryPlayback from './GroundNativeHistoryPlayback.vue'
 import GroundNativeMrHistory from './GroundNativeMrHistory.vue'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
+import { validatePersistentArtifactRequest } from '../../../../desktop_electron/src/main/persistent-artifact-download'
 
 const binding = { siteId: '19', launchId: 'a'.repeat(32) }
 const mocks = vi.hoisted(() => ({ mr: vi.fn(), locations:vi.fn(),locationDevices:vi.fn(),locationAddresses:vi.fn(),ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), heartbeat: vi.fn(), enrolledHeartbeat: vi.fn(), nativeHeartbeatFacts: vi.fn(), syslog: vi.fn(), enrolledSyslog: vi.fn(), unassociated: vi.fn(), enrolledUnassociated:vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn(), download: vi.fn() }))
@@ -126,11 +127,12 @@ it('exports only the supported Heartbeat V2 range through the native download ca
   wrapper.unmount()
 })
 
-it('exports Quick Ping only from enrolled history with exact user-selected target and interval', async () => {
+it.each([undefined, '9007199254740993'])('exports Quick Ping only from enrolled history with the selected target, interval and session %s', async (session) => {
   mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1, enrolled_history_read: true })
   const wrapper = open(); await flushPromises()
   wrapper.findAllComponents({ name: 'ElSelect' })[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
   wrapper.findAllComponents({ name: 'ElSelect' })[2]!.vm.$emit('update:modelValue', '13')
+  if (session) wrapper.findAllComponents({ name: 'ElInput' }).find(input => input.attributes('aria-label') === '会话 ID')!.vm.$emit('update:modelValue', session)
   wrapper.findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', [new Date('2026-12-21T00:00:00Z'), new Date('2026-12-22T00:00:00Z')]); await flushPromises()
   await wrapper.findAll('button').find(item => item.text() === '导出 V2 Raw/Facts')!.trigger('click'); await flushPromises()
   const request = mocks.download.mock.calls[0]?.[0]
@@ -138,10 +140,11 @@ it('exports Quick Ping only from enrolled history with exact user-selected targe
   expect(request.query).toEqual({
     site_id: '19', requested_launch_id: binding.launchId, operation: 'QUICK_PING',
     from_at: '2026-12-21T00:00:00.000Z', before_at: '2026-12-22T00:00:00.000Z', format: 'json',
-    device_id: '17', address_id: '13',
+    device_id: '17', address_id: '13', ...(session ? { collection_id: session } : {}),
   })
   expect(wrapper.text()).toContain('V2 Raw/Facts 对账文件已保存')
   wrapper.unmount()
+  expect(validatePersistentArtifactRequest(request, binding).query).toEqual(request.query)
 })
 
 it('requires explicit fresh confirmation before exporting site-wide Syslog instead of the selected device', async () => {

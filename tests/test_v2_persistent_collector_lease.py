@@ -1840,12 +1840,21 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         assert response.headers["content-disposition"].startswith("attachment;")
         assert response.json()["summary"] == {"items":2,"facts":6,"complete_committed_range":True}
         assert all(item["target"]["role"] == "BACKUP" for item in response.json()["items"])
+        session = ids[0][1]
+        filtered = client.get(endpoint, params=export_params | {"collection_id":session}, headers=headers)
+        assert filtered.status_code == 200, filtered.text
+        assert filtered.json()["summary"] == {"items":1,"facts":3,"complete_committed_range":True}
+        assert str(filtered.json()["items"][0]["task"]["session_id"]) == str(session)
+        wrong_address = client.get(endpoint, params=export_params | {"collection_id":session, "address_id":"21"}, headers=headers)
+        assert wrong_address.status_code == 404, wrong_address.text
+        assert "content-disposition" not in wrong_address.headers
         primary_export = client.get(endpoint, params=export_params | {"address_id":"21"}, headers=headers)
         assert primary_export.status_code == 200
         assert primary_export.json()["summary"]["items"] == 1
         assert primary_export.json()["items"][0]["target"]["role"] == "PRIMARY"
         for bad in [{"address_id":"23"},{"before_at":"2026-12-20T16:01:01.000Z"},
-                    {"requested_launch_id":"f"*32},{"address_id":"0"},{"device_id":"0"}]:
+                    {"requested_launch_id":"f"*32},{"address_id":"0"},{"device_id":"0"},
+                    {"collection_id":"01"},{"collection_id":"9223372036854775808"}]:
             denied = client.get(endpoint, params=export_params | bad, headers=headers)
             assert denied.status_code in {400,403,409}, denied.text
             assert "content-disposition" not in denied.headers
