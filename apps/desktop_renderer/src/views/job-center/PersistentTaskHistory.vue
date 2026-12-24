@@ -6,7 +6,7 @@ import { readPersistedTaskHistory, readExactSwitchHistory, taskHistoryOperations
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import { scopedDeviceArchiveRoute } from '../devices/deviceInventoryIdentity'
 
-const props = defineProps<{siteId: string; launchId: string}>()
+const props = defineProps<{siteId: string; launchId: string; copyReadonly?: boolean}>()
 const operation = ref<keyof typeof taskHistoryOperations | ''>('')
 const state = ref<keyof typeof taskHistoryStates | ''>('')
 const timeKind = ref<TaskHistoryTimeKind | ''>('')

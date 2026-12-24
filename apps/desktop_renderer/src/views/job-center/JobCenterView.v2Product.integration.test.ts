@@ -3,6 +3,7 @@
 import { defineComponent } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { IntegerUnattendedTasks } from '../../api/v2IntegerUnattended'
 
 const scope = { siteId: '41', launchId: 'a'.repeat(32) }
 const mocks = vi.hoisted(() => ({
@@ -47,6 +48,7 @@ vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }) }))
 
 import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
 import JobCenterView from './JobCenterView.vue'
+import PersistentTaskHistory from './PersistentTaskHistory.vue'
 
 const ButtonStub = defineComponent({
   props: { disabled: Boolean, loading: Boolean },
@@ -54,7 +56,7 @@ const ButtonStub = defineComponent({
   template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot /></button>',
 })
 
-function snapshot() {
+function snapshot(): IntegerUnattendedTasks {
   return {
     model: 'netconsole-v2-integer', schema_version: 1, site_id: scope.siteId, launch_id: scope.launchId,
     state: 'OPEN', availability: 'PARTIAL', terminal_for_launch: false, aggregate_start_available: false,
@@ -141,7 +143,7 @@ describe('JobCenterView V2 product integration', () => {
   it('keeps MR and AC Mesh Raw replay and state refresh semantics separate', async () => {
     const live = snapshot()
     live.owners.ac_mesh_link = { configured: true, state: 'COMPLETED', drain: 'NOT_PROBED' }
-    const acTask = { task_id: '24', session_id: '25', operation: 'AC_MESH_LINK' as const, state: 'COMPLETED', outcome: 'OBSERVED' as const, fact_count: 2, raw_receipt_sha256: 'e'.repeat(64) }
+    const acTask: IntegerUnattendedTasks['other_runs'][number]['tasks'][number] = { task_id: '24', session_id: '25', operation: 'AC_MESH_LINK', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 2, raw_receipt_sha256: 'e'.repeat(64) }
     const mrTask = live.other_runs.find(run => run.owner === 'mr_mesh_link')!.tasks[0]!
     Object.assign(mrTask, { raw_receipt_sha256: 'f'.repeat(64) })
     live.other_runs.push({ owner: 'ac_mesh_link', identity_origin: 'HOST_BOUND_SESSION', run_id: null, session_id: '25', tasks_binding: 'READ', tasks: [acTask] })
@@ -534,6 +536,40 @@ describe('JobCenterView V2 product integration', () => {
     expect(history.find('[data-testid="v2-task-switch-port-detail"]').exists()).toBe(false)
     expect(history.text()).toContain('端口 Facts 无法核实')
     wrapper.unmount()
+  })
+
+  it('shows copy history without exposing original Raw or exact switch history actions', async () => {
+    const row = {
+      session_id: 29, task_id: 28, operation: 'SWITCH_PORT_INVENTORY', state: 'COMPLETED',
+      device_id: 11, address_id: 22, role: 'BACKUP', device_name: '副本交换机', current_address: '192.0.2.82',
+      admitted_at_ns: 100, completed_at_ns: 200, outcome: 'OBSERVED', fact_count: 1,
+      raw_receipt_sha256: 'a'.repeat(64), quick_ping_fact_evidence: null,
+      first_probe_received_at: null, last_probe_received_at: null,
+    }
+    mocks.apiRequest.mockResolvedValueOnce({
+      site_id: scope.siteId, launch_id: scope.launchId, next_cursor: null, unknown_time_count: 0,
+      items: [row, { ...row, session_id: 27, task_id: 26, operation: 'SWITCH_LLDP' }],
+    })
+    const wrapper = mount(PersistentTaskHistory, {
+      props: { ...scope, copyReadonly: true },
+      global: { stubs: { 'el-button': ButtonStub, RouterLink: true } },
+    })
+    try {
+      await wrapper.get('[data-testid="v2-task-history-query"]').trigger('click')
+      await flushPromises()
+      const rows = wrapper.findAll('tbody tr')
+      expect(rows).toHaveLength(2)
+      expect(rows[0].text()).toContain('交换机端口')
+      expect(rows[1].text()).toContain('交换机 LLDP')
+      expect(wrapper.text()).not.toContain('原始证据')
+      for (const action of ['v2-persisted-task-raw', 'v2-task-switch-port-facts', 'v2-task-switch-lldp-neighbors']) {
+        expect(wrapper.find(`[data-testid="${action}"]`).exists()).toBe(false)
+      }
+      expect(mocks.apiRequest).toHaveBeenCalledTimes(1)
+      expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('shows verified original LLDP neighbors with no historical Static association inference',async()=>{
