@@ -34,6 +34,8 @@ function assertMeshBatchResult(value: V2MeshBatchResult, request: V2MeshBatchReq
         || typeof item.raw_receipt_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(item.raw_receipt_sha256))))) {
     throw new Error('MESH 批量采集返回无效结果')
   }
+  if(value.status==='completed'&&(value.items.length!==request.targets.length||value.items.some(item=>item.status!=='observed')))throw new Error('MESH 批次未全部核证结构化事实')
+  if(value.items.some(item=>item.status==='unconfirmed')&&value.status!=='unconfirmed')throw new Error('MESH 批次存在未确认目标')
   return value
 }
 

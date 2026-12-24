@@ -5,14 +5,15 @@ import type {
   V2NativeCollectionResult,
 } from '../shared/bridge'
 
-type RunMeshTarget = (target: V2MeshBatchTarget) => Promise<Pick<V2NativeCollectionResult, 'status' | 'task_id' | 'session_id' | 'fact_count' | 'raw_receipt_sha256'> & {
+type RunMeshTarget = (target: V2MeshBatchTarget, admitted?: () => void) => Promise<Pick<V2NativeCollectionResult, 'status' | 'task_id' | 'session_id' | 'fact_count' | 'raw_receipt_sha256'> & {
   /** Native MR/AC owners currently call this field `count`; normalize it here. */
   readonly count?: number | null
+  readonly reason?: V2MeshBatchItemResult["reason"]
 }>
 
 function terminalStatus(items: readonly V2MeshBatchItemResult[], total: number): V2MeshBatchResult['status'] {
   if (items.some(item => item.status === 'unconfirmed')) return 'unconfirmed'
-  if (items.length === total && items.every(item => item.status === 'observed' || item.status === 'raw_only')) return 'completed'
+  if (items.length === total && items.every(item => item.status === 'observed')) return 'completed'
   return items.some(item => item.status === 'observed' || item.status === 'raw_only') ? 'partial' : 'failed'
 }
 
@@ -23,14 +24,22 @@ function terminalStatus(items: readonly V2MeshBatchItemResult[], total: number):
  */
 export async function runMeshBatchInWaves(
   targets: readonly V2MeshBatchTarget[], runTarget: RunMeshTarget, shouldCancel: () => boolean = () => false,
+  serializeAdmission = false,
 ): Promise<V2MeshBatchResult> {
   const items: V2MeshBatchItemResult[] = []
+  const cancelled = (): V2MeshBatchResult => ({status:items.some(item=>item.status==='unconfirmed')?'unconfirmed':'cancelled',items})
   for (let offset = 0; offset < targets.length; offset += 2) {
-    if (shouldCancel()) return { status: 'cancelled', items }
+    if (shouldCancel()) return cancelled()
     const wave = targets.slice(offset, offset + 2)
+    let preceding=Promise.resolve()
     const results = await Promise.all(wave.map(async target => {
+      const prior=preceding
+      let admitted:()=>void=()=>{}
+      if(serializeAdmission)preceding=new Promise<void>(resolve=>{admitted=resolve})
+      await prior
       try {
-        const result = await runTarget(target)
+        if(serializeAdmission&&shouldCancel())return undefined
+        const result = await runTarget(target, admitted)
         return {
           ...target,
           ...result,
@@ -38,10 +47,10 @@ export async function runMeshBatchInWaves(
         } satisfies V2MeshBatchItemResult
       } catch {
         return { ...target, status: 'failed' } satisfies V2MeshBatchItemResult
-      }
+      } finally {admitted()}
     }))
-    items.push(...results)
-    if (offset + wave.length < targets.length && shouldCancel()) return { status: 'cancelled', items }
+    for(const result of results)if(result!==undefined)items.push(result)
+    if(results.some(item=>item===undefined)||(offset + wave.length < targets.length && shouldCancel()))return cancelled()
   }
   return { status: terminalStatus(items, targets.length), items }
 }

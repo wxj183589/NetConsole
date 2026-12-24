@@ -71,3 +71,14 @@ it('forwards a formal batch cancellation request to Electron', async () => {
   await expect(cancelMeshBatch()).resolves.toEqual({ status: 'requested' })
   expect(cancel).toHaveBeenCalledExactlyOnceWith()
 })
+
+it('rejects completed aggregate with RAW_ONLY, and cancelled aggregate hiding uncertain drain',async()=>{
+  const first={...request.targets[0],status:'raw_only',task_id:'51',session_id:'61',fact_count:null,raw_receipt_sha256:'a'.repeat(64)}
+  const second={...request.targets[1],status:'observed',task_id:'52',session_id:'62',fact_count:1,raw_receipt_sha256:'b'.repeat(64)}
+  mocks.start.mockResolvedValue({status:'completed',items:[first,second]})
+  await expect(startMeshBatch(request)).rejects.toThrow('未全部核证')
+  mocks.start.mockResolvedValue({status:'partial',items:[first,second]})
+  expect((await startMeshBatch(request)).status).toBe('partial')
+  mocks.start.mockResolvedValue({status:'cancelled',items:[{...request.targets[0],status:'unconfirmed'}]})
+  await expect(startMeshBatch(request)).rejects.toThrow('未确认目标')
+})
