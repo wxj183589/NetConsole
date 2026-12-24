@@ -69,6 +69,40 @@ def test_supervisor_keeps_scheduler_alive_when_startup_recovery_fails() -> None:
     }]
 
 
+def test_supervisor_retries_failed_archive_without_backend_restart(tmp_path) -> None:
+    events: list[dict] = []
+    calls: list[str] = []
+    active = tmp_path / "active"
+    active.mkdir()
+    supervisor = object.__new__(GroundUnattendedSupervisor)
+    supervisor.site_id = "site-a"
+    supervisor.paths = SimpleNamespace(
+        ground_unattended_active_dir=lambda _site, _date: active,
+    )
+    supervisor.repository = SimpleNamespace(
+        list_archives=lambda: [{"archive_status": "FAILED", "run_id": "run-a"}],
+        get_run=lambda _run_id: {"run_id": "run-a", "run_date": "2026-07-25"},
+        get_profile=lambda: object(),
+        add_event=lambda **values: events.append(values),
+    )
+    supervisor.archive_service = SimpleNamespace(
+        archive_run=lambda run_id, _profile: (
+            calls.append(run_id) or SimpleNamespace(success=True, message="归档完成")
+        ),
+    )
+
+    supervisor._retry_pending_archives()
+
+    assert calls == ["run-a"]
+    assert events == [{
+        "run_id": "run-a",
+        "event_type": "archive_retry_succeeded",
+        "severity": "info",
+        "title": "无人值守归档重试成功",
+        "message": "归档完成",
+    }]
+
+
 def test_monitor_only_and_deep_disabled_do_not_cancel_depot_ping() -> None:
     for policy in (
         {"monitor_only": True},

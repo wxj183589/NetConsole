@@ -742,23 +742,42 @@ class GroundUnattendedSupervisor:
         self._tick_error_count = 0
         self._tick_consecutive_failure_count = 0
 
+    def _retry_pending_archives(self) -> None:
+        for archive in self.repository.list_archives():
+            if archive.get("archive_status") not in {"BUILDING", "FAILED"}:
+                continue
+            run_id = str(archive.get("run_id") or "")
+            candidate = self.repository.get_run(run_id)
+            if not candidate:
+                continue
+            active_dir = self.paths.ground_unattended_active_dir(
+                self.site_id, str(candidate["run_date"])
+            )
+            if not active_dir.is_dir():
+                continue
+            try:
+                result = self.archive_service.archive_run(
+                    run_id, self.repository.get_profile()
+                )
+            except Exception:
+                LOGGER.exception(
+                    "地面无人值守归档重试失败：site=%s run=%s", self.site_id, run_id
+                )
+                continue
+            if result.success:
+                self.repository.add_event(
+                    run_id=run_id,
+                    event_type="archive_retry_succeeded",
+                    severity="info",
+                    title="无人值守归档重试成功",
+                    message=result.message,
+                )
+
     def _recover_on_start(self) -> None:
         self._recover_syslog_batch_tasks()
         run = self.repository.get_active_run()
         if run is None:
-            for archive in self.repository.list_archives():
-                if archive.get("archive_status") not in {"BUILDING", "FAILED"}:
-                    continue
-                candidate = self.repository.get_run(str(archive["run_id"]))
-                if (
-                    candidate
-                    and self.paths.ground_unattended_active_dir(
-                        self.site_id, str(candidate["run_date"])
-                    ).is_dir()
-                ):
-                    self.archive_service.archive_run(
-                        str(candidate["run_id"]), self.repository.get_profile()
-                    )
+            self._retry_pending_archives()
             self._reconcile_incomplete_operations_without_active_run()
             return
         profile = self.repository.get_profile()
@@ -1350,6 +1369,8 @@ class GroundUnattendedSupervisor:
         profile = self.repository.get_profile()
         now = self._now()
         run = self.repository.get_active_run()
+        if run is None:
+            self._retry_pending_archives()
         self._schedule_arp_poll(profile, run)
 
         # An explicit per-AC start is allowed to run without a ground run;
