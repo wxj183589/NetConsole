@@ -563,7 +563,7 @@ function downloadRouteCategory(apiPath: string): string {
   if (apiPath === '/api/v2/integer/local-diagnostic/wireless-export') return 'v2_wireless_observations'
   if (apiPath === '/api/v2/integer/catalog/rail-base-data/export') return 'v2_rail_base_data'
   if (apiPath === '/api/v2/integer/unattended/history/export') return 'v2_unattended_history'
-  if (apiPath === '/api/v2/integer/history-index/wmesh-event-export') return 'v2_wmesh_event'
+  if (apiPath === '/api/v2/integer/history-index/wmesh-event-export' || apiPath === '/api/v2/integer/history-index/syslog-unassociated-export') return 'v2_wmesh_event'
   if (apiPath === '/api/v2/integer/history-index/mesh-observation-export') return 'v2_mesh_observations'
   return 'api'
 }
