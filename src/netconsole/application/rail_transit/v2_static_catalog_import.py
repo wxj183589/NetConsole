@@ -19,7 +19,10 @@ from netconsole.core.v2_static_snapshot_validation import (
 )
 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 
-_FILENAME = re.compile(r"[\w-][\w -]{0,95}\.json", re.ASCII)
+# Keep the native basename envelope narrow: ASCII alphanumeric, underscore,
+# hyphen, ordinary spaces, and common CJK unified ideographs. No path
+# separators, control or format characters, ADS, extra dots or Win32 aliases.
+_FILENAME = re.compile(r"[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff-](?:[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff -]{0,94}[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff-])?\.json")
 _RESERVED = re.compile(r"(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\.json", re.IGNORECASE)
 
 

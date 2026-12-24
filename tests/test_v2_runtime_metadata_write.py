@@ -1231,8 +1231,8 @@ def test_exact_full_static_version_upgrade_adds_resources_and_keeps_real_history
     from netconsole.backend.v2_persistent_catalog_child import _SelectedStaticActions
     from io import StringIO
     download=admitted.root.parent/"UpgradeDownloads";download.mkdir()
-    upgrade_path=download/"upgrade.json";upgrade_path.write_bytes(package)
-    base_path=download/"base.json";base_path.write_bytes(base)
+    upgrade_path=download/"杭州9号线-升级包.json";upgrade_path.write_bytes(package)
+    base_path=download/"杭9原始基础资料.json";base_path.write_bytes(base)
     @contextmanager
     def selected_parent(path):
         assert path==download
@@ -1269,7 +1269,7 @@ def test_exact_full_static_version_upgrade_adds_resources_and_keeps_real_history
     assert writer._static_snapshot(admitted.site)==committed_snapshot and owner.static_receipt==committed_receipt
     assert (admitted.site.directory/"static.sqlite3").read_bytes()==committed_static_bytes
     assert all(p.read_bytes()==value for p,value in before.items())
-    output_path=download/"exported.json"
+    output_path=download/"杭州9号线-新版资料.json"
     assert command("export-selected-static-upgrade",base_path=str(base_path),path=str(output_path))["status"]=="saved"
     assert output_path.read_bytes()==package
     # Real publication succeeded but independent readback failed: preserve
@@ -1344,7 +1344,7 @@ def test_exact_full_static_version_upgrade_adds_resources_and_keeps_real_history
     with reopened.metadata_writer().open(runtime=reopened) as session:
         with pytest.raises(ValueError,match="cannot modify"):
             session.mutate(lambda site:apply_static_upgrade(site,_canonical(legacy),expected_base=reopened.static_receipt.static_snapshot_sha256),managed_transfer=True)
-    evolved_path=download/"evolved.json";evolved_path.write_bytes(evolved_package)
+    evolved_path=download/"杭9后续更新.json";evolved_path.write_bytes(evolved_package)
     actions=_SelectedStaticActions(operator=admitted.control.parent,receipt=reopened.static_receipt,
         capture=lambda:writer._static_snapshot(foundation.PersistentIntegerSite(admitted.root,8)),verify_owner=lambda:True,runtime=reopened)
     owner=reopened

@@ -18,8 +18,8 @@ from netconsole.storage import v2_catalog_operator_receipt as controls
 from netconsole.application.rail_transit import v2_integer_persistent_collector_lease as collector
 
 
-@pytest.mark.parametrize("schema6",[False,True,"empty"])
-def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch(tmp_path,monkeypatch,schema6):
+@pytest.mark.parametrize("schema6,filename",[(False,"Static.json"),(True,"Static.json"),("empty","Static.json"),(True,"杭州9号线-基础资料.json")])
+def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch(tmp_path,monkeypatch,schema6,filename):
     empty=schema6=="empty"
     site_id=1 if empty else 55
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","test")
@@ -43,7 +43,7 @@ def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch
     else:
         raw=source.export_static_snapshot(include_site_profile=True)
     downloads=tmp_path/"Downloads";downloads.mkdir()
-    package=downloads/"Static.json";package.write_bytes(raw)
+    package=downloads/filename;package.write_bytes(raw)
     appdata=tmp_path/"AppData";appdata.mkdir()
     destination=tmp_path/"Business";destination.mkdir()
     operator=appdata/"NetConsole-V2-Operator"

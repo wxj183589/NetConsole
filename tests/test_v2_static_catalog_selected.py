@@ -96,13 +96,14 @@ def session(tmp_path, monkeypatch):
         before=before,candidate=candidate_id,command=command,ready=ready,actions=actions)
 
 
-def test_selected_native_product_export_and_import_no_external_grant(session):
-    path=session.folder/"Static.json"
+@pytest.mark.parametrize("filename,incoming_filename",[("Static.json","Other.json"),("杭州9号线-基础资料.json","杭州10号线-基础资料.json")])
+def test_selected_native_product_export_and_import_no_external_grant(session,filename,incoming_filename):
+    path=session.folder/filename
     assert session.command("export-selected-static",path=str(path))["status"]=="saved"
     assert path.read_bytes()==session.original
     assert session.command("export-selected-static",path=str(path))["status"]=="exists"
     assert session.command("export-selected-static",path=str(session.root/"inside.json"))["status"]=="failed"
-    incoming=session.folder/"Other.json";incoming.write_bytes(session.incoming)
+    incoming=session.folder/incoming_filename;incoming.write_bytes(session.incoming)
     assert session.command("import-selected-static",preview_id="1"*32)["status"]=="failed"
     expected=selected.preview_selected_static(incoming,operator=session.operator,primary=session.receipt)
     assert expected.preview.site_id==session.candidate
@@ -196,3 +197,19 @@ def test_selected_static_export_parent_release_failure_preserves_published_resul
     assert session.command("export-selected-static",path=str(path))["status"]=="exists"
     assert path.read_bytes()==session.original
     assert all((session.root/file).read_bytes()==data for file,data in session.before.items())
+
+
+@pytest.mark.parametrize("filename", [
+    "../杭9.json", r"子目录\杭9.json", "杭9.json:secret", "杭9 .json",
+    "杭9..json", ".杭9.json", "杭9.json.", "杭9.json ", "CON.json",
+    "nul.json", "COM1.json", "COM1 .json", "LPT¹.json", "杭\n9.json",
+    "杭\u202e9.json", "杭\x009.json", "杭" * 97 + ".json",
+])
+def test_static_snapshot_filename_rejects_windows_aliases_and_unsafe_names(filename):
+    from netconsole.application.rail_transit.v2_static_catalog_import import validate_static_snapshot_filename
+    from netconsole.application.rail_transit.v2_static_catalog_publish import publish_static_catalog_export
+    with pytest.raises(ValueError, match="invalid Static Snapshot filename"):
+        validate_static_snapshot_filename(filename)
+    # Rejected before any native pin, stage or payload processing.
+    with pytest.raises(ValueError, match="invalid Static Snapshot filename"):
+        publish_static_catalog_export(None, filename, b"", site_id=1)
