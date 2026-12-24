@@ -19,3 +19,11 @@
 设备保留原整数 ID，UUID 仅在内存验证唯一性。分组保留原 ID，转换为 `other`，统一挂到新增线路根下。V1 分组没有父级或类别字段，脚本不推断车站、车辆段和上下级。`AC/SW/FIT-AP/MR` 有精确类型映射，其余类型进入 `other` 并列入报告。主备地址逐条保留，重复名称或 IP 不合并。AC 关联、端口、轨道区间、车辆、历史和业务状态不在本转换范围。
 
 同一静止源和相同参数生成字节一致的产物。重复执行正式导入必须遵循既有新局点不覆盖规则，不能借转换脚本覆盖或重建已存在的 V2 数据。定向测试为 `tests/test_v1_device_static_conversion.py`。
+
+### 内存设备身份对账
+
+一次性转换工具可调用同模块的 `reconcile_device_identities`。调用者必须已获准读取显式源局点，并提供相同的源路径、源 ID、新目标整数 ID、显示名、原转换报告中的 `expected_source_sha256`，以及从该目标新导出的包含 site profile 的 `target_snapshot`。函数复用受保护源读取，检查源摘要未变化、UUID 唯一，并逐条核对所有转换 Static 记录。源摘要、目标局点或任一记录不同均拒绝。函数不打开或修改目标数据库。
+
+结果 `DeviceIdentityReconciliation` 包含源/目标局点、源 SHA-256、目标 Static 字节 SHA-256 和只读 `device_ids` 映射。映射只在内存保存 V1 UUID 与原整数设备 ID，默认对象展示隐藏 UUID。`device_id_for_uuid` 要求再次传入源局点，拒绝跨站或未知 UUID。名称和 IP 不参与身份匹配，映射不得写入产品存储或持久化报告。
+
+该对账不证明历史地址、采样角色或正式 History 写入资格。历史接入仍需每条采样的旧局点、设备 UUID、原始目标及可核查角色证据，并完成正式 source/generation 和绑定登记。不得从当前 Static 地址反推历史角色，不得将车辆位置类字段当作 PRIMARY/BACKUP。

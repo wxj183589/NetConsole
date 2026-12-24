@@ -1,10 +1,14 @@
 import sqlite3
+import json
+from hashlib import sha256
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 
-from scripts.storage.convert_v1_device_static import convert, write_output, checked_path
+from scripts.storage.convert_v1_device_static import (
+    convert, write_output, checked_path, reconcile_device_identities,
+)
 from netconsole.repositories.v2_integer_foundation import initialize_integer_site_from_snapshot
 
 
@@ -34,6 +38,38 @@ def test_conversion_import_preserves_explicit_ids_and_never_exports_credentials(
     with target._open("static") as db:
         assert db.execute("SELECT device_id,name,org_id FROM devices ORDER BY device_id").fetchall() == [(7,"same-name",4),(9,"same-name",4)]
     snapshot = target.export_static_snapshot(include_site_profile=True)
+    reconcile_args = dict(source_site="source", target_site=12, display_name="line",
+                          expected_source_sha256=report["source_sha256"], target_snapshot=snapshot)
+    proof = reconcile_device_identities(source, **reconcile_args)
+    assert proof.source_sha256 == sha256(before).hexdigest()
+    assert proof.target_static_sha256 == sha256(snapshot).hexdigest()
+    assert proof.source_site == "source" and proof.target_site == 12
+    # Both names and IPs are identical, yet UUID and original integer IDs stay distinct.
+    assert dict(proof.device_ids) == {"uuid-a": 7, "uuid-b": 9}
+    assert proof.device_id_for_uuid(source_site="source", device_uuid="uuid-b") == 9
+    assert "uuid-a" not in repr(proof)
+    with pytest.raises(TypeError):
+        proof.device_ids["uuid-a"] = 9
+    with pytest.raises(AttributeError):
+        proof.target_site = 13
+    with pytest.raises(ValueError, match="source site differs"):
+        proof.device_id_for_uuid(source_site="other", device_uuid="uuid-a")
+    with pytest.raises(ValueError, match="UUID is absent"):
+        proof.device_id_for_uuid(source_site="source", device_uuid="missing")
+    with pytest.raises(ValueError, match="digest differs"):
+        reconcile_device_identities(source, **{**reconcile_args, "expected_source_sha256": "0" * 64})
+    with pytest.raises(ValueError, match="explicit lowercase digest"):
+        reconcile_device_identities(source, **{**reconcile_args, "expected_source_sha256": ""})
+    with pytest.raises(ValueError, match="site"):
+        reconcile_device_identities(source, **{**reconcile_args, "target_site": 13})
+    for table, field, value in (("devices", "name", "changed"),
+                                ("devices", "device_id", "8"),
+                                ("management_addresses", "address", "192.0.2.2"),
+                                ("organizations", "name", "changed")):
+        changed = json.loads(snapshot)
+        changed["records"][table][0][field] = value
+        with pytest.raises(ValueError):
+            reconcile_device_identities(source, **{**reconcile_args, "target_snapshot": json.dumps(changed).encode()})
     with pytest.raises(FileExistsError):
         initialize_integer_site_from_snapshot(root, 12, raw)
     assert target.export_static_snapshot(include_site_profile=True) == snapshot
@@ -63,6 +99,12 @@ def test_conversion_import_preserves_explicit_ids_and_never_exports_credentials(
         db.execute("UPDATE devices SET group_id=NULL")
     _, empty_report = convert(source, source_site="source", target_site=12, display_name="line")
     assert empty_report["source_groups"] == empty_report["target_groups"] == 0
+    with pytest.raises(ValueError, match="digest differs"):
+        reconcile_device_identities(source, **reconcile_args)
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("UPDATE devices SET device_uuid='uuid-a' WHERE id=9")
+    with pytest.raises(ValueError, match="duplicate source device UUID"):
+        reconcile_device_identities(source, **reconcile_args)
     for blocked in ("D:/NetConsoleData/sites/source/db/devices.db",
                     "D:/NetConsoleData-dev-v2/sites/source/db/devices.db"):
         with pytest.raises(ValueError, match="source must belong"):
