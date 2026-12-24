@@ -1434,9 +1434,11 @@ class AcRepository:
             updated = 0
             for source in rows:
                 target = _find_connection_identity_target(source, resources, entities)
-                ap_uuid = str((target or {}).get("ap_uuid") or uuid4())
+                if not target or not str(target.get("ap_uuid") or "").strip():
+                    continue
+                ap_uuid = str(target["ap_uuid"])
                 payload = {
-                    **(target or {}),
+                    **target,
                     **source,
                     "ac_device_uuid": ac_device_uuid,
                     "ap_uuid": ap_uuid,
@@ -1449,7 +1451,7 @@ class AcRepository:
                     "connection_record_collected_at": source.get("collected_at"),
                     "connection_record_observed": True,
                 }
-                if target and any(
+                if any(
                     str(item.get("ap_uuid") or "") == ap_uuid for item in resources
                 ):
                     conn.execute(
