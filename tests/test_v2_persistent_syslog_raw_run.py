@@ -1078,3 +1078,11 @@ def set_synthetic_syslog_ambiguous_source(directory):
     """Fault fixture: two addresses claim one source, without changing local source."""
     with closing(sqlite3.connect(directory / "static.sqlite3")) as db, db:
         db.execute("UPDATE management_addresses SET address='127.0.0.3' WHERE address_id IN (21,23)")
+
+
+def synthetic_syslog_task_rows(directory, *, failed=False):
+    """Read exact persisted synthetic task history rows for cold-runtime tests."""
+    with closing(sqlite3.connect(directory / "history.sqlite3")) as db:
+        if failed:
+            return db.execute("SELECT task_id FROM collection_history_index WHERE operation='SYSLOG' AND outcome='FAILED'").fetchone()
+        return db.execute("SELECT task_id,raw_locator FROM collection_history_index WHERE operation='SYSLOG' ORDER BY task_id").fetchall()

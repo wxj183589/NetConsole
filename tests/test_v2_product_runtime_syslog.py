@@ -935,10 +935,8 @@ def test_runtime_syslog_failed_group_restart_keeps_uncertain_raw_and_reserves_ne
     assert set(original) == {"1.raw","1.receipt"} and original["1.receipt"] == b""
     assert b"oldother" in original["1.raw"]
     assert not list(control.glob("syslog-runtime-*-closed.proof"))
-    import sqlite3
-    from contextlib import closing
-    with closing(sqlite3.connect(leaf/"history.sqlite3")) as db:
-        failed_task,=db.execute("SELECT task_id FROM collection_history_index WHERE operation='SYSLOG' AND outcome='FAILED'").fetchone()
+    from test_v2_persistent_syslog_raw_run import synthetic_syslog_task_rows
+    failed_task, = synthetic_syslog_task_rows(leaf, failed=True)
     fail_receipt = False
     restarted = ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
     scope = {"site_id":str(restarted.enrollment.site_id),"launch_id":restarted.launch_id}
@@ -1026,11 +1024,9 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
         receipt=old_run/"1.receipt"
         receipt.write_bytes(receipt.read_bytes()+b"tamper")
     original={path.name:path.read_bytes() for path in old_run.iterdir()}
-    import sqlite3
-    from contextlib import closing
     from hashlib import sha256
-    with closing(sqlite3.connect(leaf/"history.sqlite3")) as db:
-        tasks=db.execute("SELECT task_id,raw_locator FROM collection_history_index WHERE operation='SYSLOG' ORDER BY task_id").fetchall()
+    from test_v2_persistent_syslog_raw_run import synthetic_syslog_task_rows
+    tasks = synthetic_syslog_task_rows(leaf)
     assert len(tasks)==(2 if case=="partial" else 1)
     restarted=ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
     scope={"site_id":str(restarted.enrollment.site_id),"launch_id":restarted.launch_id}
