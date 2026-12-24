@@ -1625,6 +1625,7 @@ class RailTransitBaseDataRepository:
             raise RailTransitBaseDataConstraintError("设备站点绑定格式无效")
         updated = 0
         seen: set[str] = set()
+        normalized_bindings: list[tuple[str, str]] = []
         for raw in bindings:
             if not isinstance(raw, Mapping):
                 raise RailTransitBaseDataConstraintError("设备站点绑定格式无效")
@@ -1633,6 +1634,50 @@ class RailTransitBaseDataRepository:
             if not device_id or device_id in seen:
                 raise RailTransitBaseDataConstraintError("设备站点绑定包含重复或空设备 ID")
             seen.add(device_id)
+            station = connection.execute(
+                """
+                SELECT station_name, raw_payload_json FROM ap_extension_points
+                WHERE belong_type = '__base_station__' AND station_id = ?
+                LIMIT 1
+                """,
+                (station_id,),
+            ).fetchone()
+            if station is None:
+                raise RailTransitBaseDataConstraintError(
+                    "设备绑定引用的 station_id 不存在"
+                )
+            normalized_bindings.append((device_id, station_id))
+
+        # replace receives the complete edit-draft snapshot. Clear prior
+        # bindings to this site's stations that are absent from that snapshot.
+        station_ids = {
+            str(row[0] or "")
+            for row in connection.execute(
+                """
+                SELECT station_id FROM ap_extension_points
+                WHERE belong_type = '__base_station__' AND site_id = ?
+                """,
+                (site_id,),
+            ).fetchall()
+            if str(row[0] or "")
+        }
+        selected_devices = {device_id for device_id, _ in normalized_bindings}
+        if station_ids:
+            placeholders = ", ".join("?" for _ in station_ids)
+            existing = connection.execute(
+                f"SELECT device_uuid FROM {device_engineering_read_source(connection)} "
+                f"WHERE station_id IN ({placeholders})",
+                tuple(sorted(station_ids)),
+            ).fetchall()
+            for row in existing:
+                device_uuid = str(row[0] or "")
+                if device_uuid and device_uuid not in selected_devices:
+                    save_device_engineering(
+                        connection, device_uuid, site_id, station_id="", station_name=""
+                    )
+                    updated += 1
+
+        for device_id, station_id in normalized_bindings:
             station = connection.execute(
                 """
                 SELECT station_name, raw_payload_json FROM ap_extension_points
