@@ -1060,6 +1060,26 @@ def read_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHi
     return item, payload
 
 
+def read_exact_persisted_task_raw(site, task_id:int, session_id:int, receipt_sha256:str) -> tuple[CollectionHistoryItem,bytes]:
+    """Selected cold task, exact receipt and original stable ownership."""
+    item,payload=read_collection_raw(site,task_id)
+    if (item.site_id,item.task_id,item.session_id,item.raw_receipt_sha256)!=(site.site_id,task_id,session_id,receipt_sha256):
+        raise PermissionError("persisted Raw task/receipt scope changed")
+    if item.operation=="SYSLOG":
+        raise PermissionError("Syslog requires its exact segment proof reader")
+    if item.outcome=="FAILED" and item.operation=="FIT_AP_OPTICAL":
+        verified=read_failed_optical_raw_binding(site,
+            admission=CollectionAdmission(item.site_id,item.task_id,item.session_id,item.operation,item.source_id,item.generation_id,item.device_id,item.address_id,item.role),
+            locator=item.raw_locator,receipt_sha256=receipt_sha256,raw_file_id=item.raw_file_id,receipt_file_id=item.receipt_file_id)
+    else:
+        verified=_read_completed_raw_binding(site,operation=item.operation,locator=item.raw_locator,
+            source_id=item.source_id,generation_id=item.generation_id,device_id=item.device_id,address_id=item.address_id,
+            role=item.role,fact_count=item.fact_count,receipt_sha256=receipt_sha256,allow_raw_only=True)
+    if verified!=item:
+        raise PermissionError("persisted Raw original binding changed")
+    return item,payload
+
+
 def read_persisted_task_page(site, *, operation=None, state=None, before_session_id=None, limit=50,
                              time_kind=None, from_at=None, before_at=None):
     """Read a bounded page from the existing Tasks owner, not live run state."""
@@ -1094,6 +1114,7 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
         _positive(before_session_id, "before_session_id")
     items = []
     qp_targets = []
+    raw_candidates = {}
     from netconsole.repositories.v2_persistent_quick_ping_admission import AdmittedQuickPing, QuickPingAdmission
     from netconsole.repositories.v2_persistent_quick_ping_facts import read_task_page_quick_ping_facts
 
@@ -1114,13 +1135,13 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
             + where + " ORDER BY session_id DESC LIMIT ?) "
             "SELECT p.session_id,p.task_id,p.source_id,p.generation_id,t.state,"
             "c.task_id,c.operation,c.source_id,c.generation_id,c.device_id,c.address_id,c.role,"
-            "c.admitted_at_ns,c.completed_at_ns,c.outcome,c.fact_count," + qp_columns +
+            "c.admitted_at_ns,c.completed_at_ns,c.outcome,c.fact_count,c.raw_receipt_sha256,c.raw_file_id,c.receipt_file_id,c.raw_locator," + qp_columns +
             " FROM picked p LEFT JOIN tasks t ON t.task_id=p.task_id "
             "LEFT JOIN collection_admissions c USING(session_id) " + qp_join +
             " ORDER BY p.session_id DESC", (*args, limit + 1),
         ).fetchall()
         for row in rows[:limit]:
-            sid, tid, source, generation, persisted, ct, op, cs, cg, device, address, role, admitted, completed, outcome, facts, qi, qd, qa, qr = row
+            sid, tid, source, generation, persisted, ct, op, cs, cg, device, address, role, admitted, completed, outcome, facts, receipt, raw_file, receipt_file, locator, qi, qd, qa, qr = row
             if ct is None and qi is None:
                 continue
             if persisted not in states or (ct is not None and qi is not None):
@@ -1135,7 +1156,11 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
                 continue
             items.append(dict(session_id=sid, task_id=tid, operation=op, state=persisted, device_id=device,
                               address_id=address, role=role, admitted_at_ns=admitted, completed_at_ns=completed,
-                              outcome=outcome, fact_count=facts))
+                              outcome=outcome, fact_count=facts, raw_receipt_sha256=None))
+            if (ct is not None and op!="SYSLOG" and ((persisted,outcome) in {("COMPLETED","OBSERVED"),("RAW_ONLY","RAW_ONLY")} or (op=="FIT_AP_OPTICAL" and (persisted,outcome)==("FAILED","FAILED")))
+                    and completed is not None and _HEX64.fullmatch(receipt or "") and _HEX32.fullmatch(raw_file or "")
+                    and _HEX32.fullmatch(receipt_file or "") and bool(locator)):
+                raw_candidates[tid]=(sid,site.site_id,op,source,generation,device,address,role,completed,outcome,facts,receipt,raw_file,receipt_file,locator)
             if qi is not None and persisted == "COMPLETED":
                 qp_targets.append((AdmittedQuickPing(site.site_id, qi, tid, sid),
                                    QuickPingAdmission(site.site_id, qi, source, generation, device, address, role)))
@@ -1157,6 +1182,21 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
         for item in items:
             name, address = labels.get((item["device_id"], item["address_id"], item["role"]), (None, None))
             item.update(device_name=name, current_address=address)
+    # Exact bounded index evidence; never read all Raw files while listing.
+    if raw_candidates:
+        with site.transaction_guard(), closing(site._open("history")) as history:
+            history.execute("BEGIN")
+            _verify_collection_schema(history,"history")
+            matches={row[0]:row[1:] for row in history.execute(
+                "SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,"
+                "observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator "
+                "FROM collection_history_index WHERE task_id IN ("+",".join("?" for _ in raw_candidates)+")",
+                tuple(raw_candidates),
+            )}
+        for item in items:
+            key=item["task_id"]
+            if key in raw_candidates and matches.get(key)==raw_candidates[key]:
+                item["raw_receipt_sha256"]=raw_candidates[key][11]
     qp_evidence = read_task_page_quick_ping_facts(site, qp_targets)
     matched, unknown_time_count = [], 0
     for item in items:

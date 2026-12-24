@@ -1,11 +1,13 @@
 """Read-only persisted task history for the normal enrolled product."""
 from contextlib import contextmanager
 from sqlite3 import DatabaseError
+from hashlib import sha256
+import re
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
-from netconsole.core.v2_integer_identity import encode_id
-from netconsole.repositories.v2_persistent_collection_tasks import read_persisted_task_page
+from netconsole.core.v2_integer_identity import encode_id, require_id
+from netconsole.repositories.v2_persistent_collection_tasks import read_persisted_task_page, read_exact_persisted_task_raw, read_collection_task
 
 _NO_STORE = {"Cache-Control": "no-store"}
 
@@ -65,3 +67,38 @@ def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime, 
         return {"site_id": site_id, "launch_id": launch_id, "items": rows, "unknown_time_count": unknown_time_count,
                 "next_cursor": None if next_cursor is None else encode_id(next_cursor),
                 **({"evidence":"MANIFEST_BOUND_TASK_HISTORY"} if stopped_copy else {})}
+
+    if not stopped_copy:
+        @app.get("/api/v2/integer/tasks/history/{task_id}/raw")
+        def task_raw(request: Request, task_id: str, site_id: str, requested_launch_id: str,
+                     session_id: str, receipt_sha256: str):
+            if getattr(request.state,"desktop_session_authenticated",False) is not True:
+                raise HTTPException(401,"desktop session required",headers=_NO_STORE)
+            if (site_id,requested_launch_id)!=(str(site.site_id),launch_id) or not site.active():
+                raise HTTPException(409,"selected site/runtime changed",headers=_NO_STORE)
+            if sorted(key for key,_ in request.query_params.multi_items())!=["receipt_sha256","requested_launch_id","session_id","site_id"]:
+                raise HTTPException(400,"invalid exact task Raw query",headers=_NO_STORE)
+            try:
+                if not all(re.fullmatch(r"[1-9][0-9]{0,18}",value) for value in (task_id,session_id)) or not re.fullmatch(r"[a-f0-9]{64}",receipt_sha256):
+                    raise ValueError
+                task,session=require_id(int(task_id)),require_id(int(session_id))
+            except ValueError:
+                raise HTTPException(400,"invalid exact task Raw identity",headers=_NO_STORE) from None
+            try:
+                with read_owner() as owned:
+                    evidence,payload=read_exact_persisted_task_raw(owned,task,session,receipt_sha256)
+                    status=read_collection_task(owned,task)
+                    expected_state={"OBSERVED":"COMPLETED","RAW_ONLY":"RAW_ONLY","FAILED":"FAILED"}.get(evidence.outcome)
+                    if (expected_state is None or status is None or
+                        (evidence.site_id,evidence.task_id,evidence.session_id,evidence.raw_receipt_sha256)!=(site.site_id,task,session,receipt_sha256)
+                        or (status.task_id,status.session_id,status.operation,status.state,status.outcome,status.fact_count,status.completed_at_ns)
+                        !=(task,session,evidence.operation,expected_state,evidence.outcome,evidence.fact_count,evidence.observed_at_ns)):
+                        raise ValueError("exact committed Tasks/History Raw binding differs")
+            except LookupError:
+                raise HTTPException(404,"persisted task Raw evidence not found",headers=_NO_STORE) from None
+            except (OSError,ValueError,TypeError,RuntimeError,DatabaseError):
+                raise HTTPException(409,"persisted task Raw evidence unavailable or invalid scope",headers=_NO_STORE) from None
+            if not site.active():
+                raise HTTPException(409,"selected site/runtime changed",headers=_NO_STORE)
+            return Response(payload,media_type="application/octet-stream",headers={**_NO_STORE,
+                "X-NetConsole-Raw-Receipt-SHA256":receipt_sha256,"X-NetConsole-Raw-Payload-SHA256":sha256(payload).hexdigest()})

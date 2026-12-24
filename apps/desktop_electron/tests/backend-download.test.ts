@@ -19,6 +19,36 @@ afterEach(async () => {
 })
 
 describe('backend download manager', () => {
+  it('saves only exact persisted task raw with current session and matching receipt without overwrite',async()=>{
+    const scope={siteId:'8',launchId:'a'.repeat(32)}
+    const request={apiPath:'/api/v2/integer/tasks/history/71/raw',query:{site_id:'8',requested_launch_id:scope.launchId,
+       session_id:'72',receipt_sha256:'b'.repeat(64)},suggestedName:'history.raw'}
+    for(const change of [{site_id:'9'},{session_id:'0'},{session_id:'9223372036854775808'},{receipt_sha256:'wrong'},{extra:'yes'}])
+      expect(()=>validatePersistentArtifactRequest({...request,query:{...request.query,...change}},scope)).toThrow()
+    expect(()=>validatePersistentArtifactRequest({...request,query:{site_id:'8',requested_launch_id:scope.launchId}},scope)).toThrow()
+    expect(()=>validatePersistentArtifactRequest({...request,destinationPath:'C:/unsafe.raw'},scope)).toThrow()
+    const directory=await tempDirectory(),bytes=Buffer.from([0,1,255,3])
+    let target=resolve(directory,'history.raw'),bad=false
+    let observed=''
+    const server=await loopbackServer(async(req,res)=>{
+      observed=req.url??''
+      res.writeHead(200,{'Cache-Control':'no-store','Content-Length':bytes.length,'Content-Type':'application/octet-stream',
+        'x-netconsole-raw-receipt-sha256':bad?'d'.repeat(64):request.query.receipt_sha256,
+        'x-netconsole-raw-payload-sha256':createHash('sha256').update(bytes).digest('hex')})
+      res.end(bytes)
+    })
+    const manager=new BackendDownloadManager({backend:{getRuntimeInfo:()=>({baseUrl:server.origin,apiToken:'f'.repeat(48)})},
+      dialog:{showSaveDialog:async()=>({canceled:false,filePath:target})},window:{},pathRegistry:new GrantedPathRegistry()})
+    const download=()=>manager.download(validatePersistentArtifactRequest(request,scope))
+    expect((await download()).status).toBe('saved')
+    expect(Object.fromEntries(new URL(observed,server.origin).searchParams)).toEqual(request.query)
+    expect(await readFile(target)).toEqual(bytes)
+    expect((await download()).status).toBe('failed')
+    bad=true;target=resolve(directory,'wrong.raw')
+    expect((await download()).status).toBe('failed')
+    expect(await readdir(directory)).toEqual(['history.raw'])
+    await manager.shutdown()
+  })
   it('saves only explicitly selected current wireless observation without overwrite, validates scope, MIME and actual hash',async()=>{
     const scope={siteId:'8',launchId:'a'.repeat(32)}
     const request={apiPath:'/api/v2/integer/local-diagnostic/wireless-export',query:{site_id:scope.siteId,

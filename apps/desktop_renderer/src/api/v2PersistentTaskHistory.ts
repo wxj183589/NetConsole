@@ -23,6 +23,7 @@ export interface PersistedTaskRow {
   device_name: string | null; current_address: string | null
   admitted_at_ns: IntegerWireId | null; completed_at_ns: IntegerWireId | null
   outcome: string | null; fact_count: number | null
+  raw_receipt_sha256?:string|null
   quick_ping_fact_evidence: 'COMMITTED_HISTORY' | 'UNAVAILABLE' | null
   first_probe_received_at: string | null; last_probe_received_at: string | null
 }
@@ -62,6 +63,9 @@ export async function readPersistedTaskHistory(scope: {siteId: string; launchId:
       || row.completed_at_ns !== null && !integerQuickPingIdText(row.completed_at_ns)
       || row.fact_count !== null && (!Number.isSafeInteger(row.fact_count) || row.fact_count < 0))
       throw Error('历史任务证据无效')
+    if(row.raw_receipt_sha256!=null&&(!/^[a-f0-9]{64}$/.test(row.raw_receipt_sha256)||row.operation==='QUICK_PING'||
+      !((row.state==='COMPLETED'&&row.outcome==='OBSERVED')||(row.state==='RAW_ONLY'&&row.outcome==='RAW_ONLY')||(row.state==='FAILED'&&row.outcome==='FAILED'))))
+      throw Error('历史任务原始证据绑定无效')
     if (row.operation === 'QUICK_PING' && row.state === 'COMPLETED') {
       if (row.quick_ping_fact_evidence === 'COMMITTED_HISTORY') {
         if (row.fact_count !== 3 || !row.first_probe_received_at || !row.last_probe_received_at ||
