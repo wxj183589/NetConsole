@@ -639,7 +639,7 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
         assert {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} == primary_before
 
 
-@pytest.mark.parametrize("disk_hold,multi_hb,cancel_multi,resume_after_hold,partial_resume,local_stop_mode", [(True,False,False,False,False,None),(False,False,False,False,False,None),(False,True,False,False,False,None),(False,True,True,False,False,None),(True,False,False,True,False,None),(True,False,False,True,True,None),(False,True,False,False,False,"owned"),(False,True,False,False,False,"independent"),(True,True,False,True,False,"resumed")])
+@pytest.mark.parametrize("disk_hold,multi_hb,cancel_multi,resume_after_hold,partial_resume,local_stop_mode", [(True,False,False,False,False,None),(False,False,False,False,False,None),(False,True,False,False,False,None),(False,True,True,False,False,None),(True,False,False,True,False,None),(True,False,False,True,True,None),(False,True,False,False,False,"owned"),(False,True,False,False,False,"independent"),(True,True,False,True,False,"resumed"),(True,True,False,False,False,"hold_exact")])
 def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(monkeypatch, tmp_path, enrolled, request, disk_hold,multi_hb,cancel_multi,resume_after_hold,partial_resume,local_stop_mode):
     """Two real native persisted rounds, one continuous Syslog socket owner."""
     import json
@@ -854,6 +854,52 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
             assert held["cycle"]["fault"]=="RESOURCE_HOLD" and held["cycle"]["rounds_completed"]==2
             assert held["owners"]["syslog"]["state"]==expected_syslog
             assert client.post(endpoint,params=scope,headers=headers,json=selection).status_code==503
+            if local_stop_mode=="hold_exact":
+                from netconsole.backend.v2_product_runtime_syslog import ProductRuntimeSyslog
+                from test_v2_persistent_syslog_raw_run import assert_synthetic_syslog_raw_hashes
+
+                current=held["ground_syslog_run"]
+                assert current["state"]=="STOP_AVAILABLE" and held["state"]=="OPEN"
+                assert not held["cycle"]["active"] and not held["terminal_for_launch"]
+                marker,=control.glob("syslog-runtime-*-allocated.proof")
+                marker_bytes=marker.read_bytes()
+                _wait(lambda:client.get(url+"syslog/status",params=scope,headers=headers).json()["traffic"]["UDP"]["raw_confirmed_records"]==2)
+                original=b"<34>Dec 22 12:00:00 host resource-hold-before-exact-stop"
+                with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+                    udp.sendto(original,("127.0.0.1",config.port))
+                _wait(lambda:client.get(url+"syslog/status",params=scope,headers=headers).json()["traffic"]["UDP"]["raw_confirmed_records"]==3)
+                endpoint=url+f"unattended/syslog-runs/{current['run_id']}/stop"
+                exact=scope|{"session_id":current["session_id"]}
+                wrong=scope|{"session_id":str(int(current["session_id"])+1)}
+                assert client.post(endpoint,params=wrong,headers=headers).status_code==403
+                assert not list(control.glob("syslog-runtime-*-closed.proof"))
+                with monkeypatch.context() as delayed:
+                    delayed.setattr(ProductRuntimeSyslog,"stop",lambda self:False)
+                    pending=client.post(endpoint,params=exact,headers=headers)
+                    assert pending.status_code==202 and not pending.json()["archive_confirmed"]
+                    outage=client.get(url+"unattended/status",params=scope,headers=headers).json()
+                    assert outage["ground_syslog_run"]=={**current,"state":"UNCONFIRMED"}
+                    assert outage["cycle"]["fault"]=="RESOURCE_HOLD"
+                def exact_drain():
+                    result=client.post(endpoint,params=exact,headers=headers)
+                    assert result.status_code in (200,202),result.text
+                    if result.status_code==200:
+                        body=result.json()
+                        assert body["archive_confirmed"] and body["drain"]=="DRAINED"
+                        assert (body["run_id"],body["session_id"])==(current["run_id"],current["session_id"])
+                    return result.status_code==200
+                _wait(exact_drain)
+                stopped=client.get(url+"unattended/status",params=scope,headers=headers).json()
+                assert stopped["state"]=="OPEN" and not stopped["terminal_for_launch"]
+                assert stopped["cycle"]["fault"]=="RESOURCE_HOLD" and stopped["cycle"]["rounds_completed"]==2
+                assert stopped["ground_syslog_run"]=={**current,"state":"ARCHIVED"}
+                assert stopped["owners"]["syslog"]["state"]=="STOPPED"
+                assert list(control.glob("syslog-runtime-*-allocated.proof"))==[marker] and marker.read_bytes()==marker_bytes
+                assert len(list(control.glob("syslog-runtime-*-closed.proof")))==1
+                assert_synthetic_syslog_raw_hashes(leaf, (
+                    b"<34>Dec 22 12:00:00 host round-1",b"<34>Dec 22 12:00:00 host round-2",original,
+                ),expected_runs=1)
+                return
             if resume_after_hold:
                 # The existing listener keeps its native socket, allocation,
                 # receipt order and originals while no new finite round starts.
