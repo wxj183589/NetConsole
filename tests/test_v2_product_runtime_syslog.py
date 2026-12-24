@@ -2589,6 +2589,117 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
     assert rows==[] and [item[0] for item in history_rows]==(["DRAIN_UNCONFIRMED"]*(2 if case=="bounded" else 1) if case in {"bound","bounded"} else [])
 
 
+def test_native_syslog_abandoned_recovery_skips_damaged_newer_run(monkeypatch, tmp_path, enrolled):
+    from hashlib import sha256
+
+    from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
+    from netconsole.backend import v2_product_runtime_syslog_history as replay
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from test_v2_persistent_syslog_raw_run import synthetic_syslog_task_state
+
+    owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    for module in (raw, history, segment):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    for module in (raw, evidence):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    for module in (evidence, replay):
+        monkeypatch.setattr(module, "_protected_profile", protected)
+    monkeypatch.setattr(segment, "_publish_approved_empty_pair", lambda *a, **kw: pair._publish_approved_empty_pair(
+        *a, **kw, write_and_flush=lambda path, data: path.write_bytes(data)))
+
+    def process_loss(self, *, clean):
+        if self.writer is not None:
+            self.writer = None
+            self.resources.close()
+            self.stop_failed = True
+            raise OSError("fixture process loss before Raw close")
+
+    headers = {"x-netconsole-session": "a" * 32}
+    url = "/api/v2/integer/syslog"
+    config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
+
+    def scope(runtime):
+        return {"site_id": str(runtime.enrollment.site_id), "launch_id": runtime.launch_id}
+
+    def open_catalog(runtime):
+        return catalog.open_v2_persistent_catalog(
+            runtime.enrollment, session_token="a" * 32, launch_id=runtime.launch_id,
+            runtime_admission=runtime, live_static_enrollment=runtime.live_static_enrollment,
+        )
+
+    def leave_abandoned(runtime, *, initialize=False):
+        with monkeypatch.context() as loss:
+            loss.setattr(desktop._NativeRunHandoff, "finish", process_loss)
+            if not initialize:
+                def unavailable(*_args):
+                    raise OSError("fixture recovery temporarily unavailable")
+
+                loss.setattr(replay, "recover_latest_unclosed_syslog_tasks", unavailable)
+            with pytest.raises(RuntimeError, match="Syslog owner drain remains unconfirmed"), open_catalog(
+                runtime
+            ) as app, TestClient(app) as client:
+                params = scope(runtime)
+
+                def status():
+                    return client.get(url + "/status", params=params, headers=headers).json()
+
+                if initialize:
+                    assert client.post("/api/v2/integer/runtime/local-source", params=params, headers=headers,
+                                       json={"device_id": "11", "address_id": "22"}).status_code == 200
+                    assert client.put(url + "/config", params=params, headers=headers, json={
+                        **config.as_settings(), "expected_revision": status()["saved_listener"]["revision"],
+                    }).status_code == 200
+                start = client.post(url + "/reopen", params=params, headers=headers)
+                assert start.status_code == 200, start.text
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                    udp.sendto(b"<34>Dec 22 12:00:00 host process-loss", ("127.0.0.1", config.port))
+                    _wait(lambda: status()["traffic"]["UDP"]["raw_confirmed_records"] == 1)
+                assert client.post(url + "/stop", params=params, headers=headers).status_code == 503
+                assert runtime.collector_guard_drained
+
+    leave_abandoned(owned, initialize=True)
+    middle = ProductRuntimeAdmission(owned._selection, owned._receipt, "b" * 32)
+    leave_abandoned(middle)
+    old, newer = sorted((leaf / "raw" / "syslog").glob("run-*"))
+    old_id, newer_id = (int(path.name.split("-")[1]) for path in (old, newer))
+    old_proof, = control.glob(f"syslog-runtime-*-run-{old_id}-*-1.proof")
+    newer_proof, = control.glob(f"syslog-runtime-*-run-{newer_id}-*-1.proof")
+    old_image = json.loads(old_proof.read_bytes())
+    bad_image = json.loads(newer_proof.read_bytes())
+    assert old_image["schema"] == bad_image["schema"] == 2
+    old_task, newer_task = int(old_image["task_id"]), int(bad_image["task_id"])
+    assert synthetic_syslog_task_state(leaf, old_task) == synthetic_syslog_task_state(leaf, newer_task) == "RUNNING"
+    bad_image["task_session_id"] = str(int(bad_image["task_session_id"]) + 999)
+    newer_proof.write_bytes(segment._canonical(bad_image))
+    before = {path: path.read_bytes() for path in (*old.iterdir(), *newer.iterdir(), old_proof, newer_proof)}
+
+    restarted = ProductRuntimeAdmission(owned._selection, owned._receipt, "c" * 32)
+    with open_catalog(restarted) as app, TestClient(app) as client:
+        started = client.post(url + "/reopen", params=scope(restarted), headers=headers)
+        assert started.status_code == 200, started.text
+        recovery = started.json()["finalization_recovery"]
+        assert recovery["abandoned_recovery_state"] == "UNCONFIRMED"
+        assert recovery["abandoned_more_segments"]
+        assert recovery["abandoned_confirmed_segments"] == 1
+        assert synthetic_syslog_task_state(leaf, old_task) == "DRAIN_UNCONFIRMED"
+        assert synthetic_syslog_task_state(leaf, newer_task) == "RUNNING"
+        with restarted.hold_site() as (site, _, __):
+            item = replay.read_collection_history_task(site, old_task)
+            assert (item.session_id, item.outcome, item.fact_count, item.raw_locator, item.raw_receipt_sha256) == (
+                int(old_image["task_session_id"]), "DRAIN_UNCONFIRMED", 1, f"syslog/{old.name}/1.raw",
+                sha256(before[old / "1.receipt"]).hexdigest(),
+            )
+            assert replay.read_collection_history_task(site, newer_task) is None
+        assert client.post(url + "/stop", params=scope(restarted), headers=headers).status_code == 200
+
+    assert {path for run in (old, newer) for path in run.iterdir()} == set(before) - {old_proof, newer_proof}
+    assert all(path.read_bytes() == data for path, data in before.items())
+    rows, history_rows = runtime_syslog_finalization_rows(leaf)
+    assert rows == [] and [item[0] for item in history_rows] == ["DRAIN_UNCONFIRMED"]
+    assert len(tuple((leaf / "raw" / "syslog").glob("run-*"))) == 3
+
+
 @pytest.mark.parametrize("one_shot,independent_during_cycle",[(False,False),(True,False),(False,True)])
 def test_ground_single_syslog_plan_stops_exact_run_without_closing_launch(monkeypatch,tmp_path,enrolled,one_shot,independent_during_cycle):
     from hashlib import sha256

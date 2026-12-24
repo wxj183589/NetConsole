@@ -68,8 +68,8 @@ def _runtime_run_evidence(runtime,control,held,site,run_id,session_id,stream_id,
 _ABANDONED_SEGMENT_BUDGET=128
 
 
-def recover_latest_unclosed_syslog_tasks(runtime, latest):
-    """Conservatively reconcile the latest old unsealed run's confirmed prefix.
+def recover_latest_unclosed_syslog_tasks(runtime, candidates, more_runs):
+    """Conservatively reconcile confirmed prefixes of bounded old unsealed runs.
 
     Discovery is a bounded, read-only filesystem hint; no name supplies
     authority. Exclusive native site lease + different allocation launch +
@@ -78,73 +78,76 @@ def recover_latest_unclosed_syslog_tasks(runtime, latest):
     no Facts are parsed, and no old schema-1 proof supplies missing Task IDs.
     """
     result={"abandoned_recovery_state":"NONE","abandoned_confirmed_segments":0,"abandoned_more_segments":False}
-    if latest is None:return result
-    require_id(latest)
-    with runtime.hold_site(exclusive=True) as (site,root,held), runtime.hold_local_source(site) as identity,             _protected_profile(runtime._selection.location.directory) as control:
-        location=runtime._selection.location
-        if (control.volume_id,control.file_id)!=(location.volume_id,location.file_id):
-            raise PermissionError("Syslog abandoned-run CONTROL changed")
-        # Candidate came from the existing high-water scan, never from a
-        # caller or renderer. Exact absence is rechecked under native pins.
-        result["abandoned_recovery_state"]="UNCONFIRMED"
-        evidence,launch,source=_runtime_allocation_evidence(runtime,control,held,site,latest,latest,latest)
-        if launch==runtime.launch_id or source!=(str(identity.source_id),str(identity.generation_id)):
-            return result
-        try:
-            evidence.read_close(static_file_id=runtime.pins.static_file_id,history_file_id=runtime.pins.history_file_id)
-        except FileNotFoundError:
-            pass
-        else:
-            return result
-        try:
-            prefix=read_native_syslog_abandoned_prefix(site,latest)
-        except (OSError,ValueError,RuntimeError,sqlite3.DatabaseError):
-            result["abandoned_more_segments"]=True
-            return result
-        for segment_id in range(prefix+1,min(prefix+_ABANDONED_SEGMENT_BUDGET+1,1<<63)):
-            try:
-                witness,admission=evidence.read_bound_segment(segment_id)
-            except FileNotFoundError:
-                # No further *confirmed* contiguous prefix is known. Never
-                # interpret a partial Raw file or a missing proof as absence.
-                return result
-            except (OSError,ValueError,RuntimeError,TypeError,sqlite3.DatabaseError):
-                result["abandoned_more_segments"]=True
-                return result
-            try:
-                with ExitStack() as pins:
-                    slot,seal=witness.slot,witness.seal
-                    run=_pin_segment_directory(site,root,pins,slot)
-                    try:
-                        _pin_raw_object(root,run/"run.closed",pins)
-                    except FileNotFoundError:
-                        pass
-                    else:
-                        raise PermissionError("Syslog abandoned run gained a close marker")
-                    _verified,_payload,_receipt=_read_held_segment_evidence(root,run,pins,slot,seal)
-                    status=read_collection_task(site,admission.task_id)
-                    if status is None or (status.task_id,status.session_id,status.operation)!=(admission.task_id,admission.session_id,"SYSLOG"):
-                        raise PermissionError("Syslog abandoned segment Task identity differs")
-                    if status.state=="RUNNING" and status.outcome is None:
-                        locator=f"syslog/run-{latest}-session-{latest}-stream-{latest}/{segment_id}.raw"
-                        finish_collection_task(site,admission,outcome="DRAIN_UNCONFIRMED",fact_count=seal.count,
-                            raw_receipt_sha256=seal.receipt_sha256,raw_file_id=slot.raw_file_id,receipt_file_id=slot.receipt_file_id,
-                            raw_locator=locator,error_code="SYSLOG_RAW_STOP_UNCONFIRMED")
-                        task=read_collection_task(site,admission.task_id)
-                        item=read_collection_history_task(site,admission.task_id)
-                        if (task is None or item is None or task.state!="DRAIN_UNCONFIRMED" or
-                            (item.task_id,item.session_id,item.outcome,item.fact_count,item.raw_locator,item.raw_receipt_sha256,item.raw_file_id,item.receipt_file_id)
-                            !=(admission.task_id,admission.session_id,"DRAIN_UNCONFIRMED",seal.count,locator,seal.receipt_sha256,slot.raw_file_id,slot.receipt_file_id)):
-                            raise ValueError("Syslog abandoned Task terminal readback unconfirmed")
-                        result["abandoned_confirmed_segments"]+=1
-            except (OSError,ValueError,RuntimeError,TypeError,sqlite3.DatabaseError):
-                # Preserve independently confirmed earlier terminal updates;
-                # never hide partial progress after a later damaged segment.
-                result["abandoned_more_segments"]=True
-                return result
-        # Never assert full coverage when the bounded prefix is exhausted.
-        result["abandoned_more_segments"]=True
+    if not candidates:
         return result
+    location = runtime._selection.location
+    with (
+        runtime.hold_site(exclusive=True) as (site, root, _),
+        runtime.hold_local_source(site) as identity,
+        _protected_profile(location.directory) as control,
+    ):
+        if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
+            raise PermissionError("Syslog abandoned-run CONTROL changed")
+        result["abandoned_recovery_state"] = "UNCONFIRMED"
+        result["abandoned_more_segments"] = more_runs
+        budget = iter(range(_ABANDONED_SEGMENT_BUDGET))
+        for run_id in candidates:
+            try:
+                with ExitStack() as held:
+                    _recover_unclosed_syslog_tasks(runtime, control, held, site, root, identity, run_id, budget, result)
+            except (OSError,ValueError,RuntimeError,TypeError,sqlite3.DatabaseError):
+                # This candidate cannot prove its next segment. Keep any
+                # earlier terminal readback and try the next independent run.
+                result["abandoned_more_segments"] = True
+    return result
+
+
+def _recover_unclosed_syslog_tasks(runtime, control, held, site, root, identity, run_id, budget, result):
+    # Filesystem names are only discovery hints, not permission to write.
+    evidence, launch, source = _runtime_allocation_evidence(runtime, control, held, site, run_id, run_id, run_id)
+    if launch == runtime.launch_id or source != (str(identity.source_id), str(identity.generation_id)):
+        return
+    try:
+        evidence.read_close(static_file_id=runtime.pins.static_file_id, history_file_id=runtime.pins.history_file_id)
+    except FileNotFoundError:
+        pass
+    else:
+        return
+    prefix = read_native_syslog_abandoned_prefix(site, run_id)
+    for segment_id in range(prefix + 1, 1 << 63):
+        if next(budget, None) is None:
+            result["abandoned_more_segments"] = True
+            return
+        try:
+            witness, admission = evidence.read_bound_segment(segment_id)
+        except FileNotFoundError:
+            # Do not jump a hole or infer absence of unverified Raw.
+            return
+        with ExitStack() as pins:
+            slot,seal=witness.slot,witness.seal
+            run=_pin_segment_directory(site,root,pins,slot)
+            try:
+                _pin_raw_object(root,run/"run.closed",pins)
+            except FileNotFoundError:
+                pass
+            else:
+                raise PermissionError("Syslog abandoned run gained a close marker")
+            _verified,_payload,_receipt=_read_held_segment_evidence(root,run,pins,slot,seal)
+            status=read_collection_task(site,admission.task_id)
+            if status is None or (status.task_id,status.session_id,status.operation)!=(admission.task_id,admission.session_id,"SYSLOG"):
+                raise PermissionError("Syslog abandoned segment Task identity differs")
+            if status.state=="RUNNING" and status.outcome is None:
+                locator=f"syslog/run-{run_id}-session-{run_id}-stream-{run_id}/{segment_id}.raw"
+                finish_collection_task(site,admission,outcome="DRAIN_UNCONFIRMED",fact_count=seal.count,
+                    raw_receipt_sha256=seal.receipt_sha256,raw_file_id=slot.raw_file_id,receipt_file_id=slot.receipt_file_id,
+                    raw_locator=locator,error_code="SYSLOG_RAW_STOP_UNCONFIRMED")
+                task=read_collection_task(site,admission.task_id)
+                item=read_collection_history_task(site,admission.task_id)
+                if (task is None or item is None or task.state!="DRAIN_UNCONFIRMED" or
+                    (item.task_id,item.session_id,item.outcome,item.fact_count,item.raw_locator,item.raw_receipt_sha256,item.raw_file_id,item.receipt_file_id)
+                    !=(admission.task_id,admission.session_id,"DRAIN_UNCONFIRMED",seal.count,locator,seal.receipt_sha256,slot.raw_file_id,slot.receipt_file_id)):
+                    raise ValueError("Syslog abandoned Task terminal readback unconfirmed")
+                result["abandoned_confirmed_segments"]+=1
 
 
 class _RecoveryPageExhausted(Exception):
