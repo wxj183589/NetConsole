@@ -51,10 +51,13 @@ class HistoryIndexSelection:
     role: str
     received_from: str
     received_before: str
+    collection_id: int | None = None
 
     def __post_init__(self):
         require_id(self.device_id)
         require_id(self.address_id)
+        if self.collection_id is not None:
+            require_id(self.collection_id)
         if (type(self.kind) is not str or self.kind not in {"QUICK_PING", "HEARTBEAT"}
                 or type(self.role) is not str or self.role not in {"PRIMARY", "BACKUP"}):
             raise ValueError("exact supported History kind and management address role required")
@@ -67,6 +70,7 @@ class HistoryIndexSelection:
         return (
             (self.kind, self.device_id, self.address_id, self.role)
             == (requested.kind, requested.device_id, requested.address_id, requested.role)
+            and (self.collection_id is None or self.collection_id == requested.collection_id)
             and self.received_from <= requested.received_from < requested.received_before <= self.received_before
         )
 

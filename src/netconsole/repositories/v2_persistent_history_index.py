@@ -164,6 +164,9 @@ def _read_page(db, site_id, selection, after, limit):
                f"received_at,{_HISTORY_RECEIVED_MS},{task},{launch}")
     source = f"FROM {table} INDEXED BY {index} WHERE device_id=? AND address_id=? AND role=?"
     args = (selection.device_id, selection.address_id, selection.role)
+    if selection.collection_id is not None:
+        source += f" AND {key}=?"
+        args += (selection.collection_id,)
     # No silent omission of timestamps SQLite cannot normalize for this target.
     if db.execute(f"SELECT 1 {source} AND {_HISTORY_RECEIVED_MS} IS NULL LIMIT 1", args).fetchone():
         raise HistoryIndexUnavailable("selected History has unindexable receive timestamps")

@@ -10,6 +10,7 @@ export interface V2UnattendedExportSelection {
   before: string
   deviceId?: string
   addressId?: string
+  collectionId?: string
   targets?: readonly { deviceId: string; addressId: string }[]
 }
 
@@ -18,13 +19,14 @@ export function v2UnattendedHistoryDownloadRequest(selection: V2UnattendedExport
   const targets = selection.targets
   if (targets !== undefined) {
     const validId = (id: string) => /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
-    if (selection.operation === 'SYSLOG' || selection.deviceId !== undefined || selection.addressId !== undefined
+    if (selection.operation === 'SYSLOG' || selection.deviceId !== undefined || selection.addressId !== undefined || selection.collectionId !== undefined
       || targets.length < 1 || targets.length > 16 || targets.some(t => !validId(t.deviceId) || !validId(t.addressId))
       || new Set(targets.map(t => t.deviceId + ':' + t.addressId)).size !== targets.length) throw new Error('V2 多地址导出范围无效')
   }
   if (targets === undefined && selection.operation === 'PROBE_COMBINED') throw new Error('联合探测导出必须明确选择管理地址')
   if (targets === undefined && selection.operation !== 'SYSLOG' && (!selection.deviceId || !selection.addressId)) throw new Error('V2 导出缺少整数设备或地址')
-  if (selection.operation === 'SYSLOG' && (selection.deviceId || selection.addressId)) throw new Error('Syslog V2 导出不接受设备或地址筛选')
+  if (selection.operation === 'SYSLOG' && (selection.deviceId || selection.addressId || selection.collectionId !== undefined)) throw new Error('Syslog V2 导出不接受设备或地址筛选')
+  if (selection.collectionId !== undefined && (!/^[1-9][0-9]{0,18}$/.test(selection.collectionId) || BigInt(selection.collectionId) > 9223372036854775807n)) throw new Error('V2 运行或会话筛选无效')
   const query: Record<string, string> = {
     site_id: selection.siteId,
     requested_launch_id: selection.launchId,
@@ -39,6 +41,7 @@ export function v2UnattendedHistoryDownloadRequest(selection: V2UnattendedExport
     query.device_id = selection.deviceId!
     query.address_id = selection.addressId!
   }
+  if (selection.collectionId !== undefined) query.collection_id = selection.collectionId
   return {
     apiPath: '/api/v2/integer/unattended/history/export',
     query,

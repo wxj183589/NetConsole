@@ -128,7 +128,7 @@ def install_persistent_history_index_route(
     def history_index(
         request: Request, response: Response, site_id: str, requested_launch_id: str, kind: str,
         device_id: str, address_id: str, role: str, received_from: str, received_before: str,
-        after_received_utc: str | None = None, after_collection_id: str | None = None, after_sequence: str | None = None,
+        collection_id: str | None = None, after_received_utc: str | None = None, after_collection_id: str | None = None, after_sequence: str | None = None,
         limit: int = Query(default=32, ge=1, le=100),
     ):
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
@@ -138,14 +138,15 @@ def install_persistent_history_index_route(
         keys = [key for key, _ in request.query_params.multi_items()]
         if len(keys) != len(set(keys)) or set(keys) - {
             "site_id", "requested_launch_id", "kind", "device_id", "address_id", "role",
-            "received_from", "received_before", "after_received_utc", "after_collection_id", "after_sequence", "limit",
+            "received_from", "received_before", "collection_id", "after_received_utc", "after_collection_id", "after_sequence", "limit",
         }:
             raise HTTPException(400, "invalid History metadata query", headers=_NO_STORE)
         if reader is None and runtime_admission is None:
             raise HTTPException(403, "operator History metadata approval required", headers=_NO_STORE)
         try:
             selection = HistoryIndexSelection(kind, _id(device_id), _id(address_id), role,
-                                              history_utc_millis(received_from), history_utc_millis(received_before))
+                                              history_utc_millis(received_from), history_utc_millis(received_before),
+                                              None if collection_id is None else _id(collection_id))
             cursor = None
             values = (after_received_utc, after_collection_id, after_sequence)
             if any(value is not None for value in values):
@@ -183,6 +184,7 @@ def install_persistent_history_index_route(
             "site_id": encode_id(enrollment.site_id), "launch_id": launch_id, "kind": kind,
             "device_id": encode_id(selection.device_id), "address_id": encode_id(selection.address_id), "role": role,
             "received_from": selection.received_from, "received_before": selection.received_before,
+            "collection_id": None if selection.collection_id is None else encode_id(selection.collection_id),
             "evidence": "COMMITTED_FACT_METADATA_ONLY", "coverage": "RAW_ONLY_OR_MISSING_NOT_ENUMERATED",
             "items": [_wire_item(item, kind) for item in items], "has_more": more,
             "next_cursor": _wire_cursor(items[-1].cursor()) if more else None,
