@@ -174,6 +174,7 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
                 db.execute("UPDATE switch_port_facts SET ports_json='[]' WHERE task_id=?",(task_id,))
             with pytest.raises(ValueError,match="immutable Facts differ"):
                 owner.read_collection_evidence(int(task_id))
+            assert client.get(path,params=params,headers=headers).status_code==503
             assert prepare("d"*32,primary)["scope"]["role"]=="PRIMARY"
             assert private({"command":"cancel-runtime-collection","operation":"switch-port-inventory","request_id":"d"*32,
                 "site_id":str(site.site_id),"launch_id":f.launch})["status"]=="cancelled"
@@ -319,3 +320,108 @@ def test_two_selected_switches_share_finite_scheduler_and_exact_task_ownership(o
         assert f.runtime.collector_guard_drained
         assert prepare("d"*32,device_a,alternate)["status"]=="prepared"
         assert owner.cancel("d"*32)
+
+
+def test_native_switch_port_cold_current_refuses_raw_only_projection_after_index_boundary(ordinary,monkeypatch):
+    """A confirmed Raw pair and projected Facts are not terminal task proof."""
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task,read_collection_history_task,read_collection_raw_evidence
+    f=ordinary;site=f.site
+    device=site.register_device("Switch at interruption",kind="switch")
+    address=site.register_management_address(device,"PRIMARY","192.0.2.81")
+    write_device_metadata(site,device,vendor="H3C",model=None,serial=None,expected_updated_at_ns=None)
+    for module in (raw,fixed):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",admission.pin_persistent_windows_root)
+        monkeypatch.setattr(module,"_reserve_persistent_v2_collector",admission._reserve_persistent_v2_collector)
+    monkeypatch.setattr(raw,"runtime_mode",lambda:RuntimeMode.DESKTOP)
+    monkeypatch.setattr(ports,"runtime_mode",lambda:RuntimeMode.DESKTOP)
+    original=raw._publish_approved_empty_pair
+    monkeypatch.setattr(raw,"_publish_approved_empty_pair",lambda *a,**kw:original(*a,**kw,write_and_flush=lambda p,b:p.write_bytes(b)))
+    outputs=dict(zip(ports._COMMANDS,(_INTERFACE,_LLDP,_OPTICAL),strict=True))
+    class Host:
+        host="192.0.2.81"
+        def send_command_timing(self,command,**kw):return outputs[command]
+    @contextmanager
+    def session(slot,*,credential_provider,**kw):
+        assert credential_provider(slot).slot==slot
+        yield Host()
+    monkeypatch.setattr(fixed,"open_native_switch_ssh_session",session)
+    @contextmanager
+    def live_scope(enrollment,**kwargs):
+        view=_ReadOnlySite(site.directory,site.site_id,Event(),domains=("static",))
+        try:yield view
+        finally:view.closed.set()
+    monkeypatch.setattr(product,"open_pinned_live_static_catalog_scope",live_scope)
+    budget=ResourceBudget()
+    def new_owner(runtime):
+        return ProductRuntimeSwitchPortCoordinator(runtime,"SWITCH_PORT_INVENTORY",budget=budget,
+            sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+    owner=new_owner(f.runtime)
+    out=StringIO()
+    def private(message):
+        assert runtime_finite_private_command(message,coordinators={"SWITCH_PORT_INVENTORY":owner},
+            site_id=site.site_id,launch_id=f.launch,running=lambda:True,output=out)
+        return json.loads(out.getvalue().splitlines()[-1])
+    def prepare(token):
+        scope=owner.prepare(device,address,token)
+        assert private({"command":"provide-switch-port-inventory-credential","request_id":token,"scope":scope,
+            "port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+    path="/api/v2/integer/catalog/switch-port-inventory"
+    params={"site_id":str(site.site_id),"requested_launch_id":f.launch,"device_id":str(device),"address_id":str(address)}
+    headers={DESKTOP_SESSION_HEADER:"b"*32}
+    def open_app(runtime,coord):
+        return product.open_v2_persistent_catalog(runtime.enrollment,session_token="b"*32,launch_id=runtime.launch_id,
+            live_static_enrollment=runtime.live_static_enrollment,runtime_admission=runtime,
+            runtime_finite_owners={"SWITCH_PORT_INVENTORY":coord})
+    prepare("b"*32)
+    with open_app(f.runtime,owner) as app,TestClient(app) as client:
+        first=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-switch-port-request":"b"*32})
+        assert first.status_code==200 and first.json()["status"]=="observed"
+        first_task=int(first.json()["task_id"])
+        with f.runtime.hold_site() as (native_site,_,__):
+            first_proof=read_collection_raw_evidence(native_site,first_task)
+        assert client.get(path,params=params,headers=headers).json()["status"]=="observed"
+        # Simulate interruption after the actual durable Dynamic+Facts commit,
+        # before the owner can acknowledge the projection. Native handling
+        # seals the original Raw as RAW_ONLY, not a completed observation.
+        publish=fixed.publish_approved_switch_ports
+        def commit_then_fail(projection,*,task_id):
+            assert publish(projection,task_id=task_id)==2
+            raise OSError("injected post-projection shutdown")
+        monkeypatch.setattr(fixed,"publish_approved_switch_ports",commit_then_fail)
+        prepare("c"*32)
+        second=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-switch-port-request":"c"*32})
+        assert second.status_code==200 and second.json()["status"]=="raw_only"
+        failed_task=int(second.json()["task_id"])
+        with f.runtime.hold_site() as (native_site,_,__):
+            assert read_collection_task(native_site,failed_task).state=="RAW_ONLY"
+            assert read_collection_history_task(native_site,failed_task).outcome=="RAW_ONLY"
+        with closing(site._open("history")) as db:
+            assert db.execute("SELECT count(*) FROM switch_port_facts WHERE task_id=?",(failed_task,)).fetchone()==(1,)
+    # Fresh native runtime owns no hot finite result. Exact stored Raw and
+    # Facts survive, but cannot masquerade as a completed dynamic snapshot.
+    restart=admission.ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,"d"*32)
+    cold=new_owner(restart)
+    before={p:p.read_bytes() for p in site.directory.rglob("*") if p.is_file()}
+    with open_app(restart,cold) as app,TestClient(app) as client:
+        result=client.get(path,params=params|{"requested_launch_id":restart.launch_id},headers=headers)
+        assert result.status_code==503,result.text
+        with restart.hold_site() as (native_site,_,__):
+            assert read_collection_raw_evidence(native_site,first_task)==first_proof
+            retained=read_collection_raw_evidence(native_site,failed_task)
+            assert retained[0].outcome=="RAW_ONLY" and retained[1]
+    assert all(path.read_bytes()==value for path,value in before.items())
+    # No automatic repair or deletion. A later explicitly invoked successful
+    # native capture may publish a new confirmed Current in the ordinary way.
+    monkeypatch.setattr(fixed,"publish_approved_switch_ports",publish)
+    final=admission.ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,"e"*32)
+    recovered=new_owner(final)
+    selected=recovered.prepare(device,address,"d"*32)
+    recovered.provide("d"*32,selected,22,"fixture","synthetic")
+    query=params|{"requested_launch_id":final.launch_id}
+    with open_app(final,recovered) as app,TestClient(app) as client:
+        third=client.post(path+"/collect",params=query,headers=headers|{"x-netconsole-switch-port-request":"d"*32})
+        assert third.status_code==200 and third.json()["status"]=="observed",third.text
+        assert client.get(path,params=query,headers=headers).json()["status"]=="observed"
+        with final.hold_site() as (native_site,_,__):
+            assert read_collection_raw_evidence(native_site,first_task)==first_proof
+            assert read_collection_raw_evidence(native_site,failed_task)==retained
