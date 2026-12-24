@@ -58,3 +58,23 @@ def map_fit_ap_state(state_raw: object) -> str:
     if text.startswith("R/"):
         return "\u8fd0\u884c"
     return text or "-"
+
+
+
+def classify_reported_fit_ap_state(item: dict) -> str:
+    """Classify only explicit, agreeing AP states; unknown is not offline."""
+    categories = set()
+    for key in ("state_raw", "state"):
+        value = item.get(key)
+        if type(value) is not str or not value.strip():
+            continue
+        token = normalize_fit_ap_state_token(value)
+        if token in FIT_AP_RUNNING_STATE_TOKENS or value.strip().casefold() in FIT_AP_RUNNING_STATE_DISPLAYS:
+            categories.add("running")
+        elif token in {"OFFLINE", "DOWN"} or value.strip() == "离线":
+            categories.add("offline")
+        elif token in STATE_DISPLAY or token == "IDLE":
+            categories.add("other_known")
+        else:
+            categories.add("unknown")
+    return next(iter(categories)) if len(categories) == 1 else "unknown"

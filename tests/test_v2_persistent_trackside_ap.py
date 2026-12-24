@@ -503,3 +503,77 @@ def test_native_filter_crosses_empty_pages_before_actual_matches_and_rejects_sca
         page=got.json()
         assert page["facts_status"]=="unavailable" and page["scanned_count"]==2 and page["next_cursor"]==first
         assert page["items"][0]["ap_optical_state"]=="unavailable"
+
+
+def test_ac_reported_state_whole_scope_unique_identity_conflicts_and_read_only(inventory,monkeypatch):
+    from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import _resource_rows,_raw_payload
+    from netconsole.repositories.v2_persistent_fit_ap_resources import publish_fit_ap_resource_snapshot
+    from netconsole.repositories import v2_persistent_trackside_ap as repository
+    from hashlib import sha256
+    site, scope, ap, unlinked, _, ac, source, *_ = inventory
+    with closing(site._open("static")) as db:
+        generation=db.execute("SELECT max(generation_id) FROM source_generations WHERE source_id=?",(source,)).fetchone()[0]
+    primary=site.register_management_address(ac,"PRIMARY","192.0.2.50")
+    backup=site.register_management_address(ac,"BACKUP","192.0.2.51")
+    def new_ap(name,ip):
+        device=site.register_device(name,kind="fit_ap")
+        site.enroll_fit_ap(device,ac)
+        site.register_management_address(device,"PRIMARY",ip)
+        return device
+    offline=new_ap("TEST offline","192.0.2.40")
+    conflict=new_ap("TEST conflict","192.0.2.41")
+    ambiguous=new_ap("TEST duplicate IP","192.0.2.42")
+    other=site.register_device("TEST other kind",kind="switch")
+    site.register_management_address(other,"PRIMARY","192.0.2.42")
+    unknown=new_ap("TEST missing state","192.0.2.43")
+    missing=new_ap("TEST no observation","192.0.2.44")
+    def publish(task,address,stamp,observations):
+        rows=[]
+        addresses=[]
+        for index,(name,ip,state) in enumerate(observations,1):
+            if state:
+                rows.append(f"{name} {index} {state} WA6624X SN-{index} default 1:00:00")
+            addresses.append(f"{name} {ip} 0011-2233-{index:04x}")
+        commands={"display wlan ap all":"AP name APID State Model Serial ID Group name Online time\n"+"\n".join(rows)+"\n",
+            "display wlan ap all address":"AP name IP address MAC address\n"+"\n".join(addresses)+"\n",
+            "display wlan ap all radio":"AP name RID State Channel BW Usage TxPower Clients\n"}
+        items=list(_resource_rows(commands,ac,stamp))
+        # This is the same V2 parser projection as the native owner; it accepts
+        # IP supplemental rows, which may contain no AP state.
+        assert any(item.get("ap_ip")=="192.0.2.21" for item in items) if address==primary else True
+        publish_fit_ap_resource_snapshot(scope,task_id=task,session_id=task,ac_id=ac,address_id=address,
+           source_id=source,generation_id=generation,observed_at_ns=stamp,evidence=sha256(_raw_payload(commands)).hexdigest(),resources=items)
+    publish(101,primary,1000,[("AP-A","192.0.2.21","R/M"),("AP-B","192.0.2.40","OFFLINE"),
+        ("AP-C","192.0.2.41","R"),("AP-D","192.0.2.42","R"),("AP-E","192.0.2.43",None)])
+    publish(102,backup,1001,[("AP-C","192.0.2.41","OFFLINE")])
+    before={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+    app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token=_TOKEN)
+    install_persistent_trackside_ap_route(app,scope,_LAUNCH)
+    headers={DESKTOP_SESSION_HEADER:_TOKEN};params={"site_id":str(site.site_id),"requested_launch_id":_LAUNCH}
+    path=_PATH+"/reported-states"
+    with TestClient(app) as client:
+        assert client.get(path,params=params).status_code==401
+        reply=client.get(path,params=params|{"limit":2},headers=headers)
+        assert reply.status_code==200,reply.text
+        result=reply.json()
+        assert result["inventory_count"]==7 and result["counts"]=={"running":1,"offline":1,"other_known":0,"unknown":5}
+        assert result["reported_count"]==3 and result["first_observed_at_ns"]==result["last_observed_at_ns"]=="1000"
+        all_rows=list(result["items"])
+        while result["next_cursor"] is not None:
+            result=client.get(path,params=params|{"limit":2,"after_id":str(result["next_cursor"])},headers=headers).json()
+            all_rows.extend(result["items"])
+        got={int(row["fit_ap_id"]):row for row in all_rows}
+        assert got[ap]["state"]=="running" and got[ap]["ac_role"]=="PRIMARY" and got[offline]["state"]=="offline"
+        assert got[conflict]["reason"]=="ambiguous" and got[conflict]["observed_at_ns"] is None
+        assert got[ambiguous]["reason"]=="not_observed" and got[missing]["reason"]=="not_observed"
+        assert got[unknown]["state"]=="unknown" and got[unknown]["reason"]=="reported"
+        assert got[unlinked]["reason"]=="unlinked" and got[unlinked]["state"]=="unknown"
+        selected=client.get(path,params=params|{"ap_name":"TEST offline"},headers=headers).json()
+        assert selected["inventory_count"]==1 and selected["counts"]["offline"]==1
+        monkeypatch.setattr(repository,"_MAX_FILTER_SCAN",2)
+        assert client.get(path,params=params,headers=headers).status_code==409
+    assert before=={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+    static_app=FastAPI();static_app.add_middleware(DesktopSessionMiddleware,token=_TOKEN)
+    install_persistent_trackside_ap_route(static_app,_ReadOnlySite(site.directory,site.site_id,Event(),domains=("static",)),_LAUNCH)
+    with TestClient(static_app) as client:
+        assert client.get(path,params=params,headers=headers).status_code==503

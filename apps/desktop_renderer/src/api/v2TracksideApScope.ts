@@ -86,6 +86,72 @@ export interface TracksideApInventorySummary {
   linked_ac_count: number
 }
 
+export type TracksideApReportedState = 'running'|'offline'|'other_known'|'unknown'
+export interface TracksideApReportedItem {
+  fit_ap_id: IntegerWireId
+  ap_name: string
+  station: string|null
+  ac_id: IntegerWireId|null
+  state: TracksideApReportedState
+  reason: 'reported'|'unlinked'|'not_observed'|'ambiguous'
+  observed_at_ns: string|null
+  ac_address_id: IntegerWireId|null
+  ac_role: 'PRIMARY'|'BACKUP'|null
+  ac_address: string|null
+}
+export interface TracksideApReportedPage {
+  site_id: IntegerWireId
+  launch_id: string
+  inventory_count: number
+  reported_count: number
+  counts:Record<TracksideApReportedState,number>
+  first_observed_at_ns: string|null
+  last_observed_at_ns: string|null
+  items: TracksideApReportedItem[]
+  next_cursor: IntegerWireId|null
+}
+
+export function tracksideApReportedStatesPath(scope:TracksideApBusinessScope,filters:TracksideApFilters={},after?:IntegerWireId):string {
+  const params=tracksideFilterParams(scope,filters)
+  if(after!==undefined)params.set('after_id',tracksideApId(after))
+  return '/api/v2/integer/catalog/trackside-ap/reported-states?'+params
+}
+export function assertTracksideApReportedPage(scope:TracksideApBusinessScope,page:TracksideApReportedPage,after?:IntegerWireId):void {
+  const fail=()=>{throw new Error('AC 报告状态范围或证据无效')}
+  const keys=['running','offline','other_known','unknown'] as const
+  if(!page||tracksideApId(page.site_id)!==tracksideApId(scope.siteId)||page.launch_id!==scope.launchId
+    ||!Number.isSafeInteger(page.inventory_count)||page.inventory_count<0||page.inventory_count>10000
+    ||!Number.isSafeInteger(page.reported_count)||page.reported_count<0||page.reported_count>page.inventory_count
+    ||!page.counts||Object.keys(page.counts).length!==4||keys.some(key=>!Number.isSafeInteger(page.counts[key])||page.counts[key]<0)
+    ||keys.reduce((sum,key)=>sum+page.counts[key],0)!==page.inventory_count
+    ||page.inventory_count-page.counts.unknown>page.reported_count
+    ||!Array.isArray(page.items)||page.items.length>40||page.items.length>page.inventory_count)fail()
+  const stamp=(value:string|null):bigint=>BigInt(tracksideApId(value))
+  if(page.reported_count?(page.first_observed_at_ns===null||page.last_observed_at_ns===null
+    ||stamp(page.first_observed_at_ns)>stamp(page.last_observed_at_ns))
+    :page.first_observed_at_ns!==null||page.last_observed_at_ns!==null)fail()
+  let last=after===undefined?0n:BigInt(tracksideApId(after))
+  const pageCounts={running:0,offline:0,other_known:0,unknown:0}
+  let pageReported=0
+  for(const row of page.items){
+    const id=BigInt(tracksideApId(row.fit_ap_id))
+    if(id<=last||typeof row.ap_name!=='string'||!row.ap_name||row.station!==null&&typeof row.station!=='string'
+      ||!keys.includes(row.state)||!['reported','unlinked','not_observed','ambiguous'].includes(row.reason))fail()
+    last=id
+    pageCounts[row.state]++
+    if(row.ac_id!==null)tracksideApId(row.ac_id)
+    if(row.reason==='reported'){
+      pageReported++
+      if(row.ac_id===null||row.ac_address_id===null||row.observed_at_ns===null||!['PRIMARY','BACKUP'].includes(String(row.ac_role))
+        ||typeof row.ac_address!=='string'||!row.ac_address||stamp(row.observed_at_ns)<stamp(page.first_observed_at_ns)
+        ||stamp(row.observed_at_ns)>stamp(page.last_observed_at_ns))fail()
+      tracksideApId(row.ac_address_id)
+    }else if(row.state!=='unknown'||row.observed_at_ns!==null||row.ac_address_id!==null||row.ac_role!==null||row.ac_address!==null)fail()
+  }
+  if(keys.some(key=>pageCounts[key]>page.counts[key])||pageReported>page.reported_count)fail()
+  if(page.next_cursor!==null&&(page.items.length!==40||tracksideApId(page.next_cursor)!==String(last)))fail()
+}
+
 const PAGE_LIMIT = 40
 export function tracksideApId(value: unknown): string {
   if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return String(value)

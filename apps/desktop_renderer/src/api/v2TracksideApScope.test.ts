@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { assertTracksideApPage, assertTracksideApSummary, assertTracksideApPlacement, tracksideApPlacementPath, tracksideApPageTsv, tracksideApWorkbookQuery, tracksideApPath, tracksideApSummaryPath, tracksideApSelectionPath, assertTracksideApSelection, type TracksideApSelection } from './v2TracksideApScope'
+import { assertTracksideApReportedPage, tracksideApReportedStatesPath, type TracksideApReportedPage, assertTracksideApPage, assertTracksideApSummary, assertTracksideApPlacement, tracksideApPlacementPath, tracksideApPageTsv, tracksideApWorkbookQuery, tracksideApPath, tracksideApSummaryPath, tracksideApSelectionPath, assertTracksideApSelection, type TracksideApSelection } from './v2TracksideApScope'
 import type { TracksideApBusinessPage, TracksideApPlacement } from './v2TracksideApScope'
 
 const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
@@ -161,4 +161,19 @@ it('accepts a global exact reported switch/interface/MAC search and binds the sa
     reported_query:filter.reportedQuery,mode:'filtered'})
   expect(()=>tracksideApWorkbookQuery(scope,{filters:{},reportedQuery:'  '})).toThrow()
   expect(()=>assertTracksideApPage(scope,{...page,scanned_count:80},undefined,{reportedQuery:'does not match'})).toThrow()
+})
+
+it('validates whole-resource AC report counts, exact cursor and unknown evidence',()=>{
+  const report:TracksideApReportedPage={site_id:scope.siteId,launch_id:scope.launchId,
+    inventory_count:3,reported_count:1,counts:{running:1,offline:0,other_known:0,unknown:2},
+    first_observed_at_ns:'100',last_observed_at_ns:'100',next_cursor:null,items:[
+      {fit_ap_id:3,ap_name:'Known',station:'station',ac_id:1,state:'running',reason:'reported',
+        observed_at_ns:'100',ac_address_id:2,ac_role:'PRIMARY',ac_address:'192.0.2.50'},
+      {fit_ap_id:4,ap_name:'Unknown',station:null,ac_id:null,state:'unknown',reason:'unlinked',
+        observed_at_ns:null,ac_address_id:null,ac_role:null,ac_address:null}]}
+  expect(new URL(tracksideApReportedStatesPath(scope,{apName:'AP'},'3'),'http://localhost').searchParams.get('after_id')).toBe('3')
+  expect(()=>assertTracksideApReportedPage(scope,report)).not.toThrow()
+  expect(()=>assertTracksideApReportedPage(scope,{...report,counts:{running:0,offline:1,other_known:0,unknown:2}})).toThrow()
+  expect(()=>assertTracksideApReportedPage(scope,{...report,items:[report.items[0],{...report.items[1],state:'offline'}]})).toThrow()
+  expect(()=>assertTracksideApReportedPage(scope,{...report,first_observed_at_ns:'101'})).toThrow()
 })

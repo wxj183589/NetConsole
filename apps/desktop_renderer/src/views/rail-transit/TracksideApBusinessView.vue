@@ -46,9 +46,9 @@ import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
 import V2SwitchBatchPanel from '../devices/V2SwitchBatchPanel.vue'
 import { getOpticalBatch, startOpticalBatch, stopOpticalBatch, type OpticalBatchStatus } from '../../api/v2OpticalBatch'
-import { getTracksideApBusinessPage, getTracksideApInventorySummary, getTracksideApPlacement, getTracksideApSelection } from '../../api/v2TracksideAp'
+import { getTracksideApBusinessPage, getTracksideApInventorySummary, getTracksideApReportedStates, getTracksideApPlacement, getTracksideApSelection } from '../../api/v2TracksideAp'
 import { TRACKSIDE_AP_COLUMNS, TRACKSIDE_OPTICAL_EVIDENCE_LABELS, TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS, countTracksidePageEvidence, tracksideApDisplayValue, tracksideApId, tracksideApPageTsv, tracksideApOpticalFactTsv,tracksideApWorkbookQuery } from '../../api/v2TracksideApScope'
-import type { TracksideApBusinessPage as NativeTracksidePage, TracksideApBusinessRow as NativeTracksideRow, TracksideApFilters, TracksideApInventorySummary, TracksideApOpticalFactExportRow, TracksideApPlacement, TracksideApOrganization, TracksideApSelection, TracksideApSelectionRole } from '../../api/v2TracksideApScope'
+import type { TracksideApBusinessPage as NativeTracksidePage, TracksideApBusinessRow as NativeTracksideRow, TracksideApFilters, TracksideApInventorySummary, TracksideApReportedPage, TracksideApOpticalFactExportRow, TracksideApPlacement, TracksideApOrganization, TracksideApSelection, TracksideApSelectionRole } from '../../api/v2TracksideApScope'
 import { getActiveSite } from '../../api/siteStorage'
 import type { NcDataTableContextMenuItem } from '../../components/table/NcDataTableContextMenu'
 import {
@@ -782,6 +782,40 @@ async function previewNativeGroup() {
 const nativeCursors = ref<(number | string | undefined)[]>([undefined])
 const nativeSummary = ref<TracksideApInventorySummary>()
 const nativeSummaryError = ref(false)
+const nativeReportedStatePage=ref<TracksideApReportedPage>()
+const nativeReportedStateOpen=ref(false)
+const nativeReportedStateBusy=ref(false)
+const nativeReportedStateError=ref('')
+let nativeReportedStateController:AbortController|undefined
+const nativeReportedStateLabels={running:'报告运行',offline:'明确报告离线',other_known:'其他已知状态',unknown:'未知'}
+const nativeReportReasons={reported:'AC 已报告',unlinked:'未登记 AC',not_observed:'无唯一匹配报告',ambiguous:'报告有歧义'}
+function closeNativeReportedStates():void {
+  nativeReportedStateController?.abort()
+  nativeReportedStateController=undefined
+  nativeReportedStatePage.value=undefined
+  nativeReportedStateOpen.value=false
+  nativeReportedStateBusy.value=false
+  nativeReportedStateError.value=''
+}
+async function loadNativeReportedStates(after?:number|string):Promise<void>{
+  const scope=nativeScope.value,key=nativeScopeKey.value
+  if(!scope||!pageActive.value)return
+  nativeReportedStateController?.abort()
+  const current=nativeReportedStateController=new AbortController()
+  nativeReportedStateOpen.value=true
+  nativeReportedStateBusy.value=true
+  nativeReportedStatePage.value=undefined
+  nativeReportedStateError.value=''
+  try {
+    const result=await getTracksideApReportedStates(scope,{...nativeApplied.value,after,signal:current.signal})
+    if(!current.signal.aborted&&current===nativeReportedStateController&&key===nativeScopeKey.value)nativeReportedStatePage.value=result
+  }catch{
+    if(!current.signal.aborted&&current===nativeReportedStateController&&key===nativeScopeKey.value)
+      nativeReportedStateError.value='AC 报告状态不可读取或范围超限，请缩小资源范围后重试；不能推断离线。'
+  }finally{
+    if(current===nativeReportedStateController){nativeReportedStateController=undefined;nativeReportedStateBusy.value=false}
+  }
+}
 let nativeSummaryController: AbortController | undefined
 const nativeStationOptions = ref<{ value: string; label: string; id: string; kind: string }[]>([])
 const nativeChosenOrganization = computed(() => nativeStationOptions.value.find(option => option.value === nativeDraft.station))
@@ -1330,6 +1364,7 @@ function invalidateNative(clearFilters = false): void {
   nativeRevision += 1
   nativeRowsController?.abort()
   nativeStationsController?.abort()
+  closeNativeReportedStates()
   nativeSummaryController?.abort()
   nativeSummaryController = undefined
   nativeSummary.value = undefined
@@ -1494,6 +1529,7 @@ watch(() => [route?.query.org_id, route?.query.org_site, route?.query.org_launch
   if (nativeMode.value && pageActive.value && route?.query.org_id !== undefined) applyNativeOrganizationRoute()
 }, { flush: 'post' })
 function queryNative(): void {
+  closeNativeReportedStates()
   closeNativeDetail()
   nativeReportedQuery.value = nativeReportedDraft.value.trim()
   const station = (nativeDraft.station || '').trim()
@@ -2788,7 +2824,7 @@ onBeforeUnmount(() => {
     <section class="scope-summary">
       <span>包含已登记 FIT-AP 及已验证事实，不要求区间规划。交换机端口链路及收光为独立观测，不代表 AP 在线率。交换机厂商仅来自已确认设备档案，并非本次采集推断。</span>
       <span v-if="nativeRuntimeOptical">正常运行时可核对所选或整站 AP，统一使用各地址已保存的本机凭据；每个目标独立保存原始数据与事实。本次最多1000台。全新局点若尚未初始化本机采集身份，可在 Quick Ping 完成一次初始化；无需为每次采集准备外部文件。Excel 导出使用「文件」菜单。</span>
-      <span v-else>在 AP 详情页对已批准目标执行单任务采集，Excel 导出使用「文件」菜单。返回后读取实际发布的数据；全站批量更新、工程编辑、在线统计和 WPS 同步仍不可用。</span>
+      <span v-else>在 AP 详情页对已批准目标执行单任务采集，Excel 导出使用「文件」菜单。返回后读取实际发布的数据；全站批量更新、工程编辑和 WPS 同步仍不可用。</span>
     </section>
     <section class="kpi-strip" data-testid="native-trackside-inventory-summary">
       <div class="kpi-primary">
@@ -2798,6 +2834,29 @@ onBeforeUnmount(() => {
         <span class="kpi-item"><small>有 AC 关联</small><strong>{{ nativeSummary?.linked_ac_count ?? '—' }}</strong></span>
       </div>
       <small v-if="nativeSummaryError">资源统计暂不可读</small><small v-else>基础资料统计，不代表在线率</small>
+    </section>
+    <section class="diagnostic-summary" aria-label="轨旁 AP 的 AC 报告状态">
+      <el-button :disabled="!nativeScope || nativeReportedStateBusy" :loading="nativeReportedStateBusy" @click="loadNativeReportedStates()">查看当前范围 AC 报告状态</el-button>
+      <small>按已应用 AP 名称、组织范围读取全部资源，不限当前页，不受光衰或 LLDP 筛选影响。仅为 AC 快照报告，不等于实时探测在线率。</small>
+      <template v-if="nativeReportedStateOpen">
+        <el-button @click="closeNativeReportedStates">关闭统计</el-button>
+        <p v-if="nativeReportedStateError" role="alert">{{ nativeReportedStateError }}</p>
+        <template v-if="nativeReportedStatePage">
+          <p data-testid="native-trackside-reported-states">资源 {{ nativeReportedStatePage.inventory_count }} · 匹配报告 {{ nativeReportedStatePage.reported_count }} ·
+            <span v-for="(count,state) in nativeReportedStatePage.counts" :key="state">{{ nativeReportedStateLabels[state] }} {{ count }} · </span></p>
+          <p>已匹配报告时间：{{ nativeTime(nativeReportedStatePage.first_observed_at_ns) }} 至 {{ nativeTime(nativeReportedStatePage.last_observed_at_ns) }}；状态未知不计为离线。</p>
+          <table class="native-optical-review-table">
+            <thead><tr><th>AP</th><th>站点</th><th>报告状态</th><th>证据说明</th><th>AC 管理地址</th><th>报告时间</th></tr></thead>
+            <tbody><tr v-for="row in nativeReportedStatePage.items" :key="row.fit_ap_id"><td>{{ row.ap_name }}</td><td>{{ row.station ?? '未登记' }}</td>
+              <td>{{ nativeReportedStateLabels[row.state] }}</td><td>{{ nativeReportReasons[row.reason] }}</td>
+              <td>{{ row.ac_address ?? '未知' }} {{ row.ac_role === 'PRIMARY' ? '主用' : row.ac_role === 'BACKUP' ? '备用' : '' }}</td>
+              <td>{{ nativeTime(row.observed_at_ns) }}</td></tr></tbody>
+          </table>
+          <small>每页为独立当前快照；各管理地址的冲突报告保持未知。</small>
+          <el-button @click="loadNativeReportedStates()">返回首页</el-button>
+          <el-button :disabled="nativeReportedStatePage.next_cursor===null" @click="nativeReportedStatePage.next_cursor!==null && loadNativeReportedStates(nativeReportedStatePage.next_cursor)">下一组报告状态</el-button>
+        </template>
+      </template>
     </section>
     <el-alert v-if="!nativeScope" title="当前局点尚未就绪，暂不能查询轨旁 AP。" type="warning" :closable="false" show-icon />
     <el-alert v-else-if="nativeError" :title="nativeError" type="error" :closable="false" show-icon />

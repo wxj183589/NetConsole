@@ -1,3 +1,4 @@
+import { assertTracksideApReportedPage, tracksideApReportedStatesPath, type TracksideApReportedPage } from "./v2TracksideApScope"
 import { apiRequest } from './client'
 import { assertTracksideApPage, assertTracksideApSummary, assertTracksideApPlacement, tracksideApPath, tracksideApSummaryPath, tracksideApPlacementPath, tracksideApSelectionPath, assertTracksideApSelection } from './v2TracksideApScope'
 import type { TracksideApBusinessPage, TracksideApBusinessScope, TracksideApFilters, TracksideApEvidenceFilters, TracksideApInventorySummary, TracksideApPlacement, TracksideApSelection, TracksideApSelectionRole } from './v2TracksideApScope'
@@ -39,4 +40,13 @@ export async function getTracksideApSelection(scope: TracksideApBusinessScope,
   })
   assertTracksideApSelection(scope, options, options.role, result)
   return result
+}
+
+export async function getTracksideApReportedStates(scope:TracksideApBusinessScope,
+  options:TracksideApFilters & {after?:number|string;signal?:AbortSignal}={}):Promise<TracksideApReportedPage>{
+  const page=await apiRequest<TracksideApReportedPage>(tracksideApReportedStatesPath(scope,options,options.after),{
+    signal:options.signal,coalesce:false,
+  })
+  assertTracksideApReportedPage(scope,page,options.after)
+  return page
 }

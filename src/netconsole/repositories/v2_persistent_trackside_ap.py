@@ -506,6 +506,143 @@ def _project_page(rows,limit,evidence=None,*,static=None):
     }
 
 
+def read_trackside_ap_reported_states(site, *, after_id=None, limit=_MAX_PAGE, ap_name=None,
+                                      station=None, station_id=None, organization_id=None,
+                                      include_descendants=False):
+    """Read one bounded AC-reported state snapshot for the selected Static AP scope.
+
+    Only a unique active management IP linked to the reporting AC is admitted.
+    AP names, radio state, missing rows and switch port/link are never used as
+    online evidence. Multiple conflicting current reports remain unknown.
+    """
+    from ipaddress import ip_address
+    from netconsole.parsers.h3c.ac.state_mapper import classify_reported_fit_ap_state
+    from netconsole.repositories.v2_persistent_fit_ap_resources import _qualify, _MAX_RESOURCES_BYTES
+    from netconsole.repositories.v2_integer_foundation import _FIT_AP_RESOURCE_CURRENT_DDL
+    _read_options(site,after_id=after_id,limit=limit,ap_name=ap_name,station=station,station_id=station_id,
+        organization_id=organization_id,include_descendants=include_descendants,selected_ids=())
+    if "dynamic" not in site.domains:
+        raise PermissionError("AC report requires native Dynamic scope")
+    with closing(site._open("static")) as static, closing(site._open("dynamic")) as dynamic:
+        _begin_read(static); _begin_read(dynamic)
+        _qualify(dynamic,site.site_id,"dynamic","fit_ap_resource_current",_FIT_AP_RESOURCE_CURRENT_DDL)
+        inventory=_inventory_rows(static,after_id=None,limit=_MAX_FILTER_SCAN,ap_name=ap_name,station=station,
+            station_id=station_id,organization_id=organization_id,include_descendants=include_descendants,selected_ids=())
+        if len(inventory)>_MAX_FILTER_SCAN:
+            raise TracksideEvidenceScopeLimit("AC report requires a narrower AP inventory scope")
+        by_id={row[0]:row for row in inventory}
+        ac_ids=sorted({row[3] for row in inventory if row[3] is not None})
+        ip_candidates={}
+        # Per-request temporary identity index only. Reject an IP shared by
+        # another active device or independently registered address role.
+        for start in range(0,len(inventory),128):
+            ids=tuple(row[0] for row in inventory[start:start+128])
+            for ap,address in static.execute(
+                f"""SELECT a.device_id,a.address FROM management_addresses a
+                    WHERE a.device_id IN ({_placeholders(ids)})
+                      AND (SELECT count(*) FROM management_addresses b JOIN devices d ON d.device_id=b.device_id
+                           WHERE b.address=a.address AND d.retired=0)=1""",ids):
+                ip_candidates[address]=ap
+                if len(ip_candidates)>2*_MAX_FILTER_SCAN:
+                    raise TracksideEvidenceScopeLimit("AC report address scope exceeds bound")
+        bindings=_latest_bindings(static,ac_ids)
+        ac_addresses={}
+        for start in range(0,len(ac_ids),128):
+            part=ac_ids[start:start+128]
+            for ac,address_id,role,address in static.execute(
+                f"SELECT device_id,address_id,role,address FROM management_addresses WHERE device_id IN ({_placeholders(part)})",part):
+                if role not in ("PRIMARY","BACKUP"):
+                    raise ValueError("invalid AC report address role")
+                ac_addresses[ac,address_id]=(role,address)
+                if len(ac_addresses)>_MAX_FILTER_SCAN:
+                    raise TracksideEvidenceScopeLimit("AC report endpoint scope exceeds bound")
+        observations=defaultdict(list)
+        duplicates=set()
+        bytes_scanned=rows_scanned=0
+        for start in range(0,len(ac_ids),128):
+            part=ac_ids[start:start+128]
+            for ac,address_id,source,generation,stamp,proof,payload in dynamic.execute(
+                f"""SELECT ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json
+                    FROM fit_ap_resource_current WHERE ac_id IN ({_placeholders(part)})""",part):
+                if not site.active():
+                    raise PermissionError("AC report lease ended")
+                if (ac,address_id) not in ac_addresses or (ac,source,generation) not in bindings:
+                    continue
+                require_id(stamp)
+                if type(proof) is not str or not _PROOF.fullmatch(proof) or type(payload) is not str:
+                    raise ValueError("invalid stored AC report evidence")
+                size=len(payload.encode("utf-8"))
+                if not 2<=size<=_MAX_RESOURCES_BYTES:
+                    raise ValueError("AC report snapshot outside byte bound")
+                bytes_scanned+=size
+                if bytes_scanned>64*1024*1024:
+                    raise TracksideEvidenceScopeLimit("AC report exceeds bounded snapshot bytes")
+                items=json.loads(payload)
+                if type(items) is not list or any(type(item) is not dict for item in items):
+                    raise ValueError("AC report JSON is invalid")
+                rows_scanned+=len(items)
+                if rows_scanned>40_000:
+                    raise TracksideEvidenceScopeLimit("AC report exceeds bounded observation rows")
+                seen=set()
+                role,address=ac_addresses[ac,address_id]
+                for item in items:
+                    ip=item.get("ap_ip")
+                    if type(ip) is not str:
+                        continue
+                    try:
+                        key=str(ip_address(ip))
+                    except ValueError:
+                        continue
+                    ap=ip_candidates.get(key)
+                    if ap is None or by_id[ap][3]!=ac:
+                        continue
+                    if ap in seen:
+                        duplicates.add(ap)
+                        continue
+                    seen.add(ap)
+                    observations[ap].append((stamp,classify_reported_fit_ap_state(item),address_id,role,address,source,generation,proof))
+        counts={"running":0,"offline":0,"other_known":0,"unknown":0}
+        stamps=[]
+        result=[]
+        reported_count=0
+        for row in inventory:
+            ap,name,station_name,ac=row[:4]
+            seen=observations.get(ap,[])
+            evidence=None
+            if ac is None:
+                reason="unlinked"
+            elif ap in duplicates or len({item[1] for item in seen})>1:
+                reason="ambiguous"
+            elif not seen:
+                reason="not_observed"
+            else:
+                latest=max(item[0] for item in seen)
+                newest=[item for item in seen if item[0]==latest]
+                if len(newest)!=1:
+                    reason="ambiguous"
+                else:
+                    evidence=newest[0]
+                    reason="reported"
+            state=evidence[1] if evidence else "unknown"
+            counts[state]+=1
+            if evidence:
+                reported_count+=1
+                stamps.append(evidence[0])
+            if after_id is None or ap>after_id:
+                if len(result)<=limit:
+                    result.append({"fit_ap_id":encode_id(ap),"ap_name":name,"station":station_name,
+                        "ac_id":encode_id(ac) if ac is not None else None,"state":state,"reason":reason,
+                        "observed_at_ns":str(evidence[0]) if evidence else None,
+                        "ac_address_id":encode_id(evidence[2]) if evidence else None,
+                        "ac_role":evidence[3] if evidence else None,"ac_address":evidence[4] if evidence else None})
+        if not site.active():
+            raise PermissionError("AC report lease ended")
+        return {"inventory_count":len(inventory),"reported_count":reported_count,"counts":counts,
+            "first_observed_at_ns":str(min(stamps)) if stamps else None,
+            "last_observed_at_ns":str(max(stamps)) if stamps else None,
+            "items":result[:limit],"next_cursor":result[limit-1]["fit_ap_id"] if len(result)>limit else None}
+
+
 def _read_options(site,*,after_id,limit,ap_name,station,station_id,organization_id,include_descendants,selected_ids):
     if after_id is not None:
         require_id(after_id)

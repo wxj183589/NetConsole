@@ -44,7 +44,7 @@ const api = vi.hoisted(() => ({
   updateTracksideWpsTarget: vi.fn(),
   tracksideApBusinessDownloadRequest: vi.fn(),
 }))
-const nativeApi = vi.hoisted(() => ({ getTracksideApBusinessPage: vi.fn(), getTracksideApInventorySummary: vi.fn(), getTracksideApPlacement: vi.fn(), getTracksideApSelection: vi.fn(), listIntegerCatalogOrganizations: vi.fn(), getIntegerCatalogDevice: vi.fn(), getFitApOpticalPage: vi.fn(), getSwitchLldpPage: vi.fn() }))
+const nativeApi = vi.hoisted(() => ({ getTracksideApBusinessPage: vi.fn(), getTracksideApInventorySummary: vi.fn(), getTracksideApReportedStates: vi.fn(), getTracksideApPlacement: vi.fn(), getTracksideApSelection: vi.fn(), listIntegerCatalogOrganizations: vi.fn(), getIntegerCatalogDevice: vi.fn(), getFitApOpticalPage: vi.fn(), getSwitchLldpPage: vi.fn() }))
 const taskApi = vi.hoisted(() => ({
   acknowledgeAllTaskAlerts: vi.fn(),
   acknowledgeTask: vi.fn(),
@@ -91,7 +91,7 @@ const consoleMocks = vi.hoisted(() => ({
 }))
 
 vi.mock('../../api/tracksideApBusiness', () => api)
-vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: nativeApi.getTracksideApBusinessPage, getTracksideApInventorySummary: nativeApi.getTracksideApInventorySummary, getTracksideApPlacement: nativeApi.getTracksideApPlacement, getTracksideApSelection: nativeApi.getTracksideApSelection }))
+vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: nativeApi.getTracksideApBusinessPage, getTracksideApInventorySummary: nativeApi.getTracksideApInventorySummary, getTracksideApReportedStates:nativeApi.getTracksideApReportedStates, getTracksideApPlacement: nativeApi.getTracksideApPlacement, getTracksideApSelection: nativeApi.getTracksideApSelection }))
 vi.mock('../../api/v2OpticalBatch', () => ({getOpticalBatch:platformMocks.getOpticalBatch,startOpticalBatch:platformMocks.startOpticalBatch,stopOpticalBatch:platformMocks.stopOpticalBatch}))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: nativeApi.getSwitchLldpPage }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: nativeApi.getFitApOpticalPage }))
@@ -761,6 +761,46 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
     expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1]).toMatchObject({ organizationId: '5', includeDescendants: true })
     expect(wrapper.text()).not.toContain('全部 41 个 AP')
+    expect(api.listTracksideApBusiness).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('queries actual AC-reported status for the whole applied inventory without inferring missing AP offline', async () => {
+    const a={siteId:'9007199254740993',launchId:'a'.repeat(32)}
+    platformMocks.hostType='electron'
+    platformMocks.runtimeBinding=a
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({site_id:a.siteId,revision:a.launchId})
+    nativeApi.getTracksideApBusinessPage.mockResolvedValue({site_id:a.siteId,launch_id:a.launchId,items:[],
+      next_cursor:null,facts_status:'available',verified_zero_switch_observations:0})
+    nativeApi.getTracksideApInventorySummary.mockResolvedValue({site_id:a.siteId,launch_id:a.launchId,
+      inventory_count:42,planned_count:0,assigned_station_count:0,linked_ac_count:0})
+    nativeApi.getTracksideApReportedStates.mockResolvedValue({site_id:a.siteId,launch_id:a.launchId,
+      inventory_count:42,reported_count:2,counts:{running:1,offline:1,other_known:0,unknown:40},
+      first_observed_at_ns:'100',last_observed_at_ns:'101',next_cursor:null,items:[
+        {fit_ap_id:31,ap_name:'Actual report',station:'TEST station',ac_id:9,state:'running',
+          reason:'reported',observed_at_ns:'100',ac_address_id:51,ac_role:'BACKUP',ac_address:'192.0.2.50'},
+        {fit_ap_id:32,ap_name:'Unknown AP',station:'TEST station',ac_id:null,state:'unknown',
+          reason:'unlinked',observed_at_ns:null,ac_address_id:null,ac_role:null,ac_address:null}]})
+    const wrapper=await mountView()
+    expect(nativeApi.getTracksideApReportedStates).not.toHaveBeenCalled()
+    await wrapper.get('input[placeholder="AP 名称（全局）"]').setValue('TEST')
+    await buttons(wrapper,'查询')[0].trigger('click')
+    await flushPromises()
+    await buttons(wrapper,'查看当前范围 AC 报告状态')[0].trigger('click')
+    await flushPromises()
+    expect(nativeApi.getTracksideApReportedStates.mock.lastCall?.[1]).toMatchObject({apName:'TEST',after:undefined})
+    const report=wrapper.get('[aria-label="轨旁 AP 的 AC 报告状态"]')
+    expect(report.text()).toContain('资源 42')
+    expect(report.text()).toContain('匹配报告 2')
+    expect(report.text()).toContain('明确报告离线 1')
+    expect(report.text()).toContain('未知 40')
+    expect(report.text()).toContain('192.0.2.50 备用')
+    expect(report.text()).toContain('Unknown AP')
+    expect(report.text()).toContain('未登记 AC')
+    expect(report.text()).toContain('状态未知不计为离线')
+    await buttons(wrapper,'关闭统计')[0].trigger('click')
+    expect(wrapper.find('[data-testid="native-trackside-reported-states"]').exists()).toBe(false)
     expect(api.listTracksideApBusiness).not.toHaveBeenCalled()
     wrapper.unmount()
   })
