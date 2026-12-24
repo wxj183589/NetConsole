@@ -129,6 +129,10 @@ class PendingMrMeshCredential(_PendingCollectorCredential):
         }, HostMrMeshSshCredential)
 
 
+class MeshOwnerLockBusy(RuntimeError):
+    """An actual nonblocking native owner lock acquisition failed."""
+
+
 class _ProductMeshOwner:
     """Shared finite Mesh-Link lifecycle; concrete owners supply independent grants and transports."""
 
@@ -232,11 +236,12 @@ class _ProductMeshOwner:
         finally:
             self._lock.release()
 
-    def task_snapshot(self) -> dict:
-        """Expose only the protected current native session and exact persisted task."""
+    def task_snapshot(self, *, report_lock_contention=False) -> dict:
+        """Exact persisted task; optional private distinction for busy native cycle proof."""
         slot = self._binding.slot
         snapshot = {"session_id": encode_id(slot.session_id), "status": "UNAVAILABLE", "tasks": []}
         if not self._lock.acquire(blocking=False):
+            if report_lock_contention:snapshot["status"]="LOCK_BUSY"
             return snapshot
         try:
             with self._hold_grant(self._selection, self._receipt, self._binding.launch_id) as grant:
@@ -294,7 +299,7 @@ class _ProductMeshOwner:
 
     def read_collection_evidence(self, task_id: int):
         if not self._lock.acquire(blocking=False):
-            raise RuntimeError("Mesh-Link owner has not drained")
+            raise MeshOwnerLockBusy("Mesh-Link owner has not drained")
         try:
             proof = self._readback
             if (

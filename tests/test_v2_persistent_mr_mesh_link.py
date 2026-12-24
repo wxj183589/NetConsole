@@ -1532,10 +1532,54 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         third_addr=site.register_management_address(third,"PRIMARY","192.0.2.64")
         with pytest.raises(RuntimeError):owner.prepare(third,third_addr,"2"*32)
         assert TestClient(app).post(cycle_path+"/stop",params=cycle_params|{"cycle_id":"0"*32}).status_code==409
+        # Exercise actual private owner lock contention immediately after a
+        # real native command future returns. Never fabricate receipt/Task
+        # success: first exact proof must report busy, second uses real data.
+        from threading import Thread
+        original_proof=cycles.ProductMeshCycle._prove_terminal
+        contention_seen=Event()
+        def with_transient_native_lock(member,native_owner,selected_target):
+            if selected_target.device_id!=target2["device_id"] or contention_seen.is_set():
+                return original_proof(member,native_owner,selected_target)
+            acquired,released=Event(),Event()
+            def occupy():
+                with native_owner._lock:
+                    acquired.set()
+                    released.wait(3)
+            waiter=Thread(target=occupy);waiter.start()
+            try:
+                assert acquired.wait(3)
+                contention_seen.set()
+                return original_proof(member,native_owner,selected_target)
+            finally:
+                released.set();waiter.join(3)
+        monkeypatch.setattr(cycles.ProductMeshCycle,"_prove_terminal",with_transient_native_lock)
+        # Separate actual readback-lock contention can occur between task
+        # snapshot and immutable Raw read. Detect its real lock exception.
+        from netconsole.backend.v2_product_runtime_mesh import RuntimeMrMeshOwner
+        original_read=RuntimeMrMeshOwner.read_collection_evidence
+        read_contention=Event()
+        def with_readback_lock(native_owner,task_id):
+            if native_owner._binding.slot.target.device_id!=int(target["device_id"]) or read_contention.is_set():
+                return original_read(native_owner,task_id)
+            acquired,released=Event(),Event()
+            def occupy():
+                with native_owner._lock:
+                    acquired.set()
+                    released.wait(3)
+            waiter=Thread(target=occupy);waiter.start()
+            try:
+                assert acquired.wait(3)
+                read_contention.set()
+                return original_read(native_owner,task_id)
+            finally:
+                released.set();waiter.join(3)
+        monkeypatch.setattr(RuntimeMrMeshOwner,"read_collection_evidence",with_readback_lock)
         stopped=TestClient(app).post(cycle_path+"/stop",params=cycle_params|{"cycle_id":"f"*32})
         assert stopped.status_code in (200,202)
         group=wait_for(lambda snap:not snap["active"])
         assert group["state"]=="stopped" and group["rounds_completed"]==2 and owner.cycle.shutdown_drained
+        assert contention_seen.is_set() and read_contention.is_set()
         for member in group["members"]:
             assert member["last"]["outcome"]=="RAW_ONLY"
             evidence=owner.read_collection_evidence(int(member["last"]["task_id"]))
@@ -1684,3 +1728,16 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                 assert cold.get(exact_path+"/raw",params=selection_).status_code==503
     finally:
         owner.request_shutdown();assert owner.shutdown_drained;scheduler.shutdown();view.closed.set()
+
+
+def test_mesh_cycle_terminal_proof_does_not_retry_definite_identity_failure(monkeypatch):
+    from netconsole.backend.v2_product_mesh_cycle import ProductMeshCycle
+    calls=[]
+    def mismatch(*_):
+        calls.append(True)
+        raise ValueError("Raw receipt identity changed")
+    member=object.__new__(ProductMeshCycle)
+    monkeypatch.setattr(member,"_prove_terminal",mismatch)
+    with pytest.raises(ValueError,match="Raw receipt identity changed"):
+        member._prove_terminal_after_dispatch(None,None)
+    assert calls==[True]
