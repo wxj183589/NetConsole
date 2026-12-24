@@ -11,9 +11,11 @@ from netconsole.backend import v2_persistent_catalog as catalog
 from test_v2_product_runtime_heartbeat import runtime_site_fixture, enrolled  # noqa: F401
 from test_v2_product_heartbeat_approval import _wait
 
-@pytest.mark.parametrize("cancel",[False,True])
-@pytest.mark.parametrize("continuous",[False,True])
-def test_continuous_mixed_finite_batches_overlap_only_independent_device(monkeypatch,tmp_path,enrolled,cancel,continuous):
+@pytest.mark.parametrize("continuous,cancel,partial_failure",[
+    (False,False,False),(False,True,False),(True,False,False),(True,True,False),
+    (True,False,True),
+])
+def test_continuous_mixed_finite_batches_overlap_only_independent_device(monkeypatch,tmp_path,enrolled,cancel,continuous,partial_failure):
     """Real native QP/HB owners share two slots, but never submit colliding devices concurrently."""
     import json
     from threading import Event,Lock
@@ -54,6 +56,8 @@ def test_continuous_mixed_finite_batches_overlap_only_independent_device(monkeyp
             try:
                 for i in range(3):
                     yield (json.dumps({"resp":{"host":self.target,"seq":i,"size":72,"rtt":.1}})+"\n").encode(),_RAW_TIME,100
+                    if i==0 and device==44 and partial_failure:
+                        raise OSError("injected incomplete native capture")
                     if i==0 and device==11:
                         qp_entered.set()
                         assert hb_independent_entered.wait(8),"independent HB was delayed behind QP"
@@ -127,14 +131,28 @@ def test_continuous_mixed_finite_batches_overlap_only_independent_device(monkeyp
                 assert qp_refill_entered.wait(8),"independent HB completion did not release its slot to a queued QP device"
                 release_qp.set()
                 if continuous:
-                    _wait(lambda:client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["cycle"]["rounds_completed"]==1)
+                    if partial_failure:
+                        _wait(lambda:client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["cycle"]["state"]=="FAILED")
+                    else:
+                        _wait(lambda:client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["cycle"]["rounds_completed"]==1)
                 else:
                     accepted=future.result(timeout=10)
                     assert accepted.status_code==202,accepted.text
                 result=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
                 assert result["heartbeat_batch"]["complete_windows"]
                 assert [r["observed"] for r in result["heartbeat_batch"]["items"]]==[1,1]
-                if continuous:
+                if partial_failure:
+                    assert not result["cycle"]["active"] and result["cycle"]["rounds_started"]==1 and result["cycle"]["rounds_completed"]==0
+                    assert result["cycle"]["fault"]=="QUICK_PING_ROUND_INCOMPLETE"
+                    assert result["cycle"]["last_results"]==[{"owner":"quick_ping","status":"PARTIAL"},{"owner":"heartbeat","status":"PARTIAL"}]
+                    assert result["owners"]["quick_ping"]["state"]=="PARTIAL"
+                    assert result["owners"]["heartbeat"]["state"]=="PARTIAL"
+                    batch=client.get("/api/v2/integer/quick-ping/batch/status",params=scope,headers=headers).json()
+                    assert batch["status"]=="partial" and not batch["drain_unconfirmed"]
+                    assert batch["items"][0]["state"]=="COMPLETED" and batch["items"][0]["facts"]==3
+                    assert batch["items"][1]["state"]=="FAILED_UNCONFIRMED" and batch["items"][1]["facts"] is None
+                    assert batch["items"][1]["raw_records"]>=1 and batch["items"][1]["persisted_state"]!="COMPLETED"
+                elif continuous:
                     assert result["cycle"]["last_results"]==[{"owner":"quick_ping","status":"COMPLETED"},{"owner":"heartbeat","status":"PARTIAL"}]
                     # The shared Quick Ping owner remains reserved during the
                     # real continuation's WAITING period; another workspace

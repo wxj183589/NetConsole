@@ -147,8 +147,21 @@ const unattendedStateLabel = computed(() => {
   if (status?.state === 'OPEN') {
     if(status.aggregate_request_pending)return '统一采集启动处理中'
     const states = Object.values(status.owners).filter(owner => owner.configured).map(owner => owner.state)
-    return states.includes('PARTIAL') ? '部分运行' : states.includes('RUNNING') ? '运行中'
-      : states.includes('QUEUED') ? '等待采集资源' : states.includes('BUSY') || states.includes('OWNED') ? '任务处理中' : '任务准入开放'
+    const live = states.includes('RUNNING') || status.owners.syslog.state === 'PARTIAL'
+    const processing = states.includes('BUSY') || states.includes('OWNED')
+    const waiting = states.includes('QUEUED')
+    const finitePartial = (['quick_ping', 'heartbeat'] as const).some(key => status.owners[key].state === 'PARTIAL')
+    if (states.includes('DRAIN_UNCONFIRMED')) return '存在排空未确认'
+    if (status.cycle?.state === 'FAILED') return live ? '续轮暂停 · 仍有业务运行' : processing || waiting ? '续轮暂停 · 仍有业务处理中' : '续轮暂停 · 请核对结果'
+    if (status.cycle?.active && status.cycle.state === 'WAITING') return live ? '等候下一轮 · 仍有业务运行' : '等候下一轮'
+    if (status.cycle?.active && status.cycle.state === 'RUNNING' && !live) return waiting ? '本轮等待采集资源' : '本轮处理中'
+    if (status.owners.syslog.state === 'PARTIAL') return '部分运行'
+    if (live) return finitePartial || states.includes('FAILED') ? '运行中 · 存在未完整结束业务' : '运行中'
+    if (waiting) return '等待采集资源'
+    if (processing) return '任务处理中'
+    if (states.includes('FAILED')) return '存在失败业务'
+    if (finitePartial) return '本轮部分结束'
+    return '任务准入开放'
   }
   return ({ EMPTY: '未配置', DRAIN_PENDING: '停止中', DRAINED: '已停止', DRAIN_FAILED: '停止失败' } as Record<string, string>)[status?.state || ''] || '未读取'
 })
@@ -161,9 +174,9 @@ const heartbeatBatchReason = (reason:string|null)=>({STOPPED_BEFORE_DISPATCH:'�
 const heartbeatBatchLabel = (state:string)=>({NOT_STARTED:'未启动',QUEUED:'排队',RUNNING:'采集中',COMPLETED:'已完成',
   PARTIAL:'已结束部分窗口',CANCELLED:'已取消',UNCONFIRMED:'未确认',DRAIN_UNCONFIRMED:'排空未确认'} as Record<string,string>)[state] || '未确认'
 const cycleStateLabel = computed(() => ({
-  IDLE:'未启动',RUNNING:'本轮采集中',WAITING:'等候下一轮',STOPPING:'停止并排空中',STOPPED:'已停止',FAILED:'续轮暂停',
+  IDLE:'未启动',RUNNING:'本轮处理中',WAITING:'等候下一轮',STOPPING:'停止并排空中',STOPPED:'已停止',FAILED:'续轮暂停',
 }[unattendedStatus.value?.cycle?.state || 'IDLE']))
-const cycleResultLabel = (state:string) => ({COMPLETED:'轮次已完成',PARTIAL:'部分窗口已确认',CANCELLED:'已取消',UNCONFIRMED:'未确认'} as Record<string,string>)[state] || '未确认'
+const cycleResultLabel = (state:string) => ({COMPLETED:'轮次已完成',PARTIAL:'批次未完整结束，请核对结果',CANCELLED:'已取消',UNCONFIRMED:'未确认'} as Record<string,string>)[state] || '未确认'
 const cycleFaultLabel = computed(() => ({
   RESOURCE_HOLD:'磁盘资源不足',SOURCE_UNAVAILABLE:'当前采集来源不可用',LEASE_ENDED:'局点运行租约结束',
   ROUND_UNCONFIRMED:'轮次未确认',HEARTBEAT_WINDOW_FAILED:'Heartbeat 窗口失败',
@@ -178,7 +191,7 @@ const unattendedTaskOutcomeLabel = (value: string | null): string => ({
   OBSERVED: '事实已观测', RAW_ONLY: '仅保留原始数据', FAILED: '失败', CANCELLED: '已取消', DRAIN_UNCONFIRMED: '停止未确认',
 }[value || ''] || '未结束')
 const unattendedOwnerLabel = (value: UnattendedOwner): string => ({ quick_ping: '快速 Ping', heartbeat: 'Heartbeat', syslog: 'Syslog', mr_mesh_link: 'MR Mesh-Link', ac_mesh_link: 'AC Mesh-Link', fit_ap_optical: 'FIT-AP 光衰', ac_fit_ap_resources: 'AC/FIT-AP 资源', switch_lldp: '交换机 LLDP', switch_port_inventory: '交换机端口', config_snapshot: '配置采集' } as const)[value]
-const ownerStateLabel = (state: string) => ({
+const ownerStateLabel = (state: string, key: UnattendedOwner) => state === 'PARTIAL' && key !== 'syslog' ? '部分结束，请核对结果' : ({
   NOT_CONFIGURED: '未配置', NOT_STARTED: '未启动', ATTEMPTED: '已尝试', OWNED: '任务持有中',
   QUEUED: '等待采集资源', BUSY: '处理中', UNKNOWN: '状态未确认', READY: '待启动',
   RUNNING: '运行中', PARTIAL: '部分运行', STOPPED: '已停止', UNAVAILABLE: '不可用',
@@ -190,7 +203,7 @@ const ownerDrainLabel = (drain: string) => ({
 } as Record<string, string>)[drain] || '排空未确认'
 const ownerRows = computed(() => unattendedStatus.value
   ? (Object.entries(unattendedStatus.value.owners) as Array<[UnattendedOwner, IntegerUnattendedStatus['owners'][UnattendedOwner]]>)
-    .map(([key, owner]) => ({ key, label: unattendedOwnerLabel(key), state: ownerStateLabel(owner.state), drain: ownerDrainLabel(owner.drain) }))
+    .map(([key, owner]) => ({ key, label: unattendedOwnerLabel(key), state: ownerStateLabel(owner.state, key), drain: ownerDrainLabel(owner.drain) }))
   : [])
 const unattendedHistoryTasks = computed(() => (unattendedTasks.value?.other_runs || []).flatMap(run => run.tasks.map(task => ({
   owner: unattendedOwnerLabel(run.owner),

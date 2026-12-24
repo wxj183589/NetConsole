@@ -25,6 +25,7 @@ const runtime = vi.hoisted(() => ({
   planBody: undefined as unknown,
   startGate: undefined as Promise<void> | undefined,
   cycle: undefined as Record<string,unknown> | undefined,
+  ownerStates: {} as Record<string,string>,
   heartbeatBatch: undefined as Record<string,unknown> | undefined,
   liveTargets: undefined as Array<Record<string,unknown>> | undefined,
 }))
@@ -78,8 +79,8 @@ function aggregateSnapshot() {
     ...(runtime.heartbeatBatch ? {heartbeat_batch:runtime.heartbeatBatch} : {}),
     ...(runtime.liveTargets ? {live_targets:runtime.liveTargets} : {}),
     owners: {
-      quick_ping: activeOwner, heartbeat: activeOwner,
-      syslog: failed ? { ...activeOwner, drain: 'FINALIZATION_FAILED' } : activeOwner,
+      quick_ping: {...activeOwner,state:runtime.ownerStates.quick_ping||activeOwner.state}, heartbeat: {...activeOwner,state:runtime.ownerStates.heartbeat||activeOwner.state},
+      syslog: failed ? { ...activeOwner, drain: 'FINALIZATION_FAILED' } : {...activeOwner,state:runtime.ownerStates.syslog||activeOwner.state},
       fit_ap_optical: readyOwner, switch_lldp: readyOwner, switch_port_inventory: readyOwner, ac_fit_ap_resources: readyOwner, mr_mesh_link: readyOwner, ac_mesh_link: readyOwner, config_snapshot: readyOwner,
     } }
 }
@@ -204,7 +205,7 @@ beforeEach(() => {
   runtime.requests.length = 0
   runtime.taskRuns = []
   runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false
-  runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined
+  runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.ownerStates={};runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined
   runtime.listeners.clear()
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: siteId, display_name: 'Synthetic site', revision: launchId })
@@ -297,6 +298,29 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       expect(plan.get('[data-testid="ground-plan-start"]').attributes('disabled')).toBeDefined()
       assertNoLegacy()
     } finally { release();wrapper.unmount() }
+  })
+
+  it.each([
+    {cycleState:'WAITING',syslog:'READY',label:'等候下一轮'},
+    {cycleState:'WAITING',syslog:'RUNNING',label:'等候下一轮 · 仍有业务运行'},
+    {cycleState:'FAILED',syslog:'READY',label:'续轮暂停 · 请核对结果'},
+    {cycleState:'FAILED',syslog:'PARTIAL',label:'续轮暂停 · 仍有业务运行'},
+  ])('distinguishes a terminal finite partial window, $cycleState and independent Syslog $syslog', async ({cycleState,syslog,label}) => {
+    runtime.ownerStates={quick_ping:'PARTIAL',heartbeat:'PARTIAL',syslog}
+    runtime.cycle={active:cycleState==='WAITING',state:cycleState,period_seconds:5,rounds_started:1,
+      rounds_completed:cycleState==='WAITING'?1:0,last_results:[{owner:'quick_ping',status:'PARTIAL'},{owner:'heartbeat',status:'PARTIAL'}],
+      fault:cycleState==='FAILED'?'QUICK_PING_ROUND_INCOMPLETE':null}
+    const wrapper=await openPage('heartbeat')
+    try {
+      await vi.waitFor(()=>expect(wrapper.get('[data-testid="v2-unattended-control"]').text()).toContain('V2 无人值守：'+label))
+      const owners=wrapper.get('[data-testid="v2-unattended-owner-status"]')
+      expect(owners.get('[data-owner="quick_ping"]').text()).toContain('部分结束，请核对结果')
+      expect(owners.get('[data-owner="heartbeat"]').text()).toContain('部分结束，请核对结果')
+      if(syslog==='PARTIAL') expect(owners.get('[data-owner="syslog"]').text()).toContain('部分运行')
+      expect(wrapper.get('[data-testid="v2-unattended-stop"]').attributes('disabled')).toBeUndefined()
+      if(cycleState==='FAILED') expect(wrapper.get('[data-testid="v2-unattended-cycle"]').text()).toContain('停止新轮次：快速 Ping 批次未完整结束')
+      assertNoLegacy()
+    } finally {wrapper.unmount()}
   })
 
   it('opens the V2 History/Raw replay route from the formal unattended entry', async () => {

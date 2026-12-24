@@ -2595,7 +2595,10 @@ def open_v2_persistent_catalog(
                 elif runtime_quick_ping_batch.busy:
                     ping = "BUSY"
                 elif batch_status["batch_sequence"]:
-                    ping = "ATTEMPTED"
+                    ping = {
+                        "completed": "COMPLETED", "partial": "PARTIAL",
+                        "cancelled": "STOPPED", "failed": "FAILED",
+                    }.get(batch_status["status"], "ATTEMPTED")
             if syslog_lock.acquire(blocking=False):
                 try:
                     if syslog_application is None:
