@@ -74,59 +74,73 @@ def _verified_command(site, root, item, *, include_raw=False, allow_raw_only=Fal
         indexed, checked_payload, checked_receipt=read_collection_raw_evidence(site,item.task_id)
         if indexed!=item or payload!=checked_payload or body!=checked_receipt:
             raise ValueError("MR Raw index changed")
-        fields=json.loads(body)
-        target=fields.get("target",{})
-        if type(target) is not dict or type(target.get("source")) is not dict:
-            raise ValueError("MR original receipt target malformed")
-        source=target["source"]
-        target_field = "ac_id" if ac else "device_id"
-        expected={"kind":kind,"schema":1,"target": {
-            "site_id":item.site_id,target_field:item.device_id,"address_id":item.address_id,"role":item.role,
-            "source":{"source_id":item.source_id,"generation_id":item.generation_id,
-                      "local_device_id":require_id(source.get("local_device_id"))}},
-            "address":fields.get("address"),"task_id":item.task_id,"session_id":item.session_id,
-            "sequence":sequence,"command":wire_command,"received_ns":item.observed_at_ns,
-            "size":len(payload),"raw_sha256":sha256(payload).hexdigest()}
-        from ipaddress import ip_address
-        if str(ip_address(expected["address"]))!=expected["address"] or body!=json.dumps(expected,sort_keys=True,separators=(",",":")).encode("ascii") or sha256(body).hexdigest()!=item.raw_receipt_sha256:
-            raise ValueError("MR original receipt scope differs")
-        target_cls = IntegerAcMeshTarget if ac else IntegerMrMeshTarget
-        target_identity = target_cls(item.site_id, SourceDeviceKey(item.source_id,item.generation_id,source["local_device_id"]),
-                                     item.device_id,item.address_id,item.role)
-        with site.transaction_guard():
-            _current_address, exact = (read_exact_ac_mesh_task if ac else read_exact_mr_mesh_task)(
-                site,target_identity,item.task_id,item.session_id,**({} if ac else {"operation":item.operation}))
-            if exact != task:
-                raise ValueError("Mesh-Link exact admission changed")
-        if raw_only:
-            command={"task_id":encode_id(item.task_id),"session_id":encode_id(item.session_id),
-                     "received_ns":str(item.observed_at_ns),"source_id":encode_id(item.source_id),
-                     "generation_id":encode_id(item.generation_id),"observed_address":expected["address"],
-                     **_observation_evidence(item,payload,body,original_receipt=body,origin="NATIVE_CAPTURE"),
-                     "observation_semantics":"RAW_ONLY_UNPARSED","observations":[]}
-            return (command,payload,body) if include_raw else command
-        if ac:
-            projection = SimpleNamespace(slot=SimpleNamespace(session_id=item.session_id,sequence=sequence,target=target_identity),
-                                         receipt_sha256=item.raw_receipt_sha256)
-            rows=ac_rows(projection,payload,item.observed_at_ns)
-        else:
-            rows=tuple((item.session_id,sequence,ordinal,item.device_id,item.address_id,item.source_id,item.generation_id,
-                        item.observed_at_ns,*record,item.raw_receipt_sha256)
-                       for ordinal,record in enumerate(parser(payload),1))
-        if len(rows)!=item.fact_count or not 1<=len(rows)<=256:
-            raise ValueError("Mesh-Link original observation count differs")
-        with site.transaction_guard():
-            (read_ac_mesh_observations if ac else read_mr_mesh_observations)(site,rows,**({} if ac else {"operation":item.operation}))
-        observations=wire_mesh_observations(item.operation,tuple(row[8:-1] for row in rows))
+        def verify_admission(target_identity,task,_observed_address):
+            with site.transaction_guard():
+                _current_address, exact = (read_exact_ac_mesh_task if ac else read_exact_mr_mesh_task)(
+                    site,target_identity,item.task_id,item.session_id,**({} if ac else {"operation":item.operation}))
+                if exact != task:
+                    raise ValueError("Mesh-Link exact admission changed")
+        return _reconcile_mesh_command_payload(site,item,payload,body,task,sequence,kind,wire_command,parser,
+            verify_admission=verify_admission,raw_only=raw_only,include_raw=include_raw,origin="NATIVE_CAPTURE")
+
+
+def _reconcile_mesh_command_payload(site,item,payload,body,task,sequence,kind,wire_command,parser,
+                                    *,verify_admission,raw_only=False,include_raw=False,origin):
+    """Common exact command bytes, receipt and immutable Facts reconciliation.
+
+    The caller owns the independent native or copied-file proof and specific
+    admission boundary. This helper neither pins nor asserts physical IDs.
+    """
+    ac = item.operation == "AC_MESH_LINK"
+    switch = item.operation == "MR_MESH_SWITCH_HISTORY"
+    fields=json.loads(body)
+    target=fields.get("target",{})
+    if type(target) is not dict or type(target.get("source")) is not dict:
+        raise ValueError("MR original receipt target malformed")
+    source=target["source"]
+    target_field = "ac_id" if ac else "device_id"
+    expected={"kind":kind,"schema":1,"target": {
+        "site_id":item.site_id,target_field:item.device_id,"address_id":item.address_id,"role":item.role,
+        "source":{"source_id":item.source_id,"generation_id":item.generation_id,
+                  "local_device_id":require_id(source.get("local_device_id"))}},
+        "address":fields.get("address"),"task_id":item.task_id,"session_id":item.session_id,
+        "sequence":sequence,"command":wire_command,"received_ns":item.observed_at_ns,
+        "size":len(payload),"raw_sha256":sha256(payload).hexdigest()}
+    from ipaddress import ip_address
+    if str(ip_address(expected["address"]))!=expected["address"] or body!=json.dumps(expected,sort_keys=True,separators=(",",":")).encode("ascii") or sha256(body).hexdigest()!=item.raw_receipt_sha256:
+        raise ValueError("MR original receipt scope differs")
+    target_cls = IntegerAcMeshTarget if ac else IntegerMrMeshTarget
+    target_identity = target_cls(item.site_id, SourceDeviceKey(item.source_id,item.generation_id,source["local_device_id"]),
+                                 item.device_id,item.address_id,item.role)
+    verify_admission(target_identity,task,expected["address"])
+    if raw_only:
         command={"task_id":encode_id(item.task_id),"session_id":encode_id(item.session_id),
                  "received_ns":str(item.observed_at_ns),"source_id":encode_id(item.source_id),
                  "generation_id":encode_id(item.generation_id),"observed_address":expected["address"],
-                 "observations":observations,
-                 **_observation_evidence(item,payload,body,original_receipt=body,origin="NATIVE_CAPTURE")}
-        if switch:
-            command["observation_semantics"]="DEVICE_REPORTED_SWITCH_HISTORY"
+                 **_observation_evidence(item,payload,body,original_receipt=body,origin=origin),
+                 "observation_semantics":"RAW_ONLY_UNPARSED","observations":[]}
         return (command,payload,body) if include_raw else command
-
+    if ac:
+        projection = SimpleNamespace(slot=SimpleNamespace(session_id=item.session_id,sequence=sequence,target=target_identity),
+                                     receipt_sha256=item.raw_receipt_sha256)
+        rows=ac_rows(projection,payload,item.observed_at_ns)
+    else:
+        rows=tuple((item.session_id,sequence,ordinal,item.device_id,item.address_id,item.source_id,item.generation_id,
+                    item.observed_at_ns,*record,item.raw_receipt_sha256)
+                   for ordinal,record in enumerate(parser(payload),1))
+    if len(rows)!=item.fact_count or not 1<=len(rows)<=256:
+        raise ValueError("Mesh-Link original observation count differs")
+    with site.transaction_guard():
+        (read_ac_mesh_observations if ac else read_mr_mesh_observations)(site,rows,**({} if ac else {"operation":item.operation}))
+    observations=wire_mesh_observations(item.operation,tuple(row[8:-1] for row in rows))
+    command={"task_id":encode_id(item.task_id),"session_id":encode_id(item.session_id),
+             "received_ns":str(item.observed_at_ns),"source_id":encode_id(item.source_id),
+             "generation_id":encode_id(item.generation_id),"observed_address":expected["address"],
+             "observations":observations,
+             **_observation_evidence(item,payload,body,original_receipt=body,origin=origin)}
+    if switch:
+        command["observation_semantics"]="DEVICE_REPORTED_SWITCH_HISTORY"
+    return (command,payload,body) if include_raw else command
 
 def wire_mesh_observations(operation,records):
     if operation=="MR_MESH_SWITCH_HISTORY":

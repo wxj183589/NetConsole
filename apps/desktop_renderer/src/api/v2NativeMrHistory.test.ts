@@ -42,3 +42,22 @@ it('reads exact AC batch result with true AC fields; does not accept another tas
     await expect(getNativeMeshExactResult(scope,new AbortController().signal)).rejects.toThrow('不一致')
   }
 })
+
+it('reads manifest-bound copied original observations without claiming live source or peer authority',async()=>{
+  const copiedPage={...page,evidence:'MANIFEST_BOUND_COPIED_NATIVE_TASKS_RAW_FACTS_RECONCILED',
+    manifest_sha256:'d'.repeat(64),coverage:'COPIED_NATIVE_OBSERVED_COMMANDS_ONLY',
+    items:[{...item,origin:'COPIED_NATIVE_CAPTURE',observation_semantics:'OBSERVATION_ONLY',site_id:8,device_id:11,address_id:22,
+      historical_role:'BACKUP',terminal_at_ns:item.received_ns,raw_sha256:'e'.repeat(64),raw_receipt_sha256:'f'.repeat(64),original_receipt_sha256:'f'.repeat(64)}]}
+  const fetchMock=vi.fn(async(_input:RequestInfo|URL)=>response(copiedPage));vi.stubGlobal('fetch',fetchMock)
+  expect((await getNativeMrHistory(target,{copied:true,signal:new AbortController().signal})).items).toEqual(copiedPage.items)
+  const url=new URL(String(fetchMock.mock.calls[0]?.[0]),'http://localhost')
+  expect(url.pathname).toContain('/copied-mesh-observations')
+  expect(url.searchParams.get('operation')).toBe('MR_MESH_LINK')
+  for(const invalid of [{...copiedPage,evidence:'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED'},
+    {...copiedPage,manifest_sha256:'missing'},{...copiedPage,coverage:'ALL'},
+    {...copiedPage,items:[{...item,origin:'NATIVE_CAPTURE'}]}]){
+    vi.stubGlobal('fetch',vi.fn(async()=>response(invalid)))
+    await expect(getNativeMrHistory(target,{copied:true,signal:new AbortController().signal})).rejects.toThrow('MR')
+  }
+  await expect(getNativeMrHistory(target,{copied:true,peer:true,signal:new AbortController().signal})).rejects.toThrow('整站副本')
+})

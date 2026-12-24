@@ -82,10 +82,10 @@ function logTime(ns: string) { const n=BigInt(ns); return time(new Date(Number(n
   <section class="combined" aria-label="多来源历史回放">
     <h3>同地址多来源接收时间轴</h3>
     <p>当前选择的管理地址角色：{{target.role === 'PRIMARY' ? '主' : '备'}}。各来源独立分页，当前每页最多 32 条；时间轴只显示各来源当前页，不代表完整区间。缺少观测不表示丢包或离线，不推断事件因果。</p>
-    <p>快速 Ping / Heartbeat 为已提交索引，点击查看采样可独立核对原始证据。Syslog 为已保存映射日志，无线事件只依据已核证原始报文，不推断历史角色或连续状态。{{copied ? '副本依据已验证清单。' : '回传日志按原始源站与本机映射核验。'}} <template v-if="(!mrEligible && !acEligible) || copied">MR/MESH 独立结构化事件历史暂未接入此视图。</template><template v-else>当前设备可查看本机及已验证回传的原始 Mesh-Link 命令观测；不推断结构化切换事件。</template></p>
+    <p>快速 Ping / Heartbeat 为已提交索引，点击查看采样可独立核对原始证据。Syslog 为已保存映射日志，无线事件只依据已核证原始报文，不推断历史角色或连续状态。{{copied ? '副本依据已验证清单。' : '回传日志按原始源站与本机映射核验。'}} <template v-if="!mrEligible && !acEligible">MR/MESH 独立结构化事件历史暂未接入此视图。</template><template v-else>当前设备可查看{{copied ? "整站副本中已核证的原机器" : "本机及已验证回传的"}}原始 Mesh-Link 命令观测；不推断结构化切换事件。</template></p>
     <el-button v-if="loading" @click="stop">停止多来源查询</el-button><el-button @click="start">重新查询全部来源</el-button>
     <HistoryV2TimeNavigator :full-start="target.from" :full-end="target.before" :viewport="null" :events="markers" :selected-time="focusedTime" markers-only @select-event="selectEvent"/>
-    <GroundNativeMrHistory ref="mrLane" v-if="(mrEligible || acEligible) && !copied" :ac="acEligible" :target="target" :focused="focused" @markers="mrMarkers=$event" />
+    <GroundNativeMrHistory ref="mrLane" v-if="mrEligible || acEligible" :copied="copied" :ac="acEligible" :target="target" :focused="focused" @markers="mrMarkers=$event" />
     <el-button v-if="(mrEligible || acEligible) && !copied && !peerOpen" :disabled="loading" @click="peerOpen=true">读取其他电脑回传 Mesh-Link 观测</el-button>
     <GroundNativeMrHistory v-if="peerOpen && (mrEligible || acEligible) && !copied" ref="peerLane" :ac="acEligible" peer :target="target" :focused="focused" @markers="peerMarkers=$event" />
     <section v-for="kind in kinds" :key="kind" class="lane">

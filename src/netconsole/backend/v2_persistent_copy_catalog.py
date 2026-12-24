@@ -121,6 +121,8 @@ def open_v2_stopped_copy_catalog(
                     "copy_verification": copy_verification}
 
         _install_catalog_device_reads(app, scope, binding)
+        from netconsole.backend.v2_stopped_copy_mesh_history import install_stopped_copy_mesh_history
+        install_stopped_copy_mesh_history(app,site,launch_id,enrollment.approved_manifest_sha256,scope)
         from netconsole.backend.v2_product_tasks_history import install_persisted_task_history
         install_persisted_task_history(app, site, launch_id, None, stopped_copy=True)
 

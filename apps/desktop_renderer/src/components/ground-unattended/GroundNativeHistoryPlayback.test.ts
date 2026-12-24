@@ -1309,3 +1309,36 @@ it('opens the same actual timeline player directly for the ordinary selected add
   expect(wrapper.find('[data-testid="native-replay-clock"]').exists()).toBe(false)
   wrapper.unmount()
 })
+
+it('shows only manifest-bound original MR observations on the actual stopped-copy replay lane',async()=>{
+  vi.useFakeTimers({toFake:['setInterval','clearInterval']})
+  const mr={...device,kind:'mr'}
+  mocks.index.mockResolvedValue({items:[],has_more:false,next_cursor:null})
+  mocks.devices.mockResolvedValue({...wire,items:[mr],has_more:false,next_cursor:null})
+  mocks.detail.mockResolvedValue({...wire,device:mr,addresses:{items:[{address_id:13,address:'10.0.0.3',role:'BACKUP'}],has_more:false,next_cursor:null}})
+  mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,stopped_copy_readonly:true})
+  mocks.syslog.mockResolvedValue({items:[],has_more:false,next_cursor:null})
+  mocks.mr.mockResolvedValue({items:[{task_id:3,session_id:4,received_ns:'1797811200123456789',source_id:1,generation_id:2,
+    origin:'COPIED_NATIVE_CAPTURE',observed_address:'10.0.0.3',observations:[{ordinal:1,peer_name:'peer',peer_mac:'mac',bssid:'bssid',
+      interface:'WLAN-MeshLink1',reported_link_state:'Standby(a)',rssi:30,radio_mode:'a',reported_online_time:'00h 43m 07s'}]}],
+    has_more:false,next_cursor:null})
+  const wrapper=open();await flushPromises()
+  wrapper.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','17');await flushPromises()
+  wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','13')
+  wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
+  await wrapper.findAll('button').find(item=>item.text()==='多来源时间轴')!.trigger('click');await flushPromises()
+  expect(mocks.mr).toHaveBeenCalledWith(expect.objectContaining({deviceId:'17',addressId:'13',role:'BACKUP'}),
+    expect.objectContaining({copied:true,signal:expect.anything()}))
+  const lane=wrapper.get('[aria-label="MR Mesh-Link历史观测"]')
+  expect(lane.text()).toContain('整站副本 MR Mesh-Link 命令观察')
+  expect(lane.text()).toContain('不代表原机器物理文件身份')
+  expect(lane.text()).toContain('Standby(a)')
+  expect(lane.text()).toContain('来源 1 / 代次 2')
+  expect(lane.text()).not.toContain('导出所选范围')
+  expect(wrapper.text()).not.toContain('读取其他电脑回传 Mesh-Link 观测')
+  expect(mocks.download).not.toHaveBeenCalled()
+  expect(wrapper.findAll('button').some(item=>item.text()==='加入多地址范围')).toBe(false)
+  expect(wrapper.find('[data-testid="multi-mesh-local"]').exists()).toBe(false)
+  expect(wrapper.find('[data-testid="multi-mesh-peer"]').exists()).toBe(false)
+  wrapper.unmount();vi.useRealTimers()
+})
