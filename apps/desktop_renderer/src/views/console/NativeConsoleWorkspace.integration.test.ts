@@ -107,12 +107,20 @@ it('opens the retained SFTP file browser only for an active native SSH session',
   const empty={items:[],next_cursor:null,has_more:false}
   m.open.mockResolvedValue({status:'opened',session:{session_handle:2,device_id:10,address_id:11,role:'PRIMARY',address:'192.0.2.1',protocol:'SSH',state:'OPEN'}})
   let closeStatus='busy'
+  let terminalCloseStatus='closed'
+  let holdListing=false
+  let finishListing!:(result:unknown)=>void
+  let finishTerminalClose!:(result:unknown)=>void
   m.api.mockImplementation(async(path:string,options:RequestInit={})=>{
     if(path.includes('/catalog/devices?'))return {...binding,items:[device],next_cursor:null,has_more:false}
     if(path.includes('/catalog/devices/10'))return {...binding,device,addresses:{...empty,items:[{address_id:11,role:'PRIMARY',address:'192.0.2.1'}]},ports:empty,fit_aps:empty}
     if(path.includes('/2/output?'))return {...binding,sequence:0,data:''}
-    if(path.includes('/2/sftp?'))return options.method==='DELETE'?{...binding,status:closeStatus}:{...binding,root_path:'/home',path:'/home',items:[]}
-    if(path.includes('/terminal/sessions/2?'))return {...binding,status:'closed'}
+    if(path.includes('/2/sftp?')){
+      if(options.method==='DELETE')return {...binding,status:closeStatus}
+      if(holdListing)return new Promise(resolve=>{finishListing=resolve})
+      return {...binding,root_path:'/home',path:'/home',items:[]}
+    }
+    if(path.includes('/terminal/sessions/2?'))return terminalCloseStatus==='held'?new Promise(resolve=>{finishTerminalClose=resolve}):{...binding,status:'closed'}
     throw new Error('unexpected '+path)
   })
   const wrapper=mount(ConsoleEntry,{global:{stubs:{'el-button':true,'el-input':true,'el-table':true,'el-table-column':true}}})
@@ -139,9 +147,27 @@ it('opens the retained SFTP file browser only for an active native SSH session',
     expect(wrapper.find('.terminal-host').exists()).toBe(true)
     expect(m.api.mock.calls.filter(([path,options])=>path.includes('/2/sftp?')&&options?.method==='DELETE')).toHaveLength(2)
     expect(m.api.mock.calls.filter(([path,options])=>path.includes('/terminal/sessions/2?')&&options?.method==='DELETE')).toHaveLength(0)
+    holdListing=true
     await toggle().trigger('click')
     await flushPromises()
     expect(wrapper.find('[aria-label="SFTP 远程文件"]').exists()).toBe(true)
+    const close=wrapper.get('[aria-label="关闭终端"]')
+    expect(close.attributes('disabled')).toBeDefined()
+    await close.trigger('click')
+    expect(m.api.mock.calls.filter(([path,options])=>path.includes('/terminal/sessions/2?')&&options?.method==='DELETE')).toHaveLength(0)
+    holdListing=false
+    finishListing({...binding,root_path:'/home',path:'/home',items:[]})
+    await flushPromises()
+    expect(close.attributes('disabled')).toBeUndefined()
+    terminalCloseStatus='held'
+    await close.trigger('click')
+    await flushPromises()
+    expect(toggle().attributes('disabled')).toBeDefined()
+    expect(wrapper.getComponent((await import('./NativeSftpPanel.vue')).default).props('closing')).toBe(true)
+    finishTerminalClose({...binding,status:'closed'})
+    await flushPromises()
+    expect(wrapper.find('[aria-label="SFTP 远程文件"]').exists()).toBe(false)
+    expect(wrapper.find('.terminal-host').exists()).toBe(false)
     expect(m.api.mock.calls.some(([path])=>path.includes('/api/terminal/'))).toBe(false)
   }finally{wrapper.unmount()}
 })

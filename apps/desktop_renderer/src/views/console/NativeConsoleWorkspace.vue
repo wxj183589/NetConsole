@@ -106,8 +106,9 @@ async function openSession(current: NativeTerminalScope, deviceId: string, addre
   finally { opening.value=false }
   return false
 }
+function sftpBlocksClose(id:string) {return sftpTab.value===id && (sftpBusy.value||sftpClosing.value)}
 async function selectSftp(next:string) {
-  if(sftpBusy.value||sftpClosing.value||disposed)return
+  if(sftpBusy.value||sftpClosing.value||disposed||selectedSession.value?.closing)return
   const previous=sftpTab.value
   if(previous===next)return
   if(!previous){sftpTab.value=next;return}
@@ -132,6 +133,7 @@ async function closeTab(id: string, keepTab = false): Promise<boolean> {
     return true
   }
   if (!tab || tab.closing) return false
+  if(sftpBlocksClose(id)){error.value='SFTP 正在处理请求，请等待完成或状态确认后关闭终端';return false}
   tab.closing=true
   try {
     if (!await drainSession(tab.scope, id)) {
@@ -186,8 +188,8 @@ onBeforeUnmount(()=>{disposed=true;discard()})
       <span v-if="!available">当前局点未提供原生终端连接</span>
       <span v-else>当前 {{ tabs.length }} 个会话</span>
       <button v-if="selectedSession?.disconnected" :disabled="opening" @click="reconnect(selectedSession)">重新连接</button>
-      <button v-else-if="selectedSession" :disabled="selectedSession.closing || sftpBusy" @click="closeTab(selectedSession.id, true)">断开连接</button>
-      <button v-if="selectedSession?.session.protocol==='SSH' && !selectedSession.disconnected" :disabled="sftpBusy||sftpClosing" @click="selectSftp(sftpTab===activeTab?'':activeTab)">SFTP</button>
+      <button v-else-if="selectedSession" :disabled="selectedSession.closing || sftpBlocksClose(selectedSession.id)" @click="closeTab(selectedSession.id, true)">断开连接</button>
+      <button v-if="selectedSession?.session.protocol==='SSH' && !selectedSession.disconnected" :disabled="selectedSession.closing||sftpBusy||sftpClosing" @click="selectSftp(sftpTab===activeTab?'':activeTab)">SFTP</button>
     </header>
     <div class="native-console-body">
       <aside class="native-console-sidebar">
@@ -215,7 +217,7 @@ onBeforeUnmount(()=>{disposed=true;discard()})
         <div class="terminal-tabs">
           <div v-for="tab in tabs" :key="tab.id" class="terminal-tab" :class="{active:activeTab===tab.id}">
             <button class="terminal-tab__select" @click="activeTab=tab.id">{{tab.session.deviceName}} · {{tab.session.protocol}}</button>
-            <button class="terminal-tab__close" aria-label="关闭终端" :disabled="tab.closing" @click="closeTab(tab.id)">×</button>
+            <button class="terminal-tab__close" aria-label="关闭终端" :disabled="tab.closing||sftpBlocksClose(tab.id)" @click="closeTab(tab.id)">×</button>
           </div>
         </div>
         <div v-if="!tabs.length" class="terminal-empty-state"><strong>选择设备连接控制台</strong><span>使用当前局点管理地址；连接凭据不保存。</span></div>
@@ -223,7 +225,7 @@ onBeforeUnmount(()=>{disposed=true;discard()})
           <div class="terminal-pane__header">{{tab.session.deviceName}} · {{tab.session.address}} · {{tab.session.protocol}}</div>
           <div v-if="tab.disconnected" class="terminal-empty-state">终端已断开</div>
           <TerminalPane v-else :session="tab.session" :native-scope="tab.scope" :active="activeTab===tab.id" :closing="tab.closing" :workspace-visible="props.workspaceVisible" @notice="error=$event"/>
-          <NativeSftpPanel v-if="sftpTab===tab.id && tab.session.protocol==='SSH'" :scope="tab.scope" :session="tab.session" :closing="sftpClosing" @busy="sftpBusy=$event" @close="selectSftp('')"/>
+          <NativeSftpPanel v-if="sftpTab===tab.id && tab.session.protocol==='SSH'" :scope="tab.scope" :session="tab.session" :closing="sftpClosing||tab.closing" @busy="sftpBusy=$event" @close="selectSftp('')"/>
         </div>
       </div>
     </div>
