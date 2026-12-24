@@ -130,7 +130,56 @@ def _confirmed_switch_vendors(static, candidates, ambiguous):
         return {}
 
 
-def _switch_port_evidence(dynamic, site_id, candidates, ambiguous, is_current_switch):
+_PORT_INDEX_MAX_ENTRIES=128
+_PORT_INDEX_MAX_PORTS=4096
+_PORT_INDEX_MAX_BYTES=2*1024*1024
+
+
+def _index_switch_ports(raw):
+    # Always run full existing canonical JSON/size validation, then retain
+    # only the fields used in the actual trackside projection. Alias collisions
+    # remain ambiguous, exactly as multiple normalized matches were before.
+    ports=_read_ports(raw)
+    index={}
+    for port in ports:
+        interface=normalize_interface_name(port["interface_name"]).casefold()
+        if interface in index:
+            index[interface]=None
+        else:
+            index[interface]=(port.get("neighbor_ip"),port.get("neighbor_mac"),port.get("link_status"),
+                              port.get("rx_power"),port.get("status"))
+    return index,len(ports)
+
+
+class _SwitchPortProjectionIndex:
+    """Bounded transient index, private to one pinned Dynamic read snapshot.
+
+    Same (device,address) uniquely identifies one row throughout its read
+    transaction. Retain exact source/generation/time/digest as part of its
+    key, never share across requests, and fall back to per-page parsing if
+    indexing more observations would exceed any limit.
+    """
+    def __init__(self):
+        self.entries={}
+        self.raw_bytes=0
+        self.port_count=0
+
+    def get(self,row):
+        identity=row[:6]
+        if identity in self.entries:
+            return self.entries[identity]
+        index,count=_index_switch_ports(row[6])
+        raw=row[6]
+        raw_bytes=len(raw.encode("utf-8")) if isinstance(raw,str) else len(raw)
+        if (len(self.entries)<_PORT_INDEX_MAX_ENTRIES and self.raw_bytes+raw_bytes<=_PORT_INDEX_MAX_BYTES
+            and self.port_count+count<=_PORT_INDEX_MAX_PORTS):
+            self.entries[identity]=index
+            self.raw_bytes+=raw_bytes
+            self.port_count+=count
+        return index
+
+
+def _switch_port_evidence(dynamic, site_id, candidates, ambiguous, is_current_switch, *,port_index=None):
     """Read only the exact LLDP-selected switch addresses, never a site-wide port scan.
 
     Port Current is independent of LLDP. Do not attach an older observation to
@@ -159,31 +208,26 @@ def _switch_port_evidence(dynamic, site_id, candidates, ambiguous, is_current_sw
     for row in rows:
         if not is_current_switch(row):
             continue
-        # Normalize the same physical interface spelling as both H3C parsers.
-        # An alias collision is not a unique observation.
-        by_interface = defaultdict(list)
-        for port in _read_ports(row[6]):
-            by_interface[normalize_interface_name(port["interface_name"]).casefold()].append(port)
+        # Page-specific admission/provenance still checked above, even if
+        # this immutable row was already validated/indexed in this snapshot.
+        by_interface=port_index.get(row) if port_index is not None else _index_switch_ports(row[6])[0]
         for ap, interface, mac, lldp_stamp, peer in targets[row[:2]]:
-            matches = by_interface.get(normalize_interface_name(interface).casefold(), [])
-            if len(matches) != 1 or row[4] < lldp_stamp:
+            port=by_interface.get(normalize_interface_name(interface).casefold())
+            if port is None or row[4] < lldp_stamp:
                 continue
-            port = matches[0]
-            if port.get("neighbor_ip") and port["neighbor_ip"] != peer.get("neighbor_ip"):
+            reported_ip,reported_mac,link,raw_rx,status=port
+            if reported_ip and reported_ip != peer.get("neighbor_ip"):
                 continue
-            reported_mac = port.get("neighbor_mac")
             if reported_mac and mac and (
                 not _MAC.fullmatch(reported_mac) or not _MAC.fullmatch(mac)
                 or re.sub(r"[^0-9a-f]", "", reported_mac.lower()) != re.sub(r"[^0-9a-f]", "", mac.lower())
             ):
                 continue
-            link = port.get("link_status")
             if link not in {"UP", "DOWN", "ADM", "STBY"}:
                 link = None
-            raw_rx = port.get("rx_power")
             rx = float(raw_rx) if (
                 type(raw_rx) is str and _POWER.fullmatch(raw_rx)
-                and port.get("status") != "no_module"
+                and status != "no_module"
             ) else None
             if rx is not None and not math.isfinite(rx):
                 rx = None
@@ -207,7 +251,7 @@ def _zero_switch_rows(dynamic):
     ), _MAX_EVIDENCE)
 
 
-def _read_current(static, dynamic, site_id, page, *, page_addresses=None, matching=None, zero=None,qualified=False):
+def _read_current(static, dynamic, site_id, page, *, page_addresses=None, matching=None, zero=None,qualified=False,port_index=None):
     if not qualified:
         _qualify_lldp(dynamic, site_id)
         _qualify_optical(dynamic, site_id)
@@ -302,7 +346,7 @@ def _read_current(static, dynamic, site_id, page, *, page_addresses=None, matchi
         ):
             reported_optical[ap].append((stamp, rx))
     try:
-        switch_ports = _switch_port_evidence(dynamic, site_id, candidates, ambiguous, is_current_switch)
+        switch_ports = _switch_port_evidence(dynamic, site_id, candidates, ambiguous, is_current_switch,port_index=port_index)
     except (OSError, ValueError, sqlite3.DatabaseError):
         # An unavailable port snapshot does not invalidate separate LLDP and
         # AP optical observations.
@@ -553,6 +597,7 @@ def iter_trackside_ap_snapshot_pages(site,*,ap_name=None,station=None,station_id
             _begin_read(static);_begin_read(dynamic)
             _qualify_lldp(dynamic,site.site_id);_qualify_optical(dynamic,site.site_id)
             zero=_zero_switch_rows(dynamic)
+            port_index=_SwitchPortProjectionIndex()
             more=True
             prepared=0
             while more:
@@ -580,7 +625,7 @@ def iter_trackside_ap_snapshot_pages(site,*,ap_name=None,station=None,station_id
                 for (rows,limit),page_addresses,matching in zip(window,addresses,matches,strict=True):
                     if not site.active():raise PermissionError("trackside AP snapshot lease ended")
                     evidence=_read_current(static,dynamic,site.site_id,rows[:limit],
-                        page_addresses=page_addresses,matching=matching,zero=zero,qualified=True)
+                        page_addresses=page_addresses,matching=matching,zero=zero,qualified=True,port_index=port_index)
                     yield _project_page(rows,limit,evidence,static=static)
     except (OSError,ValueError,sqlite3.DatabaseError) as exc:
         if isinstance(exc,(PermissionError,TracksideEvidenceScopeLimit)):raise
