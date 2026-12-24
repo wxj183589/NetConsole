@@ -500,6 +500,19 @@ def open_v2_persistent_catalog(
         quick_ping_used = False
         runtime_quick_ping_history = None
         runtime_quick_ping_request = Lock()
+        quick_ping_scope_lock = Lock()
+        aggregate_quick_ping_selected = False
+
+        def aggregate_owns_quick_ping():
+            # Caller holds quick_ping_scope_lock.  Only plans actually
+            # selecting Quick Ping reserve its singleton request owner.
+            return aggregate_quick_ping_selected and (aggregate_start_lock.locked() or unattended_cycles.active)
+
+        def acquire_quick_ping_request(*, aggregate=False):
+            with quick_ping_scope_lock:
+                if not aggregate and aggregate_owns_quick_ping():
+                    return False
+                return not runtime_quick_ping_batch.busy and runtime_quick_ping_request.acquire(blocking=False)
         runtime_quick_ping_cancel = Event()
         runtime_quick_ping_batch = (
             ProductQuickPingBatch(runtime_admission, collection_scheduler,
@@ -1533,7 +1546,7 @@ def open_v2_persistent_catalog(
                 ):
                     raise HTTPException(400, "select a device and management address", headers=_NO_STORE)
                 device_id, address_id = _optional_id(payload["device_id"]), _optional_id(payload["address_id"])
-                if runtime_quick_ping_batch.busy or not runtime_quick_ping_request.acquire(blocking=False):
+                if not acquire_quick_ping_request():
                     raise HTTPException(409, "Quick Ping request is already admitted", headers=_NO_STORE)
                 def run_selected():
                     try:
@@ -1759,11 +1772,11 @@ def open_v2_persistent_catalog(
 
         @app.post("/api/v2/integer/quick-ping/batch/start")
         def start_quick_ping_batch(response: Response, site_id: str, launch_id: str, payload: object = Body(...)):
-            return run_quick_ping_batch(response,site_id,launch_id,payload)
+            return run_quick_ping_batch(response,site_id,launch_id,payload,aggregate=False)
 
-        def run_quick_ping_batch(response,site_id,launch_id,payload,*,peer_complete=None):
+        def run_quick_ping_batch(response,site_id,launch_id,payload,*,peer_complete=None,aggregate=False):
             batch = batch_scope(site_id,launch_id,response)
-            if batch.busy or not runtime_quick_ping_request.acquire(blocking=False):
+            if not acquire_quick_ping_request(aggregate=aggregate):
                 raise HTTPException(409,"Quick Ping request already admitted",headers=_NO_STORE)
             try:
                 with quick_ping_lock:
@@ -1787,7 +1800,10 @@ def open_v2_persistent_catalog(
         def stop_quick_ping_batch(response: Response, site_id: str, launch_id: str):
             batch = batch_scope(site_id,launch_id,response)
             try:
-                batch.request_stop()
+                with quick_ping_scope_lock:
+                    if aggregate_owns_quick_ping():
+                        raise HTTPException(409, "Quick Ping is part of the unattended task; stop it from that workspace", headers=_NO_STORE)
+                    batch.request_stop()
                 if batch.snapshot()["drain_unconfirmed"]:
                     batch.shutdown_drained()
             except (OSError, RuntimeError, ValueError):
@@ -2912,7 +2928,7 @@ def open_v2_persistent_catalog(
                       and not budget["dispatched_slots"] and not budget["pending_tickets"] and not budget["parked_native_slots"])
             def attempt_qp(peer_complete=None):
                 if quick_ping_stopping.is_set():return None
-                try:return run_quick_ping_batch(response,site_id,requested_launch,wire,peer_complete=peer_complete)
+                try:return run_quick_ping_batch(response,site_id,requested_launch,wire,peer_complete=peer_complete,aggregate=True)
                 except (HTTPException,OSError,RuntimeError,TypeError,ValueError,sqlite3.DatabaseError):return None
             def attempt_hb(peer_complete=None,release_peer_slot=None):
                 if quick_ping_stopping.is_set():return None
@@ -2943,11 +2959,17 @@ def open_v2_persistent_catalog(
 
         def start_unattended_plan(response, site_id, requested_launch, targets, heartbeat, heartbeat_targets, syslog_revision, period):
             """Use existing admitted owners; never launch a duplicate scheduler or hidden test route."""
-            if runtime_admission is None or quick_ping_stopping.is_set() or not aggregate_start_lock.acquire(blocking=False):
-                raise HTTPException(409, "unattended start unavailable or already pending", headers=_NO_STORE)
+            nonlocal aggregate_quick_ping_selected
+            with quick_ping_scope_lock:
+                if (runtime_admission is None or quick_ping_stopping.is_set()
+                        or unattended_cycles.active or not aggregate_start_lock.acquire(blocking=False)):
+                    raise HTTPException(409, "unattended start unavailable or already pending", headers=_NO_STORE)
+                aggregate_quick_ping_selected = bool(targets)
             try:
                 if quick_ping_stopping.is_set() or not site.active() or unattended_cycles.active:
                     raise HTTPException(409, "unattended launch is stopping or continuation already active", headers=_NO_STORE)
+                if targets and runtime_quick_ping_request.locked():
+                    raise HTTPException(409, "Quick Ping owner is already admitted", headers=_NO_STORE)
                 if collection_resources.status()["action"] in {"STOP_CAPTURE", "HOLD_NEW_CAPTURE"}:
                     raise HTTPException(503, "new unattended capture paused by disk safety budget", headers=_NO_STORE)
                 if runtime_admission.local_source_state() != "READY":
@@ -3067,7 +3089,7 @@ def open_v2_persistent_catalog(
                             try:
                                 # Existing batch scheduler and durable native run;
                                 # this call waits until its own jobs terminate.
-                                batch = start_quick_ping_batch(Response(), site_id, requested_launch, wire_targets)
+                                batch = run_quick_ping_batch(Response(), site_id, requested_launch, wire_targets,aggregate=True)
                                 state = batch["status"]
                                 outcomes.append({"owner":"quick_ping","status":(
                                     "COMPLETED" if state == "completed" else "CANCELLED" if state == "cancelled"
@@ -3158,10 +3180,10 @@ def open_v2_persistent_catalog(
                             "PARTIAL" if state in {"partial","PARTIAL"} else "CANCELLED" if state in {"cancelled","CANCELLED"} else
                             "NOT_STARTED" if result is None and quick_ping_stopping.is_set() else "UNCONFIRMED")})
                 elif targets:
-                    attempt("quick_ping", lambda: start_quick_ping_batch(
+                    attempt("quick_ping", lambda: run_quick_ping_batch(
                         response, site_id, requested_launch, {"targets": [
                             {"device_id": str(target.device_id), "address_id": str(target.address_id)} for target in targets
-                        ]},
+                        ]},aggregate=True,
                     ))
                 if heartbeat_collides:
                     attempt("heartbeat", lambda: heartbeat_owner.start(heartbeat))

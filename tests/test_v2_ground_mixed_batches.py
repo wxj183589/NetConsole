@@ -118,6 +118,14 @@ def test_continuous_mixed_finite_batches_overlap_only_independent_device(monkeyp
                 assert [r["observed"] for r in result["heartbeat_batch"]["items"]]==[1,1]
                 if continuous:
                     assert result["cycle"]["last_results"]==[{"owner":"quick_ping","status":"COMPLETED"},{"owner":"heartbeat","status":"PARTIAL"}]
+                    # The shared Quick Ping owner remains reserved during the
+                    # real continuation's WAITING period; another workspace
+                    # must not overwrite its results or cancel its next round.
+                    before=client.get("/api/v2/integer/quick-ping/batch/status",params=scope,headers=headers).json()
+                    assert client.post("/api/v2/integer/quick-ping/batch/start",params=scope,headers=headers,json={"targets":[chosen]}).status_code==409
+                    assert client.post("/api/v2/integer/quick-ping/start",params=scope,headers=headers,json=chosen).status_code==409
+                    assert client.post("/api/v2/integer/quick-ping/batch/stop",params=scope,headers=headers).status_code==409
+                    assert client.get("/api/v2/integer/quick-ping/batch/status",params=scope,headers=headers).json()==before
                 else:
                     assert accepted.json()["start_results"]==[{"owner":"quick_ping","status":"ACCEPTED"},{"owner":"heartbeat","status":"PARTIAL"}]
         finally:
@@ -207,3 +215,37 @@ def test_aggregate_stop_waits_for_direct_batch_request_before_admission(monkeypa
         _wait(lambda:client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200)
         tasks=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()
         assert tasks["quick_ping_task"]=={"status":"NOT_BOUND","task":None} and not tasks["quick_ping_batch_tasks"]
+
+def test_heartbeat_only_continuation_does_not_reserve_quick_ping(monkeypatch,tmp_path,enrolled):
+    """Owner reservation protects only selected operations, not the entire site."""
+    import json
+    from netconsole.application.rail_transit import v2_persistent_heartbeat_desktop as adapter
+    from test_v2_product_heartbeat_approval import _Child
+    from test_v2_persistent_heartbeat import _STAMP
+    owned,_,__,___,____=runtime_site_fixture(monkeypatch,tmp_path,enrolled,extra_devices=True)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+
+    def fping(**kwargs):
+        kwargs["process_observer"](_Child())
+        kwargs["persist_timed_output"](json.dumps({"resp":{"host":kwargs["target"],"seq":1,"rtt":4.25}}).encode(),_STAMP,kwargs["timeout_ms"])
+        return iter(())
+    monkeypatch.setattr(adapter,"run_fping_v5_json",fping)
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    chosen={"device_id":"11","address_id":"22"}
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,
+        runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
+        plan={"quick_ping_targets":[],"heartbeat_targets":[{"device_id":"33","address_id":"23"}],
+              "syslog":False,"syslog_revision":None,"period_seconds":3600}
+        assert client.post("/api/v2/integer/unattended/start",params=scope,headers=headers,json=plan).status_code==202
+        try:
+            _wait(lambda:client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["cycle"]["rounds_completed"]==1)
+            # Reach the independent batch's real input validation, rather
+            # than an erroneous 409 from the unrelated Heartbeat cycle.
+            assert client.post("/api/v2/integer/quick-ping/batch/start",params=scope,headers=headers,json={"targets":[]}).status_code==400
+            assert client.post("/api/v2/integer/quick-ping/batch/stop",params=scope,headers=headers).status_code==200
+            status=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
+            assert status["cycle"]["active"] and status["cycle"]["rounds_completed"]==1
+        finally:
+            _wait(lambda:client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200)
