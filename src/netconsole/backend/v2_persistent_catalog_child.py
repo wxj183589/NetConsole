@@ -50,6 +50,7 @@ from netconsole.backend.v2_product_mr_mesh_approval import PendingMrMeshCredenti
 from netconsole.backend.v2_product_ac_mesh_approval import PendingAcMeshCredential, _hold_ac_grant
 from netconsole.backend.v2_product_runtime_mesh import runtime_finite_private_command as _runtime_finite_command
 from netconsole.backend.v2_product_config_batch import runtime_config_batch_private_command
+from netconsole.backend.v2_product_mesh_cycle import runtime_mesh_cycle_private_command
 from netconsole.backend.v2_product_optical_batch import optical_batch_private_command
 from netconsole.backend.v2_product_ac_resource_batch import ac_resource_batch_private_command
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore, local_ssh_private_command
@@ -1796,6 +1797,8 @@ def serve_from_parent(
                                 site_id=site_id, launch_id=request["launch_id"], running=lambda: server.started and not server.should_exit,output=output)
                             or ac_resource_batch_private_command(command,coordinator=runtime_finite_owners.get("AC_FIT_AP_RESOURCES"),
                                 site_id=site_id, launch_id=request["launch_id"], running=lambda: server.started and not server.should_exit,output=output)
+                            or runtime_mesh_cycle_private_command(command,coordinators=runtime_finite_owners,
+                                site_id=site_id,launch_id=request["launch_id"],running=lambda: server.started and not server.should_exit,output=output)
                             or runtime_config_batch_private_command(command,owner=runtime_finite_owners.get("CONFIG_SNAPSHOT"),
                                 site_id=site_id,launch_id=request["launch_id"],running=lambda: server.started and not server.should_exit,output=output)
                             or _runtime_finite_command(
@@ -1938,6 +1941,10 @@ def serve_from_parent(
                 **({"ac_mesh_link_credential_scope": ac_mesh_prompt.scope} if ac_mesh_prompt is not None else {}),
                 **({"local_ssh_configuration": True} if local_ssh is not None else {}),
                 **({"runtime_terminal_enabled": True} if runtime_terminal is not None else {}),
+                **({"runtime_mesh_cycle": True} if local_ssh is not None and any(
+                    getattr(runtime_finite_owners.get(operation),"cycle",None) is not None
+                    for operation in ("MR_MESH_LINK","AC_MESH_LINK")
+                ) else {}),
                 **({"runtime_collection_operations": [
                     name for operation, name in (("AC_MESH_LINK", "ac-mesh-link"), ("MR_MESH_LINK", "mr-mesh-link"), ("MR_MESH_SWITCH_HISTORY", "mr-mesh-switch-history"), ("FIT_AP_OPTICAL", "fit-ap"), ("AC_FIT_AP_RESOURCES", "ac-fit-ap-resources"), ("SWITCH_LLDP", "switch-lldp"), ("SWITCH_PORT_INVENTORY", "switch-port-inventory"), ("CONFIG_SNAPSHOT", "config-snapshot"))
                     if operation in runtime_finite_owners

@@ -8,7 +8,7 @@ describe('V2 product route guard', () => {
   it('keeps the native integer product route and blocks unsupported mature pages', () => {
     for (const name of [
       'device-management', 'device-archives', 'device-console', 'config-collection', 'ac-controllers', 'rail-transit-infrastructure', 'rail-trackside-ap-business',
-      'ground-unattended-replay', 'rail-history-v2', 'online-mr-analysis', 'site-storage', 'tasks', 'system-settings', 'runtime-self-check', 'tools-traffic', 'tools-wireless-scan', 'device-file-manager',
+      'ground-unattended-replay', 'rail-history-v2', 'online-mr-realtime', 'online-mr-analysis', 'site-storage', 'tasks', 'system-settings', 'runtime-self-check', 'tools-traffic', 'tools-wireless-scan', 'device-file-manager',
     ]) expect(enforceV2ProductRoute(route(name), true)).toBeUndefined()
     for (const name of ['device-detail', 'tasks-backup']) {
       expect(enforceV2ProductRoute(route(name), true)).toEqual({
@@ -23,6 +23,10 @@ describe('V2 product route guard', () => {
     for(const bad of [{params:{deviceId:'legacy-uuid'}},{query:{}},{query:{site_id:'1',bad:'x'}},{params:{deviceId:'9223372036854775808'}}]){
       expect(enforceV2ProductRoute({...target,...bad} as never,true)).toMatchObject({name:'v2-product-unavailable'})
     }
+  })
+  it('strips obsolete MR selectors on the native realtime route and leaves unsupported offline parsing closed',()=>{
+    expect(enforceV2ProductRoute(route('online-mr-realtime','MR',{mr_id:'legacy-uuid'}),true)).toEqual({name:'online-mr-realtime',query:{},hash:''})
+    expect(enforceV2ProductRoute(route('mesh-analysis'),true)).toMatchObject({name:'v2-product-unavailable'})
   })
   it('admits only native SFTP view in the file manager',()=>{
     expect(enforceV2ProductRoute(route('device-file-manager','文件管理',{view:'sftp'}),true)).toBeUndefined()

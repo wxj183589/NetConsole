@@ -64,6 +64,7 @@ describe('V2 product route integration', () => {
       ['/rail-transit/ground-unattended-replay', 'ground-unattended-replay'],
       ['/rail-transit/history-v2', 'rail-history-v2'],
       ['/rail-transit/online-mr-analysis?session_id=legacy','online-mr-analysis'],
+      ['/rail-transit/online-mr?mr_id=legacy', 'online-mr-realtime'],
       ['/storage-management', 'site-storage'],
       ['/tools/traffic', 'tools-traffic'],
       ['/tools/wireless-scan', 'tools-wireless-scan'],
@@ -80,6 +81,8 @@ describe('V2 product route integration', () => {
     await router.push('/rail-transit/mesh-analysis')
     expect(router.currentRoute.value.name).toBe('v2-product-unavailable')
 
+    await router.push('/rail-transit/online-mr?mr_id=legacy')
+    expect(router.currentRoute.value.fullPath).toBe('/rail-transit/online-mr')
     await router.push('/rail-transit/ground-unattended?tab=syslog')
     expect(router.currentRoute.value.name).toBe('ground-unattended')
 

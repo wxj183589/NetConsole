@@ -124,9 +124,10 @@ describe('AppLayout V2 product health integration', () => {
     await wrapper.get('.status-version').trigger('click')
     expect(mocks.openOrActivateRoute).toHaveBeenCalledWith('/logs?tab=about')
     expect(wrapper.get('[data-navigation="rail.online-mr-analysis"]').text()).toBe('车载 MR 归档回放')
+    expect(wrapper.get('[data-navigation="rail.online-mr"]').text()).toBe('车载 MR 实时采集')
     // The formal file manager is already limited by the product route guard to native SFTP.
     expect(wrapper.get('[data-navigation="files.manager"]').text()).toBe('文件管理')
-    for (const id of ['tasks.backup', 'rail.online-mr', 'rail.mesh-analysis']) {
+    for (const id of ['tasks.backup', 'rail.mesh-analysis']) {
       expect(wrapper.find(`[data-navigation="${id}"]`).exists()).toBe(false)
     }
     wrapper.unmount()

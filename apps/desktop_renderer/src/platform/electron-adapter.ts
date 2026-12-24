@@ -24,6 +24,10 @@ export function createElectronAdapter(bridge: NetConsoleDesktopBridge): Platform
       if (!bridge.recoverV2NativeCollection) return {status:'unconfirmed'}
       return bridge.recoverV2NativeCollection(request)
     },
+    startV2MeshCycle: async request=>{
+      if(!bridge.startV2MeshCycle)throw new Error('当前 Electron 不支持正式 Mesh-Link 周期采集')
+      return bridge.startV2MeshCycle(request)
+    },
     startV2ConfigBatch: async targets => {
       if (!bridge.startV2ConfigBatch) throw new Error('当前 Electron 不支持配置批量采集')
       return bridge.startV2ConfigBatch(targets)
@@ -149,6 +153,7 @@ export function validateRuntimeConfig(value: DesktopRuntimeConfig): DesktopRunti
     if (value.v2RuntimeTerminal !== undefined && value.v2RuntimeTerminal !== true) throw new Error("Electron 返回无效终端能力")
     const nativeScopes = validateNativeCollectionScopes(value.v2NativeCollectionScopes)
     const runtimeOperations = value.v2RuntimeCollectionOperations
+    if (value.v2MeshCycle !== undefined && (value.v2MeshCycle !== true || !value.v2LocalSshConfiguration || !Array.isArray(runtimeOperations) || !runtimeOperations.some(operation=>['mr-mesh-link','ac-mesh-link'].includes(operation)))) throw new Error('无效的 V2 Mesh-Link 周期采集能力')
     if (value.v2ConfigBatch !== undefined && (value.v2ConfigBatch !== true || !value.v2LocalSshConfiguration || !runtimeOperations?.includes('config-snapshot'))) throw new Error('无效的 V2 配置批量能力')
     if (value.v2OpticalBatch !== undefined && (value.v2OpticalBatch !== true || !value.v2LocalSshConfiguration || !runtimeOperations?.includes('fit-ap'))) throw new Error('无效的 V2 AP 批量能力')
     if (value.v2AcResourceBatch !== undefined && (value.v2AcResourceBatch !== true || !value.v2LocalSshConfiguration || !runtimeOperations?.includes('ac-fit-ap-resources'))) throw new Error('无效的 V2 AC/FIT-AP 批量能力')
@@ -165,9 +170,9 @@ export function validateRuntimeConfig(value: DesktopRuntimeConfig): DesktopRunti
     }
     return { apiBaseUrl: url.origin, apiToken: value.apiToken, integerPersistentReadOnly: {
       siteId: persistent.siteId, launchId: persistent.launchId,
-    }, ...(value.v2ConfigBatch ? {v2ConfigBatch:true as const} : {}), ...(value.v2OpticalBatch ? {v2OpticalBatch:true as const} : {}), ...(value.v2AcResourceBatch ? {v2AcResourceBatch:true as const} : {}), ...(value.v2SwitchBatch ? {v2SwitchBatch:true as const} : {}), ...(value.v2LocalSshConfiguration ? { v2LocalSshConfiguration: true as const } : {}), ...(nativeScopes ? { v2NativeCollectionScopes: nativeScopes } : {}), ...(runtimeOperations ? { v2RuntimeCollectionOperations: runtimeOperations } : {}), ...(value.v2RuntimeTerminal ? { v2RuntimeTerminal: true } : {}) }
+    }, ...(value.v2MeshCycle ? {v2MeshCycle:true as const} : {}), ...(value.v2ConfigBatch ? {v2ConfigBatch:true as const} : {}), ...(value.v2OpticalBatch ? {v2OpticalBatch:true as const} : {}), ...(value.v2AcResourceBatch ? {v2AcResourceBatch:true as const} : {}), ...(value.v2SwitchBatch ? {v2SwitchBatch:true as const} : {}), ...(value.v2LocalSshConfiguration ? { v2LocalSshConfiguration: true as const } : {}), ...(nativeScopes ? { v2NativeCollectionScopes: nativeScopes } : {}), ...(runtimeOperations ? { v2RuntimeCollectionOperations: runtimeOperations } : {}), ...(value.v2RuntimeTerminal ? { v2RuntimeTerminal: true } : {}) }
   }
-  if (value.v2ConfigBatch !== undefined || value.v2OpticalBatch !== undefined || value.v2AcResourceBatch !== undefined || value.v2SwitchBatch !== undefined || value.v2RuntimeTerminal !== undefined || value.v2LocalSshConfiguration !== undefined || value.v2NativeCollectionScopes !== undefined || value.v2RuntimeCollectionOperations !== undefined) throw new Error('Electron 返回了无效的 V2 原生采集范围')
+  if (value.v2MeshCycle !== undefined || value.v2ConfigBatch !== undefined || value.v2OpticalBatch !== undefined || value.v2AcResourceBatch !== undefined || value.v2SwitchBatch !== undefined || value.v2RuntimeTerminal !== undefined || value.v2LocalSshConfiguration !== undefined || value.v2NativeCollectionScopes !== undefined || value.v2RuntimeCollectionOperations !== undefined) throw new Error('Electron 返回了无效的 V2 原生采集范围')
   const scope = value.integerTest
   if (scope !== undefined) {
     if (
