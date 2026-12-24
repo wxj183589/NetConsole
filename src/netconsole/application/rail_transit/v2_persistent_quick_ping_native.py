@@ -219,28 +219,32 @@ def _spawn_fping(target: str, count: int, elapsed: float) -> _FiniteNativeChild:
         raise _ProvenQuickPingPrelaunchRejection(
             "formal Quick Ping requires explicit Raw capacity for data and summary",
         )
-    budget_lease = default_process_budget().reserve()
     tools = ExitStack()
+    budget_lease = default_process_budget().reserve()
     try:
         try:
             exe = _pin_tools(tools)
             deadline = monotonic() + elapsed
             command = _fping_command(exe, target)
             env = {k: v for k, v in os.environ.items() if k.upper() != "NETCONSOLE_FPING_HEARTBEAT"}
+            # Allocate the queue and events before a process needs their owner.
+            child = _FiniteNativeChild(None, tools, deadline, budget_lease)
         except Exception as error:
             # Only this preparation block knows that Popen has not been
             # invoked. Errors from Popen itself must not imply that proof.
             raise _ProvenQuickPingPrelaunchRejection("formal Quick Ping prelaunch rejected") from error
-        process = subprocess.Popen(
+        child._process = subprocess.Popen(
             command, cwd=exe.parent, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=False, env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except BaseException:
-        tools.close()
-        budget_lease.release()
+        try:
+            tools.close()
+        finally:
+            budget_lease.release()
         raise
-    return _FiniteNativeChild(process, tools, deadline, budget_lease)
+    return child
 
 
 def _spawn_loopback(target: str, count: int, elapsed: float) -> _FiniteNativeChild:

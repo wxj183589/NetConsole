@@ -12,6 +12,7 @@ import pytest
 from netconsole.application.rail_transit import v2_persistent_quick_ping_native as native
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.services.job_center.local_process_adapter import ProcessBudget, ProcessBudgetExceeded
+from test_v2_persistent_collector_lease import enrolled
 
 
 class _Child:
@@ -213,6 +214,75 @@ def test_native_child_rejects_when_global_process_budget_is_full(monkeypatch):
     finally:
         lease.release()
     assert budget.snapshot().rejected == 1 and budget.snapshot().active == 0
+
+
+def test_product_batch_releases_prelaunch_native_owner_allocation_failure(monkeypatch, tmp_path, enrolled):
+    import sqlite3
+
+    from fastapi.testclient import TestClient
+    from netconsole.application.rail_transit import (
+        v2_persistent_quick_ping_facts as facts,
+        v2_persistent_quick_ping_raw as raw,
+        v2_persistent_quick_ping_raw_provision as provision,
+        v2_persistent_quick_ping_runner as runner,
+    )
+    from netconsole.backend import electron_integer_quick_ping as desktop, v2_persistent_catalog as catalog
+    from test_v2_product_runtime_heartbeat import runtime_site_fixture
+
+    owned, leaf, _, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    for module in (facts, raw, provision, runner):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    for module in (raw, provision):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(desktop, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(native, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+
+    budget = ProcessBudget(limit=1)
+    released, allocations, spawned = [], [], []
+
+    def pin_tools(stack):
+        stack.callback(released.append, True)
+        return tmp_path / "fping.exe"
+
+    def fail_queue(**_kwargs):
+        allocations.append(True)
+        raise MemoryError("injected native output queue allocation failure")
+
+    def popen(*_args, **_kwargs):
+        child = _Child(b"")
+        spawned.append(child)
+        return child
+
+    monkeypatch.setattr(native, "default_process_budget", lambda: budget)
+    monkeypatch.setattr(native, "_pin_tools", pin_tools)
+    monkeypatch.setattr(native, "Queue", fail_queue)
+    monkeypatch.setattr(native.subprocess, "Popen", popen)
+    token = "a" * 32
+    headers = {"x-netconsole-session": token}
+    params = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    chosen = {"device_id": "11", "address_id": "22"}
+    base = "/api/v2/integer/"
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token=token, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.post(base + "runtime/local-source", params=params, headers=headers, json=chosen).status_code == 200
+        for task_id in (1, 2):
+            result = client.post(base + "quick-ping/batch/start", params=params, headers=headers, json={"targets": [chosen]})
+            assert result.status_code == 200, result.text
+            payload = result.json()
+            assert payload["status"] == "partial" and not payload["drain_unconfirmed"], payload
+            row, = payload["items"]
+            assert row["task_id"] == task_id and row["persisted_state"] == "DISPATCH_CLAIMED"
+            assert row["facts"] is None and row["raw_records"] == 0
+            assert budget.snapshot().active == 0 and owned.collector_guard_drained
+        for _ in range(2):
+            stopped = client.post(base + "unattended/stop", params=params, headers=headers)
+            assert stopped.status_code == 200 and stopped.json()["state"] == "DRAINED", stopped.text
+    assert allocations == released == [True, True]
+    assert spawned == []
+    with sqlite3.connect(leaf / "tasks.sqlite3") as db:
+        assert db.execute("SELECT state FROM tasks ORDER BY task_id").fetchall() == [("DISPATCH_CLAIMED",)] * 2
 
 
 def test_desktop_fping_adapter_preserves_an_approved_real_target(monkeypatch, registry):
