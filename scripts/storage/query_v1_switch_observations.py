@@ -6,10 +6,14 @@ not authorize V2 Current, native Raw, collection success, or event publication.
 from __future__ import annotations
 
 import argparse
-from hashlib import file_digest
+from contextlib import ExitStack
+from hashlib import file_digest, sha256
 import json
 import math
+import os
 from pathlib import Path
+import re
+import stat
 
 from scripts.storage.convert_v1_device_static import (
     DEV_SITES, DeviceIdentityReconciliation, checked_path, output_base, reconcile_device_identities,
@@ -98,6 +102,95 @@ def query_switch_observations(
             "scope_confirmed_rows": confirmed, "scope_unconfirmed_rows": total - confirmed,
             "native_raw_verified": False, "event_importable": False, "items": items,
             "next_cursor": items[-1]["id"] if len(rows) > limit else None,
+        }
+
+    return read_quiescent_sqlite(source, read)
+
+
+def read_switch_raw_page(
+    source: Path, identity: DeviceIdentityReconciliation, *, device_id: int, stream: str,
+    observation_id: int, offset: int = 0, limit: int = 16384, expected_raw_sha256: str | None = None,
+) -> dict:
+    """Read original bytes only for an exact site/device/run relative reference.
+
+    The observed hash identifies the file read now. It does not prove that the
+    legacy observation was parsed from these bytes or grant native authority.
+    Callers must pass that hash on subsequent pages to reject observed drift.
+    """
+    observation_id = require_id(observation_id)
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 16384:
+        raise ValueError("invalid bounded raw page")
+    if expected_raw_sha256 is not None and (type(expected_raw_sha256) is not str or
+            re.fullmatch(r"[0-9a-f]{64}", expected_raw_sha256) is None):
+        raise ValueError("expected Raw SHA-256 must be lowercase hexadecimal")
+    if offset and expected_raw_sha256 is None:
+        raise ValueError("subsequent raw pages require the first observed SHA-256")
+    page = query_switch_observations(source, identity, device_id=device_id, stream=stream,
+                                     after_id=observation_id - 1 if observation_id > 1 else None, limit=1)
+    if not page["items"] or page["items"][0]["id"] != encode_id(observation_id):
+        raise ValueError("observation is absent from the exact switch and selected site")
+    source = checked_path(source)
+    uuid = next(key for key, value in identity.device_ids.items() if value == device_id)
+    table = _STREAMS[stream][0]
+
+    def read(db):
+        with source.open("rb") as handle:
+            if file_digest(handle, "sha256").hexdigest() != identity.source_sha256:
+                raise ValueError("source digest changed before raw read")
+        columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        if "collect_run_uuid" not in columns:
+            raise ValueError("legacy observation lacks the explicit raw run contract")
+        row = db.execute(f"SELECT substr(raw_log_path,1,4097),substr(collect_run_uuid,1,129) FROM {table} "
+                         "WHERE id=? AND device_uuid=? AND site_id=?",
+                         (observation_id, uuid, identity.source_site)).fetchone()
+        if row is None:
+            raise ValueError("observation disappeared before raw read")
+        reference, run = row
+        if (type(run) is not str or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", run) is None or
+                type(uuid) is not str or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", uuid) is None or
+                reference != f"files/config_center/raw_logs/collect/{run}/{uuid}.log"):
+            raise ValueError("raw reference is not the exact selected-site device/run relative file")
+        raw_path = checked_path(source.parent.parent / reference)
+        if not raw_path.is_file():
+            raise ValueError("referenced raw file is absent or is not a regular file")
+        with ExitStack() as pins:
+            if os.name == "nt":
+                from netconsole.storage.v2_windows_capture_probe import _Win32
+                api = _Win32()
+                for parent in reversed(raw_path.parents):
+                    api.open_checked(parent, pins, directory=True)
+                api.open_checked(raw_path, pins, directory=False, snapshot_reader=True)
+            before = raw_path.stat()
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > 1048576:
+                raise ValueError("raw file is linked, non-regular, or exceeds one MiB")
+            with raw_path.open("rb") as handle:
+                opened = os.fstat(handle.fileno())
+                payload = handle.read(1048577)
+            after = raw_path.stat()
+            def stamp(item):
+                return (item.st_dev, item.st_ino, item.st_nlink, item.st_size,
+                        item.st_mtime_ns)
+            # Windows stat/fstat may use different ctime semantics. Compare
+            # that field only between path snapshots, retaining handle identity.
+            if (len(payload) > 1048576 or len(payload) != before.st_size or
+                    len({stamp(before), stamp(opened), stamp(after)}) != 1 or
+                    before.st_ctime_ns != after.st_ctime_ns):
+                raise ValueError("raw file changed during bounded read")
+        digest = sha256(payload).hexdigest()
+        if expected_raw_sha256 is not None and digest != expected_raw_sha256:
+            raise ValueError("raw digest differs from the supplied observed SHA-256")
+        if offset > len(payload):
+            raise ValueError("raw page offset exceeds the file")
+        end = min(len(payload), offset + limit)
+        return {
+            "source_site": identity.source_site, "target_site_id": encode_id(identity.target_site),
+            "device_id": encode_id(device_id), "stream": stream, "observation_id": encode_id(observation_id),
+            "source_sha256": identity.source_sha256, "target_static_sha256": identity.target_static_sha256,
+            "raw_sha256": digest,
+            "raw_size": len(payload), "offset": offset, "raw_bytes": payload[offset:end],
+            "next_offset": end if end < len(payload) else None,
+            "evidence_basis": "legacy_local_raw_read", "historical_raw_provenance_verified": False,
+            "native_raw_verified": False, "event_importable": False,
         }
 
     return read_quiescent_sqlite(source, read)
