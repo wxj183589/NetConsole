@@ -277,6 +277,35 @@ def test_shutdown_exit_one_is_not_natural_fping_loss(monkeypatch, registry):
     assert not registry and child.stdout.closed and budget.snapshot().active == 0
 
 
+def test_native_child_retries_stdout_close_without_releasing_ownership_early(registry):
+    class CloseOnceStream(BytesIO):
+        close_attempts = 0
+
+        def close(self):
+            self.close_attempts += 1
+            if self.close_attempts == 1:
+                raise OSError("transient stdout close failure")
+            super().close()
+
+    child = _Child(b"captured line\n")
+    child.stdout = CloseOnceStream(b"captured line\n")
+    budget = ProcessBudget(limit=1)
+    released = []
+    tools = ExitStack()
+    tools.callback(released.append, True)
+    adapter = native._FiniteNativeChild(child, tools, monotonic() + 2, budget.reserve())
+    assert [record[0] for record in adapter.records()] == [b"captured line\n"]
+
+    with pytest.raises(OSError, match="transient stdout close failure"):
+        adapter.finish()
+
+    assert registry == {child}
+    assert budget.snapshot().active == 1 and released == []
+    assert adapter.finish() == 0
+    assert not registry and child.stdout.closed
+    assert budget.snapshot().active == 0 and released == [True]
+
+
 def test_stop_drains_already_received_native_pipe_and_releases_budget(registry):
     lines = (b'first\n', b'accepted before stop\r\n', b'last buffered\n')
     child = _Child(b''.join(lines))
