@@ -1086,3 +1086,21 @@ def synthetic_syslog_task_rows(directory, *, failed=False):
         if failed:
             return db.execute("SELECT task_id FROM collection_history_index WHERE operation='SYSLOG' AND outcome='FAILED'").fetchone()
         return db.execute("SELECT task_id,raw_locator FROM collection_history_index WHERE operation='SYSLOG' ORDER BY task_id").fetchall()
+
+
+def synthetic_syslog_admission_state(directory):
+    with closing(sqlite3.connect(directory / "tasks.sqlite3")) as db:
+        return db.execute("SELECT ca.task_id,ca.session_id,t.state FROM collection_admissions ca JOIN tasks t USING(task_id) WHERE ca.operation='SYSLOG'").fetchone()
+
+
+def synthetic_syslog_task_state(directory, task):
+    with closing(sqlite3.connect(directory / "tasks.sqlite3")) as db:
+        return db.execute("SELECT state FROM tasks WHERE task_id=?", (task,)).fetchone()[0]
+
+
+def set_synthetic_syslog_history_stamp(directory, task, *, stamp=None):
+    """Isolated corruption/restoration fixture for cross-domain prefix proof."""
+    with closing(sqlite3.connect(directory / "history.sqlite3")) as db, db:
+        prior, = db.execute("SELECT observed_at_ns FROM collection_history_index WHERE task_id=?", (task,)).fetchone()
+        db.execute("UPDATE collection_history_index SET observed_at_ns=? WHERE task_id=?", (prior+1 if stamp is None else stamp, task))
+        return prior
