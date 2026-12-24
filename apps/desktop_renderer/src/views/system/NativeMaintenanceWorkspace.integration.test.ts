@@ -4,12 +4,13 @@ import { createRouter,createMemoryHistory } from 'vue-router'
 import { defineComponent } from 'vue'
 import { afterEach,beforeAll,beforeEach,expect,it,vi } from 'vitest'
 import { setSiteContextMode,clearSiteContext } from '../../stores/siteContext'
-const m=vi.hoisted(()=>({api:vi.fn(),scope:'3',launch:'a'.repeat(32),listener:undefined as undefined|(()=>void)}))
+const m=vi.hoisted(()=>({api:vi.fn(),clipboard:vi.fn(),scope:'3',launch:'a'.repeat(32),runtimeState:'ready',listener:undefined as undefined|((status:{state:string})=>void)}))
 vi.mock('../../api/client',()=>({apiRequest:m.api}))
 vi.mock('../../platform/runtime',()=>({
   getRuntimeConfig:()=>({hostType:'electron',integerPersistentReadOnly:{siteId:m.scope,launchId:m.launch}}),
-  getPlatformAdapter:()=>({getAppInfo:async()=>({version:'1.6.0-dev.7',platform:'win32',isPackaged:true})}),
-  onPlatformRuntimeStatusChanged:(fn:()=>void)=>{m.listener=fn;return()=>{m.listener=undefined}},
+  getPlatformAdapter:()=>({getAppInfo:async()=>({version:'1.6.0-dev.7',platform:'win32',isPackaged:true}),writeClipboardText:m.clipboard}),
+  getPlatformRuntimeStatus:()=>({state:m.runtimeState}),
+  onPlatformRuntimeStatusChanged:(fn:(status:{state:string})=>void)=>{m.listener=fn;return()=>{m.listener=undefined}},
 }))
 vi.mock('./SystemMaintenanceView.vue',()=>({default:{template:'<div data-testid="legacy">legacy</div>'}}))
 import SystemMaintenanceEntry from './SystemMaintenanceEntry.vue'
@@ -39,7 +40,7 @@ async function mounted(tab='logs'){
 }
 // Compile the real lazy workspace before measuring user-operation assertions on cold workers.
 beforeAll(async()=>{await import('./NativeMaintenanceWorkspace.vue')},15000)
-beforeEach(()=>{m.scope='3';setSiteContextMode('legacy');m.api.mockResolvedValue(snapshot())})
+beforeEach(()=>{m.scope='3';m.runtimeState='ready';m.clipboard.mockResolvedValue({success:true});setSiteContextMode('legacy');m.api.mockResolvedValue(snapshot())})
 afterEach(()=>{setSiteContextMode('legacy');clearSiteContext();vi.clearAllMocks()})
 it('native route renders actual API metadata, filters errors and shows running version without legacy endpoints',async()=>{
   const {view,router}=await mounted()
@@ -67,7 +68,55 @@ it('rejects wrong site and discards late prior-runtime diagnostics',async()=>{
     let finish!:(value:unknown)=>void
     m.api.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
     await view.findAll('button').find(btn=>btn.text()==='刷新日志')!.trigger('click')
-    m.scope='4';m.listener?.();finish(snapshot());await flushPromises()
+    m.scope='4';m.runtimeState='starting';m.listener?.({state:'starting'});finish(snapshot());await flushPromises()
+    expect(view.text()).not.toContain('devices/{device_id}')
+  }finally{view.unmount()}
+})
+
+it('explicitly copies only the selected validated metadata, never envelope, user keyword, or additional response fields',async()=>{
+  const loaded=snapshot()
+  m.api.mockResolvedValue({...loaded,private:'PRIVATE_ENVELOPE',items:loaded.items.map(item=>({...item,request_body:'PRIVATE_PAYLOAD',credential:'PRIVATE_TOKEN'}))})
+  const {view}=await mounted()
+  try{
+    expect(m.clipboard).not.toHaveBeenCalled()
+    await view.get('select').setValue('error')
+    await view.get('input').setValue('catalog')
+    await flushPromises()
+    await view.get('[data-testid="copy-runtime-diagnostics"]').trigger('click')
+    await flushPromises()
+    expect(m.clipboard).toHaveBeenCalledOnce()
+    const text=m.clipboard.mock.lastCall![0] as string
+    const report=JSON.parse(text)
+    expect(report).toMatchObject({kind:'netconsole-v2-runtime-request-diagnostics',retention:'CURRENT_LAUNCH_BOUNDED',
+      capacity:200,total_observed:2,retained_count:2,selected_count:1,selection:'CURRENT_VISIBLE_FILTERED_METADATA',items:[loaded.items[0]]})
+    expect(report.items).toEqual([loaded.items[0]])
+    expect(report.site_id).toBeUndefined()
+    expect(report.launch_id).toBeUndefined()
+    expect(report.keyword).toBeUndefined()
+    expect(text).not.toContain('PRIVATE_')
+    expect(text).not.toContain(m.launch)
+    expect(view.text()).toContain('已复制点击时筛选的 1 条诊断')
+  }finally{view.unmount()}
+})
+it('no diagnostic export or stale refresh while runtime rebinds, and failed clipboard is not success',async()=>{
+  const {view}=await mounted()
+  try{
+    m.clipboard.mockResolvedValueOnce({success:false})
+    await view.get('[data-testid="copy-runtime-diagnostics"]').trigger('click');await flushPromises()
+    expect(view.text()).toContain('复制诊断未确认')
+    expect(view.text()).not.toContain('已复制点击时')
+    let finish!: (value:unknown)=>void
+    m.clipboard.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+    await view.get('[data-testid="copy-runtime-diagnostics"]').trigger('click')
+    const apiCount=m.api.mock.calls.length
+    m.runtimeState='starting';m.listener?.({state:'starting'})
+    await flushPromises()
+    await view.get('[data-testid="copy-runtime-diagnostics"]').trigger('click')
+    await view.findAll('button').find(btn=>btn.text()==='刷新日志')!.trigger('click')
+    finish({success:true});await flushPromises()
+    expect(m.api.mock.calls.length).toBe(apiCount)
+    expect(m.clipboard.mock.calls.length).toBe(2)
+    expect(view.text()).not.toContain('已复制点击时')
     expect(view.text()).not.toContain('devices/{device_id}')
   }finally{view.unmount()}
 })
