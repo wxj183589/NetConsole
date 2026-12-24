@@ -879,6 +879,8 @@ def test_optical_job_center_direct_native_drain_preserves_ap_and_controller_fenc
     try:
         item,payload,_receipt=repository.read_collection_raw_evidence(cold,int(row["task_id"]))
         assert item==proof.item and payload==f.payload
+        exact,preserved=repository.read_exact_persisted_task_raw(cold,item.task_id,item.session_id,item.raw_receipt_sha256)
+        assert exact==item and preserved==payload and exact.outcome=="FAILED"
         assert repository.read_collection_task(cold,int(row["task_id"])).state=="FAILED"
         with closing(f.site._open("tasks",writable=True)) as db,db:
             db.execute("UPDATE collection_admissions SET raw_receipt_sha256=? WHERE task_id=?",("0"*64,int(row["task_id"])))

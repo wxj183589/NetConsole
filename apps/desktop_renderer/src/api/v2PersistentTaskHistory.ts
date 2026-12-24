@@ -64,7 +64,7 @@ export async function readPersistedTaskHistory(scope: {siteId: string; launchId:
       || row.fact_count !== null && (!Number.isSafeInteger(row.fact_count) || row.fact_count < 0))
       throw Error('历史任务证据无效')
     if(row.raw_receipt_sha256!=null&&(!/^[a-f0-9]{64}$/.test(row.raw_receipt_sha256)||row.operation==='QUICK_PING'||
-      !((row.state==='COMPLETED'&&row.outcome==='OBSERVED')||(row.state==='RAW_ONLY'&&row.outcome==='RAW_ONLY')||(row.state==='FAILED'&&row.outcome==='FAILED'))))
+      !((row.state==='COMPLETED'&&row.outcome==='OBSERVED')||(row.state==='RAW_ONLY'&&row.outcome==='RAW_ONLY')||(row.state==='FAILED'&&row.outcome==='FAILED')||(row.operation!=='SYSLOG'&&row.state==='CANCELLED'&&row.outcome==='CANCELLED'&&row.fact_count===null))))
       throw Error('历史任务原始证据绑定无效')
     if (row.operation === 'QUICK_PING' && row.state === 'COMPLETED') {
       if (row.quick_ping_fact_evidence === 'COMMITTED_HISTORY') {

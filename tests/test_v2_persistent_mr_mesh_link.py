@@ -1560,7 +1560,19 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert read_collection_history(cold_site,**window,after_task_id=newer.task_id)==()
         cold_app=FastAPI();cold_app.middleware("http")(desktop)
         install_runtime_mr_history(cold_app,cold_admission,lease_active=lambda:True)
+        from netconsole.backend.v2_product_tasks_history import install_persisted_task_history
+        cold_catalog_view=_ReadOnlySite(site.directory,site.site_id,Event(),domains=("static",))
+        install_persisted_task_history(cold_app,cold_catalog_view,cold_launch,cold_admission)
         with TestClient(cold_app) as cold:
+            cycle_item=drain_evidence.item
+            task_history="/api/v2/integer/tasks/history"
+            task_scope={"site_id":"8","requested_launch_id":cold_launch}
+            task_page=cold.get(task_history,params=task_scope|{"operation":"MR_MESH_LINK"})
+            assert task_page.status_code==200,task_page.text
+            selected=next(row for row in task_page.json()["items"] if str(row["task_id"])==str(cycle_item.task_id))
+            assert selected["raw_receipt_sha256"]==cycle_item.raw_receipt_sha256 and selected["state"]=="RAW_ONLY"
+            saved=cold.get(f"{task_history}/{cycle_item.task_id}/raw",params=task_scope|{"session_id":str(cycle_item.session_id),"receipt_sha256":cycle_item.raw_receipt_sha256})
+            assert saved.status_code==200 and saved.content==drain_evidence.payload
             latest_scope=params|{"requested_launch_id":cold_launch,"role":"BACKUP"}
             latest_path=history_url+"/latest"
             latest=cold.get(latest_path,params=latest_scope)

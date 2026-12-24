@@ -182,6 +182,13 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
             stop=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
             assert stop.status_code==200 and stop.json()["owners"]["switch_port_inventory"]["drain"]=="DRAINED"
     assert owner.shutdown_drained
+    from netconsole.repositories.v2_persistent_collection_tasks import read_exact_persisted_task_raw
+    cold=_ReadOnlySite(site.directory,site.site_id,Event())
+    try:
+        item,preserved=read_exact_persisted_task_raw(cold,evidence.item.task_id,evidence.item.session_id,evidence.item.raw_receipt_sha256)
+        assert item.outcome=="RAW_ONLY" and preserved==evidence.payload
+    finally:
+        cold.closed.set()
 
 
 @pytest.mark.parametrize("domain,table",[("dynamic","switch_port_current"),("history","switch_port_facts")])
