@@ -2594,3 +2594,73 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
     assert proof.read_bytes()==before_proof
     rows,history_rows=runtime_syslog_finalization_rows(leaf)
     assert rows==[] and [item[0] for item in history_rows]==(["DRAIN_UNCONFIRMED"]*(2 if case=="bounded" else 1) if case in {"bound","bounded"} else [])
+
+
+@pytest.mark.parametrize("one_shot",[False,True])
+def test_ground_single_syslog_plan_stops_exact_run_without_closing_launch(monkeypatch,tmp_path,enrolled,one_shot):
+    from hashlib import sha256
+    import sqlite3
+    from netconsole.application.rail_transit import (
+        v2_persistent_quick_ping_facts as qp_facts,v2_persistent_quick_ping_raw as qp_raw,
+        v2_persistent_quick_ping_raw_provision as qp_provision,v2_persistent_quick_ping_runner as qp_runner,
+        v2_persistent_quick_ping_native as qp_native,
+    )
+    from netconsole.backend import electron_integer_quick_ping as qp_desktop
+    from test_v2_persistent_collector_lease import _RAW_TIME
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (raw,history,segment,qp_facts,qp_raw,qp_runner,qp_provision):monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (raw,evidence,qp_raw,qp_provision):monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    monkeypatch.setattr(segment,"_publish_approved_empty_pair",lambda *a,**kw:pair._publish_approved_empty_pair(*a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
+    monkeypatch.setattr(evidence,"_protected_profile",protected)
+    monkeypatch.setattr(qp_desktop,"runtime_mode",lambda:qp_desktop.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(qp_native,"runtime_mode",lambda:qp_desktop.RuntimeMode.DESKTOP)
+    class QuickChild:
+        def __init__(self,target):self.target=target
+        def records(self):
+            for seq in range(3):
+                yield (json.dumps({"resp":{"host":self.target,"seq":seq,"size":72,"rtt":.1}})+"\n").encode(),_RAW_TIME,100
+            yield (json.dumps({"summary":{"host":self.target,"xmt":3,"rcv":3,"loss":0}})+"\n").encode(),"2026-12-21T00:01:01.123+08:00",100
+        def request_stop(self):pass
+        def finish(self):return 0
+    monkeypatch.setattr(qp_native,"_spawn_desktop",lambda target,*_:QuickChild(target))
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id};headers={"x-netconsole-session":"a"*32}
+    chosen={"device_id":"11","address_id":"22"}
+    config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
+    path="/api/v2/integer/"
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,
+            runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post(path+"runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
+        rev=client.get(path+"syslog/config",params=scope,headers=headers).json()["saved_listener"]["revision"]
+        saved=client.put(path+"syslog/config",params=scope,headers=headers,json={**config.as_settings(),"expected_revision":rev})
+        assert saved.status_code==200,saved.text
+        plan={"quick_ping_targets":[chosen] if one_shot else [],"heartbeat_targets":[],"syslog":True,
+              "syslog_revision":saved.json()["saved_listener"]["revision"]}
+        started=client.post(path+"unattended/start",params=scope,headers=headers,json=plan)
+        assert started.status_code==202,started.text
+        assert started.json()["cycle"]["state"]=="IDLE"
+        ground=started.json()["ground_syslog_run"]
+        assert ground["state"]=="STOP_AVAILABLE"
+        if one_shot:
+            assert client.get(path+"quick-ping/batch/status",params=scope,headers=headers).json()["items"][0]["facts"]==3
+        payload=b"<34>Dec 22 12:00:00 host syslog-only-plan"
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:udp.sendto(payload,("127.0.0.1",config.port))
+        _wait(lambda:client.get(path+"syslog/status",params=scope,headers=headers).json()["traffic"]["UDP"]["raw_confirmed_records"]==1)
+        stop_path=path+"unattended/syslog-runs/"+str(ground["run_id"])+"/stop"
+        assert client.post(stop_path,params={**scope,"session_id":str(int(ground["session_id"])+1)},headers=headers).status_code==403
+        from netconsole.backend.v2_product_runtime_syslog import ProductRuntimeSyslog
+        with monkeypatch.context() as delay:
+            delay.setattr(ProductRuntimeSyslog,"stop",lambda self:False)
+            stopped=client.post(stop_path,params={**scope,"session_id":str(ground["session_id"])},headers=headers)
+            assert stopped.status_code==202 and not stopped.json()["archive_confirmed"]
+            assert client.get(path+"unattended/status",params=scope,headers=headers).json()["ground_syslog_run"]["state"]=="UNCONFIRMED"
+        _wait(lambda:client.post(stop_path,params={**scope,"session_id":str(ground["session_id"])},headers=headers).status_code==200)
+        status=client.get(path+"unattended/status",params=scope,headers=headers).json()
+        assert status["state"]=="OPEN" and status["ground_syslog_run"]["state"]=="ARCHIVED"
+        assert client.post(path+"syslog/reopen",params=scope,headers=headers).status_code==200
+        assert "ground_syslog_run" not in client.get(path+"unattended/status",params=scope,headers=headers).json()
+        assert client.post(stop_path,params={**scope,"session_id":str(ground["session_id"])},headers=headers).status_code==403
+        assert client.get(path+"syslog/status",params=scope,headers=headers).json()["state"]=="RUNNING"
+        _wait(lambda:client.post(path+"unattended/stop",params=scope,headers=headers).status_code==200)
+        with sqlite3.connect(leaf/"history.sqlite3") as db:
+            assert db.execute("SELECT raw_sha256 FROM syslog_facts").fetchall()==[(sha256(payload).hexdigest(),)]

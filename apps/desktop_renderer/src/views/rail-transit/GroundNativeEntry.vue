@@ -10,7 +10,7 @@ import GroundNativeResources from './GroundNativeResources.vue'
 import { provideGroundContext } from './useGroundUnattended'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
-import { getIntegerUnattendedStatus, getIntegerUnattendedTasks, stopIntegerUnattended, stopIntegerUnattendedFinitePlan } from '../../api/v2IntegerUnattended'
+import { getIntegerUnattendedStatus, getIntegerUnattendedTasks, stopIntegerUnattended, stopIntegerUnattendedFinitePlan, stopIntegerSyslogRun } from '../../api/v2IntegerUnattended'
 import type { IntegerUnattendedStatus, IntegerUnattendedTasks, UnattendedOwner } from '../../api/v2IntegerUnattended'
 
 const props = defineProps<{ initialTab?: string }>()
@@ -170,6 +170,25 @@ async function stopFinitePlan():Promise<void> {
     if(request===unattendedRequest){unattendedRequest=undefined;unattendedBusy.value='';void refreshUnattended(true)}
   }
 }
+async function stopGroundSyslog():Promise<void> {
+  const scope=unattendedScope(),current=unattendedStatus.value?.ground_syslog_run
+  if(!scope||!current||current.state==='ARCHIVED'||unattendedBusy.value==='stop')return
+  unattendedRequest?.abort()
+  cancelUnattendedTaskRead()
+  const request=unattendedRequest=new AbortController()
+  unattendedBusy.value='stop';unattendedError.value=''
+  try{
+    const result=await stopIntegerSyslogRun(scope,String(current.run_id),String(current.session_id),request.signal)
+    if(!currentUnattendedRequest(scope,request))return
+    if(result.archive_confirmed && unattendedStatus.value?.ground_syslog_run===current)
+      unattendedStatus.value={...unattendedStatus.value,ground_syslog_run:{...current,state:'ARCHIVED'}}
+    else if(!result.archive_confirmed)unattendedError.value='该 Syslog 仍在排空或归档尚未确认，请继续核对。'
+  }catch{
+    if(currentUnattendedRequest(scope,request))unattendedError.value='本计划 Syslog 停止归档尚未确认，请刷新状态。'
+  }finally{
+    if(request===unattendedRequest){unattendedRequest=undefined;unattendedBusy.value='';void refreshUnattended(true)}
+  }
+}
 async function openHistoryReplay(): Promise<void> {
   await router.push({
     name: 'ground-unattended-replay',
@@ -271,6 +290,7 @@ const unattendedHistoryTasks = computed(() => (unattendedTasks.value?.other_runs
   state: unattendedTaskStateLabel(task.state),
   outcome: unattendedTaskOutcomeLabel(task.outcome),
   factCount: task.fact_count,
+  rawOnly:run.owner==='syslog'&&(task.outcome==='RAW_ONLY'||task.outcome==='DRAIN_UNCONFIRMED'),
 }))))
 watch([siteContextState, () => activeSiteContext.value?.siteId, () => activeSiteContext.value?.revision], () => {
   resetUnattended()
@@ -353,6 +373,13 @@ async function changeTab(tab: string | number) {
       <span v-for="item in unattendedStatus.cycle.last_results" :key="item.owner">{{unattendedOwnerLabel(item.owner)}} · {{cycleResultLabel(item.status)}}</span>
       <span v-if="unattendedStatus.cycle.fault">停止新轮次：{{ cycleFaultLabel }}</span>
     </div>
+    <div v-if="unattendedStatus?.ground_syslog_run" class="v2-unattended-owners" data-testid="v2-ground-syslog-run" role="status">
+      <strong>本计划 Syslog</strong>
+      <span v-if="unattendedStatus.ground_syslog_run.state==='ARCHIVED'">已停止并确认归档</span>
+      <span v-else-if="unattendedStatus.ground_syslog_run.state==='UNCONFIRMED'">原始数据归档尚未确认</span>
+      <button v-if="unattendedStatus.ground_syslog_run.state!=='ARCHIVED'" type="button" :disabled="unattendedBusy==='stop'"
+        data-testid="v2-ground-syslog-stop" @click="stopGroundSyslog">{{unattendedStatus.ground_syslog_run.state==='UNCONFIRMED'?'继续确认本计划 Syslog 归档':'停止本计划 Syslog 并归档'}}</button>
+    </div>
     <div v-if="unattendedStatus?.heartbeat_batch?.items.length" class="v2-unattended-history" data-testid="v2-heartbeat-batch">
       <strong>Heartbeat 当前轮各管理地址</strong>
       <span v-for="item in unattendedStatus.heartbeat_batch.items" :key="String(item.device_id)+'/'+String(item.address_id)">
@@ -374,7 +401,7 @@ async function changeTab(tab: string | number) {
     </p>
     <div v-if="unattendedHistoryTasks.length" class="v2-unattended-history" data-testid="v2-unattended-history-feedback" aria-label="已持久化无人值守任务">
       <span v-for="task in unattendedHistoryTasks" :key="`${task.owner}-${task.taskId}-${task.sessionId}`">
-        {{ task.owner }} · {{ task.state }} · {{ task.outcome }} · 事实 {{ task.factCount ?? '—' }}
+        {{ task.owner }} · {{ task.state }} · {{ task.outcome }} · {{ task.rawOnly?'已确认 Raw（Facts 未确认）':'事实' }} {{ task.factCount ?? '—' }}
       </span>
     </div>
     <GroundNativeLiveSummary v-if="unattendedStatus?.live_targets?.length"
