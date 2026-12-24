@@ -20,11 +20,23 @@ function validComparison(value:NativeConfigContent['comparison']):boolean {
     &&value.rows.every(row=>row&&['=','+','-','~'].includes(row.status)&&line(row.left_line)&&line(row.right_line)
       &&typeof row.left_text==='string'&&typeof row.right_text==='string')
 }
-export async function listNativeConfigHistory(target:ConfigTarget,signal?:AbortSignal) {
-  const value=await apiRequest<ConfigBinding&{items:ConfigHistoryItem[]}>(path+'?'+query(target),{signal,coalesce:false})
+export interface ConfigHistoryCursor { observed_at_ns:string;task_id:string }
+export async function listNativeConfigHistory(target:ConfigTarget,signal?:AbortSignal,before?:ConfigHistoryCursor) {
+  const params=query(target)
+  if(before){
+    if(!id(before.observed_at_ns)||!id(before.task_id))throw new Error('配置历史游标无效')
+    params.set('before_observed_at_ns',before.observed_at_ns);params.set('before_task_id',before.task_id)
+  }
+  const value=await apiRequest<ConfigBinding&{items:ConfigHistoryItem[]}>(path+'?'+params,{signal,coalesce:false})
   requireScope(target,value)
   if (!Array.isArray(value.items)||value.items.length>100||value.items.some(row=>!id(row.task_id)||!id(row.session_id)||!id(row.observed_at_ns)||!['OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(row.outcome)
       || (row.outcome==='OBSERVED'?row.fact_count!==2:row.fact_count!==null))) throw new Error('配置快照索引无效')
+  let previous=before
+  for(const row of value.items){
+    if(before&&previous&&(BigInt(row.observed_at_ns)>BigInt(previous.observed_at_ns)
+      ||(row.observed_at_ns===previous.observed_at_ns&&BigInt(row.task_id)>=BigInt(previous.task_id))))throw new Error('配置历史顺序无效')
+    previous=row
+  }
   return value.items
 }
 export async function readNativeConfigContent(target:ConfigTarget,taskId:string,signal?:AbortSignal) {

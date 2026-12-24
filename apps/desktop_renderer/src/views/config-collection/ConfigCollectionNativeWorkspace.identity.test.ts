@@ -26,7 +26,7 @@ function open() {
   const empty = { items: [], has_more: false, next_cursor: null }
   const snapshot = (index: number) => ({ ...scope, device_id: devices[index]!.device_id, address_id: String(11 + index),
     task_id: String(21 + index), observed_at_ns: '1000000000000', running: 'running TEST ' + index, saved: 'saved TEST ' + index, comparison: null })
-  let delay = false, mismatch = false, signal: AbortSignal | undefined, resolve: ((value: unknown) => void) | undefined
+  let delay = false, mismatch = false, historyPages = false, repeatedHistory = false, signal: AbortSignal | undefined, resolve: ((value: unknown) => void) | undefined
   m.collect.mockReset().mockResolvedValue({ status: 'observed' })
   m.start.mockReset().mockResolvedValue({ status: 'cancelled' })
   m.exportFile.mockReset().mockResolvedValue({ status: 'saved' })
@@ -40,6 +40,16 @@ function open() {
     const index = devices.findIndex(row => row.device_id === query.get('device_id'))
     if (index < 0) throw new Error('unexpected target ' + path)
     expect(query.get('address_id')).toBe(String(11 + index))
+    if (url.pathname.endsWith('/config-snapshot') && historyPages) {
+      const before = query.get('before_task_id')
+      if (before) {
+        expect(before).toBe('101'); expect(query.get('before_observed_at_ns')).toBe('1000000000000')
+        return { ...snapshot(index), items: [{ task_id: repeatedHistory ? '101' : '21', session_id: '31',
+          observed_at_ns: '1000000000000', outcome: 'OBSERVED', fact_count: 2 }] }
+      }
+      return { ...snapshot(index), items: Array.from({ length: 100 }, (_, row) => ({ task_id: String(200 - row),
+        session_id: String(400 - row), observed_at_ns: '1000000000000', outcome: 'OBSERVED', fact_count: 2 })) }
+    }
     if (url.pathname.endsWith('/config-snapshot')) return { ...snapshot(index), items: [{
       task_id: String(21 + index), session_id: String(31 + index), observed_at_ns: '1000000000000', outcome: 'OBSERVED', fact_count: 2 }] }
     if (url.pathname.endsWith('/config-snapshot/' + (21 + index))) {
@@ -60,10 +70,36 @@ function open() {
   return { wrapper, devices, click, choose,
     setDelay: () => { delay = true },
     setMismatch: () => { mismatch = true },
+    setHistoryPages: (repeat = false) => { historyPages = true; repeatedHistory = repeat },
     finishOld: () => { delay = false; resolve!(snapshot(0)) },
     signal: () => signal,
   }
 }
+
+it('loads and opens a snapshot older than the first 100 on its exact target', async () => {
+  const { wrapper, choose, setHistoryPages } = open()
+  try {
+    await flushPromises(); setHistoryPages(); await choose(0)
+    expect(wrapper.text()).toContain('100 次采集')
+    await wrapper.get('[data-testid="config-history-more"]').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('101 次采集')
+    expect(wrapper.find('[data-testid="config-history-more"]').exists()).toBe(false)
+    await wrapper.findAll('button').filter(button => button.text() === '查看').at(-1)!.trigger('click'); await flushPromises()
+    expect(wrapper.get('[data-testid="config-result-source"]').text()).toContain('Task 21')
+    expect(wrapper.text()).toContain('running TEST 0')
+  } finally { wrapper.unmount() }
+})
+
+it('rejects a repeated history cursor without appending duplicate rows', async () => {
+  const { wrapper, choose, setHistoryPages } = open()
+  try {
+    await flushPromises(); setHistoryPages(true); await choose(0)
+    await wrapper.get('[data-testid="config-history-more"]').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('配置快照历史读取失败')
+    expect(wrapper.text()).toContain('100 次采集')
+    expect(wrapper.text()).not.toContain('101 次采集')
+  } finally { wrapper.unmount() }
+})
 
 it('keeps collection, batch targets, displayed history and export on precise IDs for same-name same-IP devices', async () => {
   const { wrapper, devices, click, choose } = open()

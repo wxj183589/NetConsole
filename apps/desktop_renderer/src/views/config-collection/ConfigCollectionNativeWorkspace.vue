@@ -32,6 +32,7 @@ const search=ref(''),kind=ref('switch')
 let appliedDeviceFilters={search:'',kind:'switch'}
 const devices=ref<InventoryDevice[]>([]),cursor=ref<string|number|null>(null),selected=ref<InventoryDetail>(),address=ref('')
 const histories=ref<ConfigHistoryItem[]>([]),content=ref<NativeConfigContent>(),resultKind=ref<'running'|'saved'|'compare'>('running')
+const historyLoading=ref(false),historyMore=ref(false)
 type SnapshotChoice=ConfigSnapshotChoice & {name:string;addressLabel:string;stamp:string}
 const snapshotType=ref<'running'|'saved'>('running')
 const leftChoice=ref<SnapshotChoice>(),rightChoice=ref<SnapshotChoice>()
@@ -146,6 +147,7 @@ const model=computed(()=> content.value?.comparison ? configCollectionDiffModel(
   summary:content.value.comparison.summary,rows:content.value.comparison.rows,rawDiff:''}) : undefined)
 function clearEvidence() {
   historyRequest?.abort();contentRequest?.abort();comparisonRequest?.abort();histories.value=[];content.value=undefined
+  historyLoading.value=false;historyMore.value=false
   crossModel.value=undefined;comparing.value=false;error.value='';message.value=''
 }
 function clearTarget() {
@@ -186,15 +188,21 @@ async function chooseDevice(row:InventoryDevice) {
     address.value=first?String(first.address_id):''
   }catch{if(scopeSame(scope)&&!call.signal.aborted)error.value='管理地址读取失败'}
 }
-async function loadHistory() {
+async function loadHistory(append=false) {
   const scope=target()
-  clearEvidence()
+  if(append&&(!historyMore.value||historyLoading.value))return
+  const before=append?histories.value.at(-1):undefined
+  if(!append)clearEvidence()
   if(!scope)return
   const call=historyRequest=new AbortController()
+  historyLoading.value=true
   try{
-    const rows=await listNativeConfigHistory(scope,call.signal)
-    if(!disposed&&same(scope)&&!call.signal.aborted&&historyRequest===call)histories.value=rows
+    const rows=await listNativeConfigHistory(scope,call.signal,before)
+    if(!disposed&&same(scope)&&!call.signal.aborted&&historyRequest===call){
+      histories.value=append?[...histories.value,...rows]:rows;historyMore.value=rows.length===100
+    }
   }catch{if(!disposed&&same(scope)&&!call.signal.aborted)error.value='配置快照历史读取失败'}
+  finally{if(historyRequest===call)historyLoading.value=false}
 }
 async function collect() {
   const scope=target()
@@ -327,7 +335,7 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
       <el-button v-if="cursor!==null" :disabled="loading||busy" @click="load(true)">加载更多设备</el-button>
     </div>
     <div class="content-card snapshot-card">
-      <div class="card-heading"><div><h2>快照历史</h2><p>{{selected?.device.name||'请选择设备'}} · 最近 100 次采集</p></div><div class="heading-actions"><el-select v-model="snapshotType" aria-label="配置快照类型" data-testid="config-snapshot-type"><el-option label="运行配置" value="running"/><el-option label="保存配置" value="saved"/></el-select><el-button :disabled="!selected||busy" @click="loadHistory">刷新历史</el-button></div></div>
+      <div class="card-heading"><div><h2>快照历史</h2><p>{{selected?.device.name||'请选择设备'}} · {{histories.length}} 次采集</p></div><div class="heading-actions"><el-select v-model="snapshotType" aria-label="配置快照类型" data-testid="config-snapshot-type"><el-option label="运行配置" value="running"/><el-option label="保存配置" value="saved"/></el-select><el-button :disabled="!selected||busy||historyLoading" @click="loadHistory()">刷新历史</el-button></div></div>
       <div class="comparison-basket" aria-label="配置快照左右选择篮">
         <div class="snapshot-choice" data-testid="left-snapshot-choice"><span>左侧快照</span><strong>{{label(leftChoice)}}</strong><el-button link :disabled="!leftChoice" @click="leftChoice=undefined">清除</el-button></div>
         <div class="snapshot-choice" data-testid="right-snapshot-choice"><span>右侧快照</span><strong>{{label(rightChoice)}}</strong><el-button link :disabled="!rightChoice" @click="rightChoice=undefined">清除</el-button></div>
@@ -336,6 +344,7 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
       <NcDataTable :data="histories" :columns="historyColumns" table-id="config-snapshots" route-key="/config-collection" row-key="task_id" height="100%">
         <template #cell-actions="{row}"><el-button link :disabled="row.outcome!=='OBSERVED'" @click="chooseSnapshot(row,'left')">设为左侧</el-button><el-button link :disabled="row.outcome!=='OBSERVED'" @click="chooseSnapshot(row,'right')">设为右侧</el-button><el-button link type="primary" :icon="View" :disabled="row.outcome!=='OBSERVED'" @click="view(row)">查看</el-button></template>
       </NcDataTable>
+      <el-button v-if="historyMore" data-testid="config-history-more" :disabled="busy||historyLoading" :loading="historyLoading" @click="loadHistory(true)">{{t('config.history.load_more','加载更早历史')}}</el-button>
     </div>
   </div>
   <div v-if="available&&batchAvailable" class="content-card" data-testid="config-batch">

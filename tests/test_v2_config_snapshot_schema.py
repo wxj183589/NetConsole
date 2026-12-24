@@ -71,3 +71,25 @@ def test_stopped_upgrade_refuses_unknown_index_and_preserves_prior_data(prior):
         upgrade_stopped_config_schema(view, backup_root=backup, recheck_stopped=lambda: True)
     for path in view.directory.iterdir():
         assert path.read_bytes() == (backup / path.name).read_bytes()
+
+
+def test_config_history_reaches_older_pages_with_tied_timestamps_and_exact_target(prior):
+    from netconsole.repositories.v2_persistent_config_snapshots import list_config_snapshot_tasks
+
+    view, backup, _ = prior
+    upgrade_stopped_config_schema(view, backup_root=backup, recheck_stopped=lambda: True)
+    ids = []
+    for index in range(103):
+        admission = admit_collection_task(view, operation="CONFIG_SNAPSHOT", session_id=None, source_id=1,
+            generation_id=1, device_id=1 if index < 102 else 2, address_id=1, role="PRIMARY", admitted_at_ns=30)
+        finish_collection_task(view, admission, outcome="FAILED", error_code="synthetic", observed_at_ns=40)
+        if index < 102:
+            ids.append(str(admission.task_id))
+    first = list_config_snapshot_tasks(view, 1, 1)
+    assert len(first) == 100
+    tail = first[-1]
+    second = list_config_snapshot_tasks(view, 1, 1, before=(int(tail["observed_at_ns"]), int(tail["task_id"])))
+    assert [row["task_id"] for row in first + second] == list(reversed(ids))
+    assert list_config_snapshot_tasks(view, 1, 2) == []
+    with pytest.raises(ValueError):
+        list_config_snapshot_tasks(view, 1, 1, before=(40, 0))

@@ -9,14 +9,24 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 )
 
 
-def list_config_snapshot_tasks(site, device_id, address_id):
+def list_config_snapshot_tasks(site, device_id, address_id, *, before=None):
+    from netconsole.core.v2_integer_identity import require_id
+    require_id(device_id)
+    require_id(address_id)
+    if before is not None:
+        if type(before) is not tuple or len(before) != 2:
+            raise ValueError("invalid configuration history cursor")
+        for value in before:
+            require_id(value)
     require_config_snapshot_schema(site)
+    cursor = "" if before is None else " AND (observed_at_ns < ? OR (observed_at_ns = ? AND task_id < ?))"
+    params = () if before is None else (before[0], before[0], before[1])
     with site.transaction_guard(),closing(site._open("history")) as db:
         rows=db.execute(
             """SELECT task_id,session_id,observed_at_ns,outcome,fact_count
                FROM collection_history_index WHERE site_id=? AND operation='CONFIG_SNAPSHOT'
-               AND device_id=? AND address_id=? ORDER BY observed_at_ns DESC,task_id DESC LIMIT 100""",
-            (site.site_id,device_id,address_id),
+               AND device_id=? AND address_id=?""" + cursor + " ORDER BY observed_at_ns DESC,task_id DESC LIMIT 100",
+            (site.site_id,device_id,address_id,*params),
         ).fetchall()
     return [{"task_id":str(row[0]),"session_id":str(row[1]), "observed_at_ns":str(row[2]),
              "outcome":row[3],"fact_count":row[4]} for row in rows]

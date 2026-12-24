@@ -390,13 +390,13 @@ class ProductRuntimeConfigSnapshotCoordinator(RuntimeFiniteSshDrainCoordinator, 
                 raise
 
 
-    def snapshot_history(self,device_id,address_id):
+    def snapshot_history(self,device_id,address_id,*,before=None):
         from netconsole.repositories.v2_persistent_config_snapshots import list_config_snapshot_tasks
         from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
         with self._admission.hold_site() as (site,_,__):
             if preview_runtime_target(site,device_id,address_id).kind not in {"switch","ac"}:
                 raise PermissionError("configuration history requires registered H3C selected target")
-            return list_config_snapshot_tasks(site,device_id,address_id)
+            return list_config_snapshot_tasks(site,device_id,address_id,before=before)
 
     def snapshot_content(self,device_id,address_id,task_id):
         from netconsole.repositories.v2_persistent_config_snapshots import read_config_snapshot_raw

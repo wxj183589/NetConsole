@@ -153,10 +153,16 @@ def install_persistent_config_snapshot_routes(app,site,launch_id,*,owner,schedul
                 "count":result["fact_count"],"raw_receipt_sha256":result["raw_receipt_sha256"]}
 
     @app.get(_BASE)
-    def history(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,address_id:str):
-        device,address=scope(request,response,site_id,requested_launch_id,device_id,address_id)
+    def history(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,address_id:str,
+                before_observed_at_ns:str|None=None,before_task_id:str|None=None):
+        extra=() if before_observed_at_ns is None and before_task_id is None else ("before_observed_at_ns","before_task_id")
+        device,address=scope(request,response,site_id,requested_launch_id,device_id,address_id,extra)
         try:
-            items=owner.snapshot_history(device,address)
+            before=None if not extra else (_integer(before_observed_at_ns),_integer(before_task_id))
+        except (ValueError,TypeError):
+            raise HTTPException(400,"invalid configuration history cursor",headers=_NO_STORE) from None
+        try:
+            items=owner.snapshot_history(device,address,before=before)
         except (PermissionError,ValueError,RuntimeError,OSError,sqlite3.DatabaseError):
             raise HTTPException(503,"configuration history unavailable",headers=_NO_STORE) from None
         return {"site_id":site_id,"launch_id":launch_id,"device_id":device_id,"address_id":address_id,"items":items}
