@@ -1,8 +1,10 @@
 """Atomic device metadata selection operations. No identity or history deletion."""
-from contextlib import closing
 import re
-from netconsole.core.v2_integer_identity import require_id,encode_id
+from contextlib import closing
+
+from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_integer_foundation import _verify_org_retirement_schema
+
 
 class BatchScopeChanged(ValueError):
     pass
@@ -51,6 +53,24 @@ def move_device_organizations(site,targets,destination):
         target=_validate_destination(db,destination);current=_read_devices(db,targets)
         if any(current.get(r[0])!=(*r[1:],0) for r in targets):raise BatchScopeChanged("selected device metadata changed or retired")
         changed=[r[0] for r in targets if r[3]!=target]
+        if changed:
+            marks = ",".join("?" for _ in changed)
+            # Use the same name/type/org/PRIMARY identity as creation, including retired peers.
+            # The destination also includes all devices moving there in this transaction.
+            conflict = db.execute(f"""
+                WITH moving(device_id) AS (SELECT device_id FROM devices WHERE device_id IN ({marks}))
+                SELECT 1 FROM moving m
+                JOIN devices incoming ON incoming.device_id = m.device_id
+                JOIN management_addresses a ON a.device_id = incoming.device_id AND a.role = 'PRIMARY'
+                JOIN devices peer ON peer.name = incoming.name AND peer.kind = incoming.kind
+                    AND peer.device_id <> incoming.device_id
+                JOIN management_addresses p ON p.device_id = peer.device_id
+                    AND p.role = 'PRIMARY' AND p.address = a.address
+                WHERE peer.org_id IS ? OR peer.device_id IN (SELECT device_id FROM moving)
+                LIMIT 1
+                """, (*changed, target)).fetchone()
+            if conflict:
+                raise BatchScopeChanged("batch destination device identity conflict")
         db.executemany("UPDATE devices SET org_id=? WHERE device_id=?",[(target,i) for i in changed])
         after=_read_devices(db,targets)
         if any(after.get(r[0])!=(r[1],r[2],target,r[4],r[5],0) for r in targets):raise BatchScopeChanged("batch organization readback mismatch")

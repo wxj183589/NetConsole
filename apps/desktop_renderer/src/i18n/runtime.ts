@@ -217,6 +217,7 @@ const en: Record<string, string> = {
   'devices.batch.receipt_id': 'Device ID',
   'devices.batch.receipt_name': 'Device name',
   'devices.batch.receipt_address': 'Primary address',
+  'devices.batch.organization_conflict': 'The move would create duplicate device records with the same name, type and primary address in the destination (including retired records). No devices were moved.',
   'devices.deletion_policy': 'Deletion policy',
   'devices.deletion_policy_notice': 'The asset retention policy blocks physical deletion. Exclude devices from the current commissioning scope to retain their history and relationships.',
   'mesh.analysis_context': 'Analysis context',
