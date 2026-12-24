@@ -71,6 +71,7 @@ const search = ref('')
 const groupFilter = ref<string[]>([])
 const snapshotType = ref('')
 const loading = ref(false)
+const saveSubmitting = ref(false)
 const snapshotQuery = usePageQuery(async (scope: string, signal) => {
   const [id, type] = JSON.parse(scope) as [number, string]
   return listConfigSnapshots(id, type, signal)
@@ -315,10 +316,12 @@ async function collectSelected(): Promise<void> {
 }
 
 async function saveSelected(): Promise<void> {
+  if (saveSubmitting.value) return
   if (!selectedDevices.value.length) {
     ElMessage.info('请先选择设备')
     return
   }
+  saveSubmitting.value = true
   try {
     const preview = await previewSaveForce(selectedDevices.value.map((device) => device.id))
     if (!await confirm({ type: 'DANGER', title: '确认保存配置', message: `${preview.summary}\n${preview.action_plan.join('；')}`, confirmText: '确认保存配置' })) return
@@ -328,6 +331,8 @@ async function saveSelected(): Promise<void> {
     ElMessage.success('保存配置任务已提交')
   } catch (cause) {
     if (cause !== 'cancel' && cause !== 'close') ElMessage.error(cause instanceof Error ? cause.message : '保存配置任务提交失败')
+  } finally {
+    saveSubmitting.value = false
   }
 }
 
@@ -700,7 +705,7 @@ function formatBytes(value: number | null): string {
 
     <div class="main-grid">
       <div class="content-card device-card">
-        <div class="card-heading"><div><h2>设备选择</h2><p>共 {{ devicePage.total }} 台 H3C 设备</p></div><div class="heading-actions"><el-button type="primary" :disabled="!selectedDevices.length || hasActiveTasks || !isFeatureEnabled('capability.config_collection.fetch')" @click="collectSelected">采集 running / saved</el-button><el-button :disabled="!selectedDevices.length || hasActiveTasks || !isFeatureEnabled('capability.config_collection.save_force')" @click="saveSelected">保存配置</el-button><el-button :disabled="selectedDevices.length !== 2 || hasActiveTasks || !isFeatureEnabled('capability.config_collection.diff')" @click="compareDevices">比较两台设备</el-button><el-button link :aria-expanded="!devicePanelCollapsed" aria-controls="config-device-selection" @click="devicePanelCollapsed = !devicePanelCollapsed">{{ devicePanelCollapsed ? '展开设备选择' : '收起设备选择' }}</el-button></div></div>
+        <div class="card-heading"><div><h2>设备选择</h2><p>共 {{ devicePage.total }} 台 H3C 设备</p></div><div class="heading-actions"><el-button type="primary" :disabled="!selectedDevices.length || hasActiveTasks || !isFeatureEnabled('capability.config_collection.fetch')" @click="collectSelected">采集 running / saved</el-button><el-button :disabled="!selectedDevices.length || saveSubmitting || hasActiveTasks || !isFeatureEnabled('capability.config_collection.save_force')" @click="saveSelected">保存配置</el-button><el-button :disabled="selectedDevices.length !== 2 || hasActiveTasks || !isFeatureEnabled('capability.config_collection.diff')" @click="compareDevices">比较两台设备</el-button><el-button link :aria-expanded="!devicePanelCollapsed" aria-controls="config-device-selection" @click="devicePanelCollapsed = !devicePanelCollapsed">{{ devicePanelCollapsed ? '展开设备选择' : '收起设备选择' }}</el-button></div></div>
         <div id="config-device-selection" v-show="!devicePanelCollapsed" class="device-selection-body">
         <NcDataTable
           v-loading="loading"
