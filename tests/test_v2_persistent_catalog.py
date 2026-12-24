@@ -2145,6 +2145,41 @@ def test_native_device_archive_csv_exports_exact_filtered_scope_without_credenti
     assert _snapshot(site.root) == before
 
 
+def test_metadata_edit_preserves_repeated_role_addresses_and_rejects_scalar_correction(enrolled):
+    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+    from netconsole.repositories.v2_integer_foundation import DeviceEditConflict, PersistentIntegerSite
+
+    site, _ = enrolled
+    site = PersistentIntegerSite(site.root, _SITE)
+    device_id = site.save_device(
+        "Synthetic multiple addresses", kind="switch",
+        primary_address="192.0.2.1", backup_address="192.0.2.1",
+    )
+    site.register_management_address(device_id, "PRIMARY", "2001:db8::4")
+    site.register_management_address(device_id, "BACKUP", "198.51.100.6")
+    before = IntegerCatalog(site).get_device(device_id).addresses
+    other_databases = {name: (site.directory / f"{name}.sqlite3").read_bytes()
+                       for name in ("dynamic", "tasks", "history")}
+    site.save_device(
+        "Synthetic renamed", kind="switch", device_id=device_id,
+        expected_metadata=("Synthetic multiple addresses", "switch", None),
+    )
+    cold = PersistentIntegerSite(site.root, _SITE)
+    assert IntegerCatalog(cold).get_device(device_id).addresses == before
+    static = (site.directory / "static.sqlite3").read_bytes()
+    with pytest.raises(DeviceEditConflict, match="roles changed"):
+        cold.save_device(
+            "Must not overwrite", kind="switch", device_id=device_id,
+            primary_address="192.0.2.2", backup_address="192.0.2.1",
+            expected_metadata=("Synthetic renamed", "switch", None),
+            expected_addresses=("192.0.2.1", "192.0.2.1"),
+        )
+    assert (site.directory / "static.sqlite3").read_bytes() == static
+    assert IntegerCatalog(PersistentIntegerSite(site.root, _SITE)).get_device(device_id).addresses == before
+    assert {name: (site.directory / f"{name}.sqlite3").read_bytes()
+            for name in other_databases} == other_databases
+
+
 def test_native_archive_csv_preserves_every_management_address_in_role_order(enrolled):
     import csv
     from io import StringIO

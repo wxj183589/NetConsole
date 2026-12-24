@@ -129,6 +129,13 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     && baselineAddressRows.value.every(item => item.role === 'PRIMARY' || item.role === 'BACKUP')
     && new Set(baselineAddressRows.value.map(item => item.role)).size === baselineAddressRows.value.length
     && new Set(baselineAddressRows.value.map(item => item.id)).size === baselineAddressRows.value.length)
+  const addressListRequired = computed(() => mode.value === 'edit'
+    && Boolean(baselineAddresses.value) && !addressRoleShapeValid.value)
+  const addressListNotice = computed(() => !baselineComplete.value
+    ? t('devices.editor.addresses_incomplete', '仅显示已加载地址。请在设备详情加载更多地址；此处仅编辑基础信息。')
+    : new Set(baselineAddressRows.value.map(item => item.role)).size !== baselineAddressRows.value.length
+      ? t('devices.editor.multiple_addresses', '同一角色有多个地址，仅编辑基础信息，已有地址保持不变。')
+      : t('devices.editor.address_shape_unverified', '地址结构未确认，仅编辑基础信息，已有地址保持不变。'))
   function canAddBackup() {
     return mode.value === 'edit' && backupAddAuthorized.value && addressRoleShapeValid.value
       && oldRoleAddress('PRIMARY') !== null && oldRoleAddress('BACKUP') === null
@@ -496,5 +503,5 @@ ${r.name}（${r.primary_address??r.backup_address??"无管理地址"}）`).join(
   watch(() => [scope.expectedSiteId, scope.expectedLaunchId], () => { reset(); void refreshCapability() }, { immediate: true })
   onBeforeUnmount(() => { mounted = false; reset() })
 
-  return { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary }
+  return { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary, addressListRequired, addressListNotice, editorAddresses: baselineAddressRows }
 }

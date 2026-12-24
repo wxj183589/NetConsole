@@ -82,6 +82,7 @@ const labels: Record<string, string> = { switch: '交换机', ac: '无线控制�
 const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(String(row.org_id)) ?? '组织待核实'
 const writer = useDeviceInventoryWrite(props, () => load(true))
 const { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary } = writer
+const { addressListRequired, addressListNotice, editorAddresses } = writer
 // Keep user-selected immutable identity snapshots across ordinary keyset pages
 // and filters, never across an owner/launch switch. Only current-page events
 // may add or remove current-page rows.
@@ -525,11 +526,22 @@ async function exportInventory() {
             </el-select></el-form-item>
           </section>
           <section class="form-section"><h3>连接</h3>
-            <el-form-item :label="mode === 'create' && ordinaryCreate ? '主管理地址 *' : '主管理地址'"><el-input v-model="form.primary" data-testid="inventory-primary-address" :disabled="mode === 'edit' && !canCorrectAddress('PRIMARY')" /></el-form-item>
-            <el-form-item :label="mode === 'create' && ordinaryCreate ? '备用地址（可选）' : '备用管理地址'"><el-input v-model="form.backup" data-testid="inventory-backup-address" :disabled="mode === 'edit' && !canCorrectAddress('BACKUP')" /></el-form-item>
-            <el-alert v-if="mode === 'edit'" :title="canAddPrimary() ? '可补充缺失的主管理地址，已有管理地址及历史身份保持不变。' : canAddBackup() ? '可补充缺失的备用地址，主管理地址及历史整数身份保持不变。' : canCorrectAddress('PRIMARY') || canCorrectAddress('BACKUP')
-              ? '仅可校正尚无采集证据的既有地址，后端将独立核验。已使用地址不得直接修改；不能新增或删除主备角色。'
-              : '已有管理地址的整数身份受历史引用保护，当前不可校正、替换或删除。'" type="info" :closable="false" />
+            <template v-if="addressListRequired">
+              <dl class="inventory-editor-addresses" data-testid="inventory-editor-addresses">
+                <template v-for="item in editorAddresses" :key="item.id">
+                  <dt>{{ item.role === 'PRIMARY' ? t('devices.editor.primary_address', '主管理地址') : item.role === 'BACKUP' ? t('devices.editor.backup_address', '备用管理地址') : item.role }}</dt>
+                  <dd>{{ item.address }}</dd>
+                </template>
+              </dl>
+              <el-alert :title="addressListNotice" type="info" :closable="false" />
+            </template>
+            <template v-else>
+              <el-form-item :label="mode === 'create' && ordinaryCreate ? '主管理地址 *' : '主管理地址'"><el-input v-model="form.primary" data-testid="inventory-primary-address" :disabled="mode === 'edit' && !canCorrectAddress('PRIMARY')" /></el-form-item>
+              <el-form-item :label="mode === 'create' && ordinaryCreate ? '备用地址（可选）' : '备用管理地址'"><el-input v-model="form.backup" data-testid="inventory-backup-address" :disabled="mode === 'edit' && !canCorrectAddress('BACKUP')" /></el-form-item>
+              <el-alert v-if="mode === 'edit'" :title="canAddPrimary() ? '可补充缺失的主管理地址，已有管理地址及历史身份保持不变。' : canAddBackup() ? '可补充缺失的备用地址，主管理地址及历史整数身份保持不变。' : canCorrectAddress('PRIMARY') || canCorrectAddress('BACKUP')
+                ? '仅可校正尚无采集证据的既有地址，后端将独立核验。已使用地址不得直接修改；不能新增或删除主备角色。'
+                : '已有管理地址的整数身份受历史引用保护，当前不可校正、替换或删除。'" type="info" :closable="false" />
+            </template>
           </section>
         </div>
       </el-form>
@@ -547,4 +559,6 @@ async function exportInventory() {
 .inventory-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; padding: 8px 12px 0; }
 .inventory-pagination :deep(.el-select) { width: 120px; }
 .inventory-related-list { padding-inline-start: 20px; overflow-wrap: anywhere; }
+.inventory-editor-addresses { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 16px; max-height: 260px; overflow: auto; }
+.inventory-editor-addresses dd { margin: 0; overflow-wrap: anywhere; }
 </style>
