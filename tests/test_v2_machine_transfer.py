@@ -3803,8 +3803,18 @@ def test_completed_resource_import_rejects_primary_backup_address_drift(isolated
             ("192.0.2.99", mapped),
         )
         db.commit()
-    with pytest.raises(ValueError, match="address binding differs"):
+    ledger = site.directory / "raw" / "machine-transfer" / "import-ledger.json"
+    before = (site.directory / "static.sqlite3").read_bytes()
+    ledger_before = ledger.read_bytes()
+    with pytest.raises(ValueError, match="existing address roles immutable"):
         import_machine_return(site, package, source_id=source, generation_id=generation)
+    assert (site.directory / "static.sqlite3").read_bytes() == before
+    assert ledger.read_bytes() == ledger_before
+    assert not ledger.with_name("import-pending.json").exists()
+    with closing(site._open("static")) as db:
+        assert db.execute(
+            "SELECT role,address FROM management_addresses WHERE device_id=? ORDER BY address_id", (mapped,),
+        ).fetchall() == [("PRIMARY", "192.0.2.1"), ("BACKUP", "192.0.2.99")]
 
 
 def test_machine_transfer_rejects_two_remote_resources_bound_to_one_host_id(isolated):
