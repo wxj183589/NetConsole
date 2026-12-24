@@ -1,12 +1,15 @@
 <script setup lang="ts">
+import { ref } from 'vue'
 import { Refresh } from '@element-plus/icons-vue'
 import { useNativeMrMeshObservation } from './nativeMrMeshObservation'
 import { wmeshReceivedUtc } from './nativeWmeshHistory'
 import NativeMeshBatchPanel from './NativeMeshBatchPanel.vue'
+import MrReportedSwitchHistory from './MrReportedSwitchHistory.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 
 const props = withDefaults(defineProps<{ nativeOnly?: boolean; nativeStartBlocked?: boolean }>(), { nativeOnly: false, nativeStartBlocked: false })
-const native = useNativeMrMeshObservation(() => props.nativeOnly === true, () => props.nativeStartBlocked === true)
+const switchFenced=ref(false)
+const native = useNativeMrMeshObservation(() => props.nativeOnly === true, () => props.nativeStartBlocked === true || switchFenced.value)
 const columns = [
   { key: 'peer_name', label: '对端名称', minWidth: 160 }, { key: 'peer_mac', label: '对端 MAC', minWidth: 150 },
   { key: 'bssid', label: 'BSSID', minWidth: 150 }, { key: 'interface', label: '接口', minWidth: 100 },
@@ -22,13 +25,13 @@ const columns = [
       <div><p class="eyebrow">MR / MESH-LINK</p><h2>车载 MR Mesh-Link 采集</h2></div>
       <div class="controller-actions">
         <template v-if="native.runtimeMode.value">
-          <el-input v-model="native.search.value" clearable placeholder="搜索 MR" :disabled="native.busy.value" @keyup.enter="native.loadDevices()" />
-          <el-button :disabled="native.catalogLoading.value || native.busy.value" @click="native.loadDevices()">查询 MR</el-button>
-          <el-button :disabled="native.cursor.value === null || native.catalogLoading.value || native.busy.value" @click="native.loadDevices(true)">下一页</el-button>
-          <el-select :model-value="native.deviceId.value" placeholder="选择 MR" :disabled="native.busy.value" @update:model-value="native.selectDevice(String($event || ''))">
+          <el-input v-model="native.search.value" clearable placeholder="搜索 MR" :disabled="native.busy.value || switchFenced" @keyup.enter="native.loadDevices()" />
+          <el-button :disabled="native.catalogLoading.value || native.busy.value || switchFenced" @click="native.loadDevices()">查询 MR</el-button>
+          <el-button :disabled="native.cursor.value === null || native.catalogLoading.value || native.busy.value || switchFenced" @click="native.loadDevices(true)">下一页</el-button>
+          <el-select :model-value="native.deviceId.value" placeholder="选择 MR" :disabled="native.busy.value || switchFenced" @update:model-value="native.selectDevice(String($event || ''))">
             <el-option v-for="item in native.devices.value" :key="String(item.device_id)" :label="item.name" :value="String(item.device_id)" />
           </el-select>
-          <el-select v-model="native.addressId.value" placeholder="选择管理地址" :disabled="native.busy.value || native.catalogLoading.value">
+          <el-select v-model="native.addressId.value" placeholder="选择管理地址" :disabled="native.busy.value || native.catalogLoading.value || switchFenced">
             <el-option v-for="item in native.addresses.value" :key="String(item.address_id)" :label="`${item.role} ${item.address}`" :value="String(item.address_id)" />
           </el-select>
         </template>
@@ -36,11 +39,11 @@ const columns = [
         <el-button type="primary" :icon="Refresh" :loading="native.busy.value" :disabled="!native.canCollect.value" @click="native.collect">采集 MR Mesh-Link</el-button>
         <el-button :disabled="!native.target.value || native.busy.value || native.historyLoading.value" @click="native.loadHistory">读取 History</el-button>
         <el-button v-if="native.historyHasMore.value" data-testid="mr-mesh-history-next" :disabled="native.busy.value || native.historyLoading.value" @click="native.loadMoreHistory">读取更多 History</el-button>
-        <el-button v-if="native.currentTask.value?.individualCancelAvailable" data-testid="mr-mesh-stop" :disabled="native.busy.value" @click="native.stopCurrentTask">停止当前任务</el-button>
+        <el-button v-if="native.currentTask.value?.individualCancelAvailable" data-testid="mr-mesh-stop" :disabled="native.busy.value || switchFenced" @click="native.stopCurrentTask">停止当前任务</el-button>
         <el-button v-if="native.recoveryAvailable.value" data-testid="mr-mesh-recover" type="warning" :disabled="native.busy.value" @click="native.recoverCurrent">确认恢复/排空</el-button>
       </div>
     </div>
-    <NativeMeshBatchPanel operation="mr-mesh-link" kind="mr" :devices="native.devices.value" :runtime-mode="native.runtimeMode.value" :disabled="native.busy.value || nativeStartBlocked" @finished="native.refreshAfterBatch" />
+    <NativeMeshBatchPanel operation="mr-mesh-link" kind="mr" :devices="native.devices.value" :runtime-mode="native.runtimeMode.value" :disabled="native.busy.value || nativeStartBlocked || switchFenced" @finished="native.refreshAfterBatch" />
     <el-alert v-if="native.catalogError.value" :title="native.catalogError.value" type="error" :closable="false" />
     <el-alert v-if="!native.target.value && !native.loading.value" :title="native.runtimeMode.value ? '请选择 MR 与独立管理地址' : '当前局点没有独立批准的 MR Mesh-Link 目标'" type="info" :closable="false" />
     <el-alert v-if="native.error.value" :title="native.error.value" type="error" :closable="false" />
@@ -53,6 +56,7 @@ const columns = [
     </div>
     <el-empty v-if="!native.observations.value?.length" description="暂无已确认 MR Mesh-Link 观测" />
     <NcDataTable v-else table-id="ground-mr-v2-observations" route-key="ground-mr" :data="native.observations.value.map(row => ({ ...row, received_time: wmeshReceivedUtc(row.received_ns) }))" :columns="columns" compact />
+    <MrReportedSwitchHistory :target="native.target.value" :blocked="nativeStartBlocked || native.busy.value" @fence="switchFenced=$event" />
     <section v-if="native.historyItems.value.length" class="history-panel">
       <div class="history-title">采集 History / Raw</div>
       <article v-for="item in native.historyItems.value" :key="item.task_id" class="history-item">

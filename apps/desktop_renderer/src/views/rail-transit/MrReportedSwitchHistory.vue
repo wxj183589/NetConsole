@@ -1,0 +1,112 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { apiRequest } from '../../api/client'
+import { cancelIntegerFiniteTask, getIntegerUnattendedTasks, type IntegerUnattendedTasks } from '../../api/v2IntegerUnattended'
+import { activeSiteContext, siteContextState } from '../../stores/siteContext'
+import { getPlatformAdapter, getRuntimeConfig, getPlatformRuntimeStatus, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
+import NcDataTable from '../../components/table/NcDataTable.vue'
+import { wmeshReceivedUtc } from './nativeWmeshHistory'
+
+const emit=defineEmits<{fence:[value:boolean]}>()
+const props=defineProps<{target?:{deviceId:string;addressId:string;name:string;address:string;role:string}; blocked?:boolean}>()
+type WireId=number|string
+interface Row {ordinal:number;peer_name:string;peer_mac:string;reported_role:string;reported_reason:string;in_rssi:number;out_rssi:number;reported_switched_at:string;reported_active_time:string;event_at_ns:null;ap_device_id:null;ap_identity_state:'UNKNOWN'}
+interface Command {task_id:WireId;session_id:WireId;received_ns:string;observation_semantics:'DEVICE_REPORTED_SWITCH_HISTORY';historical_role:string;observations:Row[]}
+interface Page {site_id:WireId;launch_id:string;device_id:WireId;address_id:WireId;role:string;operation:'MR_MESH_SWITCH_HISTORY';evidence:string;items:Command[];has_more:boolean;next_cursor:{received_ns:string;task_id:WireId}|null}
+const operation='mr-mesh-switch-history' as const
+const revision=ref(0), rows=ref<Array<Row&{received_time:string;record_key:string}>>([]), hours=ref(24)
+const loading=ref(false), busy=ref(false), stopping=ref(false), unconfirmed=ref(false), message=ref('')
+watch([busy,unconfirmed],()=>emit('fence',busy.value||unconfirmed.value))
+const currentTask=ref<IntegerUnattendedTasks['other_runs'][number]['tasks'][number]>()
+const more=ref(false)
+let range:{start:string;end:string}|undefined, cursor:Page['next_cursor']=null, request:AbortController|undefined, generation=0
+const binding=computed(()=>{
+  void revision.value
+  const scope=getRuntimeConfig().integerPersistentReadOnly,site=activeSiteContext.value,target=props.target
+  if(getPlatformRuntimeStatus().state!=='ready'||siteContextState.value!=='ready'||!scope||!target||site?.siteId!==scope.siteId||site.revision!==scope.launchId||!['PRIMARY','BACKUP'].includes(target.role))return
+  return {...scope,...target}
+})
+const capable=computed(()=>{void revision.value;return getRuntimeConfig().v2RuntimeCollectionOperations?.includes(operation)===true})
+const key=computed(()=>{const scope=binding.value;return scope?[scope.siteId,scope.launchId,scope.deviceId,scope.addressId,scope.role].join('/'):''})
+const canCollect=computed(()=>{const s=binding.value;return !!s&&capable.value&&!props.blocked&&!busy.value&&!unconfirmed.value&&canRequestV2NativeCollection(operation,s.deviceId,s.addressId)})
+const validId=(id:unknown)=>typeof id==='string'?/^[1-9][0-9]{0,18}$/.test(id)&&BigInt(id)<=9223372036854775807n:typeof id==='number'&&Number.isSafeInteger(id)&&id>0
+const validRow=(row:Row)=>row&&Number.isSafeInteger(row.ordinal)&&row.ordinal>0&&['peer_name','peer_mac','reported_role','reported_reason','reported_switched_at','reported_active_time'].every(k=>typeof row[k as keyof Row]==='string')
+ &&Number.isSafeInteger(row.in_rssi)&&Number.isSafeInteger(row.out_rssi)&&row.event_at_ns===null&&row.ap_device_id===null&&row.ap_identity_state==='UNKNOWN'
+async function history(next=false){
+  const s=binding.value;if(!s||!capable.value||loading.value||next&&!cursor)return
+  const scopeKey=key.value,g=++generation
+  request?.abort();request=new AbortController();loading.value=true
+  if(!next){const end=BigInt(Date.now()+1)*1_000_000n;range={start:String(end-BigInt(hours.value)*3600n*1_000_000_000n),end:String(end)};cursor=null;rows.value=[];more.value=false}
+  try{
+    const params=new URLSearchParams({site_id:s.siteId,requested_launch_id:s.launchId,device_id:s.deviceId,address_id:s.addressId,role:s.role,from_ns:range!.start,before_ns:range!.end,limit:'4'})
+    if(next&&cursor){params.set('after_ns',cursor.received_ns);params.set('after_task_id',String(cursor.task_id))}
+    const page=await apiRequest<Page>('/api/v2/integer/history-index/mr-mesh-switch-history?'+params,{signal:request.signal,coalesce:false})
+    if(g!==generation||key.value!==scopeKey)return
+    if(String(page.site_id)!==s.siteId||page.launch_id!==s.launchId||String(page.device_id)!==s.deviceId||String(page.address_id)!==s.addressId||page.role!==s.role||page.operation!=='MR_MESH_SWITCH_HISTORY'||page.evidence!=='NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED'||!Array.isArray(page.items)||page.items.length>4||typeof page.has_more!=='boolean'||page.has_more!==!!page.next_cursor||page.items.some(c=>!validId(c.task_id)||!validId(c.session_id)||!validId(c.received_ns)||c.observation_semantics!=='DEVICE_REPORTED_SWITCH_HISTORY'||c.historical_role!==s.role||!Array.isArray(c.observations)||c.observations.length>256||!c.observations.every(validRow)))throw new Error('返回的切换历史证据不完整')
+    if(page.next_cursor&&(!validId(page.next_cursor.task_id)||!validId(page.next_cursor.received_ns)))throw new Error('历史分页游标无效')
+    rows.value=page.items.flatMap(c=>c.observations.map(r=>({...r,record_key:`${c.task_id}/${r.ordinal}`,received_time:wmeshReceivedUtc(c.received_ns)})))
+    cursor=page.next_cursor;more.value=page.has_more
+  }catch(e){if(g===generation&&key.value===scopeKey)message.value=String(e)}
+  finally{if(g===generation)loading.value=false}
+}
+async function pollTask(){
+  const s=binding.value,k=key.value;if(!s||!capable.value)return
+  try{
+    const data=await getIntegerUnattendedTasks({siteId:s.siteId,launchId:s.launchId})
+    if(key.value!==k)return
+    const run=data.other_runs.find(r=>r.owner==='mr_mesh_switch_history'&&String(r.selected_target?.device_id)===s.deviceId&&String(r.selected_target?.address_id)===s.addressId)
+    currentTask.value=run?.tasks.find(t=>t.operation==='MR_MESH_SWITCH_HISTORY')
+  }catch{/* Never infer a task from UI state. */}
+}
+async function collect(){
+  const s=binding.value,k=key.value;if(!s||!canCollect.value)return
+  busy.value=true;message.value=''
+  try{
+    const result=await requestV2NativeCollection({operation,deviceId:s.deviceId,addressId:s.addressId})
+    if(key.value!==k)return
+    unconfirmed.value=result.status==='unconfirmed'
+    message.value=result.status==='observed'?'设备报告记录已持久化':result.status==='raw_only'?'原始响应已保存，未确认结构化记录':'采集结果未确认，请核对任务状态'
+    await history();await pollTask()
+  }catch(e){if(key.value===k){unconfirmed.value=true;message.value=String(e)}}
+  finally{if(key.value===k)busy.value=false}
+}
+async function stop(){
+  const s=binding.value,t=currentTask.value,k=key.value;if(!s||!t?.individual_cancel_available||stopping.value)return
+  stopping.value=true
+  try{const result=await cancelIntegerFiniteTask({siteId:s.siteId,launchId:s.launchId},{taskId:String(t.task_id),sessionId:String(t.session_id),operation:'MR_MESH_SWITCH_HISTORY'})
+    if(key.value===k){message.value=result.drain==='DRAINED'?'已停止并排空':'正在排空，请勿重复采集';unconfirmed.value=result.drain!=='DRAINED';await pollTask()}
+  }catch(e){if(key.value===k)message.value=String(e)}finally{if(key.value===k)stopping.value=false}
+}
+async function recover(){
+  const s=binding.value,k=key.value;if(!s||!unconfirmed.value||busy.value)return
+  const action=getPlatformAdapter().recoverV2NativeCollection;if(!action)return
+  busy.value=true
+  try{const result=await action({operation,deviceId:s.deviceId,addressId:s.addressId})
+    if(key.value===k){unconfirmed.value=result.status!=='drained';message.value=unconfirmed.value?'仍未确认排空':'已确认排空';await pollTask();await history()}}
+  catch(e){if(key.value===k)message.value=String(e)}finally{if(key.value===k)busy.value=false}
+}
+const columns=[{key:'reported_switched_at',label:'设备报告时间（无年份/时区）',minWidth:200},{key:'peer_name',label:'对端名称',minWidth:130},{key:'peer_mac',label:'对端 MAC',minWidth:145},{key:'reported_reason',label:'报告切换原因',minWidth:145},{key:'in_rssi',label:'In RSSI',width:85},{key:'out_rssi',label:'Out RSSI',width:90},{key:'reported_active_time',label:'报告持续时间',minWidth:150},{key:'received_time',label:'采集接收时间 (UTC)',minWidth:180}]
+watch(key,()=>{generation++;request?.abort();range=undefined;cursor=null;rows.value=[];more.value=false;message.value='';currentTask.value=undefined;loading.value=false;busy.value=false;stopping.value=false;unconfirmed.value=false;if(key.value&&capable.value)void history()},{immediate:true})
+const remove=onPlatformRuntimeStatusChanged(()=>revision.value++)
+const timer=setInterval(()=>{if(busy.value||unconfirmed.value)void pollTask()},1000)
+onBeforeUnmount(()=>{generation++;request?.abort();remove();clearInterval(timer);emit('fence',false)})
+</script>
+<template>
+  <section v-if="capable" class="switch-history">
+    <h3>MR 设备报告主链路切换记录</h3>
+    <p>按设备原文保存切换记录。设备未报告年份、时区或前一连接时，不推断这些字段；同一记录可能出现在多次采集响应中。</p>
+    <div class="switch-actions">
+      <el-button type="primary" data-testid="mr-switch-history-collect" :disabled="!canCollect" :loading="busy" @click="collect">采集切换记录</el-button>
+      <el-button v-if="currentTask?.individual_cancel_available" :disabled="stopping" @click="stop">停止当前采集</el-button>
+      <el-button v-if="unconfirmed" :disabled="busy" @click="recover">确认排空</el-button>
+      <el-select v-model="hours" :disabled="loading||busy" aria-label="接收时间范围" style="width:160px" @change="history()"><el-option :value="1" label="最近 1 小时"/><el-option :value="6" label="最近 6 小时"/><el-option :value="24" label="最近 24 小时"/></el-select>
+      <el-button :disabled="!binding||loading||busy" @click="history()">读取切换历史</el-button>
+      <el-button v-if="more" :disabled="loading||busy" @click="history(true)">下一页</el-button>
+    </div>
+    <el-alert v-if="message" :title="message" type="info" :closable="false" />
+    <NcDataTable v-if="rows.length" table-id="mr-reported-switch-history" route-key="ground-mr" :data="rows" :columns="columns" compact />
+    <el-empty v-else description="暂无核证的设备报告切换记录" />
+  </section>
+</template>
+<style scoped>.switch-history{border-top:1px solid var(--el-border-color);padding-top:12px;display:flex;flex-direction:column;gap:8px}.switch-history h3,.switch-history p{margin:0}.switch-history p{color:var(--el-text-color-secondary);font-size:12px}.switch-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}</style>

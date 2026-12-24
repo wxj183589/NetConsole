@@ -1,0 +1,51 @@
+// @vitest-environment happy-dom
+import { flushPromises, shallowMount } from '@vue/test-utils'
+import { afterEach, expect, it, vi } from 'vitest'
+import { apiRequest } from '../../api/client'
+import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
+import MrReportedSwitchHistory from './MrReportedSwitchHistory.vue'
+import NcDataTable from '../../components/table/NcDataTable.vue'
+
+const binding={siteId:'41',launchId:'a'.repeat(32)}
+const runtime=vi.hoisted(()=>({collect:vi.fn(),recover:vi.fn()}))
+vi.mock('../../platform/runtime',async original=>({
+  ...await original<typeof import('../../platform/runtime')>(),
+  getRuntimeConfig:()=>({integerPersistentReadOnly:binding,v2RuntimeCollectionOperations:['mr-mesh-switch-history']}),
+  getPlatformRuntimeStatus:()=>({state:'ready'}),
+  getPlatformAdapter:()=>({requestV2NativeCollection:runtime.collect,recoverV2NativeCollection:runtime.recover}),
+  onPlatformRuntimeStatusChanged:()=>()=>undefined,
+}))
+vi.mock('../../api/client',async original=>({...await original<typeof import('../../api/client')>(),apiRequest:vi.fn()}))
+afterEach(()=>{clearSiteContext();setSiteContextMode('legacy');vi.resetAllMocks()})
+
+it('reads actual reported device-clock text, requests the distinct native operation and rejects a wrong source scope',async()=>{
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({site_id:binding.siteId,revision:binding.launchId,display_name:'fixture'})
+  runtime.collect.mockResolvedValue({status:'observed'})
+  const target={deviceId:'31',addressId:'44',role:'BACKUP',name:'MR',address:'192.0.2.44'}
+  let wrong=false
+  vi.mocked(apiRequest).mockImplementation(async path=>{
+    if(path.startsWith('/api/v2/integer/unattended/tasks'))throw new Error('no running task')
+    const url=new URL(path,'http://localhost')
+    expect(url.pathname).toBe('/api/v2/integer/history-index/mr-mesh-switch-history')
+    expect(url.searchParams.get('device_id')).toBe('31')
+    expect(url.searchParams.get('address_id')).toBe('44')
+    expect(url.searchParams.get('role')).toBe('BACKUP')
+    return {site_id:'41',launch_id:binding.launchId,device_id:wrong?'32':'31',address_id:'44',role:'BACKUP',
+      operation:'MR_MESH_SWITCH_HISTORY',evidence:'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED',has_more:false,next_cursor:null,
+      items:[{task_id:9,session_id:11,received_ns:'1797897600123456789',historical_role:'BACKUP',
+        observation_semantics:'DEVICE_REPORTED_SWITCH_HISTORY',observations:[{ordinal:1,peer_name:'AP',peer_mac:'bc5a-3457-cdef',reported_role:'A',
+          reported_reason:'Better RSSI',in_rssi:54,out_rssi:0,reported_switched_at:'12-31 23:59:59',reported_active_time:'00h 00m 07s',
+          event_at_ns:null,ap_device_id:null,ap_identity_state:'UNKNOWN'}]}]}
+  })
+  const wrapper=shallowMount(MrReportedSwitchHistory,{props:{target},global:{stubs:{'el-button':{template:'<button @click="$emit(\'click\')"><slot/></button>'},'el-alert':{props:['title'],template:'<p>{{title}}</p>'},'el-select':true,'el-option':true,'el-empty':true}}})
+  await flushPromises()
+  expect(wrapper.findComponent(NcDataTable).props('data')[0]).toMatchObject({reported_switched_at:'12-31 23:59:59',event_at_ns:null,ap_device_id:null})
+  await wrapper.get('[data-testid="mr-switch-history-collect"]').trigger('click');await flushPromises()
+  expect(runtime.collect).toHaveBeenCalledWith({operation:'mr-mesh-switch-history',deviceId:'31',addressId:'44'})
+  wrong=true
+  await wrapper.get('[data-testid="mr-switch-history-collect"]').trigger('click');await flushPromises()
+  expect(wrapper.findComponent(NcDataTable).exists()).toBe(false)
+  expect(wrapper.text()).toContain('返回的切换历史证据不完整')
+  wrapper.unmount()
+})
