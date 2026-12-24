@@ -117,8 +117,25 @@ onBeforeUnmount(() => { generation++; request?.abort(); apRequest?.abort() })
   <el-empty v-if="!native.observations.value?.length" description="暂无已确认 AC 观测" />
   <NcDataTable v-else table-id="ground-ac-v2-observations" route-key="ground-ac" :data="native.observations.value.map(row => ({ ...row, received_time: wmeshReceivedUtc(row.received_ns) }))"
     :columns="[{key:'local_ap_name',label:'区间 AP',minWidth:160},{key:'peer_name',label:'MR / 对端',minWidth:150},{key:'peer_mac',label:'对端 MAC',minWidth:150},{key:'local_mac',label:'本端 MAC',minWidth:150},{key:'reported_state',label:'报告链路状态',minWidth:120},{key:'rssi',label:'RSSI',width:80},{key:'rx_packets',label:'Rx',width:80},{key:'tx_packets',label:'Tx',width:80},{key:'device_clock',label:'设备原始时间',minWidth:120},{key:'received_time',label:'接收时间',minWidth:200}]" compact />
-  <section v-if="native.historyItems.value.length" class="history-panel">
-    <div class="history-title">采集 History / Raw</div>
+  <section v-if="native.runtimeMode.value && native.target.value" class="history-panel">
+    <div class="history-title">AC Mesh-Link 历史命令观察</div>
+    <div class="controller-actions">
+      <label>时间范围 <select v-model="native.historyPreset.value" aria-label="AC 历史时间范围">
+        <option value="1h">最近 1 小时</option><option value="6h">最近 6 小时</option><option value="24h">最近 24 小时</option><option value="custom">自定义时间范围</option>
+      </select></label>
+      <template v-if="native.historyPreset.value==='custom'">
+        <label>开始 <input type="datetime-local" v-model="native.historyStart.value" aria-label="AC 历史开始" /></label>
+        <label>结束（不含） <input type="datetime-local" v-model="native.historyEnd.value" aria-label="AC 历史结束" /></label>
+      </template>
+      <el-button :disabled="native.historyLoading.value" data-testid="ac-history-query" @click="native.loadHistory">查询历史</el-button>
+      <el-button data-testid="ac-mesh-history-prev" :disabled="native.historyLoading.value || native.historyPage.value===0" @click="native.previousHistoryPage">上一页</el-button>
+      <span>第 {{native.historyPage.value+1}} 页 · 每页最多8次命令观察</span>
+      <el-button data-testid="ac-mesh-history-next" :disabled="native.historyLoading.value || !native.historyNext.value" @click="native.nextHistoryPage">下一页</el-button>
+    </div>
+    <p v-if="native.historyRangeLabel.value">接收时间 {{native.historyRangeLabel.value}}；仅已核证结构化观察，未解析原文与失败任务不计入观察页。</p>
+    <el-alert v-if="native.historyError.value" :title="native.historyError.value" type="error" :closable="false"/>
+    <el-empty v-if="native.historyRangeLabel.value && !native.historyLoading.value && !native.historyError.value && !native.historyFacts.value.length" description="本页暂无 AC 已核证命令观察" />
+    <div v-if="native.historyItems.value.length" class="history-title">当前时间范围 Tasks / Raw 索引（最多100条，独立于观察页）</div>
     <article v-for="item in native.historyItems.value" :key="item.task_id" class="history-item">
       <div>Task {{ item.task_id }} · {{ item.outcome }} · Facts {{ item.fact_count ?? '—' }} · {{ item.observed_at_ns }}</div>
       <div class="history-meta">Raw 收据 {{ item.raw_receipt_sha256 ?? '未登记' }}</div>

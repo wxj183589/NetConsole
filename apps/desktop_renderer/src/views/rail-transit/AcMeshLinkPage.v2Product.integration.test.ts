@@ -194,11 +194,19 @@ it('reads AC MESH Current/Facts/Raw/Tasks/History, stops the task, and recovers 
         raw_receipt_sha256:'e'.repeat(64),original_receipt_sha256:'e'.repeat(64),observations:[{ordinal:1,device_clock:null,local_ap_name:'AP-1',peer_name:'LATEST-MR',peer_mac:'00:11:22:33:44:55',local_mac:'66:77:88:99:aa:bb',reported_link_state:'UP',rssi:-42,rx_packets:123,tx_packets:456}]}
     }
     if (path.startsWith('/api/v2/integer/history-index/ac-mesh?')) {
-      return { site_id: '41', launch_id: binding.launchId, device_id: '21', address_id: '23', role: 'PRIMARY', operation: 'AC_MESH_LINK',
-        evidence: 'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED', has_more: false,
-        items: [{ task_id: '51', session_id: '52', received_ns: '1797897600123456789', observations: [{ device_clock: null, local_ap_name: 'AP-1',
-          peer_name: 'MR-2', peer_mac: '00:11:22:33:44:55', local_mac: '66:77:88:99:aa:bb', reported_link_state: 'UP', rssi: -52,
-          rx_packets: '123', tx_packets: '456' }] }] }
+      const query=new URL(path,'http://localhost').searchParams
+      const from_ns=query.get('from_ns')!,before_ns=query.get('before_ns')!
+      const received_ns=String(BigInt(from_ns)+1n)
+      const after=Number(query.get('after_task_id')||0),limit=Number(query.get('limit'))
+      const all=Array.from({length:9},(_,i)=>51+i).filter(id=>id>after)
+      const items=all.slice(0,limit).map(task_id=>({task_id,session_id:task_id+100,received_ns,source_id:1,generation_id:2,
+        observed_address:'192.0.2.23',observations:[{ordinal:1,device_clock:null,local_ap_name:'AP-1',
+          peer_name:'MR-'+task_id,peer_mac:'00:11:22:33:44:55',local_mac:'66:77:88:99:aa:bb',reported_link_state:'UP',
+          rssi:-52,rx_packets:123,tx_packets:456}]}))
+      const has_more=all.length>limit
+      return {site_id:41,launch_id:binding.launchId,device_id:21,address_id:23,role:'PRIMARY',operation:'AC_MESH_LINK',
+        from_ns,before_ns,evidence:'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED',has_more,
+        next_cursor:has_more?{received_ns,task_id:items.at(-1)!.task_id}:null,items}
     }
     if (path.startsWith('/api/v2/integer/collection-history?')) return {
       site_id: 41, launch_id: binding.launchId, operation: 'AC_MESH_LINK', device_id: 21, address_id: 23,
@@ -229,12 +237,51 @@ it('reads AC MESH Current/Facts/Raw/Tasks/History, stops the task, and recovers 
     const vm = wrapper.vm as unknown as { native: {
       selectController: (value: string) => Promise<void>; collect: () => Promise<void>; loadRaw: (item: unknown) => Promise<void>
       stopCurrentTask: () => Promise<void>; recoverCurrent: () => Promise<void>; canCollect: { value: boolean }; busy:{value:boolean}; collecting:{value:boolean};feedback:{value:string};taskError:{value:string}
-      currentTask: { value: { taskId: string; individualCancelAvailable: boolean } | null }; historyItems: { value: unknown[] }
+      currentTask: { value: { taskId: string; individualCancelAvailable: boolean } | null }; historyItems: { value: unknown[] }; historyFacts:{value:{peer_name:string}[]}; historyPage:{value:number};historyError:{value:string};historyPreset:{value:string};historyStart:{value:string};historyEnd:{value:string};loadHistory:()=>Promise<void>;nextHistoryPage:()=>Promise<void>;previousHistoryPage:()=>Promise<void>
       rawEvidence: { value: { text: string } | null }; recoveryAvailable: { value: boolean }
     } }
     await vm.native.selectController('21')
     await flushPromises()
     expect(wrapper.text()).toContain('MR-2')
+    expect(vm.native.historyFacts.value.map(row=>row.peer_name)).toEqual(Array.from({length:8},(_,i)=>'MR-'+(51+i)))
+    const initialQuery=new URL(api.mock.calls.filter(([path])=>path.startsWith('/api/v2/integer/history-index/ac-mesh?')).at(-1)![0],'http://localhost').searchParams
+    await vm.native.nextHistoryPage()
+    expect(vm.native.historyPage.value).toBe(1)
+    expect(vm.native.historyFacts.value.map(row=>row.peer_name)).toEqual(['MR-59'])
+    const nextQuery=new URL(api.mock.calls.filter(([path])=>path.startsWith('/api/v2/integer/history-index/ac-mesh?')).at(-1)![0],'http://localhost').searchParams
+    expect(nextQuery.get('after_ns')).toBe(String(BigInt(initialQuery.get('from_ns')!)+1n))
+    expect(nextQuery.get('after_task_id')).toBe('58')
+    expect(nextQuery.get('from_ns')).toBe(initialQuery.get('from_ns'))
+    expect(nextQuery.get('before_ns')).toBe(initialQuery.get('before_ns'))
+    await vm.native.previousHistoryPage()
+    expect(vm.native.historyPage.value).toBe(0)
+    expect(vm.native.historyFacts.value).toHaveLength(8)
+    vm.native.historyPreset.value='custom'
+    await vm.native.loadHistory()
+    expect(vm.native.historyError.value).toContain('有效的历史时间范围')
+    expect(vm.native.historyFacts.value).toHaveLength(0)
+    vm.native.historyStart.value='2026-12-22T08:00';vm.native.historyEnd.value='2026-12-22T09:00'
+    await vm.native.loadHistory()
+    expect(vm.native.historyFacts.value).toHaveLength(8)
+    await vm.native.nextHistoryPage()
+    expect(vm.native.historyFacts.value.map(row=>row.peer_name)).toEqual(['MR-59'])
+    let finishOld!:()=>void
+    let oldSignal:AbortSignal|undefined
+    const ordinaryApi=api.getMockImplementation()!
+    api.mockImplementationOnce((path,options)=>new Promise(resolve=>{
+      oldSignal=options?.signal??undefined
+      finishOld=()=>{void ordinaryApi(path,options).then(resolve)}
+    }))
+    const stalePage=vm.native.previousHistoryPage()
+    await flushPromises()
+    vm.native.historyEnd.value='2026-12-22T10:00'
+    expect(oldSignal?.aborted).toBe(true)
+    finishOld();await stalePage;await flushPromises()
+    expect(vm.native.historyFacts.value).toHaveLength(0)
+    await vm.native.loadHistory()
+    await vm.native.nextHistoryPage()
+    expect(vm.native.historyFacts.value.map(row=>row.peer_name)).toEqual(['MR-59'])
+
     expect(wrapper.get('[data-testid="ac-mesh-current-task-evidence"]').text()).toContain(`Task 51 · Session 52 · RUNNING · Facts — · Raw receipt SHA-256 ${'b'.repeat(64)}`)
     expect(vm.native.canCollect.value).toBe(false)
     expect(wrapper.get('[data-testid="mesh-latest-summary"]').text()).toContain('1 条设备报告观测')
