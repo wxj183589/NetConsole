@@ -9,7 +9,8 @@ import { observationPageMarkers } from './nativeHistoryPageNavigation'
 import {getNativeMrHistory,type MrCommand,type MrHistoryCursor} from '../../api/v2NativeMrHistory'
 import type {HistoryV2Event,HistoryV2Viewport} from '../../types/historyV2'
 import QuickPingChart from './QuickPingChart.vue'
-import {verifyPageProbeChart} from './nativeHistoryPageProbeEvidence'
+import {verifyPageProbeChart, type VerifiedProbeChartRow} from './nativeHistoryPageProbeEvidence'
+import GroundHistoryQualitySummary from './GroundHistoryQualitySummary.vue'
 
 type ProbeTarget = HistorySelection & {name:string;address:string}
 type LogTarget = Omit<ProbeTarget,'kind'> & {kind:'SYSLOG'}
@@ -20,7 +21,8 @@ type Lane = {target:Target; buffer:Row[]; after?:HistoryCursor|CopySyslogCursor|
 const props = defineProps<{targets:Target[]}>()
 const emit = defineEmits<{detail:[row:HistoryIndexItem,selection:HistorySelection];nearby:[row:HistoryIndexItem,selection:HistorySelection];clearDetail:[]}>()
 const rows=ref<Row[]>([])
-const chartEnabled=ref(false),chartRows=ref<Array<Record<string,unknown>>>([]),chartLoading=ref(false),chartFailed=ref(false),chartCancelled=ref(false)
+const chartEnabled=ref(false),chartRows=ref<VerifiedProbeChartRow[]>([]),chartLoading=ref(false),chartFailed=ref(false),chartCancelled=ref(false)
+const qualityTargets = computed(() => props.targets.filter((target): target is ProbeTarget => target.kind === 'HEARTBEAT' || target.kind === 'QUICK_PING'))
 let chartRequest:AbortController|undefined
 function clearChart(){
   chartRequest?.abort();chartRequest=undefined;chartRows.value=[];chartLoading.value=false;chartFailed.value=false;chartCancelled.value=false
@@ -277,6 +279,8 @@ function show(row:Row,nearby=false){
         <p v-if="chartFailed" role="alert">本页存在探测证据核验失败，未绘制部分结果；重新核验或关闭图表后继续。</p>
         <p v-if="chartCancelled" role="status">已停止核验；未绘制未经核对的记录。</p>
         <p v-if="!chartLoading&&!chartFailed&&!chartCancelled&&!chartRows.length">本页没有已核证的探测结果。</p>
+        <GroundHistoryQualitySummary v-if="page && !chartLoading && !chartFailed && !chartCancelled && (!loading || chartRows.length)"
+          :targets="qualityTargets" :rows="chartRows" />
         <QuickPingChart v-if="chartRows.length" :rows="chartRows" :interval-ms="0" :active="true" :start="fullStart" :end="fullEnd"
           :visible-start="viewport?.start_time??fullStart" :visible-end="viewport?.end_time??fullEnd" :selected-time="cursorTime??''" discrete-samples
           @viewport-change="changeViewport({start_time:$event.start,end_time:$event.end})"/>

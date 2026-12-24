@@ -1,5 +1,17 @@
 /** English labels for Ground V2. Chinese fallbacks live beside each control. */
 export const groundUnattendedEn: Record<string, string> = {
+  'ground.quality.title': 'Communication quality on this page',
+  'ground.quality.boundary': 'Compares verified probes on this page by catalog device, management address and historical role. Gaps do not mean offline. Uptime, downtime and sample coverage are unavailable without complete state boundaries and expected sample counts. MR/MESH and Syslog observations are excluded from probe totals.',
+  'ground.quality.device': 'Device / management address',
+  'ground.quality.source': 'Probe / role',
+  'ground.quality.loss': 'No reply / probes (loss rate)',
+  'ground.quality.rtt': 'RTT samples · min / P50 / P95 / max (ms)',
+  'ground.quality.gaps': 'Sequence gaps on this page',
+  'ground.quality.streaks': 'Consecutive no replies (≥2)',
+  'ground.quality.quick': 'Quick Ping',
+  'ground.quality.no_samples': 'No samples on this page',
+  'ground.quality.no_rtt': 'No RTT samples',
+  'ground.quality.method': 'RTT percentiles use nearest rank. Streaks require adjacent sequence numbers on this page from the same source, generation, collection and observed address. They do not carry across pages, and missing sequences never count as losses.',
   "ground.quick.batch_history_failed": "Test results for this address could not be verified.",
   "ground.live.previous_window": "Showing the last successful window, ending at:",
   "ground.heartbeat_auto_refresh_off": "Auto refresh is off",

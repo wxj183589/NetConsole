@@ -240,8 +240,8 @@ it('retains the verified chart on failed continuation and replaces it only after
   request.mockReset().mockResolvedValueOnce({items,has_more:true,next_cursor:cursor})
     .mockRejectedValueOnce(Error('next page unavailable'))
     .mockResolvedValueOnce({items:[nextItem],has_more:false,next_cursor:null})
-  const verified={target_ip:'实际备用地址',received_at:stamp,status:'SUCCESS',rtt_display_ms:0,loss_percent:0}
-  const nextVerified={...verified,received_at:nextStamp,rtt_display_ms:10}
+  const verified=verifiedBackup(stamp)
+  const nextVerified={...verified,received_at:nextStamp,rtt_display_ms:10,proof:{...verified.proof,receivedAt:nextStamp,rttMs:10}}
   let finish!: (value:typeof verified[])=>void
   chartProof.mockReset().mockResolvedValueOnce([verified])
     .mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
@@ -252,6 +252,8 @@ it('retains the verified chart on failed continuation and replaces it only after
     await click('核验本页探测并绘图')
     const graph=wrapper.findComponent({name:'QuickPingChart'})
     expect(graph.props('rows')).toEqual([verified])
+    expect(wrapper.get('[data-testid="quality-loss"]').text()).toBe('0 / 1 (0.0%)')
+    expect(wrapper.get('[data-testid="quality-rtt"]').text()).toBe('1 · 0 / 0 / 0 / 0')
     await click('下一页')
     expect(wrapper.text()).toContain('第 1 页')
     expect(wrapper.text()).toContain('未跳过任何地址')
@@ -268,6 +270,7 @@ it('retains the verified chart on failed continuation and replaces it only after
     finish([nextVerified]);await flushPromises()
     expect(wrapper.findComponent({name:'QuickPingChart'}).props('rows')).toEqual([nextVerified])
     expect(wrapper.findComponent({name:'QuickPingChart'}).props('selectedTime')).toBe(nextStamp)
+    expect(wrapper.get('[data-testid="quality-rtt"]').text()).toBe('1 · 10 / 10 / 10 / 10')
     await click('关闭本页探测图')
     chartProof.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
     await click('核验本页探测并绘图')
@@ -286,7 +289,7 @@ it('keeps the current verified chart and page when the next lane read is cancell
   request.mockReset().mockResolvedValueOnce({items:pageItems,has_more:true,next_cursor:{received_utc:stamp,collection_id:1,sequence:32}})
   let finish!: (value:{items:typeof pageItems;has_more:boolean;next_cursor:null})=>void
   request.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
-  const verified={target_ip:'实际备用地址',received_at:stamp,status:'SUCCESS',rtt_display_ms:0,loss_percent:0}
+  const verified=verifiedBackup(stamp)
   chartProof.mockReset().mockResolvedValueOnce([verified])
   const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets:[targets[0]!]},global:{stubs:{ElButton:button,QuickPingChart:true}}})
   try{
@@ -340,11 +343,17 @@ it('does not let a late manual page callback move the cursor after a new viewpor
   }finally{wrapper.unmount()}
 })
 
+function verifiedBackup(stamp: string) {
+  return {target_ip:'实际备用地址',received_at:stamp,status:'SUCCESS',rtt_display_ms:0,loss_percent:0,
+    proof:{target:targets[0]!,source:'4',generation:'5',collection:'1',sequence:1n,observedAddress:'10.0.0.3',
+      returned:false,receivedAt:stamp,outcome:'REPLY' as const,rttMs:0}}
+}
+
 it('opens actual mature scatter only after all current-page probe evidence and clears it on failed new scope',async()=>{
   const stamp=binding.from
   const item={run_id:1,session_id:null,sequence:1,task_id:null,capture_launch_id:null,source_id:4,generation_id:5,device_id:17,address_id:13,role:'BACKUP',received_at:stamp,received_utc:stamp}
   request.mockReset().mockResolvedValue({items:[item],has_more:false,next_cursor:null})
-  const verified={target_ip:'实际备用地址',received_at:stamp,status:'SUCCESS',rtt_display_ms:0,loss_percent:0}
+  const verified=verifiedBackup(stamp)
   chartProof.mockReset().mockResolvedValueOnce([verified]).mockRejectedValueOnce(Error('Raw unavailable')).mockResolvedValueOnce([verified])
   const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets:[targets[0]!]},global:{stubs:{ElButton:button,ElSlider:true,ElSelect:true,ElOption:true,QuickPingChart:true}}})
   await flushPromises()
