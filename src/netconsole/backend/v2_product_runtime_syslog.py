@@ -1,6 +1,7 @@
 """Ordinary authenticated product Syslog over the existing rolling Raw owner."""
 from contextlib import ExitStack
 from dataclasses import replace
+from heapq import heappush, heapreplace
 import os
 import re
 import sqlite3
@@ -21,6 +22,9 @@ from netconsole.repositories.v2_persistent_syslog_facts import (
 from netconsole.repositories.v2_persistent_syslog_settings import save_stopped_syslog_settings
 from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogRawAdmission
 from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
+
+
+_ABANDONED_RUN_BUDGET = 4
 
 
 def _listener(site):
@@ -231,7 +235,8 @@ class ProductRuntimeSyslog:
                     match = proof_pattern.fullmatch(entry.name)
                     if match:
                         high = max(high, require_id(int(match[1])))
-            latest_unclosed=None
+            unclosed = []
+            more_runs = False
             raw_folder = site.directory / "raw" / "syslog"
             try:
                 _pin_raw_object(root, raw_folder, held, directory=True)
@@ -248,8 +253,13 @@ class ProductRuntimeSyslog:
                             # Candidate only; later recheck allocation, old
                             # launch, bound Task, receipt, marker absence under
                             # the exclusive native lease before any update.
-                            if ids[0]==ids[1]==ids[2] and (latest_unclosed is None or ids[0]>latest_unclosed) and not os.path.lexists(os.path.join(entry.path,"run.closed")):
-                                latest_unclosed=ids[0]
+                            if ids[0] == ids[1] == ids[2] and not os.path.lexists(os.path.join(entry.path, "run.closed")):
+                                if len(unclosed) < _ABANDONED_RUN_BUDGET:
+                                    heappush(unclosed, ids[0])
+                                else:
+                                    more_runs = True
+                                    if ids[0] > unclosed[0]:
+                                        heapreplace(unclosed, ids[0])
             run_id = require_id(high + 1)
             with site.transaction_guard():
                 require_unused_native_syslog_scope(site, run_id, run_id, run_id)
@@ -287,7 +297,7 @@ class ProductRuntimeSyslog:
                          before_start=preflight, before_listen=before_listen)
         return raw, IntegerSyslogDesktopRuntime(TrustedIntegerSyslogDesktopApproval(
             runtime.enrollment.site_id, run_id, config, revision, native,
-        )),latest_unclosed
+        )), tuple(sorted(unclosed, reverse=True)), more_runs
 
     def reopen(self):
         with self._lock:
@@ -304,9 +314,9 @@ class ProductRuntimeSyslog:
                 # New independently allocated capture can continue even if
                 # prior historical finalization is blocked or lacks evidence.
                 self._finalization_recovery = {"state":"UNCONFIRMED", "promoted_segments":0}
-            raw, owner, latest_unclosed = self._prepare()
+            raw, owner, unclosed, more_runs = self._prepare()
             try:
-                abandoned=recover_latest_unclosed_syslog_tasks(self._runtime,latest_unclosed)
+                abandoned = recover_latest_unclosed_syslog_tasks(self._runtime, unclosed, more_runs)
             except (OSError,RuntimeError,TypeError,ValueError,sqlite3.DatabaseError):
                 abandoned={"abandoned_recovery_state":"UNCONFIRMED","abandoned_confirmed_segments":0,"abandoned_more_segments":True}
             self._finalization_recovery.update(abandoned)
