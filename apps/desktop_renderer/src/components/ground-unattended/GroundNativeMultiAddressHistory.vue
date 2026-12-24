@@ -85,7 +85,7 @@ function rowMarkers(row:Row):HistoryV2Event[]{
 const markers=computed(()=>rows.value.flatMap(rowMarkers))
 const fullStart=computed(()=>props.targets[0]?.from??''),fullEnd=computed(()=>props.targets[0]?.before??'')
 const viewport=ref<HistoryV2Viewport|null>(null)
-const playhead=ref<number|null>(null),playing=ref(false),speed=ref<0.5|1|2|5>(1)
+const playhead=ref<bigint|null>(null),playing=ref(false),speed=ref<0.5|1|2|5>(1)
 const viewStart=computed(()=>Date.parse(viewport.value?.start_time??fullStart.value))
 const viewEnd=computed(()=>Date.parse(viewport.value?.end_time??fullEnd.value))
 const exportTargets=computed(()=>props.targets.filter((target):target is HeartbeatTarget|LogTarget|MeshTarget=>
@@ -123,8 +123,13 @@ async function exportLane(){
   }catch{if(current())exportNotice.value=failure()}
   finally{exporting.value=false}
 }
-const cursorTime=computed(()=>playhead.value===null?null:new Date(playhead.value).toISOString())
-const reachedCount=computed(()=>playhead.value===null?0:rows.value.filter(row=>order(row)[0]!<=BigInt(Math.floor(playhead.value!))*1_000_000n).length)
+const nsPerMs=1_000_000n
+const cursorMs=computed(()=>playhead.value===null?null:Number((playhead.value<0n?playhead.value-(nsPerMs-1n):playhead.value)/nsPerMs))
+const cursorTime=computed(()=>cursorMs.value===null?null:new Date(cursorMs.value).toISOString())
+const reachedCount=computed(()=>{
+  const cursor=playhead.value
+  return cursor===null?0:rows.value.filter(row=>order(row)[0]!<=cursor).length
+})
 let timer:ReturnType<typeof setInterval>|undefined
 let lastTick=0
 function pause(){
@@ -142,7 +147,7 @@ function stop(){
 function reset(from:number|null){
   queryGeneration+=1
   stop();focused.value=null;rows.value=[];page.value=0;failed.value=false;cancelled.value=false;failedTargets.value=[]
-  playhead.value=from
+  playhead.value=from===null?null:BigInt(from)*nsPerMs
   if(from===null){lanes=[]}
   else {
     const start=new Date(from).toISOString(),before=new Date(viewEnd.value).toISOString()
@@ -241,24 +246,28 @@ function seek(ms:number){
 function seekInput(event:Event){seek(viewStart.value+Number((event.target as HTMLInputElement).value))}
 function selectMarker(stamp:string){
   const ms=Date.parse(stamp);if(!Number.isFinite(ms)||ms<viewStart.value||ms>=viewEnd.value)return
-  pause();playhead.value=ms
+  pause()
   const matches=markers.value.filter(marker=>marker.timestamp===stamp)
   focused.value=matches.length===1?matches[0]!.event_id:null
+  const row=focused.value===null?undefined:rows.value.find(row=>rowKey(row)===focused.value)
+  playhead.value=row?order(row)[0]!:BigInt(ms)*nsPerMs
   emit('clearDetail')
 }
 function tick(){
   const now=performance.now(),elapsed=Math.max(0,now-lastTick);lastTick=now
   if(!playing.value||loading.value||failed.value||cancelled.value||playhead.value===null||chartEnabled.value&&(chartLoading.value||chartFailed.value||chartCancelled.value))return
-  const proposed=Math.min(viewEnd.value,playhead.value+elapsed*speed.value)
+  const end=BigInt(viewEnd.value)*nsPerMs
+  const advanced=playhead.value+BigInt(Math.floor(elapsed*speed.value*Number(nsPerMs)))
+  const proposed=advanced<end?advanced:end
   const last=rows.value.at(-1)
-  // Never advance into an unread page. Ceil nanoseconds only for the
-  // millisecond drawing cursor; exact event ordering remains in row data.
-  const frontier=last?Number((order(last)[0]!+999_999n)/1_000_000n):playhead.value
+  // Keep the replay cursor on the last verified receipt while loading the next page.
+  const frontier=last?order(last)[0]!:playhead.value
   if(more.value&&proposed>=frontier){
-    playhead.value=Math.max(playhead.value,Math.min(frontier,viewEnd.value));void read();return
+    if(frontier>playhead.value)playhead.value=frontier
+    void read();return
   }
   playhead.value=proposed
-  if(proposed>=viewEnd.value)pause()
+  if(proposed>=end)pause()
 }
 function startPlayback(){
   lastTick=performance.now();playing.value=true;timer=setInterval(tick,100)
@@ -266,14 +275,14 @@ function startPlayback(){
 function toggleReplay(){
   if(playing.value){pause();return}
   if(loading.value||failed.value||cancelled.value||playhead.value===null||!page.value||chartEnabled.value&&(chartLoading.value||chartFailed.value||chartCancelled.value))return
-  if(playhead.value>=viewEnd.value){restart(true);return}
+  if(playhead.value>=BigInt(viewEnd.value)*nsPerMs){restart(true);return}
   startPlayback()
 }
 function updateSpeed(value:0.5|1|2|5){if([0.5,1,2,5].includes(value)){lastTick=performance.now();speed.value=value}}
 async function manualNext(){
   pause();const generation=queryGeneration,previous=page.value
   if(!await read()||queryGeneration!==generation||page.value===previous||!rows.value.length)return
-  playhead.value=Number(order(rows.value[0]!)[0]!/1_000_000n)
+  playhead.value=order(rows.value[0]!)[0]!
 }
 watch(()=>props.targets,resetFull,{immediate:true,flush:'sync'})
 onBeforeUnmount(()=>{visible=false;stop()})
@@ -284,15 +293,18 @@ function logTime(ns:string){
 }
 function showLossContext(probe:VerifiedPageProbe, side:SyslogContextSide){
   if(loading.value || !chartRows.value.some(row=>row.proof===probe))return
-  pause();focused.value=null;playhead.value=Date.parse(probe.receivedAt)
+  pause();focused.value=null;playhead.value=BigInt(Date.parse(probe.receivedAt))*nsPerMs
   emit('lossContext',probe,side)
 }
 function show(row:Row,nearby=false){
   if(row.kind!=='PROBE')return
-  pause();focused.value=rowKey(row);playhead.value=Number(order(row)[0]!/1_000_000n)
+  pause();focused.value=rowKey(row);playhead.value=order(row)[0]!
   const {name:_name,address:_address,...selection}=row.target
   if(nearby)emit('nearby',row.item,selection)
   else emit('detail',row.item,selection)
+}
+function toggleMeshDetail(row: Extract<Row,{kind:'MESH'}>){
+  pause();focused.value=focused.value===rowKey(row)?null:rowKey(row);playhead.value=order(row)[0]!
 }
 </script>
 <template>
@@ -312,9 +324,9 @@ function show(row:Row,nearby=false){
       @update:playback-speed="updateSpeed" @update:viewport="changeViewport" @select-time="selectMarker"/>
     <label v-if="cursorTime && viewEnd>viewStart">回放时间游标
       <input type="range" aria-label="回放时间游标" :min="0" :max="viewEnd-viewStart-1" :step="1"
-        :value="Math.min(viewEnd-viewStart-1,Math.max(0,Math.floor(playhead!-viewStart)))" @change="seekInput"/>
+        :value="Math.min(viewEnd-viewStart-1,Math.max(0,cursorMs!-viewStart))" @change="seekInput"/>
     </label>
-    <p v-if="cursorTime" role="status" data-testid="native-replay-clock">游标 {{time(cursorTime)}} · {{loading?'读取所选来源，游标等待':chartLoading?'核验本页探测，游标等待':playing?'播放中':playhead!>=viewEnd?'到达范围终点':'已暂停'}} · 本页游标已到达 {{reachedCount}} / {{rows.length}} 条观测。空白时段没有已核证显示，不代表在线或丢包；图示游标为毫秒，原始日志/命令时间仍保留纳秒。</p>
+    <p v-if="cursorTime" role="status" data-testid="native-replay-clock">游标 {{time(cursorTime)}} · {{loading?'读取所选来源，游标等待':chartLoading?'核验本页探测，游标等待':playing?'播放中':cursorMs!>=viewEnd?'到达范围终点':'已暂停'}} · 本页游标已到达 {{reachedCount}} / {{rows.length}} 条观测。空白时段没有已核证显示，不代表在线或丢包；图示游标为毫秒，原始日志/命令时间仍保留纳秒。</p>
     <p>调整时间范围或拖动游标将从新起点重新分页读取已选地址和来源；播放到未读取页时暂停时间推进，读取失败不会跳过。仅当前页标记，并非证明整个区间连续采集。</p>
     <div v-if="exportTargets.length" class="history-export">
       <label>{{ t('ground.history.history_export_source','导出来源') }}
@@ -368,7 +380,7 @@ function show(row:Row,nearby=false){
         </template>
         <template v-else>
           {{logTime(row.item.received_ns)}} · {{row.target.peer?'其他电脑回传':'本机'}} {{row.target.kind==='AC_MESH_LINK'?'AC':'MR'}} Mesh-Link 命令观测 · {{row.target.name}} · 实际地址 {{row.item.observed_address}} · {{row.target.role==='PRIMARY'?'主管理地址':'备用管理地址'}} · 来源 {{row.item.source_id}} / 代次 {{row.item.generation_id}} · {{row.item.observations.length}} 条真实观测
-          <el-button link @click="pause();focused=focused===rowKey(row)?null:rowKey(row);playhead=Number(order(row)[0]!/1_000_000n)">查看已核证命令观测</el-button>
+          <el-button link @click="toggleMeshDetail(row)">查看已核证命令观测</el-button>
           <div v-if="focused===rowKey(row)">
             <p v-if="row.item.terminal_at_ns">任务终态时间：{{logTime(row.item.terminal_at_ns)}}，原始接收时刻见上方。</p>
             <ul><li v-for="obs in row.item.observations" :key="obs.ordinal">
