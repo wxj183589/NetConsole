@@ -199,6 +199,10 @@ const stoppedCopy = ref(false)
 const enrolledHistory = ref(false)
 const pagedSyslog = computed(() => stoppedCopy.value || enrolledHistory.value)
 const unassociatedMode = ref(false)
+const syslogProtocol = ref<''|'TCP'|'UDP'>('')
+const syslogKeyword = ref('')
+const syslogFilterAvailable = computed(()=>props.syslogOnly && enrolledHistory.value && !unassociatedMode.value)
+const syslogFilterActive = computed(()=>syslogFilterAvailable.value && !!(syslogProtocol.value||syslogKeyword.value))
 type HeartbeatReplayFact = HeartbeatProbeFact & { evidence: 'independent' | 'copy' | 'enrolled' | 'machine-return' }
 const heartbeatFact = ref<HeartbeatReplayFact>()
 let catalogRequest: AbortController | undefined
@@ -247,26 +251,32 @@ const selection = computed<HistorySelection | SyslogReplaySelection | undefined>
     || !(start instanceof Date) || !(end instanceof Date) || !Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())
     || end <= start || end.getTime() - start.getTime() > 31 * 86_400_000) return undefined
   const base = { ...current, deviceId: deviceId.value, addressId: addressId.value, from: start.toISOString(), before: end.toISOString() }
-  if (kind.value === 'SYSLOG') return { ...base, kind: 'SYSLOG' }
+  if (kind.value === 'SYSLOG') {
+    if (syslogFilterAvailable.value) {
+      if (!['','TCP','UDP'].includes(syslogProtocol.value)||syslogKeyword.value.length>128||/[\x00-\x1f\x7f]/.test(syslogKeyword.value)) return undefined
+      return {...base,kind:'SYSLOG',...(syslogProtocol.value?{transport:syslogProtocol.value}:{}),...(syslogKeyword.value?{keyword:syslogKeyword.value}:{})}
+    }
+    return {...base,kind:'SYSLOG'}
+  }
   return { ...base, kind: kind.value, role: address.role }
 })
 const combinedTarget = computed(() => {
   const requested = selection.value, address = selectedAddress.value
-  if (!requested || !address || (address.role !== 'PRIMARY' && address.role !== 'BACKUP')) return undefined
+  if (!requested || !address || (address.role !== 'PRIMARY' && address.role !== 'BACKUP') || syslogFilterActive.value) return undefined
   const {kind: _kind, ...target} = requested
   return {...target, role: address.role as 'PRIMARY' | 'BACKUP'}
 })
 function openCombined() { clearHistory(); if (combinedTarget.value && pagedSyslog.value) combined.value = true }
 const singleReplayTargets=computed(()=>{
   const requested=selection.value,device=selectedDevice.value,address=selectedAddress.value
-  if(!enrolledHistory.value||!requested||!device||!address||(address.role!=='PRIMARY'&&address.role!=='BACKUP')||unassociatedMode.value)return []
+  if(!enrolledHistory.value||!requested||!device||!address||(address.role!=='PRIMARY'&&address.role!=='BACKUP')||unassociatedMode.value||syslogFilterActive.value)return []
   const target={...requested,name:device.name,address:address.address,role:address.role as 'PRIMARY'|'BACKUP'}
   return [target]
 })
 function openSingleReplay(){clearHistory();if(singleReplayTargets.value.length)singleReplayOpen.value=true}
 const exportSelection = computed(() => {
   const requested = selection.value
-  if (!requested || (requested.kind === 'QUICK_PING' && !enrolledHistory.value) || unassociatedMode.value) return undefined
+  if (!requested || (requested.kind === 'QUICK_PING' && !enrolledHistory.value) || unassociatedMode.value || syslogFilterActive.value) return undefined
   return requested.kind === 'SYSLOG'
     ? { ...requested, operation: 'SYSLOG' as const, deviceId: undefined, addressId: undefined }
     : { ...requested, operation: requested.kind }
@@ -274,7 +284,7 @@ const exportSelection = computed(() => {
 const selectedSyslogExport = computed(() => {
   const requested=selection.value
   const address=selectedAddress.value
-  if(!enrolledHistory.value || !requested || requested.kind!=='SYSLOG' || unassociatedMode.value
+  if(!enrolledHistory.value || !requested || requested.kind!=='SYSLOG' || unassociatedMode.value || syslogFilterActive.value
     || !address || (address.role!=='PRIMARY' && address.role!=='BACKUP')) return undefined
   return {...requested,role:address.role as 'PRIMARY'|'BACKUP'}
 })
@@ -316,7 +326,7 @@ function reset() {
   clearLocationAddresses();multiTargets.value=[];multiOtherProbe.value=false;multiSyslog.value=false;multiMeshLocal.value=false;multiMeshPeer.value=false
   locationRequest?.abort();locationRequest=undefined;locationChoices.value=undefined;locationKey.value='';locationLoading.value=false;locationError.value=''
   priorQueriedRange.value = undefined
-  catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; enrolledHistory.value = false; unassociatedMode.value = false; approvedPrefilled.value = false; range.value = []; if (props.syslogOnly) kind.value = 'SYSLOG'; else if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
+  catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; enrolledHistory.value = false; unassociatedMode.value = false; syslogProtocol.value='';syslogKeyword.value=''; approvedPrefilled.value = false; range.value = []; if (props.syslogOnly) kind.value = 'SYSLOG'; else if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
   deviceSearch.value = ''; activeDeviceSearch.value = ''; devicePage.value = 0; deviceCursors.value = [undefined]
   deviceId.value = ''; addressId.value = ''; addresses.value = []; addressNext.value = null; catalogLoading.value = false; clearHistory()
 }
@@ -822,6 +832,11 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-button v-if="addressNext !== null" :disabled="catalogLoading" @click="loadDevice(deviceId, addressNext ?? undefined)">更多管理地址</el-button>
       </template>
       <el-date-picker v-model="range" type="datetimerange" start-placeholder="开始时间" end-placeholder="结束时间" />
+      <template v-if="syslogFilterAvailable">
+        <el-select v-model="syslogProtocol" aria-label="Syslog 接收协议"><el-option label="全部协议" value="" /><el-option label="TCP" value="TCP" /><el-option label="UDP" value="UDP" /></el-select>
+        <el-input v-model="syslogKeyword" clearable maxlength="128" placeholder="日志关键词（区分大小写）" aria-label="Syslog 日志关键词" />
+        <el-button v-if="syslogFilterActive" @click="syslogProtocol='';syslogKeyword=''">清除日志筛选</el-button>
+      </template>
       <el-button v-if="!unassociatedMode" type="primary" :disabled="!selection || catalogLoading" :loading="loading" @click="query">查询回放</el-button>
       <el-button v-if="enrolledHistory && !unassociatedMode" :disabled="!singleReplayTargets.length || catalogLoading" @click="openSingleReplay">播放所选地址历史</el-button>
       <el-button v-if="!unassociatedMode && pagedSyslog" :disabled="!combinedTarget || catalogLoading" @click="openCombined">多来源时间轴</el-button>
@@ -884,6 +899,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <input v-model="syslogSiteExportConfirmed" type="checkbox" data-testid="confirm-site-syslog-export" :disabled="exporting" />
       确认导出 {{ siteName }} 所选时间范围内整站已对账的 Syslog Raw/Facts，不限当前回放所选设备、地址或可见页。
     </label>
+    <p v-if="syslogFilterActive" class="playback-boundary">筛选仅查询已提交 Facts 的日志字段（字面匹配，区分大小写），不是原始字节搜索。完整地址/整站导出及回放请先清除筛选。</p>
     <p v-if="selectedSyslogExport" class="playback-boundary">先停止采集再导出。所选地址导出逐条核对原始报文及已提交事实，严格按所选时间范围，不扩大至其他地址或整封段；最多 4096 条、32 MiB，超限请缩小范围，不保存部分结果。</p>
     <p v-if="enrolledHistory && exportSelection" class="playback-boundary">按实际接收时间导出全部选定范围内已提交且原始证据完整的事实；不代表枚举未提交或缺失记录。整站 Syslog 原始封段及快速 Ping 完整运行不可拆分，若边界截断，请扩大时间范围后重试。超出文件或记录上限时不会保存部分结果。</p>
     <p v-if="locationError" role="alert">{{locationError}}</p>
@@ -947,14 +963,15 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     </section>
     <section v-if="syslogPage" aria-label="Syslog 历史时间轴" class="playback-results">
       <p v-if="syslogPage.evidence === 'MANIFEST_BOUND_COMMITTED_FACTS'" class="playback-boundary">整站副本已验证清单内的已提交 Syslog 事实，仅枚举选定设备与地址的已保存映射；不包含未知映射，不推断历史地址角色或无线事件，未重新验证源站 Raw。</p>
-      <p v-else-if="syslogPage.evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED'" class="playback-boundary">已核对原始日志、回执、停止证明、任务及已提交映射事实。回传记录核对原始源站封段及本机映射，不是本机原生采集。仅查询选定设备、地址和接收时间，不包含未知映射；无线事件仅来自原始报文核证，不推断链路状态或因果。</p>
+      <p v-if="'filter' in syslogPage && syslogPage.filter" class="playback-boundary" data-testid="syslog-history-active-filter">当前结果全部页使用协议 {{ syslogPage.filter.transport || '不限' }}，日志关键词 {{ syslogPage.filter.keyword || '不限' }}。</p>
+      <p v-if="syslogPage.evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED'" class="playback-boundary">已核对原始日志、回执、停止证明、任务及已提交映射事实。回传记录核对原始源站封段及本机映射，不是本机原生采集。仅查询选定设备、地址和接收时间，不包含未知映射；无线事件仅来自原始报文核证，不推断链路状态或因果。</p>
       <p v-else class="playback-boundary">仅读取当前独立批准的一个已关段 Syslog 段（最多 64 条），并按保存的设备/地址身份、接收时间筛选；不代表整站历史，无匹配不代表没有其他事件。</p>
       <NcDataTable table-id="ground-native-syslog" route-key="rail.ground-history-playback" :data="visibleSyslogItems" :columns="pageSyslogColumns" :row-key="syslogRowKey" max-height="360" empty-text="当前条件没有匹配的已提交事实" auto-height><template #cell-radio_event="{row}"><V2SyslogRadioEventCell :event="row.radio_event" /></template><template #cell-actions="{row}"><el-button link type="primary" @click.stop="focusObservation(syslogRowKey(row))">定位时间</el-button></template></NcDataTable>
       <div class="timeline-controls"><el-button :disabled="loading || copying || !syslogPage.items.length" @click="copyCurrentPage">{{ focusedObservationKey ? '复制当前可见记录' : '复制当前页' }}</el-button><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber - 1, cursors[pageNumber - 1])">上一页</el-button><span>第 {{ pageNumber + 1 }} 页</span><el-button :disabled="loading || !syslogPage.has_more || syslogPage.next_cursor === null" @click="readPage(pageNumber + 1, syslogPage.next_cursor ?? undefined)">下一页</el-button></div>
     </section>
     <section v-if="page || (syslogPage && pagedSyslog) || rangeReview" class="track" aria-label="所选范围核对">
       <h3>所选范围核对</h3>
-      <p class="playback-boundary">按当前设备、地址及时间范围从第一页逐页核对，最多 {{ MAX_HISTORY_REVIEW_ROWS }} 条；仅核对已提交{{ queryScope?.kind === 'SYSLOG' ? '映射事实' : '事实索引' }}，不保留整个结果集，不推断缺失记录或丢包。{{ stoppedCopy ? '整站副本按已验证清单读取。' : '源站逐页独立核验，不是一个固定快照。' }} Heartbeat / Syslog 可另行导出已完成 Tasks 对账的 V2 Raw/Facts 文件；{{ enrolledHistory ? '源站已登记的快速 Ping 完整运行也可导出。' : '快速 Ping 暂不提供整段文件导出。' }}</p>
+      <p class="playback-boundary">按当前设备、地址及时间范围{{ syslogFilterActive ? '（含当前日志筛选）' : '' }}从第一页逐页核对，最多 {{ MAX_HISTORY_REVIEW_ROWS }} 条；仅核对已提交{{ queryScope?.kind === 'SYSLOG' ? '映射事实' : '事实索引' }}，不保留整个结果集，不推断缺失记录或丢包。{{ stoppedCopy ? '整站副本按已验证清单读取。' : '源站逐页独立核验，不是一个固定快照。' }} Heartbeat / Syslog 可另行导出已完成 Tasks 对账的 V2 Raw/Facts 文件；{{ enrolledHistory ? '源站已登记的快速 Ping 完整运行也可导出。' : '快速 Ping 暂不提供整段文件导出。' }}</p>
       <el-button :disabled="reviewing || loading || !(page || syslogPage)" @click="reviewSelectedRange">核对所选范围</el-button>
       <el-button v-if="reviewing" @click="reviewRequest?.abort()">停止核对</el-button>
       <div v-if="rangeReview" role="status" class="playback-boundary">

@@ -1338,3 +1338,33 @@ it('opens the same actual timeline player directly for the ordinary selected add
   expect(wrapper.find('[data-testid="native-replay-clock"]').exists()).toBe(false)
   wrapper.unmount()
 })
+
+it('queries exact Syslog keyword/protocol across pages and disables broader export until filters cleared',async()=>{
+  mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
+  const wrapper=open(true);await flushPromises()
+  const choose=(label:string)=>wrapper.findAllComponents({name:'ElSelect'}).find(w=>w.attributes('aria-label')===label)!
+  choose('设备').vm.$emit('update:modelValue','17');await flushPromises()
+  choose('管理地址').vm.$emit('update:modelValue','13')
+  wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-23T00:00:00Z')])
+  choose('Syslog 接收协议').vm.$emit('update:modelValue','TCP')
+  wrapper.findAllComponents({name:'ElInput'}).find(w=>w.attributes('aria-label')==='Syslog 日志关键词')!.vm.$emit('update:modelValue','error%')
+  await flushPromises()
+  expect(wrapper.find('[data-testid="export-selected-syslog-messages"]').exists()).toBe(false)
+  expect(wrapper.text()).toContain('完整地址/整站导出及回放请先清除筛选')
+  const cursor={received_ns:'1797811200000000000',session_id:'8',raw_stream_id:'9',sequence:'1'}
+  const fact={...cursor,run_id:'7',segment_id:'1',transport:'TCP',source_ip:'10.0.0.3',source_port:514,
+    parse_state:'PARSED',format:'rfc3164',priority:13,message:'error%first',reported_time_text:null,device_time_with_offset:null,device_id:'17',address_id:'13',mapping_state:'MAPPED'}
+  const first={evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED',filter:{transport:'TCP',keyword:'error%'},items:[fact],has_more:true,next_cursor:cursor}
+  mocks.enrolledSyslog.mockResolvedValueOnce(first).mockResolvedValueOnce({...first,items:[{...fact,sequence:'2',message:'error%second'}],has_more:false,next_cursor:null})
+  await wrapper.findAll('button').find(w=>w.text()==='查询回放')!.trigger('click');await flushPromises()
+  expect(mocks.enrolledSyslog).toHaveBeenCalledWith(expect.objectContaining({transport:'TCP',keyword:'error%',deviceId:'17',addressId:'13'}),expect.any(Object))
+  expect(wrapper.get('[data-testid="syslog-history-active-filter"]').text()).toContain('error%')
+  await wrapper.findAll('button').find(w=>w.text()==='下一页')!.trigger('click');await flushPromises()
+  expect(mocks.enrolledSyslog).toHaveBeenLastCalledWith(expect.objectContaining({transport:'TCP',keyword:'error%'}),expect.objectContaining({after:cursor}))
+  expect(wrapper.text()).toContain('第 2 页')
+  expect(wrapper.findAll('button').find(w=>w.text()==='下一页')!.attributes('disabled')).toBeDefined()
+  await wrapper.findAll('button').find(w=>w.text()==='清除日志筛选')!.trigger('click');await flushPromises()
+  expect(wrapper.find('[data-testid="syslog-history-active-filter"]').exists()).toBe(false)
+  expect(wrapper.find('[data-testid="export-selected-syslog-messages"]').exists()).toBe(true)
+  wrapper.unmount()
+})

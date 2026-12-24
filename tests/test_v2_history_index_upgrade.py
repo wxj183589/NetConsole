@@ -757,6 +757,13 @@ def test_mapped_syslog_dense_equal_ns_seek_respects_native_work_budget_and_exact
     assert [row[2] for row in tail]==[20004] and not more
     with pytest.raises(PermissionError,match="not a committed selected observation"):
         read_stopped_copy_syslog_facts(site,after=(101,1,2,20002),**args)
+    # Filtering still uses the precise indexed equal-time continuation.
+    filtered,more=read_stopped_copy_syslog_facts(site,after=(100,1,2,19998),transport="TCP",keyword="test",**args)
+    assert filtered==rows and more
+    # A sparse/no-match scan must fail within the existing VM budget,
+    # not report an unproven empty result or advertise a partial page.
+    with pytest.raises(sqlite3.OperationalError,match="interrupted"):
+        read_stopped_copy_syslog_facts(site,keyword="never matches",**args)
     assert path.read_bytes()==before
 
 

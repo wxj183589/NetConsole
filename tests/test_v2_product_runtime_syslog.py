@@ -2128,3 +2128,85 @@ def test_selected_syslog_message_export_spans_days_without_widening_mixed_segmen
             assert damaged.status_code in {403,409,503} and "content-disposition" not in damaged.headers
         finally:
             raw_file.write_bytes(original)
+
+
+def test_enrolled_syslog_literal_protocol_filters_paginate_exact_cold_committed_facts(monkeypatch,tmp_path,enrolled):
+    """Actual same-address TCP/UDP and equal-ns ties across independent days."""
+    import sqlite3
+    from test_v2_product_runtime_heartbeat import seed_runtime_heartbeat_catalog as seed
+    from netconsole.backend import v2_product_runtime_syslog_history as replay
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.services.ground_unattended import integer_syslog_ingress as ingress
+    from netconsole.services.local_network_services import syslog_tcp_transport as tcp_transport
+    def two_loopbacks(directory):
+        seed(directory)
+        with sqlite3.connect(directory/"static.sqlite3") as db:
+            db.execute("UPDATE management_addresses SET address='127.0.0.2' WHERE address_id=21")
+    monkeypatch.setattr("test_v2_product_runtime_heartbeat.seed_runtime_heartbeat_catalog",two_loopbacks)
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (raw,history,segment):monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (raw,evidence):monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    for module in (evidence,replay):monkeypatch.setattr(module,"_protected_profile",protected)
+    monkeypatch.setattr(segment,"_publish_approved_empty_pair",lambda *a,**kw:pair._publish_approved_empty_pair(
+        *a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
+    ticks=[1766275200000000000]
+    for module in (ingress,tcp_transport):monkeypatch.setattr(module,"time_ns",lambda:ticks[0])
+    token="a"*32;headers={"x-netconsole-session":token};url="/api/v2/integer/syslog"
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
+            runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
+        for day in range(2):
+            ticks[0]=1766275200000000000+day*86400*10**9
+            status=lambda:client.get(url+"/status",params=scope,headers=headers).json()
+            config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
+            assert client.put(url+"/config",params=scope,headers=headers,json={**config.as_settings(),
+                "expected_revision":status()["saved_listener"]["revision"]}).status_code==200
+            assert client.post(url+"/reopen",params=scope,headers=headers).status_code==200
+            destination=("127.0.0.1",config.port)
+            def payload(text):return f"<34>Dec 22 12:00:00 host {text}".encode()
+            with socket.create_connection(destination,timeout=2,source_address=("127.0.0.1",0)) as tcp, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as other:
+                udp.bind(("127.0.0.1",0));other.bind(("127.0.0.2",0))
+                for text in (f"error%literal-{day}",f"errorXliteral-{day}",f"error%literal-{day}",f"ERROR%literal-{day}"):
+                    udp.sendto(payload(text),destination)
+                text=payload(f"error%literal-tcp-{day}")
+                tcp.sendall(str(len(text)).encode()+b" "+text)
+                other.sendto(payload(f"error%literal-other-{day}"),destination)
+            _wait(lambda:status()["storage"]["sealed_records"]==6)
+            stopped=client.post(url+"/stop",params=scope,headers=headers)
+            assert stopped.status_code==200 and stopped.json()["confirmed_facts"]==6,stopped.text
+    cold=ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
+    low,high=runtime_syslog_test_receive_bounds(leaf)
+    base={"site_id":str(cold.enrollment.site_id),"requested_launch_id":cold.launch_id,"device_id":"11","address_id":"22",
+        "received_from_ns":str(low),"received_before_ns":str(high+1),"limit":1}
+    endpoint="/api/v2/integer/history-index/syslog-facts"
+    with catalog.open_v2_persistent_catalog(cold.enrollment,session_token=token,launch_id=cold.launch_id,
+            runtime_admission=cold,live_static_enrollment=cold.live_static_enrollment) as app,TestClient(app) as client:
+        def pages(selection):
+            cursor={};results=[]
+            while True:
+                response=client.get(endpoint,params=selection|cursor,headers=headers)
+                assert response.status_code==200,response.text
+                body=response.json();results.extend(body["items"])
+                if not body["has_more"]:return results
+                cursor={f"after_{key}":str(value) for key,value in body["next_cursor"].items()}
+                assert len(results)<=12
+        chosen=base|{"transport":"UDP","keyword":"error%literal"}
+        results=pages(chosen)
+        assert [row["message"] for row in results]==["error%literal-0"]*2+["error%literal-1"]*2
+        assert [row["received_ns"] for row in results]==[str(low)]*2+[str(high)]*2
+        assert len({(row["session_id"],row["raw_stream_id"],row["sequence"]) for row in results})==4
+        assert all(row["transport"]=="UDP" and str(row["address_id"])=="22" for row in results)
+        first=client.get(endpoint,params=chosen,headers=headers).json()
+        assert first["filter"]=={"transport":"UDP","keyword":"error%literal"}
+        cursor={f"after_{key}":str(value) for key,value in first["next_cursor"].items()}
+        assert client.get(endpoint,params=chosen|cursor|{"transport":"TCP"},headers=headers).status_code==403
+        assert client.get(endpoint,params=chosen|cursor|{"keyword":"ERROR%literal"},headers=headers).status_code==403
+        assert len(pages(base|{"transport":"TCP","keyword":"error%literal"}))==2
+        assert len(pages(base|{"transport":"UDP"}))==8
+        assert len(pages(base|{"keyword":"error%literal"}))==6
+        assert len(pages(base))==10
+        assert len(pages(base|{"keyword":"no literal match"}))==0
+        for invalid in ({"transport":"tcp"},{"keyword":"x"*129},{"keyword":"bad\x00text"}):
+            assert client.get(endpoint,params=base|invalid,headers=headers).status_code==400
