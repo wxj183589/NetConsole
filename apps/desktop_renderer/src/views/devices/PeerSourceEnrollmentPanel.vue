@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { apiRequest } from '../../api/client'
 import { getPlatformAdapter } from '../../platform/runtime'
 
-const props=defineProps<{siteId:string;launchId:string;deviceId:string;name:string;kind:string;
+const props=defineProps<{siteId:string;launchId:string;deviceId:string;name:string;kind:string;retired?:boolean;
   addresses: Array<{address_id:string|number;role:string;address:string}>}>()
 type Descriptor=Record<string,unknown>
 const mode=ref<'issue'|'accept'|'describe'|'bind'>('issue')
@@ -14,12 +14,45 @@ const confirmed=ref(false),busy=ref(false),message=ref(''),error=ref('')
 let epoch=0,fileSelection=0
 let controller:AbortController|null=null
 const scopeKey=computed(()=>[props.siteId,props.launchId,props.deviceId].join(':'))
+type SourceMapping={source_name:string;generation:string;current:boolean;binding_count:number}
+const mappingRows=ref<SourceMapping[]|null>(null),mappingMore=ref(false),mappingLoading=ref(false),mappingError=ref('')
+let mappingRead:AbortController|null=null
+function invalidateMappings(){
+  mappingRead?.abort();mappingRead=null;mappingRows.value=null;mappingMore.value=false;mappingLoading.value=false;mappingError.value=''
+}
+watch(scopeKey,invalidateMappings,{flush:'sync'})
+onBeforeUnmount(invalidateMappings)
+async function readMappings(){
+  if(busy.value||mappingLoading.value)return
+  invalidateMappings()
+  const request=mappingRead=new AbortController(),key=scopeKey.value
+  const params=new URLSearchParams({site_id:props.siteId,requested_launch_id:props.launchId,device_id:props.deviceId})
+  mappingLoading.value=true
+  try{
+    const response=await apiRequest<{site_id:string;launch_id:string;device_id:string;result:{items:SourceMapping[];has_more:boolean}}>(
+      `/api/v2/integer/runtime/peer-source?${params}`,{signal:request.signal,coalesce:false})
+    if(request!==mappingRead||request.signal.aborted||key!==scopeKey.value)return
+    const result=response.result
+    if(response.site_id!==props.siteId||response.launch_id!==props.launchId||response.device_id!==props.deviceId||!result
+      ||!Array.isArray(result.items)||result.items.length>100||typeof result.has_more!=='boolean'
+      ||result.items.some(row=>!row||typeof row.source_name!=='string'||!row.source_name.length||row.source_name.length>255
+        ||typeof row.generation!=='string'||!/^[1-9][0-9]{0,18}$/.test(row.generation)||typeof row.current!=='boolean'
+        ||!Number.isSafeInteger(row.binding_count)||row.binding_count<1))throw new Error('来源身份读回不一致')
+    mappingRows.value=result.items;mappingMore.value=result.has_more
+  }catch{
+    if(request===mappingRead&&!request.signal.aborted)mappingError.value='未能核实当前设备的来源映射；请重新读取，不能认定尚未配对。'
+  }finally{
+    if(request===mappingRead){mappingRead=null;mappingLoading.value=false}
+  }
+}
+
 function clear() {
   ++epoch;++fileSelection;controller?.abort();descriptor.value=null;unsaved.value=null;confirmed.value=false;busy.value=false;message.value='';error.value=''
   selectedAddress.value='';peerName.value=''
 }
 watch(scopeKey,clear,{flush:'sync'})
 watch(mode,clear,{flush:'sync'})
+watch(()=>props.retired,clear,{flush:'sync'})
 watch(selectedAddress,()=>{confirmed.value=false},{flush:'sync'})
 watch(peerName,()=>{confirmed.value=false},{flush:'sync'})
 onBeforeUnmount(clear)
@@ -54,7 +87,7 @@ watch(localReviewKey,()=>{
   confirmed.value=false
   if(!localAddresses.value.some(address=>String(address.address_id)===selectedAddress.value))selectedAddress.value=''
 },{flush:'sync'})
-const canRun=computed(()=>confirmed.value&&!busy.value&&!unsaved.value&&(mode.value==='issue'?peerName.value.trim().length>0:
+const canRun=computed(()=>!props.retired&&confirmed.value&&!busy.value&&!unsaved.value&&(mode.value==='issue'?peerName.value.trim().length>0:
   mode.value==='accept'?!!descriptor.value&&localAddresses.value.some(address=>String(address.address_id)===selectedAddress.value):
   mode.value==='bind'?comparison.value!==null&&comparison.value.problems.length===0:
   localAddresses.value.length>0&&localAddresses.value.length===props.addresses.length&&new Set(localAddresses.value.map(address=>address.role)).size===localAddresses.value.length))
@@ -108,7 +141,7 @@ async function run() {
   const body={confirmed:true,action,...(action==='issue'?{name:peerName.value.trim()}:
     action==='accept'?{descriptor:descriptor.value,device_id:props.deviceId,address_id:selectedAddress.value}:
       action==='bind'?{descriptor:descriptor.value,device_id:props.deviceId}:{device_id:props.deviceId})}
-  busy.value=true;error.value='';message.value=''
+  invalidateMappings();busy.value=true;error.value='';message.value=''
   try{
     const params=new URLSearchParams({site_id:props.siteId,requested_launch_id:props.launchId})
     const response=await apiRequest<{site_id:string;launch_id:string;result:Descriptor}>(`/api/v2/integer/runtime/peer-source?${params}`,
@@ -135,6 +168,20 @@ async function run() {
   <section class="peer-source-panel" aria-label="多电脑来源登记">
     <h3>多电脑来源登记与设备配对</h3>
     <p>主机先分配来源文件，尚未采集的新电脑接受该文件。已采集或身份冲突的电脑不能自动改编号。</p>
+    <div aria-label="已登记来源映射">
+      <button type="button" data-testid="peer-mappings-read" :disabled="busy||mappingLoading" @click="readMappings">{{mappingLoading?'读取中…':'读取当前设备的来源映射'}}</button>
+      <p v-if="mappingError" role="alert">{{mappingError}}</p>
+      <template v-if="mappingRows!==null">
+        <p v-if="!mappingRows.length">已核实：当前设备暂无来源映射。</p>
+        <ul v-else>
+          <li v-for="(row,index) in mappingRows" :key="index">{{row.source_name}} · 第 {{row.generation}} 代 · {{row.current?'当前登记代次':'历史登记代次'}}（{{row.binding_count}} 项设备身份关联）</li>
+        </ul>
+        <p v-if="mappingMore">仅显示前 100 项映射；仍有其他映射未显示。</p>
+        <p>以上只代表已持久化的设备来源身份关联，不证明来自本机或从机，也不代表管理地址、原始数据或回传任务已核实完成。</p>
+      </template>
+    </div>
+    <p v-if="retired">设备已退役：保留已登记历史来源映射，只读核对，不进行新的来源登记或配对。</p>
+    <template v-else>
     <label>操作
       <select v-model="mode" :disabled="busy||!!unsaved" aria-label="来源登记操作">
         <option value="issue">主机：分配从机来源</option>
@@ -169,6 +216,7 @@ async function run() {
     <button v-if="unsaved" type="button" :disabled="busy" data-testid="peer-source-resave" @click="retrySave">重新保存当前文件</button>
     <p v-if="message" role="status">{{ message }}</p>
     <p v-if="error" role="alert">{{ error }}</p>
+    </template>
   </section>
 </template>
 <style scoped>

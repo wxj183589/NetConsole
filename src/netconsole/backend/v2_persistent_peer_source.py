@@ -8,6 +8,21 @@ _NO_STORE={"Cache-Control":"no-store"}
 def install_peer_source_routes(app:FastAPI,site,launch_id,runtime):
     if runtime is None:return
 
+    @app.get("/api/v2/integer/runtime/peer-source")
+    def read_peer_source(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str):
+        response.headers.update(_NO_STORE)
+        if getattr(request.state,"desktop_session_authenticated",False) is not True:
+            raise HTTPException(401,"desktop session required",headers=_NO_STORE)
+        if (site_id!=str(site.site_id) or requested_launch_id!=launch_id or not site.active()
+                or sorted(key for key,_ in request.query_params.multi_items())!=["device_id","requested_launch_id","site_id"]):
+            raise HTTPException(409,"selected site/runtime changed",headers=_NO_STORE)
+        try:
+            result=runtime.read_device_source_mappings(runtime._peer_integer(device_id))
+        except (OSError,ValueError,TypeError,RuntimeError,DatabaseError,LookupError,KeyError):
+            raise HTTPException(409,"device source mappings could not be verified",headers=_NO_STORE) from None
+        if not site.active():raise HTTPException(409,"selected site/runtime changed",headers=_NO_STORE)
+        return {"site_id":site_id,"launch_id":launch_id,"device_id":device_id,"result":result}
+
     @app.post("/api/v2/integer/runtime/peer-source")
     def peer_source(request:Request,response:Response,site_id:str,requested_launch_id:str,payload:object=Body(...)):
         response.headers.update(_NO_STORE)

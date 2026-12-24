@@ -123,6 +123,20 @@ def test_host_issued_peer_source_and_explicit_field_pairing(monkeypatch,tmp_path
             result=send(client,host,action="bind",descriptor=ap_review,device_id=host_ap)
             assert result.status_code==200,result.text
         assert host_site.resolve_source_device(SourceDeviceKey(source,generation,int(field_ap)))==int(host_ap)
+        read_params={**params(host),"device_id":host_ap}
+        assert client.get(url,params=read_params).status_code==401
+        assert client.get(url,params={**read_params,"requested_launch_id":"f"*32},headers=headers).status_code==409
+        assert client.get(url,params={**read_params,"site_id":"999"},headers=headers).status_code==409
+        assert client.get(url,params={**read_params,"device_id":"-1"},headers=headers).status_code==409
+        assert client.get(url,params=[*read_params.items(),("device_id",decoy)],headers=headers).status_code==409
+        assert client.get(url,params={**read_params,"device_id":"99999"},headers=headers).status_code==409
+        result=client.get(url,params=read_params,headers=headers)
+        assert result.status_code==200,result.text
+        assert result.json()=={**{"site_id":str(host.enrollment.site_id),"launch_id":host.launch_id},
+            "device_id":host_ap,"result":{"items":[{"source_name":"local-collector:field computer",
+                "generation":"1","current":True,"binding_count":1}],"has_more":False}}
+        result=client.get(url,params={**read_params,"device_id":decoy},headers=headers)
+        assert result.json()["result"]=={"items":[],"has_more":False}
     with host_pin(host.enrollment.root) as root:
         destination=SimpleNamespace(canonical_root=exchange,api=root.api,acl=root.acl,volume_id=root.volume_id,file_id="f"*32)
     for _ in range(2):
@@ -136,8 +150,24 @@ def test_host_issued_peer_source_and_explicit_field_pairing(monkeypatch,tmp_path
         item,=read_collection_history(site,operation="SWITCH_LLDP",device_id=11,address_id=22)
         assert item.source_id==source and item.generation_id==generation
         assert read_collection_raw_evidence(site,item.task_id)[1]==raw
+    readback_site=PersistentIntegerSite(reopened.enrollment.root,reopened.enrollment.site_id)
+    before_read={path:path.read_bytes() for path in [readback_site.directory/f"{domain}.sqlite3" for domain in ("static","dynamic","tasks","history")]}
     with open_client(reopened) as app,TestClient(app) as client:
+        result=client.get(url,params={**params(reopened),"device_id":host_ap},headers=headers)
+        assert result.status_code==200,result.text
+        assert result.json()["result"]["items"]==[{"source_name":"local-collector:field computer","generation":"1","current":True,"binding_count":1}]
+        assert all(path.read_bytes()==prior for path,prior in before_read.items())
         assert send(client,reopened,action="bind",descriptor=ap_review,device_id=host_ap).status_code==200
         assert send(client,reopened,action="bind",descriptor=ap_review,device_id=decoy).status_code==409
-    assert PersistentIntegerSite(reopened.enrollment.root,reopened.enrollment.site_id).resolve_source_device(
-        SourceDeviceKey(source,generation,int(field_ap)))==int(host_ap)
+        retired=client.delete(f"/api/v2/integer/catalog/devices/{host_ap}",params={"site_id":str(reopened.enrollment.site_id)},headers=headers)
+        assert retired.status_code==200,retired.text
+        result=client.get(url,params={**params(reopened),"device_id":host_ap},headers=headers)
+        assert result.status_code==200,result.text
+        assert result.json()["result"]["items"]==[{"source_name":"local-collector:field computer","generation":"1","current":True,"binding_count":1}]
+        assert send(client,reopened,action="bind",descriptor=ap_review,device_id=host_ap).status_code==409
+        assert readback_site.resolve_source_device(SourceDeviceKey(source,generation,int(field_ap)))==int(host_ap)
+        # A later generation does not erase/reclassify the old identity as current.
+        assert readback_site.enroll_source_generation(source)==generation+1
+        result=client.get(url,params={**params(reopened),"device_id":host_ap},headers=headers)
+        assert result.status_code==200,result.text
+        assert result.json()["result"]["items"]==[{"source_name":"local-collector:field computer","generation":"1","current":False,"binding_count":1}]

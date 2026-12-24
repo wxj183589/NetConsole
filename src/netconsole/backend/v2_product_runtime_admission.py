@@ -277,6 +277,30 @@ class ProductRuntimeAdmission:
             bind_reviewed_peer_device(site,source_id=source,generation_id=generation,source_name=descriptor["source_name"],
                 remote_device_id=remote,host_device_id=device_id,review=review,own_source_id=None if local is None else local.source_id)
 
+    def read_device_source_mappings(self, device_id):
+        """Read the actual bound source identities, never infer a mapping from
+        address/name and never classify a source as local based on its label.
+        No mapping writes, source expansion, or raw data access."""
+        with self.hold_site() as (site, _, __), site.transaction_guard(), closing(site._open("static")) as db:
+            if db.execute("SELECT 1 FROM devices WHERE device_id=?", (device_id,)).fetchone() is None:
+                raise LookupError("selected resource not present")
+            rows = db.execute(
+                """SELECT s.name,b.generation_id,
+                          b.generation_id=(SELECT max(g.generation_id) FROM source_generations g WHERE g.source_id=b.source_id),
+                          count(*)
+                   FROM source_device_bindings b JOIN sources s USING(source_id)
+                   WHERE b.device_id=?
+                   GROUP BY b.source_id,b.generation_id
+                   ORDER BY s.name,b.source_id,b.generation_id DESC LIMIT 101""",
+                (device_id,),
+            ).fetchall()
+            return {
+                "items": [{"source_name":name,"generation":str(generation),
+                           "current":bool(current),"binding_count":count}
+                          for name,generation,current,count in rows[:100]],
+                "has_more":len(rows)>100,
+            }
+
     def preview_target(self, device_id, address_id):
         with self.hold_site() as (site, _, __):
             return preview_runtime_target(site, device_id, address_id)

@@ -173,3 +173,37 @@ it('helps pair a newly registered FIT-AP by exact device name and address roles,
   expect(wrapper.text()).toContain('已有历史和身份未改写')
   wrapper.unmount()
 })
+
+it('cold-open device archive can explicitly read stored source mappings without a mutation or stale scope',async()=>{
+  const wrapper=mount(Panel,{props})
+  const mappings={site_id:'8',launch_id:props.launchId,device_id:'11',result:{items:[
+    {source_name:'local-collector:field',generation:'2',current:true,binding_count:1},
+    {source_name:'local-collector:field',generation:'1',current:false,binding_count:1}
+  ],has_more:false}}
+  mocks.apiRequest.mockResolvedValueOnce(mappings)
+  await wrapper.get('[data-testid="peer-mappings-read"]').trigger('click');await flushPromises()
+  expect(mocks.apiRequest).toHaveBeenCalledOnce()
+  expect(mocks.apiRequest.mock.calls[0]![0]).toContain('device_id=11')
+  expect(mocks.apiRequest.mock.calls[0]![1].method).toBeUndefined()
+  expect(wrapper.text()).toContain('第 2 代 · 当前登记代次')
+  expect(wrapper.text()).toContain('第 1 代 · 历史登记代次')
+  expect(wrapper.text()).toContain('不证明来自本机或从机')
+  let complete!:(value:unknown)=>void
+  mocks.apiRequest.mockImplementationOnce(()=>new Promise(resolve=>{complete=resolve}))
+  await wrapper.get('[data-testid="peer-mappings-read"]').trigger('click');await flushPromises()
+  await wrapper.setProps({deviceId:'33'})
+  complete(mappings);await flushPromises()
+  expect(wrapper.text()).not.toContain('当前登记代次')
+  mocks.apiRequest.mockResolvedValueOnce(mappings)
+  await wrapper.get('[data-testid="peer-mappings-read"]').trigger('click');await flushPromises()
+  expect(wrapper.text()).toContain('未能核实当前设备的来源映射')
+  expect(wrapper.text()).not.toContain('当前设备暂无来源映射')
+  mocks.apiRequest.mockResolvedValueOnce({...mappings,device_id:'33',result:{items:[],has_more:false}})
+  await wrapper.get('[data-testid="peer-mappings-read"]').trigger('click');await flushPromises()
+  expect(wrapper.text()).toContain('已核实：当前设备暂无来源映射')
+  await wrapper.setProps({retired:true})
+  expect(wrapper.text()).toContain('设备已退役')
+  expect(wrapper.find('[data-testid="peer-source-confirm"]').exists()).toBe(false)
+  expect(wrapper.find('[data-testid="peer-mappings-read"]').exists()).toBe(true)
+  wrapper.unmount()
+})
