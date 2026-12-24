@@ -1,7 +1,12 @@
 from contextlib import closing
+
+import pytest
 from fastapi.testclient import TestClient
+
 from netconsole.backend import v2_persistent_catalog as catalog
-from test_v2_runtime_metadata_write import admitted  # noqa:F401
+
+pytest_plugins = ("test_v2_runtime_metadata_write",)
+
 
 def test_atomic_move_retire_preserves_resources_and_rejects_scope(admitted):
     owner=admitted.owner
@@ -15,28 +20,66 @@ def test_atomic_move_retire_preserves_resources_and_rejects_scope(admitted):
     targets=[row(admitted.device,"before","switch","192.0.2.1"),row(ac,"AC","ac","192.0.2.10"),row(ap,"AP","fit_ap",None)]
     dest={"org_id":str(station),"name":"Station","kind":"station","parent_org_id":str(admitted.line)}
     headers={"x-netconsole-session":"a"*32};scope={"site_id":"8","requested_launch_id":owner.launch_id};base="/api/v2/integer/catalog/devices/"
-    with owner.hold_site() as (s,_,__):
-        with closing(s._open("static")) as db:
-            preserved={t:db.execute(f"SELECT * FROM {t}").fetchall() for t in ("management_addresses","ports","fit_ap_ac","fit_ap_segments")}
+    with owner.hold_site() as (s,_,__), closing(s._open("static")) as db:
+        preserved={t:db.execute(f"SELECT * FROM {t}").fetchall() for t in ("management_addresses","ports","fit_ap_ac","fit_ap_segments")}
     before={p:p.read_bytes() for p in admitted.site.directory.glob("*.sqlite3") if p.name!="static.sqlite3"}
     with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app,TestClient(app) as c:
         assert c.post(base+"batch-organization",params=scope,json={"targets":targets,"destination":dest}).status_code==401
         assert c.post(base+"batch-organization",params=scope,headers=headers,json={"targets":[targets[0],targets[1]|{"name":"stale"}],"destination":dest}).status_code==409
         assert c.post(base+"batch-retire",params=scope,headers=headers,json={"targets":targets[:2]}).status_code==409
-        with owner.hold_site() as (s,_,__):
-            with closing(s._open("static")) as db:
-                assert db.execute("SELECT org_id,retired FROM devices ORDER BY device_id").fetchall()==[(admitted.line,0)]*3
+        with owner.hold_site() as (s,_,__), closing(s._open("static")) as db:
+            assert db.execute("SELECT org_id,retired FROM devices ORDER BY device_id").fetchall()==[(admitted.line,0)]*3
         result=c.post(base+"batch-organization",params=scope,headers=headers,json={"targets":targets,"destination":dest})
         assert result.status_code==200,result.text
         assert result.json()["changed_ids"]==[admitted.device,ac,ap]
         targets=[r|{"org_id":str(station)} for r in targets]
+        unchanged = c.post(base+"batch-organization", params=scope, headers=headers,
+                           json={"targets": targets, "destination": dest})
+        assert unchanged.status_code == 200 and unchanged.json()["changed_ids"] == []
         assert c.post(base+"batch-retire",params=scope|{"requested_launch_id":"b"*32},headers=headers,json={"targets":targets}).status_code==409
         result=c.post(base+"batch-retire",params=scope,headers=headers,json={"targets":targets})
         assert result.status_code==200,result.text
         assert result.json()["retired"] is True
     restarted=admitted.admission()
-    with restarted.hold_site() as (s,_,__):
-        with closing(s._open("static")) as db:
-            assert db.execute("SELECT org_id,retired FROM devices ORDER BY device_id").fetchall()==[(station,1)]*3
-            for t,rows in preserved.items():assert db.execute(f"SELECT * FROM {t}").fetchall()==rows
+    with restarted.hold_site() as (s,_,__), closing(s._open("static")) as db:
+        assert db.execute("SELECT org_id,retired FROM devices ORDER BY device_id").fetchall()==[(station,1)]*3
+        for t,rows in preserved.items():assert db.execute(f"SELECT * FROM {t}").fetchall()==rows
     assert all(p.read_bytes()==raw for p,raw in before.items())
+
+
+@pytest.mark.parametrize("collision", ["existing", "retired", "same_batch"])
+def test_atomic_move_rejects_identity_collisions_without_moving_other_targets(admitted, collision):
+    owner = admitted.owner
+    name, kind, address = "Shared switch", "switch", "192.0.2.10"
+    with owner.metadata_writer().open(runtime=owner) as session:
+        station = session.mutate(lambda s: s.register_organization("Station", "station", admitted.line))
+        source = session.mutate(lambda s: s.create_managed_device(
+            name, kind=kind, org_id=admitted.line, primary_address=address, backup_address=None))
+        peer_org = None if collision == "same_batch" else station
+        peer = session.mutate(lambda s: s.create_managed_device(
+            name, kind=kind, org_id=peer_org, primary_address=address, backup_address=None))
+        if collision == "retired":
+            session.mutate(lambda s: s.retire_managed_device(peer))
+
+    def row(i, n, a, org):
+        return {"device_id": str(i), "name": n, "kind": kind, "org_id": str(org) if org else None,
+                "primary_address": a, "backup_address": None}
+
+    targets = [row(admitted.device, "before", "192.0.2.1", admitted.line),
+               row(source, name, address, admitted.line)]
+    if collision == "same_batch":
+        targets.append(row(peer, name, address, None))
+    dest = {"org_id": str(station), "name": "Station", "kind": "station", "parent_org_id": str(admitted.line)}
+    before = {p: p.read_bytes() for p in admitted.site.directory.glob("*.sqlite3")}
+    session_token = "a" * 32
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token=session_token, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        response = client.post("/api/v2/integer/catalog/devices/batch-organization",
+                               headers={"x-netconsole-session": session_token},
+                               params={"site_id": "8", "requested_launch_id": owner.launch_id},
+                               json={"targets": targets, "destination": dest})
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"] == "batch destination device identity conflict"
+    assert all(p.read_bytes() == raw for p, raw in before.items())

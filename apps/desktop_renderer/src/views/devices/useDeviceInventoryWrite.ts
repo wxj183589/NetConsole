@@ -4,6 +4,7 @@ import { createIntegerCatalogDevice, updateIntegerCatalogDevice, retireIntegerCa
 import { getIntegerInventoryDetail, moveDeviceOrganizations, retireDeviceSelection, type DeviceBatchDestination, type InventoryDevice } from '../../api/v2DeviceInventory'
 import { apiErrorDetail } from '../../api/client'
 import { getRuntimeConfig } from '../../platform/runtime'
+import { t } from '../../i18n/runtime'
 import { useConfirm } from '../../components/feedback/useConfirm'
 import { identity, inventoryWriteReady, inventoryDeviceCreateReady, inventoryDeviceRetireReady, inventoryBackupAddReady, inventoryPrimaryAddReady,inventoryDeviceBatchOrganizationReady,inventoryDeviceBatchRetireReady,inventoryDeviceBatchCreateReady,inventoryPortCreateReady,inventoryFitApControllerCreateReady } from './deviceInventoryIdentity'
 import type { InventoryScope } from './useDeviceInventory'
@@ -454,7 +455,11 @@ ${r.name}（${r.primary_address??r.backup_address??"无管理地址"}）`).join(
     }catch(cause){
       if(active(site,launch,stamp)){
         const detail=apiErrorDetail(cause)
-        summary.value=detail.status===409&&detail.originalMessage.includes("current FIT-AP dependents")?"所选AC仍有在役FIT-AP未明确选中，整批未退役。":detail.status===409&&detail.originalMessage.includes("selected device metadata changed")?"所选设备资料已变化，整批未写入。":dispatched?"批量结果未确认，请刷新核对，不要重复提交。":"未执行写入。"
+        if (!retiring && detail.status === 409 && detail.originalMessage === 'batch destination device identity conflict') {
+          summary.value = t('devices.batch.organization_conflict', '调整会使目标组织内出现相同名称、类型和主地址的设备档案（含退役档案），整批未写入。')
+        } else {
+          summary.value=detail.status===409&&detail.originalMessage.includes("current FIT-AP dependents")?"所选AC仍有在役FIT-AP未明确选中，整批未退役。":detail.status===409&&detail.originalMessage.includes("selected device metadata changed")?"所选设备资料已变化，整批未写入。":dispatched?"批量结果未确认，请刷新核对，不要重复提交。":"未执行写入。"
+        }
         ElMessage.warning(summary.value);if(dispatched)await reload().catch(()=>undefined)
       }
       return false
