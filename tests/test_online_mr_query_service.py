@@ -390,6 +390,23 @@ def test_archived_log_tail_returns_requested_line_count(
     assert [line.text for line in result.lines] == ["three", "four"]
 
 
+def test_raw_tail_keeps_archived_oversized_unbroken_record(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    session = _session(service, "archived-oversized-raw")
+    raw = session / "raw" / "mesh_link_raw.log"
+    payload = ("X" * (4 * 1024 * 1024 + 17)).encode()
+    raw.write_bytes(payload)
+    package = session / "outputs" / f"{session.name}.zip"
+    with zipfile.ZipFile(package, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.write(raw, "raw/mesh_link_raw.log")
+    raw.unlink()
+
+    result = service.read_raw_tail("site-a", session.name, "mesh_link", tail=1)
+
+    assert result.exists is True
+    assert result.lines == ["X" * (4 * 1024 * 1024)]
+
+
 def test_log_errors_are_controlled(tmp_path: Path) -> None:
     service = _service(tmp_path)
     _session(service, "logs")
