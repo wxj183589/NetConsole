@@ -50,6 +50,9 @@ export interface IntegerUnattendedStatus {
     active: boolean
     state: 'IDLE' | 'RUNNING' | 'WAITING' | 'STOPPING' | 'STOPPED' | 'FAILED'
     period_seconds: number | null
+    generation?: number
+    local_stop_available?: boolean
+    local_stop_pending?: boolean
     rounds_started: number
     rounds_completed: number
     last_results: Array<{owner:'quick_ping'|'heartbeat';status:'COMPLETED'|'PARTIAL'|'CANCELLED'|'UNCONFIRMED'}>
@@ -58,7 +61,7 @@ export interface IntegerUnattendedStatus {
   owners: Record<UnattendedOwner, IntegerUnattendedOwnerStatus>
 }
 
-function scopePath(scope: IntegerUnattendedScope, operation: 'status' | 'stop' | 'tasks' | 'start' | 'live-summary' | 'plan'): string {
+function scopePath(scope: IntegerUnattendedScope, operation: 'status' | 'stop' | 'tasks' | 'start' | 'live-summary' | 'plan' | 'cycle/stop'): string {
   const siteId = String(scope.siteId)
   if ((typeof scope.siteId === 'number' && !Number.isSafeInteger(scope.siteId))
     || !validIntegerId(siteId) || siteId !== siteId.trim()
@@ -106,8 +109,8 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     || reserved.some(owner=>owner!=='quick_ping' && owner!=='heartbeat')
     || new Set(reserved).size!==reserved.length
     || reserved.some(owner=>!result.owners[owner].configured)
-    || (result.cycle?.active && reserved.length===0)
-    || (reserved.length>0 && !result.aggregate_request_pending && !result.cycle?.active))) throw new Error('无人值守预约所有者范围未确认')
+    || ((result.cycle?.active || result.cycle?.local_stop_pending) && reserved.length===0)
+    || (reserved.length>0 && !result.aggregate_request_pending && !result.cycle?.active && !result.cycle?.local_stop_pending))) throw new Error('无人值守预约所有者范围未确认')
   const hbBatch = result.heartbeat_batch
   if (hbBatch !== undefined) {
     const count = (value:number|null)=>value===null || Number.isSafeInteger(value) && value>=0 && value<=64
@@ -143,7 +146,12 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     || cycle.last_results.some(item => !['quick_ping','heartbeat'].includes(item.owner) || !['COMPLETED','PARTIAL','CANCELLED','UNCONFIRMED'].includes(item.status))
     || !(cycle.fault === null || typeof cycle.fault === 'string')
     || (cycle.active && cycle.period_seconds === null)
-    || (result.state === 'DRAINED' && cycle.active))) throw new Error('无人值守续轮状态未确认')
+    || (cycle.generation !== undefined && (!Number.isSafeInteger(cycle.generation) || cycle.generation < 0))
+    || (cycle.local_stop_available !== undefined && typeof cycle.local_stop_available !== 'boolean')
+    || (cycle.local_stop_pending !== undefined && typeof cycle.local_stop_pending !== 'boolean')
+    || (cycle.local_stop_available && (!(cycle.generation && cycle.generation>0) || !cycle.active&&!cycle.local_stop_pending || result.terminal_for_launch))
+    || (cycle.local_stop_pending && (cycle.state!=='STOPPING'||result.aggregate_start_available))
+    || (result.state === 'DRAINED' && (cycle.active||cycle.local_stop_pending)))) throw new Error('无人值守续轮状态未确认')
   return result
 }
 
@@ -161,6 +169,16 @@ export function getIntegerUnattendedStatus(scope: IntegerUnattendedScope, signal
 
 export function stopIntegerUnattended(scope: IntegerUnattendedScope, signal?: AbortSignal) {
   return requestStatus(scope, 'stop', signal)
+}
+
+export async function stopIntegerUnattendedFinitePlan(scope:IntegerUnattendedScope,generation:number,signal?:AbortSignal) {
+  if(!Number.isSafeInteger(generation)||generation<1) throw new Error('当前监测计划未确认')
+  const status=validate(scope,await apiRequest<IntegerUnattendedStatus>(scopePath(scope,'cycle/stop'),{
+    method:'POST',body:JSON.stringify({generation}),signal,coalesce:false,
+  }))
+  if(status.cycle?.generation!==generation || !(status.cycle.local_stop_pending || status.cycle.state==='STOPPED'))
+    throw new Error('当前监测计划排空尚未确认')
+  return status
 }
 
 export interface IntegerUnattendedTaskEvidence {

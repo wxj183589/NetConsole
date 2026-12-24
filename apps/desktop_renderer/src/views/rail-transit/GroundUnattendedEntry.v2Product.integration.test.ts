@@ -19,6 +19,7 @@ const runtime = vi.hoisted(() => ({
   drainState: 'OPEN' as 'OPEN' | 'DRAIN_PENDING' | 'DRAINED' | 'DRAIN_FAILED',
   stopResults: [] as Array<'DRAIN_PENDING' | 'DRAINED' | 'DRAIN_FAILED'>,
   stopGate: undefined as Promise<void> | undefined,
+  finiteStopCalls:[] as number[],
   failTasks: false,
   taskGate:undefined as Promise<void>|undefined,failStatus:false,loseStopResponse:false,
   failCatalog:false,failListener:false,catalogGate:undefined as Promise<void>|undefined,batchMode:false,
@@ -88,7 +89,7 @@ function aggregateSnapshot() {
   const drained = state === 'DRAINED', failed = state === 'DRAIN_FAILED'
   const activeOwner = { configured: true, state: drained || failed ? 'STOPPED' : 'RUNNING', drain: drained || failed ? 'DRAINED' : 'UNCONFIRMED' }
   const readyOwner = { ...activeOwner, state: drained || failed ? 'STOPPED' : 'READY' }
-  return { ...binding, state, availability: 'ALL_CONFIGURED', terminal_for_launch: state !== 'OPEN', aggregate_start_available: runtime.aggregateAvailable && state === 'OPEN' && !runtime.cycle?.active && !runtime.aggregateRequestPending,aggregate_request_pending:runtime.aggregateRequestPending,
+  return { ...binding, state, availability: 'ALL_CONFIGURED', terminal_for_launch: state !== 'OPEN', aggregate_start_available: runtime.aggregateAvailable && state === 'OPEN' && !runtime.cycle?.active && !runtime.cycle?.local_stop_pending && !runtime.aggregateRequestPending,aggregate_request_pending:runtime.aggregateRequestPending,
     ...(runtime.cycle ? {cycle:runtime.cycle} : {}),
     ...(runtime.heartbeatBatch ? {heartbeat_batch:runtime.heartbeatBatch} : {}),
     ...(runtime.liveTargets ? {live_targets:runtime.liveTargets} : {}),
@@ -191,6 +192,17 @@ function installTransport() {
           {owner:'heartbeat',status:'QUEUED'},{owner:'syslog',status:runtime.syslogStartResult},{owner:'quick_ping',status:'QUEUED'},
         ]},202)
       }
+      case 'unattended/cycle/stop': {
+        const {generation}=JSON.parse(String(options.body));runtime.finiteStopCalls.push(generation)
+        expect(generation).toBe(runtime.cycle?.generation)
+        if(runtime.finiteStopCalls.length===1){
+          runtime.cycle={...runtime.cycle,active:false,state:'STOPPING',local_stop_pending:true}
+          return response(aggregateSnapshot(),202)
+        }
+        runtime.cycle={...runtime.cycle,active:false,state:'STOPPED',local_stop_pending:false,local_stop_available:false}
+        runtime.reservedOwners=[];runtime.ownerStates.quick_ping='STOPPED'
+        return response(aggregateSnapshot())
+      }
       case 'unattended/stop': {
         await runtime.stopGate
         if(runtime.loseStopResponse){runtime.loseStopResponse=false;runtime.failStatus=true;return response({detail:'stop reply lost'},503)}
@@ -266,7 +278,7 @@ beforeEach(() => {
   runtime.requests.length = 0
   runtime.taskRuns = []
   runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false;runtime.taskGate=undefined;runtime.failStatus=false;runtime.loseStopResponse=false; runtime.failCatalog=false;runtime.failListener=false;runtime.catalogGate=undefined;runtime.batchMode=false
-  runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.ownerStates={};runtime.resourceAction=undefined;runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined;runtime.reservedOwners=undefined;runtime.heartbeatReady=false;runtime.heartbeatStartBody=undefined;runtime.planCapability=false;runtime.savedPlan=undefined;runtime.savedPutBody=undefined;runtime.syslogStartResult="PARTIAL"
+  runtime.finiteStopCalls=[];runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.ownerStates={};runtime.resourceAction=undefined;runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined;runtime.reservedOwners=undefined;runtime.heartbeatReady=false;runtime.heartbeatStartBody=undefined;runtime.planCapability=false;runtime.savedPlan=undefined;runtime.savedPutBody=undefined;runtime.syslogStartResult="PARTIAL"
   runtime.listeners.clear()
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: siteId, display_name: 'Synthetic site', revision: launchId })
@@ -299,6 +311,28 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
         expect(runtime.cycle?.active).toBe(true)
         expect(countPath('/unattended/stop')).toBe(0)
       }else expect(countPath('/heartbeat/start')).toBe(0)
+      assertNoLegacy()
+    }finally{wrapper.unmount()}
+  })
+
+  it('stops only the verified finite monitoring generation and retries its real pending drain without closing the site',async()=>{
+    runtime.aggregateAvailable=true
+    runtime.cycle={active:true,state:'WAITING',period_seconds:7,rounds_started:1,rounds_completed:1,last_results:[{owner:'quick_ping',status:'COMPLETED'}],
+      fault:null,generation:7,local_stop_available:true,local_stop_pending:false}
+    runtime.reservedOwners=['quick_ping'];runtime.ownerStates.heartbeat='RUNNING'
+    const wrapper=await openPage('heartbeat')
+    try{
+      const selector='[data-testid="v2-unattended-cycle-stop"]'
+      await vi.waitFor(()=>expect(wrapper.find(selector).exists()).toBe(true))
+      await wrapper.get(selector).trigger('click')
+      await vi.waitFor(()=>expect(wrapper.get(selector).text()).toContain('继续确认'))
+      expect(wrapper.text()).toContain('其他已运行的独立业务不受影响')
+      expect(wrapper.text()).toContain('本监测计划排空中')
+      await wrapper.get(selector).trigger('click')
+      await vi.waitFor(()=>expect(wrapper.find(selector).exists()).toBe(false))
+      expect(runtime.finiteStopCalls).toEqual([7,7])
+      expect(runtime.drainState).toBe('OPEN')
+      expect(countPath('/unattended/stop')).toBe(0)
       assertNoLegacy()
     }finally{wrapper.unmount()}
   })

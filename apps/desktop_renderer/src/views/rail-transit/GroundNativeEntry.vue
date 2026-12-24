@@ -10,7 +10,7 @@ import GroundNativeResources from './GroundNativeResources.vue'
 import { provideGroundContext } from './useGroundUnattended'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
-import { getIntegerUnattendedStatus, getIntegerUnattendedTasks, stopIntegerUnattended } from '../../api/v2IntegerUnattended'
+import { getIntegerUnattendedStatus, getIntegerUnattendedTasks, stopIntegerUnattended, stopIntegerUnattendedFinitePlan } from '../../api/v2IntegerUnattended'
 import type { IntegerUnattendedStatus, IntegerUnattendedTasks, UnattendedOwner } from '../../api/v2IntegerUnattended'
 
 const props = defineProps<{ initialTab?: string }>()
@@ -154,6 +154,22 @@ async function stopUnattended(): Promise<void> {
     }
   }
 }
+async function stopFinitePlan():Promise<void> {
+  const scope=unattendedScope(),cycle=unattendedStatus.value?.cycle
+  if(!scope||!cycle?.local_stop_available||!cycle.generation||unattendedBusy.value==='stop')return
+  unattendedRequest?.abort()
+  cancelUnattendedTaskRead()
+  const request=unattendedRequest=new AbortController()
+  unattendedBusy.value='stop';unattendedError.value=''
+  try{
+    const status=await stopIntegerUnattendedFinitePlan(scope,cycle.generation,request.signal)
+    if(currentUnattendedRequest(scope,request)) applyUnattendedStatus(status)
+  }catch{
+    if(currentUnattendedRequest(scope,request))unattendedError.value='本监测计划停止未确认，请刷新或继续确认排空。'
+  }finally{
+    if(request===unattendedRequest){unattendedRequest=undefined;unattendedBusy.value='';void refreshUnattended(true)}
+  }
+}
 async function openHistoryReplay(): Promise<void> {
   await router.push({
     name: 'ground-unattended-replay',
@@ -170,14 +186,14 @@ const unattendedCanStop = computed(() => unattendedBusy.value !== 'stop' && !!un
 const aggregateScope = computed(() => unattendedScope())
 const unattendedStartBlocked = computed(() => {
   const status = unattendedStatus.value
-  return aggregatePending.value || !!status?.aggregate_request_pending || !!status?.cycle?.active || unattendedBusy.value === 'stop' || status?.state !== 'OPEN'
+  return aggregatePending.value || !!status?.aggregate_request_pending || (!!status?.cycle?.active || !!status?.cycle?.local_stop_pending) || unattendedBusy.value === 'stop' || status?.state !== 'OPEN'
     || unattendedStopRequestedFor.value === `${status.site_id}/${status.launch_id}`
 })
 function independentStartBlocked(owner:'quick_ping'|'heartbeat'):boolean {
   if(!unattendedStartBlocked.value)return false
   const status=unattendedStatus.value
   if(!status||status.state!=='OPEN'||aggregatePending.value||status.aggregate_request_pending||unattendedBusy.value==='stop'
-    ||stopRequestedForCurrentScope.value||!status.cycle?.active)return true
+    ||stopRequestedForCurrentScope.value||(!status.cycle?.active&&!status.cycle?.local_stop_pending))return true
   // Only the current Host reservation releases the independent page;
   // unknown/older status contracts remain conservatively blocked.
   const reserved=status.aggregate_reserved_owners
@@ -186,6 +202,7 @@ function independentStartBlocked(owner:'quick_ping'|'heartbeat'):boolean {
 const unattendedStateLabel = computed(() => {
   const status = unattendedStatus.value
   if (status?.state === 'OPEN') {
+    if(status.cycle?.local_stop_pending)return '本监测计划排空中 · 其他业务不受影响'
     if(status.aggregate_request_pending)return '统一采集启动处理中'
     const states = Object.values(status.owners).filter(owner => owner.configured).map(owner => owner.state)
     const live = states.includes('RUNNING') || status.owners.syslog.state === 'PARTIAL'
@@ -313,7 +330,7 @@ async function changeTab(tab: string | number) {
       <span v-if="unattendedTasks">当前任务状态已读取</span>
       <span v-if="unattendedTasks?.quick_ping_task.task">快速 Ping · {{ unattendedTaskStateLabel(unattendedTasks.quick_ping_task.task.persisted_state) }}</span>
       <button type="button" :disabled="unattendedBusy !== ''" @click="refreshUnattended()">刷新统一状态</button>
-      <button type="button" :disabled="!unattendedCanStop" data-testid="v2-unattended-stop" @click="stopUnattended">{{ unattendedStatus?.state === 'DRAIN_PENDING' ? '继续确认排空' : !unattendedStatus&&stopRequestedForCurrentScope ? '重试停止确认' : '停止并等待所有者排空' }}</button>
+      <button type="button" :disabled="!unattendedCanStop" data-testid="v2-unattended-stop" @click="stopUnattended">{{ unattendedStatus?.state === 'DRAIN_PENDING' ? '继续确认排空' : !unattendedStatus&&stopRequestedForCurrentScope ? '重试停止确认' : '停止本局点全部采集并排空' }}</button>
       <span v-if="unattendedStatus?.state === 'DRAIN_PENDING'">已提交停止，仍有所有者排空未确认；请继续确认。</span>
       <span v-if="unattendedStatus?.state === 'DRAIN_FAILED'">排空或持久化终态未确认成功；不可重新启动此运行。</span>
       <button type="button" data-testid="v2-unattended-open-replay" @click="openHistoryReplay">打开 History / Raw 回放</button>
@@ -324,6 +341,10 @@ async function changeTab(tab: string | number) {
       @pending="aggregatePending=$event" @changed="refreshUnattended()"/>
     <div v-if="unattendedStatus?.cycle && unattendedStatus.cycle.state !== 'IDLE'" class="v2-unattended-owners" data-testid="v2-unattended-cycle" role="status">
       <strong>持续监测 · {{ cycleStateLabel }}</strong>
+      <button v-if="unattendedStatus.cycle.local_stop_available" type="button" :disabled="unattendedBusy==='stop'"
+        data-testid="v2-unattended-cycle-stop" @click="stopFinitePlan">{{ unattendedStatus.cycle.local_stop_pending?'继续确认本计划排空':'停止本监测计划' }}</button>
+      <span v-if="unattendedStatus.cycle.local_stop_pending">本计划仍在排空，其他已运行的独立业务不受影响。</span>
+
       <span>已尝试 {{ unattendedStatus.cycle.rounds_started }} 轮 · 已结束 {{ unattendedStatus.cycle.rounds_completed }} 轮 · 轮间等待 {{ unattendedStatus.cycle.period_seconds }} 秒</span>
       <span v-for="item in unattendedStatus.cycle.last_results" :key="item.owner">{{unattendedOwnerLabel(item.owner)}} · {{cycleResultLabel(item.status)}}</span>
       <span v-if="unattendedStatus.cycle.fault">停止新轮次：{{ cycleFaultLabel }}</span>
