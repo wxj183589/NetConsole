@@ -290,6 +290,33 @@ describe('mature Syslog native page', () => {
     } finally { wrapper.unmount() }
   })
 
+  it('distinguishes a runtime UDP receive fault and keeps same-run retry available despite a failed rebind',async()=>{
+    const partial={...readyStatus,runtime_owner:true,runtime_admission:false,state:'PARTIAL',
+      tcp_address:{host:'0.0.0.0',port:5514},receive_errors:{UDP:5},bind_errors:{},loss:{udp_receive_errors:1}}
+    const blocked={...partial,bind_errors:{UDP:10048},recovered:false}
+    const restored={...partial,state:'RUNNING',udp_address:{host:'0.0.0.0',port:5514},receive_errors:{},bind_errors:{},recovered:true}
+    nativeApi.status.mockResolvedValue(partial)
+    nativeApi.retry.mockResolvedValueOnce(blocked).mockResolvedValueOnce(restored)
+    const wrapper=shallowMount(SyslogPage)
+    try{
+      await flushPromises()
+      const vm=wrapper.vm as unknown as {performNative:(operation:'retry')=>Promise<void>;nativeCanRetry:boolean}
+      expect(wrapper.text()).toContain('部分协议监听：TCP')
+      expect(wrapper.text()).toContain('接收故障，错误码 5')
+      expect(wrapper.text()).toContain('UDP 接收故障（未知丢失数量）=1')
+      expect(vm.nativeCanRetry).toBe(true)
+      await vm.performNative('retry')
+      expect(wrapper.text()).toContain('绑定失败，错误码 10048')
+      expect(vm.nativeCanRetry).toBe(true) // same UDP key in both maps
+      await vm.performNative('retry')
+      expect(wrapper.text()).toContain('TCP / UDP 均监听')
+      expect(wrapper.text()).not.toContain('接收故障，错误码 5')
+      expect(wrapper.text()).toContain('UDP 接收故障（未知丢失数量）=1')
+      expect(nativeApi.stop).not.toHaveBeenCalled()
+      expect(nativeApi.reopen).not.toHaveBeenCalled()
+    }finally{wrapper.unmount()}
+  })
+
   it('displays only the current verified Raw storage counts and keeps them separate from reported loss', async () => {
     const enrolled = {...readyStatus, runtime_owner:true, runtime_admission:true, storage:{}}
     const storage = {sealed_segments:2, sealed_records:3, message_payload_bytes:123, raw_file_bytes:456,

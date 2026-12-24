@@ -267,6 +267,8 @@ class IntegerSyslogIngress:
         self._tcp_receive_errors = 0
         self._udp_truncated_datagrams = 0
         self._udp_invalid_source_datagrams = 0
+        self._udp_receive_errors = 0
+        self._receive_errors: dict[str, int | None] = {}
         self._tcp_active_connections = 0
         self._tcp_accepted_connections = 0
         self._traffic = {transport.value: dict(received_records=0, received_payload_bytes=0,
@@ -314,6 +316,7 @@ class IntegerSyslogIngress:
                 "tcp_receive_errors": self._tcp_receive_errors,
                 "udp_truncated_datagrams": self._udp_truncated_datagrams,
                 "udp_invalid_source_datagrams": self._udp_invalid_source_datagrams,
+                "udp_receive_errors": self._udp_receive_errors,
                 "rejected_before_admission": self._rejected_before_admission,
                 **({"failure_code": self._failure_code} if self._failure_code else {}),
                 **({"unconfirmed_records": self._unconfirmed_records} if self._unconfirmed_records else {}),
@@ -350,7 +353,7 @@ class IntegerSyslogIngress:
     def availability(self) -> str:
         with self._lock:
             if self._listeners is not None:
-                return self._listeners.availability
+                return "partial" if self._state is IntegerSyslogIngressState.PARTIAL else self._listeners.availability
             return (
                 "unavailable"
                 if self._state is IntegerSyslogIngressState.UNAVAILABLE
@@ -361,6 +364,11 @@ class IntegerSyslogIngress:
     def bind_errors(self) -> dict[str, int | None]:
         with self._lock:
             return {} if self._listeners is None else dict(self._listeners.bind_errors)
+
+    @property
+    def receive_errors(self) -> dict[str, int | None]:
+        with self._lock:
+            return dict(self._receive_errors)
 
     @property
     def address(self) -> tuple[str, int] | None:
@@ -427,6 +435,10 @@ class IntegerSyslogIngress:
                 recover_udp = listeners.udp is None and listeners.tcp is not None
                 if not (recover_tcp or recover_udp):
                     raise RuntimeError("no failed Syslog protocol to retry")
+                if recover_udp and self._thread is not None and self._thread.is_alive():
+                    # The failed adapter must cease using its original
+                    # socket/received scope before a replacement can start.
+                    return False
                 address = listeners.udp.getsockname() if recover_tcp else listeners.tcp.server_address
                 if tuple(address[:2]) != (config.address, config.port):
                     raise PermissionError("Syslog retry configuration changed")
@@ -452,6 +464,9 @@ class IntegerSyslogIngress:
                     listeners.udp = recovered.udp
                     self._socket = recovered.udp
                     listeners.bind_errors.pop("UDP", None)
+                # Failed adapters remain in the drain set until they exit.
+                # Once exited, repeated recovery must not accumulate threads.
+                self._workers = [thread for thread in self._workers if thread.is_alive()]
                 self._workers.append(worker)
                 self._state = IntegerSyslogIngressState.RUNNING
                 self._last_error = None
@@ -471,6 +486,9 @@ class IntegerSyslogIngress:
                     self._state = IntegerSyslogIngressState.PARTIAL
                     self._last_error = self._partial_listener_reason(listeners)
                     return False
+                if recover_udp:
+                    self._thread = worker
+                    self._receive_errors.pop("UDP",None)
                 if self._stop.is_set() or self._shutdown_requested.is_set():
                     # Keep the new socket and thread in the same owner's drain
                     # set; do not report a recovered listener during shutdown.
@@ -536,6 +554,7 @@ class IntegerSyslogIngress:
             partial_error = self._partial_listener_reason(listeners)
             with self._lock:
                 self._listeners = listeners
+                self._receive_errors.clear()
                 self._admission = admission
                 self._native_receive_scope = admission
                 self._socket = listeners.udp
@@ -596,10 +615,12 @@ class IntegerSyslogIngress:
                     self._state = IntegerSyslogIngressState.STOPPED
                     self._failure_code = None
                     self._last_error = None
-                elif stopped and self._state in {
+                elif stopped and (self._state in {
                     IntegerSyslogIngressState.RUNNING,
                     IntegerSyslogIngressState.PARTIAL,
-                }:
+                } or self._receive_errors and self._failure_code is None):
+                    # Transport-only outage is not Raw durability uncertainty.
+                    # Once all workers drain, the owner may seal its verified prefix.
                     self._state = IntegerSyslogIngressState.STOPPED
                 elif not stopped:
                     if callable(getattr(self._durable,"persist_batch",None)):
@@ -741,7 +762,7 @@ class IntegerSyslogIngress:
                 continue
             except OSError as exc:
                 if not self._stop.is_set():
-                    self._on_socket_error(exc)
+                    self._on_native_udp_error(sock,exc)
                 return
             records = [] if record is None else [record]
             error = None
@@ -768,7 +789,7 @@ class IntegerSyslogIngress:
                 self._group_handoff_records(tuple(records), received_scope=receive_scope)
             if error is not None:
                 if not self._stop.is_set():
-                    self._on_socket_error(error if isinstance(error, OSError) else OSError(str(error)))
+                    self._on_native_udp_error(sock,error if isinstance(error, OSError) else OSError(str(error)))
                 return
 
     def _serve_tcp(self, server: TcpServer | None) -> None:
@@ -1050,6 +1071,32 @@ class IntegerSyslogIngress:
         ):
             raise ValueError("integer Raw durable receipt does not match the exact admitted bytes")
         return receipt
+
+    def _on_native_udp_error(self,sock,error: OSError) -> None:
+        """An independent socket fault must not revoke healthy TCP or Raw proof."""
+        with self._lock:
+            listeners=self._listeners
+            if self._stop.is_set() or self._failure_code is not None or listeners is None or listeners.udp is not sock:
+                return
+            self._udp_receive_errors += 1
+            self._receive_errors["UDP"]=getattr(error,"winerror",None) or error.errno
+            self._last_error=f"INTEGER_SYSLOG_UDP_RECEIVE_FAILED: {type(error).__name__}: {error}"
+            try:
+                sock.close()
+            except OSError:
+                # A socket whose release itself is unconfirmed cannot safely
+                # be replaced or treated as a cleanly isolated transport.
+                self._failure_code="UDP_RELEASE_UNCONFIRMED"
+                self._state=IntegerSyslogIngressState.UNAVAILABLE
+                self._stop.set()
+                return
+            listeners.udp=None
+            self._socket=None
+            if listeners.tcp is not None:
+                self._state=IntegerSyslogIngressState.PARTIAL
+            else:
+                self._state=IntegerSyslogIngressState.UNAVAILABLE
+                self._stop.set()
 
     def _on_socket_error(self, error: OSError) -> None:
         self._fail_closed(f"INTEGER_SYSLOG_UDP_RECEIVE_FAILED: {error.__class__.__name__}: {error}")

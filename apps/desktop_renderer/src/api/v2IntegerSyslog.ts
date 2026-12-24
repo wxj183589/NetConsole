@@ -51,6 +51,7 @@ export interface IntegerSyslogStatus {
   udp_address: IntegerSyslogAddress | null
   loss: Record<string, number | string>
   bind_errors?: Partial<Record<'TCP' | 'UDP', number | null>>
+  receive_errors?: Partial<Record<'TCP' | 'UDP', number | null>>
   storage?: IntegerSyslogRunStorage | Record<string, never>
   traffic?: IntegerSyslogTraffic | Record<string, never>
   confirmed_facts?: number

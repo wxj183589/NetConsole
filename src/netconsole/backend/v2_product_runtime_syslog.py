@@ -78,6 +78,10 @@ class ProductRuntimeSyslog:
     def bind_errors(self):
         return self._owner.bind_errors if self._owner is not None else {}
 
+    @property
+    def receive_errors(self):
+        return self._owner.receive_errors if self._owner is not None else {}
+
     def retry_missing_listener(self):
         with self._lock:
             if self._owner is None or self._held is None or self._stopping.is_set():
