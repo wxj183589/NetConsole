@@ -60,7 +60,9 @@ function openMeshMode(mode:'local'|'peer'){if(meshTarget.value){reset();meshMode
 
 let epoch=0
 let controller:AbortController|null=null
+let rawRequest:AbortController|undefined
 function reset(keepSources=false) {
+  rawRequest?.abort(); rawRequest=undefined
   meshMode.value=null
   if(!keepSources){sourceChoice.value='';returnedSources.value=[]}
   peerRows.value=[]
@@ -153,25 +155,30 @@ async function loadImported(next=false) {
 }
 
 async function replay(item: V2CollectionHistoryItem) {
+  if(!items.value.includes(item))return
   const current=epoch; const peer=imported.value
+  rawRequest?.abort()
+  const request=rawRequest=new AbortController()
+  const stillCurrent=()=>current===epoch&&rawRequest===request&&!request.signal.aborted&&items.value.includes(item)
   replaying.value = item.task_id
+  rawPreview.value = undefined
   error.value = ''
   try {
-    const payload = peer ? await getV2CollectionHistoryRawEvidence({siteId:String(props.siteId),launchId:props.launchId},item.task_id,item.raw_receipt_sha256??'',undefined,
+    const payload = peer ? await getV2CollectionHistoryRawEvidence({siteId:String(props.siteId),launchId:props.launchId},item.task_id,item.raw_receipt_sha256??'',request.signal,
       {deviceId:String(props.deviceId),addressId:String(props.addressId),operation:props.operation}) : await getV2CollectionHistoryRaw(
-      { siteId: String(props.siteId), launchId: props.launchId }, item.task_id,
+      { siteId: String(props.siteId), launchId: props.launchId }, item.task_id, request.signal,
     )
-    if(current!==epoch||!items.value.includes(item))return
+    if(!stillCurrent())return
     const previewBytes = payload.slice(0, 8192)
     rawPreview.value = {
       taskId: item.task_id, bytes: payload.byteLength,
       text: new TextDecoder().decode(previewBytes), truncated: payload.byteLength > previewBytes.byteLength,
     }
   } catch (cause) {
-    if(current!==epoch)return
+    if(!stillCurrent())return
     error.value = cause instanceof Error ? cause.message : 'Raw 历史证据读取失败'
   } finally {
-    if(current===epoch)replaying.value = undefined
+    if(rawRequest===request){rawRequest=undefined;replaying.value=undefined}
   }
 }
 </script>
@@ -218,6 +225,7 @@ async function replay(item: V2CollectionHistoryItem) {
         <template v-for="(value,field) in observation" :key="field"><dt>{{ displayField(field) }}</dt><dd>{{ value === true ? '是' : value === false ? '否' : value ?? '未报告' }}</dd></template>
       </dl>
     </details>
+    <p v-if="state === 'ready' && error" role="alert">{{ error }}</p>
     <pre v-if="rawPreview" data-testid="collection-history-raw">Task {{ rawPreview.taskId }} · {{ rawPreview.bytes }} bytes{{ rawPreview.truncated ? ' · 仅显示前 8192 bytes' : '' }}
 {{ rawPreview.text }}</pre>
   </section>
