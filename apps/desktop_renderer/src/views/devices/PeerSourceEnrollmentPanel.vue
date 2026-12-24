@@ -11,33 +11,35 @@ const peerName=ref(''), selectedAddress=ref('')
 const descriptor=ref<Descriptor|null>(null)
 const unsaved=shallowRef<{descriptor:Descriptor;action:'issue'|'describe'}|null>(null)
 const confirmed=ref(false),busy=ref(false),message=ref(''),error=ref('')
-let epoch=0
+let epoch=0,fileSelection=0
 let controller:AbortController|null=null
 const scopeKey=computed(()=>[props.siteId,props.launchId,props.deviceId].join(':'))
 function clear() {
-  ++epoch;controller?.abort();descriptor.value=null;unsaved.value=null;confirmed.value=false;busy.value=false;message.value='';error.value=''
+  ++epoch;++fileSelection;controller?.abort();descriptor.value=null;unsaved.value=null;confirmed.value=false;busy.value=false;message.value='';error.value=''
   selectedAddress.value='';peerName.value=''
 }
 watch(scopeKey,clear,{flush:'sync'})
 watch(mode,clear,{flush:'sync'})
+watch(selectedAddress,()=>{confirmed.value=false},{flush:'sync'})
+watch(peerName,()=>{confirmed.value=false},{flush:'sync'})
 onBeforeUnmount(clear)
 const review=computed(()=>mode.value==='bind' && descriptor.value?.review && typeof descriptor.value.review==='object'
   ? descriptor.value.review as {name?:string;kind?:string;addresses?:Record<string,string>} : null)
 const canRun=computed(()=>confirmed.value&&!busy.value&&!unsaved.value&&(mode.value==='issue'?peerName.value.trim().length>0:
   mode.value==='accept'?!!descriptor.value&&!!selectedAddress.value:mode.value==='bind'?!!review.value:true))
 async function choose(event:Event) {
-  const current=epoch
-  descriptor.value=null;confirmed.value=false;error.value=''
+  const current=epoch,selection=++fileSelection
+  descriptor.value=null;confirmed.value=false;error.value='';message.value=''
   const file=(event.target as HTMLInputElement).files?.[0]
   if(!file)return
   try{
     if(file.size>16384)throw new Error('请选择小型来源登记或设备配对文件，不是采集回传包。')
     const value=JSON.parse(await file.text())
-    if(current!==epoch)return
+    if(current!==epoch||selection!==fileSelection)return
     const kind=mode.value==='accept'?'netconsole-v2-peer-source':'netconsole-v2-peer-device-review'
     if(!value||typeof value!=='object'||value.kind!==kind||value.site_id!==props.siteId)throw new Error('文件用途或局点不一致。')
     descriptor.value=value
-  }catch(cause){if(current===epoch)error.value=cause instanceof Error?cause.message:'文件读取失败。'}
+  }catch(cause){if(current===epoch&&selection===fileSelection)error.value=cause instanceof Error?cause.message:'文件读取失败。'}
 }
 async function savePending() {
   const pending=unsaved.value
@@ -90,11 +92,11 @@ async function run() {
       await savePending()
     }else{
       if(result.status!==(action==='accept'?'registered':'bound'))throw new Error('登记结果未确认。')
-      message.value=action==='accept'?'本机来源已登记；可以正常开始采集。':'所选设备配对已保存；已有历史和身份未改写。'
+      message.value=action==='accept'?'本机来源已登记并确认；可以正常开始采集。':'所选设备配对已保存；已有历史和身份未改写。'
     }
     confirmed.value=false
   }catch(cause){
-    if(!signal.aborted&&current===epoch)error.value='操作未完成。请核对真实来源、局点及所选设备；已登记来源或历史不会自动改编号。存在冲突时请使用独立整站 Data 分析。'
+    if(!signal.aborted&&current===epoch)error.value=action==='accept'?'来源登记结果未确认。可重试完全相同的登记文件、设备及管理地址；不同来源或地址不能覆盖已登记身份。':'操作结果未确认。请核对真实来源、局点及所选设备；已登记来源或历史不会自动改编号。存在冲突时请使用独立整站 Data 分析。'
   }finally{if(current===epoch)busy.value=false}
 }
 </script>
@@ -125,7 +127,7 @@ async function run() {
       <p v-for="(address,role) in review.addresses" :key="role">{{ role==='BACKUP'?'备用':'主' }} {{ address }}</p>
       <p>本机已选设备：{{ name }} · {{ kind }}</p>
       <p v-for="address in addresses" :key="String(address.address_id)">{{ address.role==='BACKUP'?'备用':'主' }} {{ address.address }}</p>
-      <p>请独立确认确实是同一业务设备；不会按编号或 IP 自动推断。</p>
+      <p>请独立确认确实是同一业务设备；不会按编号或 IP 自动推断。若主机缺少该设备（如从机新增 FIT-AP），请先通过设备管理新增经核实的设备及管理地址，再选择该设备执行配对。</p>
     </div>
     <label><input v-model="confirmed" type="checkbox" :disabled="busy||!!unsaved" /> 我已核实真实电脑身份、文件来源和本次操作。</label>
     <button type="button" :disabled="!canRun" data-testid="peer-source-confirm" @click="run">{{ busy?'处理中…':'确认执行' }}</button>

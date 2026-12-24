@@ -47,12 +47,33 @@ def test_host_issued_peer_source_and_explicit_field_pairing(monkeypatch,tmp_path
             result=send(client,field,action="accept",descriptor=descriptor,device_id="11",address_id="21")
             assert result.status_code==200,result.text
             assert field.resolve_target(11,21).source_id==int(descriptor["source_id"])
-            assert send(client,field,action="accept",descriptor=descriptor,device_id="11",address_id="21").status_code==409
+            # Exact acknowledgement retry is read-only, while a new device
+            # or wrong descriptor must not replace the committed identity.
+            field_site=PersistentIntegerSite(field.enrollment.root,field.enrollment.site_id)
+            from netconsole.backend.v2_product_local_source import profile_filename
+            profile=field._selection.location.directory/profile_filename(field.enrollment.site_id)
+            durable_paths=[profile,*[field_site.directory/f"{domain}.sqlite3" for domain in ("static","dynamic","tasks","history")]]
+            prior={path:(path.stat().st_ino,path.read_bytes()) for path in durable_paths}
+            assert send(client,field,action="accept",descriptor=descriptor,device_id="11",address_id="21").status_code==200
+            for wrong,device,address in ((descriptor,"33","21"),(descriptor,"11","22"),
+                                          ({**descriptor,"source_id":"999"},"11","21"),
+                                          ({**descriptor,"generation_id":"2"},"11","21"),
+                                          ({**descriptor,"name":"local-collector:other"},"11","21"),
+                                          (bad,"11","21")):
+                assert send(client,field,action="accept",descriptor=wrong,device_id=device,address_id=address).status_code==409
+            assert {path:(path.stat().st_ino,path.read_bytes()) for path in durable_paths}==prior
             review=[]
             for device in ("11","33"):
                 result=send(client,field,action="describe",device_id=device)
                 assert result.status_code==200,result.text
                 review.append(result.json()["result"])
+        # A restart after an unacknowledged committed response can safely
+        # confirm the exact original selection without creating a new source.
+        field=ProductRuntimeAdmission(field._selection,field._receipt,"c"*32)
+        with open_client(field) as app,TestClient(app) as client:
+            assert send(client,field,action="accept",descriptor=descriptor,device_id="11",address_id="21").status_code==200
+            assert send(client,field,action="accept",descriptor=descriptor,device_id="11",address_id="22").status_code==409
+        assert {path:(path.stat().st_ino,path.read_bytes()) for path in durable_paths}==prior
         field_site=PersistentIntegerSite(field.enrollment.root,field.enrollment.site_id)
         source,generation=int(descriptor["source_id"]),int(descriptor["generation_id"])
         raw=(b"<TEST-SW>display lldp neighbor-information list\r\nLocal Interface    Neighbor Sysname    Neighbor Interface    Management Address\r\n"

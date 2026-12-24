@@ -179,9 +179,17 @@ class ProductRuntimeAdmission:
             if existing is not None:
                 if issued is not None and self._parse_peer_descriptor(issued,require_snapshot=True)!=(existing.name,existing.source_id,existing.generation_id):
                     raise PermissionError("pending peer issued identity differs")
-                if (existing.state != "PENDING" or file_id != self._local_profile_id
+                if (file_id != self._local_profile_id
                         or (device_id, address_id) != (existing.device_id, existing.address_id)
                         or not self._pending_source_matches(site, existing)):
+                    raise PermissionError("local source exists or pending commit unconfirmed")
+                # A lost HTTP acknowledgement must not cause another identity
+                # allocation. Only an exact, independently selected peer retry
+                # can acknowledge the already committed original target. No
+                # mutation or replacement of an existing binding takes place.
+                if existing.state == "COMMITTED" and issued is not None:
+                    return
+                if existing.state != "PENDING":
                     raise PermissionError("local source exists or pending commit unconfirmed")
                 finish_profile(self, control, path, existing, file_id)
                 return

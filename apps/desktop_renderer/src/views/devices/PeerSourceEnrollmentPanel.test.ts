@@ -100,3 +100,38 @@ it('device pairing export retries a failed native save without describing twice 
   expect(wrapper.text()).toContain('登记文件已保存')
   wrapper.unmount()
 })
+
+it('requires fresh confirmation for a changed target and rejects superseded descriptor reads',async()=>{
+  const wrapper=mount(Panel,{props:{...props,addresses:[...props.addresses,
+    {address_id:'22',role:'BACKUP',address:'192.0.2.2'}]}})
+  await wrapper.get('select[aria-label="来源登记操作"]').setValue('accept')
+  const input=wrapper.get('[data-testid="peer-descriptor-file"]')
+  let resolveFirst!:(value:string)=>void
+  const first=new File(['{}'],'first.json')
+  Object.defineProperty(first,'text',{value:()=>new Promise<string>(resolve=>{resolveFirst=resolve})})
+  Object.defineProperty(input.element,'files',{configurable:true,value:[first]})
+  await input.trigger('change')
+  const second={...issue,name:'local-collector:second',source_id:'3'}
+  Object.defineProperty(input.element,'files',{configurable:true,value:[new File([JSON.stringify(second)],'second.json')]})
+  await input.trigger('change');await flushPromises()
+  resolveFirst(JSON.stringify(issue));await flushPromises()
+  expect(wrapper.text()).toContain('文件来源：local-collector:second')
+  expect(wrapper.text()).not.toContain('文件来源：local-collector:field')
+  await wrapper.findAll('select')[1]!.setValue('21')
+  await wrapper.get('input[type="checkbox"]').setValue(true)
+  await wrapper.findAll('select')[1]!.setValue('22')
+  expect(wrapper.get('[data-testid="peer-source-confirm"]').attributes('disabled')).toBeDefined()
+  expect(mocks.apiRequest).not.toHaveBeenCalled()
+  await wrapper.get('input[type="checkbox"]').setValue(true)
+  mocks.apiRequest.mockRejectedValueOnce(new Error('response lost'))
+  await wrapper.get('[data-testid="peer-source-confirm"]').trigger('click');await flushPromises()
+  expect(wrapper.text()).toContain('来源登记结果未确认')
+  // Same exact descriptor and current address can be retried without issue.
+  mocks.apiRequest.mockResolvedValueOnce({site_id:'8',launch_id:props.launchId,result:{status:'registered'}})
+  await wrapper.get('[data-testid="peer-source-confirm"]').trigger('click');await flushPromises()
+  expect(mocks.apiRequest).toHaveBeenCalledTimes(2)
+  const bodies=mocks.apiRequest.mock.calls.map(call=>JSON.parse(call[1].body))
+  expect(bodies).toEqual(Array(2).fill({confirmed:true,action:'accept',descriptor:second,device_id:'11',address_id:'22'}))
+  expect(wrapper.text()).toContain('本机来源已登记并确认')
+  wrapper.unmount()
+})
