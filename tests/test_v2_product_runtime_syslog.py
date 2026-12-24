@@ -1068,7 +1068,15 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
         with monkeypatch.context() as patch:
             patch.setattr(history,"_base_rows",lambda *_:pytest.fail("RAW_ONLY read attempted Facts reconstruction"))
             for task_id,locator in tasks:
+                path=f"/api/v2/integer/tasks/history/{task_id}/raw"
+                with restarted.hold_site() as (site,_,__):
+                    selected=replay.read_collection_history_task(site,task_id)
+                session,digest=selected.session_id,selected.raw_receipt_sha256
+                select={"site_id":scope["site_id"],"requested_launch_id":scope["launch_id"],
+                        "session_id":str(session),"receipt_sha256":digest}
+                response=client.get(path,params=select,headers=headers)
                 if case in {"damage","binding"}:
+                    assert response.status_code==409 and "x-netconsole-raw-payload-sha256" not in response.headers
                     with pytest.raises((ValueError,PermissionError,OSError)):
                         replay.read_enrolled_syslog_task_raw(restarted,task_id)
                 else:
@@ -1076,6 +1084,14 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
                     assert item.task_id==task_id and item.outcome=="RAW_ONLY"
                     assert payload==(leaf/"raw"/locator).read_bytes()
                     assert item.raw_receipt_sha256==sha256((leaf/"raw"/locator).with_suffix(".receipt").read_bytes()).hexdigest()
+                    assert response.status_code==200 and response.content==payload
+                    assert response.headers["content-type"]=="application/octet-stream"
+                    assert response.headers["x-netconsole-raw-payload-sha256"]==sha256(payload).hexdigest()
+                    assert response.headers["x-netconsole-raw-receipt-sha256"]==digest
+                assert client.get(path,params=select).status_code==401
+                assert client.get(path,params=select|{"session_id":str(session+999)},headers=headers).status_code==409
+                assert client.get(path,params=select|{"receipt_sha256":"f"*64},headers=headers).status_code==409
+                assert client.get(path,params=select|{"requested_launch_id":"c"*32},headers=headers).status_code==409
             assert runtime_syslog_finalization_rows(leaf)==(old_rows,before)
         if case not in {"damage","binding"}:
             close_proof,=control.glob("syslog-runtime-*-closed.proof")
