@@ -661,6 +661,12 @@ def test_approved_persistent_writer_uses_native_site_and_preserves_address_histo
         assert parent.status_code == 200
         line_id = line.json()["org_id"]
         parent_id = parent.json()["org_id"]
+        numeric_org = client.post(
+            "/api/v2/integer/catalog/devices", params={"site_id": str(_SITE)}, headers=_HEADERS,
+            json={"name": "Rounded identity", "kind": "switch", "org_id": 9007199254740992,
+                  "primary_address": "192.0.2.39", "backup_address": None},
+        )
+        assert numeric_org.status_code == 400 and "safe integer" in numeric_org.json()["detail"]
         device = client.post(
             "/api/v2/integer/catalog/devices", params={"site_id": str(_SITE)}, headers=_HEADERS,
             json={"name": "Synthetic switch", "kind": "switch", "org_id": line_id,
@@ -668,6 +674,11 @@ def test_approved_persistent_writer_uses_native_site_and_preserves_address_histo
         )
         assert device.status_code == 200
         device_id = device.json()["device_id"]
+        numeric_update = client.put(
+            f"{_PATH}/{device_id}", params={"site_id": str(_SITE)}, headers=_HEADERS,
+            json={"name": "Synthetic switch", "kind": "switch", "org_id": 9007199254740992},
+        )
+        assert numeric_update.status_code == 400 and "safe integer" in numeric_update.json()["detail"]
         detail = client.get(f"{_PATH}/{device_id}", params={"site_id": str(_SITE)}, headers=_HEADERS).json()
         addresses = [(item["address_id"], item["role"], item["address"]) for item in detail["addresses"]["items"]]
         moved = client.put(
@@ -700,6 +711,11 @@ def test_approved_persistent_writer_uses_native_site_and_preserves_address_histo
             headers=_HEADERS, json={"name": "Synthetic sibling", "parent_id": parent_id},
         )
         assert duplicate.status_code == 400 and "duplicate" in duplicate.json()["detail"]
+        numeric_parent = client.put(
+            f"/api/v2/integer/catalog/organizations/{line_id}", params={"site_id": str(_SITE)},
+            headers=_HEADERS, json={"name": "Synthetic line renamed", "parent_id": 9007199254740992},
+        )
+        assert numeric_parent.status_code == 400 and "safe integer" in numeric_parent.json()["detail"]
         organizations = client.get(
             "/api/v2/integer/catalog/organizations", params={"site_id": str(_SITE)}, headers=_HEADERS,
         ).json()["items"]

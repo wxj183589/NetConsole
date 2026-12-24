@@ -100,6 +100,19 @@ def _optional_id(value: str | None) -> int | None:
         raise HTTPException(400, "invalid persistent V2 identity", headers=_NO_STORE) from exc
 
 
+def _wire_optional_id(value: object, *, allow_none: bool = False) -> int | None:
+    """Reject JSON integers that JavaScript cannot represent exactly."""
+    if value is None and allow_none:
+        return None
+    if type(value) is int:
+        if value > 2**53 - 1:
+            raise ValueError("persistent V2 identity exceeds JSON safe integer range")
+        return require_id(value)
+    if type(value) is not str:
+        raise ValueError("persistent V2 identity must be decimal text or a safe integer")
+    return _optional_id(value)
+
+
 def _wire_item(row) -> dict:
     return {
         key: encode_id(value) if value is not None and key.endswith("_id") else value
@@ -299,7 +312,7 @@ def _syslog_address(value: object) -> dict[str, object] | None:
 def _device_write_values(payload: dict[str, object]) -> dict[str, object | None]:
     if type(payload["name"]) is not str or type(payload["kind"]) is not str:
         raise ValueError("device name and kind are required")
-    org = None if payload["org_id"] is None else _optional_id(str(payload["org_id"]))
+    org = _wire_optional_id(payload["org_id"], allow_none=True)
     if payload["org_id"] is not None and org is None:
         raise ValueError("invalid device organization")
     values: dict[str, object | None] = {"name": payload["name"], "kind": payload["kind"], "org_id": org}
@@ -2347,8 +2360,8 @@ def open_v2_persistent_catalog(
             if type(payload) is not dict or set(payload) != {"name", "kind", "parent_id"}:
                 raise HTTPException(422, "organization payload must contain the native V2 fields", headers=_NO_STORE)
             try:
-                parent = None if payload["parent_id"] is None else _optional_id(str(payload["parent_id"]))
-                if payload["parent_id"] is not None and parent is None:
+                parent = _wire_optional_id(payload["parent_id"], allow_none=True)
+                if writer is runtime_metadata and parent is None:
                     raise ValueError("invalid organization parent")
                 org_id = mutate(writer, lambda site: site.register_managed_organization(payload["name"], payload["kind"], parent)
                                 if writer is runtime_metadata else site.register_organization(payload["name"], payload["kind"], parent))
@@ -2367,9 +2380,7 @@ def open_v2_persistent_catalog(
             if identity is None:
                 raise HTTPException(400, "persistent V2 organization identity is required", headers=_NO_STORE)
             try:
-                parent = None if payload["parent_id"] is None else _optional_id(str(payload["parent_id"]))
-                if payload["parent_id"] is not None and parent is None:
-                    raise ValueError("invalid organization parent")
+                parent = _wire_optional_id(payload["parent_id"], allow_none=True)
                 saved_id = mutate(writer, lambda site: site.update_organization(identity, payload["name"], parent))
             except (OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(409, "persistent V2 Catalog write could not be committed", headers=_NO_STORE) from exc
