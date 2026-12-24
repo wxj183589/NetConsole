@@ -139,7 +139,7 @@ onBeforeUnmount(() => { generation++; request?.abort(); apRequest?.abort() })
     <article v-for="item in native.historyItems.value" :key="item.task_id" class="history-item">
       <div>Task {{ item.task_id }} · {{ item.outcome }} · Facts {{ item.fact_count ?? '—' }} · {{ item.observed_at_ns }}</div>
       <div class="history-meta">Raw 收据 {{ item.raw_receipt_sha256 ?? '未登记' }}</div>
-      <el-button v-if="item.raw_receipt_sha256" data-testid="ac-mesh-history-raw" size="small" :loading="native.rawLoading.value && native.rawEvidence.value?.taskId !== item.task_id" @click="native.loadRaw(item)">读取已验证 Raw</el-button>
+      <el-button v-if="item.raw_receipt_sha256" data-testid="ac-mesh-history-raw" size="small" :loading="native.loadingRawTaskId.value === item.task_id" @click="native.loadRaw(item)">读取已验证 Raw</el-button>
       <pre v-if="native.rawEvidence.value?.taskId === item.task_id" class="raw-evidence">{{ native.rawEvidence.value.text }}</pre>
     </article>
     <NcDataTable v-if="native.historyFacts.value.length" table-id="ground-ac-history-facts" route-key="ground-ac" :data="native.historyFacts.value.map(row => ({ ...row, received_time: wmeshReceivedUtc(row.received_ns) }))"
