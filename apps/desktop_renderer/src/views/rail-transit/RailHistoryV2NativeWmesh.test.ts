@@ -84,7 +84,7 @@ it('uses the selected backup management address and reads an approved native Sys
   const address = { address_id: 23, role: 'BACKUP', address: '192.0.2.2' }
   const receiveTime = String(BigInt(Date.parse('2026-12-22T00:00:10Z')) * 1_000_000n)
   const fact = { sequence: 1, received_ns: receiveTime, transport: 'TCP', source_ip: address.address, source_port: 514,
-    device_id: 21, address_id: 23, mapping_state: 'MAPPED', parse_state: 'OK', format: 'RFC3164', priority: 13,
+    device_id: 21, address_id: 23, mapping_state: 'MAPPED', parse_state: 'PARSED', format: 'rfc3164', priority: 13,
     message: 'original switch', reported_time_text: 'Dec 21 22:30:01', device_time_with_offset: null,
     radio_event: { family: 'WMESH', event_type: 'MESH_ACTIVELINK_SWITCH', state: 'PARTIAL', previous_peer_mac: '0200-0000-0001', peer_mac: '0200-0000-0002', previous_peer_radio_mac: '0200-0000-00a1', peer_radio_mac: '0200-0000-00a2' } }
   api.mockImplementation(async path => {
@@ -94,7 +94,7 @@ it('uses the selected backup management address and reads an approved native Sys
     if (path.startsWith('/api/v2/integer/syslog/history/scope?')) return scope
     expect(path).toMatch(/\/api\/v2\/integer\/syslog\/history\?/)
     expect(new URL(path, 'http://localhost').searchParams.get('segment_id')).toBe('8')
-    return { ...scope, items: [fact, { ...fact, sequence: 2, address_id: 24, source_ip: '192.0.2.1' }, { ...fact, sequence: 3, radio_event: null, parse_state: 'UNSUPPORTED', message: 'MR reboot message' }, { ...fact, sequence: 4, radio_event: null, parse_state: 'UNSUPPORTED', received_ns: String(BigInt(receiveTime) + 987654321n), message: 'MR reboot complete' }, { ...fact, sequence: 5, radio_event: { family: 'IFNET', event_type: 'IFNET_PHY_UPDOWN', state: 'PARSED', interface_type: 'RADIO', interface_name: 'WLAN-Radio1/0/1', physical_state: 'DOWN' }, message: 'Physical state on WLAN-Radio1/0/1 changed to down' }, { ...fact, sequence: 6, received_ns: String(BigInt(receiveTime) - 1n), radio_event: { family: 'WMESH', event_type: 'MESH_LINKUP', state: 'PARSED', peer_mac: '0200-0000-0001' }, message: 'link established' }, { ...fact, sequence: 7, received_ns: String(BigInt(receiveTime) + 1n), radio_event: { family: 'WMESH', event_type: 'MESH_LINKDOWN', state: 'PARSED', peer_mac: '0200-0000-0001' }, message: 'link disconnected' }], has_more: false, next_cursor: null }
+    return { ...scope, items: [fact, { ...fact, sequence: 2, address_id: 24, source_ip: '192.0.2.1' }, { ...fact, sequence: 3, radio_event: null, message: 'MR reboot message' }, { ...fact, sequence: 4, radio_event: null, received_ns: String(BigInt(receiveTime) + 987654321n), message: 'MR reboot complete' }, { ...fact, sequence: 5, radio_event: { family: 'IFNET', event_type: 'IFNET_PHY_UPDOWN', state: 'PARSED', interface_type: 'RADIO', interface_name: 'WLAN-Radio1/0/1', physical_state: 'DOWN' }, message: 'Physical state on WLAN-Radio1/0/1 changed to down' }, { ...fact, sequence: 6, received_ns: String(BigInt(receiveTime) - 1n), radio_event: { family: 'WMESH', event_type: 'MESH_LINKUP', state: 'PARSED', peer_mac: '0200-0000-0001' }, message: 'link established' }, { ...fact, sequence: 7, received_ns: String(BigInt(receiveTime) + 1n), radio_event: { family: 'WMESH', event_type: 'MESH_LINKDOWN', state: 'PARSED', peer_mac: '0200-0000-0001' }, message: 'link disconnected' }], has_more: false, next_cursor: null }
   })
   const wrapper = shallowMount(GroundArchiveWmeshSwitches, { props: { nativeMode: true, nativeScope: binding, siteId: '41', mrId: '', startTime: '2026-12-22T00:00:00Z', endTime: '2026-12-22T00:01:00Z' } })
   try {
@@ -118,7 +118,7 @@ it('uses the selected backup management address and reads an approved native Sys
     await wrapper.get('[data-testid="native-wmesh-read"]').trigger('click'); await flushPromises()
     expect(wrapper.findAll('details')).toHaveLength(2)
     expect(wrapper.get('details').text()).toContain('MR reboot message')
-    expect(wrapper.get('details').text()).toContain('UNSUPPORTED')
+    expect(wrapper.get('details').text()).toContain('rfc3164 / PARSED')
     expect(wrapper.get('details').text()).not.toContain('original switch')
     const selectedRow = wrapper.findAll('details')[1]!
     expect(selectedRow.text()).toContain('2026-12-22T00:00:10.987654321Z')
@@ -329,7 +329,7 @@ it('pages local MR Raw task history within the selected receive window without d
   }finally{wrapper.unmount()}
 })
 
-it('reads reconciled peer MR history in the selected visible window and verifies its separate Raw route', async () => {
+it('reads paged peer MR history and verified Raw independently of WMESH filters', async () => {
   runtime.binding = binding; setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: '41', revision: binding.launchId })
   const token = { site_id: 41, launch_id: binding.launchId }
@@ -362,8 +362,14 @@ it('reads reconciled peer MR history in the selected visible window and verifies
   const wrapper=shallowMount(GroundArchiveWmeshSwitches,{props:{nativeMode:true,nativeScope:binding,siteId:'41',mrId:'',startTime:'2026-12-22T00:00:00Z',endTime:'2026-12-22T00:01:00Z'}})
   try {
     await flushPromises()
-    const vm=wrapper.vm as unknown as {nativeDevice:string;nativeAddress:string}
+    const vm=wrapper.vm as unknown as {nativeDevice:string;nativeAddress:string;nativeMac:string;nativeKeyword:string}
     vm.nativeDevice='21';await flushPromises();vm.nativeAddress='23';await flushPromises()
+    vm.nativeMac='02:00';await flushPromises()
+    expect(wrapper.get('[data-testid="native-wmesh-enrolled"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="imported-mr-mesh-history"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="native-mr-mesh-history"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[data-testid="mr-complete-local-history"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="mr-complete-peer-history"]').exists()).toBe(true)
     await wrapper.get('[data-testid="imported-mr-mesh-history"]').trigger('click');await flushPromises()
     expect(wrapper.text()).toContain('其他电脑回传 MR 事实与原始证据已核对')
     expect(wrapper.get('[data-testid="native-mr-mesh-history-source"]').text()).toContain('其他电脑回传（MACHINE_RETURN_RECONCILED）')
@@ -377,15 +383,22 @@ it('reads reconciled peer MR history in the selected visible window and verifies
     const rawFetch=vi.fn(async (_input:RequestInfo|URL,_init?:RequestInit)=>rawResponse())
     let finishOld!:(response:Response)=>void
     rawFetch.mockImplementationOnce(()=>new Promise(resolve=>{finishOld=resolve}))
+    let finishCurrent!:(response:Response)=>void
+    rawFetch.mockImplementationOnce(()=>new Promise(resolve=>{finishCurrent=resolve}))
     vi.stubGlobal('fetch',rawFetch)
     const rawActions=()=>wrapper.findAll('[data-testid="native-mr-mesh-raw"]')
     await rawActions()[0]!.trigger('click')
     await rawActions()[1]!.trigger('click')
     expect(rawFetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true)
     expect(String(rawFetch.mock.calls[1]?.[0])).toContain('/history-index/mr-mesh-return/9007199254740993/raw?')
+    vm.nativeKeyword='only WMESH logs';await flushPromises()
+    expect(rawFetch.mock.calls[1]?.[1]?.signal?.aborted).toBe(false)
+    finishCurrent(rawResponse())
     await vi.waitFor(()=>expect(wrapper.findAll('details')[1]!.get('pre').text()).toBe('verified mr mesh raw'))
     finishOld(rawResponse());await flushPromises()
     expect(wrapper.findAll('details')[0]!.find('pre').exists()).toBe(false)
+    expect(wrapper.findAll('details')[1]!.get('pre').text()).toBe('verified mr mesh raw')
+    vm.nativeMac='0200-0000-0001';await flushPromises()
     expect(wrapper.findAll('details')[1]!.get('pre').text()).toBe('verified mr mesh raw')
     const next='[data-testid="imported-mr-mesh-next"]'
     await wrapper.get(next).trigger('click');await flushPromises()
@@ -410,8 +423,9 @@ it('reads reconciled peer MR history in the selected visible window and verifies
     rawFetch.mockImplementationOnce(()=>new Promise((_resolve,reject)=>{rejectOld=reject}))
     await rawActions()[0]!.trigger('click')
     const staleSignal=rawFetch.mock.calls.at(-1)?.[1]?.signal
-    await wrapper.setProps({nativeScope:undefined});await flushPromises()
+    await wrapper.setProps({endTime:'2026-12-22T00:02:00Z'});await flushPromises()
     expect(staleSignal?.aborted).toBe(true)
+    await wrapper.setProps({nativeScope:undefined});await flushPromises()
     rejectOld(new Error('late raw failure'));await flushPromises()
     expect(wrapper.text()).not.toContain('late raw failure')
     expect(wrapper.find(next).exists()).toBe(false)
