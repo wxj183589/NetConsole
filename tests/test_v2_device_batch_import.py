@@ -21,6 +21,8 @@ def workbook_bytes_for_device_import(*, multiple=False, invalid_row=False):
             second.append(())
             second.append((None, "Invalid Switch", "not an address", "switch"))
             second.append(("bad backup", "Invalid Backup", "192.0.2.47", "switch"))
+            second.append(("224.0.0.1", "Multicast Backup", "192.0.2.48", "switch"))
+            second.append((None, "Unspecified Primary", "::", "switch"))
         workbook.create_sheet("Hidden").sheet_state = "hidden"
     stream = BytesIO()
     workbook.save(stream)
@@ -87,6 +89,8 @@ def test_native_import_selects_one_visible_sheet_and_commits_only_its_rows(admit
         assert invalid["errors"] == [
             {"line": 4, "field": "primary_address", "message": "管理地址必须为合法单个IP"},
             {"line": 5, "field": "backup_address", "message": "管理地址必须为合法单个IP"},
+            {"line": 6, "field": "backup_address", "message": "禁止未指定/组播/广播地址"},
+            {"line": 7, "field": "primary_address", "message": "禁止未指定/组播/广播地址"},
         ]
         assert invalid["preview_digest"] is None
         rejected = client.post(prefix, params=scope, headers=headers, json=bad_payload | {"preview_digest": "0" * 64})
