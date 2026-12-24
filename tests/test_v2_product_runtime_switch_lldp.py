@@ -52,12 +52,16 @@ def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary
     payload = good
     expected_name = "PEER" if vendor == "ZTE" else "NEIGHBOR"
     zte_current = dict(zte)
+    timeout_command = None
     calls = []
     blocked,entered,release=Event(),Event(),Event()
     class Host:
         host = "192.0.2.82"
         def send_command_timing(self, command, **kw):
             calls.append(command)
+            if command == timeout_command:
+                from netmiko.exceptions import ReadTimeout
+                raise ReadTimeout("synthetic command timed out")
             if blocked.is_set():
                 entered.set()
                 assert release.wait(8)
@@ -153,6 +157,20 @@ def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary
             evidence=owner.read_collection_evidence(int(failed.json()["task_id"]))
             assert evidence.payload==payload and evidence.task.state=="RAW_ONLY"
             assert client.get(path,params=params,headers=headers).json()["items"][0]["neighbor_sysname"]==expected_name
+            if vendor == "ZTE":
+                zte_current = dict(zte)
+                timeout_command = "show lldp entry"
+                partial = raw._zte_lldp_payload({key: zte[key] for key in raw._ZTE_LLDP_COMMANDS[:2]})
+                next_scope=prepare("9"*32)["scope"]
+                assert private({"command":"provide-switch-lldp-credential","request_id":"9"*32,
+                    "scope":next_scope,"port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+                timed=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-switch-request":"9"*32})
+                assert timed.status_code==200 and timed.json()["status"]=="raw_only"
+                timeout_proof=owner.read_collection_evidence(int(timed.json()["task_id"]))
+                assert timeout_proof.payload==partial and timeout_proof.task.state=="RAW_ONLY"
+                assert timeout_proof.item.fact_count is None
+                assert client.get(path,params=params,headers=headers).json()["items"][0]["neighbor_sysname"]==expected_name
+                timeout_command = None
             payload=good
             if vendor == "ZTE":
                 zte_current = dict(zte)
@@ -338,3 +356,13 @@ def test_two_selected_lldp_switches_share_finite_scheduler_and_exact_task_owners
         assert f.runtime.collector_guard_drained
         assert prepare("d"*32,device_a,alternate)["status"]=="prepared"
         assert owner.cancel("d"*32)
+
+
+def test_zte_first_read_timeout_is_not_swallowed():
+    from netmiko.exceptions import ReadTimeout
+    class Unavailable:
+        def send_command_timing(self, command, **kwargs):
+            assert command == "show version"
+            raise ReadTimeout("synthetic first command timed out")
+    with pytest.raises(ReadTimeout):
+        raw._capture_zte_lldp(Unavailable(), ResourceBudget(), lambda: ResourceSample(disk_free_bytes=1<<40), Event())

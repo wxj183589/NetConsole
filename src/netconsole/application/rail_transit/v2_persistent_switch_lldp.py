@@ -247,7 +247,10 @@ def _capture_zte_lldp(session, budget, sample, stop):
             outputs = candidate
             if command == "show version" and not _zte_lldp_identity(output):
                 break
-        except (OSError, ValueError, RuntimeError):
+        except Exception:
+            # Netmiko ReadTimeout and other transport errors are not
+            # necessarily OSError/RuntimeError. Preserve the completed prefix;
+            # the strict verifier will refuse to publish a partial observation.
             if not payload:
                 raise
             break
