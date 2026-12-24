@@ -9,11 +9,11 @@ import type { SharedConfigDiffModel } from '../../components/config-diff/configD
 import ConfigDiffViewer from '../../components/config-diff/ConfigDiffViewer.vue'
 import { configCollectionDiffModel } from './configDiffAdapter'
 import { activeSiteContext } from '../../stores/siteContext'
-import { currentAppLocale } from '../../i18n/runtime'
+import { currentAppLocale, t } from '../../i18n/runtime'
 import { getRuntimeConfig,getPlatformAdapter,onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { listIntegerInventory,getIntegerInventoryDetail,type InventoryDevice,type InventoryDetail } from '../../api/v2DeviceInventory'
-import { listNativeConfigHistory,readNativeConfigContent,compareNativeConfigs,exportNativeConfig,type ConfigTarget,type ConfigHistoryItem,type NativeConfigContent,type ConfigSnapshotChoice,readConfigBatch,previewConfigBatch,type ConfigBatchStatus } from '../../api/v2ConfigSnapshot'
+import { listNativeConfigHistory,readNativeConfigContent,compareNativeConfigs,exportNativeConfig,type ConfigTarget,type ConfigHistoryItem,type NativeConfigContent,type ConfigSnapshotChoice,readConfigBatch,previewConfigBatch,type ConfigBatchStatus,type ConfigBatchItem } from '../../api/v2ConfigSnapshot'
 
 function configuredScope() {
   const cfg=getRuntimeConfig()
@@ -189,15 +189,28 @@ async function collect() {
   }catch{if(!disposed&&same(scope)&&current===generation)error.value='配置采集未确认完成'}
   finally{if(current===generation)busy.value=false}
 }
-async function view(row:ConfigHistoryItem) {
-  const scope=target(),chosenType=snapshotType.value
-  if(!scope||row.outcome!=='OBSERVED')return
+async function openPersistedSnapshot(scope:ConfigTarget,taskId:string,stillSelected:()=>boolean) {
+  const chosenType=snapshotType.value
   contentRequest?.abort();const call=contentRequest=new AbortController()
-  content.value=undefined;crossModel.value=undefined;comparisonRequest?.abort()
+  content.value=undefined;crossModel.value=undefined;comparisonRequest?.abort();comparing.value=false
+  error.value='';message.value=''
+  const current=()=>scopeSame(scope)&&stillSelected()&&!call.signal.aborted&&contentRequest===call
   try{
-    const value=await readNativeConfigContent(scope,row.task_id,call.signal)
-    if(!disposed&&same(scope)&&!call.signal.aborted&&contentRequest===call){content.value=value;resultKind.value=chosenType}
-  }catch{if(!disposed&&same(scope)&&!call.signal.aborted)error.value='快照完整性未确认，正文未显示'}
+    const value=await readNativeConfigContent(scope,taskId,call.signal)
+    if(current()){content.value=value;resultKind.value=chosenType}
+  }catch{if(current())error.value='快照完整性未确认，正文未显示'}
+}
+function view(row:ConfigHistoryItem) {
+  const scope=target()
+  if(scope&&row.outcome==='OBSERVED')return openPersistedSnapshot(scope,row.task_id,()=>same(scope))
+}
+function viewBatchSnapshot(item:ConfigBatchItem) {
+  const scope=context(),batchId=group.value?.batch_id,taskId=item.task_id
+  if(!scope||!batchId||item.state!=='observed'||!taskId)return
+  const stillPresent=()=>group.value?.batch_id===batchId&&group.value.items.some(row=>
+    row.state==='observed'&&row.device_id===item.device_id&&row.address_id===item.address_id&&
+    row.task_id===taskId&&row.session_id===item.session_id&&row.raw_receipt_sha256===item.raw_receipt_sha256)
+  if(stillPresent())return openPersistedSnapshot({...scope,deviceId:item.device_id,addressId:item.address_id},taskId,stillPresent)
 }
 function chooseSnapshot(row:ConfigHistoryItem,side:'left'|'right'){
   const scope=target(),device=selected.value?.device
@@ -314,10 +327,12 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
       <el-button type="warning" :disabled="!group?.batch_id||!['preflight','running'].includes(group.status)" @click="refreshGroup(group?.batch_id??undefined,true)">停止批次</el-button></div></div>
     <div v-for="(item,index) in groupTargets" :key="item.device_id+':'+item.address_id">{{item.name}} · {{item.role==='PRIMARY'?'主':'备'}} {{item.address}} <el-button link :disabled="groupBusy" @click="groupTargets.splice(index,1)">移除</el-button></div>
     <el-alert v-if="group?.status==='drain_unconfirmed'" title="原采集资源尚未确认关闭，不能继续提交，请在任务中心核验。" type="warning" :closable="false"/>
-    <div v-for="item in group?.items??[]" :key="item.device_id+':'+item.address_id">{{item.role==='PRIMARY'?'主':'备'}} {{item.address}} · {{batchStateLabel[item.state]}} · Task {{item.task_id||'—'}} · Session {{item.session_id||'—'}} · Facts {{item.fact_count??'—'}} · Raw receipt {{item.raw_receipt_sha256||'—'}}</div>
+    <div v-for="item in group?.items??[]" :key="item.device_id+':'+item.address_id">{{item.role==='PRIMARY'?'主':'备'}} {{item.address}} · {{batchStateLabel[item.state]}} · Task {{item.task_id||'—'}} · Session {{item.session_id||'—'}} · Facts {{item.fact_count??'—'}} · Raw receipt {{item.raw_receipt_sha256||'—'}}
+      <el-button v-if="item.state==='observed'&&item.task_id" link type="primary" :icon="View" @click="viewBatchSnapshot(item)">{{t('config.batch.view_snapshot','查看本次快照')}}</el-button>
+    </div>
   </div>
   <div v-if="content||crossModel" class="content-card result-card">
-    <div class="card-heading"><div><h2>配置结果</h2><p>已核验的原始配置快照</p></div><div class="heading-actions">
+    <div class="card-heading"><div><h2>配置结果</h2><p v-if="content" data-testid="config-result-source">{{t('config.snapshot.source_device','设备 ID')}} {{content.device_id}} · {{t('config.snapshot.source_address','地址 ID')}} {{content.address_id}} · Task {{content.task_id}}</p><p v-else>已核验的原始配置快照</p></div><div class="heading-actions">
       <template v-if="content"><el-button @click="resultKind='running'">运行配置</el-button><el-button @click="resultKind='saved'">保存配置</el-button><el-button :disabled="!model" @click="resultKind='compare'">对比差异</el-button></template><el-button :loading="exporting" @click="exportDisplayed('txt')">导出 TXT</el-button><el-button :loading="exporting" @click="exportDisplayed('json')">导出 JSON</el-button><el-button @click="content=undefined;crossModel=undefined">清空</el-button>
     </div></div>
     <el-alert v-if="content&&!model" title="配置过大：正文可独立查看，暂不生成差异明细。" type="info" :closable="false"/>

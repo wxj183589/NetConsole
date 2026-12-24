@@ -19,8 +19,13 @@ it('selects a registered device backup address, runs ordinary native collection 
   const scope={site_id:m.site,launch_id:m.launch,device_id:'9007199254740994',address_id:'12'}
   const device={device_id:scope.device_id,name:'Synthetic switch',kind:'switch',org_id:null,retired:false,primary_address:'192.0.2.1',backup_address:'192.0.2.2'}
   const empty={items:[],next_cursor:null,has_more:false}
-  let captured=false, batchStarted=false, batchStopped=false
+  let captured=false, batchStarted=false, batchStopped=false, batchCompleted=false, contentFails=false
+  let deferredContent:Promise<unknown>|undefined
+  let finishContent:((value:unknown)=>void)|undefined
+  const batchContent={...scope,address_id:'11',task_id:'19',observed_at_ns:'3000000000000',
+    saved:'sysname BatchSaved',running:'sysname BatchRunning',comparison:null}
   const batchId="b".repeat(32)
+  let displayedBatchId=batchId, observedReceipt='d'.repeat(64)
   m.batch.mockImplementation(async()=>{batchStarted=true;return {status:"accepted",batchId}})
   m.request.mockImplementation(async()=>{captured=true;return {status:'observed'}})
   m.exportFile.mockResolvedValue({status:'saved'})
@@ -34,7 +39,20 @@ it('selects a registered device backup address, runs ordinary native collection 
       batchStopped=true
       return {...scope,batch_id:batchId,status:'cancelled',items:[{device_id:device.device_id,address_id:'12',role:'BACKUP',address:'192.0.2.2',state:'cancelled',reason:null,task_id:'17',session_id:'18',fact_count:null,raw_receipt_sha256:null}]}
     }
-    if(path.includes('/config-snapshot/batch?'))return {...scope,batch_id:batchStarted?batchId:null,status:batchStarted?(batchStopped?'cancelled':'running'):'idle',items:batchStarted?[{device_id:device.device_id,address_id:'12',role:'BACKUP',address:'192.0.2.2',state:batchStopped?'cancelled':'running',reason:null,task_id:'17',session_id:'18',fact_count:batchStopped?null:2,raw_receipt_sha256:batchStopped?null:'c'.repeat(64)}]:[]}
+    if(path.includes('/config-snapshot/batch?')){
+      if(batchCompleted)return {...scope,batch_id:displayedBatchId,status:'partial',items:[
+        {device_id:device.device_id,address_id:'11',role:'PRIMARY',address:'192.0.2.1',state:'observed',reason:null,task_id:'19',session_id:'20',fact_count:2,raw_receipt_sha256:observedReceipt},
+        {device_id:device.device_id,address_id:'12',role:'BACKUP',address:'192.0.2.2',state:'raw_only',reason:null,task_id:'17',session_id:'18',fact_count:null,raw_receipt_sha256:'c'.repeat(64)},
+      ]}
+      return {...scope,batch_id:batchStarted?batchId:null,status:batchStarted?(batchStopped?'cancelled':'running'):'idle',items:batchStarted?[{device_id:device.device_id,address_id:'12',role:'BACKUP',address:'192.0.2.2',state:batchStopped?'cancelled':'running',reason:null,task_id:'17',session_id:'18',fact_count:batchStopped?null:2,raw_receipt_sha256:batchStopped?null:'c'.repeat(64)}]:[]}
+    }
+    if(path.includes('/config-snapshot/19?')){
+      const query=new URL(path,'http://localhost').searchParams
+      expect(query.get('device_id')).toBe(device.device_id)
+      expect(query.get('address_id')).toBe('11')
+      if(contentFails)return {...batchContent,address_id:'12'}
+      return deferredContent??batchContent
+    }
     if(path.includes('/config-snapshot?'))return {...scope,address_id:new URL(path,'http://localhost').searchParams.get('address_id'),items:captured?[{task_id:'13',session_id:'14',observed_at_ns:'1000000000000',outcome:'OBSERVED',fact_count:2},{task_id:'15',session_id:'16',observed_at_ns:'2000000000000',outcome:'OBSERVED',fact_count:2}]:[]}
     if(path.includes('/config-snapshot/compare?')){
       const query=new URL(path,'http://localhost').searchParams
@@ -111,16 +129,77 @@ it('selects a registered device backup address, runs ordinary native collection 
     await flushPromises()
     expect(batchStopped).toBe(true)
     expect(wrapper.get('[data-testid="config-batch"]').text()).toContain('已取消')
+    expect(wrapper.findAll('button').filter(b=>b.text()==='查看本次快照')).toHaveLength(0)
+
+    batchCompleted=true
+    await wrapper.findAll('button').find(b=>b.text()==='刷新批次状态')!.trigger('click')
+    await flushPromises()
+    const batchViews=()=>wrapper.findAll('button').filter(b=>b.text()==='查看本次快照')
+    expect(batchViews()).toHaveLength(1)
+    await batchViews()[0]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="config-address"]').element).toHaveProperty('value','12')
+    expect(wrapper.text()).toContain('sysname BatchSaved')
+    expect(wrapper.get('[data-testid="config-result-source"]').text()).toBe(`设备 ID ${device.device_id} · 地址 ID 11 · Task 19`)
+    expect(wrapper.text()).not.toContain('sysname BatchRunning')
+    await wrapper.findAll('button').find(b=>b.text()==='运行配置')!.trigger('click')
+    expect(wrapper.text()).toContain('sysname BatchRunning')
+    await wrapper.findAll('button').find(b=>b.text()==='导出 TXT')!.trigger('click')
+    await flushPromises()
+    expect(m.exportFile).toHaveBeenLastCalledWith({kind:'snapshot',format:'txt',snapshot:{deviceId:device.device_id,addressId:'11',taskId:'19',configType:'running'}})
+
+    contentFails=true
+    await batchViews()[0]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('快照完整性未确认，正文未显示')
+    expect(wrapper.text()).not.toContain('sysname BatchRunning')
+    contentFails=false
+
+    for (const scenario of [
+      {name:'unchanged identity',id:batchId,receipt:'d'.repeat(64),visible:true},
+      {name:'changed batch ID only',id:'e'.repeat(32),receipt:'d'.repeat(64),visible:false},
+      {name:'changed observed receipt only',id:'e'.repeat(32),receipt:'f'.repeat(64),visible:false},
+    ]) {
+      deferredContent=new Promise(resolve=>{finishContent=resolve})
+      await batchViews()[0]!.trigger('click')
+      await flushPromises()
+      const [path,options]=m.api.mock.lastCall!
+      const request=new URL(path,'http://localhost')
+      expect(request.pathname).toMatch(/\/config-snapshot\/19$/)
+      expect(request.searchParams.get('site_id')).toBe(scope.site_id)
+      expect(request.searchParams.get('requested_launch_id')).toBe(scope.launch_id)
+      expect(wrapper.find('[data-testid="config-result-source"]').exists()).toBe(false)
+
+      displayedBatchId=scenario.id
+      observedReceipt=scenario.receipt
+      await wrapper.findAll('button').find(b=>b.text()==='刷新批次状态')!.trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="config-batch"]').text()).toContain(`Raw receipt ${scenario.receipt}`)
+      expect(options.signal.aborted,scenario.name).toBe(false)
+      finishContent!(batchContent)
+      await flushPromises()
+      expect(wrapper.find('[data-testid="config-result-source"]').exists(),scenario.name).toBe(scenario.visible)
+      expect(wrapper.text().includes('sysname BatchSaved'),scenario.name).toBe(scenario.visible)
+      expect(wrapper.findAll('button').some(b=>b.text()==='导出 TXT'),scenario.name).toBe(scenario.visible)
+      expect(wrapper.text()).not.toContain('快照完整性未确认，正文未显示')
+    }
+
+    deferredContent=new Promise(resolve=>{finishContent=resolve})
+    await batchViews()[0]!.trigger('click')
+    await flushPromises()
 
     m.api.mockClear()
     m.launch='b'.repeat(32)
     scope.launch_id=m.launch
     for(const listener of m.listeners)listener({state:'ready'})
+    finishContent?.(batchContent)
     await flushPromises()
     expect(wrapper.text()).toContain('正在等待局点重新绑定')
     expect(wrapper.text()).not.toContain('执行受控备份升级')
     expect(wrapper.find('[data-testid="config-address"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('sysname B')
+    expect(wrapper.text()).not.toContain('sysname BatchRunning')
+    expect(wrapper.text()).not.toContain('sysname BatchSaved')
     expect(wrapper.find('[data-testid="config-diff"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="left-snapshot-choice"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="right-snapshot-choice"]').exists()).toBe(false)
