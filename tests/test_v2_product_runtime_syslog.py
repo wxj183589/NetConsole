@@ -1041,6 +1041,25 @@ def test_runtime_syslog_bounded_preview_retains_every_fact_for_cold_paging(monke
     from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
     from netconsole.services.local_network_services.syslog_facts_parser import _payload_fields
 
+    # Scoped retained Python object-size sample, excluding allocator/RSS/OS cache.
+    from dataclasses import fields, is_dataclass
+    from sys import getsizeof
+    owners=[]
+    begin=desktop._NativeRunHandoff.begin
+    def remember_owner(self):
+        begin(self);owners.append(self)
+    monkeypatch.setattr(desktop._NativeRunHandoff,"begin",remember_owner)
+    def retained_size(*roots):
+        seen=set()
+        def visit(obj):
+            if id(obj) in seen:return 0
+            seen.add(id(obj));size=getsizeof(obj)
+            if isinstance(obj,dict):return size+sum(visit(k)+visit(v) for k,v in obj.items())
+            if isinstance(obj,(tuple,list,set,frozenset)):return size+sum(map(visit,obj))
+            if is_dataclass(obj) and not isinstance(obj,type):
+                return size+sum(visit(getattr(obj,f.name)) for f in fields(obj))
+            return size
+        return sum(map(visit,roots))
     owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     for module in (raw,history,segment):
@@ -1085,9 +1104,15 @@ def test_runtime_syslog_bounded_preview_retains_every_fact_for_cold_paging(monke
                     assert all(row["state"]=="RUNNING" for row in preview["tasks"])
                     if i==128:first_ids=[row["task_id"] for row in preview["tasks"]]
                     if i==129:assert [row["task_id"] for row in preview["tasks"][:-1]]==first_ids[1:]
+        writer=owners[0].writer
+        print("SYSLOG_RETAINED_ACTIVE",retained_size(writer._collection_tasks,writer._collection_entries))
+        del writer
         stopped=client.post(endpoint+"/stop",params=scope,headers=headers)
         assert stopped.status_code==200,stopped.text
         assert stopped.json()["confirmed_facts"]==amount
+        print("SYSLOG_RETAINED_CLOSED",retained_size(owners[0]._collection_tasks,owners[0]._collection_entries))
+        assert not owners[0]._collection_entries  # enrolled owner uses durable cold History instead
+        assert len(owners[0].collection_tasks())==amount
         preview=current_tasks()
         assert preview["tasks_total_count"]==amount and preview["tasks_has_more"]
         assert len(preview["tasks"])==128 and all(row["outcome"]=="OBSERVED" for row in preview["tasks"])
