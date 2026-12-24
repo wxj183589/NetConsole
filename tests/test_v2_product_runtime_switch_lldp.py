@@ -24,11 +24,11 @@ from test_v2_product_runtime_optical import ordinary  # noqa: F401
 from test_v2_persistent_switch_lldp import _HEADER, _ROW, _END
 
 
-def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary, monkeypatch):
+@pytest.mark.parametrize("vendor", ["H3C", "ZTE"])
+def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary, monkeypatch, vendor):
     f = ordinary
     site = f.site
     device = site.register_device("Ordinary switch", kind="switch")
-    write_device_metadata(site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
     primary = site.register_management_address(device, "PRIMARY", "192.0.2.81")
     backup = site.register_management_address(device, "BACKUP", "192.0.2.82")
     monkeypatch.setattr(raw,"pin_persistent_windows_root",admission.pin_persistent_windows_root)
@@ -43,7 +43,15 @@ def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary
         pytest.fail("ordinary LLDP may not open external grant")
         yield
     monkeypatch.setattr(fixed,"_hold_native_grant",external)
-    payload = _HEADER+_ROW+_END
+    from test_v2_persistent_switch_ports import _zte_outputs
+    zte = _zte_outputs()
+    zte = {key: zte[key] for key in raw._ZTE_LLDP_COMMANDS}
+    for key in raw._ZTE_LLDP_COMMANDS[1:]:
+        zte[key] = "ZXR10#" + key + "\n" + zte[key] + "ZXR10#\n"
+    good = raw._zte_lldp_payload(zte) if vendor == "ZTE" else _HEADER+_ROW+_END
+    payload = good
+    expected_name = "PEER" if vendor == "ZTE" else "NEIGHBOR"
+    zte_current = dict(zte)
     calls = []
     blocked,entered,release=Event(),Event(),Event()
     class Host:
@@ -53,10 +61,11 @@ def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary
             if blocked.is_set():
                 entered.set()
                 assert release.wait(8)
-            return payload.decode()
+            return zte_current[command] if vendor == "ZTE" else payload.decode()
     host = Host()
     @contextmanager
     def session(slot, *, credential_provider, **kw):
+        assert kw["vendor"] == vendor and slot.vendor == vendor
         assert credential_provider(slot).slot == slot
         assert slot.approved_address == host.host
         yield host
@@ -74,6 +83,8 @@ def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary
         return private({"command":"prepare-runtime-collection","operation":"switch-lldp","request_id":token,
             "site_id":str(site.site_id),"launch_id":f.launch,"device_id":str(device),"address_id":str(target)})
     assert prepare("a"*32,f.other_address)["status"]=="failed"
+    assert prepare("f"*32)["status"]=="failed" and not calls
+    write_device_metadata(site, device, vendor=vendor, model=None, serial=None, expected_updated_at_ns=None)
     assert prepare("b"*32)["status"]=="prepared"
     scope=json.loads(output.getvalue().splitlines()[-1])["scope"]
     assert scope["role"]=="BACKUP" and scope["address"]==host.host
@@ -123,11 +134,17 @@ def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary
             response=client.get(f"/api/v2/integer/collection-history/{task_id}/raw",params=query,headers=headers)
             assert response.status_code==200 and response.content==payload
             current=client.get(path,params=params,headers=headers).json()
-            assert current["items"][0]["neighbor_sysname"]=="NEIGHBOR"
+            assert current["items"][0]["neighbor_sysname"]==expected_name
             assert int(current["observed_at_ns"])==proof.item.observed_at_ns
             assert client.get(path,params=params|{"address_id":str(primary)},headers=headers).json()["status"]=="absent"
             assert owner.task_snapshot()["tasks"][0]["operation"]=="SWITCH_LLDP"
+            if vendor == "ZTE":
+                assert calls == [*raw._ZTE_LLDP_COMMANDS, "closed"]
+                assert current["items"][0]["neighbor_ip"] == "192.0.2.27"
             payload=b"% Unrecognized command"
+            if vendor == "ZTE":
+                zte_current["show version"] = "% Unrecognized command"
+                payload = raw._zte_lldp_payload({"show version": zte_current["show version"]})
             next_scope=prepare("c"*32)["scope"]
             assert private({"command":"provide-switch-lldp-credential","request_id":"c"*32,
                 "scope":next_scope,"port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
@@ -135,8 +152,11 @@ def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary
             assert failed.status_code==200 and failed.json()["status"]=="raw_only"
             evidence=owner.read_collection_evidence(int(failed.json()["task_id"]))
             assert evidence.payload==payload and evidence.task.state=="RAW_ONLY"
-            assert client.get(path,params=params,headers=headers).json()["items"][0]["neighbor_sysname"]=="NEIGHBOR"
-            payload=_HEADER+_ROW+_END
+            assert client.get(path,params=params,headers=headers).json()["items"][0]["neighbor_sysname"]==expected_name
+            payload=good
+            if vendor == "ZTE":
+                zte_current = dict(zte)
+                payload = raw._zte_lldp_payload({"show version": zte["show version"]})
             blocked.set()
             next_scope=prepare("e"*32)["scope"]
             assert private({"command":"provide-switch-lldp-credential","request_id":"e"*32,
@@ -169,7 +189,7 @@ def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary
             item=next(row for row in index.json()["items"] if str(row["task_id"])==str(task["task_id"]))
             assert item["outcome"]=="CANCELLED" and item["role"]=="BACKUP" and item["raw_receipt_sha256"]==proof.item.raw_receipt_sha256
             assert str(item["session_id"])==str(task["session_id"]) and item["fact_count"] is None
-            assert client.get(path,params=params,headers=headers).json()["items"][0]["neighbor_sysname"]=="NEIGHBOR"
+            assert client.get(path,params=params,headers=headers).json()["items"][0]["neighbor_sysname"]==expected_name
             assert prepare("d"*32,primary)["scope"]["role"]=="PRIMARY"
             assert private({"command":"cancel-runtime-collection","operation":"switch-lldp","request_id":"d"*32,
                 "site_id":str(site.site_id),"launch_id":f.launch})["status"]=="cancelled"

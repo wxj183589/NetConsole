@@ -42,9 +42,12 @@ class ApprovedSwitchLldpSlot:
     raw_file_id: str
     receipt_file_id: str
     static_file_id: str | None = field(default=None, kw_only=True)
+    vendor: str = field(default="H3C", kw_only=True)
 
     def __post_init__(self) -> None:
         require_id(self.session_id)
+        if self.vendor not in ("H3C", "ZTE"):
+            raise ValueError("unsupported native LLDP vendor")
         ids = (self.dynamic_file_id, self.raw_directory_id, self.raw_file_id, self.receipt_file_id)
         if self.static_file_id is not None:
             ids += (self.static_file_id,)
@@ -135,6 +138,124 @@ def _pin_switch_dynamic(root, site, approval, held):
         _rollback_header(next(root.api.snapshot_chunks(handle, length), b""))
 
 
+_ZTE_LLDP_COMMANDS = ("show version", "show lldp neighbor brief", "show lldp entry")
+
+
+def _zte_lldp_payload(outputs):
+    commands = []
+    for command in _ZTE_LLDP_COMMANDS:
+        if command not in outputs:
+            break
+        raw = outputs[command].encode("utf-8")
+        commands.append({"command": command, "output": outputs[command], "bytes": len(raw), "sha256": sha256(raw).hexdigest()})
+    body = json.dumps({"kind": "zte-switch-lldp-commands", "schema": 1, "commands": commands},
+                      sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    if len(body) > _RAW_LIMIT:
+        raise ValueError("ZTE LLDP command Raw exceeds its bound")
+    return body
+
+
+def _zte_lldp_identity(output):
+    from netconsole.parsers.zte.zxr10 import parse_device_identity
+    identity = parse_device_identity(output)
+    return (identity.status == "OK" and identity.value.get("product_family") == "5960X-ES"
+            and identity.value.get("base_version") == "V2.00.20.03")
+
+
+def _verified_switch_lldp_raw(payload, vendor="H3C"):
+    """Reproduce exactly the explicitly qualified vendor observation."""
+    if vendor == "H3C":
+        return _verified_lldp_list_reply(payload.decode("utf-8"))
+    if vendor != "ZTE":
+        raise ValueError("unsupported LLDP receipt vendor")
+    from netconsole.parsers.zte import zxr10
+    body = json.loads(payload)
+    entries = body.get("commands") if isinstance(body, dict) else None
+    if not isinstance(entries, list) or len(entries) != len(_ZTE_LLDP_COMMANDS):
+        raise ValueError("ZTE LLDP Raw does not cover all commands")
+    outputs = {}
+    for command, entry in zip(_ZTE_LLDP_COMMANDS, entries, strict=True):
+        if (not isinstance(entry, dict) or entry.get("command") != command
+                or not isinstance(entry.get("output"), str)):
+            raise ValueError("ZTE LLDP Raw command differs")
+        outputs[command] = entry["output"]
+    if payload != _zte_lldp_payload(outputs) or not _zte_lldp_identity(outputs["show version"]):
+        raise ValueError("ZTE LLDP Raw or profile differs")
+    version_lines = [line.strip() for line in outputs["show version"].splitlines() if line.strip()]
+    prompt = version_lines[-1] if version_lines else ""
+    if not re.fullmatch(r"[A-Za-z0-9_.:/()-]{1,128}[>#]", prompt):
+        raise ValueError("ZTE version reply lacks terminal prompt")
+    framed = {}
+    for command in _ZTE_LLDP_COMMANDS[1:]:
+        value = outputs[command]
+        lines = [line.strip() for line in value.splitlines() if line.strip()]
+        # Netmiko can consume the previous prompt before beginning the next
+        # read; accept only the exact echo or its exact version-confirmed prompt.
+        if (len(lines) < 3 or lines[0] not in (command, prompt + command)
+                or lines[-1] != prompt or re.search(r"--\s*more\s*--|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", value, re.I)):
+            raise ValueError("ZTE LLDP has incomplete command framing")
+        framed[command] = lines[1:-1]
+    brief = zxr10.parse_lldp_brief(outputs[_ZTE_LLDP_COMMANDS[1]])
+    detail = zxr10.parse_lldp_entries(outputs[_ZTE_LLDP_COMMANDS[2]])
+    def checked(result, command):
+        if result.status not in ("OK", "NO_NEIGHBOR") or result.warnings:
+            raise ValueError("ZTE LLDP reported table not recognized")
+        if result.status == "NO_NEIGHBOR":
+            declared = [line for line in framed[command] if not re.fullmatch(r"[-=]+", line)]
+            if not declared or any(not re.fullmatch(
+                r"(?i)(?:no neighbors?\.?|no lldp entr(?:y|ies)\.?|neighbor number:\s*0|Local\s+Interface\s+Scope\s+Chassis\s+ID\s+Port\s+ID\s+Holdtime\s+System\s+Name)", line
+            ) for line in declared):
+                raise ValueError("ZTE LLDP zero was not explicitly reported")
+        rows = {}
+        for row in result.value:
+            key = tuple(str(row.get(field) or "").casefold() for field in ("local_interface", "chassis_id", "neighbor_interface"))
+            if not all(key) or key in rows:
+                raise ValueError("ZTE LLDP peer identity absent or duplicated")
+            rows[key] = row
+        return rows
+    left = checked(brief, _ZTE_LLDP_COMMANDS[1])
+    right = checked(detail, _ZTE_LLDP_COMMANDS[2])
+    # Never conflate peers or publish a snapshot with contradictory cardinality.
+    if left.keys() != right.keys():
+        raise ValueError("ZTE LLDP brief and entry peers differ")
+    rows = []
+    for key, first in left.items():
+        second = right[key]
+        row = {}
+        for field in ("local_interface", "neighbor_interface", "neighbor_mac", "neighbor_ip", "neighbor_sysname"):
+            a, b = first.get(field), second.get(field)
+            if a is not None and b is not None and a != b:
+                raise ValueError("ZTE LLDP peer fields differ between replies")
+            row[field] = b if b is not None else a
+        rows.append(row)
+    return tuple(rows)
+
+
+def _capture_zte_lldp(session, budget, sample, stop):
+    outputs = {}
+    payload = b""
+    for command in _ZTE_LLDP_COMMANDS:
+        try:
+            if stop.is_set() or not decide_pressure(sample(), budget).may_start_capture:
+                raise InterruptedError("ZTE LLDP capture stopped or held")
+            output = session.send_command_timing(command, read_timeout=12, last_read=2,
+                                                 strip_prompt=False, strip_command=False)
+            if not isinstance(output, str) or len(output.encode("utf-8")) > _RAW_LIMIT:
+                raise ValueError("ZTE LLDP output exceeds byte bound")
+            candidate = {**outputs, command: output}
+            payload = _zte_lldp_payload(candidate)
+            outputs = candidate
+            if command == "show version" and not _zte_lldp_identity(output):
+                break
+        except (OSError, ValueError, RuntimeError):
+            if not payload:
+                raise
+            break
+    if not payload:
+        raise ValueError("ZTE LLDP has no captured output")
+    return payload
+
+
 def capture_native_switch_lldp(
     approval: ApprovedSwitchLldpSlot, *, session, budget: ResourceBudget,
     sample: Callable[[], ResourceSample], stop: Event,
@@ -163,34 +284,40 @@ def capture_native_switch_lldp(
             raise InterruptedError("Switch LLDP cancelled before capture")
         if session.host != approval.approved_address:
             raise PermissionError("Switch LLDP session no longer matches its approved endpoint")
-        output = session.send_command_timing(
-            _LLDP_COMMAND, read_timeout=12, last_read=2, strip_prompt=False, strip_command=False,
-        )
-        if type(output) is not str or not 1 <= len(output) <= _RAW_LIMIT:
-            raise ValueError("Switch LLDP response is not bounded decoded text")
-        payload = output.encode("utf-8", errors="strict")
+        if approval.vendor == "ZTE":
+            payload = _capture_zte_lldp(session, budget, sample, stop)
+        else:
+            output = session.send_command_timing(
+                _LLDP_COMMAND, read_timeout=12, last_read=2, strip_prompt=False, strip_command=False,
+            )
+            if type(output) is not str or not 1 <= len(output) <= _RAW_LIMIT:
+                raise ValueError("Switch LLDP response is not bounded decoded text")
+            payload = output.encode("utf-8", errors="strict")
         if len(payload) > _RAW_LIMIT:
             raise ValueError("Switch LLDP response exceeds its byte limit")
         observed_at_ns = time_ns()
         receipt = _switch_lldp_receipt(
-            approval.request, approval.approved_address, approval.session_id, payload, observed_at_ns,
+            approval.request, approval.approved_address, approval.session_id, payload, observed_at_ns, vendor=approval.vendor,
         )
         persist(payload, receipt)
         return ApprovedSwitchLldpProjection(
             approval.reservation, approval.request, approval.approved_address, approval.session_id,
             approval.dynamic_file_id, approval.raw_directory_id, approval.raw_file_id,
             approval.receipt_file_id, sha256(receipt).hexdigest(), static_file_id=approval.static_file_id,
-            observed_at_ns=observed_at_ns,
+            observed_at_ns=observed_at_ns, vendor=approval.vendor,
         )
 
 
 def _switch_lldp_receipt(
-    request: IntegerTracksideSwitchRequest, address: str, session_id: int, raw: bytes, stamp: int,
+    request: IntegerTracksideSwitchRequest, address: str, session_id: int, raw: bytes, stamp: int, *, vendor="H3C",
 ) -> bytes:
+    if vendor not in ("H3C", "ZTE"):
+        raise ValueError("unsupported LLDP receipt vendor")
     return json.dumps({
         "kind": "switch-lldp", "schema": 1, "request": asdict(request), "address": address,
         "session_id": require_id(session_id), "observed_at_ns": require_id(stamp),
         "size": len(raw), "raw_sha256": sha256(raw).hexdigest(),
+        **({"vendor": "ZTE"} if vendor == "ZTE" else {}),
     }, sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
@@ -228,10 +355,10 @@ def publish_native_switch_lldp(approval: ApprovedSwitchLldpProjection) -> int:
             raise ValueError("Switch LLDP native Raw receipt is empty or unapproved")
         metadata = json.loads(receipt)
         stamp = require_id(metadata.get("observed_at_ns") if type(metadata) is dict else None)
-        if (approval.observed_at_ns is not None and stamp != approval.observed_at_ns) or receipt != _switch_lldp_receipt(request, approval.approved_address, approval.session_id, payload, stamp):
+        if (approval.observed_at_ns is not None and stamp != approval.observed_at_ns) or receipt != _switch_lldp_receipt(request, approval.approved_address, approval.session_id, payload, stamp, vendor=approval.vendor):
             raise ValueError("Switch LLDP Raw bytes, timestamp or integer scope do not match receipt")
         try:
-            rows = _verified_lldp_list_reply(payload.decode("utf-8"))
+            rows = _verified_switch_lldp_raw(payload, approval.vendor)
             if len(rows) > 1000:
                 raise ValueError("Switch LLDP exceeds bounded verified observations")
             neighbors = json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=True)

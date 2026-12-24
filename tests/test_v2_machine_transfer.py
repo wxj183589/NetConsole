@@ -492,12 +492,12 @@ def test_recovery_of_return_requires_exact_package_and_independent_authority(iso
     assert child._machine_export_delta(destination, 506, 1, 1, resources) == ([], 2, {9001}, 2)
 
 
-def _native_lldp_return_fixture(site, source, generation, device, local_device, stamp, terminal, payload, *, native_path_ids=False):
+def _native_lldp_return_fixture(site, source, generation, device, local_device, stamp, terminal, payload, *, native_path_ids=False, vendor="H3C"):
     from threading import Event
     from netconsole.application.rail_transit.v2_integer_trackside_switch import (
-        IntegerTracksideSwitchRequest, _verified_lldp_list_reply,
+        IntegerTracksideSwitchRequest,
     )
-    from netconsole.application.rail_transit.v2_persistent_switch_lldp import _switch_lldp_receipt
+    from netconsole.application.rail_transit.v2_persistent_switch_lldp import _switch_lldp_receipt, _verified_switch_lldp_raw
     from netconsole.core.v2_integer_identity import SourceDeviceKey
     from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
     from netconsole.repositories.v2_persistent_collection_tasks import (
@@ -517,8 +517,8 @@ def _native_lldp_return_fixture(site, source, generation, device, local_device, 
     )
     transition_collection_task(owner, admission, expected="ADMITTED", state="RUNNING")
     request = IntegerTracksideSwitchRequest(site.site_id, source, generation, local_device, device, address_id, "BACKUP")
-    receipt = _switch_lldp_receipt(request, address, admission.session_id, payload, stamp)
-    rows = list(_verified_lldp_list_reply(payload.decode()))
+    receipt = _switch_lldp_receipt(request, address, admission.session_id, payload, stamp, vendor=vendor)
+    rows = list(_verified_switch_lldp_raw(payload, vendor))
     locator = f"switch_lldp/session-{admission.session_id}/1.raw"
     path = site.directory / "raw" / locator
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -2664,7 +2664,7 @@ def test_catalog_child_mesh_machine_return_schema_roundtrip(request,tmp_path,mon
     assert not duplicate.imported and duplicate.task_bindings==imported.task_bindings
 
 
-@pytest.mark.parametrize("stage",["normal","before_raw","after_facts","after_ledger"])
+@pytest.mark.parametrize("stage",["normal","before_raw","after_facts","after_ledger","normal_zte"])
 def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,enrolled,stage):
     from io import StringIO
     from types import SimpleNamespace
@@ -2686,7 +2686,16 @@ def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,e
     source,generation=selected.source_id,selected.generation_id
     payload=(b"<TEST-SW>display lldp neighbor-information list\r\nLocal Interface    Neighbor Sysname    Neighbor Interface    Management Address\r\n"
              b"GE1/0/1            NEIGHBOR            GE1/0/2               192.0.2.20\r\n<TEST-SW>\r\n")
-    fixture,receipt=_native_lldp_return_fixture(site,source,generation,new_device,new_device,100,110,payload,native_path_ids=True)
+    vendor = "ZTE" if stage == "normal_zte" else "H3C"
+    if vendor == "ZTE":
+        from test_v2_persistent_switch_ports import _zte_outputs
+        from netconsole.application.rail_transit import v2_persistent_switch_lldp as zte_lldp
+        outputs = _zte_outputs()
+        selected = {key: outputs[key] for key in zte_lldp._ZTE_LLDP_COMMANDS}
+        for command in zte_lldp._ZTE_LLDP_COMMANDS[1:]:
+            selected[command] = command + "\n" + selected[command] + "ZXR10#\n"
+        payload = zte_lldp._zte_lldp_payload(selected)
+    fixture,receipt=_native_lldp_return_fixture(site,source,generation,new_device,new_device,100,110,payload,native_path_ids=True,vendor=vendor)
     exchange=tmp_path/"lldp-exchange";exchange.mkdir()
     with pin(sender.enrollment.root) as root:
         destination=SimpleNamespace(canonical_root=exchange,api=root.api,acl=root.acl,volume_id=root.volume_id,file_id="f"*32)
@@ -2774,7 +2783,7 @@ def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,e
                 assert tuple(db.iterdump())==original_state
         assert action(receiver,"import-lldp-transfer")=="imported"
         assert not marker.exists() and ledger_path.read_bytes()==ledger_before
-    elif stage!="normal":
+    elif stage not in {"normal","normal_zte"}:
         helper="_write_raw" if stage=="before_raw" else "finish_collection_task"
         original=getattr(transfer,helper)
         def fail(*_a,**_k):

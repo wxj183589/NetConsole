@@ -75,7 +75,7 @@ class RuntimeSwitchLldpOwner(RuntimeFiniteSshDrainOwner, ProductSwitchLldpOwner)
             if _read_current_switch_address(db, request) != (grant.slot.approved_address,):
                 raise PermissionError("runtime LLDP selected target changed")
         from netconsole.application.rail_transit.v2_persistent_switch_ports import confirmed_switch_port_vendor
-        if confirmed_switch_port_vendor(site, request.device_id) != "H3C":
+        if confirmed_switch_port_vendor(site, request.device_id) != grant.slot.vendor:
             raise PermissionError("runtime LLDP confirmed vendor changed")
         current = read_collection_task(site, grant.admission.task_id)
         if current is None or (current.session_id, current.operation, current.state) != (
@@ -147,14 +147,13 @@ class ProductRuntimeSwitchLldpCoordinator(BoundedSwitchPreparations, RuntimeFini
             raise PermissionError("runtime LLDP selection is not a switch")
         from netconsole.application.rail_transit.v2_persistent_switch_ports import confirmed_switch_port_vendor
         with runtime.hold_site() as (site, _, __):
-            if confirmed_switch_port_vendor(site, device_id) != "H3C":
-                raise PermissionError("standalone LLDP is not yet supported for this switch vendor")
+            vendor = confirmed_switch_port_vendor(site, device_id)
         allocated = runtime.allocate_target(device_id, address_id, self.operation)
         with runtime.hold_site() as (site, root, held), runtime.hold_local_source(site) as identity:
             target = resolve_runtime_target(site, device_id, address_id, source_id=identity.source_id, generation_id=identity.generation_id)
             if target != allocated or target.kind != preview.kind or (target.address, target.role) != (preview.address, preview.role):
                 raise PermissionError("runtime LLDP selected target changed during allocation")
-            if confirmed_switch_port_vendor(site, device_id) != "H3C":
+            if confirmed_switch_port_vendor(site, device_id) != vendor:
                 raise PermissionError("runtime LLDP confirmed vendor changed during allocation")
             qualify_runtime_switch_lldp(site)
             request = IntegerTracksideSwitchRequest(
@@ -171,7 +170,7 @@ class ProductRuntimeSwitchLldpCoordinator(BoundedSwitchPreparations, RuntimeFini
                 )
                 slot = ApprovedSwitchLldpSlot(
                     p.reservation, request, target.address, admitted.session_id, p.dynamic_file_id,
-                    directory, raw, receipt, static_file_id=p.static_file_id,
+                    directory, raw, receipt, static_file_id=p.static_file_id, vendor=vendor,
                 )
                 binding = RuntimeSwitchLldpBinding(slot, runtime.launch_id, admitted)
             except BaseException as exc:
