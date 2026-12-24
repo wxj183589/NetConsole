@@ -1715,7 +1715,11 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
 
 def test_syslog_duplicate_import_recovers_missing_facts(monkeypatch, tmp_path, enrolled):
     from threading import Event
+    import os
+    import subprocess
     import socket
+    import sys
+    from pathlib import Path
     from fastapi.testclient import TestClient
     from netconsole.application.rail_transit import (
         v2_machine_transfer as transfer,
@@ -1838,10 +1842,33 @@ def test_syslog_duplicate_import_recovers_missing_facts(monkeypatch, tmp_path, e
     base = tuple(row[:-3] for row in expected)
     assert facts_repository._read_verified_syslog_facts(view, base, required=False) == ()
 
-    duplicate = transfer.import_machine_return(
-        host, package, source_id=peer, generation_id=generation, allowed_operations=scope,
+    repo_root = Path(__file__).resolve().parents[1]
+    child_code = """
+import json
+import sys
+from pathlib import Path
+from netconsole.application.rail_transit.v2_machine_transfer import import_machine_return
+from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
+site = PersistentIntegerSite(Path(sys.argv[1]), int(sys.argv[2]))
+result = import_machine_return(site, Path(sys.argv[5]), source_id=int(sys.argv[3]),
+                               generation_id=int(sys.argv[4]), allowed_operations=frozenset({"SYSLOG"}))
+print(json.dumps({"imported": result.imported, "task_bindings": result.task_bindings}))
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        str(path) for path in (repo_root / "src", repo_root / "tests", env.get("PYTHONPATH", "")) if path
     )
-    assert not duplicate.imported
+    env["NETCONSOLE_RUNTIME_MODE"] = "test"
+    env["NETCONSOLE_ALLOW_PRODUCTION_WRITE"] = "0"
+    env.pop("NETCONSOLE_DEV_REAL_DATA", None)
+    child = subprocess.run(
+        [sys.executable, "-c", child_code, str(host.directory.parent), str(host.site_id), str(peer),
+         str(generation), str(package)],
+        cwd=repo_root, env=env, capture_output=True, text=True, encoding="utf-8", timeout=30, check=True,
+    )
+    duplicate = json.loads(child.stdout)
+    assert not duplicate["imported"]
+    assert duplicate["task_bindings"] == [list(pair) for pair in imported.task_bindings]
     assert facts_repository._read_verified_syslog_facts(view, base) == expected
     assert read_collection_task(view, task_id) == task_before
     assert read_collection_raw_evidence(view, task_id)[1:] == (payload, receipt)
