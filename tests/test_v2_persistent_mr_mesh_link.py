@@ -1194,7 +1194,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         host=old_slot.address
         calls=0
         def send_command_timing(self,actual,**kwargs):
-            assert actual==command
+            assert actual==mesh.mr_command_contract(old_slot.operation)[2]
             self.calls+=1
             return payload.decode()
     host=Host()
@@ -1221,6 +1221,8 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         install_persistent_mr_switch_history_collect_route(app,view,launch,scheduler=scheduler,runtime_owner=owner)
     else:
         install_persistent_mr_mesh_collect_route(app,view,launch,scheduler=scheduler,runtime_owner=owner)
+        from netconsole.backend import v2_product_mesh_cycle as cycles
+        cycles.install_runtime_mesh_cycles(app,view,launch,scheduler=scheduler,mr=owner,ac=None)
     from netconsole.backend.v2_product_runtime_mr_history import install_runtime_mr_history
     install_runtime_mr_history(app,admission,lease_active=view.active)
     try:
@@ -1389,6 +1391,101 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         assert command["raw_payload_sha256"]==sha256(_RESPONSE).hexdigest()
         assert command["raw_receipt_sha256"]==sha256(base64.b64decode(command["raw_receipt_base64"])).hexdigest()
         assert exported.json()["summary"]=={"commands":1,"observations":2,"complete_selected_committed_range":True}
+
+        # Recover the previously verified single-device repeating owner over
+        # the current two-slot MR preparation and shared native scheduler.
+        from types import SimpleNamespace
+        from io import StringIO
+        from time import monotonic,sleep
+        import json
+        class Store:
+            def __init__(self,runtime):assert runtime is admission
+            def status(self,device,address):
+                assert (device,address)==(old_slot.target.device_id,old_slot.target.address_id)
+                return {"configured":True,"unreadable":False,"role":"BACKUP","address":old_slot.address,"scope_key":"private"}
+            def resolve(self,device,address,expected_scope):
+                assert expected_scope=="private"
+                return SimpleNamespace(port=22,username="fixture",password="secret")
+        monkeypatch.setattr(cycles,"ProductSshCredentialStore",Store)
+        target={"device_id":scope["device_id"],"address_id":scope["address_id"],"role":"BACKUP","address":old_slot.address}
+        def start_cycle(role,request):
+            output=StringIO()
+            assert cycles.runtime_mesh_cycle_private_command({"command":"start-mesh-cycle","operation":"mr-mesh-link",
+                "request_id":request,"site_id":"8","launch_id":launch,"period_seconds":5,"target":target|{"role":role}},
+                coordinators={"MR_MESH_LINK":owner},site_id=8,launch_id=launch,running=lambda:True,output=output)
+            assert "secret" not in output.getvalue()
+            return json.loads(output.getvalue())["status"]
+        assert start_cycle("PRIMARY","1"*32)=="failed"
+        assert host.calls==1
+        assert start_cycle("BACKUP","2"*32)=="accepted"
+        cycle_path="/api/v2/integer/catalog/mesh-cycle/mr-mesh-link"
+        cycle_params={"site_id":"8","requested_launch_id":launch}
+        def wait_for(condition):
+            deadline=monotonic()+9
+            while monotonic()<deadline:
+                snap=TestClient(app).get(cycle_path,params=cycle_params).json()
+                if condition(snap):return snap
+                if snap["state"] in {"failed","partial","drain_unconfirmed"}:pytest.fail(str(snap))
+                sleep(.03)
+            pytest.fail(str(snap))
+        first=wait_for(lambda snap:snap["rounds_completed"]==1 and snap["state"]=="waiting")
+        with pytest.raises(PermissionError):owner.prepare(int(scope["device_id"]),int(scope["address_id"]),"3"*32)
+        # No global owner fence: an unrelated actual finite MR can execute
+        # while the selected MR cycle reserves only its own slot.
+        independent=site.register_device("cycle-independent-mr",kind="mr")
+        independent_addr=site.register_management_address(independent,"PRIMARY","192.0.2.62")
+        independent_host=Host();independent_host.host="192.0.2.62"
+        @contextmanager
+        def open_other(slot,*,credential_provider,budget,sample,stop):
+            assert credential_provider(slot).slot==slot
+            selected_host=independent_host if slot.address==independent_host.host else host
+            selected_host.stop=stop
+            yield selected_host
+        monkeypatch.setattr(approvals,"open_native_mr_mesh_ssh_session",open_other)
+        independent_ticket="a"*32
+        independent_scope=owner.prepare(independent,independent_addr,independent_ticket)
+        owner.provide(independent_ticket,independent_scope,22,"fixture","other-secret")
+        independent_result=TestClient(app).post(f"/api/v2/integer/catalog/{route}/collect",params=params|{"device_id":str(independent),"address_id":str(independent_addr)},headers={header:independent_ticket})
+        assert independent_result.status_code==200 and independent_result.json()["status"]=="observed",independent_result.text
+        assert owner.read_collection_evidence(int(independent_result.json()["task_id"])).payload==_RESPONSE
+        assert independent_host.calls==1
+        assert TestClient(app).post(cycle_path+"/stop",params=cycle_params|{"cycle_id":"4"*32}).status_code==409
+        second=wait_for(lambda snap:snap["rounds_completed"]==2 and snap["state"]=="waiting")
+        assert first["last"]["task_id"]!=second["last"]["task_id"]
+        for snap in [first,second]:
+            evidence=owner.read_collection_evidence(int(snap["last"]["task_id"]))
+            assert evidence.payload==_RESPONSE and evidence.item.fact_count==2 and evidence.item.raw_receipt_sha256==snap["last"]["raw_receipt_sha256"]
+        stopped=TestClient(app).post(cycle_path+"/stop",params=cycle_params|{"cycle_id":"2"*32})
+        assert stopped.status_code in (200,202)
+        final=wait_for(lambda snap:not snap["active"])
+        assert final["state"]=="stopped" and final["rounds_completed"]==2 and host.calls==3
+        entered_cycle=Event()
+        def blocked(*args,**kwargs):
+            host.calls+=1;entered_cycle.set()
+            assert host.stop.wait(8),"cycle stop did not reach active native command"
+            return _RESPONSE.decode()
+        with monkeypatch.context() as isolated:
+            isolated.setattr(host,"send_command_timing",blocked)
+            assert start_cycle("BACKUP","5"*32)=="accepted"
+            assert entered_cycle.wait(3)
+            active=TestClient(app).get(cycle_path,params=cycle_params).json()
+            assert active["active"] and active["rounds_started"]==1
+            # A second actual finite device runs while the cycle's native
+            # command is blocked; the shared scheduler permits unrelated
+            # devices but never allows an extra command on the reserved one.
+            other_ticket="b"*32
+            other_scope=owner.prepare(independent,independent_addr,other_ticket)
+            owner.provide(other_ticket,other_scope,22,"fixture","other-secret")
+            simultaneous=TestClient(app).post(f"/api/v2/integer/catalog/{route}/collect",params=params|{"device_id":str(independent),"address_id":str(independent_addr)},headers={header:other_ticket})
+            assert simultaneous.status_code==200 and simultaneous.json()["status"]=="observed",simultaneous.text
+            assert independent_host.calls==2 and owner.cycle.active
+            stopped=TestClient(app).post(cycle_path+"/stop",params=cycle_params|{"cycle_id":"5"*32})
+            assert stopped.status_code in (200,202)
+            final=wait_for(lambda snap:not snap["active"])
+            assert final["state"]=="stopped" and final["rounds_completed"]==1 and host.calls==4
+            assert final["last"]["outcome"]=="RAW_ONLY"
+            drain_evidence=owner.read_collection_evidence(int(final["last"]["task_id"]))
+            assert drain_evidence.payload==_RESPONSE and drain_evidence.item.raw_receipt_sha256==final["last"]["raw_receipt_sha256"]
 
         assert TestClient(app).get("/api/v2/integer/history-index/mr-mesh",params=history_params | {"role":"PRIMARY"}).status_code==403
         raw_path=site.directory/"raw"/f"mr_mesh_link/session-{item['session_id']}/1.raw"
