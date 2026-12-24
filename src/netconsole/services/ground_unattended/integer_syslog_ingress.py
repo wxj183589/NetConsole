@@ -27,7 +27,7 @@ from netconsole.services.ground_unattended.syslog_udp_transport import (
     run_udp_receive_loop,
 )
 from netconsole.services.local_network_services.protocols import TcpServer
-from netconsole.services.local_network_services.syslog_tcp_transport import TCP_CONNECTION_CAPACITY_REJECTION
+from netconsole.services.local_network_services.syslog_tcp_transport import TCP_CONNECTION_CAPACITY_REJECTION, TcpListenerFault
 from netconsole.services.local_network_services.syslog_listener_config import (
     BoundSyslogListeners,
     SyslogListenerConfig,
@@ -265,6 +265,7 @@ class IntegerSyslogIngress:
         self._tcp_framing_rejections = 0
         self._tcp_truncated_octet_frames = 0
         self._tcp_receive_errors = 0
+        self._tcp_listener_errors = 0
         self._udp_truncated_datagrams = 0
         self._udp_invalid_source_datagrams = 0
         self._udp_receive_errors = 0
@@ -280,6 +281,8 @@ class IntegerSyslogIngress:
         self._listeners: BoundSyslogListeners | None = None
         self._socket: socket.socket | None = None
         self._thread: Thread | None = None
+        self._tcp_thread: Thread | None = None
+        self._retired_tcp_workers: tuple[Thread,...] = ()
         self._workers: list[Thread] = []
         self._admission: IntegerSyslogRawAdmission | None = None
         self._native_receive_scope: IntegerSyslogRawAdmission | None = None
@@ -314,6 +317,7 @@ class IntegerSyslogIngress:
                 "tcp_framing_rejections": self._tcp_framing_rejections,
                 "tcp_truncated_octet_frames": self._tcp_truncated_octet_frames,
                 "tcp_receive_errors": self._tcp_receive_errors,
+                "tcp_listener_errors": self._tcp_listener_errors,
                 "udp_truncated_datagrams": self._udp_truncated_datagrams,
                 "udp_invalid_source_datagrams": self._udp_invalid_source_datagrams,
                 "udp_receive_errors": self._udp_receive_errors,
@@ -435,6 +439,10 @@ class IntegerSyslogIngress:
                 recover_udp = listeners.udp is None and listeners.tcp is not None
                 if not (recover_tcp or recover_udp):
                     raise RuntimeError("no failed Syslog protocol to retry")
+                if recover_tcp and any(thread.is_alive() for thread in self._retired_tcp_workers):
+                    # No replacement acceptor while old clients still hold
+                    # native Raw receipts or drain their received messages.
+                    return False
                 if recover_udp and self._thread is not None and self._thread.is_alive():
                     # The failed adapter must cease using its original
                     # socket/received scope before a replacement can start.
@@ -489,6 +497,10 @@ class IntegerSyslogIngress:
                 if recover_udp:
                     self._thread = worker
                     self._receive_errors.pop("UDP",None)
+                else:
+                    self._tcp_thread = worker
+                    self._retired_tcp_workers = ()
+                    self._receive_errors.pop("TCP",None)
                 if self._stop.is_set() or self._shutdown_requested.is_set():
                     # Keep the new socket and thread in the same owner's drain
                     # set; do not report a recovered listener during shutdown.
@@ -560,6 +572,8 @@ class IntegerSyslogIngress:
                 self._socket = listeners.udp
                 self._workers = workers
                 self._thread = udp_thread
+                self._tcp_thread = tcp_thread
+                self._retired_tcp_workers = ()
                 self._state = (
                     IntegerSyslogIngressState.PARTIAL
                     if listeners.availability == "partial"
@@ -593,7 +607,7 @@ class IntegerSyslogIngress:
             handler_threads: tuple[Thread, ...] = ()
             if listeners is not None:
                 handler_threads = self._close_listeners(listeners)
-            drain_threads = workers + list(handler_threads)
+            drain_threads = list(dict.fromkeys(workers + list(handler_threads)))
             for worker in drain_threads:
                 worker.join(timeout=max(0.0, deadline - monotonic()))
             stopped = all(not worker.is_alive() for worker in drain_threads)
@@ -605,6 +619,8 @@ class IntegerSyslogIngress:
                 self._thread = self._workers[0] if self._workers else None
                 if stopped:
                     self._native_receive_scope = None
+                    self._tcp_thread = None
+                    self._retired_tcp_workers = ()
                 if stopped and self._failure_code == "DRAIN_UNCONFIRMED" and callable(getattr(self._durable,"persist_batch",None)):
                     # Native workers retain every admitted group until its
                     # exact receipt or a real terminal failure. This is now
@@ -799,11 +815,23 @@ class IntegerSyslogIngress:
         while not self._stop.is_set():
             try:
                 server.handle_request()
-            except OSError as exc:
+            except (TcpListenerFault,OSError) as exc:
+                error=exc.error if isinstance(exc,TcpListenerFault) else exc
                 if not self._stop.is_set():
-                    self._fail_closed(
-                        f"INTEGER_SYSLOG_TCP_RECEIVE_FAILED: {exc.__class__.__name__}: {exc}"
-                    )
+                    if callable(getattr(self._durable,"persist_batch",None)):
+                        self._on_native_tcp_error(server,error)
+                    else:
+                        self._fail_closed(f"INTEGER_SYSLOG_TCP_RECEIVE_FAILED: {type(error).__name__}: {error}")
+                return
+            except ValueError as exc:
+                # selectors raises ValueError for a closed/negative fd, not
+                # necessarily OSError. Do not classify unrelated errors as
+                # a proven independent listening-socket failure.
+                if not self._stop.is_set():
+                    if server.socket.fileno()<0 and callable(getattr(self._durable,"persist_batch",None)):
+                        self._on_native_tcp_error(server,OSError(str(exc)))
+                    else:
+                        self._fail_closed(f"INTEGER_SYSLOG_TCP_LOOP_FAILED: {type(exc).__name__}: {exc}")
                 return
 
     def _submit_frame(
@@ -1071,6 +1099,33 @@ class IntegerSyslogIngress:
         ):
             raise ValueError("integer Raw durable receipt does not match the exact admitted bytes")
         return receipt
+
+    def _on_native_tcp_error(self,server,error: OSError) -> None:
+        """Fence failed acceptor and track every old client until actual drain."""
+        with self._lock:
+            listeners=self._listeners
+            if self._stop.is_set() or self._failure_code is not None or listeners is None or listeners.tcp is not server:
+                return
+            self._tcp_listener_errors += 1
+            self._receive_errors["TCP"]=getattr(error,"winerror",None) or error.errno
+            self._last_error=f"INTEGER_SYSLOG_TCP_LISTENER_FAILED: {type(error).__name__}: {error}"
+            try:
+                handlers=server.close_for_ingress()
+            except OSError:
+                # Keep failure global if socket release cannot be proven;
+                # close_for_ingress retains the exact handler set for stop.
+                self._failure_code="TCP_RELEASE_UNCONFIRMED"
+                self._state=IntegerSyslogIngressState.UNAVAILABLE
+                self._stop.set()
+                return
+            self._retired_tcp_workers=tuple(thread for thread in (self._tcp_thread,*handlers) if thread is not None)
+            self._workers.extend(thread for thread in self._retired_tcp_workers if thread not in self._workers)
+            listeners.tcp=None
+            if listeners.udp is not None:
+                self._state=IntegerSyslogIngressState.PARTIAL
+            else:
+                self._state=IntegerSyslogIngressState.UNAVAILABLE
+                self._stop.set()
 
     def _on_native_udp_error(self,sock,error: OSError) -> None:
         """An independent socket fault must not revoke healthy TCP or Raw proof."""

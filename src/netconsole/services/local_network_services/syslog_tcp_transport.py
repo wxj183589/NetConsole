@@ -1,5 +1,7 @@
 """Transport adapter for the shared integer Syslog ingress; no persistence claims."""
+import errno
 import logging
+import socket
 from collections.abc import Callable
 from threading import BoundedSemaphore, Event, Lock, Thread
 from time import time_ns
@@ -20,11 +22,44 @@ class _NoWaitThreadGroup:
         return
 
 
+class TcpListenerFault(RuntimeError):
+    """Fatal accept error, kept distinct from socketserver's swallowed OSError."""
+    def __init__(self,error: OSError):
+        super().__init__(str(error))
+        self.error=error
+
+
+_TRANSIENT_ACCEPT_ERRORS={errno.EINTR,errno.EAGAIN,errno.EWOULDBLOCK,errno.ECONNABORTED,errno.ECONNRESET,
+                          10004,10035,10053,10054}
+
+
 class _IntegerSyslogTcpServer(TcpServer):
     def __init__(self, *args, **kwargs):
         self._dispatch_lock = Lock()
         self._ingress_closed = False
+        self._retired_handlers: tuple[Thread,...] = ()
         super().__init__(*args, **kwargs)
+
+    def get_request(self):
+        # Standard socketserver suppresses every accept OSError. Preserve
+        # transient client/interrupt errors, but tell the native owner when
+        # the actual listening socket failed.
+        try:
+            client,address=self.socket.accept()
+        except OSError as exc:
+            if isinstance(exc,socket.timeout) or (getattr(exc,"winerror",None) or exc.errno) in _TRANSIENT_ACCEPT_ERRORS:
+                raise
+            raise TcpListenerFault(exc) from exc
+        try:
+            client.settimeout(self.request_timeout)
+            with self._clients_lock:
+                self._clients.add(client)
+        except BaseException:
+            # Failure configuring a newly accepted peer is not listener
+            # failure; release this exact peer before socketserver handles it.
+            client.close()
+            raise
+        return client,address
 
     def process_request(self, request, client_address):
         with self._dispatch_lock:
@@ -49,13 +84,16 @@ class _IntegerSyslogTcpServer(TcpServer):
 
     def close_for_ingress(self) -> tuple[Thread, ...]:
         with self._dispatch_lock:
-            self._ingress_closed = True
-            active = getattr(self, "_threads", ())
-            handlers = tuple(thread for thread in active if isinstance(thread, Thread)) if isinstance(active, list) else ()
-            self._threads = _NoWaitThreadGroup()
-            self.block_on_close = False
+            if not self._ingress_closed:
+                self._ingress_closed = True
+                active = getattr(self, "_threads", ())
+                self._retired_handlers = tuple(thread for thread in active if isinstance(thread, Thread)) if isinstance(active, list) else ()
+                self._threads = _NoWaitThreadGroup()
+                self.block_on_close = False
+            # Even if closing the listener raises, its exact earlier handler
+            # set is retained for a later stop attempt, not forgotten.
             super().server_close()
-            return handlers
+            return self._retired_handlers
 
     def report_capacity_rejection(self, client_address):
         self.report_syslog_rejection(client_address, TCP_CONNECTION_CAPACITY_REJECTION)

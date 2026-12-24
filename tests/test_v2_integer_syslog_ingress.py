@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import socket
-from errno import EACCES
+from errno import EACCES, EAGAIN, ECONNABORTED
 from threading import Event, Thread
 from time import monotonic, sleep
 
@@ -915,5 +915,39 @@ def test_native_udp_preserves_full_ipv4_max_payload_and_empty_datagram():
         assert all(receipt.raw_sha256==hashlib.sha256(env.payload).hexdigest() for env,receipt in records)
         assert ingress.loss_snapshot()["udp_truncated_datagrams"]==0
         assert ingress.traffic_snapshot()["UDP"]["raw_confirmed_payload_bytes"]==len(payload)
+    finally:
+        ingress.stop()
+
+
+@pytest.mark.parametrize("error_code",[EAGAIN,ECONNABORTED,10035,10053])
+def test_native_tcp_transient_accept_error_does_not_fault_listener(monkeypatch,error_code):
+    """An actual pending connection survives one retryable accept error."""
+    from threading import Event
+    class NativeBatch(MemoryIntegerRaw):
+        def persist_batch(self,envelopes):
+            return tuple(self.persist(item) for item in envelopes)
+    records=[];ingress=IntegerSyslogIngress(site_id=SITE_ID,run_id=RUN_ID,durable=NativeBatch(),
+        publish=lambda env,receipt:records.append((env,receipt)))
+    original=socket.socket.accept
+    target=None;failed=Event()
+    def transient(sock):
+        if target is not None and sock.getsockname()==target and not failed.is_set():
+            failed.set()
+            raise OSError(error_code,"fixture retryable accept")
+        return original(sock)
+    monkeypatch.setattr(socket.socket,"accept",transient)
+    target=ingress.start()
+    try:
+        with socket.create_connection(target,timeout=2) as client,socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+            client.sendall(b"3 TCP")
+            udp.sendto(b"UDP",target)
+            assert failed.wait(2)
+            _wait_for(lambda:len(records)==2)
+            assert ingress.state is IntegerSyslogIngressState.RUNNING
+            assert ingress.receive_errors=={}
+            assert ingress.loss_snapshot()["tcp_listener_errors"]==0
+            assert {env.payload for env,_ in records}=={b"TCP",b"UDP"}
+            assert ingress.traffic_snapshot()["TCP"]["accepted_connections"]==1
+            assert ingress.stop(timeout=2)
     finally:
         ingress.stop()
