@@ -223,7 +223,7 @@ def local_ssh_private_command(message, *, store, site_id, launch_id, running, ou
                     "switch-port-inventory":"SWITCH_PORT_INVENTORY",
                     "config-snapshot":"CONFIG_SNAPSHOT",
                     "ac-fit-ap-resources":"AC_FIT_AP_RESOURCES",
-                    "mr-mesh-link":"MR_MESH_LINK", "ac-mesh-link":"AC_MESH_LINK",
+                    "mr-mesh-link":"MR_MESH_LINK","mr-mesh-switch-history":"MR_MESH_SWITCH_HISTORY", "ac-mesh-link":"AC_MESH_LINK",
                 }.get(message["operation"])
                 coordinator = (coordinators or {}).get(operation)
                 scope = message["scope"]

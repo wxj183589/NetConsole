@@ -56,7 +56,7 @@ def open_native_mr_mesh_ssh_session(
         with _reserve_persistent_v2_collector(
             slot.reservation, approved_static_file_id=slot.static_file_id, approved_tasks_file_id=slot.tasks_file_id,
         ) as site:
-            address, state = current_mr_mesh_scope(site, slot.target, slot.task_id, slot.session_id)
+            address, state = current_mr_mesh_scope(site, slot.target, slot.task_id, slot.session_id,operation=slot.operation)
             if address != slot.address or state != "RUNNING":
                 raise PermissionError("MR Mesh-Link SSH target/task no longer current")
             try:

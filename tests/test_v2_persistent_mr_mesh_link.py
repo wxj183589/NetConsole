@@ -1121,6 +1121,7 @@ def test_live_static_catalog_mr_exact_owner_readback_is_not_broad_history_grant(
         assert host.calls == 1
 
 
+@pytest.mark.parametrize("native_mr",["MR_MESH_LINK","MR_MESH_SWITCH_HISTORY"],indirect=True)
 def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(native_mr, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -1135,6 +1136,15 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
     from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation
 
     site,old_slot,old_raw,old_receipt,events,_=native_mr
+    switch=old_slot.operation=="MR_MESH_SWITCH_HISTORY"
+    command=mesh.mr_command_contract(old_slot.operation)[2]
+    payload=(f"<MR>{command}\n Peer Name Peer MAC Reason In/Out RSSI Switched At ActiveTime\n"
+             " bc5a-3457-cde0 bc5a-3457-cdef(A) N/A 54/0 01-01 00:00:01 01h 07m 41s\n"
+             " 0000-0000-0000(A) Link establish 0/0 12-31 23:59:59 00h 00m 07s\n<MR>\n").encode() if switch else _RESPONSE
+    route="mr-mesh-switch-history" if switch else "mr-mesh-link"
+    header="x-netconsole-mr-switch-history-request" if switch else "x-netconsole-mr-mesh-request"
+    history_url="/api/v2/integer/history-index/"+("mr-mesh-switch-history" if switch else "mr-mesh")
+
     enrollment=old_slot.reservation.enrollment
     receipt=ApprovedCatalogReceipt(enrollment.root,enrollment.approved_root_volume_id,enrollment.approved_root_file_id,
         site.site_id,_SCHEMA_VERSION,enrollment.approved_snapshot_sha256,enrollment.approved_ready_marker_sha256)
@@ -1183,9 +1193,10 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
     class Host:
         host=old_slot.address
         calls=0
-        def send_command_timing(self,*args,**kwargs):
+        def send_command_timing(self,actual,**kwargs):
+            assert actual==command
             self.calls+=1
-            return _RESPONSE.decode()
+            return payload.decode()
     host=Host()
     @contextmanager
     def open_session(slot,*,credential_provider,budget,sample,stop):
@@ -1195,7 +1206,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
     launch='c'*32; dispatch_id='d'*32
     admission=runtime.ProductRuntimeAdmission(selection,receipt,launch)
     budget=ResourceBudget()
-    owner=ProductRuntimeMeshCoordinator(admission,"MR_MESH_LINK",budget=budget,sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+    owner=ProductRuntimeMeshCoordinator(admission,old_slot.operation,budget=budget,sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
     scope=owner.prepare(old_slot.target.device_id,old_slot.target.address_id,dispatch_id)
     assert scope["role"]=="BACKUP" and host.calls==0
     owner.provide(dispatch_id,scope,22,"fixture","secret")
@@ -1205,13 +1216,17 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         request.state.desktop_session_authenticated=True
         return await call_next(request)
     view=_ReadOnlySite(site.directory,site.site_id,Event());scheduler=CollectionScheduler()
-    install_persistent_mr_mesh_collect_route(app,view,launch,scheduler=scheduler,runtime_owner=owner)
+    if switch:
+        from netconsole.backend.v2_persistent_mr_mesh_link import install_persistent_mr_switch_history_collect_route
+        install_persistent_mr_switch_history_collect_route(app,view,launch,scheduler=scheduler,runtime_owner=owner)
+    else:
+        install_persistent_mr_mesh_collect_route(app,view,launch,scheduler=scheduler,runtime_owner=owner)
     from netconsole.backend.v2_product_runtime_mr_history import install_runtime_mr_history
     install_runtime_mr_history(app,admission,lease_active=view.active)
     try:
         params={"site_id":"8","requested_launch_id":launch,"device_id":scope["device_id"],"address_id":scope["address_id"]}
-        result=TestClient(app).post("/api/v2/integer/catalog/mr-mesh-link/collect",params=params,
-            headers={"x-netconsole-mr-mesh-request":dispatch_id})
+        result=TestClient(app).post(f"/api/v2/integer/catalog/{route}/collect",params=params,
+            headers={header:dispatch_id})
         assert result.status_code==200 and result.json()["status"]=="observed" and result.json()["count"]==2
         assert result.json()["task_id"]!=old_slot.task_id and host.calls==1 and events==["1.raw","1.receipt"]
         with closing(site._open("tasks")) as db:
@@ -1220,17 +1235,24 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         assert owner.task_snapshot()["tasks"][0]["state"]=="COMPLETED"
         observed = owner.read_collection_evidence(int(result.json()["task_id"])).item.observed_at_ns
         history_params = params | {"role":"BACKUP","from_ns":str(observed-1),"before_ns":str(observed+1)}
-        history = TestClient(app).get("/api/v2/integer/history-index/mr-mesh",params=history_params)
+        history = TestClient(app).get(history_url,params=history_params)
         assert history.status_code==200, history.text
         item, = history.json()["items"]
         assert item["source_id"]==local_source and item["received_ns"]==str(observed)
-        assert item["observation_semantics"]=="OBSERVATION_ONLY" and item["origin"]=="NATIVE_CAPTURE"
+        assert item["observation_semantics"]==("DEVICE_REPORTED_SWITCH_HISTORY" if switch else "OBSERVATION_ONLY") and item["origin"]=="NATIVE_CAPTURE"
         assert item["historical_role"]=="BACKUP" and item["terminal_at_ns"]==str(observed)
         assert (str(item["site_id"]),str(item["device_id"]),str(item["address_id"]))==(params["site_id"],params["device_id"],params["address_id"])
-        assert item["raw_sha256"]==sha256(_RESPONSE).hexdigest()
+        assert item["raw_sha256"]==sha256(payload).hexdigest()
         assert item["raw_receipt_sha256"]==item["original_receipt_sha256"]
         assert "event_kind" not in item and "event_at_ns" not in item
 
+        if switch:
+            assert [row["reported_switched_at"] for row in item["observations"]]==["01-01 00:00:01","12-31 23:59:59"]
+            assert all(row["event_at_ns"] is None and row["ap_device_id"] is None for row in item["observations"])
+            assert owner.read_collection_evidence(int(result.json()["task_id"])).payload==payload
+            assert TestClient(app).get(history_url,params=history_params|{"role":"PRIMARY"}).status_code==403
+            assert TestClient(app).post(f"/api/v2/integer/catalog/{route}/collect",params=params,headers={header:dispatch_id}).status_code in (403,503)
+            return
         assert [row["reported_link_state"] for row in item["observations"]]==["Active(ax)","Standby(a)"]
         assert history.json()["has_more"] is False
         from datetime import datetime,UTC

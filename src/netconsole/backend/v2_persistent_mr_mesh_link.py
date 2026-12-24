@@ -193,3 +193,12 @@ def install_persistent_mr_mesh_collect_route(app: FastAPI, site, launch_id: str,
         operation="MR_MESH_LINK", route_name="mr-mesh-link", request_header="x-netconsole-mr-mesh-request",
         target_id=lambda target: target.device_id, runtime_owner=runtime_owner,
     )
+
+def install_persistent_mr_switch_history_collect_route(app: FastAPI, site, launch_id: str, *, scheduler=None, runtime_owner=None) -> None:
+    from netconsole.backend.v2_product_runtime_mesh import RuntimeMrSwitchHistoryOwner
+    _install_mesh_collect_route(
+        app, site, launch_id, owner=None, scheduler=scheduler, owner_type=RuntimeMrSwitchHistoryOwner,
+        operation="MR_MESH_SWITCH_HISTORY", route_name="mr-mesh-switch-history",
+        request_header="x-netconsole-mr-switch-history-request",
+        target_id=lambda target: target.device_id, runtime_owner=runtime_owner,
+    )

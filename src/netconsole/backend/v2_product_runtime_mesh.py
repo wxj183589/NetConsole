@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from threading import RLock
 
 from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import AcMeshSlot
-from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import ApprovedMrMeshRawSlot
+from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import ApprovedMrMeshRawSlot, mr_command_contract
 from netconsole.backend.v2_product_ac_mesh_approval import PendingAcMeshCredential, ProductAcMeshOwner
 from netconsole.backend.v2_product_ac_mesh_dispatch import AcMeshDispatchBinding
 from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator
@@ -88,6 +88,22 @@ class _RuntimeMeshAuthority(RuntimeFiniteSshDrainOwner):
 
 class RuntimeMrMeshOwner(_RuntimeMeshAuthority, ProductMrMeshOwner):
     """MR-specific transport and Facts with ordinary Host-owned admission."""
+
+
+class RuntimeMrSwitchHistoryOwner(RuntimeMrMeshOwner):
+    """Same runtime MR lifecycle, distinct exact command and operation."""
+    _operation = "MR_MESH_SWITCH_HISTORY"
+    _raw_domain = "mr_mesh_switch_history"
+
+    @staticmethod
+    def _read_task(*args):
+        from netconsole.repositories.v2_persistent_mr_mesh_link import read_exact_mr_mesh_task
+        return read_exact_mr_mesh_task(*args,operation="MR_MESH_SWITCH_HISTORY")
+
+    @staticmethod
+    def _validate_scope(*args, **kwargs):
+        from netconsole.repositories.v2_persistent_mr_mesh_link import current_mr_mesh_scope
+        return current_mr_mesh_scope(*args,operation="MR_MESH_SWITCH_HISTORY",**kwargs)
 
 
 class RuntimeAcMeshOwner(_RuntimeMeshAuthority, ProductAcMeshOwner):
@@ -252,14 +268,19 @@ class ProductRuntimeFiniteCoordinator:
 class ProductRuntimeMeshCoordinator(RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
     """Concrete AC/MR intake; all other finite collectors use separate native policies."""
 
-    operations = frozenset({"AC_MESH_LINK", "MR_MESH_LINK"})
+    operations = frozenset({"AC_MESH_LINK", "MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY"})
 
     def _make_owner(self, device_id: int, address_id: int):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
         from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
 
         ac = self.operation == "AC_MESH_LINK"
-        raw_domain = "ac_mesh_link" if ac else "mr_mesh_link"
+        raw_domain = "ac_mesh_link" if ac else mr_command_contract(self.operation)[0]
+        switch = self.operation == "MR_MESH_SWITCH_HISTORY"
+        if switch:
+            from netconsole.repositories.v2_config_snapshot_schema import require_mr_switch_history_schema
+            with self._admission.hold_site() as (site,_,__):
+                require_mr_switch_history_schema(site)
         p = self._admission.pins
         preview = self._admission.preview_target(device_id,address_id)
         if preview.kind != ("ac" if ac else "mr"):
@@ -271,7 +292,7 @@ class ProductRuntimeMeshCoordinator(RuntimeFiniteSshDrainCoordinator, ProductRun
             if selected != allocated or selected.kind != preview.kind:
                 raise PermissionError("runtime Mesh-Link target or local provenance changed after allocation")
             with site.transaction_guard(), closing(site._open("history")) as db:
-                (qualify_ac if ac else qualify_mr)(db, site.site_id)
+                (qualify_ac if ac else qualify_mr)(db, site.site_id, **({} if ac else {"operation":self.operation}))
             target = (IntegerAcMeshTarget if ac else IntegerMrMeshTarget)(
                 site.site_id, SourceDeviceKey(selected.source_id, selected.generation_id, selected.local_device_id),
                 selected.device_id, selected.address_id, selected.role,
@@ -288,6 +309,7 @@ class ProductRuntimeMeshCoordinator(RuntimeFiniteSshDrainCoordinator, ProductRun
                 slot = (AcMeshSlot if ac else ApprovedMrMeshRawSlot)(
                     p.reservation, target, selected.address, admitted.task_id, admitted.session_id, 1,
                     p.static_file_id, p.tasks_file_id, p.history_file_id, directory_id, raw_file_id, receipt_file_id,
+                    **({} if ac else {"operation":self.operation}),
                 )
                 binding = (AcMeshDispatchBinding if ac else MrMeshDispatchBinding)(slot, self._admission.launch_id)
             except BaseException as exc:
@@ -295,7 +317,7 @@ class ProductRuntimeMeshCoordinator(RuntimeFiniteSshDrainCoordinator, ProductRun
                 finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
                 raise
         try:
-            return (RuntimeAcMeshOwner if ac else RuntimeMrMeshOwner)(
+            return (RuntimeAcMeshOwner if ac else RuntimeMrSwitchHistoryOwner if switch else RuntimeMrMeshOwner)(
                 self._admission, binding, budget=self._budget, sample=self._sample,
             )
         except BaseException as exc:
@@ -326,7 +348,7 @@ def runtime_finite_private_command(message, *, coordinators, site_id: int, launc
     import re
     from sqlite3 import DatabaseError
 
-    names = {"ac-mesh-link": "AC_MESH_LINK", "mr-mesh-link": "MR_MESH_LINK",
+    names = {"ac-mesh-link": "AC_MESH_LINK", "mr-mesh-link": "MR_MESH_LINK", "mr-mesh-switch-history": "MR_MESH_SWITCH_HISTORY",
              "fit-ap": "FIT_AP_OPTICAL", "switch-lldp": "SWITCH_LLDP",
              "switch-port-inventory": "SWITCH_PORT_INVENTORY", "ac-fit-ap-resources": "AC_FIT_AP_RESOURCES",
              "config-snapshot": "CONFIG_SNAPSHOT"}
