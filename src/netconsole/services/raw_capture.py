@@ -37,6 +37,9 @@ _URL_CREDENTIAL = re.compile(r"(?i)(://[^:/\s]+:)[^@\s]+(@)")
 _GB = 1024 ** 3
 _MAX_VALIDATION_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
 _UNKNOWN_LEASE_GRACE_SECONDS = 24 * 60 * 60
+_AUTO_CLEANUP_INTERVAL_SECONDS = 3600
+_MANIFEST_HEAD_BYTES = 64 * 1024
+_MANIFEST_HEAD_FIELDS = re.compile(r'^  "(capture_id|started_at|ended_at)":\s*"([^"]*)"', re.MULTILINE)
 
 
 class RawCaptureError(RuntimeError):
@@ -303,6 +306,30 @@ class RawCaptureStore:
     def _usage_index_path(self) -> Path:
         return self.paths.runtime_cache_dir / "diagnostic" / "raw_capture_usage.json"
 
+    def _cleanup_marker_path(self) -> Path:
+        return self.paths.runtime_cache_dir / "diagnostic" / "raw_capture_last_cleanup"
+
+    def _cleanup_due(self, *, used_bytes: int, estimated_bytes: int, max_bytes: int | None) -> bool:
+        """Automatic cleanup runs at most hourly, or immediately under
+        capacity pressure (where running it can change the write decision).
+        Callers hold the global lock, so the marker check is race-free."""
+
+        if max_bytes is not None and used_bytes + estimated_bytes > max_bytes:
+            return True
+        try:
+            age = time.time() - self._cleanup_marker_path().stat().st_mtime
+        except OSError:
+            return True
+        return age >= _AUTO_CLEANUP_INTERVAL_SECONDS
+
+    def _mark_cleanup_done(self) -> None:
+        try:
+            path = self._cleanup_marker_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(_now(), encoding="utf-8")
+        except OSError:
+            pass
+
     def _usage_signature(self) -> dict[str, str]:
         signature: dict[str, str] = {}
         for name in self._site_names():
@@ -486,7 +513,6 @@ class RawCaptureStore:
             "status": status_text,
             "integrity_status": integrity,
             "integrity_reason": integrity_reason,
-            "per_ap_integrity": per_ap_integrity,
             "capture_layer": "decoded_command_output",
             "redaction_status": "applied",
             "parser": {
@@ -499,9 +525,12 @@ class RawCaptureStore:
             "build_commit": metadata.get("git_commit_full", "unknown"),
             "build_dirty": bool(metadata.get("build_dirty", True)),
             "content_sha256": hashlib.sha256(content).hexdigest(),
+            "limitations": ["底层命令层当前提供的是解码后的完整回显，不保证原始网卡字节级抓包。"],
+            # Bulky projections stay after the light identity fields so
+            # cleanup decisions can read the manifest head only (N08).
+            "per_ap_integrity": per_ap_integrity,
             "context": _redact_value(raw_context),
             "parsed_result_summary": _redact_value([dict(item) for item in (parsed_summary or [])]),
-            "limitations": ["底层命令层当前提供的是解码后的完整回显，不保证原始网卡字节级抓包。"],
         }
         root = self.root(site_name)
         archive_tmp = root / f".{capture_id}.zip.tmp"
@@ -510,11 +539,31 @@ class RawCaptureStore:
         estimated_bytes = len(content) + len(json.dumps(manifest, ensure_ascii=False).encode("utf-8")) + 8192
         try:
             with self._global_lock():
-                self.cleanup(site_name=site_name, dry_run=False, config=config)
-                disk = self._disk_usage(self.paths.data_root)
                 minimum_free = int(config["min_free_gb"] or 20) * _GB
                 max_bytes = None if config["max_gb"] is None else int(config["max_gb"] or 1) * _GB
                 used_bytes = self._global_bytes()
+                if config.get("auto_cleanup"):
+                    # Full cleanup (retention + quota) is deferred: it parses
+                    # every historical manifest, so per-batch runs made save
+                    # latency grow with archive count. It still runs at most
+                    # hourly, and immediately when capacity pressure could
+                    # change the outcome; tmp crash leftovers are swept now.
+                    if self._cleanup_due(
+                        used_bytes=used_bytes,
+                        estimated_bytes=estimated_bytes,
+                        max_bytes=max_bytes,
+                    ):
+                        cleaned = self.cleanup(
+                            site_name=site_name,
+                            dry_run=False,
+                            config=config,
+                            _known_global_bytes=used_bytes,
+                        )
+                        if int(cleaned.get("bytes_deleted") or 0):
+                            used_bytes = self._global_bytes()
+                    elif self._sweep_tmp_orphans(site_name):
+                        used_bytes = self._rebuild_usage_index()
+                disk = self._disk_usage(self.paths.data_root)
                 if disk.free < minimum_free:
                     return {"stored": False, "reason": "minimum_free_space", "free_bytes": disk.free}
                 if disk.free < minimum_free + estimated_bytes:
@@ -668,12 +717,45 @@ class RawCaptureStore:
             {},
         )
 
+    def _manifest_head_item(self, path: Path, archive: Path) -> dict[str, object] | None:
+        """Light cleanup item from the manifest head (identity fields only).
+
+        New-layout manifests keep capture_id/started_at/ended_at within the
+        first bytes; anything else (legacy layout, renamed files, unreadable
+        heads) returns None and the caller falls back to a full parse, which
+        preserves the previous selection semantics exactly.
+        """
+
+        capture_id = path.name.removesuffix(".manifest.json")
+        if not _CAPTURE_ID.fullmatch(capture_id) or not archive.is_file() or archive.is_symlink():
+            return None
+        try:
+            with path.open("rb") as stream:
+                head = stream.read(_MANIFEST_HEAD_BYTES).decode("utf-8")
+            archive_size = archive.stat().st_size
+        except (OSError, UnicodeDecodeError):
+            return None
+        fields = {name: value for name, value in _MANIFEST_HEAD_FIELDS.findall(head)}
+        ended_at = fields.get("ended_at") or ""
+        if fields.get("capture_id") != capture_id or not ended_at:
+            return None
+        return {
+            "capture_id": capture_id,
+            "started_at": fields.get("started_at", ""),
+            "ended_at": ended_at,
+            "archive_size_bytes": archive_size,
+        }
+
     def _cleanup_items(self, site_name: str) -> list[dict[str, object]]:
         root = self.root(site_name)
         if not root.is_dir():
             return []
         result: list[dict[str, object]] = []
         for path in root.glob("*.manifest.json"):
+            light = self._manifest_head_item(path, root / f"{path.name.removesuffix('.manifest.json')}.zip")
+            if light is not None:
+                result.append(light)
+                continue
             try:
                 value = json.loads(path.read_text(encoding="utf-8"))
                 capture_id = str(value.get("capture_id") or "")
@@ -723,23 +805,31 @@ class RawCaptureStore:
         except OSError:
             pass
 
+    def _delete_locked(self, site_name: str, capture_id: str) -> tuple[bool, int]:
+        """Delete one batch's files. Caller holds the global lock and owns
+        usage-index updates, so batch callers (cleanup) avoid rescanning the
+        whole store per deleted item."""
+
+        if not _CAPTURE_ID.fullmatch(str(capture_id or "")):
+            raise ValueError("采集批次标识无效")
+        if self._has_active_download(site_name, capture_id):
+            raise RawCaptureError("原始采集归档正在下载，暂不能删除")
+        root = self.root(site_name)
+        deleted = False
+        removed_bytes = 0
+        for path in (root / f"{capture_id}.zip", root / f"{capture_id}.manifest.json"):
+            if path.exists() and path.is_file() and not path.is_symlink():
+                removed_bytes += path.stat().st_size
+                path.unlink()
+                deleted = True
+        return deleted, removed_bytes
+
     def delete(self, site_name: str, capture_id: str) -> bool:
         if not _CAPTURE_ID.fullmatch(str(capture_id or "")):
             raise ValueError("采集批次标识无效")
         with self._global_lock():
-            if self._has_active_download(site_name, capture_id):
-                raise RawCaptureError("原始采集归档正在下载，暂不能删除")
-            root = self.root(site_name)
-            manifest = root / f"{capture_id}.manifest.json"
-            archive = root / f"{capture_id}.zip"
-            deleted = False
-            removed_bytes = 0
             before_bytes = self._global_bytes()
-            for path in (archive, manifest):
-                if path.exists() and path.is_file() and not path.is_symlink():
-                    removed_bytes += path.stat().st_size
-                    path.unlink()
-                    deleted = True
+            deleted, removed_bytes = self._delete_locked(site_name, capture_id)
             if removed_bytes:
                 self._write_usage_index(before_bytes - removed_bytes)
             return deleted
@@ -768,7 +858,31 @@ class RawCaptureStore:
                 bytes_deleted += size
         return {"deleted": deleted, "bytes_deleted": bytes_deleted}
 
-    def cleanup(self, *, site_name: str, dry_run: bool, config: Mapping[str, object] | None = None) -> dict[str, int]:
+    def _sweep_tmp_orphans(self, site_name: str) -> int:
+        """Remove crash-leftover temp writes for one site; returns bytes freed."""
+
+        root = self.root(site_name)
+        if not root.is_dir():
+            return 0
+        orphan_bytes = 0
+        for pattern in (".*.zip.tmp", "*.manifest.json.tmp"):
+            for orphan in root.glob(pattern):
+                try:
+                    if orphan.is_file() and not orphan.is_symlink():
+                        orphan_bytes += orphan.stat().st_size
+                        orphan.unlink()
+                except OSError:
+                    continue
+        return orphan_bytes
+
+    def cleanup(
+        self,
+        *,
+        site_name: str,
+        dry_run: bool,
+        config: Mapping[str, object] | None = None,
+        _known_global_bytes: int | None = None,
+    ) -> dict[str, int]:
         config = dict(config or self.settings())
         if not config.get("auto_cleanup"):
             return {"deleted": 0, "bytes_deleted": 0}
@@ -776,14 +890,7 @@ class RawCaptureStore:
         if not dry_run:
             for name in self._site_names(site_name):
                 root = self.root(name)
-                for pattern in (".*.zip.tmp", "*.manifest.json.tmp"):
-                    for orphan in root.glob(pattern):
-                        try:
-                            if orphan.is_file() and not orphan.is_symlink():
-                                orphan_bytes += orphan.stat().st_size
-                                orphan.unlink()
-                        except OSError:
-                            continue
+                orphan_bytes += self._sweep_tmp_orphans(name)
                 archives = {path.stem: path for path in root.glob("*.zip") if path.is_file() and not path.is_symlink()}
                 manifests = {
                     path.name.removesuffix(".manifest.json"): path
@@ -824,7 +931,9 @@ class RawCaptureStore:
                 selected.append((owner, item))
         max_bytes = None if config.get("max_gb") is None else int(config.get("max_gb") or 1) * _GB
         if max_bytes is not None:
-            current = self._global_bytes()
+            # A caller that already measured usage under the same lock hands
+            # it over; orphan_bytes were swept after that measurement.
+            current = max(0, _known_global_bytes - orphan_bytes) if _known_global_bytes is not None else self._global_bytes()
             for owner, item in reversed(batches):
                 if current <= max_bytes:
                     break
@@ -834,11 +943,17 @@ class RawCaptureStore:
         deleted = 0
         bytes_deleted = orphan_bytes
         if not dry_run:
-            for owner, item in selected:
-                size = int(item.get("archive_size_bytes") or 0)
-                if self.delete(owner, str(item.get("capture_id") or "")):
-                    deleted += 1
-                    bytes_deleted += size
+            if selected:
+                with self._global_lock():
+                    for owner, item in selected:
+                        size = int(item.get("archive_size_bytes") or 0)
+                        was_deleted, _removed = self._delete_locked(owner, str(item.get("capture_id") or ""))
+                        if was_deleted:
+                            deleted += 1
+                            bytes_deleted += size
+                # One rebuild replaces the per-item index rescans delete() did.
+                self._rebuild_usage_index()
+            self._mark_cleanup_done()
         return {"deleted": deleted, "bytes_deleted": bytes_deleted}
 
 

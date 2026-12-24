@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import zipfile
@@ -720,6 +721,167 @@ def test_raw_capture_does_not_scan_history_before_cleanup_that_will_measure_it(
         status="SUCCESS",
     )
     assert result["stored"] is True
-    # One quota check during cleanup, one before writing, one refreshed index after publishing.
-    assert calls == 3
+    # One pre-write quota check (shared with the due cleanup), one refreshed
+    # index after publishing. Deferred cleanups add no scans at all.
+    assert calls == 2
     assert store.usage("demo")["global_bytes"] >= Path(str(result["archive_path"])).stat().st_size
+
+
+def _record_fixture(store: RawCaptureStore, *, task: str, session: str):
+    return store.record_batch(
+        site_name="demo",
+        task_id=task,
+        session_id=session,
+        device={},
+        protocol="telnet",
+        task_type="trackside_ap_optical",
+        command_results=[{"command": "display version", "success": True, "output": "fixture"}],
+        status="SUCCESS",
+    )
+
+
+def _expire_manifest(paths: PathResolver, capture_id: object) -> None:
+    manifest = paths.diagnostic_raw_capture_root("demo") / f"{capture_id}.manifest.json"
+    value = json.loads(manifest.read_text(encoding="utf-8"))
+    value["ended_at"] = "2000-01-01T00:00:00+00:00"
+    manifest.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def test_raw_capture_record_batch_defers_cleanup_until_due(tmp_path: Path) -> None:
+    paths = PathResolver(data_root=tmp_path)
+    _settings(paths)
+    store = RawCaptureStore(paths)
+    first = _record_fixture(store, task="task-1", session="session-1")
+    _expire_manifest(paths, first["capture_id"])
+
+    cleanup_item_calls = 0
+    original_cleanup_items = store._cleanup_items
+
+    def counting_cleanup_items(site_name: str):
+        nonlocal cleanup_item_calls
+        cleanup_item_calls += 1
+        return original_cleanup_items(site_name)
+
+    store._cleanup_items = counting_cleanup_items
+
+    second = _record_fixture(store, task="task-2", session="session-2")
+    assert second["stored"] is True
+    assert cleanup_item_calls == 0
+    assert {item["capture_id"] for item in store.list("demo")} == {
+        str(first["capture_id"]),
+        str(second["capture_id"]),
+    }
+
+    marker = store._cleanup_marker_path()
+    aged = marker.stat().st_mtime - 7200
+    os.utime(marker, (aged, aged))
+    third = _record_fixture(store, task="task-3", session="session-3")
+    assert third["stored"] is True
+    assert cleanup_item_calls >= 1
+    assert {item["capture_id"] for item in store.list("demo")} == {
+        str(second["capture_id"]),
+        str(third["capture_id"]),
+    }
+
+
+def test_raw_capture_capacity_pressure_runs_cleanup_despite_fresh_marker(tmp_path: Path) -> None:
+    paths = PathResolver(data_root=tmp_path)
+    _settings(paths).update_explicit({RAW_CAPTURE_MAX_GB_KEY: 1})
+    store = RawCaptureStore(paths)
+    first = _record_fixture(store, task="task-1", session="session-1")
+    _expire_manifest(paths, first["capture_id"])
+    root = paths.diagnostic_raw_capture_root("demo")
+    sparse = root / ("f" * 32 + ".bin")
+    with sparse.open("wb") as stream:
+        stream.truncate(1024**3 - 1000)
+
+    rejected = _record_fixture(store, task="task-2", session="session-2")
+
+    assert rejected["stored"] is False
+    assert rejected["reason"] == "capacity_limit"
+    # Capacity pressure forced the deferred cleanup to run immediately.
+    assert store.list("demo") == []
+
+    sparse.unlink()
+    stored = _record_fixture(store, task="task-3", session="session-3")
+    assert stored["stored"] is True
+
+
+def test_raw_capture_cleanup_items_use_manifest_head_for_new_layout(tmp_path: Path) -> None:
+    paths = PathResolver(data_root=tmp_path)
+    _settings(paths)
+    store = RawCaptureStore(paths)
+    result = store.record_batch(
+        site_name="demo",
+        task_id="task-1",
+        session_id="session-1",
+        device={},
+        protocol="telnet",
+        task_type="trackside_ap_optical",
+        command_results=[{"command": "display version", "success": True, "output": "x"}],
+        status="SUCCESS",
+        context={"blob": "x" * 200_000},
+    )
+    capture_id = str(result["capture_id"])
+    manifest = json.loads(
+        (paths.diagnostic_raw_capture_root("demo") / f"{capture_id}.manifest.json").read_text(encoding="utf-8")
+    )
+
+    items = store._cleanup_items("demo")
+
+    assert len(items) == 1
+    assert set(items[0]) == {"capture_id", "started_at", "ended_at", "archive_size_bytes"}
+    assert items[0]["capture_id"] == capture_id
+    assert items[0]["ended_at"] == manifest["ended_at"]
+    assert items[0]["archive_size_bytes"] == Path(str(result["archive_path"])).stat().st_size
+
+
+def test_raw_capture_cleanup_items_fall_back_when_head_capture_mismatches_file(tmp_path: Path) -> None:
+    paths = PathResolver(data_root=tmp_path)
+    _settings(paths)
+    store = RawCaptureStore(paths)
+    result = _record_fixture(store, task="task-1", session="session-1")
+    capture_id = str(result["capture_id"])
+    _expire_manifest(paths, capture_id)
+    manifest_path = paths.diagnostic_raw_capture_root("demo") / f"{capture_id}.manifest.json"
+    value = json.loads(manifest_path.read_text(encoding="utf-8"))
+    value["capture_id"] = "f" * 32
+    manifest_path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    assert store._cleanup_items("demo") == []
+    assert store.cleanup(site_name="demo", dry_run=False)["deleted"] == 0
+    assert manifest_path.exists()
+
+
+def test_raw_capture_cleanup_items_fall_back_for_legacy_manifest_layout(tmp_path: Path) -> None:
+    paths = PathResolver(data_root=tmp_path)
+    _settings(paths)
+    store = RawCaptureStore(paths)
+    result = store.record_batch(
+        site_name="demo",
+        task_id="task-1",
+        session_id="session-1",
+        device={},
+        protocol="telnet",
+        task_type="trackside_ap_optical",
+        command_results=[{"command": "display version", "success": True, "output": "x"}],
+        status="SUCCESS",
+        context={"blob": "x" * 200_000},
+    )
+    capture_id = str(result["capture_id"])
+    manifest_path = paths.diagnostic_raw_capture_root("demo") / f"{capture_id}.manifest.json"
+    value = json.loads(manifest_path.read_text(encoding="utf-8"))
+    legacy = {
+        "per_ap_integrity": value["per_ap_integrity"],
+        "context": value["context"],
+        "capture_id": capture_id,
+        "started_at": value["started_at"],
+        "ended_at": "2000-01-01T00:00:00+00:00",
+    }
+    manifest_path.write_text(json.dumps(legacy, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    items = store._cleanup_items("demo")
+
+    assert len(items) == 1
+    assert items[0]["ended_at"] == "2000-01-01T00:00:00+00:00"
+    assert store.cleanup(site_name="demo", dry_run=False)["deleted"] == 1
