@@ -73,7 +73,7 @@ const nativeHistoryScope = ref<IntegerHeartbeatHistoryScope>()
 const nativeHistory = ref<IntegerHeartbeatHistoryItem[]>([])
 const nativeHistoryState = ref<'idle' | 'loading' | 'ready' | 'unavailable' | 'failed'>('idle')
 const nativeHistoryError = ref('')
-const nativeHistoryRange = ref<Date[]>([])
+const nativeHistoryRange = ref<Date[] | null>([])
 const nativeHistoryHasMore = ref(false)
 const nativeHistoryCursor = ref<IntegerWireId | null>(null)
 let nativeRequest: AbortController | undefined
@@ -124,7 +124,7 @@ const nativeCanStop = computed(() => !nativeBusy.value && nativeMayNeedStop.valu
 const nativeCanReadback = computed(() => !nativeBusy.value && nativeStatusCurrent.value && Boolean(nativeStatus.value)
   && nativeStatus.value!.state !== 'RUNNING' && nativeStatus.value!.run_id !== null)
 const nativeVisibleHistory = computed(() => {
-  const [start, end] = nativeHistoryRange.value
+  const [start, end] = nativeHistoryRange.value ?? []
   if (!start || !end) return nativeHistory.value
   const lower = start.getTime(), upper = end.getTime()
   return nativeHistory.value.filter((item) => {

@@ -227,7 +227,9 @@ describe('persisted heartbeat UI', () => {
       })), has_more: true, next_cursor: '32' })
       .mockResolvedValueOnce({ items: [{ sequence: '33', projection: 'FACT', fact }], has_more: false, next_cursor: null })
     const wrapper = shallowMount(HeartbeatPage, { props: props as never, global })
-    const vm = wrapper.vm as unknown as { nativeHistoryRange: Date[]; loadNativeHistory: (after?: string) => Promise<void> }
+    const vm = wrapper.vm as unknown as {
+      nativeHistoryRange: Date[] | null; loadNativeHistory: (after?: string) => Promise<void>; nativeVisibleHistory: unknown[]
+    }
     try {
       await flushPromises()
       vm.nativeHistoryRange = [new Date('2026-12-22T12:00:00Z'), new Date('2026-12-22T13:00:00Z')]
@@ -239,6 +241,12 @@ describe('persisted heartbeat UI', () => {
       vm.nativeHistoryRange = [new Date('2026-12-22T13:00:00Z'), new Date('2026-12-22T14:00:00Z')]
       await flushPromises()
       expect(wrapper.text()).toContain('已读取的记录中没有匹配的已验证事实。')
+      // Element Plus emits null when its date range is cleared.
+      vm.nativeHistoryRange = null
+      expect(vm.nativeVisibleHistory).toHaveLength(33)
+      await flushPromises()
+      expect(wrapper.get('[data-testid="mature-heartbeat-history"]').text()).toContain('成功')
+      expect(nativeApi.history).toHaveBeenCalledTimes(2)
     } finally { wrapper.unmount() }
   })
 
