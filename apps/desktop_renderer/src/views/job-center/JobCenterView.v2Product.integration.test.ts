@@ -270,6 +270,33 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it('keeps exact individual stop retry available despite slow evidence and prevents duplicate confirmation',async()=>{
+    const live=snapshot()
+    Object.assign(live.other_runs.find(item=>item.owner==='heartbeat')!,{individual_stop_available:true,target:{address:'192.0.2.1',role:'PRIMARY'}})
+    mocks.getIntegerUnattendedTasks.mockResolvedValue(live)
+    mocks.stopIntegerHeartbeatWindow.mockResolvedValue({drain:'DRAIN_PENDING',native_state:'DRAIN_UNCONFIRMED'})
+    let confirmRelease!:(value:boolean)=>void
+    let evidenceRelease!:(value:ReturnType<typeof snapshot>)=>void
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    try{
+      await flushPromises()
+      mocks.confirm.mockReturnValueOnce(new Promise(resolve=>confirmRelease=resolve))
+      mocks.getIntegerUnattendedTasks.mockReturnValueOnce(new Promise(resolve=>evidenceRelease=resolve))
+      const button=wrapper.get('[data-testid="v2-heartbeat-window-stop"]')
+      await button.trigger('click')
+      await button.trigger('click')
+      expect(mocks.confirm).toHaveBeenCalledTimes(1)
+      expect(mocks.stopIntegerHeartbeatWindow).not.toHaveBeenCalled()
+      confirmRelease(true);await flushPromises()
+      expect(button.attributes('disabled')).toBeUndefined()
+      await button.trigger('click');await flushPromises()
+      expect(mocks.stopIntegerHeartbeatWindow).toHaveBeenCalledTimes(2)
+      expect(mocks.stopIntegerHeartbeatWindow).toHaveBeenLastCalledWith(scope,'11')
+      expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+      evidenceRelease(live);await flushPromises()
+    }finally{confirmRelease?.(false);evidenceRelease?.(live);wrapper.unmount()}
+  })
+
   it('stops unified TCP/UDP Syslog run, not a segment or unrelated owner',async()=>{
     const live=snapshot()
     live.other_runs.push({owner:'syslog',identity_origin:'HOST_BOUND_RUN',run_id:'30',session_id:'31',tasks_binding:'READ',tasks:[{task_id:'32',session_id:'31',operation:'SYSLOG',state:'RUNNING',outcome:null,fact_count:null}]} as any)
