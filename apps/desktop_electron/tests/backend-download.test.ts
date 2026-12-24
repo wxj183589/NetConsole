@@ -867,6 +867,30 @@ describe('backend download manager', () => {
     })).resolves.toMatchObject({ status: 'failed' })
   })
 
+  it('does not publish a verified native task Raw when shutdown wins before final publication',async()=>{
+    const scope={siteId:'8',launchId:'a'.repeat(32)}
+    const request=validatePersistentArtifactRequest({apiPath:'/api/v2/integer/tasks/history/71/raw',
+      query:{site_id:'8',requested_launch_id:scope.launchId,session_id:'72',receipt_sha256:'b'.repeat(64)},
+      suggestedName:'shutdown-history.raw'},scope)
+    const bytes=Buffer.from([0,255,1,87])
+    const server=await loopbackServer((req,res)=>{
+      expect(req.headers[DESKTOP_SESSION_HEADER.toLowerCase()]).toBe('f'.repeat(48))
+      res.writeHead(200,{'Cache-Control':'no-store','Content-Length':bytes.length,'Content-Type':'application/octet-stream',
+        'x-netconsole-raw-receipt-sha256':'b'.repeat(64),'x-netconsole-raw-payload-sha256':createHash('sha256').update(bytes).digest('hex')})
+      res.end(bytes)
+    })
+    const directory=await tempDirectory(),target=resolve(directory,'shutdown-history.raw')
+    let shutting:Promise<void>|undefined
+    const manager=new BackendDownloadManager({backend:{getRuntimeInfo:()=>({baseUrl:server.origin,apiToken:'f'.repeat(48)})},
+      dialog:{showSaveDialog:async()=>({canceled:false,filePath:target})},window:{},pathRegistry:new GrantedPathRegistry(),exclusivePublication:true,
+      logger:(event)=>{if(event==='ARTIFACT_DOWNLOAD_VERIFIED')shutting=manager.shutdown()}})
+    const result=await manager.download(request)
+    await shutting
+    expect(shutting).toBeDefined()
+    expect(result).toMatchObject({status:'failed'})
+    expect(await readdir(directory)).toEqual([])
+  })
+
   it('does not start a download when shutdown begins while the save dialog is open', async () => {
     const directory = await tempDirectory()
     const target = resolve(directory, 'pending-dialog.zip')

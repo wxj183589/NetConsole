@@ -285,6 +285,12 @@ export class BackendDownloadManager {
       if(nativePayloadSha&&downloaded.sha256!==nativePayloadSha)throw new DownloadFailure("FILE_INTEGRITY_MISMATCH",route==='v2_wireless_observations'?"无线观测文件摘要不符。":"Raw 原始数据摘要不符。")
       this.logger('ARTIFACT_DOWNLOAD_VERIFIED', `route=${route} file=${basename(finalPath)} size=${downloaded.sizeBytes}`)
       await assertSaveTargetUnchanged(finalPath, expectedTarget)
+      // A completed stream is no longer listening to the fetch abort signal.
+      // Close/switch may have won while hashing or checking the destination;
+      // do not initiate publication after cancellation. Once a publication
+      // syscall has started, shutdown waits for its truthful final result.
+      if (this.shuttingDown || controller.signal.aborted)
+        throw new DownloadFailure('DESKTOP_SHUTTING_DOWN','桌面正在退出，未保存历史证据。')
       if(exclusive) {
         // Same-directory hardlink is CREATE_NEW; an intervening file is
         // preserved even when created after the native save dialog.
