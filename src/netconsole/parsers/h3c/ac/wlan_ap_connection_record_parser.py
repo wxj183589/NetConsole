@@ -95,13 +95,13 @@ def parse_wlan_ap_connection_records(
     return rows
 
 
-def resolve_connection_record_time(raw_time: object, collected_at: object | None = None) -> str:
-    """Resolve ``MM-DD HH:MM:SS`` to the calendar year nearest collection."""
+def resolve_connection_record_time(raw_time: object, collected_at: object | None = None) -> str | None:
+    """Resolve a valid device time to the calendar year nearest collection."""
 
     match = re.fullmatch(r"(?P<month>\d{2})-(?P<day>\d{2})\s+(?P<hour>\d{2}):(?P<minute>\d{2}):(?P<second>\d{2})", str(raw_time or "").strip())
     reference = _coerce_datetime(collected_at) or datetime.now().astimezone()
     if not match:
-        return str(raw_time or "").strip()
+        return None
     month = int(match.group("month"))
     day = int(match.group("day"))
     parts = {
@@ -118,7 +118,7 @@ def resolve_connection_record_time(raw_time: object, collected_at: object | None
         except ValueError:
             continue
     if not candidates:
-        return str(raw_time or "").strip()
+        return None
     selected = min(candidates, key=lambda candidate: abs(candidate - reference.replace(tzinfo=None)))
     return selected.strftime("%Y-%m-%d %H:%M:%S")
 
