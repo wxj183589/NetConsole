@@ -20,6 +20,7 @@ const runtime = vi.hoisted(() => ({
   stopResults: [] as Array<'DRAIN_PENDING' | 'DRAINED' | 'DRAIN_FAILED'>,
   stopGate: undefined as Promise<void> | undefined,
   failTasks: false,
+  taskGate:undefined as Promise<void>|undefined,failStatus:false,loseStopResponse:false,
   failCatalog:false,failListener:false,catalogGate:undefined as Promise<void>|undefined,batchMode:false,
   aggregateAvailable: false,
   aggregateRequestPending: false,
@@ -132,7 +133,7 @@ function installTransport() {
         configuration:{probe_count:3,interval_ms:1000,timeout_ms:1000,packet_size:32}})
     }
     switch (path) {
-      case 'unattended/status': return response(aggregateSnapshot())
+      case 'unattended/status': return runtime.failStatus?response({detail:'status unavailable'},503):response(aggregateSnapshot())
       case 'unattended/live-summary': {
         expect(url.searchParams.get('device_id')).toBe('4')
         expect(url.searchParams.get('address_id')).toBe('5')
@@ -154,7 +155,7 @@ function installTransport() {
             {kind:'QUICK_PING',status:'READY',observed:2,lost:1,event_total:1,events:[{first_ms:start+5000,last_loss_ms:start+5000,recovered_ms:null,lost:1}]},
           ]}]})
       }
-      case 'unattended/tasks': return runtime.failTasks ? response({ detail: 'Task evidence unavailable' }, 403) : response({
+      case 'unattended/tasks': await runtime.taskGate;return runtime.failTasks ? response({ detail: 'Task evidence unavailable' }, 403) : response({
         ...aggregateSnapshot(), coverage: 'CURRENT_HOST_BOUND_ONLY', quick_ping_task: { status: 'NOT_BOUND', task: null }, other_runs: runtime.taskRuns,
       })
       case 'unattended/start': {
@@ -180,6 +181,7 @@ function installTransport() {
       }
       case 'unattended/stop': {
         await runtime.stopGate
+        if(runtime.loseStopResponse){runtime.loseStopResponse=false;runtime.failStatus=true;return response({detail:'stop reply lost'},503)}
         runtime.drainState = runtime.stopResults.shift() || 'DRAINED'
         return response(aggregateSnapshot(), runtime.drainState === 'DRAIN_PENDING' ? 202 : runtime.drainState === 'DRAIN_FAILED' ? 503 : 200)
       }
@@ -250,7 +252,7 @@ beforeEach(() => {
   runtime.config.integerPersistentReadOnly = scope
   runtime.requests.length = 0
   runtime.taskRuns = []
-  runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false; runtime.failCatalog=false;runtime.failListener=false;runtime.catalogGate=undefined;runtime.batchMode=false
+  runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false;runtime.taskGate=undefined;runtime.failStatus=false;runtime.loseStopResponse=false; runtime.failCatalog=false;runtime.failListener=false;runtime.catalogGate=undefined;runtime.batchMode=false
   runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.ownerStates={};runtime.resourceAction=undefined;runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined
   runtime.listeners.clear()
   setSiteContextMode('v2-product')
@@ -447,6 +449,53 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
     }finally{wrapper.unmount()}
   })
 
+  it('allows immediate Stop and repeated drain confirmation while unrelated task evidence is still waiting',async()=>{
+    let release!:()=>void
+    runtime.taskGate=new Promise<void>(resolve=>release=resolve)
+    runtime.stopResults=['DRAIN_PENDING','DRAINED']
+    const wrapper=await openPage('heartbeat')
+    try{
+      await vi.waitFor(()=>expect(wrapper.find('[data-testid="v2-unattended-stop"]').exists()).toBe(true))
+      const stop=wrapper.get('[data-testid="v2-unattended-stop"]')
+      await vi.waitFor(()=>expect(stop.attributes('disabled')).toBeUndefined())
+      expect(countPath('/unattended/tasks')).toBeGreaterThan(0)
+      await stop.trigger('click')
+      await vi.waitFor(()=>expect(stop.text()).toBe('继续确认排空'))
+      await vi.waitFor(()=>expect(stop.attributes('disabled')).toBeUndefined())
+      expect(countPath('/unattended/stop')).toBe(1)
+      await stop.trigger('click')
+      await vi.waitFor(()=>expect(wrapper.text()).toContain('V2 无人值守：已停止'))
+      expect(stop.attributes('disabled')).toBeDefined()
+      expect(countPath('/unattended/stop')).toBe(2)
+      expect(countPath('/unattended/start')).toBe(0)
+      release();await flushPromises()
+      expect(wrapper.text()).toContain('V2 无人值守：已停止')
+      assertNoLegacy()
+    }finally{release();wrapper.unmount()}
+  })
+
+  it('keeps an explicit same-launch stop retry and forbids new plan start after response and status read are lost',async()=>{
+    runtime.aggregateAvailable=true;runtime.loseStopResponse=true
+    const wrapper=await openPage('heartbeat')
+    try{
+      await vi.waitFor(()=>expect(wrapper.find('[data-testid="v2-unattended-stop"]').exists()).toBe(true))
+      const stop=wrapper.get('[data-testid="v2-unattended-stop"]')
+      await vi.waitFor(()=>expect(stop.attributes('disabled')).toBeUndefined())
+      await stop.trigger('click')
+      await vi.waitFor(()=>expect(stop.text()).toBe('重试停止确认'))
+      expect(stop.attributes('disabled')).toBeUndefined()
+      expect(wrapper.find('[data-testid="ground-plan-start"]').exists()).toBe(false)
+      expect(wrapper.text()).toContain('停止未确认')
+      expect(wrapper.text()).not.toContain('V2 无人值守：已停止')
+      runtime.failStatus=false
+      await stop.trigger('click')
+      await vi.waitFor(()=>expect(wrapper.text()).toContain('V2 无人值守：已停止'))
+      expect(countPath('/unattended/stop')).toBe(2)
+      expect(countPath('/unattended/start')).toBe(0)
+      assertNoLegacy()
+    }finally{wrapper.unmount()}
+  })
+
   it('reads exact formal resource pressure, refreshes without creating a task and still allows drain or History',async()=>{
     runtime.resourceAction='HOLD_NEW_CAPTURE'
     const wrapper=await openPage('heartbeat')
@@ -515,6 +564,11 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       const stop = wrapper.get('[data-testid="v2-unattended-stop"]')
       await stop.trigger('click')
       await vi.waitFor(() => expect(countPath('/unattended/stop')).toBe(1))
+      const originalStop=runtime.requests.find(request=>request.path.endsWith('/unattended/stop'))!
+      emitRuntime({state:'ready'})
+      await flushPromises()
+      expect(originalStop.signal?.aborted).toBe(false)
+      expect(stop.attributes('disabled')).toBeDefined()
       const statusCount = countPath('/unattended/status')
       await vi.advanceTimersByTimeAsync(5000)
       expect(countPath('/unattended/status')).toBe(statusCount)
