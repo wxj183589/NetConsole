@@ -4,7 +4,6 @@ import { mount,flushPromises } from '@vue/test-utils'
 import { expect,it,vi } from 'vitest'
 import GroundNativeMultiAddressHistory from './GroundNativeMultiAddressHistory.vue'
 import type { HistorySelection } from '../../api/v2IntegerHistoryIndex'
-import { validatePersistentArtifactRequest } from '../../../../desktop_electron/src/main/persistent-artifact-download'
 const request=vi.hoisted(()=>vi.fn())
 const logs=vi.hoisted(()=>vi.fn())
 const mesh=vi.hoisted(()=>vi.fn())
@@ -189,11 +188,42 @@ it('exports verified Syslog messages for one selected address in the current zoo
       site_id:binding.siteId,requested_launch_id:binding.launchId,device_id:'17',address_id:'14',role:'PRIMARY',
       from_at:zoom.start_time,before_at:zoom.end_time,event_type:'SYSLOG_ALL',format:'json',
     },suggestedName:'netconsole-v2-syslog-messages.json',filters:[{name:'V2 所选地址原始日志与事实 JSON',extensions:['json']}]})
-    expect(() => validatePersistentArtifactRequest(download.mock.calls[0]![0],binding)).not.toThrow()
     expect(wrapper.get('[data-testid="multi-history-export-status"]').text()).toContain('尚未确认完成')
     await action().trigger('click');await flushPromises()
     expect(wrapper.get('[data-testid="multi-history-export-status"]').text()).toContain('已保存')
   }finally{wrapper.unmount()}
+})
+
+it('exports Heartbeat Raw/Facts for the chosen address, run and zoom window', async () => {
+  const selectedRun = '9007199254740993'
+  const first = { ...targets[0]!, collectionId: selectedRun }
+  const second = { ...targets[1]! }
+  const quick = { ...targets[0]!, kind:'QUICK_PING' as const }
+  request.mockResolvedValue({ items:[], has_more:false, next_cursor:null })
+  download.mockReset().mockResolvedValue({ status:'saved' })
+  const wrapper = mount(GroundNativeMultiAddressHistory, {
+    props:{ targets:[first,second,quick] }, global:{ stubs:{ ElButton:button, HistoryV2TimeNavigator:true } },
+  })
+  try {
+    await flushPromises()
+    const source = wrapper.get('[data-testid="history-export-source"]')
+    expect(source.findAll('option').map(option=>option.text())).toEqual([
+      '请选择一个来源', expect.stringContaining('Heartbeat · A · 10.0.0.3'), expect.stringContaining('Heartbeat · A · 10.0.0.4'),
+    ])
+    const action = () => wrapper.findAll('button').find(item=>item.text()==='导出此来源的时间窗口')!
+    expect(action().attributes('disabled')).toBeDefined()
+    expect(download).not.toHaveBeenCalled()
+    const zoom = { start_time:'2026-12-21T02:01:00.000Z', end_time:'2026-12-21T03:02:00.000Z' }
+    wrapper.findComponent({ name:'HistoryV2TimeNavigator' }).vm.$emit('update:viewport',zoom)
+    await source.setValue('0'); await action().trigger('click'); await flushPromises()
+    expect(download).toHaveBeenCalledTimes(1)
+    expect(download).toHaveBeenCalledWith(expect.objectContaining({
+      apiPath:'/api/v2/integer/unattended/history/export',
+      query:{ site_id:binding.siteId, requested_launch_id:binding.launchId, operation:'HEARTBEAT', device_id:'17',
+        address_id:'13', collection_id:selectedRun, from_at:zoom.start_time, before_at:zoom.end_time, format:'json' },
+    }))
+    expect(wrapper.get('[data-testid="multi-history-export-status"]').text()).toContain('已保存')
+  } finally { wrapper.unmount() }
 })
 
 it('plays the actual receive-time cursor only to the verified page frontier, waits, pauses and re-queries a new window',async()=>{

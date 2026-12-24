@@ -200,3 +200,28 @@ it('rejects ambiguous, oversized, or widened native multi-address history scopes
   ]
   for(const query of malformed) expect(()=>validatePersistentArtifactRequest(request(query),scope)).toThrow('invalid native V2 unattended export scope')
 })
+
+it('accepts an exact single-address Heartbeat collection ID without widening the download scope', async () => {
+  const { validatePersistentArtifactRequest } = await import('../src/main/persistent-artifact-download')
+  const scope = { siteId: '19', launchId: 'a'.repeat(32) }
+  const request = {
+    apiPath: '/api/v2/integer/unattended/history/export',
+    suggestedName: 'history.json',
+    query: {
+      site_id: scope.siteId, requested_launch_id: scope.launchId, operation: 'HEARTBEAT',
+      from_at: '2026-12-21T00:00:00.000Z', before_at: '2026-12-22T00:00:00.000Z', format: 'json',
+      device_id: '17', address_id: '14', collection_id: '9007199254740993',
+    },
+  }
+  expect(validatePersistentArtifactRequest(request, scope).query).toEqual(request.query)
+  for (const query of [
+    { ...request.query, collection_id: '9223372036854775808' },
+    { ...request.query, collection_id: '01' },
+    { ...request.query, operation: 'QUICK_PING' },
+    { ...request.query, address_id: '' },
+    Object.fromEntries(Object.entries({ ...request.query, targets: '[["17","14"]]' })
+      .filter(([key]) => key !== 'device_id' && key !== 'address_id')),
+  ]) {
+    expect(() => validatePersistentArtifactRequest({ ...request, query }, scope)).toThrow('invalid native V2 unattended export scope')
+  }
+})

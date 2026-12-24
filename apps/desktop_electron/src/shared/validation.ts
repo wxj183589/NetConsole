@@ -134,7 +134,7 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: /^\/api\/v2\/integer\/catalog\/fit-ap-inventory\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','mode','search','org_id','unassigned','selected_ids']), required: new Set(['site_id','requested_launch_id','ac_id','mode']) },
   { pattern: /^\/api\/v2\/integer\/history-index\/syslog-unassociated-export$/, query: new Set(['site_id','requested_launch_id','source_ip','mapping_state','from_at','before_at','format']), required: new Set(['site_id','requested_launch_id','source_ip','mapping_state','from_at','before_at','format']) },
   { pattern: /^\/api\/v2\/integer\/history-index\/wmesh-event-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','mac','mac_field','keyword','format']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','format']) },
-  { pattern: /^\/api\/v2\/integer\/unattended\/history\/export$/, query: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format', 'device_id', 'address_id', 'targets']), required: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format']) },
+  { pattern: /^\/api\/v2\/integer\/unattended\/history\/export$/, query: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format', 'device_id', 'address_id', 'targets', 'collection_id']), required: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format']) },
   { pattern: new RegExp(`^/api/rail-transit/ground-unattended/artifacts/${GROUND_ARCHIVE_ID}/download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: new RegExp(`^/api/rail-transit/ground-unattended/artifacts/${GROUND_ARCHIVE_ID}/summary-download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: /^\/api\/rail-transit\/base-data\/station-template$/, query: new Set(['site_id']), required: new Set<string>() },
@@ -1243,6 +1243,7 @@ function validateNativeUnattendedExportScope(query: Record<string, string>, allo
   if (!validId(query.site_id) || !/^[a-f0-9]{32}$/.test(query.requested_launch_id)
     || query.format !== 'json' || !Number.isFinite(from) || !Number.isFinite(before)
     || from < 0 || before > 9223372036854 || before <= from || before - from > 31 * 86_400_000
+    || ('collection_id' in query && (query.operation !== 'HEARTBEAT' || 'targets' in query || !validId(query.collection_id)))
     || (query.operation === 'PROBE_COMBINED' ? !validTargets : false)
     || (query.operation === 'HEARTBEAT' || query.operation === 'QUICK_PING' || query.operation === 'PROBE_COMBINED'
       ? ('targets' in query ? !validTargets : !validId(query.device_id) || !validId(query.address_id))
