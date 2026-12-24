@@ -148,6 +148,42 @@ it('selects a registered device backup address, runs ordinary native collection 
     await flushPromises()
     expect(m.exportFile).toHaveBeenLastCalledWith({kind:'snapshot',format:'txt',snapshot:{deviceId:device.device_id,addressId:'11',taskId:'19',configType:'running'}})
 
+    const clickButton=(text:string)=>wrapper.findAll('button').find(b=>b.text()===text)!.trigger('click')
+    for (const outcome of ['saved','exists','reject','unchanged'] as const) {
+      let finishExport!:()=>void
+      const pending=new Promise((resolve,reject)=>{
+        finishExport=()=>outcome==='reject'?reject(new Error('export failed')):resolve({status:outcome==='unchanged'?'saved':outcome})
+      })
+      m.exportFile.mockImplementationOnce(()=>pending)
+      await clickButton('导出 TXT')
+      expect(m.exportFile).toHaveBeenLastCalledWith({kind:'snapshot',format:'txt',snapshot:{deviceId:device.device_id,addressId:'11',taskId:'19',configType:'running'}})
+      const exportCount=m.exportFile.mock.calls.length
+      if(outcome==='saved') {
+        await clickButton('保存配置')
+        expect(wrapper.text()).toContain('sysname BatchSaved')
+      } else if(outcome!=='unchanged') {
+        await wrapper.get('[data-testid="config-address"]').setValue('11')
+        await flushPromises()
+        await wrapper.get('[data-testid="config-address"]').setValue('12')
+        await flushPromises()
+        await clickButton('查看')
+        await flushPromises()
+        expect(wrapper.get('[data-testid="config-result-source"]').text()).toContain('地址 ID 12 · Task 13')
+      }
+      await clickButton('导出 JSON')
+      expect(m.exportFile).toHaveBeenCalledTimes(exportCount)
+      finishExport()
+      await flushPromises()
+      expect.soft(wrapper.text().includes('配置证据已保存到选择的本机文件'),outcome).toBe(outcome==='unchanged')
+      expect.soft(wrapper.text(),outcome).not.toContain('本机目标文件已存在')
+      expect.soft(wrapper.text(),outcome).not.toContain('配置导出未确认')
+      if(outcome!=='unchanged') {
+        await batchViews()[0]!.trigger('click')
+        await flushPromises()
+        await clickButton('运行配置')
+      }
+    }
+
     contentFails=true
     await batchViews()[0]!.trigger('click')
     await flushPromises()

@@ -241,27 +241,28 @@ async function compareSelected(){
   finally{if(comparisonRequest===call)comparing.value=false}
 }
 async function exportDisplayed(format:'txt'|'json'){
-  const scope=context()
-  if(!scope||exporting.value||(!content.value&&!crossModel.value))return
+  const scope=context(),shownContent=content.value,shownComparison=crossModel.value,shownKind=resultKind.value
+  if(!scope||exporting.value||(!shownContent&&!shownComparison))return
+  const stillDisplayed=()=>scopeSame(scope)&&content.value===shownContent&&crossModel.value===shownComparison&&resultKind.value===shownKind
   const selection=(choice:ConfigSnapshotChoice)=>({deviceId:choice.deviceId,addressId:choice.addressId,taskId:choice.taskId,configType:choice.configType})
   let request:import('../../../../desktop_electron/src/shared/bridge').V2ConfigExportRequest
-  if(crossModel.value&&leftChoice.value&&rightChoice.value){
+  if(shownComparison&&leftChoice.value&&rightChoice.value){
     request={kind:'comparison',format,left:selection(leftChoice.value),right:selection(rightChoice.value)}
-  }else if(content.value){
-    const snapshot={deviceId:content.value.device_id,addressId:content.value.address_id,taskId:content.value.task_id}
-    if(resultKind.value==='compare'){
+  }else if(shownContent){
+    const snapshot={deviceId:shownContent.device_id,addressId:shownContent.address_id,taskId:shownContent.task_id}
+    if(shownKind==='compare'){
       if(!model.value)return
       request={kind:'comparison',format,left:{...snapshot,configType:'saved'},right:{...snapshot,configType:'running'}}
-    }else request={kind:'snapshot',format,snapshot:{...snapshot,configType:resultKind.value}}
+    }else request={kind:'snapshot',format,snapshot:{...snapshot,configType:shownKind}}
   }else return
   exporting.value=true;error.value='';message.value=''
   try{
     const result=await exportNativeConfig(scope.siteId,scope.launchId,request)
-    if(!scopeSame(scope))return
+    if(!stillDisplayed())return
     if(result==='saved')message.value='配置证据已保存到选择的本机文件'
     else if(result==='exists')error.value='本机目标文件已存在，请选择不同文件名；未覆盖原件'
     else if(result==='failed')error.value='配置导出完整性未确认，未覆盖原件'
-  }catch{if(scopeSame(scope))error.value='配置导出未确认'}
+  }catch{if(stillDisplayed())error.value='配置导出未确认'}
   finally{exporting.value=false}
 }
 watch(()=>[comparisonKey(leftChoice.value),comparisonKey(rightChoice.value)],()=>{
