@@ -329,7 +329,7 @@ export interface IntegerUnattendedSelection {
 export interface IntegerUnattendedStartResult extends IntegerUnattendedStatus {
   start_results: Array<{
     owner: 'quick_ping' | 'heartbeat' | 'syslog'
-    status: 'ACCEPTED' | 'PARTIAL' | 'CANCELLED' | 'NOT_STARTED' | 'UNCONFIRMED' | 'QUEUED'
+    status: 'ACCEPTED' | 'PARTIAL' | 'CANCELLED' | 'NOT_STARTED' | 'UNCONFIRMED' | 'QUEUED' | 'RETAINED' | 'RETAINED_PARTIAL'
   }>
 }
 export async function startIntegerUnattended(scope: IntegerUnattendedScope, selection: IntegerUnattendedSelection, signal?: AbortSignal) {
@@ -349,7 +349,7 @@ export async function startIntegerUnattended(scope: IntegerUnattendedScope, sele
   validate(scope, result)
   const expected = new Set([...(targets.length ? ['quick_ping'] : []), ...(heartbeatTargets.length ? ['heartbeat'] : []), ...(selection.syslog ? ['syslog'] : [])])
   if (!Array.isArray(result.start_results) || result.start_results.length !== expected.size ||
-      result.start_results.some(item => !expected.delete(item.owner) || !['ACCEPTED','PARTIAL','CANCELLED','NOT_STARTED','UNCONFIRMED','QUEUED'].includes(item.status)) || expected.size)
+      result.start_results.some(item => !expected.delete(item.owner) || (!['ACCEPTED','PARTIAL','CANCELLED','NOT_STARTED','UNCONFIRMED','QUEUED'].includes(item.status) && !(item.owner==='syslog'&&['RETAINED','RETAINED_PARTIAL'].includes(item.status)))) || expected.size)
     throw new Error('无人值守各业务启动结果未确认')
   return result
 }

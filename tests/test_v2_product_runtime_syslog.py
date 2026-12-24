@@ -605,8 +605,8 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
         assert {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} == primary_before
 
 
-@pytest.mark.parametrize("disk_hold,multi_hb,cancel_multi", [(True,False,False),(False,False,False),(False,True,False),(False,True,True)])
-def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(monkeypatch, tmp_path, enrolled, disk_hold,multi_hb,cancel_multi):
+@pytest.mark.parametrize("disk_hold,multi_hb,cancel_multi,resume_after_hold,partial_resume", [(True,False,False,False,False),(False,False,False,False,False),(False,True,False,False,False),(False,True,True,False,False),(True,False,False,True,False),(True,False,False,True,True)])
+def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(monkeypatch, tmp_path, enrolled, request, disk_hold,multi_hb,cancel_multi,resume_after_hold,partial_resume):
     """Two real native persisted rounds, one continuous Syslog socket owner."""
     import json
     from time import monotonic, sleep
@@ -690,6 +690,12 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
     chosen={"device_id":"11","address_id":"22"}
     url="/api/v2/integer/"
     config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
+    if partial_resume:
+        occupied=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+        occupied.bind(("127.0.0.1",config.port))
+        occupied.listen()
+        request.addfinalizer(occupied.close)
+    expected_syslog="PARTIAL" if partial_resume else "RUNNING"
     external = collector.ApprovedV2CollectorReservation(owned.enrollment,owned.pins.reservation.guard_file_id)
     completed=[]
     heartbeat_ids=[]
@@ -708,7 +714,7 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
         started=client.post(endpoint,params=scope,headers=headers,json=selection)
         assert started.status_code==202,started.text
         assert {row["owner"]:row["status"] for row in started.json()["start_results"]}=={
-            "heartbeat":"QUEUED","quick_ping":"QUEUED","syslog":"ACCEPTED"}
+            "heartbeat":"QUEUED","quick_ping":"QUEUED","syslog":"PARTIAL" if partial_resume else "ACCEPTED"}
         assert client.post(endpoint,params=scope,headers=headers,json=selection).status_code==409
         if cancel_multi:
             assert entered_both.wait(8)
@@ -737,7 +743,7 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
         for idx in (1,2):
             observed=waiting_for(idx)
             assert observed["cycle"]["rounds_started"]==idx and observed["cycle"]["active"]
-            assert observed["owners"]["syslog"]["state"]=="RUNNING"
+            assert observed["owners"]["syslog"]["state"]==expected_syslog
             assert {row["owner"]:row["status"] for row in observed["cycle"]["last_results"]}=={"heartbeat":"PARTIAL","quick_ping":"COMPLETED"}
             batch=client.get(url+"quick-ping/batch/status",params=scope,headers=headers).json()
             assert batch["status"]=="completed" and len(batch["items"])==2
@@ -761,8 +767,46 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
             _wait(lambda: client.get(url+"unattended/status",params=scope,headers=headers).json()["cycle"]["state"]=="FAILED")
             held=client.get(url+"unattended/status",params=scope,headers=headers).json()
             assert held["cycle"]["fault"]=="RESOURCE_HOLD" and held["cycle"]["rounds_completed"]==2
-            assert held["owners"]["syslog"]["state"]=="RUNNING"
+            assert held["owners"]["syslog"]["state"]==expected_syslog
             assert client.post(endpoint,params=scope,headers=headers,json=selection).status_code==503
+            if resume_after_hold:
+                # The existing listener keeps its native socket, allocation,
+                # receipt order and originals while no new finite round starts.
+                before,=control.glob("syslog-runtime-*-allocated.proof")
+                marker_bytes=before.read_bytes()
+                before_status=client.get(url+"syslog/status",params=scope,headers=headers).json()
+                assert before_status["state"]==expected_syslog
+                pressure=False
+                assert client.post(endpoint,params=scope,headers=headers,json=selection|{"syslog_revision":"f"*64}).status_code==409
+                assert client.post(endpoint,params=scope,headers=headers,json={"quick_ping_targets":[],"heartbeat_targets":[],"syslog":True,"syslog_revision":selection["syslog_revision"]}).status_code==409
+                resumed=client.post(endpoint,params=scope,headers=headers,json=selection)
+                assert resumed.status_code==202,resumed.text
+                assert {row["owner"]:row["status"] for row in resumed.json()["start_results"]}=={
+                    "heartbeat":"QUEUED","quick_ping":"QUEUED","syslog":"RETAINED_PARTIAL" if partial_resume else "RETAINED"}
+                observed=waiting_for(1)
+                assert observed["cycle"]["rounds_completed"]==1 and observed["owners"]["syslog"]["state"]==expected_syslog
+                assert list(control.glob("syslog-runtime-*-allocated.proof"))==[before] and before.read_bytes()==marker_bytes
+                after_status=client.get(url+"syslog/status",params=scope,headers=headers).json()
+                assert after_status["tcp_address"]==before_status["tcp_address"] and after_status["udp_address"]==before_status["udp_address"]
+                batch=client.get(url+"quick-ping/batch/status",params=scope,headers=headers).json()
+                assert batch["status"]=="completed" and all((row["task_id"],row["session_id"]) not in completed for row in batch["items"])
+                assert len(ping_runs)==6 and len(heartbeat_runs)==3
+                resumed_message=b"<34>Dec 22 12:00:00 host resume-round"
+                with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+                    udp.sendto(resumed_message,("127.0.0.1",config.port))
+                _wait(lambda:client.get(url+"syslog/status",params=scope,headers=headers).json()["traffic"]["UDP"]["raw_confirmed_records"]==3)
+                _wait(lambda:client.post(url+"unattended/stop",params=scope,headers=headers).status_code==200)
+                terminal=client.get(url+"unattended/status",params=scope,headers=headers).json()
+                assert terminal["state"]=="DRAINED" and not terminal["cycle"]["active"]
+                assert len(list(control.glob("syslog-runtime-*-closed.proof")))==1
+                from collections import Counter
+                from hashlib import sha256
+                import sqlite3
+                with sqlite3.connect(leaf/"history.sqlite3") as db:
+                    assert db.execute("SELECT count(DISTINCT run_id) FROM syslog_facts").fetchone()==(1,)
+                    assert Counter(row[0] for row in db.execute("SELECT raw_sha256 FROM syslog_facts"))==Counter(
+                        sha256(payload).hexdigest() for payload in (b"<34>Dec 22 12:00:00 host round-1",b"<34>Dec 22 12:00:00 host round-2",resumed_message))
+                return
         else:
             assert client.get(url+"unattended/status",params=scope,headers=headers).json()["cycle"]["state"]=="WAITING"
         _wait(lambda: client.post(url+"unattended/stop",params=scope,headers=headers).status_code==200)
