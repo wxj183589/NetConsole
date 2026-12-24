@@ -8,12 +8,19 @@ describe('V2 product route guard', () => {
   it('keeps the native integer product route and blocks unsupported mature pages', () => {
     for (const name of [
       'device-management', 'device-archives', 'device-console', 'config-collection', 'ac-controllers', 'rail-transit-infrastructure', 'rail-trackside-ap-business',
-      'ground-unattended-replay', 'rail-history-v2', 'site-storage', 'tasks', 'system-settings', 'runtime-self-check', 'tools-traffic', 'tools-wireless-scan',
+      'ground-unattended-replay', 'rail-history-v2', 'site-storage', 'tasks', 'system-settings', 'runtime-self-check', 'tools-traffic', 'tools-wireless-scan', 'device-file-manager',
     ]) expect(enforceV2ProductRoute(route(name), true)).toBeUndefined()
-    for (const name of ['device-detail', 'tasks-backup', 'device-file-manager']) {
+    for (const name of ['device-detail', 'tasks-backup']) {
       expect(enforceV2ProductRoute(route(name), true)).toEqual({
         name: 'v2-product-unavailable', query: { feature: '设备档案' },
       })
+    }
+  })
+
+  it('admits only native SFTP view in the file manager',()=>{
+    expect(enforceV2ProductRoute(route('device-file-manager','文件管理',{view:'sftp'}),true)).toBeUndefined()
+    for(const view of ['local','downloads','unknown']){
+      expect(enforceV2ProductRoute(route('device-file-manager','文件管理',{view}),true)).toMatchObject({name:'v2-product-unavailable'})
     }
   })
 

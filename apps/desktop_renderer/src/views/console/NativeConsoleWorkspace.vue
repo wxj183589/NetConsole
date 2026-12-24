@@ -8,7 +8,7 @@ import { activeSiteContext } from '../../stores/siteContext'
 import { listIntegerInventory, getIntegerInventoryDetail, type InventoryDevice, type InventoryDetail } from '../../api/v2DeviceInventory'
 import { openNativeTerminal, closeNativeTerminal, releaseNativeSftp, type NativeTerminalScope, type NativeTerminalViewSession } from '../../api/v2NativeTerminal'
 
-const props=withDefaults(defineProps<{workspaceVisible?:boolean}>(),{workspaceVisible:true})
+const props=withDefaults(defineProps<{workspaceVisible?:boolean;fileManager?:boolean}>(),{workspaceVisible:true,fileManager:false})
 const route = inject(routeLocationKey, undefined)
 const same=(value:NativeTerminalScope) => scope()?.siteId===value.siteId && scope()?.launchId===value.launchId
 const available=ref(false)
@@ -71,7 +71,7 @@ async function selectDevice(deviceId: string, preferredAddress?: string, preferr
 }
 const addresses = computed(() => selected.value?.addresses.items.filter(item => item.role === 'PRIMARY' || item.role === 'BACKUP') ?? [])
 const routeTarget = computed(() => {
-  if (route?.name !== 'device-console' || !props.workspaceVisible) return
+  if (route?.name !== (props.fileManager?'device-file-manager':'device-console') || !props.workspaceVisible) return
   const current = scope()
   const { site_id, terminal_launch, terminal_device, terminal_address, terminal_role } = route.query
   if (!current || site_id !== current.siteId || terminal_launch !== current.launchId
@@ -83,9 +83,9 @@ const routeTarget = computed(() => {
 })
 async function connect() {
   const current=scope(), device=selected.value?.device
-  if (!current || !device || device.retired || opening.value
+  if (!current || !device || device.retired || opening.value || (props.fileManager&&tabs.value.some(tab=>!tab.disconnected))
     || !addresses.value.some(item=>String(item.address_id)===selectedAddress.value)) return
-  await openSession(current, String(device.device_id), selectedAddress.value, protocol.value, device.name)
+  await openSession(current, String(device.device_id), selectedAddress.value, props.fileManager?'SSH':protocol.value, device.name)
 }
 async function openSession(current: NativeTerminalScope, deviceId: string, addressId: string, protocol: 'SSH' | 'TELNET', deviceName: string) {
   opening.value=true;error.value=''
@@ -98,6 +98,7 @@ async function openSession(current: NativeTerminalScope, deviceId: string, addre
       const id=String(result.session.session_handle)
       tabs.value.push({id,scope:current,session:{...result.session,deviceName},closing:false,disconnected:false})
       activeTab.value=id
+      if(props.fileManager)sftpTab.value=id
       return true
     } else if (result.status!=='cancelled' && same(current)) {
       error.value=result.status==='unconfirmed'?'连接状态未确认，请勿自动重试':'终端连接未成功'
@@ -159,7 +160,7 @@ function removeTab(id: string) {
   if (activeTab.value === id) activeTab.value = tabs.value.at(-1)?.id || ''
 }
 async function reconnect(tab: (typeof tabs.value)[number]) {
-  if (opening.value || !same(tab.scope) || !tab.disconnected) return
+  if (opening.value || !same(tab.scope) || !tab.disconnected || (props.fileManager&&tabs.value.some(item=>!item.disconnected))) return
   const { device_id, address_id, protocol, deviceName } = tab.session
   if (await openSession(tab.scope, String(device_id), String(address_id), protocol, deviceName)) removeTab(tab.id)
 }
@@ -181,13 +182,14 @@ onBeforeUnmount(()=>{disposed=true;discard()})
 </script>
 
 <template>
-  <section class="native-console-workspace" aria-label="NetConsole 控制台">
+  <section class="native-console-workspace" :class="{'file-manager-mode':props.fileManager}" :aria-label="props.fileManager?'NetConsole 文件管理':'NetConsole 控制台'">
     <header class="native-console-toolbar">
-      <strong>控制台</strong>
-      <span>SSH / Telnet</span>
+      <strong>{{props.fileManager?'文件管理':'控制台'}}</strong>
+      <span>{{props.fileManager?'SSH / SFTP':'SSH / Telnet'}}</span>
+      <small v-if="props.fileManager">远程文件浏览、上传、下载与维护；本地目录及历史下载尚未接管。</small>
       <span v-if="!available">当前局点未提供原生终端连接</span>
       <span v-else>当前 {{ tabs.length }} 个会话</span>
-      <button v-if="selectedSession?.disconnected" :disabled="opening" @click="reconnect(selectedSession)">重新连接</button>
+      <button v-if="selectedSession?.disconnected" :disabled="opening||(props.fileManager&&tabs.some(tab=>!tab.disconnected))" @click="reconnect(selectedSession)">重新连接</button>
       <button v-else-if="selectedSession" :disabled="selectedSession.closing || sftpBlocksClose(selectedSession.id)" @click="closeTab(selectedSession.id, true)">断开连接</button>
       <button v-if="selectedSession?.session.protocol==='SSH' && !selectedSession.disconnected" :disabled="selectedSession.closing||sftpBusy||sftpClosing" @click="selectSftp(sftpTab===activeTab?'':activeTab)">SFTP</button>
     </header>
@@ -208,8 +210,8 @@ onBeforeUnmount(()=>{disposed=true;discard()})
         <div v-if="selected" class="native-console-connect">
           <strong>{{ selected.device.name }}</strong>
           <label>管理地址<select v-model="selectedAddress"><option v-for="address in addresses" :key="String(address.address_id)" :value="String(address.address_id)">{{ address.role==='PRIMARY'?'主用':'备用' }} · {{address.address}}</option></select></label>
-          <label>协议<select v-model="protocol"><option>SSH</option><option value="TELNET">Telnet</option></select></label>
-          <button type="button" :disabled="!selectedAddress||opening" @click="connect">{{opening?'正在连接…':'连接控制台'}}</button>
+          <label v-if="!props.fileManager">协议<select v-model="protocol"><option>SSH</option><option value="TELNET">Telnet</option></select></label>
+          <button type="button" :disabled="!selectedAddress||opening||(props.fileManager&&tabs.some(tab=>!tab.disconnected))" @click="connect">{{opening?'正在连接…':props.fileManager?'连接远程文件管理':'连接控制台'}}</button>
         </div>
         <p v-if="error" role="alert">{{error}}</p>
       </aside>
@@ -220,7 +222,7 @@ onBeforeUnmount(()=>{disposed=true;discard()})
             <button class="terminal-tab__close" aria-label="关闭终端" :disabled="tab.closing||sftpBlocksClose(tab.id)" @click="closeTab(tab.id)">×</button>
           </div>
         </div>
-        <div v-if="!tabs.length" class="terminal-empty-state"><strong>选择设备连接控制台</strong><span>使用当前局点管理地址；连接凭据不保存。</span></div>
+        <div v-if="!tabs.length" class="terminal-empty-state"><strong>{{props.fileManager?'选择设备连接远程文件管理':'选择设备连接控制台'}}</strong><span>使用当前局点管理地址；连接凭据不保存。</span></div>
         <div v-for="tab in tabs" v-show="activeTab===tab.id" :key="tab.id" class="terminal-grid__pane" :class="{'with-sftp':sftpTab===tab.id}">
           <div class="terminal-pane__header">{{tab.session.deviceName}} · {{tab.session.address}} · {{tab.session.protocol}}</div>
           <div v-if="tab.disconnected" class="terminal-empty-state">终端已断开</div>
@@ -248,6 +250,7 @@ onBeforeUnmount(()=>{disposed=true;discard()})
 .terminal-tab__select,.terminal-tab__close {color:inherit; border:0; background:transparent; cursor:pointer;}
 .terminal-grid__pane {display:grid; grid-template-rows:28px minmax(0,1fr); min-width:0; min-height:0; overflow:hidden;}
 .terminal-grid__pane.with-sftp {grid-template-columns:minmax(0,1fr) minmax(0,430px);}
+.file-manager-mode .terminal-grid__pane.with-sftp {grid-template-columns:minmax(200px,1fr) minmax(0,2fr);}
 .terminal-grid__pane.with-sftp .terminal-pane__header{grid-column:1/3}.terminal-grid__pane.with-sftp :deep(.sftp-panel){border-left:1px solid var(--nc-border);}
 .terminal-pane__header {display:flex; align-items:center; padding:0 10px; color:var(--nc-text-code-muted); background:var(--nc-bg-code-header);}
 .terminal-empty-state {display:grid; place-content:center; justify-items:center; gap:10px; color:var(--nc-text-code-muted); background:var(--nc-bg-code);}
