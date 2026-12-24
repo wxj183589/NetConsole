@@ -1691,8 +1691,8 @@ def test_native_syslog_rejects_incomplete_udp_input_without_disrupting_other_pro
         from collections import Counter
         assert Counter((row["message"],row["transport"]) for row in result.json()["items"])==Counter(
             [("UDP-ok","UDP"),("TCP-ok","TCP"),("UDP-ok","UDP")])
-        import sqlite3
-        with sqlite3.connect(leaf/"history.sqlite3") as db:
+        from contextlib import closing
+        with cold.hold_site() as (site, _, _), closing(site._open("history")) as db:
             assert Counter(row[0] for row in db.execute("SELECT raw_sha256 FROM syslog_facts"))==Counter(
                 [sha256(good_udp).hexdigest(),sha256(good_tcp).hexdigest(),sha256(good_udp).hexdigest()])
 
