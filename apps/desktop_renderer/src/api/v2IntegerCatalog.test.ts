@@ -84,8 +84,8 @@ describe('V2 integer catalog API', () => {
     }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
     vi.stubGlobal('fetch', fetchMock)
     const payload = { name: 'switch', kind: 'switch', org_id: '7', primary_address: '192.0.2.1', backup_address: null }
-    const updatePayload = { name: 'switch', kind: 'switch', org_id: '7' }
-    const correctionPayload = { ...updatePayload, primary_address: '192.0.2.2', backup_address: null }
+    const updatePayload = { name: 'switch', kind: 'switch', org_id: '7', expected_name: 'switch', expected_kind: 'switch', expected_org_id: '7' }
+    const correctionPayload = { ...updatePayload, primary_address: '192.0.2.2', backup_address: null, expected_primary_address: '192.0.2.1', expected_backup_address: null }
 
     await createIntegerCatalogDevice('41', payload)
     await updateIntegerCatalogDevice('41', '9007199254740993', updatePayload)
