@@ -60,6 +60,27 @@ def test_catalog_uses_bounded_keyset_pages_and_keeps_retired_rows(isolated):
     assert not final.has_more and final.next_cursor is None and final.items == []
 
 
+def test_catalog_kind_filter_runs_before_paging_and_combines_with_exact_search(isolated):
+    site = foundation.initialize_integer_site(isolated, 73)
+    site.register_device("same name", kind="switch")
+    first_id = site.register_device("same name", kind="mr")
+    ac_id = site.register_device("same name", kind="ac")
+    second_id = site.register_device("same name", kind="mr")
+    site.retire_device(second_id)
+    reader = catalog.IntegerCatalog(site)
+    first = reader.list_devices(kind="mr", limit=1)
+    assert [row.device_id for row in first.items] == [first_id]
+    assert first.has_more and first.next_cursor == first_id
+    second = reader.find_devices(name_contains="same", kind="mr", after_id=first.next_cursor, limit=1)
+    assert [row.device_id for row in second.items] == [second_id]
+    assert second.items[0].retired
+    assert not second.has_more and second.next_cursor is None
+    assert reader.find_devices(exact_device_id=ac_id, kind="mr").items == []
+    assert reader.find_devices(exact_device_id=first_id, kind="mr").items[0].device_id == first_id
+    with pytest.raises(ValueError, match="device kind"):
+        reader.list_devices(kind="MR")
+
+
 def test_native_device_metadata_edit_preserves_address_ids_and_history(isolated):
     site = foundation.initialize_integer_site(isolated, 71)
     org = site.register_organization("station", "station")

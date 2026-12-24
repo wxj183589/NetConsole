@@ -293,8 +293,10 @@ class IntegerCatalog:
         )
 
     def list_devices(
-        self, *, after_id: int | None = None, limit: int = 100
+        self, *, after_id: int | None = None, limit: int = 100, kind: str | None = None,
     ) -> IntegerCatalogPage[DeviceCatalogEntry]:
+        if kind is not None:
+            return self.find_devices(after_id=after_id, limit=limit, kind=kind)
         return _read_page(
             self.site,
             table="devices",
@@ -307,10 +309,12 @@ class IntegerCatalog:
 
     def find_devices(
         self, *, name_contains: str | None = None, exact_device_id: int | None = None,
-        after_id: int | None = None, limit: int = 100,
+        after_id: int | None = None, limit: int = 100, kind: str | None = None,
     ) -> IntegerCatalogPage[DeviceCatalogEntry]:
         """Find rows in the selected Static store before applying the page limit."""
         after_id, limit = _cursor(after_id), _limit(limit)
+        if kind is not None and kind not in {"switch", "ac", "fit_ap", "mr", "other"}:
+            raise ValueError("invalid device kind")
         if exact_device_id is not None and name_contains is None:
             value = require_id(exact_device_id)
             if after_id is not None and after_id >= value:
@@ -323,14 +327,18 @@ class IntegerCatalog:
             # Literal search, not a LIKE pattern. SQLite lower() folds ASCII
             # device-name prefixes while retaining exact non-ASCII text.
             predicate, value = "instr(lower(name), lower(?)) > 0", name_contains
+        elif exact_device_id is None and name_contains is None and kind is not None:
+            predicate, value = "1 = ?", 1
         else:
             raise ValueError("use one valid Catalog device search field")
+        kind_predicate = "" if kind is None else " AND kind = ?"
+        kind_params = () if kind is None else (kind,)
         with closing(self.site._open("static")) as connection:
             connection.execute("PRAGMA query_only = ON").close()
             with closing(connection.execute(
                 "SELECT device_id, name, kind, org_id, retired FROM devices "
-                f"WHERE {predicate} AND device_id > ? ORDER BY device_id LIMIT ?",
-                (value, after_id or 0, limit + 1),
+                f"WHERE {predicate}{kind_predicate} AND device_id > ? ORDER BY device_id LIMIT ?",
+                (value, *kind_params, after_id or 0, limit + 1),
             )) as cursor:
                 rows = cursor.fetchall()
         return _page(rows, limit, _device)

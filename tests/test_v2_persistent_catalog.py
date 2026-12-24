@@ -154,6 +154,36 @@ def test_product_catalog_real_authenticated_query_no_writes_or_fallback(enrolled
         assert client.get(_PATH, params=q, headers=_HEADERS).status_code == 503
 
 
+def test_product_catalog_kind_filter_supports_native_mr_selection_before_paging(enrolled):
+    site, issue = enrolled
+    site.register_device("same target", kind="switch")
+    first = site.register_device("same target", kind="mr")
+    ac = site.register_device("same target", kind="ac")
+    second = site.register_device("same target", kind="mr")
+    enrollment = issue()
+    before = _snapshot(enrollment.root)
+    query = {"site_id": str(_SITE), "kind": "mr", "limit": 1}
+    with _open(enrollment) as app, TestClient(app) as client:
+        assert client.get(_PATH, params=query).status_code == 401
+        response = client.get(_PATH, params=query, headers=_HEADERS)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        page = response.json()
+        assert [row["device_id"] for row in page["items"]] == [str(first)]
+        assert page["next_cursor"] == str(first) and page["has_more"]
+        response = client.get(_PATH, params={**query, "after_id": str(first), "name": "same"}, headers=_HEADERS)
+        assert response.status_code == 200
+        assert [row["device_id"] for row in response.json()["items"]] == [str(second)]
+        assert response.json()["next_cursor"] is None
+        assert not response.json()["has_more"]
+        assert client.get(_PATH, params={**query, "device_id": str(ac)}, headers=_HEADERS).json()["items"] == []
+        assert client.get(_PATH, params={**query, "kind": "MR"}, headers=_HEADERS).status_code == 400
+        assert client.get(_PATH, params={**query, "org_id": "1"}, headers=_HEADERS).status_code == 400
+        assert client.get(_PATH, params={**query, "inventory": "true"}, headers=_HEADERS).status_code == 200
+        assert client.get(_PATH, params={**query, "site_id": "7001"}, headers=_HEADERS).status_code == 409
+    assert _snapshot(enrollment.root) == before
+
+
 def test_site_profile_is_authenticated_scoped_read_and_missing_is_explicit(enrolled):
     site, issue = enrolled
     line = site.register_organization("SYNTHETIC LINE", "line")
