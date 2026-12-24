@@ -32,7 +32,7 @@ async function open(){
     ElInput:{props:['modelValue'],emits:['update:modelValue'],template:'<textarea :value="modelValue" @input="$emit(\'update:modelValue\',$event.target.value)"/>'},
     ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},
     ElAlert:{props:['title'],template:'<p>{{title}}</p>'},ElTable:true,ElTableColumn:true,
-    NcDataTable:{props:['data'],template:'<ul><li v-for="r in data" :key="r.device_id">{{r.line}}: {{r.device_id}} {{r.name}}</li></ul>'}}}})
+    NcDataTable:{name:'NcDataTable',props:['data','columns'],template:'<ul><li v-for="r in data" :key="r.device_id">{{r.line}}: {{r.device_id}} {{r.name}}<span v-for="column in columns" :key="column.key">{{column.displayValue ? column.displayValue(r) : r[column.key]}}</span></li></ul>'}}}})
   await w.get('[data-testid="batch-import-destination"]').setValue('1')
   await w.get('[data-testid="batch-import-text"]').setValue(text)
   return w
@@ -165,6 +165,23 @@ it('keeps large wire IDs exact and never presents an unverified receipt',async()
   expect(w.find('[data-testid="batch-import-receipt"]').exists()).toBe(false)
   expect(w.text()).toContain('新增结果未确认')
   expect(w.emitted('created')).toEqual([[1]])
+  w.unmount()
+})
+
+it.each(['192.0.2.1', '2001:db8::b'])('keeps the verified device type and backup %s visible after the preview closes',async backup=>{
+  const imported={...row,kind:'ac',backup_address:backup}
+  m.preview.mockResolvedValue({...validPreview,rows:[imported]})
+  m.create.mockResolvedValue({...binding,rows:[{...imported,device_id:'9007199254740993'}]})
+  const w=await open()
+  await w.get('[data-testid="batch-import-preview"]').trigger('click');await flushPromises()
+  await w.get('[data-testid="batch-import-confirm"]').trigger('click');await flushPromises()
+  const table=w.getComponent({name:'NcDataTable'})
+  const columns=table.props('columns') as {key:string;label:string;displayValue?:(value:typeof imported)=>string}[]
+  expect(columns.map(column=>column.key)).toEqual(['line','device_id','name','kind','primary_address','backup_address'])
+  expect(columns.find(column=>column.key==='kind')!.displayValue!(imported)).toBe('无线控制器 AC')
+  expect(columns.find(column=>column.key==='backup_address')!.label).toBe('备用地址')
+  expect(table.props('data')).toEqual([{...imported,device_id:'9007199254740993'}])
+  expect(w.get('[data-testid="batch-import-receipt"]').text()).toContain(backup)
   w.unmount()
 })
 

@@ -10,6 +10,11 @@ import type { SystemLanguage } from '../types/systemSettings'
 
 const locale = ref<SystemLanguage>('zh_CN')
 const en: Record<string, string> = {
+  'devices.batch.receipt_kind': 'Type',
+  'devices.batch.receipt_backup_address': 'Backup address',
+  'devices.kinds.switch': 'Switch',
+  'devices.kinds.ac': 'Wireless controller AC',
+  'devices.kinds.other': 'Other',
   'devices.editor.addresses_incomplete': 'Only loaded addresses are shown. Load more in device details. Only basic information can be edited here.',
   'devices.editor.multiple_addresses': 'Multiple addresses share a role. Only basic information can be edited. Existing addresses are preserved.',
   'devices.editor.address_shape_unverified': 'The address structure is unconfirmed. Only basic information can be edited. Existing addresses are preserved.',

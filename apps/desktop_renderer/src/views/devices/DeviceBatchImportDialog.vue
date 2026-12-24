@@ -38,7 +38,12 @@ const receiptColumns=computed<NcTableColumn<ReceiptRow>[]>(()=>[
   {key:'line',label:t('devices.batch.receipt_line','来源行'),valueType:'number'},
   {key:'device_id',label:t('devices.batch.receipt_id','设备 ID'),valueType:'text',minWidth:190},
   {key:'name',label:t('devices.batch.receipt_name','设备名称'),valueType:'name'},
+  {key:'kind',label:t('devices.batch.receipt_kind','类型'),valueType:'text',displayValue:row=>({
+    switch:t('devices.kinds.switch','交换机'),ac:t('devices.kinds.ac','无线控制器 AC'),
+    fit_ap:'FIT-AP',mr:'MR',other:t('devices.kinds.other','其他'),
+  } as Record<string,string>)[row.kind]??row.kind},
   {key:'primary_address',label:t('devices.batch.receipt_address','主地址'),valueType:'ip'},
+  {key:'backup_address',label:t('devices.batch.receipt_backup_address','备用地址'),valueType:'ip'},
 ])
 let generation=0
 function active(site:string,launch:string,stamp:number){const r=getRuntimeConfig().integerPersistentReadOnly;return props.modelValue&&generation===stamp&&props.expectedSiteId===site&&props.expectedLaunchId===launch&&r?.siteId===site&&r.launchId===launch}
