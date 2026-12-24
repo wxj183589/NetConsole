@@ -691,12 +691,25 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
-  it('does not dispatch any batch retirement when confirmation is cancelled', async () => {
+  it.each([1, 2])('preserves %i selected devices when retirement confirmation is cancelled', async count => {
     batchFixture()
-    m.confirm.mockResolvedValueOnce(false)
+    if (count === 1) m.list.mockResolvedValue(page([device], null))
+    m.confirm.mockResolvedValue(false)
     const wrapper = open(); await flushPromises()
-    await chooseBatch(wrapper)
-    expect(m.retire).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    const readinessCalls = m.ready.mock.calls.length
+    const listCalls = m.list.mock.calls.length
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await clickText(wrapper, count === 1 ? '退役' : '逐项退役'); await flushPromises()
+      expect(m.retire).not.toHaveBeenCalled()
+      expect(m.detail).not.toHaveBeenCalled()
+      expect(m.ready).toHaveBeenCalledTimes(readinessCalls)
+      expect(m.list).toHaveBeenCalledTimes(listCalls)
+      expect(wrapper.text()).toContain(`已选 ${count} 台`)
+    }
+    expect(m.confirm).toHaveBeenCalledTimes(2)
+    expect(m.warning).not.toHaveBeenCalled()
+    expect(m.success).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 

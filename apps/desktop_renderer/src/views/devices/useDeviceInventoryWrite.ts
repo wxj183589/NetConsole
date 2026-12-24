@@ -313,12 +313,14 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
     const id = identity(row.device_id)
     busy.value = true
+    let confirmed = false
     let wrote = false
     let dispatched = false
     try {
       if (!await confirm({ type: 'WARNING', title: '退役设备', message: `确定退役设备「${row.name}」？`,
         detail: '退役保留设备整数身份及历史引用，不永久删除业务数据。',
         confirmText: '确认退役', width: 'min(720px, calc(100vw - 32px))' })) return
+      confirmed = true
       if (!active(site, launch, stamp)) return
       if (!await refreshCapability() || !active(site, launch, stamp) || !capability.value.retire) throw new Error('当前运行范围未授权退役')
       const beforeRequest = readbackRequest = new AbortController()
@@ -351,7 +353,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
         : cause instanceof Error ? cause.message : '设备退役失败')
       if (uncertain) await reload()
     } finally {
-      if (stamp === generation) { busy.value = false; void refreshCapability() }
+      if (stamp === generation) { busy.value = false; if (confirmed) void refreshCapability() }
     }
   }
 
@@ -367,6 +369,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     if (new Set(selection.map(row => row.id)).size !== selection.length) return
     busy.value = true
     batchRetireSummary.value = ''
+    let confirmed = false
     let completed = 0
     let stopped = false
     let dispatched = false
@@ -377,6 +380,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
           + selection.map(row => `${row.name}（${row.primary_address ?? row.backup_address ?? '无管理地址'}）`).join('、')
           + '。逐项确认，不是原子批处理；遇到未确认或失败即停止，已退役项保留原整数身份及历史引用。',
         confirmText: '确认逐项退役', width: 'min(960px, calc(100vw - 32px))' })) return
+      confirmed = true
       if (!active(site, launch, stamp)) return
       for (const row of selection) {
         dispatched = false
@@ -420,7 +424,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
         if (active(site, launch, stamp)) {
           if (!stopped && completed === selection.length) ElMessage.success(batchRetireSummary.value + '，历史身份保留')
           busy.value = false
-          void refreshCapability()
+          if (confirmed) void refreshCapability()
         }
       } else if (stamp === generation) {
         busy.value = false
