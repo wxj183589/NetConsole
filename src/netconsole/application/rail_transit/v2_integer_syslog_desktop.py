@@ -13,7 +13,8 @@ from typing import Callable
 
 from netconsole.application.rail_transit import v2_persistent_syslog_raw_run as raw_run
 from netconsole.application.rail_transit.v2_persistent_syslog_history import (
-    PublishedSyslogFact, TrustedPersistentSyslogHistory, publish_closed_syslog_history, read_closed_syslog_history,
+    NATIVE_SYSLOG_FACTS_GROUP, PublishedSyslogFact, TrustedPersistentSyslogHistory,
+    publish_closed_syslog_history, publish_closed_syslog_history_group, read_closed_syslog_history,
 )
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import (
     ClosedSyslogRawRun, PersistedSyslogBatch, RetainedSyslogSegment, TrustedPersistentSyslogRawRun,
@@ -171,15 +172,25 @@ class _NativeRunHandoff:
             self.release_uncertain = False
         if clean and self.closed is not None and self.approval.project_after_close and entries:
             try:
-                for admission, segment in entries:
-                    facts = self.history(segment, publish=True)
-                    observed = self._promote_collection_task(admission, segment, len(facts))
-                    self._collection_entries[admission.task_id] = (observed, admission, segment)
-                    self._facts_preview.extend(facts)
-                    self._facts_total += len(facts)
-                    self._collection_tasks[admission.task_id].update(
-                        state="COMPLETED", outcome="OBSERVED", fact_count=len(facts),
-                    )
+                for start in range(0,len(entries),NATIVE_SYSLOG_FACTS_GROUP):
+                    group=entries[start:start+NATIVE_SYSLOG_FACTS_GROUP]
+                    if len(group)==1:
+                        facts_group=(self.history(group[0][1],publish=True),)
+                    else:
+                        facts_group=publish_closed_syslog_history_group(tuple(
+                            self._history_approval(segment) for _admission,segment in group
+                        ))
+                    # History is durable and independently cold-read before
+                    # any Tasks OBSERVED promotion. Interruption still leaves
+                    # a recoverable RAW_ONLY task with its committed Facts.
+                    for (admission,segment),facts in zip(group,facts_group,strict=True):
+                        observed = self._promote_collection_task(admission, segment, len(facts))
+                        self._collection_entries[admission.task_id] = (observed, admission, segment)
+                        self._facts_preview.extend(facts)
+                        self._facts_total += len(facts)
+                        self._collection_tasks[admission.task_id].update(
+                            state="COMPLETED", outcome="OBSERVED", fact_count=len(facts),
+                        )
             except BaseException:
                 self.stop_failed = True
                 raise
@@ -229,7 +240,7 @@ class _NativeRunHandoff:
                       key=lambda row: (row[0], row[1].task_id))
         return self._collection_index_ids[0], tuple(rows)
 
-    def history(self, batch: PersistedSyslogBatch | RetainedSyslogSegment, *, publish: bool):
+    def _history_approval(self, batch: PersistedSyslogBatch | RetainedSyslogSegment):
         raw = self.approval.raw
         if (
             self.closed is None or type(batch) not in {PersistedSyslogBatch, RetainedSyslogSegment}
@@ -237,11 +248,13 @@ class _NativeRunHandoff:
             != (raw.scope, raw.reservation, raw.settings_revision, raw.raw_layer_id)
         ):
             raise PermissionError("exact retained Syslog segment and clean stop evidence required")
-        approval = TrustedPersistentSyslogHistory(
+        return TrustedPersistentSyslogHistory(
             batch.slot, batch.seal, self.closed, self.approval.static_file_id, self.approval.history_file_id,
         )
+
+    def history(self, batch: PersistedSyslogBatch | RetainedSyslogSegment, *, publish: bool):
         project = publish_closed_syslog_history if publish else read_closed_syslog_history
-        return project(approval)
+        return project(self._history_approval(batch))
 
     def storage_snapshot(self):
         writer = self.writer

@@ -973,3 +973,71 @@ def test_closed_raw_task_publication_group_rolls_back_only_failed_group(monkeypa
         segment_id=batch.slot.segment_id
         assert sha256((run/f"{segment_id}.raw").read_bytes()).hexdigest()==batch.seal.raw_sha256
         assert sha256((run/f"{segment_id}.receipt").read_bytes()).hexdigest()==batch.seal.receipt_sha256
+
+
+@pytest.mark.parametrize("fault",["raw","mapping","promotion"])
+def test_verified_native_facts_group_only_publishes_complete_verified_unit(monkeypatch,tmp_path,fault):
+    from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
+    from netconsole.repositories import v2_persistent_syslog_facts as repo
+    approval,api,run,leased=_fixture(monkeypatch,tmp_path,with_history=True)
+    site=run.parents[2]
+    batches=[]
+    handoff=desktop._NativeRunHandoff(desktop.NativeSyslogDesktopHandoff(
+        approval,_native_id(api,site/"static.sqlite3",native=False),
+        _native_id(api,site/"history.sqlite3",native=False),batches.append,project_after_close=True))
+    handoff.begin()
+    handoff.admit(site_id=12,run_id=21)
+    for seq in range(1,9):
+        handoff.persist(_env(seq,f"<34>Dec 22 12:00:00 host event-{seq}".encode()))
+    raw_before={path:path.read_bytes() for path in run.glob("*.raw")}
+    receipt_before={path:path.read_bytes() for path in run.glob("*.receipt")}
+    with monkeypatch.context() as patch:
+        if fault=="raw":
+            publish=desktop.publish_closed_syslog_history_group
+            def corrupt_last(approvals):
+                if approvals[-1].slot.segment_id==8:
+                    path=run/"8.raw"
+                    path.write_bytes(raw_before[path]+b"fixture corruption")
+                    try: return publish(approvals)
+                    finally: path.write_bytes(raw_before[path])
+                return publish(approvals)
+            patch.setattr(desktop,"publish_closed_syslog_history_group",corrupt_last)
+        elif fault=="mapping":
+            mapping=repo._map_approved_static
+            def fail_last(current,base):
+                if base[0][4]==8:
+                    raise OSError("fixture second group mapping interruption")
+                return mapping(current,base)
+            patch.setattr(repo,"_map_approved_static",fail_last)
+        else:
+            promote=handoff._promote_collection_task
+            def fail_first_second_group(admission,batch,count):
+                if batch.slot.segment_id==5:
+                    raise OSError("fixture after committed group before Tasks promotion")
+                return promote(admission,batch,count)
+            patch.setattr(handoff,"_promote_collection_task",fail_first_second_group)
+        with pytest.raises((ValueError,OSError)):
+            handoff.finish(clean=True)
+    assert handoff.stop_failed and not leased
+    assert handoff.confirmed_fact_count==4
+    assert [row["state"] for row in handoff.collection_tasks()]==["COMPLETED"]*4+["RAW_ONLY"]*4
+    with closing(sqlite3.connect(site/"history.sqlite3")) as db:
+        facts=db.execute("SELECT sequence FROM syslog_facts ORDER BY sequence").fetchall()
+        assert facts==[(i,) for i in range(1,9 if fault=="promotion" else 5)]
+        assert db.execute("SELECT outcome FROM collection_history_index ORDER BY task_id").fetchall()==[("OBSERVED",)]*4+[("RAW_ONLY",)]*4
+    # The unknown second group is still independently recoverable under the
+    # original closed run/segment evidence; not a guessed source mapping.
+    approvals=tuple(handoff._history_approval(batch) for batch in batches[4:])
+    with pytest.raises(ValueError,match="contiguous|identities"):
+        history.publish_closed_syslog_history_group((approvals[0],approvals[0]))
+    with pytest.raises(ValueError,match="contiguous"):
+        history.publish_closed_syslog_history_group((approvals[0],approvals[2]))
+    with pytest.raises(ValueError,match="bound"):
+        history.publish_closed_syslog_history_group(approvals+(approvals[-1],))
+    verified=history.publish_closed_syslog_history_group(approvals)
+    assert tuple(row[0].sequence for row in verified)==(5,6,7,8)
+    assert history.publish_closed_syslog_history_group(approvals)==verified
+    for permit,rows in zip(approvals,verified,strict=True):
+        assert history.read_closed_syslog_history(permit)==rows
+    assert all(path.read_bytes()==contents for path,contents in raw_before.items())
+    assert all(path.read_bytes()==contents for path,contents in receipt_before.items())

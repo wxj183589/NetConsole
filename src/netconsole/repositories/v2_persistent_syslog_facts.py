@@ -10,6 +10,7 @@ from netconsole.repositories.v2_integer_foundation import _verify_formal_syslog_
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 
 _MAX_BATCH = 64
+NATIVE_SYSLOG_FACTS_GROUP = 4
 _SELECT = (
     "SELECT * FROM syslog_facts INDEXED BY syslog_facts_segment "
     "WHERE session_id=? AND raw_stream_id=? AND segment_id=? ORDER BY sequence LIMIT ?"
@@ -89,9 +90,30 @@ def _publish_verified_syslog_facts(site, history, base: tuple[tuple, ...], *, ma
                 require_id(device);require_id(address)
             elif state not in {"UNMAPPED","AMBIGUOUS"} or device is not None or address is not None:
                 raise ValueError("invalid immutable imported Syslog mapping")
+    return _commit_verified_syslog_fact_plans(site, history, ((key, base, mapped_rows),))[0]
+
+
+def _publish_verified_native_syslog_fact_group(site, history, bases: tuple[tuple[tuple, ...], ...]):
+    """Publish a small contiguous local group only; peer mappings remain single-segment."""
+    if type(bases) is not tuple or not 1 <= len(bases) <= NATIVE_SYSLOG_FACTS_GROUP:
+        raise ValueError("native Syslog Facts group outside bound")
+    plans = []
+    prior = None
+    for base in bases:
+        key = _check_scope(base)
+        session, stream, first, run, segment = base[0][:5]
+        if prior is not None and (session, stream, run, segment, first) != prior:
+            raise ValueError("native Syslog Facts group must be contiguous in one run")
+        prior = (session, stream, run, segment + 1, first + len(base))
+        plans.append((key, base, None))
+    return _commit_verified_syslog_fact_plans(site, history, tuple(plans))
+
+
+def _commit_verified_syslog_fact_plans(site, history, plans):
     if not site.active() or history != site.directory / "history.sqlite3":
         raise ValueError("Syslog Facts History is outside the held site")
     _no_live_journals(history)
+    committed = []
     with closing(sqlite3.connect(history.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA synchronous=FULL")
@@ -104,20 +126,29 @@ def _publish_verified_syslog_facts(site, history, base: tuple[tuple, ...], *, ma
             ]:
                 raise ValueError("Syslog Facts History identity mismatch")
             _verify_formal_syslog_schema(db, "history")
-            rows = _read_exact(db, key, base, required=False)
-            if not rows:
-                rows = _map_approved_static(site, base) if mapped_rows is None else mapped_rows
-                db.executemany(_INSERT, rows)
-            elif mapped_rows is not None and rows != mapped_rows:
-                raise ValueError("imported Syslog saved mapping changed")
+            for key, base, mapped_rows in plans:
+                rows = _read_exact(db, key, base, required=False)
+                if not rows:
+                    rows = _map_approved_static(site, base) if mapped_rows is None else mapped_rows
+                    db.executemany(_INSERT, rows)
+                elif mapped_rows is not None and rows != mapped_rows:
+                    raise ValueError("imported Syslog saved mapping changed")
+                committed.append(rows)
+            if not site.active():
+                raise ValueError("Syslog Facts held site ended before commit")
             db.execute("COMMIT")
         except BaseException:
             if db.in_transaction:
                 db.execute("ROLLBACK")
             raise
-    if _read_verified_syslog_facts(site, base) != rows:
-        raise ValueError("Syslog Facts cold History readback did not verify")
-    return rows
+    # Independently reopen History once, verify every exact immutable row.
+    with closing(site._open("history")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        _verify_formal_syslog_schema(db, "history")
+        for (key, base, _), rows in zip(plans, committed, strict=True):
+            if _read_exact(db, key, base, required=True) != rows:
+                raise ValueError("Syslog Facts cold History readback did not verify")
+    return tuple(committed)
 
 
 def read_native_syslog_listener_settings(site) -> tuple[str, int, bool, bool]:

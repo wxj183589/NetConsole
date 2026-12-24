@@ -17,6 +17,7 @@ from netconsole.application.rail_transit.v2_persistent_syslog_segment import (
 from netconsole.core.v2_integer_identity import SQLITE_MAX_ID
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_syslog_facts import (
+    NATIVE_SYSLOG_FACTS_GROUP, _publish_verified_native_syslog_fact_group,
     _publish_verified_syslog_facts, _read_verified_syslog_facts,
 )
 from netconsole.services.local_network_services.syslog_facts_parser import PARSER, _payload_fields
@@ -170,11 +171,33 @@ def read_held_closed_syslog_rows(site, root, held, approval, *, include_raw=Fals
     return (rows, payload, receipt) if include_raw else rows
 
 
+def _validate_projection_group(approvals):
+    if type(approvals) is not tuple or not 1 <= len(approvals) <= NATIVE_SYSLOG_FACTS_GROUP:
+        raise ValueError("native Syslog History projection group outside bound")
+    prior = None
+    same = None
+    file_ids = set()
+    for item in approvals:
+        if type(item) is not TrustedPersistentSyslogHistory:
+            raise ValueError("explicit operator Syslog History approval required")
+        slot = item.slot
+        scope = (slot.scope, slot.reservation, slot.settings_revision,
+                 slot.run_directory_id, slot.raw_layer_id, item.close,
+                 item.static_file_id, item.history_file_id)
+        if same is not None and (scope != same or (slot.segment_id, slot.first_sequence) != prior):
+            raise ValueError("Syslog History projection group must be one contiguous approved closed run")
+        if file_ids.intersection((slot.raw_file_id, slot.receipt_file_id)):
+            raise ValueError("Syslog History projection segment identities overlap")
+        file_ids.update((slot.raw_file_id, slot.receipt_file_id))
+        same = scope
+        prior = (slot.segment_id+1, slot.first_sequence+item.seal.count)
+
+
 @contextmanager
-def _held_projection(approval: TrustedPersistentSyslogHistory, *, writer: bool):
-    if type(approval) is not TrustedPersistentSyslogHistory:
-        raise ValueError("explicit operator Syslog History approval required")
-    slot, seal, closed = approval.slot, approval.seal, approval.close
+def _held_projection_group(approvals, *, writer: bool):
+    _validate_projection_group(approvals)
+    approval = approvals[0]
+    slot, closed = approval.slot, approval.close
     enrollment = slot.reservation.enrollment
     with (
         _reserve_persistent_v2_collector(slot.reservation, approved_static_file_id=approval.static_file_id) as site,
@@ -198,8 +221,27 @@ def _held_projection(approval: TrustedPersistentSyslogHistory, *, writer: bool):
             _rollback_header(next(root.api.snapshot_chunks(handle, root.api.snapshot_length(handle, 1 << 50)), b""))
             if not site.active():
                 raise ValueError("Syslog History collector lease closed")
-            verified = _read_held_segment(root, run, held, slot, seal)
-            yield site, history, _base_rows(slot, seal, verified), verified
+            groups = []
+            for item in approvals:
+                verified = _read_held_segment(root, run, held, item.slot, item.seal)
+                groups.append((_base_rows(item.slot, item.seal, verified), verified))
+            yield site, history, tuple(groups)
+
+
+@contextmanager
+def _held_projection(approval: TrustedPersistentSyslogHistory, *, writer: bool):
+    with _held_projection_group((approval,),writer=writer) as (site,history,groups):
+        rows,verified=groups[0]
+        yield site,history,rows,verified
+
+
+def publish_closed_syslog_history_group(approvals: tuple[TrustedPersistentSyslogHistory, ...]):
+    """Commit at most four independently approved sealed segments together."""
+    with _held_projection_group(approvals,writer=True) as (site,history,groups):
+        rows = _publish_verified_native_syslog_fact_group(site,history,tuple(base for base,_ in groups))
+        return tuple(_published(row,verified) for row,(_,verified) in zip(rows,groups,strict=True))
+
+
 def publish_closed_syslog_history(approval: TrustedPersistentSyslogHistory) -> tuple[PublishedSyslogFact, ...]:
     """Write one verified closed segment, without opening a listener or changing Tasks.
 

@@ -1494,9 +1494,9 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
         with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
             udp.bind(("127.0.0.2",0))
             udp.sendto(b"<34>Dec 22 12:00:00 host unknown",("127.0.0.1",config.port))
-        # The fixture needs two distinct durable segments to exercise
-        # partial import replay; concurrent ingress may legally batch both
-        # messages into one segment. Await the first actual task before TCP.
+        # The interruption cases require two distinct durable segments;
+        # concurrent UDP/TCP ingress may legitimately batch both messages.
+        _wait(lambda: client.get(url+"/status",params=params,headers=headers).json()["storage"]["sealed_records"]==1)
         _wait(lambda: len(next(row for row in client.get("/api/v2/integer/unattended/tasks",params=params,headers=headers).json()["other_runs"] if row["owner"]=="syslog")["tasks"])==1)
         with socket.create_connection(("127.0.0.1",config.port),timeout=2) as tcp:
             from pathlib import Path
