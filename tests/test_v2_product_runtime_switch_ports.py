@@ -412,11 +412,35 @@ def test_native_switch_port_cold_current_refuses_raw_only_projection_after_index
     with open_app(restart,cold) as app,TestClient(app) as client:
         result=client.get(path,params=params|{"requested_launch_id":restart.launch_id},headers=headers)
         assert result.status_code==503,result.text
+        selected=first_proof[0]
+        history_query={"site_id":str(site.site_id),"requested_launch_id":restart.launch_id,
+                       "session_id":str(selected.session_id),"receipt_sha256":selected.raw_receipt_sha256}
+        selected_path=f"/api/v2/integer/tasks/history/{first_task}/switch-port-facts"
+        history_response=client.get(selected_path,params=history_query,headers=headers)
+        assert history_response.status_code==200,history_response.text
+        report=history_response.json()
+        assert report["evidence"]=="NATIVE_RAW_REPARSED_COMMITTED_FACTS" and len(report["items"])==2
+        from netconsole.repositories.v2_persistent_switch_ports import read_switch_port_facts
+        with restart.hold_site() as (native_site,_,__):
+            assert report["items"]==read_switch_port_facts(native_site,task_id=first_task)["items"]
+            failed_index=read_collection_history_task(native_site,failed_task)
+        assert client.get(selected_path,params=history_query).status_code==401
+        assert client.get(selected_path,params=history_query|{"session_id":str(failed_index.session_id)},headers=headers).status_code==409
+        assert client.get(selected_path,params=history_query|{"requested_launch_id":f.launch},headers=headers).status_code==409
+        assert client.get(f"/api/v2/integer/tasks/history/{failed_task}/switch-port-facts",params=history_query|{"session_id":str(failed_index.session_id),"receipt_sha256":failed_index.raw_receipt_sha256},headers=headers).status_code==409
+        assert all(path.read_bytes()==value for path,value in before.items())
+        with closing(site._open("history",writable=True)) as db,db:
+            original_ports=db.execute("SELECT ports_json FROM switch_port_facts WHERE task_id=?",(first_task,)).fetchone()[0]
+            db.execute("UPDATE switch_port_facts SET ports_json='[]' WHERE task_id=?",(first_task,))
+        try:
+            assert client.get(selected_path,params=history_query,headers=headers).status_code==409
+        finally:
+            with closing(site._open("history",writable=True)) as db,db:
+                db.execute("UPDATE switch_port_facts SET ports_json=? WHERE task_id=?",(original_ports,first_task))
         with restart.hold_site() as (native_site,_,__):
             assert read_collection_raw_evidence(native_site,first_task)==first_proof
             retained=read_collection_raw_evidence(native_site,failed_task)
             assert retained[0].outcome=="RAW_ONLY" and retained[1]
-    assert all(path.read_bytes()==value for path,value in before.items())
     # No automatic repair or deletion. A later explicitly invoked successful
     # native capture may publish a new confirmed Current in the ordinary way.
     monkeypatch.setattr(fixed,"publish_approved_switch_ports",publish)
