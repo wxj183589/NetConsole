@@ -9,6 +9,9 @@ export const PING_CHART_COLORS = {
   unknown: '#909399',
 } as const
 
+export const PING_REPLY_LABEL = '收到回复'
+export const PING_NO_REPLY_LABEL = '未收到回复'
+
 export interface PingChartPoint {
   errorReason?: string
   target: string
@@ -161,19 +164,21 @@ function targetFromSeries(seriesName: string, targets: string[]): string {
   return targets.includes(suffix) ? suffix : targets[0] || ''
 }
 
-export function pingTooltipFormatter(points: PingChartPoint[], params: unknown, allAtTime = false): string {
+export function pingTooltipFormatter(points: PingChartPoint[], params: unknown, discreteSamples = false): string {
   const rows = Array.isArray(params) ? params as Array<{ axisValue?: number | string; seriesName?: string }> : []
   const time = Number(rows[0]?.axisValue)
   const targets = [...new Set(points.map((point) => point.target))]
-  const atTime = allAtTime ? points.filter(point=>point.time===time) : targets.map((target) => points.find((point) => point.target === target && point.time === time)).filter((point): point is PingChartPoint => Boolean(point))
+  const atTime = discreteSamples ? points.filter((point) => point.time === time) : targets.map((target) => points.find((point) => point.target === target && point.time === time)).filter((point): point is PingChartPoint => Boolean(point))
   const body = atTime.map((point) => [
     targets.length > 1 ? `目标：${escape(point.target)}` : '',
     `RTT：${point.rtt === null ? '无数据' : `${escape(point.rtt)} ms`}`,
-    `状态：${pingStatusLabel(point.status)}`,
-    `丢包：${point.loss === null ? '无数据' : `${escape(point.loss)}%`}`,
+    `状态：${discreteSamples && point.status === 'SUCCESS' ? PING_REPLY_LABEL
+      : discreteSamples && isPingFailureStatus(point.status) ? PING_NO_REPLY_LABEL
+        : pingStatusLabel(point.status)}`,
+    discreteSamples ? '' : `丢包：${point.loss === null ? '无数据' : `${escape(point.loss)}%`}`,
     point.errorReason ? `原因：${escape(point.errorReason)}` : '',
   ].filter(Boolean).join('<br>'))
-  if (!body.length && rows[0]?.seriesName) {
+  if (!discreteSamples && !body.length && rows[0]?.seriesName) {
     const target = targetFromSeries(rows[0].seriesName, targets)
     const point = points.find((item) => item.target === target && item.time === time)
     if (point) body.push(`目标：${escape(point.target)}<br>RTT：${point.rtt === null ? (point.status === 'SUCCESS' || point.status === 'UNKNOWN' ? '无数据' : '超时') : `${escape(point.rtt)} ms`}<br>状态：${pingStatusLabel(point.status)}<br>丢包：${point.loss === null ? '无数据' : `${escape(point.loss)}%`}`)
