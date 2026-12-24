@@ -175,7 +175,7 @@ class ProductHeartbeatBatch:
                 self._scheduler.park_device(f"{self._runtime.enrollment.site_id}:{target.device_id}",owner)
                 self._update(row,state="DRAIN_UNCONFIRMED",reason="NATIVE_EXIT_UNCONFIRMED")
 
-    def run(self,targets,*,defer_devices=frozenset(),peer_complete:Event|None=None):
+    def run(self,targets,*,defer_devices=frozenset(),peer_complete:Event|None=None,release_peer_slot:Event|None=None):
         if defer_devices and peer_complete is None:
             raise ValueError('deferred Heartbeat devices require an exact finite peer completion event')
         if not 1<=len(targets)<=64 or len(set(targets))!=len(targets):
@@ -187,7 +187,9 @@ class ProductHeartbeatBatch:
             self._round+=1
             self._individual_stopping.clear();self._drained_runs.clear()
             self._rows=[{"device_id":encode_id(target.device_id),"address_id":encode_id(target.address_id),
-                         "address":None,"role":None,"state":"NOT_STARTED","reason":None,"run_id":None,
+                         "address":None,"role":None,"state":"NOT_STARTED",
+                         "reason":"WAITING_FOR_QUICK_PING_DEVICE" if target.device_id in defer_devices and peer_complete is not None and not peer_complete.is_set() else None,
+                         "run_id":None,
                          "task_count":None,"observed":None,"raw_only":None,"unobserved":None,"failed":None,"pending":None}
                         for target in targets]
             rows=tuple(zip(self._rows,targets,strict=True))
@@ -229,13 +231,16 @@ class ProductHeartbeatBatch:
                        and self._lease_active()
                        and len(inflight)+self._scheduler.budget_snapshot()["parked_native_slots"]<(
                            self._scheduler.max_active if peer_complete is None or peer_complete.is_set() else 1)):
-                    item=next((item for item in remaining if item[1].device_id not in inflight
-                               and (peer_complete is None or peer_complete.is_set() or item[1].device_id not in defer_devices)),None)
+                    # Independent devices stay eligible even if a shared
+                    # device later has unconfirmed native exit.
+                    item=next((item for item in remaining if item[1].device_id not in inflight and item[1].device_id not in defer_devices),None)
+                    if item is None and (peer_complete is None or peer_complete.is_set()):
+                        item=next((item for item in remaining if item[1].device_id not in inflight),None)
                     if item is None:break
                     row,target=item
                     remaining.remove(item)
                     job_id=catalog_collection_job_id("HEARTBEAT",self._runtime.enrollment.site_id,target.device_id)
-                    self._update(row,state="QUEUED")
+                    self._update(row,state="QUEUED",reason=None)
                     try:
                         admission,future=self._scheduler.submit(job_id,f"{self._runtime.enrollment.site_id}:{target.device_id}",
                             lambda stop,row=row,target=target:self._dispatch(row,target,stop),
@@ -257,6 +262,10 @@ class ProductHeartbeatBatch:
                     # selected finite batch, not competing scheduler tickets.
                     if (remaining and not self._stop.is_set()
                             and self._lease_active() and peer_complete is not None and not peer_complete.is_set()):
+                        if release_peer_slot is not None and all(item[1].device_id in defer_devices for item in remaining):
+                            # No independent Heartbeat job remains; yield its
+                            # coordination slot to the still-running QP batch.
+                            release_peer_slot.set()
                         peer_complete.wait(.1)
                         continue
                     break
@@ -265,7 +274,7 @@ class ProductHeartbeatBatch:
         finally:
             with self._lock:
                 for row in self._rows:
-                    if row["state"]=="NOT_STARTED" and row["reason"] is None:
+                    if row["state"]=="NOT_STARTED" and row["reason"] in {None,"WAITING_FOR_QUICK_PING_DEVICE"}:
                         row["reason"]="STOPPED_BEFORE_ADMISSION" if self._stop.is_set() else "BATCH_HALTED"
                 self._running=False
         return self.snapshot()

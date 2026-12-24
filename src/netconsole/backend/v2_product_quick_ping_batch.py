@@ -272,7 +272,10 @@ class ProductQuickPingBatch:
                     break
                 deadlines = [ticket[3] for ticket in inflight.values()
                              if not ticket[2].running() and not ticket[2].done()]
-                wake.wait(max(0.0, min(deadlines) - monotonic()) if deadlines else None)
+                wait=max(0.0,min(deadlines)-monotonic()) if deadlines else None
+                if peer_complete is not None and not peer_complete.is_set() and remaining:
+                    wait=.1 if wait is None else min(wait,.1)
+                wake.wait(wait)
         finally:
             with self._lock:
                 for row in self._rows:

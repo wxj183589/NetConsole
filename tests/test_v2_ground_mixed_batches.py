@@ -1,0 +1,134 @@
+"""Ground mixed finite native fixture, separate from Syslog ownership."""
+import pytest
+from fastapi.testclient import TestClient
+from netconsole.application.rail_transit import (
+    v2_persistent_syslog_raw_run as raw,
+    v2_persistent_syslog_history as history,
+    v2_persistent_syslog_segment as segment,
+)
+from netconsole.backend import v2_product_syslog_evidence as evidence
+from netconsole.backend import v2_persistent_catalog as catalog
+from test_v2_product_runtime_heartbeat import runtime_site_fixture, enrolled  # noqa: F401
+from test_v2_product_heartbeat_approval import _wait
+
+@pytest.mark.parametrize("cancel",[False,True])
+@pytest.mark.parametrize("continuous",[False,True])
+def test_continuous_mixed_finite_batches_overlap_only_independent_device(monkeypatch,tmp_path,enrolled,cancel,continuous):
+    """Real native QP/HB owners share two slots, but never submit colliding devices concurrently."""
+    import json
+    from threading import Event,Lock
+    from concurrent.futures import ThreadPoolExecutor
+    from netconsole.application.rail_transit import (
+        v2_persistent_heartbeat_desktop as adapter,
+        v2_persistent_quick_ping_facts as qp_facts,v2_persistent_quick_ping_raw as qp_raw,
+        v2_persistent_quick_ping_runner as qp_runner,v2_persistent_quick_ping_raw_provision as qp_provision,
+        v2_persistent_quick_ping_native as qp_native,
+    )
+    from netconsole.backend import electron_integer_quick_ping as qp_desktop
+    from test_v2_product_heartbeat_approval import _Child
+    from test_v2_persistent_heartbeat import _STAMP
+    from test_v2_persistent_collector_lease import _RAW_TIME
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,extra_devices=True)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (raw,history,segment,qp_facts,qp_raw,qp_runner,qp_provision):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (raw,evidence,qp_raw,qp_provision):
+        monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    monkeypatch.setattr(qp_desktop,"runtime_mode",lambda:qp_desktop.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(qp_native,"runtime_mode",lambda:qp_desktop.RuntimeMode.DESKTOP)
+    qp_entered,hb_independent_entered,release_qp,qp_exited=Event(),Event(),Event(),Event()
+    overlap_verified=Event();qp_refill_entered=Event()
+    active=set()
+    lock=Lock()
+    started=[]
+    class QuickChild:
+        def __init__(self,target):self.target=target
+        def records(self):
+            device=44 if self.target=="192.0.2.4" else 11
+            with lock:
+                assert device not in active
+                active.add(device);started.append(("QP",device))
+                if device==44:
+                    assert 11 in active and 33 not in active
+                    qp_refill_entered.set()
+            try:
+                for i in range(3):
+                    yield (json.dumps({"resp":{"host":self.target,"seq":i,"size":72,"rtt":.1}})+"\n").encode(),_RAW_TIME,100
+                    if i==0 and device==11:
+                        qp_entered.set()
+                        assert hb_independent_entered.wait(8),"independent HB was delayed behind QP"
+                        assert release_qp.wait(10)
+                yield (json.dumps({"summary":{"host":self.target,"xmt":3,"rcv":3,"loss":0}})+"\n").encode(),"2026-12-21T00:01:01.123+08:00",100
+            finally:
+                with lock:active.remove(device)
+                if device==11:qp_exited.set()
+        def request_stop(self):release_qp.set()
+        def finish(self):return 0
+    monkeypatch.setattr(qp_native,"_spawn_desktop",lambda target,*_:QuickChild(target))
+    def fping(**kwargs):
+        target=kwargs["target"];device=33 if target=="192.0.2.3" else 11
+        with lock:
+            assert device not in active, "same device concurrent native owner"
+            active.add(device);started.append(("HB",device))
+        try:
+            kwargs["process_observer"](_Child())
+            if device==33:
+                hb_independent_entered.set()
+                assert qp_entered.wait(8),"QP did not overlap independent Heartbeat"
+                with lock:assert active=={11,33}
+            else:assert qp_exited.is_set(),"colliding Heartbeat started before QP exit"
+            kwargs["persist_timed_output"](json.dumps({"resp":{"host":target,"seq":1,"rtt":4.25}}).encode(),_STAMP,kwargs["timeout_ms"])
+            if device==33:overlap_verified.set()
+            if cancel and device==33:assert kwargs["stop_event"].wait(10)
+            return iter(())
+        finally:
+            with lock:active.remove(device)
+    monkeypatch.setattr(adapter,"run_fping_v5_json",fping)
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    chosen={"device_id":"11","address_id":"22"}
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,
+        runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
+        plan={"quick_ping_targets":[chosen] if cancel else [chosen,{"device_id":"44","address_id":"24"}],"heartbeat_targets":[{"device_id":"33","address_id":"23"},{"device_id":"11","address_id":"21"}],
+              "syslog":False,"syslog_revision":None,**({"period_seconds":3600} if continuous else {})}
+        executor=ThreadPoolExecutor(max_workers=1)
+        future=executor.submit(client.post,"/api/v2/integer/unattended/start",params=scope,headers=headers,json=plan)
+        try:
+            if continuous:
+                accepted=future.result(timeout=5)
+                assert accepted.status_code==202,accepted.text
+            assert qp_entered.wait(8) and hb_independent_entered.wait(8) and overlap_verified.wait(8)
+            status=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
+            assert status["heartbeat_batch"]["items"][1]["state"]=="NOT_STARTED"
+            assert status["heartbeat_batch"]["items"][1]["reason"]=="WAITING_FOR_QUICK_PING_DEVICE"
+            if cancel:
+                stop=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
+                assert stop.status_code in {200,202},stop.text
+            else:
+                assert qp_refill_entered.wait(8),"independent HB completion did not release its slot to a queued QP device"
+                release_qp.set()
+                if continuous:
+                    _wait(lambda:client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["cycle"]["rounds_completed"]==1)
+                else:
+                    accepted=future.result(timeout=10)
+                    assert accepted.status_code==202,accepted.text
+                result=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
+                assert result["heartbeat_batch"]["complete_windows"]
+                assert [r["observed"] for r in result["heartbeat_batch"]["items"]]==[1,1]
+                if continuous:
+                    assert result["cycle"]["last_results"]==[{"owner":"quick_ping","status":"COMPLETED"},{"owner":"heartbeat","status":"PARTIAL"}]
+                else:
+                    assert accepted.json()["start_results"]==[{"owner":"quick_ping","status":"ACCEPTED"},{"owner":"heartbeat","status":"PARTIAL"}]
+        finally:
+            release_qp.set()
+            _wait(lambda:client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200)
+            executor.shutdown(wait=True)
+        terminal=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
+        assert not terminal["cycle"]["active"] and terminal["state"]=="DRAINED"
+        assert not active
+        rows=terminal["heartbeat_batch"]["items"]
+        if cancel:
+            assert ("HB",11) not in started and rows[1]["run_id"] is None and rows[1]["state"]=="NOT_STARTED"
+        else:
+            assert started.index(("HB",11))>started.index(("QP",11))

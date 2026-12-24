@@ -2905,26 +2905,26 @@ def open_v2_persistent_catalog(
                 if quick_ping_stopping.is_set():return None
                 try:return run_quick_ping_batch(response,site_id,requested_launch,wire,peer_complete=peer_complete)
                 except (HTTPException,OSError,RuntimeError,TypeError,ValueError,sqlite3.DatabaseError):return None
-            def attempt_hb(peer_complete=None):
+            def attempt_hb(peer_complete=None,release_peer_slot=None):
                 if quick_ping_stopping.is_set():return None
                 try:return runtime_heartbeat_batch.run(heartbeat_targets,
                     defer_devices=qp_devices&hb_devices if peer_complete is not None else frozenset(),
-                    peer_complete=peer_complete)
+                    peer_complete=peer_complete,release_peer_slot=release_peer_slot)
                 except (HTTPException,OSError,RuntimeError,TypeError,ValueError,sqlite3.DatabaseError):return None
             if not parallel:
                 qp=attempt_qp()
                 return qp,attempt_hb()
-            qp_finished,hb_finished=Event(),Event()
+            qp_finished,hb_slot_released=Event(),Event()
             outcome=[]
             def heartbeat_worker():
-                try:outcome.append(attempt_hb(qp_finished))
-                finally:hb_finished.set()
+                try:outcome.append(attempt_hb(qp_finished,hb_slot_released))
+                finally:hb_slot_released.set()
             worker=Thread(target=heartbeat_worker,name="native-unattended-hb-batch-coordinator",daemon=True)
             try:worker.start()
             except (RuntimeError,OSError):
                 qp=attempt_qp()
                 return qp,attempt_hb()
-            try:qp=attempt_qp(hb_finished)
+            try:qp=attempt_qp(hb_slot_released)
             finally:
                 # Never leave a background owner behind the aggregate
                 # request/cycle lifetime, including stop and error paths.

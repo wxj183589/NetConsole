@@ -152,7 +152,7 @@ const unattendedStateLabel = computed(() => {
   return ({ EMPTY: '未配置', DRAIN_PENDING: '停止中', DRAINED: '已停止', DRAIN_FAILED: '停止失败' } as Record<string, string>)[status?.state || ''] || '未读取'
 })
 const heartbeatBatchReason = (reason:string|null)=>({STOPPED_BEFORE_DISPATCH:'停止前未派发',
-  STOPPED_BEFORE_ADMISSION:'停止前未接纳',ADMISSION_REJECTED:'资源准入拒绝',QUEUE_START_DEADLINE:'排队超时',
+  STOPPED_BEFORE_ADMISSION:'停止前未接纳',WAITING_FOR_QUICK_PING_DEVICE:'等待同设备快速 Ping 完成（尚未接纳）',ADMISSION_REJECTED:'资源准入拒绝',QUEUE_START_DEADLINE:'排队超时',
   RESOURCE_OR_STOP_BEFORE_DISPATCH:'资源或停止阻止派发',BATCH_HALTED:'本轮未继续接纳',RESOURCE_HOLD:'资源不足',
   RESOURCE_STOP:'资源约束',ALREADY_ACTIVE:'设备正在采集',SATURATED:'队列资源已满',
   WINDOW_FAILED:'窗口失败',DISPATCH_FAILED:'派发失败',NATIVE_EXIT_UNCONFIRMED:'原生退出未确认',
