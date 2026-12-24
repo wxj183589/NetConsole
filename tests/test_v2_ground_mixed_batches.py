@@ -689,3 +689,74 @@ def test_ordinary_heartbeat_stop_cannot_cancel_aggregate_owned_window(monkeypatc
             _wait(lambda:client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200)
         terminal=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
         assert terminal["state"]=="DRAINED" and not terminal["cycle"]["active"]
+
+
+def test_batch_completed_target_history_does_not_wait_for_unrelated_slow_target(monkeypatch,tmp_path,enrolled):
+    import json
+    from threading import Event
+    from concurrent.futures import ThreadPoolExecutor
+    from netconsole.application.rail_transit import (
+        v2_persistent_quick_ping_facts as qp_facts,v2_persistent_quick_ping_raw as qp_raw,
+        v2_persistent_quick_ping_runner as qp_runner,v2_persistent_quick_ping_raw_provision as qp_provision,
+        v2_persistent_quick_ping_native as qp_native,
+    )
+    from netconsole.backend import electron_integer_quick_ping as qp_desktop
+    from test_v2_persistent_collector_lease import _RAW_TIME
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,extra_devices=True)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (raw,history,segment,qp_facts,qp_raw,qp_runner,qp_provision):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (raw,evidence,qp_raw,qp_provision):
+        monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    monkeypatch.setattr(qp_desktop,"runtime_mode",lambda:qp_desktop.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(qp_native,"runtime_mode",lambda:qp_desktop.RuntimeMode.DESKTOP)
+    slow_entered,slow_release,slow_exited=Event(),Event(),Event()
+    class QuickChild:
+        def __init__(self,target):self.target=target
+        def records(self):
+            is_slow=self.target=="192.0.2.4"
+            try:
+                if is_slow:
+                    slow_entered.set()
+                    assert slow_release.wait(12)
+                for seq in range(3):
+                    yield (json.dumps({"resp":{"host":self.target,"seq":seq,"size":72,"rtt":.1}})+"\n").encode(),_RAW_TIME,100
+                yield (json.dumps({"summary":{"host":self.target,"xmt":3,"rcv":3,"loss":0}})+"\n").encode(),"2026-12-21T00:01:01.123+08:00",100
+            finally:
+                if is_slow:slow_exited.set()
+        def request_stop(self):slow_release.set()
+        def finish(self):return 0
+    monkeypatch.setattr(qp_native,"_spawn_desktop",lambda target,*_:QuickChild(target))
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    chosen={"device_id":"11","address_id":"22"}
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,
+        runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
+        executor=ThreadPoolExecutor(max_workers=1)
+        future=executor.submit(client.post,"/api/v2/integer/quick-ping/batch/start",params=scope,headers=headers,
+                               json={"targets":[chosen,{"device_id":"44","address_id":"24"}]})
+        try:
+            assert slow_entered.wait(5)
+            def snapshot():
+                return client.get("/api/v2/integer/quick-ping/batch/status",params=scope,headers=headers).json()
+            _wait(lambda:any(row["device_id"]==11 and row["state"]=="COMPLETED" for row in snapshot()["items"]))
+            live=snapshot()
+            assert live["status"]=="running" and not future.done() and not slow_exited.is_set()
+            fast=next(row for row in live["items"] if row["device_id"]==11)
+            slow=next(row for row in live["items"] if row["device_id"]==44)
+            assert slow["state"]=="RUNNING" and fast["persisted_state"]=="COMPLETED"
+            query=lambda row:scope|{"task_id":str(row["task_id"]),"session_id":str(row["session_id"])}
+            path="/api/v2/integer/quick-ping/batch/history"
+            facts=client.get(path,params=query(fast),headers=headers)
+            assert facts.status_code==200,facts.text
+            assert [row["probe_sequence"] for row in facts.json()["facts"]]==[0,1,2]
+            assert facts.json()["target"]["device_id"]==11 and facts.json()["target"]["address_id"]==22
+            assert client.get(path,params=query(slow),headers=headers).status_code==403
+            assert not future.done() and not slow_exited.is_set()
+        finally:
+            slow_release.set()
+            result=future.result(timeout=8)
+            executor.shutdown(wait=True)
+        assert result.status_code==200 and result.json()["status"]=="completed",result.text
+        _wait(lambda:client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200)
