@@ -1,5 +1,8 @@
 """Semantic and algorithmic regression for large native Static upgrades."""
 import builtins
+import json
+from hashlib import sha256
+import pytest
 from netconsole.application.rail_transit import v2_static_catalog_upgrade as upgrade
 
 
@@ -37,3 +40,46 @@ def test_static_upgrade_old_maximum_scanned_once_per_table_and_exact_delta(monke
     assert all(not rows for table,rows in delta.items() if table not in ("devices","ports"))
     assert target.records["devices"][:n]==previous.records["devices"]
     assert target.records["ports"][:4*n]==previous.records["ports"]
+
+
+
+@pytest.mark.parametrize("existing_change", [False, True])
+def test_export_upgrade_preflights_each_snapshot_once_and_preserves_exact_wire_schema(monkeypatch, existing_change):
+    before = synthetic_static_snapshot(300)
+    value = json.loads(synthetic_static_snapshot(350))
+    if existing_change:
+        value["records"]["devices"][299]["name"] = "changed original label"
+        value["records"]["devices"][299]["retired"] = True
+    after=upgrade._canonical(value)
+
+    # Prior production algorithm is the independent semantic oracle.
+    try:
+        upgrade.compare_additive_static(before,after,site_id=1)
+        previous_schema=1
+    except ValueError:
+        upgrade.compare_static_upgrade(before,after,site_id=1,allow_existing=True)
+        previous_schema=2
+    expected=upgrade._canonical({
+        "kind":upgrade._KIND,"schema":previous_schema,"site_id":1,
+        "base_snapshot_sha256":sha256(before).hexdigest(),
+        "target_snapshot_sha256":sha256(after).hexdigest(),"target":value,
+    })
+    actual_preflight=upgrade.preflight_static_snapshot
+    validated=[]
+    def counted(snapshot,**kwargs):
+        validated.append(snapshot)
+        return actual_preflight(snapshot,**kwargs)
+    monkeypatch.setattr(upgrade,"preflight_static_snapshot",counted)
+    raw=upgrade.create_static_upgrade(before,after,site_id=1)
+    assert validated==[before,after]
+    assert raw==expected
+    assert json.loads(raw)["schema"]==(2 if existing_change else 1)
+
+
+def test_export_single_preflight_preserves_refusal_of_protected_existing_identity_change():
+    before=synthetic_static_snapshot(300)
+    value=json.loads(synthetic_static_snapshot(350))
+    value["records"]["devices"][10]["kind"]="ac"
+    after=upgrade._canonical(value)
+    with pytest.raises(ValueError,match="cannot modify"):
+        upgrade.create_static_upgrade(before,after,site_id=1)
