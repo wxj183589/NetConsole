@@ -8,6 +8,8 @@ import {
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
 import type { MrHistoryTarget } from '../../api/v2NativeMrHistory'
+import { getLocalOpticalHistory } from '../../api/v2FitApOptical'
+import type { LocalOpticalHistoryPage, LocalOpticalHistoryCursor } from '../../api/v2FitApOpticalScope'
 
 const props = withDefaults(defineProps<{
   siteId: IntegerWireId
@@ -25,6 +27,9 @@ const error = ref('')
 const replaying = ref<string>()
 const rawPreview = ref<{ taskId: string; bytes: number; text: string; truncated: boolean }>()
 const imported = ref(false)
+const localOptical=ref(false)
+const localOpticalPage=ref<LocalOpticalHistoryPage>()
+const localOpticalCursor=ref<LocalOpticalHistoryCursor|null>(null)
 const sourceChoice=ref("")
 const returnedSources=ref<Array<{source_id:string;name:string}>>([])
 const peerRows=ref<V2ImportedResourceHistoryItem[]>([])
@@ -62,13 +67,14 @@ let epoch=0
 let controller:AbortController|null=null
 function reset(keepSources=false) {
   meshMode.value=null
+  localOptical.value=false;localOpticalPage.value=undefined;localOpticalCursor.value=null
   if(!keepSources){sourceChoice.value='';returnedSources.value=[]}
   peerRows.value=[]
   ++epoch; controller?.abort(); imported.value=false; importedCursor.value=null; formalCursor.value=null; items.value=[]; rawPreview.value=undefined
   state.value='idle'; error.value=''; replaying.value=undefined
 }
 watch(()=>[props.siteId,props.launchId,props.operation,props.deviceId,props.addressId,props.addressRole],()=>reset(),{flush:'sync'})
-watch([rangeStart,rangeEnd],()=>{if(imported.value||meshMode.value)reset()},{flush:'sync'})
+watch([rangeStart,rangeEnd],()=>{if(imported.value||meshMode.value||localOptical.value)reset()},{flush:'sync'})
 onBeforeUnmount(()=>reset())
 
 
@@ -102,6 +108,30 @@ async function load(next=false) {
 }
 
 onMounted(() => { if (props.autoLoad) void load() })
+
+async function loadLocalOptical(next=false){
+  if(props.operation!=='FIT_AP_OPTICAL')return
+  const cursor=next?localOpticalCursor.value:null
+  if(next&&!cursor)return
+  const start=Date.parse(rangeStart.value),end=Date.parse(rangeEnd.value)
+  if(!Number.isFinite(start)||!Number.isFinite(end)||start>=end||end-start>31*86400000){
+    state.value='error';error.value='请选择有效的 31 天以内任务完成时间窗口。';return
+  }
+  reset();localOptical.value=true;state.value='loading'
+  const current=epoch,signal=(controller=new AbortController()).signal
+  try{
+    const result=await getLocalOpticalHistory({siteId:props.siteId,launchId:props.launchId,fitApId:props.deviceId,addressId:props.addressId},
+      {fromNs:String(BigInt(start)*1000000n),beforeNs:String(BigInt(end)*1000000n),cursor:cursor??undefined},signal)
+    if(current!==epoch||signal.aborted)return
+    localOpticalPage.value=result;localOpticalCursor.value=result.next_cursor;state.value='ready'
+  }catch(cause){
+    if(current!==epoch||signal.aborted)return
+    error.value=cause instanceof Error?cause.message:'本机光衰历史证据不可读取。';state.value='error'
+  }
+}
+function formatOpticalHistoryTime(stamp:string){
+  return new Date(Number(BigInt(stamp)/1000000n)).toLocaleString()+' · '+stamp+' ns'
+}
 
 async function loadImported(next=false) {
   const mesh=props.operation==='AC_MESH_LINK'||props.operation==='MR_MESH_LINK'
@@ -183,8 +213,8 @@ async function replay(item: V2CollectionHistoryItem) {
       {{ state === 'loading' ? '读取中…' : '读取 Tasks / History' }}
     </button>
     <div class="peer-history-controls">
-      <label>回传历史开始 <input v-model="rangeStart" type="datetime-local" aria-label="回传历史开始" /></label>
-      <label>回传历史结束 <input v-model="rangeEnd" type="datetime-local" aria-label="回传历史结束" /></label>
+      <label>{{ operation === 'FIT_AP_OPTICAL' ? '历史窗口开始' : '回传历史开始' }} <input v-model="rangeStart" type="datetime-local" aria-label="回传历史开始" /></label>
+      <label>{{ operation === 'FIT_AP_OPTICAL' ? '历史窗口结束' : '回传历史结束' }} <input v-model="rangeEnd" type="datetime-local" aria-label="回传历史结束" /></label>
       <label v-if="operation !== 'AC_MESH_LINK' && returnedSources.length">回传来源（本窗口已核对来源）
         <select v-model="sourceChoice" @change="loadImported()" :disabled="state === 'loading'"><option value="">全部来源</option>
           <option v-for="source in returnedSources" :key="source.source_id" :value="source.source_id">{{ source.name }}</option>
@@ -194,6 +224,8 @@ async function replay(item: V2CollectionHistoryItem) {
         <button type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'ac-complete-local-history' : 'mr-complete-local-history'" :disabled="!meshTarget" @click="openMeshMode('local')">本机选定接收时间窗观测</button>
         <button type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'ac-complete-peer-history' : 'mr-complete-peer-history'" :disabled="!meshTarget" @click="openMeshMode('peer')">回传选定接收时间窗观测</button>
       </template>
+      <button v-if="operation==='FIT_AP_OPTICAL'" type="button" :disabled="state==='loading'" data-testid="local-optical-history" @click="loadLocalOptical()">查看本机光衰历史数值</button>
+      <button v-if="localOptical&&localOpticalCursor" type="button" :disabled="state==='loading'" data-testid="local-optical-next" @click="loadLocalOptical(true)">下一页本机光衰</button>
       <button type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'imported-ac-mesh-history' : operation === 'MR_MESH_LINK' ? 'imported-mr-mesh-history' : 'imported-resource-history'" :disabled="state === 'loading'" @click="loadImported()">读取其他电脑回传历史</button>
       <p v-if="imported && state === 'ready'">已核对回传原始命令回显及事实；每页检查 16 个历史任务，未枚举后续页不得当作完整范围。</p>
       <button v-if="imported && importedCursor" type="button" data-testid="collection-history-imported-next" @click="loadImported(true)">下一页</button>
@@ -201,7 +233,7 @@ async function replay(item: V2CollectionHistoryItem) {
     </div>
     <GroundNativeMrHistory v-if="meshMode && meshTarget" :key="meshMode" :target="meshTarget" :focused="null" :ac="operation === 'AC_MESH_LINK'" :peer="meshMode==='peer'" />
     <p v-if="state === 'error'" role="alert">{{ error }}</p>
-    <p v-else-if="state === 'ready' && !items.length" role="status">{{ imported ? '本页暂无匹配来源的已核对回传任务。' : '暂无已索引的历史任务。' }}</p>
+    <p v-else-if="state === 'ready' && !localOptical && !items.length" role="status">{{ imported ? '本页暂无匹配来源的已核对回传任务。' : '暂无已索引的历史任务。' }}</p>
     <table v-else-if="items.length">
       <thead><tr><th>语义</th><th>Task</th><th>Session</th><th>结果</th><th>Facts</th><th>Raw receipt SHA-256</th><th>观测时间</th><th>证据</th></tr></thead>
       <tbody>
@@ -211,6 +243,20 @@ async function replay(item: V2CollectionHistoryItem) {
         </tr>
       </tbody>
     </table>
+    <section v-if="localOptical&&localOpticalPage" aria-label="本机光衰历史数值">
+      <p>本次核查 {{ localOpticalPage.scanned_count }} 个完成时间范围内的任务索引，返回 {{ localOpticalPage.items.length }} 条原始回显已核实的本机光衰报告，未观测和回传记录不计为本机数值。</p>
+      <p v-if="!localOpticalPage.items.length">本页没有已核证的本机光衰数值；不表示设备无光或离线。</p>
+      <table v-else>
+        <thead><tr><th>管理地址</th><th>观测时间（原始回显）</th><th>接口</th><th>收光 dBm</th><th>发光 dBm</th></tr></thead>
+        <tbody v-for="item in localOpticalPage.items" :key="item.task_id">
+          <tr v-for="row in item.observations" :key="row.interface">
+            <td>{{ item.address }} · {{ item.role==='PRIMARY'?'主用':'备用' }}</td>
+            <td :title="'任务完成：'+formatOpticalHistoryTime(item.completed_at_ns)">{{ formatOpticalHistoryTime(item.captured_at_ns) }}</td>
+            <td>{{ row.interface }}</td><td>{{ row.rx_dbm??'未报告' }}</td><td>{{ row.tx_dbm??'未报告' }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
     <details v-for="row in peerRows" :key="`peer-${row.task_id}`">
       <summary>{{ row.source_name }} · {{ row.resource_evidence === 'COMMITTED_FACTS_NATIVE_RAW_REPARSED' ? '已提交业务事实（原始回显重新解析一致）' : row.resource_evidence === 'COMMITTED_FACTS_RAW_UNREPARSED' ? '已提交历史事实（旧 V2 原始格式不可重新解析）' : '原始回显重新解析（非历史事实表）' }} · {{ new Date(Number(BigInt(row.capture_at_ns)/1000000n)).toLocaleString() }}</summary>
       <p v-if="!row.observations.length">原始回显确认零条观察。</p>

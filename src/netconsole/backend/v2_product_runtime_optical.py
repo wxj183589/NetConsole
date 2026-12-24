@@ -511,6 +511,16 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
             raise
 
+    def read_local_optical_history(self, *, fit_ap_id,address_id,from_ns,before_ns,cursor_ns=None,cursor_task=None,limit=8):
+        from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import read_native_fit_ap_optical_history
+        from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
+        with self._admission.hold_site() as (site,root,_):
+            target=preview_runtime_target(site,fit_ap_id,address_id)
+            if target.kind!="fit_ap":
+                raise PermissionError("native optical History target is not FIT-AP")
+            return read_native_fit_ap_optical_history(site,root,fit_ap_id=fit_ap_id,address_id=address_id,
+                role=target.role,from_ns=from_ns,before_ns=before_ns,cursor_ns=cursor_ns,cursor_task=cursor_task,limit=limit)
+
     def read_current(self, *, fit_ap_id, address_id, after, limit):
         from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
 

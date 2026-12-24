@@ -5,6 +5,8 @@ import { afterEach, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({ getV2CollectionHistory: vi.fn(), getV2CollectionHistoryRaw: vi.fn(), getV2CollectionHistoryRawEvidence:vi.fn(), getV2ImportedMrMeshHistory:vi.fn(),getV2ImportedResourceHistory:vi.fn() }))
 vi.mock('../../api/v2CollectionHistory', () => mocks)
+const opticalMocks=vi.hoisted(()=>({getLocalOpticalHistory:vi.fn()}))
+vi.mock('../../api/v2FitApOptical',()=>opticalMocks)
 import Panel from './V2CollectionHistoryPanel.vue'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
 
@@ -13,7 +15,7 @@ const props = {
   deviceId: '9007199254740994', addressId: '9007199254740995',
 }
 
-afterEach(() => Object.values(mocks).forEach(mock => mock.mockReset()))
+afterEach(() => {Object.values(mocks).forEach(mock => mock.mockReset());opticalMocks.getLocalOpticalHistory.mockReset()})
 
 it('queries the formal History index and replays the linked Raw evidence', async () => {
   mocks.getV2CollectionHistory.mockResolvedValueOnce({
@@ -208,4 +210,54 @@ it('opens actual MR structured Facts history from the batch target panel with MR
  await wrapper.get('[data-testid="mr-complete-peer-history"]').trigger('click');await flushPromises()
  expect(wrapper.getComponent(GroundNativeMrHistory).props()).toMatchObject({ac:false,peer:true})
  wrapper.unmount()
+})
+
+it('shows scoped native historical optical values and exact continuation without a mounted owner',async()=>{
+  const begin='2026-12-23T12:00',end='2026-12-23T13:00'
+  const lower=BigInt(Date.parse(begin))*1000000n,upper=BigInt(Date.parse(end))*1000000n
+  const firstTime=String(lower+1n),nextTime=String(lower+2n)
+  const row={task_id:'12',source_id:'2',generation_id:'3',captured_at_ns:firstTime,completed_at_ns:firstTime,
+    role:'BACKUP',address:'192.0.2.21',raw_receipt_sha256:'a'.repeat(64),
+    observations:[{interface:'GE1/0/2',rx_dbm:-7.55,tx_dbm:0}]}
+  const mark={observed_at_ns:firstTime,task_id:'12'}
+  opticalMocks.getLocalOpticalHistory.mockResolvedValueOnce({items:[row],scanned_count:8,next_cursor:mark})
+    .mockResolvedValueOnce({items:[{...row,task_id:'13',captured_at_ns:nextTime,completed_at_ns:nextTime,
+      observations:[{interface:'GE1/0/2',rx_dbm:-11.11,tx_dbm:null}]}],scanned_count:1,next_cursor:null})
+  const wrapper=mount(Panel,{props})
+  await wrapper.get('input[aria-label="回传历史开始"]').setValue(begin)
+  await wrapper.get('input[aria-label="回传历史结束"]').setValue(end)
+  await wrapper.get('[data-testid="local-optical-history"]').trigger('click')
+  await flushPromises()
+  expect(opticalMocks.getLocalOpticalHistory).toHaveBeenLastCalledWith({siteId:props.siteId,launchId:props.launchId,
+    fitApId:props.deviceId,addressId:props.addressId},{fromNs:String(lower),beforeNs:String(upper),cursor:undefined},expect.any(AbortSignal))
+  const panel=wrapper.get('[aria-label="本机光衰历史数值"]')
+  expect(panel.text()).toContain('-7.55')
+  expect(panel.text()).toContain('192.0.2.21 · 备用')
+  expect(panel.text()).not.toContain('-11.11')
+  await wrapper.get('[data-testid="local-optical-next"]').trigger('click')
+  await flushPromises()
+  expect(opticalMocks.getLocalOpticalHistory.mock.lastCall?.[1]).toMatchObject({cursor:mark})
+  expect(wrapper.get('[aria-label="本机光衰历史数值"]').text()).toContain('-11.11')
+  expect(wrapper.get('[aria-label="本机光衰历史数值"]').text()).toContain('未报告')
+  expect(mocks.getV2ImportedResourceHistory).not.toHaveBeenCalled()
+  await wrapper.setProps({addressId:'9007199254740996'})
+  expect(wrapper.find('[aria-label="本机光衰历史数值"]').exists()).toBe(false)
+  wrapper.unmount()
+})
+
+it('rejects contradictory local optical numeric evidence and scope',async()=>{
+  const {assertLocalOpticalHistoryPage,localOpticalHistoryPath}=await import('../../api/v2FitApOpticalScope')
+  const scope={siteId:props.siteId,launchId:props.launchId,fitApId:props.deviceId,addressId:props.addressId}
+  const range={fromNs:'1000',beforeNs:'2000'}
+  const row={task_id:'12',source_id:'2',generation_id:'3',captured_at_ns:'1001',completed_at_ns:'1002',
+    role:'BACKUP' as const,address:'192.0.2.21',raw_receipt_sha256:'a'.repeat(64),
+    observations:[{interface:'GE1/0/2',rx_dbm:0,tx_dbm:null}]}
+  const page={site_id:props.siteId,launch_id:props.launchId,fit_ap_id:props.deviceId,address_id:props.addressId,
+    from_ns:'1000',before_ns:'2000',evidence:'LOCAL_RAW_RECEIPT_REPARSED_AND_TASK_INDEX' as const,
+    items:[row],scanned_count:1,next_cursor:null}
+  expect(localOpticalHistoryPath(scope,range)).toContain('/local-history?')
+  expect(()=>assertLocalOpticalHistoryPage(scope,range,page)).not.toThrow()
+  expect(()=>assertLocalOpticalHistoryPage(scope,range,{...page,address_id:'999'})).toThrow()
+  expect(()=>assertLocalOpticalHistoryPage(scope,range,{...page,items:[{...row,observations:[{interface:'GE1/0/2',rx_dbm:null,tx_dbm:null}]}]})).toThrow()
+  expect(()=>assertLocalOpticalHistoryPage(scope,range,{...page,items:[{...row,completed_at_ns:'2000'}]})).toThrow()
 })

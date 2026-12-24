@@ -1,7 +1,7 @@
 """Publish verified pre-provisioned FIT-AP Raw into a separately approved Dynamic."""
 
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
@@ -244,3 +244,92 @@ def _power(value: object) -> float | None:
     if not isfinite(number):
         raise ValueError("FIT-AP optical power is not finite")
     return number
+
+
+def read_native_fit_ap_optical_history(site, root, *, fit_ap_id, address_id, role, from_ns, before_ns,
+                                      cursor_ns=None,cursor_task=None,limit=8):
+    """Read exact native local Raw history, not later Dynamic Current."""
+    from ipaddress import ip_address
+    from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id
+    from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history,_read_completed_raw_binding
+    for value in (fit_ap_id,address_id,from_ns,before_ns):
+        require_id(value)
+    if (role not in ("PRIMARY","BACKUP") or not from_ns<before_ns or before_ns-from_ns>31*86400*10**9
+            or type(limit) is not int or not 1<=limit<=8
+            or (cursor_ns is None)!=(cursor_task is None)
+            or cursor_ns is not None and not from_ns<=require_id(cursor_ns)<before_ns):
+        raise ValueError("invalid native optical History selection")
+    if cursor_task is not None:
+        require_id(cursor_task)
+    scanned=read_collection_history(site,operation="FIT_AP_OPTICAL",device_id=fit_ap_id,address_id=address_id,
+        after_observed_at_ns=cursor_ns or from_ns,before_observed_at_ns=before_ns,
+        after_task_id=cursor_task,limit=limit+1)
+    results=[]
+    for item in scanned[:limit]:
+        if item.outcome!="OBSERVED" or item.raw_locator is None or not item.raw_locator.startswith("fit_ap_optical/"):
+            continue
+        if item.role!=role or type(item.fact_count) is not int or not 1<=item.fact_count<=128:
+            raise PermissionError("native optical History role/count differs")
+        locator=item.raw_locator
+        found=re.fullmatch(r"fit_ap_optical/session-([1-9][0-9]{0,18})/([1-9][0-9]{0,18})\.raw",locator)
+        if found is None or int(found.group(1))!=item.session_id:
+            raise PermissionError("native optical History locator differs")
+        verified=_read_completed_raw_binding(site,operation=item.operation,locator=locator,
+            source_id=item.source_id,generation_id=item.generation_id,device_id=item.device_id,
+            address_id=item.address_id,role=item.role,fact_count=item.fact_count,receipt_sha256=item.raw_receipt_sha256)
+        if verified!=item:
+            raise PermissionError("native optical History index changed")
+        path=site.directory/"raw"/locator
+        with ExitStack() as held:
+            for folder in (path.parent.parent.parent,path.parent.parent,path.parent):
+                _pin_raw_object(root,folder,held,directory=True)
+            raw,raw_id=_pin_raw_object(root,path,held)
+            receipt_handle,receipt_id=_pin_raw_object(root,path.with_suffix(".receipt"),held)
+            if (raw_id,receipt_id)!=(item.raw_file_id,item.receipt_file_id):
+                raise PermissionError("native optical History file identity differs")
+            payload=root.api.read_snapshot(raw,root.api.snapshot_length(raw,_MAX_OPTICAL_BYTES))
+            receipt=root.api.read_snapshot(receipt_handle,root.api.snapshot_length(receipt_handle,_RECEIPT_LIMIT))
+            if sha256(receipt).hexdigest()!=item.raw_receipt_sha256:
+                raise ValueError("native optical History receipt digest differs")
+            try:
+                meta=json.loads(receipt)
+                cap=dict(meta["capture"]);target=dict(cap.pop("target"))
+                for key in ("controller","target"):
+                    target[key]=SourceDeviceKey(**target[key])
+                request=IntegerFitApRequest(**target)
+                capture=FitApOpticalCapture(target=request,**cap)
+                stamp=require_id(meta["observed_at_ns"])
+                address=meta["address"]
+                if (type(address) is not str or "%" in address or str(ip_address(address))!=address
+                        or ip_address(address).is_unspecified or ip_address(address).is_multicast
+                        or address=="255.255.255.255"):
+                    raise ValueError("noncanonical optical History address")
+            except (TypeError,KeyError,ValueError) as exc:
+                raise ValueError("native optical History receipt invalid") from exc
+            if ((request.site_id,request.fit_ap_id,request.address_id,request.role,
+                 request.target.source_id,request.target.generation_id,capture.session_id,capture.sequence)
+                !=(site.site_id,fit_ap_id,address_id,role,item.source_id,item.generation_id,item.session_id,int(found.group(2)))
+                or receipt!=_fit_ap_optical_receipt(capture,address,payload,stamp)):
+                raise PermissionError("native optical History original receipt scope differs")
+            # History checks original stable source bindings, never today's AC parent.
+            with site.transaction_guard(),closing(site._open("static")) as static:
+                for source_key,device in ((request.target,request.fit_ap_id),(request.controller,request.ac_id)):
+                    if static.execute("""SELECT device_id FROM source_device_bindings
+                         WHERE source_id=? AND generation_id=? AND local_device_id=?""",
+                         (source_key.source_id,source_key.generation_id,source_key.local_device_id)).fetchone()!=(device,):
+                        raise PermissionError("native optical History recorded device binding differs")
+            rows=_fit_ap_optical_rows(payload)
+            if len(rows)!=item.fact_count:
+                raise ValueError("native optical History observed count differs")
+            results.append({"task_id":encode_id(item.task_id),"source_id":encode_id(item.source_id),
+                "generation_id":encode_id(item.generation_id),"captured_at_ns":str(stamp),
+                "completed_at_ns":str(item.observed_at_ns),"role":role,"address":address,
+                "raw_receipt_sha256":item.raw_receipt_sha256,
+                "observations":[{"interface":row["optical_interface_normalized"],"rx_dbm":_power(row["rx_power"]),
+                                 "tx_dbm":_power(row["tx_power"])} for row in rows]})
+    if not site.active():
+        raise PermissionError("native optical History lease ended")
+    boundary=scanned[limit-1] if len(scanned)>limit else None
+    return {"items":results,"scanned_count":min(limit,len(scanned)),
+        "next_cursor":None if boundary is None else {"observed_at_ns":str(boundary.observed_at_ns),"task_id":encode_id(boundary.task_id)}}
