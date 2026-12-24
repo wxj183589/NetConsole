@@ -823,3 +823,38 @@ def test_native_tcp_boundary_and_rejected_framing_are_observed_not_inferred_loss
         assert "failure_code" not in loss and "unconfirmed_records" not in loss
     finally:
         ingress.stop()
+
+
+def test_accept_stop_race_never_starts_untracked_handler(monkeypatch):
+    import threading
+    import sys
+    from netconsole.services.local_network_services.syslog_tcp_transport import _IntegerSyslogTcpServer
+
+    class NativeBatch(MemoryIntegerRaw):
+        def persist_batch(self,envelopes):
+            return tuple(self.persist(item) for item in envelopes)
+    ingress=IntegerSyslogIngress(site_id=SITE_ID,run_id=RUN_ID,durable=NativeBatch(),publish=lambda *_:None)
+    entered,release=Event(),Event()
+    errors=[]
+    original=_IntegerSyslogTcpServer.process_request
+    def delayed_dispatch(server,request,client_address):
+        entered.set()
+        assert release.wait(2)
+        original(server,request,client_address)
+    monkeypatch.setattr(_IntegerSyslogTcpServer,"process_request",delayed_dispatch)
+    monkeypatch.setattr(threading,"excepthook",lambda args:errors.append(args.exc_value))
+    monkeypatch.setattr(_IntegerSyslogTcpServer,"handle_error",lambda *_:errors.append(sys.exc_info()[1]))
+    address=ingress.start()
+    try:
+        with socket.create_connection(address,timeout=2) as tcp:
+            assert entered.wait(2)
+            assert not ingress.stop(timeout=.02)
+            release.set()
+            assert ingress.stop(timeout=2)
+            assert tcp.recv(1)==b""
+        assert not errors
+        assert ingress.state is IntegerSyslogIngressState.STOPPED
+        assert not ingress.loss_snapshot().get("failure_code")
+    finally:
+        release.set()
+        ingress.stop()

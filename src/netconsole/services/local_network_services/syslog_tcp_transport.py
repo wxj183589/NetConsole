@@ -1,7 +1,7 @@
 """Transport adapter for the shared integer Syslog ingress; no persistence claims."""
 import logging
 from collections.abc import Callable
-from threading import BoundedSemaphore, Event
+from threading import BoundedSemaphore, Event, Lock, Thread
 from time import time_ns
 
 from netconsole.services.local_network_services.protocols import (
@@ -14,7 +14,37 @@ from netconsole.services.local_network_services.protocols import (
 TCP_CONNECTION_CAPACITY_REJECTION = "tcp_connection_capacity"
 
 
+class _NoWaitThreadGroup:
+    """The ingress joins the exact handler snapshot within its own deadline."""
+    def join(self) -> None:
+        return
+
+
 class _IntegerSyslogTcpServer(TcpServer):
+    def __init__(self, *args, **kwargs):
+        self._dispatch_lock = Lock()
+        self._ingress_closed = False
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        with self._dispatch_lock:
+            if self._ingress_closed or self.stopping.is_set():
+                self.shutdown_request(request)
+                return
+            # Hold through append and start: stop must never snapshot an
+            # unstarted thread or omit a late-dispatched handler.
+            super().process_request(request, client_address)
+
+    def close_for_ingress(self) -> tuple[Thread, ...]:
+        with self._dispatch_lock:
+            self._ingress_closed = True
+            active = getattr(self, "_threads", ())
+            handlers = tuple(thread for thread in active if isinstance(thread, Thread)) if isinstance(active, list) else ()
+            self._threads = _NoWaitThreadGroup()
+            self.block_on_close = False
+            super().server_close()
+            return handlers
+
     def report_capacity_rejection(self, client_address):
         self.report_syslog_rejection(client_address, TCP_CONNECTION_CAPACITY_REJECTION)
 

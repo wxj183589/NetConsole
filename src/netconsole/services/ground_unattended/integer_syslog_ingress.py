@@ -79,13 +79,6 @@ class IntegerSyslogTransport(str, Enum):
     TCP = "TCP"
 
 
-class _NoWaitThreadGroup:
-    """Prevent socketserver close from turning the bounded drain unbounded."""
-
-    def join(self) -> None:
-        return
-
-
 def _positive_integer(value: object, field: str) -> int:
     try:
         return require_id(value)
@@ -621,17 +614,14 @@ class IntegerSyslogIngress:
     @staticmethod
     def _close_listeners(listeners: BoundSyslogListeners) -> tuple[Thread, ...]:
         handler_threads: tuple[Thread, ...] = ()
-        if listeners.tcp is not None:
-            # server_close interrupts tracked client sockets directly; do not
-            # race the framing workers by rewriting their receive timeout.
-            active_threads = getattr(listeners.tcp, "_threads", ())
-            if isinstance(active_threads, list):
-                handler_threads = tuple(
-                    thread for thread in active_threads if isinstance(thread, Thread)
-                )
-            listeners.tcp._threads = _NoWaitThreadGroup()
-            listeners.tcp.block_on_close = False
-        listeners.close()
+        try:
+            if listeners.tcp is not None:
+                # Native server fences dispatch while snapshotting started
+                # handlers and interrupting client reads, without joining.
+                handler_threads = listeners.tcp.close_for_ingress()
+                listeners.tcp = None
+        finally:
+            listeners.close()
         return handler_threads
 
     def _admit(self) -> IntegerSyslogRawAdmission:
