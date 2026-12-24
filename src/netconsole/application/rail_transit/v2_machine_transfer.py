@@ -331,9 +331,8 @@ def _optical_return_rows(payload):
     return rows
 
 
-def _verified_return_optical(fact, payload, *, site_id, source_id, generation_id):
+def _decode_return_optical_receipt(fact):
     from netconsole.application.rail_transit.v2_persistent_fit_ap import FitApOpticalCapture
-    from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import _fit_ap_optical_receipt
     from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest
 
     receipt = fact["source_receipt"].encode("ascii")
@@ -347,6 +346,13 @@ def _verified_return_optical(fact, payload, *, site_id, source_id, generation_id
         capture = FitApOpticalCapture(target=request, **capture_meta)
     except (KeyError, TypeError, ValueError):
         raise ValueError("returned optical source receipt has invalid scope") from None
+    return receipt, request, capture
+
+
+def _verified_return_optical(fact, payload, *, site_id, source_id, generation_id):
+    from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import _fit_ap_optical_receipt
+
+    receipt, request, capture = _decode_return_optical_receipt(fact)
     if (
         request.site_id != site_id or (request.target.source_id, request.target.generation_id) != (source_id, generation_id)
         or request.fit_ap_id != fact["device_local_id"] or request.role != fact["role"]
@@ -2141,6 +2147,40 @@ def _preflight_return_fact_targets(site, source_id, generation_id, resources, fa
 
 
 
+def _preflight_return_optical_entities(site, source_id, generation_id, resources, facts):
+    """An optical observation is not a single-device Fact.
+
+    Verify the two independently identified resources in its exact source
+    receipt before a new import can reserve a revision. A valid historical
+    observation need not match the host's *current* AP->AC association.
+    """
+    optical = [fact for fact in facts if fact["operation"] == "FIT_AP_OPTICAL"]
+    if not optical:
+        return
+    incoming = {item["local_id"]: item for item in resources}
+    with closing(site._open("static")) as db:
+        def kind(remote):
+            item = incoming.get(remote)
+            if item is not None and item["op"] == "upsert":
+                return item["kind"]  # Already checked against existing bindings.
+            row = db.execute(
+                "SELECT d.kind FROM source_device_bindings b JOIN devices d USING(device_id) "
+                "WHERE b.source_id=? AND b.generation_id=? AND b.local_device_id=?",
+                (source_id, generation_id, remote),
+            ).fetchone()
+            return None if row is None else row[0]
+        for fact in optical:
+            # _read_package already independently authenticated the full
+            # canonical source receipt against these exact Raw/Facts bytes.
+            # Reuse its receipt decoder for the additional Static claims.
+            _, request, _ = _decode_return_optical_receipt(fact)
+            controller_kind = kind(request.ac_id)
+            if controller_kind is None:
+                raise ValueError("returned optical references an unknown source controller")
+            if controller_kind != "ac" or kind(request.fit_ap_id) != "fit_ap":
+                raise ValueError("returned optical host AP/controller identities differ")
+
+
 def _resource_bindings(site, source_id: int, generation_id: int, resources: list[dict[str, object]]) -> dict[int, int]:
     additions=_plan_resource_address_additions(site,source_id,generation_id,resources)
     result: dict[int, int] = {}
@@ -3695,6 +3735,7 @@ def import_machine_return(
     if not (ledger_path.parent/"import-pending.json").exists():
         _plan_resource_address_additions(site,source_id,generation_id,resources)
         _preflight_return_fact_targets(site,source_id,generation_id,resources,facts)
+        _preflight_return_optical_entities(site,source_id,generation_id,resources,facts)
     with _hold_import_checkpoint(ledger_path, manifest, package_id, empty_static=not resources) as checkpoint:
         if checkpoint.record["bindings"] is None:
             def publish_resources(candidate):
