@@ -4,7 +4,7 @@ import {
   type V2NativeCollectionOperation,
   type V2NativeCollectionRequest,
   type V2NativeCollectionResult,
-  type V2NativeTerminalRequest, type V2NativeTerminalResult,
+  type V2NativeTerminalRequest, type V2NativeTerminalResult, type V2NativeTerminalSnapshotRequest,
   type V2OpticalBatchTarget,
   type V2AcResourceBatchTarget,
   type V2ConfigBatchTarget,
@@ -32,6 +32,7 @@ import { runCopyRecovery, runSelectedStoppedCopy } from '../../scripts/persisten
 import { runTracksideApExcelExport } from '../../scripts/persistent-trackside-ap-export-action.mjs'
 import { bindCatalogWindowTitle, catalogSiteLabel, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, requestReturnFromStoppedCopy, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
 import { promptFitApCredential } from './fit-ap-credential-dialog'
+import { saveNativeTerminalSnapshot } from '../../scripts/persistent-terminal-snapshot.mjs'
 import { saveNativeSftpDownload } from '../../scripts/persistent-sftp-download.mjs'
 import { uploadNativeSftpFile } from '../../scripts/persistent-sftp-upload.mjs'
 import { deleteNativeSftpFile } from '../../scripts/persistent-sftp-delete.mjs'
@@ -61,6 +62,7 @@ const meshBatchChannel = 'netconsole:v2-catalog:mesh-batch'
 const meshBatchCancelChannel = 'netconsole:v2-catalog:mesh-batch-cancel'
 const recoverNativeCollectionChannel = 'netconsole:v2-catalog:recover-collection'
 const localSshChannel = 'netconsole:v2-catalog:configure-ssh'
+const nativeTerminalSnapshotChannel = 'netconsole:v2-catalog:terminal-snapshot'
 const nativeTerminalChannel = 'netconsole:v2-catalog:native-terminal'
 const nativeSftpDownloadChannel = 'netconsole:v2-catalog:sftp-download'
 const nativeSftpUploadChannel = 'netconsole:v2-catalog:sftp-upload'
@@ -1401,6 +1403,20 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     try { return await pending }
     finally { if (fileActionPending===pending) fileActionPending=undefined }
   })
+  ipcMain.handle(nativeTerminalSnapshotChannel,async(event,value:unknown)=>{
+    requireShell(event)
+    if(surface!=='product'||owned.copyReadonly||!owned.runtimeTerminalEnabled||fileActionBusy())
+      throw new Error('当前产品终端快照保存不可用')
+    const pending=saveNativeTerminalSnapshot({owned,request:value as V2NativeTerminalSnapshotRequest,isCurrent,
+      confirm:async({address,role,protocol,truncated})=>(await dialog.showMessageBox(window,{
+        type:'warning',title:'保存当前终端缓冲文本',message:`${protocol} ${address}（${role==='PRIMARY'?'主管理地址':'备用管理地址'}）`,
+        detail:`仅保存当前显示缓冲区文本，不是完整录制或历史日志。${truncated?' 本次超过容量，已截断。':''}\n终端显示可能包含设备回显的敏感信息，请核对后选择本机文本文件。不会自动持续记录。`,
+        buttons:['取消','确认保存'],defaultId:0,cancelId:0})).response===1,
+      choose:name=>dialog.showSaveDialog(window,{title:'保存当前终端缓冲文本',defaultPath:name,filters:[{name:'文本',extensions:['txt']}],properties:['dontAddToRecent']})})
+    fileActionPending=pending
+    try{return {status:await pending}}
+    finally{if(fileActionPending===pending)fileActionPending=undefined}
+  })
   ipcMain.handle(nativeSftpDownloadChannel,async(event,value:unknown)=>{
     requireShell(event)
     if (surface!=='product'||owned.copyReadonly||!owned.runtimeTerminalEnabled||fileActionPending) throw new Error('当前产品 SFTP 下载不可用')
@@ -1545,6 +1561,7 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     ipcMain.removeHandler(recoverNativeCollectionChannel)
     ipcMain.removeHandler(localSshChannel)
     ipcMain.removeHandler(nativeTerminalChannel)
+    ipcMain.removeHandler(nativeTerminalSnapshotChannel)
     ipcMain.removeHandler(nativeSftpDownloadChannel)
     ipcMain.removeHandler(nativeSftpUploadChannel)
     ipcMain.removeHandler(nativeSftpDirectoryChannel)

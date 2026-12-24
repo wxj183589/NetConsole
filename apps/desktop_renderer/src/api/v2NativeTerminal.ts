@@ -162,3 +162,15 @@ export async function deleteNativeSftp(scope:NativeTerminalScope,handle:number|s
   if(!['deleted','cancelled','failed','unconfirmed'].includes(result.status))throw new Error('文件删除未确认')
   return result.status
 }
+
+export async function saveNativeTerminalBuffer(scope:NativeTerminalScope,session:NativeTerminalViewSession,snapshot:{text:string;truncated:boolean}) {
+  ensureScope(scope)
+  if(![session.session_handle,session.device_id,session.address_id].every(validId))throw new Error('终端连接无效')
+  const action=getPlatformAdapter().saveV2NativeTerminalSnapshot
+  if(!action)throw new Error('原生终端快照保存不可用')
+  const result=await action({...scope,handle:String(session.session_handle),deviceId:String(session.device_id),
+    addressId:String(session.address_id),role:session.role,protocol:session.protocol,...snapshot})
+  ensureScope(scope)
+  if(!['saved','cancelled','exists','failed'].includes(result.status))throw new Error('终端快照保存未确认')
+  return result.status
+}

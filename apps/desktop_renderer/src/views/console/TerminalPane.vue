@@ -6,8 +6,9 @@ import { Terminal } from '@xterm/xterm'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import '@xterm/xterm/css/xterm.css'
 
+import { terminalBufferSnapshot } from './nativeTerminalSnapshot'
 import { getPlatformAdapter } from '../../platform/runtime'
-import { readNativeTerminal, sendNativeTerminal, resizeNativeTerminal, type NativeTerminalScope, type NativeTerminalViewSession } from '../../api/v2NativeTerminal'
+import { readNativeTerminal, sendNativeTerminal, resizeNativeTerminal, saveNativeTerminalBuffer, type NativeTerminalScope, type NativeTerminalViewSession } from '../../api/v2NativeTerminal'
 import { t } from '../../i18n/runtime'
 
 import {
@@ -65,6 +66,7 @@ let nativePoll: AbortController | undefined
 let nativeWrite: Promise<void> = Promise.resolve()
 let queuedNativeWrites=0
 let nativeWriteFailed=false
+const savingNativeBuffer=ref(false)
 const isNative = () => !!props.nativeScope && 'session_handle' in props.session
 const legacySession = () => 'session_id' in props.session ? props.session : undefined
 const sessionId = () => isNative() && 'session_handle' in props.session ? String(props.session.session_handle) : legacySession()?.session_id || ''
@@ -477,6 +479,23 @@ function handleTerminalKeydown(event: KeyboardEvent): void {
   }
 }
 
+async function saveCurrentBuffer() {
+  const scope=props.nativeScope,session=props.session
+  if(!scope||!('session_handle' in session)||!terminal||!connected.value||terminalEnded()
+    ||props.active===false||props.workspaceVisible===false||savingNativeBuffer.value)return
+  const snapshot=terminalBufferSnapshot(terminal.buffer.active)
+  if(!snapshot.text.trim()){ElMessage.info('当前没有可保存的终端文本');return}
+  savingNativeBuffer.value=true
+  try{
+    const result=await saveNativeTerminalBuffer(scope,session,snapshot)
+    if(disposed||sessionId()!==String(session.session_handle))return
+    if(result==='saved')ElMessage.success('当前终端缓冲文本已保存（非完整日志）')
+    else if(result==='exists')ElMessage.warning('本机目标已存在，未覆盖，请选择新文件名')
+    else if(result==='failed')ElMessage.error('终端缓冲文本保存未确认')
+  }catch{if(!disposed)ElMessage.error('终端缓冲文本保存未确认')}
+  finally{savingNativeBuffer.value=false}
+}
+
 function createTerminal(): void {
   if (!host.value || terminal) return
   terminal = new Terminal({
@@ -789,7 +808,11 @@ defineExpose({ clear, fit, focus, search, inspect, executeMenuFunction, sendInpu
 </script>
 
 <template>
-  <div class="terminal-pane" :data-session-id="sessionId()">
+  <div class="terminal-pane" :class="{'terminal-pane--native-save':isNative() && props.active!==false && props.workspaceVisible!==false}" :data-session-id="sessionId()">
+    <div v-if="isNative() && props.active!==false && props.workspaceVisible!==false" class="terminal-buffer-actions">
+      <button type="button" class="terminal-buffer-save"
+        :disabled="!connected || terminalEnded() || savingNativeBuffer" @click="saveCurrentBuffer">保存当前缓冲文本</button>
+    </div>
     <div ref="host" class="terminal-host" />
     <div v-if="pasteProgress" class="terminal-paste-progress" @pointerdown.prevent>
       <span role="status">{{ t('console.paste.sending', '正在发送粘贴内容') }} · 已完成 {{ pasteProgress.sent }}/{{ pasteProgress.total }} · 第 {{ pasteProgress.currentLine }} 行</span>
@@ -836,6 +859,10 @@ defineExpose({ clear, fit, focus, search, inspect, executeMenuFunction, sendInpu
 </template>
 
 <style scoped>
+.terminal-pane--native-save {display:grid;grid-template-rows:auto minmax(0,1fr);}
+.terminal-buffer-actions {display:flex;justify-content:flex-end;padding:3px 8px;background:var(--nc-bg-code-header);}
+.terminal-buffer-save {background:var(--nc-bg-surface);color:var(--nc-text-primary);border:1px solid var(--nc-border);padding:3px 8px;}
+.terminal-pane--native-save .terminal-paste-progress {top:40px;}
 .terminal-pane {
   position: relative;
   min-width: 0;
