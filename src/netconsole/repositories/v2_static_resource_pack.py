@@ -61,6 +61,8 @@ class UnsupportedStaticMetadataTransfer(ValueError):
 
 def _resource_rows(snapshot: bytes, *, site_id: int) -> dict[tuple[str, int], dict[str, object]]:
     parsed = preflight_static_snapshot(snapshot, expected_site_id=site_id)
+    if "unattended_plan_options" in parsed.records:
+        raise UnsupportedStaticMetadataTransfer("this Static resource delta cannot represent saved unattended plans; use full Static snapshot")
     if "organization_retirements" in parsed.records:
         raise UnsupportedStaticMetadataTransfer("machine resource delta must not omit organization retirement; use full Static snapshot")
     if "device_metadata" in parsed.records:

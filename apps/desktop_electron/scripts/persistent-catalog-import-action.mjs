@@ -1,6 +1,8 @@
 const counts = ['organizations', 'devices', 'management_addresses', 'ports', 'fit_ap_ac', 'rail_segments', 'fit_ap_segments', 'vehicles']
 const keys = ['site_id', 'display_name', 'filename', 'snapshot_schema', 'snapshot_sha256', 'has_syslog_settings', ...counts]
-const schemaKeys = schema => [...keys,...(schema===6 ? ['device_metadata','organization_retirements'] : schema===5 ? ['device_metadata'] : [])].sort().join(',')
+const schemaKeys = value => [...keys,...(value.snapshot_schema===7
+  ? ['unattended_plan_options','unattended_plan_targets',...(Object.hasOwn(value,'device_metadata')?['device_metadata']:[]),...(Object.hasOwn(value,'organization_retirements')?['organization_retirements']:[])]
+  : value.snapshot_schema===6 ? ['device_metadata','organization_retirements'] : value.snapshot_schema===5 ? ['device_metadata'] : [])].sort().join(',')
 const importResults = new Set(['imported', 'exists', 'failed', 'unconfirmed'])
 
 /** Main must not treat an untyped child response as a successful import. */
@@ -11,19 +13,22 @@ export function normalizeStaticImportResult(value) {
 /** Private child-to-Main summary only. It never provides authority or an input path. */
 export function validateStaticImportPreview(value, siteId) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
-      || Object.keys(value).sort().join(',') !== schemaKeys(value.snapshot_schema) || value.site_id !== siteId
+      || Object.keys(value).sort().join(',') !== schemaKeys(value) || value.site_id !== siteId
       || typeof siteId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(siteId) || BigInt(siteId) > 9223372036854775807n
       || typeof value.display_name !== 'string' || [...value.display_name].length < 1
       || [...value.display_name].length > 255 || /\p{C}/u.test(value.display_name)
-      || typeof value.filename !== 'string' || !/^[A-Za-z0-9_-][A-Za-z0-9_ -]{0,95}\.json$/.test(value.filename)
+      || typeof value.filename !== 'string' || !/^[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff-](?:[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff -]{0,94}[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff-])?\.json$/u.test(value.filename)
       || /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\.json$/i.test(value.filename)
-      || ![3, 4, 5, 6].includes(value.snapshot_schema) || typeof value.snapshot_sha256 !== 'string'
+      || ![3, 4, 5, 6, 7].includes(value.snapshot_schema) || typeof value.snapshot_sha256 !== 'string'
       || !/^[0-9a-f]{64}$/.test(value.snapshot_sha256)
       || typeof value.has_syslog_settings !== 'boolean' || (value.snapshot_schema === 3 && value.has_syslog_settings)
       || !counts.every(key => Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= 50000)
-      || (value.snapshot_schema>=5 && (!Number.isSafeInteger(value.device_metadata) || value.device_metadata<0 || value.device_metadata>value.devices || !value.has_syslog_settings))
-      || (value.snapshot_schema===6 && (!Number.isSafeInteger(value.organization_retirements) || value.organization_retirements<0 || value.organization_retirements>value.organizations))
-      || counts.reduce((sum, key) => sum + value[key], (value.device_metadata ?? 0) + (value.organization_retirements ?? 0)) > 50000) {
+      || ((value.snapshot_schema===5 || value.snapshot_schema===6 || Object.hasOwn(value,"device_metadata")) && (!Number.isSafeInteger(value.device_metadata) || value.device_metadata<0 || value.device_metadata>value.devices || !value.has_syslog_settings))
+      || ((value.snapshot_schema===6 || Object.hasOwn(value,"organization_retirements")) && (!Object.hasOwn(value,"device_metadata") || !Number.isSafeInteger(value.organization_retirements) || value.organization_retirements<0 || value.organization_retirements>value.organizations))
+      || (value.snapshot_schema===7 && (!value.has_syslog_settings || !Number.isSafeInteger(value.unattended_plan_options)
+        || value.unattended_plan_options<0 || value.unattended_plan_options>1 || !Number.isSafeInteger(value.unattended_plan_targets)
+        || value.unattended_plan_targets<0 || value.unattended_plan_targets>128 || (value.unattended_plan_options===0&&value.unattended_plan_targets!==0)))
+      || counts.reduce((sum, key) => sum + value[key], (value.device_metadata ?? 0) + (value.organization_retirements ?? 0) + (value.unattended_plan_options ?? 0) + (value.unattended_plan_targets ?? 0)) > 50000) {
     throw new Error('Invalid approved Static import preview')
   }
   return Object.freeze({ ...value })

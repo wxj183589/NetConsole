@@ -52,6 +52,8 @@ class StaticCatalogImportPreview:
     snapshot_sha256: str
     device_metadata: int | None = None
     organization_retirements: int | None = None
+    unattended_plan_options: int | None = None
+    unattended_plan_targets: int | None = None
 
 
 def _read_approved_snapshot(
@@ -90,7 +92,7 @@ def _read_approved_snapshot(
         raw = source.api.read_snapshot(handle, source.api.snapshot_length(handle, MAX_SNAPSHOT_BYTES))
     snapshot = preflight_static_snapshot(raw, expected_site_id=candidate.site_id_int)
     if not snapshot.records.get("site_profile"):
-        raise ValueError("initial import requires a schema 3, 4, 5 or 6 Static Snapshot")
+        raise ValueError("initial import requires a schema 3 through 7 Static Snapshot")
     if sha256(raw).hexdigest() != candidate.static_snapshot_sha256:
         raise ValueError("Static snapshot differs from the independently approved digest")
     return raw, snapshot
@@ -120,12 +122,14 @@ def _snapshot_preview(raw: bytes, snapshot: StaticSnapshotPreflight, filename: s
     name = str(records["site_profile"][0]["display_name"])
     safe_name = "".join("�" if unicodedata.category(char).startswith("C") else char for char in name)
     return StaticCatalogImportPreview(
-        snapshot.site_id, safe_name, filename, 6 if "organization_retirements" in records else 5 if "device_metadata" in records else (4 if "syslog_settings" in records else 3),
+        snapshot.site_id, safe_name, filename, 7 if "unattended_plan_options" in records else 6 if "organization_retirements" in records else 5 if "device_metadata" in records else (4 if "syslog_settings" in records else 3),
         *(len(records[key]) for key in ("organizations", "devices", "management_addresses", "ports",
                                        "fit_ap_ac", "rail_segments", "fit_ap_segments", "vehicles")),
         bool(records.get("syslog_settings")), sha256(raw).hexdigest(),
         len(records["device_metadata"]) if "device_metadata" in records else None,
         len(records["organization_retirements"]) if "organization_retirements" in records else None,
+        len(records["unattended_plan_options"]) if "unattended_plan_options" in records else None,
+        len(records["unattended_plan_targets"]) if "unattended_plan_targets" in records else None,
     )
 
 

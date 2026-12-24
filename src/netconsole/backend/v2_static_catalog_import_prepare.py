@@ -52,7 +52,7 @@ def _read_exported_snapshot(export, filename: str, site_id: int) -> bytes:
         raw = export.api.read_snapshot(handle, export.api.snapshot_length(handle, MAX_SNAPSHOT_BYTES))
     snapshot = preflight_static_snapshot(raw, expected_site_id=site_id)
     if not snapshot.records.get("site_profile"):
-        raise ValueError("Static import requires a schema 3, 4, 5 or 6 Static Snapshot")
+        raise ValueError("Static import requires a schema 3 through 7 Static Snapshot")
     return raw
 
 

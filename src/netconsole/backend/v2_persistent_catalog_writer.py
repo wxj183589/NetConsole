@@ -338,9 +338,9 @@ class PersistentCatalogWriteSession:
                 self._failed = True
                 return False
 
-    def mutate(self, operation, *, device_metadata=False, managed_transfer=False, organization_retirement=False):
+    def mutate(self, operation, *, device_metadata=False, managed_transfer=False, organization_retirement=False, unattended_plan=False):
         """Run one DB transaction and publish its generation under one native gate."""
-        if not callable(operation) or type(device_metadata) is not bool or type(managed_transfer) is not bool or type(organization_retirement) is not bool:
+        if not callable(operation) or type(device_metadata) is not bool or type(managed_transfer) is not bool or type(organization_retirement) is not bool or type(unattended_plan) is not bool:
             raise TypeError("persistent Catalog mutation requires a callable and exact metadata intent")
         with self._lock:
             self._ensure_open()
@@ -367,6 +367,9 @@ class PersistentCatalogWriteSession:
                 require_id(self.marker_value.get("catalog_generation", 0) + 1)
                 metadata_before = self._metadata_extension_present()
                 retire_before = self._organization_retirement_present()
+                plan_before = self._unattended_plan_state()
+                if unattended_plan and not plan_before[0]:
+                    self._backup_before_device_metadata(marker_raw,receipt_raw,extension="unattended-plan")
                 if organization_retirement and not retire_before:
                     self._backup_before_device_metadata(marker_raw,receipt_raw,extension="organization-retirement")
                 elif device_metadata and not metadata_before:
@@ -379,12 +382,15 @@ class PersistentCatalogWriteSession:
                         raise PermissionError("unapproved Static device metadata extension publication")
                     if not retire_before and self._organization_retirement_present() and not organization_retirement:
                         raise PermissionError("unapproved Static organization retirement extension publication")
+                    plan_after=self._unattended_plan_state()
+                    if plan_before[0] and not plan_after[0] or not unattended_plan and plan_before!=plan_after:
+                        raise PermissionError("unapproved saved unattended plan publication or removal")
                     self._verify_dependent_namespace()
                     self._publish_generation(marker_handle, receipt_handle, grant_handle)
                     self._verify_dependent_namespace()
                     return result
                 except BaseException as exc:
-                    if (device_metadata or managed_transfer or organization_retirement) and not committed:
+                    if (device_metadata or managed_transfer or organization_retirement or unattended_plan) and not committed:
                         # A SQLite commit may finish before an operation raises.
                         # Only independently unchanged Static may remain READY.
                         try:
@@ -413,6 +419,13 @@ class PersistentCatalogWriteSession:
             if present:
                 _verify_org_retirement_schema(db)
             return present
+
+    def _unattended_plan_state(self):
+        from netconsole.repositories.v2_persistent_unattended_plan import _unattended_schema_present,_read_plan
+        with closing(self.site._open("static")) as db:
+            db.execute("BEGIN")
+            present=_unattended_schema_present(db)
+            return present,_read_plan(db,self.site.site_id,present=present)
 
     def _backup_before_device_metadata(self, marker_raw, receipt_raw, *, extension="device-metadata"):
         """First extension upgrade only: preserve exact closed Static and authority bytes.
@@ -514,7 +527,8 @@ class PersistentCatalogWriteSession:
             include_site_profile={"site_profile", "vehicles"} <= names,
             include_collection_config="syslog_settings" in names,
             include_device_metadata="device_metadata" in names,
-        include_organization_retirement="organization_retirements" in names,
+            include_organization_retirement="organization_retirements" in names,
+            include_unattended_plan="unattended_plan_options" in names,
         )
         digest = hashlib.sha256(snapshot).hexdigest()
         if digest == self.receipt.static_snapshot_sha256:
