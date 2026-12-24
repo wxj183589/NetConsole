@@ -3,7 +3,7 @@
 import { defineComponent, nextTick } from 'vue'
 import { createPinia } from 'pinia'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
-import { ElTabs, ElTabPane } from 'element-plus'
+import { ElTabs, ElTabPane, ElMessageBox } from 'element-plus'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { clearSiteContext, markSiteContextSwitching, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
@@ -32,6 +32,7 @@ const runtime = vi.hoisted(() => ({
   heartbeatBatch: undefined as Record<string,unknown> | undefined,
   liveTargets: undefined as Array<Record<string,unknown>> | undefined,
   reservedOwners: undefined as string[] | undefined, heartbeatReady:false, heartbeatStartBody:undefined as unknown,
+  planCapability:false, savedPlan:undefined as Record<string,unknown>|undefined, savedPutBody:undefined as unknown,
 }))
 vi.mock('../../router/v2ProductGuard', () => ({ isV2ProductMode: () => runtime.product }))
 vi.mock('../../platform/runtime', async importOriginal => ({
@@ -135,6 +136,15 @@ function installTransport() {
         configuration:{probe_count:3,interval_ms:1000,timeout_ms:1000,packet_size:32}})
     }
     switch (path) {
+      case 'unattended/plan': {
+        if(!runtime.planCapability)return response({detail:'unsupported'},404)
+        if(method==='GET')return response(runtime.savedPlan??{...binding,schema_ready:false,revision:null,plan:null})
+        runtime.savedPutBody=JSON.parse(String(options.body))
+        const body=runtime.savedPutBody as {plan:{quick_ping_targets:Array<{device_id:string;address_id:string}>;heartbeat_targets:Array<{device_id:string;address_id:string}>;syslog:boolean;period_seconds:number|null}}
+        const review=(rows:typeof body.plan.quick_ping_targets)=>rows.map(row=>({device_id:Number(row.device_id),address_id:Number(row.address_id),state:'READY',device_name:'已登记检测设备',role:'PRIMARY',address:'192.0.2.10',reason:null}))
+        runtime.savedPlan={...binding,schema_ready:true,revision:'c'.repeat(64),plan:{...body.plan,quick_ping_targets:review(body.plan.quick_ping_targets),heartbeat_targets:review(body.plan.heartbeat_targets)}}
+        return response(runtime.savedPlan)
+      }
       case 'unattended/status': return runtime.failStatus?response({detail:'status unavailable'},503):response(aggregateSnapshot())
       case 'unattended/live-summary': {
         expect(url.searchParams.get('device_id')).toBe('4')
@@ -256,7 +266,7 @@ beforeEach(() => {
   runtime.requests.length = 0
   runtime.taskRuns = []
   runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false;runtime.taskGate=undefined;runtime.failStatus=false;runtime.loseStopResponse=false; runtime.failCatalog=false;runtime.failListener=false;runtime.catalogGate=undefined;runtime.batchMode=false
-  runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.ownerStates={};runtime.resourceAction=undefined;runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined;runtime.reservedOwners=undefined;runtime.heartbeatReady=false;runtime.heartbeatStartBody=undefined
+  runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.ownerStates={};runtime.resourceAction=undefined;runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined;runtime.reservedOwners=undefined;runtime.heartbeatReady=false;runtime.heartbeatStartBody=undefined;runtime.planCapability=false;runtime.savedPlan=undefined;runtime.savedPutBody=undefined
   runtime.listeners.clear()
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: siteId, display_name: 'Synthetic site', revision: launchId })
@@ -289,6 +299,49 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
         expect(runtime.cycle?.active).toBe(true)
         expect(countPath('/unattended/stop')).toBe(0)
       }else expect(countPath('/heartbeat/start')).toBe(0)
+      assertNoLegacy()
+    }finally{wrapper.unmount()}
+  })
+
+  it('explicitly saves a first complete plan then reads it after reopening without starting any collection',async()=>{
+    runtime.planCapability=true;runtime.aggregateAvailable=true
+    vi.spyOn(ElMessageBox,'confirm').mockResolvedValue(undefined as never)
+    let wrapper=await openPage('heartbeat')
+    try{
+      await vi.waitFor(()=>expect(wrapper.find('.ground-plan').exists()).toBe(true))
+      await wrapper.get('.ground-plan').findAll('button').find(button=>button.text()==='统一采集配置')!.trigger('click')
+      await vi.waitFor(()=>expect(wrapper.find('[data-testid="ground-saved-plan"]').exists()).toBe(true))
+      expect(wrapper.get('[data-testid="ground-saved-plan"]').text()).toContain('当前没有已保存方案')
+      expect(wrapper.get('[data-testid="ground-plan-save"]').attributes('disabled')).toBeDefined()
+      const selector=wrapper.getComponent({name:'GroundNativeStartPlan'})
+      selector.findComponent({name:'ElSelect'}).vm.$emit('update:modelValue','4')
+      await flushPromises()
+      await wrapper.get('.ground-plan').findAll('button').find(button=>button.text()==='加入快速 Ping')!.trigger('click')
+      await wrapper.get('.ground-plan').findAll('button').find(button=>button.text()==='加入 Heartbeat')!.trigger('click')
+      await wrapper.get('[data-testid="ground-plan-period"]').setValue('12')
+      await wrapper.get('[data-testid="ground-plan-save"]').trigger('click')
+      await vi.waitFor(()=>expect(wrapper.text()).toContain('采集方案已保存并确认回读'))
+      expect(ElMessageBox.confirm).toHaveBeenCalledTimes(1)
+      expect(runtime.savedPutBody).toEqual({plan:{quick_ping_targets:[{device_id:'4',address_id:'5'}],heartbeat_targets:[{device_id:'4',address_id:'5'}],syslog:false,period_seconds:12},expected_revision:null,syslog_revision:null})
+      expect(countPath('/unattended/start')).toBe(0)
+      wrapper.unmount()
+      wrapper=await openPage('heartbeat')
+      await vi.waitFor(()=>expect(wrapper.find('.ground-plan').exists()).toBe(true))
+      await wrapper.get('.ground-plan').findAll('button').find(button=>button.text()==='统一采集配置')!.trigger('click')
+      await vi.waitFor(()=>expect(wrapper.get('[data-testid="ground-plan-load"]').attributes('disabled')).toBeUndefined())
+      await wrapper.get('[data-testid="ground-plan-load"]').trigger('click')
+      await vi.waitFor(()=>expect(wrapper.text()).toContain('已读取保存方案'))
+      expect(wrapper.get('.ground-plan').text()).toContain('快速 Ping（1/64）')
+      expect(wrapper.get('.ground-plan').text()).toContain('Heartbeat（1/64）')
+      expect(wrapper.get('[data-testid="ground-plan-period"]').element).toHaveProperty('value','12')
+      expect(countPath('/unattended/start')).toBe(0)
+      const previous=runtime.savedPlan!.plan as Record<string,unknown>
+      runtime.savedPlan={...runtime.savedPlan,plan:{...previous,heartbeat_targets:[{device_id:4,address_id:5,state:'UNAVAILABLE',device_name:'待核实设备',role:null,address:null,reason:'RETIRED'}]}}
+      await wrapper.get('[data-testid="ground-plan-load"]').trigger('click')
+      await vi.waitFor(()=>expect(wrapper.text()).toContain('1 个目标未通过当前局点核实'))
+      expect(wrapper.get('[data-testid="ground-plan-start"]').attributes('disabled')).toBeDefined()
+      expect(wrapper.get('[data-testid="ground-plan-save"]').attributes('disabled')).toBeDefined()
+      expect(countPath('/unattended/start')).toBe(0)
       assertNoLegacy()
     }finally{wrapper.unmount()}
   })

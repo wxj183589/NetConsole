@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import {
-  getIntegerUnattendedStatus, stopIntegerUnattended, getIntegerUnattendedTasks, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, stopIntegerSyslogRun, type IntegerUnattendedStatus,
+  getIntegerUnattendedStatus, stopIntegerUnattended, getIntegerUnattendedTasks, getIntegerSavedUnattendedPlan, saveIntegerUnattendedPlan, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, stopIntegerSyslogRun, type IntegerUnattendedStatus,
 } from './v2IntegerUnattended'
 
 const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
@@ -318,4 +318,33 @@ it('validates the bounded Syslog task preview without mistaking it for complete 
     vi.stubGlobal('fetch',vi.fn(async()=>json({...snapshot,other_runs:[invalid]})))
     await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('Host')
   }
+})
+
+
+it('loads an old site as empty without issuing any write or capture',async()=>{
+  const empty={model:'netconsole-v2-integer',schema_version:1,site_id:scope.siteId,launch_id:scope.launchId,schema_ready:false,revision:null,plan:null}
+  const fetchMock=vi.fn(async()=>json(empty))
+  vi.stubGlobal('fetch',fetchMock)
+  expect(await getIntegerSavedUnattendedPlan(scope)).toEqual(empty)
+  const calls=fetchMock.mock.calls as unknown as Array<[RequestInfo|URL,RequestInit]>
+  expect(calls).toHaveLength(1)
+  expect(String(calls[0]![0])).toContain('/unattended/plan?')
+  expect(calls[0]![1]?.method).toBeUndefined()
+})
+
+it('saves only exact plan and CAS witness, and refuses mismatched fresh return evidence',async()=>{
+  const chosen={quick_ping_targets:[{device_id:'4',address_id:'5'}],heartbeat_targets:[],syslog:true,period_seconds:12}
+  const response={model:'netconsole-v2-integer',schema_version:1,site_id:scope.siteId,launch_id:scope.launchId,schema_ready:true,revision:'b'.repeat(64),
+    plan:{...chosen,quick_ping_targets:[{device_id:4,address_id:5,state:'READY',device_name:'已核实设备',role:'BACKUP',address:'192.0.2.10',reason:null}]}}
+  const fetchMock=vi.fn(async()=>json(response))
+  vi.stubGlobal('fetch',fetchMock)
+  expect(await saveIntegerUnattendedPlan(scope,chosen,null,'c'.repeat(64))).toEqual(response)
+  const calls=fetchMock.mock.calls as unknown as Array<[RequestInfo|URL,RequestInit]>
+  expect(calls[0]![1].method).toBe('PUT')
+  expect(JSON.parse(String(calls[0]![1].body))).toEqual({plan:chosen,expected_revision:null,syslog_revision:'c'.repeat(64)})
+  expect(String(calls[0]![0])).toContain('/unattended/plan?')
+  fetchMock.mockResolvedValueOnce(json({...response,plan:{...response.plan,quick_ping_targets:[{...response.plan.quick_ping_targets[0],device_id:6}]}}))
+  await expect(saveIntegerUnattendedPlan(scope,chosen,'b'.repeat(64),'c'.repeat(64))).rejects.toThrow('回读未确认')
+  await expect(saveIntegerUnattendedPlan(scope,{...chosen,quick_ping_targets:[{device_id:'4\n',address_id:'5'}]},null,'c'.repeat(64))).rejects.toThrow('有效')
+  expect(fetchMock).toHaveBeenCalledTimes(2)
 })
