@@ -1,4 +1,5 @@
 [
+  {"path": "tests/test_v2_product_runtime_syslog.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Disposable tmp_path native Syslog and unattended task lifecycle fixtures only; exact persisted Raw SHA-256 readback from isolated History database, never enrolled operator data."},
   {"path": "tests/test_v2_product_runtime_heartbeat.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Disposable isolated native product fixture seeds a third device for bounded batch cancellation and independently verifies resulting committed History row count; never accesses a real data root."},
   {"path": "tests/test_v2_product_closed_config_upgrade.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Synthetic prior V2 site and independently copied backup fixtures; actual stopped native workflow and atomic schema regression, never real data."},
   {"path": "tests/test_v2_product_runtime_config_snapshot.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Disposable fixture previous native SQLite CHECKs, backup and upgrade, then actual private/HTTP selected configuration collection with synthetic device responses."},
