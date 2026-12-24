@@ -33,6 +33,10 @@ Static 快照 schema 4 可显式纳入该局点的 Syslog 监听配置：一个 
 
 源代码开发运行可显式启动整数后端：`python -m netconsole.backend.electron_runtime --dev-mode --v2-integer-runtime --host 127.0.0.1 --port 0`。仅接受已初始化隔离 TEST 局点、禁采集、不创建数据根、不加载旧库。父进程经 stdin 交付短期会话和局点／启动标识，使用进程公告的回环端口访问鉴权 ready、health、只读 Static 快照及现有 Vue readiness 所需的健康/局点上下文接口。Electron 主进程在显式 TEST 参数和可信 Vite origin 下复用一个隐藏 BrowserWindow，通过既有 Preload IPC 传递内存令牌并加载现有 Vue 根路由；不改变默认启动模式、数据根或旧 UUID 入口。当前切片仅完成代码与定向契约验证，真实 Electron/native GUI、真实数据和 Windows 现场验收仍待后续授权。
 
+### 正式运行缺少停机证明
+
+主局点或已登记附加局点的已消耗启动票据缺少持久化停机证明时，保留现有只读 Catalog。鉴权的 `/api/v2/integer/ready` 保持 `status: ready`，并为当前局点和启动绑定提供可选诊断 `launch_fallback_reason: PRIOR_LAUNCH_CLOSE_PROOF_MISSING`。正式包环境自检展示原因及保全数据和日志的建议。该诊断不判断前次退出原因，不续发票据或采集授权，也不修补停机证明。
+
 ## V2 设备档案：Static 扩展与可恢复首写
 
 厂商、型号、序列号为独立可空人工确认属性，按当前设备整数 ID 保存于可选 `device_metadata` 表；来源 `USER_CONFIRMED` 与服务端更新时间同时持久化。没有记录即未知，不能从名称、IP、UUID 或历史数据猜测。四库基础 schema 3 不变；正式首次保存前已有局点不进行自动 DDL。

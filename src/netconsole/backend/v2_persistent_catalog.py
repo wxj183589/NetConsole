@@ -347,6 +347,7 @@ def open_v2_persistent_catalog(
     runtime_admission: ProductRuntimeAdmission | None = None,
     runtime_finite_owners: dict[str, ProductRuntimeFiniteCoordinator] | None = None,
     runtime_terminal=None,
+    prior_launch_close_proof_missing: bool = False,
 ) -> Iterator[FastAPI]:
     """The authenticated backend capability, scoped to the parent-owned lease.
 
@@ -1039,6 +1040,8 @@ def open_v2_persistent_catalog(
             ordinary_static_write = metadata_ready()
             return {
                 **binding, "status": "ready", "profile": "persistent-readonly",
+                **({"launch_fallback_reason": "PRIOR_LAUNCH_CLOSE_PROOF_MISSING"}
+                   if prior_launch_close_proof_missing and runtime_admission is None and write_session is None else {}),
                 "write_enabled": write_enabled,
                 "metadata_edit_enabled": write_enabled or ordinary_static_write,
                 "device_archive_metadata_edit_enabled": ordinary_static_write,

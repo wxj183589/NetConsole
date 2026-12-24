@@ -20,6 +20,7 @@ const binding=()=>({site_id:3,launch_id:m.launch,model:'netconsole-v2-integer',s
 const ready=()=>({...binding(),status:'ready',profile:'persistent-readonly',
   collection_finite_budget:{dispatched_slots:1,pending_tickets:2,parked_native_slots:1,max_active_slots:2,max_admitted_tickets:4,reserved_raw_bytes:4*1048576,raw_budget_bytes:16*1048576,admission_closed:false},
   collection_disk_resources:{free_bytes:1073741824,minimum_remaining_bytes:536870912,host_cpu_percent:7.5,backend_rss_bytes:1048576,action:'HOLD_NEW_CAPTURE',reasons:[]}})
+const missingCloseProof = 'PRIOR_LAUNCH_CLOSE_PROOF_MISSING'
 const aggregate=()=>({...binding(),state:'OPEN',availability:'ALL_CONFIGURED',terminal_for_launch:false,aggregate_start_available:true,
   owners:Object.fromEntries(UNATTENDED_OWNERS.map(name=>[name,{configured:true,state:name==='config_snapshot'?'DRAIN_UNCONFIRMED':'READY',drain:name==='config_snapshot'?'UNCONFIRMED':'NOT_PROBED'}]))})
 const wrapper=()=>mount(RuntimeSelfCheckView,{global:{stubs:{
@@ -42,14 +43,28 @@ it('opens mature self-check with real native route contracts even before site co
     expect(m.websocket).not.toHaveBeenCalled()
   }finally{view.unmount()}
 })
-it('keeps mismatched native binding from presenting another site resource or drain evidence',async()=>{
-  m.api.mockImplementation(async(path:string)=>path.endsWith('/ready')?{...ready(),site_id:4}:aggregate())
+it('explains the read-only fallback for the bound product session', async () => {
+  m.api.mockImplementation(async (path: string) => path.endsWith('/ready')
+    ? { ...binding(), status: 'ready', profile: 'persistent-readonly', launch_fallback_reason: missingCloseProof }
+    : Promise.reject(new Error('no enrolled collection owners')))
+  const view = wrapper()
+  try {
+    await flushPromises()
+    expect(view.text()).toContain('缺少上一次正式运行的停机证明，当前局点只能读取。')
+    expect(view.text()).toContain('请保留数据和日志，并联系维护人员。')
+    expect(view.text()).toContain('已确认当前正式整数后端与窗口局点绑定一致。')
+    expect(m.old).not.toHaveBeenCalled()
+  } finally { view.unmount() }
+})
+it.each([{site_id:4},{launch_id:'b'.repeat(32)}])('hides diagnostics that do not match the current product binding (%j)',async(scopeMismatch)=>{
+  m.api.mockImplementation(async(path:string)=>path.endsWith('/ready')?{...ready(),...scopeMismatch,launch_fallback_reason:missingCloseProof}:aggregate())
   const view=wrapper()
   try{
     await flushPromises()
     expect(view.text()).toContain('未取得当前正式整数后端的有效绑定')
     expect(view.text()).not.toContain('未释放槽 1')
     expect(view.text()).not.toContain('主机 CPU 7.5%')
+    expect(view.text()).not.toContain('停机证明')
     expect(m.old).not.toHaveBeenCalled()
   }finally{view.unmount()}
 })

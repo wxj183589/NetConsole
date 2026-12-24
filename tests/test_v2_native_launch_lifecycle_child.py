@@ -125,7 +125,7 @@ def _serve_reopened_fixture(folder: Path, active=False):
         def protected(path):
             assert path in (profile, profile / "heartbeat-evidence")
             native = SimpleNamespace(api=driver, acl=SimpleNamespace(check=lambda *_a, **_k: None),
-                                     volume_id=volume, file_id=driver.ids[path].hex())
+                                     volume_id=volume, file_id=driver.ids[path].hex(), canonical_root=path)
             # Mirror native directory read sharing, preserving per-file
             # exclusive fake handle checks.
             if path in driver.handles:
@@ -248,7 +248,7 @@ def _process(folder, source, first, *, pending=False, active=False, expired=Fals
             reader.join(timeout=2)
 
 
-@pytest.mark.parametrize("case", ["normal", "abrupt", "pending", "active", "expired"])
+@pytest.mark.parametrize("case", ["normal", "abrupt", "corrupt-consumed", "pending", "active", "expired"])
 def test_managed_child_close_evidence_requires_positive_owned_exit(tmp_path, case):
     folder = tmp_path / "child"
     folder.mkdir()
@@ -263,7 +263,7 @@ def test_managed_child_close_evidence_requires_positive_owned_exit(tmp_path, cas
         assert not closed.exists()
         database = folder / "fixture" / "12" / "history.sqlite3"
         before = database.read_bytes()
-        if case == "abrupt":
+        if case in {"abrupt", "corrupt-consumed"}:
             process.kill()
             assert process.wait(timeout=20) != 0
             assert not closed.exists()
@@ -281,6 +281,10 @@ def test_managed_child_close_evidence_requires_positive_owned_exit(tmp_path, cas
         assert database.read_bytes() == before
         assert (profile / launch._FILENAME).read_bytes() == intent
         assert (consumed_path.read_bytes() if consumed_path.exists() else None) == consumed
+    if case == "corrupt-consumed":
+        consumed = b"corrupt consumed marker"
+        consumed_path.write_bytes(consumed)
+    closed_bytes = closed.read_bytes() if closed.exists() else None
     with _process(folder, source, False, active=case == "active") as (process, events, event):
         if case in {"normal", "expired"}:
             assert event["launch_id"] not in (_LAUNCH, "b"*32)
@@ -294,9 +298,25 @@ def test_managed_child_close_evidence_requires_positive_owned_exit(tmp_path, cas
             assert not (profile / f"product-native-launch-{_LAUNCH}-retired.json").exists()
         assert database.read_bytes() == before
         assert (consumed_path.read_bytes() if consumed_path.exists() else None) == consumed
+        assert (closed.read_bytes() if closed.exists() else None) == closed_bytes
         # New identity or read-only fallback cannot acquire the old Heartbeat grant.
         connection = http.client.HTTPConnection("127.0.0.1", event["port"], timeout=2)
         try:
+            connection.request("GET", "/api/v2/integer/ready")
+            untrusted = connection.getresponse()
+            assert untrusted.status == 401
+            assert b"PRIOR_LAUNCH_CLOSE_PROOF_MISSING" not in untrusted.read()
+            connection.request("GET", "/api/v2/integer/ready", headers=_HEADERS)
+            response = connection.getresponse()
+            assert response.status == 200
+            ready = json.loads(response.read())
+            assert (ready["status"], ready["site_id"], ready["launch_id"]) == ("ready", 12, event["launch_id"])
+            if case == "abrupt":
+                assert ready["launch_fallback_reason"] == "PRIOR_LAUNCH_CLOSE_PROOF_MISSING"
+                assert not ready["write_enabled"] and not ready["metadata_edit_enabled"]
+                assert "quick_ping_runtime_admission" not in ready
+            else:
+                assert "launch_fallback_reason" not in ready
             connection.request("GET", "/api/v2/integer/heartbeat/status?site_id=12&launch_id=" + event["launch_id"], headers=_HEADERS)
             assert connection.getresponse().status == 403
         finally:
@@ -352,6 +372,12 @@ def test_native_rotation_same_identity_no_data_writes_after_verified_close(contr
         _, original_id = rotation._pin_raw_object(native, ticket, held)
     before = {p.relative_to(root): sha256(p.read_bytes()).hexdigest() for p in root.rglob("*") if p.is_file()}
     assert launch.consume_product_native_launch(selection, receipt) == _LAUNCH
+    with pytest.raises(rotation.PriorLaunchCloseProofMissing):
+        rotation.rotate_stopped_product_native_launch(selection, receipt)
+    assert ticket.read_bytes() == original
+    assert not (profile / f"product-native-launch-{_LAUNCH}-closed.proof").exists()
+    assert not (profile / f"product-native-launch-{_LAUNCH}-retired.json").exists()
+    assert {p.relative_to(root): sha256(p.read_bytes()).hexdigest() for p in root.rglob("*") if p.is_file()} == before
     launch.persist_product_native_launch_closed(selection, receipt, _LAUNCH)
     # Real native share conflict, even with otherwise valid clean close proof.
     with open_pinned_catalog_scope(enrollment):

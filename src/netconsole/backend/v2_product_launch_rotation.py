@@ -26,6 +26,10 @@ from netconsole.storage.v2_host_operator_approval import _hold_product_grant
 from netconsole.storage.v2_persistent_bootstrap import PERSISTENT_COLLECTOR_GUARD_NAME, pin_persistent_windows_root
 
 
+class PriorLaunchCloseProofMissing(PermissionError):
+    """A verified consumed intent has no durable close evidence."""
+
+
 def _read(control, path, held, limit=native._LIMIT):
     handle, identity = _pin_raw_object(control, path, held)
     return control.api.read_snapshot(handle, control.api.snapshot_length(handle, limit)), identity
@@ -253,7 +257,12 @@ def rotate_stopped_product_native_launch(selection, receipt, *, verified_primary
                     raise PermissionError("old unconsumed launch remains current")
                 _absent(control, closed_path)
             else:
-                closed, closed_id = _read(control, closed_path, held)
+                if consumed != native._consumed_bytes(previous, old, record) or len(forbidden | {consumed_id}) != 4:
+                    raise PermissionError("old launch consumption unconfirmed")
+                try:
+                    closed, closed_id = _read(control, closed_path, held)
+                except FileNotFoundError as exc:
+                    raise PriorLaunchCloseProofMissing("old consumed launch close proof missing") from exc
                 runtime_successor = advanced and closed == native._catalog_successor_closed_bytes(
                     previous, old, record, consumed, receipt, runtime_successor=True,
                 )
@@ -264,9 +273,7 @@ def rotate_stopped_product_native_launch(selection, receipt, *, verified_primary
                                                            runtime_successor=runtime_successor)
                     if advanced else native._closed_bytes(receipt, old, record, consumed)
                 )
-                if consumed != native._consumed_bytes(previous, old, record) or closed != expected_closed or len(
-                    forbidden | {consumed_id, closed_id}
-                ) != 5:
+                if closed != expected_closed or closed_id in forbidden | {consumed_id}:
                     raise PermissionError("old consumed launch closure unconfirmed")
                 forbidden.update((consumed_id, closed_id))
                 if advanced:
