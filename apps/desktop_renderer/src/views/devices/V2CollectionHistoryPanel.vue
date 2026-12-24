@@ -91,6 +91,21 @@ async function load(next=false) {
       ...(cursor?{afterObservedAtNs:cursor.observed_at_ns,afterTaskId:cursor.task_id}:{}), limit: 20,
     })
     if(current!==epoch)return
+    const idText=(value:unknown):string|null=>typeof value==='number'&&Number.isSafeInteger(value)&&value>0?String(value):typeof value==='string'&&/^[1-9][0-9]{0,18}$/.test(value)&&BigInt(value)<=9223372036854775807n?value:null
+    if(page.evidence!=='COMMITTED_RAW_AND_CURRENT_INDEX'||String(page.site_id)!==scope().siteId||page.launch_id!==scope().launchId
+      ||page.operation!==scope().operation||String(page.device_id??'')!==String(scope().deviceId??'')
+      ||String(page.address_id??'')!==String(scope().addressId??'')||!Array.isArray(page.items)||page.items.length>20
+      ||page.items.some(row=>row.operation!==scope().operation||String(row.site_id)!==scope().siteId
+        ||String(row.device_id??'')!==String(scope().deviceId??'')||String(row.address_id??'')!==String(scope().addressId??'')
+        ||!idText(row.task_id)||!idText(row.observed_at_ns))) throw new Error('统一采集历史范围或证据不一致。')
+    let previous=cursor?BigInt(cursor.observed_at_ns):0n
+    let previousTask=cursor?BigInt(cursor.task_id):0n
+    for(const row of page.items){
+      const observed=BigInt(row.observed_at_ns),task=BigInt(row.task_id)
+      if(observed<previous||observed===previous&&task<=previousTask)throw new Error('统一采集历史分页顺序不一致。')
+      previous=observed;previousTask=task
+    }
+    if(page.next_cursor!=null&&(!idText(page.next_cursor.observed_at_ns)||!idText(page.next_cursor.task_id))) throw new Error('统一采集历史游标不一致。')
     items.value = page.items
     formalCursor.value = page.next_cursor ?? null
     state.value = 'ready'
