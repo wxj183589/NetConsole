@@ -177,12 +177,13 @@ def compare_additive_static(base:bytes,target:bytes,*,site_id:int):
 
 
 def create_static_upgrade(base:bytes,target:bytes,*,site_id:int)->bytes:
-    try:
-        compare_additive_static(base,target,site_id=site_id)
-        schema=1
-    except ValueError:
-        compare_static_upgrade(base,target,site_id=site_id,allow_existing=True)
-        schema=2
+    # Both forms require exactly the same full snapshot preflight. A
+    # successful Schema-2 comparison is also additive when it contains only
+    # ordinary new table rows. Avoid parsing both snapshots again merely
+    # because an existing confirmed resource or retirement changed.
+    previous,_,delta=compare_static_upgrade(base,target,site_id=site_id,allow_existing=True)
+    schema=2 if any(rows and (key not in previous.records or key=="organization_retirements")
+                    for key,rows in delta.items()) else 1
     raw=_canonical({"kind":_KIND,"schema":schema,"site_id":encode_id(site_id),
         "base_snapshot_sha256":sha256(base).hexdigest(),"target_snapshot_sha256":sha256(target).hexdigest(),
         "target":json.loads(target)})
