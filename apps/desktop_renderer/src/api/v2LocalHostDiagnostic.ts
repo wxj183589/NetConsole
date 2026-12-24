@@ -2,7 +2,7 @@ import { apiRequest } from './client'
 import type { ActiveRuntimeConfig } from '../platform/types'
 
 type Scope=NonNullable<ActiveRuntimeConfig['integerPersistentReadOnly']>
-export type HostDiagnosticKind='dns'|'traceroute'|'single_ping'
+export type HostDiagnosticKind='dns'|'traceroute'|'single_ping'|'interfaces'
 export type HostDiagnosticResult={
   status:'completed'|'failed'|'timeout'|'cancelled'|'drain_unconfirmed'
   returncode:number|null;output:string;output_truncated:boolean

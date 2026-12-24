@@ -185,7 +185,7 @@ def install_local_host_diagnostic(app:FastAPI,site,launch_id:str):
     owner=LocalHostDiagnostic()
     def scope(request,response,site_id,requested_launch_id,kind,payload,keys):
         response.headers["Cache-Control"]="no-store"
-        if kind not in ("dns","traceroute","single_ping"):
+        if kind not in ("dns","traceroute","single_ping","interfaces"):
             raise HTTPException(404,"未接管的网络诊断")
         if not site.active() or site_id!=str(site.site_id) or requested_launch_id!=launch_id or sorted(key for key,_ in request.query_params.multi_items())!=["requested_launch_id","site_id"]:
             raise HTTPException(409,"本机诊断会话范围已变化")
@@ -204,6 +204,8 @@ def install_local_host_diagnostic(app:FastAPI,site,launch_id:str):
                 address=ipaddress.ip_address(target)
                 if "%" in target or address.is_unspecified or address.is_multicast or str(address)=="255.255.255.255":
                     raise ValueError("请输入单个有效 IP 地址")
+            if kind=="interfaces" and target!="local":
+                raise ValueError("网卡诊断仅支持本机")
             result=owner.run(kind,token,target)
         except ValueError as exc:
             raise HTTPException(422,str(exc)) from None

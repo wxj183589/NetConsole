@@ -63,3 +63,22 @@ it('runs one explicit ping at a single IP and shows actual output without treati
   wrapper.unmount()
   mocks.scope={siteId:'8',launchId:'a'.repeat(32)}
 })
+
+it('reads only explicit local configuration and never sends a former remote target',async()=>{
+  mocks.request.mockReset()
+  mocks.request.mockImplementation((path:string,opts:{body:string})=>{
+    const payload=JSON.parse(opts.body)
+    return Promise.resolve({site_id:'8',launch_id:mocks.scope.launchId,request_token:payload.request_token,
+      kind:'interfaces',target:payload.target,result:{status:'completed',returncode:0,output:'isolated local configuration',output_truncated:false}})
+  })
+  const wrapper=mount(NativeHostDiagnostic,{global:{stubs:{ElCard:{template:'<section><slot name="header"/><slot/></section>'},ElInput:{template:'<input/>'},ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},ElAlert:{template:'<p/>'}}}})
+  await wrapper.get('select').setValue('interfaces')
+  expect(wrapper.find('input').exists()).toBe(false)
+  expect(mocks.request).not.toHaveBeenCalled()
+  await wrapper.get('[data-testid="native-host-start"]').trigger('click')
+  await flushPromises()
+  expect(mocks.request.mock.calls[0][0]).toContain('/host/interfaces?')
+  expect(JSON.parse(mocks.request.mock.calls[0][1].body).target).toBe('local')
+  expect(wrapper.text()).toContain('isolated local configuration')
+  wrapper.unmount()
+})
