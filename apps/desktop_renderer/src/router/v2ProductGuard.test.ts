@@ -27,7 +27,8 @@ describe('V2 product route guard', () => {
   it('admits only native current diagnostic and about maintenance tabs',()=>{
     expect(enforceV2ProductRoute(route('logs'),true)).toBeUndefined()
     expect(enforceV2ProductRoute(route('logs','设备档案',{tab:'about'}),true)).toBeUndefined()
-    for(const tab of ['cleanup','task-logs','service-logs','changelog','command-reference','open-source']){
+    expect(enforceV2ProductRoute(route('logs','设备档案',{tab:'command-reference'}),true)).toBeUndefined()
+    for(const tab of ['cleanup','task-logs','service-logs','changelog','open-source']){
       expect(enforceV2ProductRoute(route('logs','设备档案',{tab}),true)).toMatchObject({name:'v2-product-unavailable'})
     }
   })
