@@ -136,3 +136,59 @@ it('wireless workspace shows explicit current observations without inferring con
   expect(wrapper.text()).toContain('已取消保存')
   wrapper.unmount()
 })
+
+it('selects independent completed traffic runs while a pending stop remains owned by the current run',async()=>{
+  mocks.request.mockReset()
+  let runCount=0
+  let finishSecond!:()=>void
+  mocks.request.mockImplementation((path:string,opts:{body:string})=>{
+    const payload=JSON.parse(opts.body)
+    const exact={site_id:'8',launch_id:mocks.scope.launchId,request_token:payload.request_token,kind:'iperf_client'}
+    if(path.includes('/stop?'))return Promise.resolve({...exact,status:'requested'})
+    if(++runCount===1)return Promise.resolve({...exact,target:payload.target,result:{status:'completed',returncode:0,output:'first actual result',output_truncated:false}})
+    return new Promise(resolve=>{finishSecond=()=>resolve({...exact,target:payload.target,result:{status:'cancelled',returncode:1,output:'second cancelled result',output_truncated:false}})})
+  })
+  const wrapper=mount(NativeHostDiagnostic,{props:{trafficOnly:true},global:{stubs:{ElCard:{template:'<section><slot name="header"/><slot/></section>'},ElInput:{template:'<input/>'},ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},ElAlert:{template:'<p/>'}}}})
+  const start=async()=>{await wrapper.get('input[type="checkbox"]').setValue(true);await wrapper.get('[data-testid="native-host-start"]').trigger('click');await flushPromises()}
+  await start()
+  expect(wrapper.findAll('[data-testid="native-traffic-result"]')).toHaveLength(1)
+  const first=JSON.parse(mocks.request.mock.calls[0][1].body)
+  await wrapper.get('input[type="number"]').setValue(5202)
+  await start()
+  const second=JSON.parse(mocks.request.mock.calls[1][1].body)
+  expect(first.request_token).not.toBe(second.request_token)
+  expect(wrapper.findAll('[data-testid="native-traffic-result"]')).toHaveLength(1)
+  expect(wrapper.get('[data-testid="native-traffic-result"]').attributes('disabled')).toBeDefined()
+  await wrapper.get('[data-testid="native-host-stop"]').trigger('click');await flushPromises()
+  expect(JSON.parse(mocks.request.mock.calls[2][1].body)).toEqual({request_token:second.request_token})
+  finishSecond();await flushPromises()
+  expect(wrapper.findAll('[data-testid="native-traffic-result"]')).toHaveLength(2)
+  expect(wrapper.text()).toContain('second cancelled result')
+  await wrapper.findAll('[data-testid="native-traffic-result"]')[1].trigger('click')
+  expect(wrapper.text()).toContain('first actual result')
+  expect(wrapper.text()).not.toContain('second cancelled result')
+  expect(mocks.request).toHaveBeenCalledTimes(3)
+  mocks.request.mockImplementation((path:string,opts:{body:string})=>{
+    const payload=JSON.parse(opts.body)
+    const exact={site_id:'8',launch_id:mocks.scope.launchId,request_token:payload.request_token,kind:'iperf_client'}
+    if(path.includes('/stop?'))return Promise.resolve({...exact,status:'drained'})
+    return Promise.resolve({...exact,target:payload.target,result:{status:'drain_unconfirmed',returncode:null,output:'unconfirmed drain',output_truncated:false}})
+  })
+  await start()
+  expect(wrapper.findAll('[data-testid="native-traffic-result"]')).toHaveLength(2)
+  expect(wrapper.text()).toContain('尚未确认退出')
+  await wrapper.get('[data-testid="native-host-stop"]').trigger('click');await flushPromises()
+  expect(wrapper.findAll('[data-testid="native-traffic-result"]')).toHaveLength(3)
+  mocks.request.mockImplementation((path:string,opts:{body:string})=>{
+    const payload=JSON.parse(opts.body)
+    return Promise.resolve({site_id:'8',launch_id:mocks.scope.launchId,request_token:payload.request_token,kind:'iperf_client',target:payload.target,
+      result:{status:'completed',returncode:0,output:'subsequent terminal result',output_truncated:false}})
+  })
+  for(let i=0;i<7;i++)await start()
+  expect(wrapper.findAll('[data-testid="native-traffic-result"]')).toHaveLength(8)
+  expect(wrapper.findAll('[data-testid="native-traffic-result"]').at(-1)?.text()).toContain('第 3 次')
+  mocks.scope={siteId:'9',launchId:'b'.repeat(32)};mocks.statusListener?.({state:'ready'});await flushPromises()
+  expect(wrapper.findAll('[data-testid="native-traffic-result"]')).toHaveLength(0)
+  expect(wrapper.text()).not.toContain('first actual result')
+  wrapper.unmount();mocks.scope={siteId:'8',launchId:'a'.repeat(32)}
+})

@@ -12,10 +12,21 @@ watch([target,port],()=>{authorized.value=false})
 const running=shallowRef<Running>(),result=shallowRef<HostDiagnosticResult>(),error=ref(''),stopping=ref(false)
 const resultRun=shallowRef<Running>(),copyStatus=ref('')
 const selectedRows=ref<number[]>([]),exportBusy=ref(false),exportStatus=ref('')
+type TrafficEntry={run:Running;result:HostDiagnosticResult;sequence:number}
+const trafficResults=shallowRef<TrafficEntry[]>([])
+let trafficSequence=0
 const statusNames={completed:'系统命令已退出',failed:'系统命令失败',timeout:'已超时并结束',cancelled:'已取消并结束',drain_unconfirmed:'原进程退出尚未确认'}
 function sameScope(scope:Scope) {
   const current=getRuntimeConfig().integerPersistentReadOnly
   return current?.siteId===scope.siteId&&current.launchId===scope.launchId
+}
+function rememberTraffic(run:Running,answer:HostDiagnosticResult){
+  if(!props.trafficOnly||run.kind!=='iperf_client'||answer.status==='drain_unconfirmed'||!sameScope(run.scope)||trafficResults.value.some(entry=>entry.run.token===run.token))return
+  trafficResults.value=[{run,result:answer,sequence:++trafficSequence},...trafficResults.value].slice(0,8)
+}
+function selectTraffic(entry:TrafficEntry){
+  if(running.value||!sameScope(entry.run.scope))return
+  resultRun.value=entry.run;result.value=entry.result;copyStatus.value='';error.value=''
 }
 function token(){return Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('')}
 async function start() {
@@ -35,7 +46,10 @@ async function start() {
     resultRun.value=run
     result.value=answer
     selectedRows.value=answer.wireless?.status==='observed'?answer.wireless.rows.map((_,index)=>index):[]
-    if(answer.status!=='drain_unconfirmed') running.value=undefined
+    if(answer.status!=='drain_unconfirmed'){
+      rememberTraffic(run,answer)
+      running.value=undefined
+    }
   }catch(cause){
     if(running.value===run&&sameScope(scope)){
       error.value=String(cause)
@@ -55,6 +69,7 @@ async function stop() {
       running.value=undefined
       resultRun.value=run
       result.value={status:'cancelled',returncode:null,output:'原进程退出及输出排空已确认；不代表目标诊断成功。',output_truncated:false}
+      rememberTraffic(run,result.value)
     }else if(status!=='requested'){
       stopping.value=false
       error.value=status==='not_owned'?'停止尚未被本次诊断确认。':'进程退出尚未确认，请重试。'
@@ -64,9 +79,9 @@ async function stop() {
 function invalidate(){
   const run=running.value
   if(run&&sameScope(run.scope))void stopLocalHostDiagnostic(run.scope,run.kind,run.token).catch(()=>undefined)
-  running.value=undefined;result.value=undefined;resultRun.value=undefined;copyStatus.value='';selectedRows.value=[];exportStatus.value='';error.value='';stopping.value=false;authorized.value=false;exportBusy.value=false
+  running.value=undefined;result.value=undefined;resultRun.value=undefined;copyStatus.value='';selectedRows.value=[];exportStatus.value='';error.value='';stopping.value=false;authorized.value=false;exportBusy.value=false;trafficResults.value=[];trafficSequence=0
 }
-const unsubscribe=onPlatformRuntimeStatusChanged(status=>{if(status.state!=='ready'||(running.value&&!sameScope(running.value.scope))||(resultRun.value&&!sameScope(resultRun.value.scope)))invalidate()})
+const unsubscribe=onPlatformRuntimeStatusChanged(status=>{if(status.state!=='ready'||(running.value&&!sameScope(running.value.scope))||(resultRun.value&&!sameScope(resultRun.value.scope))||trafficResults.value.some(entry=>!sameScope(entry.run.scope)))invalidate()})
 async function copyResult(){
   const run=resultRun.value, value=result.value
   if(!run||!value||!sameScope(run.scope))return
@@ -118,6 +133,16 @@ onBeforeUnmount(()=>{unsubscribe();invalidate()})
       <label v-if="trafficOnly"><input type="checkbox" v-model="authorized" :disabled="Boolean(running)" />我确认目标及流量测试已获授权</label>
       <el-button type="primary" :disabled="Boolean(running)||exportBusy||(trafficOnly&&!authorized)" data-testid="native-host-start" @click="start">{{trafficOnly?'开始 iPerf Client':wirelessOnly?'扫描本机无线网络':'开始诊断'}}</el-button>
       <el-button v-if="running" :disabled="stopping" data-testid="native-host-stop" @click="stop">{{stopping?'等待原进程退出':result?.status==='drain_unconfirmed'?'重试确认退出':'停止'}}</el-button>
+    </div>
+    <div v-if="trafficOnly">
+      <p>仅保留本工作区最近 8 次已确认终态的独立运行；关闭工作区、切换局点或重启后清除，不属于持久历史。</p>
+      <p v-if="running" role="status">当前运行：{{running.target}}，尚未确认退出；停止仅针对当前运行。</p>
+      <div v-for="entry in trafficResults" :key="entry.sequence">
+        <el-button data-testid="native-traffic-result" :disabled="Boolean(running)" @click="selectTraffic(entry)">
+          第 {{entry.sequence}} 次 · {{entry.run.target}} · {{statusNames[entry.result.status]}}
+        </el-button>
+        <span v-if="resultRun===entry.run">当前查看</span>
+      </div>
     </div>
     <el-alert v-if="error" :title="error" type="error" :closable="false"/>
     <template v-if="result">

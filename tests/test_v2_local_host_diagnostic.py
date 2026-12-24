@@ -105,13 +105,19 @@ def test_host_diagnostic_native_http_owned_process_output_stop_timeout(admitted,
         assert actual["kind"]=="iperf_client" and actual["target"]==traffic["target"] and actual["result"]["output"]=="isolated local fixture output"
         mode[0]="pending";spawned.clear()
         traffic_results=[]
-        traffic_thread=Thread(target=lambda:traffic_results.append(client.post(base+"iperf_client",params=scope,headers=headers,json=traffic|{"authorized":True})))
+        second_traffic=traffic|{"request_token":"3"*32}
+        traffic_thread=Thread(target=lambda:traffic_results.append(client.post(base+"iperf_client",params=scope,headers=headers,json=second_traffic|{"authorized":True})))
         traffic_thread.start();assert spawned.wait(3)
         assert client.post(base+"dns",params=scope,headers=headers,json=dns).status_code==409
         assert client.post(base+"dns/stop",params=scope,headers=headers,json={"request_token":token}).json()["status"]=="not_owned"
-        assert client.post(base+"iperf_client/stop",params=scope,headers=headers,json={"request_token":token}).json()["status"]=="requested"
+        assert client.post(base+"iperf_client/stop",params=scope,headers=headers,json={"request_token":token}).json()["status"]=="not_owned"
+        assert processes[-1].poll() is None
+        assert client.post(base+"iperf_client/stop",params=scope,headers=headers,json={"request_token":second_traffic["request_token"]}).json()["status"]=="requested"
         traffic_thread.join(4);assert not traffic_thread.is_alive()
+        assert traffic_results[0].json()["request_token"]==second_traffic["request_token"]
         assert traffic_results[0].json()["result"]["status"]=="cancelled" and processes[-1].poll() is not None and processes[-1].stdout.closed
+        mode[0]="normal"
+        assert client.post(base+"iperf_client",params=scope,headers=headers,json=traffic|{"request_token":"4"*32,"authorized":True}).json()["result"]["status"]=="completed"
         mode[0]="fail"
         failed=client.post(base+"dns",params=scope,headers=headers,json=dns).json()["result"]
         assert failed["status"]=="failed" and failed["returncode"]==2
