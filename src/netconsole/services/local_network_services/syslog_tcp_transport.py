@@ -1,10 +1,12 @@
 """Transport adapter for the shared integer Syslog ingress; no persistence claims."""
 import errno
+import io
 import logging
+from select import select
 import socket
 from collections.abc import Callable
 from threading import BoundedSemaphore, Event, Lock, Thread
-from time import time_ns
+from time import monotonic, time_ns
 
 from netconsole.services.local_network_services.protocols import (
     SYSLOG_TCP_IDLE_TIMEOUT_SECONDS,
@@ -103,8 +105,71 @@ class _AdmissionClosed(Exception):
     pass
 
 
+class _StopRequested(Exception):
+    """Local cancellation, not peer EOF or a truncated wire frame."""
+
+
+_READ_STOP_POLL_SECONDS = 0.1
+
+
+class _StopAwareSocketReader(io.RawIOBase):
+    def __init__(self, sock, stream, stopping):
+        self._socket = sock
+        self._stream = stream  # Keep the socket's makefile reference until handler teardown.
+        self._stopping = stopping
+        self._idle_timeout = sock.gettimeout()
+        self.ready_only = False
+        sock.setblocking(False)
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        if self.ready_only:
+            return self._stream.readinto(buffer)  # None means would block, not EOF.
+        deadline = monotonic() + self._idle_timeout
+        while not self._stopping.is_set():
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Syslog TCP idle timeout")
+            try:
+                if not select((self._socket,), (), (), min(remaining, _READ_STOP_POLL_SECONDS))[0]:
+                    continue
+                if self._stopping.is_set():
+                    break
+                count = self._stream.readinto(buffer)
+            except OSError:
+                if self._stopping.is_set():
+                    break
+                raise
+            if count == 0 and self._stopping.is_set():
+                break  # Local SHUT_RDWR can race with the readiness check.
+            if count is not None:
+                return count
+        raise _StopRequested
+
+    def close(self):
+        try:
+            self._stream.close()
+        finally:
+            super().close()
+
+
 class _IntegerSyslogTcpHandler(SyslogTcpHandler):
     exact_application_boundary = True
+
+    def setup(self):
+        if self.server.submit_syslog_batch is None:
+            super().setup()
+            return
+        self.rbufsize = 0
+        super().setup()
+        try:
+            self._native_reader = _StopAwareSocketReader(self.request, self.rfile, self.server.stopping)
+            self.rfile = io.BufferedReader(self._native_reader)
+        except BaseException:
+            self.finish()
+            raise
 
     def handle(self) -> None:
         try:
@@ -112,7 +177,7 @@ class _IntegerSyslogTcpHandler(SyslogTcpHandler):
                 super().handle()
             else:
                 self._handle_bounded_batch()
-        except _AdmissionClosed:
+        except (_AdmissionClosed, _StopRequested):
             return
 
     @staticmethod
@@ -140,19 +205,14 @@ class _IntegerSyslogTcpHandler(SyslogTcpHandler):
     def _peek_ready(self) -> bytes:
         # BufferedReader may already have complete frames even when select()
         # sees no bytes at the socket. Nonblocking peek can fetch only bytes
-        # immediately available; restore the original read timeout before
-        # handing framing back to the existing parser.
-        timeout = self.request.gettimeout()
+        # immediately available. Normal parser reads still wait for readiness.
+        self._native_reader.ready_only = True
         try:
-            self.request.setblocking(False)
             return self.rfile.peek(1)
         except (OSError, ValueError):
             return b""
         finally:
-            try:
-                self.request.settimeout(timeout)
-            except OSError:
-                pass
+            self._native_reader.ready_only = False
 
     def _handle_bounded_batch(self) -> None:
         peer = self.client_address[0]
@@ -175,6 +235,9 @@ class _IntegerSyslogTcpHandler(SyslogTcpHandler):
                     break
                 try:
                     frame = self._read_frame(peer)
+                except _StopRequested:
+                    terminal = True
+                    break
                 except OSError:
                     self.reject_frame(peer, "Syslog TCP receive failed")
                     terminal = True

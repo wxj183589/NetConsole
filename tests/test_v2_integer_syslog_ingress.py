@@ -671,7 +671,8 @@ def test_real_socket_pressure_limits_pending_native_group_and_drains_received_wo
         ingress.stop(timeout=5)
 
 
-def test_native_tcp_keeps_idle_connection_and_delayed_frame_until_explicit_stop():
+@pytest.mark.parametrize("partial_at_stop", [b"", b"12 incom", b"12", b"unfinished line"])
+def test_native_tcp_keeps_idle_connection_and_delayed_frame_until_explicit_stop(partial_at_stop):
     class NativeBatch(MemoryIntegerRaw):
         def persist_batch(self, envelopes):
             return tuple(self.persist(item) for item in envelopes)
@@ -693,9 +694,15 @@ def test_native_tcp_keeps_idle_connection_and_delayed_frame_until_explicit_stop(
             _wait_for(lambda: len(published) == 2)
             assert [env.payload for env, _ in published] == [b"first", b"second"]
             assert [receipt.sequence for _, receipt in published] == [1, 2]
-            # A long-idle socket must still be interrupted by explicit shutdown.
+            if partial_at_stop:
+                tcp.sendall(partial_at_stop)
+            sleep(.3)  # Leave the real handler blocked on idle/partial input, with the peer still open.
+            # A long-idle socket or incomplete frame must not delay explicit shutdown.
             assert ingress.stop(timeout=1)
             assert tcp.recv(1) == b""
+            assert [env.payload for env, _ in published] == [b"first", b"second"]
+            assert ingress.traffic_snapshot()["TCP"]["active_connections"] == 0
+            assert ingress.traffic_snapshot()["TCP"]["rejected_before_admission"] == 0
     finally:
         ingress.stop()
 
