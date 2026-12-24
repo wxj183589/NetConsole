@@ -35,7 +35,8 @@ def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime, 
     def task_history(request: Request, response: Response, site_id: str, requested_launch_id: str,
                      operation: str | None = None, state: str | None = None,
                      before_session_id: str | None = None, limit: int = 50,
-                     time_kind: str | None = None, from_at: str | None = None, before_at: str | None = None):
+                     time_kind: str | None = None, from_at: str | None = None, before_at: str | None = None,
+                     device_id: str | None = None, address_id: str | None = None, role: str | None = None):
         response.headers.update(_NO_STORE)
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
             raise HTTPException(401, "desktop session required", headers=_NO_STORE)
@@ -44,17 +45,25 @@ def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime, 
         keys = [key for key, _ in request.query_params.multi_items()]
         if len(keys) != len(set(keys)) or set(keys) - {
             "site_id", "requested_launch_id", "operation", "state", "before_session_id", "limit",
-            "time_kind", "from_at", "before_at",
+            "time_kind", "from_at", "before_at", "device_id", "address_id", "role",
         }:
             raise HTTPException(400, "invalid task history query", headers=_NO_STORE)
         try:
             cursor = None if before_session_id is None else int(before_session_id)
             if cursor is not None and str(cursor) != before_session_id:
                 raise ValueError("noncanonical cursor")
+            def exact_id(value):
+                if value is None:
+                    return None
+                if not re.fullmatch(r"[1-9][0-9]{0,18}",value):
+                    raise ValueError("invalid target identity")
+                return require_id(int(value))
+            target_device,target_address=exact_id(device_id),exact_id(address_id)
             with read_owner() as owned:
                 rows, next_cursor, unknown_time_count = read_persisted_task_page(
                     owned, operation=operation, state=state, before_session_id=cursor, limit=limit,
                     time_kind=time_kind, from_at=from_at, before_at=before_at,
+                    device_id=target_device,address_id=target_address,target_role=role,
                 )
         except (OSError, ValueError, TypeError, RuntimeError, DatabaseError):
             raise HTTPException(409, "persisted Tasks unavailable or invalid scope", headers=_NO_STORE) from None

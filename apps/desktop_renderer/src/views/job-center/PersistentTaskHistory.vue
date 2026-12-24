@@ -2,7 +2,7 @@
 import { onBeforeUnmount, onDeactivated, ref } from 'vue'
 import { getRuntimeConfig,downloadBackendResource } from '../../platform/runtime'
 import { apiErrorDetail } from '../../api/client'
-import { readPersistedTaskHistory, taskHistoryOperations, taskHistoryStates, taskHistoryTimeKinds, type TaskHistoryTimeKind, type PersistedTaskRow } from '../../api/v2PersistentTaskHistory'
+import { readPersistedTaskHistory, taskHistoryOperations, taskHistoryStates, taskHistoryTimeKinds, type TaskHistoryTimeKind, type PersistedTaskRow, type TaskHistoryTarget } from '../../api/v2PersistentTaskHistory'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import { scopedDeviceArchiveRoute } from '../devices/deviceInventoryIdentity'
 
@@ -10,6 +10,8 @@ const props = defineProps<{siteId: string; launchId: string; copyReadonly?:boole
 const operation = ref<keyof typeof taskHistoryOperations | ''>('')
 const state = ref<keyof typeof taskHistoryStates | ''>('')
 const timeKind = ref<TaskHistoryTimeKind | ''>('')
+const target = ref<TaskHistoryTarget>()
+const targetLabel = ref('')
 const fromLocal = ref('')
 const beforeLocal = ref('')
 const unknownTimeCount = ref(0)
@@ -46,7 +48,7 @@ async function query(cursor:IntegerWireId | null, direction:'first'|'next'|'prev
   loading.value = true
   error.value = ''
   try {
-    const page = await readPersistedTaskHistory(props,{operation:operation.value,state:state.value,cursor,signal:controller.signal,time:selectedTime()})
+    const page = await readPersistedTaskHistory(props,{operation:operation.value,state:state.value,cursor,signal:controller.signal,time:selectedTime(),target:target.value})
     if (active !== controller) return
     rows.value = page.items
     next.value = page.next_cursor
@@ -65,6 +67,13 @@ async function query(cursor:IntegerWireId | null, direction:'first'|'next'|'prev
     if (active === controller) loading.value = false
   }
 }
+function selectTarget(row:PersistedTaskRow, exactAddress:boolean) {
+  if(loading.value||!rows.value.includes(row)||row.device_id===null||exactAddress&&(row.address_id===null||row.role===null))return
+  target.value={deviceId:row.device_id,...(exactAddress?{addressId:row.address_id!,role:row.role!}:{})}
+  targetLabel.value=(row.device_name||'所选历史设备')+(exactAddress?' · '+(row.current_address||'历史管理地址')+' · '+(row.role==='BACKUP'?'备用':'主用'):'（全部管理地址）')
+  reset();void query(null,'first')
+}
+function clearTarget(){target.value=undefined;targetLabel.value='';reset();void query(null,'first')}
 async function saveRaw(row:PersistedTaskRow){
   const scope=getRuntimeConfig().integerPersistentReadOnly,receipt=row.raw_receipt_sha256
   if(props.copyReadonly||savingRaw.value||loading.value||!receipt||!rows.value.includes(row)
@@ -85,8 +94,9 @@ function displayTime(ns:IntegerWireId | null) {
   const value = new Date(Number(BigInt(ns)/1000000n))
   return Number.isNaN(value.getTime()) ? '—' : value.toLocaleString()
 }
-onBeforeUnmount(reset)
-onDeactivated(reset)
+function leave(){target.value=undefined;targetLabel.value='';reset()}
+onBeforeUnmount(leave)
+onDeactivated(leave)
 </script>
 
 <template>
@@ -114,6 +124,7 @@ onDeactivated(reset)
         <label>开始（含）<input v-model="fromLocal" type="datetime-local" step="1" data-testid="v2-task-history-from" :disabled="loading" @input="reset"></label>
         <label>结束（不含）<input v-model="beforeLocal" type="datetime-local" step="1" data-testid="v2-task-history-before" :disabled="loading" @input="reset"></label>
       </template>
+      <span v-if="target" data-testid="v2-task-history-target">仅 {{targetLabel}} <el-button data-testid="v2-task-history-clear-target" :disabled="loading" @click="clearTarget">清除设备筛选</el-button></span>
       <el-button data-testid="v2-task-history-query" :loading="loading" @click="query(null,'first')">查询</el-button>
       <el-button :disabled="loading || cursors.length===1" @click="query(cursors[cursors.length-2],'previous')">上一页</el-button>
       <el-button data-testid="v2-task-history-next" :disabled="loading || next===null" @click="query(next,'next')">下一页</el-button>
@@ -127,7 +138,8 @@ onDeactivated(reset)
       <tbody><tr v-for="row in rows" :key="String(row.session_id)">
         <td>{{taskHistoryOperations[row.operation]}}</td>
         <td><RouterLink v-if="row.device_name && row.device_id!==null" :to="scopedDeviceArchiveRoute(siteId,row.device_id)">{{row.device_name}}</RouterLink><template v-else>{{row.device_name || (row.device_id === null ? '局点' : '无当前设备登记')}}</template><span v-if="row.current_address"> · {{row.current_address}}</span>
-          <span v-if="row.role"> · {{row.role==='BACKUP'?'备用':'主用'}}</span></td>
+          <span v-if="row.role"> · {{row.role==='BACKUP'?'备用':'主用'}}</span>
+          <div v-if="row.device_id!==null"><el-button data-testid="v2-task-history-filter-device" :disabled="loading" @click="selectTarget(row,false)">仅此设备</el-button><el-button v-if="row.address_id!==null&&row.role!==null" data-testid="v2-task-history-filter-address" :disabled="loading" @click="selectTarget(row,true)">仅此管理地址</el-button></div></td>
         <td>{{taskHistoryStates[row.state]}}</td><td>{{row.outcome || (row.quick_ping_fact_evidence==='COMMITTED_HISTORY'?'已提交 History':row.quick_ping_fact_evidence==='UNAVAILABLE'?'Facts 证据缺失或不一致':'—')}}<span v-if="row.fact_count!==null"> · {{row.operation==='SYSLOG'&&row.outcome==='RAW_ONLY'?'Raw 封段记录数（Facts 未确认）':'Facts'}} {{row.fact_count}}</span></td>
         <td>{{displayTime(row.admitted_at_ns)}}<small v-if="row.first_probe_received_at">首条探测：{{row.first_probe_received_at}}</small></td>
         <td>{{displayTime(row.completed_at_ns)}}<small v-if="row.last_probe_received_at">末条探测：{{row.last_probe_received_at}}</small></td>

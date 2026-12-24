@@ -497,6 +497,30 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it('selects exact persisted device/address from a row, rejects mismatched role and clears the filter',async()=>{
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    const row={session_id:29,task_id:28,operation:'HEARTBEAT',state:'COMPLETED',device_id:11,address_id:22,role:'BACKUP',
+      device_name:'历史设备',current_address:'127.0.0.1',admitted_at_ns:null,completed_at_ns:null,outcome:'OBSERVED',fact_count:1,
+      quick_ping_fact_evidence:null,first_probe_received_at:null,last_probe_received_at:null}
+    const result={site_id:scope.siteId,launch_id:scope.launchId,items:[row],next_cursor:null,unknown_time_count:0}
+    mocks.apiRequest.mockResolvedValueOnce(result).mockResolvedValueOnce(result).mockResolvedValueOnce({...result,items:[{...row,role:'PRIMARY'}]}).mockResolvedValueOnce(result)
+    const history=wrapper.get('[data-testid="v2-task-history"]')
+    await history.get('[data-testid="v2-task-history-query"]').trigger('click');await flushPromises()
+    await history.get('[data-testid="v2-task-history-filter-device"]').trigger('click');await flushPromises()
+    const selected=new URL(mocks.apiRequest.mock.calls[1][0],'http://localhost').searchParams
+    expect(selected.get('device_id')).toBe('11');expect(selected.has('address_id')).toBe(false)
+    await history.get('[data-testid="v2-task-history-filter-address"]').trigger('click');await flushPromises()
+    const exact=new URL(mocks.apiRequest.mock.calls[2][0],'http://localhost').searchParams
+    expect(exact.get('device_id')).toBe('11');expect(exact.get('address_id')).toBe('22');expect(exact.get('role')).toBe('BACKUP')
+    expect(history.find('[data-testid="v2-task-history-filter-address"]').exists()).toBe(false)
+    expect(history.get('[data-testid="v2-task-history-target"]').text()).toContain('备用')
+    await history.get('[data-testid="v2-task-history-clear-target"]').trigger('click');await flushPromises()
+    expect(new URL(mocks.apiRequest.mock.calls[3][0],'http://localhost').searchParams.has('device_id')).toBe(false)
+    expect(history.find('[data-testid="v2-task-history-filter-address"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   it('accepts local calendar time with explicit task/probe semantics and preserves unknown counts', async () => {
     const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
     await flushPromises()
