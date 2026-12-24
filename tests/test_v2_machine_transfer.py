@@ -1712,6 +1712,68 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
     assert document["summary"]=={"items":2,"facts":2,"complete_committed_range":True}
     assert {item["facts"][0]["mapping_state"] for item in document["items"]}=={"MAPPED","UNMAPPED"}
     assert all(item["origin"]=="MACHINE_RETURN" and item["raw"]["encoding"]=="MACHINE_RETURN_CONTAINER" for item in document["items"])
+    if stage=="after_terminal":
+        # Real mixed native and returned AP events: append one new local
+        # socket frame at the exact same receive-clock value as the returned
+        # event. Neither source can replace the other at a timestamp tie.
+        for module in (raw,history,segment):
+            monkeypatch.setattr(module,"pin_persistent_windows_root",_pin)
+        from netconsole.services.local_network_services import syslog_tcp_transport
+        tied_ns=int(observation["received_ns"])
+        monkeypatch.setattr(syslog_tcp_transport,"time_ns",lambda:tied_ns)
+        local=runtime.ProductRuntimeAdmission(receiver._selection,receiver._receipt,"e"*32)
+        local_source=local.resolve_target(11,21)
+        assert local_source.source_id!=registered
+        local_scope={"site_id":str(local.enrollment.site_id),"launch_id":local.launch_id}
+        local_config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
+        local_payload=(Path(__file__).parent/"fixtures"/"ground_unattended"/"h3c_mr_syslog_3cd.txt").read_bytes().splitlines()[1]
+        with catalog.open_v2_persistent_catalog(local.enrollment,session_token=token,launch_id=local.launch_id,
+                runtime_admission=local,live_static_enrollment=local.live_static_enrollment) as app,TestClient(app) as client:
+            saved=client.get(url+"/config",params=local_scope,headers=headers).json()["saved_listener"]
+            configured=client.put(url+"/config",params=local_scope,headers=headers,json={**local_config.as_settings(),"expected_revision":saved["revision"]})
+            assert configured.status_code==200,configured.text
+            assert client.post(url+"/reopen",params=local_scope,headers=headers).status_code==200
+            with socket.create_connection(("127.0.0.1",local_config.port),timeout=2) as native_socket:
+                native_socket.sendall(str(len(local_payload)).encode()+b" "+local_payload)
+            _wait(lambda: len(next(row for row in client.get("/api/v2/integer/unattended/tasks",params=local_scope,headers=headers).json()["other_runs"] if row["owner"]=="syslog")["tasks"])==1)
+            stopped=client.post(url+"/stop",params=local_scope,headers=headers)
+            assert stopped.status_code==200,stopped.text
+            assert stopped.json()["state"]=="STOPPED" and local.collector_guard_drained
+        cold=runtime.ProductRuntimeAdmission(receiver._selection,receiver._receipt,"f"*32)
+        with catalog.open_v2_persistent_catalog(cold.enrollment,session_token=token,launch_id=cold.launch_id,
+                runtime_admission=cold,live_static_enrollment=cold.live_static_enrollment) as app,TestClient(app) as client:
+            mixed_query={"site_id":str(cold.enrollment.site_id),"requested_launch_id":cold.launch_id,
+                "device_id":"11","address_id":"22","role":"BACKUP","received_from_ns":str(tied_ns),
+                "received_before_ns":str(tied_ns+1),"scan_limit":1}
+            first=client.get(ap_path,params=mixed_query,headers=headers)
+            assert first.status_code==200,first.text
+            assert first.json()["has_more"] and first.json()["scanned_count"]==1
+            cursor={f"after_{key}":str(value) for key,value in first.json()["next_cursor"].items()}
+            second=client.get(ap_path,params=mixed_query|cursor,headers=headers)
+            assert second.status_code==200,second.text
+            assert not second.json()["has_more"] and second.json()["scanned_count"]==1
+            combined=first.json()["items"]+second.json()["items"]
+            assert len(combined)==2
+            assert {item["received_ns"] for item in combined}=={str(tied_ns)}
+            assert len({(item["task_id"],item["task_session_id"]) for item in combined})==2
+            assert len({(item["raw_session_id"],item["raw_stream_id"],item["sequence"]) for item in combined})==2
+            by_origin={item["origin"]:item for item in combined}
+            assert set(by_origin)=={"NATIVE_CAPTURE","MACHINE_RETURN"}
+            assert by_origin["MACHINE_RETURN"]==observation
+            native=by_origin["NATIVE_CAPTURE"]
+            assert native["event_kind"]=="LINK_UP" and sha256(local_payload).hexdigest()==native["raw_sha256"]
+            assert (str(native["source_id"]),str(native["generation_id"]))==(str(local_source.source_id),str(local_source.generation_id))
+            assert all(item["ap_identity_state"]=="UNKNOWN" and item["ap_device_id"] is None for item in combined)
+            for expected in combined:
+                selected=mixed_query|{"source_id":str(expected["source_id"]),"generation_id":str(expected["generation_id"])}
+                page=client.get(ap_path,params=selected,headers=headers)
+                assert page.status_code==200,page.text
+                next_cursor={f"after_{key}":str(value) for key,value in page.json()["next_cursor"].items()}
+                continued=client.get(ap_path,params=selected|next_cursor,headers=headers)
+                assert continued.status_code==200,continued.text
+                assert page.json()["items"]+continued.json()["items"]==[expected]
+                assert page.json()["has_more"] and not continued.json()["has_more"]
+                assert sorted([len(page.json()["items"]),len(continued.json()["items"])])==[0,1]
 
 
 def test_syslog_duplicate_import_recovers_missing_facts(monkeypatch, tmp_path, enrolled):
