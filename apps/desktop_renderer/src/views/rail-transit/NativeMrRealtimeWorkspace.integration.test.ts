@@ -115,7 +115,7 @@ it('collects two exact selected independent devices and retains per-device actua
   const binding={site_id:'8',launch_id:m.launch},cycleId='e'.repeat(32)
   const targets=[{device_id:'21',address_id:'23',role:'BACKUP',address:'192.0.2.2'},{device_id:'31',address_id:'33',role:'PRIMARY',address:'192.0.2.3'}]
   const devices=targets.map(t=>({device_id:Number(t.device_id),name:'MR '+t.device_id,kind:'mr',retired:false,org_id:null}))
-  let state='idle'
+  let state='idle',stopAttempts=0,deferHistory=false,finishHistory!:()=>void,oldHistorySignal:AbortSignal|undefined
   const base={cycle_id:cycleId,period_seconds:30,rounds_started:1,rounds_completed:1,failure_reason:null}
   const current=()=>state==='idle'?{...binding,cycle_id:null,state:'idle',target:null,active:false,period_seconds:null,rounds_started:0,rounds_completed:0,last:null,failure_reason:null}:
     {...binding,...base,state,active:state==='waiting',target:null,last:null,rounds_started:2,rounds_completed:2,
@@ -127,7 +127,15 @@ it('collects two exact selected independent devices and retains per-device actua
       const i=path.includes('/21')?0:1,t=targets[i]
       return {...binding,device:devices[i],addresses:{items:[{address_id:Number(t.address_id),role:t.role,address:t.address}],has_more:false,next_cursor:null}}
     }
-    if(path.includes('/mesh-cycle/mr-mesh-link/stop?')){expect(options.method).toBe('POST');expect(path).toContain('cycle_id='+cycleId);state='stopped';return current()}
+    if(path.includes('/mesh-cycle/mr-mesh-link/stop?')){expect(options.method).toBe('POST');expect(path).toContain('cycle_id='+cycleId);if(++stopAttempts===1)throw Error('unconfirmed');state='stopped';return current()}
+    if(path.includes('/history-index/mr-mesh?')){
+      const q=new URL(path,'http://localhost').searchParams,t=targets.find(t=>t.device_id===q.get('device_id'))!
+      expect(q.get('site_id')).toBe('8');expect(q.get('requested_launch_id')).toBe(m.launch)
+      expect(q.get('address_id')).toBe(t.address_id);expect(q.get('role')).toBe(t.role)
+      if(deferHistory){oldHistorySignal=options.signal??undefined;await new Promise<void>(r=>{finishHistory=r})}
+      return {...binding,site_id:8,device_id:Number(t.device_id),address_id:Number(t.address_id),role:t.role,operation:'MR_MESH_LINK',from_ns:q.get('from_ns'),before_ns:q.get('before_ns'),evidence:'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED',has_more:false,next_cursor:null,
+        items:[{task_id:61,session_id:71,source_id:1,generation_id:1,received_ns:q.get('from_ns'),observed_address:t.address,observations:[{ordinal:1,peer_name:'历史 AP '+t.address,peer_mac:'0200-0000-0001',bssid:'0200-0000-0001',interface:'WLAN1',reported_link_state:'ACTIVE',rssi:40,radio_mode:'',reported_online_time:''}]}]}
+    }
     if(path.includes('/mesh-cycle/mr-mesh-link?'))return current()
     throw Error('unexpected '+path)
   })
@@ -140,7 +148,29 @@ it('collects two exact selected independent devices and retains per-device actua
     expect(m.start).toHaveBeenCalledExactlyOnceWith({operation:'mr-mesh-link',targets,periodSeconds:30})
     expect(wrapper.findAll('[data-testid="mesh-cycle-member"]')).toHaveLength(2)
     expect(wrapper.findAll('[data-testid="verified-history"]').map(x=>x.text())).toEqual(expect.arrayContaining([expect.stringContaining('21 23 40 OBSERVED'),expect.stringContaining('31 33 41 OBSERVED')]))
+    const historyButtons=()=>wrapper.findAll('[data-testid="mesh-cycle-history-target"]')
+    await historyButtons()[0].trigger('click');await flushPromises()
+    expect(wrapper.get('[data-testid="mesh-cycle-history-range"]').text()).toContain('192.0.2.2 · 备用')
+    await wrapper.get('[data-testid="mesh-cycle-history-query"]').trigger('click');await flushPromises()
+    expect(wrapper.text()).toContain('历史 AP 192.0.2.2')
+    const readCount=()=>m.api.mock.calls.filter(([path])=>path.includes('/history-index/mr-mesh?')).length
+    const reads=readCount()
     await wrapper.findAll('button').find(b=>b.text()==='停止并排空')!.trigger('click');await flushPromises()
+    expect(wrapper.text()).toContain('停止未确认，请再次检查')
+    expect(wrapper.text()).toContain('历史 AP 192.0.2.2')
+    expect(readCount()).toBe(reads) // status refresh must not restart the history page
+    await wrapper.findAll('button').find(b=>b.text()==='停止并排空')!.trigger('click');await flushPromises()
+    expect(wrapper.text()).not.toContain('停止未确认，请再次检查')
     expect(wrapper.findAll('[data-testid="verified-history"]').map(x=>x.text())).toEqual(expect.arrayContaining([expect.stringContaining('21 23 40 RAW_ONLY'),expect.stringContaining('31 33 41 RAW_ONLY')]))
+    expect(readCount()).toBe(reads)
+    deferHistory=true
+    await wrapper.findAll('button').find(b=>b.text()==='重新读取 MR')!.trigger('click');await flushPromises()
+    await historyButtons()[1].trigger('click');await flushPromises()
+    expect(oldHistorySignal?.aborted).toBe(true);finishHistory();deferHistory=false;await flushPromises()
+    expect(wrapper.text()).not.toContain('历史 AP 192.0.2.2')
+    expect(wrapper.get('[data-testid="mesh-cycle-history-range"]').text()).toContain('192.0.2.3 · 主管理')
+    await wrapper.get('[data-testid="mesh-cycle-history-query"]').trigger('click');await flushPromises()
+    expect(wrapper.text()).toContain('历史 AP 192.0.2.3')
+
   }finally{wrapper.unmount()}
 })
