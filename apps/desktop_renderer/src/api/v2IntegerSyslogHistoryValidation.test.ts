@@ -1,11 +1,18 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { getIntegerSyslogHistory } from './v2IntegerSyslog'
+import { syslogReceivedAtDate } from '../utils/syslogReceivedAtDate'
 
 const scope = { captureLaunchId: 'c'.repeat(32), runId: '1', sessionId: '2', rawStreamId: '3', segmentId: '4' }
 const base = { site_id: '41', launch_id: 'b'.repeat(32), capture_launch_id: scope.captureLaunchId, run_id: '1', session_id: '2', raw_stream_id: '3', segment_id: '4' }
 const item = { sequence: 5, transport: 'UDP', source_ip: '192.0.2.1', source_port: 514, received_ns: '1766275199999999999', device_id: null, address_id: null, mapping_state: 'UNMAPPED', parse_state: 'PARSED', format: 'rfc3164', priority: 13, message: 'ok', reported_time_text: null, device_time_with_offset: null }
 
 afterEach(() => vi.unstubAllGlobals())
+
+it('keeps nanosecond receipts on the correct side of a second boundary', () => {
+  expect(syslogReceivedAtDate('1766275199999999999')?.getTime()).toBe(1766275199999)
+  expect(syslogReceivedAtDate('1766275200000000000')?.getTime()).toBe(1766275200000)
+  expect(syslogReceivedAtDate('')).toBeNull()
+})
 
 it('rejects a malformed formal Syslog History page', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ ...base, items: [{ ...item, received_ns: 'bad' }], has_more: false, next_cursor: null }), { status: 200 })))
