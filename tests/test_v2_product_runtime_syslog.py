@@ -1908,7 +1908,7 @@ def test_native_syslog_accept_fault_isolated_until_retired_tcp_handlers_drain(mo
 
 def test_selected_syslog_message_export_spans_days_without_widening_mixed_segment(monkeypatch,tmp_path,enrolled):
     """Actual native mixed-address segment, controlled receive clocks, exact original bytes."""
-    import sqlite3
+    from threading import Barrier, Event
     import base64
     from collections import deque
     from hashlib import sha256
@@ -1919,9 +1919,7 @@ def test_selected_syslog_message_export_spans_days_without_widening_mixed_segmen
     from netconsole.services.local_network_services import syslog_tcp_transport
     from netconsole.core.v2_history_index_scope import history_epoch_millis
     def two_loopbacks(directory):
-        seed(directory)
-        with sqlite3.connect(directory/"static.sqlite3") as db:
-            db.execute("UPDATE management_addresses SET address='127.0.0.2' WHERE address_id=21")
+        seed(directory,first_primary="127.0.0.2")
     monkeypatch.setattr("test_v2_product_runtime_heartbeat.seed_runtime_heartbeat_catalog",two_loopbacks)
     owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
@@ -1941,7 +1939,22 @@ def test_selected_syslog_message_export_spans_days_without_widening_mixed_segmen
     ticks=deque((start-1,start,before-1,before))
     monkeypatch.setattr(ingress_module,"time_ns",lambda:ticks.popleft())
     monkeypatch.setattr(syslog_tcp_transport,"time_ns",lambda:start+1)
-    monkeypatch.setattr(ingress_module,"_GROUP_WAIT_SECONDS",0.15)
+    # Queue all four physical UDP datagrams before the first worker reads;
+    # synchronize the two actual transport handoffs to make the single mixed
+    # Raw segment deterministic rather than dependent on the busy test host.
+    datagrams_queued=Event()
+    both_transports=Barrier(2)
+    receive=ingress_module.receive_complete_udp_datagram
+    def receive_after_queue(sock,max_payload):
+        assert datagrams_queued.wait(3)
+        return receive(sock,max_payload)
+    monkeypatch.setattr(ingress_module,"receive_complete_udp_datagram",receive_after_queue)
+    original_handoff=ingress_module.IntegerSyslogIngress._group_handoff_records
+    def synchronized_handoff(owner,records,**kwargs):
+        both_transports.wait(3)
+        return original_handoff(owner,records,**kwargs)
+    monkeypatch.setattr(ingress_module.IntegerSyslogIngress,"_group_handoff_records",synchronized_handoff)
+    monkeypatch.setattr(ingress_module,"_GROUP_WAIT_SECONDS",0.5)
     token="a"*32;headers={"x-netconsole-session":token};url="/api/v2/integer/syslog"
     scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
     inside=b"<34>Dec 22 12:00:00 h duplicate\x00\xff"
@@ -1959,6 +1972,7 @@ def test_selected_syslog_message_export_spans_days_without_widening_mixed_segmen
             udp.bind(("127.0.0.1",0))
             for payload in (b"<34>Dec 20 12:00:00 h before",inside,inside,b"<34>Dec 23 12:00:00 h exclusive-end"):
                 udp.sendto(payload,addr)
+            datagrams_queued.set()
             tcp.sendall(str(len(primary)).encode()+b" "+primary)
             _wait(lambda:status()["storage"]["sealed_records"]==5)
         stopped=client.post(url+"/stop",params=scope,headers=headers)
