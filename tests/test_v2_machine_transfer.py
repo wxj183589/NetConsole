@@ -1394,7 +1394,7 @@ def test_private_runtime_quick_ping_transfer_selected_peer(monkeypatch,tmp_path,
             raise OSError("interrupted after immutable Facts")
         monkeypatch.setattr(transfer,"_write_raw",before_raw if stage=="before_raw" else write)
         monkeypatch.setattr(repository,"_publish_verified_facts",after_facts if stage=="after_facts" else publish)
-        assert action(host,"import-quick-ping-transfer","quick.zip")=="failed"
+        assert action(host,"import-quick-ping-transfer","quick.zip")=="unconfirmed"
         pending=json.loads(marker.read_bytes())
         assert pending["inflight"][1:]==[1,1] and pending["tasks"]==[]
         monkeypatch.setattr(transfer,"_write_raw",write)
@@ -1404,13 +1404,13 @@ def test_private_runtime_quick_ping_transfer_selected_peer(monkeypatch,tmp_path,
             receipt=next(marker.parent.glob("*.receipt"))
             saved=receipt.read_bytes()
             receipt.write_bytes(saved+b"x")
-            assert action(host,"import-quick-ping-transfer","quick.zip")=="failed"
+            assert action(host,"import-quick-ping-transfer","quick.zip")=="unconfirmed"
             assert json.loads(marker.read_bytes())==pending
             receipt.write_bytes(saved)
             with closing(target_site._open("history",writable=True)) as db:
                 db.execute("UPDATE quick_ping_facts SET rtt_ms=99 WHERE session_id=1 AND probe_sequence=0")
                 db.commit()
-            assert action(host,"import-quick-ping-transfer","quick.zip")=="failed"
+            assert action(host,"import-quick-ping-transfer","quick.zip")=="unconfirmed"
             assert json.loads(marker.read_bytes())==pending
             with closing(target_site._open("history",writable=True)) as db:
                 assert db.execute("SELECT rtt_ms FROM quick_ping_facts WHERE session_id=1 AND probe_sequence=0").fetchone()==(99,)
@@ -2718,7 +2718,7 @@ def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,e
         def fail(*_a,**_k):
             raise OSError("injected interruption")
         monkeypatch.setattr(transfer,helper,fail)
-        assert action(receiver,"import-lldp-transfer")=="failed"
+        assert action(receiver,"import-lldp-transfer")=="unconfirmed"
         monkeypatch.setattr(transfer,helper,original)
         marker=recipient.directory/"raw"/"machine-transfer"/"import-pending.json"
         pending=marker.read_bytes()
@@ -2731,7 +2731,7 @@ def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,e
                 original=db.execute("SELECT evidence FROM switch_lldp_current").fetchone()[0]
                 db.execute("UPDATE switch_lldp_current SET evidence=?",("f"*64,))
             try:
-                assert action(receiver,"import-lldp-transfer")=="failed" and marker.read_bytes()==pending
+                assert action(receiver,"import-lldp-transfer")=="unconfirmed" and marker.read_bytes()==pending
             finally:
                 with closing(recipient._open("dynamic",writable=True)) as db,db:
                     db.execute("UPDATE switch_lldp_current SET evidence=?",(original,))
@@ -2860,7 +2860,7 @@ def test_private_runtime_optical_return_reopens_peer_current(monkeypatch,tmp_pat
         def fail(*_a,**_k):
             raise OSError("injected interruption")
         monkeypatch.setattr(transfer,helper,fail)
-        assert action(receiver,"import-optical-transfer")=="failed"
+        assert action(receiver,"import-optical-transfer")=="unconfirmed"
         monkeypatch.setattr(transfer,helper,original)
         marker=recipient.directory/"raw"/"machine-transfer"/"import-pending.json"
         pending=marker.read_bytes()
@@ -2873,7 +2873,7 @@ def test_private_runtime_optical_return_reopens_peer_current(monkeypatch,tmp_pat
                 original=db.execute("SELECT evidence FROM fit_ap_optical_current").fetchone()[0]
                 db.execute("UPDATE fit_ap_optical_current SET evidence=?",("f"*64,))
             try:
-                assert action(receiver,"import-optical-transfer")=="failed" and marker.read_bytes()==pending
+                assert action(receiver,"import-optical-transfer")=="unconfirmed" and marker.read_bytes()==pending
             finally:
                 with closing(recipient._open("dynamic",writable=True)) as db,db:
                     db.execute("UPDATE fit_ap_optical_current SET evidence=?",(original,))
@@ -2989,7 +2989,7 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
         def fail(*_a,**_k):
             raise OSError("injected interruption")
         monkeypatch.setattr(transfer,helper,fail)
-        assert action(receiver,"import-base-collection-transfer")=="failed"
+        assert action(receiver,"import-base-collection-transfer")=="unconfirmed"
         monkeypatch.setattr(transfer,helper,original)
         marker=recipient.directory/"raw"/"machine-transfer"/"import-pending.json"
         pending=marker.read_bytes()
@@ -3003,7 +3003,7 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
                 changed=json.loads(original);changed[0]["ap_name"]="tampered"
                 db.execute("UPDATE fit_ap_resource_facts SET resources_json=? WHERE task_id=?",(json.dumps(changed),checkpoint[1]))
             try:
-                assert action(receiver,"import-base-collection-transfer")=="failed" and marker.read_bytes()==pending
+                assert action(receiver,"import-base-collection-transfer")=="unconfirmed" and marker.read_bytes()==pending
             finally:
                 with closing(recipient._open("history",writable=True)) as db,db:
                     db.execute("UPDATE fit_ap_resource_facts SET resources_json=? WHERE task_id=?",(original,checkpoint[1]))

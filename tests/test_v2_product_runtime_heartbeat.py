@@ -752,7 +752,7 @@ def test_private_runtime_heartbeat_transfer_selected_peer_roundtrip(monkeypatch,
         def fail_state(*_args,**_kwargs):
             raise OSError("simulated loss after package publish")
         monkeypatch.setattr(child,"_write_machine_export_state",fail_state)
-        assert action(sender,"export-heartbeat-transfer","first.zip")=="failed"
+        assert action(sender,"export-heartbeat-transfer","first.zip")=="unconfirmed"
         assert (directory/"first.zip").exists() and (directory/"machine-transfer-export-pending.json").exists()
         monkeypatch.setattr(child,"_write_machine_export_state",write_state)
         assert action(sender,"export-heartbeat-transfer","recovery.zip")=="recovered"
@@ -786,7 +786,7 @@ def test_private_runtime_heartbeat_transfer_selected_peer_roundtrip(monkeypatch,
     pending=host_site.directory/"raw"/"machine-transfer"/"import-pending.json"
     original_write=transfer._write_raw
     monkeypatch.setattr(transfer,"_write_raw",lambda *a,**kw: (_ for _ in ()).throw(OSError("before returned HB Raw")))
-    assert action(host,"import-heartbeat-transfer","first.zip")=="failed"
+    assert action(host,"import-heartbeat-transfer","first.zip")=="unconfirmed"
     first_inflight=json.loads(pending.read_bytes())["inflight"]
     monkeypatch.setattr(transfer,"_write_raw",original_write)
     host=runtime.ProductRuntimeAdmission(host._selection,host._receipt,"b"*32)
@@ -794,7 +794,7 @@ def test_private_runtime_heartbeat_transfer_selected_peer_roundtrip(monkeypatch,
     assert action(host,"import-heartbeat-transfer","first.zip")=="imported"
     original_finish=transfer.finish_collection_task
     monkeypatch.setattr(transfer,"finish_collection_task",lambda *a,**kw: (_ for _ in ()).throw(OSError("after HB Facts before terminal")))
-    assert action(host,"import-heartbeat-transfer","second.zip")=="failed"
+    assert action(host,"import-heartbeat-transfer","second.zip")=="unconfirmed"
     second_inflight=json.loads(pending.read_bytes())["inflight"]
     monkeypatch.setattr(transfer,"finish_collection_task",original_finish)
     host=runtime.ProductRuntimeAdmission(host._selection,host._receipt,"c"*32)
