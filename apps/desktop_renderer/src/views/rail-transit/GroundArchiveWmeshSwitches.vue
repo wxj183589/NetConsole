@@ -15,6 +15,7 @@ import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../p
 import V2SyslogRadioEventCell from '../devices/V2SyslogRadioEventCell.vue'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
 import NativeApConnectionEvidence from './NativeApConnectionEvidence.vue'
+import MrReportedSwitchHistory from './MrReportedSwitchHistory.vue'
 
 interface WmeshSwitch {
   id: number; event_type: 'MESH_ACTIVELINK_SWITCH'; device_uuid: string
@@ -111,6 +112,11 @@ const apEvidenceTarget=computed(()=>{
     (address.role!=='PRIMARY'&&address.role!=='BACKUP')||!validWmeshWindow(props.startTime,props.endTime))return undefined
   return {...key,deviceId:nativeDevice.value,addressId:String(address.address_id),role:address.role as 'PRIMARY'|'BACKUP',
     from:new Date(props.startTime).toISOString(),before:new Date(props.endTime).toISOString()}
+})
+const archivedSwitchTarget=computed(()=>{
+  const scope=apEvidenceTarget.value,address=currentAddress.value
+  if(!scope||!address||!props.historyOnly)return undefined
+  return {deviceId:scope.deviceId,addressId:scope.addressId,role:scope.role,address:address.address,name:nativeDevices.value.find(device=>String(device.device_id)===scope.deviceId)?.name??'MR'}
 })
 function cancelMrMeshRaw() {
   mrMeshRawRequest?.abort(); mrMeshRawRequest=null
@@ -531,6 +537,7 @@ async function readSwitches() {
         </details>
       </template>
       <NativeApConnectionEvidence v-if="apEvidenceTarget" :target="apEvidenceTarget" />
+      <MrReportedSwitchHistory v-if="archivedSwitchTarget&&apEvidenceTarget" :target="archivedSwitchTarget" history-only :fixed-window="{from:apEvidenceTarget.from,before:apEvidenceTarget.before}" />
       <section class="mr-mesh-history" aria-label="V2 MR Mesh-Link 历史">
         <h4>V2 MR Mesh-Link 历史索引</h4>
         <el-button v-if="meshTarget" data-testid="mr-complete-local-history" @click="openMeshMode('local')">本机选定接收时间窗观测</el-button>
