@@ -112,6 +112,28 @@ it('discovers the approved prior-run scope without accepting user-entered IDs', 
   )
 })
 
+it('rejects malformed or mismatched History scope discovery before exposing the grant', async () => {
+  const valid = { site_id: scope.siteId, launch_id: scope.launchId, prior_launch_id: priorLaunchId, run_id: binding.run_id }
+  const malformed = [
+    null, [],
+    { ...valid, site_id: '41' },
+    { ...valid, launch_id: 'c'.repeat(32) },
+    { ...valid, prior_launch_id: 'C'.repeat(32) },
+    { ...valid, prior_launch_id: scope.launchId },
+    { ...valid, run_id: '01' },
+    { ...valid, run_id: undefined },
+  ]
+  for (const payload of malformed) {
+    vi.stubGlobal('fetch', vi.fn(async () => json(payload)))
+    await expect(getIntegerHeartbeatHistoryScope(scope)).rejects.toThrow('Heartbeat')
+  }
+})
+
+it('treats the empty discovery object as no approved History scope', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => json({})))
+  await expect(getIntegerHeartbeatHistoryScope(scope)).resolves.toEqual({})
+})
+
 it.each([
   { ...priorPage, prior_launch_id: 'c'.repeat(32) },
   { ...priorPage, run_id: 22 },
