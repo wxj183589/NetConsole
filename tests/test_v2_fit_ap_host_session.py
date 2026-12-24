@@ -49,7 +49,14 @@ class _ComwareSimulator(paramiko.ServerInterface):
 
 
 @pytest.fixture
-def simulator():
+def simulator(request):
+    zte = getattr(request, "param", None) == "ZTE"
+    if zte:
+        from test_v2_persistent_switch_ports import _zte_outputs
+        replies = {key.encode(): value.encode() for key, value in _zte_outputs().items()}
+    else:
+        replies = {b"display transceiver diagnosis interface": _DIAG}
+    prompt = b"ZXR10#" if zte else _PROMPT
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         listener.bind(("127.0.0.1", 0))
@@ -76,7 +83,7 @@ def simulator():
                 return
             assert server.shell.wait(3)
             channel.settimeout(1)
-            channel.sendall(_PROMPT)
+            channel.sendall(prompt)
             pending = b""
             while transport.is_active():
                 try:
@@ -90,14 +97,14 @@ def simulator():
                     line, pending = pending.split(b"\n", 1)
                     command = line.strip()
                     if not command:
-                        channel.sendall(b"\r\n" + _PROMPT)
+                        channel.sendall(b"\r\n" + prompt)
                         continue
                     commands.append(command)
-                    if command == b"display transceiver diagnosis interface":
-                        response = _DIAG
-                    elif command == b"screen-length disable":
+                    if command in replies:
+                        response = replies[command]
+                    elif command == (b"terminal length 0" if zte else b"screen-length disable"):
                         response = b""
-                    elif command == b"quit":
+                    elif command in (b"quit", b"exit"):
                         return
                     else:
                         response = b"% Unrecognized command.\r\n"
@@ -586,3 +593,30 @@ def test_unconfirmed_close_retains_exact_handles_without_session_or_reconnect():
     finally:
         owned.close()
         peer.close()
+
+
+@pytest.mark.parametrize("simulator", ["ZTE"], indirect=True)
+def test_actual_zte_netmiko_transport_uses_explicit_vendor_and_closes(simulator, monkeypatch):
+    from types import SimpleNamespace
+    from netmiko import ConnectHandler
+    from netconsole.application.rail_transit import v2_persistent_switch_ports as ports
+    from netconsole.services.netmiko_connection import ZTE_NETMIKO_DEVICE_TYPE
+    port, commands, finished = simulator
+    monkeypatch.setattr(ports, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    target = ports.IntegerSwitchPortCapture(8, 1, 1, 11, 21, "127.0.0.1", "ZTE")
+    credential = SimpleNamespace(port=port, username=_USER, password=_PASSWORD)
+    def connect(**kwargs):
+        assert kwargs["device_type"] == ZTE_NETMIKO_DEVICE_TYPE and kwargs["encoding"] == "utf-8"
+        return ConnectHandler(**kwargs)
+    stop = Event()
+    session, owned = host._open_direct("127.0.0.1", credential, stop, connector=connect, device_type=ZTE_NETMIKO_DEVICE_TYPE)
+    try:
+        session.clear_buffer(backoff=False)
+        capture = ports.capture_h3c_switch_ports(target, session=session, budget=ResourceBudget(),
+            sample=lambda: ResourceSample(disk_free_bytes=1<<40), stop=stop)
+        assert capture.ports and capture.target.vendor == "ZTE"
+    finally:
+        host._close_owned(session, owned)
+    assert finished.wait(4)
+    assert [cmd.decode() for cmd in commands if cmd.startswith(b"show ")] == list(ports._ZTE_COMMANDS)
+    assert not any(cmd.startswith(b"display ") or cmd.startswith(b"enable") for cmd in commands)
