@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { ref,shallowRef,onBeforeUnmount } from 'vue'
+import { ref,shallowRef,onBeforeUnmount,watch } from 'vue'
 import type { ActiveRuntimeConfig } from '../../platform/types'
 import { getRuntimeConfig,getPlatformAdapter,onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { ApiRequestError } from '../../api/client'
 import { runLocalHostDiagnostic,stopLocalHostDiagnostic,type HostDiagnosticKind,type HostDiagnosticResult } from '../../api/v2LocalHostDiagnostic'
 type Scope=NonNullable<ActiveRuntimeConfig['integerPersistentReadOnly']>
 type Running={scope:Scope;kind:HostDiagnosticKind;token:string;target:string}
-const kind=ref<HostDiagnosticKind>('dns'),target=ref('localhost')
+const props=withDefaults(defineProps<{trafficOnly?:boolean}>(),{trafficOnly:false})
+const kind=ref<HostDiagnosticKind>(props.trafficOnly?'iperf_client':'dns'),target=ref(props.trafficOnly?'127.0.0.1':'localhost'),port=ref(5201),authorized=ref(false)
+watch([target,port],()=>{authorized.value=false})
 const running=shallowRef<Running>(),result=shallowRef<HostDiagnosticResult>(),error=ref(''),stopping=ref(false)
 const resultRun=shallowRef<Running>(),copyStatus=ref('')
 const statusNames={completed:'系统命令已退出',failed:'系统命令失败',timeout:'已超时并结束',cancelled:'已取消并结束',drain_unconfirmed:'原进程退出尚未确认'}
@@ -18,12 +20,16 @@ function token(){return Array.from(crypto.getRandomValues(new Uint8Array(16)),n=
 async function start() {
   const scope=getRuntimeConfig().integerPersistentReadOnly
   if(!scope||running.value)return
-  const value=kind.value==='interfaces'?'local':target.value.trim()
+  const address=kind.value==='interfaces'?'local':target.value.trim()
+  if(kind.value==='iperf_client'&&(!authorized.value||!Number.isInteger(port.value)||port.value<1||port.value>65535)){error.value='请填写有效端口并确认目标授权';return}
+  const value=kind.value==='iperf_client'?`${address}:${port.value}`:address
   if(!value||value.length>253||/\s/.test(value)){error.value='请输入单个明确目标';return}
   const run=running.value={scope,kind:kind.value,token:token(),target:value}
   result.value=undefined;resultRun.value=undefined;copyStatus.value='';error.value='';stopping.value=false
   try{
-    const answer=await runLocalHostDiagnostic(scope,run.kind,run.token,value)
+    const approved=authorized.value
+    authorized.value=false
+    const answer=await runLocalHostDiagnostic(scope,run.kind,run.token,value,approved)
     if(running.value!==run||!sameScope(scope))return
     resultRun.value=run
     result.value=answer
@@ -56,7 +62,7 @@ async function stop() {
 function invalidate(){
   const run=running.value
   if(run&&sameScope(run.scope))void stopLocalHostDiagnostic(run.scope,run.kind,run.token).catch(()=>undefined)
-  running.value=undefined;result.value=undefined;resultRun.value=undefined;copyStatus.value='';error.value='';stopping.value=false
+  running.value=undefined;result.value=undefined;resultRun.value=undefined;copyStatus.value='';error.value='';stopping.value=false;authorized.value=false
 }
 const unsubscribe=onPlatformRuntimeStatusChanged(status=>{if(status.state!=='ready'||(running.value&&!sameScope(running.value.scope))||(resultRun.value&&!sameScope(resultRun.value.scope)))invalidate()})
 async function copyResult(){
@@ -75,17 +81,20 @@ onBeforeUnmount(()=>{unsubscribe();invalidate()})
 </script>
 <template>
   <el-card shadow="never">
-    <template #header><h2>网络诊断 · 单个 Ping / DNS 查询 / Traceroute / 本机网卡</h2></template>
-    <p>仅在开始后使用 Windows 标准系统工具处理单个明确目标。DNS 为主机名，单个 Ping 与 Traceroute 为单个 IP。Ping 仅发送一次请求（等待上限 1 秒），不启动采集任务、不生成历史记录。本机网卡仅读取本机当前配置，不修改网卡或连接设备。诊断命令最长 25 秒，不执行扫描。只检测有权限的目标。</p>
+    <template #header><h2 v-if="trafficOnly">流量测试 · iPerf TCP 客户端</h2><h2 v-else>网络诊断 · 单个 Ping / DNS 查询 / Traceroute / 本机网卡</h2></template>
+    <p v-if="trafficOnly">当前已接管本机 iPerf TCP 客户端，单流上传 3 秒、目标速率 1 Mbps；仅向明确授权的 IPv4 服务端发起测试。服务端启动、高频 Ping、UDP、历史流量任务尚未接管。</p>
+    <p v-else>仅在开始后使用 Windows 标准系统工具处理单个明确目标。DNS 为主机名，单个 Ping 与 Traceroute 为单个 IP。Ping 仅发送一次请求（等待上限 1 秒），不启动采集任务、不生成历史记录。本机网卡仅读取本机当前配置，不修改网卡或连接设备。诊断命令最长 25 秒，不执行扫描。只检测有权限的目标。</p>
     <div class="host-controls">
-      <label>类型 <select v-model="kind" :disabled="Boolean(running)" @change="target=kind==='dns'?'localhost':'127.0.0.1'"><option value="dns">DNS 查询</option><option value="single_ping">单个 Ping</option><option value="interfaces">本机网卡</option><option value="traceroute">Traceroute</option></select></label>
+      <label v-if="!trafficOnly">类型 <select v-model="kind" :disabled="Boolean(running)" @change="target=kind==='dns'?'localhost':'127.0.0.1'"><option value="dns">DNS 查询</option><option value="single_ping">单个 Ping</option><option value="interfaces">本机网卡</option><option value="traceroute">Traceroute</option></select></label>
       <label v-if="kind!=='interfaces'">目标 <el-input v-model="target" :disabled="Boolean(running)"/></label>
-      <el-button type="primary" :disabled="Boolean(running)" data-testid="native-host-start" @click="start">开始诊断</el-button>
+      <label v-if="trafficOnly">端口 <input type="number" min="1" max="65535" v-model.number="port" :disabled="Boolean(running)" /></label>
+      <label v-if="trafficOnly"><input type="checkbox" v-model="authorized" :disabled="Boolean(running)" />我确认目标及流量测试已获授权</label>
+      <el-button type="primary" :disabled="Boolean(running)||(trafficOnly&&!authorized)" data-testid="native-host-start" @click="start">{{trafficOnly?'开始 iPerf Client':'开始诊断'}}</el-button>
       <el-button v-if="running" :disabled="stopping" data-testid="native-host-stop" @click="stop">{{stopping?'等待原进程退出':result?.status==='drain_unconfirmed'?'重试确认退出':'停止'}}</el-button>
     </div>
     <el-alert v-if="error" :title="error" type="error" :closable="false"/>
     <template v-if="result">
-      <p>{{statusNames[result.status]}}<span v-if="result.returncode!==null">（退出码 {{result.returncode}}）</span>。请依据实际输出判断解析或路径结果。</p>
+      <p>{{statusNames[result.status]}}<span v-if="result.returncode!==null">（退出码 {{result.returncode}}）</span>。{{trafficOnly?'请依据实际输出判断带宽测试结果。':'请依据实际输出判断解析或路径结果。'}}</p>
       <el-button data-testid="native-host-copy" @click="copyResult">复制诊断结果</el-button><span role="status">{{copyStatus}}</span>
       <pre class="host-output">{{result.output}}</pre>
       <p v-if="result.output_truncated">显示已达 64 KiB 上限，其余输出已排空，不伪造完整结果。</p>
