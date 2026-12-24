@@ -58,7 +58,7 @@ export interface IntegerUnattendedStatus {
   owners: Record<UnattendedOwner, IntegerUnattendedOwnerStatus>
 }
 
-function scopePath(scope: IntegerUnattendedScope, operation: 'status' | 'stop' | 'tasks' | 'start' | 'live-summary'): string {
+function scopePath(scope: IntegerUnattendedScope, operation: 'status' | 'stop' | 'tasks' | 'start' | 'live-summary' | 'plan'): string {
   const siteId = String(scope.siteId)
   if ((typeof scope.siteId === 'number' && !Number.isSafeInteger(scope.siteId))
     || !validIntegerId(siteId) || siteId !== siteId.trim()
@@ -429,5 +429,80 @@ export async function getIntegerUnattendedLiveSummary(scope:IntegerUnattendedSco
       || !count(item.lost)||item.lost<1
       || (item.recovered_ms!==null&&(!Number.isSafeInteger(item.recovered_ms)||item.recovered_ms<item.last_loss_ms||item.recovered_ms>=result.end_ms)))
     || result.more_events!==(eventPage*64<result.event_total)) throw new Error('实时趋势数据未确认')
+  return result
+}
+
+
+type SavedPlanTarget={device_id:string;address_id:string}
+export interface IntegerSavedUnattendedPlan {
+  quick_ping_targets:SavedPlanTarget[]
+  heartbeat_targets:SavedPlanTarget[]
+  syslog:boolean
+  period_seconds:number|null
+}
+export interface IntegerSavedPlanReviewedTarget {
+  device_id:IntegerWireId
+  address_id:IntegerWireId
+  state:'READY'|'UNAVAILABLE'
+  device_name:string|null
+  role:'PRIMARY'|'BACKUP'|null
+  address:string|null
+  reason:string|null
+}
+export interface IntegerSavedUnattendedPlanResponse {
+  model:'netconsole-v2-integer';schema_version:1;site_id:IntegerWireId;launch_id:string
+  schema_ready:boolean
+  revision:string|null
+  plan:null|{
+    quick_ping_targets:IntegerSavedPlanReviewedTarget[]
+    heartbeat_targets:IntegerSavedPlanReviewedTarget[]
+    syslog:boolean
+    period_seconds:number|null
+  }
+}
+const validSavedId=(id:unknown):id is string=>typeof id==='string'&&id===id.trim()&&validIntegerId(id)
+const validPlanRevision=(revision:unknown):revision is string=>typeof revision==='string'&&/^[a-f0-9]{64}$/.test(revision)&&revision.length===64
+function validSavedOptions(quick:number,heartbeat:number,syslog:unknown,period:unknown):boolean {
+  return typeof syslog==='boolean'&&(quick+heartbeat>0||syslog)
+    &&(period===null||(typeof period==='number'&&Number.isInteger(period)&&period>=1&&period<=3600&&quick+heartbeat>0))
+}
+function validateSavedUnattendedPlan(scope:IntegerUnattendedScope,value:IntegerSavedUnattendedPlanResponse) {
+  if(!value||value.model!=='netconsole-v2-integer'||value.schema_version!==1
+    ||integerQuickPingIdText(value.site_id)!==String(scope.siteId)||value.launch_id!==scope.launchId
+    ||typeof value.schema_ready!=='boolean'||(!value.schema_ready&&value.plan!==null)
+    ||(value.plan===null?value.revision!==null:!validPlanRevision(value.revision)))throw new Error('已保存采集方案范围未确认')
+  if(value.plan===null)return value
+  const validReview=(rows:IntegerSavedPlanReviewedTarget[])=>Array.isArray(rows)&&rows.length<=64
+    &&rows.every(row=>!!row&&integerQuickPingIdText(row.device_id)!==null&&integerQuickPingIdText(row.address_id)!==null
+      &&(row.device_name===null||typeof row.device_name==='string'&&row.device_name.length>0&&row.device_name.length<=255)
+      &&(row.state==='READY'?!!row.device_name&&(row.role==='PRIMARY'||row.role==='BACKUP')&&typeof row.address==='string'&&row.address.length>0&&row.address.length<=45&&row.reason===null
+        :row.state==='UNAVAILABLE'&&row.address===null&&row.role===null&&typeof row.reason==='string'&&row.reason.length>0&&row.reason.length<=128))
+    &&new Set(rows.map(row=>String(row.device_id)+'/'+String(row.address_id))).size===rows.length
+  const plan=value.plan
+  if(!plan||!validReview(plan.quick_ping_targets)||!validReview(plan.heartbeat_targets)
+    ||!validSavedOptions(plan.quick_ping_targets.length,plan.heartbeat_targets.length,plan.syslog,plan.period_seconds))
+    throw new Error('已保存采集方案内容未确认')
+  return value
+}
+export async function getIntegerSavedUnattendedPlan(scope:IntegerUnattendedScope,signal?:AbortSignal){
+  return validateSavedUnattendedPlan(scope,await apiRequest<IntegerSavedUnattendedPlanResponse>(scopePath(scope,'plan'),{signal,coalesce:false}))
+}
+export async function saveIntegerUnattendedPlan(scope:IntegerUnattendedScope,plan:IntegerSavedUnattendedPlan,
+  expectedRevision:string|null,syslogRevision:string|null,signal?:AbortSignal){
+  const targetsValid=(rows:SavedPlanTarget[])=>Array.isArray(rows)&&rows.length<=64
+    &&rows.every(row=>!!row&&Object.keys(row).length===2&&validSavedId(row.device_id)&&validSavedId(row.address_id))
+    &&new Set(rows.map(row=>row.device_id+'/'+row.address_id)).size===rows.length
+  if(!targetsValid(plan.quick_ping_targets)||!targetsValid(plan.heartbeat_targets)
+    ||!validSavedOptions(plan.quick_ping_targets.length,plan.heartbeat_targets.length,plan.syslog,plan.period_seconds)
+    ||!(expectedRevision===null||validPlanRevision(expectedRevision))
+    ||(plan.syslog?!validPlanRevision(syslogRevision):syslogRevision!==null))throw new Error('请选择有效的采集方案')
+  const result=validateSavedUnattendedPlan(scope,await apiRequest<IntegerSavedUnattendedPlanResponse>(scopePath(scope,'plan'),{
+    method:'PUT',body:JSON.stringify({plan,expected_revision:expectedRevision,syslog_revision:syslogRevision}),signal,coalesce:false,
+  }))
+  const saved=result.plan
+  const idsMatch=(actual:IntegerSavedPlanReviewedTarget[],expected:SavedPlanTarget[])=>actual.length===expected.length
+    &&actual.every((row,i)=>row.state==='READY'&&String(row.device_id)===expected[i]?.device_id&&String(row.address_id)===expected[i]?.address_id)
+  if(!result.schema_ready||!saved||!idsMatch(saved.quick_ping_targets,plan.quick_ping_targets)||!idsMatch(saved.heartbeat_targets,plan.heartbeat_targets)
+    ||saved.syslog!==plan.syslog||saved.period_seconds!==plan.period_seconds)throw new Error('采集方案保存回读未确认')
   return result
 }

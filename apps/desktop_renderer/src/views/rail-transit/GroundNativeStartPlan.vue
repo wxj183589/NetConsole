@@ -1,18 +1,18 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { ElButton, ElCheckbox, ElInput, ElOption, ElSelect, ElTag } from 'element-plus'
+import { ElButton, ElCheckbox, ElInput, ElOption, ElSelect, ElTag, ElMessageBox } from 'element-plus'
 import GroundNativeBatchTargets from './GroundNativeBatchTargets.vue'
 import { getIntegerCatalogDevice, integerQuickPingIdText, listIntegerCatalogDevices } from '../../api/v2IntegerCatalog'
 import type { IntegerCatalogDevice, IntegerWireId } from '../../api/v2IntegerCatalog'
 import { getIntegerSyslogConfig } from '../../api/v2IntegerSyslog'
 import type { IntegerSyslogSavedListener } from '../../api/v2IntegerSyslog'
-import { startIntegerUnattended } from '../../api/v2IntegerUnattended'
-import type { IntegerUnattendedScope, IntegerUnattendedStartResult } from '../../api/v2IntegerUnattended'
+import { startIntegerUnattended, getIntegerSavedUnattendedPlan, saveIntegerUnattendedPlan } from '../../api/v2IntegerUnattended'
+import type { IntegerUnattendedScope, IntegerUnattendedStartResult, IntegerSavedUnattendedPlanResponse, IntegerSavedPlanReviewedTarget } from '../../api/v2IntegerUnattended'
 
 const props = defineProps<{ scope?: IntegerUnattendedScope; available: boolean }>()
 const emit = defineEmits<{ pending: [value: boolean]; changed: [] }>()
 type Address = {id: string; role: 'PRIMARY' | 'BACKUP'; address: string}
-type Selected = {device_id: string; address_id: string; label: string}
+type Selected = {device_id: string; address_id: string; label: string; unavailable?:boolean}
 const open = ref(false), loading = ref(false), addressLoading = ref(false), listenerLoading = ref(false), starting = ref(false)
 const search = ref(''), devices = ref<IntegerCatalogDevice[]>([]), next = ref<IntegerWireId | null>(null)
 const deviceId = ref(''), addresses = ref<Address[]>([]), addressId = ref('')
@@ -20,11 +20,13 @@ const pingTargets = ref<Selected[]>([]), heartbeatTargets = ref<Selected[]>([])
 const useSyslog = ref(false), listener = ref<IntegerSyslogSavedListener>(), error = ref(''), message = ref('')
 const catalogError = ref(''), listenerError = ref('')
 const result = ref<IntegerUnattendedStartResult['start_results']>([])
+const savedPlan=ref<IntegerSavedUnattendedPlanResponse>(),planEnabled=ref(false),planLoading=ref(false),planSaving=ref(false)
+const planNotice=ref(''),planError=ref('')
 const reviewRequired = ref(false)
 const repeat = ref(true), periodSeconds = ref(5)
 const finiteSelected = computed(() => pingTargets.value.length > 0 || heartbeatTargets.value.length > 0)
 const validPeriod = computed(() => Number.isInteger(periodSeconds.value) && periodSeconds.value>=1 && periodSeconds.value<=3600)
-let catalogRequest: AbortController | undefined, listenerRequest: AbortController | undefined, addressRequest: AbortController | undefined, startRequest: AbortController | undefined
+let catalogRequest: AbortController | undefined, listenerRequest: AbortController | undefined, addressRequest: AbortController | undefined, startRequest: AbortController | undefined, planRequest:AbortController|undefined
 const scopeKey = computed(() => props.scope ? String(props.scope.siteId)+'/'+props.scope.launchId : '')
 const selected = computed<Selected | undefined>(() => {
   const device = devices.value.find(row => integerQuickPingIdText(row.device_id) === deviceId.value)
@@ -33,7 +35,8 @@ const selected = computed<Selected | undefined>(() => {
 })
 const heartbeatContains = computed(() => !!selected.value && heartbeatTargets.value.some(row=>row.device_id===selected.value!.device_id && row.address_id===selected.value!.address_id))
 const pingContains = computed(() => !!selected.value && pingTargets.value.some(row => row.device_id===selected.value!.device_id && row.address_id===selected.value!.address_id))
-const canStart = computed(() => props.available && !starting.value && !reviewRequired.value
+const unavailableTargets=computed(()=>[...pingTargets.value,...heartbeatTargets.value].filter(row=>row.unavailable).length)
+const canStart = computed(() => props.available && !starting.value && !planSaving.value && !reviewRequired.value && !unavailableTargets.value
   && (finiteSelected.value || useSyslog.value) && (!finiteSelected.value || !loading.value && !addressLoading.value)
   && (!useSyslog.value || !!listener.value && !listenerLoading.value)
   && (!finiteSelected.value || !repeat.value || validPeriod.value))
@@ -97,8 +100,9 @@ watch(deviceId, async value=>{
   finally {if(request===addressRequest){addressLoading.value=false;addressRequest=undefined}}
 })
 function reset() {
-  catalogRequest?.abort();listenerRequest?.abort();addressRequest?.abort();startRequest?.abort()
-  catalogRequest=undefined;listenerRequest=undefined;addressRequest=undefined;startRequest=undefined
+  catalogRequest?.abort();listenerRequest?.abort();addressRequest?.abort();startRequest?.abort();planRequest?.abort()
+  catalogRequest=undefined;listenerRequest=undefined;addressRequest=undefined;startRequest=undefined;planRequest=undefined
+  savedPlan.value=undefined;planEnabled.value=false;planLoading.value=false;planSaving.value=false;planNotice.value='';planError.value=''
   devices.value=[];next.value=null;deviceId.value='';addressId.value='';addresses.value=[]
   pingTargets.value=[];heartbeatTargets.value=[];listener.value=undefined;useSyslog.value=false
   result.value=[];error.value='';catalogError.value='';listenerError.value='';message.value='';open.value=false;loading.value=false;listenerLoading.value=false;addressLoading.value=false;reviewRequired.value=false;repeat.value=true;periodSeconds.value=5
@@ -145,7 +149,79 @@ async function start() {
     if(startRequest===request){startRequest=undefined;starting.value=false;emit('pending',false);emit('changed')}
   }
 }
-function refreshSources(){void loadDevices();void loadListener()}
+async function readPlanInfo(){
+  const scope=props.scope
+  if(!scope||planSaving.value)return
+  planRequest?.abort()
+  const request=planRequest=new AbortController()
+  planLoading.value=true;planError.value=''
+  try{
+    const saved=await getIntegerSavedUnattendedPlan(scope,request.signal)
+    if(request!==planRequest||!matches(scope,saved))return
+    savedPlan.value=saved;planEnabled.value=true
+  }catch{
+    if(request===planRequest&&!request.signal.aborted){
+      // An older/native backend without the verified persistent capability
+      // cannot expose a working Save. Keep ordinary collection independent.
+      if(planEnabled.value)planError.value='已保存方案暂不可核实，请刷新后再保存。'
+      savedPlan.value=undefined
+    }
+  }finally{if(request===planRequest){planRequest=undefined;planLoading.value=false}}
+}
+function selectedFromReview(row:IntegerSavedPlanReviewedTarget):Selected{
+  const label=row.device_name||'待核实设备'
+  if(row.state==='UNAVAILABLE')return {device_id:String(row.device_id),address_id:String(row.address_id),label:label+' · 地址未核实',unavailable:true}
+  return {device_id:String(row.device_id),address_id:String(row.address_id),label:label+' · '+(row.role==='PRIMARY'?'主 ':'备 ')+row.address}
+}
+async function loadSavedPlan(){
+  if(!props.available||starting.value||planSaving.value||planLoading.value)return
+  // Read fresh Static relationships on every explicit load; never use an old
+  // returned address as collection authority, or start automatically.
+  const scope=props.scope
+  await readPlanInfo()
+  if(!scope||!savedPlan.value||!matches(scope,savedPlan.value)||!props.available||starting.value||planSaving.value)return
+  const plan=savedPlan.value.plan
+  if(!plan)return
+  pingTargets.value=plan.quick_ping_targets.map(selectedFromReview)
+  heartbeatTargets.value=plan.heartbeat_targets.map(selectedFromReview)
+  useSyslog.value=plan.syslog;repeat.value=plan.period_seconds!==null
+  periodSeconds.value=plan.period_seconds??5
+  reviewRequired.value=false;result.value=[];message.value=''
+  planNotice.value=unavailableTargets.value
+    ?'方案已读取；存在 '+unavailableTargets.value+' 个未核实目标，请移除后重新选择。'
+    :'已读取保存方案；请检查当前选择并手动启动。'
+  if(plan.syslog)void loadListener()
+}
+const canSavePlan=computed(()=>planEnabled.value&&!!savedPlan.value&&!planLoading.value&&!planSaving.value
+  &&canStart.value)
+async function savePlan(){
+  const scope=props.scope,previous=savedPlan.value
+  if(!scope||!previous||!canSavePlan.value)return
+  if(!previous.schema_ready){
+    planSaving.value=true
+    try{
+      await ElMessageBox.confirm('本局点首次保存方案将执行受控 Static 配置扩展并保留独立备份；需停止相关采集。软件不会自动停止或启动采集。继续保存？','首次保存采集方案',{type:'warning',confirmButtonText:'确认保存',cancelButtonText:'取消'})
+    }catch{return}
+    finally{planSaving.value=false}
+    if(!matches(scope,previous)||!canSavePlan.value)return
+  }
+  const plan={quick_ping_targets:pingTargets.value.map(wire),heartbeat_targets:heartbeatTargets.value.map(wire),
+    syslog:useSyslog.value,period_seconds:finiteSelected.value&&repeat.value?periodSeconds.value:null}
+  const syslogRevision=useSyslog.value?listener.value!.revision:null
+  planRequest?.abort()
+  const request=planRequest=new AbortController()
+  planSaving.value=true;planNotice.value='';planError.value=''
+  try{
+    const saved=await saveIntegerUnattendedPlan(scope,plan,previous.revision,syslogRevision,request.signal)
+    if(request!==planRequest||!matches(scope,saved))return
+    savedPlan.value=saved;planNotice.value='采集方案已保存并确认回读；不会自动启动。'
+  }catch{
+    if(request===planRequest&&!request.signal.aborted){
+      savedPlan.value=undefined;planError.value='采集方案保存未确认；请刷新已保存方案，勿直接重复覆盖。'
+    }
+  }finally{if(request===planRequest){planRequest=undefined;planSaving.value=false}}
+}
+function refreshSources(){void loadDevices();void loadListener();void readPlanInfo()}
 function showConfiguration() { open.value=!open.value;if(open.value) refreshSources() }
 function newSelection(){pingTargets.value=[];heartbeatTargets.value=[];useSyslog.value=false;result.value=[];message.value='';reviewRequired.value=false;refreshSources()}
 const sourceNames={quick_ping:'快速 Ping',heartbeat:'Heartbeat',syslog:'Syslog'}
@@ -179,7 +255,7 @@ const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部�
         <span>Heartbeat 不同设备在共享预算内并行，同设备主备依次，快速 Ping 与多地址 Heartbeat 分批执行。</span>
       </div>
       <div class="ground-plan-row">
-        <el-checkbox v-model="useSyslog" :disabled="starting || !listener">同时启动 Syslog</el-checkbox>
+        <el-checkbox v-model="useSyslog" :disabled="starting || (!listener && !useSyslog)">同时启动 Syslog</el-checkbox>
         <span v-if="listener">{{listener.address}}:{{listener.port}} · {{[listener.tcp_enabled?'TCP':'',listener.udp_enabled?'UDP':''].filter(Boolean).join(' / ')}}</span>
         <span v-else>{{listenerLoading?'读取监听配置中':'尚未读取已保存的监听配置'}}</span>
         <el-button :disabled="starting || listenerLoading" @click="loadListener">刷新监听配置</el-button>
@@ -189,6 +265,16 @@ const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部�
         <el-checkbox v-model="repeat" :disabled="starting">持续监测</el-checkbox>
         <label v-if="repeat">每轮结束后等待 <input v-model.number="periodSeconds" type="number" min="1" max="3600" step="1" :disabled="starting" data-testid="ground-plan-period"/> 秒</label>
         <span>每轮执行独立的真实任务，等待上轮排空后才继续，不积压补跑。</span>
+      </div>
+      <p v-if="unavailableTargets" role="alert">有 {{ unavailableTargets }} 个目标未通过当前局点核实；请移除后重新选择管理地址。</p>
+      <div v-if="planEnabled" class="ground-plan-row" data-testid="ground-saved-plan">
+        <el-button :disabled="!available || starting || planLoading || planSaving" @click="readPlanInfo">刷新已保存方案</el-button>
+        <el-button :disabled="!available || starting || planLoading || planSaving || !savedPlan?.plan" data-testid="ground-plan-load" @click="loadSavedPlan">读取已保存方案</el-button>
+        <el-button :disabled="!canSavePlan" :loading="planSaving" data-testid="ground-plan-save" @click="savePlan">保存当前方案</el-button>
+        <span v-if="savedPlan && !savedPlan.plan">当前没有已保存方案。</span>
+        <span v-if="savedPlan && !savedPlan.schema_ready">首次保存需要受控配置扩展及备份，不会自动停止采集。</span>
+        <span v-if="planNotice" role="status">{{ planNotice }}</span>
+        <span v-if="planError" role="alert">{{ planError }}</span>
       </div>
       <el-button type="primary" :loading="starting" :disabled="!canStart" data-testid="ground-plan-start" @click="start">启动所选采集业务</el-button>
       <el-button v-if="reviewRequired && !starting" :disabled="!available" @click="newSelection">重新选择新任务</el-button>
