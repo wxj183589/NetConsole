@@ -39,7 +39,7 @@ def _observation_evidence(item, payload, receipt, *, original_receipt, origin):
     }
 
 
-def _verified_command(site, root, item, *, include_raw=False):
+def _verified_command(site, root, item, *, include_raw=False, allow_switch_raw_only=False):
     ac = item.operation == "AC_MESH_LINK"
     switch = item.operation == "MR_MESH_SWITCH_HISTORY"
     if item.operation not in {"MR_MESH_LINK","AC_MESH_LINK","MR_MESH_SWITCH_HISTORY"}:
@@ -49,9 +49,12 @@ def _verified_command(site, root, item, *, include_raw=False):
         domain_name,kind,wire_command,parser = "ac_mesh_link","ac-mesh-link-v9",C08_MESH_V9,None
     else:
         domain_name,kind,wire_command,parser = mr_command_contract(item.operation)
+    raw_only = switch and allow_switch_raw_only and item.outcome == "RAW_ONLY"
+    if raw_only and item.fact_count is not None:
+        raise ValueError("RAW_ONLY command cannot claim a fact count")
     task = read_collection_task(site, item.task_id)
     if task is None or (task.session_id,task.operation,task.state,task.outcome,task.fact_count,task.completed_at_ns) != (
-        item.session_id,item.operation,"COMPLETED","OBSERVED",item.fact_count,item.observed_at_ns):
+        item.session_id,item.operation,"RAW_ONLY" if raw_only else "COMPLETED","RAW_ONLY" if raw_only else "OBSERVED",item.fact_count,item.observed_at_ns):
         raise ValueError("MR terminal Tasks mismatch")
     match = re.fullmatch(rf"{domain_name}/session-([1-9][0-9]*)/([1-9][0-9]*)\.raw",item.raw_locator or "")
     if match is None or int(match[1]) != item.session_id:
@@ -95,6 +98,13 @@ def _verified_command(site, root, item, *, include_raw=False):
                 site,target_identity,item.task_id,item.session_id,**({} if ac else {"operation":item.operation}))
             if exact != task:
                 raise ValueError("Mesh-Link exact admission changed")
+        if raw_only:
+            command={"task_id":encode_id(item.task_id),"session_id":encode_id(item.session_id),
+                     "received_ns":str(item.observed_at_ns),"source_id":encode_id(item.source_id),
+                     "generation_id":encode_id(item.generation_id),"observed_address":expected["address"],
+                     **_observation_evidence(item,payload,body,original_receipt=body,origin="NATIVE_CAPTURE"),
+                     "observation_semantics":"RAW_ONLY_UNPARSED","observations":[]}
+            return (command,payload,body) if include_raw else command
         if ac:
             projection = SimpleNamespace(slot=SimpleNamespace(session_id=item.session_id,sequence=sequence,target=target_identity),
                                          receipt_sha256=item.raw_receipt_sha256)
@@ -163,7 +173,7 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
     @app.get(_SWITCH_PATH)
     def history(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,address_id:str,
                 role:str,from_ns:str,before_ns:str,after_ns:str|None=None,after_task_id:str|None=None,
-                limit:int=Query(4,ge=1,le=8)):
+                limit:int=Query(4,ge=1,le=8),outcome:str="OBSERVED"):
         operation = {_AC_PATH:"AC_MESH_LINK",_SWITCH_PATH:"MR_MESH_SWITCH_HISTORY"}.get(request.url.path,"MR_MESH_LINK")
         response.headers.update(_NO_STORE)
         if getattr(request.state,"desktop_session_authenticated",False) is not True:
@@ -176,7 +186,9 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
             return require_id(int(value))
         try:
             keys=[k for k,_ in request.query_params.multi_items()]
-            if len(keys)!=len(set(keys)) or set(keys)-{"site_id","requested_launch_id","device_id","address_id","role","from_ns","before_ns","after_ns","after_task_id","limit"}:
+            if len(keys)!=len(set(keys)) or set(keys)-{"site_id","requested_launch_id","device_id","address_id","role","from_ns","before_ns","after_ns","after_task_id","limit","outcome"}:
+                raise ValueError("invalid keys")
+            if ("outcome" in keys and operation!="MR_MESH_SWITCH_HISTORY") or outcome not in {"OBSERVED","RAW_ONLY"}:
                 raise ValueError("invalid keys")
             device,address,start,end=map(number,(device_id,address_id,from_ns,before_ns))
             if role not in {"PRIMARY","BACKUP"} or not 0<end-start<=31*86400*10**9 or (after_ns is None)!=(after_task_id is None):
@@ -190,8 +202,8 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
             with runtime.hold_site() as (site,root,_held), runtime.hold_local_source(site) as identity:
                 _require_enrolled_history_target(site,device,address,role)
                 page,more=read_native_mesh_history_page(site,operation=operation,device_id=device,address_id=address,role=role,
-                    source_id=identity.source_id,generation_id=identity.generation_id,start=start,before=end,after=after,limit=limit)
-                items=[_verified_command(site,root,item) for item in page]
+                    source_id=identity.source_id,generation_id=identity.generation_id,start=start,before=end,after=after,limit=limit,outcome=outcome)
+                items=[_verified_command(site,root,item,allow_switch_raw_only=outcome=="RAW_ONLY") for item in page]
         except PermissionError:
             raise HTTPException(403,"MR history scope or native evidence unavailable",headers=_NO_STORE) from None
         except (ValueError,TypeError,LookupError,OSError,RuntimeError,DatabaseError):
@@ -200,7 +212,7 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
             raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
         return {"site_id":encode_id(runtime.enrollment.site_id),"launch_id":runtime.launch_id,"device_id":encode_id(device),
                 "address_id":encode_id(address),"role":role,"from_ns":from_ns,"before_ns":before_ns,
-                "operation":operation,"evidence":"NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED","items":items,"has_more":more,
+                "operation":operation,"evidence":"NATIVE_LOCAL_SOURCE_TASKS_RAW_ONLY_RECONCILED" if outcome=="RAW_ONLY" else "NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED","items":items,"has_more":more,
                 "next_cursor":None if not more else {"received_ns":items[-1]["received_ns"],"task_id":items[-1]["task_id"]}}
 
     @app.get(_SWITCH_PATH+"/{task_id}/raw")
@@ -225,10 +237,10 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
             with runtime.hold_site() as (site,root,_held),runtime.hold_local_source(site) as identity:
                 _require_enrolled_history_target(site,device,address,role)
                 item=read_collection_history_task(site,task)
-                if item is None or (item.operation,item.device_id,item.address_id,item.role,item.source_id,item.generation_id,item.outcome)!=(
-                        "MR_MESH_SWITCH_HISTORY",device,address,role,identity.source_id,identity.generation_id,"OBSERVED"):
+                if item is None or (item.operation,item.device_id,item.address_id,item.role,item.source_id,item.generation_id)!=(
+                        "MR_MESH_SWITCH_HISTORY",device,address,role,identity.source_id,identity.generation_id) or item.outcome not in {"OBSERVED","RAW_ONLY"}:
                     raise PermissionError("exact native switch-history scope required")
-                _,payload,receipt=_verified_command(site,root,item,include_raw=True)
+                _,payload,receipt=_verified_command(site,root,item,include_raw=True,allow_switch_raw_only=True)
         except PermissionError:
             raise HTTPException(403,"MR switch-history Raw scope unavailable",headers=_NO_STORE) from None
         except (ValueError,TypeError,LookupError,OSError,RuntimeError,DatabaseError):

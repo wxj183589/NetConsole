@@ -32,14 +32,15 @@ it('reads actual reported device-clock text, requests the distinct native operat
     if(path.startsWith('/api/v2/integer/unattended/tasks'))throw new Error('no running task')
     const url=new URL(path,'http://localhost')
     const peer=url.pathname.endsWith('mr-mesh-switch-history-return/observations')
+    const rawOnly=url.searchParams.get('outcome')==='RAW_ONLY'
     expect(url.pathname).toBe('/api/v2/integer/history-index/'+(peer?'mr-mesh-switch-history-return/observations':'mr-mesh-switch-history'))
     expect(url.searchParams.get('device_id')).toBe('31')
     expect(url.searchParams.get('address_id')).toBe('44')
     expect(url.searchParams.get('role')).toBe('BACKUP')
     return {site_id:'41',launch_id:binding.launchId,device_id:wrong?'32':'31',address_id:'44',role:'BACKUP',
-      operation:'MR_MESH_SWITCH_HISTORY',evidence:peer?'MACHINE_RETURN_TASKS_RAW_FACTS_RECONCILED':'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED',has_more:false,next_cursor:null,
+      operation:'MR_MESH_SWITCH_HISTORY',evidence:peer?'MACHINE_RETURN_TASKS_RAW_FACTS_RECONCILED':rawOnly?'NATIVE_LOCAL_SOURCE_TASKS_RAW_ONLY_RECONCILED':'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED',has_more:false,next_cursor:null,
       items:[{task_id:9,session_id:11,received_ns:'1797897600123456789',historical_role:'BACKUP',origin:peer?'MACHINE_RETURN':'NATIVE_CAPTURE',source_id:peer?2:1,generation_id:peer?3:1,raw_receipt_sha256:'a'.repeat(64),raw_sha256:digest,
-        observation_semantics:'DEVICE_REPORTED_SWITCH_HISTORY',observations:[{ordinal:1,peer_name:'AP',peer_mac:'bc5a-3457-cdef',reported_role:'A',
+        observation_semantics:rawOnly?'RAW_ONLY_UNPARSED':'DEVICE_REPORTED_SWITCH_HISTORY',observations:rawOnly?[]:[{ordinal:1,peer_name:'AP',peer_mac:'bc5a-3457-cdef',reported_role:'A',
           reported_reason:'Better RSSI',in_rssi:54,out_rssi:0,reported_switched_at:'12-31 23:59:59',reported_active_time:'00h 00m 07s',
           event_at_ns:null,ap_device_id:null,ap_identity_state:'UNKNOWN'}]}]}
   })
@@ -64,5 +65,13 @@ it('reads actual reported device-clock text, requests the distinct native operat
   await wrapper.get('[data-testid="mr-switch-history-raw"]').trigger('click');await flushPromises()
   await vi.waitFor(()=>expect(wrapper.text()).toContain(original.trim()))
   expect(vi.mocked(fetch).mock.calls.at(-1)?.[0]).toContain('mr-mesh-switch-history-return/9/raw')
+  await wrapper.findAll('select')[0]!.setValue('NATIVE_CAPTURE');await flushPromises()
+  runtime.collect.mockResolvedValueOnce({status:'raw_only'})
+  await wrapper.get('[data-testid="mr-switch-history-collect"]').trigger('click');await flushPromises()
+  expect(wrapper.findComponent(NcDataTable).exists()).toBe(false)
+  expect(wrapper.text()).toContain('仅原始，未确认结构化记录')
+  expect(vi.mocked(apiRequest).mock.calls.some(([url])=>url.includes('outcome=RAW_ONLY'))).toBe(true)
+  await wrapper.get('[data-testid="mr-switch-history-raw"]').trigger('click');await flushPromises()
+  await vi.waitFor(()=>expect(wrapper.text()).toContain(original.trim()))
   wrapper.unmount()
 })
