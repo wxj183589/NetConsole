@@ -2,6 +2,7 @@
 from contextlib import closing, contextmanager
 from io import StringIO
 import json
+import sqlite3
 from threading import Event
 
 from fastapi.testclient import TestClient
@@ -18,6 +19,8 @@ from netconsole.backend import v2_persistent_catalog as product
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
+from netconsole.repositories.v2_persistent_switch_ports import read_switch_port_current
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
 from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL
@@ -151,6 +154,48 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
             assert int(current["observed_at_ns"])==proof.item.observed_at_ns
             assert client.get(path,params=params|{"address_id":str(primary)},headers=headers).json()["status"]=="absent"
             assert owner.task_snapshot()["tasks"][0]["operation"]=="SWITCH_PORT_INVENTORY"
+            view = _ReadOnlySite(site.directory, site.site_id, Event())
+            previous = read_switch_port_current(view, device_id=device, address_id=backup)
+            view.closed.set()
+            changed_command = next(reversed(outputs))
+            complete_outputs = outputs | {changed_command: outputs[changed_command] + "\n"}
+            commit_finish = collection_tasks._commit_collection_finish
+            injected = []
+
+            def fail_after_terminal_writes(db, task_site, task, **terminal):
+                commit_finish(db, task_site, task, **terminal)
+                if task.operation == "SWITCH_PORT_INVENTORY" and terminal["outcome"] == "OBSERVED":
+                    assert calls[-1] == "closed"
+                    injected.append(task.task_id)
+                    raise sqlite3.OperationalError("injected switch port terminal write failure")
+
+            with monkeypatch.context() as fault:
+                fault.setattr(collection_tasks, "_commit_collection_finish", fail_after_terminal_writes)
+                fault.setitem(outputs, changed_command, complete_outputs[changed_command])
+                dispatch = "0123456789abcdef" * 2
+                prepared = prepare(dispatch)
+                assert prepared["status"] == "prepared"
+                assert private({"command": "provide-switch-port-inventory-credential", "request_id": dispatch,
+                    "scope": prepared["scope"], "port": 22, "username": "fixture", "password": "synthetic"})["status"] == "accepted"
+                rolled_back = client.post(path + "/collect", params=params,
+                    headers=headers | {"x-netconsole-switch-port-request": dispatch})
+                assert rolled_back.status_code == 200 and rolled_back.json()["status"] == "raw_only", rolled_back.text
+
+            fault_task = int(rolled_back.json()["task_id"])
+            assert injected == [fault_task]
+            retained = owner.read_collection_evidence(fault_task)
+            assert [item["output"] for item in json.loads(retained.payload)["commands"]] == list(complete_outputs.values())
+            assert retained.task.state == retained.item.outcome == "RAW_ONLY"
+            assert retained.item.fact_count is None
+            cold_fault_view = _ReadOnlySite(site.directory, site.site_id, Event())
+            try:
+                assert read_switch_port_current(cold_fault_view, device_id=device, address_id=backup) == previous
+                with closing(cold_fault_view._open("history")) as db:
+                    assert db.execute("SELECT task_id FROM switch_port_facts").fetchall() == [(int(task_id),)]
+                    assert db.execute("SELECT outcome,raw_receipt_sha256 FROM collection_history_index WHERE task_id=?",
+                        (fault_task,)).fetchone() == ("RAW_ONLY", retained.item.raw_receipt_sha256)
+            finally:
+                cold_fault_view.closed.set()
             outputs[ports._COMMANDS[1]]="% Unrecognized command"
             next_scope=prepare("c"*32)["scope"]
             assert private({"command":"provide-switch-port-inventory-credential","request_id":"c"*32,

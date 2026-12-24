@@ -6,6 +6,7 @@ from contextlib import closing, nullcontext
 import json
 import re
 import sqlite3
+from threading import Event
 
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.core.v2_switch_port_snapshot import canonicalize_switch_ports
@@ -13,6 +14,7 @@ from netconsole.repositories.v2_integer_foundation import (
     _SCHEMA_VERSION, _SWITCH_PORT_CURRENT_DDL, _SWITCH_PORT_FACTS_DDL,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _ReadOnlySite
+from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _CURRENT_COLUMNS = frozenset({
@@ -64,12 +66,13 @@ def _port_transaction_guard(site):
     return site.transaction_guard() if isinstance(site, _ReadOnlySite) else nullcontext()
 
 
-def _target_is_current(site, device_id: int, address_id: int, source_id: int, generation_id: int) -> None:
+def _target_is_current(site, device_id: int, address_id: int, source_id: int, generation_id: int, *, role=None) -> None:
     with _port_transaction_guard(site), closing(site._open("static")) as static:
         row = static.execute(
             """SELECT 1 FROM devices AS d JOIN management_addresses AS a USING(device_id)
-               WHERE d.device_id=? AND d.kind='switch' AND d.retired=0 AND a.address_id=?""",
-            (device_id, address_id),
+               WHERE d.device_id=? AND d.kind='switch' AND d.retired=0 AND a.address_id=?
+                 AND (? IS NULL OR a.role=?)""",
+            (device_id, address_id, role, role),
         ).fetchone()
         if row is None:
             raise LookupError("switch port target is not enrolled")
@@ -95,6 +98,81 @@ def _read_ports(raw: str) -> tuple[dict[str, object | None], ...]:
     except (TypeError, ValueError) as exc:
         raise ValueError("stored switch port facts are not valid JSON") from exc
     return _canonical_ports(value)
+
+
+def _write_snapshot(db, history_schema, fact_row, current_row):
+    fact_table = "switch_port_facts" if history_schema == "main" else f"{history_schema}.switch_port_facts"
+    read_fact = (
+        "SELECT task_id,session_id,site_id,device_id,address_id,source_id,generation_id,observed_at_ns,evidence,ports_json "
+        f"FROM {fact_table} WHERE task_id=?"
+    )
+    read_current = (
+        "SELECT device_id,address_id,source_id,generation_id,observed_at_ns,evidence,ports_json "
+        "FROM dynamic_db.switch_port_current WHERE device_id=? AND address_id=?"
+    )
+    prior_fact = db.execute(read_fact, fact_row[:1]).fetchone()
+    if prior_fact is not None and prior_fact != fact_row:
+        raise ValueError("switch port task already has a different immutable fact")
+    prior = db.execute(read_current, current_row[:2]).fetchone()
+    if prior is not None and prior != current_row and (
+        current_row[4] <= prior[4] or (current_row[2] == prior[2] and current_row[3] < prior[3])
+    ):
+        raise ValueError("switch port current snapshot is stale or conflicts at the same timestamp")
+    if prior is None:
+        db.execute(
+            """INSERT INTO dynamic_db.switch_port_current(
+               device_id,address_id,source_id,generation_id,observed_at_ns,evidence,ports_json
+            ) VALUES (?,?,?,?,?,?,?)""", current_row,
+        )
+    elif prior != current_row:
+        db.execute(
+            """UPDATE dynamic_db.switch_port_current SET source_id=?,generation_id=?,observed_at_ns=?,evidence=?,ports_json=?
+               WHERE device_id=? AND address_id=?""",
+            (*current_row[2:], *current_row[:2]),
+        )
+    if prior_fact is None:
+        db.execute(
+            f"""INSERT INTO {fact_table}(
+               task_id,session_id,site_id,device_id,address_id,source_id,generation_id,observed_at_ns,evidence,ports_json
+            ) VALUES (?,?,?,?,?,?,?,?,?,?)""", fact_row,
+        )
+    if db.execute(read_fact, fact_row[:1]).fetchone() != fact_row or (
+        db.execute(read_current, current_row[:2]).fetchone() != current_row
+    ):
+        raise ValueError("switch port staged snapshot differs from the exact Raw projection")
+
+
+def commit_terminal_switch_port_snapshot(
+    site, admission: collection_tasks.CollectionAdmission, *, observed_at_ns: int, evidence: str,
+    ports: tuple[dict[str, object | None], ...], raw_receipt_sha256: str, raw_file_id: str, receipt_file_id: str,
+    stop: Event | None = None,
+) -> int:
+    """Publish one exact local port snapshot with its Tasks and History proof."""
+    if not site.active() or admission.operation != "SWITCH_PORT_INVENTORY" or admission.role not in {"PRIMARY", "BACKUP"}:
+        raise ValueError("switch port publication requires the exact active admission")
+    if type(evidence) is not str or _HEX64.fullmatch(evidence) is None:
+        raise ValueError("switch port facts require a Raw SHA-256 digest")
+    current_row = (
+        require_id(admission.device_id), require_id(admission.address_id), require_id(admission.source_id),
+        require_id(admission.generation_id), require_id(observed_at_ns), evidence, _ports_json(ports),
+    )
+    prepared = collection_tasks._prepare_collection_finish(
+        site, admission, outcome="OBSERVED", fact_count=len(ports), raw_receipt_sha256=raw_receipt_sha256,
+        raw_file_id=raw_file_id, receipt_file_id=receipt_file_id,
+        raw_locator=f"switch_port_inventory/session-{admission.session_id}/1.raw", observed_at_ns=observed_at_ns,
+    )
+    with _port_transaction_guard(site):
+        _target_is_current(site, *current_row[:4], role=admission.role)
+        with collection_tasks._tasks_history_transaction(site, include_dynamic=True) as db:
+            if db.execute("SELECT state FROM tasks WHERE task_id=?", (admission.task_id,)).fetchone() != ("RUNNING",):
+                raise PermissionError("switch port terminal commit requires the exact running task")
+            _qualify(db, site.site_id, "switch_port_facts", _FACT_COLUMNS, "history", schema="history_db")
+            _qualify(db, site.site_id, "switch_port_current", _CURRENT_COLUMNS, "dynamic", schema="dynamic_db")
+            _write_snapshot(db, "history_db", (admission.task_id, admission.session_id, site.site_id, *current_row), current_row)
+            collection_tasks._commit_collection_finish(db, site, admission, **prepared)
+            if stop is not None and stop.is_set():
+                raise InterruptedError("switch port collection stopped before terminal commit")
+    return len(ports)
 
 
 def publish_switch_port_snapshot(
@@ -131,37 +209,7 @@ def publish_switch_port_snapshot(
                 try:
                     _qualify(history, site.site_id, "switch_port_facts", _FACT_COLUMNS, "history")
                     _qualify(history, site.site_id, "switch_port_current", _CURRENT_COLUMNS, "dynamic", schema="dynamic_db")
-                    prior_fact = history.execute(
-                        "SELECT task_id,session_id,site_id,device_id,address_id,source_id,generation_id,observed_at_ns,evidence,ports_json "
-                        "FROM switch_port_facts WHERE task_id=?", (task_id,),
-                    ).fetchone()
-                    if prior_fact is not None and prior_fact != fact_row:
-                        raise ValueError("switch port task already has a different immutable fact")
-                    prior = history.execute(
-                        "SELECT device_id,address_id,source_id,generation_id,observed_at_ns,evidence,ports_json "
-                        "FROM dynamic_db.switch_port_current WHERE device_id=? AND address_id=?", (device_id, address_id),
-                    ).fetchone()
-                    if prior is not None and prior != current_row:
-                        if stamp <= prior[4] or (source_id == prior[2] and generation_id < prior[3]):
-                            raise ValueError("switch port current snapshot is stale or conflicts at the same timestamp")
-                    if prior is None:
-                        history.execute(
-                            """INSERT INTO dynamic_db.switch_port_current(
-                               device_id,address_id,source_id,generation_id,observed_at_ns,evidence,ports_json
-                            ) VALUES (?,?,?,?,?,?,?)""", current_row,
-                        )
-                    elif prior != current_row:
-                        history.execute(
-                            """UPDATE dynamic_db.switch_port_current SET source_id=?,generation_id=?,observed_at_ns=?,evidence=?,ports_json=?
-                               WHERE device_id=? AND address_id=?""",
-                            (source_id, generation_id, stamp, evidence, ports_json, device_id, address_id),
-                        )
-                    if prior_fact is None:
-                        history.execute(
-                            """INSERT INTO switch_port_facts(
-                               task_id,session_id,site_id,device_id,address_id,source_id,generation_id,observed_at_ns,evidence,ports_json
-                            ) VALUES (?,?,?,?,?,?,?,?,?,?)""", fact_row,
-                        )
+                    _write_snapshot(history, "main", fact_row, current_row)
                     history.execute("COMMIT")
                 except BaseException:
                     if history.in_transaction:
