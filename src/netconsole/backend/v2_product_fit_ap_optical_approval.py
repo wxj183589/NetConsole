@@ -20,7 +20,8 @@ from netconsole.application.rail_transit.v2_persistent_fit_ap import (
     ApprovedH3cFitApOpticalCollector, FitApOpticalCapture, TrustedFitApTargetApproval,
 )
 from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import (
-    ApprovedFitApOpticalSlot, NativeFitApOpticalDeferred, run_native_fit_ap_optical,
+    ApprovedFitApOpticalSlot, NativeFitApOpticalDeferred,
+    analyze_captured_fit_ap_optical, capture_native_fit_ap_optical,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
@@ -333,9 +334,8 @@ class ProductFitApOpticalOwner:
                 try:
                     self._claim(grant, evidence)
                     if self._collector is not None:
-                        witness, count = run_native_fit_ap_optical(
+                        drain_witness = capture_native_fit_ap_optical(
                             grant.slot, collect=self._collector, budget=self._budget, sample=self._sample, stop=self._stop,
-                            revalidate=self._revalidate_analysis, retain_unconfirmed=self._retain_unconfirmed,
                         )
                     else:
                         try:
@@ -343,22 +343,22 @@ class ProductFitApOpticalOwner:
                                 grant.slot, credential_provider=self._credential_provider,
                                 budget=self._budget, sample=self._sample, stop=self._stop,
                             ) as session:
-                                try:
-                                    witness, count = run_native_fit_ap_optical(
-                                        grant.slot, collect=ApprovedH3cFitApOpticalCollector(grant.slot.target, session),
-                                        budget=self._budget, sample=self._sample, stop=self._stop,
-                                        revalidate=self._revalidate_analysis, retain_unconfirmed=self._retain_unconfirmed,
-                                    )
-                                    drain_witness=witness
-                                except NativeFitApOpticalDeferred as deferred:
-                                    drain_witness=deferred.projection
-                                    raise
+                                drain_witness = capture_native_fit_ap_optical(
+                                    grant.slot, collect=ApprovedH3cFitApOpticalCollector(grant.slot.target, session),
+                                    budget=self._budget, sample=self._sample, stop=self._stop,
+                                )
                         except HostFitApSshCloseUnconfirmed as exc:
                             self._close_unconfirmed = True
                             self._drain_probe=exc.take_exit_probe()
                             self._drain_admission=admission
                             self._drain_index_ids=index_ids
                             raise
+                    witness = drain_witness
+                    count = analyze_captured_fit_ap_optical(
+                        witness, budget=self._budget, sample=self._sample, stop=self._stop,
+                        revalidate=self._revalidate_analysis, retain_unconfirmed=self._retain_unconfirmed,
+                        admission=admission,
+                    )
                 except NativeFitApOpticalDeferred as deferred:
                     result = {
                         "status": "raw_only", "task_id": encode_id(admission.task_id),
@@ -424,16 +424,6 @@ class ProductFitApOpticalOwner:
                     "raw_receipt_sha256": witness.receipt_sha256,
                     "raw_file_id": grant.slot.raw_file_id, "receipt_file_id": grant.slot.receipt_file_id,
                 }
-                with _reserve_persistent_v2_collector(
-                    grant.slot.target.reservation, approved_static_file_id=grant.slot.static_file_id,
-                ) as task_site:
-                    finish_collection_task(
-                        task_site, admission, outcome="OBSERVED", fact_count=count,
-                        raw_receipt_sha256=witness.receipt_sha256, raw_file_id=grant.slot.raw_file_id,
-                        receipt_file_id=grant.slot.receipt_file_id,
-                        raw_locator=f"fit_ap_optical/session-{grant.slot.capture.session_id}/{grant.slot.capture.sequence}.raw",
-                        observed_at_ns=time_ns(),
-                    )
                 self._readback = ExactFiniteCollectionReadback(
                     admission, index_ids, "OBSERVED", count, witness.receipt_sha256,
                     grant.slot.raw_directory_id, grant.slot.raw_file_id, grant.slot.receipt_file_id,

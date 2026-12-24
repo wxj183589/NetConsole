@@ -791,6 +791,8 @@ def test_single_optical_recovery_requires_original_private_dispatch_and_closed_n
             assert client.post(path+"/recover",params=query,headers=headers).status_code==403
             assert client.post(path+"/recover",params=query,headers=headers|{"x-netconsole-optical-request":"f"*32}).status_code==403
             assert client.post(path+"/recover",params=query,headers=headers|{"x-netconsole-optical-request":dispatch}).json()["status"]=="unconfirmed"
+            with closing(f.site._open("dynamic")) as db:
+                assert db.execute("SELECT count(*) FROM fit_ap_optical_current").fetchone() == (0,)
             closed.set()
             assert client.post(path+"/recover",params=query,headers=headers|{"x-netconsole-optical-request":dispatch}).json()["status"]=="drained"
             assert f.calls==["display transceiver diagnosis interface","closed"]
@@ -1310,6 +1312,64 @@ def test_native_optical_cold_missing_profile_rechecks_current(ordinary):
     assert len(f.calls) == 2
 
 
+def test_optical_atomic_failure_keeps_prior_observation_across_restart(ordinary, monkeypatch):
+    from netconsole.repositories import v2_persistent_fit_ap_optical as repository
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence, read_collection_task
+
+    f = ordinary
+    token = "b" * 32
+    headers = {DESKTOP_SESSION_HEADER: token}
+    path = "/api/v2/integer/catalog/fit-ap-optical"
+    params = {"site_id": str(f.site.site_id), "requested_launch_id": f.launch,
+              "fit_ap_id": str(f.ap), "address_id": str(f.backup)}
+
+    def app_for(runtime, owner, scheduler):
+        app = FastAPI()
+        app.add_middleware(DesktopSessionMiddleware, token=token)
+        view = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static",))
+        install_persistent_fit_ap_optical_route(app, view, runtime.launch_id, runtime_owner=owner, scheduler=scheduler)
+        return app
+
+    def collect(client, dispatch):
+        selected = f.coordinator.prepare(f.ap, f.backup, dispatch)
+        f.coordinator.provide(dispatch, selected, 22, "fixture", "synthetic")
+        response = client.post(path + "/collect", params=params, headers=headers | {"x-netconsole-optical-request": dispatch})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    commit = repository._commit_collection_finish
+
+    def fail_before_commit(db, *args, **kwargs):
+        commit(db, *args, **kwargs)
+        raise OSError("simulated optical write interruption before commit")
+
+    with open_catalog_collection_scheduler() as scheduler, TestClient(app_for(f.runtime, f.coordinator, scheduler)) as client:
+        first = collect(client, "b" * 32)
+        assert first["status"] == "observed"
+        monkeypatch.setattr(repository, "_commit_collection_finish", fail_before_commit)
+        second = collect(client, "c" * 32)
+        assert second["status"] == "raw_only"
+    f.coordinator.request_shutdown()
+    assert f.coordinator.shutdown_drained
+    before = list(f.calls)
+    restart = admission_module.ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, "d" * 32)
+    budget = ResourceBudget()
+    cold = ProductRuntimeOpticalCoordinator(restart, "FIT_AP_OPTICAL", budget=budget,
+                                            sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+    with open_catalog_collection_scheduler() as scheduler, TestClient(app_for(restart, cold, scheduler)) as client:
+        result = client.get(path, params=params | {"requested_launch_id": restart.launch_id}, headers=headers)
+        assert result.status_code == 200 and result.json()["items"][0]["rx_dbm"] == -7.55, result.text
+        with restart.hold_site() as (site, _, __):
+            old, _, _ = read_collection_raw_evidence(site, int(first["task_id"]))
+            retained, raw, _ = read_collection_raw_evidence(site, int(second["task_id"]))
+            assert read_collection_task(site, int(second["task_id"])).state == "RAW_ONLY"
+            assert old.outcome == "OBSERVED" and retained.outcome == "RAW_ONLY" and raw
+            assert old.raw_receipt_sha256 != retained.raw_receipt_sha256
+        with closing(f.site._open("dynamic")) as db:
+            assert db.execute("SELECT evidence FROM fit_ap_optical_current").fetchall() == [(old.raw_receipt_sha256,)]
+    assert f.calls == before
+
+
 def test_native_optical_cold_current_refuses_unconfirmed_projection(ordinary,monkeypatch):
     from io import BytesIO
     from openpyxl import load_workbook
@@ -1379,15 +1439,17 @@ def test_native_optical_cold_current_refuses_unconfirmed_projection(ordinary,mon
         assert row["ap_optical_state"]=="unavailable",row
         assert row["ap_rx_power"] is None and row["ap_optical_observed_at_ns"] is None
         assert row["association_state"]=="reported_ip_match" and row["switch_device_id"]==switch
-        assert row["lldp_observed_at_ns"]=="100" and row["switch_port_observed_at_ns"]=="110"
-        assert row["link_status"]=="UP" and row["switch_rx_power"]==-3.4 and row["updated_at"]=="110"
+        # A missing local profile leaves this imported port's evidence unverified.
+        port_time, link, switch_rx = ("110", "UP", -3.4) if profile_available else (None, None, None)
+        assert row["lldp_observed_at_ns"] == "100" and row["switch_port_observed_at_ns"] == port_time
+        assert (row["link_status"], row["switch_rx_power"], row["updated_at"]) == (link, switch_rx, port_time or "100")
         assert trackside(client,launch_id,optical_state="unavailable")==row
         assert trackside(client,launch_id,optical_state="observed") is None
         if profile_available:
             assert trackside(client,launch_id,fit_ap_id=peer_ap,optical_state="observed")["ap_rx_power"]==-9.5
         rows,evidence=workbook_rows(client,launch_id,mode="selected",selected_ids=str(f.ap))
-        assert len(rows)==len(evidence)==1 and rows[0][7]==-3.4 and rows[0][9] is None
-        assert evidence[0][4:9]==("reported_ip_match","unavailable","100",None,"110")
+        assert len(rows)==len(evidence)==1 and rows[0][7]==switch_rx and rows[0][9] is None
+        assert evidence[0][4:9]==("reported_ip_match","unavailable","100",None,port_time)
         assert workbook_rows(client,launch_id,mode="filtered",ap_name=row["ap_name"],optical_state="observed")==([],[])
 
     pin_profile=profile._pin_raw_object
@@ -1457,8 +1519,11 @@ def test_native_optical_cold_current_refuses_unconfirmed_projection(ordinary,mon
             raw.write_bytes(prior[1])
         assert client.get(path,params=params,headers=headers).status_code==200
         publish=optical.publish_native_fit_ap_optical
-        def commit_then_fail(projection,*,stop=None):
-            assert publish(projection,stop=stop)>0
+        def commit_then_fail(projection, *, stop=None, admission=None):
+            # Explicitly reproduce the previously split write so the cold-read
+            # defense against historical unmatched Current data stays covered.
+            assert admission is not None
+            assert publish(projection, stop=stop) > 0
             raise OSError("injected optical post-projection interruption")
         monkeypatch.setattr(optical,"publish_native_fit_ap_optical",commit_then_fail)
         prepare(f.coordinator,"c"*32)

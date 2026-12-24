@@ -326,10 +326,10 @@ def test_native_optical_run_raw_first_and_no_late_current(native_optics, monkeyp
     if case == "stop_in_commit":
         original_qualify = repo._qualify
 
-        def qualify(db, site_id):
-            original_qualify(db, site_id)
+        def qualify(db, site_id, **kwargs):
+            original_qualify(db, site_id, **kwargs)
             db.set_trace_callback(
-                lambda statement: stop.set() if "INSERT INTO fit_ap_optical_current" in statement else None,
+                lambda statement: stop.set() if "INSERT INTO " in statement and "fit_ap_optical_current" in statement else None,
             )
 
         monkeypatch.setattr(repo, "_qualify", qualify)

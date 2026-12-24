@@ -193,8 +193,8 @@ def _tasks_history_transaction(site: _ReadOnlySite, *, include_dynamic: bool = F
                     raise ValueError("persistent collection History identity changed before commit")
                 _verify_collection_schema(db, "history", schema="history_db")
                 if include_dynamic:
-                    # Only the native LLDP publisher opts in while holding the
-                    # verified Dynamic pin. Keep on-disk Tasks as SQLite main.
+                    # Callers opt in while holding a verified Dynamic pin.
+                    # Keep on-disk Tasks as the SQLite main database.
                     db.execute("ATTACH DATABASE ? AS dynamic_db", (dynamic_path.as_uri() + "?mode=rw",))
                     if db.execute("PRAGMA dynamic_db.journal_mode").fetchone() != ("delete",):
                         raise ValueError("persistent collection Dynamic requires DELETE rollback journal mode")
