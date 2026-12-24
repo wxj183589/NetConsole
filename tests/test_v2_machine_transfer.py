@@ -2660,7 +2660,7 @@ def test_catalog_child_mesh_machine_return_schema_roundtrip(request,tmp_path,mon
     assert not duplicate.imported and duplicate.task_bindings==imported.task_bindings
 
 
-@pytest.mark.parametrize("stage",["normal","before_raw","after_facts"])
+@pytest.mark.parametrize("stage",["normal","before_raw","after_facts","after_ledger"])
 def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,enrolled,stage):
     from io import StringIO
     from types import SimpleNamespace
@@ -2712,7 +2712,65 @@ def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,e
     assert receiver.resolve_target(11,21).source_id!=source
     prior=receiver.static_receipt
     assert action(receiver,"import-ac-mesh-transfer")=="failed"
-    if stage!="normal":
+    if stage=="after_ledger":
+        original=transfer._write_ledger
+        def fail_after_ledger(*args,**kwargs):
+            original(*args,**kwargs)
+            raise OSError("injected interruption after durable ledger")
+        monkeypatch.setattr(transfer,"_write_ledger",fail_after_ledger)
+        assert action(receiver,"import-lldp-transfer")=="failed"
+        monkeypatch.setattr(transfer,"_write_ledger",original)
+        marker=recipient.directory/"raw"/"machine-transfer"/"import-pending.json"
+        pending=marker.read_bytes()
+        checkpoint=json.loads(pending)
+        assert checkpoint["inflight"] is None and len(checkpoint["tasks"])==1
+        ledger_path=transfer._ledger_path(recipient)
+        ledger_before=ledger_path.read_bytes()
+        assert json.loads(ledger_before)["packages"][0]["task_bindings"]==[checkpoint["tasks"][0][:2]]
+        raw_path,=marker.parent.glob("*.raw")
+        original_raw=raw_path.read_bytes()
+        assert original_raw==payload
+        snapshots={}
+        for domain in ("static","dynamic","tasks","history"):
+            with closing(recipient._open(domain)) as db:
+                snapshots[domain]=tuple(db.iterdump())
+        receiver=ProductRuntimeAdmission(receiver._selection,receiver._receipt,"c"*32)
+        raw_path.write_bytes(original_raw+b"tampered")
+        try:
+            assert action(receiver,"import-lldp-transfer")=="failed"
+            assert marker.read_bytes()==pending
+            assert ledger_path.read_bytes()==ledger_before
+            assert raw_path.read_bytes()==original_raw+b"tampered"
+            for domain,original_state in snapshots.items():
+                with closing(recipient._open(domain)) as db:
+                    assert tuple(db.iterdump())==original_state
+        finally:
+            raw_path.write_bytes(original_raw)
+        # A mismatched final marker is not silently removed, including a
+        # correct remote/host Task pair with the wrong persisted session.
+        for changed in ({**checkpoint,"site_id":recipient.site_id+1},
+                        {**checkpoint,"tasks":[[checkpoint["tasks"][0][0],checkpoint["tasks"][0][1],99999]]}):
+            marker.write_bytes(transfer._canonical(changed))
+            changed_bytes=marker.read_bytes()
+            try:
+                assert action(receiver,"import-lldp-transfer")=="failed"
+                assert marker.read_bytes()==changed_bytes and ledger_path.read_bytes()==ledger_before
+            finally:
+                marker.write_bytes(pending)
+        # The next revision cannot clear a previous unresolved recovery marker.
+        next_package=tmp_path/"another-revision.zip"
+        transfer.export_machine_return(next_package,site_id=recipient.site_id,source_id=source,generation_id=generation,
+            base_revision=1,revision=2,resources=[_resource(999,"new unrelated device","switch","192.0.2.99")],facts=[],raw={})
+        with pytest.raises(ValueError,match="previous import is unconfirmed"):
+            transfer.import_machine_return(recipient,next_package,source_id=source,generation_id=generation,
+                allowed_operations=frozenset({"SWITCH_LLDP"}))
+        assert marker.read_bytes()==pending and ledger_path.read_bytes()==ledger_before
+        for domain,original_state in snapshots.items():
+            with closing(recipient._open(domain)) as db:
+                assert tuple(db.iterdump())==original_state
+        assert action(receiver,"import-lldp-transfer")=="imported"
+        assert not marker.exists() and ledger_path.read_bytes()==ledger_before
+    elif stage!="normal":
         helper="_write_raw" if stage=="before_raw" else "finish_collection_task"
         original=getattr(transfer,helper)
         def fail(*_a,**_k):

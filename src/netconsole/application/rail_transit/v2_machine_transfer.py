@@ -1537,11 +1537,11 @@ class _ImportCheckpoint:
                 staging.unlink(missing_ok=True)
 
 
-def _clear_final_import_checkpoint(ledger_path: Path, ledger, manifest, package_id):
-    """Remove only the exact marker left after this package was committed."""
+def _read_final_import_checkpoint(ledger_path: Path, entry, manifest, package_id):
+    """Validate an exact final marker without removing the recovery evidence."""
     marker = ledger_path.with_name("import-pending.json")
     if not marker.exists() and not marker.is_symlink():
-        return
+        return None
     if marker.is_symlink() or marker.stat().st_size > MAX_TRANSFER_BYTES:
         raise ValueError("machine transfer pending import checkpoint is invalid")
     observed = marker.read_bytes()
@@ -1550,20 +1550,27 @@ def _clear_final_import_checkpoint(ledger_path: Path, ledger, manifest, package_
     except (UnicodeDecodeError, json.JSONDecodeError):
         raise ValueError("machine transfer pending import checkpoint is invalid") from None
     scope = {
-        "source_id": manifest["source_id"], "generation_id": manifest["generation_id"],
-        "revision": manifest["revision"], "package_id": package_id,
+        "site_id": manifest["site_id"], "source_id": manifest["source_id"],
+        "generation_id": manifest["generation_id"], "revision": manifest["revision"], "package_id": package_id,
     }
-    committed = any(
-        type(entry) is dict and all(entry.get(key) == value for key, value in scope.items())
-        for entry in ledger
-    )
-    if type(previous) is not dict or observed != _canonical(previous) or any(previous.get(key) != value for key, value in scope.items()) or not committed:
+    if (type(previous) is not dict or observed != _canonical(previous)
+            or previous.keys() != scope.keys() | {"schema", "bindings", "tasks", "inflight"}
+            or any(previous.get(key) != value for key, value in scope.items())
+            or previous["schema"] != 2 or previous["inflight"] is not None
+            or previous["bindings"] != entry["device_bindings"]
+            or type(previous["tasks"]) is not list
+            or any(type(row) is not list or len(row) != 3 for row in previous["tasks"])
+            or [row[:2] for row in previous["tasks"]] != entry["task_bindings"]):
         raise ValueError("machine transfer previous import is unconfirmed; reconcile before retry")
-    marker.unlink()
+    records = [tuple(_positive(value, "final checkpoint task identity") for value in row)
+               for row in previous["tasks"]]
+    if len({row[2] for row in records}) != len(records):
+        raise ValueError("machine transfer previous import is unconfirmed; final checkpoint sessions overlap")
+    return marker, observed, records
 
 
 @contextmanager
-def _hold_import_checkpoint(ledger_path: Path, ledger, manifest, package_id):
+def _hold_import_checkpoint(ledger_path: Path, manifest, package_id):
     """Resume only exact, durable package boundaries under the held write owner."""
     marker = ledger_path.with_name("import-pending.json")
     scope = {
@@ -1582,12 +1589,7 @@ def _hold_import_checkpoint(ledger_path: Path, ledger, manifest, package_id):
         if type(previous) is not dict or observed != _canonical(previous):
             raise ValueError("machine transfer pending import checkpoint is invalid")
         old_scope = {key: previous.get(key) for key in scope}
-        if any(old_scope == {
-            "site_id": manifest["site_id"], "source_id": entry["source_id"],
-            "generation_id": entry["generation_id"], "revision": entry["revision"], "package_id": entry["package_id"],
-        } for entry in ledger):
-            marker.unlink()  # Exact final ledger already committed.
-        elif (
+        if (
             old_scope == scope and previous.keys() == scope.keys() | {"schema", "bindings", "tasks", "inflight"}
             and previous["schema"] == 2 and type(previous["bindings"]) is list and type(previous["tasks"]) is list
             and (previous["inflight"] is None or type(previous["inflight"]) is list)
@@ -3472,11 +3474,10 @@ def _resume_unfinished_exact_return(site,host,publication,package_id,fact,payloa
     _check_completed_return(site,host,package_id,fact,payload,record,source_id=source_id,generation_id=generation_id)
 
 
-def _reconcile_completed_package(site,package_id,manifest,resources,facts,raw,entry,*,source_id,generation_id):
+def _reconcile_completed_package(site,package_id,manifest,resources,facts,raw,entry,*,source_id,generation_id,checkpoint_tasks=None):
     if (type(entry) is not dict or entry.keys()!={"package_id","source_id","generation_id","revision","device_bindings","task_bindings"}
             or (entry["package_id"],entry["source_id"],entry["generation_id"],entry["revision"])!=(package_id,source_id,generation_id,manifest["revision"])):
         raise ValueError("completed machine transfer ledger scope differs")
-    bindings=_validate_import_bindings(site,source_id,generation_id,resources,entry["device_bindings"],restore_missing=True)
     task_bindings=entry["task_bindings"]
     if (type(task_bindings) is not list or len(task_bindings)!=len(facts) or any(type(pair) is not list or len(pair)!=2 for pair in task_bindings)):
         raise ValueError("completed machine transfer ledger task scope differs")
@@ -3498,6 +3499,9 @@ def _reconcile_completed_package(site,package_id,manifest,resources,facts,raw,en
             records.append((remote,task,require_id(sessions[0][0])))
     if len({row[2] for row in records})!=len(records):
         raise ValueError("completed machine transfer sessions overlap")
+    if checkpoint_tasks is not None and records != checkpoint_tasks:
+        raise ValueError("completed machine transfer final checkpoint session proof differs")
+    bindings=_validate_import_bindings(site,source_id,generation_id,resources,entry["device_bindings"],restore_missing=True)
     for fact,record in zip(facts,records):
         _check_completed_return(site,host,package_id,fact,raw[fact["raw_member"]],record,source_id=source_id,generation_id=generation_id)
     return MachineImportReport(package_id,False,manifest["revision"],tuple(sorted(bindings.items())),tuple(tuple(pair) for pair in task_bindings))
@@ -3554,8 +3558,15 @@ def import_machine_return(
     if same:
         if len(same)!=1:
             raise ValueError("completed machine transfer ledger contains duplicate package identity")
-        _clear_final_import_checkpoint(ledger_path, ledger, manifest, package_id)
-        return _reconcile_completed_package(site,package_id,manifest,resources,facts,raw,same[0],source_id=source_id,generation_id=generation_id)
+        final_checkpoint = _read_final_import_checkpoint(ledger_path, same[0], manifest, package_id)
+        report = _reconcile_completed_package(site,package_id,manifest,resources,facts,raw,same[0],source_id=source_id,generation_id=generation_id,
+            checkpoint_tasks=None if final_checkpoint is None else final_checkpoint[2])
+        if final_checkpoint is not None:
+            marker, observed, _ = final_checkpoint
+            if marker.is_symlink() or marker.read_bytes() != observed:
+                raise ValueError("machine transfer pending import checkpoint changed")
+            marker.unlink()
+        return report
     prior = [item for item in ledger if item["source_id"] == source_id and item["generation_id"] == generation_id]
     latest = max((item["revision"] for item in prior), default=0)
     if manifest["revision"] != latest + 1 or manifest["base_revision"] != latest:
@@ -3572,7 +3583,7 @@ def import_machine_return(
     _preflight_machine_metadata(site, source_id, generation_id, resources)
     if not (ledger_path.parent/"import-pending.json").exists():
         _plan_resource_address_additions(site,source_id,generation_id,resources)
-    with _hold_import_checkpoint(ledger_path, ledger, manifest, package_id) as checkpoint:
+    with _hold_import_checkpoint(ledger_path, manifest, package_id) as checkpoint:
         if checkpoint.record["bindings"] is None:
             def publish_resources(candidate):
                 # Exact candidate is the same stopped-site owner throughout;
