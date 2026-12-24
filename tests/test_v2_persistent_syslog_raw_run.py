@@ -1063,11 +1063,13 @@ def test_verified_native_facts_group_only_publishes_complete_verified_unit(monke
     assert all(path.read_bytes()==contents for path,contents in receipt_before.items())
 
 
-def assert_synthetic_syslog_raw_hashes(directory, payloads):
+def assert_synthetic_syslog_raw_hashes(directory, payloads, *, expected_runs=None):
     """Check original SHA values in an isolated synthetic runtime fixture."""
     from collections import Counter
     from hashlib import sha256
     with closing(sqlite3.connect(directory / "history.sqlite3")) as db:
+        if expected_runs is not None:
+            assert db.execute("SELECT count(DISTINCT run_id) FROM syslog_facts").fetchone() == (expected_runs,)
         assert Counter(row[0] for row in db.execute("SELECT raw_sha256 FROM syslog_facts")) == Counter(
             sha256(payload).hexdigest() for payload in payloads)
 

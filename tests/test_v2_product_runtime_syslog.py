@@ -799,13 +799,8 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
                 terminal=client.get(url+"unattended/status",params=scope,headers=headers).json()
                 assert terminal["state"]=="DRAINED" and not terminal["cycle"]["active"]
                 assert len(list(control.glob("syslog-runtime-*-closed.proof")))==1
-                from collections import Counter
-                from hashlib import sha256
-                import sqlite3
-                with sqlite3.connect(leaf/"history.sqlite3") as db:
-                    assert db.execute("SELECT count(DISTINCT run_id) FROM syslog_facts").fetchone()==(1,)
-                    assert Counter(row[0] for row in db.execute("SELECT raw_sha256 FROM syslog_facts"))==Counter(
-                        sha256(payload).hexdigest() for payload in (b"<34>Dec 22 12:00:00 host round-1",b"<34>Dec 22 12:00:00 host round-2",resumed_message))
+                from test_v2_persistent_syslog_raw_run import assert_synthetic_syslog_raw_hashes
+                assert_synthetic_syslog_raw_hashes(leaf, (b"<34>Dec 22 12:00:00 host round-1", b"<34>Dec 22 12:00:00 host round-2", resumed_message), expected_runs=1)
                 return
         else:
             assert client.get(url+"unattended/status",params=scope,headers=headers).json()["cycle"]["state"]=="WAITING"

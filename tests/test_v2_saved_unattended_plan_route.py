@@ -178,6 +178,5 @@ def test_formal_plan_saves_fresh_syslog_revision_and_cold_launch_explicitly_runs
         assert (hb["device_id"],hb["address_id"],hb["observed"])==(33,23,1) and hb["run_id"] is not None
         _wait(lambda:client.post("/api/v2/integer/unattended/stop",params=new_scope,headers=headers).status_code==200)
         assert client.get("/api/v2/integer/unattended/status",params=new_scope,headers=headers).json()["state"]=="DRAINED"
-    import sqlite3
-    with closing(sqlite3.connect(leaf/"history.sqlite3")) as db:
-        assert db.execute("SELECT device_id,address_id FROM heartbeat_facts WHERE run_id=?",(int(hb["run_id"]),)).fetchall()==[(33,23)]
+    from test_v2_persistent_heartbeat import assert_synthetic_heartbeat_identity
+    assert_synthetic_heartbeat_identity(leaf, hb["run_id"], [(33,23)])
