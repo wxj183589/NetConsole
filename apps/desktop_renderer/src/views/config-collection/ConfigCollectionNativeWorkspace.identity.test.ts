@@ -1,0 +1,145 @@
+// @vitest-environment happy-dom
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, expect, it, vi } from 'vitest'
+import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
+
+const m = vi.hoisted(() => ({ api: vi.fn(), collect: vi.fn(), start: vi.fn(), exportFile: vi.fn() }))
+const site = '8', launch = 'a'.repeat(32)
+vi.mock('../../platform/runtime', () => ({
+  getRuntimeConfig: () => ({ hostType: 'electron', integerPersistentReadOnly: { siteId: '8', launchId: 'a'.repeat(32) },
+    v2RuntimeCollectionOperations: ['config-snapshot'], v2ConfigBatch: true }),
+  onPlatformRuntimeStatusChanged: () => () => undefined,
+  getPlatformAdapter: () => ({ requestV2NativeCollection: m.collect, startV2ConfigBatch: m.start, exportV2ConfigSnapshot: m.exportFile }),
+}))
+vi.mock('../../api/client', () => ({ apiRequest: m.api }))
+vi.mock('../../components/config-diff/ConfigDiffViewer.vue', () => ({ default: { template: '<div />' } }))
+import ConfigCollectionNativeWorkspace from './ConfigCollectionNativeWorkspace.vue'
+
+afterEach(() => { setSiteContextMode('legacy'); clearSiteContext(); vi.clearAllMocks() })
+
+function open() {
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: site, display_name: '身份隔离 TEST', revision: launch })
+  const devices = [1, 2].map(index => ({ device_id: String(9007199254740992n + BigInt(index)),
+    name: 'Same name', kind: 'switch', org_id: String(index), retired: false, primary_address: '192.0.2.1', backup_address: null }))
+  const scope = { site_id: site, launch_id: launch }
+  const empty = { items: [], has_more: false, next_cursor: null }
+  const snapshot = (index: number) => ({ ...scope, device_id: devices[index]!.device_id, address_id: String(11 + index),
+    task_id: String(21 + index), observed_at_ns: '1000000000000', running: 'running TEST ' + index, saved: 'saved TEST ' + index, comparison: null })
+  let delay = false, mismatch = false, signal: AbortSignal | undefined, resolve: ((value: unknown) => void) | undefined
+  m.collect.mockReset().mockResolvedValue({ status: 'observed' })
+  m.start.mockReset().mockResolvedValue({ status: 'cancelled' })
+  m.exportFile.mockReset().mockResolvedValue({ status: 'saved' })
+  m.api.mockReset().mockImplementation(async (path: string, options?: { signal: AbortSignal }) => {
+    const url = new URL(path, 'http://localhost'), query = url.searchParams
+    if (url.pathname.endsWith('/catalog/devices')) return { ...scope, ...empty, items: devices }
+    const detail = devices.findIndex(row => url.pathname.endsWith('/catalog/devices/' + row.device_id))
+    if (detail >= 0) return { ...scope, device: devices[detail], controller_id: null, controller_name: null,
+      addresses: { ...empty, items: [{ address_id: String(11 + detail), role: 'PRIMARY', address: '192.0.2.1' }] }, ports: empty, fit_aps: empty }
+    if (url.pathname.endsWith('/config-snapshot/batch')) return { ...scope, batch_id: null, status: 'idle', items: [] }
+    const index = devices.findIndex(row => row.device_id === query.get('device_id'))
+    if (index < 0) throw new Error('unexpected target ' + path)
+    expect(query.get('address_id')).toBe(String(11 + index))
+    if (url.pathname.endsWith('/config-snapshot')) return { ...snapshot(index), items: [{
+      task_id: String(21 + index), session_id: String(31 + index), observed_at_ns: '1000000000000', outcome: 'OBSERVED', fact_count: 2 }] }
+    if (url.pathname.endsWith('/config-snapshot/' + (21 + index))) {
+      if (delay) { signal = options?.signal; return new Promise(done => { resolve = done }) }
+      return snapshot(mismatch ? 1 - index : index)
+    }
+    throw new Error('unexpected ' + path)
+  })
+  const wrapper = mount(ConfigCollectionNativeWorkspace, { global: { directives: { loading: () => undefined }, stubs: {
+    NcDataTable: { props: ['data'], emits: ['row-click'], template: '<div><div v-for="row in data" :key="row.device_id || row.task_id"><button v-if="row.device_id" :data-device="row.device_id" @click="$emit(\'row-click\', row)">{{row.name}}</button><slot v-else name="cell-actions" :row="row" /></div></div>' },
+    ElButton: { props: ['disabled'], emits: ['click'], template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot /></button>' },
+    ElSelect: { props: ['modelValue'], emits: ['update:modelValue'], template: '<select :value="modelValue" @change="$emit(\'update:modelValue\', $event.target.value)"><slot /></select>' },
+    ElOption: { props: ['label', 'value'], template: '<option :value="value">{{label}}</option>' },
+    ElInput: true, ElAlert: { props: ['title'], template: '<p>{{title}}</p>' }, RouterLink: true,
+  } } })
+  const click = (text: string) => wrapper.findAll('button').find(button => button.text() === text)!.trigger('click')
+  const choose = async (index: number) => { await wrapper.get('[data-device="' + devices[index]!.device_id + '"]').trigger('click'); await flushPromises() }
+  return { wrapper, devices, click, choose,
+    setDelay: () => { delay = true },
+    setMismatch: () => { mismatch = true },
+    finishOld: () => { delay = false; resolve!(snapshot(0)) },
+    signal: () => signal,
+  }
+}
+
+it('keeps collection, batch targets, displayed history and export on precise IDs for same-name same-IP devices', async () => {
+  const { wrapper, devices, click, choose } = open()
+  try {
+    await flushPromises()
+    for (const index of [0, 1]) {
+      await choose(index)
+      await click('将当前设备地址加入批次')
+      await wrapper.get('[data-testid="config-collect"]').trigger('click'); await flushPromises()
+      expect(m.collect).toHaveBeenLastCalledWith({ operation: 'config-snapshot', deviceId: devices[index]!.device_id, addressId: String(11 + index) })
+      await click('查看'); await flushPromises()
+      expect(wrapper.get('[data-testid="config-result-source"]').text()).toBe('设备 ID ' + devices[index]!.device_id + ' · 地址 ID ' + (11 + index) + ' · Task ' + (21 + index))
+      expect(wrapper.text()).toContain('running TEST ' + index)
+      expect(wrapper.text()).not.toContain('running TEST ' + (1 - index))
+      await click('导出 TXT'); await flushPromises()
+      expect(m.exportFile).toHaveBeenLastCalledWith({ kind: 'snapshot', format: 'txt', snapshot: {
+        deviceId: devices[index]!.device_id, addressId: String(11 + index), taskId: String(21 + index), configType: 'running' } })
+    }
+    await click('批量只读采集（2）'); await flushPromises()
+    expect(m.start).toHaveBeenCalledExactlyOnceWith(devices.map((row, index) => ({ device_id: row.device_id,
+      address_id: String(11 + index), role: 'PRIMARY', address: '192.0.2.1' })))
+  } finally { wrapper.unmount() }
+})
+
+it('discards a late snapshot after switching between same-name devices and back', async () => {
+  const { wrapper, click, choose, setDelay, finishOld, signal } = open()
+  try {
+    await flushPromises(); await choose(0)
+    setDelay(); await click('查看'); await flushPromises()
+    await choose(1); await choose(0)
+    expect(signal()?.aborted).toBe(true)
+    finishOld(); await flushPromises()
+    expect(wrapper.find('[data-testid="config-result-source"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('running TEST 0')
+    await click('查看'); await flushPromises()
+    expect(wrapper.text()).toContain('running TEST 0')
+  } finally { wrapper.unmount() }
+})
+
+it('rejects another same-name same-IP device returned in a snapshot response', async () => {
+  const { wrapper, click, choose, setMismatch } = open()
+  try {
+    await flushPromises(); await choose(0); setMismatch()
+    await click('查看'); await flushPromises()
+    expect(wrapper.text()).toContain('快照完整性未确认，正文未显示')
+    expect(wrapper.find('[data-testid="config-result-source"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('running TEST')
+    expect(m.exportFile).not.toHaveBeenCalled()
+  } finally { wrapper.unmount() }
+})
+
+it.each(['detail', 'history'])('ignores a late %s response from the previous same-name device', async delayed => {
+  const { wrapper, devices, click, choose } = open()
+  const original = m.api.getMockImplementation()!
+  let finish!: () => void
+  let pendingSignal: AbortSignal | undefined
+  let held = false
+  m.api.mockImplementation((path: string, options?: { signal: AbortSignal }) => {
+    const url = new URL(path, 'http://localhost')
+    const previous = delayed === 'detail'
+      ? url.pathname.endsWith('/catalog/devices/' + devices[0]!.device_id)
+      : url.pathname.endsWith('/config-snapshot') && url.searchParams.get('device_id') === devices[0]!.device_id
+    if (previous && !held) {
+      held = true; pendingSignal = options?.signal
+      return new Promise(resolve => { finish = () => { void Promise.resolve(original(path, options)).then(resolve) } })
+    }
+    return original(path, options)
+  })
+  try {
+    await flushPromises(); await choose(0); await choose(1)
+    expect(pendingSignal?.aborted).toBe(true)
+    finish(); await flushPromises()
+    expect(wrapper.get('[data-testid="config-address"]').element).toHaveProperty('value', '12')
+    await click('查看'); await flushPromises()
+    expect(wrapper.get('[data-testid="config-result-source"]').text()).toBe('设备 ID ' + devices[1]!.device_id + ' · 地址 ID 12 · Task 22')
+    expect(wrapper.text()).toContain('running TEST 1')
+    expect(wrapper.text()).not.toContain('running TEST 0')
+  } finally { wrapper.unmount() }
+})
