@@ -38,14 +38,31 @@ def _now() -> str:
 
 
 def _safe_root(value: Path | str, label: str) -> Path:
-    root = Path(value).expanduser().resolve()
-    if root.is_symlink() or not root.is_dir():
+    supplied = Path(value).expanduser()
+    if _is_link_or_reparse(supplied) or not supplied.is_dir():
+        raise HistoryInventoryError(f"{label} must be a real directory: {supplied}")
+    root = supplied.resolve()
+    if _is_link_or_reparse(root) or not root.is_dir():
         raise HistoryInventoryError(f"{label} must be a real directory: {root}")
     return root
 
 
+def _is_link_or_reparse(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    try:
+        attributes = int(getattr(path.lstat(), "st_file_attributes", 0) or 0)
+    except (FileNotFoundError, OSError):
+        return False
+    return bool(attributes & 0x400)
+
+
+def _quote_identifier(value: str) -> str:
+    return '"' + value.replace('"', '""') + '"'
+
+
 def _read_database(path: Path) -> dict[str, Any]:
-    if path.is_symlink() or not path.is_file():
+    if _is_link_or_reparse(path) or not path.is_file():
         return {"path": path.name, "status": "MISSING", "tables": []}
     try:
         uri = f"file:{path.as_posix()}?mode=ro"
@@ -57,8 +74,9 @@ def _read_database(path: Path) -> dict[str, Any]:
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
             ):
                 name = str(row[0])
-                columns = [str(item[1]) for item in connection.execute(f"PRAGMA table_info([{name}])")]
-                count = int(connection.execute(f"SELECT COUNT(*) FROM [{name}]").fetchone()[0])
+                identifier = _quote_identifier(name)
+                columns = [str(item[1]) for item in connection.execute(f"PRAGMA table_info({identifier})")]
+                count = int(connection.execute(f"SELECT COUNT(*) FROM {identifier}").fetchone()[0])
                 tables.append({"name": name, "rows": count, "columns": columns})
             return {
                 "path": path.name,
