@@ -14,11 +14,11 @@ describe('v2 AC FIT-AP resources', () => {
     expect(() => assertFitApResourceCurrent(scope, {
       site_id: 41, launch_id: scope.launchId, ac_id: 43, address_id: 44,
       status: 'observed', source_id: '45', generation_id: '46', observed_at_ns: '47', evidence: 'b'.repeat(64),
-      items: [{ ap_name: 'AP-01' }], total_count: 1, next_cursor: null,
+      items: [{ ap_name: 'AP-01' }], total_count: 1, reported_states:{running:0,offline:0,other_known:0,unknown:1}, next_cursor: null,
     })).not.toThrow()
     expect(() => assertFitApResourceCurrent(scope, {
       site_id: 41, launch_id: scope.launchId, ac_id: 43, address_id: 44,
-      status: 'absent', source_id: '45', generation_id: null, observed_at_ns: null, evidence: null, items: [], total_count: 0, next_cursor: null,
+      status: 'absent', source_id: '45', generation_id: null, observed_at_ns: null, evidence: null, items: [], total_count: 0, reported_states:null, next_cursor: null,
     })).toThrow()
   })
 })
@@ -28,9 +28,12 @@ it('enforces honest totals, exact cursor continuity and refuses silent truncatio
   const first = {
     site_id: 41, launch_id: scope.launchId, ac_id: 43, address_id: 44,
     status: 'observed' as const, source_id: '45', generation_id: '46', observed_at_ns: '47', evidence: 'b'.repeat(64),
-    items: [{ ap_name: 'AP-01' }], total_count: 3, next_cursor: `${proof}:1`,
+    items: [{ ap_name: 'AP-01' }], total_count: 3, reported_states:{running:1,offline:1,other_known:0,unknown:1}, next_cursor: `${proof}:1`,
   }
   expect(() => assertFitApResourceCurrent(scope, first)).not.toThrow()
+  expect(() => assertFitApResourceCurrent(scope, {...first,reported_states:null})).toThrow()
+  expect(() => assertFitApResourceCurrent(scope, {...first,reported_states:{running:2,offline:1,other_known:0,unknown:1}})).toThrow()
+  expect(() => assertFitApResourceCurrent(scope, {...first,reported_states:{running:-1,offline:3,other_known:0,unknown:1}})).toThrow()
   expect(fitApResourceCurrentPath(scope, first.next_cursor)).toContain(`cursor=${proof}%3A1`)
   expect(() => assertFitApResourceCurrent(scope, { ...first, next_cursor: null })).toThrow()
   expect(() => assertFitApResourceCurrent(scope, { ...first, total_count: 0 })).toThrow()

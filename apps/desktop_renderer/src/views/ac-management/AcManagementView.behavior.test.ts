@@ -466,7 +466,7 @@ describe('AC Management optical detail behavior', () => {
     mocks.stopAcResourceBatch.mockReset()
     mocks.getNativeAcResourceCurrent.mockReset().mockResolvedValue({
       site_id: '9007199254740993', launch_id: 'a'.repeat(32), ac_id: '9007199254740994', address_id: '1',
-      status: 'absent', source_id: null, generation_id: null, observed_at_ns: null, evidence: null, items: [], total_count: 0, next_cursor: null,
+      status: 'absent', source_id: null, generation_id: null, observed_at_ns: null, evidence: null, items: [], total_count: 0, reported_states:null, next_cursor: null,
     })
     mocks.getCollectionHistory.mockReset().mockResolvedValue({ items: [], next_cursor: null })
     mocks.getCollectionHistoryRaw.mockReset().mockResolvedValue(new Uint8Array())
@@ -658,7 +658,7 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
   mocks.getNativeAcResourceCurrent.mockReset().mockResolvedValue({
     ...wired, ac_id: ac.device_id, address_id: '99', status: 'absent',
     source_id: null, generation_id: null, observed_at_ns: null, evidence: null, items: [],
-    total_count: 0, next_cursor: null,
+    total_count: 0, reported_states:null, next_cursor: null,
   })
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId, display_name: 'TEST 局点' })
@@ -727,7 +727,7 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
       generation_id: '1',
       observed_at_ns: '101',
       evidence: 'a'.repeat(64),
-      items: [{ ap_name: 'TEST AP', ap_mac: '00:11:22:33:44:55', online: true }], total_count: 1, next_cursor: null,
+      items: [{ ap_name: 'TEST AP', ap_mac: '00:11:22:33:44:55', online: true }], total_count: 1, reported_states:{running:1,offline:0,other_known:0,unknown:0}, next_cursor: null,
     }
     const resourceReadsBeforeCollect = mocks.getNativeAcResourceCurrent.mock.calls.length
     mocks.getNativeAcResourceCurrent.mockResolvedValueOnce(refreshedResourceCurrent)
@@ -745,6 +745,8 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(wrapper.get('[data-testid="native-ac-resource-snapshot"]').text()).toContain('TEST AP')
     expect(wrapper.get('[data-testid="native-ac-resource-snapshot"]').text()).toContain('00:11:22:33:44:55')
     expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).toContain('备用 192.0.2.9')
+    expect(wrapper.get('[data-testid="native-ac-reported-states"]').text()).toContain('运行 1')
+    expect(wrapper.get('[data-testid="native-ac-reported-states"]').text()).toContain('未认证数量未采集')
     await findButton('导出本次完整采集快照 Excel').trigger('click');await flushPromises()
     expect(mocks.download).toHaveBeenCalledWith(expect.objectContaining({apiPath:'/api/v2/integer/catalog/ac-fit-ap-resources/export',
       query:{site_id:scope.siteId,requested_launch_id:scope.launchId,ac_id:String(ac.device_id),address_id:'99',
@@ -782,14 +784,14 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(wrapper.find('[data-testid="native-ac-resource-snapshot"]').exists()).toBe(false)
     const continuation = 'c'.repeat(64) + ':1'
     mocks.getNativeAcResourceCurrent.mockResolvedValueOnce({
-      ...refreshedResourceCurrent, total_count: 2, next_cursor: continuation,
+      ...refreshedResourceCurrent, total_count: 2, reported_states:{running:1,offline:0,other_known:0,unknown:1}, next_cursor: continuation,
     })
     await acAddressSelect.setValue('99')
     await flushPromises()
     expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).toContain('本页 1 / 2 条')
     expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).not.toContain('最近完整')
     mocks.getNativeAcResourceCurrent.mockResolvedValueOnce({
-      ...refreshedResourceCurrent, total_count: 2, next_cursor: null,
+      ...refreshedResourceCurrent, total_count: 2, reported_states:{running:1,offline:0,other_known:0,unknown:1}, next_cursor: null,
       items: [{ ap_name: 'Page two' }],
     })
     await findButton('下一页资源').trigger('click')
@@ -798,6 +800,8 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
       expect.objectContaining({ ...scope, acId: ac.device_id, addressId: 99 }), expect.any(AbortSignal), continuation,
     )
     expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).toContain('第 2 页')
+    expect(wrapper.get('[data-testid="native-ac-reported-states"]').text()).toContain('运行 1')
+    expect(wrapper.get('[data-testid="native-ac-reported-states"]').text()).toContain('状态未知 1')
     expect(wrapper.get('[data-testid="native-ac-resource-snapshot"]').text()).toContain('Page two')
 
     await findButton('详情').trigger('click')

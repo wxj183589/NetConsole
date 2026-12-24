@@ -20,6 +20,7 @@ export interface FitApResourceCurrent {
   evidence: string | null
   items: Record<string, unknown>[]
   total_count: number
+  reported_states: { running:number; offline:number; other_known:number; unknown:number } | null
   next_cursor: string | null
 }
 
@@ -52,6 +53,12 @@ export function fitApResourceCurrentPath(scope: FitApResourceScope, cursor?: str
   return `/api/v2/integer/catalog/ac-fit-ap-resources?${scopeParams(scope, cursor)}`
 }
 
+function validReportedStates(value: FitApResourceCurrent['reported_states'], total:number): boolean {
+  if (!value || typeof value !== 'object' || Object.keys(value).length !== 4) return false
+  const counts=[value.running,value.offline,value.other_known,value.unknown]
+  return counts.every(count=>Number.isSafeInteger(count)&&count>=0)&&counts.reduce((sum,count)=>sum+count,0)===total
+}
+
 export function assertFitApResourceCurrent(scope: FitApResourceScope, value: FitApResourceCurrent, cursor?: string): void {
   const prior = cursor === undefined ? undefined : parseCursor(cursor)
   const offset = prior?.offset ?? 0
@@ -62,6 +69,7 @@ export function assertFitApResourceCurrent(scope: FitApResourceScope, value: Fit
     || !Number.isSafeInteger(value.total_count) || value.total_count < offset + value.items.length
     || (value.next_cursor === null ? offset + value.items.length !== value.total_count
       : typeof value.next_cursor !== 'string' || !value.items.length || offset + value.items.length >= value.total_count)
+    || (value.status === 'observed' ? !validReportedStates(value.reported_states,value.total_count) : value.reported_states !== null)
     || (value.status === 'absent'
       ? value.source_id !== null || value.generation_id !== null || value.observed_at_ns !== null || value.evidence !== null || value.items.length !== 0 || value.total_count !== 0 || value.next_cursor !== null || prior !== undefined
       : !exactId(value.source_id) || !exactId(value.generation_id)

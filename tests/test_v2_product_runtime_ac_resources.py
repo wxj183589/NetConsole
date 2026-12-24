@@ -119,6 +119,7 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             response=client.get(f"/api/v2/integer/collection-history/{task_id}/raw",params=query,headers=headers)
             assert response.status_code==200 and json.loads(response.content)==_OUTPUTS
             current=client.get(path,params=params,headers=headers).json()
+            assert current["reported_states"]=={"running":1,"offline":0,"other_known":0,"unknown":0}
             from openpyxl import load_workbook
             from io import BytesIO
             export_query=params|{"role":"BACKUP","address":"192.0.2.45",
@@ -182,7 +183,8 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             assert empty.status_code==200 and empty.json()["status"]=="observed" and empty.json()["count"]==0,empty.text
             witness=owner.read_collection_evidence(int(empty.json()["task_id"]))
             assert witness.task.state=="COMPLETED" and json.loads(witness.payload)==override
-            assert client.get(path,params=params,headers=headers).json()["items"]==[]
+            empty_current=client.get(path,params=params,headers=headers).json()
+            assert empty_current["items"]==[] and empty_current["reported_states"]=={"running":0,"offline":0,"other_known":0,"unknown":0}
             # Previously published V2 records saved the parser's actual
             # processing timestamp. Do not rewrite it and do not treat it as
             # another device observation. Verify all Raw-derived fields.
