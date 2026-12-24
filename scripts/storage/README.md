@@ -10,7 +10,11 @@
 
 在仓库根使用项目 Python 并设置 `PYTHONPATH=src`，运行 `python -m scripts.storage.convert_v1_device_static <devices.db> --source-site <V1局点ID> --target-site <新的V2整数ID> --display-name <局点名称>`。默认只输出数量、类型缺口和源摘要。显式增加 `--output <项目Workspace内路径>` 才创建 JSON，已有文件拒绝覆盖。目标 ID 必须由正式导入流程确认可用。
 
-建议运行前关闭 V1，存在非空 WAL 或 Journal 时停止。空 WAL 与保留的 SHM 不包含待提交到主库的页面。脚本使用 SQLite immutable 只读连接，并在读取前后核对主库 SHA-256 及非空 Journal/WAL 状态。不要复制或清理真实数据根来满足此前置条件。
+运行前停止源写入。共用 `read_quiescent_sqlite` 入口在 Windows 固定路径与文件句柄并拒绝写入和删除共享。非空 WAL 或 Journal、活动写入者、硬链接、符号链接和 Reparse Point 均拒绝。静止 SHM 仅在 Windows 受保护读取时允许。源及各 sidecar 元数据在读取前后复核，源 SHA-256 在受保护回调内计算。不要复制或清理真实数据根或 sidecar 来满足此前置条件。
+
+源仅允许 `D:/NetConsoleData-dev/sites` 或 Workspace 的 `test-data/NetConsole/_runs` 下的 `db/devices.db`。输出只能放在既有 `_runs/<task>/<run>/` 内，父目录必须已存在，文件以独占创建方式写入。生产根、其他 V1 局点、V2 根及 `D:/study` 均不能作为输出位置。输入和输出都在解析前检查路径祖先，拒绝链接与 Reparse Point。
+
+所有分组的 `site_id` 必须与显式源 ID 一致。存在的 `site_meta.json` 若包含 ID 也必须一致。空分组必须有匹配的元数据 ID，禁止只凭目录名推断。元数据限制为 64 KiB，并检查读取期间变化。
 
 设备保留原整数 ID，UUID 仅在内存验证唯一性。分组保留原 ID，转换为 `other`，统一挂到新增线路根下。V1 分组没有父级或类别字段，脚本不推断车站、车辆段和上下级。`AC/SW/FIT-AP/MR` 有精确类型映射，其余类型进入 `other` 并列入报告。主备地址逐条保留，重复名称或 IP 不合并。AC 关联、端口、轨道区间、车辆、历史和业务状态不在本转换范围。
 

@@ -7,47 +7,99 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from contextlib import closing
 from hashlib import file_digest
 from ipaddress import ip_address
 import json
+import os
 from pathlib import Path
-import sqlite3
 
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
+from netconsole.core.runtime_environment import test_data_root_base
+from netconsole.storage.quiescent_sqlite import read_quiescent_sqlite
 
 TYPE_MAP = {"AC": "ac", "SW": "switch", "FIT-AP": "fit_ap", "MR": "mr"}
+DEV_SITES = Path("D:/NetConsoleData-dev/sites")
 
 
-def source_digest(source):
-    # Refuse live rollback/WAL state instead of reading an incomplete database.
-    if any(path.exists() and path.stat().st_size for path in
-           (Path(str(source) + suffix) for suffix in ("-wal", "-journal"))):
-        raise ValueError("source has live SQLite sidecars; close V1 before conversion")
+def checked_path(path: Path) -> Path:
+    """Reject every existing symlink/junction before any resolution."""
+    path = Path(os.path.abspath(path))
+    for component in (path, *path.parents):
+        try:
+            info = component.lstat()
+        except FileNotFoundError:
+            continue
+        if component.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise ValueError("linked or reparse paths are not allowed")
+    return path
+
+
+def output_base():
+    return checked_path(test_data_root_base(Path(__file__).absolute().parents[2]) / "_runs")
+
+
+def write_output(path: Path, raw: bytes):
+    path = checked_path(path)
+    base = output_base()
+    if not path.is_relative_to(base) or len(path.relative_to(base).parts) < 3:
+        raise ValueError("output must belong to an existing Workspace task/run directory")
+    if not path.parent.is_dir():
+        raise ValueError("output task/run directory must already exist")
+    with path.open("xb") as stream:
+        stream.write(raw)
+
+
+def read_inventory(db, source):
+    """Materialize allowed columns while the shared reader holds its pins."""
     with source.open("rb") as stream:
-        return file_digest(stream, "sha256").hexdigest()
+        digest = file_digest(stream, "sha256").hexdigest()
+    groups = db.execute("SELECT id,site_id,name FROM device_groups ORDER BY id LIMIT 50001").fetchall()
+    devices = db.execute(
+        "SELECT id,device_uuid,name,device_type,group_id,primary_address,backup_address FROM devices ORDER BY id LIMIT 50001"
+    ).fetchall()
+    return groups, devices, digest
+
+
+def metadata_site_id(metadata):
+    """Read bounded metadata and reject observed changes."""
+    if not metadata.exists():
+        return None
+    before = metadata.stat()
+    with metadata.open("rb") as stream:
+        raw = stream.read(65537)
+        opened = os.fstat(stream.fileno())
+    after = metadata.stat()
+    stamps = {(item.st_dev, item.st_ino, item.st_nlink, item.st_size,
+               item.st_mtime_ns) for item in (before, opened, after)}
+    if (len(raw) > 65536 or len(stamps) != 1 or before.st_nlink != 1
+            or before.st_ctime_ns != after.st_ctime_ns):
+        raise ValueError("source metadata is oversized, linked, or changed during read")
+    value = json.loads(raw.decode("utf-8-sig"))
+    if not isinstance(value, dict):
+        raise ValueError("source metadata must be an object")
+    return value.get("site_id")
 
 
 def convert(source: Path, *, source_site: str, target_site: int, display_name: str):
     """Return deterministic validated bytes and credential-free reconciliation."""
-    source = source.resolve(strict=True)
+    source = checked_path(source)
+    if not (source.is_relative_to(checked_path(DEV_SITES)) or source.is_relative_to(output_base())):
+        raise ValueError("source must belong to the development Authority or an isolated test run")
+    if source.name != "devices.db" or source.parent.name != "db":
+        raise ValueError("source must be the selected site db/devices.db")
     target_site = require_id(target_site)
-    before = source_digest(source)
-    # immutable opens no journal or shared-memory file on the real source.
-    with closing(sqlite3.connect(source.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
-        db.execute("PRAGMA query_only=ON")
-        db.execute("BEGIN")
-        groups = db.execute("SELECT id,site_id,name FROM device_groups ORDER BY id LIMIT 50001").fetchall()
-        devices = db.execute(
-            "SELECT id,device_uuid,name,device_type,group_id,primary_address,backup_address FROM devices ORDER BY id LIMIT 50001"
-        ).fetchall()
-    if before != source_digest(source):
-        raise ValueError("source database changed during conversion")
+    groups, devices, before = read_quiescent_sqlite(source, lambda db: read_inventory(db, source))
     if len(groups) > 50000 or len(devices) > 50000:
         raise ValueError("source exceeds Static row budget")
     if any(site != source_site for _, site, _ in groups):
         raise ValueError("source group site differs from explicit selected site")
+    metadata = checked_path(source.parent.parent / "site_meta.json")
+    meta_site = metadata_site_id(metadata)
+    if meta_site is not None and meta_site != source_site:
+        raise ValueError("source metadata site differs from explicit selected site")
+    if not groups and meta_site != source_site:
+        raise ValueError("empty groups require explicit site_id in site_meta.json")
     if any(not isinstance(uuid, str) or not uuid for _, uuid, *_ in devices):
         raise ValueError("source device UUID is missing")
     if len({row[1] for row in devices}) != len(devices):
@@ -95,11 +147,7 @@ def main():
     args = parser.parse_args()
     raw, report = convert(args.source, source_site=args.source_site, target_site=args.target_site, display_name=args.display_name)
     if args.output:
-        output = args.output.resolve()
-        if output.is_relative_to(args.source.resolve().parent.parent):
-            raise ValueError("conversion output must be outside the source site")
-        with output.open("xb") as stream:
-            stream.write(raw)
+        write_output(args.output, raw)
     print(json.dumps(report, ensure_ascii=False, sort_keys=True))
 
 
