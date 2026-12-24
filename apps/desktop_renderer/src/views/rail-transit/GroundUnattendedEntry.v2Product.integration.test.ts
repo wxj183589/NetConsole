@@ -27,6 +27,7 @@ const runtime = vi.hoisted(() => ({
   startGate: undefined as Promise<void> | undefined,
   cycle: undefined as Record<string,unknown> | undefined,
   ownerStates: {} as Record<string,string>,
+  resourceAction:undefined as string|undefined,
   heartbeatBatch: undefined as Record<string,unknown> | undefined,
   liveTargets: undefined as Array<Record<string,unknown>> | undefined,
 }))
@@ -195,7 +196,11 @@ function installTransport() {
       case 'syslog/reopen': return response({ ...binding, state: 'RUNNING', saved_listener: listener, address: null,
         tcp_address: { host: '0.0.0.0', port: 5514 }, udp_address: { host: '0.0.0.0', port: 5514 }, loss: {} })
       case 'syslog/stop': return response({ ...binding, state: 'STOPPED', saved_listener: listener, address: null, tcp_address: null, udp_address: null, loss: {} })
-      case 'ready': return response({ ...binding, status: 'ready', profile: 'persistent-readonly' })
+      case 'ready': return response({ ...binding, status: 'ready', profile: 'persistent-readonly',
+        ...(runtime.resourceAction?{collection_disk_resources:{free_bytes:runtime.resourceAction==='STOP_CAPTURE'?0:512*1024**2,
+          finite_raw_headroom_bytes:16*1024**2,minimum_remaining_bytes:128*1024**2,host_cpu_percent:12.5,backend_rss_bytes:64*1024**2,
+          action:runtime.resourceAction,reasons:runtime.resourceAction==='STOP_CAPTURE'?['DISK_RESERVE']:['PERSISTENCE_SLOW']},
+          collection_finite_budget:{dispatched_slots:1,pending_tickets:1,parked_native_slots:1,max_active_slots:2,max_admitted_tickets:6,reserved_raw_bytes:1024,raw_budget_bytes:1048576,admission_closed:false}}:{}) })
       case 'quick-ping/target': return response({ ...binding, device_id: 4, address_id: 5, role: 'PRIMARY', address: '192.0.2.10',
         configuration: { probe_count: 3, interval_ms: 1000, timeout_ms: 1000, packet_size: 32 } })
       case 'quick-ping/status': return response({ ...binding, status: 'ready' })
@@ -246,7 +251,7 @@ beforeEach(() => {
   runtime.requests.length = 0
   runtime.taskRuns = []
   runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false; runtime.failCatalog=false;runtime.failListener=false;runtime.catalogGate=undefined;runtime.batchMode=false
-  runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.ownerStates={};runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined
+  runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.ownerStates={};runtime.resourceAction=undefined;runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined
   runtime.listeners.clear()
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: siteId, display_name: 'Synthetic site', revision: launchId })
@@ -438,6 +443,27 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
         {device_id:'9',address_id:'90'},{device_id:'9',address_id:'91'}]
       await vi.waitFor(()=>expect(runtime.planBody).toEqual({quick_ping_targets:expected,heartbeat_targets:expected,
         syslog:false,syslog_revision:null,period_seconds:5}))
+      assertNoLegacy()
+    }finally{wrapper.unmount()}
+  })
+
+  it('reads exact formal resource pressure, refreshes without creating a task and still allows drain or History',async()=>{
+    runtime.resourceAction='HOLD_NEW_CAPTURE'
+    const wrapper=await openPage('heartbeat')
+    try{
+      await vi.waitFor(()=>expect(wrapper.find('[data-testid="ground-native-resources"]').exists()).toBe(true))
+      const resources=wrapper.get('[data-testid="ground-native-resources"]')
+      await vi.waitFor(()=>expect(resources.text()).toContain('暂缓接纳新采集'))
+      expect(resources.text()).toContain('持久化延迟偏高')
+      expect(resources.text()).toContain('调度占用 1 / 2')
+      expect(resources.text()).toContain('宿主 CPU 12.5%')
+      runtime.resourceAction='STOP_CAPTURE'
+      await resources.get('[data-testid="ground-native-resource-refresh"]').trigger('click')
+      await vi.waitFor(()=>expect(resources.text()).toContain('停止接纳新采集'))
+      expect(resources.text()).toContain('磁盘已触及预留空间')
+      expect(wrapper.get('[data-testid="v2-unattended-stop"]').attributes('disabled')).toBeUndefined()
+      expect(wrapper.get('[data-testid="v2-unattended-open-replay"]').attributes('disabled')).toBeUndefined()
+      expect(countPath('/unattended/start')).toBe(0)
       assertNoLegacy()
     }finally{wrapper.unmount()}
   })

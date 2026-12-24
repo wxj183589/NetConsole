@@ -6,6 +6,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { t } from '../../i18n/runtime'
 import GroundNativeStartPlan from './GroundNativeStartPlan.vue'
 import GroundNativeLiveSummary from './GroundNativeLiveSummary.vue'
+import GroundNativeResources from './GroundNativeResources.vue'
 import { provideGroundContext } from './useGroundUnattended'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
@@ -264,6 +265,7 @@ async function changeTab(tab: string | number) {
       <span v-if="unattendedStatus?.state === 'DRAIN_FAILED'">排空或持久化终态未确认成功；不可重新启动此运行。</span>
       <button type="button" data-testid="v2-unattended-open-replay" @click="openHistoryReplay">打开 History / Raw 回放</button>
     </div>
+    <GroundNativeResources v-if="aggregateScope" :scope="aggregateScope"/>
     <GroundNativeStartPlan v-if="unattendedStatus?.aggregate_start_available || aggregatePending || unattendedStatus?.aggregate_request_pending || unattendedStatus?.cycle?.active"
       :scope="aggregateScope" :available="!!unattendedStatus?.aggregate_start_available && unattendedBusy !== 'stop'"
       @pending="aggregatePending=$event" @changed="refreshUnattended"/>

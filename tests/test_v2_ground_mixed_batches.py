@@ -312,3 +312,26 @@ def test_batched_ground_selection_rejects_over_limit_duplicates_and_other_scope_
         tasks=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()
         assert tasks["quick_ping_task"]=={"status":"NOT_BOUND","task":None}
         assert not tasks["quick_ping_batch_tasks"] and not tasks["heartbeat_batch_windows"] and not tasks["other_runs"]
+
+
+def test_ground_real_disk_pressure_readback_refuses_new_batch_without_losing_stop(monkeypatch,tmp_path,enrolled):
+    from types import SimpleNamespace
+    from netconsole.backend import v2_persistent_collection_admission as budgets
+    owned,_,__,___,____=runtime_site_fixture(monkeypatch,tmp_path,enrolled,extra_devices=True)
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    chosen={"device_id":"11","address_id":"22"}
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,
+        runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
+        monkeypatch.setattr(budgets,"disk_usage",lambda _:SimpleNamespace(free=0))
+        ready=client.get("/api/v2/integer/ready",headers=headers).json()
+        assert ready["collection_disk_resources"]["action"]=="STOP_CAPTURE"
+        assert ready["collection_disk_resources"]["free_bytes"]==0
+        assert "DISK_RESERVE" in ready["collection_disk_resources"]["reasons"]
+        result=client.post("/api/v2/integer/unattended/start",params=scope,headers=headers,
+            json={"quick_ping_targets":[chosen],"heartbeat_targets":[],"syslog":False,"syslog_revision":None})
+        assert result.status_code==503,result.text
+        tasks=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()
+        assert not tasks["quick_ping_batch_tasks"] and not tasks["other_runs"]
+        assert client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200
