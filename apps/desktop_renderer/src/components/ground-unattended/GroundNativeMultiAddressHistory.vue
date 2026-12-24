@@ -9,7 +9,8 @@ import { observationPageMarkers } from './nativeHistoryPageNavigation'
 import {getNativeMrHistory,type MrCommand,type MrHistoryCursor} from '../../api/v2NativeMrHistory'
 import type {HistoryV2Event,HistoryV2Viewport} from '../../types/historyV2'
 import QuickPingChart from './QuickPingChart.vue'
-import {verifyPageProbeChart, type VerifiedProbeChartRow} from './nativeHistoryPageProbeEvidence'
+import {verifyPageProbeChart, type VerifiedPageProbe, type VerifiedProbeChartRow} from './nativeHistoryPageProbeEvidence'
+import type { SyslogContextSide } from './nativeHistoryNeighbors'
 import GroundHistoryQualitySummary from './GroundHistoryQualitySummary.vue'
 
 type ProbeTarget = HistorySelection & {name:string;address:string}
@@ -19,7 +20,8 @@ type Target = ProbeTarget | LogTarget | MeshTarget
 type Row = {kind:'PROBE';target:ProbeTarget;item:HistoryIndexItem}|{kind:'LOG';target:LogTarget;item:MappedSyslogFact}|{kind:'MESH';target:MeshTarget;item:MrCommand}
 type Lane = {target:Target; buffer:Row[]; after?:HistoryCursor|CopySyslogCursor|MrHistoryCursor; exhausted:boolean}
 const props = defineProps<{targets:Target[]}>()
-const emit = defineEmits<{detail:[row:HistoryIndexItem,selection:HistorySelection];nearby:[row:HistoryIndexItem,selection:HistorySelection];clearDetail:[]}>()
+const emit = defineEmits<{detail:[row:HistoryIndexItem,selection:HistorySelection];nearby:[row:HistoryIndexItem,selection:HistorySelection];
+  lossContext:[probe:VerifiedPageProbe,side:SyslogContextSide];clearDetail:[]}>()
 const rows=ref<Row[]>([])
 const chartEnabled=ref(false),chartRows=ref<VerifiedProbeChartRow[]>([]),chartLoading=ref(false),chartFailed=ref(false),chartCancelled=ref(false)
 const qualityTargets = computed(() => props.targets.filter((target): target is ProbeTarget => target.kind === 'HEARTBEAT' || target.kind === 'QUICK_PING'))
@@ -240,6 +242,11 @@ function logTime(ns:string){
   const value=BigInt(ns)
   return time(new Date(Number(value/1_000_000n)).toISOString())+String(value%1_000_000n).padStart(6,'0')
 }
+function showLossContext(probe:VerifiedPageProbe, side:SyslogContextSide){
+  if(loading.value || !chartRows.value.some(row=>row.proof===probe))return
+  pause();focused.value=null;playhead.value=Date.parse(probe.receivedAt)
+  emit('lossContext',probe,side)
+}
 function show(row:Row,nearby=false){
   if(row.kind!=='PROBE')return
   pause();focused.value=rowKey(row);playhead.value=Number(order(row)[0]!/1_000_000n)
@@ -280,7 +287,7 @@ function show(row:Row,nearby=false){
         <p v-if="chartCancelled" role="status">已停止核验；未绘制未经核对的记录。</p>
         <p v-if="!chartLoading&&!chartFailed&&!chartCancelled&&!chartRows.length">本页没有已核证的探测结果。</p>
         <GroundHistoryQualitySummary v-if="page && !chartLoading && !chartFailed && !chartCancelled && (!loading || chartRows.length)"
-          :targets="qualityTargets" :rows="chartRows" />
+          :targets="qualityTargets" :rows="chartRows" :context-disabled="loading" @context="showLossContext" />
         <QuickPingChart v-if="chartRows.length" :rows="chartRows" :interval-ms="0" :active="true" :start="fullStart" :end="fullEnd"
           :visible-start="viewport?.start_time??fullStart" :visible-end="viewport?.end_time??fullEnd" :selected-time="cursorTime??''" discrete-samples
           @viewport-change="changeViewport({start_time:$event.start,end_time:$event.end})"/>

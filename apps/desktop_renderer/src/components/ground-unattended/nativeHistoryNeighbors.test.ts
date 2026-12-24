@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { nearbyHistoryDisplay, nearbyHistorySelection, nearbySyslogSelection, nearbySyslogDelta } from './nativeHistoryNeighbors'
+import { nearbyHistoryDisplay, nearbyHistorySelection, nearbySyslogSelection, nearbySyslogDelta, lossSideSyslogSelection } from './nativeHistoryNeighbors'
 import type { HistoryIndexItem, HistorySelection } from '../../api/v2IntegerHistoryIndex'
 
 const selection: HistorySelection = {siteId:'19', launchId:'a'.repeat(32), kind:'QUICK_PING', deviceId:'17', addressId:'13', role:'BACKUP', from:'2026-12-21T00:00:00.000Z', before:'2026-12-21T00:00:10.000Z'}
@@ -13,6 +13,14 @@ it('distinguishes same-timestamp distinct 64-bit event identities and displays a
   expect(nearbyHistoryDisplay(selection, anchor, anchor)).toEqual({selected:true,deltaMs:0})
   expect(nearbyHistoryDisplay(selection,anchor,{...anchor,session_id:'9007199254740994'})).toEqual({selected:false,deltaMs:0})
   expect(nearbyHistoryDisplay(selection,anchor,{...anchor,received_utc:'2026-12-21T00:00:00.123Z'})).toEqual({selected:false,deltaMs:-1000})
+})
+
+it('clips each side independently and does not request an empty or out-of-range interval', () => {
+  const safe = {siteId:selection.siteId,launchId:selection.launchId,kind:'SYSLOG',deviceId:'17',addressId:'13'}
+  expect(lossSideSyslogSelection(selection,anchor.received_utc,'before')).toEqual({...safe,from:selection.from,before:anchor.received_utc})
+  expect(lossSideSyslogSelection(selection,'2026-12-21T00:00:08.000Z','after')).toEqual({...safe,from:'2026-12-21T00:00:08.000Z',before:selection.before})
+  expect(lossSideSyslogSelection(selection,selection.from,'before')).toBeUndefined()
+  expect(lossSideSyslogSelection(selection,selection.before,'after')).toBeUndefined()
 })
 
 it('joins Syslog only by identical saved device/address and time, without manufacturing its role', () => {

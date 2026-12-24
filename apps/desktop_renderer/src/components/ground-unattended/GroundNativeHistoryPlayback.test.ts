@@ -1144,6 +1144,41 @@ it('passes actual additional selected sources into multi-address timeline and ne
   wrapper.unmount()
 })
 
+it('queries independently approved Syslog before and after a verified loss streak, and discards a late side',async()=>{
+  const at=(seconds:number)=>new Date(Date.parse('2026-12-21T00:00:00Z')+seconds*1000).toISOString()
+  const probes=[2,4].map((seconds,index)=>({...row,session_id:null,run_id:9,sequence:index+1,task_id:null,
+    capture_launch_id:null,received_utc:at(seconds),received_at:at(seconds)}))
+  mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
+  mocks.index.mockImplementation(async selection=>({items:selection.kind==='HEARTBEAT'?probes:[],has_more:false,next_cursor:null}))
+  mocks.enrolledHeartbeat.mockImplementation(async (_selection,item)=>({received_at:item.received_at,outcome:'NO_REPLY',rtt_ms:null,observed_target:'10.0.0.3'}))
+  let finish!:(value:unknown)=>void
+  const empty={items:[],has_more:false,next_cursor:null,evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED'}
+  mocks.enrolledSyslog.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve})).mockResolvedValue(empty)
+  const wrapper=open()
+  try {
+    await flushPromises()
+    wrapper.findAllComponents({name:'ElSelect'})[0]!.vm.$emit('update:modelValue','HEARTBEAT')
+    wrapper.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','17');await flushPromises()
+    wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','13');await flushPromises()
+    const click=async(label:string)=>{await wrapper.findAll('button').find(item=>item.text()===label)!.trigger('click');await flushPromises()}
+    await click('加入多地址范围')
+    wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date(at(0)),new Date(at(8))]);await flushPromises()
+    await click('查询多地址时间轴')
+    await click('核验本页探测并绘图')
+    await click('段前 Syslog')
+    const exact={...binding,kind:'SYSLOG',deviceId:'17',addressId:'13'}
+    expect(mocks.enrolledSyslog).toHaveBeenLastCalledWith({...exact,from:at(0),before:at(2)},expect.objectContaining({limit:32}))
+    const beforeSignal=mocks.enrolledSyslog.mock.calls.at(-1)![1].signal as AbortSignal
+    await click('段尾及之后 Syslog')
+    expect(beforeSignal.aborted).toBe(true)
+    expect(mocks.enrolledSyslog).toHaveBeenLastCalledWith({...exact,from:at(4),before:at(8)},expect.objectContaining({limit:32}))
+    expect(wrapper.get('[data-testid="native-replay-clock"]').text()).toContain('08:00:04.000')
+    finish(empty);await flushPromises()
+    expect(wrapper.get('[aria-label="同地址附近 Syslog"]').findAll('time').map(time=>time.text())).toEqual([at(4),at(8)])
+    expect(mocks.liveSyslog).not.toHaveBeenCalled()
+  } finally { wrapper.unmount() }
+})
+
 it('exports both verified probe sources together only after an explicit combined export click',async()=>{
   mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
   const wrapper=open();await flushPromises()
