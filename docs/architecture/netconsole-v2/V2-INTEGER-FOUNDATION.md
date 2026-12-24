@@ -37,6 +37,10 @@ Static 快照 schema 4 可显式纳入该局点的 Syslog 监听配置：一个 
 
 主局点或已登记附加局点的已消耗启动票据缺少持久化停机证明时，保留现有只读 Catalog。鉴权的 `/api/v2/integer/ready` 保持 `status: ready`，并为当前局点和启动绑定提供可选诊断 `launch_fallback_reason: PRIOR_LAUNCH_CLOSE_PROOF_MISSING`。正式包环境自检展示原因及保全数据和日志的建议。该诊断不判断前次退出原因，不续发票据或采集授权，也不修补停机证明。
 
+### AC Mesh-Link 正式采集终态
+
+原生会话成功关闭后，验证当前批准范围内的 Raw 和回执。正式 AC Mesh-Link 将观察事实、History 索引和 Tasks 终态在同一 SQLite 事务提交。事务失败时保留已写 Raw，回滚本次事实、索引和终态。旧独立派发路径的 Tasks 完成仍归其原拥有者。本次不重写已经存在的未完成任务。
+
 ## V2 设备档案：Static 扩展与可恢复首写
 
 厂商、型号、序列号为独立可空人工确认属性，按当前设备整数 ID 保存于可选 `device_metadata` 表；来源 `USER_CONFIRMED` 与服务端更新时间同时持久化。没有记录即未知，不能从名称、IP、UUID 或历史数据猜测。四库基础 schema 3 不变；正式首次保存前已有局点不进行自动 DDL。

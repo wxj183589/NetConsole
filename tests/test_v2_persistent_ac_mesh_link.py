@@ -523,6 +523,62 @@ def test_separate_ac_owner_claims_and_completes_exact_task_once(formal_ac_owner)
     assert owner.shutdown_drained
 
 
+def test_closed_ac_mesh_rolls_back_facts_index_and_task_together(native_ac, monkeypatch):
+    from netconsole.backend.v2_product_ac_mesh_dispatch import AcMeshDispatchBinding, AcMeshDispatchUnconfirmed
+    from netconsole.repositories import v2_persistent_ac_mesh_link as repository
+
+    site, slot, raw, receipt, events, host = native_ac
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("UPDATE tasks SET state='RUNNING' WHERE task_id=11")
+    dispatch = _dispatch(host, [AcMeshDispatchBinding(slot, "a" * 32)])
+    projection = dispatch.run(capture_only=True)
+    retained = raw.read_bytes(), receipt.read_bytes()
+    commit = repository._commit_collection_finish
+
+    def interrupt_before_commit(db, *args, **kwargs):
+        commit(db, *args, **kwargs)
+        assert db.execute("SELECT state FROM tasks WHERE task_id=11").fetchone() == ("COMPLETED",)
+        assert db.execute("SELECT COUNT(*) FROM history_db.ac_mesh_link_observations").fetchone() == (1,)
+        assert db.execute("SELECT COUNT(*) FROM history_db.collection_history_index").fetchone() == (1,)
+        raise OSError("synthetic failure before SQLite commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repository, "_commit_collection_finish", interrupt_before_commit)
+        with pytest.raises(AcMeshDispatchUnconfirmed):
+            dispatch.complete_captured(projection)
+    with closing(site._open("tasks")) as reopened:
+        assert reopened.execute("SELECT state FROM tasks WHERE task_id=11").fetchone() == ("RUNNING",)
+        assert reopened.execute("SELECT outcome FROM collection_admissions WHERE task_id=11").fetchone() == (None,)
+    with closing(site._open("history")) as reopened:
+        assert reopened.execute("SELECT COUNT(*) FROM ac_mesh_link_observations").fetchone() == (0,)
+        assert reopened.execute("SELECT COUNT(*) FROM collection_history_index").fetchone() == (0,)
+    assert (raw.read_bytes(), receipt.read_bytes()) == retained and len(host.calls) == 1
+
+
+def test_closed_ac_mesh_remains_terminal_if_owner_cannot_read_back(formal_ac_owner, monkeypatch):
+    site, slot, raw, receipt, events, host, bind = formal_ac_owner
+    owner = bind()
+
+    def interrupted(*_args):
+        raise OSError("synthetic interruption before owner readback")
+
+    monkeypatch.setattr(owner, "_verify_before_finish", interrupted)
+    with pytest.raises(OSError, match="before owner readback"):
+        owner.run()
+    digest = sha256(receipt.read_bytes()).hexdigest()
+    with closing(site._open("tasks")) as reopened:
+        assert reopened.execute("SELECT state FROM tasks WHERE task_id=11").fetchone() == ("COMPLETED",)
+        assert reopened.execute(
+            "SELECT outcome,fact_count,raw_receipt_sha256 FROM collection_admissions WHERE task_id=11",
+        ).fetchone() == ("OBSERVED", 1, digest)
+    with closing(site._open("history")) as reopened:
+        assert reopened.execute("SELECT evidence FROM ac_mesh_link_observations").fetchall() == [(digest,)]
+        assert reopened.execute(
+            "SELECT outcome,fact_count,raw_receipt_sha256 FROM collection_history_index WHERE task_id=11",
+        ).fetchone() == ("OBSERVED", 1, digest)
+    assert raw.read_bytes() == _RESPONSE.encode() and len(host.calls) == 1
+
+
 def test_separate_ac_owner_retains_raw_only_on_stop_and_persists_cancel(formal_ac_owner):
     site,slot,raw,receipt,events,host,bind=formal_ac_owner
     owner=bind()
