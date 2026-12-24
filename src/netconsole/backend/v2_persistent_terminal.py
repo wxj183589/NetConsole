@@ -143,6 +143,14 @@ def install_persistent_terminal_routes(app:FastAPI,site,launch_id,*,owner:Produc
         result=perform(lambda:owner.rename_sftp_file(request.headers.get("x-netconsole-sftp-rename-request"),_id(handle)))
         return {**binding,**result}
 
+    @app.post(path+"/{handle}/sftp/delete")
+    def sftp_delete(request:Request,response:Response,site_id:str,requested_launch_id:str,handle:str):
+        check(request,response,site_id,requested_launch_id)
+        if request.headers.get("content-length") not in (None,"0") or "transfer-encoding" in request.headers:
+            raise HTTPException(400,"private delete action takes no renderer body",headers=_NO_STORE)
+        result=perform(lambda:owner.delete_sftp_file(request.headers.get("x-netconsole-sftp-delete-request"),_id(handle)))
+        return {**binding,**result}
+
     @app.post(path+"/{handle}/sftp/upload")
     async def sftp_upload(request:Request,response:Response,site_id:str,requested_launch_id:str,handle:str):
         from netconsole.application.rail_transit.v2_native_sftp import MAX_UPLOAD_BYTES

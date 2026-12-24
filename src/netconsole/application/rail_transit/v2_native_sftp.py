@@ -50,6 +50,10 @@ class NativeSftpRenameUnconfirmed(RuntimeError):
     """Remote rename acknowledgement/readback uncertain; never retry automatically."""
 
 
+class NativeSftpDeleteUnconfirmed(RuntimeError):
+    """Remote REMOVE acknowledgement/readback uncertain; never retry."""
+
+
 class NativeSftpBrowser:
     """The server may only be accessed through the already approved SSH owner."""
 
@@ -142,11 +146,43 @@ class NativeSftpBrowser:
             raise FileExistsError("remote upload destination already exists")
         return target
 
+    def _mutation_version(self,selected):
+        version=self._version(self._sftp.lstat(selected))
+        mode,size,mtime=version
+        if not all(type(value) is int for value in version) or not stat.S_ISREG(mode) or size<0 or mtime<0:
+            raise PermissionError("remote regular file version unavailable")
+        return version
+
+    def delete_target(self,source):
+        selected=self._path(source)
+        version=self._mutation_version(selected)
+        if not callable(getattr(self._sftp,"remove",None)):
+            raise PermissionError("only a regular remote file may be removed")
+        return selected,version
+
+    def delete_file(self,source,expected,stop):
+        """Single standard SFTP REMOVE only; no directory, recursive or shell action."""
+        if stop.is_set() or self.delete_target(source)!=expected:
+            raise PermissionError("remote delete selection changed")
+        selected,_=expected
+        if stop.is_set():raise InterruptedError("remote delete stopped")
+        try:
+            self._sftp.remove(selected)
+            if stop.is_set() or self._path(posixpath.dirname(selected))!=posixpath.dirname(selected):
+                raise RuntimeError("remote delete readback unconfirmed")
+            try:
+                self._sftp.lstat(selected)
+            except OSError as exc:
+                if exc.errno!=errno.ENOENT:raise
+            else:
+                raise RuntimeError("remote file still exists")
+            return {"status":"deleted","remote_path":selected}
+        except BaseException:
+            raise NativeSftpDeleteUnconfirmed("remote delete acknowledgement or readback unconfirmed") from None
+
     def rename_target(self,source,name):
         selected=self._path(source)
-        version=self._version(self._sftp.lstat(selected))
-        if not stat.S_ISREG(version[0]):
-            raise ValueError("only regular remote files may be renamed")
+        version=self._mutation_version(selected)
         target=self.upload_target(posixpath.dirname(selected),name)
         if not callable(getattr(self._sftp,"rename",None)):
             raise PermissionError("standard SFTP rename unavailable")
@@ -163,7 +199,7 @@ class NativeSftpBrowser:
         try:
             self._sftp.rename(selected,target)  # SSH_FXP_RENAME, not posix_rename.
             acknowledged=True
-            if stop.is_set() or self._path(target)!=target or self._version(self._sftp.lstat(target))!=version:
+            if stop.is_set() or self._path(target)!=target or self._mutation_version(target)!=version:
                 raise RuntimeError("remote rename readback unconfirmed")
             try:
                 self._sftp.lstat(selected)

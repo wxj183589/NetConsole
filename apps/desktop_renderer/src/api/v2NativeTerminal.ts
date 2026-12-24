@@ -151,3 +151,14 @@ export async function renameNativeSftp(scope:NativeTerminalScope,handle:number|s
   if(!['renamed','cancelled','exists','failed','unconfirmed'].includes(result.status))throw new Error('文件改名未确认')
   return result.status
 }
+
+export async function deleteNativeSftp(scope:NativeTerminalScope,handle:number|string,remoteSource:string) {
+  ensureScope(scope)
+  if(!validId(handle))throw new Error('终端连接无效')
+  const action=getPlatformAdapter().deleteV2NativeSftp
+  if(!action)throw new Error('原生SFTP删除不可用')
+  const result=await action({handle:String(handle),remoteSource})
+  ensureScope(scope)
+  if(!['deleted','cancelled','failed','unconfirmed'].includes(result.status))throw new Error('文件删除未确认')
+  return result.status
+}

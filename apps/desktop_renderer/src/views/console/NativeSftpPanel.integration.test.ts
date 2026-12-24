@@ -2,10 +2,10 @@
 import { mount, flushPromises } from '@vue/test-utils'
 import { defineComponent } from 'vue'
 import { expect,it,vi } from 'vitest'
-const m=vi.hoisted(()=>({api:vi.fn(),download:vi.fn(),upload:vi.fn(),mkdir:vi.fn(),rename:vi.fn(),prompt:vi.fn(),launch:'a'.repeat(32)}))
+const m=vi.hoisted(()=>({api:vi.fn(),download:vi.fn(),upload:vi.fn(),mkdir:vi.fn(),rename:vi.fn(),deleteFile:vi.fn(),prompt:vi.fn(),launch:'a'.repeat(32)}))
 vi.mock('../../platform/runtime',()=>({
   getRuntimeConfig:()=>({v2RuntimeTerminal:true,integerPersistentReadOnly:{siteId:'7',launchId:m.launch}}),
-  getPlatformAdapter:()=>({downloadV2NativeSftp:m.download,uploadV2NativeSftp:m.upload,mkdirV2NativeSftp:m.mkdir,renameV2NativeSftp:m.rename}),
+  getPlatformAdapter:()=>({downloadV2NativeSftp:m.download,uploadV2NativeSftp:m.upload,mkdirV2NativeSftp:m.mkdir,renameV2NativeSftp:m.rename,deleteV2NativeSftp:m.deleteFile}),
 }))
 vi.mock('element-plus',async original=>({...await original<typeof import('element-plus')>(),ElMessageBox:{prompt:m.prompt}}))
 vi.mock('../../api/client',()=>({apiRequest:m.api}))
@@ -71,6 +71,16 @@ it('uses original mature file table and exact native SSH scope for browse then s
     await flushPromises()
     expect(m.rename).toHaveBeenCalledExactlyOnceWith({handle:'9',remoteSource:'/home/fixture.bin',name:'renamed.bin'})
     expect(wrapper.text()).toContain('远程文件已改名并确认')
+    table.vm.$emit('select',{...file,category:'file'},true)
+    await flushPromises()
+    m.deleteFile.mockResolvedValueOnce({status:'cancelled'})
+    await wrapper.findAll('button').find(button=>button.text()==='删除选中文件')!.trigger('click')
+    await flushPromises()
+    expect(m.deleteFile).toHaveBeenCalledExactlyOnceWith({handle:'9',remoteSource:'/home/fixture.bin'})
+    m.deleteFile.mockResolvedValueOnce({status:'deleted'})
+    await wrapper.findAll('button').find(button=>button.text()==='删除选中文件')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('远程文件已删除并确认')
     let finishPrompt!:(value:{value:string})=>void
     m.prompt.mockImplementationOnce(()=>new Promise(resolve=>{finishPrompt=resolve}))
     await wrapper.findAll('button').find(button=>button.text()==='新建目录')!.trigger('click')
