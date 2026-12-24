@@ -1333,6 +1333,9 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             cold_app=FastAPI()
             cold_app.middleware("http")(desktop)
             install_runtime_mr_history(cold_app,cold_runtime,lease_active=lambda:True)
+            from netconsole.backend.v2_product_tasks_history import install_persisted_task_history
+            cold_catalog_view=_ReadOnlySite(site.directory,site.site_id,Event(),domains=("static",))
+            install_persisted_task_history(cold_app,cold_catalog_view,cold_launch,cold_runtime)
             cold_scope=history_params|{"requested_launch_id":cold_launch}
             with TestClient(cold_app) as cold:
                 facts=cold.get(history_url,params=cold_scope)
@@ -1349,7 +1352,19 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                 restored=cold.get(cold_raw,params=cold_raw_scope)
                 assert restored.status_code==200 and restored.content==payload,restored.text
                 assert cold.get(cold_raw,params=cold_raw_scope|{"role":"PRIMARY"}).status_code==403
+                # Mature archive Save uses this same existing generic native
+                # Main download endpoint, with exact immutable task receipt.
+                for entry in [facts.json()["items"][0],original]:
+                    save_path=f"/api/v2/integer/tasks/history/{entry['task_id']}/raw"
+                    save_scope={"site_id":"8","requested_launch_id":cold_launch,"session_id":str(entry["session_id"]),"receipt_sha256":entry["raw_receipt_sha256"]}
+                    saved_response=cold.get(save_path,params=save_scope)
+                    assert saved_response.status_code==200,saved_response.text
+                    assert saved_response.headers["x-netconsole-raw-receipt-sha256"]==entry["raw_receipt_sha256"]
+                    assert saved_response.headers["x-netconsole-raw-payload-sha256"]==entry["raw_sha256"]==sha256(saved_response.content).hexdigest()
+                    assert cold.get(save_path,params=save_scope|{"session_id":"999"}).status_code==409
+                    assert cold.get(save_path,params=save_scope|{"receipt_sha256":"f"*64}).status_code==409
                 (site.directory/"raw"/original["raw_locator"]).write_bytes(b"tampered")
+                assert cold.get(save_path,params=save_scope).status_code==409
                 assert cold.get(cold_raw,params=cold_raw_scope).status_code==503
                 assert cold.get(history_url,params=cold_scope|{"outcome":"RAW_ONLY"}).status_code==503
             return

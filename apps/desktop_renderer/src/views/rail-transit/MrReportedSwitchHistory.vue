@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { apiRequest } from '../../api/client'
 import { cancelIntegerFiniteTask, getIntegerUnattendedTasks, type IntegerUnattendedTasks } from '../../api/v2IntegerUnattended'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
-import { getPlatformAdapter, getRuntimeConfig, getPlatformRuntimeStatus, onPlatformRuntimeStatusChanged, resolveApiUrl } from '../../platform/runtime'
+import { getPlatformAdapter, getRuntimeConfig, getPlatformRuntimeStatus, onPlatformRuntimeStatusChanged, resolveApiUrl, downloadBackendResource } from '../../platform/runtime'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import { validWmeshWindow, wmeshReceivedUtc } from './nativeWmeshHistory'
@@ -26,6 +26,7 @@ const currentActive=computed(()=>!!currentTask.value&&(!terminal(currentTask.val
 watch([busy,unconfirmed,currentActive],()=>emit('fence',busy.value||unconfirmed.value||currentActive.value))
 const pageNumber=ref(0),starts=ref<(Page['next_cursor'])[]>([null])
 const more=ref(false), commands=ref<Command[]>([]), rawPreview=ref(""), rawLoading=ref(false)
+const savingRaw=ref(false),saveNotice=ref('')
 let rawRequest:AbortController|undefined
 let range:{start:string;end:string}|undefined, cursor:Page['next_cursor']=null, request:AbortController|undefined, generation=0
 const binding=computed(()=>{
@@ -44,7 +45,7 @@ const validRow=(row:Row)=>row&&Number.isSafeInteger(row.ordinal)&&row.ordinal>0&
 async function history(direction:'first'|'next'|'previous'='first'){
   const s=binding.value;if(!s||!capable.value||loading.value||direction==='next'&&!cursor||direction==='previous'&&pageNumber.value===0)return
   const scopeKey=key.value,g=++generation,selectedOrigin=origin.value
-  request?.abort();request=new AbortController();loading.value=true;message.value=''
+  request?.abort();request=new AbortController();loading.value=true;message.value='';saveNotice.value=''
   rawRequest?.abort();rawPreview.value="";rawLoading.value=false
   if(direction==='first'){
     const end=props.historyOnly?BigInt(Date.parse(props.fixedWindow!.before))*1_000_000n:BigInt(Date.now()+1)*1_000_000n
@@ -98,6 +99,28 @@ async function readRaw(command:Command){
     if(key.value===k&&rawRequest===controller){const limit=64*1024;rawPreview.value=new TextDecoder().decode(payload.slice(0,limit))+(payload.byteLength>limit?'\n【仅显示前64 KiB，完整原始响应已核证并保留】':'')}
   }catch(e){if(key.value===k&&rawRequest===controller&&!controller.signal.aborted)message.value=String(e)}
   finally{if(rawRequest===controller)rawLoading.value=false}
+}
+function canSaveRaw(command:Command){
+  const s=binding.value
+  // Native-only task evidence. Current catalog identity and command role must
+  // agree with the selected archive address, never adopt a returned peer task.
+  return !!s&&commands.value.includes(command)&&!loading.value&&command.origin==='NATIVE_CAPTURE'&&
+    String(command.site_id)===s.siteId&&String(command.device_id)===s.deviceId&&String(command.address_id)===s.addressId&&
+    command.observed_address===s.address&&command.historical_role===s.role&&command.terminal_at_ns===command.received_ns&&
+    validId(command.task_id)&&validId(command.session_id)&&validId(command.source_id)&&validId(command.generation_id)&&
+    /^[a-f0-9]{64}$/.test(command.raw_receipt_sha256)&&/^[a-f0-9]{64}$/.test(command.raw_sha256)
+}
+async function saveRaw(command:Command){
+  const s=binding.value,k=key.value,g=generation
+  if(!s||savingRaw.value||!canSaveRaw(command))return
+  savingRaw.value=true;saveNotice.value=''
+  try{
+    const result=await downloadBackendResource({apiPath:`/api/v2/integer/tasks/history/${String(command.task_id)}/raw`,
+      query:{site_id:s.siteId,requested_launch_id:s.launchId,session_id:String(command.session_id),receipt_sha256:command.raw_receipt_sha256},
+      suggestedName:`NetConsole-V2-MR-Switch-History-${String(command.task_id)}.raw`,filters:[{name:'原始命令响应',extensions:['raw']}]})
+    if(g===generation&&key.value===k)saveNotice.value=result.status==='saved'?'已核证并保存完整原始响应。':result.status==='cancelled'?'已取消保存。':'完整原始响应保存未确认，请核对证据。'
+  }catch{if(g===generation&&key.value===k)saveNotice.value='完整原始响应保存未确认，请核对证据。'}
+  finally{savingRaw.value=false}
 }
 function cancelTaskRead(){
   taskRequest?.abort();taskRequest=undefined;taskLoading.value=false
@@ -166,7 +189,7 @@ async function recover(){
 const columns=[{key:'reported_switched_at',label:'设备报告时间（无年份/时区）',minWidth:200},{key:'peer_name',label:'对端名称',minWidth:130},{key:'peer_mac',label:'对端 MAC',minWidth:145},{key:'reported_reason',label:'报告切换原因',minWidth:145},{key:'in_rssi',label:'In RSSI',width:85},{key:'out_rssi',label:'Out RSSI',width:90},{key:'reported_active_time',label:'报告持续时间',minWidth:150},{key:'received_time',label:'采集接收时间 (UTC)',minWidth:180}]
 watch(key,()=>{
   generation++;request?.abort();rawRequest?.abort();cancelTaskRead();stopRequest?.abort();stopRequest=undefined
-  range=undefined;cursor=null;pageNumber.value=0;starts.value=[null];rows.value=[];commands.value=[];rawPreview.value="";rawLoading.value=false;more.value=false;message.value='';
+  range=undefined;cursor=null;pageNumber.value=0;starts.value=[null];rows.value=[];commands.value=[];rawPreview.value="";rawLoading.value=false;more.value=false;message.value='';saveNotice.value='';
   currentTask.value=undefined;ownerOccupied.value=false;taskReady.value=false;taskError.value='';loading.value=false;busy.value=false;stopping.value=false;unconfirmed.value=false
   if(key.value&&capable.value){void history();if(!props.historyOnly)void pollTask()}
 },{immediate:true,flush:'sync'})
@@ -203,7 +226,9 @@ onBeforeUnmount(()=>{generation++;request?.abort();rawRequest?.abort();cancelTas
     <div v-for="entry in commands" :key="String(entry.task_id)" class="switch-actions">
       <span>采集接收时间 {{ wmeshReceivedUtc(entry.received_ns) }}{{entry.observation_semantics==='RAW_ONLY_UNPARSED'?' · 仅原始，未确认结构化记录':''}}</span>
       <el-button data-testid="mr-switch-history-raw" :disabled="rawLoading" @click="readRaw(entry)">查看核证原始响应</el-button>
+      <el-button v-if="canSaveRaw(entry)" data-testid="mr-switch-history-save-raw" :disabled="savingRaw" @click="saveRaw(entry)">保存完整原始响应</el-button>
     </div>
+    <p v-if="savingRaw||saveNotice" data-testid="mr-switch-history-save-status" role="status">{{savingRaw?'正在核证及保存完整原始响应；如已打开保存窗口，请完成或取消。':saveNotice}}</p>
     <pre v-if="rawPreview" class="raw-preview">{{rawPreview}}</pre>
   </section>
 </template>

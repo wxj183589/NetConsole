@@ -13,11 +13,12 @@ const snapshot=(runs:unknown[]=[])=>({model:'netconsole-v2-integer',schema_versi
     name==='mr_mesh_link'?{configured:true,state:'RUNNING',drain:'NOT_PROBED'}:{configured:false,state:'NOT_CONFIGURED',drain:'NOT_CONFIGURED'}])),
   quick_ping_task:{status:'NOT_BOUND',task:null},other_runs:runs})
 
-const runtime=vi.hoisted(()=>({collect:vi.fn(),recover:vi.fn()}))
+const runtime=vi.hoisted(()=>({collect:vi.fn(),recover:vi.fn(),download:vi.fn()}))
 vi.mock('../../platform/runtime',async original=>({
   ...await original<typeof import('../../platform/runtime')>(),
   getRuntimeConfig:()=>({integerPersistentReadOnly:binding,v2RuntimeCollectionOperations:['mr-mesh-switch-history']}),
   getPlatformRuntimeStatus:()=>({state:'ready'}),
+  downloadBackendResource:runtime.download,
   getPlatformAdapter:()=>({requestV2NativeCollection:runtime.collect,recoverV2NativeCollection:runtime.recover}),
   onPlatformRuntimeStatusChanged:()=>()=>undefined,
 }))
@@ -44,7 +45,7 @@ it('reads actual reported device-clock text, requests the distinct native operat
     expect(url.searchParams.get('role')).toBe('BACKUP')
     return {site_id:'41',launch_id:binding.launchId,device_id:wrong?'32':'31',address_id:'44',role:'BACKUP',
       operation:'MR_MESH_SWITCH_HISTORY',evidence:rawOnly?'NATIVE_LOCAL_SOURCE_TASKS_RAW_ONLY_RECONCILED':'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED',has_more:false,next_cursor:null,
-      items:[{task_id:9,session_id:11,received_ns:'1797897600123456789',historical_role:'BACKUP',origin:'NATIVE_CAPTURE',source_id:1,generation_id:1,raw_receipt_sha256:'a'.repeat(64),raw_sha256:digest,
+      items:[{site_id:41,device_id:31,address_id:44,observed_address:target.address,terminal_at_ns:'1797897600123456789',task_id:9,session_id:11,received_ns:'1797897600123456789',historical_role:'BACKUP',origin:'NATIVE_CAPTURE',source_id:1,generation_id:1,raw_receipt_sha256:'a'.repeat(64),raw_sha256:digest,
         observation_semantics:rawOnly?'RAW_ONLY_UNPARSED':'DEVICE_REPORTED_SWITCH_HISTORY',observations:rawOnly?[]:[{ordinal:1,peer_name:'AP',peer_mac:'bc5a-3457-cdef',reported_role:'A',
           reported_reason:'Better RSSI',in_rssi:54,out_rssi:0,reported_switched_at:'12-31 23:59:59',reported_active_time:'00h 00m 07s',
           event_at_ns:null,ap_device_id:null,ap_identity_state:'UNKNOWN'}]}]}
@@ -52,6 +53,10 @@ it('reads actual reported device-clock text, requests the distinct native operat
   const wrapper=shallowMount(MrReportedSwitchHistory,{props:{target},global:{stubs:{'el-button':{template:'<button @click="$emit(\'click\')"><slot/></button>'},'el-alert':{props:['title'],template:'<p>{{title}}</p>'},'el-select':true,'el-option':true,'el-empty':true}}})
   await flushPromises()
   expect((wrapper.findComponent(NcDataTable) as unknown as {props(key:string):unknown[]}).props('data')[0]).toMatchObject({reported_switched_at:'12-31 23:59:59',event_at_ns:null,ap_device_id:null})
+  runtime.download.mockResolvedValueOnce({status:'saved'})
+  await wrapper.get('[data-testid="mr-switch-history-save-raw"]').trigger('click');await flushPromises()
+  expect(runtime.download).toHaveBeenCalledWith({apiPath:'/api/v2/integer/tasks/history/9/raw',query:{site_id:'41',requested_launch_id:binding.launchId,session_id:'11',receipt_sha256:'a'.repeat(64)},suggestedName:'NetConsole-V2-MR-Switch-History-9.raw',filters:[{name:'原始命令响应',extensions:['raw']}]})
+  expect(wrapper.get('[data-testid="mr-switch-history-save-status"]').text()).toContain('已核证并保存完整原始响应')
   await wrapper.get('[data-testid="mr-switch-history-collect"]').trigger('click');await flushPromises()
   expect(runtime.collect).toHaveBeenCalledWith({operation:'mr-mesh-switch-history',deviceId:'31',addressId:'44'})
   await wrapper.get('[data-testid="mr-switch-history-raw"]').trigger('click');await flushPromises()
@@ -70,6 +75,9 @@ it('reads actual reported device-clock text, requests the distinct native operat
   expect(wrapper.findComponent(NcDataTable).exists()).toBe(false)
   expect(wrapper.text()).toContain('仅原始，未确认结构化记录')
   expect(vi.mocked(apiRequest).mock.calls.some(([url])=>url.includes('outcome=RAW_ONLY'))).toBe(true)
+  runtime.download.mockResolvedValueOnce({status:'cancelled'})
+  await wrapper.get('[data-testid="mr-switch-history-save-raw"]').trigger('click');await flushPromises()
+  expect(wrapper.get('[data-testid="mr-switch-history-save-status"]').text()).toContain('已取消保存')
   await wrapper.get('[data-testid="mr-switch-history-raw"]').trigger('click');await flushPromises()
   await vi.waitFor(()=>expect(wrapper.text()).toContain(original.trim()))
   wrapper.unmount()
@@ -191,10 +199,15 @@ it('archive reads exact original command receive window and same-ns pages only, 
     expect(rows()).toHaveLength(4)
     const calls=vi.mocked(apiRequest).mock.calls.length
     await vi.advanceTimersByTimeAsync(11000);expect(vi.mocked(apiRequest).mock.calls).toHaveLength(calls)
+    let finishSave!: (result:{status:'saved'})=>void
+    runtime.download.mockImplementationOnce(()=>new Promise(resolve=>{finishSave=resolve}))
+    await wrapper.findAll('[data-testid="mr-switch-history-save-raw"]')[1].trigger('click');await flushPromises()
+    expect(runtime.download).toHaveBeenCalledWith(expect.objectContaining({apiPath:'/api/v2/integer/tasks/history/2/raw',query:expect.objectContaining({session_id:'12',receipt_sha256:'a'.repeat(64)})}))
     defer=true
     await wrapper.findAll('button').find(b=>b.text()==='下一页')!.trigger('click');await flushPromises()
     defer=false;await wrapper.setProps({fixedWindow:{from:'2026-12-21T00:00:00.000Z',before:'2026-12-21T01:00:00.000Z'}});await flushPromises()
-    expect(oldSignal?.aborted).toBe(true);finish();await flushPromises()
+    expect(oldSignal?.aborted).toBe(true);finish();finishSave({status:'saved'});await flushPromises()
+    expect(wrapper.find('[data-testid="mr-switch-history-save-status"]').exists()).toBe(false)
     expect(wrapper.findComponent(NcDataTable).exists()).toBe(false)
     tampered=true;await wrapper.setProps({fixedWindow:window});await flushPromises()
     expect(wrapper.text()).toContain('归档接收时间范围不匹配')
