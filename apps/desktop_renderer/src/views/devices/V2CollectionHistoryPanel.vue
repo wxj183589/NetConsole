@@ -124,8 +124,19 @@ async function loadImported(next=false) {
         ||page.items.some(row=>row.operation!==key.operation||String(row.site_id)!==key.siteId||String(row.device_id)!==key.deviceId||String(row.address_id)!==key.addressId
           ||row.outcome!=='OBSERVED'||!row.raw_locator?.startsWith('machine-transfer/')||!row.raw_receipt_sha256||!/^[0-9a-f]{64}$/.test(row.raw_receipt_sha256)))
       throw new Error('回传记录范围或证据不一致。')
+    let previousObserved=cursor?BigInt(cursor.observed_at_ns):lower
+    let previousTask=cursor?BigInt(cursor.task_id):undefined
+    for(const row of page.items){
+      if(!/^[1-9][0-9]{0,18}$/.test(row.observed_at_ns)||BigInt(row.observed_at_ns)>9223372036854775807n
+          ||!/^[1-9][0-9]{0,18}$/.test(row.task_id)||BigInt(row.task_id)>9223372036854775807n)throw new Error('回传记录时间或任务身份无效。')
+      const observed=BigInt(row.observed_at_ns),task=BigInt(row.task_id)
+      if(observed<lower||observed>=upper||previousTask!==undefined&&(observed<previousObserved||observed===previousObserved&&task<=previousTask))
+        throw new Error('回传记录超出所选时间窗或分页顺序不一致。')
+      previousObserved=observed;previousTask=task
+    }
     const mark=page.next_cursor
-    if(mark!==null&&(!/^[1-9][0-9]{0,18}$/.test(mark.task_id)||!/^[1-9][0-9]{0,18}$/.test(mark.observed_at_ns)
+    if(mark!==null&&(!/^[1-9][0-9]{0,18}$/.test(mark.task_id)||BigInt(mark.task_id)>9223372036854775807n
+        ||!/^[1-9][0-9]{0,18}$/.test(mark.observed_at_ns)||BigInt(mark.observed_at_ns)>9223372036854775807n
         ||BigInt(mark.observed_at_ns)<lower||BigInt(mark.observed_at_ns)>=upper
         ||(cursor&&(BigInt(mark.observed_at_ns)<BigInt(cursor.observed_at_ns)||(mark.observed_at_ns===cursor.observed_at_ns&&BigInt(mark.task_id)<=BigInt(cursor.task_id))))))
       throw new Error('AC 回传分页游标不一致。')

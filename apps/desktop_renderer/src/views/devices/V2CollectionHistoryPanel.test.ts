@@ -157,7 +157,7 @@ it('reads only reconciled imported AC in the selected time range and clears evid
 
 it('shows exact resource returned source and Raw-derived optical evidence without treating it as immutable Facts',async()=>{
   const row={task_id:'12',session_id:'13',site_id:props.siteId,operation:'FIT_AP_OPTICAL',source_id:'2',generation_id:'1',
-    device_id:props.deviceId,address_id:props.addressId,role:'BACKUP',observed_at_ns:'1797897600000000000',capture_at_ns:'1797897600000000000',
+    device_id:props.deviceId,address_id:props.addressId,role:'BACKUP',observed_at_ns:String(BigInt(Date.parse('2026-12-22T00:00'))*1000000n),capture_at_ns:'1797897600000000000',
     outcome:'OBSERVED',fact_count:1,raw_receipt_sha256:'a'.repeat(64),raw_locator:'machine-transfer/abcdef0123456789-9.raw',
     source_name:'现场电脑',resource_evidence:'ORIGINAL_RECEIPT_REPARSED_AND_TASK_INDEX',observations:[{interface:'GE1',rx_dbm:-8.2,tx_dbm:-6.1}]}
   const page={site_id:props.siteId,launch_id:props.launchId,operation:'FIT_AP_OPTICAL',device_id:props.deviceId,address_id:props.addressId,
@@ -180,6 +180,37 @@ it('shows exact resource returned source and Raw-derived optical evidence withou
   expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('verified optical peer raw')
   await wrapper.setProps({launchId:'b'.repeat(32)})
   expect(wrapper.text()).not.toContain('现场电脑')
+  wrapper.unmount()
+})
+
+it('refuses an imported optical history row outside the selected receive-time window',async()=>{
+  const row={task_id:'12',session_id:'13',site_id:props.siteId,operation:'FIT_AP_OPTICAL',source_id:'2',generation_id:'1',
+    device_id:props.deviceId,address_id:props.addressId,role:'BACKUP',observed_at_ns:String(BigInt(Date.parse('2026-12-22T00:01'))*1000000n),capture_at_ns:'1797897600000000000',
+    outcome:'OBSERVED',fact_count:1,raw_receipt_sha256:'a'.repeat(64),raw_locator:'machine-transfer/abcdef0123456789-9.raw',
+    source_name:'现场电脑',resource_evidence:'ORIGINAL_RECEIPT_REPARSED_AND_TASK_INDEX',observations:[{interface:'GE1',rx_dbm:-8.2,tx_dbm:-6.1}]}
+  mocks.getV2ImportedResourceHistory.mockResolvedValue({site_id:props.siteId,launch_id:props.launchId,operation:'FIT_AP_OPTICAL',
+    device_id:props.deviceId,address_id:props.addressId,evidence:'MACHINE_RESOURCE_RETURN_RECONCILED',items:[row],
+    sources:[{source_id:'2',name:'现场电脑'}],next_cursor:null})
+  const wrapper=mount(Panel,{props})
+  await wrapper.get('input[aria-label="回传历史开始"]').setValue('2026-12-22T00:00')
+  await wrapper.get('input[aria-label="回传历史结束"]').setValue('2026-12-22T00:01')
+  await wrapper.get('[data-testid="imported-resource-history"]').trigger('click');await flushPromises()
+  expect(wrapper.get('[role="alert"]').text()).toContain('超出所选时间窗')
+  expect(wrapper.text()).not.toContain('接收光功率(dBm)')
+  wrapper.unmount()
+})
+
+it('refuses an imported continuation cursor before the selected receive-time window',async()=>{
+  const lower=BigInt(Date.parse('2026-12-22T00:00'))*1000000n
+  mocks.getV2ImportedResourceHistory.mockResolvedValue({site_id:props.siteId,launch_id:props.launchId,operation:'FIT_AP_OPTICAL',
+    device_id:props.deviceId,address_id:props.addressId,evidence:'MACHINE_RESOURCE_RETURN_RECONCILED',items:[],sources:[],
+    next_cursor:{observed_at_ns:String(lower-1n),task_id:'12'}})
+  const wrapper=mount(Panel,{props})
+  await wrapper.get('input[aria-label="回传历史开始"]').setValue('2026-12-22T00:00')
+  await wrapper.get('input[aria-label="回传历史结束"]').setValue('2026-12-22T00:01')
+  await wrapper.get('[data-testid="imported-resource-history"]').trigger('click');await flushPromises()
+  expect(wrapper.get('[role="alert"]').text()).toContain('分页游标不一致')
+  expect(wrapper.find('[data-testid="collection-history-imported-next"]').exists()).toBe(false)
   wrapper.unmount()
 })
 
