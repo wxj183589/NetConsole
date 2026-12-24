@@ -80,6 +80,9 @@ export interface IntegerSyslogStatus {
     unconfirmed_runs?: number
     more_candidates?: boolean
     checkpoint_state?: 'VERIFIED' | 'RESET' | 'UNCONFIRMED'
+    abandoned_recovery_state?: 'NONE' | 'UNCONFIRMED'
+    abandoned_confirmed_segments?: number
+    abandoned_more_segments?: boolean
   }
   runtime_owner?: boolean
   runtime_admission?: boolean

@@ -787,6 +787,7 @@ it('uses the independently sealed Syslog task exact historical endpoint and neve
   live.other_runs.push({owner:'syslog',identity_origin:'HOST_BOUND_SESSION',run_id:'40',session_id:'41',tasks_binding:'READ',tasks:[
     {task_id:'42',session_id:'41',operation:'SYSLOG',state:'RAW_ONLY',outcome:'RAW_ONLY',fact_count:2,raw_receipt_sha256:'e'.repeat(64)},
     {task_id:'43',session_id:'41',operation:'SYSLOG',state:'RUNNING',outcome:null,fact_count:null,raw_receipt_sha256:null},
+    {task_id:'44',session_id:'45',operation:'SYSLOG',state:'DRAIN_UNCONFIRMED',outcome:'DRAIN_UNCONFIRMED',fact_count:3,raw_receipt_sha256:'a'.repeat(64)},
   ]})
   mocks.getIntegerUnattendedTasks.mockResolvedValue(live)
   mocks.downloadBackendResource.mockResolvedValue({status:'saved'})
@@ -797,9 +798,28 @@ it('uses the independently sealed Syslog task exact historical endpoint and neve
     const pending=wrapper.findAll('tr').find(row=>row.text().includes('Task 43'))!
     expect(raw.text()).toContain('Raw 封段记录（Facts 未确认） 2')
     expect(pending.text()).not.toContain('校验并保存完整原始封段')
+    const abandoned=wrapper.findAll('tr').find(row=>row.text().includes('Task 44'))!
+    expect(abandoned.text()).toContain('已记录 Raw 条目（未封存 / Facts 未确认） 3')
+    expect(abandoned.text()).not.toContain('校验并保存完整原始封段')
     await raw.findAll('button').find(btn=>btn.text()==='校验并保存完整原始封段')!.trigger('click');await flushPromises()
     expect(mocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith({apiPath:'/api/v2/integer/tasks/history/42/raw',
       query:{site_id:scope.siteId,requested_launch_id:scope.launchId,session_id:'41',receipt_sha256:'e'.repeat(64)},suggestedName:'NetConsole-V2-Syslog-42.raw'})
+  }finally{wrapper.unmount()}
+})
+
+it('labels persisted unsealed Syslog task evidence as confirmed Raw, never Facts or downloadable sealed archive',async()=>{
+  const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+  try{
+    await flushPromises()
+    const row={session_id:29,task_id:28,operation:'SYSLOG',state:'DRAIN_UNCONFIRMED',device_id:null,address_id:null,role:null,
+      device_name:null,current_address:null,admitted_at_ns:null,completed_at_ns:null,outcome:'DRAIN_UNCONFIRMED',fact_count:3,
+      raw_receipt_sha256:null,quick_ping_fact_evidence:null,first_probe_received_at:null,last_probe_received_at:null}
+    mocks.apiRequest.mockResolvedValueOnce({site_id:scope.siteId,launch_id:scope.launchId,items:[row],next_cursor:null,unknown_time_count:0})
+    const table=wrapper.get('[data-testid="v2-task-history"]')
+    await table.get('[data-testid="v2-task-history-query"]').trigger('click');await flushPromises()
+    expect(table.text()).toContain('已记录 Raw 条目数（未封存 / Facts 未确认） 3')
+    expect(table.find('[data-testid="v2-persisted-task-raw"]').exists()).toBe(false)
+    expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
   }finally{wrapper.unmount()}
 })
 

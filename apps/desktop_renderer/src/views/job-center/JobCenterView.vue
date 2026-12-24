@@ -810,7 +810,7 @@ function residentProgressLabel(task: TaskItem): string {
                 <td>Task {{ row.taskId }}</td>
                 <td>Session {{ row.sessionId ?? '—' }}</td>
                 <td><NcStatusTag :status="row.state" :label="row.state" /></td>
-                <td>{{row.operation==='SYSLOG'&&row.result==='RAW_ONLY'?'Raw 封段记录（Facts 未确认）':'Facts'}} {{ row.factCount ?? '—' }}</td>
+                <td>{{row.operation==='SYSLOG'&&row.result==='DRAIN_UNCONFIRMED'?'已记录 Raw 条目（未封存 / Facts 未确认）':row.operation==='SYSLOG'&&row.result==='RAW_ONLY'?'Raw 封段记录（Facts 未确认）':'Facts'}} {{ row.factCount ?? '—' }}</td>
                 <td>Raw receipt SHA-256 {{ row.rawReceiptSha256 ?? '—' }}</td>
                 <td>{{ row.result }} <el-button v-if="row.cancelable" link type="danger" :disabled="!!v2IndividualStopping || !v2CanIndividualStop || hasIndividualReceipt(finiteStopKey(row))" :loading="v2IndividualStopping===row.taskId" data-testid="v2-finite-task-stop" @click="stopV2FiniteTask(row)">{{ hasIndividualReceipt(finiteStopKey(row)) ? '退出已确认' : '停止此任务' }}</el-button>
                   <el-button v-if="row.opticalRecoveryBatchId" link type="primary" :disabled="!!v2OpticalRecovering" :loading="v2OpticalRecovering===row.opticalRecoveryBatchId" data-testid="v2-optical-preparation-recover" @click="recoverV2OpticalPreparation(row)">确认原批次结束</el-button></td>

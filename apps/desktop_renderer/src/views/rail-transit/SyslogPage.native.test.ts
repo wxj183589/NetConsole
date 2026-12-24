@@ -506,6 +506,33 @@ describe('mature Syslog native page', () => {
     } finally { wrapper.unmount() }
   })
 
+  it.each([
+    [2,true,'旧任务封段 2 个','仍有候选未能核查'],
+    [0,false,'本轮没有确认新增的旧任务终态','其他未核证记录及接收损失仍未知'],
+    [-1,false,'本轮新增终态数量未核实','其他未核证记录及接收损失仍未知'],
+  ] as const)('shows actual old unsealed task recovery independently of finalized Facts (%s)',async(count,more,expected,remaining)=>{
+    const enrolled={...readyStatus,runtime_owner:true,runtime_admission:true,
+      finalization_recovery:{state:'NONE',promoted_segments:0,abandoned_recovery_state:'NONE',abandoned_confirmed_segments:0,abandoned_more_segments:false}}
+    nativeApi.status.mockResolvedValue(enrolled)
+    nativeApi.reopen.mockResolvedValue({...enrolled,state:'RUNNING',runtime_admission:false,
+      finalization_recovery:{...enrolled.finalization_recovery,abandoned_recovery_state:'UNCONFIRMED',abandoned_confirmed_segments:count,abandoned_more_segments:more}})
+    const wrapper=shallowMount(SyslogPage)
+    try {
+      await flushPromises()
+      expect(wrapper.find('[data-testid="mature-syslog-abandoned-recovery"]').exists()).toBe(false)
+      const vm=wrapper.vm as unknown as {performNative:(op:'start'|'stop')=>Promise<void>}
+      await vm.performNative('start')
+      const panel=wrapper.get('[data-testid="mature-syslog-abandoned-recovery"]').text()
+      expect(panel).toContain('异常退出的旧 Syslog 运行（未封存）')
+      expect(panel).toContain(expected);expect(panel).toContain(remaining)
+      expect(panel).toContain('不代表 Facts 已提交、采集完整或旧运行已归档')
+      expect(panel).toContain('历史任务中选择 Syslog、排空未确认')
+      expect(wrapper.find('[data-testid="mature-syslog-finalization-recovery"]').exists()).toBe(false)
+      setActiveSiteContext({site_id:'99',display_name:'Other site',revision:'r2'});await flushPromises()
+      expect(wrapper.find('[data-testid="mature-syslog-abandoned-recovery"]').exists()).toBe(false)
+    }finally{wrapper.unmount()}
+  })
+
   it('does not call native APIs when Host scope and active site disagree', async () => {
     setActiveSiteContext({ site_id: '99', display_name: 'Wrong site', revision: 'r1' })
     const wrapper = shallowMount(SyslogPage)
