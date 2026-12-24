@@ -17,7 +17,7 @@ import type { TaskItem, TaskSummary } from '../../types/task'
 import { taskStatusLabel } from '../../utils/taskStatus'
 import { formatTaskDateTime } from '../../utils/dateTime'
 import { cancelDeviceTaskSchedule, deviceMaintenanceTask, listDeviceTaskSchedules, deviceTaskLabels, type DeviceTaskKind, type DeviceTaskSchedule } from '../../api/deviceOperations'
-import { getIntegerUnattendedTasks, stopIntegerUnattended, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, stopIntegerSyslogRun, type IntegerUnattendedTasks, type UnattendedOwner } from '../../api/v2IntegerUnattended'
+import { getIntegerUnattendedTasks, getIntegerUnattendedStatus, stopIntegerUnattended, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, stopIntegerSyslogRun, type IntegerUnattendedTasks, type IntegerUnattendedStatus, type UnattendedOwner } from '../../api/v2IntegerUnattended'
 import { stopOpticalBatch } from '../../api/v2OpticalBatch'
 import { getIntegerRuntimeReady, type IntegerRuntimeReady } from '../../api/v2IntegerCatalog'
 import { downloadBackendResource } from '../../platform/runtime'
@@ -33,7 +33,8 @@ const DeviceTaskResultDialog = defineAsyncComponent(() => import('./DeviceTaskRe
 const route = useRoute()
 const props = defineProps<{ initialKind?: DeviceTaskKind }>()
 const v2Product = isV2ProductMode()
-const v2Scope = getRuntimeConfig().integerPersistentReadOnly
+const v2InitialScope = getRuntimeConfig().integerPersistentReadOnly
+const v2Scope = v2InitialScope ? {...v2InitialScope} : undefined
 const { confirm } = useConfirm()
 const selectedStatuses = ref<string[]>([])
 const selectedModules = ref<string[]>([])
@@ -107,6 +108,11 @@ const mib = (bytes: number | null | undefined) => bytes == null ? '未确认' : 
 
 const v2Loading = ref(false)
 const v2Stopping = ref(false)
+const v2Confirming=ref(false)
+const v2StopRequested=ref(false)
+const v2StopReceipt=ref<IntegerUnattendedStatus>()
+const v2StatusReading=ref(false)
+let v2StatusVersion=0
 const v2Error = ref('')
 let v2PollingTimer: ReturnType<typeof setInterval> | undefined
 let v2RequestVersion = 0
@@ -193,15 +199,20 @@ const v2TaskEvidenceLabel = computed(() => {
   if (v2Task.value.fact_evidence === 'UNCONFIRMED') return '结果未确认'
   return '尚未完成'
 })
-const v2CanStop = computed(() => Boolean(v2Snapshot.value && v2Snapshot.value.state !== 'EMPTY' && v2Snapshot.value.state !== 'DRAINED' && !v2Stopping.value))
+const v2NativeStatus=computed(()=>v2ScopeMatches()?v2StopReceipt.value??v2Snapshot.value:undefined)
+const v2StateLabel=computed(()=>v2StopRequested.value&&!v2StopReceipt.value?'停止未确认'
+  :v2NativeStatus.value?v2StateLabels[v2NativeStatus.value.state]:'未读取')
+const v2CanStop = computed(() => v2ScopeMatches()&&!v2Stopping.value&&!v2Confirming.value
+  && (['OPEN','DRAIN_PENDING'].includes(v2NativeStatus.value?.state||'')||v2StopRequested.value&&!v2NativeStatus.value))
 const v2OwnerRows = computed(() => {
-  if (!v2Snapshot.value) return []
+  const status=v2NativeStatus.value
+  if (!status) return []
   return (Object.keys(v2OwnerLabels) as UnattendedOwner[]).map(owner => ({
     owner,
     label: v2OwnerLabels[owner],
-    state: v2Snapshot.value!.owners[owner].state,
-    text: v2OwnerStateLabels[v2Snapshot.value!.owners[owner].state] || '未知',
-    drain: v2Snapshot.value!.owners[owner].drain,
+    state: status.owners[owner].state,
+    text: v2OwnerStateLabels[status.owners[owner].state] || '未知',
+    drain: status.owners[owner].drain,
   }))
 })
 
@@ -289,6 +300,7 @@ function stopPolling(): void {
   clearInterval(v2PollingTimer)
   v2PollingTimer = undefined
   v2RequestVersion += 1
+  v2StatusVersion+=1;v2StatusReading.value=false
   v2Loading.value = false
   v2Budget.value = undefined
   v2Resources.value = undefined
@@ -297,13 +309,19 @@ function stopPolling(): void {
   taskQuery.cancel()
 }
 
+function v2ScopeMatches():boolean {
+  const current=getRuntimeConfig().integerPersistentReadOnly
+  const site=activeSiteContext.value
+  return !!v2Scope&&!!current&&current.siteId===v2Scope.siteId&&current.launchId===v2Scope.launchId
+    &&siteContextState.value==='ready'&&String(site?.siteId||'')===String(v2Scope.siteId)&&site?.revision===v2Scope.launchId
+}
 function v2ScopeReady(): boolean {
   if (!v2Scope) {
     v2Snapshot.value = undefined; v2Budget.value = undefined; v2Resources.value = undefined
     v2Error.value = '当前版本未提供可用的任务范围，任务中心暂不可用。'
     return false
   }
-  if (siteContextState.value !== 'ready' || String(activeSiteContext.value?.siteId || '') !== String(v2Scope.siteId)) {
+  if (!v2ScopeMatches()) {
     v2Snapshot.value = undefined; v2Budget.value = undefined; v2Resources.value = undefined
     v2Error.value = '当前局点与桌面授权范围不一致，任务中心暂不可用。'
     return false
@@ -333,21 +351,48 @@ function applyV2ResourceStatus(ready: IntegerRuntimeReady): void {
     && ['NORMAL','DEFER_ANALYSIS','STOP_CAPTURE','HOLD_NEW_CAPTURE'].includes(resource.action)) v2Resources.value = resource
 }
 
+function applyV2StopReceipt(status:IntegerUnattendedStatus):boolean {
+  if(!v2ScopeMatches()||String(status.site_id)!==String(v2Scope!.siteId)||status.launch_id!==v2Scope!.launchId
+    ||!status.terminal_for_launch||!['DRAIN_PENDING','DRAINED','DRAIN_FAILED'].includes(status.state))return false
+  const previous=v2StopReceipt.value
+  if(previous&&['DRAINED','DRAIN_FAILED'].includes(previous.state)&&status.state!==previous.state)return false
+  v2StopReceipt.value=status
+  return true
+}
+async function refreshV2StopStatus():Promise<void>{
+  if(!v2StopRequested.value||v2Stopping.value||v2StatusReading.value||!v2ScopeMatches()
+    ||['DRAINED','DRAIN_FAILED'].includes(v2StopReceipt.value?.state||''))return
+  const scope={...v2Scope!},version=++v2StatusVersion
+  v2StatusReading.value=true
+  try{
+    const status=await getIntegerUnattendedStatus(scope)
+    if(version===v2StatusVersion&&v2ScopeMatches())applyV2StopReceipt(status)
+  }catch{/* The explicit stop can still be retried in this exact launch. */}
+  finally{if(version===v2StatusVersion)v2StatusReading.value=false}
+}
 async function refreshV2Tasks(): Promise<void> {
-  if (!v2Product || v2Loading.value || !v2ScopeReady()) return
+  if (!v2Product||v2Stopping.value||!v2ScopeReady())return
+  void refreshV2StopStatus()
+  if(v2Loading.value)return
   const version = ++v2RequestVersion
+  const scope={...v2Scope!}
   v2Loading.value = true
-  v2Error.value = ''
+  if(!v2StopRequested.value||v2StopReceipt.value)v2Error.value = ''
   try {
-    // Use the existing task center refresh cadence; scheduler reservations
-    // are an independent live snapshot, never materialize them as task rows.
+    // Use existing cadence; scheduler reservations never materialize tasks.
     const [tasks, ready] = await Promise.allSettled([
-      getIntegerUnattendedTasks(v2Scope!), getIntegerRuntimeReady(),
+      getIntegerUnattendedTasks(scope), getIntegerRuntimeReady(),
     ])
     if (version !== v2RequestVersion || !v2ScopeReady()) return
     if (ready.status === 'fulfilled') applyV2ResourceStatus(ready.value)
     else { v2Budget.value = undefined; v2Resources.value = undefined }
     if (tasks.status === 'rejected') throw tasks.reason
+    if(v2StopRequested.value&&v2StopReceipt.value&&!applyV2StopReceipt(tasks.value)){
+      // An older OPEN or nonmatching terminal response is not current task
+      // evidence after an independently witnessed stop receipt.
+      return
+    }
+    if(v2StopRequested.value&&tasks.value.terminal_for_launch)applyV2StopReceipt(tasks.value)
     v2Snapshot.value = tasks.value
   } catch (cause) {
     if (version === v2RequestVersion) {
@@ -361,24 +406,38 @@ async function refreshV2Tasks(): Promise<void> {
 
 async function stopV2Tasks(): Promise<void> {
   if (!v2Product || !v2CanStop.value || !v2ScopeReady()) return
-  if (!await confirm({
-    type: 'WARNING',
-    title: '停止当前采集',
-    message: '将停止当前已登记的采集，并等待正在运行的资源排空。是否继续？',
-    confirmText: '停止并排空',
-  })) return
+  const scope={...v2Scope!}
+  v2Confirming.value=true
+  let confirmed=false
+  try{
+    confirmed=await confirm({
+      type: 'WARNING',
+      title: '停止当前采集',
+      message: '将停止当前已登记的采集，并等待正在运行的资源排空。是否继续？',
+      confirmText: '停止并排空',
+    })
+  }finally{v2Confirming.value=false}
+  // A site/launch change while the dialog was open cannot redirect this
+  // side-effect to either the new backend or a stale prior native owner.
+  if(!confirmed||!v2ScopeMatches()||!v2CanStop.value)return
   v2Stopping.value = true
+  v2StopRequested.value=true
   v2Error.value = ''
+  v2RequestVersion+=1;v2Loading.value=false
+  v2StatusVersion+=1;v2StatusReading.value=false
   try {
-    const result = await stopIntegerUnattended(v2Scope!)
+    const result = await stopIntegerUnattended(scope)
+    if(!v2ScopeMatches())return
+    if(!applyV2StopReceipt(result))throw new Error('停止状态未确认。')
+    v2Snapshot.value=undefined
     if (result.state === 'DRAIN_PENDING') ElMessage.info('停止请求已提交，正在排空。')
     else if (result.state === 'DRAIN_FAILED') ElMessage.warning('停止请求未确认完成。')
-    else ElMessage.success('采集已停止。')
-    await refreshV2Tasks()
+    else if(result.state==='DRAINED') ElMessage.success('采集已停止。')
   } catch (cause) {
-    v2Error.value = apiErrorDetail(cause).message || (cause instanceof Error ? cause.message : '停止采集失败。')
+    if(v2ScopeMatches())v2Error.value = apiErrorDetail(cause).message || (cause instanceof Error ? cause.message : '停止采集失败。')
   } finally {
     v2Stopping.value = false
+    if(v2ScopeMatches())void refreshV2Tasks()
   }
 }
 
@@ -496,9 +555,12 @@ async function refreshTasks(): Promise<void> {
   await taskQuery.load(query.toString())
 }
 
-watch([() => activeSiteContext.value?.siteId, siteContextState], ([site, state], [previousSite, previousState]) => {
+watch([() => activeSiteContext.value?.siteId, siteContextState, () => activeSiteContext.value?.revision], ([site, state], [previousSite, previousState]) => {
   if (v2Product) {
+    v2RequestVersion+=1;v2Loading.value=false
+    v2StatusVersion+=1;v2StatusReading.value=false
     v2Snapshot.value = undefined
+    if(!v2ScopeMatches()){v2StopReceipt.value=undefined;v2StopRequested.value=false}
     v2Error.value = ''
     if (v2PollingTimer !== undefined) void refreshV2Tasks()
     return
@@ -645,8 +707,8 @@ function residentProgressLabel(task: TaskItem): string {
 
     <template v-if="v2Product">
       <div class="job-metrics" data-testid="v2-job-metrics">
-        <article><span>总体状态</span><strong>{{ v2Snapshot ? v2StateLabels[v2Snapshot.state] : '未读取' }}</strong></article>
-        <article class="active"><span>可用采集</span><strong>{{ v2Snapshot?.availability === 'ALL_CONFIGURED' ? '全部可用' : v2Snapshot?.availability === 'PARTIAL' ? '部分可用' : v2Snapshot?.availability === 'EMPTY' ? '暂无配置' : '未读取' }}</strong></article>
+        <article><span>总体状态</span><strong>{{ v2StateLabel }}</strong></article>
+        <article class="active"><span>可用采集</span><strong>{{ v2NativeStatus?.availability === 'ALL_CONFIGURED' ? '全部可用' : v2NativeStatus?.availability === 'PARTIAL' ? '部分可用' : v2NativeStatus?.availability === 'EMPTY' ? '暂无配置' : '未读取' }}</strong></article>
         <article><span>任务证据</span><strong>{{ v2Task ? '已读取' : '暂无可展示任务' }}</strong></article>
       </div>
 
@@ -661,7 +723,7 @@ function residentProgressLabel(task: TaskItem): string {
             <div><h2>当前任务</h2></div>
             <div class="job-toolbar-actions">
               <el-button :icon="Refresh" :loading="v2Loading" data-testid="v2-task-refresh" @click="refreshV2Tasks">刷新</el-button>
-              <el-button type="danger" :loading="v2Stopping" :disabled="!v2CanStop" data-testid="v2-task-stop" @click="stopV2Tasks">停止并排空</el-button>
+              <el-button type="danger" :loading="v2Stopping" :disabled="!v2CanStop" data-testid="v2-task-stop" @click="stopV2Tasks">{{v2NativeStatus?.state==='DRAIN_PENDING'?'继续确认排空':v2StopRequested&&!v2StopReceipt?'重试停止确认':'停止并排空'}}</el-button>
             </div>
           </div>
           <el-alert v-if="v2Error" :title="v2Error" type="warning" :closable="false" show-icon />
@@ -706,7 +768,7 @@ function residentProgressLabel(task: TaskItem): string {
               </tr></tbody>
             </table>
           </template>
-          <PersistentTaskHistory v-if="v2Scope && siteContextState==='ready' && String(activeSiteContext?.siteId)===String(v2Scope.siteId)"
+          <PersistentTaskHistory v-if="v2Scope && v2ScopeMatches()"
             :key="String(v2Scope.siteId)+':'+v2Scope.launchId" :site-id="String(v2Scope.siteId)" :launch-id="v2Scope.launchId" />
         </div>
       </div>
