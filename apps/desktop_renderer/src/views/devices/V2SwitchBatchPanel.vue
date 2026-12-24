@@ -257,7 +257,7 @@ function openHistory(item: V2SwitchBatchItemResult): void {
       </select>
     </label>
     <p v-if="operation === 'switch-port-inventory'">请先在设备档案中确认厂商：H3C（华三）或 ZTE（中兴）。中兴端口采集仅支持已核实的 5960X-ES V2.00.20.03，未知厂商不会按华三命令采集。</p>
-    <p v-else>独立 LLDP 采集目前仅支持设备档案已确认的 H3C（华三）。</p>
+    <p v-else>独立 LLDP 支持已确认的 H3C（华三）及 ZTE（中兴）5960X-ES V2.00.20.03；未知厂商不采集。</p>
     <label>
       交换机（可多选）
       <select v-model="selectedIds" aria-label="选择交换机" multiple size="5" :disabled="batchBusy || blocked">

@@ -297,7 +297,7 @@ class ProductSwitchLldpOwner:
                     else:
                         try:
                             with open_native_switch_ssh_session(
-                                grant.slot, credential_provider=self._credential_provider,
+                                grant.slot, credential_provider=self._credential_provider, vendor=grant.slot.vendor,
                                 budget=self._budget, sample=self._sample, stop=self._stop,
                             ) as session:
                                 witness = self._capture(session)
@@ -413,8 +413,8 @@ class ProductSwitchLldpOwner:
                         root, site, held, proof=proof, forbidden_ids=grant.data_ids,
                     )
                     if proof.outcome == "OBSERVED":
-                        from netconsole.application.rail_transit.v2_integer_trackside_switch import _verified_lldp_list_reply
-                        if len(_verified_lldp_list_reply(evidence.payload.decode("utf-8"))) != proof.count:
+                        from netconsole.application.rail_transit.v2_persistent_switch_lldp import _verified_switch_lldp_raw
+                        if len(_verified_switch_lldp_raw(evidence.payload, grant.slot.vendor)) != proof.count:
                             raise ValueError("LLDP observed neighbor count differs from retained Raw")
                     return evidence
         finally:

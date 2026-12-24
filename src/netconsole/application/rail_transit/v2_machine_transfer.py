@@ -291,9 +291,9 @@ def _verified_return_lldp(fact, payload: bytes, *, site_id: int, source_id: int,
     mapped independently at the receiver, never assumed equal to a host ID.
     """
     from netconsole.application.rail_transit.v2_integer_trackside_switch import (
-        IntegerTracksideSwitchRequest, _verified_lldp_list_reply,
+        IntegerTracksideSwitchRequest,
     )
-    from netconsole.application.rail_transit.v2_persistent_switch_lldp import _switch_lldp_receipt
+    from netconsole.application.rail_transit.v2_persistent_switch_lldp import _switch_lldp_receipt, _verified_switch_lldp_raw
 
     receipt = fact["source_receipt"].encode("ascii")
     metadata = json.loads(receipt)
@@ -308,11 +308,11 @@ def _verified_return_lldp(fact, payload: bytes, *, site_id: int, source_id: int,
         or request.device_id != fact["device_local_id"] or request.role != fact["role"]
         or sha256(payload).hexdigest() != fact["raw_sha256"]
         or receipt != _switch_lldp_receipt(
-            request, fact["address"], fact["remote_session_id"], payload, fact["observed_at_ns"],
+            request, fact["address"], fact["remote_session_id"], payload, fact["observed_at_ns"], vendor=metadata.get("vendor", "H3C"),
         )
     ):
         raise ValueError("returned LLDP source receipt does not bind exact Raw and integer scope")
-    rows = list(_verified_lldp_list_reply(payload.decode("utf-8")))
+    rows = list(_verified_switch_lldp_raw(payload, metadata.get("vendor", "H3C")))
     if len(rows) > 1000 or len(_canonical(rows)) > 1024 * 1024:
         raise ValueError("returned LLDP reported neighbors exceed bound")
     if rows != fact["items"]:
@@ -814,7 +814,7 @@ def capture_machine_return_facts(
                 })
                 _verified_return_heartbeat(returned,payload,site_id=site.site_id,source_id=source_id,generation_id=generation_id)
             elif item.operation == "SWITCH_LLDP":
-                from netconsole.application.rail_transit.v2_integer_trackside_switch import _verified_lldp_list_reply
+                from netconsole.application.rail_transit.v2_persistent_switch_lldp import _verified_switch_lldp_raw
                 # Native LLDP History indexes terminal completion, not the
                 # capture clock. Retain both clocks and reconstruct from Raw,
                 # never from the replaceable Dynamic Current snapshot.
@@ -825,7 +825,7 @@ def capture_machine_return_facts(
                     **base, "observed_at_ns": metadata.get("observed_at_ns"),
                     "terminal_at_ns": item.observed_at_ns, "source_receipt": receipt.decode("ascii"),
                     "source_receipt_sha256": item.raw_receipt_sha256,
-                    "items": list(_verified_lldp_list_reply(payload.decode("utf-8"))),
+                    "items": list(_verified_switch_lldp_raw(payload, metadata.get("vendor", "H3C"))),
                 })
                 request, rows = _verified_return_lldp(
                     returned, payload, site_id=site.site_id, source_id=source_id, generation_id=generation_id,
@@ -2500,8 +2500,8 @@ def verify_imported_resource_history(site,root,held,item):
                 or original_fields.get("address")!=address[2]):
             raise PermissionError("imported resource original receipt/address differs")
         if operation=="SWITCH_LLDP":
-            from netconsole.application.rail_transit.v2_integer_trackside_switch import _verified_lldp_list_reply
-            items=list(_verified_lldp_list_reply(payload.decode("utf-8")))
+            from netconsole.application.rail_transit.v2_persistent_switch_lldp import _verified_switch_lldp_raw
+            items=list(_verified_switch_lldp_raw(payload, original_fields.get("vendor", "H3C")))
             sender_device=original_fields["request"]["device_id"]
             sender_session=original_fields["session_id"]
             verify=_verified_return_lldp
