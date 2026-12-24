@@ -144,17 +144,16 @@ test('packaged product uses the fixed packaged Backend child and rejects Catalog
     env: { SYSTEMROOT: 'C:/synthetic-windows', NETCONSOLE_RUNTIME_MODE: 'desktop-packaged' },
   })
   assert.throws(() => catalogChildInvocation('catalog', parentEnv, true), /not approved/)
-  assert.deepEqual(validateCatalogApproval({
-    operatorDirectory: 'C:/approved/NetConsole-V2-Operator',
-    backendExecutable: 'C:/approved/resources/backend/NetConsoleBackend.exe',
-  }), {
-    operatorDirectory: 'C:/approved/NetConsole-V2-Operator',
-    backendExecutable: 'C:/approved/resources/backend/NetConsoleBackend.exe',
+  // This tests path-shape approval, not the installed Windows executable.
+  // Use absolute native paths on the test OS; a C:/ path is relative on POSIX.
+  const operatorDirectory = resolve('approved', 'NetConsole-V2-Operator')
+  const backendExecutable = resolve('approved', 'resources', 'backend', 'NetConsoleBackend.exe')
+  assert.deepEqual(validateCatalogApproval({operatorDirectory, backendExecutable}), {
+    operatorDirectory, backendExecutable,
   })
+  assert.throws(() => validateCatalogApproval({operatorDirectory, backendExecutable:'relative.exe'}), /unavailable/)
   assert.throws(() => validateCatalogApproval({
-    operatorDirectory: 'C:/approved/NetConsole-V2-Operator',
-    backendExecutable: 'C:/approved/resources/backend/NetConsoleBackend.exe',
-    pythonExecutable: 'C:/untrusted/python.exe',
+    operatorDirectory, backendExecutable, pythonExecutable:resolve('untrusted','python.exe'),
   }), /unsupported capability/)
 })
 
@@ -489,14 +488,14 @@ input.on('line', line => {
     assert.equal(owned.switchCredentialScope.device_id, '7')
     assert.equal(await owned.provideSwitchCredential({ username:'switch-fixture', password:'synthetic-switch-secret', port:22 }), 'accepted')
     assert.equal(await owned.provideSwitchCredential({ username:'switch-fixture', password:'synthetic-switch-secret', port:22 }), 'failed')
-    assert.equal(await owned.collectSwitchLldp(), 'observed')
+    assert.deepEqual(await owned.collectSwitchLldp(), {site_id:siteId,launch_id:effective,device_id:'7',address_id:'6',status:'observed',count:1,task_id:'101',session_id:'201'})
     assert.equal(await owned.collectSwitchLldp(), 'failed')
     assert.equal(owned.switchPortInventoryCredentialScope.device_id, '7')
     assert.equal(await owned.provideSwitchPortInventoryCredential({ username:'switch-port-fixture', password:'synthetic-switch-port-secret', port:22 }), 'accepted')
     assert.equal(await owned.provideSwitchPortInventoryCredential({ username:'switch-port-fixture', password:'synthetic-switch-port-secret', port:22 }), 'failed')
-    assert.equal(await owned.collectSwitchPortInventory(), 'observed')
+    assert.deepEqual(await owned.collectSwitchPortInventory(), {site_id:siteId,launch_id:effective,device_id:'7',address_id:'6',status:'observed',count:2,task_id:'103',session_id:'203'})
     assert.equal(await owned.collectSwitchPortInventory(), 'failed')
-    assert.equal(await owned.collectFitApOptical(), 'observed')
+    assert.deepEqual(await owned.collectFitApOptical(), {site_id:siteId,launch_id:effective,status:'observed',count:1,task_id:'102',session_id:'202'})
     assert.equal(await owned.collectFitApOptical(), 'failed')
     assert.equal(owned.stoppedSiteCopyTarget, root)
     assert.equal(await owned.copyStoppedSite(), 'saved')
