@@ -167,7 +167,7 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             assert status["storage"] == {**active_storage, "closed": True,
                 "close_marker_bytes": (run_directory / "run.closed").stat().st_size}
             assert status["loss"] == {"capacity_rejections": 0, "rejected_before_admission": 0, "tcp_connections_rejected_at_capacity": 0,
-                "tcp_framing_rejections": 0, "tcp_truncated_octet_frames": 0, "tcp_receive_errors": 0,
+                "tcp_framing_rejections": 0, "tcp_truncated_octet_frames": 0, "tcp_receive_errors": 0,"tcp_listener_errors":0,
                 "udp_truncated_datagrams":0,"udp_invalid_source_datagrams":0,"udp_receive_errors":0}
             assert client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["state"]=="OPEN"
             rows=client.get(url+"/readback",params=scope,headers=headers).json()["readback"]
@@ -1787,3 +1787,120 @@ def test_native_syslog_runtime_udp_receive_fault_isolated_and_verified_prefix_ar
         page=client.get("/api/v2/integer/history-index/syslog-facts",params=query,headers=headers)
         assert page.status_code==200,page.text
         assert sorted((row["message"],row["transport"]) for row in page.json()["items"])==sorted(expected)
+
+
+@pytest.mark.parametrize("dual",[True,False])
+def test_native_syslog_accept_fault_isolated_until_retired_tcp_handlers_drain(monkeypatch,tmp_path,enrolled,dual):
+    import errno
+    from threading import Event
+    from contextlib import ExitStack
+    from netconsole.backend import v2_product_runtime_syslog_history as replay
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (raw,history,segment):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (raw,evidence):
+        monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    for module in (evidence,replay):
+        monkeypatch.setattr(module,"_protected_profile",protected)
+    monkeypatch.setattr(segment,"_publish_approved_empty_pair",lambda *a,**kw:
+        pair._publish_approved_empty_pair(*a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
+    config=SyslogListenerConfig("127.0.0.1",_port(),True,dual)
+    addr=("127.0.0.1",config.port)
+    armed,failed=Event(),Event()
+    original_accept=socket.socket.accept
+    def faulted_accept(sock):
+        if armed.is_set() and not failed.is_set() and sock.getsockname()==addr:
+            failed.set()
+            raise OSError(errno.EIO,"fixture fatal TCP accept fault")
+        return original_accept(sock)
+    monkeypatch.setattr(socket.socket,"accept",faulted_accept)
+    entered,release=Event(),Event()
+    original_seal=raw._seal_prepared_segment
+    block_next=Event()
+    def slow_seal(*a,**kw):
+        if block_next.is_set() and not entered.is_set():
+            entered.set()
+            if not release.wait(10): raise RuntimeError("fixture release expired")
+        return original_seal(*a,**kw)
+    monkeypatch.setattr(raw,"_seal_prepared_segment",slow_seal)
+    token="a"*32;headers={"x-netconsole-session":token};url="/api/v2/integer/syslog"
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    tcp_before=b"<34>Dec 22 12:00:00 host tcp-before"
+    tcp_pending=b"<34>Dec 22 12:00:00 host tcp-pending"
+    tcp_after=b"<34>Dec 22 12:00:00 host tcp-restored"
+    udp_during=b"<34>Dec 22 12:00:00 host udp-during"
+    expected=[("tcp-before","TCP"),("tcp-pending","TCP")]
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
+            runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client,ExitStack() as sockets:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
+        status=lambda:client.get(url+"/status",params=scope,headers=headers).json()
+        assert client.put(url+"/config",params=scope,headers=headers,json={**config.as_settings(),
+            "expected_revision":status()["saved_listener"]["revision"]}).status_code==200
+        assert client.post(url+"/reopen",params=scope,headers=headers).status_code==200
+        run_dirs=set((leaf/"raw"/"syslog").glob("run-*"))
+        def send(peer,payload): peer.sendall(str(len(payload)).encode()+b" "+payload)
+        tcp=sockets.enter_context(socket.create_connection(addr,timeout=2))
+        send(tcp,tcp_before)
+        _wait(lambda:status()["traffic"]["TCP"]["raw_confirmed_records"]==1)
+        tcp.shutdown(socket.SHUT_WR);tcp.close()
+        _wait(lambda:status()["traffic"]["TCP"]["active_connections"]==0)
+        blocked=sockets.enter_context(socket.create_connection(addr,timeout=2))
+        block_next.set()
+        send(blocked,tcp_pending)
+        blocked.shutdown(socket.SHUT_WR);blocked.close()
+        assert entered.wait(2)
+        try:
+            armed.set()
+            # The real next TCP connection makes the listener readable; its
+            # accept seam now reports a fatal OS error.
+            sockets.enter_context(socket.create_connection(addr,timeout=2))
+            assert failed.wait(2)
+            _wait(lambda:status()["state"]!="RUNNING")
+            failure=status()
+            assert failure["state"]==("PARTIAL" if dual else "UNAVAILABLE")
+            assert failure["tcp_address"] is None and failure["receive_errors"]=={"TCP":errno.EIO}
+            assert failure["loss"]["tcp_listener_errors"]==1 and "failure_code" not in failure["loss"]
+            assert failure["traffic"]["TCP"]["raw_confirmed_records"]==1
+            if dual:
+                udp=sockets.enter_context(socket.socket(socket.AF_INET,socket.SOCK_DGRAM))
+                udp.sendto(udp_during,addr)
+                _wait(lambda:status()["traffic"]["UDP"]["received_records"]==1)
+                expected.append(("udp-during","UDP"))
+                pending=client.post(url+"/retry-missing",params=scope,headers=headers)
+                assert pending.status_code==200 and pending.json()["recovered"] is False,pending.text
+                assert status()["state"]=="PARTIAL"
+            else:
+                assert client.post(url+"/retry-missing",params=scope,headers=headers).status_code==409
+        finally:
+            release.set()
+        _wait(lambda:status()["traffic"]["TCP"]["raw_confirmed_records"]==2)
+        _wait(lambda:status()["traffic"]["TCP"]["active_connections"]==0)
+        if dual:
+            _wait(lambda:status()["traffic"]["UDP"]["raw_confirmed_records"]==1)
+            # Actual same-port bind after the retired TCP handlers drained.
+            restored=client.post(url+"/retry-missing",params=scope,headers=headers)
+            assert restored.status_code==200 and restored.json()["recovered"] is True,restored.text
+            assert restored.json()["receive_errors"]=={}
+            with socket.create_connection(addr,timeout=2) as new_tcp:
+                send(new_tcp,tcp_after)
+                _wait(lambda:status()["traffic"]["TCP"]["raw_confirmed_records"]==3)
+            expected.append(("tcp-restored","TCP"))
+        assert set((leaf/"raw"/"syslog").glob("run-*"))==run_dirs
+        stopped=client.post(url+"/stop",params=scope,headers=headers)
+        assert stopped.status_code==200,stopped.text
+        result=stopped.json()
+        assert result["state"]=="STOPPED" and result["storage"]["closed"]
+        assert result["storage"]["sealed_records"]==result["confirmed_facts"]==len(expected)
+        assert result["loss"]["tcp_listener_errors"]==1
+        assert result["traffic"]["TCP"]["active_connections"]==0
+    cold=ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
+    low,high=runtime_syslog_test_receive_bounds(leaf)
+    query={"site_id":str(cold.enrollment.site_id),"requested_launch_id":cold.launch_id,"device_id":"11",
+        "address_id":"22","received_from_ns":str(low),"received_before_ns":str(high+1),"limit":32}
+    with catalog.open_v2_persistent_catalog(cold.enrollment,session_token=token,launch_id=cold.launch_id,
+            runtime_admission=cold,live_static_enrollment=cold.live_static_enrollment) as app,TestClient(app) as client:
+        result=client.get("/api/v2/integer/history-index/syslog-facts",params=query,headers=headers)
+        assert result.status_code==200,result.text
+        assert sorted((row["message"],row["transport"]) for row in result.json()["items"])==sorted(expected)

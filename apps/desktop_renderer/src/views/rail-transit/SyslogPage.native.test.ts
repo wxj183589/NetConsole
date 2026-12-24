@@ -317,6 +317,31 @@ describe('mature Syslog native page', () => {
     }finally{wrapper.unmount()}
   })
 
+  it('shows TCP listener receive failure separately from client/framing rejection and keeps healthy UDP visible',async()=>{
+    const partial={...readyStatus,runtime_owner:true,runtime_admission:false,state:'PARTIAL',
+      udp_address:{host:'0.0.0.0',port:5514},receive_errors:{TCP:5},bind_errors:{},
+      loss:{tcp_listener_errors:1,tcp_framing_rejections:0,tcp_receive_errors:0}}
+    nativeApi.status.mockResolvedValue(partial)
+    nativeApi.retry.mockResolvedValue({...partial,state:'RUNNING',tcp_address:{host:'0.0.0.0',port:5514},
+      receive_errors:{},recovered:true})
+    const wrapper=shallowMount(SyslogPage)
+    try{
+      await flushPromises()
+      const vm=wrapper.vm as unknown as {performNative:(operation:'retry')=>Promise<void>;nativeCanRetry:boolean}
+      expect(wrapper.text()).toContain('部分协议监听：UDP')
+      expect(wrapper.text()).toContain('接收故障，错误码 5')
+      expect(wrapper.text()).toContain('TCP 监听接收故障（未知丢失数量）=1')
+      expect(wrapper.text()).toContain('TCP 已观测分帧拒绝=0')
+      expect(vm.nativeCanRetry).toBe(true)
+      await vm.performNative('retry')
+      expect(wrapper.text()).toContain('TCP / UDP 均监听')
+      expect(wrapper.text()).not.toContain('接收故障，错误码 5')
+      expect(wrapper.text()).toContain('TCP 监听接收故障（未知丢失数量）=1')
+      expect(nativeApi.stop).not.toHaveBeenCalled()
+      expect(nativeApi.reopen).not.toHaveBeenCalled()
+    }finally{wrapper.unmount()}
+  })
+
   it('displays only the current verified Raw storage counts and keeps them separate from reported loss', async () => {
     const enrolled = {...readyStatus, runtime_owner:true, runtime_admission:true, storage:{}}
     const storage = {sealed_segments:2, sealed_records:3, message_payload_bytes:123, raw_file_bytes:456,

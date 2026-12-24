@@ -154,6 +154,7 @@ function nativeLossLabel(loss: Record<string, number | string>): string {
     tcp_framing_rejections: 'TCP 已观测分帧拒绝',
     tcp_truncated_octet_frames: '其中明确截断的计数字节帧',
     tcp_receive_errors: 'TCP 接收异常（未知消息数）',
+    tcp_listener_errors: 'TCP 监听接收故障（未知丢失数量）',
     udp_truncated_datagrams: 'UDP 已检测截断数据报（未作为完整 Raw 保存）',
     udp_invalid_source_datagrams: 'UDP 来源无效拒绝数据报',
     udp_receive_errors: 'UDP 接收故障（未知丢失数量）',
@@ -643,7 +644,7 @@ function changeCategoryPageSize(page: { page: number }): void {
       <p><strong>本次采集已确认落盘</strong> · {{ nativeRunStorage.closed ? 'Raw 已封存' : 'Raw 已验证前缀' }}</p>
       <p>日志 {{ nativeRunStorage.sealed_records }} 条 / {{ nativeRunStorage.sealed_segments }} 段 · 消息 {{ nativeRunStorage.message_payload_bytes }} B<span v-if="Number.isSafeInteger(nativeStatus?.confirmed_facts) && (nativeStatus?.confirmed_facts ?? -1) >= 0"> · 已确认结构化事实 {{ nativeStatus?.confirmed_facts }} 条</span></p>
       <p>Raw 文件 {{ nativeRunStorage.raw_file_bytes }} B · 回执 {{ nativeRunStorage.receipt_file_bytes }} B · 封存标记 {{ nativeRunStorage.close_marker_bytes }} B</p>
-      <p v-if="nativeRunStorage.closed && Number(nativeStatus?.loss?.udp_receive_errors || 0) > 0" class="muted">本次存在接收故障，仅封存已确认的 Raw；故障期间未知丢失无法由归档证明。</p>
+      <p v-if="nativeRunStorage.closed && (Number(nativeStatus?.loss?.udp_receive_errors || 0) + Number(nativeStatus?.loss?.tcp_listener_errors || 0)) > 0" class="muted">本次存在接收故障，仅封存已确认的 Raw；故障期间未知丢失无法由归档证明。</p>
       <p class="muted">仅统计本次已验证的逻辑文件字节，非局点总空间、物理磁盘占用或完整历史。</p>
     </div>
 
