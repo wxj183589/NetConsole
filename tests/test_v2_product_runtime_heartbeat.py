@@ -1402,6 +1402,52 @@ def test_unattended_stop_after_heartbeat_native_timer_failure(monkeypatch, tmp_p
         assert db.execute("SELECT state, count(*) FROM tasks GROUP BY state").fetchall() == [("CANCELLED", 16)]
 
 
+@pytest.mark.parametrize("worker_failure", ["construction", "start"])
+def test_unattended_continuation_reports_worker_start_failure(monkeypatch, tmp_path, enrolled, worker_failure):
+    import sqlite3
+    from threading import Thread
+
+    from netconsole.backend import v2_persistent_unattended as unattended
+
+    owned, leaf, _, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+
+    class NeverStartedThread(Thread):
+        def start(self):
+            raise RuntimeError("injected continuation thread start failure")
+
+    def construct_worker(*args, **kwargs):
+        if worker_failure == "construction":
+            raise RuntimeError("injected continuation thread construction failure")
+        return NeverStartedThread(*args, **kwargs)
+
+    monkeypatch.setattr(unattended, "Thread", construct_worker)
+    token = "a" * 32
+    headers = {"x-netconsole-session": token}
+    params = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    chosen = {"device_id": "11", "address_id": "22"}
+    base = "/api/v2/integer/"
+    plan = {"quick_ping_targets": [], "heartbeat_targets": [chosen], "syslog": False,
+            "syslog_revision": None, "period_seconds": 2}
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token=token, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.post(base + "runtime/local-source", params=params, headers=headers, json=chosen).status_code == 200
+        failed = client.post(base + "unattended/start", params=params, headers=headers, json=plan)
+        assert failed.status_code == 202, failed.text
+        assert failed.json()["start_results"] == [{"owner": "heartbeat", "status": "UNCONFIRMED"}]
+        for payload in (failed.json(), client.get(base + "unattended/status", params=params, headers=headers).json()):
+            cycle = payload["cycle"]
+            assert not cycle["active"] and cycle["state"] == "FAILED", cycle
+            assert cycle["fault"] == "WORKER_START_FAILED"
+            assert cycle["rounds_started"] == cycle["rounds_completed"] == 0
+        stopped = client.post(base + "unattended/stop", params=params, headers=headers)
+        assert stopped.status_code == 200 and stopped.json()["state"] == "DRAINED", stopped.text
+        assert owned.collector_guard_drained
+    with sqlite3.connect(leaf / "tasks.sqlite3") as db:
+        assert db.execute("SELECT count(*) FROM tasks").fetchone() == (0,)
+
+
 def _heartbeat_exit_after_fact(tmp_path, reservation, leaf, guard):
     import os
 
