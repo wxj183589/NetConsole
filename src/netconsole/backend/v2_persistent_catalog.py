@@ -1924,13 +1924,16 @@ def open_v2_persistent_catalog(
 
         @app.post("/api/v2/integer/catalog/devices/batch-create/workbook")
         async def read_device_import_workbook(request: Request, response: Response, site_id: str,
-                                              requested_launch_id: str, filename: str):
-            from netconsole.services.v2_device_import_workbook import MAX_WORKBOOK_BYTES, device_workbook_to_table
+                                              requested_launch_id: str, filename: str, sheet_name: str | None = None):
+            from netconsole.services.v2_device_import_workbook import MAX_WORKBOOK_BYTES, read_device_workbook
 
             writer = write_scope(site_id, response, metadata=True)
             if writer is not runtime_metadata:
                 raise HTTPException(403, "ordinary native device import unavailable", headers=_NO_STORE)
-            if requested_launch_id != launch_id or sorted(key for key, _ in request.query_params.multi_items()) != ["filename", "requested_launch_id", "site_id"]:
+            expected_keys = ["filename", "requested_launch_id", "site_id"]
+            if sheet_name is not None:
+                expected_keys.insert(2, "sheet_name")
+            if requested_launch_id != launch_id or sorted(key for key, _ in request.query_params.multi_items()) != expected_keys:
                 raise HTTPException(409, "device import scope changed", headers=_NO_STORE)
             if request.headers.get("content-type") != "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
                 raise HTTPException(415, "请选择 .xlsx 工作簿", headers=_NO_STORE)
@@ -1948,10 +1951,11 @@ def open_v2_persistent_catalog(
                     raise HTTPException(413, "工作簿超过 1 MiB", headers=_NO_STORE)
                 content.extend(chunk)
             try:
-                table = await run_in_threadpool(device_workbook_to_table, filename, bytes(content))
+                sheets, table = await run_in_threadpool(read_device_workbook, filename, bytes(content), sheet_name)
             except ValueError as exc:
                 raise HTTPException(400, str(exc), headers=_NO_STORE) from None
-            return {**binding, "text": table}
+            return {**binding, "sheets": sheets, "sheet_name": None if table is None else sheet_name or sheets[0],
+                    "text": table}
 
         @app.post("/api/v2/integer/catalog/devices/batch-create/preview")
         @app.post("/api/v2/integer/catalog/devices/batch-create")

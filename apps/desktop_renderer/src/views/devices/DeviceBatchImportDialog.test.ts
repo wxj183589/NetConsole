@@ -15,10 +15,11 @@ const destination={row:{org_id:1,name:'Line',kind:'line',parent_org_id:null},lab
 const validPreview={...binding,rows:[row],errors:[],preview_digest:'1'.repeat(64)}
 const ready={...binding,model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',device_batch_create_enabled:true}
 const text='名称\t类型\t主地址\t备用地址\nSwitch A\tswitch\t192.0.2.1\t'
+const singleSheet={...binding,text,sheets:['Sheet'],sheet_name:'Sheet'}
 beforeEach(()=>{
   vi.resetAllMocks()
   m.preview.mockResolvedValue(validPreview)
-  m.workbook.mockResolvedValue({ ...binding, text })
+  m.workbook.mockResolvedValue(singleSheet)
   m.create.mockResolvedValue({...binding,rows:[{...row,device_id:99}]})
   m.ready.mockResolvedValue(ready)
   m.confirm.mockResolvedValue(true)
@@ -54,7 +55,7 @@ it('clears picker on cancel and accepts the same xlsx again before native enroll
   expect(m.workbook).toHaveBeenCalledTimes(2)
   expect(input.element.value).toBe('')
   expect(w.text()).toContain('sheet rejected')
-  m.workbook.mockResolvedValueOnce({ ...binding, text })
+  m.workbook.mockResolvedValueOnce(singleSheet)
   await chooseFile(input,new File([], 'devices.xlsx'))
   await flushPromises()
   expect(m.workbook).toHaveBeenCalledTimes(3)
@@ -63,6 +64,31 @@ it('clears picker on cancel and accepts the same xlsx again before native enroll
   await w.get('[data-testid="batch-import-preview"]').trigger('click');await flushPromises()
   await w.get('[data-testid="batch-import-confirm"]').trigger('click');await flushPromises()
   expect(m.create).toHaveBeenCalledExactlyOnceWith('8',m.scope.launchId,text,{org_id:'1',name:'Line',kind:'line',parent_org_id:null},'1'.repeat(64))
+  w.unmount()
+})
+
+it('requires explicit sheet selection and clears a previous preview when changing sheets',async()=>{
+  const w=await open()
+  const file=new File([], 'multiple.xlsx'),sheets=['First','设备二组 + B']
+  m.workbook.mockResolvedValueOnce({...binding,sheets,sheet_name:null,text:null})
+  await chooseFile(w.get<HTMLInputElement>('[data-testid="batch-import-file"]'),file);await flushPromises()
+  const preview=w.get<HTMLButtonElement>('[data-testid="batch-import-preview"]')
+  const confirm=w.get<HTMLButtonElement>('[data-testid="batch-import-confirm"]')
+  const select=w.get('[data-testid="batch-import-sheet"]')
+  expect(preview.element.disabled).toBe(true)
+  expect(m.preview).not.toHaveBeenCalled()
+  m.workbook.mockResolvedValueOnce({...binding,sheets,sheet_name:'First',text})
+  await select.setValue('First');await flushPromises()
+  expect(m.workbook).toHaveBeenLastCalledWith('8',m.scope.launchId,file,'First')
+  await preview.trigger('click');await flushPromises()
+  expect(confirm.element.disabled).toBe(false)
+  const next=text.replace('Switch A','Second Switch')
+  m.workbook.mockResolvedValueOnce({...binding,sheets,sheet_name:sheets[1],text:next})
+  await select.setValue(sheets[1]);await flushPromises()
+  expect(confirm.element.disabled).toBe(true)
+  expect(m.create).not.toHaveBeenCalled()
+  await preview.trigger('click');await flushPromises()
+  expect(m.preview).toHaveBeenLastCalledWith('8',m.scope.launchId,next,{org_id:'1',name:'Line',kind:'line',parent_org_id:null})
   w.unmount()
 })
 

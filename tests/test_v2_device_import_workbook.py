@@ -6,7 +6,7 @@ from openpyxl import Workbook
 
 from netconsole.services.v2_device_import_workbook import (
     _check_archive,
-    device_workbook_to_table,
+    read_device_workbook,
 )
 
 HEADERS = ("名称", "类型", "主地址", "备用地址")
@@ -31,7 +31,8 @@ def workbook_bytes(rows=(), *, extra_columns=False, formula=False):
 def test_reads_exact_device_rows_and_normalizes_empty_cells():
     content = workbook_bytes([("交换机A", "switch", "192.0.2.1", None)])
 
-    text = device_workbook_to_table("devices.XLSX", content)
+    sheets, text = read_device_workbook("devices.XLSX", content)
+    assert sheets == ["Sheet"]
 
     assert text == "名称\t类型\t主地址\t备用地址\n交换机A\tswitch\t192.0.2.1\t\n"
 
@@ -49,25 +50,36 @@ def test_reads_exact_device_rows_and_normalizes_empty_cells():
 )
 def test_rejects_files_and_cells_outside_the_device_template(filename, content, message):
     with pytest.raises(ValueError, match=message):
-        device_workbook_to_table(filename, content)
+        read_device_workbook(filename, content)
 
 
 def test_rejects_oversized_workbook_without_materializing_archive():
     content = bytes.fromhex("504b0304") + b"x" * (1024 * 1024 - 3)
 
     with pytest.raises(ValueError, match="1 MiB"):
-        device_workbook_to_table("devices.xlsx", content)
+        read_device_workbook("devices.xlsx", content)
 
 
-def test_rejects_workbooks_with_more_than_one_sheet():
+def test_lists_visible_sheets_and_parses_only_the_named_sheet():
     workbook = Workbook()
-    workbook.create_sheet("Second")
+    workbook.active.title = "Not a template"
+    workbook.active["A1"] = "=1+1"
+    second = workbook.create_sheet("设备二组")
+    second.append(HEADERS)
+    second.append(("交换机", "switch", "192.0.2.2", None))
+    workbook.create_sheet("Hidden").sheet_state = "veryHidden"
     stream = BytesIO()
     workbook.save(stream)
     workbook.close()
+    content = stream.getvalue()
 
-    with pytest.raises(ValueError, match="只包含一张"):
-        device_workbook_to_table("devices.xlsx", stream.getvalue())
+    assert read_device_workbook("devices.xlsx", content) == (["Not a template", "设备二组"], None)
+    assert read_device_workbook("devices.xlsx", content, "设备二组")[1].endswith("交换机\tswitch\t192.0.2.2\t\n")
+    for name in ("Hidden", "Missing", ""):
+        with pytest.raises(ValueError, match="不存在或不可见"):
+            read_device_workbook("devices.xlsx", content, name)
+    with pytest.raises(ValueError, match="公式"):
+        read_device_workbook("devices.xlsx", content, "Not a template")
 
 
 @pytest.mark.parametrize("name", ["/absolute.xml", "C:/drive.xml", "../outside.xml"])
