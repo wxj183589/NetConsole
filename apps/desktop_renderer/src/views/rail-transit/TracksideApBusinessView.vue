@@ -44,6 +44,7 @@ import type { SwitchLldpAssociation, SwitchLldpPage } from '../../api/v2SwitchLl
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
+import V2SwitchBatchPanel from '../devices/V2SwitchBatchPanel.vue'
 import { getOpticalBatch, startOpticalBatch, stopOpticalBatch, type OpticalBatchStatus } from '../../api/v2OpticalBatch'
 import { getTracksideApBusinessPage, getTracksideApInventorySummary, getTracksideApPlacement, getTracksideApSelection } from '../../api/v2TracksideAp'
 import { TRACKSIDE_AP_COLUMNS, TRACKSIDE_OPTICAL_EVIDENCE_LABELS, TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS, countTracksidePageEvidence, tracksideApDisplayValue, tracksideApId, tracksideApPageTsv, tracksideApOpticalFactTsv,tracksideApWorkbookQuery } from '../../api/v2TracksideApScope'
@@ -258,6 +259,41 @@ const nativeEvidenceFiltered = computed(() => !!(nativeOpticalFilter.value || na
 // selecting a station filter never silently authorizes every matching AP.
 const NATIVE_AP_SELECTION_LIMIT = 40
 const nativeSelectedApRows = ref<NativeTracksideRow[]>([])
+type NativeAssociatedSwitch = { device_id: string; name: string; kind: 'switch'; state: string; associatedAddressId: string }
+const nativeSwitchBatchSnapshot = ref<{ rows: NativeAssociatedSwitch[]; excluded: string[]; selectedCount:number }>()
+const nativeSwitchBatchBusy = ref(false)
+const nativeSwitchBatchAvailable = computed(() => {
+  nativeRuntimeRevision.value
+  return !!nativeScope.value && getRuntimeConfig().v2SwitchBatch === true
+})
+function prepareNativeAssociatedSwitches(): void {
+  if (!nativeSwitchBatchAvailable.value || nativeSwitchBatchBusy.value || !nativeSelectedApRows.value.length) return
+  const groups = new Map<string, { row: NativeAssociatedSwitch; apNames: string[]; conflicting: boolean }>()
+  const excluded:string[] = []
+  for (const ap of nativeSelectedApRows.value) {
+    if (ap.association_state !== 'reported_ip_match' || ap.switch_device_id == null || ap.switch_address_id == null
+      || !ap.lldp_observed_at_ns || !ap.device_name) {
+      excluded.push(ap.ap_name + '：未确认唯一上联交换机及观测地址')
+      continue
+    }
+    const device_id = tracksideApId(ap.switch_device_id), associatedAddressId = tracksideApId(ap.switch_address_id)
+    const present = groups.get(device_id)
+    if (present) {
+      present.apNames.push(ap.ap_name)
+      if (present.row.associatedAddressId !== associatedAddressId) present.conflicting = true
+    } else groups.set(device_id, { row: {device_id, associatedAddressId, name:ap.device_name,kind:'switch',state:'已登记'},apNames:[ap.ap_name],conflicting:false })
+  }
+  const rows:NativeAssociatedSwitch[]=[]
+  for (const group of groups.values()) {
+    if (group.conflicting) excluded.push(group.apNames.join('、')+'：同一交换机存在不同观测地址，需重新核对 AP 关联')
+    else rows.push(group.row)
+  }
+  nativeSwitchBatchSnapshot.value={rows,excluded,selectedCount:nativeSelectedApRows.value.length}
+}
+function closeNativeAssociatedSwitches():void {
+  if (!nativeSwitchBatchBusy.value) nativeSwitchBatchSnapshot.value=undefined
+}
+
 const nativeSelectionRole = ref<'PRIMARY' | 'BACKUP'>('PRIMARY')
 type NativeApSelectionTarget = { deviceId: string; addressId: string; acId: string; role: 'PRIMARY' | 'BACKUP'; name: string; address: string }
 type NativeApSelectionFailure = { name: string; reason: string }
@@ -1284,6 +1320,8 @@ function invalidateNative(clearFilters = false): void {
   batchPollController?.abort()
   currentNativeBatchId.value = undefined
   nativeBatchBusy.value = nativeBatchUnconfirmed.value = nativeCollectionBusy.value = false
+  nativeSwitchBatchBusy.value = false
+  nativeSwitchBatchSnapshot.value = undefined
   clearNativeGroupPreview()
   clearNativeSelectedAp()
   closeNativeDetail()
@@ -2846,6 +2884,8 @@ onBeforeUnmount(() => {
           </el-select>
           <el-button :loading="nativeSelectionBusy" :disabled="nativeLoading || nativeBatchBusy || nativeOpticalReviewBusy" @click="checkNativeSelectedAp">核对采集目标</el-button>
           <el-button :disabled="nativeCollectionBusy || nativeBatchBusy || nativeOpticalReviewBusy" @click="clearNativeSelectedAp">清空选择</el-button>
+          <el-button v-if="nativeSwitchBatchAvailable" :disabled="nativeSwitchBatchBusy || nativeCollectionBusy || nativeOpticalReviewBusy"
+            @click="prepareNativeAssociatedSwitches">核对所选 AP 上联交换机</el-button>
         </div>
         <div v-for="row in nativeSelectedApRows" :key="String(row.fit_ap_id)">
           {{ row.ap_name }} · {{ row.site || '未确认站点' }}
@@ -2879,6 +2919,18 @@ onBeforeUnmount(() => {
             </table>
           </div>
         </section>
+      </section>
+      <section v-if="nativeSwitchBatchAvailable && nativeSwitchBatchSnapshot && nativeScope" class="content-card" aria-label="所选 AP 上联交换机采集">
+        <p>本次选择快照：{{ nativeSwitchBatchSnapshot.selectedCount }} 个 AP，{{ nativeSwitchBatchSnapshot.rows.length }} 台已核实上联交换机。
+          依据已保存 LLDP 关联去重，不代表在线状态；仅允许选择原观测管理地址，不自动替换主备地址。</p>
+        <p v-for="(reason,index) in nativeSwitchBatchSnapshot.excluded" :key="index">{{ reason }}（未纳入采集）</p>
+        <p v-if="nativeSwitchBatchSnapshot.rows.length > 64">已确认交换机超过每批 64 台，请明确选择不超过 64 台；不自动截断。</p>
+        <el-button :disabled="nativeSwitchBatchBusy" @click="closeNativeAssociatedSwitches">关闭上联交换机采集</el-button>
+        <V2SwitchBatchPanel v-if="nativeSwitchBatchSnapshot.rows.length"
+          :key="nativeSwitchBatchSnapshot.rows.map(row=>row.device_id+':'+row.associatedAddressId).join(',')"
+          :site-id="nativeScope.siteId" :launch-id="nativeScope.launchId" :rows="nativeSwitchBatchSnapshot.rows"
+          :blocked="nativeCollectionBusy || nativeOpticalReviewBusy"
+          @busy-changed="nativeSwitchBatchBusy=$event" @finished="refreshNativeBusinessAfterCollection()" />
       </section>
       <section v-if="nativeOpticalBatchAvailable && (nativeBatchBusy || nativeBatchNotice || nativeBatchResults.length)" class="content-card" aria-label="AP 原生批量任务">
         <el-button :disabled="(!nativeBatchBusy && !nativeBatchUnconfirmed) || nativeBatchStop || !currentNativeBatchId" @click="stopNativeSelectedAp">{{ nativeBatchUnconfirmed ? '重新确认原任务排空' : '停止批量采集并排空' }}</el-button>
