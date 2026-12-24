@@ -56,3 +56,27 @@ it('marker-only mode emits the exact selected observation identity, never live/z
   expect(wrapper.emitted('update:viewport')).toBeUndefined()
   wrapper.unmount()
 })
+
+it('keeps timestamp selection by default and supports marker identity with replay and zoom controls', async () => {
+  const timestamp = '2026-12-13T00:00:01.123Z'
+  const event = {timestamp,event_type:'COMMITTED_OBSERVATION_INDEX',label:'已提交事实索引',severity:'info' as const,source_id:'4',time_semantic:'receive_time' as const}
+  const fullStart = '2026-12-13T00:00:00.000Z'
+  const fullEnd = '2026-12-13T00:00:02.000Z'
+  const wrapper = mount(HistoryV2TimeNavigator,{props:{
+    fullStart,fullEnd,viewport:null,sourceMode:'archive-read-only',
+    events:[{...event,event_id:'first'},{...event,event_id:'second'}],
+  }})
+  const clickMarker = (index: number) => wrapper.findAll('button.navigator-event')[index]!.trigger('click')
+  await clickMarker(1)
+  expect(wrapper.emitted('select-time')).toEqual([[timestamp]])
+  expect(wrapper.emitted('select-event')).toBeUndefined()
+  await wrapper.setProps({selectMarkerById:true})
+  await clickMarker(1)
+  await clickMarker(0)
+  expect(wrapper.emitted('select-event')).toEqual([['second'],['first']])
+  expect(wrapper.emitted('select-time')).toEqual([[timestamp]])
+  await wrapper.get('.navigator-overview').trigger('dblclick')
+  expect(wrapper.emitted('update:viewport')).toEqual([[{start_time:fullStart,end_time:fullEnd}]])
+  expect(wrapper.text()).toContain('播放回放')
+  wrapper.unmount()
+})

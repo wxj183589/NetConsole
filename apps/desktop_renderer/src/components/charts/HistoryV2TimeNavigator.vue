@@ -15,6 +15,7 @@ const props = withDefaults(defineProps<{
   replayPlaying?: boolean
   playbackSpeed?: 0.5 | 1 | 2 | 5
   markersOnly?: boolean
+  selectMarkerById?: boolean
 }>(), {
   selectedTime: null,
   events: () => [],
@@ -24,6 +25,7 @@ const props = withDefaults(defineProps<{
   replayPlaying: false,
   playbackSpeed: 1,
   markersOnly: false,
+  selectMarkerById: false,
 })
 
 const emit = defineEmits<{
@@ -129,7 +131,7 @@ function eventPosition(event: HistoryV2Event): number {
 }
 
 function selectMarker(event: HistoryV2Event): void {
-  if (props.markersOnly) emit('select-event', event.event_id)
+  if (props.markersOnly || props.selectMarkerById) emit('select-event', event.event_id)
   else emit('select-time', event.timestamp)
 }
 
