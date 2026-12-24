@@ -2,8 +2,8 @@
 import { mount,flushPromises } from '@vue/test-utils'
 import { it,expect,vi } from 'vitest'
 import NativeHostDiagnostic from './NativeHostDiagnostic.vue'
-const mocks=vi.hoisted(()=>({request:vi.fn(),clipboard:vi.fn(),statusListener:undefined as undefined|((status:{state:string})=>void),scope:{siteId:'8',launchId:'a'.repeat(32)}}))
-vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({integerPersistentReadOnly:mocks.scope}),getPlatformAdapter:()=>({writeClipboardText:mocks.clipboard}),onPlatformRuntimeStatusChanged:(fn:(status:{state:string})=>void)=>{mocks.statusListener=fn;return ()=>{mocks.statusListener=undefined}}}))
+const mocks=vi.hoisted(()=>({request:vi.fn(),clipboard:vi.fn(),download:vi.fn(),statusListener:undefined as undefined|((status:{state:string})=>void),scope:{siteId:'8',launchId:'a'.repeat(32)}}))
+vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({integerPersistentReadOnly:mocks.scope}),getPlatformAdapter:()=>({writeClipboardText:mocks.clipboard}),downloadBackendResource:mocks.download,onPlatformRuntimeStatusChanged:(fn:(status:{state:string})=>void)=>{mocks.statusListener=fn;return ()=>{mocks.statusListener=undefined}}}))
 vi.mock('../../api/client',()=>({apiRequest:mocks.request,ApiRequestError:class extends Error{status=422}}))
 it('executes explicit DNS and preserves exact process-stop scope until drain is confirmed',async()=>{
   let finish!:()=>void
@@ -113,9 +113,9 @@ it('wireless workspace shows explicit current observations without inferring con
     const payload=JSON.parse(opts.body)
     return Promise.resolve({site_id:'8',launch_id:mocks.scope.launchId,request_token:payload.request_token,
       kind:'wireless_scan',target:payload.target,result:{status:'completed',returncode:0,output:'actual BSSID output',output_truncated:false,
-        wireless:{status:'observed',rows:[{ssid:'demo',bssid:'02:00:00:00:00:01',quality:90,channel:36,phy_type:'802.11ac',auth:'WPA2',encryption:'CCMP'}]}}})
+        wireless:{status:'observed',scan_ref:'c'.repeat(32),observed_at_utc:'2026-12-24T10:00:00Z',rows:[{ssid:'demo',bssid:'02:00:00:00:00:01',quality:90,channel:36,phy_type:'802.11ac',auth:'WPA2',encryption:'CCMP'},{ssid:'second',bssid:'02:00:00:00:00:02',quality:50,channel:null,phy_type:'',auth:'',encryption:''}]}}})
   })
-  const wrapper=mount(NativeHostDiagnostic,{props:{wirelessOnly:true},global:{stubs:{ElCard:{template:'<section><slot name="header"/><slot/></section>'},ElInput:{template:'<input/>'},ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},ElAlert:{template:'<p/>'},ElTable:{props:['data'],template:'<div>{{data[0].bssid}}<slot/></div>'},ElTableColumn:true}}})
+  const wrapper=mount(NativeHostDiagnostic,{props:{wirelessOnly:true},global:{stubs:{ElCard:{template:'<section><slot name="header"/><slot/></section>'},ElInput:{template:'<input/>'},ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},ElAlert:{template:'<p/>'},ElTable:{props:['data'],template:'<div>{{data[0].bssid}}<slot/></div>'},ElTableColumn:{template:'<div><slot :$index="0" /></div>'}}}})
   expect(wrapper.text()).toContain('AP 身份关联尚未接管')
   expect(wrapper.find('input').exists()).toBe(false)
   expect(mocks.request).not.toHaveBeenCalled()
@@ -125,5 +125,14 @@ it('wireless workspace shows explicit current observations without inferring con
   expect(wrapper.text()).toContain('02:00:00:00:00:01')
   expect(wrapper.text()).toContain('不代表全部无线网络')
   expect(wrapper.text()).toContain('actual BSSID output')
+  await wrapper.get('input[aria-label="选择观测 1"]').trigger('change')
+  mocks.download.mockReset().mockResolvedValueOnce({status:'saved'}).mockResolvedValueOnce({status:'cancelled'})
+  await wrapper.get('[data-testid="native-wireless-export-csv"]').trigger('click');await flushPromises()
+  expect(mocks.download.mock.calls[0][0]).toMatchObject({apiPath:'/api/v2/integer/local-diagnostic/wireless-export',
+    query:{site_id:'8',requested_launch_id:'a'.repeat(32),scan_ref:'c'.repeat(32),rows:'1',format:'csv'}})
+  expect(wrapper.text()).toContain('已保存选定无线观测')
+  await wrapper.get('[data-testid="native-wireless-export-xlsx"]').trigger('click');await flushPromises()
+  expect(mocks.download.mock.calls[1][0].query.format).toBe('xlsx')
+  expect(wrapper.text()).toContain('已取消保存')
   wrapper.unmount()
 })

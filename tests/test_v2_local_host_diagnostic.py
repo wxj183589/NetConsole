@@ -22,7 +22,7 @@ def test_host_diagnostic_native_http_owned_process_output_stop_timeout(admitted,
     def fixture(kind,target):
         assert (kind,target) in {("dns","localhost"),("traceroute","127.0.0.1"),("single_ping","127.0.0.1"),("interfaces","local"),("iperf_client","127.0.0.1:5201"),("wireless_scan","local")}
         if mode[0]=="wireless":
-            return [sys.executable,"-c","print('SSID 1 : demo\\n    Authentication : WPA2-Personal\\n    Encryption : CCMP\\n    BSSID 1 : 02:00:00:00:00:01\\n        Signal : 90%\\n        Radio type : 802.11ac\\n        Channel : 36')"]
+            return [sys.executable,"-c","print('SSID 1 : demo\\n    Authentication : WPA2-Personal\\n    Encryption : CCMP\\n    BSSID 1 : 02:00:00:00:00:01\\n        Signal : 90%\\n        Radio type : 802.11ac\\n        Channel : 36\\nSSID 2 : =2+2\\n    BSSID 1 : 02:00:00:00:00:02\\n        Signal : 50%')"]
         if mode[0]=="pending":
             return [sys.executable,"-c","import time; print('pending',flush=True); time.sleep(20)"]
         if mode[0]=="fail":
@@ -60,10 +60,35 @@ def test_host_diagnostic_native_http_owned_process_output_stop_timeout(admitted,
         mode[0]="wireless"
         assert client.post(base+"wireless_scan",params=scope,headers=headers,json=trace).status_code==422
         scan=client.post(base+"wireless_scan",params=scope,headers=headers,json=trace|{"target":"local"}).json()["result"]
-        assert scan["wireless"]=={"status":"observed","rows":[{"ssid":"demo","bssid":"02:00:00:00:00:01","quality":90,"channel":36,"phy_type":"802.11ac","auth":"WPA2-Personal","encryption":"CCMP"}]}
+        wireless=scan["wireless"]
+        assert wireless["status"]=="observed" and len(wireless["rows"])==2
+        assert wireless["rows"][0]=={"ssid":"demo","bssid":"02:00:00:00:00:01","quality":90,"channel":36,"phy_type":"802.11ac","auth":"WPA2-Personal","encryption":"CCMP"}
+        assert wireless["rows"][1]["ssid"]=="=2+2"
+        export="/api/v2/integer/local-diagnostic/wireless-export"
+        query=scope|{"scan_ref":wireless["scan_ref"],"rows":"1","format":"csv"}
+        assert client.get(export,params=query).status_code==401
+        for changed in ({"site_id":"9"},{"scan_ref":"f"*32},{"requested_launch_id":"b"*32},{"rows":"2"}):
+            assert client.get(export,params=query|changed,headers=headers).status_code==409
+        for changed in ({"rows":"1,1"},{"rows":""},{"rows":"01"},{"format":"pdf"},{"extra":"unsupported"}):
+            assert client.get(export,params=query|changed,headers=headers).status_code==422
+        csv_result=client.get(export,params=query,headers=headers)
+        assert csv_result.status_code==200 and csv_result.headers["cache-control"]=="no-store"
+        from hashlib import sha256
+        assert csv_result.headers["x-netconsole-wireless-sha256"]==sha256(csv_result.content).hexdigest()
+        import csv,io
+        parsed=list(csv.reader(io.StringIO(csv_result.content.decode("utf-8-sig"))))
+        assert len(parsed)==2 and parsed[1][5:8]==["'=2+2","02:00:00:00:00:02","50"]
+        assert wireless["observed_at_utc"]==parsed[1][1] and "demo" not in csv_result.text
+        xlsx=client.get(export,params=query|{"format":"xlsx"},headers=headers)
+        assert xlsx.status_code==200 and xlsx.headers["content-type"]=="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        from openpyxl import load_workbook
+        sheet=load_workbook(io.BytesIO(xlsx.content)).active
+        assert sheet.max_row==2 and sheet["F2"].value=="=2+2" and sheet["F2"].data_type=="s"
+        assert sheet["G2"].value=="02:00:00:00:00:02"
         mode[0]="normal"
         empty=client.post(base+"wireless_scan",params=scope,headers=headers,json=trace|{"target":"local"}).json()["result"]
         assert empty["wireless"]=={"status":"not_parsed","rows":[]}
+        assert client.get(export,params=query,headers=headers).status_code==409
         mode[0]="overflow"
         capped=client.post(base+"wireless_scan",params=scope,headers=headers,json=trace|{"target":"local"}).json()["result"]
         assert capped["wireless"]=={"status":"truncated","rows":[]}

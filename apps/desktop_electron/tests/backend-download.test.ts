@@ -19,6 +19,43 @@ afterEach(async () => {
 })
 
 describe('backend download manager', () => {
+  it('saves only explicitly selected current wireless observation without overwrite, validates scope, MIME and actual hash',async()=>{
+    const scope={siteId:'8',launchId:'a'.repeat(32)}
+    const request={apiPath:'/api/v2/integer/local-diagnostic/wireless-export',query:{site_id:scope.siteId,
+      requested_launch_id:scope.launchId,scan_ref:'b'.repeat(32),rows:'1,2',format:'csv'},suggestedName:'wireless.csv'}
+    for(const change of [{site_id:'9'},{scan_ref:'invalid'},{rows:'0,0'},{rows:'256'},{format:'xlsx'},{unexpected:'yes'}]){
+      expect(()=>validatePersistentArtifactRequest({...request,query:{...request.query,...change}},scope)).toThrow()
+    }
+    expect(()=>validatePersistentArtifactRequest({...request,destinationPath:'C:/unsafe.csv'},scope)).toThrow()
+    const directory=await tempDirectory(), bytes=Buffer.from('selected rows only')
+    let selected=resolve(directory,'wireless.csv')
+    let mode:'valid'|'hash'|'mime'='valid'
+    let received=''
+    const server=await loopbackServer(async(req,res)=>{
+      received=req.url??''
+      expect(req.headers[DESKTOP_SESSION_HEADER.toLowerCase()]).toBe('f'.repeat(48))
+      res.writeHead(200,{'Cache-Control':'no-store','Content-Length':bytes.length,
+        'Content-Type':mode==='mime'?'application/json':req.url?.includes('format=xlsx')?'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':'text/csv',
+        'x-netconsole-wireless-sha256':mode==='hash'?'0'.repeat(64):createHash('sha256').update(bytes).digest('hex')})
+      res.end(bytes)
+    })
+    const manager=new BackendDownloadManager({backend:{getRuntimeInfo:()=>({baseUrl:server.origin,apiToken:'f'.repeat(48)})},
+      dialog:{showSaveDialog:async()=>({canceled:false,filePath:selected})},window:{},pathRegistry:new GrantedPathRegistry(),exclusivePublication:true})
+    expect((await manager.download(validatePersistentArtifactRequest(request,scope))).status).toBe('saved')
+    expect(received).toContain('rows=1%2C2')
+    expect(await readFile(selected)).toEqual(bytes)
+    expect((await manager.download(validatePersistentArtifactRequest(request,scope))).status).toBe('failed')
+    expect(await readFile(selected)).toEqual(bytes)
+    selected=resolve(directory,'wrong-hash.csv');mode='hash'
+    expect((await manager.download(validatePersistentArtifactRequest(request,scope))).status).toBe('failed')
+    selected=resolve(directory,'wrong-mime.csv');mode='mime'
+    expect((await manager.download(validatePersistentArtifactRequest(request,scope))).status).toBe('failed')
+    expect(await readdir(directory)).toEqual(['wireless.csv'])
+    mode='valid';selected=resolve(directory,'wireless.xlsx')
+    const workbook={...request,suggestedName:'wireless.xlsx',query:{...request.query,format:'xlsx'}}
+    expect((await manager.download(validatePersistentArtifactRequest(workbook,scope))).status).toBe('saved')
+    expect(await readFile(selected)).toEqual(bytes)
+  })
   it('uses system Downloads, remembers selected directories, and ignores cancellation or missing directories', async () => {
     const root = await tempDirectory()
     let remembered: unknown = null

@@ -9,6 +9,7 @@ const paths=new Set([
   '/api/v2/integer/unattended/history/export',
   '/api/v2/integer/history-index/wmesh-event-export',
   '/api/v2/integer/history-index/mesh-observation-export',
+  '/api/v2/integer/local-diagnostic/wireless-export',
 ])
 export function validatePersistentArtifactRequest(value:unknown,scope:{siteId:string;launchId:string}):BackendDownloadRequest{
   if(!value||typeof value!=='object'||Object.keys(value).some(k=>!['apiPath','query','suggestedName','filters'].includes(k)))

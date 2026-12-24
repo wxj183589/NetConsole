@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref,shallowRef,onBeforeUnmount,watch } from 'vue'
 import type { ActiveRuntimeConfig } from '../../platform/types'
-import { getRuntimeConfig,getPlatformAdapter,onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { getRuntimeConfig,getPlatformAdapter,onPlatformRuntimeStatusChanged,downloadBackendResource } from '../../platform/runtime'
 import { ApiRequestError } from '../../api/client'
 import { runLocalHostDiagnostic,stopLocalHostDiagnostic,type HostDiagnosticKind,type HostDiagnosticResult } from '../../api/v2LocalHostDiagnostic'
 type Scope=NonNullable<ActiveRuntimeConfig['integerPersistentReadOnly']>
@@ -11,6 +11,7 @@ const kind=ref<HostDiagnosticKind>(props.trafficOnly?'iperf_client':props.wirele
 watch([target,port],()=>{authorized.value=false})
 const running=shallowRef<Running>(),result=shallowRef<HostDiagnosticResult>(),error=ref(''),stopping=ref(false)
 const resultRun=shallowRef<Running>(),copyStatus=ref('')
+const selectedRows=ref<number[]>([]),exportBusy=ref(false),exportStatus=ref('')
 const statusNames={completed:'系统命令已退出',failed:'系统命令失败',timeout:'已超时并结束',cancelled:'已取消并结束',drain_unconfirmed:'原进程退出尚未确认'}
 function sameScope(scope:Scope) {
   const current=getRuntimeConfig().integerPersistentReadOnly
@@ -19,13 +20,13 @@ function sameScope(scope:Scope) {
 function token(){return Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('')}
 async function start() {
   const scope=getRuntimeConfig().integerPersistentReadOnly
-  if(!scope||running.value)return
+  if(!scope||running.value||exportBusy.value)return
   const address=(kind.value==='interfaces'||kind.value==='wireless_scan')?'local':target.value.trim()
   if(kind.value==='iperf_client'&&(!authorized.value||!Number.isInteger(port.value)||port.value<1||port.value>65535)){error.value='请填写有效端口并确认目标授权';return}
   const value=kind.value==='iperf_client'?`${address}:${port.value}`:address
   if(!value||value.length>253||/\s/.test(value)){error.value='请输入单个明确目标';return}
   const run=running.value={scope,kind:kind.value,token:token(),target:value}
-  result.value=undefined;resultRun.value=undefined;copyStatus.value='';error.value='';stopping.value=false
+  result.value=undefined;resultRun.value=undefined;copyStatus.value='';selectedRows.value=[];exportStatus.value='';error.value='';stopping.value=false
   try{
     const approved=authorized.value
     authorized.value=false
@@ -33,6 +34,7 @@ async function start() {
     if(running.value!==run||!sameScope(scope))return
     resultRun.value=run
     result.value=answer
+    selectedRows.value=answer.wireless?.status==='observed'?answer.wireless.rows.map((_,index)=>index):[]
     if(answer.status!=='drain_unconfirmed') running.value=undefined
   }catch(cause){
     if(running.value===run&&sameScope(scope)){
@@ -62,7 +64,7 @@ async function stop() {
 function invalidate(){
   const run=running.value
   if(run&&sameScope(run.scope))void stopLocalHostDiagnostic(run.scope,run.kind,run.token).catch(()=>undefined)
-  running.value=undefined;result.value=undefined;resultRun.value=undefined;copyStatus.value='';error.value='';stopping.value=false;authorized.value=false
+  running.value=undefined;result.value=undefined;resultRun.value=undefined;copyStatus.value='';selectedRows.value=[];exportStatus.value='';error.value='';stopping.value=false;authorized.value=false;exportBusy.value=false
 }
 const unsubscribe=onPlatformRuntimeStatusChanged(status=>{if(status.state!=='ready'||(running.value&&!sameScope(running.value.scope))||(resultRun.value&&!sameScope(resultRun.value.scope)))invalidate()})
 async function copyResult(){
@@ -75,6 +77,30 @@ async function copyResult(){
     if(resultRun.value===run&&result.value===value&&sameScope(run.scope))copyStatus.value=answer.success?'已复制诊断结果':'复制失败'
   }catch{
     if(resultRun.value===run&&result.value===value&&sameScope(run.scope))copyStatus.value='复制失败'
+  }
+}
+function selectAllWireless(){
+  if(!exportBusy.value&&result.value?.wireless?.status==='observed')selectedRows.value=result.value.wireless.rows.map((_,index)=>index)
+}
+function toggleWirelessRow(index:number){
+  if(exportBusy.value)return
+  selectedRows.value=selectedRows.value.includes(index)?selectedRows.value.filter(value=>value!==index):[...selectedRows.value,index].sort((a,b)=>a-b)
+}
+async function exportWireless(format:'csv'|'xlsx'){
+  const run=resultRun.value,value=result.value,wireless=value?.wireless
+  if(!run||!value||wireless?.status!=='observed'||!wireless.scan_ref||!selectedRows.value.length||exportBusy.value||!sameScope(run.scope))return
+  exportBusy.value=true;exportStatus.value=''
+  const rows=selectedRows.value.join(',')
+  try{
+    const answer=await downloadBackendResource({apiPath:'/api/v2/integer/local-diagnostic/wireless-export',
+      query:{site_id:run.scope.siteId,requested_launch_id:run.scope.launchId,scan_ref:wireless.scan_ref,rows,format},
+      suggestedName:`NetConsole-V2-本机无线观测.${format}`,filters:[{name:format==='csv'?'CSV 文件':'Excel 工作簿',extensions:[format]}]})
+    if(resultRun.value!==run||result.value!==value||!sameScope(run.scope))return
+    exportStatus.value=answer.status==='saved'?'已保存选定无线观测':answer.status==='cancelled'?'已取消保存':'导出失败，未确认保存'
+  }catch{
+    if(resultRun.value===run&&result.value===value&&sameScope(run.scope))exportStatus.value='导出失败，未确认保存'
+  }finally{
+    if(resultRun.value===run&&result.value===value&&sameScope(run.scope))exportBusy.value=false
   }
 }
 onBeforeUnmount(()=>{unsubscribe();invalidate()})
@@ -90,7 +116,7 @@ onBeforeUnmount(()=>{unsubscribe();invalidate()})
       <label v-if="kind!=='interfaces'&&!wirelessOnly">目标 <el-input v-model="target" :disabled="Boolean(running)"/></label>
       <label v-if="trafficOnly">端口 <input type="number" min="1" max="65535" v-model.number="port" :disabled="Boolean(running)" /></label>
       <label v-if="trafficOnly"><input type="checkbox" v-model="authorized" :disabled="Boolean(running)" />我确认目标及流量测试已获授权</label>
-      <el-button type="primary" :disabled="Boolean(running)||(trafficOnly&&!authorized)" data-testid="native-host-start" @click="start">{{trafficOnly?'开始 iPerf Client':wirelessOnly?'扫描本机无线网络':'开始诊断'}}</el-button>
+      <el-button type="primary" :disabled="Boolean(running)||exportBusy||(trafficOnly&&!authorized)" data-testid="native-host-start" @click="start">{{trafficOnly?'开始 iPerf Client':wirelessOnly?'扫描本机无线网络':'开始诊断'}}</el-button>
       <el-button v-if="running" :disabled="stopping" data-testid="native-host-stop" @click="stop">{{stopping?'等待原进程退出':result?.status==='drain_unconfirmed'?'重试确认退出':'停止'}}</el-button>
     </div>
     <el-alert v-if="error" :title="error" type="error" :closable="false"/>
@@ -98,11 +124,22 @@ onBeforeUnmount(()=>{unsubscribe();invalidate()})
       <p>{{statusNames[result.status]}}<span v-if="result.returncode!==null">（退出码 {{result.returncode}}）</span>。{{trafficOnly?'请依据实际输出判断带宽测试结果。':wirelessOnly?'请依据实际输出判断扫描结果。':'请依据实际输出判断解析或路径结果。'}}</p>
       <el-button data-testid="native-host-copy" @click="copyResult">复制诊断结果</el-button><span role="status">{{copyStatus}}</span>
       <template v-if="wirelessOnly&&result.wireless">
-        <p v-if="result.wireless.status==='observed'">已解析 {{result.wireless.rows.length}} 条 BSSID 观测（不代表全部无线网络）。</p>
+        <p v-if="result.wireless.status==='observed'">已解析 {{result.wireless.rows.length}} 条 BSSID 观测（不代表全部无线网络）。本机读取完成：{{result.wireless.observed_at_utc}}</p>
+        <div v-if="result.wireless.status==='observed'&&result.wireless.scan_ref">
+          <el-button :disabled="exportBusy" @click="selectAllWireless">全选</el-button>
+          <el-button :disabled="exportBusy" @click="selectedRows=[]">清空选择</el-button>
+          已选择 {{selectedRows.length}} 项
+          <el-button data-testid="native-wireless-export-csv" :disabled="exportBusy||!selectedRows.length" @click="exportWireless('csv')">导出选定 CSV</el-button>
+          <el-button data-testid="native-wireless-export-xlsx" :disabled="exportBusy||!selectedRows.length" @click="exportWireless('xlsx')">导出选定 Excel</el-button>
+          <p role="status">{{exportStatus}}</p>
+        </div>
         <p v-else-if="result.wireless.status==='truncated'">结果达到输出上限，显示不完整。</p>
         <p v-else-if="result.wireless.status==='not_parsed'">未解析出可核证 BSSID；不代表附近没有无线网络。</p>
         <p v-else>无线扫描未完成，无法提供可核证观测。</p>
         <el-table v-if="result.wireless.rows.length" :data="result.wireless.rows" max-height="420">
+          <el-table-column v-if="result.wireless.status==='observed'" label="选择" width="65">
+            <template #default="{ $index }"><input type="checkbox" :aria-label="'选择观测 '+($index+1)" :checked="selectedRows.includes($index)" :disabled="exportBusy" @change="toggleWirelessRow($index)" /></template>
+          </el-table-column>
           <el-table-column prop="ssid" label="SSID" /><el-table-column prop="bssid" label="BSSID" />
           <el-table-column prop="quality" label="信号质量 (%)" /><el-table-column prop="channel" label="频道" />
           <el-table-column prop="phy_type" label="无线类型" /><el-table-column prop="auth" label="认证" /><el-table-column prop="encryption" label="加密" />

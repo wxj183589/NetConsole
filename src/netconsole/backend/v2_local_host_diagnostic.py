@@ -5,6 +5,9 @@ import ipaddress
 import locale
 import re
 import subprocess
+from hashlib import sha256
+from datetime import datetime, timezone
+from secrets import token_hex
 from threading import Lock, Event, Thread
 from time import monotonic
 
@@ -56,6 +59,7 @@ class LocalHostDiagnostic:
         self.capture=None
         self.recovering=False
         self.closing=False
+        self.wireless_snapshot=None
 
     @staticmethod
     def _join(process,capture):
@@ -80,6 +84,8 @@ class LocalHostDiagnostic:
         with self.lock:
             if self.closing or self.request is not None:
                 raise RuntimeError("已有本机诊断尚未结束")
+            if kind=="wireless_scan":
+                self.wireless_snapshot=None
             stop=Event()
             self.request,self.event,self.process,self.capture,self.uncertain=(kind,token),stop,None,None,False
         process=capture=None
@@ -114,6 +120,15 @@ class LocalHostDiagnostic:
                 if stop.is_set():
                     status="cancelled"
                 result=self._result(status,process.returncode,capture)
+                if kind=="wireless_scan":
+                    wireless=_wireless_observations(result)
+                    if wireless["status"]=="observed":
+                        scan_ref=token_hex(16)
+                        observed=datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+                        # Immutable copy of the latest finite observation only.
+                        self.wireless_snapshot=(scan_ref,observed,tuple(dict(row) for row in wireless["rows"]))
+                        wireless.update(scan_ref=scan_ref,observed_at_utc=observed)
+                    result["wireless"]=wireless
                 self.request=self.event=self.process=self.capture=None
                 return result
         except (OSError,RuntimeError):
@@ -163,9 +178,19 @@ class LocalHostDiagnostic:
                 self.recovering=False
 
 
+    def wireless_export(self,scan_ref,indices):
+        with self.lock:
+            if self.closing or self.wireless_snapshot is None or self.wireless_snapshot[0]!=scan_ref:
+                raise ValueError("无线扫描记录已失效，请重新扫描")
+            _,observed,rows=self.wireless_snapshot
+            if any(index<0 or index>=len(rows) for index in indices):
+                raise ValueError("无线扫描选择超出本次观测")
+            return observed,[dict(rows[index]) for index in indices],len(rows)
+
     def request_shutdown(self):
         with self.lock:
             self.closing=True
+            self.wireless_snapshot=None
             if self.event is not None:
                 self.event.set()
 
@@ -235,7 +260,7 @@ def install_local_host_diagnostic(app:FastAPI,site,launch_id:str):
             raise HTTPException(422,str(exc)) from None
         except RuntimeError as exc:
             raise HTTPException(409,str(exc)) from None
-        if kind=="wireless_scan":
+        if kind=="wireless_scan" and "wireless" not in result:
             result["wireless"]=_wireless_observations(result)
         return {"site_id":site_id,"launch_id":launch_id,"request_token":token,"kind":kind,"target":target,"result":result}
 
@@ -243,5 +268,26 @@ def install_local_host_diagnostic(app:FastAPI,site,launch_id:str):
     def stop(kind:str,request:Request,response:Response,site_id:str,requested_launch_id:str,payload:object=Body(...)):
         token=scope(request,response,site_id,requested_launch_id,kind,payload,{"request_token"})
         return {"site_id":site_id,"launch_id":launch_id,"request_token":token,"kind":kind,"status":owner.stop(kind,token)}
+
+    @app.get("/api/v2/integer/local-diagnostic/wireless-export")
+    def export(request:Request,site_id:str,requested_launch_id:str,scan_ref:str,rows:str,format:str):
+        if not site.active() or site_id!=str(site.site_id) or requested_launch_id!=launch_id:
+            raise HTTPException(409,"无线扫描会话范围已变化")
+        if sorted(key for key,_ in request.query_params.multi_items())!=["format","requested_launch_id","rows","scan_ref","site_id"] or not re.fullmatch(r"[0-9a-f]{32}",scan_ref) or format not in ("csv","xlsx"):
+            raise HTTPException(422,"无线扫描导出参数无效")
+        values=rows.split(",")
+        if not 1<=len(values)<=256 or len(set(values))!=len(values) or any(not re.fullmatch(r"0|[1-9][0-9]{0,2}",v) for v in values):
+            raise HTTPException(422,"请选择本次无线观测")
+        try:
+            observed,selected,total=owner.wireless_export(scan_ref,[int(v) for v in values])
+        except ValueError as exc:
+            raise HTTPException(409,str(exc)) from None
+        from netconsole.backend.v2_local_wireless_export import build_wireless_observation_export
+        data,media=build_wireless_observation_export(format,site_id,observed,selected,total)
+        if not site.active():
+            raise HTTPException(409,"无线扫描会话范围已变化")
+        return Response(data,media_type=media,headers={"Cache-Control":"no-store",
+            "Content-Disposition":f'attachment; filename="NetConsole-V2-wireless-observation.{format}"',
+            "X-NetConsole-Wireless-SHA256":sha256(data).hexdigest()})
 
     return owner

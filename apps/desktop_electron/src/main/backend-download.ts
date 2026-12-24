@@ -201,7 +201,7 @@ export class BackendDownloadManager {
     )
     try {
       await assertSaveTargetUnchanged(finalPath, expectedTarget)
-      const exclusive=this.options.exclusivePublication||(route==='v2_fit_ap_inventory'||route==='v2_rail_base_data')
+      const exclusive=this.options.exclusivePublication||(route==='v2_fit_ap_inventory'||route==='v2_rail_base_data'||route==='v2_wireless_observations')
       if(exclusive&&expectedTarget.kind!=='missing')
         throw new DownloadFailure('SAVE_TARGET_CHANGED','证据导出不覆盖已有文件，请选择新文件名。')
       const runtime = this.options.backend.getRuntimeInfo()
@@ -245,6 +245,13 @@ export class BackendDownloadManager {
         if(route==='v2_fit_ap_inventory' &&(!response.headers.has('content-length')||exactSize===undefined||exactSize>8*1024*1024
           ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'))
           throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','FIT-AP 工作簿长度或格式未核实。')
+        if(route==='v2_wireless_observations'){
+          nativePayloadSha=response.headers.get('x-netconsole-wireless-sha256')??undefined
+          if(!response.headers.has('content-length')||exactSize===undefined||exactSize>2*1024*1024
+            ||!nativePayloadSha||!/^[a-f0-9]{64}$/.test(nativePayloadSha)
+            ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!==(request.query?.format==='csv'?'text/csv':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'))
+            throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','无线观测文件摘要、长度或格式未核实。')
+        }
         if (route==='v2_rail_base_data' && (!response.headers.has('content-length')||exactSize===undefined||exactSize>8*1024*1024
           ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='text/csv'))
           throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','轨交基础资料文件长度或格式未能核实。')
@@ -266,7 +273,7 @@ export class BackendDownloadManager {
       this.logger('ARTIFACT_DOWNLOAD_STARTED', `route=${route} file=${basename(finalPath)}`)
       const downloaded = await streamResponseToFile(response.body, tempPath, exactSize, () => { tempCreated = true })
       validateDownloadedFile(downloaded, request)
-      if(nativePayloadSha&&downloaded.sha256!==nativePayloadSha)throw new DownloadFailure("FILE_INTEGRITY_MISMATCH","Raw 原始数据摘要不符。")
+      if(nativePayloadSha&&downloaded.sha256!==nativePayloadSha)throw new DownloadFailure("FILE_INTEGRITY_MISMATCH",route==='v2_wireless_observations'?"无线观测文件摘要不符。":"Raw 原始数据摘要不符。")
       this.logger('ARTIFACT_DOWNLOAD_VERIFIED', `route=${route} file=${basename(finalPath)} size=${downloaded.sizeBytes}`)
       await assertSaveTargetUnchanged(finalPath, expectedTarget)
       if(exclusive) {
@@ -544,6 +551,7 @@ function downloadRouteCategory(apiPath: string): string {
   if (apiPath === '/api/v2/integer/catalog/trackside-ap/export') return 'v2_trackside_ap'
   if (apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export' || apiPath === '/api/v2/integer/catalog/ac-fit-ap-resources/export') return 'v2_fit_ap_inventory'
   if (apiPath === '/api/v2/integer/catalog/device-archive/export') return 'v2_device_archive'
+  if (apiPath === '/api/v2/integer/local-diagnostic/wireless-export') return 'v2_wireless_observations'
   if (apiPath === '/api/v2/integer/catalog/rail-base-data/export') return 'v2_rail_base_data'
   if (apiPath === '/api/v2/integer/unattended/history/export') return 'v2_unattended_history'
   if (apiPath === '/api/v2/integer/history-index/wmesh-event-export') return 'v2_wmesh_event'
