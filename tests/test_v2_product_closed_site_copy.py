@@ -329,7 +329,8 @@ def test_real_child_pipe_copies_only_after_lease_exit_and_proof(approved_closed_
     else:
         assert not manifest.exists() and not result_proof.exists()
 
-def test_ordinary_selected_copy_no_manual_grant_actual_closed_manifest_and_cold_read(approved_closed_copy,monkeypatch):
+@pytest.mark.parametrize("sidecar_collision", ["none", "before", "after"])
+def test_ordinary_selected_copy_no_manual_grant_actual_closed_manifest_and_cold_read(approved_closed_copy,monkeypatch,sidecar_collision):
     from netconsole.storage import v2_persistent_bootstrap as bootstrap
     from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
     f=approved_closed_copy
@@ -360,6 +361,43 @@ def test_ordinary_selected_copy_no_manual_grant_actual_closed_manifest_and_cold_
         closed_copy.copy_selected_closed_product_site(f.selection,r,_LAUNCH,action)
     assert not target.exists()
     f.active["guard"]=False
+    sidecar=target.parent/(target.name+".manifest.json")
+    if sidecar_collision=="before":
+        sidecar.write_bytes(b"independent existing sidecar")
+        with pytest.raises(FileExistsError):
+            closed_copy.copy_selected_closed_product_site(f.selection,r,_LAUNCH,action)
+        assert not target.exists()
+        assert sidecar.read_bytes()==b"independent existing sidecar"
+        assert _directory_rows(f.source.directory)==original
+        return
+    if sidecar_collision=="after":
+        # Inject a competing manifest just after Data and the protected result
+        # receipt have been published. The real exclusive file creation must
+        # fail, and the caller must not report an ordinary no-copy collision.
+        from netconsole.application.rail_transit import v2_stopped_site_copy as store
+        original_write=store._write_new_file
+        def write_with_collision(parent,path,*args,**kwargs):
+            if path==sidecar:
+                assert target.is_dir()
+                sidecar.write_bytes(b"independent competing sidecar")
+            return original_write(parent,path,*args,**kwargs)
+        monkeypatch.setattr(store,"_write_new_file",write_with_collision)
+        with pytest.raises(OSError,match="publication or source manifest is unconfirmed") as uncertain:
+            closed_copy.copy_selected_closed_product_site(f.selection,r,_LAUNCH,action)
+        assert not isinstance(uncertain.value,FileExistsError)
+        assert isinstance(uncertain.value.__cause__,FileExistsError)
+        assert sidecar.read_bytes()==b"independent competing sidecar"
+        assert (target/"raw"/"capture.sealed").read_bytes()==b"test evidence"
+        assert _directory_rows(f.source.directory)==original
+        manifest=f.control/f"product-stopped-site-copy-{_LAUNCH}.manifest.json"
+        protected=f.control/f"product-stopped-site-copy-{_LAUNCH}-result.proof"
+        import json
+        proof=json.loads(protected.read_bytes())
+        reader=copy_read.TrustedStoppedSiteCopyEnrollment(target,r.site_id,proof["destination_volume_id"],proof["destination_file_id"],
+            proof["manifest_sha256"],approved_destination_parent_file_id=action.destination.approved_parent_file_id)
+        with copy_read.open_verified_stopped_site_copy(reader,manifest.read_bytes()) as site:
+            assert IntegerCatalog(site).list_devices().items[0].name=="Copied switch"
+        return
     result=closed_copy.copy_selected_closed_product_site(f.selection,r,_LAUNCH,action)
     assert result.directory==target and _directory_rows(f.source.directory)==original
     proof=f.control/f"product-stopped-site-copy-{_LAUNCH}-result.proof"
