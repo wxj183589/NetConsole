@@ -170,7 +170,7 @@ it.each([false, 'invalid', [], { ...heartbeatFactResponse.fact, ...returnedOrigi
 
 it('adds exact collection_id to the history query and requires the same returned scope', async () => {
   const scoped = { ...selection, collectionId: '9223372036854775800' }
-  const scopedPage = { ...page, collection_id: '9223372036854775800', has_more: false, next_cursor: null }
+  const scopedPage = { ...page, items: [{ ...sample, session_id: scoped.collectionId }], collection_id: scoped.collectionId, has_more: false, next_cursor: null }
   const fetchMock = vi.fn(async (_input: RequestInfo | URL) => json(scopedPage))
   vi.stubGlobal('fetch', fetchMock)
   await expect(getIntegerHistoryIndex(scoped, { limit: 1 })).resolves.toEqual(scopedPage)
@@ -185,4 +185,37 @@ it('rejects an invalid collection_id before transport', async () => {
   vi.stubGlobal('fetch', fetchMock)
   await expect(getIntegerHistoryIndex({ ...selection, collectionId: '0' }, { limit: 1 })).rejects.toThrow('筛选无效')
   expect(fetchMock).not.toHaveBeenCalled()
+})
+
+it('preserves the selected Heartbeat run across ordered receive-time pages', async () => {
+  const scoped = { ...heartbeatSelection, collectionId: '9007199254740993' }
+  const first = { ...hbRow, run_id: scoped.collectionId }
+  const next = { ...first, sequence: 13 }
+  const after = { received_utc: first.received_utc, collection_id: first.run_id, sequence: first.sequence }
+  const envelope = { ...page, kind: 'HEARTBEAT', collection_id: scoped.collectionId }
+  const fetchMock = vi.fn().mockResolvedValueOnce(json({ ...envelope, items: [first], next_cursor: after }))
+    .mockResolvedValueOnce(json({ ...envelope, items: [next], has_more: false, next_cursor: null }))
+  vi.stubGlobal('fetch', fetchMock)
+  expect((await getIntegerHistoryIndex(scoped, { limit: 1 })).items).toEqual([first])
+  expect((await getIntegerHistoryIndex(scoped, { limit: 1, after })).items).toEqual([next])
+  const other = { ...next, run_id: '9007199254740994' }
+  fetchMock.mockResolvedValueOnce(json({ ...envelope, items: [other], has_more: false, next_cursor: null }))
+  await expect(getIntegerHistoryIndex(scoped, { limit: 1, after })).rejects.toThrow('历史')
+})
+
+it('does not use a cursor from another Heartbeat run to paginate a filtered selection', async () => {
+  const fetchMock = vi.fn(async () => json({ ...page, kind: 'HEARTBEAT', collection_id: '3', items: [], has_more: false, next_cursor: null }))
+  vi.stubGlobal('fetch', fetchMock)
+  await expect(getIntegerHistoryIndex({ ...heartbeatSelection, collectionId: '3' }, {
+    after: { received_utc: hbRow.received_utc, collection_id: 4, sequence: hbRow.sequence },
+  })).rejects.toThrow('游标')
+  expect(fetchMock).not.toHaveBeenCalled()
+})
+
+it('does not fetch verified evidence for a Heartbeat row outside the selected run', async () => {
+  const fetchMock = vi.fn(async () => json({ ...heartbeatFactResponse, evidence: 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' }))
+  vi.stubGlobal('fetch', fetchMock)
+  await expect(getEnrolledHeartbeatFact({ ...heartbeatSelection, collectionId: '4' }, hbRow)).rejects.toThrow('Heartbeat')
+  expect(fetchMock).not.toHaveBeenCalled()
+  await expect(getEnrolledHeartbeatFact({ ...heartbeatSelection, collectionId: '3' }, hbRow)).resolves.toEqual(heartbeatFactResponse.fact)
 })

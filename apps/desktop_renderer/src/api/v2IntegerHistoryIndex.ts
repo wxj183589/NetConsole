@@ -103,7 +103,8 @@ function sequenceText(value: unknown, kind: HistoryKind): string | null {
 function checkedCursor(cursor: HistoryCursor, selection: HistorySelection): [string, bigint, bigint] {
   const id = integerQuickPingIdText(cursor?.collection_id)
   const sequence = sequenceText(cursor?.sequence, selection.kind)
-  if (!canonicalUtc(cursor?.received_utc) || cursor.received_utc < selection.from || cursor.received_utc >= selection.before || !id || sequence === null) {
+  if (!canonicalUtc(cursor?.received_utc) || cursor.received_utc < selection.from || cursor.received_utc >= selection.before || !id || sequence === null
+    || (selection.collectionId !== undefined && id !== selection.collectionId)) {
     throw new Error('历史查询游标或范围无效')
   }
   return [cursor.received_utc, BigInt(id), BigInt(sequence)]
@@ -205,6 +206,7 @@ async function getVerifiedHeartbeatFact(selection: HistorySelection, row: Histor
     device_id: integerQuickPingIdText(row.device_id), address_id: integerQuickPingIdText(row.address_id) }
   if (selection.kind !== 'HEARTBEAT' || !validIntegerId(selection.siteId) || !launchPattern.test(selection.launchId) || Object.values(ids).some(id => id === null)
     || ids.device_id !== selection.deviceId || ids.address_id !== selection.addressId || row.role !== selection.role || row.capture_launch_id !== null
+    || (selection.collectionId !== undefined && ids.run_id !== selection.collectionId)
     || row.session_id !== null || row.task_id !== null || !exactHistoryReceiptTime(row.received_at, row.received_utc) || row.received_utc < selection.from || row.received_utc >= selection.before) throw new Error('副本 Heartbeat 历史范围无效')
   const params = new URLSearchParams({ site_id: selection.siteId, requested_launch_id: selection.launchId,
     ...(ids as Record<string, string>), role: row.role, received_utc: row.received_utc })
