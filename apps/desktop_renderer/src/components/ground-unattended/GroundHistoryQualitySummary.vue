@@ -28,13 +28,13 @@ const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slic
         </tr></thead>
         <tbody v-for="entry in quality" :key="entry.key"><tr>
           <th scope="row">{{ entry.target.name }} (#{{ entry.target.deviceId }}) · {{ entry.target.address }} (#{{ entry.target.addressId }})</th>
-          <td>{{ entry.target.kind === 'HEARTBEAT' ? 'Heartbeat' : t('ground.quality.quick', '快速 Ping') }} · {{ entry.target.role }}</td>
+          <td>{{ entry.target.kind === 'HEARTBEAT' ? 'Heartbeat' : t('ground.quality.quick', '快速 Ping') }} · {{ entry.target.role }}<template v-if="entry.returned !== null"> · {{ entry.returned ? t('ground.quality.returned', '其他电脑回传') : t('ground.quality.local', '本机') }}</template></td>
           <td data-testid="quality-loss">{{ entry.lossRate === null ? t('ground.quality.no_samples', '无本页样本') : `${entry.missingReplies} / ${entry.total} (${entry.lossRate.toFixed(1)}%)` }}</td>
           <td data-testid="quality-rtt">{{ entry.min === null ? t('ground.quality.no_rtt', '无 RTT 样本') : `${entry.rttCount} · ${entry.min} / ${entry.p50} / ${entry.p95} / ${entry.max}` }}</td>
           <td>{{ entry.missingSequences === null ? '—' : entry.missingSequences.toString() }}</td>
           <td>
             <template v-if="entry.runs.length">
-              <div v-for="run in entry.runs" :key="`${run.first.source}:${run.first.generation}:${run.first.collection}:${run.first.sequence}`" class="quality-streak">
+              <div v-for="run in entry.runs" :key="qualityProbeKey(run.first)" class="quality-streak">
                 {{ run.count }} · {{ time(run.first.receivedAt) }} → {{ time(run.last.receivedAt) }}
                 <div>
                   <el-button link :disabled="contextDisabled" @click="emit('context', run.first, 'before')">{{ t('ground.quality.logs_before', '段前 Syslog') }}</el-button>
