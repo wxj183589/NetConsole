@@ -229,10 +229,15 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
     times=count()
     monkeypatch.setattr(parser,"_now",lambda:(datetime(2040,1,1,tzinfo=timezone.utc)+timedelta(seconds=next(times))).isoformat(timespec="seconds"))
     calls=[]
+    block_first, entered, release=Event(),Event(),Event()
     class Host:
         def __init__(self,address):self.host=address
         def send_command_timing(self,command,**kwargs):
-            calls.append((self.host,command));return _OUTPUTS[command]
+            calls.append((self.host,command))
+            if block_first.is_set() and self.host==targets[0]["address"] and command==capture.FIT_AP_RESOURCE_COMMANDS[0]:
+                entered.set()
+                assert release.wait(8),"controlled capture was not released"
+            return _OUTPUTS[command]
     @contextmanager
     def session(slot,*,credential_provider,**kwargs):
         assert credential_provider(slot).slot==slot
@@ -311,4 +316,40 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
         with closing(site._open("history",writable=True)) as db,db:
             db.execute("UPDATE collection_history_index SET raw_receipt_sha256=? WHERE task_id=?",(terminal["raw_receipt_sha256"],terminal["task_id"]))
         assert control()==terminal
+        # A real admitted running owner is individually canceled through the TaskCenter;
+        # its unrelated target still completes the normal immutable capture.
+        block_first.set()
+        previous={str(row["task_id"]) for row in result["items"]}
+        start("c"*32,targets)
+        try:
+            assert entered.wait(5),"controlled native AC command was not entered"
+            response=client.get("/api/v2/integer/unattended/tasks",params={"site_id":str(site.site_id),"launch_id":f.launch},headers=headers)
+            assert response.status_code==200,response.text
+            rows=next(run for run in response.json()["other_runs"] if run["owner"]=="ac_fit_ap_resources")["tasks"]
+            running=[row for row in rows if str(row["task_id"]) not in previous and row["state"]=="RUNNING"]
+            assert running,running
+            first_task=next(item.owner.last_task_id for item in owner._prepared.values()
+                if item.device_id==int(targets[0]["ac_id"]) and str(item.owner.last_task_id) not in previous)
+            active=next(row for row in running if str(row["task_id"])==str(first_task))
+            assert active["raw_receipt_sha256"] is None and active["individual_cancel_available"]
+            response=client.post(f'/api/v2/integer/unattended/tasks/{active["task_id"]}/cancel',
+                params={"site_id":str(site.site_id),"launch_id":f.launch,"session_id":str(active["session_id"]),"operation":"AC_FIT_AP_RESOURCES"},headers=headers)
+            assert response.status_code==202 and response.json()["drain"]=="DRAIN_PENDING",response.text
+        finally:release.set()
+        interrupted=finished()
+        assert interrupted["items"][0]["state"]=="raw_only",interrupted
+        raw_task=interrupted["items"][0]["task_id"]
+        assert str(raw_task)==str(active["task_id"]) and interrupted["items"][0]["fact_count"] is None
+        raw_proof=owner.read_collection_evidence(int(raw_task))
+        assert raw_proof.task.state=="RAW_ONLY" and raw_proof.item.outcome=="RAW_ONLY"
+        assert raw_proof.item.address_id==int(targets[0]["address_id"]) and raw_proof.item.role=="BACKUP"
+        assert raw_proof.payload and raw_proof.item.raw_receipt_sha256==interrupted["items"][0]["raw_receipt_sha256"]
+        assert interrupted["items"][1]["state"]=="observed",interrupted
+        assert interrupted["items"][1]["task_id"] not in previous
+        proof=owner.read_collection_evidence(int(interrupted["items"][1]["task_id"]))
+        assert json.loads(proof.payload)==_OUTPUTS and proof.task.state=="COMPLETED"
+        ready=client.get("/api/v2/integer/ready",headers=headers).json()
+        assert ready["collection_finite_budget"]["dispatched_slots"]==0
+        assert ready["collection_finite_budget"]["reserved_raw_bytes"]==0
+        assert f.runtime.collector_guard_drained
     assert owner.shutdown_drained

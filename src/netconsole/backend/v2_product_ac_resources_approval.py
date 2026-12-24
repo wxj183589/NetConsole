@@ -383,7 +383,10 @@ class ProductAcResourceOwner:
             proof = self._readback
             if (
                 proof is None or proof.admission.task_id != task_id
-                or self._stop.is_set() or self._close_unconfirmed
+                # After a cooperative stop, only immutable RAW_ONLY evidence
+                # may be read back from the exact drained owner. Never publish
+                # Current/Facts or restart a stopped owner from this path.
+                or (self._stop.is_set() and proof.outcome != "RAW_ONLY") or self._close_unconfirmed
             ):
                 raise PermissionError("finite collection readback requires exact current owner result")
             with self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant:
