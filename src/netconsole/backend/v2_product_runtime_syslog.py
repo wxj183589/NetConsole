@@ -152,6 +152,46 @@ class ProductRuntimeSyslog:
             self._config = config
             return config
 
+    def restart_with_config(self, config, expected_revision):
+        """One explicit live port/config change, without reusing a closed run."""
+        with self._lock:
+            if (self._stopping.is_set() or self._held is None or self._owner is None
+                    or self.state not in {"RUNNING", "PARTIAL"}
+                    or expected_revision != self.saved_revision or config == self._config):
+                raise RuntimeError("live Syslog configuration revision not confirmed")
+            self._runtime._check_receipt()
+            # The same owner lock also guards normal start/stop/config routes.
+            # Never apply new settings until the old Raw and Facts are closed.
+            try:
+                if (self.stop() is not True or self._held is not None
+                        or self.storage_snapshot.get("closed") is not True
+                        or self.loss_snapshot.get("failure_code")):
+                    return "DRAIN_UNCONFIRMED"
+            except (OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                return "DRAIN_UNCONFIRMED"
+            if self._stopping.is_set():
+                return "STOPPED_INTERRUPTED"
+            try:
+                if self.save_config(config, expected_revision) != config:
+                    return "SAVE_UNCONFIRMED"
+            except (OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                return "SAVE_UNCONFIRMED"
+            if self._stopping.is_set():
+                return "SAVED_INTERRUPTED"
+            try:
+                if not self.runtime_admission:
+                    return "START_UNCONFIRMED"
+                # reopen is the existing new run allocation, source identity,
+                # disk budget and approval path. It must not reuse old files.
+                self.reopen()
+            except (OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                return "START_UNCONFIRMED"
+            if self._stopping.is_set():
+                return "START_UNCONFIRMED"
+            if self.state not in {"RUNNING", "PARTIAL"}:
+                return "START_UNCONFIRMED"
+            return "RESTARTED" if self.state == "RUNNING" else "RESTARTED_PARTIAL"
+
     def _prepare(self):
         runtime, p = self._runtime, self._runtime.pins
         with runtime.hold_site() as (site, root, held), runtime.hold_local_source(site) as identity, hold_profile(runtime) as (control, _, local, profile_id):
@@ -286,17 +326,18 @@ class ProductRuntimeSyslog:
             self._owner.request_shutdown()
 
 
-def install_runtime_syslog_settings_route(app, *, application_for, binding):
+def install_runtime_syslog_settings_route(app, *, application_for, binding, status_for):
     """Use the product Catalog's authenticated exact site/launch owner scope."""
     from fastapi import Body, HTTPException, Request, Response
 
-    @app.put("/api/v2/integer/syslog/config")
-    def save_runtime_syslog_settings(request: Request, response: Response, site_id: str, launch_id: str, payload: object = Body(...)):
+    def parse_config_request(request, payload, *, restart=False):
         headers = {"Cache-Control": "no-store"}
-        response.headers.update(headers)
         if sorted(key for key, _ in request.query_params.multi_items()) != ["launch_id", "site_id"]:
             raise HTTPException(400, "ordinary Syslog accepts only current site and launch", headers=headers)
-        if type(payload) is not dict or set(payload) != {"address", "port", "tcp_enabled", "udp_enabled", "expected_revision"}:
+        fields = {"address", "port", "tcp_enabled", "udp_enabled", "expected_revision"}
+        if restart:
+            fields.add("confirm_restart")
+        if type(payload) is not dict or set(payload) != fields or (restart and payload["confirm_restart"] is not True):
             raise HTTPException(400, "explicit Syslog configuration and revision required", headers=headers)
         expected = payload["expected_revision"]
         if type(expected) is not str or re.fullmatch("[0-9a-f]{64}", expected) is None:
@@ -305,6 +346,13 @@ def install_runtime_syslog_settings_route(app, *, application_for, binding):
             config = SyslogListenerConfig.from_settings({key:payload[key] for key in ("address","port","tcp_enabled","udp_enabled")})
         except (ValueError, TypeError):
             raise HTTPException(400, "invalid Syslog listener configuration", headers=headers) from None
+        return config, expected
+
+    @app.put("/api/v2/integer/syslog/config")
+    def save_runtime_syslog_settings(request: Request, response: Response, site_id: str, launch_id: str, payload: object = Body(...)):
+        headers = {"Cache-Control": "no-store"}
+        response.headers.update(headers)
+        config, expected = parse_config_request(request, payload)
         with application_for(response, site_id, launch_id) as owner:
             if type(owner) is not ProductRuntimeSyslog:
                 raise HTTPException(403, "ordinary runtime Syslog settings unavailable", headers=headers)
@@ -313,3 +361,17 @@ def install_runtime_syslog_settings_route(app, *, application_for, binding):
             except (OSError, RuntimeError, ValueError, TypeError):
                 raise HTTPException(409, "Syslog configuration stopped-state or revision not confirmed", headers=headers) from None
             return {**binding, "saved_listener": {**saved.as_settings(), "revision": owner.saved_revision}}
+
+    @app.post("/api/v2/integer/syslog/config/restart")
+    def restart_runtime_syslog_settings(request: Request, response: Response, site_id: str, launch_id: str, payload: object = Body(...)):
+        headers = {"Cache-Control": "no-store"}
+        response.headers.update(headers)
+        config, expected = parse_config_request(request, payload, restart=True)
+        with application_for(response, site_id, launch_id) as owner:
+            if type(owner) is not ProductRuntimeSyslog:
+                raise HTTPException(403, "ordinary runtime Syslog settings unavailable", headers=headers)
+            try:
+                stage = owner.restart_with_config(config, expected)
+                return {**status_for(owner), "restart_stage": stage}
+            except (OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                raise HTTPException(409, "Syslog live configuration or status not confirmed", headers=headers) from None

@@ -133,13 +133,17 @@ export function getIntegerSyslogConfig(siteId: string, launchId: string, signal?
   )
 }
 
-export function saveIntegerSyslogConfig(
-  siteId: string, launchId: string, config: Omit<IntegerSyslogSavedListener, 'revision'>, expectedRevision: string, signal?: AbortSignal,
-): Promise<IntegerSyslogConfig> {
+function validateListenerConfig(config: Omit<IntegerSyslogSavedListener, 'revision'>, expectedRevision: string): void {
   if (!/^[0-9a-f]{64}$/.test(expectedRevision) || typeof config.address !== 'string'
     || !Number.isInteger(config.port) || config.port < 1 || config.port > 65535
     || typeof config.tcp_enabled !== 'boolean' || typeof config.udp_enabled !== 'boolean'
     || !(config.tcp_enabled || config.udp_enabled)) throw new Error('请输入有效地址、端口及至少一种协议')
+}
+
+export function saveIntegerSyslogConfig(
+  siteId: string, launchId: string, config: Omit<IntegerSyslogSavedListener, 'revision'>, expectedRevision: string, signal?: AbortSignal,
+): Promise<IntegerSyslogConfig> {
+  validateListenerConfig(config, expectedRevision)
   return apiRequest<IntegerSyslogConfig>(
     `/api/v2/integer/syslog/config?${scopedParams(siteId, launchId)}`,
     { method:'PUT', body:JSON.stringify({...config, expected_revision:expectedRevision}), ...(signal ? {signal}:{}), coalesce:false },
@@ -164,6 +168,21 @@ export function reopenIntegerSyslog(siteId: string, launchId: string, signal?: A
   return apiRequest<IntegerSyslogStatus & { reopened: true }>(
     `/api/v2/integer/syslog/reopen?${scopedParams(siteId, launchId)}`,
     { method: 'POST', ...(signal ? { signal } : {}), coalesce: false },
+  )
+}
+
+export type IntegerSyslogRestartStage = 'RESTARTED' | 'RESTARTED_PARTIAL' | 'DRAIN_UNCONFIRMED'
+  | 'STOPPED_INTERRUPTED' | 'SAVE_UNCONFIRMED' | 'SAVED_INTERRUPTED' | 'START_UNCONFIRMED'
+
+export function restartIntegerSyslogConfig(
+  siteId:string, launchId:string, config:Omit<IntegerSyslogSavedListener,'revision'>,
+  expectedRevision:string, signal?:AbortSignal,
+): Promise<IntegerSyslogStatus & {restart_stage:IntegerSyslogRestartStage}> {
+  validateListenerConfig(config, expectedRevision)
+  return apiRequest<IntegerSyslogStatus & {restart_stage:IntegerSyslogRestartStage}>(
+    `/api/v2/integer/syslog/config/restart?${scopedParams(siteId, launchId)}`,
+    { method:'POST', body:JSON.stringify({...config,expected_revision:expectedRevision,confirm_restart:true}),
+      ...(signal ? {signal} : {}), coalesce:false },
   )
 }
 

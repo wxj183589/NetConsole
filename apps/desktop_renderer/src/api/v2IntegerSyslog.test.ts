@@ -2,11 +2,23 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   getIntegerSyslogConfig, getIntegerSyslogHistory, getIntegerSyslogHistoryScope, getIntegerSyslogReadback, getIntegerSyslogStatus,
-  reopenIntegerSyslog, stopIntegerSyslog,
+  reopenIntegerSyslog, restartIntegerSyslogConfig, stopIntegerSyslog,
 } from './v2IntegerSyslog'
 
 describe('V2 integer Syslog API', () => {
   afterEach(() => vi.unstubAllGlobals())
+
+  it('requests exactly one explicitly confirmed live restart for the saved revision', async () => {
+    const fetchMock=vi.fn(async (_input:RequestInfo|URL,_options?:RequestInit)=>new Response(JSON.stringify({restart_stage:'RESTARTED'}),{status:200,headers:{'Content-Type':'application/json'}}))
+    vi.stubGlobal('fetch',fetchMock)
+    const config={address:'127.0.0.1',port:1514,tcp_enabled:true,udp_enabled:true}
+    await restartIntegerSyslogConfig('41','a'.repeat(32),config,'b'.repeat(64))
+    expect(String(fetchMock.mock.calls[0][0])).toBe(`/api/v2/integer/syslog/config/restart?site_id=41&launch_id=${'a'.repeat(32)}`)
+    expect(fetchMock.mock.calls[0][1]?.method).toBe('POST')
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({...config,expected_revision:'b'.repeat(64),confirm_restart:true})
+    expect(()=>restartIntegerSyslogConfig('41','a'.repeat(32),{...config,port:0},'b'.repeat(64))).toThrow()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
 
   it('uses the authenticated site and launch scope for config, status, readback, reopen, and stop', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, _options?: RequestInit) => new Response(JSON.stringify({

@@ -6,7 +6,7 @@ import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import {
   getIntegerSyslogConfig, getIntegerSyslogHistory, getIntegerSyslogHistoryScope, getIntegerSyslogStatus,
-  reopenIntegerSyslog, retryMissingIntegerSyslog, saveIntegerSyslogConfig, stopIntegerSyslog,
+  reopenIntegerSyslog, restartIntegerSyslogConfig, retryMissingIntegerSyslog, saveIntegerSyslogConfig, stopIntegerSyslog,
   type IntegerSyslogConfig, type IntegerSyslogHistoryFact, type IntegerSyslogHistoryPage,
   type IntegerSyslogHistoryScope, type IntegerSyslogHistoryScopeDiscovery, type IntegerSyslogStatus,
 } from '../../api/v2IntegerSyslog'
@@ -33,7 +33,7 @@ const nativeStatus = ref<IntegerSyslogStatus>()
 const nativeConfig = ref<IntegerSyslogConfig>()
 const nativeStatusCurrent = ref(false)
 const nativeMayNeedStop = ref(false)
-const nativeBusy = ref<'status' | 'start' | 'stop' | 'retry' | 'save' | ''>('')
+const nativeBusy = ref<'status' | 'start' | 'stop' | 'retry' | 'save' | 'restart-config' | ''>('')
 const nativeError = ref('')
 const nativeConfigError = ref('')
 const nativeDraft = ref<{address:string;port:number;tcp_enabled:boolean;udp_enabled:boolean}>()
@@ -58,6 +58,10 @@ const nativeCanStart = computed(() => !props.nativeStartBlocked && !nativeBusy.v
   && !nativeMayNeedStop.value && !nativeDraft.value && (nativeStatus.value?.runtime_owner === true
     ? nativeStatus.value.runtime_admission === true && ['READY','STOPPED'].includes(nativeStatus.value.state)
     : nativeStatus.value?.state === 'READY'))
+const nativeLiveRestartEditable = computed(() => !props.nativeStartBlocked && nativeStatusCurrent.value
+  && !nativeBusy.value && nativeStatus.value?.runtime_owner === true && nativeMayNeedStop.value
+  && ['RUNNING','PARTIAL'].includes(nativeStatus.value.state))
+const nativeCanEditConfig = computed(() => nativeConfigEditable.value || nativeLiveRestartEditable.value)
 const nativeCanStop = computed(() => !nativeBusy.value && nativeMayNeedStop.value)
 const nativeCanRetry = computed(() => !props.nativeStartBlocked && !nativeBusy.value && nativeStatusCurrent.value
   && nativeMayNeedStop.value && nativeStatus.value?.runtime_owner === true && nativeStatus.value.state === 'PARTIAL'
@@ -275,7 +279,7 @@ async function initializeNative(): Promise<void> {
 
 function editNativeConfig(): void {
   const saved = nativeSavedListener.value
-  if (!nativeConfigEditable.value || !saved) return
+  if (!nativeCanEditConfig.value || !saved) return
   nativeDraft.value = {address:saved.address,port:saved.port,tcp_enabled:saved.tcp_enabled,udp_enabled:saved.udp_enabled}
 }
 async function saveNativeConfig(): Promise<void> {
@@ -310,6 +314,64 @@ async function saveNativeConfig(): Promise<void> {
       nativeConfigError.value = '监听配置保存尚未确认，请刷新状态后核对。不会自动启动监听。'
     }
   } finally { if (nativeRequest === request) { nativeRequest = undefined; nativeBusy.value = '' } }
+}
+
+async function restartNativeConfig(): Promise<void> {
+  const scope = nativeScope.value, saved = nativeSavedListener.value, draft = nativeDraft.value
+  if (!scope || !saved || !draft || !nativeLiveRestartEditable.value || !isCurrentNativeScope(scope)) return
+  const config = {...draft}
+  if (!config.address.trim() || !Number.isInteger(config.port) || config.port < 1 || config.port > 65535 || !(config.tcp_enabled || config.udp_enabled)) {
+    nativeConfigError.value = '请输入有效监听地址、1～65535 端口及至少一种协议。'; return
+  }
+  if (saved.address === config.address && saved.port === config.port && saved.tcp_enabled === config.tcp_enabled
+    && saved.udp_enabled === config.udp_enabled) {
+    nativeConfigError.value = '监听配置未变更，无需停止正在运行的任务。'; return
+  }
+  const generation = nativeGeneration
+  nativeRequest?.abort()
+  const request = nativeRequest = new AbortController()
+  nativeBusy.value = 'restart-config'; nativeConfigError.value = ''; nativeStatusCurrent.value = false
+  try {
+    const result = requireNativeBinding(await restartIntegerSyslogConfig(scope.siteId,scope.launchId,config,saved.revision,request.signal),scope)
+    if (request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
+    const stage = result.restart_stage
+    if (stage === 'RESTARTED' || stage === 'RESTARTED_PARTIAL') {
+      if (result.runtime_owner !== true || result.state !== (stage === 'RESTARTED' ? 'RUNNING' : 'PARTIAL')
+        || result.saved_listener.address !== config.address || result.saved_listener.port !== config.port
+        || result.saved_listener.tcp_enabled !== config.tcp_enabled || result.saved_listener.udp_enabled !== config.udp_enabled
+        || !/^[0-9a-f]{64}$/.test(result.saved_listener.revision)) throw new Error('重新监听结果不匹配')
+      applyNativeStatus(result, scope)
+      nativeDraft.value = undefined
+      if (stage === 'RESTARTED_PARTIAL') nativeConfigError.value = '已应用配置并重新监听，但部分协议绑定失败；可单独重试故障协议。'
+      await refreshNativeHistoryScope(scope,request.signal,generation)
+      return
+    }
+    const messages:Record<string,string> = {
+      DRAIN_UNCONFIRMED:'原监听停止/归档未确认；未应用新配置，也未重新启动。请刷新状态或停止确认。',
+      STOPPED_INTERRUPTED:'原监听已停止并归档；任务关闭过程中未保存新配置，也未重新启动。',
+      SAVE_UNCONFIRMED:'原监听已停止并归档；新配置保存尚未确认，未重新启动。请刷新配置。',
+      SAVED_INTERRUPTED:'原监听已停止并归档，新配置已保存；任务关闭过程中未重新启动。',
+      START_UNCONFIRMED:'原监听已停止并归档，新配置已保存；重新启动尚未确认，请刷新状态或停止确认，不会自动再试。',
+    }
+    nativeConfigError.value = messages[stage] || '监听配置切换状态未确认，请刷新后核对。'
+    if (stage === 'STOPPED_INTERRUPTED' || stage === 'SAVED_INTERRUPTED') {
+      applyNativeStatus(result, scope)
+      nativeDraft.value = undefined
+    } else {
+      // The first unknown side effect determines the next permitted action.
+      // Do not expose a second start/save button until a fresh status read.
+      nativeStatusCurrent.value = false
+      nativeMayNeedStop.value = stage !== 'SAVE_UNCONFIRMED'
+    }
+  } catch {
+    if (!request.signal.aborted && generation === nativeGeneration && isCurrentNativeScope(scope)) {
+      nativeStatusCurrent.value = false
+      nativeMayNeedStop.value = true
+      nativeConfigError.value = '监听配置切换状态未确认，请刷新或停止确认；不会自动再次启动。'
+    }
+  } finally {
+    if (nativeRequest === request) { nativeRequest = undefined; nativeBusy.value = '' }
+  }
 }
 
 async function performNative(operation: 'status' | 'start' | 'stop' | 'retry'): Promise<void> {
@@ -464,13 +526,18 @@ function changeCategoryPageSize(page: { page: number }): void {
       <span>UDP <b>{{ nativeProtocols[1].enabled ? '已启用' : '已禁用' }}</b></span>
     </div>
     <template v-if="nativeStatus?.runtime_owner === true">
-      <el-button v-if="!nativeDraft" :disabled="!nativeConfigEditable" data-testid="mature-syslog-edit-config" @click="editNativeConfig">编辑监听配置</el-button>
+      <el-button v-if="!nativeDraft" :disabled="!nativeCanEditConfig" data-testid="mature-syslog-edit-config" @click="editNativeConfig">编辑监听配置</el-button>
       <div v-else class="native-syslog-config" data-testid="mature-syslog-config-editor">
         <el-input v-model="nativeDraft.address" placeholder="监听地址" :disabled="Boolean(nativeBusy)" />
         <el-input-number v-model="nativeDraft.port" :min="1" :max="65535" controls-position="right" :disabled="Boolean(nativeBusy)" />
         <el-checkbox v-model="nativeDraft.tcp_enabled" :disabled="Boolean(nativeBusy)">TCP 接收</el-checkbox>
         <el-checkbox v-model="nativeDraft.udp_enabled" :disabled="Boolean(nativeBusy)">UDP 接收</el-checkbox>
-        <el-button type="primary" :disabled="!nativeConfigEditable" :loading="nativeBusy === 'save'" data-testid="mature-syslog-save-config" @click="saveNativeConfig">保存配置</el-button>
+        <template v-if="nativeMayNeedStop">
+          <p>变更监听需要停止并排空原任务，确认归档后保存新配置并重新监听；期间可能有短暂接收间断。</p>
+          <el-button type="warning" :disabled="!nativeLiveRestartEditable" :loading="nativeBusy === 'restart-config'"
+            data-testid="mature-syslog-restart-config" @click="restartNativeConfig">确认停止、归档并重新监听</el-button>
+        </template>
+        <el-button v-else type="primary" :disabled="!nativeConfigEditable" :loading="nativeBusy === 'save'" data-testid="mature-syslog-save-config" @click="saveNativeConfig">保存配置</el-button>
         <el-button :disabled="Boolean(nativeBusy)" @click="nativeDraft = undefined">取消</el-button>
       </div>
     </template>

@@ -1355,7 +1355,7 @@ def open_v2_persistent_catalog(
             return {**binding, "saved_listener": saved_listener}
 
         if runtime_admission is not None:
-            install_runtime_syslog_settings_route(app, application_for=syslog_application_for, binding=binding)
+            install_runtime_syslog_settings_route(app, application_for=syslog_application_for, binding=binding, status_for=syslog_status)
 
         @app.get("/api/v2/integer/syslog/status")
         def syslog_status_read(request: Request, response: Response, site_id: str, launch_id: str) -> dict:

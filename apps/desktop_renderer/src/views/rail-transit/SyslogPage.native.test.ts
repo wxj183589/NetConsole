@@ -6,7 +6,7 @@ import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext
 import SyslogPage from './SyslogPage.vue'
 
 const nativeApi = vi.hoisted(() => ({
-  config: vi.fn(), save: vi.fn(), status: vi.fn(), historyScope: vi.fn(), history: vi.fn(), reopen: vi.fn(), stop: vi.fn(), retry: vi.fn(),
+  config: vi.fn(), save: vi.fn(), status: vi.fn(), historyScope: vi.fn(), history: vi.fn(), reopen: vi.fn(), stop: vi.fn(), retry: vi.fn(), restartConfig:vi.fn(),
 }))
 const runtime = vi.hoisted(() => ({
   config: {} as { integerPersistentReadOnly?: { siteId: string; launchId: string } },
@@ -24,6 +24,7 @@ vi.mock('../../api/v2IntegerSyslog', () => ({
   reopenIntegerSyslog: nativeApi.reopen,
   stopIntegerSyslog: nativeApi.stop,
   retryMissingIntegerSyslog: nativeApi.retry,
+  restartIntegerSyslogConfig: nativeApi.restartConfig,
 }))
 vi.mock('../../platform/runtime', () => ({
   getRuntimeConfig: () => runtime.config,
@@ -106,9 +107,57 @@ describe('mature Syslog native page', () => {
       expect(nativeApi.reopen).toHaveBeenCalledOnce()
       expect(vm.nativeConfigEditable).toBe(false)
       vm.editNativeConfig()
-      expect(vm.nativeDraft).toBeUndefined()
+      expect(vm.nativeDraft).toBeDefined()
+      expect(nativeApi.stop).not.toHaveBeenCalled()
+      expect(nativeApi.restartConfig).not.toHaveBeenCalled()
     } finally { wrapper.unmount() }
   })
+  it.each([
+    ['RESTARTED', 'RUNNING', ''],
+    ['DRAIN_UNCONFIRMED','UNAVAILABLE','原监听停止/归档未确认'],
+    ['SAVE_UNCONFIRMED','STOPPED','新配置保存尚未确认'],
+    ['START_UNCONFIRMED','STOPPED','重新启动尚未确认'],
+  ])('explicit live reconfigure reflects backend stage %s, never retries another lifecycle operation', async(stage,state,warning) => {
+    const listener={...savedListener,revision:'a'.repeat(64)}
+    const changed={...listener,port:6514,revision:'b'.repeat(64)}
+    const running={...readyStatus,saved_listener:listener,state:'RUNNING',runtime_owner:true,runtime_admission:false,
+      address:{host:'0.0.0.0',port:5514},tcp_address:{host:'0.0.0.0',port:5514},udp_address:{host:'0.0.0.0',port:5514}}
+    nativeApi.config.mockResolvedValue({...binding,saved_listener:listener})
+    nativeApi.status.mockResolvedValue(running)
+    nativeApi.restartConfig.mockResolvedValueOnce({...running,restart_stage:stage,state,
+      saved_listener:stage==='RESTARTED'||stage==='START_UNCONFIRMED'?changed:listener,
+      address:stage==='RESTARTED'?{host:'0.0.0.0',port:6514}:null,
+      tcp_address:stage==='RESTARTED'?{host:'0.0.0.0',port:6514}:null,
+      udp_address:stage==='RESTARTED'?{host:'0.0.0.0',port:6514}:null})
+    const wrapper=shallowMount(SyslogPage)
+    try {
+      await flushPromises()
+      const vm=wrapper.vm as unknown as {nativeDraft:{port:number};editNativeConfig:()=>void;restartNativeConfig:()=>Promise<void>;
+        nativeStatusCurrent:boolean;nativeCanStart:boolean;nativeMayNeedStop:boolean}
+      vm.editNativeConfig(); vm.nativeDraft.port=6514
+      await nextTick()
+      expect(wrapper.find('[data-testid="mature-syslog-restart-config"]').exists()).toBe(true)
+      expect(nativeApi.restartConfig).not.toHaveBeenCalled()
+      expect(nativeApi.save).not.toHaveBeenCalled()
+      await vm.restartNativeConfig()
+      expect(nativeApi.restartConfig).toHaveBeenCalledExactlyOnceWith(scope.siteId,scope.launchId,
+        {address:'0.0.0.0',port:6514,tcp_enabled:true,udp_enabled:true},listener.revision,expect.any(AbortSignal))
+      expect(nativeApi.reopen).not.toHaveBeenCalled()
+      expect(nativeApi.stop).not.toHaveBeenCalled()
+      expect(nativeApi.save).not.toHaveBeenCalled()
+      expect(vm.nativeCanStart).toBe(false)
+      if (stage==='RESTARTED') {
+        expect(vm.nativeStatusCurrent).toBe(true)
+        expect(wrapper.get('[data-testid="mature-syslog-protocols"]').text()).toContain('6514')
+      } else {
+        expect(vm.nativeStatusCurrent).toBe(false)
+        expect(wrapper.findAll('el-alert-stub').some(alert=>alert.attributes('title')?.includes(warning))).toBe(true)
+      }
+      await vm.restartNativeConfig()
+      expect(nativeApi.restartConfig).toHaveBeenCalledTimes(1)
+    } finally { wrapper.unmount() }
+  })
+
   it('uses trusted native TCP/UDP status, start/stop and authorized History with device filtering', async () => {
     const wrapper = shallowMount(SyslogPage)
     await flushPromises()

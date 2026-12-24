@@ -1100,3 +1100,145 @@ def test_runtime_syslog_retries_only_missing_protocol_on_live_admitted_run(monke
             readback=client.get(url+"/readback",params=scope,headers=headers).json()["readback"]
             assert sorted((row["message"],row["transport"]) for row in readback)==sorted([
                 ("before",healthy_protocol),("after",healthy_protocol),("recovered",missing)])
+
+
+@pytest.mark.parametrize("case", ["success","save-failure","shutdown","start-blocked","partial"])
+def test_live_syslog_reconfigure_explicit_drain_commit_restart(monkeypatch,tmp_path,enrolled,case):
+    from netconsole.backend.v2_product_runtime_syslog import ProductRuntimeSyslog
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.backend import v2_product_runtime_syslog_history as replay
+    from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (raw,history,segment):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (raw,evidence):
+        monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    for module in (evidence,replay):
+        monkeypatch.setattr(module,"_protected_profile",protected)
+    monkeypatch.setattr(segment,"_publish_approved_empty_pair",lambda *a,**kw:
+        pair._publish_approved_empty_pair(*a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
+    token="a"*32;headers={"x-netconsole-session":token}
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    url="/api/v2/integer/syslog"
+    old=SyslogListenerConfig("127.0.0.1",_port(),True,True)
+    new=SyslogListenerConfig("127.0.0.1",_port(),True,True)
+    assert new.port!=old.port
+    parent=leaf/"raw"/"syslog"
+    def send(config,prefix):
+        with socket.create_connection(("127.0.0.1",config.port),timeout=2) as tcp,socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+            message=f"<34>Dec 22 12:00:00 host {prefix} TCP".encode()
+            tcp.sendall(str(len(message)).encode()+b" "+message)
+            udp.sendto(f"<34>Dec 22 12:00:00 host {prefix} UDP".encode(),("127.0.0.1",config.port))
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
+            runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
+        rev=client.get(url+"/config",params=scope,headers=headers).json()["saved_listener"]["revision"]
+        old_saved=client.put(url+"/config",params=scope,headers=headers,json={**old.as_settings(),"expected_revision":rev}).json()["saved_listener"]
+        assert client.post(url+"/reopen",params=scope,headers=headers).status_code==200
+        send(old,"old")
+        status=lambda:client.get(url+"/status",params=scope,headers=headers).json()
+        _wait(lambda:status()["storage"]["sealed_records"]==2)
+        (old_dir,)=list(parent.glob("run-*"))
+        payload={**new.as_settings(),"expected_revision":old_saved["revision"],"confirm_restart":True}
+        restart=lambda body:client.post(url+"/config/restart",params=scope,headers=headers,json=body)
+        assert restart({**payload,"confirm_restart":False}).status_code==400
+        assert restart({**payload,"expected_revision":"f"*64}).status_code==409
+        assert status()["state"]=="RUNNING" and not (old_dir/"run.closed").exists()
+        # The existing drain call must positively confirm before any mutation.
+        with monkeypatch.context() as delayed:
+            delayed.setattr(desktop.IntegerSyslogIngress,"stop",lambda *a,**kw:False)
+            refused=restart(payload)
+            assert refused.status_code==200,refused.text
+            assert refused.json()["restart_stage"]=="DRAIN_UNCONFIRMED"
+            assert refused.json()["saved_listener"]==old_saved
+            assert set(parent.glob("run-*"))=={old_dir} and not (old_dir/"run.closed").exists()
+        if case=="save-failure":
+            with monkeypatch.context() as fault:
+                def fail_save(*a,**kw): raise OSError("fixture save failure")
+                fault.setattr(ProductRuntimeSyslog,"save_config",fail_save)
+                result=restart(payload)
+            assert result.status_code==200,result.text
+            assert result.json()["restart_stage"]=="SAVE_UNCONFIRMED"
+            assert result.json()["saved_listener"]==old_saved
+            assert result.json()["state"]=="STOPPED"
+        elif case=="shutdown":
+            from threading import Event,Thread
+            stop=ProductRuntimeSyslog.stop
+            drained,shutdown_sent=Event(),Event()
+            def concurrent_shutdown():
+                assert drained.wait(3)
+                app.state.request_quick_ping_shutdown()
+                shutdown_sent.set()
+            shutdown_thread=Thread(target=concurrent_shutdown)
+            shutdown_thread.start()
+            with monkeypatch.context() as shutting:
+                def stop_then_shutdown(self):
+                    completed=stop(self)
+                    drained.set()
+                    assert shutdown_sent.wait(3)
+                    return completed
+                shutting.setattr(ProductRuntimeSyslog,"stop",stop_then_shutdown)
+                result=restart(payload)
+            shutdown_thread.join(timeout=3)
+            assert not shutdown_thread.is_alive()
+            assert result.status_code==200,result.text
+            assert result.json()["restart_stage"]=="STOPPED_INTERRUPTED"
+            assert result.json()["saved_listener"]==old_saved
+        elif case=="start-blocked":
+            from netconsole.backend import v2_persistent_collection_admission
+            with monkeypatch.context() as resource_hold:
+                resource_hold.setattr(v2_persistent_collection_admission,"catalog_disk_resource_status",lambda *_:{"action":"HOLD_NEW_CAPTURE"})
+                result=restart(payload)
+            assert result.status_code==200,result.text
+            assert result.json()["restart_stage"]=="START_UNCONFIRMED"
+            assert result.json()["saved_listener"]["port"]==new.port
+            assert result.json()["state"]=="STOPPED"
+        else:
+            if case=="partial":
+                with socket.socket() as occupied:
+                    occupied.bind((new.address,new.port)); occupied.listen()
+                    restarted=restart(payload)
+                    result=restarted.json()
+                    assert result["restart_stage"]=="RESTARTED_PARTIAL" and result["state"]=="PARTIAL"
+                    assert result["tcp_address"] is None and result["udp_address"]=={"host":new.address,"port":new.port}
+                    assert set(result["bind_errors"])=={"TCP"}
+                recovered=client.post(url+"/retry-missing",params=scope,headers=headers)
+                assert recovered.status_code==200 and recovered.json()["recovered"] is True
+            else:
+                restarted=restart(payload)
+                result=restarted.json()
+                assert result["restart_stage"]=="RESTARTED" and result["state"]=="RUNNING"
+                assert result["tcp_address"]==result["udp_address"]=={"host":new.address,"port":new.port}
+            assert restarted.status_code==200,restarted.text
+            assert result["saved_listener"]["port"]==new.port
+            assert result["saved_listener"]["revision"]!=old_saved["revision"]
+            assert restart(payload).status_code==409
+            (new_dir,)=set(parent.glob("run-*"))-{old_dir}
+            assert new_dir!=old_dir
+            send(new,"new")
+            _wait(lambda:status()["storage"]["sealed_records"]==2)
+            stopped=client.post(url+"/stop",params=scope,headers=headers)
+            assert stopped.status_code==200,stopped.text
+            assert stopped.json()["storage"]["closed"] and stopped.json()["confirmed_facts"]==2
+            assert (new_dir/"run.closed").is_file()
+        assert (old_dir/"run.closed").is_file()
+        assert len(list(parent.glob("run-*")))==(2 if case in {"success","partial"} else 1)
+    # Reopen a different launch and prove all original Facts still belong to
+    # the original registered device/address, with independent run identities.
+    reopened=ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
+    low,high=runtime_syslog_test_receive_bounds(leaf)
+    query={"site_id":str(reopened.enrollment.site_id),"requested_launch_id":reopened.launch_id,
+           "device_id":"11","address_id":"22","received_from_ns":str(low),
+           "received_before_ns":str(high+1),"limit":32}
+    with catalog.open_v2_persistent_catalog(reopened.enrollment,session_token=token,launch_id=reopened.launch_id,
+            runtime_admission=reopened,live_static_enrollment=reopened.live_static_enrollment) as app,TestClient(app) as client:
+        page=client.get("/api/v2/integer/history-index/syslog-facts",params=query,headers=headers)
+        assert page.status_code==200,page.text
+        rows=page.json()["items"]
+        expected={"old TCP","old UDP"}|({"new TCP","new UDP"} if case in {"success","partial"} else set())
+        assert {row["message"] for row in rows}==expected
+        assert len(rows)==len(expected)
+        assert len({row["run_id"] for row in rows})==(2 if case in {"success","partial"} else 1)
+        assert len({row["session_id"] for row in rows})==(2 if case in {"success","partial"} else 1)
+        assert all(str(row["device_id"])=="11" and str(row["address_id"])=="22" for row in rows)
