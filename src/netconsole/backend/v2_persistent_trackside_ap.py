@@ -4,7 +4,7 @@ import sqlite3
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
-from netconsole.application.rail_transit.v2_trackside_ap_export import build_trackside_ap_workbook
+from netconsole.application.rail_transit.v2_trackside_ap_export import build_trackside_ap_workbook, validate_trackside_ap_evidence_filters
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_business, read_trackside_ap_inventory_summary, read_trackside_ap_placement, read_trackside_ap_selection
 
@@ -116,12 +116,13 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
         @app.get("/api/v2/integer/catalog/trackside-ap/export")
         def export_selected(request:Request,response:Response,site_id:str,requested_launch_id:str,mode:str,
             selected_ids:str|None=Query(None,max_length=1280),ap_name:str|None=Query(None,max_length=200),
-            station:str|None=Query(None,max_length=200),station_id:str|None=None,organization_id:str|None=None,include_descendants:str|None=None):
-            allowed={"site_id","requested_launch_id","mode","selected_ids","ap_name","station","station_id","organization_id","include_descendants"}
+            station:str|None=Query(None,max_length=200),station_id:str|None=None,organization_id:str|None=None,include_descendants:str|None=None,
+            optical_state:str|None=Query(None,max_length=20),association_state:str|None=Query(None,max_length=20)):
+            allowed={"site_id","requested_launch_id","mode","selected_ids","ap_name","station","station_id","organization_id","include_descendants","optical_state","association_state"}
             require_scope(request,response,site_id,requested_launch_id,allowed)
             selected=()
             if mode=="selected":
-                if selected_ids is None or set(request.query_params.keys()) & {"ap_name","station","station_id","organization_id","include_descendants"}:
+                if selected_ids is None or set(request.query_params.keys()) & {"ap_name","station","station_id","organization_id","include_descendants","optical_state","association_state"}:
                     raise HTTPException(400,"exact selected AP scope required",headers=_NO_STORE)
                 try:
                     values=selected_ids.split(",")
@@ -130,6 +131,10 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
                 except ValueError:raise HTTPException(400,"invalid selected AP identities",headers=_NO_STORE) from None
             elif mode!="filtered" or selected_ids is not None:
                 raise HTTPException(400,"invalid AP export scope",headers=_NO_STORE)
+            try:
+                validate_trackside_ap_evidence_filters(optical_state,association_state)
+            except ValueError:
+                raise HTTPException(400,"invalid AP evidence filter",headers=_NO_STORE) from None
             station_key=require_filters(ap_name,station,station_id)
             organization,descendants=require_organization(station,station_id,organization_id,include_descendants)
             if mode=="filtered" and all(v is None for v in (ap_name,station,station_key,organization)):
@@ -140,7 +145,8 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
                 if not runtime.collector_guard_drained:raise PermissionError("active native capture prevents consistent export")
                 with runtime.hold_site(exclusive=True) as (native,_,__),native.transaction_guard():
                     workbook=build_trackside_ap_workbook(native,launch_id=launch_id,ap_name=ap_name,station=station,
-                        station_id=station_key,organization_id=organization,include_descendants=descendants,selected_ids=selected)
+                        station_id=station_key,organization_id=organization,include_descendants=descendants,selected_ids=selected,
+                        optical_state=optical_state,association_state=association_state)
                 if not site.active():raise PermissionError("trackside AP export lease ended")
             except (OSError,ValueError,RuntimeError,sqlite3.DatabaseError):
                 raise HTTPException(409,"trackside AP export requires consistent available Current data; stop active capture if needed",headers=_NO_STORE) from None

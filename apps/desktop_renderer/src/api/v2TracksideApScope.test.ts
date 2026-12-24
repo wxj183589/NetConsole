@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { assertTracksideApPage, assertTracksideApSummary, assertTracksideApPlacement, tracksideApPlacementPath, tracksideApPageTsv, tracksideApPath, tracksideApSummaryPath, tracksideApSelectionPath, assertTracksideApSelection, type TracksideApSelection } from './v2TracksideApScope'
+import { assertTracksideApPage, assertTracksideApSummary, assertTracksideApPlacement, tracksideApPlacementPath, tracksideApPageTsv, tracksideApWorkbookQuery, tracksideApPath, tracksideApSummaryPath, tracksideApSelectionPath, assertTracksideApSelection, type TracksideApSelection } from './v2TracksideApScope'
 import type { TracksideApBusinessPage, TracksideApPlacement } from './v2TracksideApScope'
 
 const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
@@ -123,4 +123,14 @@ it('validates whole organization scope, role, stable targets and exact ready cou
     {...value,target_count:2,ready_count:2,items:[value.items[0],value.items[0]]}]) {
     expect(() => assertTracksideApSelection(binding,filter,'BACKUP',bad)).toThrow()
   }
+})
+
+it('binds observed-state workbook filters to a nonempty explicit inventory scope', () => {
+  expect(tracksideApWorkbookQuery(scope,{filters:{organizationId:'12',includeDescendants:true},
+    opticalState:'not_observed',associationState:'ambiguous'})).toEqual({
+    site_id:scope.siteId,requested_launch_id:scope.launchId,organization_id:'12',include_descendants:'1',
+    optical_state:'not_observed',association_state:'ambiguous',mode:'filtered',
+  })
+  expect(()=>tracksideApWorkbookQuery(scope,{filters:{},opticalState:'not_observed'})).toThrow()
+  expect(()=>tracksideApWorkbookQuery(scope,{filters:{station:'A'},opticalState:'offline' as never})).toThrow()
 })

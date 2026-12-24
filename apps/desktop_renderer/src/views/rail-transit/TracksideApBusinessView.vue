@@ -657,7 +657,8 @@ async function exportNativeCurrentWorkbook(mode:'visible'|'selected'|'filtered')
   const scope=nativeScope.value,key=nativeScopeKey.value
   if(!scope||!nativeWorkbookAvailable.value||nativeWorkbookBusy.value||nativeLoading.value)return
   try{
-    const query=tracksideApWorkbookQuery(scope,mode==='filtered'?{filters:{...nativeApplied.value}}:
+    const query=tracksideApWorkbookQuery(scope,mode==='filtered'?{filters:{...nativeApplied.value},opticalState:nativeOpticalFilter.value||undefined,
+      associationState:nativeAssociationFilter.value||undefined}:
       {ids:(mode==='visible'?nativeVisibleRows.value:nativeSelectedApRows.value).map(row=>row.fit_ap_id)})
     nativeWorkbookBusy.value=true
     const result=await downloadBackendResource({apiPath:'/api/v2/integer/catalog/trackside-ap/export',query,
@@ -2868,7 +2869,7 @@ onBeforeUnmount(() => {
           <template v-if="nativeWorkbookAvailable">
             <el-button :disabled="nativeLoading||nativeWorkbookBusy||!nativeVisibleRows.length" @click="exportNativeCurrentWorkbook('visible')">导出本页显示 Excel</el-button>
             <el-button :disabled="nativeLoading||nativeWorkbookBusy||!nativeSelectedApRows.length||nativeSelectedApRows.length>64" @click="exportNativeCurrentWorkbook('selected')">导出已选 AP Excel（最多64）</el-button>
-            <el-button :disabled="nativeLoading||nativeWorkbookBusy||!nativeWorkbookFiltered" @click="exportNativeCurrentWorkbook('filtered')">导出名称/站点筛选 Excel（跨页）</el-button>
+            <el-button :disabled="nativeLoading||nativeWorkbookBusy||!nativeWorkbookFiltered" @click="exportNativeCurrentWorkbook('filtered')">导出当前范围与观测筛选 Excel（跨页）</el-button>
           </template>
 
           <el-button :disabled="nativeLoading || !nativeScope || nativeCursors.length <= 1" @click="loadNativeRows(nativeCursors.slice(0, -1))">上一页</el-button>

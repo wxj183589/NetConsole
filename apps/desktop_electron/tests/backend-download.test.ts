@@ -177,6 +177,13 @@ describe('backend download manager', () => {
     const trackside={apiPath:'/api/v2/integer/catalog/trackside-ap/export',suggestedName:'report.xlsx',query:{...query,mode:'selected',selected_ids:'21,22'}}
     expect(()=>validatePersistentArtifactRequest({...trackside,query:{...trackside.query,station:'wrong'}},scope)).toThrow()
     expect(()=>validatePersistentArtifactRequest({...trackside,query:{...query,mode:'filtered'}},scope)).toThrow()
+    const filtered={...trackside,query:{...query,mode:'filtered',organization_id:'21',
+      optical_state:'not_observed',association_state:'ambiguous'}}
+    expect(validatePersistentArtifactRequest(filtered,scope).query).toEqual(filtered.query)
+    expect(()=>validatePersistentArtifactRequest({...trackside,query:{...trackside.query,optical_state:'observed'}},scope)).toThrow()
+    expect(()=>validatePersistentArtifactRequest({...filtered,query:{...filtered.query,optical_state:'offline'}},scope)).toThrow()
+    expect(()=>validatePersistentArtifactRequest({...filtered,query:{...query,mode:'filtered',optical_state:'observed'}},scope)).toThrow()
+
     expect((await manager.download(validatePersistentArtifactRequest(trackside,scope))).status).toBe('saved')
     expect(await readFile(target)).toEqual(bytes)
     await manager.shutdown()
