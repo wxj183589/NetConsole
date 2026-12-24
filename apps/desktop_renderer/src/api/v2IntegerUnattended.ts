@@ -53,6 +53,7 @@ export interface IntegerUnattendedStatus {
     generation?: number
     local_stop_available?: boolean
     local_stop_pending?: boolean
+    syslog_ownership?: 'NONE'|'OWNED'|'RETAINED_INDEPENDENT'
     rounds_started: number
     rounds_completed: number
     last_results: Array<{owner:'quick_ping'|'heartbeat';status:'COMPLETED'|'PARTIAL'|'CANCELLED'|'UNCONFIRMED'}>
@@ -149,6 +150,7 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     || (cycle.generation !== undefined && (!Number.isSafeInteger(cycle.generation) || cycle.generation < 0))
     || (cycle.local_stop_available !== undefined && typeof cycle.local_stop_available !== 'boolean')
     || (cycle.local_stop_pending !== undefined && typeof cycle.local_stop_pending !== 'boolean')
+    || (cycle.syslog_ownership !== undefined && !['NONE','OWNED','RETAINED_INDEPENDENT'].includes(cycle.syslog_ownership))
     || (cycle.local_stop_available && (!(cycle.generation && cycle.generation>0) || !cycle.active&&!cycle.local_stop_pending || result.terminal_for_launch))
     || (cycle.local_stop_pending && (cycle.state!=='STOPPING'||result.aggregate_start_available))
     || (result.state === 'DRAINED' && (cycle.active||cycle.local_stop_pending)))) throw new Error('无人值守续轮状态未确认')

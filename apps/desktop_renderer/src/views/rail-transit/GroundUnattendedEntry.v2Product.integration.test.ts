@@ -315,15 +315,16 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
     }finally{wrapper.unmount()}
   })
 
-  it('stops only the verified finite monitoring generation and retries its real pending drain without closing the site',async()=>{
+  it.each(['OWNED','RETAINED_INDEPENDENT'])('stops only the verified finite monitoring generation (%s Syslog), retries its real pending drain without closing the site',async(ownership)=>{
     runtime.aggregateAvailable=true
     runtime.cycle={active:true,state:'WAITING',period_seconds:7,rounds_started:1,rounds_completed:1,last_results:[{owner:'quick_ping',status:'COMPLETED'}],
-      fault:null,generation:7,local_stop_available:true,local_stop_pending:false}
+      fault:null,generation:7,local_stop_available:true,local_stop_pending:false,syslog_ownership:ownership}
     runtime.reservedOwners=['quick_ping'];runtime.ownerStates.heartbeat='RUNNING'
     const wrapper=await openPage('heartbeat')
     try{
       const selector='[data-testid="v2-unattended-cycle-stop"]'
       await vi.waitFor(()=>expect(wrapper.find(selector).exists()).toBe(true))
+      expect(wrapper.get('[data-testid="v2-cycle-syslog-ownership"]').text()).toContain(ownership==='OWNED'?'随计划停止并归档':'停止本计划不关闭它')
       await wrapper.get(selector).trigger('click')
       await vi.waitFor(()=>expect(wrapper.get(selector).text()).toContain('继续确认'))
       expect(wrapper.text()).toContain('其他已运行的独立业务不受影响')
