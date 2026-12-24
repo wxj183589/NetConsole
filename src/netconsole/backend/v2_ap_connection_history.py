@@ -12,6 +12,7 @@ from fastapi import HTTPException, Query, Request, Response
 from netconsole.application.rail_transit.v2_persistent_history_index import _require_enrolled_history_target
 from netconsole.backend.v2_product_runtime_syslog_history import read_held_enrolled_syslog_page
 from netconsole.core.v2_integer_identity import encode_id, require_id
+from netconsole.repositories.v2_persistent_collector_source import read_registered_source_names
 
 _PATH = "/api/v2/integer/history-index/ap-connection-events"
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -90,6 +91,7 @@ def install_ap_connection_history(app, runtime, *, lease_active):
                     include_collection_evidence=True,
                 )
                 items = []
+                item_sources = []
                 for row, origin, event, original, bound in zip(
                     rows, origins, events, originals, collections, strict=True,
                 ):
@@ -102,6 +104,12 @@ def install_ap_connection_history(app, runtime, *, lease_active):
                     )
                     if item is not None:
                         items.append(item)
+                        item_sources.append(evidence_source)
+                labels = read_registered_source_names(site, tuple(item_sources))
+                for item, key in zip(items, item_sources, strict=True):
+                    label = labels.get(key)
+                    item["source_catalog_name"] = label
+                    item["source_catalog_name_state"] = "CURRENT_STATIC_REGISTRATION" if label is not None else "UNAVAILABLE"
                 if more and not rows:
                     raise ValueError("empty AP History continuation")
                 if not site.active():

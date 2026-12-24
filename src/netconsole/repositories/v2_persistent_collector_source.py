@@ -290,6 +290,33 @@ def read_local_source_identity(site, source_id: int, generation_id: int, name: s
     return row == (name, require_id(generation_id))
 
 
+def read_registered_source_names(site, pairs):
+    """Current labels for exact historical source/generation identities only.
+
+    These are presentation metadata, not provenance for a Raw observation.
+    A missing generation must not fall back to the latest generation or an
+    independently registered source with a matching name.
+    """
+    if not site.active() or type(pairs) is not tuple or len(pairs)>32:
+        raise ValueError("bounded registered source label scope required")
+    keys=tuple(dict.fromkeys((require_id(source),require_id(generation)) for source,generation in pairs))
+    if not keys:
+        return {}
+    placeholders=",".join("(?,?)" for _ in keys)
+    with site.transaction_guard(),closing(site._open("static")) as db:
+        rows=db.execute(
+            "SELECT s.source_id,g.generation_id,s.name FROM source_generations g "
+            "JOIN sources s USING(source_id) WHERE (s.source_id,g.generation_id) IN (VALUES "+placeholders+")",
+            tuple(value for pair in keys for value in pair),
+        ).fetchall()
+    if not site.active() or len({(row[0],row[1]) for row in rows})!=len(rows) or any(
+        (row[0],row[1]) not in keys for row in rows
+    ):
+        raise PermissionError("registered source label scope changed")
+    return {(source,generation):name for source,generation,name in rows
+            if type(name) is str and 1<=len(name)<=255 and name.strip()==name and name.isprintable()}
+
+
 def require_fresh_local_source_site(site) -> None:
     """First-use safety check under native site guard; never inspect another site."""
     with site.transaction_guard(), closing(site._open("static")) as db:

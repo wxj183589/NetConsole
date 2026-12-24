@@ -277,6 +277,9 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             assert (item["received_ns"],item["raw_sha256"],item["segment_receipt_sha256"])==(row["received_ns"],row["raw_sha256"],row["segment_receipt_sha256"])
             assert (str(item["source_id"]),str(item["generation_id"]))==(row["source_id"],row["generation_id"])
             assert item["origin"]=="NATIVE_CAPTURE" and item["raw_locator"].startswith("syslog/")
+            assert item["source_catalog_name_state"]=="CURRENT_STATIC_REGISTRATION"
+            with reopened.hold_site() as (source_site,_root,_held),reopened.hold_local_source(source_site) as local_identity:
+                assert item["source_catalog_name"]==local_identity.name
             assert item["ap_device_id"] is None and item["ap_identity_state"]=="UNKNOWN"
             assert item["historical_role"] is None and item["current_catalog_role"]=="BACKUP"
             from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task

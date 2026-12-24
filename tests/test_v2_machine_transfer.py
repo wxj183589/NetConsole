@@ -1698,6 +1698,7 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
         assert ap["scanned_count"]==1 and not ap["has_more"]
         observation,=ap["items"]
         assert observation["origin"]=="MACHINE_RETURN"
+        assert observation["source_catalog_name"]=="sender" and observation["source_catalog_name_state"]=="CURRENT_STATIC_REGISTRATION"
         assert observation["event_kind"]=="ACTIVE_LINK_SWITCH"
         assert (str(observation["source_id"]),str(observation["generation_id"]))==(str(registered),str(gen))
         assert (observation["peer_mac"],observation["peer_radio_mac"])==("0200-0000-0002","0200-0000-00b1")
@@ -1786,6 +1787,13 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
             native=by_origin["NATIVE_CAPTURE"]
             assert native["event_kind"]=="LINK_UP" and sha256(local_payload).hexdigest()==native["raw_sha256"]
             assert (str(native["source_id"]),str(native["generation_id"]))==(str(local_source.source_id),str(local_source.generation_id))
+            with cold.hold_site() as (read_site,_root,_held),cold.hold_local_source(read_site) as local_identity:
+                assert native["source_catalog_name"]==local_identity.name
+                assert native["source_catalog_name_state"]=="CURRENT_STATIC_REGISTRATION"
+                from netconsole.repositories.v2_persistent_collector_source import read_registered_source_names
+                labels=read_registered_source_names(read_site,((registered,gen),(registered,gen+1),
+                    (local_source.source_id,local_source.generation_id)))
+                assert labels=={(registered,gen):"sender",(local_source.source_id,local_source.generation_id):local_identity.name}
             assert all(item["ap_identity_state"]=="UNKNOWN" and item["ap_device_id"] is None for item in combined)
             for expected in combined:
                 selected=mixed_query|{"source_id":str(expected["source_id"]),"generation_id":str(expected["generation_id"])}
