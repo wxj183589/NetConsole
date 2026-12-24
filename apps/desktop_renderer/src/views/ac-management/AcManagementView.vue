@@ -219,6 +219,7 @@ const nativeAcBatchSelection = ref<InventoryDevice[]>([])
 type NativeAcBatchAddress = { address_id: IntegerWireId; role: 'PRIMARY' | 'BACKUP'; address: string }
 const nativeAcBatchAddresses = ref<Record<string, NativeAcBatchAddress[]>>({})
 const nativeAcBatchAddressByDevice = ref<Record<string, string>>({})
+const nativeAcBatchAddressRequests = new Map<string, AbortController>()
 const nativeAcBatchStatus = ref<AcResourceBatchStatus | null>(null)
 const nativeAcBatchHistoryTarget = ref<AcResourceBatchStatus['items'][number] | null>(null)
 const nativeAcBatchHistoryRevision = ref(0)
@@ -238,7 +239,8 @@ const nativeAcBatchSupported = computed(() => nativeMode.value && getRuntimeConf
 const nativeAcBatchActive = computed(() => ['preflight', 'running', 'drain_unconfirmed'].includes(nativeAcBatchStatus.value?.status || ''))
 const nativeAcBatchCanStop = computed(() => nativeAcBatchActive.value && !!nativeAcBatchStatus.value?.batch_id && !nativeAcBatchBusy.value)
 const nativeAcBatchCanStart = computed(() => nativeAcBatchSupported.value && nativeAcBatchSelection.value.length >= 2
-  && !nativeAcBatchActive.value && !nativeAcBatchBusy.value && !!nativeScope.value)
+  && !nativeAcBatchActive.value && !nativeAcBatchBusy.value && !!nativeScope.value
+  && nativeAcBatchSelection.value.every(row => !!selectedNativeAcBatchAddress(row)))
 let nativeAcResourceRequest: AbortController | undefined
 const nativeApDetail = ref<InventoryDetail>()
 const nativeOpticalPage = ref<FitApOpticalPage>()
@@ -733,6 +735,8 @@ function resetNativeAcBatch(): void {
   nativeAcBatchRequest?.abort()
   nativeAcBatchRequest = undefined
   clearNativeAcBatchTimer()
+  for(const request of nativeAcBatchAddressRequests.values()) request.abort()
+  nativeAcBatchAddressRequests.clear()
   nativeAcBatchSelection.value = []
   nativeAcBatchAddresses.value = {}
   nativeAcBatchAddressByDevice.value = {}
@@ -750,6 +754,8 @@ function toggleNativeAcBatchSelection(row: InventoryDevice): void {
   const index = nativeAcBatchSelection.value.findIndex(item => nativeId(item.device_id) === id)
   if (index >= 0) {
     nativeAcBatchSelection.value.splice(index, 1)
+    nativeAcBatchAddressRequests.get(id)?.abort()
+    nativeAcBatchAddressRequests.delete(id)
     const nextAddresses = { ...nativeAcBatchAddresses.value }
     delete nextAddresses[id]
     nativeAcBatchAddresses.value = nextAddresses
@@ -771,7 +777,27 @@ function nativeAcBatchAddressesFor(row: InventoryDevice): readonly NativeAcBatch
   return nativeAcBatchAddresses.value[nativeId(row.device_id)] || []
 }
 
+function selectedNativeAcBatchAddress(row: InventoryDevice): NativeAcBatchAddress | undefined {
+  const id = nativeAcBatchAddressByDevice.value[nativeId(row.device_id)]
+  const matches = nativeAcBatchAddressesFor(row).filter(address => String(address.address_id) === id)
+  return matches.length === 1 ? matches[0] : undefined
+}
+
+function registeredNativeAcBatchAddresses(detail: InventoryDetail): NativeAcBatchAddress[] {
+  const addresses = detail.addresses.items.filter(address => ['PRIMARY', 'BACKUP'].includes(address.role))
+    .map(address => {
+      if (!validIntegerId(String(address.address_id)) || typeof address.address !== 'string' || !address.address)
+        throw new Error('管理地址资料不完整')
+      return { address_id: nativeId(address.address_id), role: address.role as NativeAcBatchAddress['role'], address: address.address }
+    })
+  if (!addresses.length || new Set(addresses.map(item => item.address_id)).size !== addresses.length
+    || new Set(addresses.map(item => item.role)).size !== addresses.length)
+    throw new Error('没有唯一可核验的管理地址')
+  return addresses
+}
+
 function setNativeAcBatchAddress(row: InventoryDevice, addressId: string): void {
+  if (nativeAcBatchActive.value || nativeAcBatchBusy.value || !nativeAcBatchSelected(row)) return
   const id = nativeId(row.device_id)
   if (nativeAcBatchAddressesFor(row).some(address => String(address.address_id) === addressId)) {
     nativeAcBatchAddressByDevice.value = { ...nativeAcBatchAddressByDevice.value, [id]: addressId }
@@ -782,26 +808,25 @@ async function loadNativeAcBatchAddresses(row: InventoryDevice): Promise<void> {
   const scope = nativeScope.value
   const id = nativeId(row.device_id)
   if (!scope || !nativeAcBatchSelected(row)) return
+  nativeAcBatchAddressRequests.get(id)?.abort()
+  const request = new AbortController()
+  nativeAcBatchAddressRequests.set(id, request)
+  const current = () => !request.signal.aborted && nativeAcBatchAddressRequests.get(id) === request
+    && nativeAcBatchSelected(row) && scope === nativeScope.value
   try {
-    const detail = await getIntegerInventoryDetail(scope.siteId, id)
-    if (!nativeAcBatchSelected(row) || scope !== nativeScope.value || String(detail.site_id) !== scope.siteId
-      || detail.launch_id !== scope.launchId || nativeId(detail.device.device_id) !== id
+    const detail = await getIntegerInventoryDetail(scope.siteId, id, { signal: request.signal })
+    if (!current()) return
+    if (String(detail.site_id) !== scope.siteId || detail.launch_id !== scope.launchId || nativeId(detail.device.device_id) !== id
       || detail.device.kind !== 'ac' || detail.device.retired || detail.addresses.has_more) throw new Error('选定 AC 或管理地址已变化')
-    const addresses = detail.addresses.items.filter((address): address is NativeAcBatchAddress =>
-      validIntegerId(String(address.address_id)) && ['PRIMARY', 'BACKUP'].includes(address.role)
-      && typeof address.address === 'string' && address.address.length > 0,
-    ).map(address => ({ address_id: nativeId(address.address_id), role: address.role as NativeAcBatchAddress['role'], address: address.address }))
-    if (!addresses.length) throw new Error(`AC ${row.name} 没有可用管理地址`)
+    const addresses = registeredNativeAcBatchAddresses(detail)
     nativeAcBatchAddresses.value = { ...nativeAcBatchAddresses.value, [id]: addresses }
-    const current = nativeAcBatchAddressByDevice.value[id]
-    if (!addresses.some(address => String(address.address_id) === current)) {
-      const preferred = addresses.find(address => address.role === 'PRIMARY') || addresses[0]
-      nativeAcBatchAddressByDevice.value = { ...nativeAcBatchAddressByDevice.value, [id]: String(preferred.address_id) }
-    }
+    // Initial selection only. A fresh validation conflict never silently selects a replacement.
+    const preferred = addresses.find(address => address.role === 'PRIMARY') || addresses[0]!
+    nativeAcBatchAddressByDevice.value = { ...nativeAcBatchAddressByDevice.value, [id]: String(preferred.address_id) }
   } catch (cause) {
-    if (nativeAcBatchSelected(row) && scope === nativeScope.value) {
-      nativeAcBatchError.value = cause instanceof Error ? cause.message : 'AC 管理地址读取失败，批量采集未启动'
-    }
+    if (current()) nativeAcBatchError.value = `AC ${row.name}：${cause instanceof Error ? cause.message : '管理地址读取失败'}，批量采集未启动`
+  } finally {
+    if (nativeAcBatchAddressRequests.get(id) === request) nativeAcBatchAddressRequests.delete(id)
   }
 }
 
@@ -871,8 +896,9 @@ async function startNativeAcResourceBatch(): Promise<void> {
   const scope = nativeScope.value
   const adapter = getPlatformAdapter()
   const selected = [...nativeAcBatchSelection.value]
-  if (!scope || !nativeAcBatchSupported.value || !adapter.startV2AcResourceBatch || selected.length < 2
-    || nativeAcBatchActive.value || nativeAcBatchBusy.value) return
+  if (!scope || !adapter.startV2AcResourceBatch || !nativeAcBatchCanStart.value) return
+  // Freeze the visible selection before any asynchronous verification.
+  const expected = selected.map(row => ({ ...selectedNativeAcBatchAddress(row)! }))
   nativeAcBatchBusy.value = true
   nativeAcBatchError.value = ''
   nativeAcBatchHistoryTarget.value = null
@@ -885,22 +911,31 @@ async function startNativeAcResourceBatch(): Promise<void> {
   try {
     const details = await Promise.all(selected.map(row => getIntegerInventoryDetail(scope.siteId, nativeId(row.device_id), { signal: request.signal })))
     if (request.signal.aborted || key !== nativeKey.value || scope !== nativeScope.value) return
-    const targets: V2AcResourceBatchTarget[] = details.map((detail, index) => {
-      const selectedRow = selected[index]
-      if (!selectedRow || String(detail.site_id) !== scope.siteId || detail.launch_id !== scope.launchId
-        || nativeId(detail.device.device_id) !== nativeId(selectedRow.device_id) || detail.device.kind !== 'ac'
-        || detail.device.retired || detail.addresses.has_more) throw new Error('选定 AC 或管理地址已变化，批量采集未启动')
-      const registered = detail.addresses.items.filter((address): address is NativeAcBatchAddress =>
-        validIntegerId(String(address.address_id)) && ['PRIMARY', 'BACKUP'].includes(address.role)
-        && typeof address.address === 'string' && address.address.length > 0,
-      ).map(address => ({ address_id: nativeId(address.address_id), role: address.role as NativeAcBatchAddress['role'], address: address.address }))
-      if (!registered.length) throw new Error(`AC ${selectedRow.name} 没有可用管理地址，批量采集未启动`)
-      const selectedAddressId = nativeAcBatchAddressByDevice.value[nativeId(selectedRow.device_id)]
-      const address = registered.find(item => String(item.address_id) === selectedAddressId)
-        || registered.find(item => item.role === 'PRIMARY') || registered[0]
-      if (!address || !address.address || !['PRIMARY', 'BACKUP'].includes(address.role)) throw new Error(`AC ${selectedRow.name} 没有唯一可用管理地址，批量采集未启动`)
-      return { ac_id: nativeId(detail.device.device_id), address_id: nativeId(address.address_id), role: address.role, address: address.address }
+    const targets: V2AcResourceBatchTarget[] = []
+    const conflicts: string[] = []
+    details.forEach((detail, index) => {
+      const selectedRow = selected[index]!
+      const id = nativeId(selectedRow.device_id)
+      const previous = expected[index]!
+      let registered: NativeAcBatchAddress[] = []
+      try {
+        if (String(detail.site_id) !== scope.siteId || detail.launch_id !== scope.launchId
+          || nativeId(detail.device.device_id) !== id || detail.device.kind !== 'ac'
+          || detail.device.retired || detail.addresses.has_more) throw new Error('设备或范围已变化')
+        registered = registeredNativeAcBatchAddresses(detail)
+        const address = registered.find(item => item.address_id === previous.address_id)
+        if (!address || address.role !== previous.role || address.address !== previous.address) throw new Error('原管理地址已变化')
+        targets.push({ ac_id: id, address_id: nativeId(previous.address_id), role: previous.role, address: previous.address })
+      } catch {
+        // Publish only authenticated fresh options for that row, never a replacement selection.
+        nativeAcBatchAddresses.value = { ...nativeAcBatchAddresses.value, [id]: registered }
+        const next = { ...nativeAcBatchAddressByDevice.value }
+        delete next[id]
+        nativeAcBatchAddressByDevice.value = next
+        conflicts.push(selectedRow.name)
+      }
     })
+    if (conflicts.length) throw new Error(`AC ${conflicts.join('、')} 管理地址或设备范围已变化，请重新选择冲突目标；本次批量采集未启动`)
     const result = await adapter.startV2AcResourceBatch(targets)
     if (request.signal.aborted || key !== nativeKey.value || scope !== nativeScope.value) return
     if (result.status === 'accepted') {
@@ -1052,6 +1087,8 @@ function invalidateNativeAc(): void {
   nativeAcBusy.value = false
   nativeAcError.value = ''
   nativeAcCursors.value = [undefined]
+  for(const request of nativeAcBatchAddressRequests.values()) request.abort()
+  nativeAcBatchAddressRequests.clear()
   nativeAcBatchSelection.value = []
   nativeAcBatchAddresses.value = {}
   nativeAcBatchAddressByDevice.value = {}
@@ -1059,7 +1096,7 @@ function invalidateNativeAc(): void {
 }
 async function loadNativeControllers(cursors: (IntegerWireId | undefined)[] = [undefined]): Promise<void> {
   const scope = nativeScope.value
-  if (!scope) return
+  if (!scope || nativeAcBatchBusy.value) return
   invalidateNativeAc()
   const request = nativeAcRequest = new AbortController()
   const key = nativeKey.value
@@ -1761,7 +1798,7 @@ function formatBytes(value: number): string {
   <section v-if="nativeMode" class="ac-management">
     <aside class="ac-resource-navigation" aria-label="控制器">
       <el-input v-model="nativeControllerQuery" maxlength="100" clearable placeholder="搜索控制器名称或管理 IP" :disabled="!nativeScope" @keyup.enter="queryNativeControllers" />
-      <el-button :disabled="!nativeScope || nativeAcBusy" @click="queryNativeControllers">搜索控制器</el-button>
+      <el-button :disabled="!nativeScope || nativeAcBusy || nativeAcBatchBusy" @click="queryNativeControllers">搜索控制器</el-button>
       <details open>
         <summary>控制器 · 本页 {{ nativeControllers?.items.length ?? '—' }}</summary>
         <p v-if="nativeAcBusy">正在读取控制器资料…</p>
@@ -1773,14 +1810,14 @@ function formatBytes(value: number): string {
             @click="selectNativeAc(ac)">{{ ac.name }}{{ ac.retired ? '（已退役）' : '' }}</button>
         </div>
         <p v-if="nativeControllers && !nativeControllers.items.length">此范围暂无控制器。</p>
-        <el-button :disabled="nativeAcBusy || nativeAcCursors.length <= 1" @click="loadNativeControllers(nativeAcCursors.slice(0,-1))">上一页</el-button>
-        <el-button :disabled="nativeAcBusy || nativeControllers?.next_cursor == null" @click="nativeControllers?.next_cursor != null && loadNativeControllers([...nativeAcCursors,nativeControllers.next_cursor])">下一页</el-button>
+        <el-button :disabled="nativeAcBusy || nativeAcBatchBusy || nativeAcCursors.length <= 1" @click="loadNativeControllers(nativeAcCursors.slice(0,-1))">上一页</el-button>
+        <el-button :disabled="nativeAcBusy || nativeAcBatchBusy || nativeControllers?.next_cursor == null" @click="nativeControllers?.next_cursor != null && loadNativeControllers([...nativeAcCursors,nativeControllers.next_cursor])">下一页</el-button>
       </details>
     </aside>
     <div class="ac-work-area">
       <div class="page-toolbar page-toolbar--compact">
         <div><h2>{{ nativeController?.name || 'AC 管理' }}</h2><p>{{ activeSiteContext?.displayName || '当前局点' }} · 已登记基础资源</p></div>
-        <div class="toolbar-actions"><el-button :disabled="!nativeScope || nativeAcBusy" @click="queryNativeControllers">刷新已有数据</el-button></div>
+        <div class="toolbar-actions"><el-button :disabled="!nativeScope || nativeAcBusy || nativeAcBatchBusy" @click="queryNativeControllers">刷新已有数据</el-button></div>
       </div>
       <section v-if="nativeAcBatchSupported" class="content-card native-ac-batch" data-testid="native-ac-resource-batch">
         <div class="toolbar">
@@ -1793,14 +1830,14 @@ function formatBytes(value: number): string {
         </div>
         <div v-if="nativeAcBatchSelection.length" class="selected-targets">
           <el-tag v-for="ac in nativeAcBatchSelection" :key="nativeRowKey(ac)" :closable="!nativeAcBatchActive && !nativeAcBatchBusy" @close="toggleNativeAcBatchSelection(ac)">
-            {{ ac.name }} · {{ ac.primary_address || ac.backup_address || '未登记地址' }}
+            {{ ac.name }} · {{ selectedNativeAcBatchAddress(ac)?.address || '待选择管理地址' }}
           </el-tag>
           <div v-for="ac in nativeAcBatchSelection" :key="`batch-address-${nativeRowKey(ac)}`" class="native-ac-batch-address">
             <label :for="`native-ac-batch-address-${nativeRowKey(ac)}`">{{ ac.name }} 管理地址</label>
             <select :id="`native-ac-batch-address-${nativeRowKey(ac)}`" :data-testid="`native-ac-batch-address-${nativeRowKey(ac)}`"
               :value="nativeAcBatchAddressByDevice[nativeId(ac.device_id)] || ''" :disabled="nativeAcBatchActive || nativeAcBatchBusy || !nativeAcBatchAddressesFor(ac).length"
               @change="setNativeAcBatchAddress(ac, ($event.target as HTMLSelectElement).value)">
-              <option v-if="!nativeAcBatchAddressesFor(ac).length" value="">正在读取已登记地址…</option>
+              <option v-if="!selectedNativeAcBatchAddress(ac)" value="" disabled>{{ nativeAcBatchAddressesFor(ac).length ? '请重新选择管理地址' : '管理地址未确认，请移除后重新选择 AC' }}</option>
               <option v-for="address in nativeAcBatchAddressesFor(ac)" :key="String(address.address_id)" :value="String(address.address_id)">
                 {{ address.role === 'PRIMARY' ? 'PRIMARY 主用' : 'BACKUP 备用' }} · {{ address.address }}
               </option>

@@ -1252,3 +1252,57 @@ it('mounts the actual WirelessWorkbench route in V2 without legacy feature loadi
     mocks.nativeBinding = undefined
   }
 })
+
+it.each(['missing', 'changed-ip', 'changed-role', 'wrong-launch'] as const)(
+  'refuses an AC batch when the selected backup is %s and preserves other confirmed targets', async mode => {
+  const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+  const wired = { site_id: scope.siteId, launch_id: scope.launchId }
+  const ac1 = { device_id: '9007199254740994', name: 'AC-1', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.1', backup_address: null }
+  const ac2 = { device_id: '9007199254740995', name: 'AC-2', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.2', backup_address: '192.0.2.99' }
+  const empty = { items: [], has_more: false, next_cursor: null }
+  let changed = false
+  const detail = (id: string) => {
+    if(id===ac1.device_id)return {...wired,device:ac1,addresses:{...empty,items:[{address_id:'11',role:'PRIMARY',address:ac1.primary_address}]},ports:empty,fit_aps:empty}
+    const primary={address_id:'12',role:'PRIMARY',address:ac2.primary_address}
+    const backup={address_id:'99',role:'BACKUP',address:ac2.backup_address}
+    const addresses=changed&&mode==='missing'?[primary]:
+      [primary,{...backup,...(changed&&mode==='changed-ip'?{address:'192.0.2.100'}:{}),...(changed&&mode==='changed-role'?{role:'PRIMARY'}:{})}]
+    return {...wired,...(changed&&mode==='wrong-launch'?{launch_id:'d'.repeat(32)}:{}),device:ac2,addresses:{...empty,items:addresses},ports:empty,fit_aps:empty}
+  }
+  mocks.nativeBinding=scope
+  mocks.acResourceBatchSupported=true
+  mocks.runtimeCollectionOperations=['ac-fit-ap-resources']
+  mocks.listInventory.mockReset().mockResolvedValue({...wired,...empty,items:[ac1,ac2]})
+  mocks.listNativeOrgs.mockReset().mockResolvedValue({...wired,...empty})
+  mocks.getInventoryDetail.mockReset().mockImplementation(async (_site:string,id:string)=>detail(id))
+  mocks.startAcResourceBatch.mockReset().mockResolvedValue({status:'cancelled'})
+  mocks.getAcResourceBatch.mockReset().mockResolvedValue({...wired,batch_id:null,status:'idle',items:[]})
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({site_id:scope.siteId,revision:scope.launchId,display_name:'批量局点'})
+  const wrapper=mountView()
+  try {
+    await flushPromises()
+    const checks=wrapper.findAll('input[type="checkbox"]')
+    await checks[0]!.setValue(true);await checks[1]!.setValue(true);await flushPromises()
+    const selected=(ac:typeof ac1|typeof ac2)=>wrapper.get(`[data-testid="native-ac-batch-address-${ac.device_id}"]`)
+    const start=()=>wrapper.get('[data-testid="native-ac-resource-batch-start"]')
+    await selected(ac2).setValue('99')
+    expect(wrapper.text()).toContain(ac2.backup_address)
+    changed=true
+    await start().trigger('click');await flushPromises()
+    expect(mocks.startAcResourceBatch).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('管理地址或设备范围已变化，请重新选择冲突目标')
+    expect((selected(ac1).element as HTMLSelectElement).value).toBe('11')
+    expect((selected(ac2).element as HTMLSelectElement).value).toBe('')
+    expect(start().attributes('disabled')).toBeDefined()
+    if(mode==='missing'||mode==='changed-ip'){
+      // The operator may explicitly choose a fresh address (never a hidden fallback).
+      await selected(ac2).setValue('12')
+      await start().trigger('click');await flushPromises()
+      expect(mocks.startAcResourceBatch).toHaveBeenCalledExactlyOnceWith([
+        {ac_id:ac1.device_id,address_id:'11',role:'PRIMARY',address:ac1.primary_address},
+        {ac_id:ac2.device_id,address_id:'12',role:'PRIMARY',address:ac2.primary_address},
+      ])
+    }
+  }finally{wrapper.unmount();setSiteContextMode('legacy');clearSiteContext();mocks.nativeBinding=undefined}
+})
