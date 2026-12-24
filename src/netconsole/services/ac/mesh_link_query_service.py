@@ -565,10 +565,19 @@ class AcMeshLinkQueryService:
             if not self._table_exists(conn, "vehicle_mr_online_links"):
                 return [], 0
             device = next((item for item in devices if item.uuid == mr.mr_id), None)
-            # Exact persisted names/MAC only; final filtering uses the same MR resolver as current rows.
-            clauses = ["(peer_name = ? OR peer_name = ? OR peer_mac = ?)"]
-            params: list[object] = [mr.mr_name, device.system_name if device else mr.mr_name,
-                                    mr.mr_mac or "__missing_mac__"]
+            # Prefer the persisted MR MAC when available. Names remain a fallback
+            # for legacy rows that have no peer MAC, avoiding duplicate-name
+            # histories from inflating the total for one MR.
+            names = (mr.mr_name, device.system_name if device else mr.mr_name)
+            if mr.mr_mac:
+                clauses = [
+                    "(peer_mac = ? OR (TRIM(COALESCE(peer_mac, '')) = ''"
+                    " AND (peer_name = ? OR peer_name = ?)))"
+                ]
+                params: list[object] = [mr.mr_mac, *names]
+            else:
+                clauses = ["(peer_name = ? OR peer_name = ?)"]
+                params = list(names)
             if start_time:
                 datetime.fromisoformat(start_time)
                 clauses.append("COALESCE(NULLIF(ac_time, ''), created_at) >= ?")

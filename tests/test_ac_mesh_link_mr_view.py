@@ -119,3 +119,21 @@ def test_history_uses_system_name_alias_and_rejects_reversed_range(tmp_path: Pat
     assert [link.mr_id for link in detail.history_links] == ["mr-01-ct"]
     with pytest.raises(ValueError, match="开始时间"):
         service.get_mr_link_detail("demo", "mr-01-ct", start_time="2026-07-15 00:00:00", end_time="2026-07-14 00:00:00")
+
+
+def test_history_total_ignores_same_name_rows_with_a_different_mr_mac(tmp_path: Path) -> None:
+    import sqlite3
+
+    paths, _devices, links_db = build_ac_mesh_link_fixture(tmp_path)
+    with closing(sqlite3.connect(links_db)) as conn:
+        conn.execute(
+            "UPDATE vehicle_mr_online_links SET peer_name = '列车01-MR-CT' WHERE id = 2"
+        )
+        conn.commit()
+
+    service = AcMeshLinkQueryService(paths, now_provider=lambda: datetime(2026, 7, 14, 12, 0, 10))
+    detail = service.get_mr_link_detail("demo", "mr-01-ct")
+
+    assert detail is not None
+    assert detail.history_total == 1
+    assert [link.mr_id for link in detail.history_links] == ["mr-01-ct"]
