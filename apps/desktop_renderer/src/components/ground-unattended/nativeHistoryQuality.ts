@@ -24,40 +24,50 @@ export function summarizeHistoryQuality(targets: readonly QualityTarget[], probe
     lane.push(probe)
     byLane.set(key, lane)
   }
-  return [...new Map(targets.map(target => [laneKey(target), target] as const))].map(([key, target]) => {
+  const lanes = [...new Map(targets.map(target => [laneKey(target), target] as const))]
+  lanes.sort(([, a], [, b]) => a.deviceId.localeCompare(b.deviceId) || a.kind.localeCompare(b.kind)
+    || Number(a.role === 'BACKUP') - Number(b.role === 'BACKUP'))
+  return lanes.flatMap(([key, target]) => {
     const lane = byLane.get(key) ?? []
-    const rtts = lane.flatMap(probe => probe.rttMs === null ? [] : [probe.rttMs]).sort((a, b) => a - b)
-    const percentile = (fraction: number) => rtts[Math.ceil(fraction * rtts.length) - 1] ?? null
-    const lossEvents = lane.filter(probe => probe.outcome === 'NO_REPLY').sort((a, b) => a.receivedAt.localeCompare(b.receivedAt))
-    const missingReplies = lossEvents.length
-    const streams = new Map<string, VerifiedPageProbe[]>()
-    for (const probe of lane) {
-      const stream = JSON.stringify([probe.source, probe.generation, probe.collection, probe.observedAddress, probe.returned])
-      const entries = streams.get(stream) ?? []
-      entries.push(probe)
-      streams.set(stream, entries)
+    if (!lane.length) return [summarizeLane(key, target, null, lane)]
+    return [false, true].flatMap(returned => {
+      const samples = lane.filter(probe => probe.returned === returned)
+      return samples.length ? [summarizeLane(key, target, returned, samples)] : []
+    })
+  })
+}
+
+function summarizeLane(key: string, target: QualityTarget, returned: boolean | null, lane: VerifiedPageProbe[]) {
+  const rtts = lane.flatMap(probe => probe.rttMs === null ? [] : [probe.rttMs]).sort((a, b) => a - b)
+  const percentile = (fraction: number) => rtts[Math.ceil(fraction * rtts.length) - 1] ?? null
+  const lossEvents = lane.filter(probe => probe.outcome === 'NO_REPLY').sort((a, b) => a.receivedAt.localeCompare(b.receivedAt))
+  const missingReplies = lossEvents.length
+  const streams = new Map<string, VerifiedPageProbe[]>()
+  for (const probe of lane) {
+    const stream = JSON.stringify([probe.source, probe.generation, probe.collection, probe.observedAddress])
+    const entries = streams.get(stream) ?? []
+    entries.push(probe)
+    streams.set(stream, entries)
+  }
+  let missingSequences = 0n
+  const runs: { first: VerifiedPageProbe; last: VerifiedPageProbe; count: number }[] = []
+  for (const entries of streams.values()) {
+    entries.sort((a, b) => a.sequence < b.sequence ? -1 : a.sequence > b.sequence ? 1 : 0)
+    let previous: VerifiedPageProbe | undefined
+    let streak: typeof runs[number] | undefined
+    for (const probe of entries) {
+      if (previous && probe.sequence > previous.sequence + 1n) missingSequences += probe.sequence - previous.sequence - 1n
+      if (!previous || probe.sequence !== previous.sequence + 1n || probe.receivedAt < previous.receivedAt) streak = undefined
+      if (probe.outcome === 'REPLY') streak = undefined
+      else if (streak) {
+        streak.last = probe
+        if (++streak.count === 2) runs.push(streak)
+      } else streak = { first: probe, last: probe, count: 1 }
+      previous = probe
     }
-    let missingSequences = 0n
-    const runs: { first: VerifiedPageProbe; last: VerifiedPageProbe; count: number }[] = []
-    for (const entries of streams.values()) {
-      entries.sort((a, b) => a.sequence < b.sequence ? -1 : a.sequence > b.sequence ? 1 : 0)
-      let previous: VerifiedPageProbe | undefined
-      let streak: typeof runs[number] | undefined
-      for (const probe of entries) {
-        if (previous && probe.sequence > previous.sequence + 1n) missingSequences += probe.sequence - previous.sequence - 1n
-        if (!previous || probe.sequence !== previous.sequence + 1n || probe.receivedAt < previous.receivedAt) streak = undefined
-        if (probe.outcome === 'REPLY') streak = undefined
-        else if (streak) {
-          streak.last = probe
-          if (++streak.count === 2) runs.push(streak)
-        } else streak = { first: probe, last: probe, count: 1 }
-        previous = probe
-      }
-    }
-    return { key, target, total: lane.length, missingReplies, rttCount: rtts.length,
-      lossRate: lane.length ? missingReplies / lane.length * 100 : null,
-      min: rtts[0] ?? null, p50: percentile(0.5), p95: percentile(0.95), max: rtts.at(-1) ?? null,
-      missingSequences: lane.length ? missingSequences : null, runs, lossEvents, rttBins: rttDistribution(rtts) }
-  }).sort((a, b) => a.target.deviceId.localeCompare(b.target.deviceId) || a.target.kind.localeCompare(b.target.kind)
-    || Number(a.target.role === 'BACKUP') - Number(b.target.role === 'BACKUP'))
+  }
+  return { key: JSON.stringify([key, returned]), target, returned, total: lane.length, missingReplies, rttCount: rtts.length,
+    lossRate: lane.length ? missingReplies / lane.length * 100 : null,
+    min: rtts[0] ?? null, p50: percentile(0.5), p95: percentile(0.95), max: rtts.at(-1) ?? null,
+    missingSequences: lane.length ? missingSequences : null, runs, lossEvents, rttBins: rttDistribution(rtts) }
 }
