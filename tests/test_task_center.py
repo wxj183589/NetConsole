@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import queue
 import sqlite3
@@ -11,6 +12,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 import pytest
 
+from netconsole import background_worker
 from netconsole.backend.api.main import create_app
 from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
@@ -25,6 +27,7 @@ from netconsole.repositories.task_repository import (
 )
 from netconsole.services.background_job import BackgroundJob
 from netconsole.services.job_center.job_events import finished_event, log_event, progress_event
+from netconsole.services.job_center.job_models import JobResult
 from netconsole.services.job_center.task_application_service import (
     TaskApplicationService,
     TaskResourceConflictError,
@@ -34,6 +37,7 @@ from netconsole.services.job_center.query_service import JobCenterQueryService
 from netconsole.services.job_center.worker_protocol import (
     WORKER_PROTOCOL_MAX_FRAME_BYTES,
     WorkerProtocolFrameTooLarge,
+    bind_worker_protocol_stream,
     encode_event,
     encode_event_bytes,
 )
@@ -345,6 +349,52 @@ def test_worker_protocol_writer_rejects_oversized_frame() -> None:
 
     assert exc_info.value.frame_bytes > WORKER_PROTOCOL_MAX_FRAME_BYTES
     assert exc_info.value.max_frame_bytes == WORKER_PROTOCOL_MAX_FRAME_BYTES
+
+
+def test_worker_terminal_frame_shrinks_instead_of_protocol_corruption() -> None:
+    failures = [
+        {"device_name": f"AP-{index:05d}", "message": "设备连接超时，命令执行失败，请检查网络连通性后重试", "duration_ms": 15000}
+        for index in range(5000)
+    ]
+    result = JobResult(
+        "oversized-terminal",
+        True,
+        {"status": "FAILED", "failed_count": 5000, "failures": failures},
+        terminal_state="FAILED",
+    )
+    buffer = io.BytesIO()
+    with bind_worker_protocol_stream(buffer):
+        exit_code = background_worker._emit_terminal_result(result, io.StringIO())
+
+    assert exit_code == 0
+    lines = buffer.getvalue().decode("utf-8").strip().splitlines()
+    assert len(lines) == 1
+    event = json.loads(lines[0])
+    assert event["type"] == "finished"
+    assert event["terminal_state"] == "FAILED"
+    assert event["result"]["failed_count"] == 5000
+    assert 0 < len(event["result"]["failures"]) < 5000
+    assert event["frame_truncated"]["result.failures"] == 5000
+
+
+def test_worker_terminal_frame_falls_back_to_protocol_error_when_unshrinkable() -> None:
+    result = JobResult(
+        "unshrinkable-terminal",
+        True,
+        {f"key-{index:06d}": "x" * 64 for index in range(30_000)},
+        terminal_state="COMPLETED",
+    )
+    buffer = io.BytesIO()
+    with bind_worker_protocol_stream(buffer):
+        exit_code = background_worker._emit_terminal_result(result, io.StringIO())
+
+    assert exit_code == 1
+    lines = buffer.getvalue().decode("utf-8").strip().splitlines()
+    assert len(lines) == 1
+    event = json.loads(lines[0])
+    assert event["type"] == "error"
+    assert event["result"]["error_code"] == "WORKER_PROTOCOL_CORRUPTED"
+    assert event["result"]["text_integrity_reason"] == "worker_protocol_frame_too_large"
 
 
 def test_worker_error_preserves_structured_result_and_exit_code(tmp_path: Path) -> None:

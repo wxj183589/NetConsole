@@ -16,6 +16,15 @@ from netconsole.services.trackside_ap_export_service import (
     require_complete_trackside_snapshot,
 )
 
+# 终态帧只携带前 N 条明细，完整清单已写入会话 session_meta.json 与业务库；
+# 超过上限时用 *_total 与 *_truncated 保留可核对的总数（N02）。
+TERMINAL_DETAIL_LIMIT = 200
+
+
+def _bounded_terminal_list(items: list) -> tuple[list, int, bool]:
+    total = len(items)
+    return items[:TERMINAL_DETAIL_LIMIT], total, total > TERMINAL_DETAIL_LIMIT
+
 
 class _TracksideJobCancelEvent(Event):
     """Expose the worker's cancel signal at every collection cancellation point."""
@@ -128,6 +137,13 @@ def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
         for value in (getattr(result, "failures", []) or [])
         if isinstance(value, Mapping)
     ]
+    skipped_page, skipped_total, skipped_truncated = _bounded_terminal_list(
+        [_skipped_payload(item) for item in skipped_items]
+    )
+    failures_page, failures_total, failures_truncated = _bounded_terminal_list(failures)
+    warnings_page, _warnings_total, warnings_truncated = _bounded_terminal_list(warnings)
+    port_errors_page, _port_errors_total, port_errors_truncated = _bounded_terminal_list(port_errors)
+    persistence_page, _persistence_total, persistence_truncated = _bounded_terminal_list(persistence_errors)
     return {
         "session_id": result.session_id,
         "status": result.status,
@@ -140,7 +156,9 @@ def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
         "actionable_skipped_count": actionable_skipped_count,
         "ignored_skipped_count": ignored_skipped_count,
         "skipped_reason_counts": skipped_reason_counts,
-        "skipped": [_skipped_payload(item) for item in skipped_items],
+        "skipped": skipped_page,
+        "skipped_total": skipped_total,
+        "skipped_truncated": skipped_truncated,
         "target_count": result.target_count,
         "switch_total": station_switch_total,
         "switch_success_count": switch_success_count,
@@ -153,7 +171,9 @@ def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
         "fit_ap_failed_count": result.fit_ap_optical_failed_count,
         "fit_ap_skipped_count": fit_ap_skipped_count,
         "failure_reason_counts": failure_reason_counts,
-        "failures": failures,
+        "failures": failures_page,
+        "failures_total": failures_total,
+        "failures_truncated": failures_truncated,
         "warning_count": warning_count,
         "warning_reason_counts": warning_reason_counts,
         "has_warning": warning_count > 0,
@@ -163,14 +183,18 @@ def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
                 f"{item.get('stage')}: {item.get('exception_type')} "
                 f"{item.get('sqlite_errorname') or item.get('message') or ''} "
                 f"rows={item.get('rows_attempted')} db={item.get('db_path')}"
-                for item in persistence_errors
+                for item in persistence_page
             )
+            + ("; …（其余持久化错误已截断，完整清单见会话文件）" if persistence_truncated else "")
             if persistence_errors
             else ""
         ),
-        "persistence_errors": persistence_errors,
-        "warnings": warnings,
-        "port_errors": port_errors,
+        "persistence_errors": persistence_page,
+        "persistence_errors_truncated": persistence_truncated,
+        "warnings": warnings_page,
+        "warnings_truncated": warnings_truncated,
+        "port_errors": port_errors_page,
+        "port_errors_truncated": port_errors_truncated,
         "concurrency": result.concurrency,
         "requested_concurrency": result.requested_concurrency,
         "effective_concurrency": result.effective_concurrency,

@@ -98,7 +98,7 @@ Worker JSONL 是本程序内部协议，不使用 Windows 当前代码页。Work
 
 `TaskRuntime` 对 stdout/stderr 各维护 strict 增量 UTF-8 decoder，汉字即使跨任意 chunk 也能恢复；非法 bytes、无效 JSON、协议 schema 错误、超长 frame、未知消息类型或当前 Worker 事件中的 U+FFFD 不执行 `errors="replace"`，也不写入损坏事件。首次 fatal 协议错误记录受控失败原因并停止接受该 Worker 后续事件；Adapter 在独立线程执行有界 `terminate -> kill -> Windows Job Object close`，避免 stdout reader 等待自身退出。Runtime 必须等进程退出并由 `complete(job_id, exit_code)` 收口后，才发布唯一 `FAILED / WORKER_PROTOCOL_CORRUPTED` 终态并注销，避免提前注销后丢失 exit code、重复终态或完成回调竞态。
 
-Worker 写帧前使用固定的 `1,048,576 bytes`（1 MiB）上限执行 JSON 序列化和 UTF-8 字节检查；超大终态改发小型结构化错误帧，不通过提高上限掩盖业务 payload。协议失败详情投影 `reason / stream / frame_bytes / max_frame_bytes / worker_exit_code / data_persisted` 到任务详情；相关日志只记录这些结构化字段、task id 和生命周期动作，不记录原始协议 payload。普通任务终态只返回有界摘要，大列表、原始回显和明细通过 Repository 分页、受管 Artifact 或领域查询接口读取，目标建议小于 64 KiB。后续即使调整协议硬上限，领域 handler 的有界终态和查询/Artifact 分离规则仍保持不变。
+Worker 写帧前使用固定的 `1,048,576 bytes`（1 MiB）上限执行 JSON 序列化和 UTF-8 字节检查；终态帧超限时先收缩重发（逐级截断列表至 50/10/0 条、超长字符串封顶 4096 字符，并在事件顶层 `frame_truncated` 记录各被截字段的原始长度），保留事件类型、业务终态与计数，不通过提高上限掩盖业务 payload；收缩后仍超限才改发小型结构化错误帧并按 `WORKER_PROTOCOL_CORRUPTED` 收口。轨旁 AP 光衰更新的领域 handler 已在源头把 `failures/skipped/warnings/port_errors/persistence_errors` 明细截断为前 200 条并返回 `*_total/*_truncated`，完整清单保留在会话 `session_meta.json` 与业务库中。协议失败详情投影 `reason / stream / frame_bytes / max_frame_bytes / worker_exit_code / data_persisted` 到任务详情；相关日志只记录这些结构化字段、task id 和生命周期动作，不记录原始协议 payload。普通任务终态只返回有界摘要，大列表、原始回显和明细通过 Repository 分页、受管 Artifact 或领域查询接口读取，目标建议小于 64 KiB。后续即使调整协议硬上限，领域 handler 的有界终态和查询/Artifact 分离规则仍保持不变。
 
 配置正文、双快照内容、左右配置、原始 Diff、结构化 Diff 行和旧无线扫描原始文本均按 JSON ASCII 转义后的实际字节预算截断，而不是只按 Python 字符数估算。配置任务保留完整快照下载和完整 `.diff` Artifact；终态返回完整计数、原始长度、截断/省略标记和有界预览。旧无线扫描兼容 handler 同样返回总数、返回数、省略数和有界 raw 预览，不再把整份原始文件写入单个 Worker 帧。
 

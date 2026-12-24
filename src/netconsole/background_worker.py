@@ -7,15 +7,17 @@ import sys
 from collections.abc import Mapping
 from contextlib import redirect_stdout
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from netconsole.services.background_job import BackgroundJob
 from netconsole.services.job_center.job_events import log_event, progress_event
 from netconsole.services.job_center.job_runner import run_job as run_center_job
+from netconsole.services.job_center.job_models import JobResult
 from netconsole.services.job_center.worker_protocol import (
     WorkerProtocolFrameTooLarge,
     bind_worker_protocol_stream,
     configure_standard_streams,
+    shrink_event_to_fit,
     write_event,
 )
 from netconsole.services.job_center.sensitive_bootstrap import (
@@ -50,6 +52,12 @@ def run_job(job: BackgroundJob, sensitive_bootstrap: SensitiveBootstrap | None =
             should_cancel=lambda: _should_cancel(job),
             sensitive_bootstrap=sensitive_bootstrap,
         )
+    return _emit_terminal_result(result, diagnostics)
+
+
+def _emit_terminal_result(result: JobResult, diagnostics: TextIO) -> int:
+    """写出终态帧并返回退出码；超限时先收缩重发，仍超限才发协议错误帧。"""
+
     try:
         _emit(result.to_event())
     except WorkerProtocolFrameTooLarge as exc:
@@ -57,11 +65,27 @@ def run_job(job: BackgroundJob, sensitive_bootstrap: SensitiveBootstrap | None =
             f"worker_protocol_frame_too_large frame_bytes={exc.frame_bytes} "
             f"max_frame_bytes={exc.max_frame_bytes}\n"
         )
+        # 先收缩终态帧（保留类型、终态与计数）重发；只有收缩后仍超限才走协议错误兜底。
+        shrunk_event = shrink_event_to_fit(result.to_event())
+        if shrunk_event is not None:
+            try:
+                _emit(shrunk_event)
+                diagnostics.write(
+                    "worker_protocol_frame_shrunk "
+                    f"lists={sorted(shrunk_event.get('frame_truncated') or {})}\n"
+                )
+                if result.ok:
+                    return 0
+                if result.cancelled:
+                    return 2
+                return 1
+            except WorkerProtocolFrameTooLarge:
+                pass
         try:
             _emit(
                 {
                     "type": "error",
-                    "job_id": job.job_id,
+                    "job_id": result.job_id,
                     "stage": "worker_protocol",
                     "message": "Worker 终态结果超过协议帧限制。",
                     "error": "worker_protocol_frame_too_large",

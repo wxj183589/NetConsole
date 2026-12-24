@@ -9,7 +9,7 @@
 |----|------|------|------|--------|
 | N15 | P0 | 已复现 · 本分支已修复 | 交换机与 AC 并行分支竞态，整台 AC 的 AP 光衰被跳过 | 新 |
 | N01 | P0 | 已复现 · 本分支已修复 | 停止超过约 3 s（关闭应用约 2 s）即强杀 Worker，当前 AC 的全部结果丢失 | F02/F09 |
-| N02 | P1 | 已复现 | 失败 AP 过多时终态帧超过 1 MiB，任务被判为协议损坏 | 新 |
+| N02 | P1 | 已复现 · 本分支已修复 | 失败 AP 过多时终态帧超过 1 MiB，任务被判为协议损坏 | 新 |
 | N16/N04 | P1 | 已复现 | 缺索引 + 逐 AP 全表扫描，读放大随规模平方增长 | F08 |
 | N18 | P1 | 已复现 | 轨旁快照计算前端从不使用的 O(N²) `identity_shadow` | 新 |
 | N08 | P2 | 已复现 | Raw 归档每次保存都在全局锁内解析全部历史清单 | F01/F03 |
@@ -139,6 +139,19 @@ AOCI 索引中 `ap_identity_repository.py` 条目仍写“漂移即整体失败�
 每个失败 AP 约 630–800 字节，阈值大约在 **1300–1900 个失败 AP**。部分成功的大任务也会被同样判失败。
 
 **建议**：终态帧只带计数和前 N 条失败（如 200 条），完整清单写入 DB 或结果文件。
+
+**后续修复（本分支）**：双层处理，完整清单原本已在业务库与会话 `session_meta.json` 中，不新增存储：
+
+1. **源头截断**：`run_trackside_ap_optical_update`（`services/rail_transit/trackside_ap_update_job.py`）对 `failures/skipped/warnings/port_errors/persistence_errors` 只返回前 200 条（`TERMINAL_DETAIL_LIMIT`），并新增 `failures_total/failures_truncated/skipped_total/skipped_truncated/warnings_truncated/port_errors_truncated/persistence_errors_truncated`；既有计数（`failed_count/skipped_count/warning_count` 等）不变，任务详情仍按计数展示，明细列表展示前 200 条。
+2. **Worker 兜底收缩**：`background_worker` 写终态帧超限时先调用 `worker_protocol.shrink_event_to_fit` 收缩重发——逐级把列表截断到 50/10/0 条、字符串封顶 4096 字符，事件顶层 `frame_truncated` 记录每个被截字段的原始长度；事件类型、业务终态（`terminal_state`）与全部计数保留，退出码按原结果（成功 0/取消 2/失败 1）。收缩后仍超限（例如单个巨型字典）才维持原有 `WORKER_PROTOCOL_CORRUPTED` 小帧兜底。宿主侧对真正超限帧的拒绝逻辑不变。
+
+验证（Linux 沙箱、Python 3.11、假结果）：
+
+- 新增回归测试 3 个，修复前全部失败、修复后通过：轨旁 handler 对 5000 条失败/2500 跳过/各 500 条告警与端口错误只回 200 条且总数与截断标志正确、终态帧小于 1 MiB；Worker 对 5000 条失败的终态帧收缩后保留 `FAILED` 终态与 `failed_count=5000` 并记录 `frame_truncated["result.failures"]=5000`；不可收缩的巨型字典仍回协议错误帧并返回退出码 1。
+- `tests/test_task_center.py` + `tests/test_trackside_ap_web.py`：158 项通过，5 项失败与未修改基线逐项一致（存量环境问题，如 SPA 路由）；`tests/test_wps_trackside_ap_sync.py`、`tests/test_ac_optical_domain_job.py`、三个 job_center 文件共 135 项通过，68 项失败与基线失败集合逐项一致。
+- Ruff：改动文件 21 项，与基线 21 项相同（无新增）。
+
+残余限制：任务详情抽屉只能看到截断后的前 200 条失败/跳过明细（完整清单在会话文件与业务库中，当前无单独下载入口）；Worker 收缩会截断包括 `traceback` 在内的超长字符串（仅发生在终态帧原本必然被丢弃的场景）。未在真实设备/Windows/Python 3.13 验证，未重跑整链 harness。
 
 ---
 

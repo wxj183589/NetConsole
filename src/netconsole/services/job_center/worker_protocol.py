@@ -45,6 +45,72 @@ def encode_event_bytes(event: dict[str, Any]) -> bytes:
     return payload
 
 
+def shrink_event_to_fit(
+    event: dict[str, Any],
+    *,
+    list_limits: tuple[int, ...] = (50, 10, 0),
+    max_string_chars: int = 4096,
+) -> dict[str, Any] | None:
+    """把超限终态帧收缩到可发送：优先保留事件类型、终态与计数字段。
+
+    逐级放宽列表保留条数（默认 50 -> 10 -> 0），超长字符串封顶；每次尝试都
+    把被截断字段的原始长度记录在事件顶层 ``frame_truncated`` 清单中（路径 ->
+    原始长度）。收缩后仍超限返回 None，由调用方走既有协议错误兜底。
+    不修改传入事件。
+    """
+
+    for list_limit in list_limits:
+        truncated: dict[str, int] = {}
+        candidate = _shrink_value(dict(event), "", list_limit, max_string_chars, truncated, depth=0)
+        if not isinstance(candidate, dict):
+            return None
+        if truncated:
+            candidate["frame_truncated"] = dict(truncated)
+        try:
+            encode_event_bytes(candidate)
+        except (WorkerProtocolFrameTooLarge, TypeError, ValueError):
+            continue
+        return candidate
+    return None
+
+
+def _shrink_value(
+    value: Any,
+    path: str,
+    list_limit: int,
+    max_string_chars: int,
+    truncated: dict[str, int],
+    *,
+    depth: int,
+) -> Any:
+    if depth > 8:
+        return value
+    if isinstance(value, list):
+        if len(value) > list_limit:
+            truncated[path] = len(value)
+            value = value[:list_limit]
+        return [
+            _shrink_value(item, f"{path}[]", list_limit, max_string_chars, truncated, depth=depth + 1)
+            for item in value
+        ]
+    if isinstance(value, dict):
+        return {
+            str(key): _shrink_value(
+                item,
+                f"{path}.{key}" if path else str(key),
+                list_limit,
+                max_string_chars,
+                truncated,
+                depth=depth + 1,
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, str) and len(value) > max_string_chars:
+        truncated[path] = len(value)
+        return value[:max_string_chars]
+    return value
+
+
 def write_event(event: dict[str, Any], stream: BinaryIO | TextIO | None = None) -> None:
     payload = encode_event_bytes(event)
     with _PROTOCOL_WRITE_LOCK:

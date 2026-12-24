@@ -1576,6 +1576,111 @@ def test_trackside_update_job_calls_existing_collection_service(monkeypatch, tmp
     assert identity_rebuilds == ["trackside_ap_optical_refresh_succeeded"]
 
 
+def test_trackside_update_job_bounds_terminal_lists_for_worker_frame(monkeypatch, tmp_path: Path) -> None:
+    from netconsole.services.job_center.job_events import finished_event
+    from netconsole.services.job_center.worker_protocol import (
+        WORKER_PROTOCOL_MAX_FRAME_BYTES,
+        encode_event_bytes,
+    )
+
+    monkeypatch.setattr(trackside_ap_update_job, "Database", lambda _path: object())
+    monkeypatch.setattr(trackside_ap_update_job, "DeviceRepository", lambda _database: object())
+    monkeypatch.setattr(trackside_ap_update_job, "load_trackside_ap_business_snapshot", lambda *_args, **_kwargs: _snapshot())
+    monkeypatch.setattr(
+        trackside_ap_update_job,
+        "ApIdentityQueryService",
+        lambda _database: SimpleNamespace(rebuild_index=lambda _reason: None),
+    )
+    failure_message = "设备连接超时，命令执行失败，请检查网络连通性与设备凭据配置后重试"
+
+    fake_result = SimpleNamespace(
+        session_id="session-large",
+        status="FAILED",
+        scope="all",
+        target_label="",
+        success_count=0,
+        failed_count=5000,
+        skipped_count=2500,
+        actionable_skipped_count=2500,
+        ignored_skipped_count=0,
+        skipped_reason_counts={"connection_incomplete": 2500},
+        skipped=[
+            trackside_optical_collection.TracksideSkippedTarget(
+                f"AP-{index:05d}", "AP", "connection_incomplete", f"10.0.{index // 250}.{index % 250}"
+            )
+            for index in range(2500)
+        ],
+        target_count=7500,
+        concurrency=20,
+        requested_concurrency=20,
+        effective_concurrency=20,
+        platform_concurrency_limit=64,
+        fit_ap_effective_concurrency=20,
+        fit_ap_round_summaries=[],
+        fit_ap_resource_count=7500,
+        fit_ap_optical_success_count=0,
+        fit_ap_optical_failed_count=5000,
+        candidate_ap_interface_count=0,
+        current_lldp_port_count=0,
+        preserved_lldp_port_count=0,
+        warning_count=500,
+        warning_reason_counts={"switch_interface_snapshot_invalid": 500},
+        warnings=[failure_message for _ in range(500)],
+        port_errors=[
+            {"device_uuid": f"sw-{index}", "device_name": f"SW-{index}", "interface_name": "XGE1/0/1",
+             "capability": "optical", "error_code": "timeout", "message": failure_message}
+            for index in range(500)
+        ],
+        failure_reason_counts={"fit_ap_collection_failed": 5000},
+        failures=[
+            {
+                "target_type": "FIT_AP",
+                "device_uuid": f"ap-{index:05d}",
+                "device_name": f"AP-{index:05d}",
+                "host": "10.0.0.1",
+                "stage": "trackside_ap.fit_ap.collect",
+                "exception_type": "ConnectTimeout",
+                "message": failure_message,
+                "reason_code": "connect_timeout",
+                "duration_ms": 15000,
+            }
+            for index in range(5000)
+        ],
+        fit_ap_resource_failed_count=0,
+    )
+
+    monkeypatch.setattr(
+        trackside_ap_update_job,
+        "collect_trackside_optical",
+        lambda *_args, **_kwargs: fake_result,
+    )
+    context = JobContext(
+        "task-large",
+        "trackside_ap_optical_update",
+        {"site_name": "demo", "db_path": str(tmp_path / "site.sqlite")},
+        lambda *_args: None,
+        lambda: False,
+        PathResolver(app_root=tmp_path, data_root=tmp_path),
+    )
+
+    result = trackside_ap_update_job.run_trackside_ap_optical_update(context)
+
+    assert len(result["failures"]) == 200
+    assert result["failures_total"] == 5000
+    assert result["failures_truncated"] is True
+    assert len(result["skipped"]) == 200
+    assert result["skipped_truncated"] is True
+    assert result["skipped_count"] == 2500
+    assert len(result["warnings"]) == 200
+    assert result["warnings_truncated"] is True
+    assert len(result["port_errors"]) == 200
+    assert result["port_errors_truncated"] is True
+    assert result["failed_count"] == 5000
+    assert result["terminal_state"] == "FAILED"
+    event = finished_event("task-large", result, terminal_state=result["terminal_state"])
+    assert len(encode_event_bytes(event)) < WORKER_PROTOCOL_MAX_FRAME_BYTES
+
+
 def test_fit_ap_failure_details_keep_ap_identity_separate_from_ac() -> None:
     details = trackside_optical_collection._fit_ap_failure_details(
         [
