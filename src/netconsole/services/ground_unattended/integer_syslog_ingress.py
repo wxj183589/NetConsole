@@ -263,6 +263,11 @@ class IntegerSyslogIngress:
         self._tcp_framing_rejections = 0
         self._tcp_truncated_octet_frames = 0
         self._tcp_receive_errors = 0
+        self._tcp_active_connections = 0
+        self._tcp_accepted_connections = 0
+        self._traffic = {transport.value: dict(received_records=0, received_payload_bytes=0,
+            raw_confirmed_records=0, raw_confirmed_payload_bytes=0, rejected_before_admission=0)
+            for transport in IntegerSyslogTransport}
         self._failure_code: str | None = None
         self._capacity_rejections = 0
         self._rejected_before_admission = 0
@@ -308,6 +313,32 @@ class IntegerSyslogIngress:
                 **({"unconfirmed_records": self._unconfirmed_records} if self._unconfirmed_records else {}),
                 **({"drain_timeout_count": self._drain_timeout_count} if self._drain_timeout_count else {}),
             }
+
+    def traffic_snapshot(self) -> dict[str, object]:
+        """Application-observed complete payloads versus exact durable receipts.
+
+        Neither frame bytes nor handler counts are network loss estimates.
+        Active TCP handlers include received records still draining to Raw.
+        """
+        with self._lock:
+            tcp = dict(self._traffic["TCP"], active_connections=self._tcp_active_connections,
+                       accepted_connections=self._tcp_accepted_connections)
+            return {"TCP":tcp, "UDP":dict(self._traffic["UDP"])}
+
+    def _report_connection(self, opened: bool) -> None:
+        with self._lock:
+            if opened:
+                self._tcp_active_connections += 1
+                self._tcp_accepted_connections += 1
+            else:
+                self._tcp_active_connections -= 1
+
+    def _count_payload(self, transport, size, *, confirmed=False):
+        # Caller holds the short state lock; no disk or per-frame object cache.
+        counts = self._traffic[transport.value]
+        key = "raw_confirmed" if confirmed else "received"
+        counts[key+"_records"] += 1
+        counts[key+"_payload_bytes"] += size
 
     @property
     def availability(self) -> str:
@@ -369,6 +400,7 @@ class IntegerSyslogIngress:
             "stop_requested": self._stop,
             "submit": self._submit_frame,
             "report_rejection": self._report_rejection,
+            "report_connection": self._report_connection,
         }
         if callable(getattr(self._durable, "persist_batch", None)):
             callbacks.update(submit_batch=self._submit_tcp_batch, batch_limit=_GROUP_RECORDS)
@@ -789,6 +821,9 @@ class IntegerSyslogIngress:
     def _group_handoff_records(self, records, *, received_scope=None):
         if not 1 <= len(records) <= _GROUP_RECORDS:
             raise ValueError("native Syslog group exceeds record budget")
+        with self._lock:
+            for payload, _, _, transport, _ in records:
+                self._count_payload(transport,len(payload))
         condition = self._batch_condition
         with condition:
             # Existing bounded TCP/UDP workers wait here instead of accepting
@@ -813,6 +848,8 @@ class IntegerSyslogIngress:
                     }
                 )):
                     self._rejected_before_admission = min(self._rejected_before_admission + len(records), 2**63 - 1)
+                    for _, _, _, transport, _ in records:
+                        self._traffic[transport.value]["rejected_before_admission"] += 1
                     return (None,) * len(records)
                 first = _positive_integer(self._sequence + 1, "sequence")
                 self._sequence = _positive_integer(self._sequence + len(records), "sequence")
@@ -852,6 +889,9 @@ class IntegerSyslogIngress:
             self._fail_closed(f"INTEGER_SYSLOG_DURABILITY_UNCONFIRMED: {type(exc).__name__}: {exc}",
                               code="DURABILITY_UNCONFIRMED")
         else:
+            with self._lock:
+                for frame in group:
+                    self._count_payload(frame.envelope.transport,len(frame.envelope.payload),confirmed=True)
             try:
                 for frame, receipt in zip(group, receipts):
                     self._publish(frame.envelope, receipt)
@@ -886,12 +926,14 @@ class IntegerSyslogIngress:
         # mutex is held across Raw fsync, the durable receipt, or publication.
         # Stop may revoke admission while the one already admitted frame drains.
         with self._lock:
+            self._count_payload(transport,len(payload))
             admission = self._admission
             if self._stop.is_set() or self._state not in {
                 IntegerSyslogIngressState.RUNNING,
                 IntegerSyslogIngressState.PARTIAL,
             } or admission is None:
                 self._rejected_before_admission = min(self._rejected_before_admission + 1, 2**63 - 1)
+                self._traffic[transport.value]["rejected_before_admission"] += 1
                 return None
             sequence = _positive_integer(self._sequence + 1, "sequence")
             self._sequence = sequence
@@ -922,6 +964,8 @@ class IntegerSyslogIngress:
                 code="DURABILITY_UNCONFIRMED",
             )
             return None
+        with self._lock:
+            self._count_payload(transport,len(payload),confirmed=True)
         try:
             self._publish(envelope, receipt)
         except Exception as exc:  # noqa: BLE001 - publication failures must fail closed

@@ -325,6 +325,67 @@ describe('mature Syslog native page', () => {
     } finally { wrapper.unmount() }
   })
 
+  it('polls actual protocol traffic without blocking stop and ignores stale in-flight statistics',async()=>{
+    vi.useFakeTimers({toFake:['setInterval','clearInterval']})
+    const received=(n:number,confirmed:number)=>({received_records:n,received_payload_bytes:n*10,
+      raw_confirmed_records:confirmed,raw_confirmed_payload_bytes:confirmed*10,rejected_before_admission:0})
+    const running={...readyStatus,runtime_owner:true,runtime_admission:false,state:'RUNNING',
+      tcp_address:{host:'127.0.0.1',port:5514},udp_address:{host:'127.0.0.1',port:5514}}
+    const initial={...running,traffic:{TCP:{...received(1,0),active_connections:1,accepted_connections:1},UDP:received(2,1)}}
+    const update={...running,traffic:{TCP:{...received(3,2),active_connections:2,accepted_connections:3},UDP:received(4,2)}}
+    const stopped={...readyStatus,runtime_owner:true,runtime_admission:true,state:'STOPPED',
+      traffic:{TCP:{...received(3,3),active_connections:0,accepted_connections:3},UDP:received(4,4)}}
+    let completePoll!:(value:unknown)=>void
+    nativeApi.status.mockResolvedValueOnce(initial).mockResolvedValueOnce(update)
+      .mockImplementationOnce(()=>new Promise(resolve=>{completePoll=resolve}))
+    nativeApi.stop.mockResolvedValue(stopped)
+    const wrapper=shallowMount(SyslogPage)
+    try{
+      await flushPromises()
+      const stats=()=>wrapper.get('[data-testid="mature-syslog-traffic"]').text()
+      expect(stats()).toContain('活动接收连接 1 / 累计接纳 1')
+      expect(stats()).toContain('0 条 / 0 B')
+      await vi.advanceTimersByTimeAsync(2000);await flushPromises()
+      expect(stats()).toContain('活动接收连接 2 / 累计接纳 3')
+      expect(stats()).toContain('3 条 / 30 B')
+      await vi.advanceTimersByTimeAsync(2000);await flushPromises()
+      const signal=nativeApi.status.mock.calls[2]![2] as AbortSignal
+      const vm=wrapper.vm as unknown as {performNative:(operation:'stop')=>Promise<void>}
+      await vm.performNative('stop');await flushPromises()
+      expect(signal.aborted).toBe(true)
+      expect(nativeApi.stop).toHaveBeenCalledTimes(1)
+      expect(stats()).toContain('活动接收连接 0 / 累计接纳 3')
+      completePoll(update);await flushPromises()
+      expect(stats()).toContain('活动接收连接 0 / 累计接纳 3')
+      await vi.advanceTimersByTimeAsync(4000);await flushPromises()
+      expect(nativeApi.status).toHaveBeenCalledTimes(3)
+      setActiveSiteContext({site_id:'99',display_name:'Other site',revision:'r2'})
+      await flushPromises()
+      expect(wrapper.find('[data-testid="mature-syslog-traffic"]').exists()).toBe(false)
+    }finally{wrapper.unmount();vi.useRealTimers()}
+  })
+
+  it('refreshes the latest sealed scope once when another product entry stops the listener',async()=>{
+    vi.useFakeTimers({toFake:['setInterval','clearInterval']})
+    const running={...readyStatus,runtime_owner:true,runtime_admission:false,state:'RUNNING',
+      tcp_address:{host:'127.0.0.1',port:5514},udp_address:{host:'127.0.0.1',port:5514}}
+    const stopped={...readyStatus,runtime_owner:true,runtime_admission:true,state:'STOPPED'}
+    nativeApi.status.mockResolvedValueOnce(running).mockResolvedValueOnce(stopped)
+    nativeApi.historyScope.mockResolvedValueOnce(historyScope).mockResolvedValueOnce({...historyScope,segment_id:'11'})
+    const wrapper=shallowMount(SyslogPage)
+    try{
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(2000);await flushPromises()
+      expect(nativeApi.status).toHaveBeenCalledTimes(2)
+      expect(nativeApi.historyScope).toHaveBeenCalledTimes(2)
+      expect(wrapper.text()).toContain('已停止')
+      const vm=wrapper.vm as unknown as {nativeHistoryScope:{segmentId:string}}
+      expect(vm.nativeHistoryScope.segmentId).toBe('11')
+      await vi.advanceTimersByTimeAsync(4000);await flushPromises()
+      expect(nativeApi.status).toHaveBeenCalledTimes(2)
+    }finally{wrapper.unmount();vi.useRealTimers()}
+  })
+
   it('states the bounded older recovery continuation without claiming all prior runs recovered',async()=>{
     nativeApi.status.mockResolvedValue({...readyStatus,runtime_owner:true,runtime_admission:true,
       finalization_recovery:{state:'UNCONFIRMED',promoted_segments:0,examined_runs:4,unconfirmed_runs:4,more_candidates:true,checkpoint_state:'VERIFIED'}})

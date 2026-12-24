@@ -272,6 +272,8 @@ def test_missing_or_invalid_receipt_never_publishes_received_bytes() -> None:
     assert published == []
     assert [item.payload for item in durable.envelopes] == [payload]
     assert "DURABILITY_UNCONFIRMED" in (ingress.last_error or "")
+    assert ingress.traffic_snapshot()["UDP"]=={"received_records":1,"received_payload_bytes":len(payload),
+        "raw_confirmed_records":0,"raw_confirmed_payload_bytes":0,"rejected_before_admission":0}
 
 
 def test_transport_independent_handoff_preserves_labeled_bytes_and_scope_sequence() -> None:
@@ -723,6 +725,8 @@ def test_native_tcp_connection_capacity_is_reported_without_claiming_record_loss
             # Connection rejection does not establish how many frames sender lost.
             assert ingress.loss_snapshot()["capacity_rejections"] == 0
             assert ingress.loss_snapshot()["rejected_before_admission"] == 0
+            _wait_for(lambda: ingress.traffic_snapshot()["TCP"]["active_connections"]==32)
+            assert ingress.traffic_snapshot()["TCP"]["accepted_connections"]==32
             clients[0].sendall(b"3 TCP")
             udp = sockets.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
             udp.sendto(b"UDP", address)
@@ -731,6 +735,10 @@ def test_native_tcp_connection_capacity_is_reported_without_claiming_record_loss
             assert ingress.stop(timeout=2)
             assert ingress.loss_snapshot().get("tcp_connections_rejected_at_capacity") == 1
             assert not ingress.loss_snapshot().get("failure_code")
+            assert ingress.traffic_snapshot()["TCP"]=={"received_records":1,"received_payload_bytes":3,
+                "raw_confirmed_records":1,"raw_confirmed_payload_bytes":3,"rejected_before_admission":0,
+                "active_connections":0,"accepted_connections":32}
+            assert ingress.traffic_snapshot()["UDP"]["raw_confirmed_records"]==1
     finally:
         ingress.stop()
 

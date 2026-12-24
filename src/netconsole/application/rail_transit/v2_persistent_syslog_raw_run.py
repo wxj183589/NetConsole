@@ -118,6 +118,7 @@ class _PersistentSyslogRawRun:
         self._directory_id = run_id
         self._reserved_ids = frozenset(directory_ids)
         self._lock = Lock()
+        self._storage_lock = Lock()  # Publish only verified counters; status never waits for disk flush.
         self._state = "READY"
         self._segments = 0
         self._records = 0
@@ -193,11 +194,12 @@ class _PersistentSyslogRawRun:
                     self._finish_collection_entry(admission, outcome="FAILED", error_code="SYSLOG_RAW_SEGMENT_FAILED")
                 self._state = "FAILED"
                 raise
-            self._segments = next_segment
-            self._records += len(envelopes)
-            self._payload_bytes += sum(receipt.raw_byte_length for receipt in receipts)
-            self._raw_file_bytes += len(raw)
-            self._receipt_file_bytes += len(receipt)
+            with self._storage_lock:
+                self._segments = next_segment
+                self._records += len(envelopes)
+                self._payload_bytes += sum(receipt.raw_byte_length for receipt in receipts)
+                self._raw_file_bytes += len(raw)
+                self._receipt_file_bytes += len(receipt)
             self._tail = slot, seal
             self._chain = chain
             if admission is not None:
@@ -235,7 +237,8 @@ class _PersistentSyslogRawRun:
                         handle, self._root.api.snapshot_length(handle, _CLOSE_LIMIT),
                     ) != payload:
                         raise ValueError("Syslog closed run marker changed after native flush")
-                self._close_marker_bytes = len(payload)
+                with self._storage_lock:
+                    self._close_marker_bytes = len(payload)
                 for start in range(0,len(self._collection_entries),NATIVE_SYSLOG_RAW_FINALIZATION_BATCH):
                     chunk = self._collection_entries[start:start+NATIVE_SYSLOG_RAW_FINALIZATION_BATCH]
                     finish_native_syslog_raw_batch(self._collection_site,tuple(
@@ -249,10 +252,11 @@ class _PersistentSyslogRawRun:
             except BaseException:
                 self._state = "FAILED"
                 raise
-            self._closed = ClosedSyslogRawRun(
-                self._directory_id, marker_id, sha256(payload).hexdigest(),
-                self._segments, self._records, self._chain,
-            )
+            with self._storage_lock:
+                self._closed = ClosedSyslogRawRun(
+                    self._directory_id, marker_id, sha256(payload).hexdigest(),
+                    self._segments, self._records, self._chain,
+                )
             self._state = "CLOSED"
             return self._closed
 
@@ -262,7 +266,7 @@ class _PersistentSyslogRawRun:
         Failed/unverified files are preserved but not counted. No directory scans,
         and no assumption of successful stop or complete site retention.
         """
-        with self._lock:
+        with self._storage_lock:
             return {
                 "sealed_segments": self._segments,
                 "sealed_records": self._records,

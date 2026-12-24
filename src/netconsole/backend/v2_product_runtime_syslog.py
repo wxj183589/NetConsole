@@ -104,6 +104,10 @@ class ProductRuntimeSyslog:
         return dict(self._finalization_recovery)
 
     @property
+    def traffic_snapshot(self):
+        return self._owner.traffic_snapshot if self._owner is not None else {}
+
+    @property
     def storage_snapshot(self):
         return self._owner.storage_snapshot if self._owner is not None else {}
 

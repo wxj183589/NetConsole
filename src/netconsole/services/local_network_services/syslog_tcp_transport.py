@@ -35,6 +35,18 @@ class _IntegerSyslogTcpServer(TcpServer):
             # unstarted thread or omit a late-dispatched handler.
             super().process_request(request, client_address)
 
+    def finish_request(self, request, client_address):
+        # Only bounded, actually started handlers count. Capacity-rejected
+        # sockets never enter this method; active includes drain-in-progress.
+        report = self.report_syslog_connection
+        if report is not None:
+            report(True)
+        try:
+            super().finish_request(request, client_address)
+        finally:
+            if report is not None:
+                report(False)
+
     def close_for_ingress(self) -> tuple[Thread, ...]:
         with self._dispatch_lock:
             self._ingress_closed = True
@@ -158,6 +170,7 @@ def open_integer_syslog_tcp(
     stop_requested: Event,
     submit: Callable[[bytes, tuple[str, int], str], bool],
     report_rejection: Callable[[tuple[str, int], str], None],
+    report_connection: Callable[[bool], None] | None = None,
     submit_batch: Callable[[tuple[tuple[bytes, int], ...], tuple[str, int]], bool] | None = None,
     batch_limit: int = 1,
     max_payload: int = 65_535,
@@ -186,6 +199,7 @@ def open_integer_syslog_tcp(
     server.submit_syslog_batch = submit_batch
     server.syslog_batch_limit = batch_limit
     server.report_syslog_rejection = report_rejection
+    server.report_syslog_connection = report_connection
     try:
         server.server_bind()
         server.server_activate()

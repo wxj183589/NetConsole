@@ -403,6 +403,10 @@ class IntegerSyslogDesktopRuntime:
         return loss
 
     @property
+    def traffic_snapshot(self):
+        return self._ingress.traffic_snapshot()
+
+    @property
     def storage_snapshot(self) -> dict[str, int | bool]:
         return self._native.storage_snapshot() if self._native is not None else {}
 

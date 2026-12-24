@@ -1343,6 +1343,7 @@ def open_v2_persistent_catalog(
                 "loss": dict(loss),
                 **({"runtime_owner": True, "runtime_admission": application.runtime_admission,
                     "storage": application.storage_snapshot,
+                    "traffic": application.traffic_snapshot,
                     "bind_errors": application.bind_errors,
                     "confirmed_facts": application.confirmed_fact_count,
                     "finalization_recovery": application.finalization_recovery}
