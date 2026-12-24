@@ -1494,6 +1494,10 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
         with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
             udp.bind(("127.0.0.2",0))
             udp.sendto(b"<34>Dec 22 12:00:00 host unknown",("127.0.0.1",config.port))
+        # The fixture needs two distinct durable segments to exercise
+        # partial import replay; concurrent ingress may legally batch both
+        # messages into one segment. Await the first actual task before TCP.
+        _wait(lambda: len(next(row for row in client.get("/api/v2/integer/unattended/tasks",params=params,headers=headers).json()["other_runs"] if row["owner"]=="syslog")["tasks"])==1)
         with socket.create_connection(("127.0.0.1",config.port),timeout=2) as tcp:
             from pathlib import Path
             data=(Path(__file__).parent/"fixtures"/"ground_unattended"/"h3c_mr_syslog_3cd.txt").read_bytes().splitlines()[4]
@@ -1662,6 +1666,32 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
         assert returned["origin"]=="MACHINE_RETURN" and returned["source_id"]==str(registered)
         assert base64.b64decode(returned["original_payload_base64"])==data
         assert doc["summary"]["scanned_committed_rows"]==1
+        ap_query=window|{"device_id":"11","address_id":"22","role":"BACKUP",
+                         "source_id":str(registered),"generation_id":str(gen)}
+        ap_path="/api/v2/integer/history-index/ap-connection-events"
+        ap_response=client.get(ap_path,params=ap_query,headers=headers)
+        assert ap_response.status_code==200,ap_response.text
+        ap=ap_response.json()
+        assert ap["scanned_count"]==1 and not ap["has_more"]
+        observation,=ap["items"]
+        assert observation["origin"]=="MACHINE_RETURN"
+        assert observation["event_kind"]=="ACTIVE_LINK_SWITCH"
+        assert (str(observation["source_id"]),str(observation["generation_id"]))==(str(registered),str(gen))
+        assert (observation["peer_mac"],observation["peer_radio_mac"])==("0200-0000-0002","0200-0000-00b1")
+        assert (observation["previous_peer_mac"],observation["previous_peer_radio_mac"])==("0200-0000-0001","0200-0000-00a1")
+        assert observation["ap_device_id"] is None and observation["ap_identity_state"]=="UNKNOWN"
+        assert observation["historical_role"] is None and observation["current_catalog_role"]=="BACKUP"
+        assert observation["raw_locator"].startswith("machine-transfer/")
+        assert (observation["raw_sha256"],observation["segment_receipt_sha256"])==(returned["raw_sha256"],returned["segment_receipt_sha256"])
+        assert observation["received_ns"]==returned["received_ns"]
+        assert sha256(data).hexdigest()==observation["raw_sha256"]
+        with reopened.hold_site() as (read_site,_root,_held):
+            from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+            binding=read_collection_history_task(read_site,int(observation["task_id"]))
+            assert binding.operation=="SYSLOG" and str(binding.session_id)==str(observation["task_session_id"])
+            assert binding.raw_locator==observation["raw_locator"] and binding.raw_receipt_sha256==observation["segment_receipt_sha256"]
+        no_local=client.get(ap_path,params=ap_query|{"source_id":str(receiver.resolve_target(11,21).source_id)},headers=headers)
+        assert no_local.status_code==200 and not no_local.json()["items"] and no_local.json()["scanned_count"]==1
 
         path="/api/v2/integer/history-index/syslog-unassociated-facts"
         query=window|{"source_ip":"127.0.0.2","mapping_state":"UNMAPPED"}

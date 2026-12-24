@@ -90,6 +90,8 @@ def install_persistent_history_index_route(
     if runtime_admission is not None:
         from netconsole.backend.v2_wmesh_event_export import install_wmesh_event_export
         install_wmesh_event_export(app,runtime_admission,lease_active=lease_active)
+        from netconsole.backend.v2_ap_connection_history import install_ap_connection_history
+        install_ap_connection_history(app,runtime_admission,lease_active=lease_active)
         from netconsole.backend.v2_history_location_scope import install_history_location_scope
         install_history_location_scope(app,runtime_admission,lease_active=lease_active)
 

@@ -43,6 +43,14 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
     from pathlib import Path
     from netconsole.services.ground_unattended import integer_syslog_ingress
     monkeypatch.setattr(integer_syslog_ingress, "_GROUP_WAIT_SECONDS", 0.075)
+    if additive:
+        # The receive-clock tie is deliberate: the exact compound cursor
+        # must retain every message, including across different runs.
+        from time import time_ns
+        tied_ns=time_ns()
+        monkeypatch.setattr(integer_syslog_ingress,"time_ns",lambda:tied_ns)
+        from netconsole.services.local_network_services import syslog_tcp_transport
+        monkeypatch.setattr(syslog_tcp_transport,"time_ns",lambda:tied_ns)
     from netconsole.services.local_network_services.syslog_facts_parser import _payload_fields
     fixtures=(Path(__file__).parent/"fixtures"/"ground_unattended"/"h3c_mr_syslog_3cd.txt").read_bytes().splitlines()
     datagrams=(fixtures[1],fixtures[3])
@@ -184,6 +192,7 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
     monkeypatch.setattr(replay, "_protected_profile", protected)
     reopened = ProductRuntimeAdmission(owned._selection, owned._receipt, "b"*32)
     low, high = runtime_syslog_test_receive_bounds(leaf)
+    if additive: assert low==high==tied_ns
     params = {"site_id":str(reopened.enrollment.site_id),"requested_launch_id":reopened.launch_id,
               "device_id":"11","address_id":"22","received_from_ns":str(low),
               "received_before_ns":str(high+1),"limit":2}
@@ -231,6 +240,59 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         assert filtered.status_code==200 and filtered.json()["summary"]["matched_rows"]==1
         assert client.get(path,params=export_scope|{"role":"PRIMARY"},headers=headers).status_code==403
         assert client.get(path,params=export_scope|{"device_id":"99"},headers=headers).status_code==403
+        # Ordinary AP connection History reads the same cold Raw/Tasks/Facts
+        # evidence. The scan advances on the committed raw cursor even when
+        # a page contains only an unrelated message.
+        ap_endpoint="/api/v2/integer/history-index/ap-connection-events"
+        ap_query={k:v for k,v in params.items() if k!="limit"}|{"role":"BACKUP","scan_limit":1}
+        assert client.get(ap_endpoint,params=ap_query).status_code==401
+        assert client.get(ap_endpoint,params=ap_query|{"site_id":"999"},headers=headers).status_code==409
+        assert client.get(ap_endpoint,params=ap_query|{"role":"PRIMARY"},headers=headers).status_code==403
+        assert client.get(ap_endpoint,params=ap_query|{"source_id":"1"},headers=headers).status_code==400
+        assert client.get(ap_endpoint,params=ap_query|{"after_session_id":"1"},headers=headers).status_code==400
+        seen=[];scanned=0;continuation={};empty=0
+        while True:
+            observed=client.get(ap_endpoint,params=ap_query|continuation,headers=headers)
+            assert observed.status_code==200,observed.text
+            assert observed.headers["cache-control"]=="no-store"
+            ap_page=observed.json()
+            assert ap_page["time_basis"]=="ORIGINAL_RECEIVED_NS_BEFORE_EXCLUSIVE"
+            assert ap_page["projection"]=="REPORTED_WMESH_EVENTS_ONLY_NOT_CONNECTION_STATE"
+            assert ap_page["cursor_scope"]=="SCANNED_MAPPED_SYSLOG_ROWS_NOT_RETURNED_EVENTS"
+            assert ap_page["scanned_count"]==1
+            scanned+=ap_page["scanned_count"]
+            seen.extend(ap_page["items"])
+            empty+=int(not ap_page["items"])
+            if not ap_page["has_more"]:
+                assert ap_page["next_cursor"] is None
+                break
+            next_cursor={f"after_{key}":str(value) for key,value in ap_page["next_cursor"].items()}
+            assert next_cursor!=continuation and scanned<4
+            continuation=next_cursor
+        assert scanned==4 and empty==1 and len(seen)==3
+        assert {item["event_kind"] for item in seen}=={"LINK_UP","LINK_DOWN","ACTIVE_LINK_SWITCH"}
+        expected={(str(row["session_id"]),str(row["raw_stream_id"]),str(row["sequence"])):row for row in doc["items"]}
+        for item in seen:
+            row=expected[(str(item["raw_session_id"]),str(item["raw_stream_id"]),str(item["sequence"]))]
+            assert (item["received_ns"],item["raw_sha256"],item["segment_receipt_sha256"])==(row["received_ns"],row["raw_sha256"],row["segment_receipt_sha256"])
+            assert (str(item["source_id"]),str(item["generation_id"]))==(row["source_id"],row["generation_id"])
+            assert item["origin"]=="NATIVE_CAPTURE" and item["raw_locator"].startswith("syslog/")
+            assert item["ap_device_id"] is None and item["ap_identity_state"]=="UNKNOWN"
+            assert item["historical_role"] is None and item["current_catalog_role"]=="BACKUP"
+            from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+            from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+            from threading import Event
+            binding=read_collection_history_task(_ReadOnlySite(leaf,reopened.enrollment.site_id,Event()),int(item["task_id"]))
+            assert binding.operation=="SYSLOG" and str(binding.session_id)==str(item["task_session_id"])
+            assert binding.raw_locator==item["raw_locator"] and binding.raw_receipt_sha256==item["segment_receipt_sha256"]
+        selected_source={"source_id":str(seen[0]["source_id"]),"generation_id":str(seen[0]["generation_id"])}
+        full=client.get(ap_endpoint,params=ap_query|selected_source|{"scan_limit":32},headers=headers)
+        assert full.status_code==200 and full.json()["items"]==seen
+        other=client.get(ap_endpoint,params=ap_query|selected_source|{"generation_id":str(int(seen[0]["generation_id"])+1)},headers=headers)
+        assert other.status_code==200 and not other.json()["items"] and other.json()["has_more"]
+        assert other.json()["next_cursor"] is not None
+        forged=client.get(ap_endpoint,params=ap_query|continuation|{"after_sequence":"999999"},headers=headers)
+        assert forged.status_code==403
         from netconsole.backend import v2_wmesh_event_export as wmesh_export
         with monkeypatch.context() as patch:
             patch.setattr(wmesh_export,"_PAGE",2)
@@ -283,6 +345,7 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         with pytest.raises(ValueError):
             export.build_enrolled_unattended_history_export(reopened,**selection)
         assert client.get(endpoint,params=params,headers=headers).status_code == 503
+        assert client.get(ap_endpoint,params=ap_query|{"scan_limit":32},headers=headers).status_code==503
         denied=client.get(export_endpoint,params=query,headers=headers)
         assert denied.status_code==409 and "content-disposition" not in denied.headers
         raw_path.write_bytes(original)

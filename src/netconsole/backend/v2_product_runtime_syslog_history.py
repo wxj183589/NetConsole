@@ -144,10 +144,11 @@ def read_enrolled_syslog_page(runtime, *, device_id=None, address_id=None, sourc
 
 def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id=None,source_ip=None,mapping_state=None,
                                   received_from_ns,received_before_ns,after=None,limit=32,include_origins=False,
-                                  include_radio_events=False,include_original_payloads=False):
+                                  include_radio_events=False,include_original_payloads=False,include_collection_evidence=False):
     """Same bounded exact reader under caller-held native lease; export keeps one stopped lease across every page."""
     from netconsole.repositories.v2_integer_catalog import IntegerCatalog
-    if not site.active() or include_original_payloads and not include_radio_events:
+    if (not site.active() or include_original_payloads and not include_radio_events
+            or include_collection_evidence and not include_original_payloads):
         raise PermissionError("exact active Syslog history scope required")
     with _protected_profile(runtime._selection.location.directory) as control, ExitStack() as proofs:
         location = runtime._selection.location
@@ -173,6 +174,7 @@ def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id
         origins = {}
         radio = {}
         originals={}
+        collections={}
         for row in rows:
             session_id, stream_id, _sequence, run_id, segment_id = row[:5]
             groups.setdefault((run_id, session_id, stream_id, segment_id), []).append(row)
@@ -216,6 +218,8 @@ def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id
                 if include_original_payloads:
                     raw_by_sequence={item[2]:payload for item,payload in zip(full,payloads,strict=True)}
                     for row in selected: originals[row[:5]]=(raw_by_sequence[row[2]],source)
+                if include_collection_evidence:
+                    for row in selected: collections[row[:5]]=_bound
                 del full, by_sequence
         result=(rows,more)
         if include_origins:
@@ -224,6 +228,8 @@ def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id
             result+= (tuple(radio[row[:5]] for row in rows),)
         if include_original_payloads:
             result+=(tuple(originals[row[:5]] for row in rows),)
+        if include_collection_evidence:
+            result+=(tuple(collections[row[:5]] for row in rows),)
         return result
 
 
