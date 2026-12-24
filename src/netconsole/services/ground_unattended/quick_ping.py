@@ -748,7 +748,9 @@ class QuickPingService:
             self._maintenance_stop.set()
             runs = tuple(self._runs.values())
         for run in runs:
-            if run._thread is not None and run._thread.is_alive() and run.state in {"RUNNING", "STOPPING"}:
+            if run._thread is not None and run._thread.is_alive() and run.state in {
+                "QUEUED", "STARTING", "RUNNING", "STOPPING"
+            }:
                 # Signal every locally owned run before spending the shared
                 # wait budget on any one child.
                 self.stop(run.run_id, wait_seconds=0)

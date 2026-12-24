@@ -774,6 +774,38 @@ def test_quick_ping_close_visits_active_runs_older_than_list_window(tmp_path: Pa
     assert stopped == [old_active.run_id]
 
 
+def test_quick_ping_close_stops_alive_starting_run(tmp_path: Path, monkeypatch) -> None:
+    service = QuickPingService(site_id="demo", output_root=tmp_path, runner=lambda **_: iter(()))
+    target = _target()
+    run = QuickPingRun(
+        run_id="starting-run",
+        site_id="demo",
+        run_date="2026-11-07",
+        targets=(target,),
+        config=QuickPingConfig(),
+        state="STARTING",
+        target_runtime={target.target_ip: {"state": "STARTING"}},
+        _target_stops={target.target_ip: threading.Event()},
+    )
+    stopped: list[str] = []
+
+    class AliveThread:
+        alive = True
+
+        def is_alive(self):
+            return self.alive
+
+        def join(self, *, timeout):
+            assert timeout >= 0
+            self.alive = False
+
+    run._thread = AliveThread()
+    service._runs[run.run_id] = run
+    monkeypatch.setattr(service, "stop", lambda run_id, **kwargs: stopped.append(run_id))
+    service.close()
+    assert stopped == [run.run_id]
+
+
 def test_quick_ping_active_run_limit_is_independent_per_run_concurrency(tmp_path: Path) -> None:
     started: list[int] = []
     all_started = threading.Event()
