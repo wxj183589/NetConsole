@@ -2870,6 +2870,12 @@ onBeforeUnmount(() => {
         <p>站点：{{ nativeDetailRow.site || '未知' }} · {{ nativeDetailRow.planning_state === 'segment_recorded' ? '已登记区间资料' : '未登记区间资料' }}</p>
         <p v-if="nativeDetailRow.association_state === 'reported_ip_match'">已验证 LLDP 关联：{{ nativeDetailRow.device_name }} / {{ nativeDetailRow.interface_name }} · MAC {{ nativeDetailRow.ap_mac || '未知' }}</p>
         <p v-else>没有可确认的当前 LLDP 关联，不推断设备离线。</p>
+        <p v-if="nativeDetailRow.association_state === 'reported_ip_match'">
+          交换机厂商：{{ nativeDetailRow.switch_vendor ?? '未知' }}
+          <template v-if="nativeDetailRow.switch_vendor_source === 'USER_CONFIRMED' && nativeDetailRow.switch_vendor_updated_at_ns">
+            · 已确认设备档案 · {{ nativeTime(nativeDetailRow.switch_vendor_updated_at_ns) }}（档案确认时间，非采集时间）
+          </template>
+        </p>
         <p v-if="nativeDetailRow.switch_port_observed_at_ns">已核实交换机端口观测：链路 {{ nativeDetailRow.link_status ?? '未知' }} · 收光 {{ opticalPower(nativeDetailRow.switch_rx_power) }} dBm · {{ nativeTime(nativeDetailRow.switch_port_observed_at_ns) }}。不代表 AP 在线。</p>
 
         <el-button v-if="nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && canRequestV2NativeCollection('switch-port-inventory', String(nativeDetailRow.switch_device_id), String(nativeDetailRow.switch_address_id))" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy || nativeOpticalReviewBusy" @click="collectNativeSwitchPort">采集交换机端口</el-button>

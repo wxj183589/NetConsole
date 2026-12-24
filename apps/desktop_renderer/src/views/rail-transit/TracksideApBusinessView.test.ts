@@ -1191,7 +1191,8 @@ describe('TracksideApBusinessView mounted behavior', () => {
       switch_device_id: '9007199254740997', switch_address_id: '9007199254740998',
       association_state: 'reported_ip_match', ap_optical_state: 'not_observed',
       lldp_observed_at_ns: '100', ap_optical_observed_at_ns: null,
-      site: 'TEST station', device_name: 'TEST switch', switch_vendor: null, interface_name: 'GE1/0/1',
+      site: 'TEST station', device_name: 'TEST switch', switch_vendor: 'Verified Vendor',
+      switch_vendor_source: 'USER_CONFIRMED', switch_vendor_updated_at_ns: '5000000000', interface_name: 'GE1/0/1',
       link_status: null, ap_mac: 'aa:bb:cc:dd:ee:ff', ap_name: 'TEST AP', switch_rx_power: null,
       switch_optical_status: null, ap_rx_power: null, ap_optical_status: null, updated_at: '100',
     }
@@ -1218,6 +1219,8 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await buttons(wrapper, 'TEST AP')[0].trigger('click')
     await flushPromises()
     expect(buttons(wrapper, '采集当前 LLDP')).toHaveLength(0)
+    expect(wrapper.text()).toContain('交换机厂商：Verified Vendor')
+    expect(wrapper.text()).toContain('档案确认时间，非采集时间')
     expect(wrapper.text()).not.toContain('已核实交换机端口观测：链路 UP')
     await buttons(wrapper, '采集交换机端口')[0].trigger('click')
     await flushPromises()
