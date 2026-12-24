@@ -4,16 +4,26 @@ The inventory deliberately does not migrate, copy, open in write mode, or
 create files below either data root.  It records source tables and V2 target
 tables so a later controlled migration can bind each source to an explicit
 contract instead of guessing from directory names.
+
+Stop writers before running. Metadata checks detect observed drift but do not
+lock the data roots or provide a cross-database snapshot.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
+import stat
+from collections import Counter
+from collections.abc import Iterator
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from netconsole.core.data_root_configuration import read_machine_data_root
 
 V2_DATABASES = ("static.sqlite3", "dynamic.sqlite3", "tasks.sqlite3", "history.sqlite3")
 V1_DATABASES = ("devices.db", "tasks.db")
@@ -37,24 +47,105 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-def _safe_root(value: Path | str, label: str) -> Path:
-    supplied = Path(value).expanduser()
-    if _is_link_or_reparse(supplied) or not supplied.is_dir():
-        raise HistoryInventoryError(f"{label} must be a real directory: {supplied}")
-    root = supplied.resolve()
-    if _is_link_or_reparse(root) or not root.is_dir():
-        raise HistoryInventoryError(f"{label} must be a real directory: {root}")
+def _absolute(value: Path | str) -> Path:
+    path = Path(value).expanduser()
+    if ".." in path.parts or (path.anchor and not path.is_absolute()):
+        raise HistoryInventoryError(f"ambiguous path: {path}")
+    path = path.absolute()
+    if os.name == "nt" and (
+        path.anchor.startswith("\\")
+        or any(":" in part or part.endswith((" ", ".")) for part in path.parts[1:])
+    ):
+        raise HistoryInventoryError(f"expected a local Windows path without aliases: {path}")
+    return path
+
+
+def _path_stat(path: Path) -> os.stat_result | None:
+    """Check every path component before accessing its children."""
+    for component in (*reversed(path.parents), path):
+        try:
+            metadata = component.lstat()
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(metadata.st_mode) or (
+            getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise HistoryInventoryError(f"symlink or reparse point is not allowed: {component}")
+        if component != path and not stat.S_ISDIR(metadata.st_mode):
+            raise HistoryInventoryError(f"path ancestor is not a directory: {component}")
+    return metadata
+
+
+def _protected_roots() -> tuple[Path, ...]:
+    if os.name != "nt":
+        return ()
+    configured = read_machine_data_root()
+    return (Path("D:/NetConsoleData"),) + ((configured.resolve(),) if configured else ())
+
+
+def _reject_production(path: Path, roots: tuple[Path, ...]) -> None:
+    if any(path.is_relative_to(root) or root.is_relative_to(path) for root in roots):
+        raise HistoryInventoryError(f"path overlaps the production data root: {path}")
+
+
+def _safe_root(value: Path | str, label: str, protected: tuple[Path, ...]) -> Path:
+    path = _absolute(value)
+    _reject_production(path, protected)
+    metadata = _path_stat(path)
+    if metadata is None or not stat.S_ISDIR(metadata.st_mode):
+        raise HistoryInventoryError(f"{label} must be a real directory: {path}")
+    root = path.resolve(strict=True)
+    _reject_production(root, protected)
     return root
 
 
-def _is_link_or_reparse(path: Path) -> bool:
-    if path.is_symlink():
-        return True
-    try:
-        attributes = int(getattr(path.lstat(), "st_file_attributes", 0) or 0)
-    except (FileNotFoundError, OSError):
-        return False
-    return bool(attributes & 0x400)
+def _directory_entries(directory: Path) -> Iterator[tuple[Path, os.stat_result]]:
+    metadata = _path_stat(directory)
+    if metadata is None:
+        return
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise HistoryInventoryError(f"expected a directory: {directory}")
+    for child in sorted(directory.iterdir(), key=lambda item: item.name.casefold()):
+        child_metadata = _path_stat(child)
+        if child_metadata is None:
+            raise HistoryInventoryError(f"directory entry changed during inventory: {child}")
+        yield child, child_metadata
+
+
+def _inventory_files(directory: Path, site: Path) -> list[str]:
+    files = []
+    pending = [directory]
+    while pending:
+        for path, metadata in _directory_entries(pending.pop()):
+            if stat.S_ISDIR(metadata.st_mode):
+                pending.append(path)
+            elif stat.S_ISREG(metadata.st_mode):
+                files.append(path.relative_to(site).as_posix())
+    return sorted(files)
+
+
+def _fingerprint(metadata: os.stat_result) -> tuple[int, ...]:
+    return (
+        metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_nlink,
+        metadata.st_mtime_ns, metadata.st_ctime_ns,
+    )
+
+
+def _database_snapshot(path: Path) -> tuple[int, tuple[tuple[int, ...] | None, ...]] | None:
+    database = _path_stat(path)
+    if database is None:
+        return None
+    if not stat.S_ISREG(database.st_mode) or database.st_nlink != 1:
+        raise HistoryInventoryError(f"expected a regular database without hard links: {path.name}")
+    snapshot: list[tuple[int, ...] | None] = [_fingerprint(database)]
+    for suffix in ("-wal", "-journal", "-shm"):
+        sidecar = _path_stat(path.with_name(path.name + suffix))
+        if sidecar is not None and (
+            not stat.S_ISREG(sidecar.st_mode) or sidecar.st_nlink != 1 or sidecar.st_size
+        ):
+            raise HistoryInventoryError(f"SQLite sidecar blocks immutable inventory: {path.name}{suffix}")
+        snapshot.append(_fingerprint(sidecar) if sidecar is not None else None)
+    return database.st_size, tuple(snapshot)
 
 
 def _quote_identifier(value: str) -> str:
@@ -62,28 +153,30 @@ def _quote_identifier(value: str) -> str:
 
 
 def _read_database(path: Path) -> dict[str, Any]:
-    if _is_link_or_reparse(path) or not path.is_file():
-        return {"path": path.name, "status": "MISSING", "tables": []}
     try:
-        uri = f"file:{path.as_posix()}?mode=ro"
-        with sqlite3.connect(uri, uri=True, timeout=5) as connection:
-            connection.row_factory = sqlite3.Row
+        before = _database_snapshot(path)
+        if before is None:
+            return {"path": path.name, "status": "MISSING", "tables": []}
+        uri = f"{path.as_uri()}?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
             connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA temp_store=MEMORY")
+            connection.execute("PRAGMA trusted_schema=OFF")
             tables: list[dict[str, Any]] = []
-            for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-            ):
-                name = str(row[0])
+            names = sorted(
+                str(row[1]) for row in connection.execute("PRAGMA main.table_list")
+                if row[2] == "table" and not row[1].startswith("sqlite_")
+            )
+            for name in names:
                 identifier = _quote_identifier(name)
                 columns = [str(item[1]) for item in connection.execute(f"PRAGMA table_info({identifier})")]
                 count = int(connection.execute(f"SELECT COUNT(*) FROM {identifier}").fetchone()[0])
                 tables.append({"name": name, "rows": count, "columns": columns})
-            return {
-                "path": path.name,
-                "status": "PASS",
-                "bytes": path.stat().st_size,
-                "tables": tables,
-            }
+        if _database_snapshot(path) != before:
+            raise HistoryInventoryError(f"database or sidecar changed during inventory: {path.name}")
+        return {"path": path.name, "status": "PASS", "bytes": before[0], "tables": tables}
+    except HistoryInventoryError as exc:
+        return {"path": path.name, "status": "BLOCKED", "error": str(exc), "tables": []}
     except (OSError, sqlite3.Error) as exc:
         return {"path": path.name, "status": "ERROR", "error": f"{type(exc).__name__}: {exc}", "tables": []}
 
@@ -98,14 +191,7 @@ def _legacy_site(site: Path) -> dict[str, Any]:
     task_tables = _table_map(databases["tasks.db"])
     history_tables = sorted(name for name in device_tables if name.endswith("_history"))
     task_sources = sorted(name for name in V1_TASK_TABLES if name in task_tables)
-    external_root = site / "db" / "history"
-    external_files = []
-    if external_root.is_dir() and not external_root.is_symlink():
-        external_files = sorted(
-            item.relative_to(site).as_posix()
-            for item in external_root.rglob("*")
-            if item.is_file() and not item.is_symlink()
-        )
+    external_files = _inventory_files(site / "db" / "history", site)
     return {
         "site_id": site.name,
         "databases": databases,
@@ -127,13 +213,7 @@ def _v2_site(site: Path) -> dict[str, Any]:
     return {
         "site_id": site.name,
         "databases": databases,
-        "raw_files": sorted(
-            item.relative_to(site).as_posix()
-            for item in (site / "raw").rglob("*")
-            if item.is_file() and not item.is_symlink()
-        )
-        if (site / "raw").is_dir()
-        else [],
+        "raw_files": _inventory_files(site / "raw", site),
         "history_tables": sorted(name for name in history if name in V2_HISTORY_TABLES),
         "target_contract": {
             "four_databases_present": not missing,
@@ -147,18 +227,18 @@ def _v2_site(site: Path) -> dict[str, Any]:
 def inventory_v1_v2_history(v1_root: Path | str, v2_root: Path | str) -> dict[str, Any]:
     """Return a read-only source/target inventory for two explicit roots."""
 
-    legacy_root = _safe_root(v1_root, "V1 root")
-    product_root = _safe_root(v2_root, "V2 root")
-    sites_root = legacy_root / "sites"
-    legacy_sites = (
-        [_legacy_site(site) for site in sorted(sites_root.iterdir(), key=lambda p: p.name.casefold()) if site.is_dir() and not site.is_symlink()]
-        if sites_root.is_dir()
-        else []
-    )
+    protected = _protected_roots()
+    return _inventory(_safe_root(v1_root, "V1 root", protected), _safe_root(v2_root, "V2 root", protected))
+
+
+def _inventory(legacy_root: Path, product_root: Path) -> dict[str, Any]:
+    legacy_sites = [
+        _legacy_site(site) for site, metadata in _directory_entries(legacy_root / "sites")
+        if stat.S_ISDIR(metadata.st_mode)
+    ]
     v2_sites = [
-        _v2_site(site)
-        for site in sorted(product_root.iterdir(), key=lambda p: p.name.casefold())
-        if site.is_dir() and not site.is_symlink()
+        _v2_site(site) for site, metadata in _directory_entries(product_root)
+        if stat.S_ISDIR(metadata.st_mode)
     ]
     source_tables = sorted(
         {table for site in legacy_sites for table in site["legacy_history_tables"]}
@@ -179,6 +259,12 @@ def inventory_v1_v2_history(v1_root: Path | str, v2_root: Path | str) -> dict[st
             "v2_history_target_table_count": len(target_tables),
             "legacy_history_source_tables": source_tables,
             "v2_history_target_tables": target_tables,
+            "v1_database_status_counts": dict(Counter(
+                database["status"] for site in legacy_sites for database in site["databases"].values()
+            )),
+            "v2_database_status_counts": dict(Counter(
+                database["status"] for site in v2_sites for database in site["databases"].values()
+            )),
             "v1_to_v2_import_entrypoint_present": False,
         },
     }
@@ -188,21 +274,42 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--v1-root", type=Path, required=True)
     parser.add_argument("--v2-root", type=Path, required=True)
-    parser.add_argument("--output", type=Path)
+    parser.add_argument("--output", type=Path, help="new file in an existing directory outside both roots")
     return parser
 
 
+def _validated_output(value: Path, roots: tuple[Path, ...], protected: tuple[Path, ...]) -> Path:
+    output = _absolute(value)
+    if any(output.is_relative_to(root) for root in roots):
+        raise HistoryInventoryError(f"output must be outside both data roots: {output}")
+    _reject_production(output, protected)
+    parent = _safe_root(output.parent, "output parent", protected)
+    output = parent / output.name
+    if any(output.is_relative_to(root) for root in roots):
+        raise HistoryInventoryError(f"output must be outside both data roots: {output}")
+    if _path_stat(output) is not None:
+        raise FileExistsError(f"output file already exists: {output}")
+    return output
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
-    report = inventory_v1_v2_history(args.v1_root, args.v2_root)
-    payload = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-    if args.output is None:
-        print(payload, end="")
-    else:
-        output = args.output.expanduser().resolve()
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(payload, encoding="utf-8")
-        print(json.dumps({"output": str(output)}, ensure_ascii=False))
+    parser = _parser()
+    args = parser.parse_args(argv)
+    try:
+        protected = _protected_roots()
+        roots = (_safe_root(args.v1_root, "V1 root", protected), _safe_root(args.v2_root, "V2 root", protected))
+        output = _validated_output(args.output, roots, protected) if args.output is not None else None
+        report = _inventory(*roots)
+        payload = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        if output is None:
+            print(payload, end="")
+        else:
+            output = _validated_output(output, roots, protected)
+            with output.open("x", encoding="utf-8") as handle:
+                handle.write(payload)
+            print(json.dumps({"output": str(output)}, ensure_ascii=False))
+    except (HistoryInventoryError, OSError) as exc:
+        parser.error(str(exc))
     return 0
 
 
