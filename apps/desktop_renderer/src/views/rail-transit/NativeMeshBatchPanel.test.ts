@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   cancel: vi.fn(),
   recover: vi.fn(),
   exact: vi.fn(),
+  save: vi.fn(),
 }))
 vi.mock('../../api/client',async original=>({...await original<typeof import('../../api/client')>(),apiRequest:mocks.exact}))
 vi.mock('../../api/v2IntegerCatalog', async original => ({
@@ -26,6 +27,7 @@ vi.mock('../../platform/runtime', async original => ({
   ...await original<typeof import('../../platform/runtime')>(),
   getRuntimeConfig: () => ({ integerPersistentReadOnly: { siteId: '41', launchId: 'a'.repeat(32) } }),
   getPlatformAdapter: () => ({ recoverV2NativeCollection: mocks.recover }),
+  downloadBackendResource: mocks.save,
 }))
 
 const ElSelect = defineComponent({
@@ -261,6 +263,13 @@ it('opens just the selected recent batch command, shows observations or only Raw
     await wrapper.findAll('[data-testid="native-mesh-batch-history"]')[1]!.trigger('click');await flushPromises()
     expect(wrapper.find('[data-testid="native-mesh-batch-exact-facts"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="native-mesh-batch-exact-summary"]').text()).toContain('仅原始响应已核证')
+    mocks.save.mockResolvedValue({status:'saved'})
+    await wrapper.get('[data-testid="native-mesh-batch-exact-save"]').trigger('click');await flushPromises()
+    expect(mocks.save).toHaveBeenCalledExactlyOnceWith({apiPath:'/api/v2/integer/history-index/mr-mesh/93/result/raw',
+      query:{site_id:'41',requested_launch_id:launch,device_id:'2',address_id:'22',role:'PRIMARY',session_id:'94',receipt_sha256:second.raw_receipt_sha256},
+      suggestedName:'NetConsole-V2-MR-Mesh-2-93.raw',filters:[{name:'原始命令响应',extensions:['raw']}]})
+    expect(wrapper.text()).toContain('完整核证原始响应已保存。')
+
     await wrapper.get('[data-testid="native-mesh-batch-exact-raw"]').trigger('click');await flushPromises()
     await vi.waitFor(()=>expect(wrapper.get('[data-testid="native-mesh-batch-exact-raw-preview"]').text()).toContain(original.trim()))
     tampered=true

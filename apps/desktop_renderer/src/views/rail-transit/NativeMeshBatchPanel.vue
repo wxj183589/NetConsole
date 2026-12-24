@@ -3,9 +3,9 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { getIntegerCatalogDevice, validIntegerId, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail } from '../../api/v2IntegerCatalog'
 import { cancelMeshBatch, startMeshBatch, type V2MeshBatchItemResult, type V2MeshBatchOperation, type V2MeshBatchResult } from '../../api/v2MeshBatch'
 import { activeSiteContext } from '../../stores/siteContext'
-import { getPlatformAdapter, getRuntimeConfig } from '../../platform/runtime'
+import { getPlatformAdapter, getRuntimeConfig,downloadBackendResource } from '../../platform/runtime'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
-import { getNativeMeshExactResult,getNativeMeshExactRaw,type ExactMeshResult,type ExactMeshResultTarget } from '../../api/v2NativeMrHistory'
+import { getNativeMeshExactResult,getNativeMeshExactRaw,meshExactRawDownloadRequest,type ExactMeshResult,type ExactMeshResultTarget } from '../../api/v2NativeMrHistory'
 import { wmeshReceivedUtc } from './nativeWmeshHistory'
 
 const props = withDefaults(defineProps<{
@@ -55,7 +55,8 @@ const historyScope = computed(() => {
   return binding && site && site.siteId === binding.siteId && site.revision === binding.launchId ? binding : undefined
 })
 const exactResult=ref<ExactMeshResult>(),exactError=ref(''),exactLoading=ref(false)
-const rawPreview=ref(''),rawLoading=ref(false)
+const rawPreview=ref(''),rawLoading=ref(false),rawSaving=ref(false),rawSaveNotice=ref('')
+let evidenceGeneration=0
 let evidenceRequest:AbortController|undefined,rawRequest:AbortController|undefined
 const exactTarget=computed<ExactMeshResultTarget|undefined>(()=>{
   const scope=historyScope.value,item=historyTarget.value
@@ -67,6 +68,7 @@ const exactTarget=computed<ExactMeshResultTarget|undefined>(()=>{
     receiptSha256:item.raw_receipt_sha256,outcome:item.status==='observed'?'OBSERVED':'RAW_ONLY',factCount:item.fact_count??null}
 })
 function resetEvidence(){
+  ++evidenceGeneration;rawSaveNotice.value=''
   evidenceRequest?.abort();rawRequest?.abort();evidenceRequest=rawRequest=undefined
   exactResult.value=undefined;exactError.value='';exactLoading.value=false;rawLoading.value=false;rawPreview.value=''
 }
@@ -96,13 +98,24 @@ async function readBatchRaw(){
   }catch(cause){if(rawRequest===controller&&!controller.signal.aborted)exactError.value=String(cause)}
   finally{if(rawRequest===controller)rawLoading.value=false}
 }
+async function saveBatchRaw(){
+  const target=exactTarget.value
+  if(!target||!exactResult.value||rawSaving.value)return
+  rawSaving.value=true;rawSaveNotice.value=''
+  const generation=evidenceGeneration
+  try{
+    const saved=await downloadBackendResource(meshExactRawDownloadRequest(target))
+    if(generation===evidenceGeneration)rawSaveNotice.value=saved.status==='saved'?'完整核证原始响应已保存。':saved.status==='cancelled'?'已取消保存。':'尚未确认完整原始响应保存成功。'
+  }catch{if(generation===evidenceGeneration)rawSaveNotice.value='完整原始响应保存失败，请重新选择文件。'}
+  finally{rawSaving.value=false}
+}
 watch(historyTarget,()=>void readBatchResult(),{flush:'sync'})
 watch([()=>historyScope.value?.siteId,()=>historyScope.value?.launchId],()=>{
   request?.abort();++generation;resolving.value=false;selectedCatalog.value={};selectedIds.value=[];details.value={};addressByDevice.value={}
   historyTarget.value=undefined;items.value=[];resetEvidence()
 },{flush:'sync'})
 onBeforeUnmount(()=>{request?.abort();++generation;resetEvidence()})
-const canStart = computed(() => props.runtimeMode && !props.disabled && !resolving.value && !busy.value
+const canStart = computed(() => props.runtimeMode && !props.disabled && !resolving.value && !busy.value && !rawSaving.value
   && selectedIds.value.length > 0 && selectedIds.value.length <= 64
   && selectedIds.value.every(id => {
     const detail = details.value[id]
@@ -335,6 +348,8 @@ watch(() => props.devices, () => {
           </li>
         </ul>
         <el-button size="small" :disabled="rawLoading" data-testid="native-mesh-batch-exact-raw" @click="readBatchRaw">回放本次核证原始响应</el-button>
+        <el-button size="small" :disabled="rawSaving" :loading="rawSaving" data-testid="native-mesh-batch-exact-save" @click="saveBatchRaw">保存本次完整原始响应</el-button>
+        <p v-if="rawSaveNotice" role="status">{{rawSaveNotice}}</p>
         <pre v-if="rawPreview" class="mesh-batch-raw" data-testid="native-mesh-batch-exact-raw-preview">{{rawPreview}}</pre>
       </template>
       <h4>更多该设备历史（不限本批次）</h4>
