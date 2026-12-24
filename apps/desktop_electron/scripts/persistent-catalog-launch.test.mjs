@@ -1496,7 +1496,7 @@ import {createServer} from 'node:http'
 import {createInterface} from 'node:readline'
 const input=createInterface({input:process.stdin})
 const emit=value=>process.stdout.write(JSON.stringify(value)+'\\n')
-let initial,server
+let initial,server,moveToken
 input.on('line',line=>{
  const msg=JSON.parse(line)
  if(!initial){
@@ -1509,9 +1509,16 @@ input.on('line',line=>{
    server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,selected_static_export:true,selected_static_upgrade:true}))
  } else if(msg.command==='shutdown'){input.close();server.close(()=>emit({event:'closed'}));server.closeAllConnections()}
  else if(msg.command==='preview-selected-static-upgrade'){
-   emit({event:'static-upgrade-preview',request_id:msg.request_id,status:msg.path.endsWith('current.json')?'unchanged':'failed'})
+   if(msg.path.endsWith('moved.json')){
+     moveToken=msg.request_id
+     emit({event:'static-upgrade-preview',request_id:msg.request_id,status:'preview',preview_id:moveToken,
+       preview:{site_id:'8',base_snapshot_sha256:'1'.repeat(64),target_snapshot_sha256:'2'.repeat(64),counts:{organization_moves:1},
+         review:[['organization_moves','Line / Old / Station','Line / New / Station']]}})
+   }else emit({event:'static-upgrade-preview',request_id:msg.request_id,status:msg.path.endsWith('current.json')?'unchanged':'failed'})
  } else if(msg.command==='apply-selected-static-upgrade'){
-   emit({event:'static-upgrade-apply',request_id:msg.request_id,status:'failed'})
+   const approved=moveToken&&msg.preview_id===moveToken
+   moveToken=undefined
+   emit({event:'static-upgrade-apply',request_id:msg.request_id,status:approved?'imported':'failed'})
  }
 })
 `,{mode:0o700})
@@ -1521,6 +1528,11 @@ input.on('line',line=>{
     assert.equal(await owned.previewSelectedStaticUpgrade('D:\\current.json'),'unchanged')
     assert.equal(await owned.previewSelectedStaticUpgrade('D:\\wrong.json'),'failed')
     assert.equal(await owned.applySelectedStaticUpgrade('a'.repeat(32)),'failed')
+    const moved=await owned.previewSelectedStaticUpgrade('D:\\moved.json')
+    assert.deepEqual(moved.preview.counts,{organization_moves:1})
+    assert.deepEqual(moved.preview.review,[['organization_moves','Line / Old / Station','Line / New / Station']])
+    assert.equal(await owned.applySelectedStaticUpgrade(moved.previewId),'imported')
+    assert.equal(await owned.applySelectedStaticUpgrade(moved.previewId),'failed')
     await owned.close();owned=undefined
   } finally {if(owned)await owned.close().catch(()=>undefined);await unlink(executable);await rmdir(root)}
 })

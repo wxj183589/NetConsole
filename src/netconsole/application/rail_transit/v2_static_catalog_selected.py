@@ -174,7 +174,15 @@ def _read_selected_upgrade(path,*,operator,runtime,capture):
         current_orgs={row["org_id"]:row for row in following.records["organizations"]}
         segments={row["segment_id"]:row for row in following.records.get("rail_segments",())}
         review=[]
-        for key in ("site_renames","fit_ap_ac_confirmations","fit_ap_segment_confirmations","device_metadata_confirmations","device_metadata_updates","organization_renames","device_renames","device_retirements","organization_retirements"):
+        def organization_label(rows, org_id):
+            node=rows[org_id]
+            parts=[node["name"]]
+            while node["parent_org_id"] is not None:
+                node=rows[node["parent_org_id"]]
+                parts.append(node["name"])
+            label=" / ".join(reversed(parts))
+            return label[:254]+("…" if len(label)>254 else "")
+        for key in ("site_renames","fit_ap_ac_confirmations","fit_ap_segment_confirmations","device_metadata_confirmations","device_metadata_updates","organization_renames","organization_moves","device_renames","device_retirements","organization_retirements"):
             for after in delta.get(key,()):
                 if len(review)>=8:break
                 if key=="site_renames":
@@ -185,6 +193,8 @@ def _read_selected_upgrade(path,*,operator,runtime,capture):
                     segment=segments[after["segment_id"]]
                     label=(current_orgs[segment["from_org_id"]]["name"]+" → "+current_orgs[segment["to_org_id"]]["name"]+" "+segment["direction"])
                     item=(key,old_devices[after["fit_ap_id"]]["name"],label[:254]+("…" if len(label)>254 else ""))
+                elif key=="organization_moves":
+                    item=(key,organization_label(old_orgs,after["org_id"]),organization_label(current_orgs,after["org_id"]))
                 elif key.startswith("device_metadata_"):
                     existing=old_archives.get(after["device_id"],{})
                     def sample(value):

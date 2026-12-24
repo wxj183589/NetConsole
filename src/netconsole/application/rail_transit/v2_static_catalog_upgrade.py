@@ -1,9 +1,9 @@
 """Versioned complete native V2 Static upgrade.
 
 Both peers must have the exact preceding canonical Static snapshot. A standard
-first-site snapshot is not an upgrade instruction. Existing allocated identities, associations, source bindings, history,
-tasks and Raw are retained. Schema 2 permits explicit safe label updates
-and monotonic retirement; schema 1 remains strictly additive.
+first-site snapshot is not an upgrade instruction. Existing allocated identities, source bindings, history,
+tasks and Raw are retained. Schema 2 permits explicit safe label updates,
+same-line organization moves and monotonic retirement; schema 1 remains strictly additive.
 """
 from contextlib import closing, ExitStack
 from hashlib import sha256
@@ -35,6 +35,50 @@ def _row_key(table,row,columns):
     return (row[columns[0]],row[columns[1]]) if table=="fit_ap_segments" else (row[columns[0]],)
 
 
+def _validate_organization_moves(previous, following, moves):
+    """Apply the ordinary native same-line move rules to exact snapshots.
+
+    A package may include a newly registered target parent, but never guess
+    at a foreign identity or rewrite device, child or engineering references.
+    """
+    old = {row["org_id"]: row for row in previous.records["organizations"]}
+    new = {row["org_id"]: row for row in following.records["organizations"]}
+    old_retired = {row["org_id"] for row in previous.records.get("organization_retirements",())}
+    new_retired = {row["org_id"] for row in following.records.get("organization_retirements",())}
+    def roots(rows,retired):
+        cache={}
+        def root(identity):
+            chain=[]
+            seen=set()
+            while identity not in cache:
+                if identity in seen:
+                    raise ValueError("organization parent cycle")
+                seen.add(identity)
+                row=rows.get(identity)
+                if row is None or identity in retired:
+                    raise ValueError("organization does not exist or is retired")
+                chain.append(identity)
+                if row["parent_org_id"] is None:
+                    if row["kind"]!="line":
+                        raise ValueError("organization line root cannot be verified")
+                    cache[identity]=identity
+                    break
+                identity=row["parent_org_id"]
+            line=cache[identity]
+            cache.update((node,line) for node in chain)
+            return line
+        return root
+    old_root,new_root=roots(old,old_retired),roots(new,new_retired)
+    for row in moves:
+        org=row["org_id"]
+        before=old[org]
+        if (before["kind"]=="line" or before["parent_org_id"] is None or row["parent_org_id"] is None
+                or org in old_retired or org in new_retired):
+            raise ValueError("root or retired organization cannot be moved")
+        if old_root(before["parent_org_id"])!=new_root(row["parent_org_id"]):
+            raise ValueError("cross-line organization moves are not allowed")
+
+
 def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:bool):
     previous=preflight_static_snapshot(base,expected_site_id=site_id)
     following=preflight_static_snapshot(target,expected_site_id=site_id)
@@ -64,10 +108,13 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
                 # independently confirmed differences must never be won by
                 # comparing timestamps. Revision is monotonic within source.
                 delta.setdefault("device_metadata_updates",[]).append(after)
-            elif allow_existing and table=="organizations" and {**row,"name":after["name"]}==after:
+            elif allow_existing and table=="organizations" and {**row,"name":after["name"],"parent_org_id":after["parent_org_id"]}==after:
                 if row["org_id"] in retired_previous_orgs:
-                    raise ValueError("retired organization cannot be renamed")
-                delta.setdefault("organization_renames",[]).append(after)
+                    raise ValueError("retired organization cannot be renamed or moved")
+                if row["name"]!=after["name"]:
+                    delta.setdefault("organization_renames",[]).append(after)
+                if row["parent_org_id"]!=after["parent_org_id"]:
+                    delta.setdefault("organization_moves",[]).append(after)
             elif (allow_existing and table=="devices" and not row["retired"]
                   and {**row,"name":after["name"],"retired":after["retired"]}==after):
                 # An active source device may be renamed and then retired
@@ -92,11 +139,13 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
                 raise ValueError("Static upgrade cannot fill historical integer ID gaps")
     new_devices={row["device_id"] for row in delta.get("devices",())}
     seen_orgs=set()
-    renamed_orgs={row["org_id"] for row in delta.get("organization_renames",())}
+    changed_orgs={row["org_id"]:row for key in ("organization_renames","organization_moves") for row in delta.get(key,())}
+    if delta.get("organization_moves"):
+        _validate_organization_moves(previous,following,delta["organization_moves"])
     for row in previous.records["organizations"]:
-        if row["org_id"] not in renamed_orgs:
+        if row["org_id"] not in changed_orgs:
             seen_orgs.add((row["parent_org_id"],row["kind"],row["name"]))
-    for row in [*delta.get("organizations",()),*delta.get("organization_renames",())]:
+    for row in [*delta.get("organizations",()),*changed_orgs.values()]:
         key=(row["parent_org_id"],row["kind"],row["name"])
         if key in seen_orgs:
             raise ValueError("Static upgrade new organization duplicates an existing business identity")
@@ -160,7 +209,7 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
     retired_orgs={row["org_id"] for row in delta.get("organization_retirements",())}
     old_orgs={row["org_id"]:row for row in previous.records["organizations"]}
     if any(org not in old_orgs or old_orgs[org]["kind"]=="line" or old_orgs[org]["parent_org_id"] is None
-           or org in renamed_orgs for org in retired_orgs):
+           or org in changed_orgs for org in retired_orgs):
         raise ValueError("organization retirement must retain existing non-line identity and label")
     if retired_orgs and (any(row["parent_org_id"] in retired_orgs for row in following.records["organizations"])
         or any(row["org_id"] in retired_orgs for row in following.records["devices"])
@@ -261,6 +310,8 @@ def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=Non
             site._hold_no_collection_evidence(held)
         for row in delta.get("organization_renames",()):
             db.execute("UPDATE organizations SET name=? WHERE org_id=?",(row["name"],row["org_id"]))
+        for row in delta.get("organization_moves",()):
+            db.execute("UPDATE organizations SET parent_org_id=? WHERE org_id=?",(row["parent_org_id"],row["org_id"]))
         for row in delta.get("device_renames",()):
             db.execute("UPDATE devices SET name=? WHERE device_id=?",(row["name"],row["device_id"]))
         for row in delta.get("device_retirements",()):
