@@ -5,6 +5,7 @@ import { apiRequest } from '../../api/client'
 import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
 import RailHistoryV2View from './RailHistoryV2View.vue'
 import GroundArchiveWmeshSwitches from './GroundArchiveWmeshSwitches.vue'
+import NativeMrArchiveWorkspace from './NativeMrArchiveWorkspace.vue'
 import NativeApConnectionEvidence from './NativeApConnectionEvidence.vue'
 import MrReportedSwitchHistory from './MrReportedSwitchHistory.vue'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
@@ -38,6 +39,40 @@ it('connects existing mature archive evidence inside the original product worksp
     expect(wrapper.findComponent(GroundArchiveWmeshSwitches).props('nativeScope')).toBeUndefined()
     expect(api).toHaveBeenCalledTimes(1)
   } finally { wrapper.unmount() }
+})
+
+it('opens the mature MR archive History tab through the same read-only native workspace and does not mount hidden or legacy consumers',async()=>{
+  runtime.binding=binding; setSiteContextMode('v2-product')
+  setActiveSiteContext({site_id:'41',revision:binding.launchId})
+  api.mockResolvedValue({site_id:41,launch_id:binding.launchId,items:[{device_id:21,name:'MR-A',kind:'mr',retired:false,org_id:null}],next_cursor:null,has_more:false})
+  const tabs={props:['modelValue'],emits:['update:modelValue'],template:`<div>
+    <button data-testid="native-archive-tab" @click="$emit('update:modelValue','mr-archive')">归档</button>
+    <button data-testid="native-ground-tab" @click="$emit('update:modelValue','ground')">地面</button><slot/></div>`}
+  const panel={props:['name','disabled'],template:'<section :data-history-tab="name" :data-tab-disabled="String(disabled)"><slot/></section>'}
+  const wrapper=shallowMount(RailHistoryV2View,{global:{stubs:{ElTabs:tabs,ElTabPane:panel,V2QueryToolbar:false,NativeMrArchiveWorkspace:false,GroundArchiveWmeshSwitches:false,ElDatePicker:true,GroundNativeMrHistory:true}}})
+  try{
+    await flushPromises()
+    expect(wrapper.get('[data-history-tab="mr-archive"]').attributes('data-tab-disabled')).toBe('false')
+    for(const tab of ['mesh','online-mr','syslog'])expect(wrapper.get(`[data-history-tab="${tab}"]`).attributes('data-tab-disabled')).toBe('true')
+    expect(wrapper.findComponent(NativeMrArchiveWorkspace).exists()).toBe(false)
+    expect(wrapper.findAllComponents(GroundArchiveWmeshSwitches)).toHaveLength(1)
+    await wrapper.get('[data-testid="native-archive-tab"]').trigger('click');await flushPromises()
+    const archive=wrapper.getComponent(NativeMrArchiveWorkspace)
+    const evidence=archive.getComponent(GroundArchiveWmeshSwitches)
+    expect(wrapper.findAllComponents(GroundArchiveWmeshSwitches)).toHaveLength(1)
+    expect(evidence.props()).toMatchObject({nativeScope:binding,historyOnly:true,nativeMode:true,siteId:'41'})
+    expect(evidence.find('[data-testid="native-mr-mesh-collect"]').exists()).toBe(false)
+    expect(runtime.collect).not.toHaveBeenCalled()
+    expect(api.mock.calls.every(call=>call[0].startsWith('/api/v2/integer/catalog/devices?'))).toBe(true)
+    const beforeSwitch=api.mock.calls.length
+    setActiveSiteContext({site_id:'42',revision:'c'.repeat(32)});await flushPromises()
+    expect(archive.findComponent(GroundArchiveWmeshSwitches).exists()).toBe(false)
+    expect(archive.text()).toContain('当前正式 V2 局点读回尚未就绪')
+    expect(api).toHaveBeenCalledTimes(beforeSwitch)
+    await wrapper.get('[data-testid="native-ground-tab"]').trigger('click');await flushPromises()
+    expect(wrapper.findComponent(NativeMrArchiveWorkspace).exists()).toBe(false)
+    expect(wrapper.getComponent(GroundArchiveWmeshSwitches).props('nativeScope')).toBeUndefined()
+  }finally{wrapper.unmount()}
 })
 
 it('uses the selected backup management address and reads an approved native Syslog segment through the original evidence panel', async () => {
