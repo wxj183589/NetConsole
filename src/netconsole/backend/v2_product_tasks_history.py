@@ -78,6 +78,33 @@ def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime, 
                 **({"evidence":"MANIFEST_BOUND_TASK_HISTORY"} if stopped_copy else {})}
 
     if not stopped_copy:
+        @app.get("/api/v2/integer/tasks/history/{task_id}/switch-port-facts")
+        def switch_port_task_facts(request: Request, response: Response, task_id: str, site_id: str,
+                                   requested_launch_id: str, session_id: str, receipt_sha256: str):
+            response.headers.update(_NO_STORE)
+            if getattr(request.state,"desktop_session_authenticated",False) is not True:
+                raise HTTPException(401,"desktop session required",headers=_NO_STORE)
+            if (site_id,requested_launch_id)!=(str(site.site_id),launch_id) or not site.active():
+                raise HTTPException(409,"selected site/runtime changed",headers=_NO_STORE)
+            if sorted(key for key,_ in request.query_params.multi_items())!=["receipt_sha256","requested_launch_id","session_id","site_id"]:
+                raise HTTPException(400,"invalid exact switch port history query",headers=_NO_STORE)
+            try:
+                if not all(re.fullmatch(r"[1-9][0-9]{0,18}",value) for value in (task_id,session_id)) or not re.fullmatch(r"[a-f0-9]{64}",receipt_sha256):
+                    raise ValueError
+                task,session=require_id(int(task_id)),require_id(int(session_id))
+            except ValueError:
+                raise HTTPException(400,"invalid exact switch port history identity",headers=_NO_STORE) from None
+            try:
+                from netconsole.backend.v2_product_switch_port_history import read_exact_switch_port_history
+                result=read_exact_switch_port_history(runtime,task,session,receipt_sha256)
+            except LookupError:
+                raise HTTPException(404,"persisted switch port Facts not found",headers=_NO_STORE) from None
+            except (OSError,ValueError,TypeError,RuntimeError,DatabaseError):
+                raise HTTPException(409,"persisted switch port Facts cannot be verified",headers=_NO_STORE) from None
+            if not site.active():
+                raise HTTPException(409,"selected site/runtime changed",headers=_NO_STORE)
+            return {"site_id":site_id,"launch_id":launch_id,**result}
+
         @app.get("/api/v2/integer/tasks/history/{task_id}/raw")
         def task_raw(request: Request, task_id: str, site_id: str, requested_launch_id: str,
                      session_id: str, receipt_sha256: str):

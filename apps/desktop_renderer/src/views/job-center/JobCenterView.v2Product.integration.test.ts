@@ -521,6 +521,30 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it('opens the exact selected historical switch port Facts, never Current, and removes stale detail',async()=>{
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    const row={session_id:29,task_id:28,operation:'SWITCH_PORT_INVENTORY',state:'COMPLETED',device_id:11,address_id:22,role:'BACKUP',
+      device_name:'历史交换机',current_address:'127.0.0.1',admitted_at_ns:100,completed_at_ns:200,outcome:'OBSERVED',fact_count:1,raw_receipt_sha256:'a'.repeat(64),
+      quick_ping_fact_evidence:null,first_probe_received_at:null,last_probe_received_at:null}
+    const list={site_id:scope.siteId,launch_id:scope.launchId,items:[row],next_cursor:null,unknown_time_count:0}
+    const exact={site_id:scope.siteId,launch_id:scope.launchId,task_id:28,session_id:29,device_id:11,address_id:22,role:'BACKUP',observed_at_ns:200,
+      receipt_sha256:row.raw_receipt_sha256,captured_address:'192.0.2.82',vendor:'H3C',evidence:'NATIVE_RAW_REPARSED_COMMITTED_FACTS',items:[{interface_name:'GigabitEthernet1/0/1',rx_power:'-2.10'}]}
+    mocks.apiRequest.mockResolvedValueOnce(list).mockResolvedValueOnce(exact).mockResolvedValueOnce({...exact,role:'PRIMARY'})
+    const history=wrapper.get('[data-testid="v2-task-history"]')
+    await history.get('[data-testid="v2-task-history-query"]').trigger('click');await flushPromises()
+    await history.get('[data-testid="v2-task-switch-port-facts"]').trigger('click');await flushPromises()
+    const sent=new URL(mocks.apiRequest.mock.calls[1][0],'http://localhost')
+    expect(sent.pathname).toBe('/api/v2/integer/tasks/history/28/switch-port-facts')
+    expect(sent.searchParams.get('session_id')).toBe('29')
+    expect(history.get('[data-testid="v2-task-switch-port-detail"]').text()).toContain('192.0.2.82')
+    expect(history.get('[data-testid="v2-task-switch-port-detail"]').text()).toContain('-2.10')
+    await history.get('[data-testid="v2-task-switch-port-facts"]').trigger('click');await flushPromises()
+    expect(history.find('[data-testid="v2-task-switch-port-detail"]').exists()).toBe(false)
+    expect(history.text()).toContain('端口 Facts 无法核实')
+    wrapper.unmount()
+  })
+
   it('accepts local calendar time with explicit task/probe semantics and preserves unknown counts', async () => {
     const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
     await flushPromises()

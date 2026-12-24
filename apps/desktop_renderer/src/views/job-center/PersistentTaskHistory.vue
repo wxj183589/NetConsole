@@ -2,7 +2,7 @@
 import { onBeforeUnmount, onDeactivated, ref } from 'vue'
 import { getRuntimeConfig,downloadBackendResource } from '../../platform/runtime'
 import { apiErrorDetail } from '../../api/client'
-import { readPersistedTaskHistory, taskHistoryOperations, taskHistoryStates, taskHistoryTimeKinds, type TaskHistoryTimeKind, type PersistedTaskRow, type TaskHistoryTarget } from '../../api/v2PersistentTaskHistory'
+import { readPersistedTaskHistory, readExactSwitchPortHistory, taskHistoryOperations, taskHistoryStates, taskHistoryTimeKinds, type TaskHistoryTimeKind, type PersistedTaskRow, type TaskHistoryTarget, type ExactPortHistory } from '../../api/v2PersistentTaskHistory'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import { scopedDeviceArchiveRoute } from '../devices/deviceInventoryIdentity'
 
@@ -22,10 +22,13 @@ const loaded = ref(false)
 const loading = ref(false)
 const error = ref('')
 const savingRaw=ref(''),rawNotice=ref('')
+const portHistory=ref<ExactPortHistory>(),portError=ref(''),portLoading=ref(false)
+let portRequest:AbortController|undefined
+function clearPortHistory(){portRequest?.abort();portRequest=undefined;portHistory.value=undefined;portError.value='';portLoading.value=false}
 let generation=0
 let active: AbortController | undefined
 function reset() {
-  generation++;savingRaw.value=rawNotice.value=''
+  clearPortHistory();generation++;savingRaw.value=rawNotice.value=''
   active?.abort()
   active = undefined
   rows.value = []; next.value = null; cursors.value = [null]
@@ -41,7 +44,7 @@ function selectedTime() {
   return {kind:timeKind.value,from:from.toISOString(),before:before.toISOString()}
 }
 async function query(cursor:IntegerWireId | null, direction:'first'|'next'|'previous') {
-  generation++;rawNotice.value='';savingRaw.value=''
+  clearPortHistory();generation++;rawNotice.value='';savingRaw.value=''
   active?.abort()
   const controller = new AbortController()
   active = controller
@@ -74,6 +77,16 @@ function selectTarget(row:PersistedTaskRow, exactAddress:boolean) {
   reset();void query(null,'first')
 }
 function clearTarget(){target.value=undefined;targetLabel.value='';reset();void query(null,'first')}
+async function openPortHistory(row:PersistedTaskRow) {
+  if(props.copyReadonly||loading.value||!rows.value.includes(row))return
+  clearPortHistory();const request=portRequest=new AbortController()
+  portLoading.value=true
+  try {
+    const result=await readExactSwitchPortHistory(props,row,request.signal)
+    if(portRequest===request&&!request.signal.aborted)portHistory.value=result
+  } catch {if(portRequest===request&&!request.signal.aborted)portError.value='所选任务的端口 Facts 无法核实，未显示业务数据。'}
+  finally{if(portRequest===request)portLoading.value=false}
+}
 async function saveRaw(row:PersistedTaskRow){
   const scope=getRuntimeConfig().integerPersistentReadOnly,receipt=row.raw_receipt_sha256
   if(props.copyReadonly||savingRaw.value||loading.value||!receipt||!rows.value.includes(row)
@@ -143,10 +156,20 @@ onDeactivated(leave)
         <td>{{taskHistoryStates[row.state]}}</td><td>{{row.outcome || (row.quick_ping_fact_evidence==='COMMITTED_HISTORY'?'已提交 History':row.quick_ping_fact_evidence==='UNAVAILABLE'?'Facts 证据缺失或不一致':'—')}}<span v-if="row.fact_count!==null"> · {{row.operation==='SYSLOG'&&row.outcome==='RAW_ONLY'?'Raw 封段记录数（Facts 未确认）':'Facts'}} {{row.fact_count}}</span></td>
         <td>{{displayTime(row.admitted_at_ns)}}<small v-if="row.first_probe_received_at">首条探测：{{row.first_probe_received_at}}</small></td>
         <td>{{displayTime(row.completed_at_ns)}}<small v-if="row.last_probe_received_at">末条探测：{{row.last_probe_received_at}}</small></td>
-        <td v-if="!copyReadonly"><el-button v-if="row.raw_receipt_sha256" data-testid="v2-persisted-task-raw" :disabled="loading||!!savingRaw" :loading="savingRaw===String(row.task_id)" @click="saveRaw(row)">{{row.operation==='SYSLOG'?'校验并保存完整原始封段':row.state==='CANCELLED'?'校验并保存已取消任务 Raw':'校验并保存 Raw'}}</el-button><span v-else>{{row.operation==='QUICK_PING'?'专用探测 Facts':'未登记可核证 Raw'}}</span></td>
+        <td v-if="!copyReadonly"><el-button v-if="row.operation==='SWITCH_PORT_INVENTORY'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.raw_receipt_sha256" data-testid="v2-task-switch-port-facts" :disabled="loading||portLoading" @click="openPortHistory(row)">查看端口明细</el-button><el-button v-if="row.raw_receipt_sha256" data-testid="v2-persisted-task-raw" :disabled="loading||!!savingRaw" :loading="savingRaw===String(row.task_id)" @click="saveRaw(row)">{{row.operation==='SYSLOG'?'校验并保存完整原始封段':row.state==='CANCELLED'?'校验并保存已取消任务 Raw':'校验并保存 Raw'}}</el-button><span v-else>{{row.operation==='QUICK_PING'?'专用探测 Facts':'未登记可核证 Raw'}}</span></td>
       </tr></tbody>
     </table>
     <p v-else-if="loaded">本页没有匹配记录。{{next!==null?'可继续查询下一页。':''}}</p>
+    <p v-if="portError" role="alert">{{portError}}</p>
+    <section v-if="portHistory" data-testid="v2-task-switch-port-detail">
+      <h4>所选历史任务端口明细（非 Current）</h4>
+      <p>{{portHistory.vendor}} · 采集时地址 {{portHistory.captured_address}} · {{portHistory.role==='PRIMARY'?'主用':'备用'}} · {{displayTime(portHistory.observed_at_ns)}} · 已核对 {{portHistory.items.length}} 条 Facts</p>
+      <el-button @click="clearPortHistory">关闭明细</el-button>
+      <p v-if="!portHistory.items.length">原始回显确认零条端口观察。</p>
+      <table v-else class="history-table"><thead><tr><th>接口</th><th>链路</th><th>协议</th><th>描述</th><th>接收光功率</th><th>发送光功率</th><th>邻居</th></tr></thead><tbody>
+        <tr v-for="port in portHistory.items" :key="port.interface_name"><td>{{port.interface_name}}</td><td>{{port.link_status??'未报告'}}</td><td>{{port.protocol_status??'未报告'}}</td><td>{{port.description??'未报告'}}</td><td>{{port.rx_power??'未报告'}}</td><td>{{port.tx_power??'未报告'}}</td><td>{{port.neighbor_sysname??'未报告'}} / {{port.neighbor_interface??'未报告'}}</td></tr>
+      </tbody></table>
+    </section>
   </section>
 </template>
 
