@@ -165,6 +165,25 @@ def test_current_physical_relation_is_hidden_when_identity_is_unconfirmed(tmp_pa
     ) == []
 
 
+def test_missing_lldp_local_interface_stays_pending(tmp_path: Path) -> None:
+    database, _entity, switch, _other = _fixture(tmp_path)
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE device_lldp_neighbors SET local_interface='' WHERE device_uuid=?",
+            (switch,),
+        )
+        conn.commit()
+
+    result = AutomaticApOrganizationService(database).sync(
+        "hzl10", device_uuid=switch, complete_snapshot=True
+    )
+
+    assert result.pending == 1
+    state = _state(database)
+    assert state["status"] == "pending"
+    assert state["conflict_reason"] == "LOCAL_INTERFACE_MISSING"
+
+
 def test_depot_lldp_is_included_in_physical_relation_scope(tmp_path: Path) -> None:
     database, _entity, _switch, other = _fixture(tmp_path)
     now = "2026-12-10T00:00:00Z"
