@@ -160,6 +160,60 @@ def test_mesh_link_query_reads_latest_snapshot_and_enriches_exact_matches(tmp_pa
     assert (_fingerprint(devices_db), _fingerprint(mesh_db)) == before
 
 
+def test_latest_snapshots_by_controller_does_not_drop_controller_after_global_page(tmp_path: Path) -> None:
+    paths, devices_db, mesh_db = build_ac_mesh_link_fixture(tmp_path)
+    now = "2026-07-14 12:00:00"
+    with Database(devices_db).connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO devices (
+                device_uuid, name, system_name, device_vendor, device_type,
+                primary_address, created_at, updated_at
+            ) VALUES ('ac-2', '测试 AC 2', 'AC-TEST-2', 'H3C', 'AC', ?, ?, ?)
+            """,
+            ("10.0.0.2", now, now),
+        )
+        ac2_id = int(conn.execute("SELECT id FROM devices WHERE device_uuid = 'ac-2'").fetchone()[0])
+        conn.commit()
+    with Database(mesh_db).connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO vehicle_mr_online_sessions (
+                session_id, ac_device_id, ac_name, started_at, status, created_at, updated_at
+            ) VALUES (
+                'mesh-session-2',
+                ?,
+                '测试 AC 2', ?, '运行中', ?, ?
+            )
+            """,
+            (ac2_id, now, now, now),
+        )
+        for index in range(101):
+            collected_at = f"2026-07-14 13:{index // 60:02d}:{index % 60:02d}"
+            conn.execute(
+                """
+                INSERT INTO vehicle_mr_online_snapshots (
+                    session_id, sample_index, ac_time, local_time, link_count, parse_status, created_at
+                ) VALUES ('mesh-session-1', ?, ?, ?, 0, 'ok', ?)
+                """,
+                (index + 2, collected_at, collected_at, collected_at),
+            )
+        conn.execute(
+            """
+            INSERT INTO vehicle_mr_online_snapshots (
+                session_id, sample_index, ac_time, local_time, link_count, parse_status, created_at
+            ) VALUES ('mesh-session-2', 1, ?, ?, 0, 'ok', ?)
+            """,
+            ("2026-07-14 11:00:00", "2026-07-14 11:00:00", "2026-07-14 11:00:00"),
+        )
+        conn.commit()
+
+    snapshots = AcMeshLinkQueryService(paths).list_latest_snapshots_by_controller("demo")
+
+    assert {item.controller_id for item in snapshots} == {"ac-1", "ac-2"}
+    assert next(item for item in snapshots if item.controller_id == "ac-2").received_at == "2026-07-14 11:00:00"
+
+
 def test_mr_identity_projection_does_not_materialize_current_links(tmp_path: Path, monkeypatch) -> None:
     paths, _devices_db, _mesh_db = build_ac_mesh_link_fixture(tmp_path)
     service = AcMeshLinkQueryService(paths, now_provider=lambda: datetime(2026, 7, 14, 12, 0, 10))
