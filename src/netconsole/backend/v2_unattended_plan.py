@@ -68,3 +68,67 @@ def parse_saved_unattended_write(payload: object) -> tuple[SavedUnattendedPlan, 
     if (plan.syslog and not valid(syslog_revision)) or (not plan.syslog and syslog_revision is not None):
         raise ValueError("current saved Syslog settings revision required")
     return plan, expected, syslog_revision
+
+
+def reviewed_unattended_plan(site, plan: dict | None, *, schema_ready: bool) -> dict:
+    """Read current catalog relationships once; saved selections never grant capture."""
+    from contextlib import closing
+    from ipaddress import ip_address
+    from netconsole.core.v2_integer_identity import encode_id
+
+    if type(schema_ready) is not bool:
+        raise ValueError("invalid saved plan schema state")
+    if plan is None:
+        return {"schema_ready": schema_ready, "revision": None, "plan": None}
+    if not schema_ready or type(plan) is not dict or set(plan) != {
+        "site_id","syslog_enabled","period_seconds","quick_ping","heartbeat"
+    } or require_id(plan["site_id"]) != site.site_id:
+        raise ValueError("saved plan scope unavailable")
+
+    def wire_targets(rows):
+        if type(rows) is not list:
+            raise ValueError("invalid stored target list")
+        return [{"device_id":str(require_id(row["device_id"])),
+                 "address_id":str(require_id(row["address_id"]))} for row in rows]
+    parsed = parse_saved_unattended_plan({
+        "quick_ping_targets":wire_targets(plan["quick_ping"]),
+        "heartbeat_targets":wire_targets(plan["heartbeat"]),
+        "syslog":plan["syslog_enabled"],"period_seconds":plan["period_seconds"],
+    })
+    ids=tuple(sorted({row.address_id for row in (*parsed.quick_ping_targets,*parsed.heartbeat_targets)}))
+    evidence={}
+    if ids:
+        with site.transaction_guard(), closing(site._open("static")) as db:
+            rows=db.execute(
+                """SELECT d.device_id,a.address_id,d.name,d.retired,a.role,a.address
+                   FROM management_addresses a JOIN devices d USING(device_id)
+                   WHERE a.address_id IN (""" + ",".join("?" for _ in ids) + ")",ids).fetchall()
+        evidence={(row[0],row[1]):row for row in rows}
+    def review(targets):
+        output=[]
+        for target in targets:
+            row=evidence.get((target.device_id,target.address_id))
+            name=role=address=None
+            reason="TARGET_NOT_CURRENT"
+            if row is not None:
+                _,_,raw_name,retired,raw_role,raw_address=row
+                if type(raw_name) is str and 1<=len(raw_name)<=255:
+                    name=raw_name
+                if retired:
+                    reason="TARGET_RETIRED"
+                else:
+                    reason="ADDRESS_UNUSABLE"
+                    try:
+                        ip=ip_address(raw_address)
+                        if name is not None and raw_role in {"PRIMARY","BACKUP"} and str(ip)==raw_address and not ip.is_unspecified and not ip.is_multicast:
+                            role,address,reason=raw_role,raw_address,None
+                    except (TypeError,ValueError):
+                        pass
+            output.append({"device_id":encode_id(target.device_id),"address_id":encode_id(target.address_id),
+                           "state":"READY" if reason is None else "UNAVAILABLE",
+                           "device_name":name,"role":role,"address":address,"reason":reason})
+        return output
+    return {"schema_ready":True,"revision":parsed.revision(site.site_id),"plan":{
+        "quick_ping_targets":review(parsed.quick_ping_targets),"heartbeat_targets":review(parsed.heartbeat_targets),
+        "syslog":parsed.syslog,"period_seconds":parsed.period_seconds,
+    }}
