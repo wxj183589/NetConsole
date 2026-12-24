@@ -1854,6 +1854,18 @@ def _validate_import_bindings(site, source_id, generation_id, resources, saved, 
     return bindings
 
 
+def _existing_return_ports(site, device_id, requested):
+    """One read of only this device's requested, package-bounded port names."""
+    if not requested:
+        return set()
+    placeholders = ",".join("?" for _ in requested)
+    with closing(site._open("static")) as db:
+        return {row[0] for row in db.execute(
+            f"SELECT name FROM ports WHERE device_id=? AND name IN ({placeholders})",
+            (device_id, *requested),
+        )}
+
+
 def _ensure_imported_static_increment(site, source_id, generation_id, resources, bindings):
     """Restore only missing Static edges from an already bound package delta."""
     additions = _plan_resource_address_additions(site, source_id, generation_id, resources)
@@ -1874,12 +1886,9 @@ def _ensure_imported_static_increment(site, source_id, generation_id, resources,
             address_additions.append((
                 mapped, current, item["primary_address"], item["backup_address"], additions[item["local_id"]],
             ))
+        existing_ports = _existing_return_ports(site, mapped, item["ports"])
         for port in item["ports"]:
-            with closing(site._open("static")) as db:
-                exists = db.execute(
-                    "SELECT 1 FROM ports WHERE device_id=? AND name=?", (mapped, port),
-                ).fetchone()
-            if exists is None:
+            if port not in existing_ports:
                 ports.append((mapped, port))
         controller = item["controller_local_id"]
         if controller is not None:
@@ -2172,11 +2181,11 @@ def _resource_bindings(site, source_id: int, generation_id: int, resources: list
             continue
         remote = item["local_id"]
         mapped = result[remote]
+        existing_ports = _existing_return_ports(site, mapped, item["ports"])
         for port in item["ports"]:
-            with closing(site._open("static")) as db:
-                exists = db.execute("SELECT 1 FROM ports WHERE device_id=? AND name=?", (mapped, port)).fetchone()
-            if exists is None:
+            if port not in existing_ports:
                 site.register_port(mapped, port)
+                existing_ports.add(port)
         controller = item["controller_local_id"]
         if controller is not None:
             controller_id = site.resolve_source_device(SourceDeviceKey(source_id, generation_id, controller))
