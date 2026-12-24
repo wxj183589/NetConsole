@@ -25,8 +25,39 @@ watch(peerName,()=>{confirmed.value=false},{flush:'sync'})
 onBeforeUnmount(clear)
 const review=computed(()=>mode.value==='bind' && descriptor.value?.review && typeof descriptor.value.review==='object'
   ? descriptor.value.review as {name?:string;kind?:string;addresses?:Record<string,string>} : null)
+const localAddresses=computed(()=>props.addresses.filter(address=>address.role==='PRIMARY'||address.role==='BACKUP'))
+const roleLabel=(role:string)=>role==='BACKUP'?'备用':'主'
+const comparison=computed(()=>{
+  if(!review.value)return null
+  const {name,kind,addresses}=review.value
+  const problems:string[]=[],missing:string[]=[]
+  if(typeof name!=='string'||name!==props.name)problems.push('设备名称不一致')
+  if(typeof kind!=='string'||kind!==props.kind)problems.push('设备类型不一致')
+  if(!addresses||typeof addresses!=='object'||Array.isArray(addresses))return {problems:[...problems,'文件缺少有效管理地址'],missing}
+  const remote=Object.entries(addresses)
+  if(!remote.length||remote.some(([role,address])=>!['PRIMARY','BACKUP'].includes(role)||typeof address!=='string'||!address))
+    return {problems:[...problems,'文件管理地址或角色不可识别'],missing}
+  if(localAddresses.value.length!==props.addresses.length||new Set(localAddresses.value.map(address=>address.role)).size!==localAddresses.value.length)
+    problems.push('本机设备管理地址角色不明确')
+  let matched=false
+  for(const [role,address] of remote){
+    const local=localAddresses.value.find(item=>item.role===role)
+    if(!local)missing.push(roleLabel(role)+'地址 '+address)
+    else if(local.address!==address)problems.push(roleLabel(role)+'地址不一致')
+    else matched=true
+  }
+  if(!matched)problems.push('没有同角色且相同的管理地址')
+  return {problems,missing}
+})
+const localReviewKey=computed(()=>JSON.stringify([props.name,props.kind,props.addresses]))
+watch(localReviewKey,()=>{
+  confirmed.value=false
+  if(!localAddresses.value.some(address=>String(address.address_id)===selectedAddress.value))selectedAddress.value=''
+},{flush:'sync'})
 const canRun=computed(()=>confirmed.value&&!busy.value&&!unsaved.value&&(mode.value==='issue'?peerName.value.trim().length>0:
-  mode.value==='accept'?!!descriptor.value&&!!selectedAddress.value:mode.value==='bind'?!!review.value:true))
+  mode.value==='accept'?!!descriptor.value&&localAddresses.value.some(address=>String(address.address_id)===selectedAddress.value):
+  mode.value==='bind'?comparison.value!==null&&comparison.value.problems.length===0:
+  localAddresses.value.length>0&&localAddresses.value.length===props.addresses.length&&new Set(localAddresses.value.map(address=>address.role)).size===localAddresses.value.length))
 async function choose(event:Event) {
   const current=epoch,selection=++fileSelection
   descriptor.value=null;confirmed.value=false;error.value='';message.value=''
@@ -119,7 +150,7 @@ async function run() {
     </template>
     <label v-if="mode==='accept'">本机采集设备管理地址
       <select v-model="selectedAddress" :disabled="busy"><option value="">请选择</option>
-        <option v-for="address in addresses" :key="String(address.address_id)" :value="String(address.address_id)">{{ address.role==='BACKUP'?'备用':'主' }} {{ address.address }}</option>
+        <option v-for="address in localAddresses" :key="String(address.address_id)" :value="String(address.address_id)">{{ address.role==='BACKUP'?'备用':'主' }} {{ address.address }}</option>
       </select>
     </label>
     <div v-if="mode==='bind'&&review">
@@ -128,6 +159,9 @@ async function run() {
       <p>本机已选设备：{{ name }} · {{ kind }}</p>
       <p v-for="address in addresses" :key="String(address.address_id)">{{ address.role==='BACKUP'?'备用':'主' }} {{ address.address }}</p>
       <p>请独立确认确实是同一业务设备；不会按编号或 IP 自动推断。若主机缺少该设备（如从机新增 FIT-AP），请先通过设备管理新增经核实的设备及管理地址，再选择该设备执行配对。</p>
+      <ul v-if="comparison?.problems.length" role="alert" aria-label="配对资料不一致"><li v-for="problem in comparison.problems" :key="problem">{{ problem }}</li></ul>
+      <p v-if="comparison?.missing.length" role="status">本机尚未登记：{{ comparison.missing.join('、') }}。可配对已匹配身份；涉及缺失地址的回传需先核实并补充该地址，不能自动代用其他地址。</p>
+      <p v-if="comparison && !comparison.problems.length && !comparison.missing.length">名称、类型及文件中的管理地址角色均吻合，仍需人工确认真实设备身份。</p>
     </div>
     <label><input v-model="confirmed" type="checkbox" :disabled="busy||!!unsaved" /> 我已核实真实电脑身份、文件来源和本次操作。</label>
     <button type="button" :disabled="!canRun" data-testid="peer-source-confirm" @click="run">{{ busy?'处理中…':'确认执行' }}</button>

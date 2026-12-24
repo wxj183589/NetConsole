@@ -28,6 +28,12 @@ def test_host_issued_peer_source_and_explicit_field_pairing(monkeypatch,tmp_path
             runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment)
     def send(client,owner,**payload):
         return client.post(url,params=params(owner),headers=headers,json={"confirmed":True,**payload})
+    ap_payload={"name":"new field AP","kind":"fit_ap","org_id":None,
+                "primary_address":"192.0.2.90","backup_address":"192.0.2.91"}
+    def create_resource(client,owner,payload):
+        response=client.post("/api/v2/integer/catalog/devices",params={"site_id":str(owner.enrollment.site_id)},headers=headers,json=payload)
+        assert response.status_code==200,response.text
+        return str(response.json()["device_id"])
     with open_client(host) as app,TestClient(app) as client:
         assert client.post(url,params=params(host),json={"confirmed":True,"action":"issue","name":"field"}).status_code==401
         result=send(client,host,action="issue",name="field computer")
@@ -74,6 +80,13 @@ def test_host_issued_peer_source_and_explicit_field_pairing(monkeypatch,tmp_path
             assert send(client,field,action="accept",descriptor=descriptor,device_id="11",address_id="21").status_code==200
             assert send(client,field,action="accept",descriptor=descriptor,device_id="11",address_id="22").status_code==409
         assert {path:(path.stat().st_ino,path.read_bytes()) for path in durable_paths}==prior
+        with open_client(field) as app,TestClient(app) as client:
+            field_ap=create_resource(client,field,ap_payload)
+            result=send(client,field,action="describe",device_id=field_ap)
+            assert result.status_code==200,result.text
+            ap_review=result.json()["result"]
+            assert ap_review["review"]=={"name":ap_payload["name"],"kind":"fit_ap",
+                                        "addresses":{"PRIMARY":"192.0.2.90","BACKUP":"192.0.2.91"}}
         field_site=PersistentIntegerSite(field.enrollment.root,field.enrollment.site_id)
         source,generation=int(descriptor["source_id"]),int(descriptor["generation_id"])
         raw=(b"<TEST-SW>display lldp neighbor-information list\r\nLocal Interface    Neighbor Sysname    Neighbor Interface    Management Address\r\n"
@@ -97,6 +110,19 @@ def test_host_issued_peer_source_and_explicit_field_pairing(monkeypatch,tmp_path
             assert result.status_code==200,result.text
             assert send(client,host,action="bind",descriptor=reviewed,device_id=device).status_code==200
         assert send(client,host,action="bind",descriptor={**review[0],"generation_id":"2"},device_id="11").status_code==409
+        decoy=create_resource(client,host,{**ap_payload,"name":"unrelated host AP","primary_address":"192.0.2.92","backup_address":None})
+        # Same compact integer is deliberately occupied by a different AP.
+        assert decoy==field_ap
+        assert send(client,host,action="bind",descriptor=ap_review,device_id=decoy).status_code==409
+        assert host_site.resolve_source_device(SourceDeviceKey(source,generation,int(field_ap))) is None
+        host_ap=create_resource(client,host,ap_payload)
+        assert host_ap!=field_ap
+        wrong_roles={**ap_review,"review":{**ap_review["review"],"addresses":{"PRIMARY":"192.0.2.91","BACKUP":"192.0.2.90"}}}
+        assert send(client,host,action="bind",descriptor=wrong_roles,device_id=host_ap).status_code==409
+        for _ in range(2):
+            result=send(client,host,action="bind",descriptor=ap_review,device_id=host_ap)
+            assert result.status_code==200,result.text
+        assert host_site.resolve_source_device(SourceDeviceKey(source,generation,int(field_ap)))==int(host_ap)
     with host_pin(host.enrollment.root) as root:
         destination=SimpleNamespace(canonical_root=exchange,api=root.api,acl=root.acl,volume_id=root.volume_id,file_id="f"*32)
     for _ in range(2):
@@ -110,3 +136,8 @@ def test_host_issued_peer_source_and_explicit_field_pairing(monkeypatch,tmp_path
         item,=read_collection_history(site,operation="SWITCH_LLDP",device_id=11,address_id=22)
         assert item.source_id==source and item.generation_id==generation
         assert read_collection_raw_evidence(site,item.task_id)[1]==raw
+    with open_client(reopened) as app,TestClient(app) as client:
+        assert send(client,reopened,action="bind",descriptor=ap_review,device_id=host_ap).status_code==200
+        assert send(client,reopened,action="bind",descriptor=ap_review,device_id=decoy).status_code==409
+    assert PersistentIntegerSite(reopened.enrollment.root,reopened.enrollment.site_id).resolve_source_device(
+        SourceDeviceKey(source,generation,int(field_ap)))==int(host_ap)

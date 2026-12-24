@@ -135,3 +135,41 @@ it('requires fresh confirmation for a changed target and rejects superseded desc
   expect(wrapper.text()).toContain('本机来源已登记并确认')
   wrapper.unmount()
 })
+
+it('helps pair a newly registered FIT-AP by exact device name and address roles, never by equal integers',async()=>{
+  const fieldReview={...mapping,remote_device_id:'77',review:{name:'new field AP',kind:'fit_ap',
+    addresses:{PRIMARY:'192.0.2.90',BACKUP:'192.0.2.91'}}}
+  const wrapper=mount(Panel,{props:{...props,deviceId:'77',name:'different host AP',kind:'fit_ap',
+    addresses:[{address_id:'90',role:'PRIMARY',address:'192.0.2.91'},{address_id:'91',role:'BACKUP',address:'192.0.2.90'}]}})
+  const choose=async()=>{
+    const input=wrapper.get('[data-testid="peer-descriptor-file"]')
+    Object.defineProperty(input.element,'files',{configurable:true,value:[new File([JSON.stringify(fieldReview)],'fit-ap.json')]})
+    await input.trigger('change');await flushPromises()
+  }
+  await wrapper.get('select[aria-label="来源登记操作"]').setValue('bind')
+  await choose()
+  await wrapper.get('input[type="checkbox"]').setValue(true)
+  expect(wrapper.text()).toContain('设备名称不一致')
+  expect(wrapper.text()).toContain('主地址不一致')
+  expect(wrapper.text()).toContain('备用地址不一致')
+  expect(wrapper.get('[data-testid="peer-source-confirm"]').attributes('disabled')).toBeDefined()
+  expect(mocks.apiRequest).not.toHaveBeenCalled()
+
+  await wrapper.setProps({deviceId:'81',name:'new field AP',addresses:[{address_id:'98',role:'PRIMARY',address:'192.0.2.90'}]})
+  await wrapper.get('select[aria-label="来源登记操作"]').setValue('bind')
+  await choose()
+  expect(wrapper.text()).toContain('本机尚未登记：备用地址 192.0.2.91')
+  expect(wrapper.text()).toContain('不能自动代用其他地址')
+  await wrapper.get('input[type="checkbox"]').setValue(true)
+  // A verified new backup address on the selected resource invalidates the previous confirmation.
+  await wrapper.setProps({addresses:[{address_id:'98',role:'PRIMARY',address:'192.0.2.90'},
+    {address_id:'99',role:'BACKUP',address:'192.0.2.91'}]})
+  expect(wrapper.get('[data-testid="peer-source-confirm"]').attributes('disabled')).toBeDefined()
+  expect(wrapper.text()).toContain('名称、类型及文件中的管理地址角色均吻合')
+  await wrapper.get('input[type="checkbox"]').setValue(true)
+  mocks.apiRequest.mockResolvedValue({site_id:'8',launch_id:props.launchId,result:{status:'bound'}})
+  await wrapper.get('[data-testid="peer-source-confirm"]').trigger('click');await flushPromises()
+  expect(JSON.parse(mocks.apiRequest.mock.calls[0]![1].body)).toEqual({confirmed:true,action:'bind',descriptor:fieldReview,device_id:'81'})
+  expect(wrapper.text()).toContain('已有历史和身份未改写')
+  wrapper.unmount()
+})
