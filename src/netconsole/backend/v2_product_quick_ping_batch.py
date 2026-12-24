@@ -228,7 +228,7 @@ class ProductQuickPingBatch:
         finally:
             self._drain_lock.release()
 
-    def start(self, payload):
+    def start(self, payload, *, peer_complete: Event | None = None):
         targets = parse_quick_ping_batch(payload)
         with self._lock:
             if self._closed or not self._lease_active():
@@ -255,7 +255,8 @@ class ProductQuickPingBatch:
                     self._join_one(*ticket)
                     del inflight[device_id]
                 while (remaining and not self._stop.is_set()
-                       and self._lease_active() and len(inflight) < self._scheduler.max_active):
+                       and self._lease_active() and len(inflight) < (
+                           self._scheduler.max_active if peer_complete is None or peer_complete.is_set() else 1)):
                     row = next((item for item in remaining if item.device_id not in inflight), None)
                     if row is None:
                         break

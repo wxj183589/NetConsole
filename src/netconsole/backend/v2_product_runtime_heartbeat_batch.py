@@ -175,7 +175,9 @@ class ProductHeartbeatBatch:
                 self._scheduler.park_device(f"{self._runtime.enrollment.site_id}:{target.device_id}",owner)
                 self._update(row,state="DRAIN_UNCONFIRMED",reason="NATIVE_EXIT_UNCONFIRMED")
 
-    def run(self,targets):
+    def run(self,targets,*,defer_devices=frozenset(),peer_complete:Event|None=None):
+        if defer_devices and peer_complete is None:
+            raise ValueError('deferred Heartbeat devices require an exact finite peer completion event')
         if not 1<=len(targets)<=64 or len(set(targets))!=len(targets):
             raise ValueError("bounded distinct Heartbeat targets required")
         with self._lock:
@@ -225,8 +227,10 @@ class ProductHeartbeatBatch:
                                     self._update(next_row,state="NOT_STARTED",reason="NATIVE_EXIT_UNCONFIRMED")
                 while (remaining and not self._stop.is_set()
                        and self._lease_active()
-                       and len(inflight)+self._scheduler.budget_snapshot()["parked_native_slots"]<self._scheduler.max_active):
-                    item=next((item for item in remaining if item[1].device_id not in inflight),None)
+                       and len(inflight)+self._scheduler.budget_snapshot()["parked_native_slots"]<(
+                           self._scheduler.max_active if peer_complete is None or peer_complete.is_set() else 1)):
+                    item=next((item for item in remaining if item[1].device_id not in inflight
+                               and (peer_complete is None or peer_complete.is_set() or item[1].device_id not in defer_devices)),None)
                     if item is None:break
                     row,target=item
                     remaining.remove(item)
@@ -248,7 +252,14 @@ class ProductHeartbeatBatch:
                         self._scheduler.cancel_pending(job_id,future)
                     inflight[target.device_id]=(row,job_id,future,monotonic()+5)
                     future.add_done_callback(lambda _:wake.set())
-                if not inflight:break
+                if not inflight:
+                    # Shared devices are explicitly dependent on the other
+                    # selected finite batch, not competing scheduler tickets.
+                    if (remaining and not self._stop.is_set()
+                            and self._lease_active() and peer_complete is not None and not peer_complete.is_set()):
+                        peer_complete.wait(.1)
+                        continue
+                    break
                 deadlines=[ticket[3] for ticket in inflight.values() if not ticket[2].running() and not ticket[2].done()]
                 wake.wait(max(0,min(deadlines)-monotonic()) if deadlines else None)
         finally:
