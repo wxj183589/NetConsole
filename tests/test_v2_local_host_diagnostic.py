@@ -20,7 +20,7 @@ def test_host_diagnostic_native_http_owned_process_output_stop_timeout(admitted,
     spawned=Event()
     mode=["normal"]
     def fixture(kind,target):
-        assert (kind,target) in {("dns","localhost"),("traceroute","127.0.0.1"),("single_ping","127.0.0.1")}
+        assert (kind,target) in {("dns","localhost"),("traceroute","127.0.0.1"),("single_ping","127.0.0.1"),("interfaces","local")}
         if mode[0]=="pending":
             return [sys.executable,"-c","import time; print('pending',flush=True); time.sleep(20)"]
         if mode[0]=="fail":
@@ -52,6 +52,9 @@ def test_host_diagnostic_native_http_owned_process_output_stop_timeout(admitted,
             assert len(processes)==count
         ping=client.post(base+"single_ping",params=scope,headers=headers,json=trace).json()
         assert ping["kind"]=="single_ping" and ping["target"]=="127.0.0.1" and ping["result"]["output"]=="isolated local fixture output"
+        assert client.post(base+"interfaces",params=scope,headers=headers,json=trace).status_code==422
+        local=client.post(base+"interfaces",params=scope,headers=headers,json=trace|{"target":"local"}).json()
+        assert local["kind"]=="interfaces" and local["target"]=="local" and local["result"]["output"]=="isolated local fixture output"
         mode[0]="fail"
         failed=client.post(base+"dns",params=scope,headers=headers,json=dns).json()["result"]
         assert failed["status"]=="failed" and failed["returncode"]==2

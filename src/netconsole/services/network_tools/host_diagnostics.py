@@ -11,7 +11,7 @@ from typing import Literal
 from netconsole.utils.text_encoding import decode_bytes_with_fallback
 
 
-def host_diagnostic_command(kind: Literal["traceroute", "dns", "single_ping"], target: str) -> list[str]:
+def host_diagnostic_command(kind: Literal["traceroute", "dns", "single_ping", "interfaces"], target: str) -> list[str]:
     """Shared validated fixed native utility command; does not start a process."""
     target = target.strip()
     if kind in ("traceroute", "single_ping"):
@@ -26,6 +26,10 @@ def host_diagnostic_command(kind: Literal["traceroute", "dns", "single_ping"], t
             program, arguments = "tracert.exe", ["-d", "-h", "12", "-w", "500", target]
         else:
             program, arguments = "ping.exe", [f"-{address.version}", "-n", "1", "-w", "1000", target]
+    elif kind == "interfaces":
+        if target != "local":
+            raise ValueError("网卡诊断仅支持本机")
+        program, arguments = "ipconfig.exe", ["/all"]
     elif kind == "dns":
         target = target.rstrip(".").encode("idna").decode("ascii")
         if len(target) > 253 or not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label) for label in target.split(".")):
@@ -40,7 +44,7 @@ def host_diagnostic_command(kind: Literal["traceroute", "dns", "single_ping"], t
     return [str(executable), *arguments]
 
 
-def run_host_diagnostic(kind: Literal["traceroute", "dns", "single_ping"], target: str) -> str:
+def run_host_diagnostic(kind: Literal["traceroute", "dns", "single_ping", "interfaces"], target: str) -> str:
     command=host_diagnostic_command(kind,target)
     try:
         result = subprocess.run(

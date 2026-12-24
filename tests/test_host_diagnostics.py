@@ -12,6 +12,7 @@ from netconsole.services.network_tools import host_diagnostics
         ("dns", "localhost", "nslookup.exe", ["-timeout=2", "-retry=1", "localhost."]),
         ("single_ping", "127.0.0.1", "ping.exe", ["-4", "-n", "1", "-w", "1000", "127.0.0.1"]),
         ("single_ping", "::1", "ping.exe", ["-6", "-n", "1", "-w", "1000", "::1"]),
+        ("interfaces", "local", "ipconfig.exe", ["/all"]),
     ],
 )
 def test_diagnostic_uses_fixed_system_program(monkeypatch, kind, target, program, args):
@@ -28,7 +29,7 @@ def test_diagnostic_uses_fixed_system_program(monkeypatch, kind, target, program
     assert host_diagnostics.run_host_diagnostic(kind, target) == "fixture output"
 
 
-@pytest.mark.parametrize(("kind", "target"), [("traceroute", "127.0.0.0/24"), ("dns", "-option"), ("dns", "a.example b.example")])
+@pytest.mark.parametrize(("kind", "target"), [("interfaces", "remote"), ("traceroute", "127.0.0.0/24"), ("dns", "-option"), ("dns", "a.example b.example")])
 def test_diagnostic_rejects_extra_targets_and_options(kind, target):
     with pytest.raises(ValueError):
         host_diagnostics.run_host_diagnostic(kind, target)

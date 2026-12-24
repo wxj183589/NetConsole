@@ -18,7 +18,7 @@ function token(){return Array.from(crypto.getRandomValues(new Uint8Array(16)),n=
 async function start() {
   const scope=getRuntimeConfig().integerPersistentReadOnly
   if(!scope||running.value)return
-  const value=target.value.trim()
+  const value=kind.value==='interfaces'?'local':target.value.trim()
   if(!value||value.length>253||/\s/.test(value)){error.value='请输入单个明确目标';return}
   const run=running.value={scope,kind:kind.value,token:token(),target:value}
   result.value=undefined;resultRun.value=undefined;copyStatus.value='';error.value='';stopping.value=false
@@ -63,7 +63,7 @@ async function copyResult(){
   const run=resultRun.value, value=result.value
   if(!run||!value||!sameScope(run.scope))return
   copyStatus.value=''
-  const text=[`诊断类型：${run.kind}`,`目标：${run.target}`,`状态：${statusNames[value.status]}`,`退出码：${value.returncode??'未确认'}`,`输出截断：${value.output_truncated?'是（非完整）':'否'}`,'',value.output].join('\n')
+  const text=[`诊断类型：${run.kind}`,`目标：${run.kind==='interfaces'?'本机':run.target}`,`状态：${statusNames[value.status]}`,`退出码：${value.returncode??'未确认'}`,`输出截断：${value.output_truncated?'是（非完整）':'否'}`,'',value.output].join('\n')
   try{
     const answer=await getPlatformAdapter().writeClipboardText(text)
     if(resultRun.value===run&&result.value===value&&sameScope(run.scope))copyStatus.value=answer.success?'已复制诊断结果':'复制失败'
@@ -75,11 +75,11 @@ onBeforeUnmount(()=>{unsubscribe();invalidate()})
 </script>
 <template>
   <el-card shadow="never">
-    <template #header><h2>网络诊断 · 单个 Ping / DNS 查询 / Traceroute</h2></template>
-    <p>仅在开始后使用 Windows 标准系统工具处理单个明确目标。DNS 为主机名，单个 Ping 与 Traceroute 为单个 IP。Ping 仅发送一次请求（等待上限 1 秒），不启动采集任务、不生成历史记录。诊断命令最长 25 秒，不执行扫描。只检测有权限的目标。</p>
+    <template #header><h2>网络诊断 · 单个 Ping / DNS 查询 / Traceroute / 本机网卡</h2></template>
+    <p>仅在开始后使用 Windows 标准系统工具处理单个明确目标。DNS 为主机名，单个 Ping 与 Traceroute 为单个 IP。Ping 仅发送一次请求（等待上限 1 秒），不启动采集任务、不生成历史记录。本机网卡仅读取本机当前配置，不修改网卡或连接设备。诊断命令最长 25 秒，不执行扫描。只检测有权限的目标。</p>
     <div class="host-controls">
-      <label>类型 <select v-model="kind" :disabled="Boolean(running)" @change="target=kind==='dns'?'localhost':'127.0.0.1'"><option value="dns">DNS 查询</option><option value="single_ping">单个 Ping</option><option value="traceroute">Traceroute</option></select></label>
-      <label>目标 <el-input v-model="target" :disabled="Boolean(running)"/></label>
+      <label>类型 <select v-model="kind" :disabled="Boolean(running)" @change="target=kind==='dns'?'localhost':'127.0.0.1'"><option value="dns">DNS 查询</option><option value="single_ping">单个 Ping</option><option value="interfaces">本机网卡</option><option value="traceroute">Traceroute</option></select></label>
+      <label v-if="kind!=='interfaces'">目标 <el-input v-model="target" :disabled="Boolean(running)"/></label>
       <el-button type="primary" :disabled="Boolean(running)" data-testid="native-host-start" @click="start">开始诊断</el-button>
       <el-button v-if="running" :disabled="stopping" data-testid="native-host-stop" @click="stop">{{stopping?'等待原进程退出':result?.status==='drain_unconfirmed'?'重试确认退出':'停止'}}</el-button>
     </div>
