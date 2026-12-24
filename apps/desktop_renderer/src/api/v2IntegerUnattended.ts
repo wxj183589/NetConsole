@@ -32,6 +32,7 @@ export interface IntegerUnattendedStatus {
   terminal_for_launch: boolean
   aggregate_start_available: boolean
   aggregate_request_pending?: boolean
+  ground_syslog_run?: {run_id:IntegerWireId;session_id:IntegerWireId;state:'STOP_AVAILABLE'|'UNCONFIRMED'|'ARCHIVED'}
   aggregate_reserved_owners?: Array<'quick_ping'|'heartbeat'>
   live_targets?: IntegerUnattendedLiveTarget[]
   heartbeat_batch?: {
@@ -112,6 +113,11 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     || reserved.some(owner=>!result.owners[owner].configured)
     || ((result.cycle?.active || result.cycle?.local_stop_pending) && reserved.length===0)
     || (reserved.length>0 && !result.aggregate_request_pending && !result.cycle?.active && !result.cycle?.local_stop_pending))) throw new Error('无人值守预约所有者范围未确认')
+  const groundSyslog=result.ground_syslog_run
+  if(groundSyslog!==undefined && (!groundSyslog || !integerQuickPingIdText(groundSyslog.run_id) || !integerQuickPingIdText(groundSyslog.session_id)
+    || !['STOP_AVAILABLE','UNCONFIRMED','ARCHIVED'].includes(groundSyslog.state) || result.state!=='OPEN'
+    || result.aggregate_request_pending || result.cycle?.active || result.cycle?.local_stop_pending || !result.owners.syslog.configured))
+    throw new Error('本计划 Syslog 运行身份未确认')
   const hbBatch = result.heartbeat_batch
   if (hbBatch !== undefined) {
     const count = (value:number|null)=>value===null || Number.isSafeInteger(value) && value>=0 && value<=64

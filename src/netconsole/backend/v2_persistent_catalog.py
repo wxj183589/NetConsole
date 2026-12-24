@@ -557,6 +557,8 @@ def open_v2_persistent_catalog(
         quick_ping_session_id = None
         syslog_stopping = Event()
         ground_syslog_scope = None
+        ground_syslog_archive_confirmed = None
+        ground_syslog_stop_requested = None
         cycle_syslog_scope = None
         cycle_syslog_external = False
 
@@ -1477,13 +1479,18 @@ def open_v2_persistent_catalog(
 
         @app.post("/api/v2/integer/syslog/stop")
         def syslog_stop(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
+            nonlocal ground_syslog_archive_confirmed,ground_syslog_stop_requested
             require_runtime_syslog_request(request)
             with syslog_application_for(response, site_id, launch_id) as application:
                 require_ordinary_syslog_control(application)
                 try:
+                    if type(application) is ProductRuntimeSyslog and ground_syslog_scope==(application,application.current_scope):
+                        ground_syslog_stop_requested=ground_syslog_scope
                     if application.stop() is not True:
                         raise RuntimeError("Syslog drain is not confirmed")
                     payload = syslog_status(application)
+                    if type(application) is ProductRuntimeSyslog and ground_syslog_scope==(application,application.current_scope):
+                        ground_syslog_archive_confirmed=ground_syslog_scope
                 except HTTPException:
                     raise
                 except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
@@ -2687,6 +2694,7 @@ def open_v2_persistent_catalog(
                         "completed": "COMPLETED", "partial": "PARTIAL",
                         "cancelled": "STOPPED", "failed": "FAILED",
                     }.get(batch_status["status"], "ATTEMPTED")
+            ground_listener=None
             if syslog_lock.acquire(blocking=False):
                 try:
                     if syslog_application is None:
@@ -2696,6 +2704,12 @@ def open_v2_persistent_catalog(
                         syslog = getattr(state, "value", state)
                         if not isinstance(syslog, str):
                             syslog = "UNKNOWN"
+                        if (type(syslog_application) is ProductRuntimeSyslog and syslog_application.current_scope is not None
+                                and ground_syslog_scope==(syslog_application,syslog_application.current_scope)):
+                            current=syslog_application.current_scope
+                            ground_listener={"run_id":encode_id(current.run_id),"session_id":encode_id(current.session_id),
+                                "state":"ARCHIVED" if ground_syslog_archive_confirmed==ground_syslog_scope else
+                                    "UNCONFIRMED" if (syslog_application.shutdown_resources_released or ground_syslog_stop_requested==ground_syslog_scope) else "STOP_AVAILABLE"}
                 finally:
                     syslog_lock.release()
             else:
@@ -2759,6 +2773,8 @@ def open_v2_persistent_catalog(
                 **({"cycle": cycle_status, "heartbeat_batch": hb_batch_state,
                     "live_targets": live_scope_targets, "aggregate_reserved_owners": reserved_owners}
                    if runtime_admission is not None else {}),
+                **({"ground_syslog_run":ground_listener} if ground_listener is not None and state=="OPEN"
+                    and not aggregate_pending and not cycle_status["active"] and not cycle_status["local_stop_pending"] else {}),
                 "availability": (
                     "EMPTY" if configured_count == 0 else
                     "PARTIAL" if configured_count < len(configured) else "ALL_CONFIGURED"
@@ -2840,6 +2856,7 @@ def open_v2_persistent_catalog(
 
         @app.post("/api/v2/integer/unattended/syslog-runs/{run_id}/stop")
         def stop_unattended_syslog_run(request: Request,response: Response,run_id: str,site_id: str,launch_id: str,session_id: str):
+            nonlocal ground_syslog_archive_confirmed,ground_syslog_stop_requested
             response.headers.update(_NO_STORE)
             if getattr(request.state,"desktop_session_authenticated",False) is not True:
                 raise HTTPException(401,"desktop session required",headers=_NO_STORE)
@@ -2861,10 +2878,14 @@ def open_v2_persistent_catalog(
                 raw_scope=application.current_scope if type(application) is ProductRuntimeSyslog else None
                 if raw_scope is None or (raw_scope.run_id,raw_scope.session_id)!=(selected,session):
                     raise HTTPException(403,"exact current Syslog unified task required",headers=_NO_STORE)
+                if ground_syslog_scope==(application,raw_scope):
+                    ground_syslog_stop_requested=ground_syslog_scope
                 try:sealed=application.stop() is True
                 except (OSError,RuntimeError,TypeError,ValueError,sqlite3.DatabaseError):sealed=False
                 released=application.shutdown_resources_released
                 drain="DRAINED" if sealed and released else "DRAIN_FAILED" if released else "DRAIN_PENDING"
+                if drain=="DRAINED" and ground_syslog_scope==(application,raw_scope):
+                    ground_syslog_archive_confirmed=ground_syslog_scope
                 result={"site_id":encode_id(site.site_id),"launch_id":launch_id,"run_id":encode_id(selected),
                         "session_id":encode_id(session),"drain":drain,"archive_confirmed":sealed and released}
             response.status_code=200 if drain=="DRAINED" else 202 if drain=="DRAIN_PENDING" else 503
@@ -3253,7 +3274,7 @@ def open_v2_persistent_catalog(
                         results.append({"owner":"syslog","status":retained})
 
                 def start_saved_syslog():
-                    nonlocal ground_syslog_scope,cycle_syslog_scope
+                    nonlocal ground_syslog_scope,cycle_syslog_scope,ground_syslog_archive_confirmed,ground_syslog_stop_requested
                     with syslog_application_for(response, site_id, requested_launch) as application:
                         application.refresh_idle_config()
                         if application.saved_revision != syslog_revision:
@@ -3271,6 +3292,8 @@ def open_v2_persistent_catalog(
                             current=application.current_scope
                             if current is not None and current!=previous:
                                 ground_syslog_scope=(application,current)
+                                ground_syslog_archive_confirmed=None
+                                ground_syslog_stop_requested=None
                                 if period is not None and heartbeat is None:
                                     cycle_syslog_scope=ground_syslog_scope
 
