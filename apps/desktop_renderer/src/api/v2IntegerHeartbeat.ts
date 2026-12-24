@@ -189,8 +189,24 @@ export async function getIntegerHeartbeatFacts(
 export function getIntegerHeartbeatHistoryScope(
   scope: IntegerHeartbeatScope, signal?: AbortSignal,
 ): Promise<IntegerHeartbeatHistoryScopeDiscovery> {
-  return apiRequest<IntegerHeartbeatHistoryScopeDiscovery>(heartbeatPath(scope, 'history-scope'), {
+  return apiRequest<unknown>(heartbeatPath(scope, 'history-scope'), {
     signal, coalesce: false,
+  }).then(result => {
+    if (!result || typeof result !== 'object' || Array.isArray(result)) {
+      throw new Error('Host 返回的 Heartbeat 历史范围无效')
+    }
+    if (Object.keys(result).length === 0) return {}
+    const discovery = result as IntegerHeartbeatHistoryScopeDiscovery
+    if (integerHeartbeatIdText(discovery.site_id) !== String(scope.siteId) || discovery.launch_id !== scope.launchId) {
+      throw new Error('Host 返回的 Heartbeat 历史范围与当前工作区不匹配')
+    }
+    if (discovery.prior_launch_id === undefined && discovery.run_id === undefined) return discovery
+    if (typeof discovery.prior_launch_id !== 'string'
+      || !/^[0-9a-f]{32}$/.test(discovery.prior_launch_id) || discovery.prior_launch_id === scope.launchId
+      || integerHeartbeatIdText(discovery.run_id) === null) {
+      throw new Error('Host 返回的 Heartbeat 历史授权范围无效')
+    }
+    return discovery
   })
 }
 
