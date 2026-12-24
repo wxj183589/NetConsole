@@ -1,6 +1,7 @@
 import { getRuntimeConfig } from '../platform/runtime'
-import { activeSiteContext } from '../stores/siteContext'
+import { activeSiteContext, siteContextState } from '../stores/siteContext'
 import { useWorkspaceStore } from '../stores/workspace'
+import { validIntegerId } from '../api/v2IntegerCatalog'
 import type { NativeTerminalScope } from '../api/v2NativeTerminal'
 
 export interface NativeDeviceConsoleTarget {
@@ -14,18 +15,20 @@ export function currentNativeConsoleScope(): NativeTerminalScope | undefined {
   const binding = config.integerPersistentReadOnly
   const context = activeSiteContext.value
   if (config.hostType !== 'electron' || config.v2RuntimeTerminal !== true || !binding
-    || context?.siteId !== binding.siteId || context.revision !== binding.launchId) return
+    || siteContextState.value!=='ready' || context?.siteId !== binding.siteId || context.revision !== binding.launchId) return
   return { siteId: binding.siteId, launchId: binding.launchId }
 }
 
 export async function openNativeDeviceConsole(scope: NativeTerminalScope, target: NativeDeviceConsoleTarget) {
   const current = currentNativeConsoleScope()
   if (current?.siteId !== scope.siteId || current.launchId !== scope.launchId) return
+  const validTarget=(value:string|number)=>typeof value==='number'&&!Number.isSafeInteger(value)?false:validIntegerId(String(value))
+  if(!validTarget(target.deviceId)||target.addressId!==undefined&&!validTarget(target.addressId)||
+     target.role!==undefined&&!['PRIMARY','BACKUP'].includes(target.role))throw new Error('终端目标身份无效')
   const workspace = useWorkspaceStore()
   const returnTabId = workspace.activeTabId
   const query = new URLSearchParams({
     site_id: scope.siteId,
-    device_uuid: String(target.deviceId),
     terminal_launch: scope.launchId,
     terminal_device: String(target.deviceId),
   })
