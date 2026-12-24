@@ -1198,18 +1198,19 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
     if(surface!=='product'||owned.copyReadonly||!owned.startMeshCycle||fileActionPending||collectionBatchPending.has('mesh-cycle'))return {status:'failed'}
     const request=value as V2MeshCycleRequest
     const validId=(id:unknown)=>typeof id==='string'&&/^[1-9][0-9]{0,18}$/.test(id)&&BigInt(id)<=9223372036854775807n
-    if(!request||typeof request!=='object'||Object.keys(request).sort().join(',')!=='operation,periodSeconds,target'||
+    if(!request||typeof request!=='object'||!['operation,periodSeconds,target','operation,periodSeconds,targets'].includes(Object.keys(request).sort().join(','))||
        !['mr-mesh-link','ac-mesh-link'].includes(request.operation)||!owned.runtimeCollectionOperations?.includes(request.operation)||
-       !Number.isInteger(request.periodSeconds)||request.periodSeconds<5||request.periodSeconds>3600||
-       !request.target||typeof request.target!=='object'||Object.keys(request.target).sort().join(',')!=='address,address_id,device_id,role'||
-       !validId(request.target.device_id)||!validId(request.target.address_id)||!['PRIMARY','BACKUP'].includes(request.target.role)||
-       typeof request.target.address!=='string'||request.target.address.length>45||!/^[0-9a-fA-F:.]+$/.test(request.target.address))return {status:'failed'}
+       !Number.isInteger(request.periodSeconds)||request.periodSeconds<5||request.periodSeconds>3600)return {status:'failed'}
+    const targets=request.targets??(request.target?[request.target]:[])
+    if(!Array.isArray(targets)||targets.length<1||targets.length>2||targets.some(target=>!target||typeof target!=='object'||Object.keys(target).sort().join(',')!=='address,address_id,device_id,role'||
+       !validId(target.device_id)||!validId(target.address_id)||!['PRIMARY','BACKUP'].includes(target.role)||
+       typeof target.address!=='string'||target.address.length>45||!/^[0-9a-fA-F:.]+$/.test(target.address))||new Set(targets.map(target=>target.device_id)).size!==targets.length)return {status:'failed'}
     // The explicit user confirmation and private launch request are fenced
     // briefly; the actual cycle executes in the existing shared native owner.
     const pending=(async():Promise<V2MeshCycleResult>=>{
       const choice=await dialog.showMessageBox(window,{type:'question',title:'Mesh-Link 周期只读采集',
-        message:`${request.operation==='mr-mesh-link'?'车载 MR':'地面 AC'} · ${request.target.address} · ${request.target.role==='PRIMARY'?'主管理':'备用'}`,
-        detail:`使用该地址本机已保存的加密 SSH 凭据。每轮实际采集并持久化后等待 ${request.periodSeconds} 秒再执行下一轮；不补跑或自动替换目标。`,
+        message:`${request.operation==='mr-mesh-link'?'车载 MR':'地面 AC'} · ${targets.length} 个明确设备`,
+        detail:`${targets.map(target=>`${target.address} · ${target.role==='PRIMARY'?'主管理':'备用'}`).join('\n')}\n使用各地址本机已保存的加密 SSH 凭据。每轮实际采集并持久化后等待 ${request.periodSeconds} 秒再执行下一轮；共享调度，不补跑或自动替换目标。`,
         buttons:['确认启动','取消'],defaultId:1,cancelId:1})
       if(!isCurrent())return {status:'unconfirmed'}
       if(choice.response!==0)return {status:'cancelled'}

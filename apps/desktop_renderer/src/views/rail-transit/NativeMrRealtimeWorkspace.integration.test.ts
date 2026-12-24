@@ -108,3 +108,39 @@ it('reopens a running AC cycle from the same product page and cancels only its a
     expect(m.api.mock.calls.every(([path])=>path.startsWith('/api/v2/integer/'))).toBe(true)
   }finally{wrapper.unmount()}
 })
+
+
+it('collects two exact selected independent devices and retains per-device actual terminal evidence on group stop',async()=>{
+  setSiteContextMode('v2-product');setActiveSiteContext({site_id:'8',display_name:'Synthetic site',revision:m.launch})
+  const binding={site_id:'8',launch_id:m.launch},cycleId='e'.repeat(32)
+  const targets=[{device_id:'21',address_id:'23',role:'BACKUP',address:'192.0.2.2'},{device_id:'31',address_id:'33',role:'PRIMARY',address:'192.0.2.3'}]
+  const devices=targets.map(t=>({device_id:Number(t.device_id),name:'MR '+t.device_id,kind:'mr',retired:false,org_id:null}))
+  let state='idle'
+  const base={cycle_id:cycleId,period_seconds:30,rounds_started:1,rounds_completed:1,failure_reason:null}
+  const current=()=>state==='idle'?{...binding,cycle_id:null,state:'idle',target:null,active:false,period_seconds:null,rounds_started:0,rounds_completed:0,last:null,failure_reason:null}:
+    {...binding,...base,state,active:state==='waiting',target:null,last:null,rounds_started:2,rounds_completed:2,
+      members:targets.map((target,i)=>({...base,state,active:state==='waiting',target,last:{task_id:String(40+i),session_id:String(50+i),outcome:state==='waiting'?'OBSERVED':'RAW_ONLY',fact_count:state==='waiting'?1:null,raw_receipt_sha256:String(i+1).repeat(64),observed_at_ns:'1766505600123456789'}}))}
+  m.start.mockImplementation(async()=>{state='waiting';return {status:'accepted',cycleId}})
+  m.api.mockImplementation(async(path:string,options:RequestInit={})=>{
+    if(path.includes('/catalog/devices?'))return {...binding,items:devices,has_more:false,next_cursor:null}
+    if(path.includes('/catalog/devices/')){
+      const i=path.includes('/21')?0:1,t=targets[i]
+      return {...binding,device:devices[i],addresses:{items:[{address_id:Number(t.address_id),role:t.role,address:t.address}],has_more:false,next_cursor:null}}
+    }
+    if(path.includes('/mesh-cycle/mr-mesh-link/stop?')){expect(options.method).toBe('POST');expect(path).toContain('cycle_id='+cycleId);state='stopped';return current()}
+    if(path.includes('/mesh-cycle/mr-mesh-link?'))return current()
+    throw Error('unexpected '+path)
+  })
+  const wrapper=mount(OnlineMrRealtimeEntry,{global:{stubs:{ElSelect:select,ElOption:{props:['label','value'],template:'<option :value="value">{{label}}</option>'},ElInput:true,ElInputNumber:true,ElButton:button,ElAlert:{props:['title'],template:'<aside>{{title}}</aside>'}}}})
+  try{
+    await flushPromises()
+    for(const t of targets){await wrapper.get('[aria-label="选择登记设备"]').setValue(t.device_id);await flushPromises();await wrapper.get('[data-testid="mesh-cycle-add-target"]').trigger('click')}
+    expect(wrapper.get('[data-testid="mesh-cycle-basket"]').text()).toContain('明确选择 2 个不同设备')
+    await wrapper.findAll('button').find(b=>b.text()==='启动周期采集')!.trigger('click');await flushPromises()
+    expect(m.start).toHaveBeenCalledExactlyOnceWith({operation:'mr-mesh-link',targets,periodSeconds:30})
+    expect(wrapper.findAll('[data-testid="mesh-cycle-member"]')).toHaveLength(2)
+    expect(wrapper.findAll('[data-testid="verified-history"]').map(x=>x.text())).toEqual(expect.arrayContaining([expect.stringContaining('21 23 40 OBSERVED'),expect.stringContaining('31 33 41 OBSERVED')]))
+    await wrapper.findAll('button').find(b=>b.text()==='停止并排空')!.trigger('click');await flushPromises()
+    expect(wrapper.findAll('[data-testid="verified-history"]').map(x=>x.text())).toEqual(expect.arrayContaining([expect.stringContaining('21 23 40 RAW_ONLY'),expect.stringContaining('31 33 41 RAW_ONLY')]))
+  }finally{wrapper.unmount()}
+})

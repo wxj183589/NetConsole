@@ -1,13 +1,14 @@
 import { apiRequest } from './client'
 import { getRuntimeConfig,getPlatformAdapter } from '../platform/runtime'
-import type { V2MeshCycleRequest } from '../../../desktop_electron/src/shared/bridge'
+import type { V2MeshCycleRequest, V2MeshBatchTarget } from '../../../desktop_electron/src/shared/bridge'
 export type MeshCycleScope={siteId:string;launchId:string}
 export type MeshCycleOperation=V2MeshCycleRequest['operation']
 export interface MeshCycleState {
   site_id:string;launch_id:string;cycle_id:string|null
   state:'idle'|'starting'|'preparing'|'running'|'waiting'|'stopping'|'stopped'|'failed'|'partial'|'drain_unconfirmed'|'round_limit'
   failure_reason:MeshCycleFailure|null
-  active:boolean;target:V2MeshCycleRequest['target']|null;period_seconds:number|null;rounds_started:number;rounds_completed:number
+  active:boolean;target:V2MeshBatchTarget|null;period_seconds:number|null;rounds_started:number;rounds_completed:number
+  members?:Omit<MeshCycleState,'site_id'|'launch_id'|'members'>[]
   last:{task_id:string;session_id:string;outcome:'OBSERVED'|'RAW_ONLY'|'FAILED'|'CANCELLED';fact_count:number|null;raw_receipt_sha256:string|null;observed_at_ns:string|null}|null
 }
 export type MeshCycleFailure='WORKER_START_FAILED'|'TARGET_OR_CREDENTIAL_CHANGED'|'TASK_PREPARATION_FAILED'|'CREDENTIAL_DELIVERY_FAILED'|'COLLECTION_OR_TERMINAL_CHECK_FAILED'|'ROUND_NOT_OBSERVED'|'DRAIN_UNCONFIRMED'|'DRAIN_RECOVERED'|'ROUND_LIMIT'
@@ -20,6 +21,17 @@ function ensure(scope:MeshCycleScope,operation:MeshCycleOperation){
 }
 function verify(scope:MeshCycleScope,operation:MeshCycleOperation,v:MeshCycleState){
   ensure(scope,operation)
+  if(v?.members!==undefined){
+    if(v.site_id!==scope.siteId||v.launch_id!==scope.launchId||!validCycle(v.cycle_id)||v.target!==null||v.last!==null||
+       !Array.isArray(v.members)||v.members.length!==2||v.members.some(m=>!m||typeof m!=='object'||'members' in m))throw Error('Mesh-Link 周期组身份无效')
+    const members=v.members.map(member=>verify(scope,operation,{...member,site_id:v.site_id,launch_id:v.launch_id}))
+    if(members.some(member=>member.members!==undefined||member.cycle_id!==v.cycle_id||member.period_seconds!==v.period_seconds||!member.target)||
+       new Set(members.map(member=>member.target!.device_id)).size!==2||v.active!==members.some(member=>member.active)||
+       v.rounds_started!==members.reduce((n,m)=>n+m.rounds_started,0)||v.rounds_completed!==members.reduce((n,m)=>n+m.rounds_completed,0))throw Error('Mesh-Link 周期组证据范围无效')
+    const state=(v.active?['stopping','running','preparing','starting','waiting']:['drain_unconfirmed','partial','failed','round_limit','stopped']).find(s=>members.some(m=>m.state===s))
+    if(v.state!==state||v.failure_reason!==(v.active?null:members.find(m=>m.state===state&&m.failure_reason)?.failure_reason??null))throw Error('Mesh-Link 周期组状态无效')
+    return v
+  }
   if(v?.site_id!==scope.siteId||v.launch_id!==scope.launchId||
     !['idle','starting','preparing','running','waiting','stopping','stopped','failed','partial','drain_unconfirmed','round_limit'].includes(v.state)||
     (v.failure_reason!==null&&!failures.includes(v.failure_reason))||

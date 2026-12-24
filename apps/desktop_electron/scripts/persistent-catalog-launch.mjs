@@ -881,7 +881,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     if (!meshCycleAvailable || !localSshConfiguration || !runtimeCollectionOperations.includes(request.operation)) return 'failed'
     const requestId=randomBytes(16).toString('hex')
     const line=JSON.stringify({command:'start-mesh-cycle',request_id:requestId,site_id:siteId,launch_id:launchId,
-      operation:request.operation,target:request.target,period_seconds:request.periodSeconds})+'\n'
+      operation:request.operation,...(request.targets?{targets:request.targets}:{target:request.target}),period_seconds:request.periodSeconds})+'\n'
     if(line.length>2048)return 'failed'
     return runtimePrivateAction(line,'mesh-cycle-start',requestId,15000,msg=>{
       if(!['accepted','failed'].includes(msg.status))throw new Error('Invalid Mesh-Link cycle start response')
