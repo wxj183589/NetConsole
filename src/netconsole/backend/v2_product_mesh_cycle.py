@@ -6,11 +6,13 @@ import re
 from secrets import token_hex
 from sqlite3 import DatabaseError
 from threading import Event, RLock, Thread
+from time import sleep
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
 from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
 from netconsole.backend.v2_product_runtime_ssh_drain import run_native_finite_ssh_collection
+from netconsole.backend.v2_product_mr_mesh_approval import MeshOwnerLockBusy
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
 from netconsole.core.v2_integer_identity import require_id
 
@@ -18,6 +20,10 @@ _OPERATIONS={"mr-mesh-link":"MR_MESH_LINK","ac-mesh-link":"AC_MESH_LINK"}
 _MAX_ROUNDS=100000
 _NO_STORE={"Cache-Control":"no-store"}
 _ERRORS=(OSError,RuntimeError,ValueError,TypeError,KeyError,AttributeError,DatabaseError,HTTPException)
+
+
+class _TerminalProofPending(RuntimeError):
+    """Only explicitly observed owner-lock or scheduler-slot contention."""
 
 
 @dataclass(frozen=True,slots=True)
@@ -60,6 +66,7 @@ class ProductMeshCycle:
         self._last=None
         self._current=None
         self._parked=None
+        self._parked_proof_failed=False
         self._failure_reason=None
 
     @property
@@ -131,7 +138,9 @@ class ProductMeshCycle:
 
     def _prove_terminal(self,owner,target):
         admission=owner._drain_admission()
-        snap=owner.task_snapshot()
+        snap=owner.task_snapshot(report_lock_contention=True)
+        if snap["status"]=="LOCK_BUSY":
+            raise _TerminalProofPending("Mesh-Link cycle native owner lock still occupied")
         if snap["status"]!="READ" or len(snap["tasks"])!=1:
             raise RuntimeError("Mesh-Link cycle terminal evidence unavailable")
         task=snap["tasks"][0]
@@ -140,10 +149,13 @@ class ProductMeshCycle:
         raw_state=task["state"]
         if raw_state not in {"COMPLETED","RAW_ONLY","FAILED","CANCELLED"}:
             raise RuntimeError("Mesh-Link cycle durable task not terminal")
-        if owner.unattended_state in {"BUSY","DRAIN_UNCONFIRMED","NOT_STARTED"}:
+        state=owner.unattended_state
+        if state=="BUSY":
+            raise _TerminalProofPending("Mesh-Link cycle native owner lock still occupied")
+        if state in {"DRAIN_UNCONFIRMED","NOT_STARTED"}:
             raise RuntimeError("Mesh-Link cycle native owner not terminal")
         if self.scheduler.owns_job(catalog_collection_job_id(self.coordinator.operation,self.site.site_id,int(target.device_id)),owner):
-            raise RuntimeError("Mesh-Link cycle scheduler slot not released")
+            raise _TerminalProofPending("Mesh-Link cycle scheduler slot not released")
         result={"task_id":str(admission.task_id),"session_id":str(admission.session_id),"outcome":task["outcome"],"fact_count":task["fact_count"],"raw_receipt_sha256":None,"observed_at_ns":None}
         if task["outcome"] in {"OBSERVED","RAW_ONLY"}:
             evidence=owner.read_collection_evidence(admission.task_id)
@@ -154,6 +166,16 @@ class ProductMeshCycle:
             result["observed_at_ns"]=str(item.observed_at_ns)
         return result
 
+    def _prove_terminal_after_dispatch(self,owner,target):
+        # A concurrent stop/status may temporarily own the exact native lock
+        # after the capture future has returned. Retry only this proven
+        # contention, never a failed identity, Raw, receipt or Facts check.
+        for attempt in range(5):
+            try:return self._prove_terminal(owner,target)
+            except (_TerminalProofPending,MeshOwnerLockBusy):
+                if attempt==4:raise
+                sleep(0.05)
+
     def _run(self,target,period,store,key,token,gate=None):
         final="stopped"
         failure=None
@@ -162,7 +184,7 @@ class ProductMeshCycle:
             if gate is not None:gate.wait()
             for _ in range(_MAX_ROUNDS-self._lifetime_rounds):
                 if not self._running():break
-                dispatch=token_hex(16);owner=None;stage="TARGET_OR_CREDENTIAL_CHANGED"
+                dispatch=token_hex(16);owner=None;stage="TARGET_OR_CREDENTIAL_CHANGED";proof_started=False
                 try:
                     with self._lock:self._state="preparing"
                     if self._credential(store,target)!=key:raise PermissionError("Mesh-Link cycle credential scope changed")
@@ -186,7 +208,8 @@ class ProductMeshCycle:
                     stage="COLLECTION_OR_TERMINAL_CHECK_FAILED"
                     result=run_native_finite_ssh_collection(self.scheduler,site=self.site,operation=self.coordinator.operation,
                         device_id=device,address_id=address,dispatch_id=dispatch,runtime_owner=self.coordinator)
-                    evidence=self._prove_terminal(owner,target)
+                    proof_started=True
+                    evidence=self._prove_terminal_after_dispatch(owner,target)
                     if (result["status"],str(result["task_id"]),str(result["session_id"]),result["count"],result["raw_receipt_sha256"])!=(
                         evidence["outcome"].lower(),evidence["task_id"],evidence["session_id"],evidence["fact_count"],evidence["raw_receipt_sha256"]):
                         raise RuntimeError("Mesh-Link cycle returned evidence differs")
@@ -196,16 +219,25 @@ class ProductMeshCycle:
                         final="partial" if self._running() else "stopped"
                         failure="ROUND_NOT_OBSERVED" if final=="partial" else None
                         break
-                except Exception:
+                except Exception as exc:
                     # A worker exception must never present a falsely drained
                     # cycle. Keep its exact owner until terminal evidence.
                     if owner is None:
                         final="failed" if self._running() else "stopped"
                         failure=stage if final=="failed" else None
+                    elif proof_started:
+                        # The native future returned, but its exact proof
+                        # failed or differed. Do not mask a definite mismatch
+                        # by immediately asking for a second proof.
+                        with self._lock:
+                            self._parked=(owner,target,token)
+                            self._parked_proof_failed=not isinstance(exc,(_TerminalProofPending,MeshOwnerLockBusy))
+                        final="drain_unconfirmed"
+                        failure="DRAIN_UNCONFIRMED"
                     else:
                         try:
                             self._cancel((dispatch,owner,target))
-                            evidence=self._prove_terminal(owner,target)
+                            evidence=self._prove_terminal_after_dispatch(owner,target)
                             with self._lock:self._last=evidence;self._completed+=1
                             final="stopped" if not self._running() else "partial"
                             failure=stage if final=="partial" else None
@@ -228,7 +260,9 @@ class ProductMeshCycle:
                 if self._parked is None:self.coordinator.release_cycle(token)
 
     def observe_recovery(self):
-        with self._lock:parked=self._parked
+        with self._lock:
+            parked=self._parked
+            if parked is not None and (self._active or self._parked_proof_failed):return False
         if parked is None:return True
         owner,target,token=parked
         try:
