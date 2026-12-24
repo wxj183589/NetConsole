@@ -1908,6 +1908,13 @@ function formatBytes(value: number): string {
           <span v-else>当前 AC/FIT-AP 资源快照：本页 {{ nativeAcResourceCurrent.items.length }} / {{ nativeAcResourceCurrent.total_count }} 条 · 第 {{ nativeAcResourceCursors.length }} 页 · </span>
           {{ nativeObservationTime(nativeAcResourceCurrent.observed_at_ns || '') }}
           <span v-if="nativeAcResourceAddress"> · {{ nativeAcResourceAddress.role === 'PRIMARY' ? '主管理' : '备用' }} {{ nativeAcResourceAddress.address }}</span>
+          <p v-if="nativeAcResourceCurrent.reported_states" data-testid="native-ac-reported-states">
+            本次资源快照的 AC 报告状态（全部已保存记录，非本页）：运行 {{ nativeAcResourceCurrent.reported_states.running }} ·
+            明确离线 {{ nativeAcResourceCurrent.reported_states.offline }} ·
+            其他已知非运行状态 {{ nativeAcResourceCurrent.reported_states.other_known }} ·
+            状态未知 {{ nativeAcResourceCurrent.reported_states.unknown }}。
+            未认证数量未采集；非实时在线率，非 Static 登记总数。
+          </p>
           <el-button :disabled="nativeReportBusy||nativeAcResourceBusy||!nativeAcResourceAddress" @click="exportNativeAcObservation">导出本次完整采集快照 Excel</el-button>
           <el-button v-if="nativeAcResourceCursors.length > 1" :disabled="nativeAcResourceCollectionBusy"
             @click="nativeControllerDetail && readNativeAcResource(nativeControllerDetail, nativeAcResourceCursors.slice(0,-1))">上一页资源</el-button>

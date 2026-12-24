@@ -8,6 +8,9 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourceOwner
 from netconsole.core.v2_integer_identity import encode_id, require_id
+from netconsole.parsers.h3c.ac.state_mapper import (
+    FIT_AP_RUNNING_STATE_DISPLAYS, FIT_AP_RUNNING_STATE_TOKENS, STATE_DISPLAY, normalize_fit_ap_state_token,
+)
 from netconsole.repositories.v2_persistent_fit_ap_resources import read_fit_ap_resource_current
 
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -20,6 +23,33 @@ def _id(value: str) -> int:
         return require_id(int(value))
     except ValueError:
         raise HTTPException(400, "invalid integer AC resource identity", headers=_NO_STORE) from None
+
+
+def _reported_states(items: list[dict]) -> dict[str, int]:
+    """Count only explicit AP state in the selected immutable AC observation.
+
+    Radio Up/Down and supplemental address-only rows are not AP online
+    evidence. H3C joining/configuration/idle states are kept separate from
+    explicit offline reports; unrecognized or conflicting evidence is unknown.
+    """
+    counts = {"running": 0, "offline": 0, "other_known": 0, "unknown": 0}
+    for item in items:
+        categories = set()
+        for key in ("state_raw", "state"):
+            value = item.get(key)
+            if type(value) is not str or not value.strip():
+                continue
+            token = normalize_fit_ap_state_token(value)
+            if token in FIT_AP_RUNNING_STATE_TOKENS or value.strip().casefold() in FIT_AP_RUNNING_STATE_DISPLAYS:
+                categories.add("running")
+            elif token in {"OFFLINE", "DOWN"} or value.strip() == "离线":
+                categories.add("offline")
+            elif token in STATE_DISPLAY or token == "IDLE":
+                categories.add("other_known")
+            else:
+                categories.add("unknown")
+        counts[next(iter(categories)) if len(categories) == 1 else "unknown"] += 1
+    return counts
 
 
 def install_persistent_fit_ap_resources_route(
@@ -133,5 +163,6 @@ def install_persistent_fit_ap_resources_route(
             "generation_id": None if current.get("generation_id") is None else encode_id(current["generation_id"]),
             "observed_at_ns": None if current.get("observed_at_ns") is None else str(current["observed_at_ns"]),
             "evidence": current.get("evidence"), "items": current["items"][offset:end],
+            "reported_states": _reported_states(current["items"]) if observation is not None else None,
             "total_count": total, "next_cursor": f"{observation}:{end}" if end < total else None,
         }
