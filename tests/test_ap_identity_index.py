@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from netconsole.services.ap_identity import (
     mac_prefix,
     normalize_mac_key,
 )
+from netconsole.services.ap_identity.index_builder import build_ap_identity_index
 
 
 def _fixture(tmp_path: Path) -> tuple[Database, AcRepository, ApIdentityQueryService]:
@@ -370,6 +372,58 @@ def test_failed_build_preserves_previous_index(tmp_path: Path) -> None:
     state = service.index_state()
     assert state["revision"] == first.revision
     assert service.resolve_peer_mac("74ad-cb9d-332f").status == "matched"
+
+
+def test_rebuild_survives_sources_committed_while_it_is_building(tmp_path: Path) -> None:
+    database, repository, service = _fixture(tmp_path)
+    _base_ap(repository, name="AP-A", mac="74ad-cb9d-3320")
+    service.rebuild_index("initial")
+    builds: list[int] = []
+
+    def builder(base_rows, ac_rows, *, site_id):
+        builds.append(len(ac_rows))
+        if len(builds) == 1:
+            # 例如 AC 分支发布索引时，交换机分支正好提交了 LLDP。
+            with database.connect() as connection:
+                connection.execute(
+                    """
+                    INSERT INTO device_lldp_neighbors (
+                        device_uuid, local_interface, neighbor_mac, collected_at, updated_at
+                    ) VALUES ('switch-1', 'GigabitEthernet1/0/1', '74ad-cb9d-3320', '', '')
+                    """
+                )
+                connection.commit()
+        else:
+            # 重建持有写锁，其他采集写入只能排队，索引不会再次过期。
+            other = sqlite3.connect(database.path, timeout=0)
+            try:
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    other.execute("BEGIN IMMEDIATE")
+            finally:
+                other.close()
+        return build_ap_identity_index(base_rows, ac_rows, site_id=site_id)
+
+    result = service.repository.rebuild_index(
+        builder, site_id="current", reason="ac_fit_ap_refresh_succeeded"
+    )
+
+    assert len(builds) == 2
+    assert result.source_revision == service.repository.source_revision()
+    assert service.revision_state().status == "ready"
+
+
+def test_rebuild_builds_once_when_sources_are_unchanged(tmp_path: Path) -> None:
+    _database, repository, service = _fixture(tmp_path)
+    _base_ap(repository, name="AP-A", mac="74ad-cb9d-3320")
+    builds: list[int] = []
+
+    def builder(base_rows, ac_rows, *, site_id):
+        builds.append(len(base_rows))
+        return build_ap_identity_index(base_rows, ac_rows, site_id=site_id)
+
+    service.repository.rebuild_index(builder, site_id="current", reason="initial")
+
+    assert builds == [1]
 
 
 def test_base_data_alone_resolves_exact_h3c_radio_alias(tmp_path: Path) -> None:
