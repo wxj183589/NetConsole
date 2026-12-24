@@ -416,6 +416,56 @@ def test_integer_syslog_real_child_one_use_and_no_cross_launch_writes(integer_sc
     assert raw.read_bytes() == udp + tcp
 
 
+def test_integer_syslog_stop_releases_tcp_and_udp_with_open_tcp_client(integer_scope, monkeypatch):
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "isolated_test")
+    _site, scope = integer_scope
+    prefix = "/api/v2/integer/syslog"
+
+    def call(port, action, query, *, start=False):
+        headers = {"x-netconsole-session": TOKEN}
+        if start:
+            headers["x-netconsole-syslog-start"] = "c" * 48
+        with closing(HTTPConnection("127.0.0.1", port, timeout=4)) as connection:
+            connection.request("POST", f"{prefix}/{action}{query}", headers=headers)
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+
+    with running_syslog_child(scope) as (port, query):
+        code, state = call(port, "start", query, start=True)
+        assert code == 200 and state["state"] == "RUNNING"
+        address = ("127.0.0.1", state["port"])
+        with socket.create_connection(address, timeout=4) as client:
+            payload = b"<189>stop while TCP client remains open"
+            client.sendall(str(len(payload)).encode() + b" " + payload)
+            deadline = monotonic() + 4
+            while True:
+                with closing(HTTPConnection("127.0.0.1", port, timeout=4)) as connection:
+                    connection.request("GET", f"{prefix}/status{query}", headers={"x-netconsole-session": TOKEN})
+                    response = connection.getresponse()
+                    state = json.loads(response.read())
+                if state["confirmed_facts"] == 1:
+                    break
+                assert monotonic() < deadline
+                sleep(0.025)
+
+            code, stopped = call(port, "stop", query)
+            assert (code, stopped["state"], stopped["port"]) == (200, "STOPPED", None)
+            client.settimeout(1)
+            try:
+                assert client.recv(1) == b""
+            except ConnectionResetError:
+                pass
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp_probe:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                tcp_probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            tcp_probe.bind(address)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_probe:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                udp_probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            udp_probe.bind(address)
+
+
 def test_saved_syslog_settings_are_approved_per_run_and_never_auto_apply(integer_scope, monkeypatch):
     monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "isolated_test")
     site, scope = integer_scope
