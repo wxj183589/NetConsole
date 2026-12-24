@@ -813,6 +813,32 @@ def test_private_runtime_heartbeat_transfer_selected_peer_roundtrip(monkeypatch,
                      source_id=row.source_id,generation_id=row.generation_id,device_id=11,address_id=22,role="BACKUP",
                      received_utc=row.received_utc,include_origin=True)
             assert origin=="MACHINE_RETURN" and fact[12]==9.5 and fact[3]==peer
+    # A later returned Fact may not be reported as verified if the preceding
+    # peer revision is absent, even when its original Raw and receipt match.
+    ledger_path=pending.parent/"import-ledger.json"
+    original_ledger=ledger_path.read_bytes()
+    row=next(row for row in rows if row.collection_id==second_inflight[2])
+    query={"site_id":str(replay.enrollment.site_id),"requested_launch_id":replay.launch_id,
+           "device_id":"11","address_id":"22","role":"BACKUP","run_id":str(row.collection_id),
+           "sequence":str(row.sequence),"source_id":str(row.source_id),"generation_id":str(row.generation_id),
+           "received_utc":row.received_utc}
+    endpoint="/api/v2/integer/history-index/heartbeat-fact"
+    with catalog.open_v2_persistent_catalog(replay.enrollment,session_token=token,launch_id=replay.launch_id,
+            runtime_admission=replay,live_static_enrollment=replay.live_static_enrollment) as app,TestClient(app) as client:
+        verified=client.get(endpoint,params=query,headers=headers)
+        assert verified.status_code==200,verified.text
+        assert verified.json()["evidence"]=="ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED"
+        dropped=json.loads(original_ledger)
+        assert [entry["revision"] for entry in dropped["packages"]]==[1,2]
+        dropped["packages"]=dropped["packages"][1:]
+        ledger_path.write_bytes(transfer._canonical(dropped))
+        try:
+            rejected=client.get(endpoint,params=query,headers=headers)
+            assert rejected.status_code==503,rejected.text
+            assert "fact" not in rejected.json()
+        finally:
+            ledger_path.write_bytes(original_ledger)
+        assert client.get(endpoint,params=query,headers=headers).json()==verified.json()
     assert host_site.enroll_source_generation(peer)>generation
     assert action(host,"import-heartbeat-transfer","first.zip")=="failed"
 

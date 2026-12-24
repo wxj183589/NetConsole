@@ -2186,13 +2186,10 @@ def verify_imported_heartbeat_evidence(site, root, held, bound, row):
         raise PermissionError("imported Heartbeat source binding differs")
     ledger_handle,_ = _pin_raw_object(root,folder/"import-ledger.json",held)
     ledger = root.api.read_snapshot(ledger_handle,root.api.snapshot_length(ledger_handle,MAX_TRANSFER_BYTES))
-    value = json.loads(ledger)
-    if type(value) is not dict or value.keys() != {"schema","packages"} or value["schema"] != 1 or type(value["packages"]) is not list or _canonical(value) != ledger:
-        raise ValueError("imported Heartbeat package ledger invalid")
-    matches = [entry for entry in value["packages"] if type(entry) is dict
-               and type(entry.get("package_id")) is str and _HEX64.fullmatch(entry["package_id"])
-               and entry["package_id"].startswith(prefix) and (entry.get("source_id"),entry.get("generation_id")) == (bound.source_id,bound.generation_id)
-               and type(entry.get("task_bindings")) is list and [remote,bound.task_id] in entry["task_bindings"]]
+    packages = _decode_import_ledger(ledger)
+    matches = [entry for entry in packages if entry["package_id"].startswith(prefix)
+               and (entry["source_id"],entry["generation_id"]) == (bound.source_id,bound.generation_id)
+               and [remote,bound.task_id] in entry["task_bindings"]]
     if len(matches) != 1 or not site.active():
         raise PermissionError("imported Heartbeat package is not durably reconciled")
     return payload,body
