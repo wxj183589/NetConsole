@@ -3265,7 +3265,42 @@ def test_peer_incremental_new_fitap_and_added_backup_preserve_old_history(monkey
     assert transfer._address_id(recipient,first_ap,"PRIMARY","192.0.2.78")==address_before
     new_host=recipient.resolve_source_device(SourceDeviceKey(source,generation,ap2))
     assert new_host not in {None,first_ac,first_ap}
-    assert transfer._address_id(recipient,first_ap,"BACKUP","192.0.2.79")!=address_before
+    backup_address=transfer._address_id(recipient,first_ap,"BACKUP","192.0.2.79")
+    assert backup_address!=address_before
+    # An old, durably committed package must remain a no-op when a newer
+    # revision from exactly the same peer has added a management address.
+    ledger_path=transfer._ledger_path(recipient)
+    ledger_before=ledger_path.read_bytes()
+    snapshots={}
+    for domain in ("static","dynamic","tasks","history"):
+        with closing(recipient._open(domain)) as db:
+            snapshots[domain]=tuple(db.iterdump())
+    assert action(receiver,"import-optical-transfer","first.zip")=="imported"
+    assert ledger_path.read_bytes()==ledger_before
+    assert not ledger_path.with_name("import-pending.json").exists()
+    for domain,original_state in snapshots.items():
+        with closing(recipient._open(domain)) as db:
+            assert tuple(db.iterdump())==original_state
+    assert transfer._address_id(recipient,first_ap,"BACKUP","192.0.2.79")==backup_address
+    # Superseded does not mean the old identity/role can be changed; verify the
+    # actual immutable original PRIMARY still fails closed even with BACKUP.
+    with closing(recipient._open("static",writable=True)) as db,db:
+        db.execute("UPDATE management_addresses SET address=? WHERE address_id=?",("192.0.2.98",address_before))
+    altered={}
+    for domain in ("static","dynamic","tasks","history"):
+        with closing(recipient._open(domain)) as db:
+            altered[domain]=tuple(db.iterdump())
+    try:
+        with pytest.raises(ValueError,match="address binding differs"):
+            transfer.import_machine_return(recipient,exchange/"first.zip",source_id=source,generation_id=generation,
+                allowed_operations=frozenset({"FIT_AP_OPTICAL"}))
+        assert ledger_path.read_bytes()==ledger_before
+        for domain,original_state in altered.items():
+            with closing(recipient._open(domain)) as db:
+                assert tuple(db.iterdump())==original_state
+    finally:
+        with closing(recipient._open("static",writable=True)) as db,db:
+            db.execute("UPDATE management_addresses SET address=? WHERE address_id=?",("192.0.2.78",address_before))
     reopened=ProductRuntimeAdmission(receiver._selection,receiver._receipt,"b"*32)
     with reopened.hold_site() as (view,root,held):
         for device,role,ip,payload in ((first_ap,"PRIMARY","192.0.2.78",base_payload),(first_ap,"BACKUP","192.0.2.79",backup_payload),(new_host,"PRIMARY","192.0.2.80",new_payload)):
