@@ -232,6 +232,32 @@ def test_ground_syslog_partial_worker_start_releases_listeners_and_can_restart(
     assert stopped["success"], stopped
 
 
+def test_ground_syslog_recovery_missing_raw_file_is_terminal(tmp_path):
+    repository = GroundUnattendedRepository(tmp_path / "ground" / "index.sqlite", site_id="site-a")
+    receiver = SyslogUdpReceiver(repository=repository, site_id="site-a")
+    receiver._run_id = "missing-recovery"
+    repository.upsert_raw_file({
+        "file_id": "missing-raw",
+        "run_id": "missing-recovery",
+        "data_type": "syslog",
+        "relative_path": "realtime/syslog/missing.ndjson",
+        "status": "RAW_ACTIVE",
+        "parse_status": "PENDING_RECOVERY",
+        "record_count": 1,
+        "size_bytes": 10,
+        "sha256": "0" * 64,
+    })
+
+    result = receiver.replay_pending_events()
+
+    assert result["files_completed"] == 0
+    assert result["files_pending"] == 0
+    row = repository.get_raw_file("missing-raw")
+    assert row is not None
+    assert row["status"] == "MISSING"
+    assert row["parse_status"] == "MISSING"
+
+
 def test_existing_projection_history_gains_indexed_raw_replay_lookup(tmp_path: Path) -> None:
     repository = GroundUnattendedRepository(tmp_path / "index.sqlite", site_id="site-a")
     # Simulate an existing database, including duplicate legacy raw identities:

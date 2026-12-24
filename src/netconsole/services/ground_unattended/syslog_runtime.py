@@ -3606,6 +3606,7 @@ class SyslogUdpReceiver:
         root = self.repository.db_path.parent.resolve()
         remaining = max(1, int(max_records))
         files_completed = 0
+        files_missing = 0
         records_processed = 0
         events_projected = 0
         candidates = [
@@ -3627,6 +3628,7 @@ class SyslogUdpReceiver:
                 self.repository.upsert_raw_file(
                     {**row, "status": "MISSING", "parse_status": "MISSING"}
                 )
+                files_missing += 1
                 continue
             parse_status = str(row.get("parse_status") or "")
             persisted_cursor, persisted_offset = _parse_recovery_cursor(parse_status)
@@ -3709,7 +3711,7 @@ class SyslogUdpReceiver:
             "files_completed": files_completed,
             "records_processed": records_processed,
             "events_projected": events_projected,
-            "files_pending": max(0, len(candidates) - files_completed),
+            "files_pending": max(0, len(candidates) - files_completed - files_missing),
         }
 
     def _persist_recovery_offset(
