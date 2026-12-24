@@ -96,3 +96,21 @@ it('clears retained evidence when the exact selected time range changes', async 
     expect(wrapper.text()).not.toContain('未关联下一页')
   } finally { wrapper.unmount() }
 })
+
+it('drops the verified page and cancels its continuation when the date picker is cleared', async () => {
+  const { wrapper, click, findButton } = await open()
+  try {
+    let late!: (value: typeof second) => void
+    mocks.read.mockReturnValueOnce(new Promise(resolve => { late = resolve }))
+    await click('未关联下一页')
+    await wrapper.setProps({ range: null })
+    expect(mocks.read.mock.calls[1]?.[1].signal.aborted).toBe(true)
+    late(second)
+    await flushPromises()
+    expect(findButton('查询未关联日志').attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).not.toContain('已核验原记录')
+    expect(wrapper.text()).not.toContain('第二页记录')
+    expect(wrapper.text()).not.toContain('复制当前页')
+    expect(mocks.read).toHaveBeenCalledTimes(2)
+  } finally { wrapper.unmount() }
+})

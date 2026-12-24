@@ -8,7 +8,7 @@ import { historyPageClipboard } from './nativeHistoryPageClipboard'
 import { getCopyUnassociatedSyslogHistory, getEnrolledUnassociatedSyslogHistory, type CopySyslogCursor, type UnassociatedSyslogFact,
   type UnassociatedSyslogPage, type UnassociatedSyslogSelection, type UnassociatedSyslogState } from '../../api/v2CopySyslogHistory'
 
-const props = defineProps<{ scope: {siteId: string; launchId: string}; range: Date[]; enrolled?: boolean }>()
+const props = defineProps<{ scope: {siteId: string; launchId: string}; range: Date[] | null; enrolled?: boolean }>()
 const sourceIp = ref('')
 const mappingState = ref<UnassociatedSyslogState>('UNMAPPED')
 const page = ref<UnassociatedSyslogPage>()
@@ -20,7 +20,7 @@ const copying = ref(false)
 const copyNotice = ref('')
 let pending: AbortController | undefined
 const selection = computed<UnassociatedSyslogSelection | undefined>(() => {
-  const [start,end] = props.range
+  const [start,end] = props.range ?? []
   const source = sourceIp.value.trim()
   if (!/^[0-9a-f:.]{1,45}$/.test(source) || !['UNMAPPED','AMBIGUOUS'].includes(mappingState.value)
       || !(start instanceof Date) || !(end instanceof Date) || !Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())
