@@ -13,12 +13,15 @@ import re
 from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
 from netconsole.core.v2_static_snapshot_validation import MAX_SNAPSHOT_BYTES, preflight_static_snapshot
 from netconsole.repositories import v2_integer_foundation as foundation
+from netconsole.repositories.v2_persistent_unattended_plan import (_STATIC_UNATTENDED_PLAN_PROJECTIONS,
+    _create_unattended_plan_schema, _unattended_schema_present, _replace_plan, _read_plan, _validate_target_pairs)
 
 MAX_UPGRADE_BYTES=MAX_SNAPSHOT_BYTES+2048
 _KIND="netconsole-v2-static-upgrade"
 _FIELDS={"kind","schema","site_id","base_snapshot_sha256","target_snapshot_sha256","target"}
 _ALLOCATED={"organizations","devices","management_addresses","ports","rail_segments","vehicles"}
 _FIXED={"site_profile","syslog_settings","organization_retirements"}
+_PLAN_TABLES={"unattended_plan_options","unattended_plan_targets"}
 
 
 def _canonical(value):
@@ -28,7 +31,8 @@ def _canonical(value):
 def _projections():
     return (foundation._STATIC_EXPORT_PROJECTIONS+foundation._STATIC_RAIL_PROJECTIONS
             +foundation._STATIC_SITE_PROJECTIONS+foundation._STATIC_COLLECTION_PROJECTIONS
-            +foundation._STATIC_METADATA_PROJECTIONS+foundation._STATIC_ORG_RETIREMENT_PROJECTIONS)
+            +foundation._STATIC_METADATA_PROJECTIONS+foundation._STATIC_ORG_RETIREMENT_PROJECTIONS
+            +_STATIC_UNATTENDED_PLAN_PROJECTIONS)
 
 
 def _row_key(table,row,columns):
@@ -38,12 +42,23 @@ def _row_key(table,row,columns):
 def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:bool):
     previous=preflight_static_snapshot(base,expected_site_id=site_id)
     following=preflight_static_snapshot(target,expected_site_id=site_id)
-    if not previous.records.get("site_profile") or set(previous.records)!=set(following.records):
+    previous_tables,following_tables=set(previous.records),set(following.records)
+    new_plan_extension=(_PLAN_TABLES.isdisjoint(previous_tables) and following_tables==previous_tables|_PLAN_TABLES)
+    if (not previous.records.get("site_profile") or previous_tables!=following_tables
+            and not (allow_existing and new_plan_extension)):
         raise ValueError("Static upgrade requires identical complete schema; explicit extension activation is separate")
     delta={}
+    plan_changed=(new_plan_extension or any(previous.records.get(table,())!=following.records.get(table,())
+                                          for table in _PLAN_TABLES))
+    if plan_changed:
+        if not allow_existing or not following.records.get("unattended_plan_options"):
+            raise ValueError("Static upgrade cannot remove or silently clear the unattended plan")
+        # The full saved plan is replaced atomically; no per-row merge or
+        # guesses about omitted targets, and never starts collection.
+        delta["unattended_plan_changes"]=[following.records["unattended_plan_options"][0]]
     retired_previous_orgs={row["org_id"] for row in previous.records.get("organization_retirements",())}
     for table,columns,_ in _projections():
-        if table not in previous.records:
+        if table in _PLAN_TABLES or table not in previous.records:
             continue
         old={_row_key(table,row,columns):row for row in previous.records[table]}
         new={_row_key(table,row,columns):row for row in following.records[table]}
@@ -217,7 +232,7 @@ def _verify_rows(db,records):
     for table,columns,_ in _projections():
         if table not in records:
             continue
-        order=",".join(columns[:2]) if table=="fit_ap_segments" else columns[0]
+        order=",".join(columns[:2]) if table in {"fit_ap_segments","unattended_plan_targets"} else columns[0]
         expected=[tuple(row[col] for col in columns) for row in records[table]]
         if db.execute(f"SELECT {','.join(columns)} FROM {table} ORDER BY {order}").fetchall()!=expected:
             raise ValueError("Static upgrade exact transactional resource readback differs")
@@ -232,6 +247,7 @@ def _static_snapshot(site):
         include_collection_config="syslog_settings" in names,
         include_device_metadata="device_metadata" in names,
         include_organization_retirement="organization_retirements" in names,
+        include_unattended_plan="unattended_plan_options" in names,
     )
 
 
@@ -270,6 +286,8 @@ def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=Non
                        tuple(row[key] for key in ("vendor","model","serial","source","updated_at_ns","device_id")))
         highwater=dict(db.execute("SELECT name,seq FROM sqlite_sequence"))
         for table,columns,_ in _projections():
+            if table in _PLAN_TABLES:
+                continue
             rows=delta.get(table,())
             confirmations={"device_metadata":"device_metadata_confirmations",
                            "fit_ap_ac":"fit_ap_ac_confirmations","fit_ap_segments":"fit_ap_segment_confirmations"}
@@ -280,6 +298,16 @@ def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=Non
             if rows:
                 db.executemany(f"INSERT INTO {table}({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
                                [tuple(row[col] for col in columns) for row in rows])
+        if delta.get("unattended_plan_changes"):
+            if not _unattended_schema_present(db):
+                _create_unattended_plan_schema(db)
+            plan={**following.records["unattended_plan_options"][0],"quick_ping":[],"heartbeat":[]}
+            for row in following.records["unattended_plan_targets"]:
+                plan[row["operation"].lower()].append({"device_id":row["device_id"],"address_id":row["address_id"]})
+            _validate_target_pairs(db,plan,active=False)
+            _replace_plan(db,plan)
+            if _read_plan(db,site_id,present=True)!=plan:
+                raise ValueError("Static upgrade saved unattended plan readback differs")
         _verify_rows(db,following.records)
         if db.execute("PRAGMA foreign_key_check").fetchone() is not None or db.execute("PRAGMA quick_check").fetchall()!=[("ok",)]:
             raise ValueError("upgraded Static database integrity check failed")

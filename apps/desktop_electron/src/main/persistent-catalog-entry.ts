@@ -153,7 +153,7 @@ export async function startSelectedPersistentCatalog(
         confirm: async preview => (await dialog.showMessageBox({type:'question',title:'确认首次导入并打开局点',
           message:`创建并打开「${preview.display_name}」？`,detail:`组织 ${preview.organizations} · 设备 ${preview.devices}\n新数据目录：${preview.target}\n`
             + (preview.source_snapshot_sha256!==null && preview.source_snapshot_sha256!==preview.installed_snapshot_sha256?'旧 V2 包将补齐默认 Syslog 设置，不启动采集。\n':'')
-            + (preview.source_snapshot_sha256===null?'将创建全新空白整数局点。':'仅导入已核验的基础数据。')+' 创建新原生保护目录，不覆盖已有 DATA 或权限。',buttons:['取消','确认创建并打开'],defaultId:0,cancelId:0})).response===1,
+            + (preview.source_snapshot_sha256===null?'将创建全新空白整数局点。':'仅导入已核验的基础数据。如包含保存的无人值守方案，仅保存配置，不启动采集。')+' 创建新原生保护目录，不覆盖已有 DATA 或权限。',buttons:['取消','确认创建并打开'],defaultId:0,cancelId:0})).response===1,
       })
       if (status!=='created') {
         if (status!=='cancelled') await dialog.showMessageBox({type:'warning',message:'首次局点初始化未确认。',detail:'不会重新初始化、覆盖已有文件或自动恢复。请保留可能已创建的目录和证据，检查后再处理。'})
@@ -356,8 +356,9 @@ async function presentPersistentCatalog(
               detail: `文件：${preview.filename}（V2 格式 ${preview.snapshot_schema}）\n`
                 + `组织 ${preview.organizations} · 设备 ${preview.devices} · 管理地址 ${preview.management_addresses} · 端口 ${preview.ports}\n`
                 + `AC/FIT-AP 关联 ${preview.fit_ap_ac} · 区间 ${preview.rail_segments} · AP 区间关联 ${preview.fit_ap_segments} · 车辆 ${preview.vehicles}\n`
-                + (preview.snapshot_schema >= 5 ? `已确认设备档案属性 ${preview.device_metadata} 条\n` : '未包含设备档案扩展属性\n')
-                + (preview.snapshot_schema === 6 ? `已退役组织 ${preview.organization_retirements} 条\n` : '')
+                + (preview.device_metadata !== undefined ? `已确认设备档案属性 ${preview.device_metadata} 条\n` : '未包含设备档案扩展属性\n')
+                + (preview.organization_retirements !== undefined ? `已退役组织 ${preview.organization_retirements} 条\n` : '')
+                + (preview.unattended_plan_options !== undefined ? `无人值守方案：${preview.unattended_plan_options?'已包含，目标 '+preview.unattended_plan_targets+' 项':'未设置'}（仅保存，不自动启动采集）\n` : '')
                 + `Syslog 配置：${preview.has_syslog_settings ? '包含' : enrolledSelectionImport ? '不包含，将初始化 V2 默认监听配置（不启动采集）' : '不包含'}\nSHA-256：${preview.snapshot_sha256}\n`
                 + (enrolledSelectionImport ? '使用包内核验的整数局点/资源身份，独立登记新局点；目标重复、高水位冲突或未结束意图时拒绝，不覆盖已有局点。重启后可切换，不导入 Raw、Tasks 或 History。'
                   : '使用包内核验的整数局点/资源身份；目标重复或冲突时拒绝，不覆盖现有局点。该切片不携带 Raw、Tasks 或 History，不会自动启用或切换到新局点。'),
@@ -407,20 +408,20 @@ async function presentPersistentCatalog(
           if (!isCurrent()) return
           if (typeof result==='string') {
             await dialog.showMessageBox(window,{type:result==='unchanged'?'info':'warning',
-              message:result==='unchanged'?'当前基础资料已与所选升级包的目标版本完全一致，未执行任何写入。':'无法预览：必须与当前局点及前一版资料完全一致，仅允许新增、首次确认 AP 关联、改名、档案字段更新和安全软退役；普通轻量包不作为升级凭证。'})
+              message:result==='unchanged'?'当前基础资料已与所选升级包的目标版本完全一致，未执行任何写入。':'无法预览：必须与当前局点及前一版资料完全一致，仅允许新增、首次确认 AP 关联、改名、无人值守保存方案、档案字段更新和安全软退役；普通轻量包不作为升级凭证。'})
             return
           }
           const labels:Record<string,string>={organizations:'组织',devices:'设备',management_addresses:'管理地址',ports:'端口',
             fit_ap_ac:'AC/FIT-AP 关联',rail_segments:'区间',fit_ap_segments:'AP 区间关联',vehicles:'车辆',device_metadata:'设备档案'}
-          const changes:Record<string,string>={site_renames:'局点改名',fit_ap_ac_confirmations:'既有 AP 首次确认 AC',fit_ap_segment_confirmations:'既有 AP 首次确认区间',device_metadata_confirmations:'设备档案首次确认',device_metadata_updates:'设备档案更新',device_renames:'设备改名',device_retirements:'设备退役',organization_renames:'组织改名',organization_retirements:'组织退役'}
+          const changes:Record<string,string>={site_renames:'局点改名',fit_ap_ac_confirmations:'既有 AP 首次确认 AC',fit_ap_segment_confirmations:'既有 AP 首次确认区间',device_metadata_confirmations:'设备档案首次确认',device_metadata_updates:'设备档案更新',device_renames:'设备改名',unattended_plan_changes:'无人值守保存方案',device_retirements:'设备退役',organization_renames:'组织改名',organization_retirements:'组织退役'}
           const detail=Object.entries(result.preview.counts).map(([key,count])=>`${changes[key]??labels[key]}：${changes[key]?'变更':'新增'} ${count}`).join('\n')
           const review=result.preview.review??[]
           const changed=Object.entries(result.preview.counts).filter(([key])=>!!changes[key]).reduce((sum,[,n])=>sum+n,0)
-          const reviewed=review.map(([kind,before,after])=>`${changes[kind]}：${JSON.stringify(before)}${kind.endsWith('renames')?' → '+JSON.stringify(after):kind.startsWith('device_metadata_')?'：'+after:kind.startsWith('fit_ap_')?' → '+JSON.stringify(after):''}`).join('\n')
+          const reviewed=review.map(([kind,before,after])=>`${changes[kind]}：${JSON.stringify(before)}${(kind.endsWith('renames')||kind==='unattended_plan_changes')?' → '+JSON.stringify(after):kind.startsWith('device_metadata_')?'：'+after:kind.startsWith('fit_ap_')?' → '+JSON.stringify(after):''}`).join('\n')
           const reviewDetail=reviewed?(reviewed+(changed>review.length?`\n（另有 ${changed-review.length} 项变更；完整计数见上方）`:'')):''
 
-          if ((await dialog.showMessageBox(window,{type:'question',title:'确认基础资料升级',message:'将核验完成的新增、首次确认 AP 关联、改名、已确认档案字段更新及软退役写入当前局点？',
-            detail:detail+'\n'+reviewDetail+'\n已有整数身份、地址及历史事实不会更改。请先停止采集，写入成功后会保存新的基础资料版本。',buttons:['取消','确认升级'],defaultId:0,cancelId:0})).response!==1 || !isCurrent()) return
+          if ((await dialog.showMessageBox(window,{type:'question',title:'确认基础资料升级',message:'将核验完成的新增、首次确认 AP 关联、改名、无人值守保存方案、已确认档案字段更新及软退役写入当前局点？',
+            detail:detail+'\n'+reviewDetail+'\n已有整数身份、地址及历史事实不会更改。请先停止采集，写入成功后会保存新的基础资料版本。若首次引入无人值守方案扩展，将建立受控 Static 备份；仅保存方案，不启动采集。',buttons:['取消','确认升级'],defaultId:0,cancelId:0})).response!==1 || !isCurrent()) return
           const applied=await owned.applySelectedStaticUpgrade!(result.previewId)
           if (isCurrent()) await dialog.showMessageBox(window,{type:applied==='imported'?'info':'warning',
             message:applied==='imported'?'基础资料已更新。请刷新相关业务页面或重启软件，历史不受影响。':applied==='unconfirmed'?'升级结果未确认，已提交数据可能存在。请停止操作，保留当前数据及证据，不要重复提交。':'升级被拒绝或未完成，请检查采集停止状态、版本及已有资料冲突。'})

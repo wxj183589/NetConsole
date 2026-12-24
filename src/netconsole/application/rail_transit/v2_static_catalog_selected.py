@@ -174,10 +174,29 @@ def _read_selected_upgrade(path,*,operator,runtime,capture):
         current_orgs={row["org_id"]:row for row in following.records["organizations"]}
         segments={row["segment_id"]:row for row in following.records.get("rail_segments",())}
         review=[]
-        for key in ("site_renames","fit_ap_ac_confirmations","fit_ap_segment_confirmations","device_metadata_confirmations","device_metadata_updates","organization_renames","device_renames","device_retirements","organization_retirements"):
+        def plan_summary(snapshot,devices):
+            options=snapshot.records.get("unattended_plan_options",())
+            if not options:
+                return "未设置方案"
+            opt=options[0]
+            targets=snapshot.records["unattended_plan_targets"]
+            addresses={row["address_id"]:row for row in snapshot.records["management_addresses"]}
+            counts={operation:sum(row["operation"]==operation for row in targets) for operation in ("QUICK_PING","HEARTBEAT")}
+            summary=(f"Quick Ping {counts['QUICK_PING']}，Heartbeat {counts['HEARTBEAT']}，Syslog {'开' if opt['syslog_enabled'] else '关'}，"
+                     + (f"周期 {opt['period_seconds']} 秒" if opt['period_seconds'] is not None else "不重复"))
+            for row in targets[:2]:
+                target=devices[row["device_id"]]
+                address=addresses[row["address_id"]]
+                summary+=f"；{row['operation']} {target['name'][:24]} {address['role']} {address['address']}"
+            if len(targets)>2:
+                summary+=f"；另 {len(targets)-2} 个已核验目标"
+            return summary if len(summary)<=255 else summary[:254]+"…"
+        for key in ("unattended_plan_changes","site_renames","fit_ap_ac_confirmations","fit_ap_segment_confirmations","device_metadata_confirmations","device_metadata_updates","organization_renames","device_renames","device_retirements","organization_retirements"):
             for after in delta.get(key,()):
                 if len(review)>=8:break
-                if key=="site_renames":
+                if key=="unattended_plan_changes":
+                    item=(key,plan_summary(previous,old_devices),plan_summary(following,current_devices))
+                elif key=="site_renames":
                     item=(key,previous.records["site_profile"][0]["display_name"],after["display_name"])
                 elif key=="fit_ap_ac_confirmations":
                     item=(key,old_devices[after["fit_ap_id"]]["name"],current_devices[after["ac_id"]]["name"])
@@ -218,7 +237,8 @@ def apply_selected_upgrade(preview,*,operator,runtime,capture,site_label_guard=N
             raise PermissionError("selected upgrade file or base changed after confirmation")
         with runtime.metadata_writer().open(runtime=runtime) as session:
             return session.mutate(lambda site:apply_static_upgrade(site,raw,expected_base=preview.base_snapshot_sha256,
-                site_label_guard=site_label_guard),managed_transfer=True)
+                site_label_guard=site_label_guard),managed_transfer=True,
+                unattended_plan=any(key=="unattended_plan_changes" for key,_ in preview.counts))
 
 
 def export_selected_upgrade(base_path,path,*,operator,runtime,capture):

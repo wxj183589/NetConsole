@@ -18,6 +18,9 @@ from netconsole.core.v2_integer_light_pack import decode_device_light_pack, devi
 from netconsole.core.v2_static_snapshot_validation import (
     StaticSnapshotPreflight, preflight_static_snapshot, validate_syslog_snapshot_settings,
 )
+from netconsole.repositories.v2_persistent_unattended_plan import (
+    _STATIC_UNATTENDED_PLAN_PROJECTIONS, _unattended_schema_present, _create_unattended_plan_schema, _read_plan,
+)
 
 _SCHEMA_VERSION = 3
 
@@ -879,6 +882,7 @@ class IntegerSite:
     def export_static_snapshot(
         self, *, include_rail: bool = False, include_site_profile: bool = False, include_collection_config: bool = False,
         include_device_metadata: bool = False, include_organization_retirement: bool = False,
+        include_unattended_plan: bool = False,
     ) -> bytes:
         """Export a single Static transaction; include_rail selects the versioned rail extension.
 
@@ -886,13 +890,13 @@ class IntegerSite:
         The original five-table endpoint remains unchanged. The rail extension
         preserves explicit station and FIT-AP associations without inference.
         """
-        if any(type(flag) is not bool for flag in (include_rail, include_site_profile, include_collection_config, include_device_metadata, include_organization_retirement)):
+        if any(type(flag) is not bool for flag in (include_rail, include_site_profile, include_collection_config, include_device_metadata, include_organization_retirement, include_unattended_plan)):
             raise ValueError("snapshot feature flags must be booleans")
         include_device_metadata = include_device_metadata or include_organization_retirement
-        include_collection_config = include_collection_config or include_device_metadata
+        include_collection_config = include_collection_config or include_device_metadata or include_unattended_plan
         include_site_profile = include_site_profile or include_collection_config
         include_rail = include_rail or include_site_profile
-        schema = 6 if include_organization_retirement else 5 if include_device_metadata else (4 if include_collection_config else (3 if include_site_profile else (2 if include_rail else 1)))
+        schema = 7 if include_unattended_plan else 6 if include_organization_retirement else 5 if include_device_metadata else (4 if include_collection_config else (3 if include_site_profile else (2 if include_rail else 1)))
         projections = _STATIC_EXPORT_PROJECTIONS + (_STATIC_RAIL_PROJECTIONS if include_rail else ())
         if include_site_profile:
             projections += _STATIC_SITE_PROJECTIONS
@@ -902,6 +906,8 @@ class IntegerSite:
             projections += _STATIC_METADATA_PROJECTIONS
         if include_organization_retirement:
             projections += _STATIC_ORG_RETIREMENT_PROJECTIONS
+        if include_unattended_plan:
+            projections += _STATIC_UNATTENDED_PLAN_PROJECTIONS
         # Writer approval digests bind canonical bytes, not an in-memory
         # record graph.  Emit exact sorted-key JSON in bounded row chunks,
         # retaining the one Static read transaction and all size/ID checks.
@@ -947,12 +953,17 @@ class IntegerSite:
                 raise ValueError("Static organization retirement requires exact schema-6 export scope")
             if retire_present:
                 _verify_org_retirement_schema(db)
+            plan_present=_unattended_schema_present(db)
+            if plan_present!=include_unattended_plan:
+                raise ValueError("Static unattended plan requires exact schema-7 export scope")
+            if plan_present:
+                _read_plan(db,self.site_id,present=True)
             for table_index, (table, columns, integer_ids) in enumerate(sorted(projections)):
                 if table_index:
                     append(b",")
                 append(canonical(table))
                 append(b":[")
-                order_by = ",".join(columns) if table == "fit_ap_segments" else columns[0]
+                order_by = ",".join(columns[:2]) if table in {"fit_ap_segments","unattended_plan_targets"} else columns[0]
                 with closing(db.execute(
                     f"SELECT {','.join(columns)} FROM {table} ORDER BY {order_by} LIMIT ?", (remaining + 1,),
                 )) as cursor:
@@ -973,6 +984,8 @@ class IntegerSite:
                                 for key in ("tcp_enabled", "udp_enabled"):
                                     payload[key] = bool(payload[key])
                                 settings_ids.append(payload["site_id"])
+                            if table == "unattended_plan_options":
+                                payload["syslog_enabled"]=bool(payload["syslog_enabled"])
                             if table == "site_profile":
                                 profile_ids.append(payload["site_id"])
                             items.append(payload)
@@ -1794,9 +1807,12 @@ def _build_integer_site(
                     connection.execute(_DEVICE_METADATA_DDL)
                 if "organization_retirements" in snapshot.records:
                     _create_org_retirement_schema(connection)
+                if "unattended_plan_options" in snapshot.records:
+                    _create_unattended_plan_schema(connection)
                 projections = (
                     _STATIC_EXPORT_PROJECTIONS + _STATIC_RAIL_PROJECTIONS
                     + _STATIC_SITE_PROJECTIONS + _STATIC_COLLECTION_PROJECTIONS + _STATIC_METADATA_PROJECTIONS + _STATIC_ORG_RETIREMENT_PROJECTIONS
+                    + _STATIC_UNATTENDED_PLAN_PROJECTIONS
                 )
                 for table, columns, _integer_ids in projections:
                     if table not in snapshot.records:
@@ -1806,6 +1822,8 @@ def _build_integer_site(
                         f"INSERT INTO {table}({','.join(columns)}) VALUES ({placeholders})",
                         (tuple(row[column] for column in columns) for row in snapshot.records[table]),
                     )
+                if "unattended_plan_options" in snapshot.records:
+                    _read_plan(connection,site_id,present=True)
                 if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                     raise ValueError("imported V2 Static references are inconsistent")
             if include_formal_syslog and domain == "static" and (
