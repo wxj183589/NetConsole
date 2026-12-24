@@ -24,7 +24,8 @@ def test_batch_continues_after_one_scheduler_admission_rejection(monkeypatch):
     batch._active = {}
     submitted = []
 
-    def submit(row):
+    def submit(row, *, immediate_slot):
+        assert immediate_slot is False
         submitted.append(row.device_id)
         if row.device_id == 1:
             batch._update(row, state="NOT_STARTED", admission="SATURATED", reason="ADMISSION_REJECTED")
