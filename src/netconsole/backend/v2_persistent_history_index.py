@@ -367,9 +367,12 @@ def install_persistent_history_index_route(
         response.headers.update(_NO_STORE)
         def cursor_for(row):
             return dict(zip(("received_ns","session_id","raw_stream_id","sequence"),(str(row[8]),*(encode_id(value) for value in row[:3])),strict=True))
+        from netconsole.application.rail_transit.v2_legacy_wmesh_history import ORIGIN as LEGACY_WMESH_ORIGIN
+        evidence = ("ENROLLED_UNASSOCIATED_RAW_FACTS_RECONCILED" if LEGACY_WMESH_ORIGIN in origins
+                    else "ENROLLED_TASKS_RAW_FACTS_RECONCILED")
         return {"model":"netconsole-v2-integer","schema_version":1,"site_id":encode_id(enrollment.site_id),"launch_id":launch_id,
                 "source_ip":source_ip,"mapping_state":mapping_state,"received_from_ns":str(start),"received_before_ns":str(end),
-                "evidence":"ENROLLED_TASKS_RAW_FACTS_RECONCILED","coverage":"UNASSOCIATED_COMMITTED_FACTS_ONLY",
+                "evidence":evidence,"coverage":"UNASSOCIATED_COMMITTED_FACTS_ONLY",
                 "items":[{**cursor_for(row),"run_id":encode_id(row[3]),"segment_id":encode_id(row[4]),"transport":row[5],
                            "source_ip":row[6],"source_port":row[7],"parse_state":row[12],"format":row[13],"priority":row[14],
                            "message":row[15],"reported_time_text":row[16],"device_time_with_offset":row[17],

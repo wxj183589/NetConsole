@@ -5,6 +5,9 @@ import json
 import re
 import sqlite3
 
+from netconsole.application.rail_transit.v2_legacy_wmesh_history import (
+    read_held_legacy_wmesh_segment, read_legacy_wmesh_control_approval,
+)
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_persistent_syslog_history import (
     TrustedPersistentSyslogHistory, read_held_closed_syslog_rows, read_held_closed_syslog_raw,
@@ -379,7 +382,7 @@ def _recover_closed_syslog_run(runtime, run_id, budget):
 
 def read_enrolled_syslog_page(runtime, *, device_id=None, address_id=None, source_ip=None, mapping_state=None, received_from_ns, received_before_ns,
                               after=None, limit=32, include_origins=False, include_radio_events=False, run_id=None, session_id=None, transport="", keyword=""):
-    """Bounded mapped page; every returned segment has independent native Raw and terminal Tasks proof."""
+    """Bounded page with evidence for each selected segment's original source."""
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     if type(runtime) is not ProductRuntimeAdmission:
         raise PermissionError("trusted enrolled runtime required")
@@ -399,11 +402,12 @@ def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id
     if (not site.active() or include_original_payloads and not include_radio_events
             or include_collection_evidence and not include_original_payloads):
         raise PermissionError("exact active Syslog history scope required")
+    unassociated = source_ip is not None or mapping_state is not None
     with _protected_profile(runtime._selection.location.directory) as control, ExitStack() as proofs:
         location = runtime._selection.location
         if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
             raise PermissionError("Syslog CONTROL profile identity changed")
-        if source_ip is not None or mapping_state is not None:
+        if unassociated:
             from netconsole.repositories.v2_persistent_syslog_facts import read_stopped_copy_unassociated_syslog_facts
             if device_id is not None or address_id is not None or run_id is not None or session_id is not None or transport or keyword:
                 raise ValueError("cannot mix associated and unassociated Syslog selection or filter")
@@ -435,8 +439,20 @@ def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id
             run = key[:3]
             if selected:
                 with ExitStack() as imported_pins:
+                    legacy = None
                     imported=read_imported_syslog_segment(site,root,imported_pins,run_id=run_id,session_id=session_id,stream_id=stream_id,segment_id=segment_id,include_radio_events=include_radio_events,include_original_payloads=include_original_payloads,_page_ledger=page_ledger)
-                if imported is not None:
+                    if imported is None and unassociated:
+                        grant = read_legacy_wmesh_control_approval(control, location, imported_pins,
+                            site_id=site.site_id, run_id=run_id, history_id=runtime.pins.history_file_id,
+                            raw_layer_id=runtime.pins.raw_layer_id)
+                        if grant is not None:
+                            if (session_id, stream_id, segment_id) != (run_id, run_id, 1) or include_original_payloads:
+                                raise PermissionError("legacy WMESH requires its exact unassociated history scope")
+                            legacy = read_held_legacy_wmesh_segment(site, root, grant)
+                if legacy is not None:
+                    full, events = legacy.rows, legacy.radio_events
+                    origins[key] = legacy.origin
+                elif imported is not None:
                     _bound,full,_payload,_receipt=imported[:4]
                     events=imported[4] if include_radio_events else None
                     origins[key]="MACHINE_RETURN"

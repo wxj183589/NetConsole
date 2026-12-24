@@ -33,8 +33,8 @@ def _raw(payload=_UP, **changes):
     return (json.dumps(record | changes) + "\n").encode("utf-8")
 
 
-def _index(root):
-    index = root / "sites/fixture/files/rail_transit/ground_unattended/index.sqlite"
+def _index(root, site_id="fixture"):
+    index = root / "sites" / site_id / "files/rail_transit/ground_unattended/index.sqlite"
     index.parent.mkdir(parents=True)
     with closing(sqlite3.connect(index)) as conn, conn:
         conn.executescript("""
@@ -52,7 +52,7 @@ def _index(root):
     return index
 
 
-def _segment(index, filename, lines, *, state="CLOSED", digest=None, relative=None, archive_status="PENDING"):
+def _segment(index, filename, lines, *, state="CLOSED", digest=None, relative=None, archive_status="PENDING", site_id="fixture"):
     name = relative or "active/run/" + filename + ".ndjson"
     file_id = "raw_" + sha256(name.encode("utf-8")).hexdigest()[:32]
     data = b"".join(lines)
@@ -62,17 +62,17 @@ def _segment(index, filename, lines, *, state="CLOSED", digest=None, relative=No
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(gzip.compress(data) if suffix else data)
     with closing(sqlite3.connect(index)) as conn, conn:
-        conn.execute("INSERT INTO ground_unattended_raw_files VALUES (?, 'fixture', 'run', 'mr-fixture', 'syslog', ?, ?, ?, ?, ?, ?, ?)",
-                     (file_id, state, archive_status, name, name + suffix if suffix else "", len(lines), len(data),
+        conn.execute("INSERT INTO ground_unattended_raw_files VALUES (?, ?, 'run', 'mr-fixture', 'syslog', ?, ?, ?, ?, ?, ?, ?)",
+                     (file_id, site_id, state, archive_status, name, name + suffix if suffix else "", len(lines), len(data),
                       digest or sha256(data).hexdigest()))
     return file_id
 
 
 def _event(index, file_id, number, *, event_type="MESH_LINKUP", receive_time=_WHEN,
-           source_ip="192.0.2.10", device_uuid="mr-fixture", device_id=17):
+           source_ip="192.0.2.10", device_uuid="mr-fixture", device_id=17, site_id="fixture"):
     with closing(sqlite3.connect(index)) as conn, conn:
-        conn.execute("INSERT INTO ground_unattended_wmesh_events VALUES (NULL, 'fixture', 'run', ?, ?, 'fixture-train', 'CW', ?, ?, ?, ?, ?)",
-                     (device_uuid, device_id, event_type, receive_time, source_ip, file_id, number))
+        conn.execute("INSERT INTO ground_unattended_wmesh_events VALUES (NULL, ?, 'run', ?, ?, 'fixture-train', 'CW', ?, ?, ?, ?, ?)",
+                     (site_id, device_uuid, device_id, event_type, receive_time, source_ip, file_id, number))
 
 
 def test_converts_exact_plain_and_registered_gzip_originals_with_nanosecond_receive_time(tmp_path):
@@ -164,8 +164,11 @@ def test_only_selected_development_or_isolated_fixture_paths_can_reach_sqlite(tm
             prepare_legacy_wmesh_conversion(unapproved, site_id="fixture")
     with pytest.raises(ValueError, match="selected V1"):
         prepare_legacy_wmesh_conversion(index, site_id="another")
-    with pytest.raises(ValueError, match="site ID"):
-        prepare_legacy_wmesh_conversion(index, site_id="../fixture")
+    with pytest.raises(ValueError, match="selected V1"):
+        prepare_legacy_wmesh_conversion(index, site_id="Fixture")
+    for unsafe in ("../fixture", "线/站", "线\\站", "线:流", "线.", "线 ", "线\n站", "COM1", "LPT²", "\u202e线"):
+        with pytest.raises(ValueError, match="site ID"):
+            prepare_legacy_wmesh_conversion(index, site_id=unsafe)
     assert accessed == []
     assert prepare_legacy_wmesh_conversion(index, site_id="fixture") is None
     if conversion._DEVELOPMENT_ROOT.is_absolute():
@@ -187,32 +190,34 @@ def test_batch_budget_rejects_the_whole_read_instead_of_silently_truncating(tmp_
         prepare_legacy_wmesh_conversion(index, site_id="fixture")
 
 
-def test_site_audit_requires_original_identity_and_never_infers_address_role(tmp_path):
-    index = _index(tmp_path)
+@pytest.mark.parametrize("site_id", ["fixture", "示例12号线"])
+def test_site_audit_requires_original_identity_and_never_infers_address_role(tmp_path, site_id):
+    index = _index(tmp_path, site_id)
     source = index.parents[3] / "db/devices.db"
     source.parent.mkdir()
     with closing(sqlite3.connect(source)) as db, db:
         db.executescript("CREATE TABLE device_groups(id INTEGER,site_id TEXT,name TEXT);"
                          "CREATE TABLE devices(id INTEGER,device_uuid TEXT,name TEXT,device_type TEXT,group_id INTEGER,"
                          "primary_address TEXT,backup_address TEXT);")
-        db.execute("INSERT INTO device_groups VALUES(4,'fixture','group')")
+        db.execute("INSERT INTO device_groups VALUES(4,?,'group')", (site_id,))
         db.execute("INSERT INTO devices VALUES(17,'mr-fixture','MR','MR',4,'192.0.2.10',NULL)")
     segment = _segment(index, "source", [
-        _raw(), _raw(identity_status="UNCONFIRMED_SOURCE_IP"), _raw(device_id=7),
-        _raw(_PARTIAL, source_ip="192.0.2.11"), _raw(device_id=None),
-    ])
+        _raw(site_id=site_id), _raw(site_id=site_id, identity_status="UNCONFIRMED_SOURCE_IP"),
+        _raw(site_id=site_id, device_id=7), _raw(_PARTIAL, site_id=site_id, source_ip="192.0.2.11"),
+        _raw(site_id=site_id, device_id=None),
+    ], site_id=site_id)
     for number, device_id, ip in ((1, 17, "192.0.2.10"), (2, 17, "192.0.2.10"), (3, 7, "192.0.2.10"),
                                   (4, 17, "192.0.2.11"), (5, None, "192.0.2.10")):
-        _event(index, segment, number, device_id=device_id, source_ip=ip)
-    _event(index, None, None, event_type="CFGMAN_CFGCHANGED")
-    snapshot, report = convert(source, source_site="fixture", target_site=12, display_name="line")
-    args = dict(source_site="fixture", target_site=12, display_name="line", target_snapshot=snapshot,
+        _event(index, segment, number, device_id=device_id, source_ip=ip, site_id=site_id)
+    _event(index, None, None, event_type="CFGMAN_CFGCHANGED", site_id=site_id)
+    snapshot, report = convert(source, source_site=site_id, target_site=12, display_name="line")
+    args = dict(source_site=site_id, target_site=12, display_name="line", target_snapshot=snapshot,
                 approved_device_sha256=report["source_sha256"])
     files_before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
 
     audit = reconcile_v1_ground_wmesh(index, **args)
 
-    assert audit.source_site == "fixture" and audit.target_site == 12
+    assert audit.source_site == site_id and audit.target_site == 12
     assert audit.source_device_sha256 == sha256(files_before[source]).hexdigest()
     assert audit.target_static_sha256 == sha256(snapshot).hexdigest()
     assert [(row.legacy_event_id, row.target_device_id, row.exact_static_address_id) for row in audit.rows] == [

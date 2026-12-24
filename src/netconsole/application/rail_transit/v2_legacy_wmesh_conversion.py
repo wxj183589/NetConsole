@@ -47,7 +47,15 @@ _MAX_GZIP_OVERHEAD = 64 * 1024
 _MAX_ROW_METADATA = 2048
 _DEVELOPMENT_ROOT = Path("D:/NetConsoleData-dev")
 _INDEX_TAIL = ("files", "rail_transit", "ground_unattended", "index.sqlite")
-_SITE_ID = re.compile(r"[a-zA-Z0-9_-]{1,100}")
+
+
+def require_legacy_wmesh_site_id(value: object) -> str:
+    """Preserve the exact V1 ID, including Chinese letters, as one safe directory component."""
+    if (type(value) is not str or not 1 <= len(value) <= 100
+            or any(not (character.isalnum() or character in "-_") for character in value)
+            or _WINDOWS_DEVICE.fullmatch(value)):
+        raise ValueError("one explicit V1 site ID required")
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,14 +346,13 @@ def prepare_legacy_wmesh_conversion(index: Path, *, site_id: str) -> LegacyWmesh
     through a migration-aware receipt path before any formal V2 event readback.
     Partial or malformed report details remain original Raw evidence only.
     """
-    if not isinstance(site_id, str) or _SITE_ID.fullmatch(site_id) is None or _WINDOWS_DEVICE.fullmatch(site_id):
-        raise ValueError("one explicit V1 site ID required")
+    site_id = require_legacy_wmesh_site_id(site_id)
     if not isinstance(index, Path) or not index.is_absolute() or ".." in index.parts:
         raise ValueError("an explicit absolute V1 Ground index path is required")
-    expected = Path("sites", site_id, *_INDEX_TAIL)
-    if not _DEVELOPMENT_ROOT.is_absolute() or index != _DEVELOPMENT_ROOT / expected:
+    expected = ("sites", site_id, *_INDEX_TAIL)
+    if not _DEVELOPMENT_ROOT.is_absolute() or index.parts != (*_DEVELOPMENT_ROOT.parts, *expected):
         test_runs = repository_workspace_root(Path(__file__).parents[4]) / "test-data" / "NetConsole" / "_runs"
-        if (not index.is_relative_to(test_runs) or len(index.relative_to(test_runs).parts) < 2 + len(expected.parts)
-                or Path(*index.parts[-len(expected.parts):]) != expected):
+        if (not index.is_relative_to(test_runs) or len(index.relative_to(test_runs).parts) < 2 + len(expected)
+                or index.parts[-len(expected):] != expected):
             raise ValueError("source must be the selected V1 development site or an isolated Workspace fixture")
     return read_quiescent_sqlite(index, lambda conn: _read_candidates(conn, index.parent, site_id))

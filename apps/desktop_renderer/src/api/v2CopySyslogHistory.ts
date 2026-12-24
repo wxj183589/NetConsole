@@ -103,11 +103,16 @@ function validRadioEvent(event: IntegerSyslogRadioEvent | null | undefined): boo
     .every(value=>value==null||Number.isSafeInteger(value)) &&
     (event.old_active_link_missing==null||typeof event.old_active_link_missing==='boolean')
 }
-function assertCopySyslogObservation(row: CopySyslogObservation): void {
+type LegacyWmeshOrigin = 'LEGACY_WMESH_CONVERSION'
+type UnassociatedSyslogObservation = Omit<CopySyslogObservation, 'origin'> & {
+  origin?: CopySyslogObservation['origin'] | LegacyWmeshOrigin
+}
+function assertCopySyslogObservation(row: UnassociatedSyslogObservation, allowLegacy = false): void {
   if (!row || !integerQuickPingIdText(row.run_id) || !integerQuickPingIdText(row.segment_id) || (row.transport !== 'TCP' && row.transport !== 'UDP')
       || typeof row.source_ip !== 'string' || !row.source_ip.length || row.source_ip.length > 64 || /\s|[\x00-\x1f]/.test(row.source_ip)
       || !validRadioEvent(row.radio_event)
-      || (row.origin !== undefined && row.origin !== 'NATIVE_CAPTURE' && row.origin !== 'MACHINE_RETURN')
+      || (row.origin !== undefined && row.origin !== 'NATIVE_CAPTURE' && row.origin !== 'MACHINE_RETURN'
+        && !(allowLegacy && row.origin === 'LEGACY_WMESH_CONVERSION'))
       || !Number.isInteger(row.source_port) || row.source_port < 1 || row.source_port > 65535 || (row.parse_state !== 'PARSED' && row.parse_state !== 'UNINTERPRETED')
       || (row.priority !== null && (!Number.isInteger(row.priority) || row.priority < 0 || row.priority > 191))
       || [row.format, row.message, row.reported_time_text, row.device_time_with_offset].some(value => value !== null && typeof value !== 'string')) throw new Error('Syslog 事实无效或映射不匹配')
@@ -173,15 +178,16 @@ export interface UnassociatedSyslogSelection {
   from: string
   before: string
 }
-export interface UnassociatedSyslogFact extends CopySyslogObservation {
+export interface UnassociatedSyslogFact extends UnassociatedSyslogObservation {
   device_id: null
   address_id: null
   mapping_state: UnassociatedSyslogState
 }
-export interface UnassociatedSyslogPage extends Omit<CopySyslogPage, 'device_id' | 'address_id' | 'coverage' | 'items'> {
+export interface UnassociatedSyslogPage extends Omit<CopySyslogPage, 'device_id' | 'address_id' | 'coverage' | 'items' | 'evidence'> {
   source_ip: string
   mapping_state: UnassociatedSyslogState
   coverage: 'UNASSOCIATED_COMMITTED_FACTS_ONLY'
+  evidence: CopySyslogPage['evidence'] | 'ENROLLED_UNASSOCIATED_RAW_FACTS_RECONCILED'
   items: UnassociatedSyslogFact[]
 }
 
@@ -193,7 +199,7 @@ export function getEnrolledUnassociatedSyslogHistory(selection: UnassociatedSysl
 }
 async function getVerifiedUnassociatedSyslogHistory(selection: UnassociatedSyslogSelection, options: {
   after?: CopySyslogCursor; limit?: number; signal?: AbortSignal
-}, evidence: UnassociatedSyslogPage['evidence']): Promise<UnassociatedSyslogPage> {
+}, evidence: CopySyslogPage['evidence']): Promise<UnassociatedSyslogPage> {
   const {after, limit = 32, signal} = options
   const from = syslogHistoryDateNs(selection.from), before = syslogHistoryDateNs(selection.before)
   if (!validIntegerId(selection.siteId) || !/^[0-9a-f]{32}$/.test(selection.launchId)
@@ -208,15 +214,20 @@ async function getVerifiedUnassociatedSyslogHistory(selection: UnassociatedSyslo
     params.set('after_raw_stream_id', String(after.raw_stream_id)); params.set('after_sequence', String(after.sequence))
   }
   const page = await apiRequest<UnassociatedSyslogPage>(`/api/v2/integer/history-index/syslog-unassociated-facts?${params}`, {signal, coalesce:false})
+  const legacyPage = evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' && page?.evidence === 'ENROLLED_UNASSOCIATED_RAW_FACTS_RECONCILED'
   if (!page || page.model !== 'netconsole-v2-integer' || page.schema_version !== 1 || integerQuickPingIdText(page.site_id) !== selection.siteId
       || page.launch_id !== selection.launchId || page.source_ip !== selection.sourceIp || page.mapping_state !== selection.mappingState
       || page.received_from_ns !== String(from) || page.received_before_ns !== String(before)
-      || page.evidence !== evidence || page.coverage !== 'UNASSOCIATED_COMMITTED_FACTS_ONLY'
-      || !Array.isArray(page.items) || page.items.length > limit || typeof page.has_more !== 'boolean') throw new Error('副本未关联 Syslog 范围或证据不匹配')
+      || (!legacyPage && page.evidence !== evidence) || page.coverage !== 'UNASSOCIATED_COMMITTED_FACTS_ONLY'
+      || !Array.isArray(page.items) || page.items.length > limit || typeof page.has_more !== 'boolean'
+      || (legacyPage && !page.items.some(row => row?.origin === 'LEGACY_WMESH_CONVERSION'))) throw new Error('副本未关联 Syslog 范围或证据不匹配')
   for (const row of page.items) {
-    assertCopySyslogObservation(row)
+    assertCopySyslogObservation(row, legacyPage)
     if (row.source_ip !== selection.sourceIp || row.mapping_state !== selection.mappingState || row.device_id !== null || row.address_id !== null)
       throw new Error('副本未关联 Syslog 保存状态或来源不匹配')
+    if (row.origin === 'LEGACY_WMESH_CONVERSION' && (row.mapping_state !== 'UNMAPPED'
+        || String(row.segment_id) !== '1' || String(row.session_id) !== String(row.run_id) || String(row.raw_stream_id) !== String(row.run_id)))
+      throw new Error('V1 历史转换范围不匹配')
     const current = cursorKey(row, from, before)
     if (previous && compare(previous,current) >= 0) throw new Error('副本 Syslog 历史顺序无效')
     previous = current

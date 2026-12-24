@@ -86,6 +86,25 @@ it('verifies enrolled unassociated return provenance without inventing device/ad
   await expect(getEnrolledUnassociatedSyslogHistory(unassociatedSelection,{limit:1})).rejects.toThrow('Syslog')
 })
 
+it('requires exact enrolled unassociated evidence for V1 conversion rows', async () => {
+  const migrated = {...unassociatedRow, origin:'LEGACY_WMESH_CONVERSION', run_id:7, session_id:7, raw_stream_id:7, segment_id:1}
+  const migratedPage = {...unassociatedPage, items:[migrated], evidence:'ENROLLED_UNASSOCIATED_RAW_FACTS_RECONCILED', has_more:false, next_cursor:null}
+  vi.stubGlobal('fetch',vi.fn(async()=>json(migratedPage)))
+  expect((await getEnrolledUnassociatedSyslogHistory(unassociatedSelection)).items).toEqual([migrated])
+  await expect(getCopyUnassociatedSyslogHistory(unassociatedSelection)).rejects.toThrow('Syslog')
+  for (const invalid of [
+    {...migratedPage,evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED'},
+    {...migratedPage,items:[{...migrated,origin:'NATIVE_CAPTURE'}]},
+    {...migratedPage,items:[{...migrated,segment_id:2}]},
+    {...migratedPage,items:[{...migrated,address_id:17}]},
+  ]) {
+    vi.stubGlobal('fetch',vi.fn(async()=>json(invalid)))
+    await expect(getEnrolledUnassociatedSyslogHistory(unassociatedSelection)).rejects.toThrow()
+  }
+  vi.stubGlobal('fetch',vi.fn(async()=>json({...page,items:[{...row,origin:migrated.origin}],evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED'})))
+  await expect(getEnrolledSyslogHistory(selection,{limit:1})).rejects.toThrow('Syslog')
+})
+
 it('preserves verified original radio event metadata and rejects inconsistent event identity',async()=>{
   const classified={...row,origin:'MACHINE_RETURN',radio_event:{state:'PARSED',family:'WMESH',event_type:'MESH_LINKUP',peer_mac:'0200-0000-0001',reported_rssi:25}}
   const envelope={...page,evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED',items:[classified]}
