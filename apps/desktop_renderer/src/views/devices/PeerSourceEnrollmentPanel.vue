@@ -110,7 +110,7 @@ async function run() {
         <option value="bind">主机：确认当前设备配对</option>
       </select>
     </label>
-    <label v-if="mode==='issue'">从机真实名称 <input v-model="peerName" maxlength="200" placeholder="例如 现场测试电脑" :disabled="busy" /></label>
+    <label v-if="mode==='issue'">从机真实名称 <input v-model="peerName" maxlength="200" placeholder="例如 现场测试电脑" :disabled="busy||!!unsaved" /></label>
     <template v-if="mode==='accept'||mode==='bind'">
       <label>选择已核实来源的登记文件 <input data-testid="peer-descriptor-file" type="file" accept=".json,application/json" :disabled="busy" @change="choose" /></label>
       <p v-if="descriptor">文件来源：{{ descriptor.name ?? descriptor.source_name }}</p>
@@ -127,8 +127,9 @@ async function run() {
       <p v-for="address in addresses" :key="String(address.address_id)">{{ address.role==='BACKUP'?'备用':'主' }} {{ address.address }}</p>
       <p>请独立确认确实是同一业务设备；不会按编号或 IP 自动推断。</p>
     </div>
-    <label><input v-model="confirmed" type="checkbox" :disabled="busy" /> 我已核实真实电脑身份、文件来源和本次操作。</label>
+    <label><input v-model="confirmed" type="checkbox" :disabled="busy||!!unsaved" /> 我已核实真实电脑身份、文件来源和本次操作。</label>
     <button type="button" :disabled="!canRun" data-testid="peer-source-confirm" @click="run">{{ busy?'处理中…':'确认执行' }}</button>
+    <p v-if="unsaved">待保存来源：{{ unsaved.descriptor.name ?? unsaved.descriptor.source_name }}</p>
     <button v-if="unsaved" type="button" :disabled="busy" data-testid="peer-source-resave" @click="retrySave">重新保存当前文件</button>
     <p v-if="message" role="status">{{ message }}</p>
     <p v-if="error" role="alert">{{ error }}</p>

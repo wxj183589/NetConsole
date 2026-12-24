@@ -24,6 +24,8 @@ it('host allocates only after explicit review and downloads the peer enrollment 
   expect(JSON.parse(mocks.apiRequest.mock.calls[0]![1].body)).toEqual({confirmed:true,action:'issue',name:'field'})
   expect(mocks.save).toHaveBeenCalledExactlyOnceWith({siteId:'8',launchId:props.launchId,descriptor:issue})
   expect(wrapper.text()).toContain('来源已登记，但文件未保存')
+  expect(wrapper.text()).toContain('待保存来源：local-collector:field')
+  expect(wrapper.get('input[placeholder="例如 现场测试电脑"]').attributes('disabled')).toBeDefined()
   expect(wrapper.get('[data-testid="peer-source-confirm"]').attributes('disabled')).toBeDefined()
   await wrapper.get('[data-testid="peer-source-resave"]').trigger('click');await flushPromises()
   expect(wrapper.text()).toContain('目标文件已存在')
