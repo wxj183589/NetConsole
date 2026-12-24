@@ -394,6 +394,27 @@ function verifiedBackup(stamp: string) {
       returned:false,receivedAt:stamp,outcome:'REPLY' as const,rttMs:0}}
 }
 
+it('shows independent quality rows for local and returned probes at the same catalog address',async()=>{
+  const stamp=binding.from, local=verifiedBackup(stamp)
+  const item={run_id:1,session_id:null,sequence:1,task_id:null,capture_launch_id:null,source_id:4,generation_id:5,
+    device_id:17,address_id:13,role:'BACKUP',received_at:stamp,received_utc:stamp}
+  request.mockReset().mockResolvedValue({items:[item,{...item,run_id:2}],has_more:false,next_cursor:null})
+  chartProof.mockReset().mockResolvedValue([{...local,status:'PACKET_LOSS',rtt_display_ms:null,loss_percent:100,
+    proof:{...local.proof,collection:'2',returned:true,outcome:'NO_REPLY',rttMs:null}},local])
+  const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets:[targets[0]!]},
+    global:{stubs:{ElButton:button,QuickPingChart:true}}})
+  try{
+    await flushPromises()
+    await wrapper.findAll('button').find(b=>b.text()==='核验本页探测并绘图')!.trigger('click');await flushPromises()
+    const rows=wrapper.get('[data-testid="ground-history-quality"]').findAll('tbody')
+    expect(rows.map(row=>row.get('[data-testid="quality-loss"]').text())).toEqual(['0 / 1 (0.0%)','1 / 1 (100.0%)'])
+    expect(rows[0]!.text()).toContain('BACKUP · 本机')
+    expect(rows[1]!.text()).toContain('BACKUP · 其他电脑回传')
+    expect(rows[0]!.find('[data-testid="quality-loss-events"]').exists()).toBe(false)
+    expect(rows[1]!.get('[data-testid="quality-loss-events"]').text()).toContain('4/5/2/1')
+  }finally{wrapper.unmount()}
+})
+
 it('opens actual mature scatter only after all current-page probe evidence and clears it on failed new scope',async()=>{
   const stamp=binding.from
   const item={run_id:1,session_id:null,sequence:1,task_id:null,capture_launch_id:null,source_id:4,generation_id:5,device_id:17,address_id:13,role:'BACKUP',received_at:stamp,received_utc:stamp}

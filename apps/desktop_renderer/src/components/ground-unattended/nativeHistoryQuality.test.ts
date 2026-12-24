@@ -20,7 +20,7 @@ it('uses only proven attempts, preserves true zero RTT, and keeps missing backup
     ['17','HEARTBEAT','PRIMARY',4], ['17','HEARTBEAT','BACKUP',0], ['17','QUICK_PING','PRIMARY',1], ['18','HEARTBEAT','PRIMARY',1],
   ])
   expect(rows[0]).toMatchObject({ missingReplies:1, lossRate:25, min:0, p50:10, p95:80, max:80, rttCount:3 })
-  expect(rows[1]).toMatchObject({ lossRate:null, min:null, missingSequences:null, runs:[] })
+  expect(rows[1]).toMatchObject({ returned:null, lossRate:null, min:null, missingSequences:null, runs:[] })
   expect(rows[2]).toMatchObject({ lossRate:100, min:null, rttCount:0, rttBins:[] })
   expect(rows[0]!.lossEvents.map(event => event.sequence)).toEqual([4n])
   expect(rows[1]!.lossEvents).toEqual([])
@@ -29,11 +29,22 @@ it('uses only proven attempts, preserves true zero RTT, and keeps missing backup
 })
 
 it('does not count missing sequence numbers as loss or join streaks across source, generation, run, address or origin', () => {
-  const [row] = summarizeHistoryQuality([primary], [probe(primary, 3n, null), probe(primary, 1n, null),
+  const [row, returned] = summarizeHistoryQuality([primary], [probe(primary, 3n, null), probe(primary, 1n, null),
     probe(primary, 2n, null), probe(primary, 6n, null), probe(primary, 7n, null, {returned:true}),
     probe(primary, 7n, null, {source:'2'}), probe(primary, 8n, null, {generation:'3'}),
     probe(primary, 9n, null, {collection:'4'}), probe(primary, 10n, null, {observedAddress:'192.0.2.90'}),
     probe(primary, 7n, 0), probe(primary, 8n, null),
   ])
-  expect(row).toMatchObject({ total:11, missingReplies:10, missingSequences:2n, runs:[{count:3, first:{sequence:1n}, last:{sequence:3n}}] })
+  expect(row).toMatchObject({ returned:false, total:10, missingReplies:9, missingSequences:2n, runs:[{count:3, first:{sequence:1n}, last:{sequence:3n}}] })
+  expect(returned).toMatchObject({ returned:true, total:1, missingReplies:1, missingSequences:0n, runs:[] })
+})
+
+it('keeps RTT, loss denominators and colliding probe identities separate across origins', () => {
+  const rows = summarizeHistoryQuality([primary, backup], [probe(primary, 1n, 80, {returned:true}),
+    probe(primary, 1n, 0), probe(primary, 2n, null, {returned:true}), probe(backup, 1n, null, {returned:true})])
+  expect(rows.map(row => [row.target.role, row.returned, row.lossRate, row.p95])).toEqual([
+    ['PRIMARY',false,0,0], ['PRIMARY',true,50,80], ['BACKUP',true,100,null],
+  ])
+  expect(new Set(rows.map(row => row.key)).size).toBe(3)
+  expect(rows.slice(0, 2).map(row => row.rttBins.map(bin => bin.count))).toEqual([[1,0,0,0,0],[0,0,1,0,0]])
 })
