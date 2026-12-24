@@ -9,7 +9,7 @@ export function runCatalogSiteWindows(options: {
 
 export function bindCatalogWindowTitle(window: Electron.BrowserWindow, owned: OwnedPersistentCatalog, surface: 'catalog' | 'product'): void
 export function catalogSiteLabel(owned:OwnedPersistentCatalog,siteId:string):string
-export function catalogSiteMenu(owned: OwnedPersistentCatalog, selectSite: (siteId: string) => void): Electron.MenuItemConstructorOptions
+export function catalogSiteMenu(owned: OwnedPersistentCatalog, selectSite: (siteId: string) => void, reopenCurrent?:()=>void): Electron.MenuItemConstructorOptions
 export function catalogQuickPingPreparationMenu(showNotice: (notice: Electron.MessageBoxOptions) => void, packaged?: boolean): Electron.MenuItemConstructorOptions
 export function catalogNativeLaunchPreparationMenu(showNotice: (notice: Electron.MessageBoxOptions) => void, packaged?: boolean): Electron.MenuItemConstructorOptions
 export function catalogCollectorSourcePreparationMenu(showNotice: (notice: Electron.MessageBoxOptions) => void, packaged?: boolean): Electron.MenuItemConstructorOptions
@@ -20,3 +20,7 @@ export function requestReturnFromStoppedCopy(options: {
   owned: OwnedPersistentCatalog; canReturnToSource: boolean; isCurrent: () => boolean;
   confirm: () => Promise<boolean>;
 }): Promise<'return-to-source' | undefined>
+
+export function requestReopenStoppedCatalog(options: {
+  owned: OwnedPersistentCatalog; isCurrent:()=>boolean; confirm:()=>Promise<boolean>;
+}): Promise<'reopen-current-site'|undefined>

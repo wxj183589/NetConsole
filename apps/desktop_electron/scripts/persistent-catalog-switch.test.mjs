@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, requestReturnFromStoppedCopy, runCatalogSiteWindows } from './persistent-catalog-switch.mjs'
+import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, requestReturnFromStoppedCopy, requestReopenStoppedCatalog, runCatalogSiteWindows } from './persistent-catalog-switch.mjs'
 
 const a = '9007199254740993'
 const b = '9007199254740994'
@@ -482,4 +482,118 @@ test('confirmed configuration maintenance reopens exact same site and checks act
     launch:async()=>({siteId:'8',siteChoices:['8'],copyReadonly:false,configSchemaUpgradeConfirmed:false,close:async()=>{}}),
     present:async()=>'restart-config-schema',isStopping:()=>false,
   }),/Unconfirmed/)
+})
+
+
+for (const reuseToken of [false,true]) test('confirmed stopped native site '+(reuseToken?'rejects reused token':'reopens only after actual owned close, fresh tokens and cold SQLite data'), async () => {
+  const {spawn}=await import('node:child_process')
+  const {createInterface}=await import('node:readline')
+  const {once}=await import('node:events')
+  const {mkdtemp,rm}=await import('node:fs/promises')
+  const {tmpdir}=await import('node:os')
+  const {join}=await import('node:path')
+  const directory=await mkdtemp(join(tmpdir(),'nc-stopped-reopen-'))
+  const file=join(directory,'Static.db')
+  let live,launchCount=0,closeAttempts=0,confirmCount=0
+  const children=new Set()
+  const notices=[]
+  const events=[]
+  const ownerNames=['quick_ping','heartbeat','syslog','fit_ap_optical','switch_lldp','switch_port_inventory','ac_fit_ap_resources','mr_mesh_link','ac_mesh_link','config_snapshot']
+  try {
+    const run=runCatalogSiteWindows({
+      isStopping:()=>false,
+      launch:async (siteId=a)=>{
+        assert.equal(live,undefined)
+        assert.equal(siteId,a)
+        const index=++launchCount
+        const token=String(reuseToken?1:index).repeat(32),launchId=String(index+4).repeat(32)
+        const script=`
+          import {DatabaseSync} from 'node:sqlite'
+          import {createServer} from 'node:http'
+          import {createInterface} from 'node:readline'
+          const [file,token,launchId,siteId,index,ownerJson]=process.argv.slice(1)
+          const db=new DatabaseSync(file)
+          if(index==='1')db.exec("CREATE TABLE device(id INTEGER PRIMARY KEY,name TEXT); INSERT INTO device VALUES(41,'confirmed');")
+          let phase='DRAIN_PENDING'
+          const owners=JSON.parse(ownerJson)
+          const server=createServer((req,res)=>{
+            const url=new URL(req.url,'http://127.0.0.1')
+            if(req.headers['x-netconsole-session']!==token || url.pathname!=='/api/v2/integer/unattended/status'
+              || url.searchParams.get('site_id')!==siteId || url.searchParams.get('launch_id')!==launchId){
+              res.writeHead(403);res.end();return
+            }
+            res.setHeader('content-type','application/json')
+            res.end(JSON.stringify({model:'netconsole-v2-integer',schema_version:1,site_id:siteId,launch_id:launchId,
+              state:phase,terminal_for_launch:true,aggregate_start_available:false,aggregate_request_pending:false,
+              owners:Object.fromEntries(owners.map(name=>[name,{configured:true,drain:phase==='DRAINED'?'DRAINED':'UNCONFIRMED'}]))}))
+          })
+          server.listen(0,'127.0.0.1',()=>console.log(JSON.stringify({port:server.address().port,row:db.prepare('SELECT id,name FROM device').get()})))
+          const input=createInterface({input:process.stdin})
+          input.on('line',line=>{
+            if(line==='drained'){phase='DRAINED';console.log('drained')}
+            if(line==='close'){input.close();db.close();server.close(()=>process.exit(0))}
+          })
+        `
+        const child=spawn(process.execPath,['--input-type=module','-e',script,file,token,launchId,siteId,String(index),JSON.stringify(ownerNames)],{stdio:['pipe','pipe','pipe']})
+        children.add(child)
+        child.stderr.resume()
+        const exited=once(child,'exit')
+        const output=createInterface({input:child.stdout})
+        const [ready]=await once(output,'line')
+        const actual=JSON.parse(ready)
+        assert.deepEqual(actual.row,{id:41,name:'confirmed'})
+        live={siteId,siteChoices:[a],copyReadonly:false,baseUrl:'http://127.0.0.1:'+actual.port,token,launchId,
+          markDrained:async()=>{
+            const ack=once(output,'line')
+            child.stdin.write('drained\n')
+            assert.deepEqual(await ack,['drained'])
+          },
+          close:async()=>{
+            events.push(['close',index])
+            if(index===1 && ++closeAttempts===1)throw new Error('native process exit pending')
+            child.stdin.write('close\n')
+            assert.deepEqual(await exited,[0,null])
+            children.delete(child)
+            output.close()
+            live=undefined
+          }}
+        events.push(['launch',index,siteId,token,launchId])
+        return live
+      },
+      present:async owned=>{
+        if(launchCount!==1){assert.equal(reuseToken,false);return undefined}
+        const ask=()=>requestReopenStoppedCatalog({owned,isCurrent:()=>true,confirm:async()=>{confirmCount++;return true}})
+        assert.equal(await ask(),undefined)
+        assert.equal(confirmCount,0)
+        await owned.markDrained()
+        assert.equal(await requestReopenStoppedCatalog({owned,isCurrent:()=>true,confirm:async()=>false}),undefined)
+        return ask()
+      },
+      onCloseUnconfirmed:async ()=>{
+        notices.push('pending')
+        assert.equal(launchCount,1)
+        assert.ok(live)
+      },
+    })
+    if(reuseToken)await assert.rejects(run,/Fresh same-site owned launch unconfirmed/)
+    else await run
+    assert.equal(launchCount,2)
+    assert.equal(confirmCount,1)
+    assert.deepEqual(notices,['pending'])
+    if(reuseToken)assert.equal(events[0][3],events[3][3])
+    else assert.notEqual(events[0][3],events[3][3])
+    assert.notEqual(events[0][4],events[3][4])
+    assert.deepEqual(events.map(event=>event.slice(0,2)),[['launch',1],['close',1],['close',1],['launch',2],['close',2]])
+  } finally {for(const child of children){child.kill();await once(child,'exit')} await rm(directory,{recursive:true,force:true})}
+})
+
+test('unapproved reopen sentinel never produces a new presented site',async()=>{
+  const forged=scenario(['reopen-current-site'])
+  await assert.rejects(forged.run,/Unapproved Catalog reopen/)
+  assert.deepEqual(forged.events,[['launch',a],['window',a],['close',a]])
+  const choices=[]
+  const local={siteId:a,siteChoices:[a],copyReadonly:false}
+  catalogSiteMenu(local,()=>{},()=>choices.push('reopen')).submenu.at(-1).click()
+  assert.deepEqual(choices,['reopen'])
+  assert.equal(catalogSiteMenu({...local,copyReadonly:true},()=>{},()=>{}).submenu.length,1)
 })

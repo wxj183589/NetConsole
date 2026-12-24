@@ -20,12 +20,13 @@ export function bindCatalogWindowTitle(window, owned, surface) {
   if(release)window.once('closed',release)
 }
 
-export function catalogSiteMenu(owned, selectSite) {
+export function catalogSiteMenu(owned, selectSite, reopenCurrent) {
   return {
     label: '局点',
-    submenu: owned.siteChoices.map(siteId => siteId === owned.siteId
+    submenu: [...owned.siteChoices.map(siteId => siteId === owned.siteId
       ? { id:`site-choice-${siteId}`,label: `当前局点：${catalogSiteLabel(owned,siteId).replaceAll('&','&&')}`, enabled: false }
       : { id:`site-choice-${siteId}`,label: `切换至：${catalogSiteLabel(owned,siteId).replaceAll('&','&&')}`, click: () => selectSite(siteId) }),
+      ...(owned.copyReadonly===false && reopenCurrent ? [{type:'separator'}, {id:'reopen-current-site',label:'重新打开当前局点（已停止采集）…',click:reopenCurrent}] : [])],
   }
 }
 
@@ -198,6 +199,36 @@ export async function requestReturnFromStoppedCopy({ owned, canReturnToSource, i
   return 'return-to-source'
 }
 
+/** Only a proven stopped owned native product may request a fresh same-site launch.
+ * The actual Child close below remains an independent mandatory gate. */
+const approvedStoppedReopens = new WeakSet()
+export async function requestReopenStoppedCatalog({owned,isCurrent,confirm}) {
+  approvedStoppedReopens.delete(owned)
+  const eligible=()=>owned.copyReadonly===false && owned.siteChoices.includes(owned.siteId) && isCurrent()
+  async function stopped() {
+    if(!eligible() || !/^http:\/\/127\.0\.0\.1:[1-9][0-9]*$/u.test(owned.baseUrl)) return false
+    const query=new URLSearchParams({site_id:owned.siteId,launch_id:owned.launchId})
+    const response=await fetch(owned.baseUrl+'/api/v2/integer/unattended/status?'+query,{
+      headers:{'x-netconsole-session':owned.token},redirect:'error',cache:'no-store',signal:AbortSignal.timeout(5000),
+    })
+    if(!response.ok)return false
+    const status=await response.json()
+    const owners=['quick_ping','heartbeat','syslog','fit_ap_optical','switch_lldp','switch_port_inventory','ac_fit_ap_resources','mr_mesh_link','ac_mesh_link','config_snapshot']
+    return eligible() && status?.model==='netconsole-v2-integer' && status.schema_version===1
+      && String(status.site_id)===owned.siteId && status.launch_id===owned.launchId
+      && status.state==='DRAINED' && status.terminal_for_launch===true && status.aggregate_start_available===false
+      && status.aggregate_request_pending!==true && status.cycle?.active!==true && status.heartbeat_batch?.active!==true
+      && !!status.owners && owners.every(key=>Object.hasOwn(status.owners,key))
+      && Object.values(status.owners).every(owner=>owner?.configured===true
+        ? owner.drain==='DRAINED' : owner?.configured===false && owner.drain==='NOT_CONFIGURED')
+  }
+  try {
+    if(!await stopped() || await confirm()!==true || !await stopped()) return undefined
+    approvedStoppedReopens.add(owned)
+    return 'reopen-current-site'
+  } catch { return undefined }
+}
+
 /** A new window never opens before the previous child has proved clean closure. */
 export async function runCatalogSiteWindows({ launch, present, isStopping, onCloseUnconfirmed, onReturnUnavailable }) {
   async function proveClose(close, copyReadonly = false) {
@@ -234,6 +265,7 @@ export async function runCatalogSiteWindows({ launch, present, isStopping, onClo
   let returnOriginBinding
   let copyReaderSelection
   let configRestartSite
+  let sameSiteRestart
   for (;;) {
     if (isStopping()) return
     let owned
@@ -262,6 +294,14 @@ export async function runCatalogSiteWindows({ launch, present, isStopping, onClo
     }
     returnOriginBinding = undefined
     copyReaderSelection = undefined
+    if(sameSiteRestart!==undefined){
+      if(owned.siteId!==sameSiteRestart.siteId || owned.copyReadonly!==false || !owned.launchId || !owned.token
+        || owned.launchId===sameSiteRestart.launchId || owned.token===sameSiteRestart.token){
+        await proveClose(owned.close,owned.copyReadonly===true)
+        throw new Error('Fresh same-site owned launch unconfirmed')
+      }
+      sameSiteRestart=undefined
+    }
     if (configRestartSite !== undefined) {
       if (owned.siteId !== configRestartSite || owned.copyReadonly || !owned.runtimeCollectionOperations?.includes('config-snapshot')) {
         await proveClose(owned.close,owned.copyReadonly===true)
@@ -277,6 +317,15 @@ export async function runCatalogSiteWindows({ launch, present, isStopping, onClo
       await proveClose(owned.close, owned.copyReadonly === true)
     }
     if (isStopping() || choice === undefined) return
+    if(choice==='reopen-current-site'){
+      if(!approvedStoppedReopens.delete(owned) || owned.copyReadonly!==false || !owned.siteChoices.includes(owned.siteId) || !owned.launchId || !owned.token)
+        throw new Error('Unapproved Catalog reopen')
+      sameSiteRestart={siteId:owned.siteId,launchId:owned.launchId,token:owned.token}
+      request=owned.siteId
+      previous=undefined
+      copyOrigin=undefined
+      continue
+    }
     if (choice === 'restart-config-schema') {
       if (owned.copyReadonly || owned.configSchemaUpgradeConfirmed!==true) throw new Error('Unconfirmed configuration schema upgrade restart')
       configRestartSite=owned.siteId

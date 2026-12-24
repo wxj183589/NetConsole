@@ -30,7 +30,7 @@ import { runStaticCatalogExport, runSelectedStaticExport } from '../../scripts/p
 import { runMachineReturnExport, runMachineTransferExport, runMachineTransferImport } from '../../scripts/persistent-machine-transfer-action.mjs'
 import { runCopyRecovery, runSelectedStoppedCopy } from '../../scripts/persistent-copy-recovery-action.mjs'
 import { runTracksideApExcelExport } from '../../scripts/persistent-trackside-ap-export-action.mjs'
-import { bindCatalogWindowTitle, catalogSiteLabel, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, requestReturnFromStoppedCopy, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
+import { bindCatalogWindowTitle, catalogSiteLabel, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, requestReturnFromStoppedCopy, requestReopenStoppedCatalog, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
 import { promptFitApCredential } from './fit-ap-credential-dialog'
 import { savePeerDescriptor } from '../../scripts/persistent-peer-descriptor-save.mjs'
 import { saveNativeTerminalSnapshot } from '../../scripts/persistent-terminal-snapshot.mjs'
@@ -752,7 +752,32 @@ async function presentPersistentCatalog(
       nextSite = siteId
       window.close()
     }
-  }))
+  }, surface === 'product' && !owned.copyReadonly ? () => {
+    if (fileActionBusy() || !isCurrent()) return
+    fileActionPending = (async () => {
+      let cancelled = false
+      const choice = await requestReopenStoppedCatalog({
+        owned,isCurrent,
+        confirm: async () => {
+          const result=await dialog.showMessageBox(window,{type:'question',title:'重新打开当前局点',
+            message:'关闭已停止采集的当前局点，然后重新打开同一局点？',
+            detail:'将确认旧后端和所有原生资源正常关闭，再读取同一套持久数据并建立全新运行。不会重建数据库、覆盖数据或自动开始采集。',
+            buttons:['取消','重新打开'],defaultId:0,cancelId:0,noLink:true})
+          cancelled=result.response!==1
+          return !cancelled
+        },
+      })
+      if (!isCurrent() || cancelled) return
+      if (choice===undefined) {
+        await dialog.showMessageBox(window,{type:'warning',title:'当前局点尚不能重新打开',
+          message:'还未确认所有采集排空。请在无人值守页面停止并确认已停止后再打开当前局点。',
+          detail:'不会关闭仍在运行的局点，也不会启动第二个后端。'})
+        return
+      }
+      nextSite=choice
+      window.close()
+    })().catch(()=>undefined).finally(()=>{fileActionPending=undefined})
+  } : undefined))
   if (surface === 'product' && !owned.copyReadonly) {
     const showPreparationNotice = (notice: Electron.MessageBoxOptions) => {
       if (!fileActionBusy() && isCurrent()) {
