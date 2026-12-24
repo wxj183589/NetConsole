@@ -27,3 +27,9 @@
 结果 `DeviceIdentityReconciliation` 包含源/目标局点、源 SHA-256、目标 Static 字节 SHA-256 和只读 `device_ids` 映射。映射只在内存保存 V1 UUID 与原整数设备 ID，默认对象展示隐藏 UUID。`device_id_for_uuid` 要求再次传入源局点，拒绝跨站或未知 UUID。名称和 IP 不参与身份匹配，映射不得写入产品存储或持久化报告。
 
 该对账不证明历史地址、采样角色或正式 History 写入资格。历史接入仍需每条采样的旧局点、设备 UUID、原始目标及可核查角色证据，并完成正式 source/generation 和绑定登记。不得从当前 Static 地址反推历史角色，不得将车辆位置类字段当作 PRIMARY/BACKUP。
+
+### V1 Ground WMESH 逐站对账
+
+在离线工具中调用 `reconcile_v1_ground_wmesh`，传入显式源站 Ground 索引、批准的源设备库摘要和目标 Static 快照。工具只读所选 V1 开发局点或 Workspace 隔离测试根内同布局的索引及同站设备库。它核对原始报文、接收时间、旧设备身份与目标 Static，并逐条返回缺失证据。`counts()` 仅输出分项计数。同一条记录可有多项缺失。
+
+旧设备 UUID 和整数 ID 一致只证明目录对照一致。历史发送身份未确认、地址缺证和无线字段部分解析均保留对应原因。即使当前地址恰好唯一匹配，也不能据此确定历史主备角色。该工具无产品写入、任务登记或回放授权，不生成原生采集收据。

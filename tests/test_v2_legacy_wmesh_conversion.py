@@ -13,6 +13,8 @@ import pytest
 from netconsole.application.rail_transit import v2_legacy_wmesh_conversion as conversion
 from netconsole.application.rail_transit.v2_legacy_wmesh_conversion import prepare_legacy_wmesh_conversion
 from netconsole.storage.quiescent_sqlite import QuiescentSqliteError
+from scripts.storage.convert_v1_device_static import convert
+from scripts.storage.reconcile_v1_ground_wmesh import reconcile_v1_ground_wmesh
 
 _WHEN = "2026-12-22T12:00:00.123456789+08:00"
 _UTC_NS = 1797912000123456789
@@ -66,10 +68,11 @@ def _segment(index, filename, lines, *, state="CLOSED", digest=None, relative=No
     return file_id
 
 
-def _event(index, file_id, number, *, event_type="MESH_LINKUP", receive_time=_WHEN, source_ip="192.0.2.10"):
+def _event(index, file_id, number, *, event_type="MESH_LINKUP", receive_time=_WHEN,
+           source_ip="192.0.2.10", device_uuid="mr-fixture", device_id=17):
     with closing(sqlite3.connect(index)) as conn, conn:
-        conn.execute("INSERT INTO ground_unattended_wmesh_events VALUES (NULL, 'fixture', 'run', 'mr-fixture', 17, 'fixture-train', 'CW', ?, ?, ?, ?, ?)",
-                     (event_type, receive_time, source_ip, file_id, number))
+        conn.execute("INSERT INTO ground_unattended_wmesh_events VALUES (NULL, 'fixture', 'run', ?, ?, 'fixture-train', 'CW', ?, ?, ?, ?, ?)",
+                     (device_uuid, device_id, event_type, receive_time, source_ip, file_id, number))
 
 
 def test_converts_exact_plain_and_registered_gzip_originals_with_nanosecond_receive_time(tmp_path):
@@ -90,10 +93,10 @@ def test_converts_exact_plain_and_registered_gzip_originals_with_nanosecond_rece
     assert first.received_ns == second.received_ns == _UTC_NS
     assert first.payload == payload and first.payload_sha256 == sha256(payload).hexdigest()
     assert first.raw_file_sha256 == first.raw_line_sha256 == sha256(line).hexdigest()
-    assert first.source_ip == "192.0.2.10" and first.source_port == 6349 and first.transport.value == "UDP"
+    assert first.source_ip == "192.0.2.10" and first.source_port == 6349 and first.transport == "UDP"
     assert first.radio_event.state == "PARSED" and first.radio_event.event_type == "MESH_LINKUP"
     assert (first.legacy_device_id, first.legacy_mr_position, first.legacy_identity_status) == (17, "CW", "VERIFIED")
-    assert second.payload == _PARTIAL and second.radio_event.state == "PARTIAL" and second.transport.value == "TCP"
+    assert second.payload == _PARTIAL and second.radio_event.state == "PARTIAL" and second.transport == "TCP"
     assert [(row.legacy_event_id, row.reason) for row in result.excluded] == [(3, "NOT_A_WMESH_CONNECTION_REPORT")]
     assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == files_before
 
@@ -182,3 +185,48 @@ def test_batch_budget_rejects_the_whole_read_instead_of_silently_truncating(tmp_
     monkeypatch.setattr(conversion, budget, limit)
     with pytest.raises(ValueError, match=message):
         prepare_legacy_wmesh_conversion(index, site_id="fixture")
+
+
+def test_site_audit_requires_original_identity_and_never_infers_address_role(tmp_path):
+    index = _index(tmp_path)
+    source = index.parents[3] / "db/devices.db"
+    source.parent.mkdir()
+    with closing(sqlite3.connect(source)) as db, db:
+        db.executescript("CREATE TABLE device_groups(id INTEGER,site_id TEXT,name TEXT);"
+                         "CREATE TABLE devices(id INTEGER,device_uuid TEXT,name TEXT,device_type TEXT,group_id INTEGER,"
+                         "primary_address TEXT,backup_address TEXT);")
+        db.execute("INSERT INTO device_groups VALUES(4,'fixture','group')")
+        db.execute("INSERT INTO devices VALUES(17,'mr-fixture','MR','MR',4,'192.0.2.10',NULL)")
+    segment = _segment(index, "source", [
+        _raw(), _raw(identity_status="UNCONFIRMED_SOURCE_IP"), _raw(device_id=7),
+        _raw(_PARTIAL, source_ip="192.0.2.11"), _raw(device_id=None),
+    ])
+    for number, device_id, ip in ((1, 17, "192.0.2.10"), (2, 17, "192.0.2.10"), (3, 7, "192.0.2.10"),
+                                  (4, 17, "192.0.2.11"), (5, None, "192.0.2.10")):
+        _event(index, segment, number, device_id=device_id, source_ip=ip)
+    _event(index, None, None, event_type="CFGMAN_CFGCHANGED")
+    snapshot, report = convert(source, source_site="fixture", target_site=12, display_name="line")
+    args = dict(source_site="fixture", target_site=12, display_name="line", target_snapshot=snapshot,
+                approved_device_sha256=report["source_sha256"])
+    files_before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+
+    audit = reconcile_v1_ground_wmesh(index, **args)
+
+    assert audit.source_site == "fixture" and audit.target_site == 12
+    assert audit.source_device_sha256 == sha256(files_before[source]).hexdigest()
+    assert audit.target_static_sha256 == sha256(snapshot).hexdigest()
+    assert [(row.legacy_event_id, row.target_device_id, row.exact_static_address_id) for row in audit.rows] == [
+        (1, 17, 1), (2, None, None), (3, None, None), (4, 17, None), (5, None, None), (6, None, None),
+    ]
+    assert audit.counts() == {
+        "INDEX_ROWS": 6, "INVENTORY_ID_MATCHES_OBSERVATION": 3, "DEVICE_IDENTITY_RECONCILED": 2, "EXACT_STATIC_ADDRESS": 1,
+        "HISTORICAL_ADDRESS_ROLE_UNAVAILABLE": 5, "HISTORICAL_IDENTITY_UNCONFIRMED_SOURCE_IP": 1,
+        "HISTORICAL_DEVICE_ID_CONFLICT": 1, "HISTORICAL_DEVICE_ID_UNAVAILABLE": 1,
+        "PARTIAL_RADIO_REPORT": 1, "CURRENT_STATIC_ADDRESS_NOT_FOUND": 1, "NOT_A_WMESH_CONNECTION_REPORT": 1,
+    }
+    assert "mr-fixture" not in repr(audit) and "192.0.2.10" not in repr(audit)
+    with pytest.raises(ValueError, match="digest differs"):
+        reconcile_v1_ground_wmesh(index, **(args | {"approved_device_sha256": "0" * 64}))
+    with pytest.raises(ValueError, match="site"):
+        reconcile_v1_ground_wmesh(index, **(args | {"target_site": 13}))
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == files_before
