@@ -713,6 +713,10 @@ describe('TracksideApBusinessView mounted behavior', () => {
       ], next_cursor: null })
     platformMocks.hostType = 'electron'
     platformMocks.runtimeBinding = scope
+    platformMocks.v2OpticalBatch = true
+    platformMocks.v2RuntimeCollectionOperations = ['fit-ap']
+    platformMocks.getOpticalBatch.mockResolvedValue({site_id:scope.siteId,launch_id:scope.launchId,batch_id:null,status:'idle',items:[]})
+    platformMocks.startOpticalBatch.mockResolvedValue({status:'cancelled'})
     setSiteContextMode('v2-product')
     setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
     const router = createRouter({ history: createMemoryHistory(), routes: [
@@ -744,7 +748,9 @@ describe('TracksideApBusinessView mounted behavior', () => {
       items: Array.from({length:41}, (_, index) => ({device_id: String(index+1), name: '全站 AP '+(index+1),
         organization_name: child.name, ac_id: index===40 ? null : '82', address_id:'83', address:'192.0.2.8',
         state: index===40 ? 'missing_ac' : 'ready'})) })
-    await buttons(wrapper, '核对当前组织全部 AP')[0].trigger('click')
+    const top = buttons(wrapper, '更新全部光衰')[0]
+    expect(top.attributes('disabled')).toBeUndefined()
+    await top.trigger('click')
     await flushPromises()
     expect(nativeApi.getTracksideApSelection.mock.lastCall?.[1]).toMatchObject({ organizationId: orgId, includeDescendants: true, role: 'PRIMARY' })
     const preview = wrapper.get('[aria-label="整站 AP 采集范围"]')
@@ -754,6 +760,26 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(preview.text()).toContain('全站 AP 41')
     expect(preview.text()).toContain('AC 关系未登记')
     expect(platformMocks.requestV2NativeCollection).not.toHaveBeenCalled()
+    expect(platformMocks.startOpticalBatch).not.toHaveBeenCalled()
+    expect(buttons(wrapper, '采集当前组织全部 AP 光衰')[0].attributes('disabled')).toBeDefined()
+    // Changing the exact address role invalidates the previous review. The
+    // toolbar starts a fresh review and only the separate confirmation admits
+    // the two verified BACKUP targets, never a prior PRIMARY or page subset.
+    await preview.get('select').setValue('BACKUP')
+    expect(preview.text()).not.toContain('全部 41 个 AP')
+    const readyItems = ['101','102'].map((device_id,index)=>({device_id,name:'Backup AP '+device_id,
+      organization_name:child.name,ac_id:'82',address_id:String(201+index),address:`192.0.2.${21+index}`,state:'ready'}))
+    nativeApi.getTracksideApSelection.mockResolvedValue({site_id:scope.siteId,launch_id:scope.launchId,organization_id:orgId,
+      organization_name:station.name,include_descendants:true,role:'BACKUP',target_count:2,ready_count:2,items:readyItems})
+    await top.trigger('click')
+    await flushPromises()
+    expect(nativeApi.getTracksideApSelection.mock.lastCall?.[1]).toMatchObject({organizationId:orgId,includeDescendants:true,role:'BACKUP'})
+    expect(platformMocks.startOpticalBatch).not.toHaveBeenCalled()
+    expect(buttons(wrapper, '采集当前组织全部 AP 光衰')[0].attributes('disabled')).toBeUndefined()
+    await buttons(wrapper, '采集当前组织全部 AP 光衰')[0].trigger('click')
+    await flushPromises()
+    expect(platformMocks.startOpticalBatch).toHaveBeenCalledExactlyOnceWith(readyItems.map(row=>({
+      device_id:row.device_id,address_id:row.address_id,ac_id:row.ac_id,role:'BACKUP',address:row.address})))
     // Selecting the same-named unrelated organization by exact identity
     // neither includes the prior station nor infers a shared plan.
     await wrapper.findAll('select')[0].setValue('org:5')
