@@ -19,6 +19,15 @@ afterEach(async () => {
 })
 
 describe('backend download manager', () => {
+  it('accepts native task operation-based filenames but rejects display labels containing slash or IPv6 colon',()=>{
+    const scope={siteId:'8',launchId:'a'.repeat(32)}
+    const request={apiPath:'/api/v2/integer/tasks/history/71/raw',query:{site_id:'8',requested_launch_id:scope.launchId,
+      session_id:'72',receipt_sha256:'b'.repeat(64)}}
+    expect(()=>validatePersistentArtifactRequest({...request,suggestedName:'NetConsole-V2-AC/FIT-AP 资源-71.raw'},scope)).toThrow()
+    expect(()=>validatePersistentArtifactRequest({...request,suggestedName:'NetConsole-V2-交换机端口 · 2001:db8::1-71.raw'},scope)).toThrow()
+    expect(validatePersistentArtifactRequest({...request,suggestedName:'NetConsole-V2-AC_FIT_AP_RESOURCES-71.raw'},scope).suggestedName).toBe('NetConsole-V2-AC_FIT_AP_RESOURCES-71.raw')
+    expect(validatePersistentArtifactRequest({...request,suggestedName:'NetConsole-V2-SWITCH_PORT_INVENTORY-71.raw'},scope).suggestedName).toBe('NetConsole-V2-SWITCH_PORT_INVENTORY-71.raw')
+  })
   it('saves only exact persisted task raw with current session and matching receipt without overwrite',async()=>{
     const scope={siteId:'8',launchId:'a'.repeat(32)}
     const request={apiPath:'/api/v2/integer/tasks/history/71/raw',query:{site_id:'8',requested_launch_id:scope.launchId,
