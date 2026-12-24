@@ -1,10 +1,102 @@
 from __future__ import annotations
 
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
+import sqlite3
 from threading import Event, Lock
 from time import monotonic
 
+import pytest
+from fastapi.testclient import TestClient
+
+from netconsole.application.rail_transit import (
+    v2_persistent_quick_ping_facts as facts,
+    v2_persistent_quick_ping_native as native,
+    v2_persistent_quick_ping_raw as raw,
+    v2_persistent_quick_ping_raw_provision as provision,
+    v2_persistent_quick_ping_runner as runner,
+)
+from netconsole.backend import electron_integer_quick_ping as desktop
+from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend.v2_product_quick_ping_batch import ProductQuickPingBatch
+from test_v2_persistent_collector_lease import enrolled as enrolled
+from test_v2_product_runtime_heartbeat import runtime_site_fixture
+
+
+@pytest.mark.parametrize("during_claim", [False, True], ids=["raw-preflight", "dispatch-claim"])
+def test_exact_batch_cancel_before_native_launch_never_starts_child(monkeypatch, tmp_path, enrolled, during_claim):
+    owned, leaf, _, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    for module in (facts, raw, provision, runner):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    for module in (raw, provision):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(desktop, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(native, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
+    paused, resume = Event(), Event()
+    publish_pair = runner._publish_pair
+    launches = []
+
+    def pause_after(operation):
+        def paused_operation(*args):
+            result = operation(*args)
+            if not paused.is_set():
+                paused.set()
+                assert resume.wait(5)
+            return result
+        return paused_operation
+
+    class Child:
+        def request_stop(self):
+            pass
+
+        def records(self):
+            return iter(())
+
+        def finish(self):
+            return 0
+
+    def spawn(*args):
+        launches.append(args)
+        return Child()
+
+    if during_claim:
+        monkeypatch.setattr(runner, "_claim_dispatch_under_held_pins", pause_after(runner._claim_dispatch_under_held_pins))
+    else:
+        monkeypatch.setattr(runner, "_publish_pair", pause_after(publish_pair))
+    monkeypatch.setattr(native, "_spawn_desktop", spawn)
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    selection = {"device_id": "11", "address_id": "22"}
+    base = "/api/v2/integer/"
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token="a" * 32, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as pool:
+        assert client.post(base + "runtime/local-source", params=scope, headers=headers, json=selection).status_code == 200
+        future = pool.submit(client.post, base + "quick-ping/batch/start", params=scope, headers=headers,
+                             json={"targets": [selection]})
+        try:
+            assert paused.wait(5), future.result().text if future.done() else "native preflight did not start"
+            status = client.get(base + "quick-ping/batch/status", params=scope, headers=headers).json()
+            item, = status["items"]
+            cancel_path = base + f"unattended/tasks/{item['task_id']}/cancel"
+            cancel_scope = {**scope, "session_id": item["session_id"], "operation": "QUICK_PING"}
+            accepted = client.post(cancel_path, params=cancel_scope, headers=headers)
+            assert accepted.status_code == 202, accepted.text
+            assert accepted.json()["state"] == ("DISPATCH_CLAIMED" if during_claim else "ADMITTED")
+        finally:
+            resume.set()
+        completed = future.result(timeout=5)
+        assert completed.status_code == 200, completed.text
+        assert not launches, "an already-cancelled probe must not launch a native child"
+        item, = completed.json()["items"]
+        assert item["state"] == "CANCELLED" and item["raw_records"] == 0
+        persisted = "DISPATCH_CLAIMED" if during_claim else "PREPARATION_ABANDONED"
+        assert item["persisted_state"] == persisted
+        cancelled = client.post(cancel_path, params=cancel_scope, headers=headers)
+        assert cancelled.status_code == 200 and cancelled.json()["drain"] == "DRAINED", cancelled.text
+        assert owned.collector_guard_drained
+        with sqlite3.connect(leaf / "tasks.sqlite3") as db:
+            assert db.execute("SELECT state FROM tasks WHERE task_id=?", (int(item["task_id"]),)).fetchone() == (persisted,)
 
 
 def test_batch_continues_after_one_scheduler_admission_rejection(monkeypatch):

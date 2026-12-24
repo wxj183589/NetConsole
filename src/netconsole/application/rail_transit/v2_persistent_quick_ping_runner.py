@@ -103,6 +103,11 @@ class _BoundedQuickPingOwner:
             child.request_stop()
         return True
 
+    def _require_not_stopped_before_launch(self) -> None:
+        with self._lock:
+            if self._stop_requested:
+                raise QuickPingStopped("Quick Ping stopped before native capture started")
+
     def release_after_confirmed_exit(self) -> bool:
         if self._held is None:
             return True
@@ -119,9 +124,7 @@ class _BoundedQuickPingOwner:
         """Private testable integration; no registered HTTP/UI/native caller."""
         if self._used:
             raise ValueError("Quick Ping run owner is one-use")
-        with self._lock:
-            if self._stop_requested:
-                raise QuickPingStopped("Quick Ping stopped before native capture started")
+        self._require_not_stopped_before_launch()
         self._used = True
         authority = self._approval
         admitted = authority.approved_admission
@@ -137,7 +140,12 @@ class _BoundedQuickPingOwner:
                 raise ValueError("Quick Ping Raw root differs from approved enrollment")
             for slot in self._slots:
                 _publish_pair(root, slot, site.directory, None, None)
+            # A stop during Raw preflight can leave the preparation unclaimed.
+            self._require_not_stopped_before_launch()
             claim = _claim_dispatch_under_held_pins(site, request, admitted, authority.approved_address)
+            # A stop during the claim still prevents native launch. Keep the
+            # consumed dispatch identity and release the prelaunch holds.
+            self._require_not_stopped_before_launch()
         except BaseException:
             held.close()
             raise
