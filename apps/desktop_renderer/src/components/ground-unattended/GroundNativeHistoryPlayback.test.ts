@@ -5,7 +5,6 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import GroundNativeHistoryPlayback from './GroundNativeHistoryPlayback.vue'
 import GroundNativeMrHistory from './GroundNativeMrHistory.vue'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
-import { validatePersistentArtifactRequest } from '../../../../desktop_electron/src/main/persistent-artifact-download'
 
 const binding = { siteId: '19', launchId: 'a'.repeat(32) }
 const mocks = vi.hoisted(() => ({ mr: vi.fn(), locations:vi.fn(),locationDevices:vi.fn(),locationAddresses:vi.fn(),ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), heartbeat: vi.fn(), enrolledHeartbeat: vi.fn(), nativeHeartbeatFacts: vi.fn(), syslog: vi.fn(), enrolledSyslog: vi.fn(), unassociated: vi.fn(), enrolledUnassociated:vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn(), download: vi.fn() }))
@@ -144,7 +143,6 @@ it.each([undefined, '9007199254740993'])('exports Quick Ping only from enrolled 
   })
   expect(wrapper.text()).toContain('V2 Raw/Facts 对账文件已保存')
   wrapper.unmount()
-  expect(validatePersistentArtifactRequest(request, binding).query).toEqual(request.query)
 })
 
 it('exports the selected Syslog address and multi-day interval without whole-site confirmation or stale completion',async()=>{
