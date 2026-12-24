@@ -1117,6 +1117,69 @@ def test_unattended_stop_retries_verified_heartbeat_task_finalization(monkeypatc
         assert db.execute("SELECT count(*) FROM collection_admissions WHERE outcome IS NULL").fetchone() == (0,)
 
 
+@pytest.mark.parametrize("delay_terminal_write", [False, True])
+@pytest.mark.parametrize("worker_failure", ["construction", "start"])
+def test_unattended_stop_after_heartbeat_worker_never_started(monkeypatch, tmp_path, enrolled, delay_terminal_write, worker_failure):
+    import sqlite3
+    from threading import Thread
+
+    from netconsole.application.rail_transit import v2_integer_heartbeat_desktop as desktop
+
+    owned, leaf, _, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    allow_terminal_write = Event()
+    if not delay_terminal_write:
+        allow_terminal_write.set()
+    finish = adapter.finish_collection_task
+
+    class NeverStartedThread(Thread):
+        def start(self):
+            raise RuntimeError("injected thread allocation failure")
+
+    def construct_worker(*args, **kwargs):
+        if worker_failure == "construction":
+            raise RuntimeError("injected thread construction failure")
+        return NeverStartedThread(*args, **kwargs)
+
+    def finish_task(site, admission, **kwargs):
+        if not allow_terminal_write.is_set():
+            raise sqlite3.OperationalError("injected temporary Heartbeat cancel write failure")
+        return finish(site, admission, **kwargs)
+
+    def unexpected_capture(**_kwargs):
+        pytest.fail("Heartbeat must not capture when its worker never started")
+
+    monkeypatch.setattr(desktop, "Thread", construct_worker)
+    monkeypatch.setattr(adapter, "finish_collection_task", finish_task)
+    monkeypatch.setattr(adapter, "run_fping_v5_json", unexpected_capture)
+    token = "a" * 32
+    headers = {"x-netconsole-session": token}
+    params = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    chosen = {"device_id": "11", "address_id": "22"}
+    base = "/api/v2/integer/"
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token=token, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.post(base + "runtime/local-source", params=params, headers=headers, json=chosen).status_code == 200
+        failed = client.post(base + "heartbeat/start", params=params, headers=headers, json=chosen)
+        assert failed.status_code == 503, failed.text
+        if delay_terminal_write:
+            pending = client.post(base + "unattended/stop", params=params, headers=headers)
+            assert pending.status_code == 202 and pending.json()["state"] == "DRAIN_PENDING", pending.text
+            assert not owned.collector_guard_drained
+            allow_terminal_write.set()
+        for _ in range(2):
+            stopped = client.post(base + "unattended/stop", params=params, headers=headers)
+            assert stopped.status_code == 200 and stopped.json()["state"] == "DRAINED", stopped.text
+        assert owned.collector_guard_drained
+
+    with sqlite3.connect(leaf / "history.sqlite3") as db:
+        assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (0,)
+        assert db.execute("SELECT outcome, count(*) FROM collection_history_index GROUP BY outcome").fetchall() == [("CANCELLED", 16)]
+    with sqlite3.connect(leaf / "tasks.sqlite3") as db:
+        assert db.execute("SELECT state, count(*) FROM tasks GROUP BY state").fetchall() == [("CANCELLED", 16)]
+
+
 def _heartbeat_exit_after_fact(tmp_path, reservation, leaf, guard):
     import os
 

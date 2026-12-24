@@ -144,12 +144,15 @@ class IntegerHeartbeatDesktopRuntime:
                 raise
             self._lease = lease
             self._state = "RUNNING"
-            self._thread = Thread(target=self._run, name="integer-desktop-heartbeat", daemon=True)
             try:
+                self._thread = Thread(target=self._run, name="integer-desktop-heartbeat", daemon=True)
                 self._thread.start()
-            except BaseException:
+            except BaseException as error:
                 self._state = "FAILED"
-                if self._thread.ident is None:
+                if self._thread is None or (isinstance(error, Exception) and self._thread.ident is None):
+                    # No worker to join. If durable cleanup raises, leave the
+                    # lease for stop() to retry after clearing the dead handle.
+                    self._thread = None
                     self._runner_finished = True
                     self._close_durable_owner()
                     self._lease.release()
