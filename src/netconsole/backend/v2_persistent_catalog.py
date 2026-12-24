@@ -2471,6 +2471,9 @@ def open_v2_persistent_catalog(
             if collection_scheduler is not None and (collection_scheduler.active_count or collection_scheduler.pending_count):
                 shutdown_error = "finite collection scheduler drain remains unconfirmed"
                 return "pending"
+            if aggregate_start_lock.locked():
+                shutdown_error = "unattended aggregate request exit remains unconfirmed"
+                return "pending"
             if unattended_cycles.active:
                 shutdown_error = "unattended cycle worker exit remains unconfirmed"
                 return "pending"
@@ -2604,7 +2607,8 @@ def open_v2_persistent_catalog(
             return {
                 "state": state, "terminal_for_launch": stopping,
                 "aggregate_start_available": (runtime_admission is not None and state == "OPEN"
-                    and not unattended_cycles.active and not runtime_heartbeat_batch.busy and runtime_admission.local_source_state() == "READY"),
+                    and not aggregate_start_lock.locked() and not unattended_cycles.active
+                    and not runtime_heartbeat_batch.busy and runtime_admission.local_source_state() == "READY"),
                 **({"cycle": unattended_cycles.snapshot(), "heartbeat_batch": hb_batch_state,
                     "live_targets": live_scope_targets} if runtime_admission is not None else {}),
                 "availability": (
@@ -2981,6 +2985,8 @@ def open_v2_persistent_catalog(
                             raise HTTPException(409, "Syslog owner is already admitted", headers=_NO_STORE)
 
                 with live_targets_lock:
+                    if quick_ping_stopping.is_set() or not site.active():
+                        raise HTTPException(409, "unattended launch stopped during preflight", headers=_NO_STORE)
                     live_targets.clear()
                     live_targets.update(selected_live_targets)
 

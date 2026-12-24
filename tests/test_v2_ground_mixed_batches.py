@@ -132,3 +132,43 @@ def test_continuous_mixed_finite_batches_overlap_only_independent_device(monkeyp
             assert ("HB",11) not in started and rows[1]["run_id"] is None and rows[1]["state"]=="NOT_STARTED"
         else:
             assert started.index(("HB",11))>started.index(("QP",11))
+
+def test_aggregate_stop_waits_for_unadmitted_preflight_request(monkeypatch,tmp_path,enrolled):
+    """A blocked preflight still owns its request, even with zero native tickets."""
+    from threading import Event
+    from concurrent.futures import ThreadPoolExecutor
+    owned,leaf,_,__,___=runtime_site_fixture(monkeypatch,tmp_path,enrolled,extra_devices=True)
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    chosen={"device_id":"11","address_id":"22"}
+    entered,release=Event(),Event()
+    original=owned.preview_target
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,
+        runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
+        def preview(device,address):
+            entered.set()
+            assert release.wait(8)
+            return original(device,address)
+        monkeypatch.setattr(owned,"preview_target",preview)
+        plan={"quick_ping_targets":[chosen],"heartbeat_targets":[],"syslog":False,"syslog_revision":None}
+        executor=ThreadPoolExecutor(max_workers=1)
+        future=executor.submit(client.post,"/api/v2/integer/unattended/start",params=scope,headers=headers,json=plan)
+        try:
+            assert entered.wait(5)
+            status=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
+            stopped=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
+            assert stopped.status_code==202,stopped.text
+            assert not status["aggregate_start_available"]
+            assert stopped.json()["state"]=="DRAIN_PENDING"
+            assert not future.done()
+        finally:
+            release.set()
+            result=future.result(timeout=8)
+            executor.shutdown(wait=True)
+        assert result.status_code==409,result.text
+        _wait(lambda:client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200)
+        terminal=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
+        assert terminal["state"]=="DRAINED" and not terminal["live_targets"]
+        tasks=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()
+        assert tasks["quick_ping_task"]=={"status":"NOT_BOUND","task":None} and not tasks["quick_ping_batch_tasks"] and not tasks["other_runs"]
