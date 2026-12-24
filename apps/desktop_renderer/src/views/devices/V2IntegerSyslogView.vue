@@ -110,9 +110,14 @@ function validateConfig(result: IntegerSyslogConfig): IntegerSyslogConfig {
 
 function lossLabel(loss: Record<string, number | string>): string {
   const entries = Object.entries(loss)
+  const labels: Record<string, string> = {
+    tcp_framing_rejections: 'TCP 已观测分帧拒绝',
+    tcp_truncated_octet_frames: '其中明确截断的计数字节帧',
+    tcp_receive_errors: 'TCP 接收异常（未知消息数）',
+  }
   return entries.length ? entries.map(([key, value]) => key === 'tcp_connections_rejected_at_capacity'
     ? `TCP 容量拒绝连接 ${value} 个（非日志丢失计数）`
-    : `${key}=${value}`).join(' · ') : '无已报告丢失'
+    : `${labels[key] || key}=${value}`).join(' · ') : '无已报告丢失'
 }
 
 function validateReadback(result: IntegerSyslogReadback): IntegerSyslogReadback {
@@ -355,7 +360,7 @@ onBeforeUnmount(() => {
       <section class="status-card" aria-label="Syslog 状态">
         <div class="status-line"><span>总体状态</span><strong data-testid="integer-syslog-state">{{ statusText }}</strong></div>
         <div class="status-line"><span>协议状态</span><strong data-testid="integer-syslog-protocol-summary">{{ protocolSummary }}</strong></div>
-        <div class="status-line"><span>丢失/容量证据</span><span>{{ lossLabel(status.loss) }}</span></div>
+        <div class="status-line"><span>丢失/容量证据</span><span>{{ lossLabel(status.loss) }} · 未观测链路/系统丢失未知</span></div>
         <table class="protocols" data-testid="integer-syslog-protocols">
           <caption>监听协议实际状态</caption>
           <thead><tr><th>协议</th><th>已保存</th><th>实际状态</th><th>实际地址</th></tr></thead>
