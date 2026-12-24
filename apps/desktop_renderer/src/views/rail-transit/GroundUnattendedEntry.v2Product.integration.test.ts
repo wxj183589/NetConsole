@@ -20,7 +20,7 @@ const runtime = vi.hoisted(() => ({
   stopResults: [] as Array<'DRAIN_PENDING' | 'DRAINED' | 'DRAIN_FAILED'>,
   stopGate: undefined as Promise<void> | undefined,
   failTasks: false,
-  failCatalog:false,failListener:false,catalogGate:undefined as Promise<void>|undefined,
+  failCatalog:false,failListener:false,catalogGate:undefined as Promise<void>|undefined,batchMode:false,
   aggregateAvailable: false,
   aggregateRequestPending: false,
   planBody: undefined as unknown,
@@ -62,6 +62,15 @@ const scope = { siteId, launchId }
 const binding = { model: 'netconsole-v2-integer', schema_version: 1, site_id: 41, launch_id: launchId }
 const listener = { address: '0.0.0.0', port: 5514, tcp_enabled: true, udp_enabled: true, revision: 'b'.repeat(64) }
 const device = { device_id: 4, name: '已登记检测设备', kind: 'switch', org_id: null, retired: false }
+const batchDevices=[
+  {...device,org_id:15,primary_address:'192.0.2.10',backup_address:'192.0.2.11'},
+  {...device,device_id:6,name:'已退役设备',org_id:15,retired:true,primary_address:'192.0.2.12',backup_address:null},
+  {...device,device_id:7,name:'仅主管理设备',org_id:15,primary_address:'192.0.2.13',backup_address:null},
+  {...device,device_id:8,name:'地址已变更设备',org_id:15,primary_address:'192.0.2.14',backup_address:null},
+  {...device,device_id:9,name:'下级组织设备',org_id:16,primary_address:'192.0.2.15',backup_address:'192.0.2.16'},
+  {...device,device_id:10,name:'原生目标不可用设备',org_id:16,primary_address:'192.0.2.17',backup_address:null},
+]
+
 
 function response(value: unknown, status = 200) {
   return new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } })
@@ -97,6 +106,30 @@ function installTransport() {
     if (url.searchParams.has('site_id')) expect(url.searchParams.get('site_id')).toBe(siteId)
     if (url.searchParams.has('launch_id')) expect(url.searchParams.get('launch_id')).toBe(launchId)
     const path = url.pathname.replace('/api/v2/integer/', '')
+    if(runtime.batchMode&&path==='catalog/organizations')return response({...binding,items:[
+      {org_id:15,parent_org_id:null,name:'仁和站',kind:'station',retired:false},
+      {org_id:16,parent_org_id:15,name:'站内设备',kind:'group',retired:false},
+    ],has_more:false,next_cursor:null})
+    if(runtime.batchMode&&path==='catalog/devices'&&url.searchParams.get('org_id')==='15'){
+      expect(url.searchParams.get('inventory')).toBe('true')
+      expect(url.searchParams.get('limit')).toBe('24')
+      const more=url.searchParams.get('after_id')==='7'
+      return response({...binding,items:more?batchDevices.slice(3):batchDevices.slice(0,3),has_more:!more,next_cursor:more?null:7})
+    }
+    if(runtime.batchMode&&/^catalog\/devices\/(?:[4-9]|10)$/.test(path)){
+      const row=batchDevices.find(item=>String(item.device_id)===path.split('/').at(-1))!
+      const addresses=[{address_id:row.device_id===4?5:row.device_id*10,role:'PRIMARY',address:row.device_id===8?'192.0.2.99':row.primary_address},
+        ...(row.backup_address?[{address_id:row.device_id*10+1,role:'BACKUP',address:row.backup_address}]:[])]
+      return response({...binding,device:row,controller_id:null,ports:{items:[],has_more:false,next_cursor:null},addresses:{items:addresses,has_more:false,next_cursor:null}})
+    }
+    if(runtime.batchMode&&path==='quick-ping/target'&&url.searchParams.get('device_id')){
+      const id=Number(url.searchParams.get('device_id')),addressId=Number(url.searchParams.get('address_id'))
+      const row=batchDevices.find(item=>item.device_id===id)!
+      if(id===10)return response({detail:'target unavailable'},403)
+      const backup=addressId===id*10+1
+      return response({...binding,device_id:id,address_id:addressId,role:backup?'BACKUP':'PRIMARY',address:backup?row.backup_address:row.primary_address,
+        configuration:{probe_count:3,interval_ms:1000,timeout_ms:1000,packet_size:32}})
+    }
     switch (path) {
       case 'unattended/status': return response(aggregateSnapshot())
       case 'unattended/live-summary': {
@@ -212,7 +245,7 @@ beforeEach(() => {
   runtime.config.integerPersistentReadOnly = scope
   runtime.requests.length = 0
   runtime.taskRuns = []
-  runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false; runtime.failCatalog=false;runtime.failListener=false;runtime.catalogGate=undefined
+  runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false; runtime.failCatalog=false;runtime.failListener=false;runtime.catalogGate=undefined;runtime.batchMode=false
   runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.ownerStates={};runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined
   runtime.listeners.clear()
   setSiteContextMode('v2-product')
@@ -355,6 +388,58 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       await vi.waitFor(()=>expect(runtime.planBody).toEqual({quick_ping_targets:[],heartbeat_targets:[],syslog:true,syslog_revision:listener.revision}))
       assertNoLegacy()
     }finally{release();wrapper.unmount()}
+  })
+
+  it('explicitly hand-selects a station subtree across pages, checks exact address roles, then starts only reviewed targets',async()=>{
+    runtime.aggregateAvailable=true;runtime.batchMode=true
+    const wrapper=await openPage('heartbeat')
+    try{
+      await vi.waitFor(()=>expect(wrapper.find('.ground-plan').exists()).toBe(true))
+      const plan=wrapper.get('.ground-plan')
+      await plan.findAll('button').find(button=>button.text()==='统一采集配置')!.trigger('click')
+      await plan.get('[data-testid="ground-batch-toggle"]').trigger('click')
+      const query=plan.get('[data-testid="ground-batch-query"]')
+      expect(query.attributes('disabled')).toBeDefined()
+      await vi.waitFor(()=>expect(plan.get('[data-testid="ground-batch-org"]').text()).toContain('仁和站'))
+      await plan.get('[data-testid="ground-batch-org"]').setValue('15')
+      await query.trigger('click')
+      await vi.waitFor(()=>expect(plan.find('[data-testid="ground-batch-device-4"]').exists()).toBe(true))
+      expect((plan.get('[data-testid="ground-batch-device-4"]').element as HTMLInputElement).checked).toBe(false)
+      expect(plan.get('[data-testid="ground-batch-device-6"]').attributes('disabled')).toBeDefined()
+      await plan.get('[data-testid="ground-batch-device-4"]').setValue(true)
+      await plan.get('[data-testid="ground-batch-device-7"]').setValue(true)
+      await plan.get('[data-testid="ground-batch-next"]').trigger('click')
+      await vi.waitFor(()=>expect(plan.find('[data-testid="ground-batch-device-8"]').exists()).toBe(true))
+      await plan.get('[data-testid="ground-batch-device-8"]').setValue(true)
+      await plan.get('[data-testid="ground-batch-device-9"]').setValue(true)
+      await plan.get('[data-testid="ground-batch-device-10"]').setValue(true)
+      const preview=plan.get('[data-testid="ground-batch-preview"]')
+      expect(preview.attributes('disabled')).toBeDefined()
+      await plan.get('[data-testid="ground-batch-role"]').setValue('both')
+      await plan.get('[data-testid="ground-batch-operation"]').setValue('both')
+      await preview.trigger('click')
+      await vi.waitFor(()=>expect(plan.get('[data-testid="ground-batch-reviewed"]').text()).toContain('核实 5 个地址 · 跳过 5 项'))
+      expect(plan.text()).toContain('未登记该角色地址')
+      expect(plan.text()).toContain('地址已变更、重复或未核实')
+      expect(plan.text()).toContain('当前原生采集目标未通过核对')
+      expect(runtime.planBody).toBeUndefined()
+      expect(countPath('/unattended/start')).toBe(0)
+      await plan.get('[data-testid="ground-batch-role"]').setValue('PRIMARY')
+      expect(plan.find('[data-testid="ground-batch-add"]').exists()).toBe(false)
+      await plan.get('[data-testid="ground-batch-role"]').setValue('both')
+      await preview.trigger('click')
+      await vi.waitFor(()=>expect(plan.get('[data-testid="ground-batch-reviewed"]').text()).toContain('核实 5 个地址 · 跳过 5 项'))
+      await plan.get('[data-testid="ground-batch-add"]').trigger('click')
+      expect(plan.text()).toContain('快速 Ping（5/64）')
+      expect(plan.text()).toContain('Heartbeat（5/64）')
+      expect(countPath('/unattended/start')).toBe(0)
+      await plan.get('[data-testid="ground-plan-start"]').trigger('click')
+      const expected=[{device_id:'4',address_id:'5'},{device_id:'4',address_id:'41'},{device_id:'7',address_id:'70'},
+        {device_id:'9',address_id:'90'},{device_id:'9',address_id:'91'}]
+      await vi.waitFor(()=>expect(runtime.planBody).toEqual({quick_ping_targets:expected,heartbeat_targets:expected,
+        syslog:false,syslog_revision:null,period_seconds:5}))
+      assertNoLegacy()
+    }finally{wrapper.unmount()}
   })
 
   it.each([

@@ -285,3 +285,30 @@ def test_heartbeat_only_continuation_does_not_reserve_quick_ping(monkeypatch,tmp
             assert status["cycle"]["active"] and status["cycle"]["rounds_completed"]==1
         finally:
             _wait(lambda:client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200)
+
+
+def test_batched_ground_selection_rejects_over_limit_duplicates_and_other_scope_before_admission(monkeypatch,tmp_path,enrolled):
+    owned,_,__,___,____=runtime_site_fixture(monkeypatch,tmp_path,enrolled,extra_devices=True)
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    chosen={"device_id":"11","address_id":"22"}
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,
+        runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
+        for address,role in (("21","PRIMARY"),("22","BACKUP")):
+            preview=client.get("/api/v2/integer/quick-ping/target",params=scope|{"device_id":"11","address_id":address},headers=headers)
+            assert preview.status_code==200 and preview.json()["role"]==role
+            assert str(preview.json()["address_id"])==address
+        assert client.get("/api/v2/integer/quick-ping/target",params=scope|{"device_id":"11","address_id":"23"},headers=headers).status_code==403
+        def forbidden(*_):
+            pytest.fail("invalid batch must fail before owner target preview")
+        monkeypatch.setattr(owned,"preview_target",forbidden)
+        plan={"quick_ping_targets":[chosen],"heartbeat_targets":[],"syslog":False,"syslog_revision":None}
+        oversized=[{"device_id":str(index+1),"address_id":str(index+101)} for index in range(65)]
+        for bad in (plan|{"quick_ping_targets":oversized},plan|{"heartbeat_targets":oversized},
+                    plan|{"quick_ping_targets":[chosen,chosen]},plan|{"heartbeat_targets":[chosen,chosen]}):
+            assert client.post("/api/v2/integer/unattended/start",params=scope,headers=headers,json=bad).status_code==400
+        assert client.post("/api/v2/integer/unattended/start",params=scope|{"site_id":"999999"},headers=headers,json=plan).status_code==409
+        tasks=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()
+        assert tasks["quick_ping_task"]=={"status":"NOT_BOUND","task":None}
+        assert not tasks["quick_ping_batch_tasks"] and not tasks["heartbeat_batch_windows"] and not tasks["other_runs"]

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElButton, ElCheckbox, ElInput, ElOption, ElSelect, ElTag } from 'element-plus'
+import GroundNativeBatchTargets from './GroundNativeBatchTargets.vue'
 import { getIntegerCatalogDevice, integerQuickPingIdText, listIntegerCatalogDevices } from '../../api/v2IntegerCatalog'
 import type { IntegerCatalogDevice, IntegerWireId } from '../../api/v2IntegerCatalog'
 import { getIntegerSyslogConfig } from '../../api/v2IntegerSyslog'
@@ -109,6 +110,18 @@ function addPing() {
   if (selected.value && !pingContains.value && pingTargets.value.length<64) pingTargets.value.push({...selected.value})
 }
 function addHeartbeat() { if(selected.value && !heartbeatContains.value && heartbeatTargets.value.length<64) heartbeatTargets.value.push({...selected.value}) }
+function addBatch(operation:'quick_ping'|'heartbeat'|'both',items:Selected[]){
+  if(starting.value||!props.available)return
+  const merge=(current:Selected[])=>{
+    const keys=new Set(current.map(wireKey))
+    return [...current,...items.filter(item=>!keys.has(wireKey(item)))]
+  }
+  const ping=operation==='quick_ping'||operation==='both'?merge(pingTargets.value):pingTargets.value
+  const heartbeat=operation==='heartbeat'||operation==='both'?merge(heartbeatTargets.value):heartbeatTargets.value
+  if(ping.length>64||heartbeat.length>64){error.value='超过每项业务64地址上限，未加入任何批量目标。';return}
+  pingTargets.value=ping;heartbeatTargets.value=heartbeat
+}
+function wireKey(target:Selected){return target.device_id+'/'+target.address_id}
 function wire(target: Selected) { return {device_id:target.device_id,address_id:target.address_id} }
 async function start() {
   const scope=props.scope
@@ -157,6 +170,7 @@ const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部�
         <el-button :disabled="starting || !selected || heartbeatContains || heartbeatTargets.length>=64" @click="addHeartbeat">加入 Heartbeat</el-button>
       </div>
       <p v-if="catalogError" role="alert">{{catalogError}}</p>
+      <GroundNativeBatchTargets :scope="scope" :disabled="starting||!available||reviewRequired" :ping="pingTargets" :heartbeat="heartbeatTargets" @add="addBatch"/>
       <div class="ground-plan-row"><strong>快速 Ping（{{pingTargets.length}}/64）</strong>
         <el-tag v-for="(target,index) in pingTargets" :key="target.device_id+'/'+target.address_id" :closable="!starting" @close="pingTargets.splice(index,1)">{{target.label}}</el-tag>
       </div>
