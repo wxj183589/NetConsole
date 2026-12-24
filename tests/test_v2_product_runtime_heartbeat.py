@@ -808,7 +808,7 @@ def test_private_runtime_heartbeat_transfer_selected_peer_roundtrip(monkeypatch,
         with closing(host_site._open(domain)) as db:
             snapshots[domain]=tuple(db.iterdump())
     monkeypatch.setattr(transfer._ImportCheckpoint,"update",fail_empty_bindings)
-    assert action(host,"import-heartbeat-transfer","second.zip")=="failed"
+    assert action(host,"import-heartbeat-transfer","second.zip")=="unconfirmed"
     monkeypatch.setattr(transfer._ImportCheckpoint,"update",original_update)
     empty_pending=json.loads(pending.read_bytes())
     assert empty_pending["bindings"] is None and empty_pending["tasks"]==[] and empty_pending["inflight"] is None
@@ -823,7 +823,7 @@ def test_private_runtime_heartbeat_transfer_selected_peer_roundtrip(monkeypatch,
         pending.write_bytes(transfer._canonical(malformed))
         malformed_bytes=pending.read_bytes()
         try:
-            assert action(host,"import-heartbeat-transfer","second.zip")=="failed"
+            assert action(host,"import-heartbeat-transfer","second.zip")=="unconfirmed"
             assert pending.read_bytes()==malformed_bytes
             assert (pending.parent/"import-ledger.json").read_bytes()==ledger_before
             for domain,original_state in snapshots.items():

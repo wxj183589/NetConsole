@@ -2718,7 +2718,7 @@ def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,e
             original(*args,**kwargs)
             raise OSError("injected interruption after durable ledger")
         monkeypatch.setattr(transfer,"_write_ledger",fail_after_ledger)
-        assert action(receiver,"import-lldp-transfer")=="failed"
+        assert action(receiver,"import-lldp-transfer")=="unconfirmed"
         monkeypatch.setattr(transfer,"_write_ledger",original)
         marker=recipient.directory/"raw"/"machine-transfer"/"import-pending.json"
         pending=marker.read_bytes()
@@ -2737,7 +2737,7 @@ def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,e
         receiver=ProductRuntimeAdmission(receiver._selection,receiver._receipt,"c"*32)
         raw_path.write_bytes(original_raw+b"tampered")
         try:
-            assert action(receiver,"import-lldp-transfer")=="failed"
+            assert action(receiver,"import-lldp-transfer")=="unconfirmed"
             assert marker.read_bytes()==pending
             assert ledger_path.read_bytes()==ledger_before
             assert raw_path.read_bytes()==original_raw+b"tampered"
@@ -2753,7 +2753,7 @@ def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,e
             marker.write_bytes(transfer._canonical(changed))
             changed_bytes=marker.read_bytes()
             try:
-                assert action(receiver,"import-lldp-transfer")=="failed"
+                assert action(receiver,"import-lldp-transfer")==("failed" if changed["site_id"]!=recipient.site_id else "unconfirmed")
                 assert marker.read_bytes()==changed_bytes and ledger_path.read_bytes()==ledger_before
             finally:
                 marker.write_bytes(pending)
