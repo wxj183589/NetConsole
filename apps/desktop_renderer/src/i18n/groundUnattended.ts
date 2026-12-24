@@ -1,7 +1,9 @@
 /** English labels for Ground V2. Chinese fallbacks live beside each control. */
 export const groundUnattendedEn: Record<string, string> = {
   'ground.quality.title': 'Communication quality on this page',
-  'ground.history.mesh_export_source': 'Mesh-Link export source',
+  'ground.history.history_export_source': 'Export source',
+  'ground.history.syslog_export_boundary': 'Exports committed original messages and facts for the selected address within the current zoom window (start included, end excluded), regardless of the cursor or page. Stop collection first.',
+  'ground.history.syslog_export_saved': 'Original messages and verified facts for the selected address and time window were saved.',
   'ground.history.mesh_export_choose': 'Select one source',
   'ground.history.mesh_export_window': 'Export this source for the current time window',
   'ground.history.mesh_export_boundary': 'Exports complete committed commands for one source in the current zoom window (start included, end excluded), regardless of the cursor or page. Stop collection first.',

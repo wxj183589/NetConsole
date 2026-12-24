@@ -4,6 +4,7 @@ import { mount,flushPromises } from '@vue/test-utils'
 import { expect,it,vi } from 'vitest'
 import GroundNativeMultiAddressHistory from './GroundNativeMultiAddressHistory.vue'
 import type { HistorySelection } from '../../api/v2IntegerHistoryIndex'
+import { validatePersistentArtifactRequest } from '../../../../desktop_electron/src/main/persistent-artifact-download'
 const request=vi.hoisted(()=>vi.fn())
 const logs=vi.hoisted(()=>vi.fn())
 const mesh=vi.hoisted(()=>vi.fn())
@@ -140,11 +141,11 @@ it('exports only the explicitly selected Mesh lane over the current zoom window,
   const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets:[local,returned,log]},global:{stubs:{ElButton:button,HistoryV2TimeNavigator:true}}})
   try{
     await flushPromises()
-    const source=()=>wrapper.get('[data-testid="mesh-export-source"]')
+    const source=()=>wrapper.get('[data-testid="history-export-source"]')
     const action=()=>wrapper.findAll('button').find(item=>item.text()==='导出此来源的时间窗口')!
     const nav=wrapper.findComponent({name:'HistoryV2TimeNavigator'})
     expect(source().findAll('option').map(option=>option.text())).toEqual([
-      '请选择一个来源',expect.stringContaining('本机 · #17/13 · BACKUP'),expect.stringContaining('其他电脑回传 · #17/14 · PRIMARY'),
+      '请选择一个来源',expect.stringContaining('本机 · #17/13 · BACKUP'),expect.stringContaining('其他电脑回传 · #17/14 · PRIMARY'),expect.stringContaining('Syslog · A · 10.0.0.3 · #17/13 · BACKUP'),
     ])
     expect(action().attributes('disabled')).toBeDefined()
     expect(download).not.toHaveBeenCalled()
@@ -157,14 +158,41 @@ it('exports only the explicitly selected Mesh lane over the current zoom window,
     }}))
     nav.vm.$emit('update:viewport',{start_time:binding.from,end_time:binding.before});await flushPromises()
     finish({status:'saved'});await flushPromises()
-    expect(wrapper.find('[data-testid="multi-mesh-export-status"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="multi-history-export-status"]').exists()).toBe(false)
     await source().setValue('0');await action().trigger('click');await flushPromises()
     expect(download).toHaveBeenLastCalledWith(expect.objectContaining({query:expect.objectContaining({
       address_id:'13',role:'BACKUP',from_at:binding.from,before_at:binding.before,operation:'MR_MESH_LINK',origin:'NATIVE_CAPTURE',
     })}))
-    expect(wrapper.get('[data-testid="multi-mesh-export-status"]').text()).toBe('已取消保存。')
+    expect(wrapper.get('[data-testid="multi-history-export-status"]').text()).toBe('已取消保存。')
     await wrapper.setProps({targets:[returned,local]})
     expect(action().attributes('disabled')).toBeDefined()
+  }finally{wrapper.unmount()}
+})
+
+it('exports verified Syslog messages for one selected address in the current zoom window',async()=>{
+  const logA={...targets[0]!,kind:'SYSLOG' as const}
+  const logB={...targets[1]!,kind:'SYSLOG' as const}
+  logs.mockResolvedValue({items:[],has_more:false,next_cursor:null})
+  download.mockReset().mockResolvedValueOnce({status:'started'}).mockResolvedValueOnce({status:'saved'})
+  const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets:[logA,logB]},global:{stubs:{ElButton:button,HistoryV2TimeNavigator:true}}})
+  try{
+    await flushPromises()
+    const source=wrapper.get('[data-testid="history-export-source"]')
+    const action=()=>wrapper.findAll('button').find(item=>item.text()==='导出此来源的时间窗口')!
+    expect(action().attributes('disabled')).toBeDefined()
+    expect(download).not.toHaveBeenCalled()
+    const zoom={start_time:'2026-12-21T02:01:00.000Z',end_time:'2026-12-21T03:02:00.000Z'}
+    wrapper.findComponent({name:'HistoryV2TimeNavigator'}).vm.$emit('update:viewport',zoom)
+    await source.setValue('1');await action().trigger('click');await flushPromises()
+    expect(download).toHaveBeenCalledTimes(1)
+    expect(download).toHaveBeenCalledWith({apiPath:'/api/v2/integer/history-index/wmesh-event-export',query:{
+      site_id:binding.siteId,requested_launch_id:binding.launchId,device_id:'17',address_id:'14',role:'PRIMARY',
+      from_at:zoom.start_time,before_at:zoom.end_time,event_type:'SYSLOG_ALL',format:'json',
+    },suggestedName:'netconsole-v2-syslog-messages.json',filters:[{name:'V2 所选地址原始日志与事实 JSON',extensions:['json']}]})
+    expect(() => validatePersistentArtifactRequest(download.mock.calls[0]![0],binding)).not.toThrow()
+    expect(wrapper.get('[data-testid="multi-history-export-status"]').text()).toContain('尚未确认完成')
+    await action().trigger('click');await flushPromises()
+    expect(wrapper.get('[data-testid="multi-history-export-status"]').text()).toContain('已保存')
   }finally{wrapper.unmount()}
 })
 
