@@ -396,10 +396,27 @@ def finish_collection_task(
             raise ValueError("collection History evidence differs from the existing committed row")
         else:
             completed = existing[9]
+        persisted = db.execute(
+            "SELECT completed_at_ns,outcome,error_code FROM collection_admissions WHERE task_id=?",
+            (admission.task_id,),
+        ).fetchone()
+        if persisted is None:
+            raise ValueError("collection admission disappeared before completion")
+        resolved_error_code = error_code
+        # Terminal error evidence is immutable across idempotent retries. A
+        # retry without an error code must never erase the first failure
+        # reason, and a different code is a conflicting receipt. RAW_ONLY to
+        # OBSERVED promotion follows the same rule so the original evidence
+        # remains available to recovery callers.
+        if persisted[1] is not None:
+            if persisted[2] is not None and error_code is None:
+                resolved_error_code = persisted[2]
+            elif persisted[2] != error_code:
+                raise ValueError("collection terminal error evidence differs")
         if db.execute(
             """UPDATE collection_admissions SET completed_at_ns=?,outcome=?,fact_count=?,raw_receipt_sha256=?,
                raw_file_id=?,receipt_file_id=?,raw_locator=?,error_code=? WHERE task_id=?""",
-            (completed, outcome, fact_count, raw_receipt_sha256, raw_file_id, receipt_file_id, raw_locator, error_code, admission.task_id),
+            (completed, outcome, fact_count, raw_receipt_sha256, raw_file_id, receipt_file_id, raw_locator, resolved_error_code, admission.task_id),
         ).rowcount != 1:
             raise ValueError("collection admission disappeared before completion")
         if not advance_task_state:

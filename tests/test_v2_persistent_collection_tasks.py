@@ -136,6 +136,49 @@ def test_terminal_commit_uses_attached_history_and_keeps_both_domains_consistent
         ).fetchone() == (admission.task_id, "RAW_ONLY", 4)
 
 
+def test_terminal_retry_preserves_first_error_code_and_rejects_conflict(collection_site):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+    finish_collection_task(view, admission, outcome="FAILED", error_code="FIRST_FAILURE", observed_at_ns=21)
+
+    # A replay with no diagnostic code must preserve the original evidence.
+    finish_collection_task(view, admission, outcome="FAILED", observed_at_ns=22)
+    with closing(sqlite3.connect(collection_site.directory / "tasks.sqlite3")) as db:
+        assert db.execute(
+            "SELECT state,outcome,completed_at_ns,error_code FROM tasks JOIN collection_admissions USING(task_id)"
+        ).fetchone() == ("FAILED", "FAILED", 21, "FIRST_FAILURE")
+
+    with pytest.raises(ValueError, match="terminal error evidence differs"):
+        finish_collection_task(view, admission, outcome="FAILED", error_code="SECOND_FAILURE", observed_at_ns=21)
+
+
+def test_drain_retry_keeps_confirmation_evidence(collection_site):
+    from netconsole.repositories.v2_persistent_collection_tasks import confirm_collection_drain, read_collection_task
+
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+    finish_collection_task(
+        view, admission, outcome="DRAIN_UNCONFIRMED", error_code="HOST_CLOSE_UNCONFIRMED",
+        raw_receipt_sha256="a" * 64, raw_file_id="b" * 32, receipt_file_id="c" * 32,
+        raw_locator="switch_lldp/session-1/1.raw", observed_at_ns=21,
+    )
+    finish_collection_task(
+        view, admission, outcome="DRAIN_UNCONFIRMED", observed_at_ns=22,
+        raw_receipt_sha256="a" * 64, raw_file_id="b" * 32, receipt_file_id="c" * 32,
+        raw_locator="switch_lldp/session-1/1.raw",
+    )
+    assert read_collection_task(view, admission.task_id).state == "DRAIN_UNCONFIRMED"
+    assert confirm_collection_drain(view, admission, confirmed_at_ns=25) == 25
+
+
 def test_site_level_syslog_admission_keeps_device_scope_empty_and_replays_raw(collection_site):
     view = _ReadOnlySite(collection_site.directory, 1, Event())
     admission = admit_collection_task(
