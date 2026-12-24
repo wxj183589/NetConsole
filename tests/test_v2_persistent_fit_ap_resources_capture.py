@@ -19,6 +19,7 @@ def test_native_ac_resource_capture_returns_bounded_raw_and_rows(monkeypatch):
             "AP name RID State Channel BW Usage TxPower Clients\n"
             "AP-01 1 Up 149 40 27 17 0\n"
         ),
+        "display wlan ap unauthenticated": "% Unrecognized command",
     }
     class Session:
         host = "192.0.2.10"
@@ -38,7 +39,9 @@ def test_native_ac_resource_capture_returns_bounded_raw_and_rows(monkeypatch):
     )
     assert result.raw_sha256 and result.raw_payload.startswith(b'{')
     assert result.resources[0]["ap_name"] == "AP-01"
-    assert [command for command, _ in session.commands] == list(capture.FIT_AP_RESOURCE_COMMANDS)
+    assert result.raw_payload.endswith(b'}')
+    assert b'% Unrecognized command' in result.raw_payload
+    assert [command for command, _ in session.commands] == list(capture.AC_RESOURCE_CAPTURE_COMMANDS)
 
 
 @pytest.mark.parametrize("bad_host", ["192.0.2.11"])
@@ -88,4 +91,40 @@ def test_ac_resource_rejection_and_partial_stop_persist_returned_originals_befor
         capture.capture_native_ac_fit_ap_resources(config,session=session,budget=budget,
             sample=lambda:ResourceSample(budget.disk_soft_bytes+1),stop=stop,
             persist_raw=lambda payload,stamp:writes.append((payload,stamp)))
-    assert len(writes)==1 and set(json.loads(writes[0][0]))==set(capture.FIT_AP_RESOURCE_COMMANDS)
+    assert len(writes)==1 and set(json.loads(writes[0][0]))==set(capture.AC_RESOURCE_CAPTURE_COMMANDS)
+
+
+def test_native_unauthenticated_command_projection_keeps_three_command_history_and_rejects_other_commands():
+    import json
+    from netconsole.application.rail_transit.v2_machine_transfer import _verify_native_base_return_projection
+    required={
+        "display wlan ap all":"AP name APID State Model Serial ID Group name Online time\nAP-01 1 R/M WA6624X SN-01 default 1:00:00\n",
+        "display wlan ap all address":"AP name IP address MAC address\nAP-01 192.0.2.41 0011-2233-4455\n",
+        "display wlan ap all radio":"AP name RID State Channel BW Usage TxPower Clients\nAP-01 1 Up 149 40 27 17 0\n",
+    }
+    stamp=100
+    fact={"operation":"AC_FIT_AP_RESOURCES","device_local_id":4,"observed_at_ns":stamp,
+          "items":list(capture._resource_rows(required,4,stamp))}
+    options={"site_id":8,"source_id":2,"generation_id":3,"required":True}
+    previous=capture._raw_payload(required)
+    assert capture.derive_unauthenticated_ap_report(previous)=={"status":"unknown","reason":"not_captured","items":[]}
+    assert _verify_native_base_return_projection(fact,previous,**options)
+    report=("Total number of connected auto APs: 1\nAP information\n"
+            "AP name APID State Model Serial ID Dev-type Work-mode\n"
+            "0011-2233-4466 7 J WA6624X SN-07 Common Normal\n")
+    current=capture._raw_payload({**required,capture.UNAUTHENTICATED_AP_COMMAND:report})
+    result=capture.derive_unauthenticated_ap_report(current)
+    assert result["status"]=="observed" and result["items"][0]["apid"]=="7"
+    assert result["items"][0]["ap_name"]=="0011-2233-4466"
+    assert _verify_native_base_return_projection(fact,current,**options)
+    for value,reason in [("% Unrecognized command","unsupported_or_rejected"),("","unparseable"),
+                         ("<AC>","unparseable"),("Total AP licenses: 0","unparseable"),
+                         (report.replace("auto APs: 1","auto APs: 2"),"count_mismatch")]:
+        payload=capture._raw_payload({**required,capture.UNAUTHENTICATED_AP_COMMAND:value})
+        assert capture.derive_unauthenticated_ap_report(payload)=={"status":"unknown","reason":reason,"items":[]}
+        assert _verify_native_base_return_projection(fact,payload,**options)
+    empty=capture._raw_payload({**required,capture.UNAUTHENTICATED_AP_COMMAND:"Total number of connected auto APs: 0\n"})
+    assert capture.derive_unauthenticated_ap_report(empty)=={"status":"observed","reason":None,"items":[]}
+    foreign=json.dumps({**required,"display unauthorized":"unexpected"},sort_keys=True,separators=(",",":")).encode()
+    with pytest.raises(ValueError):
+        _verify_native_base_return_projection(fact,foreign,**options)

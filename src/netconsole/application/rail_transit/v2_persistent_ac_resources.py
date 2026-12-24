@@ -15,7 +15,7 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
 )
 from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import (
     H3cAcResourceSession, IntegerAcResourceCapture,
-    capture_native_ac_fit_ap_resources, _resource_rows,
+    capture_native_ac_fit_ap_resources, complete_ac_resource_envelope, _raw_payload, _resource_rows,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object, _publish_approved_empty_pair
 from netconsole.core.runtime_environment import runtime_mode
@@ -237,9 +237,8 @@ def publish_approved_ac_resources(projection: ApprovedAcResourceProjection, *, t
 
 def verify_ac_resource_readback(site, item, payload: bytes):
     """Reparse exact retained command bytes and compare immutable Fact evidence."""
-    from netconsole.services.h3c_ac_collect_service import FIT_AP_RESOURCE_COMMANDS
     outputs=json.loads(payload)
-    if type(outputs) is not dict or set(outputs)!=set(FIT_AP_RESOURCE_COMMANDS):
+    if not complete_ac_resource_envelope(outputs) or _raw_payload(outputs)!=payload:
         raise ValueError("AC observed resource Raw is incomplete")
     rows=_resource_rows(outputs,item.device_id,item.observed_at_ns)
     count=verify_fit_ap_resource_fact(
