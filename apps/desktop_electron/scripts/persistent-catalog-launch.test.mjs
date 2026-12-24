@@ -1021,6 +1021,9 @@ input.on('line',line=>{
    pending.tampered=msg.username==='fixture-cancelled-tamper'
    emit({event:pending.operation+'-credential',request_id:msg.request_id,status:pending.credential?'accepted':'failed'})
  }else if(msg.command==='cancel-runtime-collection'){
+   if(msg.request_id===pending?.id&&pending.forceUncertain&&['mr-mesh-link','ac-mesh-link'].includes(pending.operation)&&!pending.collected){
+     pending.uncertain=true;emit({event:'runtime-collection-cancel',request_id:msg.request_id,status:'unconfirmed'});return
+   }
    emit({event:'runtime-collection-cancel',request_id:msg.request_id,status:msg.request_id===pending?.id?'cancelled':'failed'});pending=null
  }else if(msg.command==='prepare-runtime-sftp-upload'){
    const valid=msg.site_id==='8'&&msg.launch_id===initial.launch_id&&msg.handle==='2'&&msg.directory==='/home'&&msg.name==='new.bin'&&msg.length===3&&msg.digest==='a'.repeat(64)
@@ -1122,6 +1125,17 @@ input.on('line',line=>{
       assert.equal((await failedMesh.collect()).status,'failed')
       assert.equal(await failedMesh.recover(),true)
       assert.equal((await failedMesh.collect()).status,'failed')
+    }
+    for(const op of ['mr-mesh-link','ac-mesh-link']){
+      const beforeDispatch=await owned.prepareRuntimeCollection(op,'9','6')
+      assert.equal(await beforeDispatch.recover(),false)
+      assert.equal(await beforeDispatch.provide({username:'fixture-uncertain',password:'secret',port:22}),'accepted')
+      assert.equal(await beforeDispatch.cancel(),'unconfirmed')
+      assert.equal(await beforeDispatch.recover(),false)
+      // Main's retained actual prepared private request may now explicitly
+      // recheck its own stop after an uncertain credential/cancel result.
+      assert.equal(await beforeDispatch.recover(true),true)
+      assert.deepEqual(await beforeDispatch.collect(),{status:'failed'})
     }
     const cancelled=await owned.prepareRuntimeCollection('ac-mesh-link','9','6')
     assert.equal(await cancelled.cancel(),'cancelled')

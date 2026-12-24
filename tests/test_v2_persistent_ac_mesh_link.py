@@ -903,6 +903,18 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
             "site_id":"8","launch_id":launch})
         assert cancelled["status"]=="cancelled"
         assert owner.task_snapshot()["tasks"][0]["state"]=="CANCELLED"
+        # Original prepared ticket may be explicitly recovered even before
+        # HTTP dispatch, e.g. a lost private credential cancellation receipt.
+        third_ticket="9"*32
+        third_scope=owner.prepare(third_ac,third_address,third_ticket)
+        third_params={**params,"device_id":str(third_ac),"address_id":str(third_address)}
+        recovery=path+"/collect/recover"
+        assert client.post(recovery,params=third_params,headers={**headers,"x-netconsole-ac-mesh-request":"a"*32}).status_code==403
+        assert client.post(recovery,params=params,headers={**headers,"x-netconsole-ac-mesh-request":third_ticket}).status_code==403
+        assert client.post(recovery,params=third_params,headers={**headers,"x-netconsole-ac-mesh-request":third_ticket}).json()["status"]=="drained"
+        assert owner.task_snapshot()["tasks"][0]["state"]=="CANCELLED"
+        assert len(host.calls)==len(secondary_host.calls)==1
+        assert client.post(recovery,params=third_params,headers={**headers,"x-netconsole-ac-mesh-request":third_ticket}).json()["status"]=="drained"
         with pytest.raises(PermissionError):
             owner.prepare(old_slot.target.ac_id,old_slot.target.address_id,dispatch)
         stopped=client.post("/api/v2/integer/unattended/stop",params={"site_id":"8","launch_id":launch},headers=headers)

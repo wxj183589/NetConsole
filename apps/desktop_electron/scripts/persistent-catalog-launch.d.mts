@@ -193,7 +193,7 @@ export interface OwnedPersistentCatalog {
     provide(credentials: FitApCredentials): Promise<'accepted' | 'failed' | 'unconfirmed'>
     provideSaved(saved: LocalSshCredentialScope): Promise<'accepted' | 'failed' | 'unconfirmed'>
     collect(): Promise<V2NativeCollectionResult>
-    recover?(): Promise<boolean>
+    recover?(allowPrepared?: boolean): Promise<boolean>
     cancel(): Promise<'cancelled' | 'failed' | 'unconfirmed'>
   }>
   close(): Promise<void>

@@ -65,6 +65,7 @@ export async function runConfirmedSwitchTarget(
   operation: V2SwitchBatchOperation | V2MeshBatchOperation, target: V2SwitchBatchTarget,
   owned: Pick<OwnedPersistentCatalog, 'siteId' | 'launchId' | 'localSshStatus' | 'prepareRuntimeCollection'>,
   isCurrent: () => boolean, captureStarted?: (recover?: () => Promise<boolean>) => void,
+  bindPreparedRecovery?: (recover: () => Promise<boolean>) => void,
 ): Promise<V2NativeCollectionResult & { reason?: V2SwitchBatchItemResult['reason'] }> {
   const failed = (reason: V2SwitchBatchItemResult['reason']) => ({ status: 'failed' as const, reason })
   const exact = (saved: LocalSshCredentialScope) => saved.site_id === owned.siteId
@@ -84,6 +85,9 @@ export async function runConfirmedSwitchTarget(
   const prepared = await owned.prepareRuntimeCollection(operation, target.device_id, target.address_id)
     .catch(() => 'unconfirmed' as const)
   if (typeof prepared === 'string') return { status: prepared }
+  const mesh=operation==='mr-mesh-link'||operation==='ac-mesh-link'
+  const recover=prepared.recover?()=>prepared.recover!(mesh):undefined
+  if(mesh&&recover)bindPreparedRecovery?.(recover)
   const cancelOwner = prepared.cancel
   async function rejectPrepared(reason: V2SwitchBatchItemResult['reason']) {
     try { return await cancelOwner() === 'cancelled' ? failed(reason) : { status: 'unconfirmed' as const, reason } }
@@ -101,7 +105,7 @@ export async function runConfirmedSwitchTarget(
     return provided === 'unconfirmed' ? { ...cancelled, status: 'unconfirmed' } : cancelled
   }
   const capture = prepared.collect()
-  captureStarted?.(prepared.recover ? () => prepared.recover!() : undefined)
+  captureStarted?.(recover)
   const result = await capture.catch(() => ({ status: 'unconfirmed' as const }))
   return result.status === 'failed' ? { ...result, status: 'unconfirmed' } : result
 }

@@ -8,6 +8,7 @@ export function createPersistentNativeCollectionScope(limit?: number): {
   busyForFile(): boolean
   reserve(deviceId: string, context?: {operation: string; addressId: string}): {
     attach(pending: Promise<unknown>): void
+    bindPreparedRecovery(proveExit: () => Promise<boolean>): void
     captureStarted(proveExit?: () => Promise<boolean>): void
     finish(status: unknown): void
   }

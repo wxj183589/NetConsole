@@ -996,8 +996,9 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         try { return await collectApprovedFitApOptical(`http://127.0.0.1:${announced}`, token, scope, requestId, fetch, operation) }
         catch { return { status: 'unconfirmed' } }
       },
-      ...(['fit-ap','switch-lldp','switch-port-inventory','ac-fit-ap-resources','mr-mesh-link','mr-mesh-switch-history','ac-mesh-link'].includes(operation) ? {recover:async()=>{
-        if(!requested||shutdown.requested()||childExited||protocolFailure)return false
+      ...(['fit-ap','switch-lldp','switch-port-inventory','ac-fit-ap-resources','mr-mesh-link','mr-mesh-switch-history','ac-mesh-link'].includes(operation) ? {recover:async(allowPrepared=false)=>{
+        const meshPrepared=allowPrepared===true&&['mr-mesh-link','mr-mesh-switch-history','ac-mesh-link'].includes(operation)
+        if((!requested&&!meshPrepared)||shutdown.requested()||childExited||protocolFailure)return false
         const optical=operation==='fit-ap'
         const acResources=operation==='ac-fit-ap-resources'
         const targetKey=optical?'fit_ap_id':acResources?'ac_id':'device_id'
@@ -1013,8 +1014,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           })
           if(!response.ok||response.headers.get('cache-control')!=='no-store')return false
           const result=await readBoundBody(response)
-          return result?.site_id===siteId&&result?.launch_id===launchId&&result?.[targetKey]===deviceId
+          const drained=result?.site_id===siteId&&result?.launch_id===launchId&&result?.[targetKey]===deviceId
             &&result?.address_id===addressId&&result?.status==='drained'
+          if(drained&&!requested)cancelled=true
+          return drained
         }catch{return false}
       }} : {}),
       cancel: async () => {
