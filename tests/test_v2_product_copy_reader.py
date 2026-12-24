@@ -662,3 +662,52 @@ def test_copy_shutdown_waits_for_logical_read_scope_between_sqlite_connections(r
                 with site.transaction_guard():pass
     assert _directory_rows(f.source.directory)==source_before
     assert _directory_rows(result.directory)==copy_before
+
+
+@pytest.mark.parametrize("reader_copy", ["export-heartbeat"], indirect=True)
+def test_copied_device_archive_reads_manifest_bound_index_and_indexed_original_raw(reader_copy):
+    from hashlib import sha256
+
+    f,result,device,operator,record,stage,source_before,copy_before=reader_copy
+    stage(record)
+    params={"site_id":str(result.site_id),"requested_launch_id":_LAUNCH,"operation":"HEARTBEAT",
+            "device_id":str(device),"address_id":"2","limit":1}
+    base=_PREFIX+"/collection-history"
+    with reader.hold_approved_product_copy_reader(operator) as (enrollment,manifest):
+        with open_v2_stopped_copy_catalog(enrollment,manifest,session_token=_TOKEN,launch_id=_LAUNCH) as app:
+            with TestClient(app) as client:
+                assert client.get(base,params=params).status_code==401
+                assert client.get(base,params={**params,"site_id":"999"},headers=_HEADERS).status_code==409
+                assert client.get(base,params={**params,"requested_launch_id":"0"*32},headers=_HEADERS).status_code==409
+                assert client.get(base,params=[*params.items(),("address_id","3")],headers=_HEADERS).status_code==400
+                assert client.get(base,params={**params,"device_id":"01"},headers=_HEADERS).status_code==400
+                page=client.get(base,params=params,headers=_HEADERS)
+                assert page.status_code==200,page.text
+                body=page.json()
+                assert body["evidence"]=="MANIFEST_BOUND_COLLECTION_HISTORY_INDEX"
+                assert str(body["device_id"])==str(device) and str(body["address_id"])=="2"
+                item,=body["items"]
+                assert item["outcome"]=="OBSERVED" and item["fact_count"]==1
+                cursor=body["next_cursor"]
+                tail=client.get(base,params={**params,"after_observed_at_ns":cursor["observed_at_ns"],
+                    "after_task_id":cursor["task_id"]},headers=_HEADERS)
+                assert tail.status_code==200 and tail.json()["items"]==[]
+                assert client.get(base,params={**params,"address_id":"999","after_observed_at_ns":cursor["observed_at_ns"],
+                    "after_task_id":cursor["task_id"]},headers=_HEADERS).status_code==400
+                path=f"{base}/{item['task_id']}/raw"
+                raw_params={"site_id":params["site_id"],"requested_launch_id":_LAUNCH}
+                assert client.get(path,params=raw_params).status_code==401
+                raw=client.get(path,params=raw_params,headers=_HEADERS)
+                assert raw.status_code==200,raw.text
+                source_raw=f.source.directory/"raw"/item["raw_locator"]
+                assert raw.content==source_raw.read_bytes()
+                assert raw.headers["x-netconsole-raw-receipt-sha256"]==sha256(source_raw.with_suffix(".receipt").read_bytes()).hexdigest()
+                assert raw.headers["x-netconsole-raw-payload-sha256"]==sha256(raw.content).hexdigest()
+                assert raw.headers["cache-control"]=="no-store"
+                assert client.get(path,params={**raw_params,"requested_launch_id":"0"*32},headers=_HEADERS).status_code==409
+                assert client.get(path,params={**raw_params,"path":"../raw"},headers=_HEADERS).status_code==400
+                assert client.get(f"{base}/99999/raw",params=raw_params,headers=_HEADERS).status_code==404
+                assert client.post(path,params=raw_params,headers=_HEADERS).status_code==405
+                assert app.state.wait_copy_drained(0.1)
+    assert _directory_rows(f.source.directory)==source_before
+    assert _directory_rows(result.directory)==copy_before

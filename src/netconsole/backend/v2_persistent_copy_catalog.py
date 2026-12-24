@@ -6,6 +6,7 @@ shared with the normal product; only the HTTP read surface is bound here.
 """
 
 from contextlib import ExitStack, closing, contextmanager
+from hashlib import sha256
 from ipaddress import ip_address
 import json
 import re
@@ -19,7 +20,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from starlette.responses import JSONResponse
 
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
-from netconsole.backend.v2_persistent_catalog import _install_catalog_device_reads, _optional_id, _read_catalog, _wire_item, _wire_page
+from netconsole.backend.v2_persistent_catalog import _install_catalog_device_reads, _optional_id, _read_catalog, _wire_item, _wire_page, _wire_collection_history_item
 from netconsole.repositories.v2_persistent_collection_tasks import (
     read_collection_history, read_collection_raw_evidence, read_collection_task,
 )
@@ -142,6 +143,71 @@ def open_v2_stopped_copy_catalog(
         # The copied site is for read/analysis only. Do not expose the
         # private export callback installed by the shared AP table.
         app.state.capture_trackside_ap_workbook = None
+
+        @app.get("/api/v2/integer/collection-history")
+        def copy_collection_history(
+            request: Request, response: Response, site_id: str, requested_launch_id: str, operation: str,
+            device_id: str, address_id: str, after_observed_at_ns: str = "0",
+            before_observed_at_ns: str | None = None, limit: int = Query(100, ge=1, le=100),
+            after_task_id: str | None = None,
+        ) -> dict:
+            scope(site_id, response)
+            if requested_launch_id != launch_id:
+                raise HTTPException(409, "stopped-copy collection History scope changed", headers=_NO_STORE)
+            keys = [key for key, _ in request.query_params.multi_items()]
+            if len(keys) != len(set(keys)) or set(keys) - {
+                "site_id", "requested_launch_id", "operation", "device_id", "address_id",
+                "after_observed_at_ns", "before_observed_at_ns", "after_task_id", "limit",
+            }:
+                raise HTTPException(400, "invalid stopped-copy collection History query", headers=_NO_STORE)
+            try:
+                device, address = _id(device_id), _id(address_id)
+                after = _id(after_observed_at_ns, zero=True)
+                before = None if before_observed_at_ns is None else _id(before_observed_at_ns)
+                cursor = None if after_task_id is None else _id(after_task_id)
+                with site.transaction_guard():
+                    items = read_collection_history(site, operation=operation, device_id=device, address_id=address,
+                        after_observed_at_ns=after, before_observed_at_ns=before, after_task_id=cursor, limit=limit)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "invalid stopped-copy collection History scope", headers=_NO_STORE) from None
+            except (OSError, sqlite3.DatabaseError, RuntimeError):
+                raise HTTPException(503, "stopped-copy collection History unavailable", headers=_NO_STORE) from None
+            if not site.active():
+                raise HTTPException(503, "stopped-copy lease ended", headers=_NO_STORE)
+            last = items[-1] if len(items) == limit else None
+            return {**binding, "operation":operation, "device_id":encode_id(device), "address_id":encode_id(address),
+                    "evidence":"MANIFEST_BOUND_COLLECTION_HISTORY_INDEX", "items":[_wire_collection_history_item(item) for item in items],
+                    "next_cursor":None if last is None else {"observed_at_ns":str(last.observed_at_ns),"task_id":encode_id(last.task_id)}}
+
+        @app.get("/api/v2/integer/collection-history/{task_id}/raw")
+        def copy_collection_raw(request: Request, response: Response, task_id: str, site_id: str, requested_launch_id: str) -> Response:
+            scope(site_id, response)
+            if requested_launch_id != launch_id:
+                raise HTTPException(409, "stopped-copy collection Raw scope changed", headers=_NO_STORE)
+            if sorted(key for key,_ in request.query_params.multi_items()) != ["requested_launch_id","site_id"]:
+                raise HTTPException(400, "invalid stopped-copy collection Raw query", headers=_NO_STORE)
+            try:
+                task = _id(task_id)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "invalid stopped-copy collection task identity", headers=_NO_STORE) from None
+            try:
+                with site.transaction_guard():
+                    item, payload, _receipt = read_collection_raw_evidence(site, task)
+                    status = read_collection_task(site, task)
+                    state = {"OBSERVED":"COMPLETED","RAW_ONLY":"RAW_ONLY"}.get(item.outcome)
+                    if (item.operation == "SYSLOG" or state is None or status is None
+                        or (status.task_id,status.session_id,status.operation,status.state,status.outcome,status.fact_count,status.completed_at_ns)
+                        != (item.task_id,item.session_id,item.operation,state,item.outcome,item.fact_count,item.observed_at_ns)):
+                        raise ValueError("copied Tasks and indexed Raw binding differ")
+            except LookupError:
+                raise HTTPException(404, "stopped-copy indexed Raw evidence not found", headers=_NO_STORE) from None
+            except (OSError, sqlite3.DatabaseError, TypeError, ValueError, RuntimeError):
+                raise HTTPException(503, "stopped-copy indexed Raw evidence unavailable", headers=_NO_STORE) from None
+            if not site.active():
+                raise HTTPException(503, "stopped-copy lease ended", headers=_NO_STORE)
+            return Response(content=payload,media_type="text/plain",headers={**_NO_STORE,
+                "X-NetConsole-Raw-Receipt-SHA256":item.raw_receipt_sha256,
+                "X-NetConsole-Raw-Payload-SHA256":sha256(payload).hexdigest()})
 
         @app.get("/api/v2/integer/unattended/history/export")
         def unattended_history_export(

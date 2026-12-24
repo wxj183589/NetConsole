@@ -56,7 +56,7 @@ interface TableSelectionController<Row> {
 }
 
 const nativeArchiveMode = ref(Boolean(getRuntimeConfig().integerPersistentReadOnly) || siteContextMode.value === 'v2-product')
-const nativeArchiveScope = ref<{ siteId: string; launchId: string; siteName: string; archiveEditable: boolean; peerSourceEnabled: boolean; portCreateEnabled:boolean;fitApControllerCreateEnabled:boolean }>()
+const nativeArchiveScope = ref<{ siteId: string; launchId: string; siteName: string; copyReadonly: boolean; archiveEditable: boolean; peerSourceEnabled: boolean; portCreateEnabled:boolean;fitApControllerCreateEnabled:boolean }>()
 const nativeArchiveError = ref('')
 let nativeArchiveRequest: AbortController | undefined
 let archiveRuntimeListener: (() => void) | undefined
@@ -90,7 +90,11 @@ async function loadNativeArchiveScope() {
       || current?.siteId !== binding.siteId || current?.launchId !== binding.launchId
       || identity(profile.site_id) !== binding.siteId || profile.launch_id !== binding.launchId
       || identity(profile.site_profile.site_id) !== binding.siteId) throw new Error('V2 档案局点已变化')
-    nativeArchiveScope.value = { ...binding, siteName: profile.site_profile.display_name, archiveEditable: ready.device_archive_metadata_edit_enabled === true, peerSourceEnabled: ready.enrolled_history_read === true,portCreateEnabled:ready.device_port_create_enabled===true,fitApControllerCreateEnabled:ready.fit_ap_controller_create_enabled===true }
+    nativeArchiveScope.value = { ...binding, siteName: profile.site_profile.display_name, copyReadonly:ready.stopped_copy_readonly===true,
+      archiveEditable: ready.stopped_copy_readonly!==true&&ready.device_archive_metadata_edit_enabled === true,
+      peerSourceEnabled: ready.stopped_copy_readonly!==true&&ready.enrolled_history_read === true,
+      portCreateEnabled:ready.stopped_copy_readonly!==true&&ready.device_port_create_enabled===true,
+      fitApControllerCreateEnabled:ready.stopped_copy_readonly!==true&&ready.fit_ap_controller_create_enabled===true }
   } catch {
     if (!request.signal.aborted && nativeArchiveRequest === request) nativeArchiveError.value = 'V2 设备档案局点范围无法核实。'
   }
@@ -408,7 +412,7 @@ onBeforeUnmount(() => {
   <section class="device-archive-list" aria-label="设备档案">
     <template v-if="nativeArchiveMode">
       <DeviceArchiveNativeWorkspace v-if="nativeArchiveScope" :key="`${nativeArchiveScope.siteId}:${nativeArchiveScope.launchId}`"
-        :expected-site-id="nativeArchiveScope.siteId" :expected-launch-id="nativeArchiveScope.launchId" :site-name="nativeArchiveScope.siteName" :archive-editable="nativeArchiveScope.archiveEditable" :port-create-enabled="nativeArchiveScope.portCreateEnabled" :fit-ap-controller-create-enabled="nativeArchiveScope.fitApControllerCreateEnabled" :peer-source-enabled="nativeArchiveScope.peerSourceEnabled" />
+        :expected-site-id="nativeArchiveScope.siteId" :expected-launch-id="nativeArchiveScope.launchId" :site-name="nativeArchiveScope.siteName" :copy-readonly="nativeArchiveScope.copyReadonly" :archive-editable="nativeArchiveScope.archiveEditable" :port-create-enabled="nativeArchiveScope.portCreateEnabled" :fit-ap-controller-create-enabled="nativeArchiveScope.fitApControllerCreateEnabled" :peer-source-enabled="nativeArchiveScope.peerSourceEnabled" />
       <div v-else-if="nativeArchiveError" class="archive-main">
         <el-alert type="error" :title="nativeArchiveError" :closable="false" />
         <el-button @click="loadNativeArchiveScope">重试</el-button>

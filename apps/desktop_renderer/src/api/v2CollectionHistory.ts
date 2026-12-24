@@ -30,7 +30,7 @@ export interface V2CollectionHistoryPage {
   operation: V2CollectionHistoryOperation
   device_id: string | null
   address_id: string | null
-  evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX'
+  evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX' | 'MANIFEST_BOUND_COLLECTION_HISTORY_INDEX'
   items: V2CollectionHistoryItem[]
   next_cursor?: { observed_at_ns: string; task_id: string } | null
 }

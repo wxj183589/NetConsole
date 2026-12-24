@@ -18,7 +18,7 @@ import DeviceGroupPanel from './DeviceGroupPanel.vue'
 import PeerSourceEnrollmentPanel from './PeerSourceEnrollmentPanel.vue'
 import { getV2CollectionHistory, getV2CollectionHistoryRawEvidence, type V2CollectionHistoryItem, type V2CollectionHistoryOperation } from '../../api/v2CollectionHistory'
 
-const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string;archiveEditable?:boolean; peerSourceEnabled?:boolean;portCreateEnabled?:boolean;fitApControllerCreateEnabled?:boolean }>()
+const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string; copyReadonly?:boolean;archiveEditable?:boolean; peerSourceEnabled?:boolean;portCreateEnabled?:boolean;fitApControllerCreateEnabled?:boolean }>()
 const {
   rows, tree, names, group, kind, size, page, next, loading, loaded, error, organizationError, selected, detail, detailLoading, detailError,
   load, loadOrganizations, searchDevices, searchInput, search, selectGroup, previousPage, nextPage, showDetail, closeDetail,
@@ -206,19 +206,20 @@ async function loadHistory(nextPage = false) {
     })
     if (request.signal.aborted || historyRequest !== request || key !== historyKey.value) return
     if (identity(result.site_id) !== target.siteId || result.launch_id !== target.launchId || result.operation !== target.operation
-      || result.device_id !== target.deviceId || result.address_id !== target.addressId
-      || result.evidence !== 'COMMITTED_RAW_AND_CURRENT_INDEX' || !Array.isArray(result.items) || result.items.length > 20) throw new Error('档案历史范围已变化')
+      || identity(result.device_id) !== target.deviceId || identity(result.address_id) !== target.addressId
+      || result.evidence !== (props.copyReadonly?'MANIFEST_BOUND_COLLECTION_HISTORY_INDEX':'COMMITTED_RAW_AND_CURRENT_INDEX') || !Array.isArray(result.items) || result.items.length > 20) throw new Error('档案历史范围已变化')
     let previous = last ? [BigInt(identity(last.observed_at_ns)), BigInt(identity(last.task_id))] : [0n, 0n]
     for (const item of result.items) {
       const stamp = BigInt(identity(item.observed_at_ns)), task = BigInt(identity(item.task_id))
-      if (identity(item.site_id) !== target.siteId || item.device_id !== target.deviceId || item.address_id !== target.addressId
+      if (identity(item.site_id) !== target.siteId || identity(item.device_id) !== target.deviceId || identity(item.address_id) !== target.addressId
         || item.role !== target.role || item.operation !== target.operation || !outcomeLabels[item.outcome]
         || (item.fact_count !== null && (!Number.isSafeInteger(item.fact_count) || item.fact_count < 0))
         || (item.raw_receipt_sha256 !== null && !/^[0-9a-f]{64}$/.test(item.raw_receipt_sha256))
         || stamp < previous[0] || stamp === previous[0] && task <= previous[1]) throw new Error('档案历史记录身份或时间无效')
       previous = [stamp, task]
     }
-    historyItems.value = result.items
+    historyItems.value = result.items.map(item=>({...item,task_id:identity(item.task_id),session_id:identity(item.session_id),
+      site_id:identity(item.site_id),device_id:identity(item.device_id),address_id:identity(item.address_id)}))
     historyMore.value = result.items.length === 20
     historyState.value = 'ready'
   } catch {
@@ -348,7 +349,8 @@ async function readRaw(item: V2CollectionHistoryItem) {
               <el-button v-if="detail.fit_aps.has_more" :disabled="detailLoading" link @click="showDetail(detail.device, 'fit_aps')">读取更多 FIT-AP</el-button>
             </section>
             <section><h3>采集档案</h3>
-              <p>按实际登记管理地址查询；历史任务与原始数据不代表当前在线。</p>
+              <p v-if="copyReadonly">独立只读副本：按已核验源清单中的历史索引及原始文件读取，不代表重新采集、源电脑验证或全部 Facts 对账完成。</p>
+              <p v-else>按实际登记管理地址查询；历史任务与原始数据不代表当前在线。</p>
               <el-select v-model="historyAddress" aria-label="档案管理地址" placeholder="选择地址">
                 <el-option v-for="address in addressChoices" :key="identity(address.address_id)" :value="identity(address.address_id)"
                   :label="`${address.role === 'PRIMARY' ? '主管理' : '备用'} · ${address.address}`" />
@@ -368,7 +370,7 @@ async function readRaw(item: V2CollectionHistoryItem) {
               <el-button v-if="historyState === 'ready'" link @click="loadHistory()">返回历史首页</el-button>
               <el-button v-if="historyState === 'ready'" link :disabled="!historyMore" @click="loadHistory(true)">下一页历史</el-button>
               <template v-if="rawPreview">
-                <p>已核验原始证据 · {{ rawPreview.bytes }} 字节{{ rawPreview.truncated ? '（仅显示前 8192 字节）' : '' }}</p>
+                <p>{{copyReadonly?'副本清单内已核验原始证据':'已核验原始证据'}} · {{ rawPreview.bytes }} 字节{{ rawPreview.truncated ? '（仅显示前 8192 字节）' : '' }}</p>
                 <pre>{{ rawPreview.text }}</pre>
               </template>
             </section>

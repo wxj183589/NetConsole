@@ -193,3 +193,39 @@ it('shows only confirmed archive fields, updates exact current revision and inde
   assertNoLegacy()
   wrapper.unmount()
 })
+
+it('reads the manifest-bound original device archives in independently opened copy without claiming live source verification',async()=>{
+  m.ready.mockResolvedValue({...scope,model:'netconsole-v2-integer',schema_version:1,profile:'persistent-readonly',status:'ready',
+    stopped_copy_readonly:true,device_archive_metadata_edit_enabled:true,enrolled_history_read:true})
+  // Real SQLite wire representation is numeric for compact IDs, string for
+  // integers above JavaScript's safe boundary.
+  const copyDevice={...row,device_id:1}
+  const copyAddresses=[{...addresses[0],address_id:1},{...addresses[1],address_id:2}]
+  const copyItem={...item,task_id:3,session_id:4,device_id:1,address_id:2}
+  m.inventory.mockResolvedValue({...scope,items:[copyDevice],next_cursor:null,has_more:false})
+  m.detail.mockResolvedValue({...scope,device:copyDevice,controller_id:null,controller_name:null,
+    addresses:{items:copyAddresses,next_cursor:null,has_more:false},ports:{items:[],next_cursor:null,has_more:false},
+    fit_aps:{items:[],next_cursor:null,has_more:false}})
+  const wrapper=await render()
+  await button(wrapper,'查看').trigger('click');await flushPromises()
+  expect(wrapper.text()).toContain('独立只读副本：按已核验源清单')
+  expect(wrapper.text()).not.toContain('多电脑来源登记与设备配对')
+  await wrapper.get('select[aria-label="档案管理地址"]').setValue('2')
+  await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_LLDP')
+  // An apparently live-source response cannot pass a copy-bound read surface.
+  await button(wrapper,'读取采集档案').trigger('click');await flushPromises()
+  expect(wrapper.text()).toContain('采集档案不可读取或无法核实')
+  expect(button(wrapper,'查看原始证据')).toBeUndefined()
+  m.history.mockResolvedValue({...scope,operation:'SWITCH_LLDP',device_id:1,address_id:2,
+    evidence:'MANIFEST_BOUND_COLLECTION_HISTORY_INDEX',items:[copyItem]})
+  await button(wrapper,'读取采集档案').trigger('click');await flushPromises()
+  expect(wrapper.text()).toContain('已发布 · 事实 2 条')
+  await button(wrapper,'查看原始证据').trigger('click');await flushPromises()
+  expect(wrapper.text()).toContain('副本清单内已核验原始证据')
+  expect(wrapper.text()).toContain('独立核验的原始 LLDP')
+  expect(m.raw.mock.lastCall?.slice(1,3)).toEqual(['3',digest])
+  await wrapper.get('select[aria-label="档案管理地址"]').setValue('1')
+  expect(wrapper.text()).not.toContain('独立核验的原始 LLDP')
+  assertNoLegacy()
+  wrapper.unmount()
+})
