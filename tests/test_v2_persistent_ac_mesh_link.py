@@ -823,6 +823,13 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
         assert history.status_code==200,history.text
         command,=history.json()["items"]
         assert command["received_ns"]==str(observed) and command["source_id"]==local_source
+        assert command["observation_semantics"]=="OBSERVATION_ONLY" and command["origin"]=="NATIVE_CAPTURE"
+        assert command["historical_role"]==scope["role"] and command["terminal_at_ns"]==str(observed)
+        assert (str(command["site_id"]),str(command["device_id"]),str(command["address_id"]))==(params["site_id"],params["device_id"],params["address_id"])
+        assert command["raw_sha256"]==sha256(_RESPONSE.encode()).hexdigest()
+        assert command["raw_receipt_sha256"]==command["original_receipt_sha256"]
+        assert "event_kind" not in command and "event_at_ns" not in command
+
         assert command["observations"][0]["peer_name"]=="MR-02"
         assert command["observations"][0]["reported_link_state"]
         assert history.json()["operation"]=="AC_MESH_LINK"

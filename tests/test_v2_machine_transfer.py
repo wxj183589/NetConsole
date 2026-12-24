@@ -2245,6 +2245,14 @@ def test_mr_mesh_return_verifies_original_command_and_host_positive_observations
         command,=observed.json()["items"]
         assert command["received_ns"]==str(received) and command["terminal_at_ns"]==str(bound.observed_at_ns)
         assert int(command["terminal_at_ns"])>received
+        assert command["observation_semantics"]=="OBSERVATION_ONLY" and command["origin"]=="MACHINE_RETURN"
+        assert (str(command["site_id"]),str(command["device_id"]),str(command["address_id"]),command["historical_role"])==(params["site_id"],params["device_id"],params["address_id"],"BACKUP")
+        assert command["raw_sha256"]==sha256(payload).hexdigest()
+        assert command["original_receipt_sha256"]==sha256(receipt.read_bytes()).hexdigest()
+        assert command["raw_receipt_sha256"]!=command["original_receipt_sha256"]
+        assert command["raw_locator"].startswith("machine-transfer/")
+        assert "event_kind" not in command and "event_at_ns" not in command
+
         assert command["observations"][0]["rssi"]==51
         assert observed.json()["evidence"]=="MACHINE_RETURN_TASKS_RAW_FACTS_RECONCILED"
         from datetime import UTC,datetime
@@ -2424,6 +2432,14 @@ def test_ac_mesh_return_verifies_original_command_and_host_positive_observations
         command,=observed.json()["items"]
         assert command["received_ns"]==str(received) and command["terminal_at_ns"]==str(item.observed_at_ns)
         assert int(command["terminal_at_ns"])>received
+        assert command["observation_semantics"]=="OBSERVATION_ONLY" and command["origin"]=="MACHINE_RETURN"
+        assert (str(command["site_id"]),str(command["device_id"]),str(command["address_id"]),command["historical_role"])==(params["site_id"],params["device_id"],params["address_id"],"BACKUP")
+        assert command["raw_sha256"]==sha256(payload).hexdigest()
+        assert command["original_receipt_sha256"]==sha256(receipt.read_bytes()).hexdigest()
+        assert command["raw_receipt_sha256"]!=command["original_receipt_sha256"]
+        assert command["raw_locator"].startswith("machine-transfer/")
+        assert "event_kind" not in command and "event_at_ns" not in command
+
         assert command["observations"][0]["rssi"]==-52
         assert observed.json()["evidence"]=="MACHINE_RETURN_TASKS_RAW_FACTS_RECONCILED"
         from datetime import UTC,datetime

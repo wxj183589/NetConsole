@@ -21,6 +21,23 @@ _AC_PATH = "/api/v2/integer/history-index/ac-mesh"
 _NO_STORE = {"Cache-Control":"no-store"}
 
 
+def _observation_evidence(item, payload, receipt, *, original_receipt, origin):
+    """Only reported snapshots; neither capture time nor online time proves a transition."""
+    return {
+        "observation_semantics": "OBSERVATION_ONLY",
+        "origin": origin,
+        "site_id": encode_id(item.site_id),
+        "device_id": encode_id(item.device_id),
+        "address_id": encode_id(item.address_id),
+        "historical_role": item.role,
+        "raw_locator": item.raw_locator,
+        "raw_sha256": sha256(payload).hexdigest(),
+        "raw_receipt_sha256": sha256(receipt).hexdigest(),
+        "original_receipt_sha256": sha256(original_receipt).hexdigest(),
+        "terminal_at_ns": str(item.observed_at_ns),
+    }
+
+
 def _verified_command(site, root, item, *, include_raw=False):
     ac = item.operation == "AC_MESH_LINK"
     if item.operation not in {"MR_MESH_LINK","AC_MESH_LINK"}:
@@ -88,7 +105,8 @@ def _verified_command(site, root, item, *, include_raw=False):
         command={"task_id":encode_id(item.task_id),"session_id":encode_id(item.session_id),
                  "received_ns":str(item.observed_at_ns),"source_id":encode_id(item.source_id),
                  "generation_id":encode_id(item.generation_id),"observed_address":expected["address"],
-                 "observations":observations}
+                 "observations":observations,
+                 **_observation_evidence(item,payload,body,original_receipt=body,origin="NATIVE_CAPTURE")}
         return (command,payload,body) if include_raw else command
 
 
@@ -112,7 +130,9 @@ def verified_peer_command(site,root,item,received,*,operation,include_raw=False)
         raise ValueError("peer Mesh-Link original receipt differs from selected observation")
     command={"task_id":encode_id(item.task_id),"session_id":encode_id(item.session_id),"received_ns":str(received),
              "terminal_at_ns":str(item.observed_at_ns),"source_id":encode_id(item.source_id),"generation_id":encode_id(item.generation_id),
-             "observed_address":source["address"],"observations":wire_mesh_observations(operation,records)}
+             "observed_address":source["address"],"observations":wire_mesh_observations(operation,records),
+             **_observation_evidence(item,payload,body,original_receipt=json.loads(body)["source_receipt"].encode("ascii"),
+                                     origin="MACHINE_RETURN")}
     return (command,payload,body) if include_raw else command
 
 

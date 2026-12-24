@@ -1142,6 +1142,13 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         assert history.status_code==200, history.text
         item, = history.json()["items"]
         assert item["source_id"]==local_source and item["received_ns"]==str(observed)
+        assert item["observation_semantics"]=="OBSERVATION_ONLY" and item["origin"]=="NATIVE_CAPTURE"
+        assert item["historical_role"]=="BACKUP" and item["terminal_at_ns"]==str(observed)
+        assert (str(item["site_id"]),str(item["device_id"]),str(item["address_id"]))==(params["site_id"],params["device_id"],params["address_id"])
+        assert item["raw_sha256"]==sha256(_RESPONSE).hexdigest()
+        assert item["raw_receipt_sha256"]==item["original_receipt_sha256"]
+        assert "event_kind" not in item and "event_at_ns" not in item
+
         assert [row["reported_link_state"] for row in item["observations"]]==["Active(ax)","Standby(a)"]
         assert history.json()["has_more"] is False
         from datetime import datetime,UTC
