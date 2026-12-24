@@ -1,5 +1,6 @@
 import {expect,it,vi} from 'vitest'
 import {verifyPageProbeChart} from './nativeHistoryPageProbeEvidence'
+import {summarizeHistoryQuality} from './nativeHistoryQuality'
 const quick=vi.hoisted(()=>vi.fn())
 const heartbeat=vi.hoisted(()=>vi.fn())
 vi.mock('../../api/v2IntegerCatalog',async original=>({...await original<typeof import('../../api/v2IntegerCatalog')>(),getIntegerQuickPingHistory:quick}))
@@ -27,6 +28,36 @@ it('reconciles each selected page observation, caches one QP proof, preserves eq
   expect(result[0]?.target_ip).toContain('192.0.2.13')
   expect(result[2]?.target_ip).toContain('其他电脑回传')
   expect(result[2]?.target_ip).toContain('192.0.2.14')
+})
+it('joins adjacent returned slots across different host runs without changing local identity', async () => {
+  const hb={...target,kind:'HEARTBEAT' as const,address:'192.0.2.13'}
+  const item={...row,run_id:50,session_id:null,task_id:null,capture_launch_id:null,sequence:1}
+  const returned={received_at:stamp,probe_sequence:0,outcome:'NO_REPLY',rtt_ms:null,observed_target:hb.address,timeout_ms:1000,machine_return:true,origin_run_id:8}
+  heartbeat.mockReset().mockResolvedValueOnce({...returned,origin_slot_sequence:4}).mockResolvedValueOnce({...returned,origin_slot_sequence:5})
+  const rows=[{target:hb,item},{target:hb,item:{...item,run_id:51}}]
+  const chart=await verifyPageProbeChart(rows,new AbortController().signal)
+  expect(chart.map(r=>[r.proof.collection,r.proof.sequence])).toEqual([['50',1n],['51',1n]])
+  const [quality]=summarizeHistoryQuality([hb],chart.map(r=>r.proof))
+  expect(quality?.runs.map(run=>run.count)).toEqual([2])
+  expect(quality?.missingSequences).toBe(0n)
+  expect(quality?.total).toBe(2)
+
+  heartbeat.mockReset().mockResolvedValue({...returned,origin_slot_sequence:4})
+  const duplicate=await verifyPageProbeChart(rows,new AbortController().signal)
+  expect(summarizeHistoryQuality([hb],duplicate.map(r=>r.proof))[0]).toMatchObject({
+    total:2,missingReplies:2,continuityKnown:false,missingSequences:null,runs:[],
+    lossEvents:[{collection:'50'},{collection:'51'}],
+  })
+})
+
+it('does not present unknown returned Heartbeat continuity as zero', async () => {
+  const hb={...target,kind:'HEARTBEAT' as const,address:'192.0.2.13'}
+  const item={...row,run_id:50,session_id:null,task_id:null,capture_launch_id:null,sequence:1}
+  heartbeat.mockReset().mockResolvedValue({received_at:stamp,probe_sequence:1,outcome:'REPLY',rtt_ms:3,observed_target:hb.address,timeout_ms:1000,machine_return:true})
+  const chart=await verifyPageProbeChart([{target:hb,item}],new AbortController().signal)
+  expect(summarizeHistoryQuality([hb],chart.map(r=>r.proof))[0]).toMatchObject({
+    total:1,lossRate:0,rttCount:1,p50:3,missingSequences:null,continuityKnown:false,
+  })
 })
 it('rejects wrong source identity, missing proof, duplicate or absent observation and cancellation',async()=>{
   for(const wrong of [{...proof,source_id:9},{...proof,evidence:undefined},{...proof,facts:proof.facts.slice(1)}]){

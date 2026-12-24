@@ -2332,7 +2332,8 @@ def verify_imported_heartbeat_evidence(site, root, held, bound, row):
                and [remote,bound.task_id] in entry["task_bindings"]]
     if len(matches) != 1 or not site.active():
         raise PermissionError("imported Heartbeat package is not durably reconciled")
-    return payload,body
+    # _host_heartbeat_row already reverified the original receipt and its scope.
+    return payload,body,(scope[0],scope[1])
 
 
 def _verify_imported_mesh_evidence(site, root, held, item, *, operation, include_observations=False):

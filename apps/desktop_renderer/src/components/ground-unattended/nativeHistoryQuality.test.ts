@@ -36,7 +36,7 @@ it('does not count missing sequence numbers as loss or join streaks across sourc
     probe(primary, 7n, 0), probe(primary, 8n, null),
   ])
   expect(row).toMatchObject({ returned:false, total:10, missingReplies:9, missingSequences:2n, runs:[{count:3, first:{sequence:1n}, last:{sequence:3n}}] })
-  expect(returned).toMatchObject({ returned:true, total:1, missingReplies:1, missingSequences:0n, runs:[] })
+  expect(returned).toMatchObject({ returned:true, total:1, missingReplies:1, missingSequences:null, continuityKnown:false, runs:[] })
 })
 
 it('keeps RTT, loss denominators and colliding probe identities separate across origins', () => {
@@ -47,4 +47,14 @@ it('keeps RTT, loss denominators and colliding probe identities separate across 
   ])
   expect(new Set(rows.map(row => row.key)).size).toBe(3)
   expect(rows.slice(0, 2).map(row => row.rttBins.map(bin => bin.count))).toEqual([[1,0,0,0,0],[0,0,1,0,0]])
+})
+
+it.each<[string, Partial<VerifiedPageProbe>]>([
+  ['source',{source:'9'}], ['generation',{generation:'9'}], ['address',{observedAddress:'192.0.2.90'}], ['original run',{originSlot:{run:'9',sequence:5n}}],
+])('does not join adjacent original slots across different returned %s', (_name, extra) => {
+  const [row] = summarizeHistoryQuality([primary], [
+    probe(primary,1n,null,{returned:true,originSlot:{run:'8',sequence:4n}}),
+    probe(primary,1n,null,{returned:true,collection:'4',originSlot:{run:'8',sequence:5n},...extra}),
+  ])
+  expect(row).toMatchObject({total:2,missingReplies:2,continuityKnown:true,missingSequences:0n,runs:[]})
 })

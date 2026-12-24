@@ -31,7 +31,7 @@ const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slic
           <td>{{ entry.target.kind === 'HEARTBEAT' ? 'Heartbeat' : t('ground.quality.quick', '快速 Ping') }} · {{ entry.target.role }}<template v-if="entry.returned !== null"> · {{ entry.returned ? t('ground.quality.returned', '其他电脑回传') : t('ground.quality.local', '本机') }}</template></td>
           <td data-testid="quality-loss">{{ entry.lossRate === null ? t('ground.quality.no_samples', '无本页样本') : `${entry.missingReplies} / ${entry.total} (${entry.lossRate.toFixed(1)}%)` }}</td>
           <td data-testid="quality-rtt">{{ entry.min === null ? t('ground.quality.no_rtt', '无 RTT 样本') : `${entry.rttCount} · ${entry.min} / ${entry.p50} / ${entry.p95} / ${entry.max}` }}</td>
-          <td>{{ entry.missingSequences === null ? '—' : entry.missingSequences.toString() }}</td>
+          <td>{{ entry.missingSequences?.toString() ?? (entry.total ? t('ground.quality.continuity_unknown', '不可判定') : '—') }}</td>
           <td>
             <template v-if="entry.runs.length">
               <div v-for="run in entry.runs" :key="qualityProbeKey(run.first)" class="quality-streak">
@@ -42,7 +42,7 @@ const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slic
                 </div>
               </div>
             </template>
-            <template v-else>{{ entry.total ? '0' : '—' }}</template>
+            <template v-else>{{ entry.continuityKnown ? '0' : entry.total ? t('ground.quality.continuity_unknown', '不可判定') : '—' }}</template>
           </td>
         </tr>
           <tr v-if="entry.total"><td colspan="6">
@@ -57,7 +57,7 @@ const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slic
             </details>
             <details v-if="entry.lossEvents.length" data-testid="quality-loss-events">
               <summary>{{ t('ground.quality.loss_events', '已核证未回复事件') }} ({{ entry.lossEvents.length }})</summary>
-              <p>{{ t('ground.quality.event_identity', '按接收时间列出；身份依次为来源／代次／运行或会话／序号。') }}</p>
+              <p>{{ t('ground.quality.event_identity', '按接收时间列出；本机历史索引依次为来源／代次／运行或会话／序号。') }}</p>
               <ul>
                 <li v-for="probe in entry.lossEvents" :key="qualityProbeKey(probe)">
                   <time :datetime="probe.receivedAt">{{ time(probe.receivedAt) }}</time>
@@ -71,7 +71,7 @@ const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slic
         </tbody>
       </table>
     </div>
-    <p>{{ t('ground.quality.method', 'RTT 百分位采用最近秩。连续未回复仅在本页同一来源、代次、运行和实际探测地址的相邻序号内计算；页边界不续接，序号缺口不计为丢包。') }}</p>
+    <p>{{ t('ground.quality.method', 'RTT 百分位采用最近秩。连续未回复仅在本页同一来源、代次、运行和实际探测地址的相邻序号内计算。回传 Heartbeat 使用原运行和原槽位；缺少原身份或原槽位重复时，连续段与缺口不可判定。页边界不续接，序号缺口不计为丢包。') }}</p>
   </div>
 </template>
 

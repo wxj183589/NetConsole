@@ -532,6 +532,7 @@ def test_enrolled_heartbeat_fact_reconciles_terminal_tasks_original_receipt_and_
         assert response.status_code == 200, response.text
         assert response.json()["evidence"] == "ENROLLED_TASKS_RAW_FACTS_RECONCILED"
         assert response.json()["fact"]["rtt_ms"] == 12.25
+        assert {"origin_run_id", "origin_slot_sequence"}.isdisjoint(response.json()["fact"])
         assert all(p.read_bytes() == content for p, content in before.items())
         # The selected user time is receipt time, deliberately not the
         # terminal task wall-clock completion time from this fixture.

@@ -99,7 +99,8 @@ def _require_enrolled_history_target(site, device_id, address_id, role):
 
 
 def read_enrolled_heartbeat_fact(site, root, held, *, run_id, sequence, source_id, generation_id,
-                                 device_id, address_id, role, received_utc, include_raw=False, include_origin=False):
+                                 device_id, address_id, role, received_utc, include_raw=False, include_origin=False,
+                                 include_origin_slot=False):
     """Reconcile persisted Fact, terminal Tasks and native immutable Raw pair."""
     if not site.active() or not {"static", "tasks", "history"}.issubset(site.domains):
         raise PermissionError("enrolled Heartbeat replay requires pinned Static/Tasks/History")
@@ -115,8 +116,10 @@ def read_enrolled_heartbeat_fact(site, root, held, *, run_id, sequence, source_i
     imported = read_imported_heartbeat_binding(site,**selection)
     if imported is not None:
         from netconsole.application.rail_transit.v2_machine_transfer import verify_imported_heartbeat_evidence
-        payload,body = verify_imported_heartbeat_evidence(site,root,held,imported,row)
+        payload,body,origin_slot = verify_imported_heartbeat_evidence(site,root,held,imported,row)
         result = (row,imported,payload,body) if include_raw else row
+        if include_origin_slot:
+            return result,"MACHINE_RETURN",origin_slot
         return (result,"MACHINE_RETURN") if include_origin else result
     bound = read_completed_heartbeat_raw_binding(
         site, run_id=run_id, sequence=sequence, source_id=source_id, generation_id=generation_id,
@@ -141,4 +144,6 @@ def read_enrolled_heartbeat_fact(site, root, held, *, run_id, sequence, source_i
     if _project(projection_scope, payload, row[9], row[13], seal) != row or not site.active():
         raise ValueError("Heartbeat persisted Fact differs from exact Raw projection")
     result = (row, bound, payload, body) if include_raw else row
+    if include_origin_slot:
+        return result,"NATIVE_CAPTURE",None
     return (result,"NATIVE_CAPTURE") if include_origin else result

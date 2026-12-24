@@ -908,6 +908,11 @@ def test_private_runtime_heartbeat_transfer_selected_peer_roundtrip(monkeypatch,
         verified=client.get(endpoint,params=query,headers=headers)
         assert verified.status_code==200,verified.text
         assert verified.json()["evidence"]=="ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED"
+        source_fact=transfer._read_package(directory/"second.zip")[3][0]
+        origin_run,origin_slot=json.loads(source_fact["source_receipt"])["scope"][:2]
+        assert verified.json()["fact"]["origin_run_id"]==origin_run
+        assert verified.json()["fact"]["origin_slot_sequence"]==origin_slot
+        assert (verified.json()["run_id"],verified.json()["sequence"])==(row.collection_id,row.sequence)
         dropped=json.loads(original_ledger)
         assert [entry["revision"] for entry in dropped["packages"]]==[1,2]
         dropped["packages"]=dropped["packages"][1:]

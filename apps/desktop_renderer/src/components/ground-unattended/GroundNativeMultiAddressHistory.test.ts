@@ -410,6 +410,8 @@ it('shows independent quality rows for local and returned probes at the same cat
     expect(rows.map(row=>row.get('[data-testid="quality-loss"]').text())).toEqual(['0 / 1 (0.0%)','1 / 1 (100.0%)'])
     expect(rows[0]!.text()).toContain('BACKUP · 本机')
     expect(rows[1]!.text()).toContain('BACKUP · 其他电脑回传')
+    expect(rows[0]!.findAll('tr')[0]!.findAll('td').slice(-2).map(cell=>cell.text())).toEqual(['0','0'])
+    expect(rows[1]!.findAll('tr')[0]!.findAll('td').slice(-2).map(cell=>cell.text())).toEqual(['不可判定','不可判定'])
     expect(rows[0]!.find('[data-testid="quality-loss-events"]').exists()).toBe(false)
     expect(rows[1]!.get('[data-testid="quality-loss-events"]').text()).toContain('4/5/2/1')
   }finally{wrapper.unmount()}

@@ -161,6 +161,8 @@ export interface CopyHeartbeatFact {
   rtt_ms: number | null
   timeout_ms: number
   observed_target: string
+  origin_run_id?: IntegerWireId
+  origin_slot_sequence?: IntegerWireId
   machine_return?: true
 }
 interface CopyHeartbeatFactResponse {
@@ -179,6 +181,7 @@ interface CopyHeartbeatFactResponse {
   evidence: 'MANIFEST_BOUND_COMMITTED_FACTS' | 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' | 'ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED'
   fact: CopyHeartbeatFact
 }
+const heartbeatFactKeys = ['received_at', 'probe_sequence', 'outcome', 'rtt_ms', 'timeout_ms', 'observed_target'] as const
 
 /** This reader is only for a separately opened immutable, verified stopped-copy scope. */
 export function getCopyHeartbeatFact(selection: HistorySelection, row: HistoryIndexItem, signal?: AbortSignal): Promise<CopyHeartbeatFact> {
@@ -203,10 +206,18 @@ async function getVerifiedHeartbeatFact(selection: HistorySelection, row: Histor
   signal?.throwIfAborted()
   const fact = result?.fact
   const imported = evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' && result?.evidence === 'ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED'
+  if (!fact || typeof fact !== 'object' || Array.isArray(fact)) throw new Error('副本 Heartbeat 事实身份或证据无效')
+  const hasOrigin = Object.hasOwn(fact, 'origin_run_id') || Object.hasOwn(fact, 'origin_slot_sequence')
+  if (!heartbeatFactKeys.every(key => Object.hasOwn(fact, key))
+    || Object.keys(fact).length !== heartbeatFactKeys.length + (hasOrigin ? 2 : 0)
+    || (hasOrigin && (!imported || !Object.hasOwn(fact, 'origin_run_id') || !Object.hasOwn(fact, 'origin_slot_sequence')
+      || !integerQuickPingIdText(fact.origin_run_id) || !integerQuickPingIdText(fact.origin_slot_sequence)))) {
+    throw new Error('副本 Heartbeat 事实身份或证据无效')
+  }
   if (!result || result.model !== 'netconsole-v2-integer' || result.schema_version !== 1 || (result.evidence !== evidence && !imported)
     || integerQuickPingIdText(result.site_id) !== selection.siteId || result.launch_id !== selection.launchId
     || Object.entries(ids).some(([key, value]) => integerQuickPingIdText(result[key as keyof typeof ids]) !== value)
-    || result.role !== row.role || result.received_utc !== row.received_utc || !fact
+    || result.role !== row.role || result.received_utc !== row.received_utc
     || fact.received_at !== row.received_at || !exactHistoryReceiptTime(fact.received_at, row.received_utc)
     || (fact.probe_sequence !== 0 && !integerQuickPingIdText(fact.probe_sequence))
     || !Number.isInteger(fact.timeout_ms) || fact.timeout_ms < 1 || fact.timeout_ms > 60_000

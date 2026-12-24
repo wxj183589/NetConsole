@@ -4,6 +4,7 @@ import { exactHistoryReceiptTime, getEnrolledHeartbeatFact, historyReceiptUtc, h
 export type PageProbe = {target:HistorySelection & {name:string};item:HistoryIndexItem}
 export type VerifiedPageProbe = {
   target: PageProbe['target']; source: string; generation: string; collection: string; sequence: bigint
+  originSlot?: { run: string; sequence: bigint }
   observedAddress: string | null; returned: boolean; receivedAt: string
   outcome: 'REPLY' | 'NO_REPLY'; rttMs: number | null
 }
@@ -37,6 +38,7 @@ export async function verifyPageProbeChart(rows:PageProbe[],signal:AbortSignal):
     if(seen.has(identity))throw Error('本页重复探测身份')
     seen.add(identity)
     let fact:{received_at:string;outcome:string;rtt_ms:number|null},observedAddress:string|null,returned=false
+    let originSlot:VerifiedPageProbe['originSlot']
     if(selection.kind==='QUICK_PING'){
       const task=inputId(item.task_id),session=inputId(item.session_id),capture=item.capture_launch_id
       if(item.run_id!==null||!capture||!/^[a-f0-9]{32}$/.test(capture)||typeof item.sequence!=='number'||![0,1,2].includes(item.sequence))throw Error('本页快速 Ping 身份无效')
@@ -66,6 +68,9 @@ export async function verifyPageProbeChart(rows:PageProbe[],signal:AbortSignal):
       signal.throwIfAborted()
       if(verified.received_at!==item.received_at||!validOutcome(verified))throw Error('本页 Heartbeat 原始证据不匹配')
       fact=verified;observedAddress=verified.observed_target;returned=verified.machine_return===true
+      if(returned&&verified.origin_run_id!==undefined&&verified.origin_slot_sequence!==undefined){
+        originSlot={run:inputId(verified.origin_run_id),sequence:BigInt(inputId(verified.origin_slot_sequence))}
+      }
     }
     const baseLabel=[name,selection.kind==='QUICK_PING'?'快速 Ping':'Heartbeat',item.role==='PRIMARY'?'主':'备',
       observedAddress??'实际探测地址未记录',returned?'其他电脑回传':'本机',`来源 ${source}/代次 ${generation}`].join(' / ')
@@ -75,7 +80,7 @@ export async function verifyPageProbeChart(rows:PageProbe[],signal:AbortSignal):
     if(!identities.has(targetKey))identities.set(targetKey,identities.size?baseLabel+'（另一登记地址 '+(identities.size+1)+'）':baseLabel)
     chart.push({target_ip:identities.get(targetKey)!,received_at:fact.received_at,status:fact.outcome==='REPLY'?'SUCCESS':'PACKET_LOSS',
       rtt_display_ms:fact.rtt_ms,loss_percent:fact.outcome==='REPLY'?0:100,
-      proof:{target,source,generation,collection,sequence,observedAddress,returned,receivedAt:item.received_utc,
+      proof:{target,source,generation,collection,sequence,observedAddress,returned,originSlot,receivedAt:item.received_utc,
         outcome:fact.outcome==='REPLY'?'REPLY':'NO_REPLY',rttMs:fact.rtt_ms}})
   }
   return chart

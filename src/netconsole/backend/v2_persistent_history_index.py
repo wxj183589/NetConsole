@@ -218,7 +218,9 @@ def install_persistent_history_index_route(
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         try:
             with runtime_admission.hold_site() as (site, root, held):
-                row,origin = read_enrolled_heartbeat_fact(site, root, held, **ids, role=role, received_utc=received_utc, include_origin=True)
+                row,origin,origin_slot = read_enrolled_heartbeat_fact(
+                    site, root, held, **ids, role=role, received_utc=received_utc, include_origin_slot=True,
+                )
         except PermissionError:
             raise HTTPException(403, "exact committed Heartbeat evidence required", headers=_NO_STORE) from None
         except (OSError, RuntimeError, TypeError, ValueError, DatabaseError):
@@ -226,14 +228,17 @@ def install_persistent_history_index_route(
         if not lease_active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         response.headers.update(_NO_STORE)
+        fact = {"observed_target": row[8], "received_at": row[9],
+                "probe_sequence": encode_id(row[10]) if row[10] else 0,
+                "outcome": row[11], "rtt_ms": row[12], "timeout_ms": row[13]}
+        if origin_slot is not None:
+            fact.update(origin_run_id=encode_id(origin_slot[0]), origin_slot_sequence=encode_id(origin_slot[1]))
         return {
             "model": "netconsole-v2-integer", "schema_version": 1,
             "site_id": encode_id(enrollment.site_id), "launch_id": launch_id,
             **{name: encode_id(value) for name, value in ids.items()}, "role": role, "received_utc": received_utc,
             "evidence": "ENROLLED_TASKS_RAW_FACTS_RECONCILED" if origin=="NATIVE_CAPTURE" else "ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED",
-            "fact": {"observed_target": row[8], "received_at": row[9],
-                     "probe_sequence": encode_id(row[10]) if row[10] else 0,
-                     "outcome": row[11], "rtt_ms": row[12], "timeout_ms": row[13]},
+            "fact": fact,
         }
 
 

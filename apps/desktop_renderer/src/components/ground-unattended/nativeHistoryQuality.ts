@@ -42,32 +42,44 @@ function summarizeLane(key: string, target: QualityTarget, returned: boolean | n
   const percentile = (fraction: number) => rtts[Math.ceil(fraction * rtts.length) - 1] ?? null
   const lossEvents = lane.filter(probe => probe.outcome === 'NO_REPLY').sort((a, b) => a.receivedAt.localeCompare(b.receivedAt))
   const missingReplies = lossEvents.length
-  const streams = new Map<string, VerifiedPageProbe[]>()
+  const streams = new Map<string, { probe: VerifiedPageProbe; sequence: bigint }[]>()
+  let continuityKnown = lane.length > 0
   for (const probe of lane) {
-    const stream = JSON.stringify([probe.source, probe.generation, probe.collection, probe.observedAddress])
+    const needsOrigin = probe.returned && probe.target.kind === 'HEARTBEAT'
+    const identity = needsOrigin ? probe.originSlot : { run: probe.collection, sequence: probe.sequence }
+    if (!identity) {
+      continuityKnown = false
+      break
+    }
+    const stream = JSON.stringify([probe.source, probe.generation, identity.run, probe.observedAddress])
     const entries = streams.get(stream) ?? []
-    entries.push(probe)
+    if (needsOrigin && entries.some(entry => entry.sequence === identity.sequence)) {
+      continuityKnown = false
+      break
+    }
+    entries.push({ probe, sequence: identity.sequence })
     streams.set(stream, entries)
   }
   let missingSequences = 0n
   const runs: { first: VerifiedPageProbe; last: VerifiedPageProbe; count: number }[] = []
-  for (const entries of streams.values()) {
+  for (const entries of continuityKnown ? streams.values() : []) {
     entries.sort((a, b) => a.sequence < b.sequence ? -1 : a.sequence > b.sequence ? 1 : 0)
-    let previous: VerifiedPageProbe | undefined
+    let previous: typeof entries[number] | undefined
     let streak: typeof runs[number] | undefined
-    for (const probe of entries) {
-      if (previous && probe.sequence > previous.sequence + 1n) missingSequences += probe.sequence - previous.sequence - 1n
-      if (!previous || probe.sequence !== previous.sequence + 1n || probe.receivedAt < previous.receivedAt) streak = undefined
+    for (const entry of entries) {
+      const { probe, sequence } = entry
+      if (previous && sequence > previous.sequence + 1n) missingSequences += sequence - previous.sequence - 1n
+      if (!previous || sequence !== previous.sequence + 1n || probe.receivedAt < previous.probe.receivedAt) streak = undefined
       if (probe.outcome === 'REPLY') streak = undefined
       else if (streak) {
         streak.last = probe
         if (++streak.count === 2) runs.push(streak)
       } else streak = { first: probe, last: probe, count: 1 }
-      previous = probe
+      previous = entry
     }
   }
   return { key: JSON.stringify([key, returned]), target, returned, total: lane.length, missingReplies, rttCount: rtts.length,
     lossRate: lane.length ? missingReplies / lane.length * 100 : null,
     min: rtts[0] ?? null, p50: percentile(0.5), p95: percentile(0.95), max: rtts.at(-1) ?? null,
-    missingSequences: lane.length ? missingSequences : null, runs, lossEvents, rttBins: rttDistribution(rtts) }
+    continuityKnown, missingSequences: continuityKnown ? missingSequences : null, runs, lossEvents, rttBins: rttDistribution(rtts) }
 }
