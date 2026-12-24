@@ -10,6 +10,9 @@ import type { SystemLanguage } from '../types/systemSettings'
 
 const locale = ref<SystemLanguage>('zh_CN')
 const en: Record<string, string> = {
+  'config.batch.view_snapshot': 'View snapshot from this batch',
+  'config.snapshot.source_device': 'Device ID',
+  'config.snapshot.source_address': 'Address ID',
   'shell.global_navigation': 'Global navigation',
   'shell.hide_rail': 'Hide global navigation',
   'shell.show_rail': 'Show global navigation',
