@@ -22,6 +22,8 @@ from typing import Protocol
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.services.ground_unattended.syslog_udp_transport import (
     UDP_MAX_PAYLOAD,
+    UdpDatagramTruncated,
+    receive_complete_udp_datagram,
     run_udp_receive_loop,
 )
 from netconsole.services.local_network_services.protocols import TcpServer
@@ -263,6 +265,8 @@ class IntegerSyslogIngress:
         self._tcp_framing_rejections = 0
         self._tcp_truncated_octet_frames = 0
         self._tcp_receive_errors = 0
+        self._udp_truncated_datagrams = 0
+        self._udp_invalid_source_datagrams = 0
         self._tcp_active_connections = 0
         self._tcp_accepted_connections = 0
         self._traffic = {transport.value: dict(received_records=0, received_payload_bytes=0,
@@ -308,6 +312,8 @@ class IntegerSyslogIngress:
                 "tcp_framing_rejections": self._tcp_framing_rejections,
                 "tcp_truncated_octet_frames": self._tcp_truncated_octet_frames,
                 "tcp_receive_errors": self._tcp_receive_errors,
+                "udp_truncated_datagrams": self._udp_truncated_datagrams,
+                "udp_invalid_source_datagrams": self._udp_invalid_source_datagrams,
                 "rejected_before_admission": self._rejected_before_admission,
                 **({"failure_code": self._failure_code} if self._failure_code else {}),
                 **({"unconfirmed_records": self._unconfirmed_records} if self._unconfirmed_records else {}),
@@ -697,7 +703,31 @@ class IntegerSyslogIngress:
         if callable(getattr(self._durable, "persist_batch", None)):
             self._receive_native_udp(sock)
         else:
-            run_udp_receive_loop(sock, self._stop, self._on_datagram, self._on_socket_error)
+            run_udp_receive_loop(sock, self._stop, self._on_datagram, self._on_socket_error,
+                                 on_truncated=self._report_udp_truncation)
+
+    def _report_udp_truncation(self) -> None:
+        # One explicitly observed incomplete datagram, not an estimate of
+        # missing messages or bytes. It must never be admitted as complete Raw.
+        with self._lock:
+            self._udp_truncated_datagrams += 1
+
+    def _report_udp_invalid_source(self) -> None:
+        with self._lock:
+            self._udp_invalid_source_datagrams += 1
+
+    def _receive_udp_record(self,sock):
+        try:
+            payload,source=receive_complete_udp_datagram(sock,UDP_MAX_PAYLOAD)
+        except UdpDatagramTruncated:
+            self._report_udp_truncation()
+            return None
+        try:
+            source_ip,source_port=self._validate_source(source)
+        except ValueError:
+            self._report_udp_invalid_source()
+            return None
+        return payload,source_ip,source_port,IntegerSyslogTransport.UDP,time_ns()
 
     def _receive_native_udp(self, sock) -> None:
         # Drain only datagrams already readable into a bounded group; no
@@ -706,21 +736,26 @@ class IntegerSyslogIngress:
             receive_scope = self._admission
         while not self._stop.is_set():
             try:
-                payload, source = sock.recvfrom(UDP_MAX_PAYLOAD)
+                record=self._receive_udp_record(sock)
             except socket.timeout:
                 continue
             except OSError as exc:
                 if not self._stop.is_set():
                     self._on_socket_error(exc)
                 return
-            records = [(payload, *self._validate_source(source), IntegerSyslogTransport.UDP, time_ns())]
+            records = [] if record is None else [record]
             error = None
-            while len(records) < _GROUP_RECORDS and not self._stop.is_set():
+            # Rejected datagrams also consume the receive-attempt budget;
+            # an endless stream of invalid input cannot extend a group.
+            for _ in range(_GROUP_RECORDS-1):
+                if self._stop.is_set():
+                    break
                 try:
                     if not select([sock], [], [], 0)[0]:
                         break
-                    payload, source = sock.recvfrom(UDP_MAX_PAYLOAD)
-                    records.append((payload, *self._validate_source(source), IntegerSyslogTransport.UDP, time_ns()))
+                    record=self._receive_udp_record(sock)
+                    if record is not None:
+                        records.append(record)
                 except socket.timeout:
                     break
                 except (OSError, ValueError) as exc:
@@ -729,7 +764,8 @@ class IntegerSyslogIngress:
                     # still goes through the same explicit admission path.
                     error = exc
                     break
-            self._group_handoff_records(tuple(records), received_scope=receive_scope)
+            if records:
+                self._group_handoff_records(tuple(records), received_scope=receive_scope)
             if error is not None:
                 if not self._stop.is_set():
                     self._on_socket_error(error if isinstance(error, OSError) else OSError(str(error)))
@@ -787,6 +823,11 @@ class IntegerSyslogIngress:
                 self._last_error = f"INTEGER_SYSLOG_FRAME_REJECTED: {reason}"
 
     def _on_datagram(self, payload: bytes, peer: tuple[str, int]) -> None:
+        try:
+            self._validate_source(peer)
+        except ValueError:
+            self._report_udp_invalid_source()
+            return
         self.handoff(payload, peer, IntegerSyslogTransport.UDP)
 
     def handoff(
