@@ -11,7 +11,9 @@ from pathlib import Path
 import pytest
 
 from netconsole.application.rail_transit import v2_legacy_wmesh_conversion as conversion
-from netconsole.application.rail_transit.v2_legacy_wmesh_conversion import prepare_legacy_wmesh_conversion
+from netconsole.application.rail_transit.v2_legacy_wmesh_conversion import (
+    prepare_legacy_wmesh_conversion,
+)
 from netconsole.storage.quiescent_sqlite import QuiescentSqliteError
 from scripts.storage.convert_v1_device_static import convert
 from scripts.storage.reconcile_v1_ground_wmesh import reconcile_v1_ground_wmesh
@@ -206,8 +208,12 @@ def test_batch_budget_rejects_the_whole_read_instead_of_silently_truncating(tmp_
         prepare_legacy_wmesh_conversion(index, site_id="fixture")
 
 
-@pytest.mark.parametrize("site_id", ["fixture", "示例12号线"])
-def test_site_audit_requires_original_identity_and_never_infers_address_role(tmp_path, site_id):
+@pytest.mark.parametrize(("site_id", "include_fit_aps"), [
+    pytest.param("fixture", False, id="legacy"),
+    pytest.param("示例12号线", False, id="chinese-site"),
+    pytest.param("fixture", True, id="with-fit-aps"),
+])
+def test_site_audit_requires_original_identity_and_never_infers_address_role(tmp_path, site_id, include_fit_aps):
     index = _index(tmp_path, site_id)
     source = index.parents[3] / "db/devices.db"
     source.parent.mkdir()
@@ -217,6 +223,22 @@ def test_site_audit_requires_original_identity_and_never_infers_address_role(tmp
                          "primary_address TEXT,backup_address TEXT);")
         db.execute("INSERT INTO device_groups VALUES(4,?,'group')", (site_id,))
         db.execute("INSERT INTO devices VALUES(17,'mr-fixture','MR','MR',4,'192.0.2.10',NULL)")
+        if include_fit_aps:
+            db.executescript(
+                "CREATE TABLE ac_fit_ap_resources(id INTEGER,ap_uuid TEXT,ac_device_uuid TEXT,ap_name TEXT,"
+                "ap_mac TEXT,site_key TEXT);"
+                "CREATE TABLE ap_entities(id INTEGER,ap_uuid TEXT,ac_device_uuid TEXT,ap_name TEXT,"
+                "ap_mac TEXT,site_key TEXT,site_id TEXT);"
+            )
+            db.execute("INSERT INTO devices VALUES(18,'ac-fixture','AC','AC',4,'192.0.2.20',NULL)")
+            db.executemany("INSERT INTO ac_fit_ap_resources VALUES(?,?,'ac-fixture',?,?,?)", [
+                (1, "ap-fixture", "AP", "02aa-bbcc-dd01", site_id),
+                (2, "ap-conflict", "AP conflict", "02aa-bbcc-dd02", site_id),
+            ])
+            db.executemany("INSERT INTO ap_entities VALUES(?,?,'ac-fixture',?,?,?,?)", [
+                (1, "ap-fixture", "AP", "02:aa:bb:cc:dd:01", site_id, site_id),
+                (2, "ap-conflict", "AP conflict", "02:aa:bb:cc:dd:02", site_id, "demo"),
+            ])
     segment = _segment(index, "source", [
         _raw(site_id=site_id), _raw(site_id=site_id, identity_status="UNCONFIRMED_SOURCE_IP"),
         _raw(site_id=site_id, device_id=7), _raw(_PARTIAL, site_id=site_id, source_ip="192.0.2.11"),
@@ -226,12 +248,21 @@ def test_site_audit_requires_original_identity_and_never_infers_address_role(tmp
                                   (4, 17, "192.0.2.11"), (5, None, "192.0.2.10")):
         _event(index, segment, number, device_id=device_id, source_ip=ip, site_id=site_id)
     _event(index, None, None, event_type="CFGMAN_CFGCHANGED", site_id=site_id)
-    snapshot, report = convert(source, source_site=site_id, target_site=12, display_name="line")
-    args = dict(source_site=site_id, target_site=12, display_name="line", target_snapshot=snapshot,
-                approved_device_sha256=report["source_sha256"])
+    options = {"include_fit_aps": True} if include_fit_aps else {}
+    snapshot, report = convert(source, source_site=site_id, target_site=12, display_name="line", **options)
+    args = {
+        "source_site": site_id, "target_site": 12, "display_name": "line", "target_snapshot": snapshot,
+        "approved_device_sha256": report["source_sha256"],
+    }
     files_before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    if include_fit_aps:
+        records = json.loads(snapshot)["records"]
+        assert records["fit_ap_ac"] == [{"fit_ap_id": 19, "ac_id": 18}]
+        assert report["fit_aps"]["excluded_by_reason"] == {"site_conflict": 1}
+        with pytest.raises(ValueError, match="Static records differ"):
+            reconcile_v1_ground_wmesh(index, **args)
 
-    audit = reconcile_v1_ground_wmesh(index, **args)
+    audit = reconcile_v1_ground_wmesh(index, **args, **options)
 
     assert audit.source_site == site_id and audit.target_site == 12
     assert audit.source_device_sha256 == sha256(files_before[source]).hexdigest()
@@ -247,7 +278,13 @@ def test_site_audit_requires_original_identity_and_never_infers_address_role(tmp
     }
     assert "mr-fixture" not in repr(audit) and "192.0.2.10" not in repr(audit)
     with pytest.raises(ValueError, match="digest differs"):
-        reconcile_v1_ground_wmesh(index, **(args | {"approved_device_sha256": "0" * 64}))
+        reconcile_v1_ground_wmesh(index, **(args | {"approved_device_sha256": "0" * 64}), **options)
     with pytest.raises(ValueError, match="site"):
-        reconcile_v1_ground_wmesh(index, **(args | {"target_site": 13}))
+        reconcile_v1_ground_wmesh(index, **(args | {"target_site": 13}), **options)
+    if include_fit_aps:
+        changed = json.loads(snapshot)
+        next(row for row in changed["records"]["devices"] if row["kind"] == "fit_ap")["name"] = "Unapproved AP"
+        changed_snapshot = json.dumps(changed, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        with pytest.raises(ValueError, match="Static records differ"):
+            reconcile_v1_ground_wmesh(index, **(args | {"target_snapshot": changed_snapshot}), **options)
     assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == files_before

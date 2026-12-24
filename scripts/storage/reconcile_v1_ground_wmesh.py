@@ -9,9 +9,10 @@ from dataclasses import dataclass
 from ipaddress import ip_address
 from pathlib import Path
 
-from netconsole.application.rail_transit.v2_legacy_wmesh_conversion import prepare_legacy_wmesh_conversion
+from netconsole.application.rail_transit.v2_legacy_wmesh_conversion import (
+    prepare_legacy_wmesh_conversion,
+)
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
-
 from scripts.storage.convert_v1_device_static import reconcile_device_identities
 
 
@@ -45,19 +46,22 @@ class WmeshSiteAudit:
 
 def reconcile_v1_ground_wmesh(
     index: Path, *, source_site: str, target_site: int, display_name: str,
-    approved_device_sha256: str, target_snapshot: bytes,
+    approved_device_sha256: str, target_snapshot: bytes, include_fit_aps: bool = False,
 ) -> WmeshSiteAudit:
     """Check the selected-site index, including per-row missing evidence.
 
     The inventory must be the sibling database of the selected Ground index.
+    Set include_fit_aps only if the approved Static conversion used it.
     Historical role proof and import receipts are separate contracts.
     """
     snapshot = preflight_static_snapshot(target_snapshot, expected_site_id=target_site)
     evidence = prepare_legacy_wmesh_conversion(index, site_id=source_site)
     site_root = index.parents[3]
+    options = {} if include_fit_aps is False else {"include_fit_aps": include_fit_aps}
     identity = reconcile_device_identities(
         site_root / "db/devices.db", source_site=source_site, target_site=target_site,
         display_name=display_name, expected_source_sha256=approved_device_sha256, target_snapshot=target_snapshot,
+        **options,
     )
     mrs = {row["device_id"] for row in snapshot.records["devices"] if row["kind"] == "mr"}
     addresses = {}
