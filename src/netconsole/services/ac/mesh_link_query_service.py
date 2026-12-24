@@ -670,7 +670,8 @@ class AcMeshLinkQueryService:
                 SELECT snapshot.*, session.ac_device_id, session.ac_name
                 FROM vehicle_mr_online_snapshots snapshot
                 LEFT JOIN vehicle_mr_online_sessions session ON session.session_id = snapshot.session_id
-                ORDER BY snapshot.local_time DESC, snapshot.id DESC LIMIT ? OFFSET ?
+                ORDER BY COALESCE(NULLIF(snapshot.local_time, ''), snapshot.created_at) DESC,
+                         snapshot.id DESC LIMIT ? OFFSET ?
                 """,
                 (size, (current - 1) * size),
             ).fetchall()
@@ -698,14 +699,15 @@ class AcMeshLinkQueryService:
                     SELECT snapshot.*, session.ac_device_id, session.ac_name,
                            ROW_NUMBER() OVER (
                                PARTITION BY COALESCE(CAST(session.ac_device_id AS TEXT), '')
-                               ORDER BY snapshot.local_time DESC, snapshot.id DESC
+                               ORDER BY COALESCE(NULLIF(snapshot.local_time, ''), snapshot.created_at) DESC,
+                                        snapshot.id DESC
                            ) AS controller_rank
                     FROM vehicle_mr_online_snapshots snapshot
                     LEFT JOIN vehicle_mr_online_sessions session
                         ON session.session_id = snapshot.session_id
                 ) ranked
                 WHERE controller_rank = 1
-                ORDER BY local_time DESC, id DESC
+                ORDER BY COALESCE(NULLIF(local_time, ''), created_at) DESC, id DESC
                 """
             ).fetchall()
         devices = self._device_rows(site_id)
@@ -1257,7 +1259,8 @@ class AcMeshLinkQueryService:
                 FROM vehicle_mr_online_snapshots snapshot
                 LEFT JOIN vehicle_mr_online_sessions session ON session.session_id = snapshot.session_id
                 {clause}
-                ORDER BY snapshot.local_time DESC, snapshot.id DESC LIMIT 1
+                ORDER BY COALESCE(NULLIF(snapshot.local_time, ''), snapshot.created_at) DESC,
+                         snapshot.id DESC LIMIT 1
                 """,
                 params,
             ).fetchone()

@@ -214,6 +214,25 @@ def test_latest_snapshots_by_controller_does_not_drop_controller_after_global_pa
     assert next(item for item in snapshots if item.controller_id == "ac-2").received_at == "2026-07-14 11:00:00"
 
 
+def test_latest_snapshot_uses_created_at_when_local_time_is_missing(tmp_path: Path) -> None:
+    paths, _devices_db, mesh_db = build_ac_mesh_link_fixture(tmp_path)
+    with Database(mesh_db).connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO vehicle_mr_online_snapshots (
+                session_id, sample_index, ac_time, local_time, link_count, parse_status, created_at
+            ) VALUES ('mesh-session-1', 2, ?, NULL, 0, 'ok', ?)
+            """,
+            ("2026-07-14 13:00:00", "2026-07-14 13:00:01"),
+        )
+        conn.commit()
+
+    service = AcMeshLinkQueryService(paths)
+
+    assert service._latest_snapshot("demo").id != 1
+    assert service.list_recent_snapshots("demo").items[0].id != 1
+
+
 def test_mr_identity_projection_does_not_materialize_current_links(tmp_path: Path, monkeypatch) -> None:
     paths, _devices_db, _mesh_db = build_ac_mesh_link_fixture(tmp_path)
     service = AcMeshLinkQueryService(paths, now_provider=lambda: datetime(2026, 7, 14, 12, 0, 10))
