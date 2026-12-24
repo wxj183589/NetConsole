@@ -244,13 +244,14 @@ function seek(ms:number){
   reset(Math.floor(ms));void read()
 }
 function seekInput(event:Event){seek(viewStart.value+Number((event.target as HTMLInputElement).value))}
-function selectMarker(stamp:string){
-  const ms=Date.parse(stamp);if(!Number.isFinite(ms)||ms<viewStart.value||ms>=viewEnd.value)return
+function selectMarker(eventId:string){
+  const row=rows.value.find(row=>rowKey(row)===eventId)
+  if(!row)return
+  const received=order(row)[0]!
+  if(received<BigInt(viewStart.value)*nsPerMs||received>=BigInt(viewEnd.value)*nsPerMs)return
   pause()
-  const matches=markers.value.filter(marker=>marker.timestamp===stamp)
-  focused.value=matches.length===1?matches[0]!.event_id:null
-  const row=focused.value===null?undefined:rows.value.find(row=>rowKey(row)===focused.value)
-  playhead.value=row?order(row)[0]!:BigInt(ms)*nsPerMs
+  focused.value=eventId
+  playhead.value=received
   emit('clearDetail')
 }
 function tick(){
@@ -319,9 +320,9 @@ function toggleMeshDetail(row: Extract<Row,{kind:'MESH'}>){
     </div>
     <p v-if="cancelled" role="status">查询已停止，此前已核验的记录和图表保持不变。</p>
     <p v-if="page&&!rows.length&&!loading">没有已提交的匹配事实。</p>
-    <HistoryV2TimeNavigator v-if="targets.length" :full-start="fullStart" :full-end="fullEnd" :viewport="viewport" :events="markers" :selected-time="cursorTime"
+    <HistoryV2TimeNavigator v-if="targets.length" :full-start="fullStart" :full-end="fullEnd" :viewport="viewport" :events="markers" :selected-time="cursorTime" select-marker-by-id
       source-mode="archive-read-only" :replay-playing="playing" :playback-speed="speed" @toggle-replay="toggleReplay" @reset-replay="restart()"
-      @update:playback-speed="updateSpeed" @update:viewport="changeViewport" @select-time="selectMarker"/>
+      @update:playback-speed="updateSpeed" @update:viewport="changeViewport" @select-event="selectMarker"/>
     <label v-if="cursorTime && viewEnd>viewStart">回放时间游标
       <input type="range" aria-label="回放时间游标" :min="0" :max="viewEnd-viewStart-1" :step="1"
         :value="Math.min(viewEnd-viewStart-1,Math.max(0,cursorMs!-viewStart))" @change="seekInput"/>
