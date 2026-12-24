@@ -25,6 +25,7 @@ _OUTPUTS={
     "display wlan ap all":"AP name APID State Model Serial ID Group name Online time\nAP-01 1 R/M WA6624X SN-01 default 1:00:00\n",
     "display wlan ap all address":"AP name IP address MAC address\nAP-01 192.0.2.41 0011-2233-4455\n",
     "display wlan ap all radio":"AP name RID State Channel BW Usage TxPower Clients\nAP-01 1 Up 149 40 27 17 0\n",
+    "display wlan ap unauthenticated":"Total number of connected auto APs: 1\nAP information\nAP name APID State Model Serial ID Dev-type Work-mode\n0011-2233-4466 7 J WA6624X SN-07 Common Normal\n",
 }
 
 
@@ -136,7 +137,7 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             assert client.get(path+"/export",params=export_query|{"evidence":"0"*64},headers=headers).status_code==409
             assert client.get(path+"/export",params=export_query|{"role":"PRIMARY"},headers=headers).status_code==409
             assert client.get(path,params=params,headers=headers).json()["items"][0]["ap_name"]=="AP-01"
-            assert calls==[*capture.FIT_AP_RESOURCE_COMMANDS,"closed"]
+            assert calls==[*capture.AC_RESOURCE_CAPTURE_COMMANDS,"closed"]
             reject=True
             second=prepare("c"*32)
             assert second["status"]=="prepared"
@@ -174,6 +175,7 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
                 "display wlan ap all":"Total number of APs: 0\nAP name APID State Model Serial ID Group name Online time\n",
                 "display wlan ap all address":"AP name IP address MAC address\n",
                 "display wlan ap all radio":"AP name RID State Channel BW Usage TxPower Clients\n",
+                "display wlan ap unauthenticated":"Total number of connected auto APs: 0\n",
             }
             candidate=prepare("8"*32)
             assert candidate["status"]=="prepared"
@@ -319,7 +321,7 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
         result=finished()
         assert result["status"]=="completed",json.dumps(result,ensure_ascii=False)
         assert [row["state"] for row in result["items"]]==["observed","observed"]
-        assert sorted(calls)==sorted((target["address"],command) for target in targets for command in (*capture.FIT_AP_RESOURCE_COMMANDS,"closed"))
+        assert sorted(calls)==sorted((target["address"],command) for target in targets for command in (*capture.AC_RESOURCE_CAPTURE_COMMANDS,"closed"))
         for target,row in zip(targets,result["items"],strict=True):
             assert all(row[key]==target[key] for key in ("ac_id","address_id","role","address"))
             assert row["fact_count"]==1 and row["raw_receipt_sha256"]

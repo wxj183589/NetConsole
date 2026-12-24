@@ -585,9 +585,9 @@ def _verify_native_base_return_projection(fact,payload,*,site_id,source_id,gener
     envelope=json.loads(payload,object_pairs_hook=unique)
     operation=fact["operation"]
     if operation=="AC_FIT_AP_RESOURCES":
-        from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import FIT_AP_RESOURCE_COMMANDS,_raw_payload,_resource_rows
+        from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import complete_ac_resource_envelope,_raw_payload,_resource_rows
         from netconsole.repositories.v2_persistent_fit_ap_resources import _resources_json as canonical
-        if type(envelope) is not dict or set(envelope)!=set(FIT_AP_RESOURCE_COMMANDS) or any(type(value) is not str for value in envelope.values()) or _raw_payload(envelope)!=payload:
+        if not complete_ac_resource_envelope(envelope) or _raw_payload(envelope)!=payload:
             raise ValueError("native AC resource Raw command envelope differs")
         projected=_resource_rows(envelope,fact["device_local_id"],fact["observed_at_ns"])
     else:
