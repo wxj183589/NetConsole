@@ -1786,7 +1786,7 @@ def open_v2_persistent_catalog(
         def start_quick_ping_batch(response: Response, site_id: str, launch_id: str, payload: object = Body(...)):
             return run_quick_ping_batch(response,site_id,launch_id,payload,aggregate=False)
 
-        def run_quick_ping_batch(response,site_id,launch_id,payload,*,peer_complete=None,aggregate=False):
+        def run_quick_ping_batch(response,site_id,launch_id,payload,*,peer_complete=None,aggregate=False,on_device_complete=None):
             batch = batch_scope(site_id,launch_id,response)
             if not acquire_quick_ping_request(aggregate=aggregate):
                 raise HTTPException(409,"Quick Ping request already admitted",headers=_NO_STORE)
@@ -1795,7 +1795,8 @@ def open_v2_persistent_catalog(
                     if quick_ping_application is not None or quick_ping_stopping.is_set():
                         raise HTTPException(409,"Quick Ping drain remains unconfirmed",headers=_NO_STORE)
                 try:
-                    return {**binding,**batch.start(payload,peer_complete=peer_complete)}
+                    return {**binding,**batch.start(payload,peer_complete=peer_complete,
+                        **({"on_device_complete":on_device_complete} if on_device_complete is not None else {}))}
                 except ValueError:
                     raise HTTPException(400,"select valid distinct management addresses",headers=_NO_STORE) from None
                 except RuntimeError:
@@ -2957,36 +2958,59 @@ def open_v2_persistent_catalog(
         def mixed_finite_batches(response,site_id,requested_launch,targets,heartbeat_targets):
             """Reuse existing batch owners, with one shared scheduler slot each
             while independent devices overlap. Colliding Heartbeat device IDs
-            wait for the exact Quick Ping batch to finish before admission.
+            wait for all selected Quick Ping addresses on that device to
+            verify completion, or for the batch's final outcome.
             No queued duplicate-device ticket or deliberate 5s timeout."""
             wire={"targets":[{"device_id":str(t.device_id),"address_id":str(t.address_id)} for t in targets]}
             qp_devices=frozenset(t.device_id for t in targets)
             hb_devices=frozenset(t.device_id for t in heartbeat_targets)
-            parallel=bool(hb_devices-qp_devices) and collection_scheduler.max_active==2
-            def attempt_qp(peer_complete=None):
+            parallel=len(qp_devices|hb_devices)>1 and collection_scheduler.max_active==2
+            def attempt_qp(peer_complete=None,on_device_complete=None):
                 if quick_ping_stopping.is_set():return None
-                try:return run_quick_ping_batch(response,site_id,requested_launch,wire,peer_complete=peer_complete,aggregate=True)
+                try:return run_quick_ping_batch(response,site_id,requested_launch,wire,peer_complete=peer_complete,aggregate=True,on_device_complete=on_device_complete)
                 except (HTTPException,OSError,RuntimeError,TypeError,ValueError,sqlite3.DatabaseError):return None
-            def attempt_hb(peer_complete=None,release_peer_slot=None):
+            def attempt_hb(peer_complete=None,release_peer_slot=None,peer_device_ready=None,yield_peer_slot=None):
                 if quick_ping_stopping.is_set():return None
                 try:return runtime_heartbeat_batch.run(heartbeat_targets,
                     defer_devices=qp_devices&hb_devices if peer_complete is not None else frozenset(),
-                    peer_complete=peer_complete,release_peer_slot=release_peer_slot)
+                    peer_complete=peer_complete,release_peer_slot=release_peer_slot,
+                    **({"peer_device_ready":peer_device_ready,"yield_peer_slot":yield_peer_slot} if peer_device_ready is not None else {}))
                 except (HTTPException,OSError,RuntimeError,TypeError,ValueError,sqlite3.DatabaseError):return None
             if not parallel:
                 qp=attempt_qp()
                 return qp,attempt_hb()
-            qp_finished,hb_slot_released=Event(),Event()
+            qp_finished,hb_slot_released,hb_finished=Event(),Event(),Event()
+            qp_device_complete={device:Event() for device in qp_devices&hb_devices}
+            peer_state_lock=Lock()
+            def release_qp_device(device):
+                released=qp_device_complete.get(device)
+                if released is not None:
+                    with peer_state_lock:
+                        released.set()
+                        if not hb_finished.is_set():hb_slot_released.clear()
+            def peer_device_ready(device):
+                proof=qp_device_complete.get(device)
+                return proof is not None and proof.is_set()
+            def yield_hb_slot(waiting_devices):
+                with peer_state_lock:
+                    # Recheck under the same lock as the per-device completion
+                    # signal; do not hand the slot back after a new exact peer
+                    # becomes eligible.
+                    if not any(peer_device_ready(device) for device in waiting_devices):
+                        hb_slot_released.set()
             outcome=[]
             def heartbeat_worker():
-                try:outcome.append(attempt_hb(qp_finished,hb_slot_released))
-                finally:hb_slot_released.set()
+                try:outcome.append(attempt_hb(qp_finished,hb_slot_released,peer_device_ready,yield_hb_slot))
+                finally:
+                    with peer_state_lock:
+                        hb_finished.set()
+                        hb_slot_released.set()
             worker=Thread(target=heartbeat_worker,name="native-unattended-hb-batch-coordinator",daemon=True)
             try:worker.start()
             except (RuntimeError,OSError):
                 qp=attempt_qp()
                 return qp,attempt_hb()
-            try:qp=attempt_qp(hb_slot_released)
+            try:qp=attempt_qp(hb_slot_released,release_qp_device)
             finally:
                 # Never leave a background owner behind the aggregate
                 # request/cycle lifetime, including stop and error paths.

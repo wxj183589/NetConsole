@@ -175,9 +175,13 @@ class ProductHeartbeatBatch:
                 self._scheduler.park_device(f"{self._runtime.enrollment.site_id}:{target.device_id}",owner)
                 self._update(row,state="DRAIN_UNCONFIRMED",reason="NATIVE_EXIT_UNCONFIRMED")
 
-    def run(self,targets,*,defer_devices=frozenset(),peer_complete:Event|None=None,release_peer_slot:Event|None=None):
-        if defer_devices and peer_complete is None:
+    def run(self,targets,*,defer_devices=frozenset(),peer_complete:Event|None=None,release_peer_slot:Event|None=None,peer_device_ready=None,yield_peer_slot=None):
+        if (defer_devices and peer_complete is None or peer_device_ready is not None and not callable(peer_device_ready)
+                or yield_peer_slot is not None and not callable(yield_peer_slot)):
             raise ValueError('deferred Heartbeat devices require an exact finite peer completion event')
+        def eligible(device_id):
+            return (device_id not in defer_devices or peer_complete is None or peer_complete.is_set()
+                    or peer_device_ready is not None and peer_device_ready(device_id))
         if not 1<=len(targets)<=64 or len(set(targets))!=len(targets):
             raise ValueError("bounded distinct Heartbeat targets required")
         with self._lock:
@@ -188,7 +192,7 @@ class ProductHeartbeatBatch:
             self._individual_stopping.clear();self._drained_runs.clear()
             self._rows=[{"device_id":encode_id(target.device_id),"address_id":encode_id(target.address_id),
                          "address":None,"role":None,"state":"NOT_STARTED",
-                         "reason":"WAITING_FOR_QUICK_PING_DEVICE" if target.device_id in defer_devices and peer_complete is not None and not peer_complete.is_set() else None,
+                         "reason":"WAITING_FOR_QUICK_PING_DEVICE" if not eligible(target.device_id) else None,
                          "run_id":None,
                          "task_count":None,"observed":None,"raw_only":None,"unobserved":None,"failed":None,"pending":None}
                         for target in targets]
@@ -235,10 +239,11 @@ class ProductHeartbeatBatch:
                            self._scheduler.max_active if peer_complete is None or peer_complete.is_set() else 1)):
                     # Independent devices stay eligible even if a shared
                     # device later has unconfirmed native exit.
-                    item=next((item for item in remaining if item[1].device_id not in inflight and item[1].device_id not in defer_devices and item[1].device_id not in attempted_waiting),None)
-                    if item is None and (peer_complete is None or peer_complete.is_set()):
-                        item=next((item for item in remaining if item[1].device_id not in inflight and item[1].device_id not in attempted_waiting),None)
+                    item=next((item for item in remaining if item[1].device_id not in inflight
+                        and eligible(item[1].device_id) and item[1].device_id not in attempted_waiting),None)
                     if item is None:break
+                    if release_peer_slot is not None:
+                        release_peer_slot.clear()
                     row,target=item
                     job_id=catalog_collection_job_id("HEARTBEAT",self._runtime.enrollment.site_id,target.device_id)
                     self._update(row,state="NOT_STARTED" if peer_complete is not None else "QUEUED",reason=None)
@@ -275,16 +280,21 @@ class ProductHeartbeatBatch:
                     # selected finite batch, not competing scheduler tickets.
                     if (remaining and not self._stop.is_set()
                             and self._lease_active() and peer_complete is not None and not peer_complete.is_set()):
-                        if release_peer_slot is not None and all(item[1].device_id in defer_devices for item in remaining):
+                        if release_peer_slot is not None and all(not eligible(item[1].device_id) for item in remaining):
                             # No independent Heartbeat job remains; yield its
                             # coordination slot to the still-running QP batch.
-                            release_peer_slot.set()
+                            if yield_peer_slot is None:release_peer_slot.set()
+                            else:yield_peer_slot(tuple(item[1].device_id for item in remaining))
                         peer_complete.wait(.1)
                         continue
                     break
                 deadlines=[ticket[3] for ticket in inflight.values() if not ticket[2].running() and not ticket[2].done()]
                 delay=max(0,min(deadlines)-monotonic()) if deadlines else None
-                if waiting_capacity:delay=.05 if delay is None else min(delay,.05)
+                # Peer completion can relax the one-slot cap while our
+                # current window remains active, so do not wait solely on
+                # the already running future's terminal callback.
+                if waiting_capacity or peer_complete is not None and remaining and len(inflight)<self._scheduler.max_active:
+                    delay=.05 if delay is None else min(delay,.05)
                 wake.wait(delay)
         finally:
             with self._lock:
