@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 from concurrent.futures import Future
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from netconsole.models.api.ground_unattended import GroundUnattendedTrainDTO
@@ -76,6 +77,7 @@ def test_supervisor_retries_failed_archive_without_backend_restart(tmp_path) -> 
     active.mkdir()
     supervisor = object.__new__(GroundUnattendedSupervisor)
     supervisor.site_id = "site-a"
+    supervisor.now_provider = lambda: datetime(2026, 7, 25, tzinfo=timezone.utc)
     supervisor.paths = SimpleNamespace(
         ground_unattended_active_dir=lambda _site, _date: active,
     )
@@ -83,17 +85,60 @@ def test_supervisor_retries_failed_archive_without_backend_restart(tmp_path) -> 
         list_archives=lambda: [{"archive_status": "FAILED", "run_id": "run-a"}],
         get_run=lambda _run_id: {"run_id": "run-a", "run_date": "2026-07-25"},
         get_profile=lambda: object(),
+        latest_operation=lambda **_kwargs: {
+            "operation_id": "op-a",
+            "operation_type": "STOP_AND_ARCHIVE",
+            "operation_state": "FAILED",
+            "result_summary": {"run_id": "run-a"},
+        },
+        get_archive=lambda _archive_id: {
+            "archive_status": "READY",
+            "relative_path": "archives/site-a/2026-07-25.zip",
+            "archive_size_bytes": 42,
+            "sha256": "abc123",
+        },
+        update_run=lambda run_id, **values: updates.append(("run", run_id, values)),
+        update_operation=lambda operation_id, **values: updates.append(
+            ("operation", operation_id, values)
+        ),
         add_event=lambda **values: events.append(values),
     )
+    updates: list[tuple[str, str, dict]] = []
     supervisor.archive_service = SimpleNamespace(
         archive_run=lambda run_id, _profile: (
-            calls.append(run_id) or SimpleNamespace(success=True, message="归档完成")
+            calls.append(run_id)
+            or SimpleNamespace(
+                success=True,
+                message="归档完成",
+                archive_id="archive-a",
+                active_cleanup_pending=False,
+            )
         ),
     )
 
     supervisor._retry_pending_archives()
 
     assert calls == ["run-a"]
+    assert updates[0] == (
+        "run",
+        "run-a",
+        {
+            "state": "COMPLETED",
+            "error_code": "",
+            "error_message": "",
+            "summary_json": {
+                "run_id": "run-a",
+                "archive_id": "archive-a",
+                "archive_status": "READY",
+                "archive_relative_path": "archives/site-a/2026-07-25.zip",
+                "archive_size_bytes": 42,
+                "archive_sha256": "abc123",
+                "active_cleanup_pending": False,
+            },
+        },
+    )
+    assert updates[1][0:2] == ("operation", "op-a")
+    assert updates[1][2]["operation_state"] == "COMPLETED"
     assert events == [{
         "run_id": "run-a",
         "event_type": "archive_retry_succeeded",
