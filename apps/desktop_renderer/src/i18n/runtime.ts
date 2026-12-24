@@ -206,7 +206,7 @@ const en: Record<string, string> = {
   'devices.actions.primary': 'Primary actions',
   'devices.actions.common': 'Common actions',
   'devices.actions.batch': 'Batch actions',
-  'devices.batch.sheet_help': 'Select one visible worksheet from an .xlsx file, or paste four TSV columns with headers: 名称, 类型, 主地址, 备用地址. Supported types: switch, AC, FIT-AP, MR, other. The primary address is required. Each batch adds up to 100 new devices.',
+  'devices.batch.sheet_help': 'Excel: select one visible worksheet and put 名称, 类型, 主地址, 备用地址 in the first row, in any order. When pasting TSV, keep the headers in that order. Supported types: switch, AC, FIT-AP, MR, other. The primary address is required; the backup address is optional. Each batch adds up to 100 new devices.',
   'devices.batch.sheet': 'Worksheet',
   'devices.batch.choose_sheet': 'Choose a worksheet',
   'devices.batch.clear_workbook': 'Clear workbook',

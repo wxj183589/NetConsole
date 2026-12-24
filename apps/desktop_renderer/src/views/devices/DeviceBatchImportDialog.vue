@@ -127,7 +127,7 @@ async function submit(){
 </script>
 <template>
   <el-dialog :model-value="modelValue" title="设备基础资料表格导入" width="min(960px,95vw)" :close-on-click-modal="false" :close-on-press-escape="false" :show-close="!busy" @update:model-value="(v:boolean)=>!busy&&emit('update:modelValue',v)">
-    <p>{{t('devices.batch.sheet_help','选择 .xlsx 的一张可见工作表，或粘贴四列 TSV 并保留表头：名称、类型、主地址、备用地址。支持交换机、AC、FIT-AP、MR、其他；主地址必填，备用可空。每批最多 100 条，只新增。')}}</p>
+    <p>{{t('devices.batch.sheet_help','Excel：选择一张可见工作表，首行填写名称、类型、主地址、备用地址，四列顺序不限。粘贴 TSV 时按上述顺序并保留表头。支持交换机、AC、FIT-AP、MR、其他；主地址必填，备用可空。每批最多 100 条，只新增。')}}</p>
     <label>Excel 文件 <input ref="fileInput" data-testid="batch-import-file" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" :disabled="busy" @change="loadWorkbook"/></label>
     <label v-if="sheets.length>1">{{t('devices.batch.sheet','工作表')}} <el-select :model-value="selectedSheet" data-testid="batch-import-sheet" :disabled="busy" :placeholder="t('devices.batch.choose_sheet','请选择工作表')" @update:model-value="readWorkbook"><el-option v-for="sheet in sheets" :key="sheet" :label="sheet" :value="sheet"/></el-select></label>
     <el-button v-if="workbookFile" :disabled="busy" data-testid="batch-import-clear-workbook" @click="clearWorkbook">{{t('devices.batch.clear_workbook','清除工作簿')}}</el-button>

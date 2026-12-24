@@ -12,10 +12,10 @@ from netconsole.services.v2_device_import_workbook import (
 HEADERS = ("名称", "类型", "主地址", "备用地址")
 
 
-def workbook_bytes(rows=(), *, extra_columns=False, formula=False):
+def workbook_bytes(rows=(), *, headers=HEADERS, extra_columns=False, formula=False):
     workbook = Workbook()
     sheet = workbook.active
-    sheet.append(HEADERS)
+    sheet.append(headers)
     for row in rows:
         sheet.append(row)
     if extra_columns:
@@ -35,6 +35,29 @@ def test_reads_exact_device_rows_and_normalizes_empty_cells():
     assert sheets == ["Sheet"]
 
     assert text == "名称\t类型\t主地址\t备用地址\n交换机A\tswitch\t192.0.2.1\t\n"
+
+
+def test_maps_reordered_headers_without_losing_blank_source_rows():
+    content = workbook_bytes(
+        [(), ("192.0.2.2", "switch", "192.0.2.1", "交换机A")],
+        headers=("备用地址", "类型", "主地址", "名称"),
+    )
+    assert read_device_workbook("devices.xlsx", content)[1] == (
+        "名称\t类型\t主地址\t备用地址\n\t\t\t\n交换机A\tswitch\t192.0.2.1\t192.0.2.2\n"
+    )
+
+
+@pytest.mark.parametrize("headers", [("名称", "名称", "主地址", "备用地址"), ("名称", "类型", "主地址"),
+                                    ("设备别名", "类型", "主地址", "备用地址")])
+def test_rejects_duplicate_missing_or_unknown_headers(headers):
+    with pytest.raises(ValueError, match="第 1 行.*标准表头"):
+        read_device_workbook("devices.xlsx", workbook_bytes(headers=headers))
+
+
+def test_rejects_embedded_line_break_at_the_original_row():
+    content = workbook_bytes([(), ("A\nB", "switch", "192.0.2.1", None)])
+    with pytest.raises(ValueError, match="第 3 行.*换行"):
+        read_device_workbook("devices.xlsx", content)
 
 
 @pytest.mark.parametrize(
