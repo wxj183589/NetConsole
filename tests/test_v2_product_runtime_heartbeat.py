@@ -25,7 +25,7 @@ from test_v2_product_heartbeat_approval import _Child
 from test_v2_persistent_heartbeat import _STAMP, seed_runtime_heartbeat_catalog, assert_runtime_heartbeat_counts
 
 
-def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, writable_receipt=False, extra_devices=False):
+def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, writable_receipt=False, extra_devices=False, reuse=False):
     reservation, leaf, guard, _, exclusive = enrolled
     enrollment = reservation.enrollment
     if additive:
@@ -50,14 +50,15 @@ def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, wri
         reservation = collector.ApprovedV2CollectorReservation(enrollment, (b"q"*16).hex())
     tasks = leaf / "tasks.sqlite3"
     # Use the complete official fresh-site schema, not the older QP-only test fixture.
-    full = tmp_path / "full-synthetic-site"
-    full.mkdir()
-    _build_integer_site(full, enrollment.site_id, include_formal_quick_ping=True,
-                        include_formal_syslog=True, include_formal_heartbeat=True,
-                        include_formal_ac_mesh=True, include_formal_mr_mesh=True)
-    for domain in ("static", "dynamic", "tasks", "history"):
-        (leaf / f"{domain}.sqlite3").write_bytes((full / f"{domain}.sqlite3").read_bytes())
-    seed_runtime_heartbeat_catalog(tasks.parent)
+    if not reuse:
+        full = tmp_path / "full-synthetic-site"
+        full.mkdir()
+        _build_integer_site(full, enrollment.site_id, include_formal_quick_ping=True,
+                            include_formal_syslog=True, include_formal_heartbeat=True,
+                            include_formal_ac_mesh=True, include_formal_mr_mesh=True)
+        for domain in ("static", "dynamic", "tasks", "history"):
+            (leaf / f"{domain}.sqlite3").write_bytes((full / f"{domain}.sqlite3").read_bytes())
+        seed_runtime_heartbeat_catalog(tasks.parent)
     if extra_devices:
         import sqlite3
         with sqlite3.connect(tasks.parent/"static.sqlite3") as db:
@@ -119,7 +120,8 @@ def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, wri
     from netconsole.storage import v2_catalog_operator_receipt as controls
     monkeypatch.setattr(controls, "_BOUNDARY_NAMES", frozenset())
     control = tmp_path / "synthetic-operator-control"
-    control.mkdir()
+    if not reuse:
+        control.mkdir()
     @contextmanager
     def protected(path):
         assert path == control
@@ -1279,3 +1281,132 @@ def test_unattended_stop_retries_verified_heartbeat_task_finalization(monkeypatc
     with sqlite3.connect(leaf / "tasks.sqlite3") as db:
         assert db.execute("SELECT state FROM tasks WHERE task_id=?", (attempts[0],)).fetchone() == ("COMPLETED",)
         assert db.execute("SELECT count(*) FROM collection_admissions WHERE outcome IS NULL").fetchone() == (0,)
+
+
+def _heartbeat_exit_after_fact(tmp_path, reservation, leaf, guard):
+    import os
+
+    with pytest.MonkeyPatch.context() as patch:
+        owned, *_ = runtime_site_fixture(patch, tmp_path, (reservation, leaf, guard, [], set()), reuse=True)
+
+        def fping(**kwargs):
+            kwargs["process_observer"](_Child())
+            data = json.dumps({"resp": {"host": kwargs["target"], "seq": 1, "rtt": 2.25}}).encode()
+            kwargs["persist_timed_output"](data, _STAMP, kwargs["timeout_ms"])
+            return iter(())
+
+        def hard_exit(_site, _admission, **kwargs):
+            if kwargs["outcome"] == "OBSERVED":
+                os._exit(73)
+            raise RuntimeError("test capture did not reach the verified Fact boundary")
+
+        patch.setattr(adapter, "run_fping_v5_json", fping)
+        patch.setattr(adapter, "finish_collection_task", hard_exit)
+        application = runtime_hb.prepare_runtime_heartbeat(owned, 11, 22)()
+        application.start()
+        Event().wait(10)
+        raise RuntimeError("Heartbeat hard-exit injection was not reached")
+
+
+@pytest.mark.parametrize("case", ["verified", "missing_task_binding", "damaged_raw", "wrong_source", "missing_fact", "beyond_first_page"])
+def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch, tmp_path, enrolled, case, caplog):
+    import multiprocessing
+    import sqlite3
+
+    owned, leaf, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    owned.register_local_source(11, 22)
+    reservation, _, guard, _, _ = enrolled
+    child = multiprocessing.get_context("spawn").Process(
+        target=_heartbeat_exit_after_fact, args=(tmp_path, reservation, leaf, guard),
+    )
+    child.start()
+    try:
+        child.join(15)
+        assert child.exitcode == 73
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join(5)
+        child.close()
+
+    binding, = control.glob("heartbeat-runtime-*-task-*.proof")
+    task_id = int(json.loads(binding.read_bytes())["task_id"])
+    with sqlite3.connect(leaf / "tasks.sqlite3") as db:
+        assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == ("RUNNING",)
+    history = leaf / "history.sqlite3"
+    with sqlite3.connect(history) as db:
+        original_fact, = db.execute("SELECT * FROM heartbeat_facts").fetchall()
+        assert db.execute("SELECT count(*) FROM collection_history_index").fetchone() == (0,)
+    runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, owned.launch_id)
+    with sqlite3.connect(history) as db:
+        assert db.execute("SELECT count(*) FROM collection_history_index").fetchone() == (0,)
+
+    run, = (leaf / "raw" / "heartbeat").glob("run-*")
+    expected_facts = [original_fact]
+    skipped_tasks = 0
+    if case == "missing_task_binding":
+        binding.unlink()
+    elif case == "damaged_raw":
+        raw = run / "1.raw"
+        raw.write_bytes(raw.read_bytes() + b"corrupt")
+    elif case == "wrong_source":
+        value = json.loads(binding.read_bytes())
+        value["source_id"] = str(int(value["source_id"]) + 1)
+        binding.write_bytes(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
+    elif case == "missing_fact":
+        with sqlite3.connect(history) as db:
+            db.execute("DELETE FROM heartbeat_facts")
+        expected_facts = []
+    elif case == "beyond_first_page":
+        # Populate a synthetic backlog above both the old Facts cap and the
+        # new Tasks page size. The newest pending task has malformed proof.
+        skipped_tasks = 280
+        expected_facts.extend((run_id, *original_fact[1:]) for run_id in range(10, 10 + skipped_tasks))
+        with sqlite3.connect(history) as db:
+            db.executemany("INSERT INTO heartbeat_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", expected_facts[1:])
+        with sqlite3.connect(leaf / "tasks.sqlite3") as db:
+            source, generation, device, address, role, admitted = db.execute(
+                "SELECT source_id,generation_id,device_id,address_id,role,admitted_at_ns FROM collection_admissions WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+            for _ in range(skipped_tasks):
+                newer = db.execute("INSERT INTO tasks(state) VALUES ('RUNNING')").lastrowid
+                session = db.execute("INSERT INTO sessions(task_id, source_id, generation_id) VALUES (?,?,?)",
+                                     (newer, source, generation)).lastrowid
+                db.execute("""INSERT INTO collection_admissions(task_id, session_id, operation, source_id, generation_id,
+                              device_id, address_id, role, admitted_at_ns) VALUES (?,?,'HEARTBEAT',?,?,?,?,?,?)""",
+                           (newer, session, source, generation, device, address, role, admitted))
+        (control / f"heartbeat-runtime-site-{owned.enrollment.site_id}-task-{newer}-session-{session}.proof").write_bytes(b"{")
+    preserved = {path.name: path.read_bytes() for path in run.iterdir()}
+    proofs = {path.name: path.read_bytes() for path in control.iterdir()}
+    for launch in ("b" * 32, "c" * 32):
+        restarted = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, launch)
+        assert restarted.local_source_state() == "READY"
+        assert restarted.collector_guard_drained
+
+    should_recover = case in {"verified", "beyond_first_page"}
+    with sqlite3.connect(history) as db:
+        assert db.execute("SELECT * FROM heartbeat_facts ORDER BY run_id, sequence").fetchall() == expected_facts
+        recovered = db.execute("SELECT task_id,outcome,fact_count,raw_receipt_sha256 FROM collection_history_index").fetchall()
+        assert recovered == ([(task_id, "OBSERVED", 1, original_fact[-1])] if should_recover else [])
+    with sqlite3.connect(leaf / "tasks.sqlite3") as db:
+        assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == (
+            "COMPLETED" if should_recover else "RUNNING",
+        )
+        assert db.execute("SELECT count(*) FROM tasks WHERE state='RUNNING' AND task_id<>?", (task_id,)).fetchone() == (15 + skipped_tasks,)
+    if case == "beyond_first_page":
+        assert "Heartbeat terminal recovery incomplete: recovered=1 unconfirmed=1" in caplog.text
+    if case == "verified":
+        with catalog.open_v2_persistent_catalog(
+            restarted.enrollment, session_token="a" * 32, launch_id=restarted.launch_id,
+            runtime_admission=restarted, live_static_enrollment=restarted.live_static_enrollment,
+        ) as app, TestClient(app) as client:
+            result = client.get("/api/v2/integer/unattended/history/export", headers={"x-netconsole-session": "a" * 32}, params={
+                "site_id": str(restarted.enrollment.site_id), "requested_launch_id": restarted.launch_id,
+                "operation": "HEARTBEAT", "device_id": "11", "address_id": "22",
+                "from_at": "2026-01-01T04:00:00.000Z", "before_at": "2026-01-01T04:00:01.000Z",
+            })
+            assert result.status_code == 200, result.text
+            assert result.json()["summary"]["facts"] == 1
+    assert {path.name: path.read_bytes() for path in run.iterdir()} == preserved
+    assert {path.name: path.read_bytes() for path in control.iterdir()} == proofs

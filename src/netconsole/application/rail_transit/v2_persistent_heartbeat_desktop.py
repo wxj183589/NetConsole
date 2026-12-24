@@ -51,6 +51,7 @@ class TrustedHeartbeatNativeRun:
     retain_seal: Callable[[native.TrustedHeartbeatNativeSlot, native.HeartbeatNativeSeal], bool]
     hold_operator_approval: Callable[[], AbstractContextManager] | None = None
     claim_operator_run: Callable[[], None] | None = None
+    retain_task_binding: Callable[[native.TrustedHeartbeatNativeSlot, native.HeartbeatNativeSeal, CollectionAdmission], None] | None = None
 
     def __post_init__(self):
         if (
@@ -63,6 +64,7 @@ class TrustedHeartbeatNativeRun:
             or (self.hold_operator_approval is None) != (self.claim_operator_run is None)
             or (self.hold_operator_approval is not None and
                 (not callable(self.hold_operator_approval) or not callable(self.claim_operator_run)))
+            or (self.retain_task_binding is not None and not callable(self.retain_task_binding))
         ):
             raise ValueError("Heartbeat requires an exact bounded ordered native run allocation and seal retainer")
         first = self.slots[0]
@@ -170,9 +172,16 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
             # Consume the slot even when write, seal retention or Facts verification fails.
             self._cursor += 1
             with self._scope[0].transaction_guard():
+                def retain(captured_slot, seal):
+                    if self.approval.retain_seal(captured_slot, seal) is not True:
+                        return False
+                    if self.approval.retain_task_binding is not None:
+                        self.approval.retain_task_binding(captured_slot, seal, admission)
+                    return True
+
                 try:
                     seal, rows = native._persist_held_heartbeat_slot(
-                        *self._scope, slot, payload, received_at, timeout_ms, retain=self.approval.retain_seal,
+                        *self._scope, slot, payload, received_at, timeout_ms, retain=retain,
                     )
                 except BaseException:
                     self._finish_collection_task(admission, outcome="FAILED", error_code="HEARTBEAT_CAPTURE_FAILED")

@@ -67,7 +67,7 @@ class RuntimeHeartbeatFactory:
                     source_id=str(first.source_id), generation_id=str(first.generation_id),
                     device_id=str(first.device_id), address_id=str(first.address_id), role=first.role)
 
-    def _publish(self, suffix, record):
+    def _publish(self, suffix, record, *, task_binding=False):
         control = self._active
         if control is None:
             raise PermissionError("Heartbeat runtime authority not held")
@@ -76,7 +76,8 @@ class RuntimeHeartbeatFactory:
                      first.static_file_id, first.history_file_id, first.raw_layer_id, first.directory_id,
                      first.reservation.guard_file_id, self.runtime.pins.tasks_file_id, self.runtime.pins.dynamic_file_id,
                      *(value for slot in self.slots for value in (slot.raw_file_id, slot.receipt_file_id))}
-        name = f"heartbeat-runtime-site-{first.reservation.enrollment.site_id}-run-{self.run_id}-{suffix}.proof"
+        prefix = f"heartbeat-runtime-site-{first.reservation.enrollment.site_id}"
+        name = f"{prefix}-{suffix}.proof" if task_binding else f"{prefix}-run-{self.run_id}-{suffix}.proof"
         _write_proof(control, control.canonical_root / name, record, forbidden)
 
     def _claim(self):
@@ -97,9 +98,23 @@ class RuntimeHeartbeatFactory:
         })
         return True
 
+    def _retain_task_binding(self, slot, seal, admission):
+        if (not self._claimed or slot not in self.slots or admission.operation != "HEARTBEAT"
+                or (admission.site_id, admission.source_id, admission.generation_id,
+                    admission.device_id, admission.address_id, admission.role) != slot.scope()[2:8]):
+            raise PermissionError("Heartbeat task differs from the consumed slot")
+        self._publish(f"task-{admission.task_id}-session-{admission.session_id}", {
+            **self._record("netconsole-v2-runtime-heartbeat-task"), "sequence": str(slot.sequence),
+            "task_id": str(admission.task_id), "session_id": str(admission.session_id),
+            "tasks_file_id": self.runtime.pins.tasks_file_id, "history_file_id": slot.history_file_id,
+            "raw_layer_id": slot.raw_layer_id, "directory_id": slot.directory_id,
+            "source_profile_file_id": self.runtime._local_profile_id, "receipt_sha256": seal.receipt_sha256,
+        }, task_binding=True)
+
     def __call__(self):
         return IntegerHeartbeatDesktopApplication.from_native_run(TrustedHeartbeatNativeRun(
             self.slots, _PERIOD_MS, _TIMEOUT_MS, _WINDOW_MS, self._retain, self._hold, self._claim,
+            retain_task_binding=self._retain_task_binding,
         ))
 
 
