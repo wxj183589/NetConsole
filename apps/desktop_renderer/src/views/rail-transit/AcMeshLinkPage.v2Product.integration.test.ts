@@ -195,8 +195,11 @@ it('ordinary AC selection uses registered catalog and backup role, repeats new t
   runtime.collect.mockImplementation(async()=>{collected++;return {status:'observed'}})
   api.mockImplementation(async path=>{
     const scope={site_id:41,launch_id:binding.launchId}
-    if(path.startsWith('/api/v2/integer/catalog/devices?')) return {...scope,
-      items:[{device_id:21,name:'AC-East',kind:'ac',retired:false},{device_id:22,name:'not AC',kind:'switch',retired:false}],has_more:false,next_cursor:null}
+    if(path.startsWith('/api/v2/integer/catalog/devices?')) {
+      expect(new URL(path,'http://localhost').searchParams.get('kind')).toBe('ac')
+      return {...scope,
+        items:[{device_id:21,name:'AC-East',kind:'ac',retired:false},{device_id:22,name:'not AC',kind:'switch',retired:false}],has_more:false,next_cursor:null}
+    }
     if(path.startsWith('/api/v2/integer/catalog/devices/21?')) return {...scope,device:{device_id:21,name:'AC-East',kind:'ac',retired:false},
       addresses:{items:[{address_id:23,role:'PRIMARY',address:'192.0.2.23'},{address_id:24,role:'BACKUP',address:'192.0.2.24'}],has_more:false,next_cursor:null}}
     expect(path).toMatch(/^\/api\/v2\/integer\/catalog\/ac-mesh-link\/observations\?/)
