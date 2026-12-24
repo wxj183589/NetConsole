@@ -362,6 +362,20 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
         assert len(hb)>=2 and len(qp)==2
         assert len([r for r in hb if r["outcome"]=="OBSERVED" and r["fact_count"]==1])==2
         assert all(r["current_address"]=="127.0.0.1" for r in hb)
+        # Select actual persisted device identity, not the displayed IP/name.
+        device_filter=query|{"device_id":str(hb[0]["device_id"])}
+        result=client.get(path,params=device_filter,headers=headers)
+        assert result.status_code==200,result.text
+        assert {r["task_id"] for r in result.json()["items"]}=={r["task_id"] for r in rows if r["device_id"]==hb[0]["device_id"]}
+        exact_filter=device_filter|{"address_id":str(hb[0]["address_id"]),"role":"BACKUP"}
+        result=client.get(path,params=exact_filter,headers=headers)
+        assert result.status_code==200,result.text
+        assert {r["task_id"] for r in result.json()["items"]}=={r["task_id"] for r in hb}
+        assert client.get(path,params=exact_filter|{"role":"PRIMARY"},headers=headers).json()["items"]==[]
+        assert client.get(path,params=device_filter|{"address_id":"22"},headers=headers).status_code==409
+        assert client.get(path,params=query|{"device_id":"01"},headers=headers).status_code==409
+        assert client.get(path,params=query|{"address_id":"22","role":"BACKUP"},headers=headers).status_code==409
+        assert client.get(path,params=exact_filter|{"requested_launch_id":launch},headers=headers).status_code==409
         # Reading Raw after true new launch must not depend on a mounted owner.
         from hashlib import sha256
         from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task

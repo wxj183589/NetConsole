@@ -27,16 +27,25 @@ export interface PersistedTaskRow {
   quick_ping_fact_evidence: 'COMMITTED_HISTORY' | 'UNAVAILABLE' | null
   first_probe_received_at: string | null; last_probe_received_at: string | null
 }
+export type TaskHistoryTarget = {deviceId:IntegerWireId; addressId?:IntegerWireId; role?:'PRIMARY'|'BACKUP'}
 interface Result { site_id: string; launch_id: string; items: PersistedTaskRow[]; next_cursor: IntegerWireId | null; unknown_time_count: number }
 export async function readPersistedTaskHistory(scope: {siteId: string; launchId: string}, options: {
   operation: Operation | ''; state: State | ''; cursor: IntegerWireId | null; signal: AbortSignal
   time?: {kind:TaskHistoryTimeKind; from:string; before:string}
+  target?: TaskHistoryTarget
 }): Promise<Result> {
   if (!validIntegerId(scope.siteId) || !/^[a-f0-9]{32}$/.test(scope.launchId)) throw Error('局点范围无效')
   const params = new URLSearchParams({site_id:scope.siteId, requested_launch_id:scope.launchId, limit:'50'})
   if (options.operation) params.set('operation', options.operation)
   if (options.state) params.set('state', options.state)
   if (options.cursor !== null) params.set('before_session_id', String(options.cursor))
+  if (options.target) {
+    const {deviceId,addressId,role}=options.target
+    if (!integerQuickPingIdText(deviceId) || (addressId===undefined)!==(role===undefined) ||
+        addressId!==undefined && (!integerQuickPingIdText(addressId)||!role||!['PRIMARY','BACKUP'].includes(role))) throw Error('设备或地址范围无效')
+    params.set('device_id',String(deviceId))
+    if(addressId!==undefined) {params.set('address_id',String(addressId));params.set('role',role!)}
+  }
   if (options.time) {
     const {kind,from,before}=options.time
     if (!Object.hasOwn(taskHistoryTimeKinds,kind) || !Number.isFinite(Date.parse(from)) ||
@@ -56,6 +65,7 @@ export async function readPersistedTaskHistory(scope: {siteId: string; launchId:
     if (!id || previous !== null && BigInt(id) >= previous || !integerQuickPingIdText(row.task_id)
       || !Object.hasOwn(taskHistoryOperations,row.operation) || !Object.hasOwn(taskHistoryStates,row.state)
       || options.operation && row.operation !== options.operation || options.state && row.state !== options.state
+      || options.target && (String(row.device_id)!==String(options.target.deviceId) || options.target.addressId!==undefined && (String(row.address_id)!==String(options.target.addressId)||row.role!==options.target.role))
       || row.device_id !== null && !integerQuickPingIdText(row.device_id)
       || row.address_id !== null && !integerQuickPingIdText(row.address_id)
       || row.role !== null && !['PRIMARY','BACKUP'].includes(row.role)

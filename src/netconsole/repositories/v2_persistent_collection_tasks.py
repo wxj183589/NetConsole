@@ -1083,7 +1083,7 @@ def read_exact_persisted_task_raw(site, task_id:int, session_id:int, receipt_sha
 
 
 def read_persisted_task_page(site, *, operation=None, state=None, before_session_id=None, limit=50,
-                             time_kind=None, from_at=None, before_at=None):
+                             time_kind=None, from_at=None, before_at=None, device_id=None, address_id=None, target_role=None):
     """Read a bounded page from the existing Tasks owner, not live run state."""
     from netconsole.repositories.v2_integer_foundation import _verify_formal_quick_ping_schema
     from netconsole.core.v2_history_index_scope import history_epoch_millis
@@ -1114,6 +1114,12 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
         raise ValueError("bounded task page required")
     if before_session_id is not None:
         _positive(before_session_id, "before_session_id")
+    if device_id is not None:
+        _positive(device_id, "device_id")
+    if address_id is not None:
+        _positive(address_id, "address_id")
+    if (address_id is None) != (target_role is None) or address_id is not None and (device_id is None or target_role not in {"PRIMARY", "BACKUP"}):
+        raise ValueError("exact device/address/role scope required")
     items = []
     qp_targets = []
     raw_candidates = {}
@@ -1155,6 +1161,8 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
             elif tid != ct or (source, generation) != (cs, cg) or op not in _OPERATIONS:
                 raise ValueError("persisted task/session identity mismatch")
             if (operation is not None and op != operation) or (state is not None and persisted != state):
+                continue
+            if device_id is not None and device != device_id or address_id is not None and (address, role) != (address_id, target_role):
                 continue
             items.append(dict(session_id=sid, task_id=tid, operation=op, state=persisted, device_id=device,
                               address_id=address, role=role, admitted_at_ns=admitted, completed_at_ns=completed,
