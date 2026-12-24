@@ -1,11 +1,12 @@
 // @vitest-environment happy-dom
 import { mount,flushPromises } from '@vue/test-utils'
-import { it,expect,vi } from 'vitest'
+import { beforeEach,it,expect,vi } from 'vitest'
 import Workspace from './RailBaseDataNativeWorkspace.vue'
-const m=vi.hoisted(()=>({request:vi.fn(),confirm:vi.fn(),download:vi.fn(),scope:{siteId:'8',launchId:'a'.repeat(32)}}))
+const m=vi.hoisted(()=>({request:vi.fn(),confirm:vi.fn(),download:vi.fn(),scope:{siteId:'8',launchId:'a'.repeat(32)},listeners:new Set<(status:{state:string})=>void>()}))
 vi.mock('../../api/client',()=>({apiRequest:m.request}))
-vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({integerPersistentReadOnly:m.scope}),onPlatformRuntimeStatusChanged:()=>()=>undefined,downloadBackendResource:m.download}))
+vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({integerPersistentReadOnly:m.scope}),onPlatformRuntimeStatusChanged:(listener:(status:{state:string})=>void)=>{m.listeners.add(listener);return ()=>m.listeners.delete(listener)},downloadBackendResource:m.download}))
 vi.mock('../../components/feedback/useConfirm',()=>({useConfirm:()=>({confirm:m.confirm})}))
+beforeEach(()=>{vi.resetAllMocks();m.scope={siteId:'8',launchId:'a'.repeat(32)};m.listeners.clear();m.confirm.mockResolvedValue(true)})
 it('maintains native rail resources and verifies the registered station pair on readback',async()=>{
   const data={site_id:8,launch_id:m.scope.launchId,stations:[{org_id:1,name:'A',parent_org_id:10,parent_name:'Line 1'},{org_id:2,name:'A',parent_org_id:20,parent_name:'Line 2'}],segments:[] as {segment_id:number;from_org_id:number;to_org_id:number;from_station:string;to_station:string;direction:string}[],homes:[{org_id:4,name:'Depot',kind:'depot',parent_org_id:10,parent_name:'Line 1'},{org_id:5,name:'Depot',kind:'depot',parent_org_id:20,parent_name:'Line 2'}],vehicles:[] as {vehicle_id:number;fleet_code:string;home_org_id:number|null;home_name:string|null}[]}
   m.confirm.mockResolvedValue(true)
@@ -80,5 +81,103 @@ it('maintains native rail resources and verifies the registered station pair on 
   expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/organizations/4/retire?site_id=8'),expect.objectContaining({method:'DELETE'}))
   expect(wrapper.get('[table-id="rail-base-native-homes"]').text()).not.toContain('Line 1')
   expect(wrapper.get('[table-id="rail-base-native-homes"]').text()).toContain('Line 2')
+  wrapper.unmount()
+})
+
+function organizationData(name='Depot A') {
+  return {site_id:m.scope.siteId,launch_id:m.scope.launchId,stations:[],segments:[],
+    homes:[{org_id:4,name,kind:'depot',parent_org_id:10,parent_name:'Line'}],vehicles:[]}
+}
+function mountOrganizations(){
+  return mount(Workspace,{global:{stubs:{
+    ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},
+    ElAlert:{props:['title'],template:'<p>{{title}}</p>'},
+    ElTabs:{template:'<section><slot/></section>'},ElTabPane:{template:'<section><slot/></section>'},
+    ElInput:{props:['modelValue'],emits:['update:modelValue'],template:'<input :value="modelValue" @input="$emit(\'update:modelValue\',$event.target.value)"/>'},
+    ElSelect:true,ElOption:true,RouterLink:true,
+    ElDialog:{props:['modelValue'],template:'<section v-if="modelValue"><slot/><slot name="footer"/></section>'},
+    NcDataTable:{props:['data'],template:'<div>{{JSON.stringify(data)}}<slot v-for="row in data" name="cell-actions" :row="row"/></div>'},
+  }}})
+}
+function organizationFixture(){
+  const data=organizationData()
+  m.request.mockImplementation(async(path:string)=>path.includes('/ready')
+    ?{site_id:m.scope.siteId,launch_id:m.scope.launchId,status:'ready',rail_vehicle_create_enabled:true}
+    :path.includes('/organizations/')?{site_id:m.scope.siteId,launch_id:m.scope.launchId,org_id:4,retired:true}:data)
+  return data
+}
+async function organizationAction(wrapper:ReturnType<typeof mountOrganizations>,action:'rename'|'retire'){
+  if(action==='rename'){
+    await wrapper.findAll('button').find(button=>button.text()==='修改名称')!.trigger('click')
+    await wrapper.findAll('input').at(-1)!.setValue('Depot renamed')
+  }
+  return wrapper.findAll('button').find(button=>button.text()===(action==='rename'?'保存名称':'安全退役'))!
+}
+
+it.each(['rename','retire'] as const)('prevents duplicate organization %s while confirmation is pending',async action=>{
+  organizationFixture()
+  const wrapper=mountOrganizations();await flushPromises()
+  let accept!:(value:boolean)=>void
+  m.confirm.mockReturnValueOnce(new Promise<boolean>(resolve=>{accept=resolve}))
+  const button=await organizationAction(wrapper,action)
+  await button.trigger('click');await flushPromises()
+  await button.trigger('click');await flushPromises()
+  expect(m.confirm).toHaveBeenCalledTimes(1)
+  accept(true);await flushPromises()
+  expect(m.request.mock.calls.filter(([path])=>String(path).includes('/organizations/'))).toHaveLength(1)
+  wrapper.unmount()
+})
+
+it.each(['rename','retire'] as const)('releases the organization %s lock after cancellation',async action=>{
+  organizationFixture()
+  const wrapper=mountOrganizations();await flushPromises()
+  m.confirm.mockResolvedValueOnce(false)
+  const button=await organizationAction(wrapper,action)
+  await button.trigger('click');await flushPromises()
+  expect(m.request.mock.calls.filter(([path])=>String(path).includes('/organizations/'))).toHaveLength(0)
+  expect(wrapper.findAll('button').find(item=>item.text()==='刷新')!.element.disabled).toBe(false)
+  await button.trigger('click');await flushPromises()
+  expect(m.confirm).toHaveBeenCalledTimes(2)
+  expect(m.request.mock.calls.filter(([path])=>String(path).includes('/organizations/'))).toHaveLength(1)
+  wrapper.unmount()
+})
+
+it.each(['rename','retire'] as const)('does not dispatch organization %s after a site switch during confirmation',async action=>{
+  organizationFixture()
+  const wrapper=mountOrganizations();await flushPromises()
+  let accept!:(value:boolean)=>void
+  m.confirm.mockReturnValueOnce(new Promise<boolean>(resolve=>{accept=resolve}))
+  const button=await organizationAction(wrapper,action)
+  await button.trigger('click');await flushPromises()
+  m.scope={siteId:'9',launchId:'b'.repeat(32)}
+  for(const listener of m.listeners)listener({state:'ready'})
+  await flushPromises()
+  accept(true);await flushPromises()
+  expect(m.request.mock.calls.filter(([path])=>String(path).includes('/organizations/'))).toHaveLength(0)
+  expect(wrapper.text()).not.toContain('基础组织已修改')
+  expect(wrapper.text()).not.toContain('基础组织已安全退役')
+  wrapper.unmount()
+})
+
+it('ignores the retired organization readback after rebinding to another site',async()=>{
+  const old=organizationFixture()
+  const wrapper=mountOrganizations();await flushPromises()
+  let finish!:(value:ReturnType<typeof organizationData>)=>void
+  const pending=new Promise<ReturnType<typeof organizationData>>(resolve=>{finish=resolve})
+  m.request.mockImplementation(async(path:string)=>{
+    if(path.includes('/ready'))return {site_id:m.scope.siteId,launch_id:m.scope.launchId,status:'ready',rail_vehicle_create_enabled:true}
+    if(path.includes('/organizations/'))return {site_id:'8',launch_id:old.launch_id,org_id:4,retired:true}
+    if(path.includes('site_id=8'))return pending
+    return organizationData('Site B Depot')
+  })
+  const button=await organizationAction(wrapper,'retire')
+  await button.trigger('click');await flushPromises()
+  m.scope={siteId:'9',launchId:'b'.repeat(32)}
+  for(const listener of m.listeners)listener({state:'ready'})
+  await flushPromises()
+  expect(wrapper.text()).toContain('Site B Depot')
+  finish({...old,homes:[]});await flushPromises()
+  expect(wrapper.text()).toContain('Site B Depot')
+  expect(wrapper.text()).not.toContain('基础组织已安全退役')
   wrapper.unmount()
 })
