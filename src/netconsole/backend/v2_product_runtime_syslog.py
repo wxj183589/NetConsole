@@ -215,7 +215,7 @@ class ProductRuntimeSyslog:
                 return "START_UNCONFIRMED"
             return "RESTARTED" if self.state == "RUNNING" else "RESTARTED_PARTIAL"
 
-    def _prepare(self):
+    def _prepare(self, *, before_unclosed=None):
         runtime, p = self._runtime, self._runtime.pins
         with runtime.hold_site() as (site, root, held), runtime.hold_local_source(site) as identity, hold_profile(runtime) as (control, _, local, profile_id):
             if identity != local or profile_id != runtime._local_profile_id:
@@ -250,6 +250,9 @@ class ProductRuntimeSyslog:
                         if match:
                             ids=tuple(require_id(int(value)) for value in match.groups())
                             high = max(high,*ids)
+                            # The page cursor never limits allocation high-water discovery.
+                            if before_unclosed is not None and ids[0] >= before_unclosed:
+                                continue
                             # Candidate only; later recheck allocation, old
                             # launch, bound Task, receipt, marker absence under
                             # the exclusive native lease before any update.
@@ -306,7 +309,10 @@ class ProductRuntimeSyslog:
             from netconsole.backend.v2_persistent_collection_admission import catalog_disk_resource_status
             if catalog_disk_resource_status(self._runtime.enrollment.root)["action"] in {"STOP_CAPTURE", "HOLD_NEW_CAPTURE"}:
                 raise RuntimeError("new Syslog capture paused by disk safety budget")
-            from netconsole.backend.v2_product_runtime_syslog_history import recover_latest_closed_syslog_finalization, recover_latest_unclosed_syslog_tasks
+            from netconsole.backend.v2_product_runtime_syslog_history import (
+                _read_recovery_checkpoint, _save_recovery_checkpoint,
+                recover_latest_closed_syslog_finalization, recover_latest_unclosed_syslog_tasks,
+            )
             try:
                 self._finalization_recovery = recover_latest_closed_syslog_finalization(
                     self._runtime)
@@ -314,11 +320,24 @@ class ProductRuntimeSyslog:
                 # New independently allocated capture can continue even if
                 # prior historical finalization is blocked or lacks evidence.
                 self._finalization_recovery = {"state":"UNCONFIRMED", "promoted_segments":0}
-            raw, owner, unclosed, more_runs = self._prepare()
             try:
-                abandoned = recover_latest_unclosed_syslog_tasks(self._runtime, unclosed, more_runs)
+                before, scope, prior, _ = _read_recovery_checkpoint(self._runtime, abandoned=True)
+            except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                before = scope = None
+            raw, owner, unclosed, more_runs = self._prepare(before_unclosed=before)
+            try:
+                abandoned = recover_latest_unclosed_syslog_tasks(self._runtime, unclosed, more_runs or before is not None)
             except (OSError,RuntimeError,TypeError,ValueError,sqlite3.DatabaseError):
                 abandoned={"abandoned_recovery_state":"UNCONFIRMED","abandoned_confirmed_segments":0,"abandoned_more_segments":True}
+            else:
+                if before is not None and not unclosed:
+                    abandoned.update(abandoned_recovery_state="UNCONFIRMED", abandoned_more_segments=True)
+                if scope is not None and (prior is not None or more_runs):
+                    try:
+                        # Rotate back to newer runs after the last bounded page.
+                        _save_recovery_checkpoint(self._runtime, scope, prior, unclosed[-1] if more_runs else None, abandoned=True)
+                    except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                        abandoned.update(abandoned_recovery_state="UNCONFIRMED", abandoned_more_segments=True)
             self._finalization_recovery.update(abandoned)
             resources = ExitStack()
             try:
