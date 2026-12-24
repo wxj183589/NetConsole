@@ -1,4 +1,7 @@
+// @vitest-environment happy-dom
+import { mount } from '@vue/test-utils'
 import { expect, it } from 'vitest'
+import GroundHistoryQualitySummary from './GroundHistoryQualitySummary.vue'
 import { summarizeHistoryQuality, type QualityTarget } from './nativeHistoryQuality'
 import type { VerifiedPageProbe } from './nativeHistoryPageProbeEvidence'
 
@@ -56,7 +59,7 @@ it.each<[string, Partial<VerifiedPageProbe>]>([
     probe(primary,1n,null,{returned:true,originSlot:{run:'8',sequence:4n}}),
     probe(primary,1n,null,{returned:true,collection:'4',originSlot:{run:'8',sequence:5n},...extra}),
   ])
-  expect(row).toMatchObject({total:2,missingReplies:2,continuityKnown:true,missingSequences:0n,runs:[]})
+  expect(row).toMatchObject({total:2,missingReplies:2,continuityKnown:false,missingSequences:null,runs:[]})
 })
 
 it('does not join repeated Quick Ping sequence numbers across tasks in one session', () => {
@@ -67,4 +70,34 @@ it('does not join repeated Quick Ping sequence numbers across tasks in one sessi
   ])
   expect(rows).toHaveLength(1)
   expect(rows[0]).toMatchObject({ missingSequences:1n, runs:[{count:2,first:{task:'7',sequence:1n},last:{task:'7',sequence:2n}}] })
+})
+
+it('retains a verified single timeout without claiming measured sequence continuity', () => {
+  const [row] = summarizeHistoryQuality([primary], [probe(primary, 9n, null)])
+  expect(row).toMatchObject({ total:1, missingReplies:1, continuityKnown:false, missingSequences:null, runs:[] })
+  expect(row!.lossEvents.map(event => event.sequence)).toEqual([9n])
+})
+
+it('distinguishes zero measured sequence gaps from no comparable slots across local collections or tasks', () => {
+  const [heartbeat, quickRow] = summarizeHistoryQuality([primary, quick], [
+    probe(primary, 1n, null), probe(primary, 2n, 20, { collection:'5' }),
+    probe(quick, 0n, null, { task:'6' }), probe(quick, 1n, null, { task:'7' }),
+  ])
+  expect(heartbeat).toMatchObject({ total:2, missingReplies:1, rttCount:1, continuityKnown:false, missingSequences:null, runs:[] })
+  expect(quickRow).toMatchObject({ total:2, missingReplies:2, continuityKnown:false, missingSequences:null, runs:[] })
+  const [measured] = summarizeHistoryQuality([primary], [probe(primary, 1n, null), probe(primary, 2n, 20)])
+  expect(measured).toMatchObject({ total:2, missingReplies:1, rttCount:1, continuityKnown:true, missingSequences:0n, runs:[] })
+})
+
+it('displays an exact timeout alongside indeterminate continuity until a comparable probe is present', async () => {
+  const timeout = { proof:probe(primary, 1n, null) }
+  const wrapper = mount(GroundHistoryQualitySummary, { props:{targets:[primary],rows:[timeout],contextDisabled:false} })
+  try {
+    const cells = () => wrapper.findAll('tbody > tr:first-child td').map(cell => cell.text())
+    expect(wrapper.get('[data-testid="quality-loss"]').text()).toBe('1 / 1')
+    expect(cells().slice(-2)).toEqual(['不可判定','不可判定'])
+    await wrapper.setProps({rows:[timeout,{proof:probe(primary, 2n, 20)}]})
+    expect(wrapper.get('[data-testid="quality-loss"]').text()).toBe('1 / 2')
+    expect(cells().slice(-2)).toEqual(['0','0'])
+  } finally { wrapper.unmount() }
 })

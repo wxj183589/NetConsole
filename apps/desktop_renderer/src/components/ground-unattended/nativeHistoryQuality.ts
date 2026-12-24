@@ -60,6 +60,7 @@ function summarizeLane(key: string, target: QualityTarget, returned: boolean | n
     entries.push({ probe, sequence: identity.sequence })
     streams.set(stream, entries)
   }
+  continuityKnown &&= [...streams.values()].some(entries => entries.length > 1)
   let missingSequences = 0n
   const runs: { first: VerifiedPageProbe; last: VerifiedPageProbe; count: number }[] = []
   for (const entries of continuityKnown ? streams.values() : []) {
