@@ -685,13 +685,33 @@ class AcMeshLinkQueryService:
     def list_latest_snapshots_by_controller(
         self, site_id: str
     ) -> list[AcMeshSnapshotDTO]:
-        page = self.list_recent_snapshots(
-            site_id,
-            page=1,
-            page_size=100,
-        )
+        db_path = self._snapshot_db_path(site_id)
+        if not db_path.is_file():
+            return []
+        with closing(self._connect(db_path)) as conn:
+            if not self._table_exists(conn, "vehicle_mr_online_snapshots"):
+                return []
+            rows = conn.execute(
+                """
+                SELECT *
+                FROM (
+                    SELECT snapshot.*, session.ac_device_id, session.ac_name,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY COALESCE(CAST(session.ac_device_id AS TEXT), '')
+                               ORDER BY snapshot.local_time DESC, snapshot.id DESC
+                           ) AS controller_rank
+                    FROM vehicle_mr_online_snapshots snapshot
+                    LEFT JOIN vehicle_mr_online_sessions session
+                        ON session.session_id = snapshot.session_id
+                ) ranked
+                WHERE controller_rank = 1
+                ORDER BY local_time DESC, id DESC
+                """
+            ).fetchall()
+        devices = self._device_rows(site_id)
         latest: dict[str, AcMeshSnapshotDTO] = {}
-        for snapshot in page.items:
+        for row in rows:
+            snapshot = self._snapshot_dto(site_id, dict(row), devices)
             latest.setdefault(str(snapshot.controller_id or ""), snapshot)
         return list(latest.values())
 
