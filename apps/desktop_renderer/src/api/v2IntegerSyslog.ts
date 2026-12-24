@@ -92,9 +92,9 @@ export interface IntegerSyslogHistoryFact {
   address_id: IntegerWireId | null
   mapping_state: string
   parse_state: string
-  format: string
-  priority: number
-  message: string
+  format: string | null
+  priority: number | null
+  message: string | null
   reported_time_text: string | null
   device_time_with_offset: string | null
   radio_event?: IntegerSyslogRadioEvent | null
@@ -218,10 +218,15 @@ export function getIntegerSyslogHistory(
     let last = BigInt(after ?? '-1')
     for (const item of page.items) {
       if (!item || !/^[0-9]+$/.test(String(item.sequence)) || BigInt(String(item.sequence)) <= last
-        || typeof item.message !== 'string' || typeof item.transport !== 'string'
+        || typeof item.transport !== 'string'
         || typeof item.source_ip !== 'string' || !Number.isInteger(item.source_port)
         || typeof item.received_ns !== 'string' || !/^\d+$/.test(item.received_ns)
-        || !Number.isInteger(item.priority)) throw new Error('Host 返回的 Syslog History 记录无效')
+        || (item.parse_state === 'UNINTERPRETED'
+          ? item.format !== null || item.priority !== null || item.message !== null
+          : item.parse_state !== 'PARSED' || typeof item.format !== 'string' || typeof item.message !== 'string'
+            || (item.priority !== null && (!Number.isInteger(item.priority) || item.priority < 0 || item.priority > 191)))) {
+        throw new Error('Host 返回的 Syslog History 记录无效')
+      }
       last = BigInt(String(item.sequence))
     }
     if (page.has_more ? page.items.length !== limit || String(page.next_cursor) !== String(last) : page.next_cursor !== null) {
