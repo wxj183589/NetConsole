@@ -17,9 +17,11 @@ from netconsole.backend import v2_product_local_source as profile
 from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
 from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
+from netconsole.backend.v2_persistent_trackside_ap import install_persistent_trackside_ap_route
 from netconsole.backend.v2_product_runtime_mesh import runtime_finite_private_command
 from netconsole.backend.v2_product_runtime_optical import ProductRuntimeOpticalCoordinator
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.core.v2_integer_identity import SourceDeviceKey
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation
@@ -1269,8 +1271,35 @@ def test_local_optical_history_reopens_original_values_and_exact_receipt_without
 
 
 def test_native_optical_cold_current_refuses_unconfirmed_projection(ordinary,monkeypatch):
+    from io import BytesIO
+    from openpyxl import load_workbook
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task,read_collection_raw_evidence
+    from netconsole.repositories.v2_persistent_fit_ap_optical import _publish_verified_fit_ap_optical
+    from netconsole.repositories.v2_persistent_switch_lldp import _publish_verified_switch_lldp
+    from netconsole.repositories.v2_persistent_switch_ports import publish_switch_port_snapshot
     f=ordinary;site=f.site
+    site.register_management_address(f.ap,"PRIMARY","192.0.2.93")
+    switch=site.register_device("TEST trackside switch",kind="switch")
+    switch_address=site.register_management_address(switch,"PRIMARY","192.0.2.94")
+    source=site.register_source("TEST independent switch collector")
+    generation=site.enroll_source_generation(source)
+    site.bind_source_device(SourceDeviceKey(source,generation,1),switch)
+    peer={"neighbor_ip":"192.0.2.93","local_interface":"GE1/0/1","neighbor_mac":"00:11:22:33:44:55"}
+    switch_scope=_ReadOnlySite(site.directory,site.site_id,Event())
+    _publish_verified_switch_lldp(switch_scope,(switch,switch_address,source,generation,100,"a"*64,json.dumps([peer])))
+    publish_switch_port_snapshot(switch_scope,task_id=1,session_id=1,device_id=switch,address_id=switch_address,
+        source_id=source,generation_id=generation,observed_at_ns=110,evidence="b"*64,
+        ports=[{"interface_name":"GE1/0/1","link_status":"UP","rx_power":"-3.4",
+                "neighbor_ip":peer["neighbor_ip"],"neighbor_mac":peer["neighbor_mac"]}])
+    peer_ac=site.register_device("TEST imported AC",kind="ac")
+    peer_ap=site.register_device("TEST imported AP",kind="fit_ap")
+    site.enroll_fit_ap(peer_ap,peer_ac)
+    peer_address=site.register_management_address(peer_ap,"BACKUP","192.0.2.95")
+    site.bind_source_device(SourceDeviceKey(source,generation,2),peer_ac)
+    site.bind_source_device(SourceDeviceKey(source,generation,3),peer_ap)
+    assert _publish_verified_fit_ap_optical(switch_scope,((
+        peer_ap,peer_address,"GE1/0/1",peer_ac,source,generation,120,-9.5,-4.0,"c"*64,
+    ),))
     budget=ResourceBudget()
     def new_owner(runtime):
         return ProductRuntimeOpticalCoordinator(runtime,"FIT_AP_OPTICAL",budget=budget,
@@ -1283,16 +1312,70 @@ def test_native_optical_cold_current_refuses_unconfirmed_projection(ordinary,mon
         app.add_middleware(DesktopSessionMiddleware,token="b"*32)
         view=_ReadOnlySite(site.directory,site.site_id,Event(),domains=("static",))
         install_persistent_fit_ap_optical_route(app,view,runtime.launch_id,runtime_owner=owner,scheduler=scheduler)
+        install_persistent_trackside_ap_route(app,view,runtime.launch_id,runtime=runtime)
         return app
     path="/api/v2/integer/catalog/fit-ap-optical"
     params={"site_id":str(site.site_id),"requested_launch_id":f.launch,"fit_ap_id":str(f.ap),"address_id":str(f.backup)}
     headers={DESKTOP_SESSION_HEADER:"b"*32}
+
+    def trackside(client, launch_id=f.launch, *, fit_ap_id=f.ap, **filters):
+        response=client.get("/api/v2/integer/catalog/trackside-ap",params={
+            "site_id":str(site.site_id),"requested_launch_id":launch_id,**filters,
+        },headers=headers)
+        assert response.status_code==200,response.text
+        assert response.json()["facts_status"]=="available"
+        return next((row for row in response.json()["items"] if row["fit_ap_id"]==fit_ap_id),None)
+
+    def workbook_rows(client, launch_id, **scope):
+        response=client.get("/api/v2/integer/catalog/trackside-ap/export",params={
+            "site_id":str(site.site_id),"requested_launch_id":launch_id,**scope,
+        },headers=headers)
+        assert response.status_code==200,response.text[:200]
+        with closing(load_workbook(BytesIO(response.content),read_only=True)) as workbook:
+            return list(workbook["轨旁AP业务"].values)[1:],list(workbook["观测证据"].values)[1:]
+
+    def assert_trackside_unavailable(client, launch_id=f.launch, *, profile_available=True):
+        row=trackside(client,launch_id)
+        assert row["ap_optical_state"]=="unavailable",row
+        assert row["ap_rx_power"] is None and row["ap_optical_observed_at_ns"] is None
+        assert row["association_state"]=="reported_ip_match" and row["switch_device_id"]==switch
+        assert row["lldp_observed_at_ns"]=="100" and row["switch_port_observed_at_ns"]=="110"
+        assert row["link_status"]=="UP" and row["switch_rx_power"]==-3.4 and row["updated_at"]=="110"
+        assert trackside(client,launch_id,optical_state="unavailable")==row
+        assert trackside(client,launch_id,optical_state="observed") is None
+        if profile_available:
+            assert trackside(client,launch_id,fit_ap_id=peer_ap,optical_state="observed")["ap_rx_power"]==-9.5
+        rows,evidence=workbook_rows(client,launch_id,mode="selected",selected_ids=str(f.ap))
+        assert len(rows)==len(evidence)==1 and rows[0][7]==-3.4 and rows[0][9] is None
+        assert evidence[0][4:9]==("reported_ip_match","unavailable","100",None,"110")
+        assert workbook_rows(client,launch_id,mode="filtered",ap_name=row["ap_name"],optical_state="observed")==([],[])
+
+    pin_profile=profile._pin_raw_object
+
+    def missing_profile(root, path, *args, **kwargs):
+        if path==f.profile_path:
+            raise FileNotFoundError(path)
+        return pin_profile(root,path,*args,**kwargs)
+
+    with monkeypatch.context() as absent:
+        absent.setattr(profile,"_pin_raw_object",missing_profile)
+        unconfigured=admission_module.ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,"f"*32)
+        assert unconfigured.local_source_state()=="SETUP_REQUIRED"
+        with open_catalog_collection_scheduler() as scheduler,TestClient(app_for(unconfigured,new_owner(unconfigured),scheduler)) as client:
+            assert trackside(client,unconfigured.launch_id,fit_ap_id=peer_ap,optical_state="observed")["ap_rx_power"]==-9.5
+            assert trackside(client,unconfigured.launch_id)["ap_optical_state"]=="not_observed"
+
     prepare(f.coordinator,"b"*32)
     with open_catalog_collection_scheduler() as scheduler,TestClient(app_for(f.runtime,f.coordinator,scheduler)) as client:
         first=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-optical-request":"b"*32})
         assert first.status_code==200 and first.json()["status"]=="observed",first.text
         first_task=int(first.json()["task_id"])
         assert client.get(path,params=params,headers=headers).json()["items"][0]["rx_dbm"]==-7.55
+        observed=trackside(client,optical_state="observed")
+        assert observed["ap_optical_state"]=="observed" and observed["ap_rx_power"]==-7.55
+        with monkeypatch.context() as absent:
+            absent.setattr(profile,"_pin_raw_object",missing_profile)
+            assert_trackside_unavailable(client,profile_available=False)
         with f.runtime.hold_site() as (native_site,_,__):
             prior=read_collection_raw_evidence(native_site,first_task)
         with closing(site._open("dynamic",writable=True)) as db,db:
@@ -1300,14 +1383,22 @@ def test_native_optical_cold_current_refuses_unconfirmed_projection(ordinary,mon
             db.execute("UPDATE fit_ap_optical_current SET evidence=? WHERE fit_ap_id=? AND address_id=?",("0"*64,f.ap,f.backup))
         try:
             assert client.get(path,params=params,headers=headers).status_code==503
+            assert_trackside_unavailable(client)
         finally:
             with closing(site._open("dynamic",writable=True)) as db,db:
                 db.execute("UPDATE fit_ap_optical_current SET evidence=?,rx_dbm=? WHERE fit_ap_id=? AND address_id=?",(old_evidence,old_rx+1,f.ap,f.backup))
         try:
             assert client.get(path,params=params,headers=headers).status_code==503
+            assert_trackside_unavailable(client)
         finally:
             with closing(site._open("dynamic",writable=True)) as db,db:
                 db.execute("UPDATE fit_ap_optical_current SET rx_dbm=? WHERE fit_ap_id=? AND address_id=?",(old_rx,f.ap,f.backup))
+        raw=site.directory/"raw"/prior[0].raw_locator
+        raw.write_bytes(prior[1]+b"changed")
+        try:
+            assert_trackside_unavailable(client)
+        finally:
+            raw.write_bytes(prior[1])
         assert client.get(path,params=params,headers=headers).status_code==200
         publish=optical.publish_native_fit_ap_optical
         def commit_then_fail(projection,*,stop=None):
@@ -1331,12 +1422,13 @@ def test_native_optical_cold_current_refuses_unconfirmed_projection(ordinary,mon
     cold=new_owner(restart)
     before={p:p.read_bytes() for p in site.directory.rglob("*") if p.is_file()}
     with open_catalog_collection_scheduler() as scheduler,TestClient(app_for(restart,cold,scheduler)) as client:
+        assert_trackside_unavailable(client,restart.launch_id)
         response=client.get(path,params=params|{"requested_launch_id":restart.launch_id},headers=headers)
         assert response.status_code==503,response.text
         with restart.hold_site() as (native_site,_,__):
             assert read_collection_raw_evidence(native_site,first_task)==prior
             assert read_collection_raw_evidence(native_site,failed_task)==retained
-    assert all(p.read_bytes()==value for p,value in before.items())
+    assert {p:p.read_bytes() for p in site.directory.rglob("*") if p.is_file()}==before
     # No automatic repair. Explicit new positive collection recovers Current.
     monkeypatch.setattr(optical,"publish_native_fit_ap_optical",publish)
     final=admission_module.ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,"e"*32)
@@ -1349,6 +1441,7 @@ def test_native_optical_cold_current_refuses_unconfirmed_projection(ordinary,mon
         with final.hold_site() as (native_site,_,__):
             third_proof=read_collection_raw_evidence(native_site,third_task)
         assert client.get(path,params=query,headers=headers).json()["items"][0]["rx_dbm"]==-7.55
+        assert trackside(client,final.launch_id,optical_state="observed")["ap_rx_power"]==-7.55
         # Synthetic same-time unrelated terminal row must not be mistaken
         # for the receipt. Two matching receipt digests must be refused.
         with closing(site._open("history",writable=True)) as db,db:

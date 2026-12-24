@@ -251,7 +251,8 @@ def _zero_switch_rows(dynamic):
     ), _MAX_EVIDENCE)
 
 
-def _read_current(static, dynamic, site_id, page, *, page_addresses=None, matching=None, zero=None,qualified=False,port_index=None):
+def _read_current(static, dynamic, site_id, page, *, page_addresses=None, matching=None, zero=None, qualified=False,
+                  port_index=None, _verify_optical=None):
     if not qualified:
         _qualify_lldp(dynamic, site_id)
         _qualify_optical(dynamic, site_id)
@@ -332,19 +333,35 @@ def _read_current(static, dynamic, site_id, page, *, page_addresses=None, matchi
             candidates[ap][key] = old[0], old[1], None
 
     reported_optical = defaultdict(list)
+    optical_groups = defaultdict(list)
     for ap, address, interface, ac, source, generation, stamp, rx, tx, proof in optical:
-        require_id(stamp)
+        qualified_candidate = (
+            page_ac[ap] == ac and devices.get(ac, (None, None))[1] == "ac"
+            and (ap, address) in addresses and (ap, source, generation) in bindings and (ac, source, generation) in bindings
+        )
+        if _verify_optical is not None and not qualified_candidate:
+            continue
         if (
-            type(proof) is not str or not _PROOF.fullmatch(proof)
+            type(stamp) is not int or stamp <= 0 or type(proof) is not str or not _PROOF.fullmatch(proof)
             or rx is not None and (type(rx) not in (int, float) or not math.isfinite(rx))
             or tx is not None and (type(tx) not in (int, float) or not math.isfinite(tx))
         ):
-            raise ValueError("invalid stored AP optical observation")
-        if (
-            page_ac[ap] == ac and devices.get(ac, (None, None))[1] == "ac"
-            and (ap, address) in addresses and (ap, source, generation) in bindings and (ac, source, generation) in bindings
-        ):
+            if _verify_optical is None:
+                raise ValueError("invalid stored AP optical observation")
+            reported_optical[ap] = None
+            continue
+        if _verify_optical is not None:
+            optical_groups[ap, address].append((interface, ac, source, generation, stamp, rx, tx))
+        elif qualified_candidate:
             reported_optical[ap].append((stamp, rx))
+    for (ap, address), observations in optical_groups.items():
+        if ap in reported_optical and reported_optical[ap] is None:
+            continue
+        if _verify_optical(ap, address, observations):
+            reported_optical[ap].extend((row[4], row[5]) for row in observations)
+        else:
+            # Don't let a failed candidate promote a remaining candidate to unique.
+            reported_optical[ap] = None
     try:
         switch_ports = _switch_port_evidence(dynamic, site_id, candidates, ambiguous, is_current_switch,port_index=port_index)
     except (OSError, ValueError, sqlite3.DatabaseError):
@@ -449,7 +466,7 @@ def _project_page(rows,limit,evidence=None,*,static=None):
         association = "unavailable" if not facts_available else (
             "ambiguous" if ap in ambiguous or len(ll) > 1 else "reported_ip_match" if len(ll) == 1 else "not_observed"
         )
-        optical_state = "unavailable" if not facts_available else (
+        optical_state = "unavailable" if not facts_available or optics is None else (
             "ambiguous" if len(optics) > 1 else "not_observed" if not optics else
             "rx_unavailable" if optics[0][1] is None else "observed"
         )
@@ -515,7 +532,7 @@ def read_trackside_ap_business(
     site, *, after_id: int | None = None, limit: int = _MAX_PAGE,
     ap_name: str | None = None, station: str | None = None, station_id: int | None = None,
     organization_id: int | None = None, include_descendants: bool = False, selected_ids: tuple[int,...] = (),
-    optical_state=None, association_state=None,
+    optical_state=None, association_state=None, _verify_optical=None,
 ) -> dict:
     """One exact site page. Static rows remain visible even if Dynamic is unavailable."""
     validate_trackside_ap_evidence_filters(optical_state, association_state)
@@ -524,7 +541,8 @@ def read_trackside_ap_business(
             raise ValueError("explicit selected APs cannot be combined with evidence filters")
         return _read_filtered_trackside_ap_business(site,after_id=after_id,limit=limit,
             ap_name=ap_name,station=station,station_id=station_id,organization_id=organization_id,
-            include_descendants=include_descendants,optical_state=optical_state,association_state=association_state)
+            include_descendants=include_descendants,optical_state=optical_state,association_state=association_state,
+            _verify_optical=_verify_optical)
     options=_read_options(site,after_id=after_id,limit=limit,ap_name=ap_name,station=station,station_id=station_id,
         organization_id=organization_id,include_descendants=include_descendants,selected_ids=selected_ids)
     with closing(site._open("static")) as static:
@@ -535,7 +553,7 @@ def read_trackside_ap_business(
             try:
                 with closing(site._open("dynamic")) as dynamic:
                     _begin_read(dynamic)
-                    evidence=_read_current(static,dynamic,site.site_id,rows[:limit])
+                    evidence=_read_current(static,dynamic,site.site_id,rows[:limit],_verify_optical=_verify_optical)
             except (OSError,ValueError,sqlite3.DatabaseError):
                 pass # Explicit Static-only; unavailable evidence is not zero.
         return _project_page(rows,limit,evidence,static=static)
@@ -581,7 +599,7 @@ def _window_matches(dynamic,addresses):
 
 
 def iter_trackside_ap_snapshot_pages(site,*,ap_name=None,station=None,station_id=None,organization_id=None,
-                                     include_descendants=False,selected_ids=(),after_id=None,max_scan=None):
+                                     include_descendants=False,selected_ids=(),after_id=None,max_scan=None,_verify_optical=None):
     """Bounded projection iterator under the caller's held native site scope.
 
     Export requires an exclusive closed scope; live evidence filtering
@@ -625,7 +643,8 @@ def iter_trackside_ap_snapshot_pages(site,*,ap_name=None,station=None,station_id
                 for (rows,limit),page_addresses,matching in zip(window,addresses,matches,strict=True):
                     if not site.active():raise PermissionError("trackside AP snapshot lease ended")
                     evidence=_read_current(static,dynamic,site.site_id,rows[:limit],
-                        page_addresses=page_addresses,matching=matching,zero=zero,qualified=True,port_index=port_index)
+                        page_addresses=page_addresses,matching=matching,zero=zero,qualified=True,port_index=port_index,
+                        _verify_optical=_verify_optical)
                     yield _project_page(rows,limit,evidence,static=static)
     except (OSError,ValueError,sqlite3.DatabaseError) as exc:
         if isinstance(exc,(PermissionError,TracksideEvidenceScopeLimit)):raise
@@ -633,7 +652,7 @@ def iter_trackside_ap_snapshot_pages(site,*,ap_name=None,station=None,station_id
 
 
 
-def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state, association_state, **scope):
+def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state, association_state, _verify_optical=None, **scope):
     """Keyset paging of the same native projection as scoped workbook export.
 
     Within one request, all examined observations come from one bounded read
@@ -670,7 +689,8 @@ def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state
 
     if "dynamic" in site.domains:
         try:
-            return collect(iter_trackside_ap_snapshot_pages(site,after_id=after_id,max_scan=_MAX_FILTER_SCAN,**scope))
+            return collect(iter_trackside_ap_snapshot_pages(site,after_id=after_id,max_scan=_MAX_FILTER_SCAN,
+                _verify_optical=_verify_optical,**scope))
         except TracksideEvidenceScopeLimit:
             raise
         except (OSError,ValueError,sqlite3.DatabaseError):
