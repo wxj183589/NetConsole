@@ -190,6 +190,48 @@ def test_ground_syslog_tcp_keeps_idle_device_connection(tmp_path):
     assert [base64.b64decode(row["raw_bytes_base64"]) for row in records] == [marker]
 
 
+def test_ground_syslog_partial_worker_start_releases_listeners_and_can_restart(
+    tmp_path, monkeypatch
+):
+    repository = GroundUnattendedRepository(tmp_path / "ground" / "index.sqlite", site_id="site-a")
+    receiver = SyslogUdpReceiver(repository=repository, site_id="site-a")
+    port = _dual_transport_port()
+    original_start = threading.Thread.start
+    start_options = {
+        "run_id": "startup-retry",
+        "run_date": "2026-12-24",
+        "active_dir": tmp_path / "ground" / "active" / "2026-12-24",
+        "listen_host": "127.0.0.1",
+        "listen_port": port,
+        "tcp_enabled": True,
+        "queue_capacity": 100,
+        "flush_records": 100,
+        "flush_interval_seconds": 0.05,
+        "event_batch_size": 500,
+        "event_batch_interval_seconds": 0.05,
+    }
+
+    def fail_tcp_worker_start(thread):
+        if thread.name == "ground-syslog-tcp-site-a":
+            raise RuntimeError("simulated TCP worker start failure")
+        original_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_tcp_worker_start)
+    with pytest.raises(RuntimeError, match="simulated TCP worker start failure"):
+        receiver.start(**start_options)
+
+    monkeypatch.setattr(threading.Thread, "start", original_start)
+    for socket_type in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        with socket.socket(socket.AF_INET, socket_type) as probe:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            probe.bind(("127.0.0.1", port))
+
+    receiver.start(**start_options)
+    stopped = receiver.stop(timeout_seconds=5)
+    assert stopped["success"], stopped
+
+
 def test_existing_projection_history_gains_indexed_raw_replay_lookup(tmp_path: Path) -> None:
     repository = GroundUnattendedRepository(tmp_path / "index.sqlite", site_id="site-a")
     # Simulate an existing database, including duplicate legacy raw identities:

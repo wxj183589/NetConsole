@@ -1547,17 +1547,37 @@ class SyslogUdpReceiver:
                 name=f"ground-syslog-process-{self.site_id}",
                 daemon=True,
             )
-            self._writer_thread.start()
-            self._process_thread.start()
-        self._recv_thread.start()
-        if self._tcp_server is not None:
-            self._tcp_thread = threading.Thread(
-                target=self._tcp_server.serve_forever,
-                kwargs={"poll_interval": 0.1},
-                name=f"ground-syslog-tcp-{self.site_id}",
-                daemon=True,
-            )
-            self._tcp_thread.start()
+        started_threads: list[threading.Thread] = []
+        try:
+            if self._writer_thread is not None:
+                self._writer_thread.start()
+                started_threads.append(self._writer_thread)
+            if self._process_thread is not None:
+                self._process_thread.start()
+                started_threads.append(self._process_thread)
+            self._recv_thread.start()
+            started_threads.append(self._recv_thread)
+            if self._tcp_server is not None:
+                self._tcp_thread = threading.Thread(
+                    target=self._tcp_server.serve_forever,
+                    kwargs={"poll_interval": 0.1},
+                    name=f"ground-syslog-tcp-{self.site_id}",
+                    daemon=True,
+                )
+                self._tcp_thread.start()
+                started_threads.append(self._tcp_thread)
+        except BaseException:
+            self._stop.set()
+            if self._tcp_thread not in started_threads and self._tcp_server is not None:
+                self._tcp_server.server_close()
+                self._tcp_server = None
+                self._tcp_thread = None
+            for name in ("_writer_thread", "_process_thread", "_recv_thread"):
+                thread = getattr(self, name)
+                if thread is not None and thread not in started_threads:
+                    setattr(self, name, None)
+            self.stop(timeout_seconds=5.0)
+            raise
         return self._loopback_registration()
 
     def _loopback_registration(self) -> LoopbackSyslogRegistration | None:
