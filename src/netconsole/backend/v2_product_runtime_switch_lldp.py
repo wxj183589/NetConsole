@@ -6,7 +6,7 @@ from sqlite3 import DatabaseError
 from netconsole.application.rail_transit.v2_persistent_switch_lldp import ApprovedSwitchLldpSlot
 from netconsole.application.rail_transit.v2_integer_trackside_switch import IntegerTracksideSwitchRequest, _read_current_switch_address
 from netconsole.backend.v2_product_switch_lldp_approval import ProductSwitchLldpOwner
-from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator
+from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator, BoundedSwitchPreparations
 from netconsole.backend.v2_product_fit_ap_credentials import PendingSwitchLldpCredential
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
 from netconsole.core.v2_integer_identity import encode_id
@@ -116,8 +116,24 @@ def qualify_runtime_switch_lldp(site):
         _qualify(db, site.site_id)
 
 
-class ProductRuntimeSwitchLldpCoordinator(RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
+class ProductRuntimeSwitchLldpCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
     operations = frozenset({"SWITCH_LLDP"})
+
+    def control_snapshot(self,scheduler):
+        current=self._current_switch_items()
+        if not current:
+            return None
+        rows=[]
+        for item in current:
+            try:
+                row=self._control_status(item,scheduler)
+                slot=item.owner._runtime_binding.slot
+                row.update(target={"address":slot.approved_address,"role":slot.request.role})
+                rows.append(row)
+            except (OSError,RuntimeError,ValueError,DatabaseError):
+                continue
+        return {"session_id":encode_id(current[-1].owner._drain_admission().session_id),
+                "status":"READ" if rows else "UNAVAILABLE","tasks":rows}
 
     def _make_owner(self, device_id, address_id):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw

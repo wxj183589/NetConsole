@@ -10,7 +10,7 @@ from netconsole.application.rail_transit.v2_integer_trackside_switch import Inte
 from netconsole.backend.v2_product_switch_ports_approval import ProductSwitchPortOwner
 from netconsole.backend.v2_product_fit_ap_credentials import PendingSwitchPortCredential
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
-from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator
+from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator, BoundedSwitchPreparations
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task,
@@ -137,64 +137,14 @@ def qualify_runtime_switch_port(site):
                 raise ValueError("runtime switch port exact schema differs")
 
 
-class ProductRuntimeSwitchPortCoordinator(RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
+class ProductRuntimeSwitchPortCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
     operations = frozenset({"SWITCH_PORT_INVENTORY"})
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        # At most two unfinished preparations. Once an exact terminal Tasks
-        # row and native close are read, no repeated scan of all old owners is
-        # necessary to admit unrelated devices.
-        self._unresolved_preparations = set()
-
-    def prepare(self, device_id, address_id, request_id):
-        with self._lock:
-            scope=super().prepare(device_id,address_id,request_id)
-            self._unresolved_preparations.add(request_id)
-            return scope
-
-    def _is_live(self, item):
-        from netconsole.backend.v2_product_runtime_mesh import _TERMINAL
-        owner=item.owner
-        if owner.unattended_state in {"BUSY","NOT_STARTED","DRAIN_UNCONFIRMED"}:
-            return True
-        snapshot=owner.task_snapshot()
-        return (snapshot["status"]!="READ" or len(snapshot["tasks"])!=1
-                or snapshot["tasks"][0]["state"] not in _TERMINAL)
-
-    def _check_preparation(self, device_id):
-        # Only this device-exclusive native owner is widened. The shared
-        # scheduler still governs actual starts, raw budgets and cross-
-        # operation device slots. Two pending exact owners are the bound.
-        for key in tuple(self._unresolved_preparations):
-            if not self._is_live(self._prepared[key]):
-                self._unresolved_preparations.remove(key)
-        active=[self._prepared[key] for key in self._unresolved_preparations]
-        if len(active)>=2 or any(item.device_id==device_id for item in active):
-            raise RuntimeError("switch port device or prepared-owner budget already occupied")
-        self._release_stale_preparation()
-
-    def _retain_prepared(self):
-        # Checked before allocation, while the coordinator lock is held.
-        pass
-
-    def _release_stale_preparation(self):
-        from netconsole.backend.v2_product_runtime_mesh import _MAX_RETAINED
-        if len(self._prepared)>=_MAX_RETAINED:
-            stale=next((key for key in self._prepared if key not in self._unresolved_preparations),None)
-            if stale is None:raise RuntimeError("switch port retained-owner budget occupied")
-            del self._prepared[stale]
 
     def control_tasks(self,scheduler):
         # Expose all actual current live owners and the latest terminal task.
         # History belongs to the separate bounded persistent Tasks query.
-        with self._lock:
-            latest=next(reversed(self._prepared.values()),None)
-            if latest is None:return []
-            current=[item for key,item in self._prepared.items() if key in self._unresolved_preparations]
-        if latest not in current:current.append(latest)
         result=[]
-        for item in current:
+        for item in self._current_switch_items():
             try:
                 row=self._control_status(item,scheduler)
                 selected=item.owner._runtime_binding.host_slot

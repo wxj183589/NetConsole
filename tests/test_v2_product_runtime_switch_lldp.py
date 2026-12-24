@@ -174,3 +174,113 @@ def test_runtime_lldp_capability_requires_actual_dynamic_schema(ordinary):
         db.execute("DROP TABLE switch_lldp_current")
     with pytest.raises(ValueError):
         qualify_runtime_switch_lldp(site)
+
+
+@pytest.mark.parametrize("stop_first", [False,True])
+def test_two_selected_lldp_switches_share_finite_scheduler_and_exact_task_ownership(ordinary, monkeypatch, stop_first):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Lock
+
+    f=ordinary;site=f.site
+    device_a,device_b=(site.register_device(name,kind="switch") for name in ("Switch A","Switch B"))
+    device_c=site.register_device("Switch C",kind="switch")
+    c=site.register_management_address(device_c,"PRIMARY","192.0.2.84")
+    a=site.register_management_address(device_a,"PRIMARY","192.0.2.81")
+    alternate=site.register_management_address(device_a,"BACKUP","192.0.2.82")
+    b=site.register_management_address(device_b,"BACKUP","192.0.2.83")
+    for module in (raw,fixed):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",admission.pin_persistent_windows_root)
+        monkeypatch.setattr(module,"_reserve_persistent_v2_collector",admission._reserve_persistent_v2_collector)
+    monkeypatch.setattr(raw,"runtime_mode",lambda:RuntimeMode.DESKTOP)
+    original=raw._publish_approved_empty_pair
+    monkeypatch.setattr(raw,"_publish_approved_empty_pair",lambda *args,**kwargs:original(*args,**kwargs,write_and_flush=lambda p,data:p.write_bytes(data)))
+    payload=_HEADER+_ROW+_END
+    both=Event();release=Event();opened=set();closed=set();lock=Lock()
+    class Host:
+        def __init__(self,address):self.host=address
+        def send_command_timing(self,command,**kwargs):
+            with lock:
+                opened.add(self.host)
+                if len(opened)==2:both.set()
+            assert release.wait(8)
+            return payload.decode()
+    @contextmanager
+    def session(slot,*,credential_provider,**kwargs):
+        assert credential_provider(slot).slot==slot
+        try:yield Host(slot.approved_address)
+        finally:
+            with lock:closed.add(slot.approved_address)
+    monkeypatch.setattr(fixed,"open_native_switch_ssh_session",session)
+    budget=ResourceBudget()
+    owner=ProductRuntimeSwitchLldpCoordinator(f.runtime,"SWITCH_LLDP",budget=budget,sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+    output=StringIO()
+    def private(message):
+        assert runtime_finite_private_command(message,coordinators={"SWITCH_LLDP":owner},site_id=site.site_id,launch_id=f.launch,running=lambda:True,output=output)
+        return json.loads(output.getvalue().splitlines()[-1])
+    def prepare(token,device,address):
+        return private({"command":"prepare-runtime-collection","operation":"switch-lldp","request_id":token,
+            "site_id":str(site.site_id),"launch_id":f.launch,"device_id":str(device),"address_id":str(address)})
+    for token,device,address in (("a"*32,device_a,a),("b"*32,device_b,b)):
+        result=prepare(token,device,address)
+        assert result["status"]=="prepared",result
+        if device==device_a:
+            assert prepare("e"*32,device_a,alternate)["status"]=="failed"
+        assert private({"command":"provide-switch-lldp-credential","request_id":token,
+            "scope":result["scope"],"port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+    assert prepare("c"*32,device_c,c)["status"]=="failed"
+    @contextmanager
+    def live_scope(enrollment,**kwargs):
+        view=_ReadOnlySite(site.directory,site.site_id,Event(),domains=("static",))
+        try:yield view
+        finally:view.closed.set()
+    monkeypatch.setattr(product,"open_pinned_live_static_catalog_scope",live_scope)
+    query={"site_id":str(site.site_id),"requested_launch_id":f.launch}
+    scope={"site_id":str(site.site_id),"launch_id":f.launch}
+    headers={DESKTOP_SESSION_HEADER:"b"*32}
+    with product.open_v2_persistent_catalog(f.runtime.enrollment,session_token="b"*32,launch_id=f.launch,
+        live_static_enrollment=f.runtime.live_static_enrollment,runtime_admission=f.runtime,
+        runtime_finite_owners={"SWITCH_LLDP":owner}) as app, TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as workers:
+        path="/api/v2/integer/catalog/switch-lldp"
+        futures=[workers.submit(client.post,path+"/collect",params=query|{"device_id":str(device),"address_id":str(address)},
+                     headers=headers|{"x-netconsole-switch-request":token}) for token,device,address in (("a"*32,device_a,a),("b"*32,device_b,b))]
+        try:
+            assert both.wait(6),"distinct native switch devices did not overlap"
+            ready=client.get("/api/v2/integer/ready",headers=headers).json()
+            assert ready["collection_finite_budget"]["dispatched_slots"]==2
+            snapshot=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()
+            active=next(run for run in snapshot["other_runs"] if run["owner"]=="switch_lldp")["tasks"]
+            assert len(active)==2 and all(row["state"]=="RUNNING" and row["individual_cancel_available"] for row in active),active
+            assert len({row["session_id"] for row in active})==2
+            if stop_first:
+                first_owner=owner.exact_dispatch_owner(device_a,a,"a"*32)
+                target=next(row for row in active if row["task_id"]==first_owner.last_task_id)
+                cancel=f'/api/v2/integer/unattended/tasks/{target["task_id"]}/cancel'
+                cancelled=client.post(cancel,params=scope|{"session_id":str(target["session_id"]),"operation":"SWITCH_LLDP"},headers=headers)
+                assert cancelled.status_code==202 and cancelled.json()["drain"]=="DRAIN_PENDING",cancelled.text
+                assert not owner.exact_dispatch_owner(device_b,b,"b"*32)._stop.is_set()
+        finally:release.set()
+        results=[future.result(timeout=8) for future in futures]
+        assert results[1].status_code==200 and results[1].json()["status"]=="observed",results[1].text
+        evidence=owner.read_collection_evidence(int(results[1].json()["task_id"]))
+        assert evidence.task.state=="COMPLETED" and evidence.item.fact_count==1 and evidence.payload
+        assert evidence.item.address_id==b and evidence.item.role=="BACKUP"
+        if stop_first:
+            first_owner=owner.exact_dispatch_owner(device_a,a,"a"*32)
+            stopped=first_owner.task_snapshot()["tasks"][0]
+            assert stopped["state"]=="CANCELLED",stopped
+            proof=first_owner.read_collection_evidence(first_owner.last_task_id)
+            assert proof.task.state=="CANCELLED" and proof.item.outcome=="CANCELLED" and proof.item.fact_count is None
+            assert proof.item.address_id==a and proof.item.device_id==device_a and proof.payload
+            cold=client.get(f"/api/v2/integer/collection-history/{first_owner.last_task_id}/raw",params=query,headers=headers)
+            assert cold.status_code==200 and cold.content==proof.payload
+        else:
+            assert results[0].status_code==200 and results[0].json()["status"]=="observed",results[0].text
+            evidence=owner.read_collection_evidence(int(results[0].json()["task_id"]))
+            assert evidence.task.state=="COMPLETED" and evidence.item.fact_count==1 and evidence.payload
+        assert closed==opened=={"192.0.2.81","192.0.2.83"}
+        ready=client.get("/api/v2/integer/ready",headers=headers).json()
+        assert ready["collection_finite_budget"]["dispatched_slots"]==0
+        assert ready["collection_finite_budget"]["reserved_raw_bytes"]==0
+        assert f.runtime.collector_guard_drained
+        assert prepare("d"*32,device_a,alternate)["status"]=="prepared"
+        assert owner.cancel("d"*32)
