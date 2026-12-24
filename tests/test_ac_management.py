@@ -2481,6 +2481,17 @@ AP-2                             N/A           Offline    01-01 00:00:03
     ]
 
 
+def test_wlan_ap_connection_record_rows_keep_invalid_time_only_as_raw():
+    raw_time = "02-30 10:00:00"
+    output = f"AP name  IP address  State  Time\nap1  192.0.2.1  Run  {raw_time}\n"
+
+    [row] = parse_wlan_ap_connection_record_rows(output, collected_at="2026-03-02 00:00:00")
+
+    assert row["raw_time"] == raw_time
+    assert row["resolved_time"] is None
+    assert parse_wlan_ap_connection_records(output)["ap1"]["connection_time"] == raw_time
+
+
 def test_connection_record_authority_persists_stable_transitions(tmp_path):
     repository = AcRepository(make_database(tmp_path))
     repository.replace_fit_ap_resources(
