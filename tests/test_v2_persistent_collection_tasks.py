@@ -528,3 +528,26 @@ def test_confirm_exact_native_drain_preserves_original_raw_and_failure_evidence(
     with sqlite3.connect(collection_site.directory/"tasks.sqlite3") as db:
         assert db.execute("SELECT error_code FROM collection_admissions WHERE task_id=?",(admission.task_id,)).fetchone()==(
             "HOST_CLOSE_UNCONFIRMED;CONFIRMED_25",)
+
+
+def test_bounded_exact_tasks_snapshot_matches_individual_reads_without_filling_missing_ids(collection_site):
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task,read_collection_tasks
+    view=_ReadOnlySite(collection_site.directory,1,Event())
+    admissions=[admit_collection_task(view,operation="FIT_AP_OPTICAL",session_id=None,source_id=2,generation_id=3,
+        device_id=4,address_id=5,role="BACKUP") for _ in range(3)]
+    finish_collection_task(view,admissions[0],outcome="FAILED",error_code="fixture")
+    transition_collection_task(view,admissions[1],expected="ADMITTED",state="DISPATCH_CLAIMED")
+    transition_collection_task(view,admissions[1],expected="DISPATCH_CLAIMED",state="RUNNING")
+    requested=[admissions[2].task_id,9999,admissions[1].task_id,admissions[0].task_id]
+    expected={task_id:status for task_id in requested if (status:=read_collection_task(view,task_id)) is not None}
+    assert read_collection_tasks(view,requested)==expected
+    assert read_collection_tasks(view,[])=={}
+    for invalid in ([admissions[0].task_id]*2,[True],[0],[str(admissions[0].task_id)],list(range(1,130))):
+        with pytest.raises(ValueError):
+            read_collection_tasks(view,invalid)
+    no_tasks=_ReadOnlySite(collection_site.directory,1,Event(),domains=("static",))
+    with pytest.raises((ValueError,PermissionError)):
+        read_collection_tasks(no_tasks,requested)
+    view.closed.set()
+    with pytest.raises((ValueError,PermissionError)):
+        read_collection_tasks(view,requested)

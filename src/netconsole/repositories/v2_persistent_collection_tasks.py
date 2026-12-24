@@ -637,6 +637,12 @@ def confirm_collection_drain(site: _ReadOnlySite, admission: CollectionAdmission
         return confirmed_at_ns
 
 
+_COLLECTION_TASK_STATUS_SELECT = (
+    "SELECT ca.task_id,ca.session_id,ca.operation,t.state,ca.outcome,ca.fact_count,ca.completed_at_ns "
+    "FROM collection_admissions AS ca JOIN tasks AS t USING(task_id)"
+)
+
+
 def read_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskStatus | None:
     _require_collection_read_domains(site, "tasks")
     task_id = _positive(task_id, "task_id")
@@ -644,13 +650,40 @@ def read_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskSta
         db.execute("BEGIN")
         _verify_collection_schema(db, "tasks")
         row = db.execute(
-            "SELECT ca.task_id,ca.session_id,ca.operation,t.state,ca.outcome,ca.fact_count,ca.completed_at_ns "
-            "FROM collection_admissions AS ca JOIN tasks AS t USING(task_id) WHERE ca.task_id=?",
+            _COLLECTION_TASK_STATUS_SELECT + " WHERE ca.task_id=?",
             (task_id,),
         ).fetchone()
     if not site.active():
         raise ValueError("persistent collection Tasks lease ended during query")
     return None if row is None else CollectionTaskStatus(*row)
+
+
+def read_collection_tasks(site: _ReadOnlySite, task_ids: tuple[int,...] | list[int]) -> dict[int,CollectionTaskStatus]:
+    """One bounded, exact-ID Tasks snapshot; no implicit history scan/cache.
+
+    The current optical view can have 64 retained owners and 64 candidate
+    preparation records before applying its 64-row display bound. Missing IDs
+    remain absent, never synthesized from scheduler or previous snapshots.
+    """
+    _require_collection_read_domains(site,"tasks")
+    if type(task_ids) not in (tuple,list) or len(task_ids)>128:
+        raise ValueError("bounded collection Tasks identity set required")
+    ids=tuple(_positive(task_id,"task_id") for task_id in task_ids)
+    if len(set(ids))!=len(ids):
+        raise ValueError("collection Tasks identities must be unique")
+    if not ids:
+        return {}
+    with site.transaction_guard(),closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        _verify_collection_schema(db,"tasks")
+        placeholders=",".join("?" for _ in ids)
+        rows=db.execute(_COLLECTION_TASK_STATUS_SELECT+f" WHERE ca.task_id IN ({placeholders})",ids).fetchall()
+    if not site.active():
+        raise ValueError("persistent collection Tasks lease ended during query")
+    result={row[0]:CollectionTaskStatus(*row) for row in rows}
+    if len(result)!=len(rows) or not set(result)<=set(ids):
+        raise ValueError("collection Tasks snapshot differs from exact identity set")
+    return result
 
 
 def read_collection_history(
