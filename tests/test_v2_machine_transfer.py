@@ -1161,6 +1161,34 @@ def test_completed_fact_history_recovers_missing_raw_and_task_terminal_state(iso
         assert db.execute("SELECT COUNT(*) FROM collection_history_index WHERE task_id=?", (task_id,)).fetchone() == (1,)
 
 
+def test_completed_fact_history_repairs_missing_tasks_terminal_admission(isolated):
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 516)
+    source = site.register_source("slave")
+    generation = site.enroll_source_generation(source)
+    payload = b"history-terminal-admission-gap"
+    resource = _resource(93, "returned AC", "ac", "192.0.2.93")
+    fact = _fact(903, 93, "AC_FIT_AP_RESOURCES", "192.0.2.93", [{"ap": "FIT-AP-93", "online": True}],
+                 "raw/903.bin", payload, 31)
+    package = isolated / "exchange" / "history-terminal-admission-gap.zip"
+    export_machine_return(
+        package, site_id=516, source_id=source, generation_id=generation, base_revision=0, revision=1,
+        resources=[resource], facts=[fact], raw={fact["raw_member"]: payload},
+    )
+    first = import_machine_return(site, package, source_id=source, generation_id=generation)
+    task_id = dict(first.task_bindings)[903]
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("UPDATE tasks SET state='ADMITTED' WHERE task_id=?", (task_id,))
+        db.execute("UPDATE collection_admissions SET outcome=NULL,fact_count=NULL,completed_at_ns=NULL,"
+                   "raw_receipt_sha256=NULL,raw_file_id=NULL,receipt_file_id=NULL,raw_locator=NULL WHERE task_id=?",
+                   (task_id,))
+    duplicate = import_machine_return(site, package, source_id=source, generation_id=generation)
+    assert not duplicate.imported and duplicate.task_bindings == first.task_bindings
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT state,outcome,fact_count,completed_at_ns FROM tasks JOIN collection_admissions USING(task_id) WHERE task_id=?",
+                          (task_id,)).fetchone() == ("COMPLETED", "OBSERVED", 1, 31)
+
+
 from test_v2_persistent_collector_lease import enrolled, quick_ping, facts_trial
 
 
