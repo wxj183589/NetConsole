@@ -2064,15 +2064,20 @@ def open_v2_persistent_catalog(
         @app.put("/api/v2/integer/catalog/devices/{device_id}")
         def update_device(response: Response, site_id: str, device_id: str, payload: object = Body(...)) -> dict:
             writer = write_scope(site_id, response, metadata=True)
+            metadata_baseline = {"expected_name", "expected_kind", "expected_org_id"}
+            address_baseline = {"expected_primary_address", "expected_backup_address"}
             if type(payload) is not dict or set(payload) not in (
                 {"name", "kind", "org_id"},
                 {"name", "kind", "org_id", "primary_address", "backup_address"},
+                {"name", "kind", "org_id", *metadata_baseline},
+                {"name", "kind", "org_id", *metadata_baseline, "primary_address", "backup_address", *address_baseline},
             ):
                 raise HTTPException(422, "device edits require native V2 metadata and optional address pair", headers=_NO_STORE)
             correcting_address = "primary_address" in payload
             if correcting_address and writer is not runtime_metadata and not address_correction_scope:
                 raise HTTPException(403, "management address correction requires a catalog-only owner with no approved collection or history read", headers=_NO_STORE)
             try:
+                from netconsole.repositories.v2_integer_foundation import DeviceEditConflict
                 identity = _optional_id(device_id)
                 if identity is None:
                     raise ValueError("persistent V2 device identity required")
@@ -2083,6 +2088,22 @@ def open_v2_persistent_catalog(
                 if not correcting_address:
                     values.pop("primary_address")
                     values.pop("backup_address")
+                expected_metadata = None
+                expected_addresses = None
+                if metadata_baseline.issubset(payload):
+                    expected_org = _wire_optional_id(payload["expected_org_id"], allow_none=True)
+                    if payload["expected_org_id"] is not None and expected_org is None:
+                        raise ValueError("invalid expected device organization")
+                    if any(type(payload[key]) is not str for key in ("expected_name", "expected_kind")):
+                        raise ValueError("exact device metadata snapshot required")
+                    expected_metadata = (payload["expected_name"], payload["expected_kind"], expected_org)
+                    if correcting_address:
+                        if not address_baseline.issubset(payload) or any(
+                            payload[key] is not None and type(payload[key]) is not str
+                            for key in ("expected_primary_address", "expected_backup_address")
+                        ):
+                            raise ValueError("exact management address snapshot required")
+                        expected_addresses = (payload["expected_primary_address"], payload["expected_backup_address"])
                 def edit_device(site):
                     if writer is runtime_metadata:
                         if correcting_address:
@@ -2090,9 +2111,12 @@ def open_v2_persistent_catalog(
                         current = IntegerCatalog(site).get_device(identity, limit=1)
                         if current is None or current.device.kind != values["kind"] or current.device.retired:
                             raise ValueError("ordinary metadata edits cannot change device type or retired identity")
-                    return site.save_device(**values, device_id=identity)
+                    return site.save_device(**values, device_id=identity, expected_metadata=expected_metadata,
+                                            expected_addresses=expected_addresses)
 
                 saved_id = mutate(writer, edit_device)
+            except DeviceEditConflict as exc:
+                raise HTTPException(409, str(exc), headers=_NO_STORE) from None
             except (OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(409, "persistent V2 Catalog write could not be committed", headers=_NO_STORE) from exc
             except ValueError as exc:

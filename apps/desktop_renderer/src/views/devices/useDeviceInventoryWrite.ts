@@ -228,7 +228,17 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       dispatched = true
       const result = action === 'create'
         ? await createIntegerCatalogDevice(site, { ...payload, primary_address: primary, backup_address: backup })
-        : await updateIntegerCatalogDevice(site, original, correction ? { ...payload, primary_address: primary, backup_address: backup } : payload)
+        : await updateIntegerCatalogDevice(site, original, {
+          ...payload,
+          expected_name: baselineDevice.value!.name,
+          expected_kind: baselineDevice.value!.kind,
+          expected_org_id: baselineDevice.value!.organization,
+          ...(correction ? {
+            primary_address: primary, backup_address: backup,
+            expected_primary_address: oldRoleAddress('PRIMARY'),
+            expected_backup_address: oldRoleAddress('BACKUP'),
+          } : {}),
+        })
       wrote = true
       if (!active(site, launch, stamp)) return
       verifyBinding(result, site, launch)

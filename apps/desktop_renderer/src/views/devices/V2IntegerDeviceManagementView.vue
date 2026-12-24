@@ -73,6 +73,7 @@ const editorKind = ref('other')
 const editorOrganization = ref('')
 const editorPrimaryAddress = ref('')
 const editorBackupAddress = ref('')
+const editorBaseline = ref<{ name: string; kind: string; org_id: string | null; primary_address: string | null; backup_address: string | null } | null>(null)
 const editorError = ref('')
 const editorSaving = ref(false)
 const searchField = ref<'name' | 'device_id'>('name')
@@ -295,6 +296,7 @@ function refreshSwitchCurrentAfterBatch(result: V2SwitchBatchResult): void {
 }
 
 function resetEditor(): void {
+  editorBaseline.value = null
   editorOpen.value = false
   editorDeviceId.value = ''
   editorName.value = ''
@@ -319,6 +321,12 @@ function openEditEditor(): void {
   editorOrganization.value = detail.value.device.org_id == null ? '' : String(detail.value.device.org_id)
   editorPrimaryAddress.value = detail.value.addresses.items.find(item => item.role === 'PRIMARY')?.address ?? ''
   editorBackupAddress.value = detail.value.addresses.items.find(item => item.role === 'BACKUP')?.address ?? ''
+  editorBaseline.value = {
+    name: detail.value.device.name, kind: detail.value.device.kind,
+    org_id: detail.value.device.org_id == null ? null : String(detail.value.device.org_id),
+    primary_address: detail.value.addresses.items.find(item => item.role === 'PRIMARY')?.address ?? null,
+    backup_address: detail.value.addresses.items.find(item => item.role === 'BACKUP')?.address ?? null,
+  }
   editorError.value = ''
   editorOpen.value = true
 }
@@ -335,7 +343,10 @@ function editorPayload(): IntegerDeviceWritePayload {
 
 function editorMetadataPayload(): IntegerDeviceUpdatePayload {
   const payload = editorPayload()
-  return { name: payload.name, kind: payload.kind, org_id: payload.org_id }
+  const baseline = editorBaseline.value
+  if (!baseline) throw new Error('设备编辑资料已失效，请重新打开编辑器')
+  return { name: payload.name, kind: payload.kind, org_id: payload.org_id,
+    expected_name: baseline.name, expected_kind: baseline.kind, expected_org_id: baseline.org_id }
 }
 
 async function saveEditor(): Promise<void> {
