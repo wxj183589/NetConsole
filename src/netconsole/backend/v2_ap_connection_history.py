@@ -21,6 +21,7 @@ _FIELDS = {
     "site_id", "requested_launch_id", "device_id", "address_id", "role", "source_id",
     "generation_id", "received_from_ns", "received_before_ns", "after_received_ns",
     "after_session_id", "after_raw_stream_id", "after_sequence", "scan_limit",
+    "raw_task_id","raw_task_session_id","raw_session_id","raw_stream_id","raw_sequence","raw_sha256","segment_receipt_sha256",
 }
 
 
@@ -50,6 +51,9 @@ def install_ap_connection_history(app, runtime, *, lease_active):
         after_received_ns: str | None = None, after_session_id: str | None = None,
         after_raw_stream_id: str | None = None, after_sequence: str | None = None,
         scan_limit: int = Query(_MAX_SCAN, ge=1, le=_MAX_SCAN),
+        raw_task_id: str | None = None, raw_task_session_id: str | None = None,
+        raw_session_id: str | None = None, raw_stream_id: str | None = None, raw_sequence: str | None = None,
+        raw_sha256: str | None = None, segment_receipt_sha256: str | None = None,
     ):
         response.headers.update(_NO_STORE)
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
@@ -75,6 +79,16 @@ def install_ap_connection_history(app, runtime, *, lease_active):
             after = None if after_received_ns is None else (
                 _number(after_received_ns, zero=True), *(_number(v) for v in cursor[1:]),
             )
+            selection=(raw_task_id,raw_task_session_id,raw_session_id,raw_stream_id,raw_sequence,raw_sha256,segment_receipt_sha256)
+            if any(v is not None for v in selection):
+                if source is None or any(v is None for v in selection) or any(
+                    re.fullmatch("[a-f0-9]{64}",digest) is None for digest in selection[5:]
+                ):
+                    raise ValueError("exact source, row and both Raw hashes required")
+                raw_selection=(*map(_number,selection[:5]),*selection[5:])
+            else:
+                raw_selection=None
+
         except (TypeError, ValueError):
             raise HTTPException(400, "invalid AP connection History query", headers=_NO_STORE) from None
         if not lease_active():
@@ -92,6 +106,7 @@ def install_ap_connection_history(app, runtime, *, lease_active):
                 )
                 items = []
                 item_sources = []
+                selected_payload=None
                 for row, origin, event, original, bound in zip(
                     rows, origins, events, originals, collections, strict=True,
                 ):
@@ -105,6 +120,16 @@ def install_ap_connection_history(app, runtime, *, lease_active):
                     if item is not None:
                         items.append(item)
                         item_sources.append(evidence_source)
+                        if raw_selection is not None and item["origin"]=="NATIVE_CAPTURE" and (
+                            int(item["task_id"]),int(item["task_session_id"]),int(item["raw_session_id"]),
+                            int(item["raw_stream_id"]),int(item["sequence"]),item["raw_sha256"],item["segment_receipt_sha256"],
+                        )==raw_selection:
+                            if selected_payload is not None:
+                                raise ValueError("duplicate exact Raw event evidence")
+                            selected_payload=original[0]
+                if raw_selection is not None and selected_payload is None:
+                    raise PermissionError("selected Raw event is not in the verified native page")
+
                 labels = read_registered_source_names(site, tuple(item_sources))
                 for item, key in zip(items, item_sources, strict=True):
                     label = labels.get(key)
@@ -120,6 +145,13 @@ def install_ap_connection_history(app, runtime, *, lease_active):
             raise HTTPException(503, "AP connection Raw/Facts evidence unavailable", headers=_NO_STORE) from None
         if not lease_active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        if raw_selection is not None:
+            # The same bounded verified page is reread. No arbitrary raw
+            # path, reconstructed bytes or inferred row identity is accepted.
+            return Response(content=selected_payload,media_type="application/octet-stream",headers={
+                **_NO_STORE,"X-NetConsole-Raw-Payload-SHA256":raw_selection[-2],
+                "X-NetConsole-Raw-Receipt-SHA256":raw_selection[-1],
+            })
         return {
             "model": "netconsole-v2-ap-connection-events",
             "schema_version": 1,
