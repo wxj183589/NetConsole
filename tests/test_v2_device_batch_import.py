@@ -9,14 +9,17 @@ pytest_plugins = ("test_v2_runtime_metadata_write",)
 from netconsole.backend import v2_persistent_catalog as catalog
 
 
-def workbook_bytes_for_device_import(*, multiple=False):
+def workbook_bytes_for_device_import(*, multiple=False, invalid_row=False):
     workbook = Workbook()
     workbook.active.append(("名称", "类型", "主地址", "备用地址"))
     workbook.active.append(("Excel Switch", "switch", "192.0.2.44", None))
     if multiple:
         second = workbook.create_sheet("设备二组 + B")
-        second.append(("名称", "类型", "主地址", "备用地址"))
-        second.append(("Second Switch", "switch", "192.0.2.45", None))
+        second.append(("备用地址", "名称", "主地址", "类型"))
+        second.append(("192.0.2.46", "Second Switch", "192.0.2.45", "switch"))
+        if invalid_row:
+            second.append(())
+            second.append((None, "Invalid Switch", "not an address", "switch"))
         workbook.create_sheet("Hidden").sheet_state = "hidden"
     stream = BytesIO()
     workbook.save(stream)
@@ -73,13 +76,25 @@ def test_native_import_selects_one_visible_sheet_and_commits_only_its_rows(admit
         loaded = client.post(path, params=params | {"sheet_name": "设备二组 + B"}, content=content, headers=upload_headers)
         assert loaded.status_code == 200, loaded.text
         assert loaded.json()["sheet_name"] == "设备二组 + B"
+        bad = client.post(path, params=params | {"sheet_name": "设备二组 + B"},
+                          content=workbook_bytes_for_device_import(multiple=True, invalid_row=True), headers=upload_headers)
+        assert bad.status_code == 200, bad.text
+        bad_payload = {"text": bad.json()["text"], "destination": None}
+        invalid = client.post(prefix + "/preview", params=scope, headers=headers, json=bad_payload).json()
+        assert invalid["errors"] == [{"line": 4, "message": "管理地址必须为合法单个IP"}]
+        assert invalid["preview_digest"] is None
+        rejected = client.post(prefix, params=scope, headers=headers, json=bad_payload | {"preview_digest": "0" * 64})
+        assert rejected.status_code == 409
+        assert all(p.read_bytes() == raw for p, raw in before.items())
         payload = {"text": loaded.json()["text"], "destination": None}
         preview = client.post(prefix + "/preview", params=scope, headers=headers, json=payload).json()
-        assert [row["name"] for row in preview["rows"]] == ["Second Switch"]
+        assert preview["rows"] == [{"line": 2, "name": "Second Switch", "kind": "switch",
+                                    "primary_address": "192.0.2.45", "backup_address": "192.0.2.46"}]
         assert all(p.read_bytes() == raw for p, raw in before.items())
         created = client.post(prefix, params=scope, headers=headers,
                               json=payload | {"preview_digest": preview["preview_digest"]})
         assert created.status_code == 200, created.text
+        assert created.json()["rows"] == [preview["rows"][0] | {"device_id": created.json()["rows"][0]["device_id"]}]
     restarted = admitted.admission()
     with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:
         assert db.execute("SELECT name FROM devices ORDER BY device_id").fetchall() == [("before",), ("Second Switch",)]

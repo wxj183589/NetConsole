@@ -69,6 +69,7 @@ def read_device_workbook(filename: str, content: bytes, sheet_name: str | None =
             sheet.reset_dimensions()
             output = StringIO(newline="")
             writer = csv.writer(output, delimiter="\t", lineterminator="\n")
+            column_order: tuple[int, ...] = ()
             for line, cells in enumerate(sheet.iter_rows(), 1):
                 if line > 101:
                     raise ValueError("工作表只允许表头和最多 100 行数据")
@@ -79,11 +80,16 @@ def read_device_workbook(filename: str, content: bytes, sheet_name: str | None =
                     value = cell.value
                     if value is not None and (cell.data_type in ("f", "e") or not isinstance(value, str)):
                         raise ValueError(f"第 {line} 行仅支持文本单元格，不支持公式")
+                    # Embedded line breaks would shift later TSV source line numbers.
+                    if value is not None and ("\r" in value or "\n" in value):
+                        raise ValueError(f"第 {line} 行不支持单元格内换行")
                     values.append(value or "")
                 values.extend([""] * (4 - len(values)))
-                if line == 1 and tuple(values) != _HEADERS:
-                    raise ValueError("表头必须为：名称、类型、主地址、备用地址")
-                writer.writerow(values)
+                if line == 1:
+                    if set(values) != set(_HEADERS):
+                        raise ValueError("第 1 行必须各填写一次标准表头：名称、类型、主地址、备用地址")
+                    column_order = tuple(values.index(header) for header in _HEADERS)
+                writer.writerow(values[index] for index in column_order)
                 if output.tell() > 65536:
                     raise ValueError("表格超过 64 KiB，请分批")
             text = output.getvalue()
