@@ -425,6 +425,42 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it('opens copied task history read-only with verified copy scope and never polls or stops live owners',async()=>{
+    vi.useFakeTimers({toFake:['setInterval','clearInterval']})
+    try {
+      mocks.getIntegerRuntimeReady.mockResolvedValue({model:'netconsole-v2-integer',schema_version:1,
+        site_id:scope.siteId,launch_id:scope.launchId,status:'ready',stopped_copy_readonly:true})
+      const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+      await flushPromises()
+      expect(wrapper.find('[data-testid="v2-copy-task-history"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="v2-task-stop"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="v2-task-refresh"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="v2-job-metrics"]').exists()).toBe(false)
+      expect(mocks.getIntegerUnattendedTasks).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(20000)
+      await flushPromises()
+      expect(mocks.getIntegerRuntimeReady).toHaveBeenCalledTimes(1)
+      expect(mocks.getIntegerUnattendedTasks).not.toHaveBeenCalled()
+      const history=wrapper.get('[data-testid="v2-task-history"]')
+      expect(history.text()).toContain('持久状态只反映复制时记录')
+      const row={session_id:29,task_id:28,operation:'HEARTBEAT',state:'COMPLETED',device_id:11,address_id:22,role:'BACKUP',
+        device_name:'副本设备',current_address:'192.0.2.9',admitted_at_ns:null,completed_at_ns:null,outcome:'OBSERVED',fact_count:1,
+        quick_ping_fact_evidence:null,first_probe_received_at:null,last_probe_received_at:null}
+      const result={site_id:scope.siteId,launch_id:scope.launchId,items:[row],next_cursor:null,unknown_time_count:0}
+      mocks.apiRequest.mockResolvedValueOnce(result)
+      await history.get('[data-testid="v2-task-history-query"]').trigger('click');await flushPromises()
+      expect(history.text()).not.toContain('副本设备')
+      mocks.apiRequest.mockResolvedValueOnce({...result,evidence:'MANIFEST_BOUND_TASK_HISTORY'})
+      await history.get('[data-testid="v2-task-history-query"]').trigger('click');await flushPromises()
+      expect(history.text()).toContain('副本设备')
+      expect(history.text()).toContain('192.0.2.9')
+      expect(history.text()).toContain('Facts 1')
+      expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+      expect(mocks.cancelIntegerFiniteTask).not.toHaveBeenCalled()
+      wrapper.unmount()
+    } finally {vi.useRealTimers()}
+  })
+
   it('reads persisted history independently, filters and advances empty pages without stop authority', async () => {
     const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
     await flushPromises()

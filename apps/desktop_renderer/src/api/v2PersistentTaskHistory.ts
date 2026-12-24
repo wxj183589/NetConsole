@@ -4,7 +4,7 @@ import { integerQuickPingIdText, validIntegerId, type IntegerWireId } from './v2
 export const taskHistoryOperations = {
   QUICK_PING: 'Quick Ping', HEARTBEAT: 'Heartbeat', SYSLOG: 'Syslog', FIT_AP_OPTICAL: '轨旁 AP 光衰',
   SWITCH_LLDP: '交换机 LLDP', SWITCH_PORT_INVENTORY: '交换机端口', AC_FIT_AP_RESOURCES: 'AC / FIT-AP',
-  AC_MESH_LINK: 'AC MESH', MR_MESH_LINK: 'MR MESH', CONFIG_SNAPSHOT: '配置采集',
+  AC_MESH_LINK: 'AC MESH', MR_MESH_LINK: 'MR MESH', MR_MESH_SWITCH_HISTORY: 'MR 设备报告切换记录', CONFIG_SNAPSHOT: '配置采集',
 }
 export const taskHistoryStates = {
   ADMITTED: '已接纳', DISPATCH_CLAIMED: '已取得执行权', PREPARATION_ABANDONED: '准备已放弃',
@@ -26,8 +26,8 @@ export interface PersistedTaskRow {
   quick_ping_fact_evidence: 'COMMITTED_HISTORY' | 'UNAVAILABLE' | null
   first_probe_received_at: string | null; last_probe_received_at: string | null
 }
-interface Result { site_id: string; launch_id: string; items: PersistedTaskRow[]; next_cursor: IntegerWireId | null; unknown_time_count: number }
-export async function readPersistedTaskHistory(scope: {siteId: string; launchId: string}, options: {
+interface Result { site_id: string; launch_id: string; items: PersistedTaskRow[]; next_cursor: IntegerWireId | null; unknown_time_count: number; evidence?: 'MANIFEST_BOUND_TASK_HISTORY' }
+export async function readPersistedTaskHistory(scope: {siteId: string; launchId: string; copyReadonly?:boolean}, options: {
   operation: Operation | ''; state: State | ''; cursor: IntegerWireId | null; signal: AbortSignal
   time?: {kind:TaskHistoryTimeKind; from:string; before:string}
 }): Promise<Result> {
@@ -44,7 +44,7 @@ export async function readPersistedTaskHistory(scope: {siteId: string; launchId:
   }
   const page = await apiRequest<Result>('/api/v2/integer/tasks/history?' + params, {signal:options.signal, coalesce:false})
   options.signal.throwIfAborted()
-  if (!page || page.site_id !== scope.siteId || page.launch_id !== scope.launchId || !Array.isArray(page.items) || page.items.length > 50)
+  if (!page || page.site_id !== scope.siteId || page.launch_id !== scope.launchId || (scope.copyReadonly ? page.evidence!=='MANIFEST_BOUND_TASK_HISTORY' : page.evidence!==undefined) || !Array.isArray(page.items) || page.items.length > 50)
     throw Error('历史任务局点或分页无效')
   if (!Number.isInteger(page.unknown_time_count) || page.unknown_time_count < 0 ||
       page.unknown_time_count+page.items.length>50 || !options.time && page.unknown_time_count!==0)

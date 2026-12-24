@@ -1,4 +1,5 @@
 """Read-only persisted task history for the normal enrolled product."""
+from contextlib import contextmanager
 from sqlite3 import DatabaseError
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -9,9 +10,24 @@ from netconsole.repositories.v2_persistent_collection_tasks import read_persiste
 _NO_STORE = {"Cache-Control": "no-store"}
 
 
-def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime):
-    if runtime is None:
+def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime, *, stopped_copy=False):
+    if runtime is None and not stopped_copy:
         return
+    if stopped_copy:
+        from netconsole.repositories.v2_integer_site_copy_read import _StoppedCopyReadLease
+        if runtime is not None or type(site) is not _StoppedCopyReadLease:
+            raise ValueError("manifest-bound stopped-copy Tasks lease required")
+
+    @contextmanager
+    def read_owner():
+        if stopped_copy:
+            # Count the whole logical read before shutdown releases the
+            # independently verified manifest pins.
+            with site.transaction_guard():
+                yield site
+        else:
+            with runtime.hold_site() as (owned, _, __):
+                yield owned
 
     @app.get("/api/v2/integer/tasks/history")
     def task_history(request: Request, response: Response, site_id: str, requested_launch_id: str,
@@ -33,7 +49,7 @@ def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime):
             cursor = None if before_session_id is None else int(before_session_id)
             if cursor is not None and str(cursor) != before_session_id:
                 raise ValueError("noncanonical cursor")
-            with runtime.hold_site() as (owned, _, __):
+            with read_owner() as owned:
                 rows, next_cursor, unknown_time_count = read_persisted_task_page(
                     owned, operation=operation, state=state, before_session_id=cursor, limit=limit,
                     time_kind=time_kind, from_at=from_at, before_at=before_at,
@@ -47,4 +63,5 @@ def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime):
                 if row[name] is not None:
                     row[name] = encode_id(row[name])
         return {"site_id": site_id, "launch_id": launch_id, "items": rows, "unknown_time_count": unknown_time_count,
-                "next_cursor": None if next_cursor is None else encode_id(next_cursor)}
+                "next_cursor": None if next_cursor is None else encode_id(next_cursor),
+                **({"evidence":"MANIFEST_BOUND_TASK_HISTORY"} if stopped_copy else {})}

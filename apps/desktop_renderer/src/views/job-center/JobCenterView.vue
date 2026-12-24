@@ -107,6 +107,7 @@ const v2ResourceLabel = computed(() => ({
 const mib = (bytes: number | null | undefined) => bytes == null ? '未确认' : (bytes / 1024**2).toFixed(1) + ' MiB'
 
 const v2Loading = ref(false)
+const v2CopyReadonly = ref(false)
 const v2Stopping = ref(false)
 const v2Confirming=ref(false)
 const v2StopRequested=ref(false)
@@ -292,7 +293,7 @@ function activatePage(): void {
 }
 
 function startPolling(): void {
-  if (!pageActive || pollingTimer !== undefined || v2PollingTimer !== undefined || document.hidden) return
+  if (!pageActive || pollingTimer !== undefined || v2PollingTimer !== undefined || document.hidden || v2CopyReadonly.value) return
   if (v2Product) {
     void refreshV2Tasks()
     v2PollingTimer = setInterval(() => { void refreshV2Tasks() }, 5000)
@@ -386,35 +387,46 @@ async function refreshV2StopStatus():Promise<void>{
   finally{if(version===v2StatusVersion)v2StatusReading.value=false}
 }
 async function refreshV2Tasks(): Promise<void> {
-  if (!v2Product||v2Stopping.value||!v2ScopeReady())return
-  void refreshV2StopStatus()
-  if(v2Loading.value)return
+  if (!v2Product||v2CopyReadonly.value||v2Stopping.value||!v2ScopeReady())return
+  if(v2Loading.value){
+    // Only a previously verified live instance may refresh native status.
+    if(v2Snapshot.value||v2ObservedStatus.value||v2StopRequested.value)void refreshV2StopStatus()
+    return
+  }
   const version = ++v2RequestVersion
   const scope={...v2Scope!}
   v2Loading.value = true
   if(!v2StopRequested.value||v2StopReceipt.value)v2Error.value = ''
   try {
-    // Use existing cadence; scheduler reservations never materialize tasks.
-    const [tasks, ready] = await Promise.allSettled([
-      getIntegerUnattendedTasks(scope), getIntegerRuntimeReady(),
-    ])
-    if (version !== v2RequestVersion || !v2ScopeReady()) return
-    if (ready.status === 'fulfilled') applyV2ResourceStatus(ready.value)
-    else { v2Budget.value = undefined; v2Resources.value = undefined }
-    if (tasks.status === 'rejected') throw tasks.reason
-    if(v2StopReceipt.value&&!applyV2StopReceipt(tasks.value)){
+    // First distinguish the exact verified read-only copy from live acquisition.
+    const ready = await getIntegerRuntimeReady().catch(()=>undefined)
+    if (version !== v2RequestVersion || !v2ScopeMatches()) return
+    if(ready?.stopped_copy_readonly===true){
+      if(ready.model!=='netconsole-v2-integer'||ready.schema_version!==1||ready.status!=='ready'
+        ||String(ready.site_id)!==String(scope.siteId)||ready.launch_id!==scope.launchId)
+        throw new Error('当前副本任务局点范围尚未核实。')
+      v2CopyReadonly.value=true;v2Snapshot.value=undefined;v2Budget.value=undefined;v2Resources.value=undefined
+      clearInterval(v2PollingTimer);v2PollingTimer=undefined
+      return
+    }
+    if(ready)applyV2ResourceStatus(ready)
+    else{v2Budget.value=undefined;v2Resources.value=undefined}
+    void refreshV2StopStatus()
+    const tasks=await getIntegerUnattendedTasks(scope)
+    if(version!==v2RequestVersion||!v2ScopeMatches())return
+    if(v2StopReceipt.value&&!applyV2StopReceipt(tasks)){
       // An older OPEN or nonmatching terminal response is not current task
       // evidence after an independently witnessed stop receipt.
       return
     }
-    if(tasks.value.terminal_for_launch&&!applyV2StopReceipt(tasks.value))return
-    v2ObservedStatus.value=tasks.value
-    v2Snapshot.value = tasks.value
+    if(tasks.terminal_for_launch&&!applyV2StopReceipt(tasks))return
+    v2ObservedStatus.value=tasks
+    v2Snapshot.value = tasks
     // Bound the receipt set to identities still visible in this accepted current snapshot.
     const visible=new Set([
-      ...tasks.value.other_runs.filter(run=>run.owner==='heartbeat').map(run=>heartbeatStopKey(run.run_id)),
-      ...(tasks.value.heartbeat_batch_windows||[]).map(run=>heartbeatStopKey(run.run_id)),
-      ...tasks.value.other_runs.filter(run=>run.owner==='syslog').map(run=>syslogStopKey(run.run_id,run.session_id)),
+      ...tasks.other_runs.filter(run=>run.owner==='heartbeat').map(run=>heartbeatStopKey(run.run_id)),
+      ...(tasks.heartbeat_batch_windows||[]).map(run=>heartbeatStopKey(run.run_id)),
+      ...tasks.other_runs.filter(run=>run.owner==='syslog').map(run=>syslogStopKey(run.run_id,run.session_id)),
       ...v2TaskRows.value.map(finiteStopKey),
     ])
     v2IndividualReceipts.value=new Set([...v2IndividualReceipts.value].filter(key=>visible.has(key)))
@@ -738,6 +750,13 @@ function residentProgressLabel(task: TaskItem): string {
     <el-alert v-if="taskContextError" :title="taskContextError" type="warning" :closable="false" show-icon class="context-alert" />
 
     <template v-if="v2Product">
+      <div v-if="v2CopyReadonly" class="content-card job-table-card" data-testid="v2-copy-task-history">
+        <h2>整站只读副本任务中心</h2>
+        <p>仅查询源清单已核验副本中的持久化记录，不读取原电脑实时状态，也不运行采集。</p>
+        <PersistentTaskHistory v-if="v2Scope && siteContextState==='ready' && String(activeSiteContext?.siteId)===String(v2Scope.siteId) && activeSiteContext?.revision===v2Scope.launchId"
+          :key="String(v2Scope.siteId)+':'+v2Scope.launchId" :site-id="String(v2Scope.siteId)" :launch-id="v2Scope.launchId" :copy-readonly="true" />
+      </div>
+      <template v-else>
       <div class="job-metrics" data-testid="v2-job-metrics">
         <article><span>总体状态</span><strong>{{ v2StateLabel }}</strong></article>
         <article class="active"><span>可用采集</span><strong>{{ v2NativeStatus?.availability === 'ALL_CONFIGURED' ? '全部可用' : v2NativeStatus?.availability === 'PARTIAL' ? '部分可用' : v2NativeStatus?.availability === 'EMPTY' ? '暂无配置' : '未读取' }}</strong></article>
@@ -806,6 +825,7 @@ function residentProgressLabel(task: TaskItem): string {
             :key="String(v2Scope.siteId)+':'+v2Scope.launchId" :site-id="String(v2Scope.siteId)" :launch-id="v2Scope.launchId" />
         </div>
       </div>
+      </template>
     </template>
 
     <template v-else>

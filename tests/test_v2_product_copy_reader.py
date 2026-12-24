@@ -711,3 +711,38 @@ def test_copied_device_archive_reads_manifest_bound_index_and_indexed_original_r
                 assert app.state.wait_copy_drained(0.1)
     assert _directory_rows(f.source.directory)==source_before
     assert _directory_rows(result.directory)==copy_before
+
+
+@pytest.mark.parametrize("reader_copy", ["export-heartbeat"], indirect=True)
+def test_stopped_copy_persisted_task_history_is_manifest_bound_not_live_owner(reader_copy):
+    f,result,device,operator,record,stage,source_before,copy_before=reader_copy
+    stage(record)
+    path=_PREFIX+"/tasks/history"
+    query={"site_id":str(result.site_id),"requested_launch_id":_LAUNCH,"operation":"HEARTBEAT","limit":50}
+    with reader.hold_approved_product_copy_reader(operator) as (enrollment,manifest):
+        with open_v2_stopped_copy_catalog(enrollment,manifest,session_token=_TOKEN,launch_id=_LAUNCH) as app:
+            with TestClient(app) as client:
+                assert client.get(path,params=query).status_code==401
+                assert client.get(path,params={**query,"requested_launch_id":"a"*32},headers=_HEADERS).status_code==409
+                assert client.get(path,params={**query,"site_id":"999"},headers=_HEADERS).status_code==409
+                assert client.get(path,params=[*query.items(),("limit","1")],headers=_HEADERS).status_code==400
+                response=client.get(path,params=query,headers=_HEADERS)
+                assert response.status_code==200,response.text
+                body=response.json()
+                assert body["evidence"]=="MANIFEST_BOUND_TASK_HISTORY"
+                task,=body["items"]
+                assert task["device_id"]==device and task["current_address"]=="192.0.2.9"
+                assert task["state"]=="COMPLETED" and task["outcome"]=="OBSERVED" and task["fact_count"]==1
+                result_page=client.get(path,params={**query,"state":"RUNNING"},headers=_HEADERS)
+                assert result_page.status_code==200 and not result_page.json()["items"]
+                result_page=client.get(path,params={**query,"before_session_id":str(task["session_id"])},headers=_HEADERS)
+                assert result_page.status_code==200 and not result_page.json()["items"]
+                result_page=client.get(path,params={**query,"time_kind":"COMPLETED","from_at":"2027-01-15T00:00:00Z",
+                    "before_at":"2027-01-16T00:00:00Z"},headers=_HEADERS)
+                assert result_page.status_code==200 and result_page.json()["items"]==[task]
+                assert client.post(path,params=query,headers=_HEADERS).status_code==405
+                assert client.post(_PREFIX+"/unattended/stop",params=query,headers=_HEADERS).status_code==405
+                assert client.get(_PREFIX+"/unattended/tasks",params=query,headers=_HEADERS).status_code==404
+                assert app.state.wait_copy_drained(0.1)
+    assert _directory_rows(f.source.directory)==source_before
+    assert _directory_rows(result.directory)==copy_before

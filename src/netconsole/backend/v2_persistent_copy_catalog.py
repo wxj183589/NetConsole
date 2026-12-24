@@ -119,6 +119,8 @@ def open_v2_stopped_copy_catalog(
                     "copy_verification": copy_verification}
 
         _install_catalog_device_reads(app, scope, binding)
+        from netconsole.backend.v2_product_tasks_history import install_persisted_task_history
+        install_persisted_task_history(app, site, launch_id, None, stopped_copy=True)
 
         @app.get("/api/v2/integer/catalog/organizations")
         def organizations(response: Response, site_id: str, after_id: str | None = None,

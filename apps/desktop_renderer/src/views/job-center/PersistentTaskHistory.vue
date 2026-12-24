@@ -4,7 +4,7 @@ import { apiErrorDetail } from '../../api/client'
 import { readPersistedTaskHistory, taskHistoryOperations, taskHistoryStates, taskHistoryTimeKinds, type TaskHistoryTimeKind, type PersistedTaskRow } from '../../api/v2PersistentTaskHistory'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 
-const props = defineProps<{siteId: string; launchId: string}>()
+const props = defineProps<{siteId: string; launchId: string; copyReadonly?:boolean}>()
 const operation = ref<keyof typeof taskHistoryOperations | ''>('')
 const state = ref<keyof typeof taskHistoryStates | ''>('')
 const timeKind = ref<TaskHistoryTimeKind | ''>('')
@@ -71,8 +71,14 @@ onDeactivated(reset)
 <template>
   <section class="persisted-task-history" data-testid="v2-task-history">
     <h3>历史任务</h3>
-    <p>读取当前局点持久化任务，包含软件重启前的记录。持久状态不代表当前运行；仅当前任务区支持停止。</p>
-    <p>设备名称和地址为当前登记信息，不是历史地址快照。每页检查最多 50 个会话，筛选后可能为空。</p>
+    <template v-if="copyReadonly">
+      <p>整站副本的已核验清单内历史任务；持久状态只反映复制时记录，不代表原采集电脑当前运行。本副本不提供停止、恢复或采集操作。</p>
+      <p>设备名称和地址取自副本中的登记信息，不是历史地址快照，也未重新核验源电脑。每页检查最多 50 个会话，筛选后可能为空。</p>
+    </template>
+    <template v-else>
+      <p>读取当前局点持久化任务，包含软件重启前的记录。持久状态不代表当前运行；仅当前任务区支持停止。</p>
+      <p>设备名称和地址为当前登记信息，不是历史地址快照。每页检查最多 50 个会话，筛选后可能为空。</p>
+    </template>
     <div class="history-controls">
       <label>业务 <select v-model="operation" :disabled="loading" @change="reset">
         <option value="">全部</option><option v-for="(label,key) in taskHistoryOperations" :key="key" :value="key">{{label}}</option>
