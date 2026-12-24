@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { apiRequest } from '../../api/client'
-import { downloadTextFile } from '../../platform/runtime'
+import { getPlatformAdapter } from '../../platform/runtime'
 
 const props=defineProps<{siteId:string;launchId:string;deviceId:string;name:string;kind:string;
   addresses: Array<{address_id:string|number;role:string;address:string}>}>()
@@ -9,12 +9,13 @@ type Descriptor=Record<string,unknown>
 const mode=ref<'issue'|'accept'|'describe'|'bind'>('issue')
 const peerName=ref(''), selectedAddress=ref('')
 const descriptor=ref<Descriptor|null>(null)
+const unsaved=shallowRef<{descriptor:Descriptor;action:'issue'|'describe'}|null>(null)
 const confirmed=ref(false),busy=ref(false),message=ref(''),error=ref('')
 let epoch=0
 let controller:AbortController|null=null
 const scopeKey=computed(()=>[props.siteId,props.launchId,props.deviceId].join(':'))
 function clear() {
-  ++epoch;controller?.abort();descriptor.value=null;confirmed.value=false;busy.value=false;message.value='';error.value=''
+  ++epoch;controller?.abort();descriptor.value=null;unsaved.value=null;confirmed.value=false;busy.value=false;message.value='';error.value=''
   selectedAddress.value='';peerName.value=''
 }
 watch(scopeKey,clear,{flush:'sync'})
@@ -22,7 +23,7 @@ watch(mode,clear,{flush:'sync'})
 onBeforeUnmount(clear)
 const review=computed(()=>mode.value==='bind' && descriptor.value?.review && typeof descriptor.value.review==='object'
   ? descriptor.value.review as {name?:string;kind?:string;addresses?:Record<string,string>} : null)
-const canRun=computed(()=>confirmed.value&&!busy.value&&(mode.value==='issue'?peerName.value.trim().length>0:
+const canRun=computed(()=>confirmed.value&&!busy.value&&!unsaved.value&&(mode.value==='issue'?peerName.value.trim().length>0:
   mode.value==='accept'?!!descriptor.value&&!!selectedAddress.value:mode.value==='bind'?!!review.value:true))
 async function choose(event:Event) {
   const current=epoch
@@ -38,9 +39,34 @@ async function choose(event:Event) {
     descriptor.value=value
   }catch(cause){if(current===epoch)error.value=cause instanceof Error?cause.message:'文件读取失败。'}
 }
-async function save(value:Descriptor,filename:string) {
-  const result=await downloadTextFile({fileName:filename,text:JSON.stringify(value,null,2),mimeType:'application/json;charset=utf-8'})
-  if(result.status==='failed')throw new Error(result.error||'文件下载失败。')
+async function savePending() {
+  const pending=unsaved.value
+  if(!pending)return
+  const current=epoch,key=scopeKey.value
+  const prefix=pending.action==='issue'?'来源已登记，但文件未保存。':'配对文件已生成，但未保存。'
+  error.value='';message.value=''
+  try{
+    const action=getPlatformAdapter().saveV2PeerDescriptor
+    if(!action)throw new Error('当前正式产品缺少原生文件保存能力。')
+    const result=await action({siteId:props.siteId,launchId:props.launchId,descriptor:pending.descriptor})
+    if(current!==epoch||scopeKey.value!==key||unsaved.value!==pending)return
+    if(result.status==='saved'){
+      unsaved.value=null
+      message.value='登记文件已保存，请通过独立可信的电脑间传输交给对应设备。'
+    }else{
+      message.value=prefix
+      if(result.status!=='cancelled')error.value=result.status==='exists'?'目标文件已存在，请选择另一个新文件。':'保存失败，请重新保存当前文件。'
+    }
+  }catch{
+    if(current===epoch&&scopeKey.value===key){
+      message.value=prefix;error.value='原生保存失败，请重新保存当前文件。'
+    }
+  }
+}
+async function retrySave(){
+  if(!unsaved.value||busy.value)return
+  const current=epoch;busy.value=true
+  try{await savePending()}finally{if(current===epoch)busy.value=false}
 }
 async function run() {
   if(!canRun.value)return
@@ -59,8 +85,9 @@ async function run() {
     const result=response.result
     if(action==='issue'||action==='describe'){
       if(result.kind!==(action==='issue'?'netconsole-v2-peer-source':'netconsole-v2-peer-device-review'))throw new Error('登记文件用途不一致。')
-      await save(result,action==='issue'?'NetConsole-V2-从机登记.json':'NetConsole-V2-设备配对.json')
-      message.value='登记文件已生成，请通过独立可信的电脑间传输交给对应设备。'
+      unsaved.value={descriptor:result,action}
+      confirmed.value=false
+      await savePending()
     }else{
       if(result.status!==(action==='accept'?'registered':'bound'))throw new Error('登记结果未确认。')
       message.value=action==='accept'?'本机来源已登记；可以正常开始采集。':'所选设备配对已保存；已有历史和身份未改写。'
@@ -76,7 +103,7 @@ async function run() {
     <h3>多电脑来源登记与设备配对</h3>
     <p>主机先分配来源文件，尚未采集的新电脑接受该文件。已采集或身份冲突的电脑不能自动改编号。</p>
     <label>操作
-      <select v-model="mode" :disabled="busy" aria-label="来源登记操作">
+      <select v-model="mode" :disabled="busy||!!unsaved" aria-label="来源登记操作">
         <option value="issue">主机：分配从机来源</option>
         <option value="accept">从机：接受主机来源</option>
         <option value="describe">从机：导出当前设备配对文件</option>
@@ -102,6 +129,7 @@ async function run() {
     </div>
     <label><input v-model="confirmed" type="checkbox" :disabled="busy" /> 我已核实真实电脑身份、文件来源和本次操作。</label>
     <button type="button" :disabled="!canRun" data-testid="peer-source-confirm" @click="run">{{ busy?'处理中…':'确认执行' }}</button>
+    <button v-if="unsaved" type="button" :disabled="busy" data-testid="peer-source-resave" @click="retrySave">重新保存当前文件</button>
     <p v-if="message" role="status">{{ message }}</p>
     <p v-if="error" role="alert">{{ error }}</p>
   </section>

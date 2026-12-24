@@ -32,6 +32,7 @@ import { runCopyRecovery, runSelectedStoppedCopy } from '../../scripts/persisten
 import { runTracksideApExcelExport } from '../../scripts/persistent-trackside-ap-export-action.mjs'
 import { bindCatalogWindowTitle, catalogSiteLabel, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, requestReturnFromStoppedCopy, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
 import { promptFitApCredential } from './fit-ap-credential-dialog'
+import { savePeerDescriptor } from '../../scripts/persistent-peer-descriptor-save.mjs'
 import { saveNativeTerminalSnapshot } from '../../scripts/persistent-terminal-snapshot.mjs'
 import { saveNativeSftpDownload } from '../../scripts/persistent-sftp-download.mjs'
 import { uploadNativeSftpFile } from '../../scripts/persistent-sftp-upload.mjs'
@@ -62,6 +63,7 @@ const meshBatchChannel = 'netconsole:v2-catalog:mesh-batch'
 const meshBatchCancelChannel = 'netconsole:v2-catalog:mesh-batch-cancel'
 const recoverNativeCollectionChannel = 'netconsole:v2-catalog:recover-collection'
 const localSshChannel = 'netconsole:v2-catalog:configure-ssh'
+const peerDescriptorSaveChannel = 'netconsole:v2-catalog:peer-descriptor-save'
 const nativeTerminalSnapshotChannel = 'netconsole:v2-catalog:terminal-snapshot'
 const nativeTerminalChannel = 'netconsole:v2-catalog:native-terminal'
 const nativeSftpDownloadChannel = 'netconsole:v2-catalog:sftp-download'
@@ -1403,6 +1405,15 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     try { return await pending }
     finally { if (fileActionPending===pending) fileActionPending=undefined }
   })
+  ipcMain.handle(peerDescriptorSaveChannel,async(event,value:unknown)=>{
+    requireShell(event)
+    if(surface!=='product'||owned.copyReadonly||fileActionBusy())return {status:'failed'}
+    const pending=savePeerDescriptor({owned,request:value,isCurrent,
+      choose:name=>dialog.showSaveDialog(window,{title:'保存来源登记或设备配对文件',defaultPath:name,filters:[{name:'JSON',extensions:['json']}],properties:['dontAddToRecent']})})
+    fileActionPending=pending
+    try{return {status:await pending}}
+    finally{if(fileActionPending===pending)fileActionPending=undefined}
+  })
   ipcMain.handle(nativeTerminalSnapshotChannel,async(event,value:unknown)=>{
     requireShell(event)
     if(surface!=='product'||owned.copyReadonly||!owned.runtimeTerminalEnabled||fileActionBusy())
@@ -1561,6 +1572,7 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     ipcMain.removeHandler(recoverNativeCollectionChannel)
     ipcMain.removeHandler(localSshChannel)
     ipcMain.removeHandler(nativeTerminalChannel)
+    ipcMain.removeHandler(peerDescriptorSaveChannel)
     ipcMain.removeHandler(nativeTerminalSnapshotChannel)
     ipcMain.removeHandler(nativeSftpDownloadChannel)
     ipcMain.removeHandler(nativeSftpUploadChannel)

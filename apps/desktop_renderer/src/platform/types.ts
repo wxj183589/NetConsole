@@ -54,6 +54,7 @@ export interface PlatformAdapter {
   cancelV2MeshBatch?(): Promise<{status: 'requested' | 'idle'}>
   recoverV2NativeCollection?(request: V2NativeCollectionRequest): Promise<{status:"drained"|"unconfirmed"}>
   configureV2Ssh?(request: {deviceId:string,addressId:string}): Promise<{status:'accepted' | 'cancelled' | 'failed' | 'unconfirmed'}>
+  saveV2PeerDescriptor?(request:{siteId:string;launchId:string;descriptor:Record<string,unknown>}):Promise<{status:'saved'|'cancelled'|'exists'|'failed'}>
   saveV2NativeTerminalSnapshot?(request:V2NativeTerminalSnapshotRequest):Promise<{status:'saved'|'cancelled'|'exists'|'failed'}>
   requestV2NativeTerminal?(request: V2NativeTerminalRequest): Promise<V2NativeTerminalResult>
   exportV2ConfigSnapshot?(request:V2ConfigExportRequest):Promise<V2ConfigExportResult>
