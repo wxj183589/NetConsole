@@ -1,6 +1,7 @@
 import { apiRequest } from './client'
 import type {BackendDownloadRequest} from '../../../desktop_electron/src/shared/bridge'
-import { integerQuickPingIdText } from './v2IntegerCatalog'
+import { integerQuickPingIdText,validIntegerId } from './v2IntegerCatalog'
+import { getRuntimeConfig,resolveApiUrl } from '../platform/runtime'
 import { syslogHistoryDateNs, syslogHistoryNs } from './v2CopySyslogHistory'
 import type { HistorySelection } from './v2IntegerHistoryIndex'
 export type MrHistoryTarget = Omit<HistorySelection,'kind'>
@@ -8,6 +9,67 @@ export interface MrHistoryCursor { received_ns:string; task_id:string|number }
 export interface MrObservation {ordinal:number;peer_name:string;peer_mac:string;bssid:string;interface:string;reported_link_state:string;rssi:number;radio_mode:string;reported_online_time:string}
 export interface AcObservation {ordinal:number;device_clock:string|null;local_ap_name:string;peer_name:string;peer_mac:string;local_mac:string;reported_link_state:string;rssi:number|null;rx_packets:string|number;tx_packets:string|number}
 export interface MrCommand extends MrHistoryCursor {terminal_at_ns?:string;session_id:string|number;source_id:string|number;generation_id:string|number;observed_address:string;observations:(MrObservation|AcObservation)[]}
+type MeshOperation='MR_MESH_LINK'|'AC_MESH_LINK'
+function validMeshObservation(row:MrObservation|AcObservation,i:number,operation:MeshOperation){
+  return !!row&&row.ordinal===i+1&&[row.peer_name,row.peer_mac,row.reported_link_state].every(v=>typeof v==='string')&&
+    (operation==='AC_MESH_LINK'? 'local_ap_name' in row&&[row.local_ap_name,row.local_mac].every(v=>typeof v==='string')&&
+      (row.rssi===null||Number.isSafeInteger(row.rssi))&&(row.device_clock===null||typeof row.device_clock==='string')&&
+      [row.rx_packets,row.tx_packets].every(v=>v===0||!!integerQuickPingIdText(v))
+      :'interface' in row&&Number.isSafeInteger(row.rssi)&&[row.bssid,row.interface,row.radio_mode,row.reported_online_time].every(v=>typeof v==='string'))
+}
+export interface ExactMeshResultTarget {
+  siteId:string;launchId:string;deviceId:string;addressId:string;address:string;role:'PRIMARY'|'BACKUP'
+  operation:MeshOperation;taskId:string;sessionId:string;receiptSha256:string;outcome:'OBSERVED'|'RAW_ONLY';factCount:number|null
+}
+interface ExactMeshCommand extends MrCommand{
+  site_id:string|number;device_id:string|number;address_id:string|number;historical_role:string;origin:string
+  observation_semantics:'OBSERVATION_ONLY'|'RAW_ONLY_UNPARSED';raw_sha256:string;raw_receipt_sha256:string;original_receipt_sha256:string
+}
+export interface ExactMeshResult{
+  site_id:string|number;launch_id:string;device_id:string|number;address_id:string|number;role:string;operation:MeshOperation;
+  outcome:'OBSERVED'|'RAW_ONLY';fact_count:number|null;evidence:string;command:ExactMeshCommand
+}
+function exactMeshPath(target:ExactMeshResultTarget,raw=false){
+  if([target.siteId,target.deviceId,target.addressId,target.taskId,target.sessionId].some(v=>!validIntegerId(v))||
+     !/^[a-f0-9]{64}$/.test(target.receiptSha256)||!['PRIMARY','BACKUP'].includes(target.role))
+    throw Error('所选批次证据身份无效')
+  const query=new URLSearchParams({site_id:target.siteId,requested_launch_id:target.launchId,device_id:target.deviceId,
+    address_id:target.addressId,role:target.role,session_id:target.sessionId,receipt_sha256:target.receiptSha256})
+  return '/api/v2/integer/history-index/'+(target.operation==='AC_MESH_LINK'?'ac':'mr')+'-mesh/'+target.taskId+'/result'+(raw?'/raw':'')+'?'+query
+}
+export async function getNativeMeshExactResult(target:ExactMeshResultTarget,signal:AbortSignal):Promise<ExactMeshResult>{
+  const result=await apiRequest<ExactMeshResult>(exactMeshPath(target),{signal,coalesce:false})
+  signal.throwIfAborted()
+  const c=result?.command,rawOnly=target.outcome==='RAW_ONLY'
+  if(!c||integerQuickPingIdText(result.site_id)!==target.siteId||result.launch_id!==target.launchId||
+    integerQuickPingIdText(result.device_id)!==target.deviceId||integerQuickPingIdText(result.address_id)!==target.addressId||
+    result.operation!==target.operation||result.role!==target.role||result.outcome!==target.outcome||result.fact_count!==target.factCount||
+    result.evidence!==(rawOnly?'NATIVE_LOCAL_SOURCE_TASKS_RAW_ONLY_RECONCILED':'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED')||
+    integerQuickPingIdText(c.site_id)!==target.siteId||integerQuickPingIdText(c.device_id)!==target.deviceId||
+    integerQuickPingIdText(c.address_id)!==target.addressId||c.historical_role!==target.role||c.observed_address!==target.address||
+    integerQuickPingIdText(c.task_id)!==target.taskId||integerQuickPingIdText(c.session_id)!==target.sessionId||
+    c.origin!=='NATIVE_CAPTURE'||c.observation_semantics!==(rawOnly?'RAW_ONLY_UNPARSED':'OBSERVATION_ONLY')||
+    !integerQuickPingIdText(c.source_id)||!integerQuickPingIdText(c.generation_id)||syslogHistoryNs(c.received_ns)===null||
+    c.terminal_at_ns!==c.received_ns||c.raw_receipt_sha256!==target.receiptSha256||c.original_receipt_sha256!==target.receiptSha256||
+    !/^[a-f0-9]{64}$/.test(c.raw_sha256)||!Array.isArray(c.observations)||
+    (rawOnly?target.factCount!==null||c.observations.length!==0:
+      !Number.isSafeInteger(target.factCount)||c.observations.length!==target.factCount||!c.observations.length||c.observations.length>256||
+      c.observations.some((row,i)=>!validMeshObservation(row,i,target.operation))))throw Error('本次批次原始回显或事实证据不一致')
+  return result
+}
+export async function getNativeMeshExactRaw(target:ExactMeshResultTarget,expectedDigest:string,signal:AbortSignal):Promise<Uint8Array>{
+  const runtime=getRuntimeConfig()
+  const res=await fetch(resolveApiUrl(exactMeshPath(target,true)),{signal,redirect:'error',
+    credentials:runtime.hostType==='electron'?'include':'same-origin',headers:runtime.apiToken?{'X-NetConsole-Session':runtime.apiToken}:undefined})
+  if(!res.ok||res.headers.get('cache-control')!=='no-store'||res.headers.get('x-netconsole-raw-receipt-sha256')!==target.receiptSha256||
+    res.headers.get('x-netconsole-raw-payload-sha256')!==expectedDigest||!/^[a-f0-9]{64}$/.test(expectedDigest))throw Error('本次批次 Raw 收据校验不匹配')
+  const payload=await res.arrayBuffer()
+  if(!payload.byteLength||payload.byteLength>4*1024*1024)throw Error('本次批次 Raw 长度无效')
+  const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',payload)),b=>b.toString(16).padStart(2,'0')).join('')
+  if(digest!==expectedDigest)throw Error('本次批次 Raw SHA-256 校验不匹配')
+  signal.throwIfAborted()
+  return new Uint8Array(payload)
+}
 interface MrPage {site_id:string|number;launch_id:string;device_id:string|number;address_id:string|number;role:string;operation:string;from_ns:string;before_ns:string;evidence:string;items:MrCommand[];has_more:boolean;next_cursor:MrHistoryCursor|null}
 export async function getNativeMrHistory(target:MrHistoryTarget,{after,signal,operation='MR_MESH_LINK',peer=false}:{after?:MrHistoryCursor;signal:AbortSignal;operation?:'MR_MESH_LINK'|'AC_MESH_LINK';peer?:boolean}):Promise<MrPage>{
   const from=syslogHistoryDateNs(target.from),before=syslogHistoryDateNs(target.before)
@@ -25,11 +87,7 @@ export async function getNativeMrHistory(target:MrHistoryTarget,{after,signal,op
     const ns=syslogHistoryNs(item.received_ns),task=integerQuickPingIdText(item.task_id)
     if(ns===null||ns<from||ns>=before||!task||peer&&(syslogHistoryNs(item.terminal_at_ns)===null||BigInt(item.terminal_at_ns!)<ns)||!integerQuickPingIdText(item.session_id)||!integerQuickPingIdText(item.source_id)||!integerQuickPingIdText(item.generation_id)||
       typeof item.observed_address!=='string'||!Array.isArray(item.observations)||!item.observations.length||item.observations.length>256||
-      item.observations.some((row,i)=>row.ordinal!==i+1||[row.peer_name,row.peer_mac,row.reported_link_state].some(v=>typeof v!=='string')||
-        (operation==='AC_MESH_LINK'? !('local_ap_name' in row)||[row.local_ap_name,row.local_mac].some(v=>typeof v!=='string')||
-          (row.rssi!==null&&!Number.isSafeInteger(row.rssi))||(row.device_clock!==null&&typeof row.device_clock!=='string')||
-          [row.rx_packets,row.tx_packets].some(v=>v!==0&&!integerQuickPingIdText(v))
-          :!('interface' in row)||!Number.isSafeInteger(row.rssi)||[row.bssid,row.interface,row.radio_mode,row.reported_online_time].some(v=>typeof v!=='string')))||
+      item.observations.some((row,i)=>!validMeshObservation(row,i,operation))||
       previous&&(ns<BigInt(previous.received_ns)||ns===BigInt(previous.received_ns)&&BigInt(task)<=BigInt(previous.task_id)))throw Error('MR 原始观测无效')
     previous=item
   }

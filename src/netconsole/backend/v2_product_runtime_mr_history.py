@@ -39,7 +39,7 @@ def _observation_evidence(item, payload, receipt, *, original_receipt, origin):
     }
 
 
-def _verified_command(site, root, item, *, include_raw=False, allow_switch_raw_only=False):
+def _verified_command(site, root, item, *, include_raw=False, allow_raw_only=False):
     ac = item.operation == "AC_MESH_LINK"
     switch = item.operation == "MR_MESH_SWITCH_HISTORY"
     if item.operation not in {"MR_MESH_LINK","AC_MESH_LINK","MR_MESH_SWITCH_HISTORY"}:
@@ -49,7 +49,7 @@ def _verified_command(site, root, item, *, include_raw=False, allow_switch_raw_o
         domain_name,kind,wire_command,parser = "ac_mesh_link","ac-mesh-link-v9",C08_MESH_V9,None
     else:
         domain_name,kind,wire_command,parser = mr_command_contract(item.operation)
-    raw_only = switch and allow_switch_raw_only and item.outcome == "RAW_ONLY"
+    raw_only = allow_raw_only and item.outcome == "RAW_ONLY"
     if raw_only and item.fact_count is not None:
         raise ValueError("RAW_ONLY command cannot claim a fact count")
     task = read_collection_task(site, item.task_id)
@@ -199,7 +199,7 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
                 _require_enrolled_history_target(site,device,address,role)
                 page,more=read_native_mesh_history_page(site,operation=operation,device_id=device,address_id=address,role=role,
                     source_id=identity.source_id,generation_id=identity.generation_id,start=start,before=end,after=after,limit=limit,outcome=outcome)
-                items=[_verified_command(site,root,item,allow_switch_raw_only=outcome=="RAW_ONLY") for item in page]
+                items=[_verified_command(site,root,item,allow_raw_only=outcome=="RAW_ONLY") for item in page]
         except PermissionError:
             raise HTTPException(403,"MR history scope or native evidence unavailable",headers=_NO_STORE) from None
         except (ValueError,TypeError,LookupError,OSError,RuntimeError,DatabaseError):
@@ -210,6 +210,57 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
                 "address_id":encode_id(address),"role":role,"from_ns":from_ns,"before_ns":before_ns,
                 "operation":operation,"evidence":"NATIVE_LOCAL_SOURCE_TASKS_RAW_ONLY_RECONCILED" if outcome=="RAW_ONLY" else "NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED","items":items,"has_more":more,
                 "next_cursor":None if not more else {"received_ns":items[-1]["received_ns"],"task_id":items[-1]["task_id"]}}
+
+    @app.get(_PATH+"/{task_id}/result")
+    @app.get(_AC_PATH+"/{task_id}/result")
+    @app.get(_PATH+"/{task_id}/result/raw")
+    @app.get(_AC_PATH+"/{task_id}/result/raw")
+    def exact_mesh_result(request:Request,response:Response,task_id:str,site_id:str,requested_launch_id:str,
+                          device_id:str,address_id:str,role:str,session_id:str,receipt_sha256:str):
+        """Read exactly the native batch's selected durable command, not the first history page."""
+        response.headers.update(_NO_STORE)
+        if getattr(request.state,"desktop_session_authenticated",False) is not True:
+            raise HTTPException(401,"desktop session required",headers=_NO_STORE)
+        if (site_id,requested_launch_id)!=(str(runtime.enrollment.site_id),runtime.launch_id):
+            raise HTTPException(409,"Mesh-Link result scope changed",headers=_NO_STORE)
+        operation="AC_MESH_LINK" if request.url.path.startswith(_AC_PATH+"/") else "MR_MESH_LINK"
+        try:
+            if(sorted(k for k,_ in request.query_params.multi_items())!=
+                    ["address_id","device_id","receipt_sha256","requested_launch_id","role","session_id","site_id"]
+                    or role not in {"PRIMARY","BACKUP"} or re.fullmatch(r"[a-f0-9]{64}",receipt_sha256) is None
+                    or any(re.fullmatch(r"[1-9][0-9]{0,18}",v) is None for v in (task_id,device_id,address_id,session_id))):
+                raise ValueError()
+            task,device,address,session=map(lambda v:require_id(int(v)),(task_id,device_id,address_id,session_id))
+        except ValueError:
+            raise HTTPException(400,"invalid exact Mesh-Link result scope",headers=_NO_STORE) from None
+        if not lease_active():
+            raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
+        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+        try:
+            with runtime.hold_site() as (site,root,_held),runtime.hold_local_source(site) as identity:
+                _require_enrolled_history_target(site,device,address,role)
+                item=read_collection_history_task(site,task)
+                if item is None or (item.operation,item.device_id,item.address_id,item.role,item.source_id,
+                    item.generation_id,item.session_id,item.raw_receipt_sha256)!=(
+                    operation,device,address,role,identity.source_id,identity.generation_id,session,receipt_sha256
+                ) or item.outcome not in {"OBSERVED","RAW_ONLY"}:
+                    raise PermissionError("exact native Mesh-Link result differs")
+                command,payload,raw_receipt=_verified_command(site,root,item,allow_raw_only=True,include_raw=True)
+        except PermissionError:
+            raise HTTPException(403,"exact Mesh-Link result scope unavailable",headers=_NO_STORE) from None
+        except (ValueError,TypeError,LookupError,OSError,RuntimeError,DatabaseError,KeyError):
+            raise HTTPException(503,"exact Mesh-Link result evidence unavailable",headers=_NO_STORE) from None
+        if not lease_active():
+            raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
+        if request.url.path.endswith("/result/raw"):
+            return Response(payload,media_type="application/octet-stream",headers={**_NO_STORE,
+                "X-NetConsole-Raw-Receipt-SHA256":sha256(raw_receipt).hexdigest(),
+                "X-NetConsole-Raw-Payload-SHA256":sha256(payload).hexdigest()})
+        return {"site_id":encode_id(runtime.enrollment.site_id),"launch_id":runtime.launch_id,
+                "device_id":encode_id(device),"address_id":encode_id(address),"role":role,"operation":operation,
+                "outcome":item.outcome,"fact_count":item.fact_count,
+                "evidence":"NATIVE_LOCAL_SOURCE_TASKS_RAW_ONLY_RECONCILED" if item.outcome=="RAW_ONLY" else "NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED",
+                "command":command}
 
     @app.get(_SWITCH_PATH+"/{task_id}/raw")
     def switch_history_raw(request:Request,task_id:str,site_id:str,requested_launch_id:str,
@@ -236,7 +287,7 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
                 if item is None or (item.operation,item.device_id,item.address_id,item.role,item.source_id,item.generation_id)!=(
                         "MR_MESH_SWITCH_HISTORY",device,address,role,identity.source_id,identity.generation_id) or item.outcome not in {"OBSERVED","RAW_ONLY"}:
                     raise PermissionError("exact native switch-history scope required")
-                _,payload,receipt=_verified_command(site,root,item,include_raw=True,allow_switch_raw_only=True)
+                _,payload,receipt=_verified_command(site,root,item,include_raw=True,allow_raw_only=True)
         except PermissionError:
             raise HTTPException(403,"MR switch-history Raw scope unavailable",headers=_NO_STORE) from None
         except (ValueError,TypeError,LookupError,OSError,RuntimeError,DatabaseError):

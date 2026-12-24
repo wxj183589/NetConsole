@@ -1381,5 +1381,38 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                 indexed,payload,_receipt=read_collection_raw_evidence(held_site,int(owned_result.json()["task_id"]))
                 assert indexed.outcome==expect and payload==_RESPONSE
         assert owner.cancel_exact_task(scheduler,int(selected["task_id"]),int(selected["session_id"]))["drain"]=="DRAINED"
+        owner.request_shutdown();assert owner.shutdown_drained
+        # A fresh launch must show the exact selected recent command even if
+        # the first command at that same device address is old/tampered.
+        cold_launch="6"*32
+        cold_admission=runtime.ProductRuntimeAdmission(selection,receipt,cold_launch)
+        cold_app=FastAPI();cold_app.middleware("http")(desktop)
+        install_runtime_mr_history(cold_app,cold_admission,lease_active=lambda:True)
+        with TestClient(cold_app) as cold:
+            for capture,scope_,role_,outcome_,count_ in ((one_result,params,"BACKUP","OBSERVED",2),
+                                                           (two_result,second_params,"PRIMARY","RAW_ONLY",None)):
+                result_=capture.json()
+                selection_=scope_|{"requested_launch_id":cold_launch,"role":role_,"session_id":str(result_["session_id"]),
+                                  "receipt_sha256":result_["raw_receipt_sha256"]}
+                exact_path=f"{history_url}/{result_['task_id']}/result"
+                verified=cold.get(exact_path,params=selection_)
+                assert verified.status_code==200,verified.text
+                body=verified.json();cmd=body["command"]
+                assert body["outcome"]==outcome_ and body["fact_count"]==count_
+                assert cmd["task_id"]==result_["task_id"] and cmd["session_id"]==result_["session_id"]
+                assert cmd["raw_sha256"]==sha256(_RESPONSE).hexdigest() and len(cmd["observations"])==(count_ or 0)
+                assert cmd["observation_semantics"]==("OBSERVATION_ONLY" if count_ is not None else "RAW_ONLY_UNPARSED")
+                original=cold.get(exact_path+"/raw",params=selection_)
+                assert original.status_code==200 and original.content==_RESPONSE
+                assert original.headers["x-netconsole-raw-receipt-sha256"]==result_["raw_receipt_sha256"]
+                assert cold.get(exact_path,params=selection_|{"session_id":"999"}).status_code==403
+                assert cold.get(exact_path,params=selection_|{"receipt_sha256":"f"*64}).status_code==403
+                assert cold.get(exact_path,params=selection_|{"role":"PRIMARY" if role_=="BACKUP" else "BACKUP"}).status_code==403
+                if capture is one_result:
+                    assert cold.get(f"{history_url}/{item['task_id']}/result",params=selection_).status_code==403
+                rawpath=site.directory/"raw"/cmd["raw_locator"]
+                rawpath.write_bytes(b"tampered")
+                assert cold.get(exact_path,params=selection_).status_code==503
+                assert cold.get(exact_path+"/raw",params=selection_).status_code==503
     finally:
         owner.request_shutdown();assert owner.shutdown_drained;scheduler.shutdown();view.closed.set()
