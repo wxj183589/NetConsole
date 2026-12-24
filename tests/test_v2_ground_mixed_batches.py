@@ -103,8 +103,26 @@ def test_continuous_mixed_finite_batches_overlap_only_independent_device(monkeyp
             assert status["heartbeat_batch"]["items"][1]["state"]=="NOT_STARTED"
             assert status["heartbeat_batch"]["items"][1]["reason"]=="WAITING_FOR_QUICK_PING_DEVICE"
             if cancel:
-                stop=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
-                assert stop.status_code in {200,202},stop.text
+                if continuous:
+                    # A failing single-owner stop request must not keep the
+                    # actual independent native Heartbeat batch running or
+                    # let the aggregate claim a clean shutdown.
+                    from netconsole.backend.v2_persistent_heartbeat import _HeartbeatProductOwner
+                    original_signal=_HeartbeatProductOwner.request_shutdown
+                    def failed_signal(owner):
+                        if owner._application is None:
+                            raise OSError("injected native stop failure")
+                        return original_signal(owner)
+                    with monkeypatch.context() as fault:
+                        fault.setattr(_HeartbeatProductOwner,"request_shutdown",failed_signal)
+                        stop=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
+                        assert stop.status_code==202,stop.text
+                        assert stop.json()["state"]=="DRAIN_PENDING"
+                        _wait(lambda: not active)
+                        assert client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==202
+                else:
+                    stop=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
+                    assert stop.status_code in {200,202},stop.text
             else:
                 assert qp_refill_entered.wait(8),"independent HB completion did not release its slot to a queued QP device"
                 release_qp.set()

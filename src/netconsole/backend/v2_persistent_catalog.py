@@ -871,49 +871,59 @@ def open_v2_persistent_catalog(
                 },
             )
 
-        def request_shutdown() -> None:
-            owner = quick_ping_application
-            quick_ping_stopping.set()
-            if runtime_quick_ping_batch is not None:
+        def signal_shutdowns(actions):
+            failures = []
+            for owner_name, action in actions:
                 try:
-                    runtime_quick_ping_batch.request_shutdown()
+                    action()
                 except Exception:
-                    # Continue stopping other owned collectors; probe the
-                    # actual batch owner again before confirming shutdown.
-                    pass
+                    # Request failure is not a drain proof. Continue signaling
+                    # independent owners, then re-probe every native lifetime.
+                    failures.append(owner_name)
+            return failures
+
+        def request_shutdown() -> list[str]:
+            quick_ping_stopping.set()
             syslog_stopping.set()
-            heartbeat_owner.request_shutdown()
+            actions = []
+            if runtime_quick_ping_batch is not None:
+                actions.append(("quick_ping_batch", runtime_quick_ping_batch.request_shutdown))
+            actions.append(("heartbeat", heartbeat_owner.request_shutdown))
             if runtime_heartbeat_batch is not None:
-                runtime_heartbeat_batch.request_shutdown()
+                actions.append(("heartbeat_batch", runtime_heartbeat_batch.request_shutdown))
+            owner = quick_ping_application
             if owner is not None:
                 request_stop = getattr(owner, "request_stop", None)
                 if callable(request_stop):
-                    request_stop()
-            if fit_ap_optical_owner is not None:
-                fit_ap_optical_owner.request_shutdown()
-            if switch_lldp_owner is not None:
-                switch_lldp_owner.request_shutdown()
-            if switch_port_owner is not None:
-                switch_port_owner.request_shutdown()
-            if ac_resource_owner is not None:
-                ac_resource_owner.request_shutdown()
-            if mr_mesh_owner is not None:
-                mr_mesh_owner.request_shutdown()
-            if ac_mesh_owner is not None:
-                ac_mesh_owner.request_shutdown()
-            for runtime_owner in runtime_finite.values():
-                runtime_owner.request_shutdown()
+                    actions.append(("quick_ping", request_stop))
+            for name, finite in (
+                ("fit_ap_optical", fit_ap_optical_owner),
+                ("switch_lldp", switch_lldp_owner),
+                ("switch_port", switch_port_owner),
+                ("ac_resources", ac_resource_owner),
+                ("mr_mesh", mr_mesh_owner),
+                ("ac_mesh", ac_mesh_owner),
+            ):
+                if finite is not None:
+                    actions.append((name, finite.request_shutdown))
+            for name, runtime_owner in runtime_finite.items():
+                actions.append((name, runtime_owner.request_shutdown))
             if collection_scheduler is not None:
-                collection_scheduler.shutdown(wait=False)
+                actions.append(("scheduler", lambda: collection_scheduler.shutdown(wait=False)))
             owner = syslog_application
             if type(owner) in {IntegerSyslogDesktopRuntime, ProductRuntimeSyslog}:
-                owner.request_shutdown()
+                actions.append(("syslog", owner.request_shutdown))
+            return signal_shutdowns(actions)
+
+        def signal_local_product_shutdowns():
+            actions = [("local_diagnostic", local_host_diagnostic.request_shutdown)]
+            if runtime_terminal is not None:
+                actions.append(("terminal", runtime_terminal.request_shutdown))
+            return signal_shutdowns(actions)
 
         def request_product_shutdown():
             request_shutdown()
-            local_host_diagnostic.request_shutdown()
-            if runtime_terminal is not None:
-                runtime_terminal.request_shutdown()
+            signal_local_product_shutdowns()
 
         app.state.request_quick_ping_shutdown = request_product_shutdown
         syslog_lock = Lock()
@@ -2398,12 +2408,20 @@ def open_v2_persistent_catalog(
         drain_observations: dict[str, str] = {}
         shutdown_error = "Collector owner exit remains unconfirmed"
 
+        def drain_confirmed(probe):
+            try:
+                return probe() is True
+            except Exception:
+                # A failed ownership observation must remain pending, not
+                # escape and tear down the exact Child/SQLite lease.
+                return False
+
         def _probe_shutdown_locked() -> str:
             """Shared terminal drain; never restart or release an unconfirmed owner."""
             nonlocal shutdown_result, shutdown_error
             if shutdown_result is not None:
                 return shutdown_result
-            request_shutdown()
+            signal_failures = request_shutdown()
             ping_closed = False
             if quick_ping_lock.acquire(blocking=False):
                 try:
@@ -2412,7 +2430,7 @@ def open_v2_persistent_catalog(
                     quick_ping_lock.release()
 
             if runtime_quick_ping_batch is not None:
-                ping_closed = runtime_quick_ping_batch.shutdown_drained() and ping_closed
+                ping_closed = drain_confirmed(runtime_quick_ping_batch.shutdown_drained) and ping_closed
 
             syslog_closed = False
             syslog_released = False
@@ -2432,26 +2450,26 @@ def open_v2_persistent_catalog(
                             syslog_released = syslog_application.shutdown_resources_released
                 finally:
                     syslog_lock.release()
-            heartbeat_closed = heartbeat_owner.close()
+            heartbeat_closed = drain_confirmed(heartbeat_owner.close)
             if runtime_heartbeat_batch is not None:
-                heartbeat_closed = runtime_heartbeat_batch.shutdown_drained() and heartbeat_closed
-            optical_closed = (fit_ap_optical_owner is None or fit_ap_optical_owner.shutdown_drained) and (runtime_optical is None or runtime_optical.shutdown_drained)
-            switch_closed = (switch_lldp_owner is None or switch_lldp_owner.shutdown_drained) and (runtime_switch_lldp is None or runtime_switch_lldp.shutdown_drained)
-            switch_port_closed = (switch_port_owner is None or switch_port_owner.shutdown_drained) and (runtime_switch_ports is None or runtime_switch_ports.shutdown_drained)
-            ac_resource_closed = (ac_resource_owner is None or ac_resource_owner.shutdown_drained) and (runtime_ac_resources is None or runtime_ac_resources.shutdown_drained)
+                heartbeat_closed = drain_confirmed(runtime_heartbeat_batch.shutdown_drained) and heartbeat_closed
+            optical_closed = (fit_ap_optical_owner is None or drain_confirmed(lambda: fit_ap_optical_owner.shutdown_drained)) and (runtime_optical is None or drain_confirmed(lambda: runtime_optical.shutdown_drained))
+            switch_closed = (switch_lldp_owner is None or drain_confirmed(lambda: switch_lldp_owner.shutdown_drained)) and (runtime_switch_lldp is None or drain_confirmed(lambda: runtime_switch_lldp.shutdown_drained))
+            switch_port_closed = (switch_port_owner is None or drain_confirmed(lambda: switch_port_owner.shutdown_drained)) and (runtime_switch_ports is None or drain_confirmed(lambda: runtime_switch_ports.shutdown_drained))
+            ac_resource_closed = (ac_resource_owner is None or drain_confirmed(lambda: ac_resource_owner.shutdown_drained)) and (runtime_ac_resources is None or drain_confirmed(lambda: runtime_ac_resources.shutdown_drained))
             mr_mesh_closed = mr_mesh_owner is None or (
                 (collection_scheduler is None or collection_scheduler.job_state(
                     catalog_collection_job_id("MR_MESH_LINK", site.site_id, mr_mesh_owner.request.device_id),
-                ) not in {"QUEUED", "RUNNING"}) and mr_mesh_owner.shutdown_drained
+                ) not in {"QUEUED", "RUNNING"}) and drain_confirmed(lambda: mr_mesh_owner.shutdown_drained)
             )
             ac_mesh_closed = ac_mesh_owner is None or (
                 (collection_scheduler is None or collection_scheduler.job_state(
                     catalog_collection_job_id("AC_MESH_LINK", site.site_id, ac_mesh_owner.request.ac_id),
-                ) not in {"QUEUED", "RUNNING"}) and ac_mesh_owner.shutdown_drained
+                ) not in {"QUEUED", "RUNNING"}) and drain_confirmed(lambda: ac_mesh_owner.shutdown_drained)
             )
-            mr_mesh_closed = mr_mesh_closed and (runtime_mr is None or runtime_mr.shutdown_drained)
-            ac_mesh_closed = ac_mesh_closed and (runtime_ac is None or runtime_ac.shutdown_drained)
-            config_closed = runtime_config_snapshot is None or runtime_config_snapshot.shutdown_drained
+            mr_mesh_closed = mr_mesh_closed and (runtime_mr is None or drain_confirmed(lambda: runtime_mr.shutdown_drained))
+            ac_mesh_closed = ac_mesh_closed and (runtime_ac is None or drain_confirmed(lambda: runtime_ac.shutdown_drained))
+            config_closed = runtime_config_snapshot is None or drain_confirmed(lambda: runtime_config_snapshot.shutdown_drained)
             drain_observations.update(
                 quick_ping="DRAINED" if ping_closed else "UNCONFIRMED",
                 syslog="DRAINED" if syslog_closed else ("FINALIZATION_FAILED" if syslog_released else "UNCONFIRMED"),
@@ -2484,6 +2502,9 @@ def open_v2_persistent_catalog(
                 shutdown_error = "AC Mesh-Link owner drain remains unconfirmed"
             elif not config_closed:
                 shutdown_error = "configuration owner drain remains unconfirmed"
+            if signal_failures:
+                shutdown_error = "Collector stop request remains unconfirmed: " + ", ".join(signal_failures)
+                return "pending"
             if collection_scheduler is not None and (collection_scheduler.active_count or collection_scheduler.pending_count):
                 shutdown_error = "finite collection scheduler drain remains unconfirmed"
                 return "pending"
@@ -3305,10 +3326,13 @@ def open_v2_persistent_catalog(
             start_plan=start_unattended_plan if runtime_admission is not None else None,
         )
         def product_probe_shutdown():
+            signal_failures = signal_local_product_shutdowns()
             result = probe_shutdown()
-            if runtime_terminal is not None and not runtime_terminal.shutdown_drained:
+            if signal_failures:
                 return "pending"
-            if not local_host_diagnostic.shutdown_drained:
+            if runtime_terminal is not None and not drain_confirmed(lambda: runtime_terminal.shutdown_drained):
+                return "pending"
+            if not drain_confirmed(lambda: local_host_diagnostic.shutdown_drained):
                 return "pending"
             return result
 
