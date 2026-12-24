@@ -1989,16 +1989,29 @@ def test_confirmed_archive_metadata_versioned_actual_export_and_host_conflict_pr
     with closing(host._open("static")) as db:
         assert transfer._archive_metadata_record(db,mapped)==meta
     assert not import_machine_return(host,package,source_id=source,generation_id=generation).imported
+    # Even a syntactically valid schema-1 delta cannot use a stale resource base.
+    stale=destination.canonical_root/"stale.zip"
+    stale_resource=_resource(remote,"renamed","switch","192.0.2.50")
+    export_machine_return(stale,site_id=510,source_id=source,generation_id=generation,base_revision=1,revision=2,
+                          resources=[stale_resource],facts=[],raw={})
+    before=(host.directory/"static.sqlite3").read_bytes()
+    ledger=transfer._ledger_path(host)
+    ledger_before=ledger.read_bytes()
+    with pytest.raises(ValueError,match="resource revision"):
+        import_machine_return(host,stale,source_id=source,generation_id=generation)
+    assert (host.directory/"static.sqlite3").read_bytes()==before
+    assert ledger.read_bytes()==ledger_before
+    assert not ledger.with_name("import-pending.json").exists()
     # Older legal schema-1 source changes never implicitly erase archive fields.
     legacy=destination.canonical_root/"legacy.zip"
     export_machine_return(legacy,site_id=510,source_id=source,generation_id=generation,base_revision=1,revision=2,
-                          resources=[_resource(remote,"renamed","switch","192.0.2.50")],facts=[],raw={})
+                          resources=[{**stale_resource,"expected_revision":1}],facts=[],raw={})
     assert transfer._read_package(legacy)[1]["schema"]==1
     import_machine_return(host,legacy,source_id=source,generation_id=generation)
     conflict=destination.canonical_root/"conflict.zip"
     export_machine_return(conflict,site_id=510,source_id=source,generation_id=generation,base_revision=2,revision=3,
                           resources=[_resource(77,"must not write","other","192.0.2.77"),
-                                     {**_resource(remote,"conflict","switch","192.0.2.50"),
+                                     {**_resource(remote,"conflict","switch","192.0.2.50"), "expected_revision":2,
                                       "device_metadata":{**meta,"model":"different","updated_at_ns":999}}],facts=[],raw={})
     before=(host.directory/"static.sqlite3").read_bytes()
     with pytest.raises(ValueError,match="conflicting independently"):

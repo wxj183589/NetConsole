@@ -11,12 +11,23 @@ def _canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 
 
+def _prior_revisions(manifest):
+    return [
+        {
+            "package_id": str(revision) * 64, "source_id": manifest["source_id"],
+            "generation_id": manifest["generation_id"], "revision": revision,
+            "device_bindings": [], "task_bindings": [[600 + revision, 700 + revision]],
+        }
+        for revision in range(1, manifest["revision"])
+    ]
+
+
 def test_duplicate_transfer_clears_only_its_committed_pending_marker(tmp_path, monkeypatch):
     ledger_path = tmp_path / "raw" / "machine-transfer" / "import-ledger.json"
     ledger_path.parent.mkdir(parents=True)
     manifest = {"site_id": 503, "source_id": 17, "generation_id": 23, "revision": 4}
     package_id = "a" * 64
-    ledger = [{
+    ledger = [*_prior_revisions(manifest), {
         "package_id": package_id, "source_id": manifest["source_id"],
         "generation_id": manifest["generation_id"], "revision": manifest["revision"],
         "device_bindings": [[91, 11]], "task_bindings": [[701, 801]],
@@ -31,6 +42,16 @@ def test_duplicate_transfer_clears_only_its_committed_pending_marker(tmp_path, m
     monkeypatch.setattr(transfer, "_read_package", lambda _: (package_id, manifest, [], [], {}))
     monkeypatch.setattr(transfer, "_reconcile_completed_package", lambda *args, **kwargs: "reconciled")
 
+    marker_before = marker.read_bytes()
+    ledger_path.write_bytes(_canonical({"schema": 1, "packages": ledger[-1:]}))
+    with pytest.raises(ValueError, match="revision sequence"):
+        transfer.import_machine_return(
+            SimpleNamespace(site_id=503, directory=tmp_path), tmp_path / "return.zip",
+            source_id=17, generation_id=23,
+        )
+    assert marker.read_bytes() == marker_before
+    ledger_path.write_bytes(_canonical({"schema": 1, "packages": ledger}))
+
     assert transfer.import_machine_return(
         SimpleNamespace(site_id=503, directory=tmp_path), tmp_path / "return.zip",
         source_id=17, generation_id=23,
@@ -43,7 +64,7 @@ def test_duplicate_transfer_does_not_hide_another_unconfirmed_import(tmp_path, m
     ledger_path = tmp_path / "raw" / "machine-transfer" / "import-ledger.json"
     ledger_path.parent.mkdir(parents=True)
     manifest = {"site_id": 503, "source_id": 17, "generation_id": 23, "revision": 4}
-    ledger_path.write_bytes(_canonical({"schema": 1, "packages": [{
+    ledger_path.write_bytes(_canonical({"schema": 1, "packages": [*_prior_revisions(manifest), {
         "package_id": "a" * 64, "source_id": manifest["source_id"],
         "generation_id": manifest["generation_id"], "revision": manifest["revision"],
         "device_bindings": [], "task_bindings": [],
