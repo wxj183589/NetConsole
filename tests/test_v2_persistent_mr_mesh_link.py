@@ -260,6 +260,19 @@ def test_wrong_scope_and_raw_tampering_do_not_publish(native_mr):
         assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone() == (0,)
 
 
+def test_receipt_tampering_after_raw_publication_does_not_project(native_mr):
+    site, _, raw, receipt, _, confirm = native_mr
+    approval = confirm()
+    assert raw.read_bytes() == _RESPONSE
+
+    receipt.write_bytes(receipt.read_bytes() + b"tampered")
+
+    with pytest.raises(ValueError, match="receipt empty or changed"):
+        mesh.project_mr_mesh(approval)
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone() == (0,)
+
+
 def test_failed_or_zero_command_preserves_raw_and_does_not_invent_observation(native_mr):
     site,_,raw,_,_,confirm=native_mr
     payload=f"<MR>{MR_MESH_COMMAND}\n% Unrecognized command\n<MR>\n".encode()
