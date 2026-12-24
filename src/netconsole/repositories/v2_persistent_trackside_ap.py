@@ -11,7 +11,7 @@ import math
 import re
 import sqlite3
 
-from netconsole.core.v2_integer_identity import encode_id, require_id
+from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
 from netconsole.repositories.v2_persistent_fit_ap_optical import _qualify as _qualify_optical
 from netconsole.repositories.v2_persistent_switch_lldp import _qualify as _qualify_lldp
 from netconsole.repositories.v2_persistent_switch_ports import (
@@ -25,6 +25,24 @@ _MAX_ADDRESSES = 512
 _PROOF = re.compile(r"[a-f0-9]{64}")
 _POWER = re.compile(r"[-+]?\d+(?:\.\d+)?")
 _MAC = re.compile(r"(?:[a-fA-F0-9]{2}[:-]){5}[a-fA-F0-9]{2}|(?:[a-fA-F0-9]{4}[-.]){2}[a-fA-F0-9]{4}|[a-fA-F0-9]{12}")
+
+
+_MAX_FILTER_SCAN = 10_000
+
+
+class TracksideEvidenceScopeLimit(ValueError):
+    """The requested evidence range exceeded bounded inventory traversal."""
+
+
+def validate_trackside_ap_evidence_filters(optical_state, association_state):
+    if (optical_state is not None and optical_state not in {"observed", "rx_unavailable", "ambiguous", "not_observed", "unavailable"}
+        or association_state is not None and association_state not in {"reported_ip_match", "ambiguous", "not_observed", "unavailable"}):
+        raise ValueError("invalid trackside AP evidence filter")
+
+
+def matches_trackside_ap_evidence(row, optical_state, association_state):
+    return ((optical_state is None or row["ap_optical_state"] == optical_state)
+        and (association_state is None or row["association_state"] == association_state))
 
 
 def _placeholders(values) -> str:
@@ -453,8 +471,16 @@ def read_trackside_ap_business(
     site, *, after_id: int | None = None, limit: int = _MAX_PAGE,
     ap_name: str | None = None, station: str | None = None, station_id: int | None = None,
     organization_id: int | None = None, include_descendants: bool = False, selected_ids: tuple[int,...] = (),
+    optical_state=None, association_state=None,
 ) -> dict:
     """One exact site page. Static rows remain visible even if Dynamic is unavailable."""
+    validate_trackside_ap_evidence_filters(optical_state, association_state)
+    if optical_state is not None or association_state is not None:
+        if selected_ids:
+            raise ValueError("explicit selected APs cannot be combined with evidence filters")
+        return _read_filtered_trackside_ap_business(site,after_id=after_id,limit=limit,
+            ap_name=ap_name,station=station,station_id=station_id,organization_id=organization_id,
+            include_descendants=include_descendants,optical_state=optical_state,association_state=association_state)
     options=_read_options(site,after_id=after_id,limit=limit,ap_name=ap_name,station=station,station_id=station_id,
         organization_id=organization_id,include_descendants=include_descendants,selected_ids=selected_ids)
     with closing(site._open("static")) as static:
@@ -511,14 +537,15 @@ def _window_matches(dynamic,addresses):
 
 
 def iter_trackside_ap_snapshot_pages(site,*,ap_name=None,station=None,station_id=None,organization_id=None,
-                                     include_descendants=False,selected_ids=()):
-    """Private export iterator for an already exclusively held consistent native site.
+                                     include_descendants=False,selected_ids=(),after_id=None,max_scan=None):
+    """Bounded projection iterator under the caller's held native site scope.
 
-    Keep only ten pages of Static rows/addresses/matching LLDP evidence. No
-    persistent cache or change to normal page ambiguity/provenance rules.
-    Both SQLite read transactions live only for this report invocation.
+    Export requires an exclusive closed scope; live evidence filtering
+    uses the active read scope. Both retain a single pair of SQLite read
+    transactions for that invocation, never claim a cross-request snapshot.
+    Keep only ten pages of Static rows/addresses/matching LLDP evidence.
     """
-    options=_read_options(site,after_id=None,limit=_MAX_PAGE,ap_name=ap_name,station=station,station_id=station_id,
+    options=_read_options(site,after_id=after_id,limit=_MAX_PAGE,ap_name=ap_name,station=station,station_id=station_id,
         organization_id=organization_id,include_descendants=include_descendants,selected_ids=selected_ids)
     if "dynamic" not in site.domains:raise PermissionError("trackside AP snapshot requires Dynamic")
     try:
@@ -527,29 +554,107 @@ def iter_trackside_ap_snapshot_pages(site,*,ap_name=None,station=None,station_id
             _qualify_lldp(dynamic,site.site_id);_qualify_optical(dynamic,site.site_id)
             zero=_zero_switch_rows(dynamic)
             more=True
+            prepared=0
             while more:
                 if not site.active():raise PermissionError("trackside AP snapshot lease ended")
                 window=[]
                 for _ in range(_EXPORT_WINDOW_PAGES):
+                    limit=_MAX_PAGE if max_scan is None else min(_MAX_PAGE,max_scan-prepared)
+                    if limit<=0:
+                        if window:
+                            break
+                        raise TracksideEvidenceScopeLimit("AP evidence filtering exceeds bounded scan; narrow inventory scope")
+                    options["limit"]=limit
                     rows=_inventory_rows(static,**options)
-                    window.append(rows)
-                    more=len(rows)>_MAX_PAGE
+                    window.append((rows,limit))
+                    prepared+=min(len(rows),limit)
+                    more=len(rows)>limit
                     if not more:break
-                    options["after_id"]=rows[_MAX_PAGE-1][0]
-                addresses=[_page_addresses(static,rows[:_MAX_PAGE]) for rows in window]
+                    options["after_id"]=rows[limit-1][0]
+                addresses=[_page_addresses(static,rows[:limit]) for rows,limit in window]
                 try:matches=_window_matches(dynamic,addresses)
                 except _WindowEvidenceTooLarge:
                     # Preserve previous per-page bounds for extreme but valid
                     # large responses instead of retaining ten pages in memory.
                     matches=[None]*len(window)
-                for rows,page_addresses,matching in zip(window,addresses,matches,strict=True):
+                for (rows,limit),page_addresses,matching in zip(window,addresses,matches,strict=True):
                     if not site.active():raise PermissionError("trackside AP snapshot lease ended")
-                    evidence=_read_current(static,dynamic,site.site_id,rows[:_MAX_PAGE],
+                    evidence=_read_current(static,dynamic,site.site_id,rows[:limit],
                         page_addresses=page_addresses,matching=matching,zero=zero,qualified=True)
-                    yield _project_page(rows,_MAX_PAGE,evidence,static=static)
+                    yield _project_page(rows,limit,evidence,static=static)
     except (OSError,ValueError,sqlite3.DatabaseError) as exc:
-        if isinstance(exc,PermissionError):raise
+        if isinstance(exc,(PermissionError,TracksideEvidenceScopeLimit)):raise
         raise ValueError("trackside AP Dynamic facts unavailable; workbook not exported") from exc
+
+
+
+def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state, association_state, **scope):
+    """Keyset paging of the same native projection as scoped workbook export.
+
+    Within one request, all examined observations come from one bounded read
+    transaction, not independently changing per-page snapshots. Stop after
+    finding the next actual match. Across requests Current can change: the
+    exclusive lower integer cursor prevents repeating earlier identities.
+    """
+    _read_options(site,after_id=after_id,limit=limit,selected_ids=(),**scope)
+
+    def collect(pages):
+        scanned=0
+        items=[]
+        zero_count=None
+        facts_status=None
+        with closing(pages):
+            for page in pages:
+                if facts_status is None:
+                    facts_status=page["facts_status"]
+                    zero_count=page["verified_zero_switch_observations"]
+                for row in page["items"]:
+                    scanned+=1
+                    if scanned>_MAX_FILTER_SCAN:
+                        raise TracksideEvidenceScopeLimit("AP evidence filtering exceeds bounded scan; narrow inventory scope")
+                    if matches_trackside_ap_evidence(row,optical_state,association_state):
+                        items.append(row)
+                        if len(items)>limit:
+                            return {"items":items[:limit],"next_cursor":items[limit-1]["fit_ap_id"],
+                                "facts_status":facts_status,"verified_zero_switch_observations":zero_count,
+                                "scanned_count":scanned}
+        if not site.active():
+            raise PermissionError("trackside AP filter lease ended")
+        return {"items":items,"next_cursor":None,"facts_status":facts_status,
+            "verified_zero_switch_observations":zero_count,"scanned_count":scanned}
+
+    if "dynamic" in site.domains:
+        try:
+            return collect(iter_trackside_ap_snapshot_pages(site,after_id=after_id,max_scan=_MAX_FILTER_SCAN,**scope))
+        except TracksideEvidenceScopeLimit:
+            raise
+        except (OSError,ValueError,sqlite3.DatabaseError):
+            pass
+    # Do not present unobserved or offline as the outcome of an unavailable
+    # read. Only an explicit unavailable-state query can show Static rows.
+    if optical_state not in (None,"unavailable") or association_state not in (None,"unavailable"):
+        raise ValueError("trackside AP evidence unavailable; selected observations cannot be verified")
+
+    def static_pages():
+        options=_read_options(site,after_id=after_id,limit=_MAX_PAGE,selected_ids=(),**scope)
+        with closing(site._open("static")) as static:
+            _begin_read(static)
+            prepared=0
+            while True:
+                if not site.active():
+                    raise PermissionError("trackside AP filter lease ended")
+                limit=min(_MAX_PAGE,_MAX_FILTER_SCAN-prepared)
+                if limit<=0:
+                    raise TracksideEvidenceScopeLimit("AP evidence filtering exceeds bounded scan; narrow inventory scope")
+                options["limit"]=limit
+                rows=_inventory_rows(static,**options)
+                prepared+=min(len(rows),limit)
+                page=_project_page(rows,limit)
+                yield page
+                if page["next_cursor"] is None:
+                    break
+                options["after_id"]=decode_id(page["next_cursor"])
+    return collect(static_pages())
 
 
 def read_trackside_ap_placement(site, *, fit_ap_id: int, after_id: int | None = None, limit: int = _MAX_PAGE) -> dict:

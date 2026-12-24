@@ -8,7 +8,8 @@ from openpyxl.styles import Font
 
 from netconsole.application.rail_transit.v2_static_catalog_publish import _publish_approved_export_bytes
 from netconsole.core.v2_integer_identity import decode_id, require_id
-from netconsole.repositories.v2_persistent_trackside_ap import iter_trackside_ap_snapshot_pages
+from netconsole.repositories.v2_persistent_trackside_ap import (iter_trackside_ap_snapshot_pages,
+    matches_trackside_ap_evidence, validate_trackside_ap_evidence_filters)
 from netconsole.services.excel_autosize import apply_worksheet_autofit
 from netconsole.storage.v2_persistent_bootstrap import HeldPrivateWindowsDirectory
 
@@ -54,12 +55,6 @@ def _append_business(sheet, row):
             value = "未知"
         fields.append(value)
     _append_literal(sheet, fields)
-
-
-def validate_trackside_ap_evidence_filters(optical_state, association_state):
-    if (optical_state is not None and optical_state not in {"observed", "rx_unavailable", "ambiguous", "not_observed", "unavailable"}
-        or association_state is not None and association_state not in {"reported_ip_match", "ambiguous", "not_observed", "unavailable"}):
-        raise ValueError("invalid trackside AP evidence filter")
 
 
 def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=None, station_id=None,
@@ -120,8 +115,7 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
                 if scanned > _MAX_ROWS:
                     raise ValueError("trackside AP full export exceeds bounded row limit")
                 actual.add(ap_id)
-                if ((optical_state is not None and row["ap_optical_state"] != optical_state)
-                    or (association_state is not None and row["association_state"] != association_state)):
+                if not matches_trackside_ap_evidence(row,optical_state,association_state):
                     continue
                 total += 1
                 _append_business(business, row)

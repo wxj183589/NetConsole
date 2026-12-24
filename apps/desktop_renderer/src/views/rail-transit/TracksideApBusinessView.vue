@@ -251,9 +251,8 @@ const nativePage = ref<NativeTracksidePage>()
 const nativeOpticalFilter = ref<NativeTracksideRow['ap_optical_state'] | ''>('')
 const nativeAssociationFilter = ref<NativeTracksideRow['association_state'] | ''>('')
 const nativeEvidenceCounts = computed(() => countTracksidePageEvidence(nativePage.value?.items || []))
-const nativeVisibleRows = computed(() => (nativePage.value?.items || []).filter(row =>
-  (!nativeOpticalFilter.value || row.ap_optical_state === nativeOpticalFilter.value)
-  && (!nativeAssociationFilter.value || row.association_state === nativeAssociationFilter.value)))
+const nativeVisibleRows = computed(() => nativePage.value?.items || [])
+const nativeEvidenceFiltered = computed(() => !!(nativeOpticalFilter.value || nativeAssociationFilter.value))
 // Keep an explicit bounded basket across pages/station filters. The
 // normal runtime admission must receive only these exact checked identities;
 // selecting a station filter never silently authorizes every matching AP.
@@ -1216,11 +1215,10 @@ function selectNativeOpticalAddress(): void {
   if (nativeOpticalAddress.value) void loadNativeOptical()
 }
 watch(nativeDetailVisible, (visible) => { if (!visible) closeNativeDetail() }, { flush: 'sync' })
-watch([nativeOpticalFilter, nativeAssociationFilter], () => {
-  if (nativeDetailRow.value && !nativeVisibleRows.value.some(row => String(row.fit_ap_id) === String(nativeDetailRow.value?.fit_ap_id))) {
-    closeNativeDetail()
-  }
-}, { flush: 'sync' })
+function queryNativeEvidence():void {
+  closeNativeDetail()
+  void loadNativeRows()
+}
 function refreshNativeAfterMenu(): void {
   if (!nativeMode.value || !nativeScope.value || !pageActive.value || nativeLoading.value) return
   // Existing native menus own credentials, collection and export. Returning
@@ -1310,7 +1308,9 @@ async function loadNativeRows(cursors: (number | string | undefined)[] = [undefi
   }
   try {
     const result = await getTracksideApBusinessPage(scope, {
-      after: cursors[cursors.length - 1], ...nativeApplied.value, signal: current.signal,
+      after: cursors[cursors.length - 1], ...nativeApplied.value,
+      opticalState:nativeOpticalFilter.value||undefined,associationState:nativeAssociationFilter.value||undefined,
+      signal: current.signal,
     })
     if (current.signal.aborted || nativeRowsController !== current || key !== nativeScopeKey.value) return
     nativePage.value = result
@@ -1325,7 +1325,7 @@ async function loadNativeRows(cursors: (number | string | undefined)[] = [undefi
     }
   } catch {
     if (!current.signal.aborted && nativeRowsController === current && key === nativeScopeKey.value) {
-      nativeError.value = '轨旁 AP 资料暂不可用，请刷新。'
+      nativeError.value = nativeEvidenceFiltered.value ? '观测筛选未能核实，请缩小范围、取消筛选或稍后刷新。' : '轨旁 AP 资料暂不可用，请刷新。'
       closeNativeDetail()
     }
   } finally {
@@ -2711,7 +2711,7 @@ onBeforeUnmount(() => {
     </section>
     <section class="kpi-strip" data-testid="native-trackside-inventory-summary">
       <div class="kpi-primary">
-        <span class="kpi-item"><small>筛选资源总数</small><strong>{{ nativeSummary?.inventory_count ?? '—' }}</strong></span>
+        <span class="kpi-item"><small>{{ nativeEvidenceFiltered ? '基础资料范围总数（非观测匹配数）' : '筛选资源总数' }}</small><strong>{{ nativeSummary?.inventory_count ?? '—' }}</strong></span>
         <span class="kpi-item"><small>已登记区间</small><strong>{{ nativeSummary?.planned_count ?? '—' }}</strong></span>
         <span class="kpi-item"><small>直属站点/场段</small><strong>{{ nativeSummary?.assigned_station_count ?? '—' }}</strong></span>
         <span class="kpi-item"><small>有 AC 关联</small><strong>{{ nativeSummary?.linked_ac_count ?? '—' }}</strong></span>
@@ -2726,7 +2726,8 @@ onBeforeUnmount(() => {
       <span>已验证零邻居的交换机地址观测 {{ nativePage.verified_zero_switch_observations }} 条，不是 AP 离线数量。</span>
     </section>
     <section v-if="nativePage" class="diagnostic-summary" data-testid="native-trackside-page-evidence">
-      <strong class="diagnostic-title">本页事实覆盖（其余页未核查）</strong>
+      <strong class="diagnostic-title">{{ nativeEvidenceFiltered ? '本页观测筛选结果（非全范围统计）' : '本页事实覆盖（其余页未核查）' }}</strong>
+      <span v-if="nativeEvidenceFiltered && nativePage.scanned_count !== undefined">本次核查 {{ nativePage.scanned_count }} 个基础资料 AP，返回 {{ nativePage.items.length }} 条匹配；各页为当前独立快照。</span>
       <span v-for="(count, state) in nativeEvidenceCounts.optical" :key="`optical-${state}`">{{ TRACKSIDE_OPTICAL_EVIDENCE_LABELS[state] }} {{ count }}</span>
       <span v-for="(count, state) in nativeEvidenceCounts.association" :key="`association-${state}`">{{ TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS[state] }} {{ count }}</span>
       <small>仅已返回资源的事实状态，不代表在线或光衰正常率。</small>
@@ -2743,16 +2744,16 @@ onBeforeUnmount(() => {
         <span class="work-scope-filter-hint">按已登记直属组织筛选；包含子组织仅使用已登记父子关系，不按区间端点推断归属。</span>
         <span v-if="nativeStationsIncomplete" class="work-scope-filter-hint">组织列表可能未完整加载，也可输入站点完整名称（同名将全部匹配）。</span>
         <span class="work-scope-filter-hint">交换机、接口、MAC 及光衰异常的全局检索尚未接管。</span>
-        <el-select v-model="nativeOpticalFilter" clearable placeholder="本页光衰证据（全部）" :disabled="!nativePage || nativeLoading">
+        <el-select v-model="nativeOpticalFilter" clearable placeholder="AP 光衰观测（跨页）" :disabled="!nativeScope || nativeLoading" @change="queryNativeEvidence">
           <el-option v-for="(label, state) in TRACKSIDE_OPTICAL_EVIDENCE_LABELS" :key="state" :label="label" :value="state" />
         </el-select>
-        <el-select v-model="nativeAssociationFilter" clearable placeholder="本页 LLDP 关联（全部）" :disabled="!nativePage || nativeLoading">
+        <el-select v-model="nativeAssociationFilter" clearable placeholder="LLDP 关联（跨页）" :disabled="!nativeScope || nativeLoading" @change="queryNativeEvidence">
           <el-option v-for="(label, state) in TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS" :key="state" :label="label" :value="state" />
         </el-select>
       </div>
       <div class="business-table-host">
         <NcDataTable v-loading="nativeLoading" :key="nativeScopeKey" table-id="trackside-ap-business" route-key="/rail-transit/trackside-ap-business"
-          :data="nativeVisibleRows" :columns="nativeColumns" :context-menu-items="nativeConsoleMenu" :row-key="nativeRowKey" class="business-table" height="100%" :empty-text="nativeLoading ? '正在查询…' : nativePage?.items.length ? '本页没有匹配当前事实筛选的 AP' : '当前范围暂无 AP 资源'">
+          :data="nativeVisibleRows" :columns="nativeColumns" :context-menu-items="nativeConsoleMenu" :row-key="nativeRowKey" class="business-table" height="100%" :empty-text="nativeLoading ? '正在查询…' : nativeError ? '未读取已核实结果' : nativeEvidenceFiltered && nativePage ? '已核查范围无匹配观测状态' : '当前范围暂无 AP 资源'">
           <template #cell-switch_rx_power="{ row }">
             <span :title="nativeObservationHint('交换机端口观测', row.switch_port_observed_at_ns ?? null)">{{ tracksideApDisplayValue(row, 'switch_rx_power') }}</span>
           </template>

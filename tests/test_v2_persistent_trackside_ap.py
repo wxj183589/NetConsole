@@ -451,3 +451,55 @@ def test_confirmed_switch_vendor_only_on_exact_current_association(inventory):
     site.enroll_source_generation(source)
     row=read_trackside_ap_business(scope)["items"][0]
     assert row["association_state"]=="not_observed" and row["switch_vendor"] is None
+
+
+@pytest.mark.parametrize("extra",[121,1001])
+def test_native_filter_crosses_empty_pages_before_actual_matches_and_rejects_scan_limit(inventory,monkeypatch,extra):
+    from netconsole.repositories import v2_persistent_trackside_ap as reader
+
+    site,scope,first,_,_,ac,source,*_=inventory
+    from netconsole.repositories.v2_persistent_fit_ap_optical import _publish_verified_fit_ap_optical
+    # A sparse matching row beyond multiple ordinary inventory pages.
+    for i in range(extra):
+        late=site.register_device(f"Scope AP {i:03}",kind="fit_ap")
+    with closing(site._open("static")) as db:
+        generation=db.execute("SELECT max(generation_id) FROM source_generations WHERE source_id=?",(source,)).fetchone()[0]
+    site.enroll_fit_ap(late,ac)
+    address=site.register_management_address(late,"PRIMARY","192.0.2.200")
+    site.bind_source_device(SourceDeviceKey(source,generation,50),late)
+    assert _publish_verified_fit_ap_optical(scope,((late,address,"GE1/0/1",ac,source,generation,105,-8.5,-4.0,"d"*64),))
+    app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token=_TOKEN)
+    install_persistent_trackside_ap_route(app,scope,_LAUNCH)
+    headers={DESKTOP_SESSION_HEADER:_TOKEN}
+    query={"site_id":str(site.site_id),"requested_launch_id":_LAUNCH,"limit":"1","optical_state":"observed"}
+    from time import perf_counter
+    with TestClient(app) as client:
+        start=perf_counter()
+        got=client.get(_PATH,params=query,headers=headers)
+        first_elapsed=perf_counter()-start
+        assert got.status_code==200,got.text
+        page=got.json()
+        assert [item["fit_ap_id"] for item in page["items"]]==[first]
+        assert page["next_cursor"]==first and page["scanned_count"]==extra+2
+        start=perf_counter()
+        got=client.get(_PATH,params={**query,"after_id":str(first)},headers=headers)
+        print(f"AP evidence filter inventory={extra+2} first_http_ms={first_elapsed*1000:.3f} next_http_ms={(perf_counter()-start)*1000:.3f}")
+        assert got.status_code==200,got.text
+        page=got.json()
+        assert [item["fit_ap_id"] for item in page["items"]]==[late]
+        assert page["next_cursor"] is None and page["scanned_count"]==extra+1
+        assert page["items"][0]["ap_rx_power"]==-8.5
+        monkeypatch.setattr(reader,"_MAX_FILTER_SCAN",40)
+        assert client.get(_PATH,params=query,headers=headers).status_code==409
+        assert client.get(_PATH,params={**query,"association_state":"offline"},headers=headers).status_code==400
+    # Do not present missing Dynamic as "not observed" or zero matches.
+    static_only=_ReadOnlySite(site.directory,site.site_id,scope.closed,domains=("static",))
+    static_app=FastAPI();static_app.add_middleware(DesktopSessionMiddleware,token=_TOKEN)
+    install_persistent_trackside_ap_route(static_app,static_only,_LAUNCH)
+    with TestClient(static_app) as client:
+        assert client.get(_PATH,params={**query,"optical_state":"not_observed"},headers=headers).status_code==503
+        got=client.get(_PATH,params={**query,"optical_state":"unavailable"},headers=headers)
+        assert got.status_code==200,got.text
+        page=got.json()
+        assert page["facts_status"]=="unavailable" and page["scanned_count"]==2 and page["next_cursor"]==first
+        assert page["items"][0]["ap_optical_state"]=="unavailable"
