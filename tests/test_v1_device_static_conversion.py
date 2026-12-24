@@ -105,10 +105,25 @@ def test_conversion_import_preserves_explicit_ids_and_never_exports_credentials(
         db.execute("UPDATE devices SET device_uuid='uuid-a' WHERE id=9")
     with pytest.raises(ValueError, match="duplicate source device UUID"):
         reconcile_device_identities(source, **reconcile_args)
+    for invalid in (" ", "uuid-b ", "\tuuid-b", b"uuid-b"):
+        with closing(sqlite3.connect(source)) as db, db:
+            db.execute("UPDATE devices SET device_uuid=? WHERE id=9", (invalid,))
+        with pytest.raises(ValueError, match="source device UUID"):
+            convert(source, source_site="source", target_site=12, display_name="line")
     for blocked in ("D:/NetConsoleData/sites/source/db/devices.db",
                     "D:/NetConsoleData-dev-v2/sites/source/db/devices.db"):
         with pytest.raises(ValueError, match="source must belong"):
             convert(Path(blocked), source_site="source", target_site=12, display_name="line")
+
+
+def test_real_source_requires_exact_selected_site_directory(tmp_path, monkeypatch):
+    from scripts.storage import convert_v1_device_static as converter
+    monkeypatch.setattr(converter, "DEV_SITES", tmp_path)
+    for directory, selected in (("other", "source"), ("source/backup", "source"),
+                                ("other/source", "source"), ("source", " ")):
+        with pytest.raises(ValueError, match="selected site"):
+            convert(tmp_path / directory / "db" / "devices.db", source_site=selected,
+                    target_site=12, display_name="line")
 
 
 def test_nonempty_wal_is_refused_without_source_write(tmp_path):
