@@ -399,6 +399,11 @@ class RailInfrastructureRepository:
                 # row with blank AP fields.
                 if not entity:
                     continue
+                target_uid = str(state.get("target_uid") or "").strip()
+                if status == "current" and (
+                    not target_uid or target_uid not in devices
+                ):
+                    continue
                 resource = resources.get(str(entity.get("ac_ap_uuid") or ""), {})
                 output.append(
                     {
