@@ -264,13 +264,21 @@ def _candidate(row: sqlite3.Row, line: bytes) -> LegacyWmeshCandidate:
 
 def _read_candidates(conn: sqlite3.Connection, root: Path, site_id: str) -> LegacyWmeshConversion:
     conn.row_factory = sqlite3.Row
+    raw_columns = {row[1] for row in conn.execute("PRAGMA table_info('ground_unattended_raw_files')")}
+    if "gzip_path" in raw_columns:
+        gzip_projection = "r.gzip_path"
+    elif "compressed_path" in raw_columns:
+        # V1 compressed_path names the run archive, never the per-file gzip evidence.
+        gzip_projection = "NULL AS gzip_path"
+    else:
+        raise ValueError("unrecognized legacy WMESH Raw index schema")
     cursor = conn.execute(
-        """
+        f"""
         SELECT e.id, e.site_id, e.run_id, e.device_uuid, e.device_id, e.train_id, e.mr_role,
                e.event_type, e.receive_time, e.source_ip, e.raw_file_id, e.raw_line_number,
                r.file_id AS registered_id, r.site_id AS raw_site, r.run_id AS raw_run,
                r.device_uuid AS raw_device, r.data_type, r.status AS raw_status, r.archive_status,
-               r.relative_path, r.gzip_path, r.record_count, r.size_bytes, r.sha256
+               r.relative_path, {gzip_projection}, r.record_count, r.size_bytes, r.sha256
           FROM ground_unattended_wmesh_events AS e
           LEFT JOIN ground_unattended_raw_files AS r ON r.file_id = e.raw_file_id
          ORDER BY e.id LIMIT ?
