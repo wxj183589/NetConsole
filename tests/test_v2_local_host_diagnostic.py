@@ -20,7 +20,9 @@ def test_host_diagnostic_native_http_owned_process_output_stop_timeout(admitted,
     spawned=Event()
     mode=["normal"]
     def fixture(kind,target):
-        assert (kind,target) in {("dns","localhost"),("traceroute","127.0.0.1"),("single_ping","127.0.0.1"),("interfaces","local"),("iperf_client","127.0.0.1:5201")}
+        assert (kind,target) in {("dns","localhost"),("traceroute","127.0.0.1"),("single_ping","127.0.0.1"),("interfaces","local"),("iperf_client","127.0.0.1:5201"),("wireless_scan","local")}
+        if mode[0]=="wireless":
+            return [sys.executable,"-c","print('SSID 1 : demo\\n    Authentication : WPA2-Personal\\n    Encryption : CCMP\\n    BSSID 1 : 02:00:00:00:00:01\\n        Signal : 90%\\n        Radio type : 802.11ac\\n        Channel : 36')"]
         if mode[0]=="pending":
             return [sys.executable,"-c","import time; print('pending',flush=True); time.sleep(20)"]
         if mode[0]=="fail":
@@ -55,6 +57,20 @@ def test_host_diagnostic_native_http_owned_process_output_stop_timeout(admitted,
         assert client.post(base+"interfaces",params=scope,headers=headers,json=trace).status_code==422
         local=client.post(base+"interfaces",params=scope,headers=headers,json=trace|{"target":"local"}).json()
         assert local["kind"]=="interfaces" and local["target"]=="local" and local["result"]["output"]=="isolated local fixture output"
+        mode[0]="wireless"
+        assert client.post(base+"wireless_scan",params=scope,headers=headers,json=trace).status_code==422
+        scan=client.post(base+"wireless_scan",params=scope,headers=headers,json=trace|{"target":"local"}).json()["result"]
+        assert scan["wireless"]=={"status":"observed","rows":[{"ssid":"demo","bssid":"02:00:00:00:00:01","quality":90,"channel":36,"phy_type":"802.11ac","auth":"WPA2-Personal","encryption":"CCMP"}]}
+        mode[0]="normal"
+        empty=client.post(base+"wireless_scan",params=scope,headers=headers,json=trace|{"target":"local"}).json()["result"]
+        assert empty["wireless"]=={"status":"not_parsed","rows":[]}
+        mode[0]="overflow"
+        capped=client.post(base+"wireless_scan",params=scope,headers=headers,json=trace|{"target":"local"}).json()["result"]
+        assert capped["wireless"]=={"status":"truncated","rows":[]}
+        mode[0]="fail"
+        denied=client.post(base+"wireless_scan",params=scope,headers=headers,json=trace|{"target":"local"}).json()["result"]
+        assert denied["wireless"]=={"status":"unavailable","rows":[]}
+        mode[0]="normal"
         traffic={"request_token":token,"target":"127.0.0.1:5201"}
         count=len(processes)
         for invalid in (traffic,traffic|{"authorized":False},traffic|{"authorized":1}):

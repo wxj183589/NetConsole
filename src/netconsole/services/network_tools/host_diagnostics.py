@@ -11,7 +11,7 @@ from typing import Literal
 from netconsole.utils.text_encoding import decode_bytes_with_fallback
 
 
-def host_diagnostic_command(kind: Literal["traceroute", "dns", "single_ping", "interfaces", "iperf_client"], target: str) -> list[str]:
+def host_diagnostic_command(kind: Literal["traceroute", "dns", "single_ping", "interfaces", "iperf_client", "wireless_scan"], target: str) -> list[str]:
     """Shared validated fixed native utility command; does not start a process."""
     target = target.strip()
     if kind in ("traceroute", "single_ping"):
@@ -48,6 +48,10 @@ def host_diagnostic_command(kind: Literal["traceroute", "dns", "single_ping", "i
                     protocol="TCP", parallel=1, target_bandwidth="1M", direction="upload",
                 ))
         raise ValueError("当前产品缺少随包 iPerf3 工具")
+    elif kind == "wireless_scan":
+        if target != "local":
+            raise ValueError("无线扫描仅支持本机")
+        program, arguments = "netsh.exe", ["wlan", "show", "networks", "mode=bssid"]
     elif kind == "interfaces":
         if target != "local":
             raise ValueError("网卡诊断仅支持本机")
@@ -66,7 +70,7 @@ def host_diagnostic_command(kind: Literal["traceroute", "dns", "single_ping", "i
     return [str(executable), *arguments]
 
 
-def run_host_diagnostic(kind: Literal["traceroute", "dns", "single_ping", "interfaces", "iperf_client"], target: str) -> str:
+def run_host_diagnostic(kind: Literal["traceroute", "dns", "single_ping", "interfaces", "iperf_client", "wireless_scan"], target: str) -> str:
     command=host_diagnostic_command(kind,target)
     try:
         result = subprocess.run(

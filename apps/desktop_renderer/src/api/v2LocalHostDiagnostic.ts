@@ -2,10 +2,11 @@ import { apiRequest } from './client'
 import type { ActiveRuntimeConfig } from '../platform/types'
 
 type Scope=NonNullable<ActiveRuntimeConfig['integerPersistentReadOnly']>
-export type HostDiagnosticKind='dns'|'traceroute'|'single_ping'|'interfaces'|'iperf_client'
+export type HostDiagnosticKind='dns'|'traceroute'|'single_ping'|'interfaces'|'iperf_client'|'wireless_scan'
 export type HostDiagnosticResult={
   status:'completed'|'failed'|'timeout'|'cancelled'|'drain_unconfirmed'
   returncode:number|null;output:string;output_truncated:boolean
+  wireless?:{status:'unavailable'|'truncated'|'observed'|'not_parsed';rows:Array<{ssid:string;bssid:string;quality:number|null;channel:number|null;phy_type:string;auth:string;encryption:string}>}
 }
 type Envelope={site_id:string;launch_id:string;request_token:string;kind:HostDiagnosticKind}
 function path(scope:Scope,kind:HostDiagnosticKind,stop=false) {
@@ -18,6 +19,7 @@ export async function runLocalHostDiagnostic(scope:Scope,kind:HostDiagnosticKind
   const response=await apiRequest<Envelope & {target:string;result:HostDiagnosticResult}>(path(scope,kind),{method:'POST',body:JSON.stringify({request_token:token,target,...(kind==='iperf_client'?{authorized}:{})}),coalesce:false})
   exact(scope,kind,token,response)
   if(response.target!==target||!response.result||!['completed','failed','timeout','cancelled','drain_unconfirmed'].includes(response.result.status)||typeof response.result.output!=='string') throw new Error('诊断结果无法核实')
+  if(kind==='wireless_scan'&&(!response.result.wireless||!Array.isArray(response.result.wireless.rows)||response.result.wireless.rows.length>256||!['unavailable','truncated','observed','not_parsed'].includes(response.result.wireless.status)))throw new Error('无线扫描结果无法核实')
   return response.result
 }
 export async function stopLocalHostDiagnostic(scope:Scope,kind:HostDiagnosticKind,token:string) {

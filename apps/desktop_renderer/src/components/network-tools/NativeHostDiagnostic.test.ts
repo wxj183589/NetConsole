@@ -106,3 +106,24 @@ it('traffic workspace requires explicit per-run authorization and sends only bou
   expect(wrapper.get('[data-testid="native-host-start"]').attributes('disabled')).toBeDefined()
   wrapper.unmount()
 })
+
+it('wireless workspace shows explicit current observations without inferring connection or complete network coverage',async()=>{
+  mocks.request.mockReset()
+  mocks.request.mockImplementation((path:string,opts:{body:string})=>{
+    const payload=JSON.parse(opts.body)
+    return Promise.resolve({site_id:'8',launch_id:mocks.scope.launchId,request_token:payload.request_token,
+      kind:'wireless_scan',target:payload.target,result:{status:'completed',returncode:0,output:'actual BSSID output',output_truncated:false,
+        wireless:{status:'observed',rows:[{ssid:'demo',bssid:'02:00:00:00:00:01',quality:90,channel:36,phy_type:'802.11ac',auth:'WPA2',encryption:'CCMP'}]}}})
+  })
+  const wrapper=mount(NativeHostDiagnostic,{props:{wirelessOnly:true},global:{stubs:{ElCard:{template:'<section><slot name="header"/><slot/></section>'},ElInput:{template:'<input/>'},ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},ElAlert:{template:'<p/>'},ElTable:{props:['data'],template:'<div>{{data[0].bssid}}<slot/></div>'},ElTableColumn:true}}})
+  expect(wrapper.text()).toContain('AP 身份关联尚未接管')
+  expect(wrapper.find('input').exists()).toBe(false)
+  expect(mocks.request).not.toHaveBeenCalled()
+  await wrapper.get('[data-testid="native-host-start"]').trigger('click');await flushPromises()
+  expect(mocks.request.mock.calls[0][0]).toContain('/host/wireless_scan?')
+  expect(JSON.parse(mocks.request.mock.calls[0][1].body).target).toBe('local')
+  expect(wrapper.text()).toContain('02:00:00:00:00:01')
+  expect(wrapper.text()).toContain('不代表全部无线网络')
+  expect(wrapper.text()).toContain('actual BSSID output')
+  wrapper.unmount()
+})
