@@ -7,11 +7,10 @@ import re
 
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _new_stage, _rename_no_replace
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
+from netconsole.application.rail_transit.v2_static_catalog_import import validate_static_snapshot_filename
 from netconsole.storage.v2_persistent_bootstrap import HeldPrivateWindowsDirectory, pin_operator_private_windows_profile
 
 _TARGET = "catalog-export-target.json"
-_FILE = re.compile(r"[\w-][\w -]{0,95}\.json", re.ASCII)
-_RESERVED = re.compile(r"(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\.json", re.IGNORECASE)
 
 
 @contextmanager
@@ -60,8 +59,7 @@ def publish_static_catalog_export(
     held: HeldPrivateWindowsDirectory, filename: str, data: bytes, *, site_id: int,
 ) -> None:
     """Never open the final destination for write; publish only complete canonical data."""
-    if not isinstance(filename, str) or not _FILE.fullmatch(filename) or _RESERVED.fullmatch(filename):
-        raise ValueError("invalid Static Snapshot filename")
+    validate_static_snapshot_filename(filename)
     preflight_static_snapshot(data, expected_site_id=site_id)
     _publish_approved_export_bytes(held, filename, data, site_id=site_id)
     # Report "saved" only after a new native snapshot reader verifies the
