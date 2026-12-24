@@ -84,23 +84,26 @@ class ProductMeshCycle:
             raise PermissionError("Mesh-Link cycle saved credential unavailable")
         return status["scope_key"]
 
-    def start(self,cycle_id,target,period):
+    def start(self,cycle_id,target,period,*,reserved=None,gate=None):
         if (type(cycle_id) is not str or not re.fullmatch("[a-f0-9]{32}",cycle_id)
                 or type(target) is not MeshCycleTarget or type(period) is not int or not 5<=period<=3600):
             raise ValueError("invalid Mesh-Link cycle start")
-        store=ProductSshCredentialStore(self.runtime)
-        key=self._credential(store,target)
-        token=object()
+        if reserved is None:
+            store=ProductSshCredentialStore(self.runtime)
+            key=self._credential(store,target)
+            token=object()
+        else:
+            store,key,token=reserved
         with self._lock:
             if self._active or self._parked is not None or cycle_id in self._seen or len(self._seen)>=1000 or self._lifetime_rounds>=_MAX_ROUNDS or not self.site.active():
                 raise PermissionError("Mesh-Link cycle unavailable")
-            self.coordinator.reserve_cycle(token,int(target.device_id))
+            if reserved is None:self.coordinator.reserve_cycle(token,int(target.device_id))
             self._seen.add(cycle_id)
             self._cycle_id,self._target,self._period,self._token=cycle_id,target,period,token
             self._active=True;self._state="starting";self._stop.clear()
             self._started=0;self._completed=0;self._last=None;self._failure_reason=None
         try:
-            Thread(target=self._run,args=(target,period,store,key,token),name="v2-mesh-observation-cycle",daemon=False).start()
+            Thread(target=self._run,args=(target,period,store,key,token,gate),name="v2-mesh-observation-cycle",daemon=False).start()
         except BaseException:
             with self._lock:
                 self._active=False;self._state="failed";self._failure_reason="WORKER_START_FAILED"
@@ -151,11 +154,12 @@ class ProductMeshCycle:
             result["observed_at_ns"]=str(item.observed_at_ns)
         return result
 
-    def _run(self,target,period,store,key,token):
+    def _run(self,target,period,store,key,token,gate=None):
         final="stopped"
         failure=None
         device,address=int(target.device_id),int(target.address_id)
         try:
+            if gate is not None:gate.wait()
             for _ in range(_MAX_ROUNDS-self._lifetime_rounds):
                 if not self._running():break
                 dispatch=token_hex(16);owner=None;stage="TARGET_OR_CREDENTIAL_CHANGED"
@@ -243,9 +247,79 @@ class ProductMeshCycle:
         return not self.active and self.observe_recovery()
 
 
+
+class ProductMeshCycleGroup:
+    """One explicit group of up to two native target cycles; no second scheduler."""
+    def __init__(self,coordinator,scheduler,site):
+        self.coordinator=coordinator
+        self._lock=RLock()
+        self._slots=tuple(ProductMeshCycle(coordinator,scheduler,site) for _ in range(2))
+        self._members=(self._slots[0],)
+        self._cycle_id=None
+
+    @property
+    def active(self):
+        with self._lock:return any(member.active for member in self._members)
+
+    @property
+    def shutdown_drained(self):
+        with self._lock:return all(member.shutdown_drained for member in self._members)
+
+    def start(self,cycle_id,target,period):
+        targets=target if type(target) is tuple else (target,)
+        if (type(cycle_id) is not str or not re.fullmatch("[a-f0-9]{32}",cycle_id) or type(period) is not int or not 5<=period<=3600
+                or not 1<=len(targets)<=2 or any(type(t) is not MeshCycleTarget for t in targets) or len({t.device_id for t in targets})!=len(targets)):
+            raise ValueError("select one or two distinct Mesh-Link devices")
+        with self._lock:
+            if not self.shutdown_drained:raise PermissionError("previous Mesh-Link group not drained")
+            members=self._slots[:len(targets)]
+            if any(cycle_id in slot._seen for slot in self._slots):raise PermissionError("Mesh-Link cycle identity reused")
+            store=ProductSshCredentialStore(self._slots[0].runtime)
+            keys=[member._credential(store,t) for member,t in zip(members,targets,strict=True)]
+            tokens=[object() for _ in targets]
+            if any(len(member._seen)>=1000 or member._lifetime_rounds>=_MAX_ROUNDS for member in members):
+                raise PermissionError("Mesh-Link group round budget exhausted")
+            self.coordinator.reserve_cycles((token,int(t.device_id)) for token,t in zip(tokens,targets,strict=True))
+            gate=Event()
+            started=[]
+            self._members=members;self._cycle_id=cycle_id
+            try:
+                for member,t,key,token in zip(members,targets,keys,tokens,strict=True):
+                    member.start(cycle_id,t,period,reserved=(store,key,token),gate=gate)
+                    started.append(member)
+            except BaseException:
+                for member in started:member.stop(cycle_id)
+                # A failed Thread.start releases its own reservation; all
+                # remaining unstarted reservations must be released exactly.
+                for token in tokens[len(started):]:
+                    with self.coordinator._lock:
+                        if token in self.coordinator._cycle_reservations:self.coordinator.release_cycle(token)
+                raise
+            finally:gate.set()
+
+    def stop(self,cycle_id=None):
+        with self._lock:
+            if cycle_id is not None and cycle_id!=self._cycle_id:raise PermissionError("Mesh-Link group identity changed")
+            for member in self._members:member.stop()
+
+    def snapshot(self):
+        with self._lock:
+            rows=[member.snapshot() for member in self._members]
+        if len(rows)==1:return rows[0]
+        active=any(row["active"] for row in rows)
+        if active:
+            state=next((name for name in ("stopping","running","preparing","starting","waiting") if any(row["state"]==name for row in rows)),"waiting")
+        else:
+            state=next((name for name in ("drain_unconfirmed","partial","failed","round_limit","stopped") if any(row["state"]==name for row in rows)),"failed")
+        reason=next((row["failure_reason"] for row in rows if row["state"]==state and row["failure_reason"]),None) if not active else None
+        return {"cycle_id":self._cycle_id,"state":state,"active":active,"target":None,"period_seconds":rows[0]["period_seconds"],
+                "rounds_started":sum(row["rounds_started"] for row in rows),"rounds_completed":sum(row["rounds_completed"] for row in rows),
+                "failure_reason":reason,"last":None,"members":rows}
+
+
 def install_runtime_mesh_cycles(app:FastAPI,site,launch_id,*,scheduler,mr,ac):
     for name,owner in (("mr-mesh-link",mr),("ac-mesh-link",ac)):
-        if owner is not None:owner.cycle=ProductMeshCycle(owner,scheduler,site)
+        if owner is not None:owner.cycle=ProductMeshCycleGroup(owner,scheduler,site)
     owners={"mr-mesh-link":mr,"ac-mesh-link":ac}
     path="/api/v2/integer/catalog/mesh-cycle/{operation}"
     def check(request,response,operation,site_id,requested_launch_id,keys):
@@ -278,12 +352,18 @@ def runtime_mesh_cycle_private_command(message,*,coordinators,site_id,launch_id,
     if type(cycle) is not str or not re.fullmatch("[a-f0-9]{32}",cycle):return False
     result={"event":"mesh-cycle-start","request_id":cycle,"status":"failed"}
     try:
-        if (not running() or message.keys()!={"command","request_id","site_id","launch_id","operation","target","period_seconds"}
+        target_key="targets" if "targets" in message else "target"
+        if (not running() or message.keys()!={"command","request_id","site_id","launch_id","operation",target_key,"period_seconds"}
                 or (message["site_id"],message["launch_id"])!=(str(site_id),launch_id)):
             raise PermissionError("Mesh-Link cycle current launch differs")
         owner=coordinators.get(_OPERATIONS[message["operation"]])
         if owner is None or owner.cycle is None:raise PermissionError("Mesh-Link cycle unavailable")
-        owner.cycle.start(cycle,parse_mesh_cycle_target(message["target"]),message["period_seconds"])
+        target=message[target_key]
+        if target_key=="targets":
+            if type(target) is not list or not 1<=len(target)<=2:raise ValueError("invalid Mesh-Link cycle group")
+            target=tuple(parse_mesh_cycle_target(t) for t in target)
+        else:target=parse_mesh_cycle_target(target)
+        owner.cycle.start(cycle,target,message["period_seconds"])
         result["status"]="accepted"
     except _ERRORS:pass
     finally:message.clear()

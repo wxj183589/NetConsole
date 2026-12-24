@@ -1506,6 +1506,59 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         finally:
             allowed_credential=True
 
+        # Two distinct devices run independently under the existing shared
+        # scheduler. A missing second credential and same-device two roles
+        # reject before the first worker/admission is started.
+        from threading import Barrier
+        target2={"device_id":str(independent),"address_id":str(independent_addr),"role":"PRIMARY","address":independent_host.host}
+        available_second=False
+        class GroupStore(Store):
+            def status(self,device,address):
+                if (device,address)==(independent,independent_addr):
+                    return {"configured":available_second,"unreadable":False,"role":"PRIMARY","address":independent_host.host,"scope_key":"private"}
+                return super().status(device,address)
+        monkeypatch.setattr(cycles,"ProductSshCredentialStore",GroupStore)
+        def start_group(targets,request):
+            output=StringIO()
+            assert cycles.runtime_mesh_cycle_private_command({"command":"start-mesh-cycle","operation":"mr-mesh-link",
+                "request_id":request,"site_id":"8","launch_id":launch,"period_seconds":5,"targets":targets},
+                coordinators={"MR_MESH_LINK":owner},site_id=8,launch_id=launch,running=lambda:True,output=output)
+            return json.loads(output.getvalue())["status"]
+        assert start_group([target,target2],"d"*32)=="failed" and owner.cycle.shutdown_drained
+        assert start_group([target,target|{"role":"PRIMARY"}],"e"*32)=="failed" and owner.cycle.shutdown_drained
+        available_second=True
+        together=Barrier(3)
+        class CycleGroupHost:
+            def __init__(self,slot,stop):self.host=slot.address;self.stop=stop
+            def send_command_timing(self,actual,**kwargs):
+                together.wait(timeout=8)
+                assert self.stop.wait(8)
+                return _RESPONSE.decode()
+        @contextmanager
+        def open_cycle_group(slot,*,credential_provider,budget,sample,stop):
+            assert credential_provider(slot).slot==slot
+            yield CycleGroupHost(slot,stop)
+        monkeypatch.setattr(approvals,"open_native_mr_mesh_ssh_session",open_cycle_group)
+        assert start_group([target,target2],"f"*32)=="accepted"
+        together.wait(timeout=8)
+        group=TestClient(app).get(cycle_path,params=cycle_params).json()
+        assert group["active"] and len(group["members"])==2 and group["rounds_started"]==2
+        assert {m["target"]["device_id"] for m in group["members"]}=={target["device_id"],target2["device_id"]}
+        assert all(m["active"] and m["state"]=="running" for m in group["members"])
+        with pytest.raises(PermissionError):owner.prepare(int(target["device_id"]),int(target["address_id"]),"1"*32)
+        third=site.register_device("third-cycle-mr",kind="mr")
+        third_addr=site.register_management_address(third,"PRIMARY","192.0.2.64")
+        with pytest.raises(RuntimeError):owner.prepare(third,third_addr,"2"*32)
+        assert TestClient(app).post(cycle_path+"/stop",params=cycle_params|{"cycle_id":"0"*32}).status_code==409
+        stopped=TestClient(app).post(cycle_path+"/stop",params=cycle_params|{"cycle_id":"f"*32})
+        assert stopped.status_code in (200,202)
+        group=wait_for(lambda snap:not snap["active"])
+        assert group["state"]=="stopped" and group["rounds_completed"]==2 and owner.cycle.shutdown_drained
+        for member in group["members"]:
+            assert member["last"]["outcome"]=="RAW_ONLY"
+            evidence=owner.read_collection_evidence(int(member["last"]["task_id"]))
+            assert evidence.payload==_RESPONSE and evidence.item.raw_receipt_sha256==member["last"]["raw_receipt_sha256"]
+
         assert TestClient(app).get("/api/v2/integer/history-index/mr-mesh",params=history_params | {"role":"PRIMARY"}).status_code==403
         raw_path=site.directory/"raw"/f"mr_mesh_link/session-{item['session_id']}/1.raw"
         raw_path.write_bytes(b"changed")
