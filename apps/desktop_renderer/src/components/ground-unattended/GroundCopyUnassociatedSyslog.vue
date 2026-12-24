@@ -42,16 +42,28 @@ async function readPage(index: number, after?: CopySyslogCursor) {
   const requested = selection.value
   if (!requested || loading.value) return
   const owner = pending = new AbortController()
-  loading.value = true; page.value = undefined; error.value = ''; copyNotice.value = ''
+  loading.value = true; error.value = ''; copyNotice.value = ''
   try {
     const reader = props.enrolled ? getEnrolledUnassociatedSyslogHistory : getCopyUnassociatedSyslogHistory
     const result = await reader(requested,{after,limit:32,signal:owner.signal})
     if (owner.signal.aborted || pending !== owner || selection.value !== requested) return
     page.value = result; pageNumber.value = index; cursors.value[index] = after; cursors.value.splice(index+1)
-  } catch { if (pending === owner && !owner.signal.aborted) error.value = '副本未关联日志读取失败；请核实实际来源 IP、保存状态和时间范围。' }
+  } catch {
+    if (pending === owner && !owner.signal.aborted) {
+      error.value = page.value ? '未关联日志页读取失败，已保留当前页，可重试。'
+        : '未关联日志读取失败。请核实实际来源 IP、保存状态和时间范围。'
+    }
+  }
   finally { if (pending === owner) {loading.value = false; pending = undefined} }
 }
 function query() { clear(); void readPage(0) }
+function stopRead() {
+  const owner = pending
+  pending = undefined
+  owner?.abort()
+  loading.value = false
+  error.value = page.value ? '已停止读取，当前已核验页保持不变。' : '已停止查询。'
+}
 function format(value: string) {
   const ns = BigInt(value), date = new Date(Number(ns/1_000_000n))
   return `${formatBusinessDateTime(date.toISOString())}.${String(date.getUTCMilliseconds()).padStart(3,'0')}${String(ns%1_000_000n).padStart(6,'0')}`
@@ -125,7 +137,7 @@ const rowKey = (row:UnassociatedSyslogFact) => `${row.received_ns}:${row.session
       <el-input v-model="sourceIp" aria-label="实际来源 IP" maxlength="45" placeholder="实际来源 IP（精确匹配）" />
       <el-select v-model="mappingState" aria-label="保存关联状态"><el-option label="未关联" value="UNMAPPED" /><el-option label="多重匹配未关联" value="AMBIGUOUS" /></el-select>
       <el-button type="primary" :disabled="!selection || loading" :loading="loading" @click="query">查询未关联日志</el-button>
-      <el-button v-if="loading" @click="clear">停止查询</el-button>
+      <el-button v-if="loading" @click="stopRead">停止查询</el-button>
       <el-button v-if="enrolled" :disabled="!selection || loading || exporting" :loading="exporting" data-testid="export-unassociated-syslog-source" @click="exportSelectedSource">导出所选来源 Raw/Facts</el-button>
     </div>
     <p v-if="enrolled">先停止采集再导出。严格按所选来源 IP、保存关联状态和时间范围逐条核对原始消息及事实，不推断设备或角色，不包含整封段其他日志；最多 4096 条或 32 MiB，超限不保存部分文件。</p>
