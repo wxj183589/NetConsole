@@ -612,6 +612,7 @@ class AcMeshLinkResidentPollingWorkerService:
         backoff_index = 0
         ever_connected = False
         stopped_normally = False
+        cancelled = False
         self._publish(context, status_path, state, "正在连接 AC")
         try:
             while True:
@@ -941,6 +942,7 @@ class AcMeshLinkResidentPollingWorkerService:
                     stopped_normally = True
                     break
         except BackgroundTaskCancelled:
+            cancelled = True
             state["connection_state"] = "STOPPING"
             state["last_error_code"] = AcMeshLinkRefreshErrorCode.CANCELLED
             state["last_error_message"] = "用户取消常驻轮询。"
@@ -961,16 +963,21 @@ class AcMeshLinkResidentPollingWorkerService:
             raise RuntimeError(str(exc)) from None
         finally:
             connection = self._close(connection)
-            if stopped_normally:
+            if stopped_normally or cancelled:
                 state["connection_state"] = "STOPPED"
                 state["next_poll_at"] = ""
-                state["last_error_code"] = ""
-                state["last_error_message"] = ""
+                if stopped_normally:
+                    state["last_error_code"] = ""
+                    state["last_error_message"] = ""
                 self._publish(
                     context,
                     status_path,
                     state,
-                    "无人值守运行结束，AC 常驻轮询已正常停止",
+                    (
+                        "用户已取消 AC 常驻轮询"
+                        if cancelled
+                        else "无人值守运行结束，AC 常驻轮询已正常停止"
+                    ),
                 )
         return {
             **state,
