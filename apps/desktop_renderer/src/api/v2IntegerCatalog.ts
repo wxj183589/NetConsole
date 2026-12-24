@@ -407,11 +407,15 @@ export interface IntegerQuickPingBatch {
   drain_unconfirmed: boolean
   items: IntegerQuickPingBatchItem[]
 }
-export function startIntegerQuickPingBatch(siteId:string,launchId:string,selection:IntegerQuickPingSelection[],signal?:AbortSignal):Promise<IntegerQuickPingBatch> {
+export function startIntegerQuickPingBatch(siteId:string,launchId:string,selection:IntegerQuickPingSelection[],signal?:AbortSignal,requestToken?:string):Promise<IntegerQuickPingBatch> {
   if (!Array.isArray(selection) || selection.length < 1 || selection.length > 64) throw new Error('请选择 1 至 64 个管理地址')
   const targets = selection.map(quickPingSelectedTarget)
   if (new Set(targets.map(t => `${t.device_id}:${t.address_id}`)).size !== targets.length) throw new Error('管理地址选择重复')
   const params = new URLSearchParams({site_id:siteId,launch_id:launchId})
+  if (requestToken !== undefined) {
+    if (!/^[0-9a-f]{32}$/.test(requestToken)) throw new Error('批量请求标识无效')
+    params.set('request_token',requestToken)
+  }
   return apiRequest(`/api/v2/integer/quick-ping/batch/start?${params}`,{
     method:'POST',body:JSON.stringify({targets}),...(signal?{signal}:{}),coalesce:false,
   })
@@ -420,8 +424,15 @@ export function getIntegerQuickPingBatchStatus(siteId:string,launchId:string,sig
   const params = new URLSearchParams({site_id:siteId,launch_id:launchId})
   return apiRequest(`/api/v2/integer/quick-ping/batch/status?${params}`,{...(signal?{signal}:{}),coalesce:false})
 }
-export function stopIntegerQuickPingBatch(siteId:string,launchId:string,signal?:AbortSignal):Promise<IntegerQuickPingBatch> {
+export function stopIntegerQuickPingBatch(siteId:string,launchId:string,signal?:AbortSignal,expected?:{requestToken:string}|{batchSequence:number}):Promise<IntegerQuickPingBatch> {
   const params = new URLSearchParams({site_id:siteId,launch_id:launchId})
+  if (expected && 'requestToken' in expected) {
+    if (!/^[0-9a-f]{32}$/.test(expected.requestToken)) throw new Error('批量请求标识无效')
+    params.set('request_token',expected.requestToken)
+  } else if (expected) {
+    if (!Number.isSafeInteger(expected.batchSequence) || expected.batchSequence < 1) throw new Error('批量状态尚未确认')
+    params.set('expected_sequence',String(expected.batchSequence))
+  }
   return apiRequest(`/api/v2/integer/quick-ping/batch/stop?${params}`,{method:'POST',...(signal?{signal}:{}),coalesce:false})
 }
 export function getIntegerQuickPingBatchHistory(siteId:string,launchId:string,taskId:string,sessionId:string,signal?:AbortSignal):Promise<IntegerQuickPingHistory> {

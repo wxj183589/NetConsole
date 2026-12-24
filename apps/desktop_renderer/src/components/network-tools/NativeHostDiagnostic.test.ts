@@ -192,3 +192,29 @@ it('selects independent completed traffic runs while a pending stop remains owne
   expect(wrapper.text()).not.toContain('first actual result')
   wrapper.unmount();mocks.scope={siteId:'8',launchId:'a'.repeat(32)}
 })
+
+it('configures finite repeated ping with exact count, shows only raw result and rejects unverified echoed count',async()=>{
+  mocks.request.mockReset()
+  let wrong=false
+  mocks.request.mockImplementation((path:string,opts:{body:string})=>{
+    const payload=JSON.parse(opts.body)
+    return Promise.resolve({site_id:'8',launch_id:mocks.scope.launchId,request_token:payload.request_token,kind:'repeat_ping',target:payload.target,count:wrong?3:payload.count,result:{status:'completed',returncode:0,output:'Fixture raw replies',output_truncated:false}})
+  })
+  const wrapper=mount(NativeHostDiagnostic,{global:{stubs:{ElCard:{template:'<section><slot name="header"/><slot/></section>'},ElInput:{template:'<input/>'},ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},ElAlert:{template:'<p/>'}}}})
+  try{
+    await wrapper.get('select').setValue('repeat_ping')
+    await wrapper.get('[aria-label="请求次数"]').setValue('11')
+    await wrapper.get('[data-testid="native-host-start"]').trigger('click');await flushPromises()
+    expect(mocks.request).not.toHaveBeenCalled()
+    await wrapper.get('[aria-label="请求次数"]').setValue('6')
+    await wrapper.get('[data-testid="native-host-start"]').trigger('click');await flushPromises()
+    expect(mocks.request.mock.calls[0][0]).toContain('/host/repeat_ping?')
+    expect(JSON.parse(mocks.request.mock.calls[0][1].body)).toMatchObject({target:'127.0.0.1',count:6})
+    expect(wrapper.text()).toContain('计划请求 6 次')
+    expect(wrapper.text()).toContain('Fixture raw replies')
+    wrong=true
+    await wrapper.get('[data-testid="native-host-start"]').trigger('click');await flushPromises()
+    expect(wrapper.text()).not.toContain('Fixture raw replies')
+    expect(wrapper.text()).toContain('原进程退出尚未确认')
+  }finally{wrapper.unmount()}
+})

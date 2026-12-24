@@ -228,7 +228,7 @@ class ProductQuickPingBatch:
         finally:
             self._drain_lock.release()
 
-    def start(self, payload, *, peer_complete: Event | None = None):
+    def start(self, payload, *, peer_complete: Event | None = None, on_device_complete: Callable[[int], None] | None = None, cancel_before_start: Event | None = None):
         targets = parse_quick_ping_batch(payload)
         with self._lock:
             if self._closed or not self._lease_active():
@@ -237,11 +237,16 @@ class ProductQuickPingBatch:
                 raise RuntimeError("Quick Ping batch already owns an operation")
             self._running = True
             self._stop.clear()
+            if cancel_before_start is not None and cancel_before_start.is_set():
+                self._stop.set()
             self._sequence += 1
             self._state = "RUNNING"
             self._rows = [_TargetOutcome(item.device_id,item.address_id) for item in targets]
         try:
             remaining = list(self._rows)
+            device_rows={}
+            if on_device_complete is not None:
+                for row in self._rows:device_rows.setdefault(row.device_id,[]).append(row)
             inflight = {}
             wake = Event()
             # One accepted ticket per device; completion of an independent
@@ -254,6 +259,15 @@ class ProductQuickPingBatch:
                         continue
                     self._join_one(*ticket)
                     del inflight[device_id]
+                    if on_device_complete is not None and not self._stop.is_set():
+                        with self._lock:
+                            verified=all(row.state=="COMPLETED" and row.persisted_state=="COMPLETED"
+                                for row in device_rows[device_id])
+                        if verified:
+                            # The future completed only after its scheduler
+                            # fence released; all selected addresses have
+                            # separately verified durable completion.
+                            on_device_complete(device_id)
                 waiting_capacity=False
                 attempted_waiting=set()
                 while (remaining and not self._stop.is_set()
@@ -284,7 +298,7 @@ class ProductQuickPingBatch:
                 deadlines = [ticket[3] for ticket in inflight.values()
                              if not ticket[2].running() and not ticket[2].done()]
                 wait=max(0.0,min(deadlines)-monotonic()) if deadlines else None
-                if waiting_capacity or peer_complete is not None and not peer_complete.is_set() and remaining:
+                if waiting_capacity or peer_complete is not None and remaining and len(inflight)<self._scheduler.max_active:
                     wait=.05 if wait is None else min(wait,.05)
                 wake.wait(wait)
         finally:
@@ -389,6 +403,8 @@ class ProductQuickPingBatch:
     def _capture(self, row, stop):
         application = None
         completed = None
+        completion_verified = False
+        durable_readback = False
         drained = True
         try:
             with self._runtime.hold_site(), hold_profile(self._runtime) as (_, __, identity, file_id):
@@ -431,7 +447,9 @@ class ProductQuickPingBatch:
                             or completed.launch_id != self._runtime.launch_id
                             or completed.probes != quick_ping_configuration()["probe_count"]):
                         raise RuntimeError("native Quick Ping completion evidence differs")
-                    self._update(row,facts=completed.probes,state="COMPLETED")
+                    # Do not expose a terminal row while the independent
+                    # persisted Task/Raw readback and owner drain are pending.
+                    completion_verified = True
                 except QuickPingStopped:
                     self._update(row,state="CANCELLED",reason="OWNER_STOPPED")
                 except Exception:
@@ -449,7 +467,7 @@ class ProductQuickPingBatch:
                             self.request_stop()
                         else:
                             persisted = self._record_persisted(application,row)
-                            if row.state == "COMPLETED":
+                            if completion_verified and row.state == "RUNNING":
                                 if persisted != "COMPLETED":
                                     self._update(row,state="FAILED_UNCONFIRMED",reason="COMMITTED_TASK_READBACK_UNCONFIRMED")
                                 else:
@@ -461,12 +479,17 @@ class ProductQuickPingBatch:
                                             )
                                         if ((target.device_id,target.address_id,target.role,address)
                                                 != (row.device_id,row.address_id,row.role,row.address)
-                                                or len(probes) != row.facts):
+                                                or len(probes) != completed.probes):
                                             raise PermissionError("Quick Ping batch durable proof projection differs")
+                                        durable_readback = True
                                     except (OSError, ValueError, RuntimeError, TypeError, DatabaseError):
                                         self._update(row,state="FAILED_UNCONFIRMED",reason="COMPLETION_PROOF_UNAVAILABLE")
                             with self._lock:
                                 self._active.pop((row.device_id,row.address_id), None)
+            if durable_readback:
+                # The surrounding site/profile holds have also exited cleanly.
+                # A single lock publishes facts and the final state together.
+                self._update(row,facts=completed.probes,state="COMPLETED")
         except Exception:
             # The after-owner identity verification also matters. Preserve
             # task/session and raw/fact counts even if it now fails closed.

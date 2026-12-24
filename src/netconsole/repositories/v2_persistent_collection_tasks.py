@@ -637,6 +637,12 @@ def confirm_collection_drain(site: _ReadOnlySite, admission: CollectionAdmission
         return confirmed_at_ns
 
 
+_COLLECTION_TASK_STATUS_SELECT = (
+    "SELECT ca.task_id,ca.session_id,ca.operation,t.state,ca.outcome,ca.fact_count,ca.completed_at_ns "
+    "FROM collection_admissions AS ca JOIN tasks AS t USING(task_id)"
+)
+
+
 def read_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskStatus | None:
     _require_collection_read_domains(site, "tasks")
     task_id = _positive(task_id, "task_id")
@@ -644,13 +650,40 @@ def read_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskSta
         db.execute("BEGIN")
         _verify_collection_schema(db, "tasks")
         row = db.execute(
-            "SELECT ca.task_id,ca.session_id,ca.operation,t.state,ca.outcome,ca.fact_count,ca.completed_at_ns "
-            "FROM collection_admissions AS ca JOIN tasks AS t USING(task_id) WHERE ca.task_id=?",
+            _COLLECTION_TASK_STATUS_SELECT + " WHERE ca.task_id=?",
             (task_id,),
         ).fetchone()
     if not site.active():
         raise ValueError("persistent collection Tasks lease ended during query")
     return None if row is None else CollectionTaskStatus(*row)
+
+
+def read_collection_tasks(site: _ReadOnlySite, task_ids: tuple[int,...] | list[int]) -> dict[int,CollectionTaskStatus]:
+    """One bounded, exact-ID Tasks snapshot; no implicit history scan/cache.
+
+    The current optical view can have 64 retained owners and 64 candidate
+    preparation records before applying its 64-row display bound. Missing IDs
+    remain absent, never synthesized from scheduler or previous snapshots.
+    """
+    _require_collection_read_domains(site,"tasks")
+    if type(task_ids) not in (tuple,list) or len(task_ids)>128:
+        raise ValueError("bounded collection Tasks identity set required")
+    ids=tuple(_positive(task_id,"task_id") for task_id in task_ids)
+    if len(set(ids))!=len(ids):
+        raise ValueError("collection Tasks identities must be unique")
+    if not ids:
+        return {}
+    with site.transaction_guard(),closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        _verify_collection_schema(db,"tasks")
+        placeholders=",".join("?" for _ in ids)
+        rows=db.execute(_COLLECTION_TASK_STATUS_SELECT+f" WHERE ca.task_id IN ({placeholders})",ids).fetchall()
+    if not site.active():
+        raise ValueError("persistent collection Tasks lease ended during query")
+    result={row[0]:CollectionTaskStatus(*row) for row in rows}
+    if len(result)!=len(rows) or not set(result)<=set(ids):
+        raise ValueError("collection Tasks snapshot differs from exact identity set")
+    return result
 
 
 def read_collection_history(
@@ -867,7 +900,36 @@ def read_native_syslog_raw_only_runs(site, *, before_run_id=None, limit=4):
     return tuple(candidates),before
 
 
-def _read_completed_raw_binding(site, *, operation, locator, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256, allow_raw_only=False):
+def read_failed_optical_raw_binding(site, *, admission:CollectionAdmission, locator:str,
+                                    receipt_sha256:str, raw_file_id:str, receipt_file_id:str) -> CollectionHistoryItem:
+    """Index-only check of one previously verified FAILED native optical Raw.
+
+    The caller retains the independently pinned original admission/receipt.
+    This never reads Raw bytes or permits a failed record in normal return/
+    observation paths. Actual replay must still verify the physical pair.
+    """
+    _require_collection_read_domains(site,"tasks","history")
+    if (type(admission) is not CollectionAdmission or admission.site_id!=site.site_id
+        or admission.operation!="FIT_AP_OPTICAL" or admission.role not in _ROLES
+        or type(locator) is not str or re.fullmatch(r"fit_ap_optical/session-[1-9][0-9]{0,18}/[1-9][0-9]{0,18}\.raw",locator) is None
+        or not locator.startswith(f"fit_ap_optical/session-{admission.session_id}/")
+        or type(receipt_sha256) is not str or not _HEX64.fullmatch(receipt_sha256)
+        or any(type(value) is not str or not _HEX32.fullmatch(value) for value in (raw_file_id,receipt_file_id))
+        or raw_file_id==receipt_file_id):
+        raise ValueError("exact failed native optical Raw selection required")
+    item=_read_completed_raw_binding(site,operation=admission.operation,locator=locator,
+        source_id=admission.source_id,generation_id=admission.generation_id,device_id=admission.device_id,
+        address_id=admission.address_id,role=admission.role,fact_count=None,receipt_sha256=receipt_sha256,allow_failed_optical=True)
+    if (item.task_id,item.session_id,item.raw_file_id,item.receipt_file_id)!=(admission.task_id,admission.session_id,raw_file_id,receipt_file_id):
+        raise PermissionError("failed optical Raw differs from original owner admission")
+    return item
+
+
+def _read_completed_raw_binding(site, *, operation, locator, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256, allow_raw_only=False, allow_failed_optical=False, allow_cancelled=False):
+    if allow_cancelled and (operation=="SYSLOG" or fact_count is not None or allow_raw_only or allow_failed_optical):
+        raise ValueError("cancelled Raw binding requires independently completed cancellation without Facts")
+    if allow_failed_optical and (operation!="FIT_AP_OPTICAL" or fact_count is not None or allow_raw_only):
+        raise ValueError("failed Raw binding is restricted to native optical without Facts")
     with site.transaction_guard(), closing(site._open("history")) as db:
         db.execute("BEGIN")
         _verify_collection_schema(db, "history")
@@ -914,7 +976,7 @@ def _read_completed_raw_binding(site, *, operation, locator, source_id, generati
         (item.site_id, item.operation, item.source_id, item.generation_id, item.device_id, item.address_id,
          item.role, item.fact_count, item.raw_receipt_sha256)
         != (site.site_id, operation, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256)
-        or item.outcome not in ({"OBSERVED","RAW_ONLY"} if allow_raw_only else {"OBSERVED"})
+        or item.outcome not in ({"CANCELLED"} if allow_cancelled else {"FAILED"} if allow_failed_optical else {"OBSERVED","RAW_ONLY"} if allow_raw_only else {"OBSERVED"})
         or any(type(value) is not str or not _HEX32.fullmatch(value) for value in (item.raw_file_id, item.receipt_file_id))
         or item.raw_file_id == item.receipt_file_id
     ):
@@ -930,7 +992,8 @@ def _read_completed_raw_binding(site, *, operation, locator, source_id, generati
         ).fetchall()
     if task != [(
         item.session_id,item.operation,item.source_id,item.generation_id,item.device_id,item.address_id,item.role,
-        "RAW_ONLY" if item.outcome=="RAW_ONLY" else "COMPLETED",item.observed_at_ns,item.outcome,item.fact_count,
+        "CANCELLED" if allow_cancelled else "FAILED" if allow_failed_optical else "RAW_ONLY" if item.outcome=="RAW_ONLY" else "COMPLETED",
+        item.observed_at_ns,item.outcome,item.fact_count,
         item.raw_receipt_sha256,item.raw_file_id,item.receipt_file_id,item.raw_locator,
     )] or not site.active():
         raise PermissionError("committed Tasks and History binding differs")
@@ -944,6 +1007,15 @@ def read_collection_raw_evidence(site: _ReadOnlySite, task_id: int) -> tuple[Col
         raise LookupError("collection History task was not indexed")
     if item.raw_locator is None or item.raw_receipt_sha256 is None:
         raise LookupError("collection History has no committed Raw evidence")
+    if item.operation == "FIT_AP_OPTICAL" and item.outcome == "FAILED":
+        # The stopped/cold History route can operate without a mounted owner.
+        # It still must not bypass the original durable Tasks receipt.
+        admission = CollectionAdmission(item.site_id,item.task_id,item.session_id,item.operation,
+            item.source_id,item.generation_id,item.device_id,item.address_id,item.role)
+        indexed = read_failed_optical_raw_binding(site,admission=admission,locator=item.raw_locator,
+            receipt_sha256=item.raw_receipt_sha256,raw_file_id=item.raw_file_id,receipt_file_id=item.receipt_file_id)
+        if indexed != item:
+            raise PermissionError("cold failed optical Raw binding changed")
     raw_root = site.directory.resolve() / "raw"
     if raw_root.resolve() != raw_root:
         raise ValueError("collection History Raw layer is redirected")
@@ -990,8 +1062,28 @@ def read_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHi
     return item, payload
 
 
+def read_exact_persisted_task_raw(site, task_id:int, session_id:int, receipt_sha256:str) -> tuple[CollectionHistoryItem,bytes]:
+    """Selected cold task, exact receipt and original stable ownership."""
+    item,payload=read_collection_raw(site,task_id)
+    if (item.site_id,item.task_id,item.session_id,item.raw_receipt_sha256)!=(site.site_id,task_id,session_id,receipt_sha256):
+        raise PermissionError("persisted Raw task/receipt scope changed")
+    if item.operation=="SYSLOG":
+        raise PermissionError("Syslog requires its exact segment proof reader")
+    if item.outcome=="FAILED" and item.operation=="FIT_AP_OPTICAL":
+        verified=read_failed_optical_raw_binding(site,
+            admission=CollectionAdmission(item.site_id,item.task_id,item.session_id,item.operation,item.source_id,item.generation_id,item.device_id,item.address_id,item.role),
+            locator=item.raw_locator,receipt_sha256=receipt_sha256,raw_file_id=item.raw_file_id,receipt_file_id=item.receipt_file_id)
+    else:
+        verified=_read_completed_raw_binding(site,operation=item.operation,locator=item.raw_locator,
+            source_id=item.source_id,generation_id=item.generation_id,device_id=item.device_id,address_id=item.address_id,
+            role=item.role,fact_count=item.fact_count,receipt_sha256=receipt_sha256,allow_raw_only=item.outcome!="CANCELLED",allow_cancelled=item.outcome=="CANCELLED")
+    if verified!=item:
+        raise PermissionError("persisted Raw original binding changed")
+    return item,payload
+
+
 def read_persisted_task_page(site, *, operation=None, state=None, before_session_id=None, limit=50,
-                             time_kind=None, from_at=None, before_at=None):
+                             time_kind=None, from_at=None, before_at=None, device_id=None, address_id=None, target_role=None):
     """Read a bounded page from the existing Tasks owner, not live run state."""
     from netconsole.repositories.v2_integer_foundation import _verify_formal_quick_ping_schema
     from netconsole.core.v2_history_index_scope import history_epoch_millis
@@ -1022,8 +1114,15 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
         raise ValueError("bounded task page required")
     if before_session_id is not None:
         _positive(before_session_id, "before_session_id")
+    if device_id is not None:
+        _positive(device_id, "device_id")
+    if address_id is not None:
+        _positive(address_id, "address_id")
+    if (address_id is None) != (target_role is None) or address_id is not None and (device_id is None or target_role not in {"PRIMARY", "BACKUP"}):
+        raise ValueError("exact device/address/role scope required")
     items = []
     qp_targets = []
+    raw_candidates = {}
     from netconsole.repositories.v2_persistent_quick_ping_admission import AdmittedQuickPing, QuickPingAdmission
     from netconsole.repositories.v2_persistent_quick_ping_facts import read_task_page_quick_ping_facts
 
@@ -1044,13 +1143,13 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
             + where + " ORDER BY session_id DESC LIMIT ?) "
             "SELECT p.session_id,p.task_id,p.source_id,p.generation_id,t.state,"
             "c.task_id,c.operation,c.source_id,c.generation_id,c.device_id,c.address_id,c.role,"
-            "c.admitted_at_ns,c.completed_at_ns,c.outcome,c.fact_count," + qp_columns +
+            "c.admitted_at_ns,c.completed_at_ns,c.outcome,c.fact_count,c.raw_receipt_sha256,c.raw_file_id,c.receipt_file_id,c.raw_locator," + qp_columns +
             " FROM picked p LEFT JOIN tasks t ON t.task_id=p.task_id "
             "LEFT JOIN collection_admissions c USING(session_id) " + qp_join +
             " ORDER BY p.session_id DESC", (*args, limit + 1),
         ).fetchall()
         for row in rows[:limit]:
-            sid, tid, source, generation, persisted, ct, op, cs, cg, device, address, role, admitted, completed, outcome, facts, qi, qd, qa, qr = row
+            sid, tid, source, generation, persisted, ct, op, cs, cg, device, address, role, admitted, completed, outcome, facts, receipt, raw_file, receipt_file, locator, qi, qd, qa, qr = row
             if ct is None and qi is None:
                 continue
             if persisted not in states or (ct is not None and qi is not None):
@@ -1063,9 +1162,15 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
                 raise ValueError("persisted task/session identity mismatch")
             if (operation is not None and op != operation) or (state is not None and persisted != state):
                 continue
+            if device_id is not None and device != device_id or address_id is not None and (address, role) != (address_id, target_role):
+                continue
             items.append(dict(session_id=sid, task_id=tid, operation=op, state=persisted, device_id=device,
                               address_id=address, role=role, admitted_at_ns=admitted, completed_at_ns=completed,
-                              outcome=outcome, fact_count=facts))
+                              outcome=outcome, fact_count=facts, raw_receipt_sha256=None))
+            if (ct is not None and ((persisted,outcome) in {("COMPLETED","OBSERVED"),("RAW_ONLY","RAW_ONLY")} or (op=="FIT_AP_OPTICAL" and (persisted,outcome)==("FAILED","FAILED")) or (op!="SYSLOG" and facts is None and (persisted,outcome)==("CANCELLED","CANCELLED")))
+                    and completed is not None and _HEX64.fullmatch(receipt or "") and _HEX32.fullmatch(raw_file or "")
+                    and _HEX32.fullmatch(receipt_file or "") and bool(locator)):
+                raw_candidates[tid]=(sid,site.site_id,op,source,generation,device,address,role,completed,outcome,facts,receipt,raw_file,receipt_file,locator)
             if qi is not None and persisted == "COMPLETED":
                 qp_targets.append((AdmittedQuickPing(site.site_id, qi, tid, sid),
                                    QuickPingAdmission(site.site_id, qi, source, generation, device, address, role)))
@@ -1087,6 +1192,21 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
         for item in items:
             name, address = labels.get((item["device_id"], item["address_id"], item["role"]), (None, None))
             item.update(device_name=name, current_address=address)
+    # Exact bounded index evidence; never read all Raw files while listing.
+    if raw_candidates:
+        with site.transaction_guard(), closing(site._open("history")) as history:
+            history.execute("BEGIN")
+            _verify_collection_schema(history,"history")
+            matches={row[0]:row[1:] for row in history.execute(
+                "SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,"
+                "observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator "
+                "FROM collection_history_index WHERE task_id IN ("+",".join("?" for _ in raw_candidates)+")",
+                tuple(raw_candidates),
+            )}
+        for item in items:
+            key=item["task_id"]
+            if key in raw_candidates and matches.get(key)==raw_candidates[key]:
+                item["raw_receipt_sha256"]=raw_candidates[key][11]
     qp_evidence = read_task_page_quick_ping_facts(site, qp_targets)
     matched, unknown_time_count = [], 0
     for item in items:
@@ -1115,3 +1235,68 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
     if not site.active():
         raise ValueError("persistent Tasks lease ended during query")
     return matched, rows[limit-1][0] if len(rows) > limit else None, unknown_time_count
+
+
+def read_native_syslog_abandoned_prefix(site,run_id):
+    """Read a contiguous already-terminal unsealed segment prefix as a paging hint.
+
+    This is not authority to close or promote a run. Only matching existing
+    DRAIN_UNCONFIRMED Tasks and History rows in the exact locator scope can
+    avoid redoing their work; holes or divergent rows restart conservatively.
+    """
+    _require_collection_read_domains(site,"tasks","history")
+    run_id=require_id(run_id)
+    prefix=f"syslog/run-{run_id}-session-{run_id}-stream-{run_id}/"
+    upper=prefix[:-1]+"0"
+    with site.transaction_guard(),closing(site._open("tasks")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        path=site.directory/"history.sqlite3"
+        _no_live_journals(path)
+        db.execute("ATTACH DATABASE ? AS history_db",(path.as_uri()+"?mode=ro",))
+        if db.execute("SELECT site_id,domain,version FROM history_db.site_meta LIMIT 2").fetchall()!=[(site.site_id,"history",_SCHEMA_VERSION)]:
+            raise ValueError("Syslog abandoned-prefix History scope changed")
+        _verify_collection_schema(db,"tasks")
+        _verify_collection_schema(db,"history",schema="history_db")
+        index=db.execute("SELECT type,tbl_name,sql FROM history_db.sqlite_schema WHERE name='collection_history_raw_locator'").fetchone()
+        if index is not None and (index[:2]!=("index","collection_history_index") or
+            " ".join((index[2] or "").split())!=" ".join(_COLLECTION_HISTORY_RAW_LOCATOR_DDL.split())):
+            raise ValueError("Syslog abandoned-prefix locator index differs")
+        source="history_db.collection_history_index AS h"+(" INDEXED BY collection_history_raw_locator" if index is not None else "")
+        work=0
+        def bounded():
+            nonlocal work
+            work+=1
+            return int(work>2000 or not site.active())
+        db.set_progress_handler(bounded,1000)
+        try:
+            counts=db.execute(f"""WITH scoped AS (
+                SELECT h.*,CAST(substr(raw_locator,?,length(raw_locator)-?-4) AS INTEGER) AS segment
+                FROM {source} WHERE h.raw_locator>=? AND h.raw_locator<?
+                  AND h.operation='SYSLOG' AND h.outcome='DRAIN_UNCONFIRMED'
+              ), verified AS (
+                SELECT h.segment FROM scoped h JOIN collection_admissions ca ON ca.task_id=h.task_id
+                JOIN tasks t ON t.task_id=ca.task_id JOIN sessions s ON s.session_id=ca.session_id
+                WHERE h.segment>0 AND h.raw_locator=?||CAST(h.segment AS TEXT)||'.raw'
+                  AND h.site_id=? AND h.source_id IS NULL AND h.generation_id IS NULL
+                  AND h.device_id IS NULL AND h.address_id IS NULL AND h.role IS NULL
+                  AND s.task_id=h.task_id AND s.source_id IS NULL AND s.generation_id IS NULL
+                  AND ca.session_id=h.session_id AND ca.operation=h.operation AND ca.outcome=h.outcome
+                  AND ca.source_id IS NULL AND ca.generation_id IS NULL AND ca.device_id IS NULL
+                  AND ca.address_id IS NULL AND ca.role IS NULL
+                  AND ca.completed_at_ns=h.observed_at_ns AND ca.fact_count=h.fact_count
+                  AND ca.raw_locator=h.raw_locator AND ca.raw_receipt_sha256=h.raw_receipt_sha256
+                  AND ca.raw_file_id=h.raw_file_id AND ca.receipt_file_id=h.receipt_file_id
+                  AND length(h.raw_receipt_sha256)=64 AND length(h.raw_file_id)=32
+                  AND length(h.receipt_file_id)=32 AND h.fact_count BETWEEN 1 AND 64
+                  AND t.state='DRAIN_UNCONFIRMED'
+              )
+              SELECT (SELECT count(*) FROM scoped),count(*),count(DISTINCT segment),min(segment),max(segment)
+              FROM verified""",(len(prefix)+1,len(prefix),prefix,upper,prefix,site.site_id)).fetchone()
+        finally:
+            db.set_progress_handler(None,0)
+        if not site.active():
+            raise PermissionError("Syslog abandoned-prefix lease ended")
+        if counts is None:
+            raise ValueError("Syslog abandoned-prefix query unavailable")
+        total,matched,distinct,first,last=counts
+        return last if total and total==matched==distinct==last and first==1 else 0

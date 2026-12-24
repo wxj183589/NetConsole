@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { t } from '../../i18n/runtime'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { apiErrorDetail } from '../../api/client'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
@@ -8,7 +8,7 @@ import {
   getIntegerSyslogConfig, getIntegerSyslogHistory, getIntegerSyslogHistoryScope, getIntegerSyslogStatus,
   reopenIntegerSyslog, restartIntegerSyslogConfig, retryMissingIntegerSyslog, saveIntegerSyslogConfig, stopIntegerSyslog,
   type IntegerSyslogConfig, type IntegerSyslogHistoryFact, type IntegerSyslogHistoryPage,
-  type IntegerSyslogHistoryScope, type IntegerSyslogHistoryScopeDiscovery, type IntegerSyslogStatus,
+  type IntegerSyslogHistoryScope, type IntegerSyslogHistoryScopeDiscovery, type IntegerSyslogStatus, type IntegerSyslogProtocolTraffic,
 } from '../../api/v2IntegerSyslog'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import { useGroundContext } from './useGroundUnattended'
@@ -17,6 +17,7 @@ import type { GroundSyslogTableKey } from './groundSyslogPresentation'
 import V2QueryToolbar from '../../components/workspace/V2QueryToolbar.vue'
 import V2StatusStrip, { type V2StatusStripItem } from '../../components/workspace/V2StatusStrip.vue'
 import V2VirtualDataList from '../../components/workspace/V2VirtualDataList.vue'
+const GroundNativeHistoryPlayback = defineAsyncComponent(() => import('../../components/ground-unattended/GroundNativeHistoryPlayback.vue'))
 const props = defineProps<{ nativeOnly?: boolean; nativeStartBlocked?: boolean; active?: boolean }>()
 const { Delete, Refresh, NcDataTable, NcMultiValueFilter, NcLogWorkspace, groundEventLabel, groundSourceLabel, groundStatusLabel, health, syslogRecords, syslogCategoryPages, syslogCategoryRevision, syslogTotal, syslogLoading, syslogAutoRefresh, syslogDiagnostics, syslogTotalExact, syslogBackendState, syslogRequestId, syslogLastAttemptAt, syslogFailureCount, syslogErrorCode, selectedSyslogRecords, syslogAdvancedFiltersOpen, syslogDeleteDerived, syslogDeleteLoading, syslogTimeRange, syslogFilter, syslogIssue, historicalRun, syslogDeleteBlocked, syslogAdvancedFilterCount, syslogHasActiveFilters, syslogColumns, loadSyslog, resetSyslogCategoryPages, openBackendLogs, showSyslogRecord, syslogRowKey, deleteSyslog } = useGroundContext()
 const { syslogStatistics, syslogSortOrder } = useGroundContext()
@@ -36,6 +37,7 @@ const nativeMayNeedStop = ref(false)
 const nativeBusy = ref<'status' | 'start' | 'stop' | 'retry' | 'save' | 'restart-config' | ''>('')
 const nativeError = ref('')
 const nativeConfigError = ref('')
+const nativePollError = ref('')
 const nativeDraft = ref<{address:string;port:number;tcp_enabled:boolean;udp_enabled:boolean}>()
 const nativeConfigEditable = computed(() => nativeStatusCurrent.value && nativeStatus.value?.runtime_owner === true
   && !nativeMayNeedStop.value && ['READY','STOPPED'].includes(nativeStatus.value.state) && !nativeBusy.value && !props.nativeStartBlocked)
@@ -46,8 +48,12 @@ const nativeHistoryError = ref('')
 const nativeHistoryHasMore = ref(false)
 const nativeHistoryCursor = ref<IntegerWireId | null>(null)
 const nativeDeviceId = ref('all')
+const fullNativeHistoryOpen = ref(false)
 let nativeRequest: AbortController | undefined
 let nativeHistoryRequest: AbortController | undefined
+let nativeTrafficRequest: AbortController | undefined
+let nativeTrafficTimer: ReturnType<typeof setInterval> | undefined
+let nativeTrafficVisible = false
 let removeNativeRuntimeListener: (() => void) | undefined
 let nativeGeneration = 0
 
@@ -65,7 +71,7 @@ const nativeCanEditConfig = computed(() => nativeConfigEditable.value || nativeL
 const nativeCanStop = computed(() => !nativeBusy.value && nativeMayNeedStop.value)
 const nativeCanRetry = computed(() => !props.nativeStartBlocked && !nativeBusy.value && nativeStatusCurrent.value
   && nativeMayNeedStop.value && nativeStatus.value?.runtime_owner === true && nativeStatus.value.state === 'PARTIAL'
-  && Object.keys(nativeStatus.value.bind_errors || {}).length === 1)
+  && new Set([...Object.keys(nativeStatus.value.bind_errors || {}), ...Object.keys(nativeStatus.value.receive_errors || {})]).size === 1)
 const nativeProtocols = computed(() => [
   { key: 'tcp', label: 'TCP', enabled: nativeStatus.value?.saved_listener.tcp_enabled ?? nativeConfig.value?.saved_listener.tcp_enabled ?? false,
     address: nativeStatusCurrent.value ? nativeStatus.value?.tcp_address ?? null : null },
@@ -79,6 +85,33 @@ const nativeProtocolSummary = computed(() => {
   if (active.length === 2) return 'TCP / UDP 均监听'
   if (!active.length) return '无协议监听'
   return active.length === enabledCount ? `${active.join(' / ')} 正在监听` : `部分协议监听：${active.join(' / ')}`
+})
+const nativeTraffic = computed(() => {
+  const traffic = nativeStatusCurrent.value && nativeStatus.value?.runtime_owner === true ? nativeStatus.value.traffic : undefined
+  const valid = (row?: IntegerSyslogProtocolTraffic) => !!row && [row.received_records, row.received_payload_bytes,
+    row.raw_confirmed_records, row.raw_confirmed_payload_bytes, row.rejected_before_admission].every(n => Number.isSafeInteger(n) && n >= 0)
+    && row.raw_confirmed_records + row.rejected_before_admission <= row.received_records
+    && row.raw_confirmed_payload_bytes <= row.received_payload_bytes
+  if (!traffic || !traffic.TCP || !traffic.UDP || !valid(traffic.TCP) || !valid(traffic.UDP)) return undefined
+  const {active_connections:active, accepted_connections:accepted} = traffic.TCP
+  return Number.isSafeInteger(active) && active >= 0 && Number.isSafeInteger(accepted) && accepted >= active ? traffic : undefined
+})
+const nativeLiveRaw = computed(() => {
+  const status = nativeStatusCurrent.value && nativeStatus.value?.runtime_owner === true && nativeMayNeedStop.value
+    ? nativeStatus.value : undefined
+  const preview = status?.live_raw_preview
+  if (!preview || preview.coverage !== 'LATEST_CONFIRMED_RAW_PREVIEW'
+    || !Number.isSafeInteger(preview.total_count) || preview.total_count < 0 || !Array.isArray(preview.items)
+    || preview.items.length !== Math.min(32, preview.total_count) || preview.has_more !== (preview.total_count > preview.items.length)
+    || preview.items.some((row,index) => !row || typeof row.sequence !== 'string' || !/^[1-9][0-9]{0,18}$/.test(row.sequence)
+      || (index > 0 && BigInt(row.sequence) <= BigInt(preview.items[index-1]!.sequence))
+      || typeof row.received_ns !== 'string' || !/^[0-9]{1,19}$/.test(row.received_ns)
+      || !['TCP','UDP'].includes(row.transport) || typeof row.source_ip !== 'string' || !row.source_ip || row.source_ip.length > 64
+      || !Number.isInteger(row.source_port) || row.source_port < 1 || row.source_port > 65535
+      || !Number.isInteger(row.raw_byte_length) || row.raw_byte_length < 0 || row.raw_byte_length > 65535
+      || typeof row.text_preview !== 'string' || row.text_preview.length > 2048
+      || row.truncated !== (row.raw_byte_length > 256))) return undefined
+  return preview
 })
 const nativeRunStorage = computed(() => {
   const storage = nativeStatusCurrent.value && nativeStatus.value?.runtime_owner === true ? nativeStatus.value.storage : undefined
@@ -106,6 +139,20 @@ const nativeRecoveryMessage = computed(() => {
   if (recovery.state === 'PARTIAL') return `${scope}本轮仅恢复 ${recovery.promoted_segments} 段，其他未确认段仍保留原始数据。${checkpoint}${continuation}`
   if (recovery.state === 'UNCONFIRMED') return `${scope}归档尚未确认；保留原始数据，不将缺少证据的记录视为已恢复。${checkpoint}${continuation}`
   return checkpoint
+})
+const nativeAbandonedRecoveryMessage = computed(() => {
+  const recovery = nativeStatusCurrent.value && nativeStatus.value?.runtime_owner === true
+    ? nativeStatus.value.finalization_recovery : undefined
+  if (recovery?.abandoned_recovery_state !== 'UNCONFIRMED') return ''
+  const count = recovery.abandoned_confirmed_segments
+  const exact = Number.isSafeInteger(count) && count! >= 0
+  const update = !exact ? '本轮新增终态数量未核实。'
+    : count! > 0 ? `本轮已有独立 Raw 证据的旧任务封段 ${count} 个，已标记为排空未确认。`
+    : '本轮没有确认新增的旧任务终态；已有原始证据仍予保留。'
+  const remaining = recovery.abandoned_more_segments === true
+    ? '仍有候选未能核查或超过本次处理范围；下次启动按可核实的前缀尝试继续，其他未知。'
+    : '仅核查最近的未封存旧运行；其他未核证记录及接收损失仍未知。'
+  return `${update}${remaining} 不代表 Facts 已提交、采集完整或旧运行已归档。`
 })
 const nativeSavedListener = computed(() => nativeStatus.value?.runtime_owner === true ? nativeStatus.value.saved_listener : nativeConfig.value?.saved_listener || nativeStatus.value?.saved_listener)
 const nativeDeviceOptions = computed(() => Array.from(new Set(nativeHistory.value
@@ -138,6 +185,10 @@ function nativeLossLabel(loss: Record<string, number | string>): string {
     tcp_framing_rejections: 'TCP 已观测分帧拒绝',
     tcp_truncated_octet_frames: '其中明确截断的计数字节帧',
     tcp_receive_errors: 'TCP 接收异常（未知消息数）',
+    tcp_listener_errors: 'TCP 监听接收故障（未知丢失数量）',
+    udp_truncated_datagrams: 'UDP 已检测截断数据报（未作为完整 Raw 保存）',
+    udp_invalid_source_datagrams: 'UDP 来源无效拒绝数据报',
+    udp_receive_errors: 'UDP 接收故障（未知丢失数量）',
   }
   return entries.length ? entries.map(([key, value]) => key === 'tcp_connections_rejected_at_capacity'
     ? `TCP 容量拒绝连接 ${value} 个（非日志丢失计数）`
@@ -167,7 +218,7 @@ function requireNativeBinding<T extends { site_id: IntegerWireId; launch_id: str
 
 function applyNativeStatus(result: IntegerSyslogStatus, scope: NativeSyslogScope): void {
   const status = requireNativeBinding(result, scope)
-  nativeStatus.value = status; nativeStatusCurrent.value = true
+  nativeStatus.value = status; nativeStatusCurrent.value = true; nativePollError.value = ''
   // UNAVAILABLE can mean Raw finalization failed; it is not positive proof
   // of release. An explicit READY/STOPPED without any listener addresses is.
   nativeMayNeedStop.value = !['READY', 'STOPPED'].includes(status.state)
@@ -216,12 +267,39 @@ function validateNativeHistory(result: IntegerSyslogHistoryPage, scope: NativeSy
   return result
 }
 
+function cancelNativeTrafficPoll(): void {
+  nativeTrafficRequest?.abort()
+  nativeTrafficRequest = undefined
+}
+
+async function pollNativeTraffic(): Promise<void> {
+  const scope = nativeScope.value
+  if (!nativeTrafficVisible || !nativeMode.value || (props.nativeOnly && props.active === false) || !scope || !isCurrentNativeScope(scope)
+    || nativeBusy.value || nativeTrafficRequest || nativeStatus.value?.runtime_owner !== true || !nativeMayNeedStop.value) return
+  const request = nativeTrafficRequest = new AbortController()
+  const generation = nativeGeneration
+  try {
+    const result = await getIntegerSyslogStatus(scope.siteId,scope.launchId,request.signal)
+    if (nativeTrafficRequest !== request || request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
+    const wasRunning = nativeMayNeedStop.value
+    applyNativeStatus(result,scope)
+    if (wasRunning && result.state === 'STOPPED' && !nativeMayNeedStop.value) await refreshNativeHistoryScope(scope,request.signal,generation)
+  } catch (cause) {
+    if (nativeTrafficRequest === request && !request.signal.aborted && generation === nativeGeneration && isCurrentNativeScope(scope)) {
+      nativeStatusCurrent.value = false
+      nativePollError.value = nativeErrorText(cause,'status')
+    }
+  } finally { if (nativeTrafficRequest === request) nativeTrafficRequest = undefined }
+}
+
 function resetNative(message = ''): void {
   nativeGeneration += 1
+  cancelNativeTrafficPoll()
   nativeRequest?.abort(); nativeHistoryRequest?.abort()
   nativeRequest = undefined; nativeHistoryRequest = undefined
+  fullNativeHistoryOpen.value = false
   nativeScope.value = undefined; nativeStatus.value = undefined; nativeConfig.value = undefined
-  nativeStatusCurrent.value = false; nativeMayNeedStop.value = false; nativeBusy.value = ''; nativeError.value = message; nativeConfigError.value = ''
+  nativeStatusCurrent.value = false; nativeMayNeedStop.value = false; nativeBusy.value = ''; nativeError.value = message; nativeConfigError.value = ''; nativePollError.value = ''
   nativeHistory.value = []; nativeHistoryScope.value = undefined; nativeHistoryState.value = message ? 'failed' : 'idle'
   nativeHistoryError.value = ''; nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null; nativeDeviceId.value = 'all'
 }
@@ -256,11 +334,13 @@ async function initializeNative(): Promise<void> {
   const scope = currentNativeScope()
   if (!scope) { resetNative(siteContextState.value === 'switching' ? '正在切换局点，请稍候。' : '当前局点暂时无法进行 Syslog。'); return }
   const generation = ++nativeGeneration
+  fullNativeHistoryOpen.value = false
+  cancelNativeTrafficPoll()
   nativeRequest?.abort(); nativeHistoryRequest?.abort()
   const request = nativeRequest = new AbortController()
   if (nativeScope.value?.siteId !== scope.siteId || nativeScope.value?.launchId !== scope.launchId) nativeMayNeedStop.value = false
   nativeScope.value = scope; nativeStatus.value = undefined; nativeConfig.value = undefined; nativeDraft.value = undefined; nativeStatusCurrent.value = false
-  nativeBusy.value = 'status'; nativeError.value = ''; nativeConfigError.value = ''; nativeHistory.value = []; nativeHistoryScope.value = undefined
+  nativeBusy.value = 'status'; nativeError.value = ''; nativeConfigError.value = ''; nativePollError.value = ''; nativeHistory.value = []; nativeHistoryScope.value = undefined
   nativeHistoryState.value = 'idle'; nativeHistoryError.value = ''; nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null; nativeDeviceId.value = 'all'
   try {
     const [statusResult, configResult, historyResult] = await Promise.allSettled([
@@ -301,6 +381,7 @@ async function saveNativeConfig(): Promise<void> {
     nativeConfigError.value = '请输入有效监听地址、1～65535 端口及至少一种协议。'; return
   }
   const generation = nativeGeneration
+  cancelNativeTrafficPoll()
   nativeRequest?.abort()
   const request = nativeRequest = new AbortController()
   nativeBusy.value = 'save'; nativeConfigError.value = ''
@@ -339,6 +420,7 @@ async function restartNativeConfig(): Promise<void> {
     nativeConfigError.value = '监听配置未变更，无需停止正在运行的任务。'; return
   }
   const generation = nativeGeneration
+  cancelNativeTrafficPoll()
   nativeRequest?.abort()
   const request = nativeRequest = new AbortController()
   nativeBusy.value = 'restart-config'; nativeConfigError.value = ''; nativeStatusCurrent.value = false
@@ -391,6 +473,7 @@ async function performNative(operation: 'status' | 'start' | 'stop' | 'retry'): 
   if (operation === 'start' && !nativeCanStart.value) return
   if (operation === 'stop' && !nativeCanStop.value) return
   if (operation === 'retry' && !nativeCanRetry.value) return
+  cancelNativeTrafficPoll()
   nativeRequest?.abort()
   const request = nativeRequest = new AbortController()
   const generation = nativeGeneration
@@ -451,6 +534,8 @@ watch([nativeMode, () => activeSiteContext.value?.siteId, () => activeSiteContex
 })
 watch(() => props.active, () => { if (props.nativeOnly) void initializeNative() })
 onMounted(() => {
+  nativeTrafficVisible = true
+  nativeTrafficTimer = setInterval(() => { void pollNativeTraffic() }, 2000)
   removeNativeRuntimeListener = onPlatformRuntimeStatusChanged((status) => {
     nativeRuntimeRevision.value += 1
     nativeRuntimeAvailable.value = !status || status.state === 'ready'
@@ -459,7 +544,13 @@ onMounted(() => {
   })
   void initializeNative()
 })
-onBeforeUnmount(() => { resetNative(); removeNativeRuntimeListener?.() })
+onActivated(() => { nativeTrafficVisible = true })
+onDeactivated(() => { nativeTrafficVisible = false; cancelNativeTrafficPoll() })
+onBeforeUnmount(() => {
+  nativeTrafficVisible = false
+  if (nativeTrafficTimer !== undefined) clearInterval(nativeTrafficTimer)
+  resetNative(); removeNativeRuntimeListener?.()
+})
 
 const syslogTableDefinitions: Array<{ key: GroundSyslogTableKey; title: string; fields: string[] }> = [
   { key: 'active-link-switch', title: 'WMESH 主链路切换', fields: ['receive_time', 'device_time', 'train_no', 'mr_name', 'source_ip', 'system_name', 'previous_peer_name', 'previous_rssi', 'peer_name', 'rssi', 'parsed_details', 'reason_text', 'identity_status'] },
@@ -523,6 +614,7 @@ function changeCategoryPageSize(page: { page: number }): void {
     <el-button :loading="nativeBusy === 'status'" :disabled="Boolean(nativeBusy)" data-testid="mature-syslog-status" @click="performNative('status')">刷新状态</el-button>
   </div>
   <el-alert v-if="nativeError" :title="nativeError" type="error" :closable="false" />
+  <el-alert v-if="nativePollError" :title="nativePollError" type="warning" :closable="false" />
   <el-alert v-if="nativeConfigError" :title="nativeConfigError" type="warning" :closable="false" />
   <div class="native-syslog-state" :class="`state-${(nativeStatusCurrent && nativeStatus?.state || 'unknown').toLowerCase()}`">
     <strong>当前状态：{{ nativeStatusLabel }}</strong>
@@ -559,21 +651,60 @@ function changeCategoryPageSize(page: { page: number }): void {
         <td>{{ !nativeStatusCurrent ? '未确认' : protocol.address ? '正在监听' : '未监听' }}
           <span v-if="nativeStatusCurrent && Object.prototype.hasOwnProperty.call(nativeStatus?.bind_errors || {}, protocol.label)">
             （绑定失败，错误码 {{ nativeStatus?.bind_errors?.[protocol.label as 'TCP' | 'UDP'] ?? '未知' }}）
+          </span>
+          <span v-if="nativeStatusCurrent && Object.prototype.hasOwnProperty.call(nativeStatus?.receive_errors || {}, protocol.label)">
+            （接收故障，错误码 {{ nativeStatus?.receive_errors?.[protocol.label as 'TCP' | 'UDP'] ?? '未知' }}）
           </span></td><td>{{ nativeAddressLabel(protocol.address) }}</td>
       </tr></tbody>
     </table>
     <p class="muted">{{ nativeProtocolSummary }} · 丢失/容量证据：{{ nativeStatusCurrent ? nativeLossLabel(nativeStatus?.loss || {}) : '未确认' }} · 未观测链路/系统丢失未知</p>
+    <div v-if="nativeTraffic" data-testid="mature-syslog-traffic">
+      <p><strong>本次监听应用层统计</strong> · TCP 活动接收连接 {{ nativeTraffic.TCP.active_connections }} / 累计接纳 {{ nativeTraffic.TCP.accepted_connections }}</p>
+      <table class="native-syslog-table">
+        <thead><tr><th>协议</th><th>已接收完整载荷</th><th>已确认 Raw 回执</th><th>准入前拒绝</th></tr></thead>
+        <tbody><tr v-for="protocol in (['TCP','UDP'] as const)" :key="protocol">
+          <th>{{ protocol }}</th><td>{{ nativeTraffic[protocol].received_records }} 条 / {{ nativeTraffic[protocol].received_payload_bytes }} B</td>
+          <td>{{ nativeTraffic[protocol].raw_confirmed_records }} 条 / {{ nativeTraffic[protocol].raw_confirmed_payload_bytes }} B</td>
+          <td>{{ nativeTraffic[protocol].rejected_before_admission }} 条</td>
+        </tr></tbody>
+      </table>
+      <p class="muted">TCP 完整消息与 UDP 数据报统计应用层载荷，不含分帧及网络头。Raw 回执未确认不等于丢失；活动连接包括正在排空的接收处理。</p>
+    </div>
     <p v-if="nativeRecoveryMessage" data-testid="mature-syslog-finalization-recovery">{{ nativeRecoveryMessage }}</p>
+    <div v-if="nativeAbandonedRecoveryMessage" data-testid="mature-syslog-abandoned-recovery" role="status">
+      <p><strong>异常退出的旧 Syslog 运行（未封存）</strong> · {{ nativeAbandonedRecoveryMessage }}</p>
+      <p class="muted">在任务中心的历史任务中选择 Syslog、排空未确认，核查已记录的任务；不要把它们当作正常历史归档。</p>
+    </div>
     <div v-if="nativeRunStorage" data-testid="mature-syslog-sealed-storage">
       <p><strong>本次采集已确认落盘</strong> · {{ nativeRunStorage.closed ? 'Raw 已封存' : 'Raw 已验证前缀' }}</p>
       <p>日志 {{ nativeRunStorage.sealed_records }} 条 / {{ nativeRunStorage.sealed_segments }} 段 · 消息 {{ nativeRunStorage.message_payload_bytes }} B<span v-if="Number.isSafeInteger(nativeStatus?.confirmed_facts) && (nativeStatus?.confirmed_facts ?? -1) >= 0"> · 已确认结构化事实 {{ nativeStatus?.confirmed_facts }} 条</span></p>
       <p>Raw 文件 {{ nativeRunStorage.raw_file_bytes }} B · 回执 {{ nativeRunStorage.receipt_file_bytes }} B · 封存标记 {{ nativeRunStorage.close_marker_bytes }} B</p>
+      <p v-if="nativeRunStorage.closed && (Number(nativeStatus?.loss?.udp_receive_errors || 0) + Number(nativeStatus?.loss?.tcp_listener_errors || 0)) > 0" class="muted">本次存在接收故障，仅封存已确认的 Raw；故障期间未知丢失无法由归档证明。</p>
       <p class="muted">仅统计本次已验证的逻辑文件字节，非局点总空间、物理磁盘占用或完整历史。</p>
     </div>
 
+    <div v-if="nativeLiveRaw" class="native-syslog-live-raw" data-testid="mature-syslog-live-raw">
+      <p><strong>实时已确认原始日志</strong> · 本次共 {{ nativeLiveRaw.total_count }} 条<span v-if="nativeLiveRaw.has_more">，仅展示最近 32 条</span></p>
+      <p class="muted">只显示 Raw 和独立回执已确认的日志文本预览（UTF-8 显示，最多 256 字节）；未识别设备身份，未确认 Facts 或历史归档。完整原文保留于 Raw。</p>
+      <table v-if="nativeLiveRaw.items.length" class="native-syslog-table">
+        <thead><tr><th>协议</th><th>来源</th><th>接收时间</th><th>原始字节</th><th>消息预览</th></tr></thead>
+        <tbody><tr v-for="row in nativeLiveRaw.items" :key="row.sequence">
+          <td>{{ row.transport }}</td><td>{{ nativeAddressLabel({ host: row.source_ip, port: row.source_port }) }}</td>
+          <td>{{ nativeFormatReceivedTime(row.received_ns) }}</td><td>{{ row.raw_byte_length }}</td>
+          <td class="native-syslog-raw-preview-text">{{ row.text_preview }}<span v-if="row.truncated">…（截断）</span></td>
+        </tr></tbody>
+      </table>
+      <p v-else class="muted">当前尚无已确认 Raw 消息。</p>
+    </div>
   </section>
   <section class="native-syslog-card native-syslog-history" aria-label="Syslog History">
-    <header><h3>已授权 History</h3><span class="muted">只读；内部 scope 由 Host 自动提供</span></header>
+    <header><h3>{{ nativeStatus?.runtime_owner === true ? '最近已封存日志' : '已授权 History' }}</h3><span class="muted">只读；当前封段的读取范围由 Host 自动提供</span></header>
+    <div v-if="nativeStatusCurrent && nativeStatus?.runtime_owner === true" class="native-syslog-history-toolbar">
+      <el-button data-testid="mature-syslog-full-history-toggle" @click="fullNativeHistoryOpen = !fullNativeHistoryOpen">{{ fullNativeHistoryOpen ? '收起完整历史查询' : '完整历史查询' }}</el-button>
+      <span class="muted">最近封段不是完整历史；按设备、主备管理地址和时间跨运行查询。</span>
+    </div>
+    <GroundNativeHistoryPlayback v-if="fullNativeHistoryOpen && nativeStatusCurrent && nativeStatus?.runtime_owner === true" syslog-only />
+
     <template v-if="nativeHistoryScope">
       <div class="native-syslog-history-toolbar">
         <el-select v-model="nativeDeviceId" clearable placeholder="全部设备" data-testid="mature-syslog-device-filter">
@@ -747,6 +878,7 @@ function changeCategoryPageSize(page: { page: number }): void {
 
 <style scoped src="./groundUnattended.css"></style>
 <style scoped>
+.native-syslog-raw-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .statistics-note { color: var(--el-text-color-secondary); font-size: 12px; }
 .statistics-note { margin: 2px 0 8px; }
 .syslog-category-table{display:flex;flex-direction:column;gap:4px;margin-bottom:10px}.syslog-category-table>header{display:flex;align-items:center;justify-content:space-between;padding:4px 2px;color:var(--el-text-color-secondary)}.syslog-category-table h3{margin:0;font-size:13px;color:var(--el-text-color-primary)}

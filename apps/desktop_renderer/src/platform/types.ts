@@ -13,7 +13,7 @@ import type {
   V2NativeCollectionResult,
   V2NativeTerminalRequest, V2NativeTerminalResult, V2NativeTerminalSnapshotRequest,
   V2ConfigBatchTarget, V2OpticalBatchTarget, V2AcResourceBatchTarget, V2OpticalBatchResult,
-  V2SwitchBatchRequest, V2SwitchBatchResult, V2MeshBatchRequest, V2MeshBatchResult,
+  V2SwitchBatchRequest, V2SwitchBatchResult, V2MeshBatchRequest, V2MeshBatchResult, V2MeshCycleRequest, V2MeshCycleResult,
   SelectDirectoryResult,
   SelectFileOptions,
   SelectFileResult,
@@ -46,10 +46,12 @@ export interface PlatformAdapter {
   getBackendStatus(): Promise<BackendStatus>
   getRuntimeConfig(): Promise<DesktopRuntimeConfig>
   requestV2NativeCollection?(request: V2NativeCollectionRequest): Promise<V2NativeCollectionResult>
+  startV2MeshCycle?(request:V2MeshCycleRequest):Promise<V2MeshCycleResult>
   startV2ConfigBatch?(targets: readonly V2ConfigBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2OpticalBatch?(targets: readonly V2OpticalBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2AcResourceBatch?(targets: readonly V2AcResourceBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2SwitchBatch?(request: V2SwitchBatchRequest): Promise<V2SwitchBatchResult>
+  cancelV2SwitchBatch?(requestId:string):Promise<{status:'requested'|'idle'}>
   startV2MeshBatch?(request: V2MeshBatchRequest): Promise<V2MeshBatchResult>
   cancelV2MeshBatch?(): Promise<{status: 'requested' | 'idle'}>
   recoverV2NativeCollection?(request: V2NativeCollectionRequest): Promise<{status:"drained"|"unconfirmed"}>
@@ -58,7 +60,8 @@ export interface PlatformAdapter {
   saveV2NativeTerminalSnapshot?(request:V2NativeTerminalSnapshotRequest):Promise<{status:'saved'|'cancelled'|'exists'|'failed'}>
   requestV2NativeTerminal?(request: V2NativeTerminalRequest): Promise<V2NativeTerminalResult>
   exportV2ConfigSnapshot?(request:V2ConfigExportRequest):Promise<V2ConfigExportResult>
-  downloadV2NativeSftp?(request:{handle:string;remotePath:string}):Promise<{status:'saved'|'cancelled'|'exists'|'failed'}>
+  downloadV2NativeSftp?(request:{handle:string;remotePath:string}):Promise<{status:'saved'|'cancelled'|'exists'|'failed';receipt?:string}>
+  revealV2NativeSftp?(request:{handle:string;receipt:string}):Promise<{revealed:boolean}>
   mkdirV2NativeSftp?(request:{handle:string;remoteDirectory:string;name:string}):Promise<{status:'created'|'cancelled'|'exists'|'failed'|'unconfirmed'}>
   renameV2NativeSftp?(request:{handle:string;remoteSource:string;name:string}):Promise<{status:'renamed'|'cancelled'|'exists'|'failed'|'unconfirmed'}>
   deleteV2NativeSftp?(request:{handle:string;remoteSource:string}):Promise<{status:'deleted'|'cancelled'|'failed'|'unconfirmed'}>

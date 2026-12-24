@@ -132,3 +132,20 @@ it('rejects noncanonical or current-run history input without querying', async (
   await expect(getIntegerHeartbeatHistory(scope, priorLaunchId, '01')).rejects.toThrow('Heartbeat')
   expect(fetchMock).not.toHaveBeenCalled()
 })
+
+
+it.each([{deviceId:'4',addressId:'5'},{deviceId:'9007199254740995',addressId:'9223372036854775807'}])(
+  'sends exact decimal selections for both compact and large native integer IDs',async selection=>{
+    const fetchMock=vi.fn(async()=>json({...status,state:'RUNNING',drained:false},202))
+    vi.stubGlobal('fetch',fetchMock)
+    await startIntegerHeartbeat(scope,undefined,selection)
+    const calls=fetchMock.mock.calls as unknown as Array<[RequestInfo|URL,RequestInit]>
+    expect(JSON.parse(String(calls[0]![1].body))).toEqual({device_id:selection.deviceId,address_id:selection.addressId})
+  },
+)
+it.each(['04','4\n',' 4','0','9223372036854775808','4.0','4e0'])('rejects invalid outbound decimal selection %s before transport',async deviceId=>{
+  const fetchMock=vi.fn(async()=>json(status))
+  vi.stubGlobal('fetch',fetchMock)
+  await expect(startIntegerHeartbeat(scope,undefined,{deviceId,addressId:'5'})).rejects.toThrow('请选择有效')
+  expect(fetchMock).not.toHaveBeenCalled()
+})

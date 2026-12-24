@@ -201,7 +201,7 @@ export class BackendDownloadManager {
     )
     try {
       await assertSaveTargetUnchanged(finalPath, expectedTarget)
-      const exclusive=this.options.exclusivePublication||(route==='v2_fit_ap_inventory'||route==='v2_rail_base_data'||route==='v2_wireless_observations')
+      const exclusive=this.options.exclusivePublication||(route==='v2_fit_ap_inventory'||route==='v2_rail_base_data'||route==='v2_wireless_observations'||route==='v2_mesh_result_raw'||route==='v2_persisted_task_raw')
       if(exclusive&&expectedTarget.kind!=='missing')
         throw new DownloadFailure('SAVE_TARGET_CHANGED','证据导出不覆盖已有文件，请选择新文件名。')
       const runtime = this.options.backend.getRuntimeInfo()
@@ -229,11 +229,20 @@ export class BackendDownloadManager {
         exactSize = resolveContentLength(response, request.expectedSizeBytes)
         if(this.options.exclusivePublication&&response.headers.get('cache-control')!=='no-store')
           throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','原生证据响应范围未确认。')
-        if(route==='v2_collection_raw'){
+        if(route==='v2_mesh_result_raw'){
+          const receipt=response.headers.get('x-netconsole-raw-receipt-sha256')
+          nativePayloadSha=response.headers.get('x-netconsole-raw-payload-sha256')??undefined
+          if(response.headers.get('cache-control')!=='no-store'||exactSize===undefined||exactSize<1||exactSize>4*1024*1024||
+            !receipt||receipt!==request.query?.receipt_sha256||!nativePayloadSha||!/^[a-f0-9]{64}$/.test(nativePayloadSha)||
+            response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='application/octet-stream')
+            throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','本次 MESH 原始响应收据、长度或格式未确认。')
+        }
+        if(route==='v2_collection_raw'||route==='v2_persisted_task_raw'){
           const receipt=response.headers.get('x-netconsole-raw-receipt-sha256')
           nativePayloadSha=response.headers.get('x-netconsole-raw-payload-sha256')??undefined
           if(exactSize===undefined||exactSize>4*1024*1024||!receipt||!nativePayloadSha||!(/^[a-f0-9]{64}$/).test(receipt)||!(/^[a-f0-9]{64}$/).test(nativePayloadSha)
-              ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='text/plain')
+              ||(route==='v2_persisted_task_raw'&&(receipt!==request.query?.receipt_sha256||response.headers.get('cache-control')!=='no-store'))
+              ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!==(route==='v2_persisted_task_raw'?'application/octet-stream':'text/plain'))
             throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','Raw 原始证据摘要、长度或格式未确认。')
         }
         if(route==='v2_unattended_history'&&this.options.exclusivePublication&&(exactSize===undefined||exactSize>64*1024*1024
@@ -276,6 +285,12 @@ export class BackendDownloadManager {
       if(nativePayloadSha&&downloaded.sha256!==nativePayloadSha)throw new DownloadFailure("FILE_INTEGRITY_MISMATCH",route==='v2_wireless_observations'?"无线观测文件摘要不符。":"Raw 原始数据摘要不符。")
       this.logger('ARTIFACT_DOWNLOAD_VERIFIED', `route=${route} file=${basename(finalPath)} size=${downloaded.sizeBytes}`)
       await assertSaveTargetUnchanged(finalPath, expectedTarget)
+      // A completed stream is no longer listening to the fetch abort signal.
+      // Close/switch may have won while hashing or checking the destination;
+      // do not initiate publication after cancellation. Once a publication
+      // syscall has started, shutdown waits for its truthful final result.
+      if (this.shuttingDown || controller.signal.aborted)
+        throw new DownloadFailure('DESKTOP_SHUTTING_DOWN','桌面正在退出，未保存历史证据。')
       if(exclusive) {
         // Same-directory hardlink is CREATE_NEW; an intervening file is
         // preserved even when created after the native save dialog.
@@ -547,14 +562,16 @@ function downloadRouteCategory(apiPath: string): string {
   if (apiPath.startsWith('/api/file-management/')) return 'file_management'
   if (apiPath.startsWith('/api/config-collection/')) return 'config_collection'
   if (apiPath.startsWith('/api/rail-transit/mesh-analysis/')) return 'mesh_analysis'
+  if (/^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_persisted_task_raw'
   if (/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_collection_raw'
+  if (/^\/api\/v2\/integer\/history-index\/(?:mr|ac)-mesh\/[1-9][0-9]{0,18}\/result\/raw$/.test(apiPath)) return 'v2_mesh_result_raw'
   if (apiPath === '/api/v2/integer/catalog/trackside-ap/export') return 'v2_trackside_ap'
   if (apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export' || apiPath === '/api/v2/integer/catalog/ac-fit-ap-resources/export') return 'v2_fit_ap_inventory'
   if (apiPath === '/api/v2/integer/catalog/device-archive/export') return 'v2_device_archive'
   if (apiPath === '/api/v2/integer/local-diagnostic/wireless-export') return 'v2_wireless_observations'
   if (apiPath === '/api/v2/integer/catalog/rail-base-data/export') return 'v2_rail_base_data'
   if (apiPath === '/api/v2/integer/unattended/history/export') return 'v2_unattended_history'
-  if (apiPath === '/api/v2/integer/history-index/wmesh-event-export') return 'v2_wmesh_event'
+  if (apiPath === '/api/v2/integer/history-index/wmesh-event-export' || apiPath === '/api/v2/integer/history-index/syslog-unassociated-export') return 'v2_wmesh_event'
   if (apiPath === '/api/v2/integer/history-index/mesh-observation-export') return 'v2_mesh_observations'
   return 'api'
 }

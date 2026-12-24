@@ -3,7 +3,7 @@
 import { defineComponent, nextTick } from 'vue'
 import { createPinia } from 'pinia'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
-import { ElTabs, ElTabPane } from 'element-plus'
+import { ElTabs, ElTabPane, ElMessageBox } from 'element-plus'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { clearSiteContext, markSiteContextSwitching, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
@@ -19,7 +19,11 @@ const runtime = vi.hoisted(() => ({
   drainState: 'OPEN' as 'OPEN' | 'DRAIN_PENDING' | 'DRAINED' | 'DRAIN_FAILED',
   stopResults: [] as Array<'DRAIN_PENDING' | 'DRAINED' | 'DRAIN_FAILED'>,
   stopGate: undefined as Promise<void> | undefined,
+  finiteStopCalls:[] as number[],
+  groundSyslog:undefined as {run_id:number;session_id:number;state:string}|undefined,
+  groundSyslogStops:0,
   failTasks: false,
+  taskGate:undefined as Promise<void>|undefined,failStatus:false,loseStopResponse:false,
   failCatalog:false,failListener:false,catalogGate:undefined as Promise<void>|undefined,batchMode:false,
   aggregateAvailable: false,
   aggregateRequestPending: false,
@@ -30,6 +34,8 @@ const runtime = vi.hoisted(() => ({
   resourceAction:undefined as string|undefined,
   heartbeatBatch: undefined as Record<string,unknown> | undefined,
   liveTargets: undefined as Array<Record<string,unknown>> | undefined,
+  reservedOwners: undefined as string[] | undefined, heartbeatReady:false, heartbeatStartBody:undefined as unknown,
+  planCapability:false, savedPlan:undefined as Record<string,unknown>|undefined, savedPutBody:undefined as unknown,syslogStartResult:"PARTIAL",
 }))
 vi.mock('../../router/v2ProductGuard', () => ({ isV2ProductMode: () => runtime.product }))
 vi.mock('../../platform/runtime', async importOriginal => ({
@@ -85,10 +91,12 @@ function aggregateSnapshot() {
   const drained = state === 'DRAINED', failed = state === 'DRAIN_FAILED'
   const activeOwner = { configured: true, state: drained || failed ? 'STOPPED' : 'RUNNING', drain: drained || failed ? 'DRAINED' : 'UNCONFIRMED' }
   const readyOwner = { ...activeOwner, state: drained || failed ? 'STOPPED' : 'READY' }
-  return { ...binding, state, availability: 'ALL_CONFIGURED', terminal_for_launch: state !== 'OPEN', aggregate_start_available: runtime.aggregateAvailable && state === 'OPEN' && !runtime.cycle?.active && !runtime.aggregateRequestPending,aggregate_request_pending:runtime.aggregateRequestPending,
+  return { ...binding, state, availability: 'ALL_CONFIGURED', terminal_for_launch: state !== 'OPEN', aggregate_start_available: runtime.aggregateAvailable && state === 'OPEN' && !runtime.cycle?.active && !runtime.cycle?.local_stop_pending && !runtime.aggregateRequestPending,aggregate_request_pending:runtime.aggregateRequestPending,
     ...(runtime.cycle ? {cycle:runtime.cycle} : {}),
+    ...(runtime.groundSyslog?{ground_syslog_run:runtime.groundSyslog}:{}),
     ...(runtime.heartbeatBatch ? {heartbeat_batch:runtime.heartbeatBatch} : {}),
     ...(runtime.liveTargets ? {live_targets:runtime.liveTargets} : {}),
+    ...(runtime.reservedOwners ? {aggregate_reserved_owners:runtime.reservedOwners} : {}),
     owners: {
       quick_ping: {...activeOwner,state:runtime.ownerStates.quick_ping||activeOwner.state}, heartbeat: {...activeOwner,state:runtime.ownerStates.heartbeat||activeOwner.state},
       syslog: failed ? { ...activeOwner, drain: 'FINALIZATION_FAILED' } : {...activeOwner,state:runtime.ownerStates.syslog||activeOwner.state},
@@ -131,8 +139,24 @@ function installTransport() {
       return response({...binding,device_id:id,address_id:addressId,role:backup?'BACKUP':'PRIMARY',address:backup?row.backup_address:row.primary_address,
         configuration:{probe_count:3,interval_ms:1000,timeout_ms:1000,packet_size:32}})
     }
+    if(path==='unattended/syslog-runs/10/stop'){
+      expect(url.searchParams.get('session_id')).toBe('11')
+      runtime.groundSyslogStops++
+      const pending=runtime.groundSyslogStops===1
+      runtime.groundSyslog={run_id:10,session_id:11,state:pending?'UNCONFIRMED':'ARCHIVED'}
+      return response({...binding,run_id:10,session_id:11,drain:pending?'DRAIN_PENDING':'DRAINED',archive_confirmed:!pending},pending?202:200)
+    }
     switch (path) {
-      case 'unattended/status': return response(aggregateSnapshot())
+      case 'unattended/plan': {
+        if(!runtime.planCapability)return response({detail:'unsupported'},404)
+        if(method==='GET')return response(runtime.savedPlan??{...binding,schema_ready:false,revision:null,plan:null})
+        runtime.savedPutBody=JSON.parse(String(options.body))
+        const body=runtime.savedPutBody as {plan:{quick_ping_targets:Array<{device_id:string;address_id:string}>;heartbeat_targets:Array<{device_id:string;address_id:string}>;syslog:boolean;period_seconds:number|null}}
+        const review=(rows:typeof body.plan.quick_ping_targets)=>rows.map(row=>({device_id:Number(row.device_id),address_id:Number(row.address_id),state:'READY',device_name:'已登记检测设备',role:'PRIMARY',address:'192.0.2.10',reason:null}))
+        runtime.savedPlan={...binding,schema_ready:true,revision:'c'.repeat(64),plan:{...body.plan,quick_ping_targets:review(body.plan.quick_ping_targets),heartbeat_targets:review(body.plan.heartbeat_targets)}}
+        return response(runtime.savedPlan)
+      }
+      case 'unattended/status': return runtime.failStatus?response({detail:'status unavailable'},503):response(aggregateSnapshot())
       case 'unattended/live-summary': {
         expect(url.searchParams.get('device_id')).toBe('4')
         expect(url.searchParams.get('address_id')).toBe('5')
@@ -154,7 +178,7 @@ function installTransport() {
             {kind:'QUICK_PING',status:'READY',observed:2,lost:1,event_total:1,events:[{first_ms:start+5000,last_loss_ms:start+5000,recovered_ms:null,lost:1}]},
           ]}]})
       }
-      case 'unattended/tasks': return runtime.failTasks ? response({ detail: 'Task evidence unavailable' }, 403) : response({
+      case 'unattended/tasks': await runtime.taskGate;return runtime.failTasks ? response({ detail: 'Task evidence unavailable' }, 403) : response({
         ...aggregateSnapshot(), coverage: 'CURRENT_HOST_BOUND_ONLY', quick_ping_task: { status: 'NOT_BOUND', task: null }, other_runs: runtime.taskRuns,
       })
       case 'unattended/start': {
@@ -175,15 +199,28 @@ function installTransport() {
            task_count:16,observed:1,raw_only:0,unobserved:15,failed:0,pending:0},
         ]}
         return response({...aggregateSnapshot(),start_results:[
-          {owner:'heartbeat',status:'QUEUED'},{owner:'syslog',status:'PARTIAL'},{owner:'quick_ping',status:'QUEUED'},
+          {owner:'heartbeat',status:'QUEUED'},{owner:'syslog',status:runtime.syslogStartResult},{owner:'quick_ping',status:'QUEUED'},
         ]},202)
+      }
+      case 'unattended/cycle/stop': {
+        const {generation}=JSON.parse(String(options.body));runtime.finiteStopCalls.push(generation)
+        expect(generation).toBe(runtime.cycle?.generation)
+        if(runtime.finiteStopCalls.length===1){
+          runtime.cycle={...runtime.cycle,active:false,state:'STOPPING',local_stop_pending:true}
+          return response(aggregateSnapshot(),202)
+        }
+        runtime.cycle={...runtime.cycle,active:false,state:'STOPPED',local_stop_pending:false,local_stop_available:false}
+        runtime.reservedOwners=[];runtime.ownerStates.quick_ping='STOPPED'
+        return response(aggregateSnapshot())
       }
       case 'unattended/stop': {
         await runtime.stopGate
+        if(runtime.loseStopResponse){runtime.loseStopResponse=false;runtime.failStatus=true;return response({detail:'stop reply lost'},503)}
         runtime.drainState = runtime.stopResults.shift() || 'DRAINED'
         return response(aggregateSnapshot(), runtime.drainState === 'DRAIN_PENDING' ? 202 : runtime.drainState === 'DRAIN_FAILED' ? 503 : 200)
       }
-      case 'heartbeat/status': return response({ ...binding, run_id: 7, state: 'RUNNING', drained: false, drain_unconfirmed: false })
+      case 'heartbeat/status': return response(runtime.heartbeatReady ? {...binding,run_id:null,state:'READY',drained:true,drain_unconfirmed:false,runtime_selection_required:true,runtime_admission:true} : { ...binding, run_id: 7, state: 'RUNNING', drained: false, drain_unconfirmed: false })
+      case 'heartbeat/start': {runtime.heartbeatStartBody=JSON.parse(String(options.body));return response({...binding,run_id:7,state:'RUNNING',drained:false,drain_unconfirmed:false,runtime_selection_required:true,runtime_admission:true,target:{device_id:4,address_id:5,role:'PRIMARY',address:'192.0.2.10'}},202)}
       case 'heartbeat/history/scope': return response({})
       case 'heartbeat/stop': return response({ ...binding, run_id: 7, state: 'COMPLETED', drained: true, drain_unconfirmed: false })
       case 'heartbeat/readback': return response({ ...binding, run_id: 7, count: 1, readback: [{
@@ -250,8 +287,8 @@ beforeEach(() => {
   runtime.config.integerPersistentReadOnly = scope
   runtime.requests.length = 0
   runtime.taskRuns = []
-  runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false; runtime.failCatalog=false;runtime.failListener=false;runtime.catalogGate=undefined;runtime.batchMode=false
-  runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.ownerStates={};runtime.resourceAction=undefined;runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined
+  runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false;runtime.taskGate=undefined;runtime.failStatus=false;runtime.loseStopResponse=false; runtime.failCatalog=false;runtime.failListener=false;runtime.catalogGate=undefined;runtime.batchMode=false
+  runtime.finiteStopCalls=[];runtime.groundSyslog=undefined;runtime.groundSyslogStops=0;runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.ownerStates={};runtime.resourceAction=undefined;runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined;runtime.reservedOwners=undefined;runtime.heartbeatReady=false;runtime.heartbeatStartBody=undefined;runtime.planCapability=false;runtime.savedPlan=undefined;runtime.savedPutBody=undefined;runtime.syslogStartResult="PARTIAL"
   runtime.listeners.clear()
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: siteId, display_name: 'Synthetic site', revision: launchId })
@@ -263,13 +300,144 @@ afterEach(() => {
 })
 
 describe('GroundUnattendedEntry V2 product integration — actual mature native pages', () => {
+  it.each([['quick_ping',true],['heartbeat',false],[undefined,false]])('permits only independent real Heartbeat start with a verified %s aggregate reservation',async(owner,allowed)=>{
+    runtime.cycle={active:true,state:'WAITING',period_seconds:7,rounds_started:1,rounds_completed:1,last_results:[{owner:owner==='heartbeat'?'heartbeat':'quick_ping',status:'COMPLETED'}],fault:null}
+    runtime.reservedOwners=owner?[owner]:undefined
+    runtime.heartbeatReady=true
+    const wrapper=await openPage('heartbeat')
+    try{
+      await waitPage(wrapper,'.native-heartbeat-page')
+      const component=wrapper.getComponent({name:'HeartbeatPage'})
+      const vm=component.vm as unknown as {selectNativeDevice:(id:string)=>Promise<void>;selectNativeAddress:(id:string)=>void;nativeCanStart:boolean}
+      await vm.selectNativeDevice('4')
+      vm.selectNativeAddress('5')
+      await flushPromises()
+      const start=wrapper.findAll('button').find(button=>button.text()==='开始检测')!
+      expect(start.element.disabled).toBe(!allowed)
+      if(allowed){
+        await start.trigger('click');await flushPromises()
+        await vi.waitFor(()=>expect(runtime.heartbeatStartBody,wrapper.text()).toEqual({device_id:'4',address_id:'5'}))
+        expect(countPath('/heartbeat/start')).toBe(1)
+        expect(runtime.cycle?.active).toBe(true)
+        expect(countPath('/unattended/stop')).toBe(0)
+      }else expect(countPath('/heartbeat/start')).toBe(0)
+      assertNoLegacy()
+    }finally{wrapper.unmount()}
+  })
+
+  it.each([['NONE',true],['RETAINED_INDEPENDENT',true],['OWNED',false],[undefined,false]])(
+    'starts only a verified independent Syslog owner during an active finite plan (%s)',async(ownership,allowed)=>{
+      runtime.cycle={active:true,state:'WAITING',period_seconds:7,rounds_started:1,rounds_completed:1,last_results:[{owner:'quick_ping',status:'COMPLETED'}],
+        fault:null,generation:7,local_stop_available:true,local_stop_pending:false,...(ownership?{syslog_ownership:ownership}:{})}
+      runtime.reservedOwners=['quick_ping'];runtime.ownerStates.syslog='READY'
+      const wrapper=await openPage('syslog')
+      try{
+        await waitPage(wrapper,'.native-syslog-page')
+        await vi.waitFor(()=>expect(wrapper.text()).toContain('5514'))
+        const start=wrapper.get('[data-testid="mature-syslog-start"]')
+        expect(start.attributes('disabled')===undefined).toBe(allowed)
+        if(allowed){
+          await start.trigger('click')
+          await vi.waitFor(()=>expect(countPath('/syslog/reopen')).toBe(1))
+          expect(runtime.cycle?.active).toBe(true)
+          expect(countPath('/unattended/stop')).toBe(0)
+        }else expect(countPath('/syslog/reopen')).toBe(0)
+        assertNoLegacy()
+      }finally{wrapper.unmount()}
+    })
+  it.each(['OWNED','RETAINED_INDEPENDENT'])('stops only the verified finite monitoring generation (%s Syslog), retries its real pending drain without closing the site',async(ownership)=>{
+    runtime.aggregateAvailable=true
+    runtime.cycle={active:true,state:'WAITING',period_seconds:7,rounds_started:1,rounds_completed:1,last_results:[{owner:'quick_ping',status:'COMPLETED'}],
+      fault:null,generation:7,local_stop_available:true,local_stop_pending:false,syslog_ownership:ownership}
+    runtime.reservedOwners=['quick_ping'];runtime.ownerStates.heartbeat='RUNNING'
+    const wrapper=await openPage('heartbeat')
+    try{
+      const selector='[data-testid="v2-unattended-cycle-stop"]'
+      await vi.waitFor(()=>expect(wrapper.find(selector).exists()).toBe(true))
+      expect(wrapper.get('[data-testid="v2-cycle-syslog-ownership"]').text()).toContain(ownership==='OWNED'?'随计划停止并归档':'停止本计划不关闭它')
+      await wrapper.get(selector).trigger('click')
+      await vi.waitFor(()=>expect(wrapper.get(selector).text()).toContain('继续确认'))
+      expect(wrapper.text()).toContain('其他已运行的独立业务不受影响')
+      expect(wrapper.text()).toContain('本监测计划排空中')
+      await wrapper.get(selector).trigger('click')
+      await vi.waitFor(()=>expect(wrapper.find(selector).exists()).toBe(false))
+      expect(runtime.finiteStopCalls).toEqual([7,7])
+      expect(runtime.drainState).toBe('OPEN')
+      expect(countPath('/unattended/stop')).toBe(0)
+      assertNoLegacy()
+    }finally{wrapper.unmount()}
+  })
+
+  it('stops only the exact Syslog-only Ground run without closing site or inventing a finite cycle',async()=>{
+    runtime.groundSyslog={run_id:10,session_id:11,state:'STOP_AVAILABLE'}
+    const wrapper=await openPage('heartbeat')
+    try{
+      const selector='[data-testid="v2-ground-syslog-stop"]'
+      await vi.waitFor(()=>expect(wrapper.find(selector).exists()).toBe(true))
+      expect(wrapper.find('[data-testid="v2-unattended-cycle"]').exists()).toBe(false)
+      await wrapper.get(selector).trigger('click')
+      await vi.waitFor(()=>expect(wrapper.get(selector).text()).toContain('继续确认'))
+      expect(wrapper.get('[data-testid="v2-ground-syslog-run"]').text()).toContain('原始数据归档尚未确认')
+      await wrapper.get(selector).trigger('click')
+      await vi.waitFor(()=>expect(wrapper.find(selector).exists()).toBe(false))
+      expect(wrapper.get('[data-testid="v2-ground-syslog-run"]').text()).toContain('已停止并确认归档')
+      expect(runtime.groundSyslogStops).toBe(2)
+      expect(countPath('/unattended/stop')).toBe(0)
+      assertNoLegacy()
+    }finally{wrapper.unmount()}
+  })
+
+  it('explicitly saves a first complete plan then reads it after reopening without starting any collection',async()=>{
+    runtime.planCapability=true;runtime.aggregateAvailable=true
+    vi.spyOn(ElMessageBox,'confirm').mockResolvedValue(undefined as never)
+    let wrapper=await openPage('heartbeat')
+    try{
+      await vi.waitFor(()=>expect(wrapper.find('.ground-plan').exists()).toBe(true))
+      await wrapper.get('.ground-plan').findAll('button').find(button=>button.text()==='统一采集配置')!.trigger('click')
+      await vi.waitFor(()=>expect(wrapper.find('[data-testid="ground-saved-plan"]').exists()).toBe(true))
+      expect(wrapper.get('[data-testid="ground-saved-plan"]').text()).toContain('当前没有已保存方案')
+      expect(wrapper.get('[data-testid="ground-plan-save"]').attributes('disabled')).toBeDefined()
+      const selector=wrapper.getComponent({name:'GroundNativeStartPlan'})
+      selector.findComponent({name:'ElSelect'}).vm.$emit('update:modelValue','4')
+      await flushPromises()
+      await wrapper.get('.ground-plan').findAll('button').find(button=>button.text()==='加入快速 Ping')!.trigger('click')
+      await wrapper.get('.ground-plan').findAll('button').find(button=>button.text()==='加入 Heartbeat')!.trigger('click')
+      await wrapper.get('[data-testid="ground-plan-period"]').setValue('12')
+      await wrapper.get('[data-testid="ground-plan-save"]').trigger('click')
+      await vi.waitFor(()=>expect(wrapper.text()).toContain('采集方案已保存并确认回读'))
+      expect(ElMessageBox.confirm).toHaveBeenCalledTimes(1)
+      expect(runtime.savedPutBody).toEqual({plan:{quick_ping_targets:[{device_id:'4',address_id:'5'}],heartbeat_targets:[{device_id:'4',address_id:'5'}],syslog:false,period_seconds:12},expected_revision:null,syslog_revision:null})
+      expect(countPath('/unattended/start')).toBe(0)
+      wrapper.unmount()
+      wrapper=await openPage('heartbeat')
+      await vi.waitFor(()=>expect(wrapper.find('.ground-plan').exists()).toBe(true))
+      await wrapper.get('.ground-plan').findAll('button').find(button=>button.text()==='统一采集配置')!.trigger('click')
+      await vi.waitFor(()=>expect(wrapper.get('[data-testid="ground-plan-load"]').attributes('disabled')).toBeUndefined())
+      await wrapper.get('[data-testid="ground-plan-load"]').trigger('click')
+      await vi.waitFor(()=>expect(wrapper.text()).toContain('已读取保存方案'))
+      expect(wrapper.get('.ground-plan').text()).toContain('快速 Ping（1/64）')
+      expect(wrapper.get('.ground-plan').text()).toContain('Heartbeat（1/64）')
+      expect(wrapper.get('[data-testid="ground-plan-period"]').element).toHaveProperty('value','12')
+      expect(countPath('/unattended/start')).toBe(0)
+      const previous=runtime.savedPlan!.plan as Record<string,unknown>
+      runtime.savedPlan={...runtime.savedPlan,plan:{...previous,heartbeat_targets:[{device_id:4,address_id:5,state:'UNAVAILABLE',device_name:'待核实设备',role:null,address:null,reason:'RETIRED'}]}}
+      await wrapper.get('[data-testid="ground-plan-load"]').trigger('click')
+      await vi.waitFor(()=>expect(wrapper.text()).toContain('1 个目标未通过当前局点核实'))
+      expect(wrapper.get('[data-testid="ground-plan-start"]').attributes('disabled')).toBeDefined()
+      expect(wrapper.get('[data-testid="ground-plan-save"]').attributes('disabled')).toBeDefined()
+      expect(countPath('/unattended/start')).toBe(0)
+      assertNoLegacy()
+    }finally{wrapper.unmount()}
+  })
+
   it('shows persisted Heartbeat, Syslog and AC resource task outcomes returned by the formal V2 Tasks caller', async () => {
     runtime.taskRuns = [
       { owner: 'heartbeat', identity_origin: 'HOST_BOUND_RUN', run_id: 7, session_id: null, tasks_binding: 'READ', tasks: [
         { task_id: 8, session_id: 9, operation: 'HEARTBEAT', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1 },
       ] },
       { owner: 'syslog', identity_origin: 'HOST_BOUND_RUN', run_id: 10, session_id: 11, tasks_binding: 'READ', tasks: [
-        { task_id: 12, session_id: 11, operation: 'SYSLOG', state: 'RAW_ONLY', outcome: 'RAW_ONLY', fact_count: 0 },
+        { task_id: 12, session_id: 11, operation: 'SYSLOG', state: 'RAW_ONLY', outcome: 'RAW_ONLY', fact_count: 3 },
+        { task_id: 13, session_id: 11, operation: 'SYSLOG', state: 'DRAIN_UNCONFIRMED', outcome: 'DRAIN_UNCONFIRMED', fact_count: 2 },
       ] },
       { owner: 'ac_fit_ap_resources', identity_origin: 'HOST_BOUND_SESSION', run_id: null, session_id: 15, tasks_binding: 'READ', tasks: [
         { task_id: 14, session_id: 15, operation: 'AC_FIT_AP_RESOURCES', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1 },
@@ -285,7 +453,8 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
     try {
       await vi.waitFor(() => expect(wrapper.find('[data-testid="v2-unattended-history-feedback"]').exists()).toBe(true))
       expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('Heartbeat · 已完成 · 事实已观测 · 事实 1')
-      expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('Syslog · 仅原始数据 · 仅保留原始数据 · 事实 0')
+      expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('Syslog · 仅原始数据 · 仅保留原始数据 · 已确认 Raw（Facts 未确认） 3')
+      expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('Syslog · 停止未确认 · 停止未确认 · 已确认 Raw（Facts 未确认） 2')
       expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('AC/FIT-AP 资源 · 已完成 · 事实已观测 · 事实 1')
       expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('交换机 LLDP · 已完成 · 事实已观测 · 事实 1')
       expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('交换机端口 · 已完成 · 事实已观测 · 事实 2')
@@ -298,8 +467,8 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
     } finally { wrapper.unmount() }
   })
 
-  it('starts selected current Catalog addresses and saved listener through one native plan while stop stays available', async () => {
-    runtime.aggregateAvailable=true
+  it.each([['PARTIAL','部分启动或完成'],['RETAINED','保留正在运行的原采集任务（未重新监听）'],['RETAINED_PARTIAL','保留部分可用的原采集任务（未重新监听）']])('starts selected addresses and displays actual Syslog result %s without another listener start', async (syslogResult,label) => {
+    runtime.aggregateAvailable=true;runtime.syslogStartResult=syslogResult
     let release!:()=>void
     runtime.startGate=new Promise<void>(resolve=>{release=resolve})
     const wrapper=await openPage('heartbeat')
@@ -325,7 +494,7 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       expect(countPath('/heartbeat/start')).toBe(0)
       expect(countPath('/syslog/reopen')).toBe(0)
       release();await flushPromises()
-      expect(plan.text()).toContain('Syslog · 部分启动或完成')
+      expect(plan.text()).toContain('Syslog · '+label)
       await vi.waitFor(()=>expect(wrapper.get('[data-testid="v2-unattended-cycle"]').text()).toContain('已结束 1 轮'))
       expect(wrapper.get('[data-testid="v2-unattended-cycle"]').text()).toContain('快速 Ping · 轮次已完成')
       expect(wrapper.get('[data-testid="v2-heartbeat-batch"]').text()).toContain('主 192.0.2.10 · 已结束部分窗口')
@@ -447,6 +616,54 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
     }finally{wrapper.unmount()}
   })
 
+  it('allows immediate Stop and repeated drain confirmation while unrelated task evidence is still waiting',async()=>{
+    let release!:()=>void
+    runtime.taskGate=new Promise<void>(resolve=>release=resolve)
+    runtime.stopResults=['DRAIN_PENDING','DRAINED']
+    const wrapper=await openPage('heartbeat')
+    try{
+      await vi.waitFor(()=>expect(wrapper.find('[data-testid="v2-unattended-stop"]').exists()).toBe(true))
+      const stop=wrapper.get('[data-testid="v2-unattended-stop"]')
+      await vi.waitFor(()=>expect(stop.attributes('disabled')).toBeUndefined())
+      expect(countPath('/unattended/tasks')).toBeGreaterThan(0)
+      await stop.trigger('click')
+      await vi.waitFor(()=>expect(stop.text()).toBe('继续确认排空'))
+      await vi.waitFor(()=>expect(stop.attributes('disabled')).toBeUndefined())
+      expect(countPath('/unattended/stop')).toBe(1)
+      await stop.trigger('click')
+      await vi.waitFor(()=>expect(wrapper.text()).toContain('V2 无人值守：已停止'))
+      expect(stop.attributes('disabled')).toBeDefined()
+      expect(wrapper.get('[data-testid="v2-reopen-current-site-hint"]').text()).toContain('局点 → 重新打开当前局点（已停止采集）')
+      expect(countPath('/unattended/stop')).toBe(2)
+      expect(countPath('/unattended/start')).toBe(0)
+      release();await flushPromises()
+      expect(wrapper.text()).toContain('V2 无人值守：已停止')
+      assertNoLegacy()
+    }finally{release();wrapper.unmount()}
+  })
+
+  it('keeps an explicit same-launch stop retry and forbids new plan start after response and status read are lost',async()=>{
+    runtime.aggregateAvailable=true;runtime.loseStopResponse=true
+    const wrapper=await openPage('heartbeat')
+    try{
+      await vi.waitFor(()=>expect(wrapper.find('[data-testid="v2-unattended-stop"]').exists()).toBe(true))
+      const stop=wrapper.get('[data-testid="v2-unattended-stop"]')
+      await vi.waitFor(()=>expect(stop.attributes('disabled')).toBeUndefined())
+      await stop.trigger('click')
+      await vi.waitFor(()=>expect(stop.text()).toBe('重试停止确认'))
+      expect(stop.attributes('disabled')).toBeUndefined()
+      expect(wrapper.find('[data-testid="ground-plan-start"]').exists()).toBe(false)
+      expect(wrapper.text()).toContain('停止未确认')
+      expect(wrapper.text()).not.toContain('V2 无人值守：已停止')
+      runtime.failStatus=false
+      await stop.trigger('click')
+      await vi.waitFor(()=>expect(wrapper.text()).toContain('V2 无人值守：已停止'))
+      expect(countPath('/unattended/stop')).toBe(2)
+      expect(countPath('/unattended/start')).toBe(0)
+      assertNoLegacy()
+    }finally{wrapper.unmount()}
+  })
+
   it('reads exact formal resource pressure, refreshes without creating a task and still allows drain or History',async()=>{
     runtime.resourceAction='HOLD_NEW_CAPTURE'
     const wrapper=await openPage('heartbeat')
@@ -515,6 +732,11 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       const stop = wrapper.get('[data-testid="v2-unattended-stop"]')
       await stop.trigger('click')
       await vi.waitFor(() => expect(countPath('/unattended/stop')).toBe(1))
+      const originalStop=runtime.requests.find(request=>request.path.endsWith('/unattended/stop'))!
+      emitRuntime({state:'ready'})
+      await flushPromises()
+      expect(originalStop.signal?.aborted).toBe(false)
+      expect(stop.attributes('disabled')).toBeDefined()
       const statusCount = countPath('/unattended/status')
       await vi.advanceTimersByTimeAsync(5000)
       expect(countPath('/unattended/status')).toBe(statusCount)

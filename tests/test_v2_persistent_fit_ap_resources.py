@@ -241,6 +241,7 @@ def test_ac_resource_capture_persists_raw_before_facts_and_reopens(enrolled_fit_
         "display wlan ap all": "AP name APID State Model Serial ID Group name Online time\nAP-01 1 R/M WA6624X SN-01 default 1:00:00\n",
         "display wlan ap all address": "AP name IP address MAC address\nAP-01 192.0.2.41 0011-2233-4455\n",
         "display wlan ap all radio": "AP name RID State Channel BW Usage TxPower Clients\nAP-01 1 Up 149 40 27 17 0\n",
+        "display wlan ap unauthenticated":"% Unrecognized command",
     }
 
     class Session:
@@ -400,6 +401,14 @@ def test_ac_resource_pagination_reports_total_and_never_mixes_replaced_snapshot(
     address = site.register_management_address(ac_id, "PRIMARY", "192.0.2.13")
     view = _ReadOnlySite(site.directory, site.site_id, Event())
     items = [{"ap_name": f"AP-{i}"} for i in range(1001)]
+    items[0].update(state_raw="R/M",state="R/M")
+    items[1].update(state_raw="OFFLINE")
+    items[2].update(state_raw="J")
+    items[3].update(state_raw="R",state="OFFLINE")
+    items[4].update(rid1_status="Up")
+    items[5].update(state="unexpected firmware state")
+    items[-1].update(state_raw="R/B")
+    reported={"running":2,"offline":1,"other_known":1,"unknown":997}
     first = dict(task_id=91, session_id=92, ac_id=ac_id, address_id=address,
                  source_id=approval.request.target.source_id, generation_id=approval.request.target.generation_id,
                  observed_at_ns=101, evidence="a"*64, resources=items)
@@ -414,10 +423,12 @@ def test_ac_resource_pagination_reports_total_and_never_mixes_replaced_snapshot(
     with TestClient(app) as client:
         first_page = client.get(uri, params=params, headers=headers).json()
         assert first_page["total_count"] == 1001 and len(first_page["items"]) == 1000
+        assert first_page["reported_states"]==reported
         assert first_page["next_cursor"].endswith(":1000")
         continuation = params | {"cursor": first_page["next_cursor"]}
         last_page = client.get(uri, params=continuation, headers=headers).json()
         assert last_page["total_count"] == 1001 and last_page["items"] == items[-1:] and last_page["next_cursor"] is None
+        assert last_page["reported_states"]==reported
         assert first_page["items"] + last_page["items"] == items
         from openpyxl import load_workbook
         from io import BytesIO
@@ -428,6 +439,9 @@ def test_ac_resource_pagination_reports_total_and_never_mixes_replaced_snapshot(
         workbook=load_workbook(BytesIO(response.content),read_only=True)
         rows=list(workbook["AC采集资源快照"].values)
         assert len(rows)==1002 and rows[-1][0]=="AP-1000"
+        last_export=dict(zip(rows[0],rows[-1],strict=True))
+        assert last_export["报告 AP 型号"] is None and last_export["Radio 3 客户端数"] is None
+        assert last_export["报告 AP 状态"]=="R/B"
         workbook.close()
 
         assert client.get(uri, params=params | {"cursor": "invalid"}, headers=headers).status_code == 400
@@ -439,6 +453,7 @@ def test_ac_resource_pagination_reports_total_and_never_mixes_replaced_snapshot(
         assert client.get(uri+"/export",params=export,headers=headers).status_code==409
         latest = client.get(uri, params=params, headers=headers).json()
         assert latest["total_count"] == 1 and latest["next_cursor"] is None and latest["items"] == [{"ap_name": "new"}]
+        assert latest["reported_states"]=={"running":0,"offline":0,"other_known":0,"unknown":1}
 
 
 def test_ac_resource_wrong_private_dispatch_never_consumes_credential_admits_or_calls_host(enrolled_fit_ap, monkeypatch, finite_catalog_scheduler):  # noqa: F811

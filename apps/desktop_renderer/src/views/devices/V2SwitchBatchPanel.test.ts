@@ -5,10 +5,10 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
-  getDetail: vi.fn(), start: vi.fn(), recover: vi.fn(), config: { v2SwitchBatch: true as true } as { v2SwitchBatch?: true },
+  getDetail: vi.fn(), start: vi.fn(), cancel:vi.fn(), recover: vi.fn(), config: { v2SwitchBatch: true as true } as { v2SwitchBatch?: true },
 }))
 vi.mock('../../api/v2IntegerCatalog', () => ({ getIntegerCatalogDevice: mocks.getDetail }))
-vi.mock('../../api/v2SwitchBatch', () => ({ startSwitchBatch: mocks.start }))
+vi.mock('../../api/v2SwitchBatch', () => ({ startSwitchBatch: mocks.start, cancelSwitchBatch:mocks.cancel }))
 vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: () => mocks.config, getPlatformAdapter: () => ({ recoverV2NativeCollection: mocks.recover }) }))
 
 import Panel from './V2SwitchBatchPanel.vue'
@@ -37,6 +37,7 @@ function detail(deviceId: string, addressId: string, role: 'PRIMARY' | 'BACKUP',
 afterEach(() => {
   mocks.getDetail.mockReset()
   mocks.start.mockReset()
+  mocks.cancel.mockReset()
   mocks.recover.mockReset()
   mocks.config = { v2SwitchBatch: true }
 })
@@ -61,6 +62,7 @@ it('resolves selected switch addresses then submits one batch request', async ()
 
   expect(mocks.getDetail).toHaveBeenCalledTimes(4)
   expect(mocks.start).toHaveBeenCalledExactlyOnceWith({
+    request_id:expect.stringMatching(/^[a-f0-9]{32}$/),
     operation: 'switch-port-inventory',
     targets: [
       { device_id: '11', address_id: '21', role: 'PRIMARY', address: '192.0.2.11' },
@@ -173,7 +175,7 @@ it('requires an exact explicit role for dual-address devices and rejects fresh d
   await wrapper.get('select[aria-label="Switch A 管理地址"]').setValue('25')
   await wrapper.get('button').trigger('click')
   await flushPromises()
-  expect(mocks.start).toHaveBeenCalledExactlyOnceWith({operation:'switch-port-inventory',targets:[
+  expect(mocks.start).toHaveBeenCalledExactlyOnceWith({request_id:expect.stringMatching(/^[a-f0-9]{32}$/),operation:'switch-port-inventory',targets:[
     {device_id:'11',address_id:'25',role:'BACKUP',address:'192.0.2.99'},
     {device_id:'12',address_id:'22',role:'PRIMARY',address:'192.0.2.12'},
   ]})
@@ -193,4 +195,58 @@ it('binds a failed batch result and recovery to the actual operation, not a late
   await wrapper.get('[data-testid="native-switch-batch-recover"]').trigger('click')
   await flushPromises()
   expect(mocks.recover).toHaveBeenCalledExactlyOnceWith({operation:'switch-port-inventory',deviceId:'11',addressId:'21'})
+})
+
+it('keeps an AP-linked switch restricted to its exact observed address across fresh catalog drift',async()=>{
+  const constrained={...props,rows:[{...props.rows[0]!,associatedAddressId:'25'}]}
+  let removed=false
+  mocks.getDetail.mockImplementation(()=>Promise.resolve({...detail('11','21','PRIMARY','192.0.2.21'),
+    addresses:{items:[{address_id:'21',role:'PRIMARY',address:'192.0.2.21'},
+      ...removed?[]:[{address_id:'25',role:'BACKUP',address:'192.0.2.25'}]],has_more:false,next_cursor:null}}))
+  const wrapper=mount(Panel,{props:constrained})
+  await wrapper.get('select[aria-label="选择交换机"]').setValue(['11'])
+  await flushPromises()
+  const selector=wrapper.get('select[aria-label="Switch A 管理地址"]')
+  expect(selector.findAll('option').map(option=>option.attributes('value'))).toEqual(['','25'])
+  expect(wrapper.get('button').attributes('disabled')).toBeDefined()
+  await selector.setValue('25')
+  removed=true
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  expect(mocks.start).not.toHaveBeenCalled()
+  expect(wrapper.text()).toContain('未提交任何采集任务')
+  expect(selector.findAll('option').map(option=>option.attributes('value'))).toEqual([''])
+  expect(wrapper.get('button').attributes('disabled')).toBeDefined()
+  wrapper.unmount()
+})
+
+it('stops the same active selection and keeps cancelled and never-submitted rows distinct',async()=>{
+  mocks.getDetail.mockImplementation((_,id:string)=>Promise.resolve(id==='11'?detail('11','21','PRIMARY','192.0.2.11'):detail('12','22','BACKUP','192.0.2.12')))
+  let release!:(result:unknown)=>void
+  mocks.start.mockReturnValue(new Promise(resolve=>{release=resolve}))
+  mocks.cancel.mockResolvedValueOnce({status:'idle'}).mockResolvedValueOnce({status:'requested'})
+  const wrapper=mount(Panel,{props,global:{stubs:{V2CollectionHistoryPanel:HistoryStub}}})
+  await wrapper.get('select[aria-label="选择交换机"]').setValue(['11','12'])
+  await flushPromises()
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  const id=mocks.start.mock.calls[0][0].request_id
+  await wrapper.get('[data-testid="native-switch-batch-stop"]').trigger('click')
+  await flushPromises()
+  expect(mocks.cancel).toHaveBeenCalledExactlyOnceWith(id)
+  expect(wrapper.get('[data-testid="native-switch-batch-stop"]').attributes('disabled')).toBeUndefined()
+  await wrapper.get('[data-testid="native-switch-batch-stop"]').trigger('click')
+  await flushPromises()
+  expect(mocks.cancel).toHaveBeenNthCalledWith(2,id)
+  expect(wrapper.get('[data-testid="native-switch-batch-stop"]').attributes('disabled')).toBeDefined()
+  release({status:'cancelled',items:[
+    {device_id:'11',address_id:'21',role:'PRIMARY',address:'192.0.2.11',status:'cancelled',task_id:'101',session_id:'201',raw_receipt_sha256:'c'.repeat(64)},
+    {device_id:'12',address_id:'22',role:'BACKUP',address:'192.0.2.12',status:'not_submitted'},
+  ]})
+  await flushPromises()
+  expect(wrapper.text()).toContain('192.0.2.11：已取消')
+  expect(wrapper.text()).toContain('192.0.2.12：未提交')
+  expect(wrapper.findAll('[data-testid="native-switch-batch-history"]')).toHaveLength(1)
+  expect(wrapper.find('[data-testid="native-switch-batch-stop"]').exists()).toBe(false)
+  wrapper.unmount()
 })

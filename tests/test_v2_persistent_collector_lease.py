@@ -1475,6 +1475,9 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             INSERT INTO management_addresses VALUES (21,11,'PRIMARY','192.0.2.1'),
                 (22,11,'BACKUP','127.0.0.1'),(23,33,'PRIMARY','127.0.0.2'),(24,44,'PRIMARY','127.0.0.3'),(25,55,'PRIMARY','127.0.0.4');
         """)
+        from netconsole.repositories.v2_integer_foundation import _DEVICE_METADATA_DDL
+        db.execute(_DEVICE_METADATA_DDL.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1))
+        db.execute("INSERT INTO device_metadata(device_id,vendor,source,updated_at_ns) VALUES (11,'H3C','USER_CONFIRMED',1),(33,'H3C','USER_CONFIRMED',1)")
         if mode == "peer":
             db.executescript("""
                 INSERT INTO sources VALUES (7,'imported peer');

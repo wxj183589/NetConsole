@@ -16,6 +16,7 @@ export interface DesktopRuntimeConfig {
   readonly integerPersistentReadOnly?: { readonly siteId: string; readonly launchId: string }
   readonly v2NativeCollectionScopes?: readonly V2NativeCollectionScope[]
   readonly v2LocalSshConfiguration?: true
+  readonly v2MeshCycle?: true
   readonly v2ConfigBatch?: true
   readonly v2OpticalBatch?: true
   readonly v2AcResourceBatch?: true
@@ -65,11 +66,12 @@ export interface V2SwitchBatchTarget {
   readonly address: string
 }
 export interface V2SwitchBatchRequest {
+  readonly request_id:string
   readonly operation: V2SwitchBatchOperation
   readonly targets: readonly V2SwitchBatchTarget[]
 }
 export interface V2SwitchBatchItemResult extends V2SwitchBatchTarget {
-  readonly status: V2NativeCollectionResult['status']
+  readonly status: V2NativeCollectionResult['status'] | 'cancelled' | 'not_submitted'
   readonly reason?: 'target_changed' | 'saved_credential_unavailable' | 'cancelled' | 'parse_failed' | 'not_published'
   readonly task_id?: V2NativeCollectionResult['task_id']
   readonly session_id?: V2NativeCollectionResult['session_id']
@@ -88,12 +90,16 @@ export interface V2MeshBatchTarget {
   readonly role: 'PRIMARY' | 'BACKUP'
   readonly address: string
 }
+export type V2MeshCycleRequest = {readonly operation:V2MeshBatchOperation;readonly periodSeconds:number}&
+  ({readonly target:V2MeshBatchTarget;readonly targets?:never}|{readonly targets:readonly V2MeshBatchTarget[];readonly target?:never})
+export type V2MeshCycleResult = {status:'accepted';cycleId:string}|{status:'failed'|'cancelled'|'unconfirmed'}
 export interface V2MeshBatchRequest {
   readonly operation: V2MeshBatchOperation
   readonly targets: readonly V2MeshBatchTarget[]
 }
 export interface V2MeshBatchItemResult extends V2MeshBatchTarget {
   readonly status: V2NativeCollectionResult['status']
+  readonly reason?: V2SwitchBatchItemResult['reason']
   readonly task_id?: V2NativeCollectionResult['task_id']
   readonly session_id?: V2NativeCollectionResult['session_id']
   readonly fact_count?: V2NativeCollectionResult['fact_count']
@@ -595,10 +601,12 @@ export interface NetConsoleDesktopBridge {
   getBackendStatus(): Promise<BackendStatus>
   getRuntimeConfig(): Promise<DesktopRuntimeConfig>
   requestV2NativeCollection?(request: V2NativeCollectionRequest): Promise<V2NativeCollectionResult>
+  startV2MeshCycle?(request:V2MeshCycleRequest):Promise<V2MeshCycleResult>
   startV2ConfigBatch?(targets: readonly V2ConfigBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2OpticalBatch?(targets: readonly V2OpticalBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2AcResourceBatch?(targets: readonly V2AcResourceBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2SwitchBatch?(request: V2SwitchBatchRequest): Promise<V2SwitchBatchResult>
+  cancelV2SwitchBatch?(requestId:string):Promise<{status:'requested'|'idle'}>
   startV2MeshBatch?(request: V2MeshBatchRequest): Promise<V2MeshBatchResult>
   cancelV2MeshBatch?(): Promise<V2MeshBatchCancelResult>
   recoverV2NativeCollection?(request: V2NativeCollectionRequest): Promise<{status:"drained"|"unconfirmed"}>
@@ -607,7 +615,8 @@ export interface NetConsoleDesktopBridge {
   saveV2NativeTerminalSnapshot?(request:V2NativeTerminalSnapshotRequest):Promise<{status:'saved'|'cancelled'|'exists'|'failed'}>
   requestV2NativeTerminal?(request: V2NativeTerminalRequest): Promise<V2NativeTerminalResult>
   exportV2ConfigSnapshot?(request:V2ConfigExportRequest):Promise<V2ConfigExportResult>
-  downloadV2NativeSftp?(request:{handle:string;remotePath:string}):Promise<{status:'saved'|'cancelled'|'exists'|'failed'}>
+  downloadV2NativeSftp?(request:{handle:string;remotePath:string}):Promise<{status:'saved'|'cancelled'|'exists'|'failed';receipt?:string}>
+  revealV2NativeSftp?(request:{handle:string;receipt:string}):Promise<{revealed:boolean}>
   mkdirV2NativeSftp?(request:{handle:string;remoteDirectory:string;name:string}):Promise<{status:'created'|'cancelled'|'exists'|'failed'|'unconfirmed'}>
   renameV2NativeSftp?(request:{handle:string;remoteSource:string;name:string}):Promise<{status:'renamed'|'cancelled'|'exists'|'failed'|'unconfirmed'}>
   deleteV2NativeSftp?(request:{handle:string;remoteSource:string}):Promise<{status:'deleted'|'cancelled'|'failed'|'unconfirmed'}>

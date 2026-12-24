@@ -1,11 +1,14 @@
 """Ordinary switch port inventory requests reuse the existing native Raw-first owner."""
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
+from hashlib import sha256
+import json
 from dataclasses import dataclass
 from sqlite3 import DatabaseError
 
 from netconsole.application.rail_transit.v2_persistent_switch_lldp import ApprovedSwitchLldpSlot
-from netconsole.application.rail_transit.v2_persistent_switch_port_capture import ApprovedSwitchPortSlot
-from netconsole.application.rail_transit.v2_persistent_switch_ports import IntegerSwitchPortCapture
+from netconsole.application.rail_transit.v2_persistent_switch_port_capture import ApprovedSwitchPortSlot, _receipt, verify_switch_port_readback
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.application.rail_transit.v2_persistent_switch_ports import IntegerSwitchPortCapture, confirmed_switch_port_vendor
 from netconsole.application.rail_transit.v2_integer_trackside_switch import IntegerTracksideSwitchRequest, _read_current_switch_address
 from netconsole.backend.v2_product_switch_ports_approval import ProductSwitchPortOwner
 from netconsole.backend.v2_product_fit_ap_credentials import PendingSwitchPortCredential
@@ -14,9 +17,10 @@ from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrai
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task,
+    read_collection_history, read_collection_raw_evidence, _read_completed_raw_binding,
 )
 from netconsole.repositories.v2_persistent_switch_ports import (
-    _qualify, _CURRENT_COLUMNS, _FACT_COLUMNS, _SWITCH_PORT_CURRENT_DDL, _SWITCH_PORT_FACTS_DDL, read_switch_port_current, _port_transaction_guard,
+    _qualify, _CURRENT_COLUMNS, _FACT_COLUMNS, _SWITCH_PORT_CURRENT_DDL, _SWITCH_PORT_FACTS_DDL, read_switch_port_current, read_switch_port_facts, _port_transaction_guard,
 )
 from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target, preview_runtime_target
 
@@ -79,6 +83,8 @@ class RuntimeSwitchPortOwner(RuntimeFiniteSshDrainOwner, ProductSwitchPortOwner)
         with site.transaction_guard(), closing(site._open("static")) as db:
             if _read_current_switch_address(db, request) != (grant.slot.target.approved_address,):
                 raise PermissionError("runtime switch port selected target changed")
+        if confirmed_switch_port_vendor(site, request.device_id) != grant.slot.target.vendor:
+            raise PermissionError("runtime switch port confirmed vendor changed")
         current = read_collection_task(site, grant.admission.task_id)
         if current is None or (current.session_id, current.operation, current.state) != (
             grant.admission.session_id, "SWITCH_PORT_INVENTORY", "ADMITTED",
@@ -89,6 +95,9 @@ class RuntimeSwitchPortOwner(RuntimeFiniteSshDrainOwner, ProductSwitchPortOwner)
     def _revalidate_analysis(self):
         request = self._runtime_binding.host_slot.request
         current = self._runtime_admission.resolve_target(request.device_id, request.address_id, "SWITCH_PORT_INVENTORY")
+        with self._runtime_admission.hold_site() as (site, _, __):
+            if confirmed_switch_port_vendor(site, request.device_id) != self._runtime_binding.slot.target.vendor:
+                raise PermissionError("runtime switch port confirmed vendor changed before projection")
         if (current.kind,current.source_id,current.generation_id,current.local_device_id,current.role,current.address) != (
             "switch",request.source_id,request.generation_id,request.local_device_id,request.role,self._runtime_binding.host_slot.approved_address,
         ):
@@ -137,6 +146,61 @@ def qualify_runtime_switch_port(site):
                 raise ValueError("runtime switch port exact schema differs")
 
 
+def _verified_native_port_current(site, root, current, *, device_id, address_id, role, address, source, generation):
+    """Prove one terminal native observation by the existing exact History index.
+
+    Dynamic and Facts can already be committed when the later Tasks/History
+    transaction fails. An ordinary cold reader must not report that projection
+    as a successful collection. This is read-only; no evidence is erased.
+    """
+    stamp=int(current["observed_at_ns"])
+    # Exact target+timestamp seek. No history/facts full-table scan.
+    bound=stamp+1 if stamp<9223372036854775807 else None
+    items=read_collection_history(site,operation="SWITCH_PORT_INVENTORY",device_id=device_id,
+        address_id=address_id,after_observed_at_ns=stamp,before_observed_at_ns=bound,limit=2)
+    if len(items)!=1:
+        raise ValueError("switch port Current terminal History is not unique")
+    item=items[0]
+    if (item.observed_at_ns,item.source_id,item.generation_id,item.role,item.outcome,item.fact_count)!=(
+        stamp,source,generation,role,"OBSERVED",len(current["items"])):
+        raise ValueError("switch port Current terminal History is unconfirmed")
+    locator=f"switch_port_inventory/session-{item.session_id}/1.raw"
+    if item.raw_locator!=locator or not item.raw_receipt_sha256:
+        raise ValueError("switch port Current native locator differs")
+    # The shared exact binding verifies all committed Tasks admission and
+    # History columns including receipt identities and COMPLETED state.
+    exact=_read_completed_raw_binding(site,operation=item.operation,locator=locator,source_id=source,
+        generation_id=generation,device_id=device_id,address_id=address_id,role=role,
+        fact_count=item.fact_count,receipt_sha256=item.raw_receipt_sha256)
+    if exact!=item:
+        raise ValueError("switch port Current terminal binding changed")
+    with ExitStack() as held:
+        folder=site.directory/"raw"/"switch_port_inventory"/f"session-{item.session_id}"
+        _pin_raw_object(root,folder.parent,held,directory=True)
+        _pin_raw_object(root,folder,held,directory=True)
+        raw,raw_id=_pin_raw_object(root,folder/"1.raw",held)
+        receipt,receipt_id=_pin_raw_object(root,folder/"1.receipt",held)
+        if (raw_id,receipt_id)!=(item.raw_file_id,item.receipt_file_id):
+            raise ValueError("switch port Current native Raw identities differ")
+        indexed,payload,body=read_collection_raw_evidence(site,item.task_id)
+        if (indexed!=item or sha256(payload).hexdigest()!=current["evidence"]
+                or root.api.read_snapshot(raw,root.api.snapshot_length(raw,4*1024*1024))!=payload
+                or root.api.read_snapshot(receipt,root.api.snapshot_length(receipt,4096))!=body):
+            raise ValueError("switch port Current native Raw proof differs")
+        # Vendor belongs to the actual captured Raw, not later archive edits.
+        decoded=json.loads(payload)
+        scope=decoded.get("scope") if type(decoded) is dict else None
+        if type(scope) is not dict:
+            raise ValueError("switch port Current Raw scope invalid")
+        target=IntegerSwitchPortCapture(site.site_id,source,generation,device_id,address_id,address,
+            vendor=scope.get("vendor","H3C"))
+        if body!=_receipt(target,item.session_id,payload,stamp):
+            raise ValueError("switch port Current exact receipt differs")
+        verify_switch_port_readback(site,target,item.task_id,item.session_id,stamp,payload,item.fact_count)
+        if read_switch_port_facts(site,task_id=item.task_id)["items"]!=current["items"]:
+            raise ValueError("switch port Current differs from immutable Facts")
+
+
 class ProductRuntimeSwitchPortCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
     operations = frozenset({"SWITCH_PORT_INVENTORY"})
 
@@ -160,11 +224,15 @@ class ProductRuntimeSwitchPortCoordinator(BoundedSwitchPreparations, RuntimeFini
         preview = runtime.preview_target(device_id, address_id)
         if preview.kind != "switch":
             raise PermissionError("runtime switch port selection is not a switch")
+        with runtime.hold_site() as (site, _, __):
+            vendor = confirmed_switch_port_vendor(site, device_id)
         allocated = runtime.allocate_target(device_id, address_id, self.operation)
         with runtime.hold_site() as (site, root, held), runtime.hold_local_source(site) as identity:
             target = resolve_runtime_target(site, device_id, address_id, source_id=identity.source_id, generation_id=identity.generation_id)
             if target != allocated or target.kind != preview.kind or (target.address, target.role) != (preview.address, preview.role):
                 raise PermissionError("runtime switch port selected target changed during allocation")
+            if confirmed_switch_port_vendor(site, device_id) != vendor:
+                raise PermissionError("runtime switch port confirmed vendor changed during allocation")
             qualify_runtime_switch_port(site)
             request = IntegerTracksideSwitchRequest(
                 site.site_id, target.source_id, target.generation_id, target.local_device_id,
@@ -179,7 +247,7 @@ class ProductRuntimeSwitchPortCoordinator(BoundedSwitchPreparations, RuntimeFini
                     root, site, held, operation_directory="switch_port_inventory", session_id=admitted.session_id,
                 )
                 capture = IntegerSwitchPortCapture(site.site_id,target.source_id,target.generation_id,
-                    target.device_id,target.address_id,target.address)
+                    target.device_id,target.address_id,target.address,vendor)
                 slot = ApprovedSwitchPortSlot(p.reservation,capture,admitted.session_id,p.dynamic_file_id,
                     directory,raw,receipt,p.static_file_id)
                 host_slot = ApprovedSwitchLldpSlot(p.reservation,request,target.address,admitted.session_id,
@@ -200,7 +268,33 @@ class ProductRuntimeSwitchPortCoordinator(BoundedSwitchPreparations, RuntimeFini
             latest = self._latest(device_id, address_id)
         if latest and latest.unattended_state in {"BUSY", "DRAIN_UNCONFIRMED"}:
             raise RuntimeError("runtime switch port Current waits for confirmed drain")
-        with self._admission.hold_site() as (site, _, __):
-            if preview_runtime_target(site, device_id, address_id).kind != "switch":
+        from netconsole.backend.v2_product_local_source import hold_profile
+        from netconsole.repositories.v2_persistent_collector_source import read_local_source_identity
+        runtime=self._admission
+        with runtime.hold_site() as (site, root, _), site.transaction_guard():
+            target=preview_runtime_target(site,device_id,address_id)
+            if target.kind!="switch":
                 raise PermissionError("runtime switch port read is not a registered switch")
-            return read_switch_port_current(site, device_id=device_id, address_id=address_id)
+            current=read_switch_port_current(site,device_id=device_id,address_id=address_id)
+            if current["status"]=="absent":
+                return current
+            with closing(site._open("dynamic")) as db:
+                provenance=db.execute("SELECT source_id,generation_id,observed_at_ns,evidence FROM switch_port_current "
+                    "WHERE device_id=? AND address_id=?",(device_id,address_id)).fetchone()
+            if provenance is None or (str(provenance[2]),provenance[3])!=(current["observed_at_ns"],current["evidence"]):
+                raise ValueError("switch port Current changed during read")
+            # This correction is scoped to native single-computer capture.
+            # Existing peer return remains in its established evidence path.
+            with hold_profile(runtime) as (_,__,local,file_id):
+                if local is None:
+                    if runtime._local_profile_id is not None:
+                        raise ValueError("switch port local source profile disappeared")
+                elif (file_id!=runtime._local_profile_id or local.state!="COMMITTED"
+                        or not read_local_source_identity(site,local.source_id,local.generation_id,local.name)):
+                    raise ValueError("switch port local source profile differs")
+                elif provenance[0]==local.source_id:
+                    if provenance[1]!=local.generation_id:
+                        raise ValueError("switch port Current local generation differs")
+                    _verified_native_port_current(site,root,current,device_id=device_id,address_id=address_id,
+                        role=target.role,address=target.address,source=provenance[0],generation=provenance[1])
+            return current

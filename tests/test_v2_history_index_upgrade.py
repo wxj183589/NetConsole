@@ -123,6 +123,7 @@ def trial(monkeypatch, tmp_path):
         db.execute("DROP INDEX quick_ping_history_range")
         db.execute("DROP INDEX syslog_facts_mapped_history_range")
         db.execute("DROP INDEX syslog_facts_site_history_range")
+        db.execute("DROP INDEX syslog_facts_unassociated_history_range")
         db.execute("DROP INDEX collection_history_raw_locator")
         db.execute("DROP TABLE quick_ping_completion_evidence")
         db.executemany("INSERT INTO collection_history_index VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
@@ -679,7 +680,7 @@ def test_stopped_site_global_syslog_receive_index_upgrade_preserves_all_mapping_
 
 def test_syslog_site_receive_keyset_seeks_dense_equal_time_suffix(tmp_path):
     from threading import Event
-    from netconsole.repositories.v2_persistent_syslog_facts import read_site_syslog_export_keys
+    from netconsole.repositories.v2_persistent_syslog_facts import read_site_syslog_export_keys, read_stopped_copy_unassociated_syslog_facts
     folder = tmp_path/"site"
     folder.mkdir()
     _build_integer_site(folder,12,include_formal_syslog=True)
@@ -714,6 +715,19 @@ def test_syslog_site_receive_keyset_seeks_dense_equal_time_suffix(tmp_path):
     assert [row[3] for row in tail] == [20003] and not more
     assert path.read_bytes() == before
 
+    def unassociated_tail():
+        rows,more=read_stopped_copy_unassociated_syslog_facts(site,source_ip="192.0.2.1",mapping_state="UNMAPPED",
+            received_from_ns=100,received_before_ns=102,after=(100,1,2,19998),limit=4,max_work=10)
+        assert [row[2] for row in rows]==[19999,20000,20001,20002] and more
+        return rows
+    indexed=unassociated_tail()
+    # Existing V2 copies without the new source index keep their old
+    # canonical site index; the new equal-time continuation still seeks.
+    with closing(sqlite3.connect(path)) as db,db:
+        db.execute("DROP INDEX syslog_facts_unassociated_history_range")
+    older=path.read_bytes()
+    assert unassociated_tail()==indexed and path.read_bytes()==older
+
 
 def test_mapped_syslog_dense_equal_ns_seek_respects_native_work_budget_and_exact_cursor(tmp_path):
     from threading import Event
@@ -743,4 +757,95 @@ def test_mapped_syslog_dense_equal_ns_seek_respects_native_work_budget_and_exact
     assert [row[2] for row in tail]==[20004] and not more
     with pytest.raises(PermissionError,match="not a committed selected observation"):
         read_stopped_copy_syslog_facts(site,after=(101,1,2,20002),**args)
+    # Filtering still uses the precise indexed equal-time continuation.
+    filtered,more=read_stopped_copy_syslog_facts(site,after=(100,1,2,19998),transport="TCP",keyword="test",**args)
+    assert filtered==rows and more
+    # A sparse/no-match scan must fail within the existing VM budget,
+    # not report an unproven empty result or advertise a partial page.
+    with pytest.raises(sqlite3.OperationalError,match="interrupted"):
+        read_stopped_copy_syslog_facts(site,keyword="never matches",**args)
     assert path.read_bytes()==before
+
+
+def test_unassociated_syslog_sparse_source_long_history_respects_native_work_budget(tmp_path):
+    """Actual SQLite scope: unrelated sources must not consume a selected source's history budget."""
+    from tempfile import TemporaryDirectory
+    from threading import Event
+    from pathlib import Path
+    from hashlib import file_digest
+    from netconsole.repositories.v2_persistent_syslog_facts import read_stopped_copy_unassociated_syslog_facts
+    with TemporaryDirectory(dir=tmp_path) as temporary:
+        folder=Path(temporary)
+        _build_integer_site(folder,12,include_formal_syslog=True)
+        path=folder/"history.sqlite3"
+        target="192.0.2.1"
+        count=300_000
+        def fact(seq,stamp,ip,state="UNMAPPED",device=None,address=None):
+            return (1,2,seq,3,1,"UDP",ip,514,stamp,3,"a"*64,"b"*64,"test","PARSED","RFC5424",5,
+                    "test",None,None,device,address,state)
+        with closing(sqlite3.connect(path)) as db,db:
+            db.execute("INSERT INTO syslog_facts VALUES("+",".join("?"*22)+")",fact(1,100,target))
+            db.executemany("INSERT INTO syslog_facts VALUES("+",".join("?"*22)+")",(
+                fact(seq,100,target if seq%2==0 else "192.0.2.9","AMBIGUOUS" if seq%2==0 else "UNMAPPED")
+                for seq in range(2,count+1)
+            ))
+            db.executemany("INSERT INTO syslog_facts VALUES("+",".join("?"*22)+")",(
+                fact(count+1,100,target),fact(count+2,100,target),fact(count+3,101,target),
+                fact(count+4,101,target,"AMBIGUOUS"),fact(count+5,101,target,"MAPPED",4,5),
+            ))
+        with path.open("rb") as stream: before=file_digest(stream,"sha256").hexdigest()
+        site=_ReadOnlySite(folder,12,Event())
+        args=dict(source_ip=target,mapping_state="UNMAPPED",received_from_ns=100,received_before_ns=102,limit=2,max_work=2000)
+        rows,more=read_stopped_copy_unassociated_syslog_facts(site,**args)
+        assert [row[2] for row in rows]==[1,count+1] and more
+        tail,more=read_stopped_copy_unassociated_syslog_facts(site,after=(rows[-1][8],*rows[-1][:3]),**args)
+        assert [row[2] for row in tail]==[count+2,count+3] and not more
+        assert [row[8] for row in tail]==[100,101]
+        with pytest.raises(PermissionError,match="not a committed selected observation"):
+            read_stopped_copy_unassociated_syslog_facts(site,after=(100,1,2,2),**args)
+        with pytest.raises(PermissionError,match="not a committed selected observation"):
+            read_stopped_copy_unassociated_syslog_facts(site,after=(100,1,2,3),**args)
+        with path.open("rb") as stream: assert file_digest(stream,"sha256").hexdigest()==before
+
+
+def test_unassociated_syslog_stopped_index_opt_in_preserves_backup_and_repeated_read(trial):
+    from threading import Event
+    from netconsole.repositories.v2_persistent_syslog_facts import read_stopped_copy_unassociated_syslog_facts
+    trial.approval=replace(trial.approval,kinds=("SYSLOG_UNASSOCIATED_RANGE",))
+    source=_ReadOnlySite(trial.site,12,Event())
+    backup=_ReadOnlySite(trial.backup,12,Event())
+    args=dict(source_ip="192.0.2.1",mapping_state="UNMAPPED",received_from_ns=100,received_before_ns=104,limit=2)
+    original=read_stopped_copy_unassociated_syslog_facts(source,**args)
+    assert [row[2] for row in original[0]]==[5] and not original[1]
+    backup_bytes=_fingerprints(trial.backup)
+    other_domains=_fingerprints(trial.site,exclude_history=True)
+    result=_apply(trial)
+    assert result.created==("syslog_facts_unassociated_history_range",)
+    assert result.schema_version_after-result.schema_version_before==1
+    assert dict(result.logical.row_counts)["syslog_facts"]==5
+    assert trial.owner.events==["stop","drain","close","release"]
+    assert read_stopped_copy_unassociated_syslog_facts(source,**args)==read_stopped_copy_unassociated_syslog_facts(backup,**args)==original
+    with closing(sqlite3.connect(trial.history)) as db:
+        assert db.execute("SELECT sql FROM sqlite_schema WHERE name='syslog_facts_unassociated_history_range'").fetchone()==(
+            repository._SYSLOG_UNASSOCIATED_RANGE_DDL,)
+    after=trial.history.read_bytes()
+    repeated=_apply(trial)
+    assert repeated.created==() and repeated.logical==result.logical and trial.history.read_bytes()==after
+    assert _fingerprints(trial.backup)==backup_bytes
+    assert _fingerprints(trial.site,exclude_history=True)==other_domains
+
+
+def test_unassociated_syslog_rejects_different_named_index_without_replacing_it(trial):
+    from threading import Event
+    from netconsole.repositories.v2_persistent_syslog_facts import read_stopped_copy_unassociated_syslog_facts
+    trial.approval=replace(trial.approval,kinds=("SYSLOG_UNASSOCIATED_RANGE",))
+    with closing(sqlite3.connect(trial.history)) as db,db:
+        db.execute("CREATE INDEX syslog_facts_unassociated_history_range ON syslog_facts(received_ns)")
+    before=_fingerprints(trial.site)
+    site=_ReadOnlySite(trial.site,12,Event())
+    with pytest.raises(ValueError,match="canonical V2 contract"):
+        read_stopped_copy_unassociated_syslog_facts(site,source_ip="192.0.2.1",mapping_state="UNMAPPED",
+            received_from_ns=100,received_before_ns=104)
+    with pytest.raises(ValueError,match="never replace"):
+        _apply(trial)
+    assert _fingerprints(trial.site)==before and trial.owner.stopped

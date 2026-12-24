@@ -526,3 +526,42 @@ def test_switch_port_raw_callback_preserves_completed_command_when_stop_arrives(
     assert len(retained)==1 and len(host.calls)==1
     body=json.loads(retained[0][0])
     assert body["observed_at_ns"]==retained[0][1] and [item["output"] for item in body["commands"]]==[_INTERFACE]
+
+
+def _zte_outputs():
+    from pathlib import Path
+    base = Path(__file__).parent / "fixtures" / "zte"
+    return dict(zip(ports._ZTE_COMMANDS, (
+        (base / "zte_5960x_show_version.txt").read_text(),
+        (base / "zte_5960x_show_interface_brief.txt").read_text(),
+        (base / "zte_5960x_show_opticalinfo_brief.txt").read_text(),
+        "Local Interface Scope Chassis ID Port ID Holdtime System Name\n"
+        "xgei-0/1/1/2 NB 02aa.bbcc.0002 GigabitEthernet1/0/2 120 PEER\n",
+        "Local port :xgei-0/1/1/2\nChassis type :MAC address\n"
+        "Chassis ID :02aa.bbcc.0002\nPort ID :GigabitEthernet1/0/2\n"
+        "System name :PEER\nManagement address :IPv4-192.0.2.27, IfIndex-11, OID-0\n",
+    ), strict=True))
+
+
+def test_zte_native_capture_profile_verifies_identity_before_port_reads(switch_site, monkeypatch):
+    from dataclasses import replace
+    monkeypatch.setattr(ports, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    target = replace(_target(switch_site), vendor="ZTE")
+    outputs = _zte_outputs()
+    session = Session(outputs)
+    captured = ports.capture_h3c_switch_ports(target, session=session, budget=ResourceBudget(), sample=_sample, stop=Event())
+    raw = json.loads(captured.raw_payload)
+    assert raw["schema"] == 2 and raw["scope"]["vendor"] == "ZTE"
+    assert [item["output"] for item in raw["commands"]] == list(outputs.values())
+    row = next(row for row in captured.ports if row["interface_name"] == "xgei-0/1/1/2")
+    assert row["rx_power"] == "-11.9" and row["neighbor_ip"] == "192.0.2.27"
+    assert row["speed"] == "10G" and row["neighbor_mac"] == "02:aa:bb:cc:00:02"
+    assert ports.parse_switch_port_outputs(outputs, vendor="ZTE") == captured.ports
+    wrong = Session(outputs | {"show version": "not a supported switch"})
+    retained = []
+    with pytest.raises(ValueError, match="model/version"):
+        ports.capture_h3c_switch_ports(target, session=wrong, budget=ResourceBudget(), sample=_sample, stop=Event(),
+                                       persist_raw=lambda payload, stamp: retained.append(payload))
+    assert [command for command, _ in wrong.calls] == ["show version"]
+    assert len(retained) == 1 and len(json.loads(retained[0])["commands"]) == 1
+    assert "vendor" not in ports._capture_scope(_target(switch_site))

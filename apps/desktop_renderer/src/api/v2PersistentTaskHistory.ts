@@ -23,19 +23,29 @@ export interface PersistedTaskRow {
   device_name: string | null; current_address: string | null
   admitted_at_ns: IntegerWireId | null; completed_at_ns: IntegerWireId | null
   outcome: string | null; fact_count: number | null
+  raw_receipt_sha256?:string|null
   quick_ping_fact_evidence: 'COMMITTED_HISTORY' | 'UNAVAILABLE' | null
   first_probe_received_at: string | null; last_probe_received_at: string | null
 }
+export type TaskHistoryTarget = {deviceId:IntegerWireId; addressId?:IntegerWireId; role?:'PRIMARY'|'BACKUP'}
 interface Result { site_id: string; launch_id: string; items: PersistedTaskRow[]; next_cursor: IntegerWireId | null; unknown_time_count: number }
 export async function readPersistedTaskHistory(scope: {siteId: string; launchId: string}, options: {
   operation: Operation | ''; state: State | ''; cursor: IntegerWireId | null; signal: AbortSignal
   time?: {kind:TaskHistoryTimeKind; from:string; before:string}
+  target?: TaskHistoryTarget
 }): Promise<Result> {
   if (!validIntegerId(scope.siteId) || !/^[a-f0-9]{32}$/.test(scope.launchId)) throw Error('局点范围无效')
   const params = new URLSearchParams({site_id:scope.siteId, requested_launch_id:scope.launchId, limit:'50'})
   if (options.operation) params.set('operation', options.operation)
   if (options.state) params.set('state', options.state)
   if (options.cursor !== null) params.set('before_session_id', String(options.cursor))
+  if (options.target) {
+    const {deviceId,addressId,role}=options.target
+    if (!integerQuickPingIdText(deviceId) || (addressId===undefined)!==(role===undefined) ||
+        addressId!==undefined && (!integerQuickPingIdText(addressId)||!role||!['PRIMARY','BACKUP'].includes(role))) throw Error('设备或地址范围无效')
+    params.set('device_id',String(deviceId))
+    if(addressId!==undefined) {params.set('address_id',String(addressId));params.set('role',role!)}
+  }
   if (options.time) {
     const {kind,from,before}=options.time
     if (!Object.hasOwn(taskHistoryTimeKinds,kind) || !Number.isFinite(Date.parse(from)) ||
@@ -55,6 +65,7 @@ export async function readPersistedTaskHistory(scope: {siteId: string; launchId:
     if (!id || previous !== null && BigInt(id) >= previous || !integerQuickPingIdText(row.task_id)
       || !Object.hasOwn(taskHistoryOperations,row.operation) || !Object.hasOwn(taskHistoryStates,row.state)
       || options.operation && row.operation !== options.operation || options.state && row.state !== options.state
+      || options.target && (String(row.device_id)!==String(options.target.deviceId) || options.target.addressId!==undefined && (String(row.address_id)!==String(options.target.addressId)||row.role!==options.target.role))
       || row.device_id !== null && !integerQuickPingIdText(row.device_id)
       || row.address_id !== null && !integerQuickPingIdText(row.address_id)
       || row.role !== null && !['PRIMARY','BACKUP'].includes(row.role)
@@ -62,6 +73,9 @@ export async function readPersistedTaskHistory(scope: {siteId: string; launchId:
       || row.completed_at_ns !== null && !integerQuickPingIdText(row.completed_at_ns)
       || row.fact_count !== null && (!Number.isSafeInteger(row.fact_count) || row.fact_count < 0))
       throw Error('历史任务证据无效')
+    if(row.raw_receipt_sha256!=null&&(!/^[a-f0-9]{64}$/.test(row.raw_receipt_sha256)||row.operation==='QUICK_PING'||
+      !((row.state==='COMPLETED'&&row.outcome==='OBSERVED')||(row.state==='RAW_ONLY'&&row.outcome==='RAW_ONLY')||(row.state==='FAILED'&&row.outcome==='FAILED')||(row.operation!=='SYSLOG'&&row.state==='CANCELLED'&&row.outcome==='CANCELLED'&&row.fact_count===null))))
+      throw Error('历史任务原始证据绑定无效')
     if (row.operation === 'QUICK_PING' && row.state === 'COMPLETED') {
       if (row.quick_ping_fact_evidence === 'COMMITTED_HISTORY') {
         if (row.fact_count !== 3 || !row.first_probe_received_at || !row.last_probe_received_at ||
@@ -92,4 +106,31 @@ export async function readPersistedTaskHistory(scope: {siteId: string; launchId:
       options.cursor !== null && BigInt(cursor) >= BigInt(options.cursor)) throw Error('历史任务游标无效')
   }
   return page
+}
+
+export interface ExactPortHistory {
+  task_id:IntegerWireId; session_id:IntegerWireId; device_id:IntegerWireId; address_id:IntegerWireId
+  site_id:string;launch_id:string;role:'PRIMARY'|'BACKUP'; observed_at_ns:IntegerWireId
+  receipt_sha256:string;captured_address:string;vendor:'H3C'|'ZTE'
+  evidence:'NATIVE_RAW_REPARSED_COMMITTED_FACTS'|'NATIVE_RAW_REPARSED_TERMINAL_NEIGHBORS';items:Record<string,string|null>[]
+}
+export async function readExactSwitchHistory(scope:{siteId:string;launchId:string;copyReadonly?:boolean},row:PersistedTaskRow,signal:AbortSignal):Promise<ExactPortHistory>{
+  const lldp=row.operation==='SWITCH_LLDP'
+  if(scope.copyReadonly||!validIntegerId(scope.siteId)||! /^[a-f0-9]{32}$/.test(scope.launchId)||
+     !lldp&&row.operation!=='SWITCH_PORT_INVENTORY'||row.state!=='COMPLETED'||row.outcome!=='OBSERVED'||
+     !row.raw_receipt_sha256||! /^[a-f0-9]{64}$/.test(row.raw_receipt_sha256)||!integerQuickPingIdText(row.task_id)||
+     !integerQuickPingIdText(row.session_id))throw Error('交换机历史任务未核实')
+  const params=new URLSearchParams({site_id:scope.siteId,requested_launch_id:scope.launchId,session_id:String(row.session_id),receipt_sha256:row.raw_receipt_sha256})
+  const result=await apiRequest<ExactPortHistory>(`/api/v2/integer/tasks/history/${row.task_id}/${lldp?'switch-lldp-neighbors':'switch-port-facts'}?${params}`,{signal,coalesce:false})
+  signal.throwIfAborted()
+  if(!result||result.site_id!==scope.siteId||result.launch_id!==scope.launchId||
+     String(result.task_id)!==String(row.task_id)||String(result.session_id)!==String(row.session_id)||
+     String(result.device_id)!==String(row.device_id)||String(result.address_id)!==String(row.address_id)||result.role!==row.role||
+     String(result.observed_at_ns)!==String(row.completed_at_ns)||result.receipt_sha256!==row.raw_receipt_sha256||
+     result.evidence!==(lldp?'NATIVE_RAW_REPARSED_TERMINAL_NEIGHBORS':'NATIVE_RAW_REPARSED_COMMITTED_FACTS')||!['H3C','ZTE'].includes(result.vendor)||
+     typeof result.captured_address!=='string'||!result.captured_address||!Array.isArray(result.items)||
+     result.items.length!==row.fact_count||result.items.length>1000||result.items.some(item=>!item||(lldp?
+       typeof item.local_interface!=='string'||!item.local_interface||Object.entries(item).some(([key,value])=>!['local_interface','neighbor_interface','neighbor_mac','neighbor_ip','neighbor_sysname'].includes(key)||value!==null&&(typeof value!=='string'||value.length>1024)):
+       typeof item.interface_name!=='string'||!item.interface_name||Object.values(item).some(value=>typeof value!=='string'||value.length>1024))))throw Error('交换机历史 Facts 与所选任务不一致')
+  return result
 }

@@ -15,7 +15,7 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
 )
 from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import (
     H3cAcResourceSession, IntegerAcResourceCapture,
-    capture_native_ac_fit_ap_resources, _resource_rows,
+    capture_native_ac_fit_ap_resources, complete_ac_resource_envelope, derive_unauthenticated_ap_report, _raw_payload, _resource_rows,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object, _publish_approved_empty_pair
 from netconsole.core.runtime_environment import runtime_mode
@@ -23,7 +23,7 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
-from netconsole.repositories.v2_persistent_fit_ap_resources import publish_fit_ap_resource_snapshot, verify_fit_ap_resource_fact
+from netconsole.repositories.v2_persistent_fit_ap_resources import publish_fit_ap_resource_snapshot, read_fit_ap_resource_current, verify_fit_ap_resource_fact
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
 _RAW_LIMIT = 4 * 1024 * 1024
@@ -237,9 +237,8 @@ def publish_approved_ac_resources(projection: ApprovedAcResourceProjection, *, t
 
 def verify_ac_resource_readback(site, item, payload: bytes):
     """Reparse exact retained command bytes and compare immutable Fact evidence."""
-    from netconsole.services.h3c_ac_collect_service import FIT_AP_RESOURCE_COMMANDS
     outputs=json.loads(payload)
-    if type(outputs) is not dict or set(outputs)!=set(FIT_AP_RESOURCE_COMMANDS):
+    if not complete_ac_resource_envelope(outputs) or _raw_payload(outputs)!=payload:
         raise ValueError("AC observed resource Raw is incomplete")
     rows=_resource_rows(outputs,item.device_id,item.observed_at_ns)
     count=verify_fit_ap_resource_fact(
@@ -250,3 +249,97 @@ def verify_ac_resource_readback(site, item, payload: bytes):
     )
     if count != item.fact_count:
         raise ValueError("AC resource exact indexed Fact count differs")
+
+
+def _current_ac_history_item(site,current,*,role):
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history
+    ac_id,address_id=current["ac_id"],current["address_id"]
+    source_id,generation_id,observed_at_ns=(current["source_id"],current["generation_id"],current["observed_at_ns"])
+    items = read_collection_history(site,operation="AC_FIT_AP_RESOURCES",device_id=ac_id,address_id=address_id,
+        after_observed_at_ns=observed_at_ns,before_observed_at_ns=observed_at_ns+1 if observed_at_ns<9223372036854775807 else None,limit=2)
+    if not items:
+        return None
+    if len(items)!=1:
+        raise PermissionError("AC selected resource history is ambiguous")
+    item=items[0]
+    if item.observed_at_ns!=observed_at_ns or (item.source_id,item.generation_id,item.role,item.outcome,item.fact_count)!=(
+        source_id,generation_id,role,"OBSERVED",len(current["items"])):
+        raise PermissionError("AC selected resource indexed observation differs")
+    return item
+
+
+def _verified_native_current_ac_payload(site,root,held,current,item,*,role,address):
+    """Share the same exact terminal native Raw/Fact proof with every reader."""
+    from netconsole.repositories.v2_persistent_collection_tasks import _read_completed_raw_binding
+    ac_id,address_id=current["ac_id"],current["address_id"]
+    source_id,generation_id,observed_at_ns,evidence=(current["source_id"],current["generation_id"],
+        current["observed_at_ns"],current["evidence"])
+    expected_locator=f"ac_fit_ap_resources/session-{item.session_id}/1.raw"
+    if item.raw_locator!=expected_locator or not item.raw_receipt_sha256:
+        raise PermissionError("AC selected resource native Raw locator differs")
+    bound=_read_completed_raw_binding(site,operation=item.operation,locator=expected_locator,
+        source_id=source_id,generation_id=generation_id,device_id=ac_id,address_id=address_id,
+        role=role,fact_count=item.fact_count,receipt_sha256=item.raw_receipt_sha256)
+    if bound!=item:
+        raise PermissionError("AC selected resource Tasks/History binding changed")
+    domain=site.directory/"raw"/"ac_fit_ap_resources"
+    folder=domain/f"session-{item.session_id}"
+    _pin_raw_object(root,domain,held,directory=True)
+    _pin_raw_object(root,folder,held,directory=True)
+    raw,raw_id=_pin_raw_object(root,folder/"1.raw",held)
+    receipt,receipt_id=_pin_raw_object(root,folder/"1.receipt",held)
+    if (raw_id,receipt_id)!=(item.raw_file_id,item.receipt_file_id):
+        raise PermissionError("AC selected resource original Raw identities changed")
+    payload=root.api.read_snapshot(raw,root.api.snapshot_length(raw,_RAW_LIMIT))
+    body=root.api.read_snapshot(receipt,root.api.snapshot_length(receipt,_RECEIPT_LIMIT))
+    capture=IntegerAcResourceCapture(site.site_id,source_id,generation_id,ac_id,address_id,role,address)
+    if (sha256(payload).hexdigest()!=evidence or sha256(body).hexdigest()!=item.raw_receipt_sha256
+        or body!=_receipt(capture,item.session_id,payload,observed_at_ns) or not site.active()):
+        raise PermissionError("AC selected resource original receipt differs")
+    verify_ac_resource_readback(site,item,payload)
+    # The original publication atomically writes the same resource projection
+    # to Dynamic and immutable History. Reparse may tolerate only historical
+    # parser wall-clock metadata; these two stored projections must agree fully.
+    verify_fit_ap_resource_fact(site,task_id=item.task_id,session_id=item.session_id,ac_id=ac_id,address_id=address_id,
+        source_id=source_id,generation_id=generation_id,observed_at_ns=observed_at_ns,evidence=evidence,
+        resources=current["items"])
+    return payload
+
+
+def verify_native_ac_current(site,root,held,current,*,role,address):
+    """Reject an incomplete/RAW_ONLY projection without erasing its evidence."""
+    item=_current_ac_history_item(site,current,role=role)
+    if item is None:
+        raise ValueError("AC Current terminal History is unavailable")
+    _verified_native_current_ac_payload(site,root,held,current,item,role=role,address=address)
+
+
+def read_current_ac_unauthenticated(site, root, held, *, ac_id, address_id, role, address,
+                                        source_id, generation_id, observed_at_ns, evidence):
+    """Read one selected native resource observation's optional original command.
+
+    The Current selector alone never grants arbitrary Raw access. Only the
+    original completed Tasks/History admission, pinned physical Raw pair and
+    exact main Fact projection can authorize this read-only derived list.
+    """
+    from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
+    current = read_fit_ap_resource_current(site, ac_id=ac_id, address_id=address_id)
+    if current.get("status") != "observed" or (
+        current["source_id"], current["generation_id"], current["observed_at_ns"], current["evidence"]
+    ) != (source_id, generation_id, observed_at_ns, evidence):
+        raise PermissionError("AC selected resource observation changed")
+    target = preview_runtime_target(site, ac_id, address_id)
+    if (target.kind, target.role, target.address) != ("ac", role, address):
+        raise PermissionError("AC selected management address changed")
+    item=_current_ac_history_item(site,current,role=role)
+    if item is None:
+        return {"status":"unknown","reason":"evidence_unavailable","items":[]}
+    expected_locator=f"ac_fit_ap_resources/session-{item.session_id}/1.raw"
+    if item.raw_locator != expected_locator:
+        # Imported peer evidence uses a different receipt identity. Never
+        # disguise that as a locally captured original or silently read it.
+        if type(item.raw_locator) is str and item.raw_locator.startswith("machine-transfer/"):
+            return {"status":"unknown","reason":"peer_evidence","items":[]}
+        raise PermissionError("AC selected resource native Raw locator differs")
+    payload=_verified_native_current_ac_payload(site,root,held,current,item,role=role,address=address)
+    return derive_unauthenticated_ap_report(payload)

@@ -1,4 +1,4 @@
-import type { BackendStatus, V2NativeCollectionOperation, V2NativeCollectionResult, V2OpticalBatchTarget, V2ConfigBatchTarget } from '../src/shared/bridge'
+import type { BackendStatus, V2NativeCollectionOperation, V2NativeCollectionResult, V2OpticalBatchTarget, V2ConfigBatchTarget, V2MeshCycleRequest, V2MeshCycleResult } from '../src/shared/bridge'
 import type { StaticCatalogImportPreview, StaticCatalogImportStatus } from './persistent-catalog-import-action.mjs'
 
 interface DirectApprovedCatalogActivation {
@@ -67,6 +67,15 @@ export interface AcResourceCredentialScope {
   readonly source_id: string
   readonly generation_id: string
 }
+export interface V2SwitchStopProof {
+  readonly task_id:string
+  readonly session_id:string
+  readonly state:string
+  readonly outcome:string|null
+  readonly fact_count:number|null
+  readonly raw_receipt_sha256:string|null
+  readonly drain:'DRAINED'|'DRAIN_PENDING'
+}
 export interface FitApCredentials { port: number; username: string; password: string }
 export interface LocalSshCredentialScope {
   readonly site_id: string
@@ -111,7 +120,7 @@ export interface OwnedPersistentCatalog {
   readonly importStaticSnapshot?: () => Promise<StaticCatalogImportStatus>
   readonly exportSelectedStatic?: (path: string) => Promise<StaticExportResult>
   readonly exportSelectedStaticUpgrade?: (basePath: string,path: string) => Promise<StaticExportResult>
-  readonly previewSelectedStaticUpgrade?: (path: string) => Promise<StaticCatalogImportStatus | Readonly<{previewId:string;preview:Readonly<{site_id:string;base_snapshot_sha256:string;target_snapshot_sha256:string;counts:Readonly<Record<string,number>>;review?:ReadonlyArray<readonly [string,string,string]>}>}>>
+  readonly previewSelectedStaticUpgrade?: (path: string) => Promise<StaticCatalogImportStatus | "unchanged" | Readonly<{previewId:string;preview:Readonly<{site_id:string;base_snapshot_sha256:string;target_snapshot_sha256:string;counts:Readonly<Record<string,number>>;review?:ReadonlyArray<readonly [string,string,string]>}>}>>
   readonly applySelectedStaticUpgrade?: (previewId: string) => Promise<StaticCatalogImportStatus>
   readonly previewSelectedStatic?: (path: string) => Promise<StaticCatalogImportStatus | Readonly<{ previewId: string; preview: StaticCatalogImportPreview }>>
   readonly importSelectedStatic?: (previewId: string) => Promise<StaticCatalogImportStatus>
@@ -177,6 +186,7 @@ export interface OwnedPersistentCatalog {
     useSaved(scopeKey:string):Promise<NativeTerminalSession|'failed'|'unconfirmed'>
     cancel():Promise<'cancelled'|'failed'|'unconfirmed'>
   }>
+  readonly startMeshCycle?: (request:V2MeshCycleRequest)=>Promise<'failed'|'unconfirmed'|Extract<V2MeshCycleResult,{status:'accepted'}>>
   readonly startConfigBatch?: (targets: readonly V2ConfigBatchTarget[]) => Promise<'failed' | 'unconfirmed' | {status:'accepted',batchId:string}>
   readonly startOpticalBatch?: (targets: readonly V2OpticalBatchTarget[]) => Promise<'failed' | {status:'accepted'|'unconfirmed',batchId:string}>
   readonly prepareRuntimeSftpDirectory?: (handle:string,directory:string,name:string)=>
@@ -193,7 +203,8 @@ export interface OwnedPersistentCatalog {
     provide(credentials: FitApCredentials): Promise<'accepted' | 'failed' | 'unconfirmed'>
     provideSaved(saved: LocalSshCredentialScope): Promise<'accepted' | 'failed' | 'unconfirmed'>
     collect(): Promise<V2NativeCollectionResult>
-    recover?(): Promise<boolean>
+    recover?(allowPrepared?: boolean): Promise<boolean>
+    stop?(): Promise<V2SwitchStopProof|undefined>
     cancel(): Promise<'cancelled' | 'failed' | 'unconfirmed'>
   }>
   close(): Promise<void>

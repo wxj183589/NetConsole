@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import socket
-from errno import EACCES
+from errno import EACCES, EAGAIN, ECONNABORTED
 from threading import Event, Thread
 from time import monotonic, sleep
 
@@ -272,6 +272,8 @@ def test_missing_or_invalid_receipt_never_publishes_received_bytes() -> None:
     assert published == []
     assert [item.payload for item in durable.envelopes] == [payload]
     assert "DURABILITY_UNCONFIRMED" in (ingress.last_error or "")
+    assert ingress.traffic_snapshot()["UDP"]=={"received_records":1,"received_payload_bytes":len(payload),
+        "raw_confirmed_records":0,"raw_confirmed_payload_bytes":0,"rejected_before_admission":0}
 
 
 def test_transport_independent_handoff_preserves_labeled_bytes_and_scope_sequence() -> None:
@@ -723,6 +725,8 @@ def test_native_tcp_connection_capacity_is_reported_without_claiming_record_loss
             # Connection rejection does not establish how many frames sender lost.
             assert ingress.loss_snapshot()["capacity_rejections"] == 0
             assert ingress.loss_snapshot()["rejected_before_admission"] == 0
+            _wait_for(lambda: ingress.traffic_snapshot()["TCP"]["active_connections"]==32)
+            assert ingress.traffic_snapshot()["TCP"]["accepted_connections"]==32
             clients[0].sendall(b"3 TCP")
             udp = sockets.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
             udp.sendto(b"UDP", address)
@@ -731,6 +735,10 @@ def test_native_tcp_connection_capacity_is_reported_without_claiming_record_loss
             assert ingress.stop(timeout=2)
             assert ingress.loss_snapshot().get("tcp_connections_rejected_at_capacity") == 1
             assert not ingress.loss_snapshot().get("failure_code")
+            assert ingress.traffic_snapshot()["TCP"]=={"received_records":1,"received_payload_bytes":3,
+                "raw_confirmed_records":1,"raw_confirmed_payload_bytes":3,"rejected_before_admission":0,
+                "active_connections":0,"accepted_connections":32}
+            assert ingress.traffic_snapshot()["UDP"]["raw_confirmed_records"]==1
     finally:
         ingress.stop()
 
@@ -857,4 +865,89 @@ def test_accept_stop_race_never_starts_untracked_handler(monkeypatch):
         assert not ingress.loss_snapshot().get("failure_code")
     finally:
         release.set()
+        ingress.stop()
+
+
+def test_native_udp_truncation_never_publishes_prefix_or_stops_tcp(monkeypatch):
+    from netconsole.services.ground_unattended import integer_syslog_ingress as module
+    # Real IPv4 max payload remains 65535 in production. Force a small receive
+    # buffer only here so the OS produces a real truncation event on loopback.
+    monkeypatch.setattr(module,"UDP_MAX_PAYLOAD",32)
+    class NativeBatch(MemoryIntegerRaw):
+        def persist_batch(self,envelopes):
+            return tuple(self.persist(item) for item in envelopes)
+    durable=NativeBatch(); published=[]
+    ingress=IntegerSyslogIngress(site_id=SITE_ID,run_id=RUN_ID,durable=durable,
+        publish=lambda envelope,receipt:published.append((envelope,receipt)))
+    address=ingress.start()
+    try:
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp,socket.create_connection(address,timeout=2) as tcp:
+            udp.sendto(b"x"*64,address)
+            udp.sendto(b"intact-udp",address)
+            tcp.sendall(b"10 intact-tcp")
+            _wait_for(lambda:any(env.payload==b"intact-udp" for env,_ in published)
+                and any(env.payload==b"intact-tcp" for env,_ in published))
+            assert {env.payload for env,_ in published}=={b"intact-udp",b"intact-tcp"}
+            assert ingress.loss_snapshot()["udp_truncated_datagrams"]==1
+            assert ingress.state is IntegerSyslogIngressState.RUNNING
+            assert ingress.stop(timeout=2)
+            assert ingress.traffic_snapshot()["UDP"]["raw_confirmed_records"]==1
+            assert ingress.traffic_snapshot()["TCP"]["raw_confirmed_records"]==1
+    finally:
+        ingress.stop()
+
+
+def test_native_udp_preserves_full_ipv4_max_payload_and_empty_datagram():
+    class NativeBatch(MemoryIntegerRaw):
+        def persist_batch(self,envelopes):
+            return tuple(self.persist(item) for item in envelopes)
+    records=[];ingress=IntegerSyslogIngress(site_id=SITE_ID,run_id=RUN_ID,durable=NativeBatch(),
+        publish=lambda env,receipt:records.append((env,receipt)))
+    address=ingress.start()
+    payload=b"\x00\xff\r\n"+b"x"*(65507-4)
+    try:
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+            udp.sendto(payload,address)
+            udp.sendto(b"",address)
+            _wait_for(lambda:len(records)==2)
+        assert ingress.stop(timeout=2)
+        assert [env.payload for env,_ in records]==[payload,b""]
+        assert all(receipt.raw_sha256==hashlib.sha256(env.payload).hexdigest() for env,receipt in records)
+        assert ingress.loss_snapshot()["udp_truncated_datagrams"]==0
+        assert ingress.traffic_snapshot()["UDP"]["raw_confirmed_payload_bytes"]==len(payload)
+    finally:
+        ingress.stop()
+
+
+@pytest.mark.parametrize("error_code",[EAGAIN,ECONNABORTED,10035,10053])
+def test_native_tcp_transient_accept_error_does_not_fault_listener(monkeypatch,error_code):
+    """An actual pending connection survives one retryable accept error."""
+    from threading import Event
+    class NativeBatch(MemoryIntegerRaw):
+        def persist_batch(self,envelopes):
+            return tuple(self.persist(item) for item in envelopes)
+    records=[];ingress=IntegerSyslogIngress(site_id=SITE_ID,run_id=RUN_ID,durable=NativeBatch(),
+        publish=lambda env,receipt:records.append((env,receipt)))
+    original=socket.socket.accept
+    target=None;failed=Event()
+    def transient(sock):
+        if target is not None and sock.getsockname()==target and not failed.is_set():
+            failed.set()
+            raise OSError(error_code,"fixture retryable accept")
+        return original(sock)
+    monkeypatch.setattr(socket.socket,"accept",transient)
+    target=ingress.start()
+    try:
+        with socket.create_connection(target,timeout=2) as client,socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+            client.sendall(b"3 TCP")
+            udp.sendto(b"UDP",target)
+            assert failed.wait(2)
+            _wait_for(lambda:len(records)==2)
+            assert ingress.state is IntegerSyslogIngressState.RUNNING
+            assert ingress.receive_errors=={}
+            assert ingress.loss_snapshot()["tcp_listener_errors"]==0
+            assert {env.payload for env,_ in records}=={b"TCP",b"UDP"}
+            assert ingress.traffic_snapshot()["TCP"]["accepted_connections"]==1
+            assert ingress.stop(timeout=2)
+    finally:
         ingress.stop()

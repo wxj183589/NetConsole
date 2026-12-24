@@ -6,7 +6,7 @@ import sqlite3
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.backend.v2_product_switch_lldp_approval import ProductSwitchLldpOwner
-from netconsole.backend.v2_product_runtime_ssh_drain import run_native_finite_ssh_collection
+from netconsole.backend.v2_product_runtime_ssh_drain import install_exact_switch_stop_route, run_native_finite_ssh_collection
 from netconsole.core.v2_collection_scheduler import CollectionScheduler
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_switch_lldp import SwitchLldpPageChanged, read_switch_lldp_current
@@ -42,6 +42,8 @@ def install_persistent_switch_lldp_route(
                 or not runtime_owner.matches(runtime_owner.live_static_enrollment.catalog, launch_id)
                 or runtime_owner.live_static_enrollment.catalog.root / str(site.site_id) != site.directory):
             raise ValueError("runtime LLDP owner differs from authenticated Catalog scope")
+
+    install_exact_switch_stop_route(app,site,launch_id,operation="SWITCH_LLDP",runtime_owner=runtime_owner,scheduler=scheduler)
 
     @app.get("/api/v2/integer/catalog/switch-lldp")
     def switch_lldp(

@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 import hashlib
 from heapq import nsmallest
 import json
-from threading import Event, RLock
+from threading import Event, Lock, RLock
 from typing import Callable
 
 from netconsole.application.rail_transit import v2_persistent_syslog_raw_run as raw_run
@@ -71,6 +71,7 @@ class NativeSyslogDesktopHandoff:
     before_start: Callable[[], None] | None = None
     project_after_close: bool = False
     before_listen: Callable[[_ReadOnlySite], None] | None = None
+    retain_fixed_history_index: bool = True
 
     def __post_init__(self) -> None:
         if type(self.raw) is not TrustedPersistentSyslogRawRun or not callable(self.retain):
@@ -81,8 +82,8 @@ class NativeSyslogDesktopHandoff:
             raise TypeError("invalid Syslog launch preflight")
         if self.before_listen is not None and not callable(self.before_listen):
             raise TypeError("invalid Syslog guarded listener preflight")
-        if type(self.project_after_close) is not bool:
-            raise TypeError("invalid Syslog Facts projection mode")
+        if type(self.project_after_close) is not bool or type(self.retain_fixed_history_index) is not bool:
+            raise TypeError("invalid Syslog Facts projection or fixed History mode")
         ids = (self.static_file_id, self.history_file_id)
         if (
             any(type(x) is not str or len(x) != 32 or any(c not in "0123456789abcdef" for c in x)
@@ -91,6 +92,20 @@ class NativeSyslogDesktopHandoff:
                     self.raw.reservation.enrollment.approved_root_file_id}) != 5
         ):
             raise ValueError("independently enrolled Syslog store identities required")
+
+
+_LIVE_RAW_PREVIEW_LIMIT = 32
+_LIVE_RAW_PREVIEW_BYTES = 256
+
+
+def _raw_preview_text(payload: bytes) -> str:
+    # The display is not a parser or a replacement for exact Raw bytes.
+    # Escape control/bidi characters visibly; use replacement for malformed
+    # UTF-8 and never interpolate log text as markup.
+    text = payload[:_LIVE_RAW_PREVIEW_BYTES].decode("utf-8", errors="replace")
+    return "".join(char if char.isprintable() else (
+        f"\\x{ord(char):02x}" if ord(char) <= 255 else f"\\u{ord(char):04x}"
+    ) for char in text)
 
 
 class _NativeRunHandoff:
@@ -102,12 +117,15 @@ class _NativeRunHandoff:
         self.used = False
         self.stop_failed = False
         self.release_uncertain = False
-        self._collection_tasks: dict[int, dict[str, object]] = {}
+        self._collection_tasks: dict[int, raw_run._CollectionTaskState] = {}
         self._collection_entries = {}
         self._collection_index_ids = None
         self._facts_preview: deque[PublishedSyslogFact] = deque(maxlen=_READBACK_PREVIEW_LIMIT)
         self._facts_total = 0
         self._terminal_storage: dict[str, int | bool] = {}
+        self._live_raw_lock = Lock()
+        self._live_raw_preview: deque[dict[str, object]] = deque(maxlen=_LIVE_RAW_PREVIEW_LIMIT)
+        self._live_raw_total = 0
 
     def begin(self):
         if self.used:
@@ -140,6 +158,19 @@ class _NativeRunHandoff:
     def persist_batch(self, envelopes):
         batch = self.writer.persist_batch(envelopes)
         self.approval.retain(batch)
+        # Only independently retained, already verified Raw receipts may be
+        # displayed. No disk scans, parsing, credentials, or extra I/O.
+        # Build the bounded display outside the short status lock.
+        rows = tuple({
+            "sequence": str(envelope.sequence), "received_ns": str(envelope.received_ns),
+            "transport": envelope.transport.value, "source_ip": envelope.source_ip,
+            "source_port": envelope.source_port, "raw_byte_length": len(envelope.payload),
+            "text_preview": _raw_preview_text(envelope.payload),
+            "truncated": len(envelope.payload) > _LIVE_RAW_PREVIEW_BYTES,
+        } for envelope in envelopes[-_LIVE_RAW_PREVIEW_LIMIT:])
+        with self._live_raw_lock:
+            self._live_raw_preview.extend(rows)
+            self._live_raw_total += len(envelopes)
         return batch.receipts
 
     def finish(self, *, clean: bool):
@@ -149,19 +180,19 @@ class _NativeRunHandoff:
         try:
             if clean:
                 witness = self.writer.close()
-                self._collection_tasks = {row["task_id"]: row for row in self.writer.collection_tasks()}
+                self._collection_tasks = self.writer.collection_task_states()
                 entries = self.writer.collection_entries()
                 if self.approval.retain_close is not None:
                     self.approval.retain_close(witness, self.approval.static_file_id, self.approval.history_file_id)
                 self.closed = witness
             else:
                 self.writer.abort_collection_tasks()
-                self._collection_tasks = {row["task_id"]: row for row in self.writer.collection_tasks()}
+                self._collection_tasks = self.writer.collection_task_states()
                 self.stop_failed = True
         except BaseException:
             try:
                 self.writer.abort_collection_tasks()
-                self._collection_tasks = {row["task_id"]: row for row in self.writer.collection_tasks()}
+                self._collection_tasks = self.writer.collection_task_states()
             except BaseException:
                 pass
             self.stop_failed = True
@@ -192,7 +223,8 @@ class _NativeRunHandoff:
                             (admission,segment,len(facts)) for (admission,segment),facts in zip(group,facts_group,strict=True)
                         ))
                     for (admission,segment),facts,observed in zip(group,facts_group,observed_times,strict=True):
-                        self._collection_entries[admission.task_id] = (observed, admission, segment)
+                        if self.approval.retain_fixed_history_index:
+                            self._collection_entries[admission.task_id] = (observed, admission, segment)
                         self._facts_preview.extend(facts)
                         self._facts_total += len(facts)
                         self._collection_tasks[admission.task_id].update(
@@ -277,6 +309,13 @@ class _NativeRunHandoff:
         project = publish_closed_syslog_history if publish else read_closed_syslog_history
         return project(self._history_approval(batch))
 
+    def live_raw_preview(self):
+        with self._live_raw_lock:
+            rows = tuple(dict(row) for row in self._live_raw_preview)
+            return {"items": rows, "total_count": self._live_raw_total,
+                    "has_more": self._live_raw_total > len(rows),
+                    "coverage": "LATEST_CONFIRMED_RAW_PREVIEW"}
+
     def storage_snapshot(self):
         writer = self.writer
         return writer.storage_snapshot() if writer is not None else dict(self._terminal_storage)
@@ -284,7 +323,12 @@ class _NativeRunHandoff:
     def collection_tasks(self):
         if self.writer is not None:
             return self.writer.collection_tasks()
-        return tuple(dict(row) for row in self._collection_tasks.values())
+        return tuple(row.snapshot(task_id) for task_id,row in self._collection_tasks.items())
+
+    def collection_tasks_preview(self):
+        if self.writer is not None:
+            return self.writer.collection_tasks_preview()
+        return raw_run.collection_task_preview(self._collection_tasks)
 
     def readback_summary(self):
         return tuple(asdict(item) for item in self._facts_preview), self._facts_total
@@ -380,6 +424,10 @@ class IntegerSyslogDesktopRuntime:
     def bind_errors(self):
         return self._ingress.bind_errors
 
+    @property
+    def receive_errors(self):
+        return self._ingress.receive_errors
+
     def retry_missing_listener(self) -> bool:
         with self._lock:
             if self._native is None or self._native.writer is None or self._native.stop_failed:
@@ -401,6 +449,10 @@ class IntegerSyslogDesktopRuntime:
         if self._native is not None and self._native.stop_failed:
             loss.setdefault("failure_code", "RAW_STOP_UNCONFIRMED")
         return loss
+
+    @property
+    def traffic_snapshot(self):
+        return self._ingress.traffic_snapshot()
 
     @property
     def storage_snapshot(self) -> dict[str, int | bool]:
@@ -486,6 +538,14 @@ class IntegerSyslogDesktopRuntime:
             if self._native is None:
                 return ()
             return tuple(dict(item) for item in self._native.collection_tasks())
+
+    def live_raw_preview(self):
+        native = self._native
+        return native.live_raw_preview() if native is not None else None
+
+    def collection_tasks_preview(self):
+        with self._lock:
+            return self._native.collection_tasks_preview() if self._native is not None else ((), 0)
 
     def closed_collection_entries(self, **selection):
         with self._lock:

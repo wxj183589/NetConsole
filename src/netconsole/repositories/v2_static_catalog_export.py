@@ -1,4 +1,4 @@
-"""Read-only schema-3/4/5 Static export from an already authorized Catalog scope."""
+"""Read-only schema-3 through 7 Static export from an already authorized Catalog scope."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import sqlite3
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
 from netconsole.repositories.v2_integer_catalog import CatalogReadScope
+from netconsole.repositories.v2_persistent_unattended_plan import (_STATIC_UNATTENDED_PLAN_PROJECTIONS, _unattended_schema_present, _read_plan)
 from netconsole.repositories.v2_integer_foundation import (
     _STATIC_COLLECTION_PROJECTIONS, _STATIC_METADATA_PROJECTIONS, _DEVICE_METADATA_DDL, _STATIC_ORG_RETIREMENT_PROJECTIONS, _verify_org_retirement_schema, _verify_exact_table,
     _STATIC_EXPORT_BYTES,
@@ -27,7 +28,7 @@ _MAX_STATIC_ROW_BYTES = 8 * 1024
 
 
 def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
-    """Produce the complete schema-3/4/5 Static payload without writing to scope.
+    """Produce the complete schema-3 through 7 Static payload without writing to scope.
 
     The caller must supply an active result of ``open_pinned_catalog_scope``;
     this seam does not discover, enroll, or select a site. Raw, Facts, Tasks,
@@ -88,18 +89,24 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
                 if not include_device_metadata:
                     raise ValueError("organization retirement requires schema-6 complete Static export")
                 _verify_org_retirement_schema(connection)
+            include_unattended_plan=_unattended_schema_present(connection)
+            if include_unattended_plan:
+                if not include_collection_config:
+                    raise ValueError("unattended plan requires initialized V2 collection configuration")
+                _read_plan(connection,requested_site_id,present=True)
             projections = (
                 _STATIC_EXPORT_PROJECTIONS + _STATIC_RAIL_PROJECTIONS + _STATIC_SITE_PROJECTIONS
                 + (_STATIC_COLLECTION_PROJECTIONS if include_collection_config else ())
                 + (_STATIC_METADATA_PROJECTIONS if include_device_metadata else ())
                 + (_STATIC_ORG_RETIREMENT_PROJECTIONS if include_organization_retirement else ())
+                + (_STATIC_UNATTENDED_PLAN_PROJECTIONS if include_unattended_plan else ())
             )
             for table_index, (table, columns, integer_ids) in enumerate(sorted(projections)):
                 if table_index:
                     append(b",")
                 append(canonical(table))
                 append(b":[")
-                order_by = ",".join(columns) if table == "fit_ap_segments" else columns[0]
+                order_by = ",".join(columns[:2]) if table in {"fit_ap_segments","unattended_plan_targets"} else columns[0]
                 rows = connection.execute(
                     f"SELECT {','.join(columns)} FROM {table} ORDER BY {order_by} LIMIT ?",
                     (remaining + 1,),
@@ -117,6 +124,8 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
                     if table == "syslog_settings":
                         for key in ("tcp_enabled", "udp_enabled"):
                             item[key] = bool(item[key])
+                    if table=="unattended_plan_options":
+                        item["syslog_enabled"]=bool(item["syslog_enabled"])
                     if row_index:
                         append(b",")
                     append(canonical(item))
@@ -126,7 +135,7 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
             raise ValueError("Static snapshot exceeds its byte limit") from exc
         raise
     append(b'},"schema":')
-    append(str(6 if include_organization_retirement else 5 if include_device_metadata else (4 if include_collection_config else 3)).encode("ascii"))
+    append(str(7 if include_unattended_plan else 6 if include_organization_retirement else 5 if include_device_metadata else (4 if include_collection_config else 3)).encode("ascii"))
     append(b',"site_id":')
     append(canonical(encode_id(requested_site_id)))
     append(b"}")

@@ -21,6 +21,7 @@ import NcMultiValueFilter from '../../components/table/NcMultiValueFilter.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
 import type { CommandReference, CommandReferenceExportTask, CommandReferencePage, CommandReferenceTemplate } from '../../types/commandReference'
 import { createCommandReferenceTranslator } from './commandReferenceI18n'
+import { bundledCommandReferences } from './bundledCommandReference'
 
 type TaskWindowStatus = 'PENDING' | 'STARTING' | 'RUNNING' | 'STOPPING' | 'COMPLETED' | 'FAILED' | 'CANCELLED'
 const searchDelayMs = 250
@@ -29,7 +30,7 @@ const exportTaskStorageKey = 'netconsole.command-reference.current-export-task-i
 const exportTaskIdPattern = /^command-reference-export-[0-9a-f]{32}$/
 const terminalStates = new Set(['COMPLETED', 'FAILED', 'CANCELLED'])
 const taskWindowStatuses = new Set<TaskWindowStatus>(['PENDING', 'STARTING', 'RUNNING', 'STOPPING', 'COMPLETED', 'FAILED', 'CANCELLED'])
-defineProps<{ embedded?: boolean }>()
+const props=defineProps<{ embedded?: boolean; bundledOnly?: boolean }>()
 
 const t = createCommandReferenceTranslator()
 const route = useRoute()
@@ -85,7 +86,7 @@ async function loadReferences(): Promise<void> {
   loading.value = true
   error.value = ''
   try {
-    const result = await listCommandReferences({ ...filters })
+    const result = props.bundledOnly ? bundledCommandReferences({...filters}) : await listCommandReferences({ ...filters })
     if (generation !== requestGeneration) return
     page.value = result
     selected.value = result.items.find((item) => item.id === selected.value?.id) || result.items[0] || null
@@ -116,7 +117,11 @@ async function copyCommand(): Promise<void> {
     return
   }
   try {
-    await navigator.clipboard.writeText(selected.value.command_template)
+    if(props.bundledOnly){
+      if(!page.value?.items.some(item=>item===selected.value))return
+      const result=await getPlatformAdapter().writeClipboardText(selected.value.command_template)
+      if(!result.success)throw new Error('clipboard failed')
+    }else await navigator.clipboard.writeText(selected.value.command_template)
     ElMessage.success(t('copied'))
   } catch {
     ElMessage.error(t('copyFailed'))
@@ -339,6 +344,7 @@ function zteStatusText(value: string): string {
 }
 
 onMounted(async () => {
+  if(props.bundledOnly){await loadReferences();return}
   await Promise.all([loadReferences(), refreshUserTemplates()])
   const taskId = typeof route.query.task_id === 'string' ? route.query.task_id : persistedExportTask()
   if (taskId) await recoverTask(taskId)
@@ -356,7 +362,8 @@ onUnmounted(() => {
   <section class="command-reference" :data-state="state">
     <header class="heading">
       <div v-if="!embedded"><p class="eyebrow">{{ t('referenceOnly') }}</p><h1>{{ t('title') }}</h1><p>{{ t('subtitle') }}</p></div>
-      <div class="actions"><el-button @click="loadReferences">{{ t('refresh') }}</el-button><el-button @click="openTemplateEditor()">{{ t('addTemplate') }}</el-button><el-button :disabled="!selected" @click="copyCommand">{{ t('copy') }}</el-button><el-button type="primary" :loading="exporting" @click="startExport">{{ t('exportMarkdown') }}</el-button></div>
+      <p v-if="bundledOnly">随软件内置的静态命令说明，仅供查阅及复制，不执行命令。风险标记不构成执行授权，也不代表当前 V2 已接管对应功能。自定义模板与导出任务尚未接管。</p>
+      <div class="actions"><el-button @click="loadReferences">{{ t('refresh') }}</el-button><el-button v-if="!bundledOnly" @click="openTemplateEditor()">{{ t('addTemplate') }}</el-button><el-button :disabled="!selected" @click="copyCommand">{{ t('copy') }}</el-button><el-button v-if="!bundledOnly" type="primary" :loading="exporting" @click="startExport">{{ t('exportMarkdown') }}</el-button></div>
     </header>
 
     <el-card shadow="never" class="filter-card">
@@ -369,7 +376,7 @@ onUnmounted(() => {
     </el-card>
 
     <el-alert v-if="error" type="error" :title="error" show-icon :closable="false"><el-button @click="loadReferences">{{ t('retry') }}</el-button></el-alert>
-    <el-card shadow="never" class="user-template-card">
+    <el-card v-if="!bundledOnly" shadow="never" class="user-template-card">
       <template #header><div class="template-heading"><span>{{ t('userTemplates') }}</span><el-button text @click="refreshUserTemplates">{{ t('refresh') }}</el-button></div></template>
       <el-empty v-if="!userTemplates.length" :description="t('empty')" :image-size="42" />
       <div v-for="template in userTemplates" :key="template.id" class="user-template-row">
@@ -379,7 +386,7 @@ onUnmounted(() => {
       </div>
     </el-card>
 
-    <el-dialog v-model="templateDialogOpen" :title="editingTemplateId ? t('editTemplate') : t('addTemplate')" width="min(680px, 92vw)" destroy-on-close>
+    <el-dialog v-if="!bundledOnly" v-model="templateDialogOpen" :title="editingTemplateId ? t('editTemplate') : t('addTemplate')" width="min(680px, 92vw)" destroy-on-close>
       <el-form label-position="top">
         <div class="template-form-grid">
           <el-form-item :label="t('templateId')"><el-input v-model="templateForm.id" :disabled="Boolean(editingTemplateId)" /></el-form-item>
@@ -436,7 +443,7 @@ onUnmounted(() => {
       </template>
     </div>
 
-    <el-card shadow="never" class="user-template-card">
+    <el-card v-if="!bundledOnly" shadow="never" class="user-template-card">
       <template #header><div class="template-heading"><span>{{ t('userTemplates') }}</span><el-button text @click="refreshUserTemplates">{{ t('refresh') }}</el-button></div></template>
       <el-empty v-if="!userTemplates.length" :description="t('empty')" :image-size="42" />
       <div v-for="template in userTemplates" :key="template.id" class="user-template-row">
@@ -446,7 +453,7 @@ onUnmounted(() => {
       </div>
     </el-card>
 
-    <el-dialog v-model="templateDialogOpen" :title="editingTemplateId ? t('editTemplate') : t('addTemplate')" width="min(680px, 92vw)" destroy-on-close>
+    <el-dialog v-if="!bundledOnly" v-model="templateDialogOpen" :title="editingTemplateId ? t('editTemplate') : t('addTemplate')" width="min(680px, 92vw)" destroy-on-close>
       <el-form label-position="top">
         <div class="template-form-grid">
           <el-form-item :label="t('templateId')"><el-input v-model="templateForm.id" :disabled="Boolean(editingTemplateId)" /></el-form-item>

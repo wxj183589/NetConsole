@@ -26,6 +26,35 @@ export interface IntegerSyslogRunStorage {
   closed: boolean
 }
 
+export interface IntegerSyslogProtocolTraffic {
+  received_records: number
+  received_payload_bytes: number
+  raw_confirmed_records: number
+  raw_confirmed_payload_bytes: number
+  rejected_before_admission: number
+}
+
+export interface IntegerSyslogTraffic {
+  TCP: IntegerSyslogProtocolTraffic & { active_connections:number; accepted_connections:number }
+  UDP: IntegerSyslogProtocolTraffic
+}
+
+export interface IntegerSyslogLiveRawPreview {
+  coverage: 'LATEST_CONFIRMED_RAW_PREVIEW'
+  total_count: number
+  has_more: boolean
+  items: Array<{
+    sequence: string
+    received_ns: string
+    transport: 'TCP' | 'UDP'
+    source_ip: string
+    source_port: number
+    raw_byte_length: number
+    text_preview: string
+    truncated: boolean
+  }>
+}
+
 export interface IntegerSyslogStatus {
   model: 'netconsole-v2-integer'
   schema_version: 1
@@ -38,7 +67,10 @@ export interface IntegerSyslogStatus {
   udp_address: IntegerSyslogAddress | null
   loss: Record<string, number | string>
   bind_errors?: Partial<Record<'TCP' | 'UDP', number | null>>
+  receive_errors?: Partial<Record<'TCP' | 'UDP', number | null>>
   storage?: IntegerSyslogRunStorage | Record<string, never>
+  traffic?: IntegerSyslogTraffic | Record<string, never>
+  live_raw_preview?: IntegerSyslogLiveRawPreview
   confirmed_facts?: number
   finalization_recovery?: {
     state: 'NOT_CHECKED' | 'NONE' | 'RECOVERED' | 'PARTIAL' | 'UNCONFIRMED'
@@ -48,6 +80,9 @@ export interface IntegerSyslogStatus {
     unconfirmed_runs?: number
     more_candidates?: boolean
     checkpoint_state?: 'VERIFIED' | 'RESET' | 'UNCONFIRMED'
+    abandoned_recovery_state?: 'NONE' | 'UNCONFIRMED'
+    abandoned_confirmed_segments?: number
+    abandoned_more_segments?: boolean
   }
   runtime_owner?: boolean
   runtime_admission?: boolean

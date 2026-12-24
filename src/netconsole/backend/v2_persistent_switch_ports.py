@@ -5,7 +5,7 @@ import sqlite3
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
-from netconsole.backend.v2_product_runtime_ssh_drain import run_native_finite_ssh_collection
+from netconsole.backend.v2_product_runtime_ssh_drain import install_exact_switch_stop_route, run_native_finite_ssh_collection
 from netconsole.core.v2_collection_scheduler import CollectionScheduler
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.backend.v2_product_switch_ports_approval import ProductSwitchPortOwner
@@ -25,7 +25,7 @@ def _id(value: str) -> int:
 
 def install_persistent_switch_ports_route(
     app: FastAPI, site, launch_id: str, *, owner: ProductSwitchPortOwner | None = None,
-    scheduler: CollectionScheduler | None = None, runtime_owner=None,
+    scheduler: CollectionScheduler | None = None, runtime_owner=None, runtime=None,
 ) -> None:
     if (owner is not None or runtime_owner is not None) and type(scheduler) is not CollectionScheduler:
         raise ValueError("Host collection owner requires the shared Catalog scheduler")
@@ -43,6 +43,8 @@ def install_persistent_switch_ports_route(
                 or not runtime_owner.matches(runtime_owner.live_static_enrollment.catalog, launch_id)
                 or runtime_owner.live_static_enrollment.catalog.root / str(site.site_id) != site.directory):
             raise ValueError("runtime switch port owner differs from authenticated Catalog scope")
+
+    install_exact_switch_stop_route(app,site,launch_id,operation="SWITCH_PORT_INVENTORY",runtime_owner=runtime_owner,scheduler=scheduler)
 
     @app.get("/api/v2/integer/catalog/switch-port-inventory")
     def switch_port_inventory(
@@ -78,6 +80,76 @@ def install_persistent_switch_ports_route(
             "site_id": encode_id(site.site_id), "launch_id": launch_id,
             "device_id": encode_id(device), "address_id": encode_id(address), **current,
         }
+
+    @app.get("/api/v2/integer/catalog/switch-port-inventory/optical-history")
+    def switch_optical_history(
+        request: Request, response: Response, site_id: str, requested_launch_id: str,
+        device_id: str, address_id: str, interface: str, from_ns: str, before_ns: str,
+        cursor_ns: str | None = None, cursor_task: str | None = None,
+    ) -> dict:
+        response.headers.update(_NO_STORE)
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        keys = ["address_id", "before_ns", "device_id", "from_ns", "interface", "requested_launch_id", "site_id"]
+        if cursor_ns is not None and cursor_task is not None:
+            keys += ["cursor_ns", "cursor_task"]
+        if (sorted(key for key, _ in request.query_params.multi_items()) != sorted(keys)
+                or request.headers.get("content-length") not in (None,"0") or "transfer-encoding" in request.headers
+                or (cursor_ns is None) != (cursor_task is None)):
+            raise HTTPException(400, "exact switch optical History scope required", headers=_NO_STORE)
+        if site_id != str(site.site_id) or requested_launch_id != launch_id:
+            raise HTTPException(409, "persistent V2 switch optical History scope changed", headers=_NO_STORE)
+        if runtime is None or not site.active():
+            raise HTTPException(503, "native switch optical History unavailable", headers=_NO_STORE)
+        device, address, start, end = map(_id,(device_id,address_id,from_ns,before_ns))
+        cursor = (_id(cursor_ns),_id(cursor_task)) if cursor_ns is not None else None
+        from netconsole.utils.interface_normalize import normalize_interface_name
+        if (not 1 <= len(interface) <= 80 or not interface.strip() or any(ord(c)<32 or ord(c)==127 for c in interface)
+                or not start < end or end-start > 31*86400*10**9 or (cursor and not start<=cursor[0]<end)):
+            raise HTTPException(400, "invalid switch optical History selection", headers=_NO_STORE)
+        from netconsole.backend.v2_product_switch_port_history import read_exact_switch_port_history
+        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history
+        from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
+        from math import isfinite
+        try:
+            with runtime.hold_site() as (native_site, _, __):
+                target = preview_runtime_target(native_site, device, address)
+                if target.kind != "switch":
+                    raise PermissionError("selected target is not a switch")
+                page = read_collection_history(native_site,operation="SWITCH_PORT_INVENTORY",device_id=device,address_id=address,
+                    after_observed_at_ns=cursor[0] if cursor else start,before_observed_at_ns=end,
+                    after_task_id=cursor[1] if cursor else None,limit=9)
+            rows=[]
+            for item in page[:8]:
+                # Other sources and incomplete captures never become optical values.
+                if item.outcome!="OBSERVED" or not (item.raw_locator or "").startswith("switch_port_inventory/"):
+                    continue
+                if item.role!=target.role:
+                    raise PermissionError("switch optical History role differs")
+                exact=read_exact_switch_port_history(runtime,item.task_id,item.session_id,item.raw_receipt_sha256)
+                if (exact["device_id"],exact["address_id"],exact["role"],exact["observed_at_ns"],exact["receipt_sha256"]) != (
+                        encode_id(device),encode_id(address),item.role,encode_id(item.observed_at_ns),item.raw_receipt_sha256):
+                    raise ValueError("switch optical History evidence scope differs")
+                matching=[row for row in exact["items"] if normalize_interface_name(row["interface_name"]).casefold()==normalize_interface_name(interface).casefold()]
+                value=matching[0].get("rx_power") if len(matching)==1 else None
+                rx=None
+                if value is not None and re.fullmatch(r"[-+]?\d+(?:\.\d+)?",str(value)):
+                    candidate=float(value)
+                    if isfinite(candidate): rx=candidate
+                rows.append({"task_id":exact["task_id"],"observed_at_ns":exact["observed_at_ns"],"captured_address":exact["captured_address"],
+                    "role":exact["role"],"vendor":exact["vendor"],"rx_dbm":rx,
+                    "state":"OBSERVED" if rx is not None else "MISSING_PORT" if not matching else "AMBIGUOUS_PORT" if len(matching)>1 else "MISSING_RX",
+                    "receipt_sha256":exact["receipt_sha256"]})
+            if not site.active():
+                raise ValueError("History lease ended")
+        except PermissionError:
+            raise HTTPException(403, "switch optical History scope unavailable", headers=_NO_STORE) from None
+        except (OSError, ValueError, TypeError, RuntimeError, LookupError, sqlite3.DatabaseError):
+            raise HTTPException(503, "switch optical History evidence unavailable", headers=_NO_STORE) from None
+        last=page[7] if len(page)>8 else None
+        return {"site_id":site_id,"launch_id":launch_id,"device_id":device_id,"address_id":address_id,"interface":interface,
+                "items":rows,"scanned_count":min(len(page),8),"evidence":"NATIVE_RAW_REPARSED_COMMITTED_FACTS",
+                "next_cursor":{"observed_at_ns":encode_id(last.observed_at_ns),"task_id":encode_id(last.task_id)} if last else None}
 
     @app.post("/api/v2/integer/catalog/switch-port-inventory/collect/recover")
     def recover_switch_ports(

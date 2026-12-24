@@ -1231,8 +1231,8 @@ def test_exact_full_static_version_upgrade_adds_resources_and_keeps_real_history
     from netconsole.backend.v2_persistent_catalog_child import _SelectedStaticActions
     from io import StringIO
     download=admitted.root.parent/"UpgradeDownloads";download.mkdir()
-    upgrade_path=download/"upgrade.json";upgrade_path.write_bytes(package)
-    base_path=download/"base.json";base_path.write_bytes(base)
+    upgrade_path=download/"杭州9号线-升级包.json";upgrade_path.write_bytes(package)
+    base_path=download/"杭9原始基础资料.json";base_path.write_bytes(base)
     @contextmanager
     def selected_parent(path):
         assert path==download
@@ -1257,7 +1257,19 @@ def test_exact_full_static_version_upgrade_adds_resources_and_keeps_real_history
     assert preview["preview"]["counts"]=={"organizations":1,"devices":1,"management_addresses":2,"ports":1}
     assert command("apply-selected-static-upgrade",preview_id=preview["preview_id"])["status"]=="imported"
     assert command("apply-selected-static-upgrade",preview_id=preview["preview_id"])["status"]=="failed"
-    output_path=download/"exported.json"
+    committed_snapshot=writer._static_snapshot(admitted.site)
+    committed_static_bytes=(admitted.site.directory/"static.sqlite3").read_bytes()
+    committed_receipt=owner.static_receipt
+    # Selecting the same file again is an exact read-only no-op. No new
+    # preview token, no replay of the consumed approval and no data write.
+    duplicate=command("preview-selected-static-upgrade",path=str(upgrade_path))
+    assert duplicate["status"]=="unchanged",duplicate
+    assert "preview_id" not in duplicate and "preview" not in duplicate
+    assert command("apply-selected-static-upgrade",preview_id="a"*32)["status"]=="failed"
+    assert writer._static_snapshot(admitted.site)==committed_snapshot and owner.static_receipt==committed_receipt
+    assert (admitted.site.directory/"static.sqlite3").read_bytes()==committed_static_bytes
+    assert all(p.read_bytes()==value for p,value in before.items())
+    output_path=download/"杭州9号线-新版资料.json"
     assert command("export-selected-static-upgrade",base_path=str(base_path),path=str(output_path))["status"]=="saved"
     assert output_path.read_bytes()==package
     # Real publication succeeded but independent readback failed: preserve
@@ -1319,8 +1331,11 @@ def test_exact_full_static_version_upgrade_adds_resources_and_keeps_real_history
     with closing(source._open("static",writable=True)) as db,db:
         db.execute("UPDATE devices SET name=? WHERE device_id=?",("changed old name",admitted.device))
         db.execute("UPDATE organizations SET name=? WHERE org_id=?",("renamed station",station))
-        db.execute("UPDATE devices SET retired=1 WHERE device_id=?",(new_device,))
         db.execute("UPDATE site_profile SET display_name=? WHERE site_id=8",("new display name",))
+    # A source can perform two individually legal operator changes between
+    # the same pair of exported versions: correct a label, then retire it.
+    source.save_device("corrected retired switch",kind="switch",org_id=station,device_id=new_device)
+    assert source.retire_managed_device(new_device)
     evolved=writer._static_snapshot(source)
     evolved_package=create_static_upgrade(target,evolved,site_id=8)
     assert json.loads(evolved_package)["schema"]==2
@@ -1329,28 +1344,42 @@ def test_exact_full_static_version_upgrade_adds_resources_and_keeps_real_history
     with reopened.metadata_writer().open(runtime=reopened) as session:
         with pytest.raises(ValueError,match="cannot modify"):
             session.mutate(lambda site:apply_static_upgrade(site,_canonical(legacy),expected_base=reopened.static_receipt.static_snapshot_sha256),managed_transfer=True)
-    evolved_path=download/"evolved.json";evolved_path.write_bytes(evolved_package)
+    evolved_path=download/"杭9后续更新.json";evolved_path.write_bytes(evolved_package)
     actions=_SelectedStaticActions(operator=admitted.control.parent,receipt=reopened.static_receipt,
         capture=lambda:writer._static_snapshot(foundation.PersistentIntegerSite(admitted.root,8)),verify_owner=lambda:True,runtime=reopened)
     owner=reopened
     preview=command("preview-selected-static-upgrade",path=str(evolved_path))
     assert preview["status"]=="preview",preview
-    assert preview["preview"]["counts"]=={"organization_renames":1,"device_renames":1,"device_retirements":1,"site_renames":1}
+    assert preview["preview"]["counts"]=={"organization_renames":1,"device_renames":2,"device_retirements":1,"site_renames":1}
     assert ["site_renames","test primary","new display name"] in preview["preview"]["review"]
     assert ["device_renames","before","changed old name"] in preview["preview"]["review"]
+    assert ["device_renames","new switch","corrected retired switch"] in preview["preview"]["review"]
+    assert ["device_retirements","new switch","corrected retired switch"] in preview["preview"]["review"]
     assert command("apply-selected-static-upgrade",preview_id=preview["preview_id"])["status"]=="imported"
     assert command("apply-selected-static-upgrade",preview_id=preview["preview_id"])["status"]=="failed"
     assert native_events[-1]=={"event":"site-label-updated","site_id":"8","launch_id":owner.launch_id,"name":"new display name"}
     assert owner.static_receipt.static_snapshot_sha256==sha256(evolved).hexdigest()
+    assert command("preview-selected-static-upgrade",path=str(upgrade_path))["status"]=="failed"
+    assert command("preview-selected-static-upgrade",path=str(evolved_path))["status"]=="unchanged"
     again=admitted.admission()
     with again.hold_site() as (site,_,__):
         with closing(site._open("static")) as db:
             assert db.execute("SELECT device_id,name,retired FROM devices ORDER BY device_id").fetchall()==[
-                (admitted.device,"changed old name",0),(new_device,"new switch",1)]
+                (admitted.device,"changed old name",0),(new_device,"corrected retired switch",1)]
             assert db.execute("SELECT name FROM organizations WHERE org_id=?",(station,)).fetchone()==("renamed station",)
             assert db.execute("SELECT site_id,display_name,line_org_id FROM site_profile").fetchone()==(8,"new display name",admitted.line)
             assert db.execute("SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=88",(peer,generation)).fetchone()==(admitted.device,)
     assert all(p.read_bytes()==value for p,value in before.items())
+    # A previously retired device cannot be renamed in a later version.
+    bad=json.loads(evolved)
+    next(row for row in bad["records"]["devices"] if int(row["device_id"])==new_device)["name"]="unapproved retired rename"
+    with pytest.raises(ValueError,match="cannot modify"):
+        create_static_upgrade(evolved,_canonical(bad),site_id=8)
+    # Bundling a kind change alongside rename and retirement remains forbidden.
+    bad=json.loads(evolved)
+    next(row for row in bad["records"]["devices"] if int(row["device_id"])==new_device)["kind"]="mr"
+    with pytest.raises(ValueError,match="cannot modify"):
+        create_static_upgrade(target,_canonical(bad),site_id=8)
     # A different management address or device kind is not a metadata change.
     with closing(source._open("static",writable=True)) as db,db:
         db.execute("UPDATE management_addresses SET address=? WHERE device_id=? AND role='PRIMARY'",("192.0.2.24",new_device))

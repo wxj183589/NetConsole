@@ -166,11 +166,12 @@ onBeforeUnmount(reset)
             <span v-if="run.session_id !== null"> · Session ID {{ run.session_id }}</span>
             · {{ taskBindingLabels[run.tasks_binding] }}
           </p>
+          <p v-if="run.tasks_has_more">当前运行仅展示最近 128 条任务，共 {{ run.tasks_total_count }} 条；完整记录请使用历史查询。</p>
           <ul v-if="run.tasks.length">
             <li v-for="task in run.tasks" :key="task.task_id">
               Task {{ task.task_id }} · Session {{ task.session_id }} · {{ task.state }}
               <span v-if="task.outcome !== null"> · {{ task.outcome }}</span>
-              <span v-if="task.fact_count !== null"> · Facts {{ task.fact_count }}</span>
+              <span v-if="task.fact_count !== null"> · {{ task.operation==='SYSLOG' && task.outcome==='DRAIN_UNCONFIRMED' ? '已记录 Raw 条目（未封存 / Facts 未确认）' : task.operation==='SYSLOG' && task.outcome==='RAW_ONLY' ? 'Raw 封段记录（Facts 未确认）' : 'Facts' }} {{ task.fact_count }}</span>
             </li>
           </ul>
         </div>

@@ -1,5 +1,7 @@
 """Transport adapter for the shared integer Syslog ingress; no persistence claims."""
+import errno
 import logging
+import socket
 from collections.abc import Callable
 from threading import BoundedSemaphore, Event, Lock, Thread
 from time import time_ns
@@ -20,11 +22,44 @@ class _NoWaitThreadGroup:
         return
 
 
+class TcpListenerFault(RuntimeError):
+    """Fatal accept error, kept distinct from socketserver's swallowed OSError."""
+    def __init__(self,error: OSError):
+        super().__init__(str(error))
+        self.error=error
+
+
+_TRANSIENT_ACCEPT_ERRORS={errno.EINTR,errno.EAGAIN,errno.EWOULDBLOCK,errno.ECONNABORTED,errno.ECONNRESET,
+                          10004,10035,10053,10054}
+
+
 class _IntegerSyslogTcpServer(TcpServer):
     def __init__(self, *args, **kwargs):
         self._dispatch_lock = Lock()
         self._ingress_closed = False
+        self._retired_handlers: tuple[Thread,...] = ()
         super().__init__(*args, **kwargs)
+
+    def get_request(self):
+        # Standard socketserver suppresses every accept OSError. Preserve
+        # transient client/interrupt errors, but tell the native owner when
+        # the actual listening socket failed.
+        try:
+            client,address=self.socket.accept()
+        except OSError as exc:
+            if isinstance(exc,socket.timeout) or (getattr(exc,"winerror",None) or exc.errno) in _TRANSIENT_ACCEPT_ERRORS:
+                raise
+            raise TcpListenerFault(exc) from exc
+        try:
+            client.settimeout(self.request_timeout)
+            with self._clients_lock:
+                self._clients.add(client)
+        except BaseException:
+            # Failure configuring a newly accepted peer is not listener
+            # failure; release this exact peer before socketserver handles it.
+            client.close()
+            raise
+        return client,address
 
     def process_request(self, request, client_address):
         with self._dispatch_lock:
@@ -35,15 +70,30 @@ class _IntegerSyslogTcpServer(TcpServer):
             # unstarted thread or omit a late-dispatched handler.
             super().process_request(request, client_address)
 
+    def finish_request(self, request, client_address):
+        # Only bounded, actually started handlers count. Capacity-rejected
+        # sockets never enter this method; active includes drain-in-progress.
+        report = self.report_syslog_connection
+        if report is not None:
+            report(True)
+        try:
+            super().finish_request(request, client_address)
+        finally:
+            if report is not None:
+                report(False)
+
     def close_for_ingress(self) -> tuple[Thread, ...]:
         with self._dispatch_lock:
-            self._ingress_closed = True
-            active = getattr(self, "_threads", ())
-            handlers = tuple(thread for thread in active if isinstance(thread, Thread)) if isinstance(active, list) else ()
-            self._threads = _NoWaitThreadGroup()
-            self.block_on_close = False
+            if not self._ingress_closed:
+                self._ingress_closed = True
+                active = getattr(self, "_threads", ())
+                self._retired_handlers = tuple(thread for thread in active if isinstance(thread, Thread)) if isinstance(active, list) else ()
+                self._threads = _NoWaitThreadGroup()
+                self.block_on_close = False
+            # Even if closing the listener raises, its exact earlier handler
+            # set is retained for a later stop attempt, not forgotten.
             super().server_close()
-            return handlers
+            return self._retired_handlers
 
     def report_capacity_rejection(self, client_address):
         self.report_syslog_rejection(client_address, TCP_CONNECTION_CAPACITY_REJECTION)
@@ -158,6 +208,7 @@ def open_integer_syslog_tcp(
     stop_requested: Event,
     submit: Callable[[bytes, tuple[str, int], str], bool],
     report_rejection: Callable[[tuple[str, int], str], None],
+    report_connection: Callable[[bool], None] | None = None,
     submit_batch: Callable[[tuple[tuple[bytes, int], ...], tuple[str, int]], bool] | None = None,
     batch_limit: int = 1,
     max_payload: int = 65_535,
@@ -186,6 +237,7 @@ def open_integer_syslog_tcp(
     server.submit_syslog_batch = submit_batch
     server.syslog_batch_limit = batch_limit
     server.report_syslog_rejection = report_rejection
+    server.report_syslog_connection = report_connection
     try:
         server.server_bind()
         server.server_activate()

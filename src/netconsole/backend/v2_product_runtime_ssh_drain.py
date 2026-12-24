@@ -331,6 +331,67 @@ class RuntimeFiniteSshDrainCoordinator:
 
 
 
+def install_exact_switch_stop_route(app, site, launch_id, *, operation, runtime_owner, scheduler):
+    """A batch may stop only the owners whose private dispatch it prepared."""
+    from fastapi import HTTPException, Request, Response
+    from netconsole.core.v2_integer_identity import require_id
+    paths={"SWITCH_LLDP":("switch-lldp","x-netconsole-switch-request"),
+           "SWITCH_PORT_INVENTORY":("switch-port-inventory","x-netconsole-switch-port-request")}
+    path,header=paths[operation]
+    no_store={"Cache-Control":"no-store"}
+
+    @app.post(f"/api/v2/integer/catalog/{path}/collect/stop")
+    def stop_exact_switch(request:Request,response:Response,site_id:str,requested_launch_id:str,
+                          device_id:str,address_id:str):
+        response.headers.update(no_store)
+        if getattr(request.state,"desktop_session_authenticated",False) is not True:
+            raise HTTPException(401,"desktop session required",headers=no_store)
+        if (site_id,requested_launch_id)!=(str(site.site_id),launch_id):
+            raise HTTPException(409,"native switch stop launch changed",headers=no_store)
+        if (sorted(key for key,_ in request.query_params.multi_items())!=["address_id","device_id","requested_launch_id","site_id"]
+            or request.headers.get("content-length") not in (None,"0") or "transfer-encoding" in request.headers):
+            raise HTTPException(400,"exact switch stop scope required",headers=no_store)
+        try:
+            if any(re.fullmatch(r"[1-9][0-9]{0,18}",value) is None for value in (device_id,address_id)):
+                raise ValueError("invalid switch stop scope")
+            device,address=require_id(int(device_id)),require_id(int(address_id))
+        except ValueError:
+            raise HTTPException(400,"invalid switch stop identity",headers=no_store) from None
+        dispatch=request.headers.get(header)
+        if (runtime_owner is None or scheduler is None or type(dispatch) is not str
+            or re.fullmatch(r"[a-f0-9]{32}",dispatch) is None or not runtime_owner.has_request(dispatch)):
+            raise HTTPException(403,"original native switch dispatch required",headers=no_store)
+        if not site.active():
+            raise HTTPException(503,"persistent V2 lease ended",headers=no_store)
+        try:
+            owner=runtime_owner.exact_dispatch_owner(device,address,dispatch)
+            admission=owner._drain_admission()
+            if (admission.operation,admission.site_id,admission.device_id,admission.address_id)!=(operation,site.site_id,device,address):
+                raise PermissionError("exact switch admission differs")
+            result=runtime_owner.cancel_exact_task(scheduler,admission.task_id,admission.session_id)
+            if result["drain"]=="DRAINED" and (result.get("raw_receipt_sha256") is not None or result["state"]=="CANCELLED"):
+                # The batch result is a user-visible Raw claim, not merely an
+                # indexed task summary. Reuse the exact native proof readback.
+                try:
+                    evidence=owner.read_collection_evidence(admission.task_id)
+                    item=evidence.item
+                    digest=item.raw_receipt_sha256
+                    if (item.task_id,item.session_id,item.operation,item.outcome,item.fact_count)!=(
+                        admission.task_id,admission.session_id,admission.operation,result["outcome"],result["fact_count"]
+                    ) or type(digest) is not str or re.fullmatch(r"[a-f0-9]{64}",digest) is None:
+                        raise PermissionError("exact stopped switch Raw differs")
+                    result["raw_receipt_sha256"]=digest
+                except (OSError,RuntimeError,ValueError,DatabaseError):
+                    result["raw_receipt_sha256"]=None
+        except PermissionError:
+            raise HTTPException(403,"original native switch stop scope differs",headers=no_store) from None
+        except (OSError,RuntimeError,ValueError,DatabaseError):
+            raise HTTPException(503,"native switch stop drain unconfirmed",headers=no_store) from None
+        response.status_code=200 if result["drain"]=="DRAINED" else 202
+        return {"site_id":encode_id(site.site_id),"launch_id":launch_id,"device_id":encode_id(device),
+                "address_id":encode_id(address),**result}
+
+
 def run_native_finite_ssh_collection(scheduler, *, site, operation, device_id, address_id, dispatch_id,
                                  runtime_owner=None, fixed_owner=None):
     """Shared verified finite SSH route; exact private owner and fence."""

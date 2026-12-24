@@ -63,6 +63,8 @@ describe('V2 product route integration', () => {
       ['/rail-transit/trackside-ap-business', 'rail-trackside-ap-business'],
       ['/rail-transit/ground-unattended-replay', 'ground-unattended-replay'],
       ['/rail-transit/history-v2', 'rail-history-v2'],
+      ['/rail-transit/online-mr-analysis?session_id=legacy','online-mr-analysis'],
+      ['/rail-transit/online-mr?mr_id=legacy', 'online-mr-realtime'],
       ['/storage-management', 'site-storage'],
       ['/tools/traffic', 'tools-traffic'],
       ['/tools/wireless-scan', 'tools-wireless-scan'],
@@ -74,6 +76,13 @@ describe('V2 product route integration', () => {
       expect(router.currentRoute.value.name).toBe(name)
     }
 
+    await router.push('/rail-transit/online-mr-analysis?session_id=old&device_uuid=legacy')
+    expect(router.currentRoute.value.fullPath).toBe('/rail-transit/online-mr-analysis')
+    await router.push('/rail-transit/mesh-analysis')
+    expect(router.currentRoute.value.name).toBe('v2-product-unavailable')
+
+    await router.push('/rail-transit/online-mr?mr_id=legacy')
+    expect(router.currentRoute.value.fullPath).toBe('/rail-transit/online-mr')
     await router.push('/rail-transit/ground-unattended?tab=syslog')
     expect(router.currentRoute.value.name).toBe('ground-unattended')
 
@@ -87,8 +96,15 @@ describe('V2 product route integration', () => {
     expect(router.currentRoute.value.name).toBe('v2-product-unavailable')
     await router.push('/logs?tab=cleanup')
     expect(router.currentRoute.value.name).toBe('v2-product-unavailable')
+    await router.push('/command-reference')
+    expect(router.currentRoute.value.name).toBe('logs')
+    expect(router.currentRoute.value.query.tab).toBe('command-reference')
     await router.push('/file-manager')
+    expect(router.currentRoute.value.name).toBe('device-file-manager')
+    await router.push('/file-manager?view=local')
     expect(router.currentRoute.value.name).toBe('v2-product-unavailable')
+    await router.push('/file-manager?view=sftp')
+    expect(router.currentRoute.value.name).toBe('device-file-manager')
     await router.push('/tasks')
     expect(router.currentRoute.value.name).toBe('tasks')
     expect(mocks.enforceRouteFeature).not.toHaveBeenCalled()

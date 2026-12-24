@@ -8,21 +8,45 @@ describe('V2 product route guard', () => {
   it('keeps the native integer product route and blocks unsupported mature pages', () => {
     for (const name of [
       'device-management', 'device-archives', 'device-console', 'config-collection', 'ac-controllers', 'rail-transit-infrastructure', 'rail-trackside-ap-business',
-      'ground-unattended-replay', 'rail-history-v2', 'site-storage', 'tasks', 'system-settings', 'runtime-self-check', 'tools-traffic', 'tools-wireless-scan',
+      'ground-unattended-replay', 'rail-history-v2', 'online-mr-realtime', 'online-mr-analysis', 'site-storage', 'tasks', 'system-settings', 'runtime-self-check', 'tools-traffic', 'tools-wireless-scan', 'device-file-manager',
     ]) expect(enforceV2ProductRoute(route(name), true)).toBeUndefined()
-    for (const name of ['device-detail', 'tasks-backup', 'device-file-manager']) {
+    for (const name of ['device-detail', 'tasks-backup']) {
       expect(enforceV2ProductRoute(route(name), true)).toEqual({
         name: 'v2-product-unavailable', query: { feature: '设备档案' },
       })
     }
   })
 
+  it('allows only explicit site-scoped integer device archives, never old UUID or unscoped IDs',()=>{
+    const target={name:'device-detail',meta:{title:'设备档案'},hash:'',params:{deviceId:'9007199254740995'},query:{site_id:'9007199254740993'}}
+    expect(enforceV2ProductRoute(target as never,true)).toBeUndefined()
+    for(const bad of [{params:{deviceId:'legacy-uuid'}},{query:{}},{query:{site_id:'1',bad:'x'}},{params:{deviceId:'9223372036854775808'}}]){
+      expect(enforceV2ProductRoute({...target,...bad} as never,true)).toMatchObject({name:'v2-product-unavailable'})
+    }
+  })
+  it('strips obsolete MR selectors on the native realtime route and leaves unsupported offline parsing closed',()=>{
+    expect(enforceV2ProductRoute(route('online-mr-realtime','MR',{mr_id:'legacy-uuid'}),true)).toEqual({name:'online-mr-realtime',query:{},hash:''})
+    expect(enforceV2ProductRoute(route('mesh-analysis'),true)).toMatchObject({name:'v2-product-unavailable'})
+  })
+  it('admits only native SFTP view in the file manager',()=>{
+    expect(enforceV2ProductRoute(route('device-file-manager','文件管理',{view:'sftp'}),true)).toBeUndefined()
+    for(const view of ['local','downloads','unknown']){
+      expect(enforceV2ProductRoute(route('device-file-manager','文件管理',{view}),true)).toMatchObject({name:'v2-product-unavailable'})
+    }
+  })
+
   it('admits only native current diagnostic and about maintenance tabs',()=>{
     expect(enforceV2ProductRoute(route('logs'),true)).toBeUndefined()
     expect(enforceV2ProductRoute(route('logs','设备档案',{tab:'about'}),true)).toBeUndefined()
-    for(const tab of ['cleanup','task-logs','service-logs','changelog','command-reference','open-source']){
+    expect(enforceV2ProductRoute(route('logs','设备档案',{tab:'command-reference'}),true)).toBeUndefined()
+    for(const tab of ['cleanup','task-logs','service-logs','changelog','open-source']){
       expect(enforceV2ProductRoute(route('logs','设备档案',{tab}),true)).toMatchObject({name:'v2-product-unavailable'})
     }
+  })
+  it('removes old session and UUID selectors from the native archive without unlocking offline analysis',()=>{
+    expect(enforceV2ProductRoute(route('online-mr-analysis','MR',{session_id:'old',device_uuid:'legacy'}),true)).toEqual({name:'online-mr-analysis',query:{},hash:''})
+    expect(enforceV2ProductRoute(route('mesh-analysis','offline'),true)).toMatchObject({name:'v2-product-unavailable'})
+    expect(enforceV2ProductRoute(route('online-mr-analysis','MR',{session_id:'old'}),false)).toBeUndefined()
   })
   it('does not affect the mature non-V2 renderer', () => {
     expect(enforceV2ProductRoute(route('device-archives'), false)).toBeUndefined()

@@ -20,6 +20,7 @@ export interface FitApResourceCurrent {
   evidence: string | null
   items: Record<string, unknown>[]
   total_count: number
+  reported_states: { running:number; offline:number; other_known:number; unknown:number } | null
   next_cursor: string | null
 }
 
@@ -52,6 +53,12 @@ export function fitApResourceCurrentPath(scope: FitApResourceScope, cursor?: str
   return `/api/v2/integer/catalog/ac-fit-ap-resources?${scopeParams(scope, cursor)}`
 }
 
+function validReportedStates(value: FitApResourceCurrent['reported_states'], total:number): boolean {
+  if (!value || typeof value !== 'object' || Object.keys(value).length !== 4) return false
+  const counts=[value.running,value.offline,value.other_known,value.unknown]
+  return counts.every(count=>Number.isSafeInteger(count)&&count>=0)&&counts.reduce((sum,count)=>sum+count,0)===total
+}
+
 export function assertFitApResourceCurrent(scope: FitApResourceScope, value: FitApResourceCurrent, cursor?: string): void {
   const prior = cursor === undefined ? undefined : parseCursor(cursor)
   const offset = prior?.offset ?? 0
@@ -62,6 +69,7 @@ export function assertFitApResourceCurrent(scope: FitApResourceScope, value: Fit
     || !Number.isSafeInteger(value.total_count) || value.total_count < offset + value.items.length
     || (value.next_cursor === null ? offset + value.items.length !== value.total_count
       : typeof value.next_cursor !== 'string' || !value.items.length || offset + value.items.length >= value.total_count)
+    || (value.status === 'observed' ? !validReportedStates(value.reported_states,value.total_count) : value.reported_states !== null)
     || (value.status === 'absent'
       ? value.source_id !== null || value.generation_id !== null || value.observed_at_ns !== null || value.evidence !== null || value.items.length !== 0 || value.total_count !== 0 || value.next_cursor !== null || prior !== undefined
       : !exactId(value.source_id) || !exactId(value.generation_id)
@@ -80,5 +88,74 @@ export function assertFitApResourceCurrent(scope: FitApResourceScope, value: Fit
 export async function getFitApResourceCurrent(scope: FitApResourceScope, signal?: AbortSignal, cursor?: string): Promise<FitApResourceCurrent> {
   const value = await apiRequest<FitApResourceCurrent>(fitApResourceCurrentPath(scope, cursor), { signal, coalesce: false })
   assertFitApResourceCurrent(scope, value, cursor)
+  return value
+}
+
+export interface FitApUnauthenticatedRow {
+  ap_name:string
+  apid:string
+  state_raw:string
+  model:string
+  serial_number:string
+  dev_type:string
+  work_mode:string
+  ap_mac:string|null
+}
+export type FitApUnauthenticatedSelection = {
+  role:'PRIMARY'|'BACKUP'
+  address:string
+  sourceId:IntegerWireId
+  generationId:IntegerWireId
+  observedAtNs:string
+  evidence:string
+}
+export interface FitApUnauthenticatedPage {
+  site_id:IntegerWireId
+  launch_id:string
+  ac_id:IntegerWireId
+  address_id:IntegerWireId
+  role:FitApUnauthenticatedSelection['role']
+  address:string
+  source_id:IntegerWireId
+  generation_id:IntegerWireId
+  observed_at_ns:string
+  evidence:string
+  status:'unknown'|'observed'
+  reason:'not_captured'|'unsupported_or_rejected'|'unparseable'|'count_mismatch'|'evidence_unavailable'|'peer_evidence'|null
+  items:FitApUnauthenticatedRow[]
+  total_count:number|null
+  next_offset:number|null
+}
+
+export async function getFitApUnauthenticatedCurrent(scope:FitApResourceScope, selected:FitApUnauthenticatedSelection,
+    offset=0, signal?:AbortSignal):Promise<FitApUnauthenticatedPage> {
+  if (!['PRIMARY','BACKUP'].includes(selected.role)||typeof selected.address!=='string'||!selected.address||selected.address.length>45
+      ||exactId(selected.observedAtNs)!==selected.observedAtNs||!/^[a-f0-9]{64}$/.test(selected.evidence)
+      ||!Number.isSafeInteger(offset)||offset<0||offset>1_000_000) throw new Error('AC 未认证 AP 观测范围无效')
+  const query=scopeParams(scope)
+  query.set('role',selected.role)
+  query.set('address',selected.address)
+  query.set('source_id',exactId(selected.sourceId))
+  query.set('generation_id',exactId(selected.generationId))
+  query.set('observed_at_ns',selected.observedAtNs)
+  query.set('evidence',selected.evidence)
+  query.set('offset',String(offset))
+  query.set('limit','100')
+  const value=await apiRequest<FitApUnauthenticatedPage>(`/api/v2/integer/catalog/ac-fit-ap-resources/unauthenticated?${query}`,{signal,coalesce:false})
+  if (exactId(value?.site_id)!==exactId(scope.siteId)||value.launch_id!==scope.launchId
+    ||exactId(value.ac_id)!==exactId(scope.acId)||exactId(value.address_id)!==exactId(scope.addressId)
+    ||value.role!==selected.role||value.address!==selected.address||exactId(value.source_id)!==exactId(selected.sourceId)
+    ||exactId(value.generation_id)!==exactId(selected.generationId)||value.observed_at_ns!==selected.observedAtNs||value.evidence!==selected.evidence
+    ||!Array.isArray(value.items)||value.items.length>100
+    ||(value.status==='unknown'
+      ? !['not_captured','unsupported_or_rejected','unparseable','count_mismatch','evidence_unavailable','peer_evidence'].includes(value.reason||'')
+        ||offset!==0||value.items.length!==0||value.total_count!==null||value.next_offset!==null
+      : value.status!=='observed'||value.reason!==null||value.total_count===null||!Number.isSafeInteger(value.total_count)
+        ||value.total_count<offset+value.items.length
+        ||(value.next_offset===null?offset+value.items.length!==value.total_count:
+          value.items.length===0||value.next_offset!==offset+value.items.length||value.next_offset>=value.total_count)
+        ||value.items.some(row=>!row||typeof row!=='object'||!['ap_name','apid','state_raw','model','serial_number','dev_type','work_mode'].every(
+          key=>typeof row[key as keyof FitApUnauthenticatedRow]==='string')||!(row.ap_mac===null||typeof row.ap_mac==='string'))))
+    throw new Error('AC 未认证 AP 返回观测范围无效')
   return value
 }

@@ -2,7 +2,7 @@
 import { mount, flushPromises } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { vi, it, expect, afterEach } from 'vitest'
-import { setActiveSiteContext, setSiteContextMode, clearSiteContext } from '../../stores/siteContext'
+import { setActiveSiteContext, setSiteContextMode, clearSiteContext,markSiteContextSwitching,markSiteContextRollback } from '../../stores/siteContext'
 
 const m=vi.hoisted(()=>({
   launch:'a'.repeat(32), site:'7', api:vi.fn(), open:vi.fn(), incoming:undefined as undefined|((data:string)=>void),
@@ -32,6 +32,10 @@ vi.mock('@xterm/xterm',()=>({Terminal:class {
 vi.mock('@xterm/addon-fit',()=>({FitAddon:class {fit(){}}}))
 vi.mock('@xterm/addon-search',()=>({SearchAddon:class {}}))
 import ConsoleEntry from './ConsoleEntry.vue'
+import FileManagerEntry from '../file-management/FileManagerEntry.vue'
+import NativeSftpPanel from './NativeSftpPanel.vue'
+import SftpFileTable from './SftpFileTable.vue'
+vi.mock('../file-management/DeviceFileTransferView.vue',()=>({default:{template:'<div data-testid="legacy-files">legacy</div>'}}))
 afterEach(()=>{setSiteContextMode('legacy');clearSiteContext();vi.clearAllMocks()})
 
 it('uses mature xterm pane for integer selected backup Telnet, receives output, sends explicit input then closes',async()=>{
@@ -70,6 +74,11 @@ it('uses mature xterm pane for integer selected backup Telnet, receives output, 
     expect(m.open).toHaveBeenCalledExactlyOnceWith({deviceId:device.device_id,addressId:'12',protocol:'TELNET'})
     expect(wrapper.find('.terminal-host').exists()).toBe(true)
     expect(m.written).toContain('<synthetic>')
+    markSiteContextSwitching();await flushPromises()
+    expect(wrapper.find('.terminal-host').exists()).toBe(true)
+    expect(m.api.mock.calls.some(([url,opts])=>url.includes('/terminal/sessions/1?')&&opts?.method==='DELETE')).toBe(false)
+    markSiteContextRollback();await flushPromises()
+    expect(wrapper.find('.terminal-host').exists()).toBe(true)
     m.incoming?.('show interface\r')
     m.resize?.({cols:90,rows:24})
     await flushPromises()
@@ -170,4 +179,92 @@ it('opens the retained SFTP file browser only for an active native SSH session',
     expect(wrapper.find('.terminal-host').exists()).toBe(false)
     expect(m.api.mock.calls.some(([path])=>path.includes('/api/terminal/'))).toBe(false)
   }finally{wrapper.unmount()}
+})
+
+it('opens the mature independent file manager via exact SSH backup identity and reads the original SFTP table, then releases the session',async()=>{
+  setSiteContextMode('v2-product');setActiveSiteContext({site_id:m.site,display_name:'Synthetic',revision:m.launch})
+  const binding={site_id:m.site,launch_id:m.launch}
+  const device={device_id:10,name:'Synthetic SSH',kind:'switch',org_id:null,retired:false,primary_address:'192.0.2.1',backup_address:'192.0.2.2'}
+  const empty={items:[],next_cursor:null,has_more:false}
+  const file={name:'file.cfg',remote_path:'/home/file.cfg',is_dir:false,file_type:'file',size:4,modified_time:null,permissions:'-rw-------'}
+  m.open.mockResolvedValue({status:'opened',session:{session_handle:5,device_id:10,address_id:12,role:'BACKUP',address:'192.0.2.2',protocol:'SSH',state:'OPEN'}})
+  m.api.mockImplementation(async(path:string,options:RequestInit={})=>{
+    if(path.includes('/catalog/devices?'))return {...binding,items:[device],next_cursor:null,has_more:false}
+    if(path.includes('/catalog/devices/10'))return {...binding,device,addresses:{...empty,items:[{address_id:11,role:'PRIMARY',address:'192.0.2.1'},{address_id:12,role:'BACKUP',address:'192.0.2.2'}]},ports:empty,fit_aps:empty}
+    if(path.includes('/5/output?'))return {...binding,sequence:0,data:''}
+    if(path.includes('/5/sftp?')&&options.method==='DELETE')return {...binding,status:'closed'}
+    if(path.includes('/5/sftp?'))return {...binding,root_path:'/home',path:'/home',items:[file]}
+    if(path.includes('/terminal/sessions/5?')&&options.method==='DELETE')return {...binding,status:'closed'}
+    throw new Error('unexpected '+path)
+  })
+  const router=createRouter({history:createMemoryHistory(),routes:[{path:'/file-manager',name:'device-file-manager',component:FileManagerEntry}]})
+  await router.push('/file-manager')
+  const wrapper=mount(FileManagerEntry,{global:{plugins:[router],stubs:{'el-button':true,'el-input':true,'el-table':true,'el-table-column':true}}})
+  const button=(label:string)=>wrapper.findAll('button').find(item=>item.text()===label)!
+  try{
+    await flushPromises()
+    expect(wrapper.find('[data-testid="legacy-files"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('本地目录及历史下载尚未接管')
+    expect(m.open).not.toHaveBeenCalled()
+    await wrapper.get('.native-console-device').trigger('click');await flushPromises()
+    await wrapper.get('.native-console-connect select').setValue('12')
+    await button('连接远程文件管理').trigger('click');await flushPromises()
+    expect(m.open).toHaveBeenCalledExactlyOnceWith({deviceId:'10',addressId:'12',protocol:'SSH'})
+    expect(wrapper.getComponent(NativeSftpPanel).getComponent(SftpFileTable).props('entries')).toEqual([{...file,category:'file'}])
+    expect(button('连接远程文件管理').attributes('disabled')).toBeDefined()
+    await button('SFTP').trigger('click');await flushPromises()
+    expect(wrapper.findComponent(NativeSftpPanel).exists()).toBe(false)
+    expect(m.api.mock.calls.some(([url,opts])=>url.includes('/5/sftp?')&&opts.method==='DELETE')).toBe(true)
+    await button('断开连接').trigger('click');await flushPromises()
+    expect(m.api.mock.calls.some(([url,opts])=>url.includes('/terminal/sessions/5?')&&opts.method==='DELETE')).toBe(true)
+  }finally{wrapper.unmount()}
+})
+
+it('rejects conflicting or stale native terminal link without retaining a prior connectable device',async()=>{
+  setSiteContextMode('v2-product');setActiveSiteContext({site_id:m.site,display_name:'测试局点',revision:m.launch})
+  const originalSite=m.site,originalLaunch=m.launch
+  const device={device_id:10,name:'Synthetic switch',kind:'switch',org_id:null,retired:false,primary_address:'192.0.2.1',backup_address:'192.0.2.2'}
+  const empty={items:[],next_cursor:null,has_more:false}
+  m.api.mockImplementation(async(path:string)=>{
+    const binding={site_id:m.site,launch_id:m.launch}
+    if(path.includes('/catalog/devices?'))return {...binding,items:[device],next_cursor:null,has_more:false}
+    if(path.includes('/catalog/devices/10'))return {...binding,device:{...device,name:m.site===originalSite?'Synthetic switch':'Other site switch'},addresses:{...empty,items:[{address_id:11,role:'PRIMARY',address:'192.0.2.1'},{address_id:12,role:'BACKUP',address:'192.0.2.2'}]},ports:empty,fit_aps:empty}
+    throw new Error('unexpected '+path)
+  })
+  const router=createRouter({history:createMemoryHistory(),routes:[{path:'/console',name:'device-console',component:ConsoleEntry}]})
+  const query={site_id:m.site,terminal_launch:m.launch,terminal_device:'10',terminal_address:'12',terminal_role:'BACKUP'}
+  await router.push({name:'device-console',query})
+  const wrapper=mount(ConsoleEntry,{global:{plugins:[router]}})
+  const button=()=>wrapper.findAll('button').find(button=>button.text()==='连接控制台')
+  try{
+    await flushPromises()
+    expect((wrapper.get('.native-console-connect select').element as HTMLSelectElement).value).toBe('12')
+    await router.push({name:'device-console',query:{...query,terminal_role:'PRIMARY'}});await flushPromises()
+    expect(button()?.attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('所选管理地址不可用')
+    await router.push({name:'device-console',query});await flushPromises()
+    expect(button()?.attributes('disabled')).toBeUndefined()
+    for(const change of [{terminal_launch:'b'.repeat(32)},{terminal_role:'UNKNOWN'},{terminal_device:'9223372036854775808'},{site_id:'8'}]){
+      await router.push({name:'device-console',query:{...query,...change}});await flushPromises()
+      expect(wrapper.find('.native-console-connect').exists()).toBe(false)
+      expect(wrapper.text()).toContain('终端入口目标无效')
+      expect(m.open).not.toHaveBeenCalled()
+      await router.push({name:'device-console',query});await flushPromises()
+      expect((wrapper.get('.native-console-connect select').element as HTMLSelectElement).value).toBe('12')
+    }
+    await router.push({name:'device-console',query:{site_id:m.site,device_uuid:'legacy-uuid'}});await flushPromises()
+    expect(wrapper.find('.native-console-connect').exists()).toBe(false)
+    expect(m.open).not.toHaveBeenCalled()
+    await router.push({name:'device-console',query});await flushPromises()
+    expect(wrapper.text()).toContain('Synthetic switch')
+    m.site='8';m.launch='b'.repeat(32)
+    setActiveSiteContext({site_id:m.site,display_name:'第二局点',revision:m.launch})
+    await flushPromises()
+    expect(wrapper.find('.native-console-connect').exists()).toBe(false)
+    expect(m.open).not.toHaveBeenCalled()
+    await router.push({name:'device-console',query:{...query,site_id:m.site,terminal_launch:m.launch}});await flushPromises()
+    expect(wrapper.get('.native-console-connect').text()).toContain('Other site switch')
+    expect((wrapper.get('.native-console-connect select').element as HTMLSelectElement).value).toBe('12')
+    expect(m.open).not.toHaveBeenCalled()
+  }finally{wrapper.unmount();m.site=originalSite;m.launch=originalLaunch}
 })

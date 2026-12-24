@@ -359,6 +359,8 @@ class _HeartbeatProductOwner:
 def install_persistent_heartbeat_routes(
     app: FastAPI, enrollment: TrustedV2CatalogEnrollment, launch_id: str, *,
     lease_active: Callable[[], bool], factory: ProductHeartbeatFactory | None, runtime_admission=None, start_available=lambda: True, scheduler=None,
+    acquire_start=lambda: True, release_start=lambda: None,
+    acquire_stop=lambda: True, release_stop=lambda: None, launch_stopping=lambda: False,
 ) -> _HeartbeatProductOwner:
     if factory is not None and (
         type(factory) is not ProductHeartbeatFactory or not factory.matches(enrollment, launch_id)
@@ -400,6 +402,8 @@ def install_persistent_heartbeat_routes(
     @app.post(f"{_PATH}/start", status_code=202)
     def start(request: Request, response: Response, site_id: str, launch_id: str, payload: object = Body(None)) -> dict:
         require_scope(request, response, site_id, launch_id)
+        if launch_stopping():
+            raise HTTPException(503,"Heartbeat launch is stopping",headers=_NO_STORE)
         if not start_available():
             raise HTTPException(409,"Heartbeat batch owner already active",headers=_NO_STORE)
         selection = None
@@ -414,7 +418,12 @@ def install_persistent_heartbeat_routes(
                 selection = tuple(require_id(int(value)) for value in supplied)
             except (ValueError, TypeError):
                 raise HTTPException(400, "invalid Heartbeat target", headers=_NO_STORE) from None
-        return {**binding, **owner.start(selection)}
+        if not acquire_start():
+            raise HTTPException(503 if launch_stopping() else 409,"Heartbeat request already admitted or stopping",headers=_NO_STORE)
+        try:
+            return {**binding, **owner.start(selection)}
+        finally:
+            release_start()
 
     @app.get(f"{_PATH}/readback")
     def readback(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
@@ -433,6 +442,11 @@ def install_persistent_heartbeat_routes(
     @app.post(f"{_PATH}/stop")
     def stop(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
         require_scope(request, response, site_id, launch_id)
-        return {**binding, **owner.stop()}
+        if not acquire_stop():
+            raise HTTPException(409,"Heartbeat belongs to unattended capture or an existing stop; use the current task or unattended workspace",headers=_NO_STORE)
+        try:
+            return {**binding, **owner.stop()}
+        finally:
+            release_stop()
 
     return owner

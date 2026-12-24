@@ -627,6 +627,11 @@ def test_native_stop_projects_many_segments_in_order(monkeypatch, tmp_path):
     assert [row["task_id"] for row in tasks] == [row["task_id"] for row in before]
     assert all((row["state"], row["outcome"], row["fact_count"]) == ("COMPLETED", "OBSERVED", 1) for row in tasks)
     assert len(handoff.readback()) == len(batches) == 24
+    # Fixed-grant current-owner index remains exact and available after close.
+    tasks_file_id,entries=handoff.closed_collection_entries(limit=24)
+    assert tasks_file_id and len(entries)==24
+    assert {admission.task_id for _,admission,_ in entries}=={row["task_id"] for row in tasks}
+    assert all(retained.seal==batch.seal for (_,_,retained),batch in zip(entries,batches))
     tasks[0]["state"] = "synthetic snapshot mutation"
     assert handoff.collection_tasks()[0]["state"] == "COMPLETED"
     with closing(sqlite3.connect(site / "history.sqlite3")) as db:
@@ -1056,3 +1061,46 @@ def test_verified_native_facts_group_only_publishes_complete_verified_unit(monke
         assert history.read_closed_syslog_history(permit)==rows
     assert all(path.read_bytes()==contents for path,contents in raw_before.items())
     assert all(path.read_bytes()==contents for path,contents in receipt_before.items())
+
+
+def assert_synthetic_syslog_raw_hashes(directory, payloads, *, expected_runs=None):
+    """Check original SHA values in an isolated synthetic runtime fixture."""
+    from collections import Counter
+    from hashlib import sha256
+    with closing(sqlite3.connect(directory / "history.sqlite3")) as db:
+        if expected_runs is not None:
+            assert db.execute("SELECT count(DISTINCT run_id) FROM syslog_facts").fetchone() == (expected_runs,)
+        assert Counter(row[0] for row in db.execute("SELECT raw_sha256 FROM syslog_facts")) == Counter(
+            sha256(payload).hexdigest() for payload in payloads)
+
+
+def set_synthetic_syslog_ambiguous_source(directory):
+    """Fault fixture: two addresses claim one source, without changing local source."""
+    with closing(sqlite3.connect(directory / "static.sqlite3")) as db, db:
+        db.execute("UPDATE management_addresses SET address='127.0.0.3' WHERE address_id IN (21,23)")
+
+
+def synthetic_syslog_task_rows(directory, *, failed=False):
+    """Read exact persisted synthetic task history rows for cold-runtime tests."""
+    with closing(sqlite3.connect(directory / "history.sqlite3")) as db:
+        if failed:
+            return db.execute("SELECT task_id FROM collection_history_index WHERE operation='SYSLOG' AND outcome='FAILED'").fetchone()
+        return db.execute("SELECT task_id,raw_locator FROM collection_history_index WHERE operation='SYSLOG' ORDER BY task_id").fetchall()
+
+
+def synthetic_syslog_admission_state(directory):
+    with closing(sqlite3.connect(directory / "tasks.sqlite3")) as db:
+        return db.execute("SELECT ca.task_id,ca.session_id,t.state FROM collection_admissions ca JOIN tasks t USING(task_id) WHERE ca.operation='SYSLOG'").fetchone()
+
+
+def synthetic_syslog_task_state(directory, task):
+    with closing(sqlite3.connect(directory / "tasks.sqlite3")) as db:
+        return db.execute("SELECT state FROM tasks WHERE task_id=?", (task,)).fetchone()[0]
+
+
+def set_synthetic_syslog_history_stamp(directory, task, *, stamp=None):
+    """Isolated corruption/restoration fixture for cross-domain prefix proof."""
+    with closing(sqlite3.connect(directory / "history.sqlite3")) as db, db:
+        prior, = db.execute("SELECT observed_at_ns FROM collection_history_index WHERE task_id=?", (task,)).fetchone()
+        db.execute("UPDATE collection_history_index SET observed_at_ns=? WHERE task_id=?", (prior+1 if stamp is None else stamp, task))
+        return prior

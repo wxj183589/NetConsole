@@ -3,6 +3,7 @@
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
+from itertools import islice
 import re
 from threading import Lock
 
@@ -30,6 +31,34 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     admit_running_native_syslog_segment, finish_collection_task, finish_native_syslog_raw_batch,
 )
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+
+NATIVE_SYSLOG_TASK_PREVIEW_LIMIT = 128
+
+@dataclass(slots=True)
+class _CollectionTaskState:
+    # One compact status per real admission, used only for the current owner.
+    # The full CollectionAdmission and verified Raw seals remain separate.
+    session_id: int
+    operation: str
+    state: str = "RUNNING"
+    outcome: str | None = None
+    fact_count: int | None = None
+
+    def snapshot(self, task_id):
+        return {"task_id": task_id, "session_id": self.session_id,
+                "operation": self.operation, "state": self.state,
+                "outcome": self.outcome, "fact_count": self.fact_count}
+
+    def update(self, *, state, outcome, fact_count):
+        self.state, self.outcome, self.fact_count = state, outcome, fact_count
+
+
+def collection_task_preview(rows):
+    # Dict insertion order is admission order; reverse iteration costs O(limit),
+    # independent of run duration. Full entries remain for verified finalization.
+    keys = tuple(islice(reversed(rows), NATIVE_SYSLOG_TASK_PREVIEW_LIMIT))
+    return tuple(rows[key].snapshot(key) for key in reversed(keys)), len(rows)
+
 
 _CLOSE_FILE = "run.closed"
 _CLOSE_LIMIT = 4096
@@ -65,6 +94,7 @@ class PersistedSyslogBatch:
     slot: TrustedPersistentSyslogSegment
     seal: PersistentSyslogSeal
     receipts: tuple[IntegerSyslogDurableReceipt, ...]
+    admission: CollectionAdmission | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +148,7 @@ class _PersistentSyslogRawRun:
         self._directory_id = run_id
         self._reserved_ids = frozenset(directory_ids)
         self._lock = Lock()
+        self._storage_lock = Lock()  # Publish only verified counters; status never waits for disk flush.
         self._state = "READY"
         self._segments = 0
         self._records = 0
@@ -132,7 +163,7 @@ class _PersistentSyslogRawRun:
         self._collection_index_ids = index_ids
         self._collection_enabled = index_ids is not None
         self._collection_entries: list[tuple[CollectionAdmission, TrustedPersistentSyslogSegment, PersistentSyslogSeal, int]] = []
-        self._collection_tasks: dict[int, dict[str, object]] = {}
+        self._collection_tasks: dict[int, _CollectionTaskState] = {}
 
     def admit(self, *, site_id: int, run_id: int) -> IntegerSyslogRawAdmission:
         scope = self._approval.scope
@@ -162,11 +193,10 @@ class _PersistentSyslogRawRun:
             admission = None
             if self._collection_enabled:
                 admission = admit_running_native_syslog_segment(self._collection_site)
-                self._collection_tasks[admission.task_id] = {
-                    "task_id": admission.task_id, "session_id": admission.session_id,
-                    "operation": admission.operation, "state": "RUNNING", "outcome": None,
-                    "fact_count": None,
-                }
+                with self._storage_lock:
+                    self._collection_tasks[admission.task_id] = _CollectionTaskState(
+                        admission.session_id, admission.operation,
+                    )
             try:
                 with ExitStack() as previous:
                     forbidden = self._pin_tail(previous)
@@ -193,16 +223,17 @@ class _PersistentSyslogRawRun:
                     self._finish_collection_entry(admission, outcome="FAILED", error_code="SYSLOG_RAW_SEGMENT_FAILED")
                 self._state = "FAILED"
                 raise
-            self._segments = next_segment
-            self._records += len(envelopes)
-            self._payload_bytes += sum(receipt.raw_byte_length for receipt in receipts)
-            self._raw_file_bytes += len(raw)
-            self._receipt_file_bytes += len(receipt)
+            with self._storage_lock:
+                self._segments = next_segment
+                self._records += len(envelopes)
+                self._payload_bytes += sum(receipt.raw_byte_length for receipt in receipts)
+                self._raw_file_bytes += len(raw)
+                self._receipt_file_bytes += len(receipt)
             self._tail = slot, seal
             self._chain = chain
             if admission is not None:
                 self._collection_entries.append((admission, slot, seal, len(envelopes)))
-            return PersistedSyslogBatch(slot, seal, receipts)
+            return PersistedSyslogBatch(slot, seal, receipts, admission)
 
     def _pin_tail(self, stack: ExitStack) -> set[str]:
         forbidden = set(self._reserved_ids)
@@ -235,7 +266,8 @@ class _PersistentSyslogRawRun:
                         handle, self._root.api.snapshot_length(handle, _CLOSE_LIMIT),
                     ) != payload:
                         raise ValueError("Syslog closed run marker changed after native flush")
-                self._close_marker_bytes = len(payload)
+                with self._storage_lock:
+                    self._close_marker_bytes = len(payload)
                 for start in range(0,len(self._collection_entries),NATIVE_SYSLOG_RAW_FINALIZATION_BATCH):
                     chunk = self._collection_entries[start:start+NATIVE_SYSLOG_RAW_FINALIZATION_BATCH]
                     finish_native_syslog_raw_batch(self._collection_site,tuple(
@@ -244,15 +276,17 @@ class _PersistentSyslogRawRun:
                             f"syslog/run-{slot.scope.run_id}-session-{slot.scope.session_id}-stream-{slot.scope.raw_stream_id}/{slot.segment_id}.raw")
                         for admission,slot,seal,count in chunk
                     ))
-                    for admission,_slot,_seal,count in chunk:
-                        self._collection_tasks[admission.task_id].update(state="RAW_ONLY",outcome="RAW_ONLY",fact_count=count)
+                    with self._storage_lock:
+                        for admission,_slot,_seal,count in chunk:
+                            self._collection_tasks[admission.task_id].update(state="RAW_ONLY",outcome="RAW_ONLY",fact_count=count)
             except BaseException:
                 self._state = "FAILED"
                 raise
-            self._closed = ClosedSyslogRawRun(
-                self._directory_id, marker_id, sha256(payload).hexdigest(),
-                self._segments, self._records, self._chain,
-            )
+            with self._storage_lock:
+                self._closed = ClosedSyslogRawRun(
+                    self._directory_id, marker_id, sha256(payload).hexdigest(),
+                    self._segments, self._records, self._chain,
+                )
             self._state = "CLOSED"
             return self._closed
 
@@ -262,7 +296,7 @@ class _PersistentSyslogRawRun:
         Failed/unverified files are preserved but not counted. No directory scans,
         and no assumption of successful stop or complete site retention.
         """
-        with self._lock:
+        with self._storage_lock:
             return {
                 "sealed_segments": self._segments,
                 "sealed_records": self._records,
@@ -279,7 +313,19 @@ class _PersistentSyslogRawRun:
 
     def collection_tasks(self):
         with self._lock:
-            return tuple(dict(row) for row in self._collection_tasks.values())
+            return tuple(row.snapshot(task_id) for task_id,row in self._collection_tasks.items())
+
+    def collection_task_states(self):
+        # Copy independent state for a closing handoff; no full dict per row.
+        # The writer's lease is then released and no mutation is shared.
+        with self._lock:
+            return {task_id: _CollectionTaskState(row.session_id,row.operation,row.state,row.outcome,row.fact_count)
+                    for task_id,row in self._collection_tasks.items()}
+
+    def collection_tasks_preview(self):
+        # Do not wait for the Raw file flush or copy the entire running run.
+        with self._storage_lock:
+            return collection_task_preview(self._collection_tasks)
 
     def collection_entries(self):
         with self._lock:
@@ -292,7 +338,7 @@ class _PersistentSyslogRawRun:
         with self._lock:
             for admission, slot, seal, count in self._collection_entries:
                 row = self._collection_tasks.get(admission.task_id)
-                if row is None or row["state"] != "RUNNING":
+                if row is None or row.state != "RUNNING":
                     continue
                 self._finish_collection_entry(
                     admission, outcome="DRAIN_UNCONFIRMED", fact_count=count,
@@ -309,8 +355,9 @@ class _PersistentSyslogRawRun:
             "OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED",
             "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED",
         }
-        row = self._collection_tasks[admission.task_id]
-        row.update(state=states[outcome], outcome=outcome, fact_count=fact_count)
+        with self._storage_lock:
+            row = self._collection_tasks[admission.task_id]
+            row.update(state=states[outcome], outcome=outcome, fact_count=fact_count)
 
     def _invalidate(self) -> None:
         with self._lock:

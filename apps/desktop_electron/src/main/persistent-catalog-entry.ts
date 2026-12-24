@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, type IpcMainInvokeEvent } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, shell, type IpcMainInvokeEvent } from 'electron'
 import {
   DESKTOP_IPC,
   type V2NativeCollectionOperation,
@@ -12,6 +12,7 @@ import {
   type V2SwitchBatchRequest,
   type V2SwitchBatchResult,
   type V2SwitchBatchTarget,
+  type V2MeshCycleRequest, type V2MeshCycleResult,
   type V2MeshBatchRequest,
   type V2MeshBatchResult,
   type V2MeshBatchTarget,
@@ -27,14 +28,14 @@ import { promptFirstSiteName } from './first-site-name-dialog'
 import { runPersistentFirstImport } from '../../scripts/persistent-first-run.mjs'
 import { runStaticCatalogImport, runSelectedStaticImport } from '../../scripts/persistent-catalog-import-action.mjs'
 import { runStaticCatalogExport, runSelectedStaticExport } from '../../scripts/persistent-catalog-export-action.mjs'
-import { runMachineReturnExport, runMachineTransferExport, runMachineTransferImport } from '../../scripts/persistent-machine-transfer-action.mjs'
+import { runMachineReturnExport, runMachineTransferExport, runMachineTransferImportWithNotice } from '../../scripts/persistent-machine-transfer-action.mjs'
 import { runCopyRecovery, runSelectedStoppedCopy } from '../../scripts/persistent-copy-recovery-action.mjs'
 import { runTracksideApExcelExport } from '../../scripts/persistent-trackside-ap-export-action.mjs'
 import { bindCatalogWindowTitle, catalogSiteLabel, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, requestReturnFromStoppedCopy, requestReopenStoppedCatalog, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
 import { promptFitApCredential } from './fit-ap-credential-dialog'
 import { savePeerDescriptor } from '../../scripts/persistent-peer-descriptor-save.mjs'
 import { saveNativeTerminalSnapshot } from '../../scripts/persistent-terminal-snapshot.mjs'
-import { saveNativeSftpDownload } from '../../scripts/persistent-sftp-download.mjs'
+import { saveNativeSftpDownload, createNativeSftpSavedReceipts } from '../../scripts/persistent-sftp-download.mjs'
 import { uploadNativeSftpFile } from '../../scripts/persistent-sftp-upload.mjs'
 import { deleteNativeSftpFile } from '../../scripts/persistent-sftp-delete.mjs'
 import { renameNativeSftpFile } from '../../scripts/persistent-sftp-rename.mjs'
@@ -59,6 +60,8 @@ const configBatchChannel = 'netconsole:v2-catalog:config-batch'
 const opticalBatchChannel = 'netconsole:v2-catalog:optical-batch'
 const acResourceBatchChannel = 'netconsole:v2-catalog:ac-resource-batch'
 const switchBatchChannel = 'netconsole:v2-catalog:switch-batch'
+const switchBatchCancelChannel = 'netconsole:v2-catalog:switch-batch-cancel'
+const meshCycleChannel = 'netconsole:v2-catalog:mesh-cycle'
 const meshBatchChannel = 'netconsole:v2-catalog:mesh-batch'
 const meshBatchCancelChannel = 'netconsole:v2-catalog:mesh-batch-cancel'
 const recoverNativeCollectionChannel = 'netconsole:v2-catalog:recover-collection'
@@ -66,6 +69,7 @@ const localSshChannel = 'netconsole:v2-catalog:configure-ssh'
 const peerDescriptorSaveChannel = 'netconsole:v2-catalog:peer-descriptor-save'
 const nativeTerminalSnapshotChannel = 'netconsole:v2-catalog:terminal-snapshot'
 const nativeTerminalChannel = 'netconsole:v2-catalog:native-terminal'
+const nativeSftpRevealChannel = 'netconsole:v2-catalog:sftp-reveal'
 const nativeSftpDownloadChannel = 'netconsole:v2-catalog:sftp-download'
 const nativeSftpUploadChannel = 'netconsole:v2-catalog:sftp-upload'
 const nativeSftpDeleteChannel = 'netconsole:v2-catalog:sftp-delete'
@@ -151,7 +155,7 @@ export async function startSelectedPersistentCatalog(
         confirm: async preview => (await dialog.showMessageBox({type:'question',title:'确认首次导入并打开局点',
           message:`创建并打开「${preview.display_name}」？`,detail:`组织 ${preview.organizations} · 设备 ${preview.devices}\n新数据目录：${preview.target}\n`
             + (preview.source_snapshot_sha256!==null && preview.source_snapshot_sha256!==preview.installed_snapshot_sha256?'旧 V2 包将补齐默认 Syslog 设置，不启动采集。\n':'')
-            + (preview.source_snapshot_sha256===null?'将创建全新空白整数局点。':'仅导入已核验的基础数据。')+' 创建新原生保护目录，不覆盖已有 DATA 或权限。',buttons:['取消','确认创建并打开'],defaultId:0,cancelId:0})).response===1,
+            + (preview.source_snapshot_sha256===null?'将创建全新空白整数局点。':'仅导入已核验的基础数据。如包含保存的无人值守方案，仅保存配置，不启动采集。')+' 创建新原生保护目录，不覆盖已有 DATA 或权限。',buttons:['取消','确认创建并打开'],defaultId:0,cancelId:0})).response===1,
       })
       if (status!=='created') {
         if (status!=='cancelled') await dialog.showMessageBox({type:'warning',message:'首次局点初始化未确认。',detail:'不会重新初始化、覆盖已有文件或自动恢复。请保留可能已创建的目录和证据，检查后再处理。'})
@@ -256,13 +260,15 @@ async function presentPersistentCatalog(
   const partition = window.webContents.session
   let nextSite: string | undefined
   let fileActionPending: Promise<unknown> | undefined
+  const savedSftpReceipts=createNativeSftpSavedReceipts()
   const nativeCollectionScope = createPersistentNativeCollectionScope()
   let configBatchFenced = false
   let opticalBatchFenced = false
   let acResourceBatchFenced = false
-  type CollectionBatchKind = 'optical' | 'ac-resource' | 'config' | 'switch' | 'mesh'
+  type CollectionBatchKind = 'optical' | 'ac-resource' | 'config' | 'switch' | 'mesh' | 'mesh-cycle'
   const collectionBatchPending = new Set<CollectionBatchKind>()
   let cancelMeshBatch: (() => void) | undefined
+  let activeSwitchBatch:{id:string;controller:AbortController}|undefined
   const fileActionBusy = () => Boolean(fileActionPending) || collectionBatchPending.size > 0
     || nativeCollectionScope.busyForFile() || opticalBatchFenced || acResourceBatchFenced || configBatchFenced
   const menu: Electron.MenuItemConstructorOptions[] = []
@@ -352,8 +358,9 @@ async function presentPersistentCatalog(
               detail: `文件：${preview.filename}（V2 格式 ${preview.snapshot_schema}）\n`
                 + `组织 ${preview.organizations} · 设备 ${preview.devices} · 管理地址 ${preview.management_addresses} · 端口 ${preview.ports}\n`
                 + `AC/FIT-AP 关联 ${preview.fit_ap_ac} · 区间 ${preview.rail_segments} · AP 区间关联 ${preview.fit_ap_segments} · 车辆 ${preview.vehicles}\n`
-                + (preview.snapshot_schema >= 5 ? `已确认设备档案属性 ${preview.device_metadata} 条\n` : '未包含设备档案扩展属性\n')
-                + (preview.snapshot_schema === 6 ? `已退役组织 ${preview.organization_retirements} 条\n` : '')
+                + (preview.device_metadata !== undefined ? `已确认设备档案属性 ${preview.device_metadata} 条\n` : '未包含设备档案扩展属性\n')
+                + (preview.organization_retirements !== undefined ? `已退役组织 ${preview.organization_retirements} 条\n` : '')
+                + (preview.unattended_plan_options !== undefined ? `无人值守方案：${preview.unattended_plan_options?'已包含，目标 '+preview.unattended_plan_targets+' 项':'未设置'}（仅保存，不自动启动采集）\n` : '')
                 + `Syslog 配置：${preview.has_syslog_settings ? '包含' : enrolledSelectionImport ? '不包含，将初始化 V2 默认监听配置（不启动采集）' : '不包含'}\nSHA-256：${preview.snapshot_sha256}\n`
                 + (enrolledSelectionImport ? '使用包内核验的整数局点/资源身份，独立登记新局点；目标重复、高水位冲突或未结束意图时拒绝，不覆盖已有局点。重启后可切换，不导入 Raw、Tasks 或 History。'
                   : '使用包内核验的整数局点/资源身份；目标重复或冲突时拒绝，不覆盖现有局点。该切片不携带 Raw、Tasks 或 History，不会自动启用或切换到新局点。'),
@@ -402,20 +409,21 @@ async function presentPersistentCatalog(
           const result=await owned.previewSelectedStaticUpgrade!(chosen.filePaths[0])
           if (!isCurrent()) return
           if (typeof result==='string') {
-            await dialog.showMessageBox(window,{type:'warning',message:'无法预览：必须与当前局点及前一版资料完全一致，仅允许新增、首次确认 AP 关联、改名、档案字段更新和安全软退役；普通轻量包不作为升级凭证。'})
+            await dialog.showMessageBox(window,{type:result==='unchanged'?'info':'warning',
+              message:result==='unchanged'?'当前基础资料已与所选升级包的目标版本完全一致，未执行任何写入。':'无法预览：必须与当前局点及前一版资料完全一致，仅允许新增、首次确认 AP 关联、改名、无人值守保存方案、档案字段更新和安全软退役；普通轻量包不作为升级凭证。'})
             return
           }
           const labels:Record<string,string>={organizations:'组织',devices:'设备',management_addresses:'管理地址',ports:'端口',
             fit_ap_ac:'AC/FIT-AP 关联',rail_segments:'区间',fit_ap_segments:'AP 区间关联',vehicles:'车辆',device_metadata:'设备档案'}
-          const changes:Record<string,string>={site_renames:'局点改名',fit_ap_ac_confirmations:'既有 AP 首次确认 AC',fit_ap_segment_confirmations:'既有 AP 首次确认区间',device_metadata_confirmations:'设备档案首次确认',device_metadata_updates:'设备档案更新',device_renames:'设备改名',device_retirements:'设备退役',organization_renames:'组织改名',organization_retirements:'组织退役'}
+          const changes:Record<string,string>={site_renames:'局点改名',fit_ap_ac_confirmations:'既有 AP 首次确认 AC',fit_ap_segment_confirmations:'既有 AP 首次确认区间',device_metadata_confirmations:'设备档案首次确认',device_metadata_updates:'设备档案更新',device_renames:'设备改名',unattended_plan_changes:'无人值守保存方案',device_retirements:'设备退役',organization_renames:'组织改名',organization_retirements:'组织退役'}
           const detail=Object.entries(result.preview.counts).map(([key,count])=>`${changes[key]??labels[key]}：${changes[key]?'变更':'新增'} ${count}`).join('\n')
           const review=result.preview.review??[]
           const changed=Object.entries(result.preview.counts).filter(([key])=>!!changes[key]).reduce((sum,[,n])=>sum+n,0)
-          const reviewed=review.map(([kind,before,after])=>`${changes[kind]}：${JSON.stringify(before)}${kind.endsWith('renames')?' → '+JSON.stringify(after):kind.startsWith('device_metadata_')?'：'+after:kind.startsWith('fit_ap_')?' → '+JSON.stringify(after):''}`).join('\n')
+          const reviewed=review.map(([kind,before,after])=>`${changes[kind]}：${JSON.stringify(before)}${(kind.endsWith('renames')||kind==='unattended_plan_changes')?' → '+JSON.stringify(after):kind.startsWith('device_metadata_')?'：'+after:kind.startsWith('fit_ap_')?' → '+JSON.stringify(after):''}`).join('\n')
           const reviewDetail=reviewed?(reviewed+(changed>review.length?`\n（另有 ${changed-review.length} 项变更；完整计数见上方）`:'')):''
 
-          if ((await dialog.showMessageBox(window,{type:'question',title:'确认基础资料升级',message:'将核验完成的新增、首次确认 AP 关联、改名、已确认档案字段更新及软退役写入当前局点？',
-            detail:detail+'\n'+reviewDetail+'\n已有整数身份、地址及历史事实不会更改。请先停止采集，写入成功后会保存新的基础资料版本。',buttons:['取消','确认升级'],defaultId:0,cancelId:0})).response!==1 || !isCurrent()) return
+          if ((await dialog.showMessageBox(window,{type:'question',title:'确认基础资料升级',message:'将核验完成的新增、首次确认 AP 关联、改名、无人值守保存方案、已确认档案字段更新及软退役写入当前局点？',
+            detail:detail+'\n'+reviewDetail+'\n已有整数身份、地址及历史事实不会更改。请先停止采集，写入成功后会保存新的基础资料版本。若首次引入无人值守方案扩展，将建立受控 Static 备份；仅保存方案，不启动采集。',buttons:['取消','确认升级'],defaultId:0,cancelId:0})).response!==1 || !isCurrent()) return
           const applied=await owned.applySelectedStaticUpgrade!(result.previewId)
           if (isCurrent()) await dialog.showMessageBox(window,{type:applied==='imported'?'info':'warning',
             message:applied==='imported'?'基础资料已更新。请刷新相关业务页面或重启软件，历史不受影响。':applied==='unconfirmed'?'升级结果未确认，已提交数据可能存在。请停止操作，保留当前数据及证据，不要重复提交。':'升级被拒绝或未完成，请检查采集停止状态、版本及已有资料冲突。'})
@@ -493,26 +501,17 @@ async function presentPersistentCatalog(
       click: () => {
         if (fileActionBusy() || !isCurrent()) return
         fileActionPending = (async () => {
-          const result = await runMachineTransferImport({
-            owned, isCurrent,
+          const notice = await runMachineTransferImportWithNotice({
+            owned, isCurrent, siteLabel: catalogSiteLabel(owned, owned.siteId), operationLabel: '通用 V2 从机回传',
             choose: options => dialog.showOpenDialog(window, { ...options, properties: ['openFile', 'dontAddToRecent'] }),
             confirm: async filename => (await dialog.showMessageBox(window, {
               type: 'question', title: '导入从机 V2 回传包',
-              message: `导入交换目录中的从机回传包 ${filename}？`,
-              detail: '将按来源代次建立本地主机整数 ID 映射，并把 Raw、Facts、Tasks 和 History 写入当前 V2 局点；重复包不会重复写入，版本冲突会拒绝。',
+              message: `将交换目录中的从机回传包 ${filename} 导入「${catalogSiteLabel(owned, owned.siteId)}」？`,
+              detail: '将核对已登记来源和代次，按所选包实际包含的有效资源及采集记录提交；重复包不会重复写入，版本冲突会拒绝。',
               buttons: ['取消', '导入'], defaultId: 0, cancelId: 0, noLink: true,
             })).response === 1,
-          }).catch(() => 'failed' as const)
-          if (!isCurrent() || result === 'cancelled' || result === 'unavailable') return
-          const messages = {
-            metadata_upgrade_required: '当前局点尚未安全启用设备档案扩展。请先完成设备档案配置，再重新导入。',
-            metadata_conflict: '设备档案已存在不同确认值。请先人工核对；不会自动覆盖，若此前导入中断请保留检查点。',
-            imported: '从机回传包已导入，资源映射、Raw、Facts、Tasks 和 History 已提交。',
-            outside: '只能从管理员预先批准的交换目录读取回传包。',
-            failed: '未能导入从机回传包；可能是版本冲突、整数关联冲突或写入授权不可用。',
-            unconfirmed: '没有收到导入确认，请先检查当前局点和 History，不要直接重试。',
-          }
-          await dialog.showMessageBox(window, { message: messages[result], type: result === 'imported' ? 'info' : 'warning' })
+          })
+          if (isCurrent() && notice) await dialog.showMessageBox(window, notice)
         })().catch(() => undefined).finally(() => { fileActionPending = undefined })
       },
     })
@@ -553,21 +552,16 @@ async function presentPersistentCatalog(
       click: () => {
         if (fileActionBusy() || !isCurrent()) return
         fileActionPending = (async () => {
-          const result = await runMachineTransferImport({
-            owned, isCurrent, heartbeat: !quickPing && !syslog && !mrMesh && !acMesh && !runtimeLldp && !runtimeOptical && !runtimeBase, quickPing, syslog, mrMesh, acMesh, runtimeLldp, runtimeOptical, runtimeBase,
+          const notice = await runMachineTransferImportWithNotice({
+            owned, isCurrent, siteLabel: catalogSiteLabel(owned, owned.siteId), operationLabel: label, heartbeat: !quickPing && !syslog && !mrMesh && !acMesh && !runtimeLldp && !runtimeOptical && !runtimeBase, quickPing, syslog, mrMesh, acMesh, runtimeLldp, runtimeOptical, runtimeBase,
             choose: options => dialog.showOpenDialog(window, { ...options, properties: ['openFile', 'dontAddToRecent'] }),
             confirm: async filename => (await dialog.showMessageBox(window, {
-              type: 'question', title: `导入 ${label} 回传包`, message: `导入 ${filename}？`,
-              detail: '请先停止采集。只接收当前局点已登记的其他电脑来源和代次，核对原始探测证据并建立本地身份映射；不会导回本机或重复写入，也不接收其他采集类型。',
+              type: 'question', title: `导入 ${label} 回传包`, message: `将 ${filename} 导入「${catalogSiteLabel(owned, owned.siteId)}」的 ${label} 业务？`,
+              detail: '请先停止采集。只接收当前局点已登记的其他电脑来源和代次，核对与所选业务对应的原始证据；不会导回本机或重复写入，也不接收其他采集类型。',
               buttons: ['取消', '确认导入'], defaultId: 0, cancelId: 0,
             })).response === 1,
-          }).catch(() => 'failed' as const)
-          if (!isCurrent() || result === 'cancelled' || result === 'unavailable') return
-          const messages = { metadata_upgrade_required: '当前局点尚未安全启用设备档案扩展，请先完成设备档案配置。',
-            metadata_conflict: '设备档案确认值冲突，请人工核对，不会自动覆盖。若此前导入中断请保留检查点。', imported: `${label} 回传包已核对，已存在的映射与记录不会重复导入。`,
-            outside: '请选择已登记交换目录。', failed: '导入失败，请检查停止状态、来源登记和身份或版本冲突。',
-            unconfirmed: '未收到确认，请先检查局点 History。' }
-          await dialog.showMessageBox(window, {message:messages[result],type:result === 'imported' ? 'info':'warning'})
+          })
+          if (isCurrent() && notice) await dialog.showMessageBox(window, notice)
         })().catch(() => undefined).finally(() => { fileActionPending = undefined })
       },
     })
@@ -904,6 +898,7 @@ async function presentPersistentCatalog(
       integerPersistentReadOnly: { siteId: owned.siteId, launchId: owned.launchId },
       ...(surface === 'product' ? {
         ...(owned.localSshStatus && owned.saveLocalSsh && owned.resetLocalSsh ? { v2LocalSshConfiguration: true } : {}),
+        ...(owned.startMeshCycle ? {v2MeshCycle:true as const} : {}),
         ...(owned.startConfigBatch ? { v2ConfigBatch: true as const } : {}),
         ...(owned.startOpticalBatch ? { v2OpticalBatch: true as const } : {}),
         ...(owned.startAcResourceBatch ? { v2AcResourceBatch: true as const } : {}),
@@ -978,15 +973,18 @@ async function presentPersistentCatalog(
     finally{if(fileActionPending===pending)fileActionPending=undefined}
   })
   const requestNativeCollection = async (request: ProductNativeCollectionRequest, captureStarted?: (recover?: () => Promise<boolean>) => void,
-    confirmedSwitchTarget?: V2SwitchBatchTarget): Promise<V2NativeCollectionResult> => {
+    confirmedSwitchTarget?: V2SwitchBatchTarget, bindPreparedRecovery?: (recover:()=>Promise<boolean>)=>void): Promise<V2NativeCollectionResult> => {
     if (confirmedSwitchTarget) {
-      if ((request.operation !== 'switch-lldp' && request.operation !== 'switch-port-inventory')
+      if ((request.operation!=='mr-mesh-link'&&request.operation!=='ac-mesh-link')
         || request.deviceId !== confirmedSwitchTarget.device_id || request.addressId !== confirmedSwitchTarget.address_id) return { status: 'failed' }
-      return runConfirmedSwitchTarget(request.operation, confirmedSwitchTarget, owned, isCurrent, captureStarted)
+      return runConfirmedSwitchTarget(request.operation, confirmedSwitchTarget, owned, isCurrent, captureStarted, bindPreparedRecovery)
     }
     if (owned.runtimeCollectionOperations?.includes(request.operation) && owned.prepareRuntimeCollection) {
       const prepared = await owned.prepareRuntimeCollection(request.operation, request.deviceId, request.addressId)
       if (typeof prepared === 'string') return { status: prepared }
+      const mesh=['mr-mesh-link','mr-mesh-switch-history','ac-mesh-link'].includes(request.operation)
+      const recover=prepared.recover?()=>prepared.recover!(mesh):undefined
+      if(mesh&&recover)bindPreparedRecovery?.(recover)
       if (!isCurrent()) { await prepared.cancel(); return { status: 'unconfirmed' } }
       let credentials: 'accepted' | 'failed' | 'unconfirmed' | 'cancelled'
       const saved = owned.localSshStatus ? await owned.localSshStatus(request.deviceId,request.addressId) : 'failed'
@@ -1008,7 +1006,7 @@ async function presentPersistentCatalog(
         return { status: cancelled === 'cancelled' && credentials !== 'unconfirmed' ? 'failed' : 'unconfirmed' }
       }
       const capture = prepared.collect()
-      captureStarted?.(prepared.recover ? () => prepared.recover!() : undefined)
+      captureStarted?.(recover)
       const result = await capture
       // A non-success HTTP after dispatch does not prove that the native
       // owner never admitted a task or has already drained its resources.
@@ -1037,7 +1035,7 @@ async function presentPersistentCatalog(
     const pending = requestNativeCollection(request, recover => {
       admission.captureStarted(recover)
       admitted?.()
-    }, confirmedSwitchTarget)
+    }, confirmedSwitchTarget, recover=>admission.bindPreparedRecovery(recover))
     admission.attach(pending)
     try {
       const result = await pending
@@ -1046,6 +1044,23 @@ async function presentPersistentCatalog(
     } finally {
       admission.finish(status)
     }
+  }
+  const runSwitchBatchTarget=async(operation:V2SwitchBatchRequest['operation'],target:V2SwitchBatchTarget,
+      admitted:(()=>void)|undefined,signal:AbortSignal)=>{
+    if(signal.aborted)return {status:'not_submitted' as const}
+    const ticket=nativeCollectionScope.reserve(target.device_id,{operation,addressId:target.address_id})
+    let status='unconfirmed',confirmed=false
+    const pending=runConfirmedSwitchTarget(operation,target,owned,isCurrent,recover=>{
+      ticket.captureStarted(recover)
+      admitted?.()
+    },signal)
+    ticket.attach(pending)
+    try{
+      const result=await pending
+      status=result.status
+      confirmed=result.drainConfirmed===true
+      return result
+    }finally{ticket.finish(status,confirmed)}
   }
   async function monitorOpticalBatchFence(batchId:string) {
     // A private accepted group outlives its start IPC. Keep file/copy/site
@@ -1178,6 +1193,34 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
     try { return await pending }
     finally { collectionBatchPending.delete('ac-resource') }
   })
+  ipcMain.handle(meshCycleChannel,async(event,value:unknown):Promise<V2MeshCycleResult>=>{
+    requireShell(event)
+    if(surface!=='product'||owned.copyReadonly||!owned.startMeshCycle||fileActionPending||collectionBatchPending.has('mesh-cycle'))return {status:'failed'}
+    const request=value as V2MeshCycleRequest
+    const validId=(id:unknown)=>typeof id==='string'&&/^[1-9][0-9]{0,18}$/.test(id)&&BigInt(id)<=9223372036854775807n
+    if(!request||typeof request!=='object'||!['operation,periodSeconds,target','operation,periodSeconds,targets'].includes(Object.keys(request).sort().join(','))||
+       !['mr-mesh-link','ac-mesh-link'].includes(request.operation)||!owned.runtimeCollectionOperations?.includes(request.operation)||
+       !Number.isInteger(request.periodSeconds)||request.periodSeconds<5||request.periodSeconds>3600)return {status:'failed'}
+    const targets=request.targets??(request.target?[request.target]:[])
+    if(!Array.isArray(targets)||targets.length<1||targets.length>2||targets.some(target=>!target||typeof target!=='object'||Object.keys(target).sort().join(',')!=='address,address_id,device_id,role'||
+       !validId(target.device_id)||!validId(target.address_id)||!['PRIMARY','BACKUP'].includes(target.role)||
+       typeof target.address!=='string'||target.address.length>45||!/^[0-9a-fA-F:.]+$/.test(target.address))||new Set(targets.map(target=>target.device_id)).size!==targets.length)return {status:'failed'}
+    // The explicit user confirmation and private launch request are fenced
+    // briefly; the actual cycle executes in the existing shared native owner.
+    const pending=(async():Promise<V2MeshCycleResult>=>{
+      const choice=await dialog.showMessageBox(window,{type:'question',title:'Mesh-Link 周期只读采集',
+        message:`${request.operation==='mr-mesh-link'?'车载 MR':'地面 AC'} · ${targets.length} 个明确设备`,
+        detail:`${targets.map(target=>`${target.address} · ${target.role==='PRIMARY'?'主管理':'备用'}`).join('\n')}\n使用各地址本机已保存的加密 SSH 凭据。每轮实际采集并持久化后等待 ${request.periodSeconds} 秒再执行下一轮；共享调度，不补跑或自动替换目标。`,
+        buttons:['确认启动','取消'],defaultId:1,cancelId:1})
+      if(!isCurrent())return {status:'unconfirmed'}
+      if(choice.response!==0)return {status:'cancelled'}
+      const result=await owned.startMeshCycle!(request)
+      return typeof result==='string'?{status:result}:result
+    })()
+    collectionBatchPending.add('mesh-cycle')
+    try{return await pending}
+    finally{collectionBatchPending.delete('mesh-cycle')}
+  })
   ipcMain.handle(configBatchChannel, async (event,value:unknown): Promise<V2OpticalBatchResult> => {
     requireShell(event)
     if (surface !== 'product' || owned.copyReadonly || !owned.startConfigBatch || fileActionPending || collectionBatchPending.has('config')
@@ -1219,7 +1262,8 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
       return { status: 'failed', items: [] }
     }
     const request = value as Record<string, unknown>
-    if (Object.keys(request).sort().join(',') !== 'operation,targets'
+    if (Object.keys(request).sort().join(',') !== 'operation,request_id,targets'
+      || typeof request.request_id!=='string'||!/^[a-f0-9]{32}$/.test(request.request_id)
       || (request.operation !== 'switch-lldp' && request.operation !== 'switch-port-inventory')
       || !owned.runtimeCollectionOperations?.includes(request.operation)
       || !Array.isArray(request.targets) || request.targets.length < 1 || request.targets.length > 64) {
@@ -1247,6 +1291,8 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
       })
     }
     const operation = request.operation as V2SwitchBatchRequest['operation']
+    const dispatch={id:request.request_id as string,controller:new AbortController()}
+    activeSwitchBatch=dispatch
     const pending = (async (): Promise<V2SwitchBatchResult> => {
       const choice = await dialog.showMessageBox(window, {
         type: 'question', title: operation === 'switch-lldp' ? '交换机 LLDP 批量采集' : '交换机端口批量采集',
@@ -1258,13 +1304,19 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
       })
       if (!isCurrent()) return { status: 'unconfirmed', items: [] }
       if (choice.response !== 0) return { status: 'cancelled', items: [] }
-      return runSwitchBatchInWaves(targets, (target, admitted) => runOrdinaryNativeCollection({
-        operation, deviceId: target.device_id, addressId: target.address_id,
-      }, target, admitted), true)
+      return runSwitchBatchInWaves(targets,(target,admitted)=>runSwitchBatchTarget(operation,target,admitted,dispatch.controller.signal),
+        true,dispatch.controller.signal)
     })()
     collectionBatchPending.add('switch')
     try { return await pending }
-    finally { collectionBatchPending.delete('switch') }
+    finally { collectionBatchPending.delete('switch'); if(activeSwitchBatch===dispatch)activeSwitchBatch=undefined }
+  })
+  ipcMain.handle(switchBatchCancelChannel,(event,requestId:unknown)=>{
+    requireShell(event)
+    if(surface!=='product'||!isCurrent()||typeof requestId!=='string'||!activeSwitchBatch||activeSwitchBatch.id!==requestId)
+      return {status:'idle' as const}
+    activeSwitchBatch.controller.abort()
+    return {status:'requested' as const}
   })
   ipcMain.handle(meshBatchChannel, async (event, value: unknown): Promise<V2MeshBatchResult> => {
     requireShell(event)
@@ -1314,9 +1366,9 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
       let cancelled = false
       cancelMeshBatch = () => { cancelled = true }
       try {
-        return await runMeshBatchInWaves(targets, target => runOrdinaryNativeCollection({
+        return await runMeshBatchInWaves(targets, (target, admitted) => runOrdinaryNativeCollection({
           operation, deviceId: target.device_id, addressId: target.address_id,
-        }), () => cancelled)
+        }, target, admitted), () => cancelled, true)
       } finally {
         cancelMeshBatch = undefined
       }
@@ -1374,7 +1426,7 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
         // The private child prompt/credential protocol is still single-flight.
         // Its HTTP collection now has its own exact per-device ownership.
         if (fileActionPending === pending) fileActionPending = undefined
-      })
+      }, undefined, recover=>admission.bindPreparedRecovery(recover))
       admission.attach(pending)
       fileActionPending = pending
       try {
@@ -1469,10 +1521,22 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     const request=value as {handle:string;remotePath:string}
     if (!request||typeof request!=='object'||Object.keys(request).length!==2||typeof request.handle!=='string'||typeof request.remotePath!=='string')
       throw new Error('SFTP 下载选择无效')
+    let receipt:string|undefined
     const pending=saveNativeSftpDownload({owned,handle:request.handle,remotePath:request.remotePath,isCurrent,
+      onPublished:proof=>{receipt=savedSftpReceipts.remember(request.handle,proof)},
       choose:suggested=>dialog.showSaveDialog(window,{title:'保存远程文件',defaultPath:suggested})})
     fileActionPending=pending
-    try{return {status:await pending}}
+    try{const status=await pending;return {status,...(status==='saved'&&receipt?{receipt}:{})}}
+    finally{if(fileActionPending===pending)fileActionPending=undefined}
+  })
+  ipcMain.handle(nativeSftpRevealChannel,async(event,value:unknown)=>{
+    requireShell(event)
+    if(surface!=='product'||owned.copyReadonly||!owned.runtimeTerminalEnabled||fileActionBusy())return {revealed:false}
+    const request=value as {handle:string;receipt:string}
+    if(!request||typeof request!=='object'||Object.keys(request).sort().join(',')!=='handle,receipt'||typeof request.handle!=='string'||typeof request.receipt!=='string')return {revealed:false}
+    const pending=savedSftpReceipts.reveal(request.handle,request.receipt,isCurrent,path=>shell.showItemInFolder(path))
+    fileActionPending=pending
+    try{return {revealed:await pending}}
     finally{if(fileActionPending===pending)fileActionPending=undefined}
   })
   ipcMain.handle(nativeSftpDirectoryChannel,async(event,value:unknown)=>{
@@ -1600,9 +1664,12 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     ipcMain.removeHandler(channel)
     ipcMain.removeHandler(nativeCollectionChannel)
     ipcMain.removeHandler(opticalBatchChannel)
+    activeSwitchBatch?.controller.abort()
     ipcMain.removeHandler(switchBatchChannel)
+    ipcMain.removeHandler(switchBatchCancelChannel)
     ipcMain.removeHandler(meshBatchChannel)
     ipcMain.removeHandler(meshBatchCancelChannel)
+    ipcMain.removeHandler(meshCycleChannel)
     ipcMain.removeHandler(configBatchChannel)
     ipcMain.removeHandler(recoverNativeCollectionChannel)
     ipcMain.removeHandler(localSshChannel)
@@ -1610,6 +1677,7 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     ipcMain.removeHandler(peerDescriptorSaveChannel)
     ipcMain.removeHandler(nativeTerminalSnapshotChannel)
     ipcMain.removeHandler(nativeSftpDownloadChannel)
+    ipcMain.removeHandler(nativeSftpRevealChannel)
     ipcMain.removeHandler(nativeSftpUploadChannel)
     ipcMain.removeHandler(nativeSftpDirectoryChannel)
     ipcMain.removeHandler(nativeSftpRenameChannel)

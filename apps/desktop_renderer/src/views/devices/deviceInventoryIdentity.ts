@@ -109,3 +109,15 @@ export function inventoryOrganizationMoveReady(value: unknown, site: string, lau
 export function inventoryPortBatchCreateReady(value: unknown, site: string, launch: string): boolean {
   return inventoryScopedReady(value,site,launch)&&value.device_port_batch_create_enabled===true
 }
+
+// Dedicated archives are site-local. A bare integer or legacy UUID without
+// an explicit site cannot be interpreted on another site's catalog.
+export function scopedDeviceArchiveIdentity(site: unknown, device: unknown) {
+  if(typeof site !== 'string' || typeof device !== 'string') return undefined
+  try { return { siteId:identity(site), deviceId:identity(device) } } catch { return undefined }
+}
+export function scopedDeviceArchiveRoute(site: string, device: IntegerWireId) {
+  const target=scopedDeviceArchiveIdentity(site,identity(device))
+  if(!target) throw new Error('设备档案局点身份无效')
+  return {name:'device-detail',params:{deviceId:target.deviceId},query:{site_id:target.siteId}}
+}

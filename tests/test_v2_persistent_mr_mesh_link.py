@@ -1153,7 +1153,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
     def reserve(approved,*,approved_static_file_id,approved_tasks_file_id,native_static_write=False):
         assert approved.enrollment==enrollment and approved_static_file_id==old_slot.static_file_id
         assert approved_tasks_file_id==old_slot.tasks_file_id
-        view=_ReadOnlySite(site.directory,site.site_id,Event())
+        view=_ReadOnlySite(site.directory,site.site_id,Event(),_transaction_gate=approved.runtime_guard.transaction_gate if approved.runtime_guard else None)
         try: yield view
         finally: view.closed.set()
     guard=site.directory/runtime._GUARD
@@ -1194,7 +1194,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         host=old_slot.address
         calls=0
         def send_command_timing(self,actual,**kwargs):
-            assert actual==command
+            assert actual==mesh.mr_command_contract(old_slot.operation)[2]
             self.calls+=1
             return payload.decode()
     host=Host()
@@ -1221,6 +1221,8 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         install_persistent_mr_switch_history_collect_route(app,view,launch,scheduler=scheduler,runtime_owner=owner)
     else:
         install_persistent_mr_mesh_collect_route(app,view,launch,scheduler=scheduler,runtime_owner=owner)
+        from netconsole.backend import v2_product_mesh_cycle as cycles
+        cycles.install_runtime_mesh_cycles(app,view,launch,scheduler=scheduler,mr=owner,ac=None)
     from netconsole.backend.v2_product_runtime_mr_history import install_runtime_mr_history
     install_runtime_mr_history(app,admission,lease_active=view.active)
     try:
@@ -1260,6 +1262,111 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert TestClient(app).get(raw_url,params=raw_params|{"device_id":"999"}).status_code==403
             assert TestClient(app).get(history_url,params=history_params|{"role":"PRIMARY"}).status_code==403
             assert TestClient(app).post(f"/api/v2/integer/catalog/{route}/collect",params=params,headers={header:dispatch_id}).status_code in (403,503)
+            # Two independent verified commands with identical receipt time
+            # and identical reported device rows remain distinct by task/ordinal.
+            monkeypatch.setattr(dispatch,"time_ns",lambda:observed)
+            second_dispatch="e"*32
+            second_scope=owner.prepare(old_slot.target.device_id,old_slot.target.address_id,second_dispatch)
+            owner.provide(second_dispatch,second_scope,22,"fixture","secret")
+            second=TestClient(app).post(f"/api/v2/integer/catalog/{route}/collect",params=params,headers={header:second_dispatch})
+            assert second.status_code==200 and second.json()["task_id"]!=result.json()["task_id"]
+            first_page=TestClient(app).get(history_url,params=history_params|{"limit":1}).json()
+            assert first_page["has_more"] and len(first_page["items"])==1
+            cursor=first_page["next_cursor"]
+            second_page=TestClient(app).get(history_url,params=history_params|{"limit":1,
+                "after_ns":cursor["received_ns"],"after_task_id":str(cursor["task_id"])}).json()
+            assert not second_page["has_more"] and len(second_page["items"])==1
+            assert [r["task_id"] for r in first_page["items"]]==[result.json()["task_id"]]
+            assert [r["task_id"] for r in second_page["items"]]==[second.json()["task_id"]]
+            assert first_page["items"][0]["observations"]==second_page["items"][0]["observations"]
+            # Reopened product page can read the actual persisted switch-history
+            # Task while its command is blocked, then stop exactly that owner.
+            from concurrent.futures import ThreadPoolExecutor
+            entered=Event();released=Event()
+            class BlockingSwitchHistory:
+                host=old_slot.address
+                def send_command_timing(self,actual,**kwargs):
+                    entered.set()
+                    assert released.wait(timeout=8)
+                    return payload.decode()
+            @contextmanager
+            def open_blocked(slot,*,credential_provider,budget,sample,stop):
+                assert credential_provider(slot).slot==slot
+                yield BlockingSwitchHistory()
+            with monkeypatch.context() as isolated:
+                isolated.setattr(approvals,"open_native_mr_mesh_ssh_session",open_blocked)
+                isolated.setattr(dispatch,"time_ns",lambda:observed+2)
+                active_ticket="7"*32
+                selected_scope=owner.prepare(old_slot.target.device_id,old_slot.target.address_id,active_ticket)
+                owner.provide(active_ticket,selected_scope,22,"fixture","secret")
+                with ThreadPoolExecutor(1) as pool:
+                    future=pool.submit(TestClient(app).post,f"/api/v2/integer/catalog/{route}/collect",params=params,headers={header:active_ticket})
+                    try:
+                        assert entered.wait(timeout=8)
+                        assert owner.current_target()==(int(params["device_id"]),int(params["address_id"]))
+                        current=owner.control_snapshot(scheduler)
+                        task,=current["tasks"]
+                        assert current["status"]=="READ" and task["state"]=="RUNNING"
+                        assert task["operation"]=="MR_MESH_SWITCH_HISTORY" and task["individual_cancel_available"]
+                        with pytest.raises(PermissionError):
+                            owner.cancel_exact_task(scheduler,int(task["task_id"])+1,int(task["session_id"]))
+                        pending=owner.cancel_exact_task(scheduler,int(task["task_id"]),int(task["session_id"]))
+                        assert pending["drain"]=="DRAIN_PENDING"
+                    finally:
+                        released.set()
+                    stopped=future.result(timeout=10)
+                assert stopped.status_code==200 and stopped.json()["status"]=="raw_only",stopped.text
+                assert owner.cancel_exact_task(scheduler,int(task["task_id"]),int(task["session_id"]))["drain"]=="DRAINED"
+                saved=owner.read_collection_evidence(int(stopped.json()["task_id"]))
+                assert saved.payload==payload and saved.item.outcome=="RAW_ONLY"
+            # Normal unsupported command response must remain discoverable in
+            # the same selected device's separate, non-Facts history after restart.
+            payload=f"<MR>{command}\n% Unrecognized command\n<MR>\n".encode()
+            third_dispatch="f"*32
+            third_scope=owner.prepare(old_slot.target.device_id,old_slot.target.address_id,third_dispatch)
+            owner.provide(third_dispatch,third_scope,22,"fixture","secret")
+            third=TestClient(app).post(f"/api/v2/integer/catalog/{route}/collect",params=params,headers={header:third_dispatch})
+            assert third.status_code==200 and third.json()["status"]=="raw_only",third.text
+            owner.request_shutdown();assert owner.shutdown_drained
+            cold_launch="1"*32
+            cold_runtime=runtime.ProductRuntimeAdmission(selection,receipt,cold_launch)
+            cold_app=FastAPI()
+            cold_app.middleware("http")(desktop)
+            install_runtime_mr_history(cold_app,cold_runtime,lease_active=lambda:True)
+            from netconsole.backend.v2_product_tasks_history import install_persisted_task_history
+            cold_catalog_view=_ReadOnlySite(site.directory,site.site_id,Event(),domains=("static",))
+            install_persisted_task_history(cold_app,cold_catalog_view,cold_launch,cold_runtime)
+            cold_scope=history_params|{"requested_launch_id":cold_launch}
+            with TestClient(cold_app) as cold:
+                facts=cold.get(history_url,params=cold_scope)
+                assert facts.status_code==200 and len(facts.json()["items"])==2,facts.text
+                raw_page=cold.get(history_url,params=cold_scope|{"outcome":"RAW_ONLY"})
+                assert raw_page.status_code==200,raw_page.text
+                assert raw_page.json()["evidence"]=="NATIVE_LOCAL_SOURCE_TASKS_RAW_ONLY_RECONCILED"
+                original,=raw_page.json()["items"]
+                assert original["task_id"]==third.json()["task_id"]
+                assert original["observation_semantics"]=="RAW_ONLY_UNPARSED" and original["observations"]==[]
+                assert original["raw_sha256"]==sha256(payload).hexdigest()
+                cold_raw=f"{history_url}/{original['task_id']}/raw"
+                cold_raw_scope=params|{"requested_launch_id":cold_launch,"role":"BACKUP"}
+                restored=cold.get(cold_raw,params=cold_raw_scope)
+                assert restored.status_code==200 and restored.content==payload,restored.text
+                assert cold.get(cold_raw,params=cold_raw_scope|{"role":"PRIMARY"}).status_code==403
+                # Mature archive Save uses this same existing generic native
+                # Main download endpoint, with exact immutable task receipt.
+                for entry in [facts.json()["items"][0],original]:
+                    save_path=f"/api/v2/integer/tasks/history/{entry['task_id']}/raw"
+                    save_scope={"site_id":"8","requested_launch_id":cold_launch,"session_id":str(entry["session_id"]),"receipt_sha256":entry["raw_receipt_sha256"]}
+                    saved_response=cold.get(save_path,params=save_scope)
+                    assert saved_response.status_code==200,saved_response.text
+                    assert saved_response.headers["x-netconsole-raw-receipt-sha256"]==entry["raw_receipt_sha256"]
+                    assert saved_response.headers["x-netconsole-raw-payload-sha256"]==entry["raw_sha256"]==sha256(saved_response.content).hexdigest()
+                    assert cold.get(save_path,params=save_scope|{"session_id":"999"}).status_code==409
+                    assert cold.get(save_path,params=save_scope|{"receipt_sha256":"f"*64}).status_code==409
+                (site.directory/"raw"/original["raw_locator"]).write_bytes(b"tampered")
+                assert cold.get(save_path,params=save_scope).status_code==409
+                assert cold.get(cold_raw,params=cold_raw_scope).status_code==503
+                assert cold.get(history_url,params=cold_scope|{"outcome":"RAW_ONLY"}).status_code==503
             return
         assert [row["reported_link_state"] for row in item["observations"]]==["Active(ax)","Standby(a)"]
         assert history.json()["has_more"] is False
@@ -1282,9 +1389,370 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         assert command["raw_receipt_sha256"]==sha256(base64.b64decode(command["raw_receipt_base64"])).hexdigest()
         assert exported.json()["summary"]=={"commands":1,"observations":2,"complete_selected_committed_range":True}
 
+        # Recover the previously verified single-device repeating owner over
+        # the current two-slot MR preparation and shared native scheduler.
+        from types import SimpleNamespace
+        from io import StringIO
+        from time import monotonic,sleep
+        import json
+        allowed_credential=True
+        class Store:
+            def __init__(self,runtime):assert runtime is admission
+            def status(self,device,address):
+                assert (device,address)==(old_slot.target.device_id,old_slot.target.address_id)
+                return {"configured":allowed_credential,"unreadable":False,"role":"BACKUP","address":old_slot.address,"scope_key":"private"}
+            def resolve(self,device,address,expected_scope):
+                assert expected_scope=="private"
+                return SimpleNamespace(port=22,username="fixture",password="secret")
+        monkeypatch.setattr(cycles,"ProductSshCredentialStore",Store)
+        target={"device_id":scope["device_id"],"address_id":scope["address_id"],"role":"BACKUP","address":old_slot.address}
+        def start_cycle(role,request):
+            output=StringIO()
+            assert cycles.runtime_mesh_cycle_private_command({"command":"start-mesh-cycle","operation":"mr-mesh-link",
+                "request_id":request,"site_id":"8","launch_id":launch,"period_seconds":5,"target":target|{"role":role}},
+                coordinators={"MR_MESH_LINK":owner},site_id=8,launch_id=launch,running=lambda:True,output=output)
+            assert "secret" not in output.getvalue()
+            return json.loads(output.getvalue())["status"]
+        assert start_cycle("PRIMARY","1"*32)=="failed"
+        assert host.calls==1
+        assert start_cycle("BACKUP","2"*32)=="accepted"
+        cycle_path="/api/v2/integer/catalog/mesh-cycle/mr-mesh-link"
+        cycle_params={"site_id":"8","requested_launch_id":launch}
+        def wait_for(condition):
+            deadline=monotonic()+9
+            while monotonic()<deadline:
+                snap=TestClient(app).get(cycle_path,params=cycle_params).json()
+                if condition(snap):return snap
+                if snap["state"] in {"failed","partial","drain_unconfirmed"}:pytest.fail(str(snap))
+                sleep(.03)
+            pytest.fail(str(snap))
+        first=wait_for(lambda snap:snap["rounds_completed"]==1 and snap["state"]=="waiting")
+        with pytest.raises(PermissionError):owner.prepare(int(scope["device_id"]),int(scope["address_id"]),"3"*32)
+        # No global owner fence: an unrelated actual finite MR can execute
+        # while the selected MR cycle reserves only its own slot.
+        independent=site.register_device("cycle-independent-mr",kind="mr")
+        independent_addr=site.register_management_address(independent,"PRIMARY","192.0.2.62")
+        independent_host=Host();independent_host.host="192.0.2.62"
+        @contextmanager
+        def open_other(slot,*,credential_provider,budget,sample,stop):
+            assert credential_provider(slot).slot==slot
+            selected_host=independent_host if slot.address==independent_host.host else host
+            selected_host.stop=stop
+            yield selected_host
+        monkeypatch.setattr(approvals,"open_native_mr_mesh_ssh_session",open_other)
+        independent_ticket="a"*32
+        independent_scope=owner.prepare(independent,independent_addr,independent_ticket)
+        owner.provide(independent_ticket,independent_scope,22,"fixture","other-secret")
+        independent_result=TestClient(app).post(f"/api/v2/integer/catalog/{route}/collect",params=params|{"device_id":str(independent),"address_id":str(independent_addr)},headers={header:independent_ticket})
+        assert independent_result.status_code==200 and independent_result.json()["status"]=="observed",independent_result.text
+        assert owner.read_collection_evidence(int(independent_result.json()["task_id"])).payload==_RESPONSE
+        assert independent_host.calls==1
+        assert TestClient(app).post(cycle_path+"/stop",params=cycle_params|{"cycle_id":"4"*32}).status_code==409
+        second=wait_for(lambda snap:snap["rounds_completed"]==2 and snap["state"]=="waiting")
+        assert first["last"]["task_id"]!=second["last"]["task_id"]
+        for snap in [first,second]:
+            evidence=owner.read_collection_evidence(int(snap["last"]["task_id"]))
+            assert evidence.payload==_RESPONSE and evidence.item.fact_count==2 and evidence.item.raw_receipt_sha256==snap["last"]["raw_receipt_sha256"]
+        stopped=TestClient(app).post(cycle_path+"/stop",params=cycle_params|{"cycle_id":"2"*32})
+        assert stopped.status_code in (200,202)
+        final=wait_for(lambda snap:not snap["active"])
+        assert final["state"]=="stopped" and final["rounds_completed"]==2 and host.calls==3
+        entered_cycle=Event()
+        def blocked(*args,**kwargs):
+            host.calls+=1;entered_cycle.set()
+            assert host.stop.wait(8),"cycle stop did not reach active native command"
+            return _RESPONSE.decode()
+        with monkeypatch.context() as isolated:
+            isolated.setattr(host,"send_command_timing",blocked)
+            assert start_cycle("BACKUP","5"*32)=="accepted"
+            assert entered_cycle.wait(3)
+            active=TestClient(app).get(cycle_path,params=cycle_params).json()
+            assert active["active"] and active["rounds_started"]==1
+            # A second actual finite device runs while the cycle's native
+            # command is blocked; the shared scheduler permits unrelated
+            # devices but never allows an extra command on the reserved one.
+            other_ticket="b"*32
+            other_scope=owner.prepare(independent,independent_addr,other_ticket)
+            owner.provide(other_ticket,other_scope,22,"fixture","other-secret")
+            simultaneous=TestClient(app).post(f"/api/v2/integer/catalog/{route}/collect",params=params|{"device_id":str(independent),"address_id":str(independent_addr)},headers={header:other_ticket})
+            assert simultaneous.status_code==200 and simultaneous.json()["status"]=="observed",simultaneous.text
+            assert independent_host.calls==2 and owner.cycle.active
+            stopped=TestClient(app).post(cycle_path+"/stop",params=cycle_params|{"cycle_id":"5"*32})
+            assert stopped.status_code in (200,202)
+            final=wait_for(lambda snap:not snap["active"])
+            assert final["state"]=="stopped" and final["rounds_completed"]==1 and host.calls==4
+            assert final["last"]["outcome"]=="RAW_ONLY"
+            drain_evidence=owner.read_collection_evidence(int(final["last"]["task_id"]))
+            assert drain_evidence.payload==_RESPONSE and drain_evidence.item.raw_receipt_sha256==final["last"]["raw_receipt_sha256"]
+
+        # The real next cycle revalidates the saved credential before creating
+        # a task. A user removing that credential after an observed round must
+        # see why the next round never started, without overwriting prior Raw.
+        assert start_cycle("BACKUP","c"*32)=="accepted"
+        before_revocation=wait_for(lambda snap:snap["rounds_completed"]==1 and snap["state"]=="waiting")
+        calls_before_revocation=host.calls
+        allowed_credential=False
+        try:
+            revoked=wait_for(lambda snap:not snap["active"])
+            assert revoked["state"]=="failed" and revoked["failure_reason"]=="TARGET_OR_CREDENTIAL_CHANGED"
+            assert revoked["rounds_started"]==revoked["rounds_completed"]==1 and revoked["last"]==before_revocation["last"]
+            assert host.calls==calls_before_revocation
+            assert owner.read_collection_evidence(int(revoked["last"]["task_id"])).payload==_RESPONSE
+            assert owner.cycle.shutdown_drained
+            assert "private" not in json.dumps(revoked) and "secret" not in json.dumps(revoked)
+        finally:
+            allowed_credential=True
+
+        # Two distinct devices run independently under the existing shared
+        # scheduler. A missing second credential and same-device two roles
+        # reject before the first worker/admission is started.
+        from threading import Barrier
+        target2={"device_id":str(independent),"address_id":str(independent_addr),"role":"PRIMARY","address":independent_host.host}
+        available_second=False
+        class GroupStore(Store):
+            def status(self,device,address):
+                if (device,address)==(independent,independent_addr):
+                    return {"configured":available_second,"unreadable":False,"role":"PRIMARY","address":independent_host.host,"scope_key":"private"}
+                return super().status(device,address)
+        monkeypatch.setattr(cycles,"ProductSshCredentialStore",GroupStore)
+        def start_group(targets,request):
+            output=StringIO()
+            assert cycles.runtime_mesh_cycle_private_command({"command":"start-mesh-cycle","operation":"mr-mesh-link",
+                "request_id":request,"site_id":"8","launch_id":launch,"period_seconds":5,"targets":targets},
+                coordinators={"MR_MESH_LINK":owner},site_id=8,launch_id=launch,running=lambda:True,output=output)
+            return json.loads(output.getvalue())["status"]
+        assert start_group([target,target2],"d"*32)=="failed" and owner.cycle.shutdown_drained
+        assert start_group([target,target|{"role":"PRIMARY"}],"e"*32)=="failed" and owner.cycle.shutdown_drained
+        available_second=True
+        together=Barrier(3)
+        class CycleGroupHost:
+            def __init__(self,slot,stop):self.host=slot.address;self.stop=stop
+            def send_command_timing(self,actual,**kwargs):
+                together.wait(timeout=8)
+                assert self.stop.wait(8)
+                return _RESPONSE.decode()
+        @contextmanager
+        def open_cycle_group(slot,*,credential_provider,budget,sample,stop):
+            assert credential_provider(slot).slot==slot
+            yield CycleGroupHost(slot,stop)
+        monkeypatch.setattr(approvals,"open_native_mr_mesh_ssh_session",open_cycle_group)
+        assert start_group([target,target2],"f"*32)=="accepted"
+        together.wait(timeout=8)
+        group=TestClient(app).get(cycle_path,params=cycle_params).json()
+        assert group["active"] and len(group["members"])==2 and group["rounds_started"]==2
+        assert {m["target"]["device_id"] for m in group["members"]}=={target["device_id"],target2["device_id"]}
+        assert all(m["active"] and m["state"]=="running" for m in group["members"])
+        with pytest.raises(PermissionError):owner.prepare(int(target["device_id"]),int(target["address_id"]),"1"*32)
+        third=site.register_device("third-cycle-mr",kind="mr")
+        third_addr=site.register_management_address(third,"PRIMARY","192.0.2.64")
+        with pytest.raises(RuntimeError):owner.prepare(third,third_addr,"2"*32)
+        assert TestClient(app).post(cycle_path+"/stop",params=cycle_params|{"cycle_id":"0"*32}).status_code==409
+        # Exercise actual private owner lock contention immediately after a
+        # real native command future returns. Never fabricate receipt/Task
+        # success: first exact proof must report busy, second uses real data.
+        from threading import Thread
+        original_proof=cycles.ProductMeshCycle._prove_terminal
+        contention_seen=Event()
+        def with_transient_native_lock(member,native_owner,selected_target):
+            if selected_target.device_id!=target2["device_id"] or contention_seen.is_set():
+                return original_proof(member,native_owner,selected_target)
+            acquired,released=Event(),Event()
+            def occupy():
+                with native_owner._lock:
+                    acquired.set()
+                    released.wait(3)
+            waiter=Thread(target=occupy);waiter.start()
+            try:
+                assert acquired.wait(3)
+                contention_seen.set()
+                return original_proof(member,native_owner,selected_target)
+            finally:
+                released.set();waiter.join(3)
+        monkeypatch.setattr(cycles.ProductMeshCycle,"_prove_terminal",with_transient_native_lock)
+        # Separate actual readback-lock contention can occur between task
+        # snapshot and immutable Raw read. Detect its real lock exception.
+        from netconsole.backend.v2_product_runtime_mesh import RuntimeMrMeshOwner
+        original_read=RuntimeMrMeshOwner.read_collection_evidence
+        read_contention=Event()
+        def with_readback_lock(native_owner,task_id):
+            if native_owner._binding.slot.target.device_id!=int(target["device_id"]) or read_contention.is_set():
+                return original_read(native_owner,task_id)
+            acquired,released=Event(),Event()
+            def occupy():
+                with native_owner._lock:
+                    acquired.set()
+                    released.wait(3)
+            waiter=Thread(target=occupy);waiter.start()
+            try:
+                assert acquired.wait(3)
+                read_contention.set()
+                return original_read(native_owner,task_id)
+            finally:
+                released.set();waiter.join(3)
+        monkeypatch.setattr(RuntimeMrMeshOwner,"read_collection_evidence",with_readback_lock)
+        stopped=TestClient(app).post(cycle_path+"/stop",params=cycle_params|{"cycle_id":"f"*32})
+        assert stopped.status_code in (200,202)
+        group=wait_for(lambda snap:not snap["active"])
+        assert group["state"]=="stopped" and group["rounds_completed"]==2 and owner.cycle.shutdown_drained
+        assert contention_seen.is_set() and read_contention.is_set()
+        for member in group["members"]:
+            assert member["last"]["outcome"]=="RAW_ONLY"
+            evidence=owner.read_collection_evidence(int(member["last"]["task_id"]))
+            assert evidence.payload==_RESPONSE and evidence.item.raw_receipt_sha256==member["last"]["raw_receipt_sha256"]
+
         assert TestClient(app).get("/api/v2/integer/history-index/mr-mesh",params=history_params | {"role":"PRIMARY"}).status_code==403
         raw_path=site.directory/"raw"/f"mr_mesh_link/session-{item['session_id']}/1.raw"
         raw_path.write_bytes(b"changed")
         assert TestClient(app).get("/api/v2/integer/history-index/mr-mesh",params=history_params).status_code==503
+
+        # Two simultaneously active, independently selected MR devices use the
+        # same native Scheduler; cancelling one exact Task never stops the other.
+        from threading import Barrier
+        from concurrent.futures import ThreadPoolExecutor
+        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+        alternate=site.register_device("second-mr",kind="mr")
+        alternate_address=site.register_management_address(alternate,"PRIMARY","192.0.2.45")
+        entered=Barrier(3);release=Barrier(3)
+        class BlockingHost:
+            def __init__(self,address):self.host=address
+            def send_command_timing(self,actual,**kwargs):
+                entered.wait(timeout=8);release.wait(timeout=8)
+                return _RESPONSE.decode()
+        @contextmanager
+        def open_parallel(slot,*,credential_provider,budget,sample,stop):
+            assert credential_provider(slot).slot==slot
+            yield BlockingHost(slot.address)
+        monkeypatch.setattr(approvals,"open_native_mr_mesh_ssh_session",open_parallel)
+        first_dispatch="7"*32;second_dispatch="8"*32
+        one=owner.prepare(old_slot.target.device_id,old_slot.target.address_id,first_dispatch)
+        two=owner.prepare(alternate,alternate_address,second_dispatch)
+        owner.provide(first_dispatch,one,22,"fixture","secret")
+        owner.provide(second_dispatch,two,22,"fixture","secret")
+        second_params=params|{"device_id":str(alternate),"address_id":str(alternate_address)}
+        with ThreadPoolExecutor(2) as pool:
+            one_call=pool.submit(TestClient(app).post,f"/api/v2/integer/catalog/{route}/collect",params=params,headers={header:first_dispatch})
+            two_call=pool.submit(TestClient(app).post,f"/api/v2/integer/catalog/{route}/collect",params=second_params,headers={header:second_dispatch})
+            entered.wait(timeout=8)
+            try:
+                active=owner.control_tasks(scheduler)
+                assert len(active)==2 and all(t["state"]=="RUNNING" for t in active)
+                selected=next(t for t in active if str(t["target"]["device_id"])==str(alternate))
+                pending=owner.cancel_exact_task(scheduler,int(selected["task_id"]),int(selected["session_id"]))
+                assert pending["drain"]=="DRAIN_PENDING"
+            finally:
+                release.wait(timeout=8)
+            one_result=one_call.result(timeout=10);two_result=two_call.result(timeout=10)
+        assert one_result.status_code==200 and one_result.json()["status"]=="observed",one_result.text
+        assert two_result.status_code==200 and two_result.json()["status"]=="raw_only",two_result.text
+        with admission.hold_site() as (held_site,_,__):
+            for owned_result,expect in ((one_result,"OBSERVED"),(two_result,"RAW_ONLY")):
+                indexed,payload,_receipt=read_collection_raw_evidence(held_site,int(owned_result.json()["task_id"]))
+                assert indexed.outcome==expect and payload==_RESPONSE
+        assert owner.cancel_exact_task(scheduler,int(selected["task_id"]),int(selected["session_id"]))["drain"]=="DRAINED"
+        # Same address and identical receive nanoseconds: a later RAW_ONLY
+        # command must win by task ID, never fall back to obsolete Facts.
+        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+        with admission.hold_site() as (held_site,_,__):
+            previous=read_collection_history_task(held_site,int(one_result.json()["task_id"]))
+        monkeypatch.setattr(dispatch,"time_ns",lambda:previous.observed_at_ns)
+        unsupported=f"<MR>{mesh.mr_command_contract('MR_MESH_LINK')[2]}\n% Unrecognized command\n<MR>\n".encode()
+        class UnsupportedHost:
+            host=old_slot.address
+            def send_command_timing(self,actual,**kwargs):return unsupported.decode()
+        @contextmanager
+        def open_unsupported(slot,*,credential_provider,budget,sample,stop):
+            assert credential_provider(slot).slot==slot
+            yield UnsupportedHost()
+        monkeypatch.setattr(approvals,"open_native_mr_mesh_ssh_session",open_unsupported)
+        newest_ticket="9"*32
+        newest_scope=owner.prepare(old_slot.target.device_id,old_slot.target.address_id,newest_ticket)
+        owner.provide(newest_ticket,newest_scope,22,"fixture","secret")
+        newest_result=TestClient(app).post(f"/api/v2/integer/catalog/{route}/collect",params=params,headers={header:newest_ticket})
+        assert newest_result.status_code==200 and newest_result.json()["status"]=="raw_only",newest_result.text
+        owner.request_shutdown();assert owner.shutdown_drained
+        # A fresh launch must show the exact selected recent command even if
+        # the first command at that same device address is old/tampered.
+        cold_launch="6"*32
+        cold_admission=runtime.ProductRuntimeAdmission(selection,receipt,cold_launch)
+        # The mature Raw archive uses this same native collection index,
+        # not only the parsed-observation query. Verify an exclusive end
+        # boundary and exact equal-time continuation against the cold root.
+        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history
+        with cold_admission.hold_site() as (cold_site,_,__):
+            window=dict(operation="MR_MESH_LINK",device_id=int(params["device_id"]),address_id=int(params["address_id"]),
+                        after_observed_at_ns=previous.observed_at_ns,before_observed_at_ns=previous.observed_at_ns+1,limit=1)
+            older,=read_collection_history(cold_site,**window)
+            assert older.task_id==int(one_result.json()["task_id"]) and older.outcome=="OBSERVED"
+            newer,=read_collection_history(cold_site,**window,after_task_id=older.task_id)
+            assert newer.task_id==int(newest_result.json()["task_id"]) and newer.outcome=="RAW_ONLY"
+            assert newer.observed_at_ns==older.observed_at_ns and newer.raw_receipt_sha256!=older.raw_receipt_sha256
+            assert read_collection_raw_evidence(cold_site,older.task_id)[1]==_RESPONSE
+            assert read_collection_raw_evidence(cold_site,newer.task_id)[1]==unsupported
+            assert read_collection_history(cold_site,**window,after_task_id=newer.task_id)==()
+        cold_app=FastAPI();cold_app.middleware("http")(desktop)
+        install_runtime_mr_history(cold_app,cold_admission,lease_active=lambda:True)
+        from netconsole.backend.v2_product_tasks_history import install_persisted_task_history
+        cold_catalog_view=_ReadOnlySite(site.directory,site.site_id,Event(),domains=("static",))
+        install_persisted_task_history(cold_app,cold_catalog_view,cold_launch,cold_admission)
+        with TestClient(cold_app) as cold:
+            cycle_item=drain_evidence.item
+            task_history="/api/v2/integer/tasks/history"
+            task_scope={"site_id":"8","requested_launch_id":cold_launch}
+            task_page=cold.get(task_history,params=task_scope|{"operation":"MR_MESH_LINK"})
+            assert task_page.status_code==200,task_page.text
+            selected=next(row for row in task_page.json()["items"] if str(row["task_id"])==str(cycle_item.task_id))
+            assert selected["raw_receipt_sha256"]==cycle_item.raw_receipt_sha256 and selected["state"]=="RAW_ONLY"
+            saved=cold.get(f"{task_history}/{cycle_item.task_id}/raw",params=task_scope|{"session_id":str(cycle_item.session_id),"receipt_sha256":cycle_item.raw_receipt_sha256})
+            assert saved.status_code==200 and saved.content==drain_evidence.payload
+            latest_scope=params|{"requested_launch_id":cold_launch,"role":"BACKUP"}
+            latest_path=history_url+"/latest"
+            latest=cold.get(latest_path,params=latest_scope)
+            assert latest.status_code==200,latest.text
+            last=latest.json();last_command=last["command"]
+            assert last["coverage"]=="LATEST_NATIVE_OBSERVED_OR_RAW_ONLY_COMMAND_NOT_LIVE_LINK_STATE"
+            assert last["outcome"]=="RAW_ONLY" and last["fact_count"] is None and last_command["observations"]==[]
+            assert last_command["task_id"]==newest_result.json()["task_id"] and last_command["received_ns"]==str(previous.observed_at_ns)
+            assert last_command["raw_sha256"]==sha256(unsupported).hexdigest()
+            assert cold.get(latest_path,params=latest_scope|{"role":"PRIMARY"}).status_code==403
+            (site.directory/"raw"/last_command["raw_locator"]).write_bytes(b"changed")
+            assert cold.get(latest_path,params=latest_scope).status_code==503
+            for capture,scope_,role_,outcome_,count_ in ((one_result,params,"BACKUP","OBSERVED",2),
+                                                           (two_result,second_params,"PRIMARY","RAW_ONLY",None)):
+                result_=capture.json()
+                selection_=scope_|{"requested_launch_id":cold_launch,"role":role_,"session_id":str(result_["session_id"]),
+                                  "receipt_sha256":result_["raw_receipt_sha256"]}
+                exact_path=f"{history_url}/{result_['task_id']}/result"
+                verified=cold.get(exact_path,params=selection_)
+                assert verified.status_code==200,verified.text
+                body=verified.json();cmd=body["command"]
+                assert body["outcome"]==outcome_ and body["fact_count"]==count_
+                assert cmd["task_id"]==result_["task_id"] and cmd["session_id"]==result_["session_id"]
+                assert cmd["raw_sha256"]==sha256(_RESPONSE).hexdigest() and len(cmd["observations"])==(count_ or 0)
+                assert cmd["observation_semantics"]==("OBSERVATION_ONLY" if count_ is not None else "RAW_ONLY_UNPARSED")
+                original=cold.get(exact_path+"/raw",params=selection_)
+                assert original.status_code==200 and original.content==_RESPONSE
+                assert original.headers["x-netconsole-raw-receipt-sha256"]==result_["raw_receipt_sha256"]
+                assert cold.get(exact_path,params=selection_|{"session_id":"999"}).status_code==403
+                assert cold.get(exact_path,params=selection_|{"receipt_sha256":"f"*64}).status_code==403
+                assert cold.get(exact_path,params=selection_|{"role":"PRIMARY" if role_=="BACKUP" else "BACKUP"}).status_code==403
+                if capture is one_result:
+                    assert cold.get(f"{history_url}/{item['task_id']}/result",params=selection_).status_code==403
+                rawpath=site.directory/"raw"/cmd["raw_locator"]
+                rawpath.write_bytes(b"tampered")
+                assert cold.get(exact_path,params=selection_).status_code==503
+                assert cold.get(exact_path+"/raw",params=selection_).status_code==503
     finally:
         owner.request_shutdown();assert owner.shutdown_drained;scheduler.shutdown();view.closed.set()
+
+
+def test_mesh_cycle_terminal_proof_does_not_retry_definite_identity_failure(monkeypatch):
+    from netconsole.backend.v2_product_mesh_cycle import ProductMeshCycle
+    calls=[]
+    def mismatch(*_):
+        calls.append(True)
+        raise ValueError("Raw receipt identity changed")
+    member=object.__new__(ProductMeshCycle)
+    monkeypatch.setattr(member,"_prove_terminal",mismatch)
+    with pytest.raises(ValueError,match="Raw receipt identity changed"):
+        member._prove_terminal_after_dispatch(None,None)
+    assert calls==[True]

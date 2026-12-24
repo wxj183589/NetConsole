@@ -27,7 +27,8 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
   const rawText = '{"mr":"raw","task_id":"51"}\n'
   const rawPayload = new TextEncoder().encode(rawText)
   const rawDigest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', rawPayload)), b => b.toString(16).padStart(2, '0')).join('')
-  let taskState: 'RUNNING' | 'CANCELLED' = 'RUNNING'
+  let taskState: 'RUNNING' | 'CANCELLED' | 'RAW_ONLY' = 'RUNNING'
+  let liveTaskId=51,liveSessionId=52,pendingStop=false
   let cancelAvailable = true
   const unattended = () => ({
     model: 'netconsole-v2-integer', schema_version: 1, site_id: 41, launch_id: binding.launchId,
@@ -45,9 +46,17 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
       mr_mesh_link: { configured: true, state: taskState === 'RUNNING' ? 'RUNNING' : 'COMPLETED', drain: 'NOT_PROBED' },
     },
     coverage: 'CURRENT_HOST_BOUND_ONLY', quick_ping_task: { status: 'NOT_BOUND', task: null },
-    other_runs: [{ owner: 'mr_mesh_link', identity_origin: 'HOST_BOUND_SESSION', run_id: null, session_id: 52,
-      tasks_binding: 'READ', tasks: [{ task_id: 51, session_id: 52, operation: 'MR_MESH_LINK', state: taskState,
-      outcome: taskState === 'RUNNING' ? null : 'CANCELLED', fact_count: null, raw_receipt_sha256: 'b'.repeat(64), individual_cancel_available: cancelAvailable }] }],
+    // Latest generic owner summary belongs to the other active device.
+    // Stop/Raw controls must use only the actual selected device/address.
+    mesh_tasks: [
+      {task_id:61,session_id:62,operation:'MR_MESH_LINK',state:'RUNNING',outcome:null,fact_count:null,individual_cancel_available:true,
+        target:{device_id:99,address_id:98,address:'192.0.2.98',role:'BACKUP'}},
+      {task_id:liveTaskId,session_id:liveSessionId,operation:'MR_MESH_LINK',state:taskState,
+        outcome:taskState==='RUNNING'?null:taskState,fact_count:null,raw_receipt_sha256:'b'.repeat(64),individual_cancel_available:cancelAvailable,
+        target:{device_id:31,address_id:41,address:'192.0.2.41',role:'PRIMARY'}},
+    ],
+    other_runs:[{owner:'mr_mesh_link',identity_origin:'HOST_BOUND_SESSION',run_id:null,session_id:62,tasks_binding:'READ',
+      tasks:[{task_id:61,session_id:62,operation:'MR_MESH_LINK',state:'RUNNING',outcome:null,fact_count:null,individual_cancel_available:true}]}],
   })
   api.mockImplementation(async path => {
     if (path.startsWith('/api/v2/integer/catalog/devices?')) {
@@ -57,6 +66,14 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     if (path.startsWith('/api/v2/integer/catalog/devices/31?')) {
       return { site_id: 41, launch_id: binding.launchId, device: { device_id: 31, name: 'MR-CT', kind: 'mr', retired: false },
         addresses: { items: [{ address_id: 41, role: 'PRIMARY', address: '192.0.2.41' }], has_more: false, next_cursor: null } }
+    }
+    if(path.startsWith('/api/v2/integer/history-index/mr-mesh/latest?'))return {
+      site_id:41,launch_id:binding.launchId,device_id:31,address_id:41,role:'PRIMARY',operation:'MR_MESH_LINK',
+      coverage:'LATEST_NATIVE_OBSERVED_OR_RAW_ONLY_COMMAND_NOT_LIVE_LINK_STATE',outcome:'OBSERVED',fact_count:1,
+      evidence:'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED',command:{site_id:41,device_id:31,address_id:41,historical_role:'PRIMARY',
+        observed_address:'192.0.2.41',task_id:71,session_id:72,source_id:1,generation_id:2,origin:'NATIVE_CAPTURE',
+        observation_semantics:'OBSERVATION_ONLY',received_ns:'1797897600123456789',terminal_at_ns:'1797897600123456789',raw_sha256:rawDigest,
+        raw_receipt_sha256:'e'.repeat(64),original_receipt_sha256:'e'.repeat(64),observations:[{ordinal:1,peer_name:'LATEST-AP',peer_mac:'00:11:22:33:44:55',bssid:'66:77:88:99:aa:bb',interface:'WLAN0',reported_link_state:'UP',rssi:-42,radio_mode:'11ac',reported_online_time:'1d'}]}
     }
     if (path.startsWith('/api/v2/integer/history-index/mr-mesh?')) {
       const query = new URL(path, 'http://localhost').searchParams
@@ -83,9 +100,10 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
         outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: 'b'.repeat(64), raw_file_id: 'c'.repeat(32), receipt_file_id: 'd'.repeat(32), raw_locator: 'mr_mesh_link/session-52/1.raw' }],
     }
     if (path.startsWith('/api/v2/integer/unattended/tasks?')) return unattended()
-    if (path.startsWith('/api/v2/integer/unattended/tasks/51/cancel?')) {
+    if (path.startsWith('/api/v2/integer/unattended/tasks/'+liveTaskId+'/cancel?')) {
+      if(pendingStop)return {site_id:41,launch_id:binding.launchId,task_id:liveTaskId,session_id:liveSessionId,operation:'MR_MESH_LINK',state:'RUNNING',drain:'DRAIN_PENDING'}
       taskState = 'CANCELLED'; cancelAvailable = false
-      return { site_id: 41, launch_id: binding.launchId, task_id: 51, session_id: 52, operation: 'MR_MESH_LINK', state: 'CANCELLED', drain: 'DRAINED' }
+      return { site_id: 41, launch_id: binding.launchId, task_id: liveTaskId, session_id: liveSessionId, operation: 'MR_MESH_LINK', state: 'CANCELLED', drain: 'DRAINED' }
     }
     throw new Error(`unexpected API path: ${path}`)
   })
@@ -96,13 +114,14 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     ElButton: { props: ['disabled'], template: '<button :disabled="disabled"><slot /></button>' },
     ElInput: { template: '<input />' }, ElSelect: { props: ['modelValue'], template: '<div><slot /></div>' },
     ElOption: { props: ['label'], template: '<span>{{ label }}</span>' },
+    NativeMeshLatestObservation:false,
     NcDataTable: { props: ['data'], template: '<div class="facts">{{ data[0].peer_name }} {{ data[0].received_time }}</div>' },
   } } })
   try {
     await flushPromises()
     const vm = wrapper.vm as unknown as { native: {
       selectDevice: (value: string) => Promise<void>; collect: () => Promise<void>; loadRaw: (item: unknown) => Promise<void>
-      stopCurrentTask: () => Promise<void>; recoverCurrent: () => Promise<void>; canCollect: { value: boolean }
+      stopCurrentTask: () => Promise<void>; recoverCurrent: () => Promise<void>; canCollect: { value: boolean }; busy:{value:boolean}; collecting:{value:boolean};feedback:{value:string};taskError:{value:string}
       currentTask: { value: { taskId: string; individualCancelAvailable: boolean } | null }; historyItems: { value: unknown[] }
       rawEvidence: { value: { text: string } | null }; recoveryAvailable: { value: boolean }; historyHasMore: { value: boolean }
       observations: { value: Array<{ peer_name: string }> }; loadMoreHistory: () => Promise<void>
@@ -118,22 +137,53 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     expect(vm.native.historyHasMore.value).toBe(false)
     expect(wrapper.find('[data-testid="mr-mesh-history-next"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="mr-mesh-current-task-evidence"]').text()).toContain(`Task 51 · Session 52 · RUNNING · Facts — · Raw receipt SHA-256 ${'b'.repeat(64)}`)
-    expect(vm.native.canCollect.value).toBe(true)
+    expect(vm.native.canCollect.value).toBe(false)
+    expect(wrapper.get('[data-testid="mesh-latest-summary"]').text()).toContain('1 条设备报告观测')
+    const historyCallsBefore=api.mock.calls.filter(([path])=>path.startsWith('/api/v2/integer/history-index/mr-mesh?')).length
     const callsBeforeAutoRefresh = api.mock.calls.length
     await vi.advanceTimersByTimeAsync(10_000)
     await flushPromises()
     expect(api.mock.calls.length).toBeGreaterThan(callsBeforeAutoRefresh)
-    await vm.native.collect()
+    expect(vm.native.observations.value.map(row=>row.peer_name)).toEqual(['AP-1','AP-2'])
+    expect(api.mock.calls.filter(([path])=>path.startsWith('/api/v2/integer/history-index/mr-mesh?')).length).toBe(historyCallsBefore)
+    // The previous task is terminal. A new actual bridge call is still
+    // pending when its independently persisted current Task appears.
+    taskState='CANCELLED';cancelAvailable=false
+    await vi.advanceTimersByTimeAsync(10_000);await flushPromises()
+    expect(vm.native.canCollect.value).toBe(true)
+    let finish!:(value:{status:'raw_only';task_id:string;session_id:string;fact_count:null;raw_receipt_sha256:string})=>void
+    runtime.collect.mockReturnValueOnce(new Promise(resolve=>{finish=resolve}) as never)
+    const pending=vm.native.collect()
     await flushPromises()
     expect(runtime.collect).toHaveBeenCalledWith({ operation: 'mr-mesh-link', deviceId: '31', addressId: '41' })
-    expect(api.mock.calls.some(([path]) => path.startsWith('/api/v2/integer/history-index/mr-mesh?'))).toBe(true)
+    expect(vm.native.collecting.value).toBe(true)
+    expect(vm.native.busy.value).toBe(true)
+    expect(vm.native.canCollect.value).toBe(false)
+    liveTaskId=81;liveSessionId=82;taskState='RUNNING';cancelAvailable=true;pendingStop=true
+    const historyBeforePoll=api.mock.calls.filter(([path])=>path.startsWith('/api/v2/integer/history-index/mr-mesh?')).length
+    await vi.advanceTimersByTimeAsync(1000);await flushPromises()
+    expect(vm.native.currentTask.value?.taskId).toBe('81')
+    expect(wrapper.get('[data-testid="mr-mesh-stop"]').attributes('disabled')).toBeUndefined()
+    await vm.native.stopCurrentTask();await flushPromises()
+    expect(api.mock.calls.some(([path,options])=>path.startsWith('/api/v2/integer/unattended/tasks/81/cancel?')&&path.includes('session_id=82')&&options?.method==='POST')).toBe(true)
+    expect(vm.native.taskError.value).toBe('')
+    expect(vm.native.feedback.value).toContain('仍在排空')
+    expect(vm.native.collecting.value).toBe(true)
+    expect(vm.native.busy.value).toBe(true)
+    expect(vm.native.canCollect.value).toBe(false)
+    expect(api.mock.calls.filter(([path])=>path.startsWith('/api/v2/integer/history-index/mr-mesh?')).length).toBe(historyBeforePoll)
+    taskState='RAW_ONLY';cancelAvailable=false;pendingStop=false
+    finish({status:'raw_only',task_id:'81',session_id:'82',fact_count:null,raw_receipt_sha256:'b'.repeat(64)})
+    await pending;await flushPromises()
+    expect(vm.native.collecting.value).toBe(false)
+    expect(vm.native.busy.value).toBe(false)
+    const afterCollectPolls=api.mock.calls.filter(([path])=>path.startsWith('/api/v2/integer/unattended/tasks?')).length
+    await vi.advanceTimersByTimeAsync(1000);await flushPromises()
+    expect(api.mock.calls.filter(([path])=>path.startsWith('/api/v2/integer/unattended/tasks?')).length).toBe(afterCollectPolls)
+    expect(vm.native.feedback.value).toContain('仅保留原始数据，未确认解析')
     expect(vm.native.historyItems.value).toHaveLength(1)
     await vm.native.loadRaw(vm.native.historyItems.value[0])
     expect(vm.native.rawEvidence.value?.text).toBe(rawText)
-    expect(vm.native.currentTask.value?.individualCancelAvailable).toBe(true)
-    await vm.native.stopCurrentTask()
-    await flushPromises()
-    expect(api.mock.calls.some(([path, options]) => path.startsWith('/api/v2/integer/unattended/tasks/51/cancel?') && options?.method === 'POST')).toBe(true)
     runtime.collect.mockResolvedValue({ status: 'unconfirmed' })
     await vm.native.collect()
     await flushPromises()
@@ -142,5 +192,19 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     await flushPromises()
     expect(runtime.recover).toHaveBeenCalledWith({ operation: 'mr-mesh-link', deviceId: '31', addressId: '41' })
     expect(vm.native.recoveryAvailable.value).toBe(false)
+    // If the runtime scope actually changes, abort old Task reads and stop
+    // the fast poll; a late old-launch result cannot revive the old page.
+    let finishOld!:(value:{status:'raw_only'})=>void
+    runtime.collect.mockReturnValueOnce(new Promise(resolve=>{finishOld=resolve}) as never)
+    const oldLaunch=vm.native.collect();await flushPromises()
+    expect(vm.native.collecting.value).toBe(true)
+    setActiveSiteContext({site_id:'42',revision:'c'.repeat(32),display_name:'other'})
+    await flushPromises()
+    expect(vm.native.collecting.value).toBe(false)
+    const oldPolls=api.mock.calls.filter(([path])=>path.startsWith('/api/v2/integer/unattended/tasks?')).length
+    await vi.advanceTimersByTimeAsync(1000);await flushPromises()
+    expect(api.mock.calls.filter(([path])=>path.startsWith('/api/v2/integer/unattended/tasks?')).length).toBe(oldPolls)
+    finishOld({status:'raw_only'});await oldLaunch;await flushPromises()
+    expect(vm.native.feedback.value).toBe('')
   } finally { wrapper.unmount() }
 })

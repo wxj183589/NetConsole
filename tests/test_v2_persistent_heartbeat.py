@@ -230,3 +230,9 @@ def test_closed_heartbeat_history_uses_one_exact_bounded_query(monkeypatch, tmp_
             read_native_heartbeat_facts(site, selection)
     assert len(selects) == 1
     assert history.read_bytes() == before
+
+
+def assert_synthetic_heartbeat_identity(directory, run_id, expected):
+    """Read isolated persisted heartbeat facts for a native runtime regression."""
+    with closing(sqlite3.connect(directory / "history.sqlite3")) as db:
+        assert db.execute("SELECT device_id,address_id FROM heartbeat_facts WHERE run_id=?", (int(run_id),)).fetchall() == expected

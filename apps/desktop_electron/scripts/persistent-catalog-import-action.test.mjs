@@ -100,3 +100,16 @@ test('schema-6 full Static preview explicitly retains organization retirement co
   assert.throws(()=>validateStaticImportPreview(missing,summary.site_id))
   assert.throws(()=>validateStaticImportPreview({...complete,snapshot_schema:5},summary.site_id))
 })
+
+test('schema-7 exact native plan preview retains optional prior extensions and safe Chinese filename',()=>{
+  const plan={...summary,snapshot_schema:7,filename:'杭州9号线-无人值守.json',unattended_plan_options:1,unattended_plan_targets:128}
+  for(const valid of [plan,{...plan,device_metadata:2},{...plan,device_metadata:2,organization_retirements:1},
+    {...plan,unattended_plan_targets:0},{...plan,unattended_plan_targets:0,unattended_plan_options:0}]){
+    assert.deepEqual(validateStaticImportPreview(valid,summary.site_id),valid)
+  }
+  for(const bad of [{...plan,unattended_plan_targets:129},{...plan,unattended_plan_options:0},
+    {...plan,organization_retirements:1},{...plan,filename:'../杭州.json'},
+    {...plan,filename:'CON.json'},{...plan,filename:'杭州.json '},{...plan,filename:'杭州:foo.json'}]){
+    assert.throws(()=>validateStaticImportPreview(bad,summary.site_id),/Invalid/)
+  }
+})

@@ -32,6 +32,8 @@ export interface IntegerUnattendedStatus {
   terminal_for_launch: boolean
   aggregate_start_available: boolean
   aggregate_request_pending?: boolean
+  ground_syslog_run?: {run_id:IntegerWireId;session_id:IntegerWireId;state:'STOP_AVAILABLE'|'UNCONFIRMED'|'ARCHIVED'}
+  aggregate_reserved_owners?: Array<'quick_ping'|'heartbeat'>
   live_targets?: IntegerUnattendedLiveTarget[]
   heartbeat_batch?: {
     active: boolean
@@ -49,6 +51,10 @@ export interface IntegerUnattendedStatus {
     active: boolean
     state: 'IDLE' | 'RUNNING' | 'WAITING' | 'STOPPING' | 'STOPPED' | 'FAILED'
     period_seconds: number | null
+    generation?: number
+    local_stop_available?: boolean
+    local_stop_pending?: boolean
+    syslog_ownership?: 'NONE'|'OWNED'|'RETAINED_INDEPENDENT'
     rounds_started: number
     rounds_completed: number
     last_results: Array<{owner:'quick_ping'|'heartbeat';status:'COMPLETED'|'PARTIAL'|'CANCELLED'|'UNCONFIRMED'}>
@@ -57,7 +63,7 @@ export interface IntegerUnattendedStatus {
   owners: Record<UnattendedOwner, IntegerUnattendedOwnerStatus>
 }
 
-function scopePath(scope: IntegerUnattendedScope, operation: 'status' | 'stop' | 'tasks' | 'start' | 'live-summary'): string {
+function scopePath(scope: IntegerUnattendedScope, operation: 'status' | 'stop' | 'tasks' | 'start' | 'live-summary' | 'plan' | 'cycle/stop'): string {
   const siteId = String(scope.siteId)
   if ((typeof scope.siteId === 'number' && !Number.isSafeInteger(scope.siteId))
     || !validIntegerId(siteId) || siteId !== siteId.trim()
@@ -100,6 +106,18 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
   if (result.live_targets !== undefined && (!Array.isArray(result.live_targets) || result.live_targets.length>128
     || result.live_targets.some(item=>!validLiveTarget(item))
     || new Set(result.live_targets.map(liveTargetKey)).size!==result.live_targets.length)) throw new Error('实时采集选择范围未确认')
+  const reserved = result.aggregate_reserved_owners
+  if (reserved !== undefined && (!Array.isArray(reserved) || reserved.length>2
+    || reserved.some(owner=>owner!=='quick_ping' && owner!=='heartbeat')
+    || new Set(reserved).size!==reserved.length
+    || reserved.some(owner=>!result.owners[owner].configured)
+    || ((result.cycle?.active || result.cycle?.local_stop_pending) && reserved.length===0)
+    || (reserved.length>0 && !result.aggregate_request_pending && !result.cycle?.active && !result.cycle?.local_stop_pending))) throw new Error('无人值守预约所有者范围未确认')
+  const groundSyslog=result.ground_syslog_run
+  if(groundSyslog!==undefined && (!groundSyslog || !integerQuickPingIdText(groundSyslog.run_id) || !integerQuickPingIdText(groundSyslog.session_id)
+    || !['STOP_AVAILABLE','UNCONFIRMED','ARCHIVED'].includes(groundSyslog.state) || result.state!=='OPEN'
+    || result.aggregate_request_pending || result.cycle?.active || result.cycle?.local_stop_pending || !result.owners.syslog.configured))
+    throw new Error('本计划 Syslog 运行身份未确认')
   const hbBatch = result.heartbeat_batch
   if (hbBatch !== undefined) {
     const count = (value:number|null)=>value===null || Number.isSafeInteger(value) && value>=0 && value<=64
@@ -135,7 +153,13 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     || cycle.last_results.some(item => !['quick_ping','heartbeat'].includes(item.owner) || !['COMPLETED','PARTIAL','CANCELLED','UNCONFIRMED'].includes(item.status))
     || !(cycle.fault === null || typeof cycle.fault === 'string')
     || (cycle.active && cycle.period_seconds === null)
-    || (result.state === 'DRAINED' && cycle.active))) throw new Error('无人值守续轮状态未确认')
+    || (cycle.generation !== undefined && (!Number.isSafeInteger(cycle.generation) || cycle.generation < 0))
+    || (cycle.local_stop_available !== undefined && typeof cycle.local_stop_available !== 'boolean')
+    || (cycle.local_stop_pending !== undefined && typeof cycle.local_stop_pending !== 'boolean')
+    || (cycle.syslog_ownership !== undefined && !['NONE','OWNED','RETAINED_INDEPENDENT'].includes(cycle.syslog_ownership))
+    || (cycle.local_stop_available && (!(cycle.generation && cycle.generation>0) || !cycle.active&&!cycle.local_stop_pending || result.terminal_for_launch))
+    || (cycle.local_stop_pending && (cycle.state!=='STOPPING'||result.aggregate_start_available))
+    || (result.state === 'DRAINED' && (cycle.active||cycle.local_stop_pending)))) throw new Error('无人值守续轮状态未确认')
   return result
 }
 
@@ -155,6 +179,16 @@ export function stopIntegerUnattended(scope: IntegerUnattendedScope, signal?: Ab
   return requestStatus(scope, 'stop', signal)
 }
 
+export async function stopIntegerUnattendedFinitePlan(scope:IntegerUnattendedScope,generation:number,signal?:AbortSignal) {
+  if(!Number.isSafeInteger(generation)||generation<1) throw new Error('当前监测计划未确认')
+  const status=validate(scope,await apiRequest<IntegerUnattendedStatus>(scopePath(scope,'cycle/stop'),{
+    method:'POST',body:JSON.stringify({generation}),signal,coalesce:false,
+  }))
+  if(status.cycle?.generation!==generation || !(status.cycle.local_stop_pending || status.cycle.state==='STOPPED'))
+    throw new Error('当前监测计划排空尚未确认')
+  return status
+}
+
 export interface IntegerUnattendedTaskEvidence {
   task_id: IntegerWireId
   session_id: IntegerWireId
@@ -166,8 +200,10 @@ export interface IntegerUnattendedTaskEvidence {
 export interface IntegerUnattendedTasks extends IntegerUnattendedStatus {
   coverage: 'CURRENT_HOST_BOUND_ONLY'
   heartbeat_batch_windows?: Array<{run_id:IntegerWireId;address:string;role:'PRIMARY'|'BACKUP';state:string;individual_stop_available:boolean}>
+  mesh_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'MR_MESH_LINK'|'AC_MESH_LINK';state:'ADMITTED'|'DISPATCH_CLAIMED'|'RUNNING'|'COMPLETED'|'RAW_ONLY'|'FAILED'|'CANCELLED'|'DRAIN_UNCONFIRMED';outcome:'OBSERVED'|'RAW_ONLY'|'FAILED'|'CANCELLED'|'DRAIN_UNCONFIRMED'|null;fact_count:number|null;raw_receipt_sha256?:string|null;individual_cancel_available:boolean;target:{device_id:IntegerWireId;address_id:IntegerWireId;address:string;role:'PRIMARY'|'BACKUP'}}>
   switch_port_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'SWITCH_PORT_INVENTORY';state:string;outcome:string|null;fact_count:number|null;raw_receipt_sha256?:string|null;individual_cancel_available:boolean;target:{address:string;role:'PRIMARY'|'BACKUP'}}>
-  optical_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'FIT_AP_OPTICAL';state:string;outcome:string|null;fact_count:number|null;raw_receipt_sha256?:string|null;individual_cancel_available:boolean}>
+  optical_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'FIT_AP_OPTICAL';state:string;outcome:string|null;fact_count:number|null;raw_receipt_sha256?:string|null;individual_cancel_available:boolean;
+    preparation?:{batch_id:string;address:string;role:'PRIMARY'|'BACKUP';terminal_unconfirmed:boolean;recovery_available:boolean}}>
   quick_ping_batch_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'QUICK_PING';state:'ADMITTED'|'DISPATCH_CLAIMED'|'COMPLETED'|'PREPARATION_ABANDONED';native_outcome:string;fact_count?:number|null;raw_receipt_sha256?:string|null;individual_cancel_available:boolean}>
   quick_ping_task: {
     status: 'NOT_BOUND' | 'NOT_AUTHORIZED' | 'BUSY' | 'UNAVAILABLE' | 'READ'
@@ -180,6 +216,8 @@ export interface IntegerUnattendedTasks extends IntegerUnattendedStatus {
     session_id: IntegerWireId | null
     selected_target?: {device_id:IntegerWireId; address_id:IntegerWireId}
     tasks_binding: 'NOT_STARTED' | 'READ' | 'UNAVAILABLE'
+    tasks_total_count?: number
+    tasks_has_more?: boolean
     individual_stop_available?: boolean
     target?: {address:string;role:'PRIMARY'|'BACKUP'}
     tasks: Array<{
@@ -201,6 +239,13 @@ export async function getIntegerUnattendedTasks(
   const result = await apiRequest<IntegerUnattendedTasks>(scopePath(scope, 'tasks'), { signal, coalesce: false })
   validate(scope, result)
   if(result.heartbeat_batch_windows!==undefined&&(!Array.isArray(result.heartbeat_batch_windows)||result.heartbeat_batch_windows.length>64||new Set(result.heartbeat_batch_windows.map(run=>String(run.run_id))).size!==result.heartbeat_batch_windows.length||result.heartbeat_batch_windows.some(run=>integerQuickPingIdText(run.run_id)===null||typeof run.address!=='string'||!['PRIMARY','BACKUP'].includes(run.role)||typeof run.state!=='string'||typeof run.individual_stop_available!=='boolean')))throw new Error('Heartbeat 多地址窗口范围未确认')
+  if(result.mesh_tasks!==undefined&&(!Array.isArray(result.mesh_tasks)||result.mesh_tasks.length>6||
+    new Set(result.mesh_tasks.map(task=>String(task.task_id))).size!==result.mesh_tasks.length||
+    result.mesh_tasks.some(task=>integerQuickPingIdText(task.task_id)===null||integerQuickPingIdText(task.session_id)===null||
+      !['MR_MESH_LINK','AC_MESH_LINK'].includes(task.operation)||!result.owners[task.operation==='MR_MESH_LINK'?'mr_mesh_link':'ac_mesh_link'].configured||!['ADMITTED','DISPATCH_CLAIMED','RUNNING','COMPLETED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(task.state)||
+      !(task.outcome===null||['OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(task.outcome))||
+      !(task.fact_count===null||Number.isSafeInteger(task.fact_count)&&task.fact_count>=0)||typeof task.individual_cancel_available!=='boolean'||
+      !task.target||integerQuickPingIdText(task.target.device_id)===null||integerQuickPingIdText(task.target.address_id)===null||typeof task.target.address!=='string'||!['PRIMARY','BACKUP'].includes(task.target.role))))throw new Error('MESH 多目标持久任务范围未确认')
   if(result.switch_port_tasks!==undefined&&(!Array.isArray(result.switch_port_tasks)||result.switch_port_tasks.length>3||
     new Set(result.switch_port_tasks.map(task=>String(task.task_id))).size!==result.switch_port_tasks.length||
     result.switch_port_tasks.some(task=>integerQuickPingIdText(task.task_id)===null||integerQuickPingIdText(task.session_id)===null||
@@ -208,7 +253,20 @@ export async function getIntegerUnattendedTasks(
       !(task.outcome===null||['OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(task.outcome))||
       !(task.fact_count===null||Number.isSafeInteger(task.fact_count)&&task.fact_count>=0)||typeof task.individual_cancel_available!=='boolean'||
       !task.target||typeof task.target.address!=='string'||!['PRIMARY','BACKUP'].includes(task.target.role))))throw new Error('交换机端口持久任务范围未确认')
-  if(result.optical_tasks!==undefined&&(!Array.isArray(result.optical_tasks)||result.optical_tasks.length>64||new Set(result.optical_tasks.map(task=>String(task.task_id))).size!==result.optical_tasks.length||result.optical_tasks.some(task=>integerQuickPingIdText(task.task_id)===null||integerQuickPingIdText(task.session_id)===null||task.operation!=='FIT_AP_OPTICAL'||!['ADMITTED','DISPATCH_CLAIMED','RUNNING','COMPLETED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(task.state)||!(task.outcome===null||['OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(task.outcome))||!(task.fact_count===null||Number.isSafeInteger(task.fact_count)&&task.fact_count>=0)||typeof task.individual_cancel_available!=='boolean')))throw new Error('FIT-AP 光衰持久任务范围未确认')
+  if(result.optical_tasks!==undefined&&(!Array.isArray(result.optical_tasks)||result.optical_tasks.length>64||
+    new Set(result.optical_tasks.map(task=>String(task.task_id))).size!==result.optical_tasks.length||
+    result.optical_tasks.some(task=>integerQuickPingIdText(task.task_id)===null||integerQuickPingIdText(task.session_id)===null||
+      task.operation!=='FIT_AP_OPTICAL'||!['ADMITTED','DISPATCH_CLAIMED','RUNNING','COMPLETED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(task.state)||
+      !(task.outcome===null||['OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(task.outcome))||
+      !(task.fact_count===null||Number.isSafeInteger(task.fact_count)&&task.fact_count>=0)||typeof task.individual_cancel_available!=='boolean'||
+      (task.raw_receipt_sha256!=null&&(typeof task.raw_receipt_sha256!=='string'||!/^[a-f0-9]{64}$/.test(task.raw_receipt_sha256)||
+        task.state==='FAILED'&&(task.outcome!=='FAILED'||task.fact_count!==null||task.individual_cancel_available)))||
+      (task.preparation!==undefined&&(!task.preparation||typeof task.preparation.batch_id!=='string'||!/^[a-f0-9]{32}$/.test(task.preparation.batch_id)||
+        typeof task.preparation.address!=='string'||task.preparation.address.length>45||!/^[0-9a-fA-F:.]+$/.test(task.preparation.address)||
+        !['PRIMARY','BACKUP'].includes(task.preparation.role)||typeof task.preparation.terminal_unconfirmed!=='boolean'||typeof task.preparation.recovery_available!=='boolean'||
+        task.individual_cancel_available||task.fact_count!==null||task.raw_receipt_sha256!=null||
+        !(task.state==='FAILED'&&task.outcome==='FAILED'||task.state==='ADMITTED'&&task.outcome===null&&task.preparation.terminal_unconfirmed)||
+        (task.preparation.recovery_available&&!task.preparation.terminal_unconfirmed))))))throw new Error('FIT-AP 光衰持久任务范围未确认')
   if(result.quick_ping_batch_tasks!==undefined&&(!Array.isArray(result.quick_ping_batch_tasks)||result.quick_ping_batch_tasks.length>65||new Set(result.quick_ping_batch_tasks.map(task=>String(task.task_id))).size!==result.quick_ping_batch_tasks.length||result.quick_ping_batch_tasks.some(task=>integerQuickPingIdText(task.task_id)===null||integerQuickPingIdText(task.session_id)===null||task.operation!=='QUICK_PING'||!['ADMITTED','DISPATCH_CLAIMED','COMPLETED','PREPARATION_ABANDONED'].includes(task.state)||typeof task.native_outcome!=='string'||typeof task.individual_cancel_available!=='boolean')))throw new Error('Quick Ping 持久任务范围未确认')
   const evidence = result.quick_ping_task
   if (result.coverage !== 'CURRENT_HOST_BOUND_ONLY' || !evidence
@@ -234,6 +292,10 @@ export async function getIntegerUnattendedTasks(
       || !['NOT_STARTED', 'READ', 'UNAVAILABLE'].includes(run.tasks_binding)
       || (run.individual_stop_available!==undefined&&(!['heartbeat','syslog'].includes(run.owner)||typeof run.individual_stop_available!=='boolean'||run.owner==='heartbeat'&&(!run.target||typeof run.target.address!=='string'||!['PRIMARY','BACKUP'].includes(run.target.role))))
       || !Array.isArray(run.tasks) || (run.tasks_binding !== 'READ' && run.tasks.length !== 0)
+      || ((run.tasks_total_count !== undefined || run.tasks_has_more !== undefined)
+        && (run.owner !== 'syslog' || run.tasks_binding !== 'READ' || !Number.isSafeInteger(run.tasks_total_count)
+          || run.tasks_total_count! < run.tasks.length || run.tasks.length !== Math.min(128, run.tasks_total_count!)
+          || run.tasks_has_more !== (run.tasks_total_count! > run.tasks.length)))
       || (['mr_mesh_link', 'mr_mesh_switch_history', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources', 'switch_lldp', 'switch_port_inventory', 'config_snapshot'].includes(run.owner) ? run.run_id !== null || run.tasks.length !== (run.tasks_binding === 'READ' ? 1 : 0) : integerQuickPingIdText(run.run_id) === null)
       || (run.owner === 'heartbeat' ? run.session_id !== null : integerQuickPingIdText(run.session_id) === null)
       || run.tasks.some(task => integerQuickPingIdText(task.task_id) === null
@@ -293,7 +355,7 @@ export interface IntegerUnattendedSelection {
 export interface IntegerUnattendedStartResult extends IntegerUnattendedStatus {
   start_results: Array<{
     owner: 'quick_ping' | 'heartbeat' | 'syslog'
-    status: 'ACCEPTED' | 'PARTIAL' | 'CANCELLED' | 'NOT_STARTED' | 'UNCONFIRMED' | 'QUEUED'
+    status: 'ACCEPTED' | 'PARTIAL' | 'CANCELLED' | 'NOT_STARTED' | 'UNCONFIRMED' | 'QUEUED' | 'RETAINED' | 'RETAINED_PARTIAL'
   }>
 }
 export async function startIntegerUnattended(scope: IntegerUnattendedScope, selection: IntegerUnattendedSelection, signal?: AbortSignal) {
@@ -313,7 +375,7 @@ export async function startIntegerUnattended(scope: IntegerUnattendedScope, sele
   validate(scope, result)
   const expected = new Set([...(targets.length ? ['quick_ping'] : []), ...(heartbeatTargets.length ? ['heartbeat'] : []), ...(selection.syslog ? ['syslog'] : [])])
   if (!Array.isArray(result.start_results) || result.start_results.length !== expected.size ||
-      result.start_results.some(item => !expected.delete(item.owner) || !['ACCEPTED','PARTIAL','CANCELLED','NOT_STARTED','UNCONFIRMED','QUEUED'].includes(item.status)) || expected.size)
+      result.start_results.some(item => !expected.delete(item.owner) || (!['ACCEPTED','PARTIAL','CANCELLED','NOT_STARTED','UNCONFIRMED','QUEUED'].includes(item.status) && !(item.owner==='syslog'&&['RETAINED','RETAINED_PARTIAL'].includes(item.status)))) || expected.size)
     throw new Error('无人值守各业务启动结果未确认')
   return result
 }
@@ -393,5 +455,80 @@ export async function getIntegerUnattendedLiveSummary(scope:IntegerUnattendedSco
       || !count(item.lost)||item.lost<1
       || (item.recovered_ms!==null&&(!Number.isSafeInteger(item.recovered_ms)||item.recovered_ms<item.last_loss_ms||item.recovered_ms>=result.end_ms)))
     || result.more_events!==(eventPage*64<result.event_total)) throw new Error('实时趋势数据未确认')
+  return result
+}
+
+
+type SavedPlanTarget={device_id:string;address_id:string}
+export interface IntegerSavedUnattendedPlan {
+  quick_ping_targets:SavedPlanTarget[]
+  heartbeat_targets:SavedPlanTarget[]
+  syslog:boolean
+  period_seconds:number|null
+}
+export interface IntegerSavedPlanReviewedTarget {
+  device_id:IntegerWireId
+  address_id:IntegerWireId
+  state:'READY'|'UNAVAILABLE'
+  device_name:string|null
+  role:'PRIMARY'|'BACKUP'|null
+  address:string|null
+  reason:string|null
+}
+export interface IntegerSavedUnattendedPlanResponse {
+  model:'netconsole-v2-integer';schema_version:1;site_id:IntegerWireId;launch_id:string
+  schema_ready:boolean
+  revision:string|null
+  plan:null|{
+    quick_ping_targets:IntegerSavedPlanReviewedTarget[]
+    heartbeat_targets:IntegerSavedPlanReviewedTarget[]
+    syslog:boolean
+    period_seconds:number|null
+  }
+}
+const validSavedId=(id:unknown):id is string=>typeof id==='string'&&id===id.trim()&&validIntegerId(id)
+const validPlanRevision=(revision:unknown):revision is string=>typeof revision==='string'&&/^[a-f0-9]{64}$/.test(revision)&&revision.length===64
+function validSavedOptions(quick:number,heartbeat:number,syslog:unknown,period:unknown):boolean {
+  return typeof syslog==='boolean'&&(quick+heartbeat>0||syslog)
+    &&(period===null||(typeof period==='number'&&Number.isInteger(period)&&period>=1&&period<=3600&&quick+heartbeat>0))
+}
+function validateSavedUnattendedPlan(scope:IntegerUnattendedScope,value:IntegerSavedUnattendedPlanResponse) {
+  if(!value||value.model!=='netconsole-v2-integer'||value.schema_version!==1
+    ||integerQuickPingIdText(value.site_id)!==String(scope.siteId)||value.launch_id!==scope.launchId
+    ||typeof value.schema_ready!=='boolean'||(!value.schema_ready&&value.plan!==null)
+    ||(value.plan===null?value.revision!==null:!validPlanRevision(value.revision)))throw new Error('已保存采集方案范围未确认')
+  if(value.plan===null)return value
+  const validReview=(rows:IntegerSavedPlanReviewedTarget[])=>Array.isArray(rows)&&rows.length<=64
+    &&rows.every(row=>!!row&&integerQuickPingIdText(row.device_id)!==null&&integerQuickPingIdText(row.address_id)!==null
+      &&(row.device_name===null||typeof row.device_name==='string'&&row.device_name.length>0&&row.device_name.length<=255)
+      &&(row.state==='READY'?!!row.device_name&&(row.role==='PRIMARY'||row.role==='BACKUP')&&typeof row.address==='string'&&row.address.length>0&&row.address.length<=45&&row.reason===null
+        :row.state==='UNAVAILABLE'&&row.address===null&&row.role===null&&typeof row.reason==='string'&&row.reason.length>0&&row.reason.length<=128))
+    &&new Set(rows.map(row=>String(row.device_id)+'/'+String(row.address_id))).size===rows.length
+  const plan=value.plan
+  if(!plan||!validReview(plan.quick_ping_targets)||!validReview(plan.heartbeat_targets)
+    ||!validSavedOptions(plan.quick_ping_targets.length,plan.heartbeat_targets.length,plan.syslog,plan.period_seconds))
+    throw new Error('已保存采集方案内容未确认')
+  return value
+}
+export async function getIntegerSavedUnattendedPlan(scope:IntegerUnattendedScope,signal?:AbortSignal){
+  return validateSavedUnattendedPlan(scope,await apiRequest<IntegerSavedUnattendedPlanResponse>(scopePath(scope,'plan'),{signal,coalesce:false}))
+}
+export async function saveIntegerUnattendedPlan(scope:IntegerUnattendedScope,plan:IntegerSavedUnattendedPlan,
+  expectedRevision:string|null,syslogRevision:string|null,signal?:AbortSignal){
+  const targetsValid=(rows:SavedPlanTarget[])=>Array.isArray(rows)&&rows.length<=64
+    &&rows.every(row=>!!row&&Object.keys(row).length===2&&validSavedId(row.device_id)&&validSavedId(row.address_id))
+    &&new Set(rows.map(row=>row.device_id+'/'+row.address_id)).size===rows.length
+  if(!targetsValid(plan.quick_ping_targets)||!targetsValid(plan.heartbeat_targets)
+    ||!validSavedOptions(plan.quick_ping_targets.length,plan.heartbeat_targets.length,plan.syslog,plan.period_seconds)
+    ||!(expectedRevision===null||validPlanRevision(expectedRevision))
+    ||(plan.syslog?!validPlanRevision(syslogRevision):syslogRevision!==null))throw new Error('请选择有效的采集方案')
+  const result=validateSavedUnattendedPlan(scope,await apiRequest<IntegerSavedUnattendedPlanResponse>(scopePath(scope,'plan'),{
+    method:'PUT',body:JSON.stringify({plan,expected_revision:expectedRevision,syslog_revision:syslogRevision}),signal,coalesce:false,
+  }))
+  const saved=result.plan
+  const idsMatch=(actual:IntegerSavedPlanReviewedTarget[],expected:SavedPlanTarget[])=>actual.length===expected.length
+    &&actual.every((row,i)=>row.state==='READY'&&String(row.device_id)===expected[i]?.device_id&&String(row.address_id)===expected[i]?.address_id)
+  if(!result.schema_ready||!saved||!idsMatch(saved.quick_ping_targets,plan.quick_ping_targets)||!idsMatch(saved.heartbeat_targets,plan.heartbeat_targets)
+    ||saved.syslog!==plan.syslog||saved.period_seconds!==plan.period_seconds)throw new Error('采集方案保存回读未确认')
   return result
 }

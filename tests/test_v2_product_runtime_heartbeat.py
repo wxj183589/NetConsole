@@ -362,6 +362,47 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
         assert len(hb)>=2 and len(qp)==2
         assert len([r for r in hb if r["outcome"]=="OBSERVED" and r["fact_count"]==1])==2
         assert all(r["current_address"]=="127.0.0.1" for r in hb)
+        # Select actual persisted device identity, not the displayed IP/name.
+        device_filter=query|{"device_id":str(hb[0]["device_id"])}
+        result=client.get(path,params=device_filter,headers=headers)
+        assert result.status_code==200,result.text
+        assert {r["task_id"] for r in result.json()["items"]}=={r["task_id"] for r in rows if r["device_id"]==hb[0]["device_id"]}
+        exact_filter=device_filter|{"address_id":str(hb[0]["address_id"]),"role":"BACKUP"}
+        result=client.get(path,params=exact_filter,headers=headers)
+        assert result.status_code==200,result.text
+        assert {r["task_id"] for r in result.json()["items"]}=={r["task_id"] for r in hb}
+        assert client.get(path,params=exact_filter|{"role":"PRIMARY"},headers=headers).json()["items"]==[]
+        assert client.get(path,params=device_filter|{"address_id":"22"},headers=headers).status_code==409
+        assert client.get(path,params=query|{"device_id":"01"},headers=headers).status_code==409
+        assert client.get(path,params=query|{"address_id":"22","role":"BACKUP"},headers=headers).status_code==409
+        assert client.get(path,params=exact_filter|{"requested_launch_id":launch},headers=headers).status_code==409
+        # Reading Raw after true new launch must not depend on a mounted owner.
+        from hashlib import sha256
+        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+        exact=next(r for r in hb if r["outcome"]=="OBSERVED")
+        assert exact["raw_receipt_sha256"] and all(r["raw_receipt_sha256"] is None for r in qp)
+        rawpath=f"{path}/{exact['task_id']}/raw"
+        rawquery=query|{"session_id":str(exact["session_id"]),"receipt_sha256":exact["raw_receipt_sha256"]}
+        raw=client.get(rawpath,params=rawquery,headers=headers)
+        assert raw.status_code==200,raw.text
+        assert raw.headers["content-type"]=="application/octet-stream"
+        assert raw.headers["x-netconsole-raw-receipt-sha256"]==exact["raw_receipt_sha256"]
+        assert raw.headers["x-netconsole-raw-payload-sha256"]==sha256(raw.content).hexdigest()
+        with restarted.hold_site() as (site,_,__):
+            indexed=read_collection_history_task(site,int(exact["task_id"]))
+        raw_file=leaf/"raw"/indexed.raw_locator
+        original=raw_file.read_bytes()
+        assert raw.content==original
+        assert client.get(rawpath,params=rawquery).status_code==401
+        for changed in ({"session_id":str(int(exact["session_id"])+1)},{"receipt_sha256":"d"*64},{"requested_launch_id":launch},{"site_id":str(int(query["site_id"])+1)}):
+            assert client.get(rawpath,params=rawquery|changed,headers=headers).status_code==409
+        assert client.get(rawpath,params=rawquery|{"extra":"1"},headers=headers).status_code==400
+        try:
+            raw_file.write_bytes(original+b"tamper")
+            assert client.get(rawpath,params=rawquery,headers=headers).status_code==409
+        finally:
+            raw_file.write_bytes(original)
+
         assert all(r["state"]=="COMPLETED" and r["fact_count"]==3 and
                    r["quick_ping_fact_evidence"]=="COMMITTED_HISTORY" and r["first_probe_received_at"]==_RAW_TIME
                    and r["last_probe_received_at"]==qp_times[-1] and r["admitted_at_ns"] is None

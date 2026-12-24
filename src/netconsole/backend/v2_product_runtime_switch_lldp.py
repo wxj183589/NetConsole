@@ -1,9 +1,14 @@
 """Ordinary switch LLDP requests reuse the existing native Raw-first owner."""
 from contextlib import closing, contextmanager
+from hashlib import sha256
+import json
 from dataclasses import dataclass
 from sqlite3 import DatabaseError
 
-from netconsole.application.rail_transit.v2_persistent_switch_lldp import ApprovedSwitchLldpSlot
+from netconsole.application.rail_transit.v2_persistent_switch_lldp import (
+    ApprovedSwitchLldpSlot, _switch_lldp_receipt, _verified_switch_lldp_raw, _RAW_LIMIT, _RECEIPT_LIMIT,
+)
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_integer_trackside_switch import IntegerTracksideSwitchRequest, _read_current_switch_address
 from netconsole.backend.v2_product_switch_lldp_approval import ProductSwitchLldpOwner
 from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator, BoundedSwitchPreparations
@@ -12,8 +17,9 @@ from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoord
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task,
+    read_collection_history, _read_completed_raw_binding,
 )
-from netconsole.repositories.v2_persistent_switch_lldp import _qualify, read_switch_lldp_current, _lldp_transaction_guard
+from netconsole.repositories.v2_persistent_switch_lldp import _qualify, _READ, read_switch_lldp_current, _lldp_transaction_guard
 from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target, preview_runtime_target
 
 
@@ -74,6 +80,9 @@ class RuntimeSwitchLldpOwner(RuntimeFiniteSshDrainOwner, ProductSwitchLldpOwner)
         with site.transaction_guard(), closing(site._open("static")) as db:
             if _read_current_switch_address(db, request) != (grant.slot.approved_address,):
                 raise PermissionError("runtime LLDP selected target changed")
+        from netconsole.application.rail_transit.v2_persistent_switch_ports import confirmed_switch_port_vendor
+        if confirmed_switch_port_vendor(site, request.device_id) != grant.slot.vendor:
+            raise PermissionError("runtime LLDP confirmed vendor changed")
         current = read_collection_task(site, grant.admission.task_id)
         if current is None or (current.session_id, current.operation, current.state) != (
             grant.admission.session_id, "SWITCH_LLDP", "ADMITTED",
@@ -116,6 +125,57 @@ def qualify_runtime_switch_lldp(site):
         _qualify(db, site.site_id)
 
 
+def _verify_native_lldp_current(site,root,held,row,target):
+    """Exact native terminal proof for the stored reported-neighbor snapshot.
+
+    LLDP holds the current facts in Dynamic and immutable evidence in the
+    existing collection History/Raw; it has no separate LLDP fact table.
+    Reparse original pinned bytes rather than inventing one.
+    """
+    device,address,source,generation,stamp,digest,neighbors_json=row
+    rows=read_collection_history(site,operation="SWITCH_LLDP",device_id=device,address_id=address,
+        after_observed_at_ns=stamp,before_observed_at_ns=stamp+1 if stamp<9223372036854775807 else None,limit=2)
+    if len(rows)!=1:
+        raise ValueError("LLDP Current terminal History not unique")
+    item=rows[0]
+    if (item.observed_at_ns,item.source_id,item.generation_id,item.role,item.outcome,item.raw_receipt_sha256)!=(
+        stamp,source,generation,target.role,"OBSERVED",digest) or type(item.fact_count) is not int or item.fact_count<0:
+        raise ValueError("LLDP Current terminal History unconfirmed")
+    locator=f"switch_lldp/session-{item.session_id}/1.raw"
+    if item.raw_locator!=locator:
+        raise ValueError("LLDP Current native Raw locator differs")
+    exact=_read_completed_raw_binding(site,operation=item.operation,locator=locator,source_id=source,generation_id=generation,
+        device_id=device,address_id=address,role=target.role,fact_count=item.fact_count,receipt_sha256=digest)
+    if exact!=item:
+        raise ValueError("LLDP Current Tasks/History proof changed")
+    folder=site.directory/"raw"/"switch_lldp"/f"session-{item.session_id}"
+    _pin_raw_object(root,folder.parent,held,directory=True)
+    _pin_raw_object(root,folder,held,directory=True)
+    raw,raw_id=_pin_raw_object(root,folder/"1.raw",held)
+    receipt,receipt_id=_pin_raw_object(root,folder/"1.receipt",held)
+    if (raw_id,receipt_id)!=(item.raw_file_id,item.receipt_file_id):
+        raise ValueError("LLDP Current native Raw identities differ")
+    payload=root.api.read_snapshot(raw,root.api.snapshot_length(raw,_RAW_LIMIT))
+    body=root.api.read_snapshot(receipt,root.api.snapshot_length(receipt,_RECEIPT_LIMIT))
+    if sha256(body).hexdigest()!=digest:
+        raise ValueError("LLDP Current native receipt digest differs")
+    metadata=json.loads(body)
+    vendor=metadata.get("vendor","H3C") if type(metadata) is dict else None
+    # The original vendor is recorded by the receipt, not assumed from a
+    # later edit to the device archive. Check the actual source-local ID too.
+    selected=resolve_runtime_target(site,device,address,source_id=source,generation_id=generation)
+    if (selected.kind,selected.role,selected.address)!=("switch",target.role,target.address):
+        raise ValueError("LLDP Current native target changed")
+    request=IntegerTracksideSwitchRequest(site.site_id,source,generation,selected.local_device_id,device,address,target.role)
+    if body!=_switch_lldp_receipt(request,target.address,item.session_id,payload,stamp,vendor=vendor):
+        raise ValueError("LLDP Current native Raw/receipt scope differs")
+    neighbors=_verified_switch_lldp_raw(payload,vendor)
+    if len(neighbors)!=item.fact_count or json.dumps(neighbors,sort_keys=True,separators=(",",":"),ensure_ascii=True)!=neighbors_json:
+        raise ValueError("LLDP Current differs from verified reported-neighbor Raw Facts")
+    if not site.active():
+        raise ValueError("LLDP Current lease ended")
+
+
 class ProductRuntimeSwitchLldpCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
     operations = frozenset({"SWITCH_LLDP"})
 
@@ -142,11 +202,16 @@ class ProductRuntimeSwitchLldpCoordinator(BoundedSwitchPreparations, RuntimeFini
         preview = runtime.preview_target(device_id, address_id)
         if preview.kind != "switch":
             raise PermissionError("runtime LLDP selection is not a switch")
+        from netconsole.application.rail_transit.v2_persistent_switch_ports import confirmed_switch_port_vendor
+        with runtime.hold_site() as (site, _, __):
+            vendor = confirmed_switch_port_vendor(site, device_id)
         allocated = runtime.allocate_target(device_id, address_id, self.operation)
         with runtime.hold_site() as (site, root, held), runtime.hold_local_source(site) as identity:
             target = resolve_runtime_target(site, device_id, address_id, source_id=identity.source_id, generation_id=identity.generation_id)
             if target != allocated or target.kind != preview.kind or (target.address, target.role) != (preview.address, preview.role):
                 raise PermissionError("runtime LLDP selected target changed during allocation")
+            if confirmed_switch_port_vendor(site, device_id) != vendor:
+                raise PermissionError("runtime LLDP confirmed vendor changed during allocation")
             qualify_runtime_switch_lldp(site)
             request = IntegerTracksideSwitchRequest(
                 site.site_id, target.source_id, target.generation_id, target.local_device_id,
@@ -162,7 +227,7 @@ class ProductRuntimeSwitchLldpCoordinator(BoundedSwitchPreparations, RuntimeFini
                 )
                 slot = ApprovedSwitchLldpSlot(
                     p.reservation, request, target.address, admitted.session_id, p.dynamic_file_id,
-                    directory, raw, receipt, static_file_id=p.static_file_id,
+                    directory, raw, receipt, static_file_id=p.static_file_id, vendor=vendor,
                 )
                 binding = RuntimeSwitchLldpBinding(slot, runtime.launch_id, admitted)
             except BaseException as exc:
@@ -180,7 +245,35 @@ class ProductRuntimeSwitchLldpCoordinator(BoundedSwitchPreparations, RuntimeFini
             latest = self._latest(device_id, address_id)
         if latest and latest.unattended_state in {"BUSY", "DRAIN_UNCONFIRMED"}:
             raise RuntimeError("runtime LLDP Current waits for confirmed drain")
-        with self._admission.hold_site() as (site, _, __):
-            if preview_runtime_target(site, device_id, address_id).kind != "switch":
+        from netconsole.backend.v2_product_local_source import hold_profile
+        from netconsole.repositories.v2_persistent_collector_source import read_local_source_identity
+        runtime=self._admission
+        with runtime.hold_site() as (site,root,held),site.transaction_guard():
+            target=preview_runtime_target(site,device_id,address_id)
+            if target.kind!="switch":
                 raise PermissionError("runtime LLDP read is not a registered switch")
-            return read_switch_lldp_current(site, device_id=device_id, address_id=address_id, limit=limit, cursor=cursor)
+            current=read_switch_lldp_current(site,device_id=device_id,address_id=address_id,limit=limit,cursor=cursor)
+            if current["status"]=="absent":
+                return current
+            with closing(site._open("dynamic")) as db:
+                _qualify(db,site.site_id)
+                row=db.execute(_READ,(device_id,address_id)).fetchone()
+            if row is None or str(row[4])!=current["observed_at_ns"]:
+                raise ValueError("LLDP Current changed during verification")
+            # Independent machine return keeps its already established
+            # reader; this correction concerns registered local capture.
+            with hold_profile(runtime) as (_,__,local,file_id):
+                if local is None:
+                    if runtime._local_profile_id is not None:
+                        raise ValueError("LLDP Current local source profile disappeared")
+                elif (local.state!="COMMITTED" or file_id!=runtime._local_profile_id
+                      or not read_local_source_identity(site,local.source_id,local.generation_id,local.name)):
+                    raise ValueError("LLDP Current local source profile differs")
+                elif row[2]==local.source_id:
+                    if row[3]!=local.generation_id:
+                        raise ValueError("LLDP Current local generation differs")
+                    try:
+                        _verify_native_lldp_current(site,root,held,row,target)
+                    except PermissionError as exc:
+                        raise ValueError("LLDP Current terminal evidence unconfirmed") from exc
+            return current

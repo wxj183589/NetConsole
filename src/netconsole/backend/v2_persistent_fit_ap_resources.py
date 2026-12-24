@@ -8,6 +8,9 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourceOwner
 from netconsole.core.v2_integer_identity import encode_id, require_id
+from netconsole.parsers.h3c.ac.state_mapper import (
+    FIT_AP_RUNNING_STATE_DISPLAYS, FIT_AP_RUNNING_STATE_TOKENS, STATE_DISPLAY, normalize_fit_ap_state_token,
+)
 from netconsole.repositories.v2_persistent_fit_ap_resources import read_fit_ap_resource_current
 
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -20,6 +23,33 @@ def _id(value: str) -> int:
         return require_id(int(value))
     except ValueError:
         raise HTTPException(400, "invalid integer AC resource identity", headers=_NO_STORE) from None
+
+
+def _reported_states(items: list[dict]) -> dict[str, int]:
+    """Count only explicit AP state in the selected immutable AC observation.
+
+    Radio Up/Down and supplemental address-only rows are not AP online
+    evidence. H3C joining/configuration/idle states are kept separate from
+    explicit offline reports; unrecognized or conflicting evidence is unknown.
+    """
+    counts = {"running": 0, "offline": 0, "other_known": 0, "unknown": 0}
+    for item in items:
+        categories = set()
+        for key in ("state_raw", "state"):
+            value = item.get(key)
+            if type(value) is not str or not value.strip():
+                continue
+            token = normalize_fit_ap_state_token(value)
+            if token in FIT_AP_RUNNING_STATE_TOKENS or value.strip().casefold() in FIT_AP_RUNNING_STATE_DISPLAYS:
+                categories.add("running")
+            elif token in {"OFFLINE", "DOWN"} or value.strip() == "离线":
+                categories.add("offline")
+            elif token in STATE_DISPLAY or token == "IDLE":
+                categories.add("other_known")
+            else:
+                categories.add("unknown")
+        counts[next(iter(categories)) if len(categories) == 1 else "unknown"] += 1
+    return counts
 
 
 def install_persistent_fit_ap_resources_route(
@@ -91,6 +121,40 @@ def install_persistent_fit_ap_resources_route(
         return Response(payload,media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",headers={**_NO_STORE,
             "Content-Disposition":'attachment; filename="netconsole-v2-ac-observation.xlsx"',"Content-Length":str(len(payload))})
 
+    @app.get("/api/v2/integer/catalog/ac-fit-ap-resources/unauthenticated")
+    def current_unauthenticated(request:Request,response:Response,site_id:str,requested_launch_id:str,
+            ac_id:str,address_id:str,role:str,address:str,source_id:str,generation_id:str,observed_at_ns:str,evidence:str,
+            offset:int=Query(0,ge=0,le=1_000_000),limit:int=Query(100,ge=1,le=1000)) -> dict:
+        response.headers.update(_NO_STORE)
+        if getattr(request.state,"desktop_session_authenticated",False) is not True:
+            raise HTTPException(401,"desktop session required",headers=_NO_STORE)
+        if (site_id,requested_launch_id)!=(str(site.site_id),launch_id):
+            raise HTTPException(409,"AC unauthenticated scope changed",headers=_NO_STORE)
+        keys=[key for key,_ in request.query_params.multi_items()]
+        required={"site_id","requested_launch_id","ac_id","address_id","role","address","source_id","generation_id","observed_at_ns","evidence"}
+        if not required<=set(keys) or set(keys)-required-{"offset","limit"} or len(keys)!=len(set(keys)):
+            raise HTTPException(400,"exact AC unauthenticated scope required",headers=_NO_STORE)
+        if role not in {"PRIMARY","BACKUP"} or re.fullmatch("[a-f0-9]{64}",evidence) is None or len(address)>45:
+            raise HTTPException(400,"invalid AC unauthenticated scope",headers=_NO_STORE)
+        if runtime_owner is None or not site.active():
+            raise HTTPException(503,"native AC unauthenticated read scope unavailable",headers=_NO_STORE)
+        ac,endpoint,source,generation,stamp=map(_id,(ac_id,address_id,source_id,generation_id,observed_at_ns))
+        try:
+            report=runtime_owner.read_unauthenticated(ac_id=ac,address_id=endpoint,role=role,address=address,
+                source_id=source,generation_id=generation,observed_at_ns=stamp,evidence=evidence)
+        except PermissionError:
+            raise HTTPException(409,"AC unauthenticated selected evidence changed",headers=_NO_STORE) from None
+        except (OSError,sqlite3.DatabaseError,ValueError,TypeError,RuntimeError):
+            raise HTTPException(503,"AC unauthenticated evidence unavailable",headers=_NO_STORE) from None
+        total=len(report["items"]) if report["status"]=="observed" else None
+        if offset and (total is None or offset>=total):
+            raise HTTPException(409,"AC unauthenticated page scope changed",headers=_NO_STORE)
+        end=0 if total is None else min(offset+limit,total)
+        return {"site_id":encode_id(site.site_id),"launch_id":launch_id,"ac_id":encode_id(ac),"address_id":encode_id(endpoint),
+            "role":role,"address":address,"source_id":encode_id(source),"generation_id":encode_id(generation),
+            "observed_at_ns":str(stamp),"evidence":evidence,"status":report["status"],"reason":report["reason"],
+            "items":report["items"][offset:end],"total_count":total,"next_offset":end if total is not None and end<total else None}
+
     @app.get("/api/v2/integer/catalog/ac-fit-ap-resources")
     def ac_fit_ap_resources(
         request: Request, response: Response, site_id: str, requested_launch_id: str,
@@ -133,5 +197,6 @@ def install_persistent_fit_ap_resources_route(
             "generation_id": None if current.get("generation_id") is None else encode_id(current["generation_id"]),
             "observed_at_ns": None if current.get("observed_at_ns") is None else str(current["observed_at_ns"]),
             "evidence": current.get("evidence"), "items": current["items"][offset:end],
+            "reported_states": _reported_states(current["items"]) if observation is not None else None,
             "total_count": total, "next_cursor": f"{observation}:{end}" if end < total else None,
         }

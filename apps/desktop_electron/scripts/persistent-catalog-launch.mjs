@@ -437,6 +437,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let acMeshCredentialScope
   let runtimeCollectionOperations = []
   let localSshConfiguration = false
+  let meshCycleAvailable = false
   let runtimeTerminalEnabled = false
   let siteId = fixedSelection ? undefined : validated.siteId
   const requestedLaunchId = randomBytes(16).toString('hex')
@@ -876,6 +877,17 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     // request. Never recover by adopting whichever older group is visible.
     return result === 'unconfirmed' ? Object.freeze({status:'unconfirmed',batchId:requestId}) : result
   }
+  async function startMeshCycle(request) {
+    if (!meshCycleAvailable || !localSshConfiguration || !runtimeCollectionOperations.includes(request.operation)) return 'failed'
+    const requestId=randomBytes(16).toString('hex')
+    const line=JSON.stringify({command:'start-mesh-cycle',request_id:requestId,site_id:siteId,launch_id:launchId,
+      operation:request.operation,...(request.targets?{targets:request.targets}:{target:request.target}),period_seconds:request.periodSeconds})+'\n'
+    if(line.length>2048)return 'failed'
+    return runtimePrivateAction(line,'mesh-cycle-start',requestId,15000,msg=>{
+      if(!['accepted','failed'].includes(msg.status))throw new Error('Invalid Mesh-Link cycle start response')
+      return msg.status==='accepted'?Object.freeze({status:'accepted',cycleId:requestId}):'failed'
+    })
+  }
   async function startConfigBatch(targets) {
     if (!runtimeCollectionOperations.includes('config-snapshot') || !localSshConfiguration || !Array.isArray(targets)
       || !targets.length || targets.length > 64) return 'failed'
@@ -996,8 +1008,9 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         try { return await collectApprovedFitApOptical(`http://127.0.0.1:${announced}`, token, scope, requestId, fetch, operation) }
         catch { return { status: 'unconfirmed' } }
       },
-      ...(['fit-ap','switch-lldp','switch-port-inventory','ac-fit-ap-resources','mr-mesh-link','mr-mesh-switch-history','ac-mesh-link'].includes(operation) ? {recover:async()=>{
-        if(!requested||shutdown.requested()||childExited||protocolFailure)return false
+      ...(['fit-ap','switch-lldp','switch-port-inventory','ac-fit-ap-resources','mr-mesh-link','mr-mesh-switch-history','ac-mesh-link'].includes(operation) ? {recover:async(allowPrepared=false)=>{
+        const meshPrepared=allowPrepared===true&&['mr-mesh-link','mr-mesh-switch-history','ac-mesh-link'].includes(operation)
+        if((!requested&&!meshPrepared)||shutdown.requested()||childExited||protocolFailure)return false
         const optical=operation==='fit-ap'
         const acResources=operation==='ac-fit-ap-resources'
         const targetKey=optical?'fit_ap_id':acResources?'ac_id':'device_id'
@@ -1013,9 +1026,36 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           })
           if(!response.ok||response.headers.get('cache-control')!=='no-store')return false
           const result=await readBoundBody(response)
-          return result?.site_id===siteId&&result?.launch_id===launchId&&result?.[targetKey]===deviceId
+          const drained=result?.site_id===siteId&&result?.launch_id===launchId&&result?.[targetKey]===deviceId
             &&result?.address_id===addressId&&result?.status==='drained'
+          if(drained&&!requested)cancelled=true
+          return drained
         }catch{return false}
+      }} : {}),
+      ...(['switch-lldp','switch-port-inventory'].includes(operation) ? {stop:async()=>{
+        if(shutdown.requested()||childExited||protocolFailure)return undefined
+        cancelled=true
+        const port=operation==='switch-port-inventory'
+        const query=new URLSearchParams({site_id:siteId,requested_launch_id:launchId,device_id:deviceId,address_id:addressId})
+        try{
+          const response=await fetch(`http://127.0.0.1:${announced}/api/v2/integer/catalog/${operation}/collect/stop?`+query,{
+            method:'POST',redirect:'error',signal:AbortSignal.timeout(10000),
+            headers:{'X-NetConsole-Session':token,[port?'X-NetConsole-Switch-Port-Request':'X-NetConsole-Switch-Request']:requestId},
+          })
+          if(![200,202].includes(response.status)||response.headers.get('cache-control')!=='no-store')return undefined
+          const proof=await readBoundBody(response)
+          if(String(proof?.site_id)!==siteId||proof.launch_id!==launchId||String(proof.device_id)!==deviceId
+            ||String(proof.address_id)!==addressId||proof.operation!==(port?'SWITCH_PORT_INVENTORY':'SWITCH_LLDP')
+            ||!canonicalSite(String(proof.task_id))||!canonicalSite(String(proof.session_id))
+            ||!['ADMITTED','DISPATCH_CLAIMED','RUNNING','COMPLETED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(proof.state)
+            ||!(proof.outcome===null||['OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(proof.outcome))
+            ||!(proof.fact_count===null||Number.isSafeInteger(proof.fact_count)&&proof.fact_count>=0)
+            ||!(proof.raw_receipt_sha256===null||typeof proof.raw_receipt_sha256==='string'&&/^[a-f0-9]{64}$/.test(proof.raw_receipt_sha256))
+            ||proof.drain!==(response.status===200?'DRAINED':'DRAIN_PENDING')
+            ||proof.drain==='DRAINED'&&!['COMPLETED','RAW_ONLY','FAILED','CANCELLED'].includes(proof.state))return undefined
+          return Object.freeze({task_id:String(proof.task_id),session_id:String(proof.session_id),state:proof.state,outcome:proof.outcome,
+            fact_count:proof.fact_count,raw_receipt_sha256:proof.raw_receipt_sha256,drain:proof.drain})
+        }catch{return undefined}
       }} : {}),
       cancel: async () => {
         if (cancelled || requested) return 'unconfirmed'
@@ -1179,6 +1219,11 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               }
               runtimeCollectionOperations = Object.freeze([...operations])
             }
+            if (msg.runtime_mesh_cycle !== undefined) {
+              if (surface!=='product'||copyReadonly||msg.runtime_mesh_cycle!==true||!localSshConfiguration||
+                !runtimeCollectionOperations.some(operation=>['mr-mesh-link','ac-mesh-link'].includes(operation))) throw new Error('Invalid trusted Mesh-Link cycle capability')
+              meshCycleAvailable=true
+            }
             if (msg.import_site_id !== undefined || msg.import_preview !== undefined) {
               if (!canonicalSite(msg.import_site_id) || choices.includes(msg.import_site_id)) {
                 throw new Error('Invalid approved Static import target')
@@ -1273,14 +1318,14 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId) {
             if (msg.status==='preview' && msg.preview_id===actionPending.requestId && Object.keys(msg).length===5) {
               const p=msg.preview
-              const allowed=['organizations','devices','management_addresses','ports','fit_ap_ac','rail_segments','fit_ap_segments','vehicles','device_metadata','device_renames','device_retirements','organization_renames','organization_retirements','site_renames','device_metadata_confirmations','device_metadata_updates','fit_ap_ac_confirmations','fit_ap_segment_confirmations']
+              const allowed=['organizations','devices','management_addresses','ports','fit_ap_ac','rail_segments','fit_ap_segments','vehicles','device_metadata','device_renames','device_retirements','organization_renames','organization_retirements','unattended_plan_changes','site_renames','device_metadata_confirmations','device_metadata_updates','fit_ap_ac_confirmations','fit_ap_segment_confirmations']
               if (!p || !['base_snapshot_sha256,counts,site_id,target_snapshot_sha256','base_snapshot_sha256,counts,review,site_id,target_snapshot_sha256'].includes(Object.keys(p).sort().join(',')) ||
                   p.site_id!==siteId || !/^[0-9a-f]{64}$/.test(p.base_snapshot_sha256) || !/^[0-9a-f]{64}$/.test(p.target_snapshot_sha256) ||
                   p.base_snapshot_sha256===p.target_snapshot_sha256 || !p.counts || Array.isArray(p.counts) ||
                   Object.keys(p.counts).length===0 || Object.keys(p.counts).some(k=>!allowed.includes(k) || !Number.isSafeInteger(p.counts[k]) || p.counts[k]<1) ||
-                  Object.values(p.counts).reduce((a,b)=>a+b,0)>50000 || (p.review!==undefined&&(!Array.isArray(p.review)||p.review.length>8||p.review.some(r=>!Array.isArray(r)||r.length!==3||!['device_renames','device_retirements','organization_renames','organization_retirements','site_renames','device_metadata_confirmations','device_metadata_updates','fit_ap_ac_confirmations','fit_ap_segment_confirmations'].includes(r[0])||!r.slice(1).every(n=>typeof n==='string'&&[...n].length<=255))))) throw new Error('Invalid selected Static upgrade preview')
+                  Object.values(p.counts).reduce((a,b)=>a+b,0)>50000 || (p.review!==undefined&&(!Array.isArray(p.review)||p.review.length>8||p.review.some(r=>!Array.isArray(r)||r.length!==3||!['device_renames','device_retirements','organization_renames','organization_retirements','unattended_plan_changes','site_renames','device_metadata_confirmations','device_metadata_updates','fit_ap_ac_confirmations','fit_ap_segment_confirmations'].includes(r[0])||!r.slice(1).every(n=>typeof n==='string'&&[...n].length<=255))))) throw new Error('Invalid selected Static upgrade preview')
               settleAction(Object.freeze({previewId:msg.preview_id,preview:Object.freeze({...p,counts:Object.freeze({...p.counts})})}))
-            } else if (['exists','failed'].includes(msg.status)&&Object.keys(msg).length===3) settleAction(msg.status)
+            } else if (['exists','failed','unchanged'].includes(msg.status)&&Object.keys(msg).length===3) settleAction(msg.status)
             else protocolFailure=true
           } else if (!actionUncertain) protocolFailure=true
         } else if (msg?.event === 'static-selected-preview') {
@@ -1295,7 +1340,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         } else if (['static-export', 'static-selected-export', 'static-upgrade-export','static-upgrade-apply','trackside-ap-export', 'static-import', 'static-selected-import', 'machine-transfer-export',
           'machine-transfer-import', 'fit-ap-credential', 'switch-lldp-credential',
           'switch-port-inventory-credential', 'ac-fit-ap-resources-credential', 'mr-mesh-link-credential', 'mr-mesh-switch-history-credential', 'ac-mesh-link-credential', 'config-snapshot-credential',
-          'runtime-collection-prepare', 'runtime-collection-cancel', 'config-schema-prepare', 'selected-stopped-copy-prepare', 'selected-copy-reader-preview','copy-recovery-preview','copy-recovery-apply', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'runtime-sftp-upload-prepare', 'runtime-sftp-directory-prepare','runtime-sftp-rename-prepare','runtime-sftp-delete-prepare', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared', 'start-fit-ap-batch', 'config-batch-start', 'ac-resource-batch-start'].includes(msg?.event)) {
+          'runtime-collection-prepare', 'runtime-collection-cancel', 'config-schema-prepare', 'selected-stopped-copy-prepare', 'selected-copy-reader-preview','copy-recovery-preview','copy-recovery-apply', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'runtime-sftp-upload-prepare', 'runtime-sftp-directory-prepare','runtime-sftp-rename-prepare','runtime-sftp-delete-prepare', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared', 'start-fit-ap-batch', 'config-batch-start', 'mesh-cycle-start', 'ac-resource-batch-start'].includes(msg?.event)) {
           const success = ['static-export', 'static-selected-export', 'static-upgrade-export', 'trackside-ap-export', 'machine-transfer-export'].includes(msg.event)
             ? 'saved' : ['static-import', 'static-selected-import', 'static-upgrade-apply', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
           const runtimeStatuses = msg.event==='copy-recovery-preview'?['prepared','exists','failed']:msg.event==='copy-recovery-apply'?['saved','exists','failed','unconfirmed']:['runtime-sftp-upload-prepare','runtime-sftp-directory-prepare','runtime-sftp-rename-prepare','runtime-sftp-delete-prepare'].includes(msg.event)?['prepared','exists','failed']:['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare','selected-stopped-copy-prepare','selected-copy-reader-preview'].includes(msg.event) ? ['prepared','failed']
@@ -1431,6 +1476,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             ...(localSshConfiguration && runtimeCollectionOperations.includes('fit-ap') ? { startOpticalBatch } : {}),
             ...(localSshConfiguration && runtimeCollectionOperations.includes('ac-fit-ap-resources') ? { startAcResourceBatch } : {}),
             ...(localSshConfiguration && runtimeCollectionOperations.includes('config-snapshot') ? { startConfigBatch } : {}),
+            ...(meshCycleAvailable ? { startMeshCycle } : {}),
             ...(localSshConfiguration ? {
               localSshStatus: (deviceId,addressId) => localSshAction('local-ssh-status',deviceId,addressId),
               saveLocalSsh: (scope,credentials) => localSshAction('local-ssh-save',scope.device_id,scope.address_id,{

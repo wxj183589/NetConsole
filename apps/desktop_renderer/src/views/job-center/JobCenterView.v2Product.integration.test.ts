@@ -8,11 +8,13 @@ const scope = { siteId: '41', launchId: 'a'.repeat(32) }
 const mocks = vi.hoisted(() => ({
   getRuntimeConfig: vi.fn(),
   getIntegerUnattendedTasks: vi.fn(),
+  getIntegerUnattendedStatus:vi.fn(),
   getIntegerRuntimeReady: vi.fn(),
   stopIntegerUnattended: vi.fn(),
   cancelIntegerFiniteTask: vi.fn(),
   stopIntegerHeartbeatWindow: vi.fn(),
   stopIntegerSyslogRun: vi.fn(),
+  stopOpticalBatch: vi.fn(),
   downloadBackendResource: vi.fn(),
   apiRequest: vi.fn(),
   confirm: vi.fn(),
@@ -25,11 +27,13 @@ vi.mock('../../platform/runtime', () => ({
 }))
 vi.mock('../../api/v2IntegerUnattended', () => ({
   getIntegerUnattendedTasks: mocks.getIntegerUnattendedTasks,
+  getIntegerUnattendedStatus:mocks.getIntegerUnattendedStatus,
   stopIntegerUnattended: mocks.stopIntegerUnattended,
   cancelIntegerFiniteTask: mocks.cancelIntegerFiniteTask,
   stopIntegerHeartbeatWindow: mocks.stopIntegerHeartbeatWindow,
   stopIntegerSyslogRun: mocks.stopIntegerSyslogRun,
 }))
+vi.mock('../../api/v2OpticalBatch',()=>({stopOpticalBatch:mocks.stopOpticalBatch}))
 vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(), getIntegerRuntimeReady: mocks.getIntegerRuntimeReady }))
 vi.mock('../../api/client', () => ({
   apiRequest: mocks.apiRequest,
@@ -90,6 +94,7 @@ describe('JobCenterView V2 product integration', () => {
     vi.clearAllMocks()
     mocks.getRuntimeConfig.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: scope })
     mocks.getIntegerUnattendedTasks.mockResolvedValue(snapshot())
+    mocks.getIntegerUnattendedStatus.mockResolvedValue(snapshot())
     mocks.getIntegerRuntimeReady.mockResolvedValue({
       model:'netconsole-v2-integer',schema_version:1,site_id:scope.siteId,launch_id:scope.launchId,status:'ready',
       collection_finite_budget:{dispatched_slots:2,pending_tickets:1,max_active_slots:2,max_admitted_tickets:4,
@@ -155,12 +160,12 @@ describe('JobCenterView V2 product integration', () => {
     await acRow.get('button').trigger('click')
     await flushPromises()
     expect(mocks.downloadBackendResource).toHaveBeenNthCalledWith(1, {
-      apiPath: '/api/v2/integer/collection-history/14/raw', query: { site_id: scope.siteId, requested_launch_id: scope.launchId },
-      suggestedName: 'NetConsole-V2-MR Mesh-Link-14.raw',
+      apiPath: '/api/v2/integer/tasks/history/14/raw', query: { site_id: scope.siteId, requested_launch_id: scope.launchId, session_id:'15',receipt_sha256:'f'.repeat(64) },
+      suggestedName: 'NetConsole-V2-MR_MESH_LINK-14.raw',
     })
     expect(mocks.downloadBackendResource).toHaveBeenNthCalledWith(2, {
-      apiPath: '/api/v2/integer/collection-history/24/raw', query: { site_id: scope.siteId, requested_launch_id: scope.launchId },
-      suggestedName: 'NetConsole-V2-AC Mesh-Link-24.raw',
+      apiPath: '/api/v2/integer/tasks/history/24/raw', query: { site_id: scope.siteId, requested_launch_id: scope.launchId, session_id:'25',receipt_sha256:'e'.repeat(64) },
+      suggestedName: 'NetConsole-V2-AC_MESH_LINK-24.raw',
     })
 
     await wrapper.get('[data-testid="v2-task-refresh"]').trigger('click')
@@ -170,6 +175,33 @@ describe('JobCenterView V2 product integration', () => {
     expect(refreshedAcRow.text()).toContain('Session 25')
     expect(wrapper.findAll('tr').find(row => row.text().includes('MR Mesh-Link'))!.text()).toContain('Raw receipt SHA-256')
     wrapper.unmount()
+  })
+
+  it('uses safe native Save name for AC resources, suppresses unavailable Raw and distinguishes started from saved',async()=>{
+    const live=snapshot()
+    const ac=live.other_runs.find(run=>run.owner==='ac_fit_ap_resources')!.tasks[0]!
+    Object.assign(ac,{raw_receipt_sha256:'a'.repeat(64)})
+    const lldp=live.other_runs.find(run=>run.owner==='switch_lldp')!.tasks[0]!
+    Object.assign(lldp,{state:'RUNNING',outcome:null,fact_count:null,raw_receipt_sha256:null})
+    mocks.getIntegerUnattendedTasks.mockResolvedValue(live)
+    mocks.downloadBackendResource.mockResolvedValueOnce({status:'started'}).mockResolvedValueOnce({status:'cancelled'}).mockResolvedValueOnce({status:'saved'})
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    try{
+      await flushPromises()
+      const running=wrapper.findAll('tr').find(row=>row.text().includes('Task 18'))!
+      expect(running.text()).not.toContain('回放 Raw')
+      expect(running.text()).toContain('未登记可核证 Raw')
+      const row=wrapper.findAll('tr').find(row=>row.text().includes('Task 16'))!
+      const button=row.findAll('button').find(item=>item.text()==='回放 Raw')!
+      await button.trigger('click');await flushPromises()
+      const request=mocks.downloadBackendResource.mock.calls.at(-1)![0]
+      expect(request).toEqual({apiPath:'/api/v2/integer/tasks/history/16/raw',query:{site_id:scope.siteId,requested_launch_id:scope.launchId,session_id:'17',receipt_sha256:'a'.repeat(64)},suggestedName:'NetConsole-V2-AC_FIT_AP_RESOURCES-16.raw'})
+      expect(wrapper.get('[data-testid="v2-current-raw-notice"]').text()).toContain('保存未确认')
+      await button.trigger('click');await flushPromises()
+      expect(wrapper.get('[data-testid="v2-current-raw-notice"]').text()).toContain('已取消')
+      await button.trigger('click');await flushPromises()
+      expect(wrapper.get('[data-testid="v2-current-raw-notice"]').text()).toContain('已校验并保存')
+    }finally{wrapper.unmount()}
   })
 
   it('retains task evidence when the independent resource scope is unconfirmed', async () => {
@@ -208,9 +240,9 @@ describe('JobCenterView V2 product integration', () => {
     await flushPromises()
 
     expect(mocks.downloadBackendResource).toHaveBeenCalledWith({
-      apiPath: '/api/v2/integer/collection-history/12/raw',
-      query: { site_id: scope.siteId, requested_launch_id: scope.launchId },
-      suggestedName: 'NetConsole-V2-Heartbeat-12.raw',
+      apiPath: '/api/v2/integer/tasks/history/12/raw',
+      query: { site_id: scope.siteId, requested_launch_id: scope.launchId,session_id:'13',receipt_sha256:'d'.repeat(64) },
+      suggestedName: 'NetConsole-V2-HEARTBEAT-12.raw',
     })
     wrapper.unmount()
   })
@@ -265,14 +297,69 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it('keeps exact individual stop retry available despite slow evidence and prevents duplicate confirmation',async()=>{
+    const live=snapshot()
+    Object.assign(live.other_runs.find(item=>item.owner==='heartbeat')!,{individual_stop_available:true,target:{address:'192.0.2.1',role:'PRIMARY'}})
+    mocks.getIntegerUnattendedTasks.mockResolvedValue(live)
+    mocks.stopIntegerHeartbeatWindow.mockResolvedValue({drain:'DRAIN_PENDING',native_state:'DRAIN_UNCONFIRMED'})
+    let confirmRelease!:(value:boolean)=>void
+    let evidenceRelease!:(value:ReturnType<typeof snapshot>)=>void
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    try{
+      await flushPromises()
+      mocks.confirm.mockReturnValueOnce(new Promise(resolve=>confirmRelease=resolve))
+      mocks.getIntegerUnattendedTasks.mockReturnValueOnce(new Promise(resolve=>evidenceRelease=resolve))
+      const button=wrapper.get('[data-testid="v2-heartbeat-window-stop"]')
+      await button.trigger('click')
+      await button.trigger('click')
+      expect(mocks.confirm).toHaveBeenCalledTimes(1)
+      expect(mocks.stopIntegerHeartbeatWindow).not.toHaveBeenCalled()
+      confirmRelease(true);await flushPromises()
+      expect(button.attributes('disabled')).toBeUndefined()
+      await button.trigger('click');await flushPromises()
+      expect(mocks.stopIntegerHeartbeatWindow).toHaveBeenCalledTimes(2)
+      expect(mocks.stopIntegerHeartbeatWindow).toHaveBeenLastCalledWith(scope,'11')
+      expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+      evidenceRelease(live);await flushPromises()
+    }finally{confirmRelease?.(false);evidenceRelease?.(live);wrapper.unmount()}
+  })
+
+  it('does not let delayed task evidence re-enable a verified stopped target or disable its sibling',async()=>{
+    const live={...snapshot(),heartbeat_batch_windows:[
+      {run_id:'55',address:'192.0.2.55',role:'PRIMARY',state:'RUNNING',individual_stop_available:true},
+      {run_id:'56',address:'192.0.2.56',role:'BACKUP',state:'RUNNING',individual_stop_available:true},
+    ]}
+    mocks.getIntegerUnattendedTasks.mockResolvedValue(live)
+    mocks.stopIntegerHeartbeatWindow.mockResolvedValue({drain:'DRAINED',native_state:'STOPPED'})
+    let release!:(value:typeof live)=>void
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    try{
+      await flushPromises()
+      mocks.getIntegerUnattendedTasks.mockReturnValueOnce(new Promise(resolve=>release=resolve))
+      const controls=wrapper.findAll('[data-testid="v2-heartbeat-batch-window-stop"]')
+      await controls[0]!.trigger('click');await flushPromises()
+      expect(controls[0]!.attributes('disabled')).toBeDefined()
+      expect(controls[0]!.text()).toBe('退出已确认')
+      expect(controls[1]!.attributes('disabled')).toBeUndefined()
+      release(live);await flushPromises()
+      expect(controls[0]!.attributes('disabled')).toBeDefined()
+      await controls[0]!.trigger('click');await controls[1]!.trigger('click');await flushPromises()
+      expect(mocks.stopIntegerHeartbeatWindow).toHaveBeenCalledTimes(2)
+      expect(mocks.stopIntegerHeartbeatWindow).toHaveBeenLastCalledWith(scope,'56')
+    }finally{release?.(live);wrapper.unmount()}
+  })
+
   it('stops unified TCP/UDP Syslog run, not a segment or unrelated owner',async()=>{
     const live=snapshot()
     live.other_runs.push({owner:'syslog',identity_origin:'HOST_BOUND_RUN',run_id:'30',session_id:'31',tasks_binding:'READ',tasks:[{task_id:'32',session_id:'31',operation:'SYSLOG',state:'RUNNING',outcome:null,fact_count:null}]} as any)
-    Object.assign(live.other_runs.at(-1)!,{individual_stop_available:true})
+    Object.assign(live.other_runs.at(-1)!,{individual_stop_available:true,tasks_total_count:160,tasks_has_more:true,
+      tasks:Array.from({length:128},(_,i)=>({task_id:String(33+i),session_id:'31',operation:'SYSLOG',state:'RUNNING',outcome:null,fact_count:null}))})
     mocks.getIntegerUnattendedTasks.mockResolvedValue(live)
     mocks.stopIntegerSyslogRun.mockResolvedValue({drain:'DRAIN_PENDING',archive_confirmed:false})
     const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
     await flushPromises()
+    expect(wrapper.get('[data-testid="v2-syslog-task-preview"]').text()).toContain('160 条')
+    expect(wrapper.get('[data-testid="v2-syslog-task-preview"]').text()).toContain('最近 128 条')
     await wrapper.get('[data-testid="v2-syslog-run-stop"]').trigger('click')
     await flushPromises()
     expect(mocks.stopIntegerSyslogRun).toHaveBeenCalledExactlyOnceWith(scope,'30','31')
@@ -296,6 +383,58 @@ describe('JobCenterView V2 product integration', () => {
     await flushPromises()
     expect(mocks.cancelIntegerFiniteTask).toHaveBeenCalledExactlyOnceWith(scope,{taskId:'40',sessionId:'41',operation:'FIT_AP_OPTICAL'})
     expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('retains FAILED optical status and replays only exactly sealed Raw',async()=>{
+    const live=snapshot()
+    const sealed={task_id:'51',session_id:'52',operation:'FIT_AP_OPTICAL',state:'FAILED',outcome:'FAILED',fact_count:null,raw_receipt_sha256:'a'.repeat(64),individual_cancel_available:false}
+    const absent={...sealed,task_id:'53',session_id:'54',raw_receipt_sha256:null}
+    mocks.getIntegerUnattendedTasks.mockResolvedValue({...live,optical_tasks:[sealed,absent]})
+    mocks.downloadBackendResource.mockResolvedValue({status:'saved'})
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    const first=wrapper.findAll('tbody tr').find(row=>row.text().includes('Task 51'))!
+    const second=wrapper.findAll('tbody tr').find(row=>row.text().includes('Task 53'))!
+    expect(first.text()).toContain('FAILED')
+    expect(second.text()).toContain('FAILED')
+    expect(second.text()).not.toContain('回放 Raw')
+    expect(first.find('[data-testid="v2-finite-task-stop"]').exists()).toBe(false)
+    await first.findAll('button').find(button=>button.text()==='回放 Raw')!.trigger('click')
+    await flushPromises()
+    expect(mocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith({apiPath:'/api/v2/integer/tasks/history/51/raw',query:{site_id:scope.siteId,requested_launch_id:scope.launchId,session_id:'52',receipt_sha256:'a'.repeat(64)},suggestedName:'NetConsole-V2-FIT_AP_OPTICAL-51.raw'})
+    expect(mocks.cancelIntegerFiniteTask).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('shows exact optical preparation tasks read-only and only recovers the original unresolved group',async()=>{
+    const live=snapshot(),batchId='d'.repeat(32)
+    const preparation={batch_id:batchId,address:'192.0.2.81',role:'BACKUP',terminal_unconfirmed:true,recovery_available:true}
+    const admission={task_id:'51',session_id:'52',operation:'FIT_AP_OPTICAL',state:'ADMITTED',outcome:null,fact_count:null,raw_receipt_sha256:null,individual_cancel_available:false,preparation}
+    const prior={...admission,task_id:'53',session_id:'54',state:'FAILED',outcome:'FAILED',preparation:{...preparation,address:'192.0.2.82',terminal_unconfirmed:false,recovery_available:false}}
+    const terminal={...admission,state:'FAILED',outcome:'FAILED',preparation:{...preparation,terminal_unconfirmed:false,recovery_available:false}}
+    mocks.getIntegerUnattendedTasks.mockResolvedValueOnce({...live,optical_tasks:[admission,prior]})
+      .mockResolvedValue({...live,optical_tasks:[terminal,prior]})
+    mocks.stopOpticalBatch.mockResolvedValue({batch_id:batchId,status:'partial',items:[{task_id:'51',session_id:'52',state:'failed',reason:'native_preparation_failed',raw_receipt_sha256:null,fact_count:null}]})
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    const pending=wrapper.findAll('tbody tr').find(row=>row.text().includes('Task 51'))!
+    expect(pending.text()).toContain('192.0.2.81（备用）')
+    expect(pending.text()).toContain('准备失败，原任务结束待确认')
+    expect(pending.text()).toContain('未采集（无 Raw / Facts）')
+    expect(pending.find('[data-testid="v2-finite-task-stop"]').exists()).toBe(false)
+    expect(pending.text()).not.toContain('回放 Raw')
+    const previous=wrapper.findAll('tbody tr').find(row=>row.text().includes('Task 53'))!
+    expect(previous.find('[data-testid="v2-optical-preparation-recover"]').exists()).toBe(false)
+    expect(previous.text()).toContain('准备失败，未执行采集')
+    expect(wrapper.findAll('[data-testid="v2-optical-preparation-recover"]')).toHaveLength(1)
+    await pending.get('[data-testid="v2-optical-preparation-recover"]').trigger('click')
+    await flushPromises()
+    expect(mocks.stopOpticalBatch).toHaveBeenCalledExactlyOnceWith(scope,batchId)
+    expect(mocks.cancelIntegerFiniteTask).not.toHaveBeenCalled()
+    expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+    expect(wrapper.findAll('[data-testid="v2-optical-preparation-recover"]')).toHaveLength(0)
+    expect(wrapper.findAll('tbody tr').find(row=>row.text().includes('Task 51'))!.text()).toContain('准备失败，未执行采集')
     wrapper.unmount()
   })
 
@@ -346,6 +485,82 @@ describe('JobCenterView V2 product integration', () => {
     expect(history.text()).not.toContain('Facts 0')
     expect(history.text()).not.toContain('停止此任务')
     expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('selects exact persisted device/address from a row, rejects mismatched role and clears the filter',async()=>{
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    const row={session_id:29,task_id:28,operation:'HEARTBEAT',state:'COMPLETED',device_id:11,address_id:22,role:'BACKUP',
+      device_name:'历史设备',current_address:'127.0.0.1',admitted_at_ns:null,completed_at_ns:null,outcome:'OBSERVED',fact_count:1,
+      quick_ping_fact_evidence:null,first_probe_received_at:null,last_probe_received_at:null}
+    const result={site_id:scope.siteId,launch_id:scope.launchId,items:[row],next_cursor:null,unknown_time_count:0}
+    mocks.apiRequest.mockResolvedValueOnce(result).mockResolvedValueOnce(result).mockResolvedValueOnce({...result,items:[{...row,role:'PRIMARY'}]}).mockResolvedValueOnce(result)
+    const history=wrapper.get('[data-testid="v2-task-history"]')
+    await history.get('[data-testid="v2-task-history-query"]').trigger('click');await flushPromises()
+    await history.get('[data-testid="v2-task-history-filter-device"]').trigger('click');await flushPromises()
+    const selected=new URL(mocks.apiRequest.mock.calls[1][0],'http://localhost').searchParams
+    expect(selected.get('device_id')).toBe('11');expect(selected.has('address_id')).toBe(false)
+    await history.get('[data-testid="v2-task-history-filter-address"]').trigger('click');await flushPromises()
+    const exact=new URL(mocks.apiRequest.mock.calls[2][0],'http://localhost').searchParams
+    expect(exact.get('device_id')).toBe('11');expect(exact.get('address_id')).toBe('22');expect(exact.get('role')).toBe('BACKUP')
+    expect(history.find('[data-testid="v2-task-history-filter-address"]').exists()).toBe(false)
+    expect(history.get('[data-testid="v2-task-history-target"]').text()).toContain('备用')
+    await history.get('[data-testid="v2-task-history-clear-target"]').trigger('click');await flushPromises()
+    expect(new URL(mocks.apiRequest.mock.calls[3][0],'http://localhost').searchParams.has('device_id')).toBe(false)
+    expect(history.find('[data-testid="v2-task-history-filter-address"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('opens the exact selected historical switch port Facts, never Current, and removes stale detail',async()=>{
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    const row={session_id:29,task_id:28,operation:'SWITCH_PORT_INVENTORY',state:'COMPLETED',device_id:11,address_id:22,role:'BACKUP',
+      device_name:'历史交换机',current_address:'127.0.0.1',admitted_at_ns:100,completed_at_ns:200,outcome:'OBSERVED',fact_count:1,raw_receipt_sha256:'a'.repeat(64),
+      quick_ping_fact_evidence:null,first_probe_received_at:null,last_probe_received_at:null}
+    const list={site_id:scope.siteId,launch_id:scope.launchId,items:[row],next_cursor:null,unknown_time_count:0}
+    const exact={site_id:scope.siteId,launch_id:scope.launchId,task_id:28,session_id:29,device_id:11,address_id:22,role:'BACKUP',observed_at_ns:200,
+      receipt_sha256:row.raw_receipt_sha256,captured_address:'192.0.2.82',vendor:'H3C',evidence:'NATIVE_RAW_REPARSED_COMMITTED_FACTS',items:[{interface_name:'GigabitEthernet1/0/1',rx_power:'-2.10'}]}
+    mocks.apiRequest.mockResolvedValueOnce(list).mockResolvedValueOnce(exact).mockResolvedValueOnce({...exact,role:'PRIMARY'})
+    const history=wrapper.get('[data-testid="v2-task-history"]')
+    await history.get('[data-testid="v2-task-history-query"]').trigger('click');await flushPromises()
+    await history.get('[data-testid="v2-task-switch-port-facts"]').trigger('click');await flushPromises()
+    const sent=new URL(mocks.apiRequest.mock.calls[1][0],'http://localhost')
+    expect(sent.pathname).toBe('/api/v2/integer/tasks/history/28/switch-port-facts')
+    expect(sent.searchParams.get('session_id')).toBe('29')
+    expect(history.get('[data-testid="v2-task-switch-port-detail"]').text()).toContain('192.0.2.82')
+    expect(history.get('[data-testid="v2-task-switch-port-detail"]').text()).toContain('-2.10')
+    await history.get('[data-testid="v2-task-switch-port-facts"]').trigger('click');await flushPromises()
+    expect(history.find('[data-testid="v2-task-switch-port-detail"]').exists()).toBe(false)
+    expect(history.text()).toContain('端口 Facts 无法核实')
+    wrapper.unmount()
+  })
+
+  it('shows verified original LLDP neighbors with no historical Static association inference',async()=>{
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    const row={session_id:29,task_id:28,operation:'SWITCH_LLDP',state:'COMPLETED',device_id:11,address_id:22,role:'BACKUP',
+      device_name:'历史交换机',current_address:'127.0.0.1',admitted_at_ns:100,completed_at_ns:200,outcome:'OBSERVED',fact_count:1,raw_receipt_sha256:'a'.repeat(64),
+      quick_ping_fact_evidence:null,first_probe_received_at:null,last_probe_received_at:null}
+    const list={site_id:scope.siteId,launch_id:scope.launchId,items:[row],next_cursor:null,unknown_time_count:0}
+    const exact={site_id:scope.siteId,launch_id:scope.launchId,task_id:28,session_id:29,device_id:11,address_id:22,role:'BACKUP',observed_at_ns:200,
+      receipt_sha256:row.raw_receipt_sha256,captured_address:'192.0.2.82',vendor:'ZTE',evidence:'NATIVE_RAW_REPARSED_TERMINAL_NEIGHBORS',
+      items:[{local_interface:'xgei-0/1/1/2',neighbor_sysname:'REPORTED-NEIGHBOR',neighbor_interface:null,neighbor_ip:'192.0.2.27'}]}
+    mocks.apiRequest.mockResolvedValueOnce(list).mockResolvedValueOnce(exact).mockResolvedValueOnce({...exact,evidence:'NATIVE_RAW_REPARSED_COMMITTED_FACTS'})
+    const history=wrapper.get('[data-testid="v2-task-history"]')
+    await history.get('[data-testid="v2-task-history-query"]').trigger('click');await flushPromises()
+    await history.get('[data-testid="v2-task-switch-lldp-neighbors"]').trigger('click');await flushPromises()
+    const sent=new URL(mocks.apiRequest.mock.calls[1][0],'http://localhost')
+    expect(sent.pathname).toBe('/api/v2/integer/tasks/history/28/switch-lldp-neighbors')
+    expect(sent.searchParams.get('session_id')).toBe('29')
+    const details=history.get('[data-testid="v2-task-switch-lldp-detail"]')
+    expect(details.text()).toContain('REPORTED-NEIGHBOR')
+    expect(details.text()).toContain('192.0.2.27')
+    expect(details.text()).toContain('未报告')
+    expect(details.text()).toContain('不使用当前邻居')
+    await history.get('[data-testid="v2-task-switch-lldp-neighbors"]').trigger('click');await flushPromises()
+    expect(history.find('[data-testid="v2-task-switch-lldp-detail"]').exists()).toBe(false)
+    expect(history.text()).toContain('LLDP 原始邻居无法核实')
     wrapper.unmount()
   })
 
@@ -401,6 +616,158 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it('never sends the previous launch stop after the operator changes site during confirmation',async()=>{
+    let release!:(value:boolean)=>void
+    mocks.confirm.mockReturnValueOnce(new Promise<boolean>(resolve=>release=resolve))
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    try{
+      await flushPromises()
+      await wrapper.get('[data-testid="v2-task-stop"]').trigger('click')
+      expect(mocks.confirm).toHaveBeenCalledTimes(1)
+      await wrapper.get('[data-testid="v2-task-stop"]').trigger('click')
+      expect(mocks.confirm).toHaveBeenCalledTimes(1)
+      setActiveSiteContext({site_id:'42',display_name:'新局点',revision:'b'.repeat(32)})
+      mocks.getRuntimeConfig.mockReturnValue({hostType:'electron',integerPersistentReadOnly:{siteId:'42',launchId:'b'.repeat(32)}})
+      release(true);await flushPromises()
+      expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+    }finally{wrapper.unmount()}
+  })
+
+  it('uses confirmed terminal stop immediately and rejects an older OPEN task read',async()=>{
+    const stopped={...snapshot(),state:'DRAINED',terminal_for_launch:true}
+    // Host receipt and task evidence are separate; an old task query cannot
+    // revoke the exact terminal stop response.
+    let release!:(value:ReturnType<typeof snapshot>)=>void
+    mocks.stopIntegerUnattended.mockResolvedValueOnce(stopped)
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    try{
+      await flushPromises()
+      mocks.getIntegerUnattendedTasks.mockReturnValueOnce(new Promise(resolve=>release=resolve))
+      await wrapper.get('[data-testid="v2-task-refresh"]').trigger('click')
+      await wrapper.get('[data-testid="v2-task-stop"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="v2-job-metrics"]').text()).toContain('已停止')
+      expect(wrapper.get('[data-testid="v2-task-stop"]').attributes('disabled')).toBeDefined()
+      release(snapshot());await flushPromises()
+      expect(wrapper.get('[data-testid="v2-job-metrics"]').text()).toContain('已停止')
+      expect(wrapper.get('[data-testid="v2-task-stop"]').attributes('disabled')).toBeDefined()
+      expect(mocks.stopIntegerUnattended).toHaveBeenCalledTimes(1)
+    }finally{release?.(snapshot());wrapper.unmount()}
+  })
+
+  it('rechecks the exact launch even when the integer site stays the same during stop confirmation',async()=>{
+    let release!:(value:boolean)=>void
+    mocks.confirm.mockReturnValueOnce(new Promise<boolean>(resolve=>release=resolve))
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    try{
+      await flushPromises()
+      await wrapper.get('[data-testid="v2-task-stop"]').trigger('click')
+      setActiveSiteContext({site_id:scope.siteId,display_name:'同局点新启动',revision:'b'.repeat(32)})
+      mocks.getRuntimeConfig.mockReturnValue({hostType:'electron',integerPersistentReadOnly:{siteId:scope.siteId,launchId:'b'.repeat(32)}})
+      release(true);await flushPromises()
+      expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+    }finally{wrapper.unmount()}
+  })
+
+  it('allows a confirmed pending drain to be retried without waiting for task or resource evidence',async()=>{
+    const pending={...snapshot(),state:'DRAIN_PENDING',terminal_for_launch:true}
+    const drained={...snapshot(),state:'DRAINED',terminal_for_launch:true}
+    mocks.stopIntegerUnattended.mockResolvedValueOnce(pending).mockResolvedValueOnce(drained)
+    let release!:(value:ReturnType<typeof snapshot>)=>void
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    try{
+      await flushPromises()
+      mocks.getIntegerUnattendedTasks.mockReturnValueOnce(new Promise(resolve=>release=resolve))
+      const stop=wrapper.get('[data-testid="v2-task-stop"]')
+      await stop.trigger('click');await flushPromises()
+      expect(stop.text()).toBe('继续确认排空')
+      expect(stop.attributes('disabled')).toBeUndefined()
+      await stop.trigger('click');await flushPromises()
+      expect(wrapper.get('[data-testid="v2-job-metrics"]').text()).toContain('已停止')
+      expect(stop.attributes('disabled')).toBeDefined()
+      expect(mocks.stopIntegerUnattended).toHaveBeenCalledTimes(2)
+      release(snapshot());await flushPromises()
+      expect(wrapper.get('[data-testid="v2-job-metrics"]').text()).toContain('已停止')
+    }finally{release?.(snapshot());wrapper.unmount()}
+  })
+
+  it('retains independently confirmed finalization failure instead of reporting a clean archive or re-enabling Stop',async()=>{
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    try{
+      await flushPromises()
+      mocks.stopIntegerUnattended.mockRejectedValueOnce(new Error('finalization failed'))
+      mocks.getIntegerUnattendedStatus.mockResolvedValueOnce({...snapshot(),state:'DRAIN_FAILED',terminal_for_launch:true})
+      mocks.getIntegerUnattendedTasks.mockRejectedValueOnce(new Error('task history unavailable'))
+      await wrapper.get('[data-testid="v2-task-stop"]').trigger('click');await flushPromises()
+      expect(wrapper.get('[data-testid="v2-job-metrics"]').text()).toContain('停止未确认')
+      expect(wrapper.get('[data-testid="v2-task-stop"]').attributes('disabled')).toBeDefined()
+      expect(wrapper.get('[data-testid="v2-job-metrics"]').text()).not.toContain('已停止')
+      expect(mocks.stopIntegerUnattended).toHaveBeenCalledTimes(1)
+    }finally{wrapper.unmount()}
+  })
+
+  it('shows two exact MESH device owners and cancels only the selected address',async()=>{
+    const snap=snapshot()
+    const latest=snap.other_runs.find(run=>run.owner==='mr_mesh_link')!
+    Object.assign(latest.tasks[0],{task_id:14,session_id:15,state:'RUNNING',outcome:null,fact_count:null})
+    mocks.getIntegerUnattendedTasks.mockResolvedValue({...snap,mesh_tasks:[
+      {task_id:14,session_id:15,operation:'MR_MESH_LINK',state:'RUNNING',outcome:null,fact_count:null,individual_cancel_available:true,target:{device_id:11,address_id:21,address:'192.0.2.81',role:'PRIMARY'}},
+      {task_id:22,session_id:23,operation:'MR_MESH_LINK',state:'RUNNING',outcome:null,fact_count:null,individual_cancel_available:true,target:{device_id:12,address_id:22,address:'192.0.2.83',role:'BACKUP'}},
+    ]})
+    mocks.cancelIntegerFiniteTask.mockResolvedValue({drain:'DRAIN_PENDING',state:'RUNNING'})
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    const rows=wrapper.findAll('tr').filter(row=>row.text().includes('MR Mesh-Link · '))
+    expect(rows).toHaveLength(2)
+    expect(rows[0].text()).toContain('192.0.2.81')
+    expect(rows[1].text()).toContain('192.0.2.83')
+    await rows[1].get('[data-testid="v2-finite-task-stop"]').trigger('click')
+    await flushPromises()
+    expect(mocks.cancelIntegerFiniteTask).toHaveBeenCalledExactlyOnceWith(scope,{taskId:'22',sessionId:'23',operation:'MR_MESH_LINK'})
+    wrapper.unmount()
+  })
+
+  it('can stop safely while the first persisted task and resource reads are still pending',async()=>{
+    let release!:(value:ReturnType<typeof snapshot>)=>void
+    mocks.getIntegerUnattendedTasks.mockReturnValueOnce(new Promise(resolve=>release=resolve))
+    mocks.stopIntegerUnattended.mockResolvedValueOnce({...snapshot(),state:'DRAINED',terminal_for_launch:true})
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    try{
+      await flushPromises()
+      const stop=wrapper.get('[data-testid="v2-task-stop"]')
+      expect(stop.attributes('disabled')).toBeUndefined()
+      expect(wrapper.text()).toContain('持久任务证据读取中')
+      expect(wrapper.text()).toContain('后台采集状态')
+      await stop.trigger('click');await flushPromises()
+      expect(wrapper.get('[data-testid="v2-job-metrics"]').text()).toContain('已停止')
+      expect(stop.attributes('disabled')).toBeDefined()
+      expect(mocks.stopIntegerUnattended).toHaveBeenCalledWith(scope)
+      release(snapshot());await flushPromises()
+      expect(wrapper.get('[data-testid="v2-job-metrics"]').text()).toContain('已停止')
+    }finally{release?.(snapshot());wrapper.unmount()}
+  })
+
+  it('keeps externally confirmed drain failure when the initial persisted task snapshot arrives late',async()=>{
+    let release!:(value:ReturnType<typeof snapshot>)=>void
+    const failed=snapshot()
+    failed.state='DRAIN_FAILED'
+    failed.terminal_for_launch=true
+    failed.owners.heartbeat.drain='FINALIZATION_FAILED'
+    mocks.getIntegerUnattendedStatus.mockResolvedValueOnce(failed)
+    mocks.getIntegerUnattendedTasks.mockReturnValueOnce(new Promise(resolve=>release=resolve))
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    try{
+      await flushPromises()
+      expect(wrapper.get('[data-testid="v2-task-stop"]').attributes('disabled')).toBeDefined()
+      expect(wrapper.text()).toContain('归档未确认')
+      release(snapshot());await flushPromises()
+      expect(wrapper.get('[data-testid="v2-task-stop"]').attributes('disabled')).toBeDefined()
+      expect(wrapper.get('[data-testid="v2-job-metrics"]').text()).toContain('停止未确认')
+      expect(wrapper.text()).not.toContain('Task 12')
+      expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+    }finally{release?.(snapshot());wrapper.unmount()}
+  })
+
   it('stops through the trusted V2 drain contract without falling back to legacy tasks', async () => {
     const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })
     await flushPromises()
@@ -412,4 +779,90 @@ describe('JobCenterView V2 product integration', () => {
     expect(mocks.apiRequest).not.toHaveBeenCalled()
     wrapper.unmount()
   })
+it('saves after-restart task Raw with exact historical session and receipt rather than a mounted owner',async()=>{
+  const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+  try{
+    await flushPromises()
+    const row={session_id:29,task_id:28,operation:'HEARTBEAT',state:'COMPLETED',device_id:11,address_id:22,role:'BACKUP',
+      device_name:'历史设备',current_address:'192.0.2.9',admitted_at_ns:null,completed_at_ns:null,outcome:'OBSERVED',fact_count:1,
+      raw_receipt_sha256:'b'.repeat(64),quick_ping_fact_evidence:null,first_probe_received_at:null,last_probe_received_at:null}
+    mocks.apiRequest.mockResolvedValueOnce({site_id:scope.siteId,launch_id:scope.launchId,items:[row],next_cursor:null,unknown_time_count:0})
+    const history=wrapper.get('[data-testid="v2-task-history"]')
+    await history.get('[data-testid="v2-task-history-query"]').trigger('click');await flushPromises()
+    expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
+    mocks.downloadBackendResource.mockResolvedValueOnce({status:'cancelled'}).mockResolvedValueOnce({status:'saved'})
+    await history.get('[data-testid="v2-persisted-task-raw"]').trigger('click');await flushPromises()
+    expect(history.text()).toContain('已取消保存历史 Raw')
+    await history.get('[data-testid="v2-persisted-task-raw"]').trigger('click');await flushPromises()
+    expect(mocks.downloadBackendResource).toHaveBeenLastCalledWith({apiPath:'/api/v2/integer/tasks/history/28/raw',
+      query:{site_id:scope.siteId,requested_launch_id:scope.launchId,session_id:'29',receipt_sha256:'b'.repeat(64)},suggestedName:'NetConsole-V2-HEARTBEAT-28.raw'})
+    expect(history.text()).toContain('已校验并保存所选历史 Raw')
+    expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+  }finally{wrapper.unmount()}
+})
+
+it('uses the independently sealed Syslog task exact historical endpoint and never calls a generic Raw fallback',async()=>{
+  const live=snapshot()
+  live.other_runs.push({owner:'syslog',identity_origin:'HOST_BOUND_SESSION',run_id:'40',session_id:'41',tasks_binding:'READ',tasks:[
+    {task_id:'42',session_id:'41',operation:'SYSLOG',state:'RAW_ONLY',outcome:'RAW_ONLY',fact_count:2,raw_receipt_sha256:'e'.repeat(64)},
+    {task_id:'43',session_id:'41',operation:'SYSLOG',state:'RUNNING',outcome:null,fact_count:null,raw_receipt_sha256:null},
+    {task_id:'44',session_id:'45',operation:'SYSLOG',state:'DRAIN_UNCONFIRMED',outcome:'DRAIN_UNCONFIRMED',fact_count:3,raw_receipt_sha256:'a'.repeat(64)},
+  ]})
+  mocks.getIntegerUnattendedTasks.mockResolvedValue(live)
+  mocks.downloadBackendResource.mockResolvedValue({status:'saved'})
+  const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+  try{
+    await flushPromises()
+    const raw=wrapper.findAll('tr').find(row=>row.text().includes('Task 42'))!
+    const pending=wrapper.findAll('tr').find(row=>row.text().includes('Task 43'))!
+    expect(raw.text()).toContain('Raw 封段记录（Facts 未确认） 2')
+    expect(pending.text()).not.toContain('校验并保存完整原始封段')
+    const abandoned=wrapper.findAll('tr').find(row=>row.text().includes('Task 44'))!
+    expect(abandoned.text()).toContain('已记录 Raw 条目（未封存 / Facts 未确认） 3')
+    expect(abandoned.text()).not.toContain('校验并保存完整原始封段')
+    await raw.findAll('button').find(btn=>btn.text()==='校验并保存完整原始封段')!.trigger('click');await flushPromises()
+    expect(mocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith({apiPath:'/api/v2/integer/tasks/history/42/raw',
+      query:{site_id:scope.siteId,requested_launch_id:scope.launchId,session_id:'41',receipt_sha256:'e'.repeat(64)},suggestedName:'NetConsole-V2-SYSLOG-42.raw'})
+  }finally{wrapper.unmount()}
+})
+
+it('labels persisted unsealed Syslog task evidence as confirmed Raw, never Facts or downloadable sealed archive',async()=>{
+  const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+  try{
+    await flushPromises()
+    const row={session_id:29,task_id:28,operation:'SYSLOG',state:'DRAIN_UNCONFIRMED',device_id:null,address_id:null,role:null,
+      device_name:null,current_address:null,admitted_at_ns:null,completed_at_ns:null,outcome:'DRAIN_UNCONFIRMED',fact_count:3,
+      raw_receipt_sha256:null,quick_ping_fact_evidence:null,first_probe_received_at:null,last_probe_received_at:null}
+    mocks.apiRequest.mockResolvedValueOnce({site_id:scope.siteId,launch_id:scope.launchId,items:[row],next_cursor:null,unknown_time_count:0})
+    const table=wrapper.get('[data-testid="v2-task-history"]')
+    await table.get('[data-testid="v2-task-history-query"]').trigger('click');await flushPromises()
+    expect(table.text()).toContain('已记录 Raw 条目数（未封存 / Facts 未确认） 3')
+    expect(table.find('[data-testid="v2-persisted-task-raw"]').exists()).toBe(false)
+    expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
+  }finally{wrapper.unmount()}
+})
+
+it('displays cancelled Raw evidence without changing the task outcome or offering data for a task with no retained Raw',async()=>{
+  const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+  try{
+    await flushPromises()
+    const row={session_id:29,task_id:28,operation:'SWITCH_LLDP',state:'CANCELLED',device_id:11,address_id:22,role:'BACKUP',
+      device_name:'已取消采集',current_address:'192.0.2.9',admitted_at_ns:null,completed_at_ns:null,outcome:'CANCELLED',fact_count:null,
+      raw_receipt_sha256:'b'.repeat(64),quick_ping_fact_evidence:null,first_probe_received_at:null,last_probe_received_at:null}
+    mocks.apiRequest.mockResolvedValueOnce({site_id:scope.siteId,launch_id:scope.launchId,items:[row,{...row,task_id:26,session_id:27,device_name:'未保存Raw',raw_receipt_sha256:null}],next_cursor:null,unknown_time_count:0})
+    const history=wrapper.get('[data-testid="v2-task-history"]')
+    await history.get('[data-testid="v2-task-history-query"]').trigger('click');await flushPromises()
+    expect(history.text()).toContain('已取消')
+    expect(history.text()).not.toContain('Facts 0')
+    expect(history.findAll('[data-testid="v2-persisted-task-raw"]')).toHaveLength(1)
+    expect(history.text()).toContain('未登记可核证 Raw')
+    mocks.downloadBackendResource.mockResolvedValueOnce({status:'saved'})
+    await history.get('[data-testid="v2-persisted-task-raw"]').trigger('click');await flushPromises()
+    expect(mocks.downloadBackendResource).toHaveBeenLastCalledWith({apiPath:'/api/v2/integer/tasks/history/28/raw',
+      query:{site_id:scope.siteId,requested_launch_id:scope.launchId,session_id:'29',receipt_sha256:'b'.repeat(64)},suggestedName:'NetConsole-V2-SWITCH_LLDP-28.raw'})
+    expect(history.text()).toContain('已取消')
+    expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+  }finally{wrapper.unmount()}
+})
+
 })

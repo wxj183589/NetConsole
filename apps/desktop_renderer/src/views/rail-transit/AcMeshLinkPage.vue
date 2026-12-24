@@ -6,6 +6,7 @@ import { useGroundContext } from './useGroundUnattended'
 import { useNativeAcMeshObservation } from './nativeAcMeshObservation'
 import { wmeshReceivedUtc } from './nativeWmeshHistory'
 import NativeMeshBatchPanel from './NativeMeshBatchPanel.vue'
+import NativeMeshLatestObservation from './NativeMeshLatestObservation.vue'
 import { t } from '../../i18n/runtime'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import AcMeshRssiChart from '../../components/ground-unattended/AcMeshRssiChart.vue'
@@ -95,11 +96,13 @@ onBeforeUnmount(() => { generation++; request?.abort(); apRequest?.abort() })
       <span v-if="native.target.value">{{ native.target.value.name }} · {{ native.target.value.address }} ({{ native.target.value.role }})</span>
       <el-button type="primary" :icon="Refresh" :loading="native.busy.value" :disabled="!native.canCollect.value" @click="native.collect">{{ t('ground.v2.refresh_mesh', '刷新 Mesh-Link') }}</el-button>
       <el-button :disabled="!native.target.value || native.busy.value || native.historyLoading.value" @click="native.runtimeMode.value ? native.loadHistory() : native.loadObservations()">{{ native.runtimeMode.value ? '读取 History' : '读取已确认观测' }}</el-button>
-      <el-button v-if="native.currentTask.value?.individualCancelAvailable" data-testid="ac-mesh-stop" :disabled="native.busy.value" @click="native.stopCurrentTask">停止当前任务</el-button>
+      <el-button v-if="native.currentTask.value?.individualCancelAvailable" data-testid="ac-mesh-stop" :disabled="native.stopping.value || (native.busy.value && !native.collecting.value)" :loading="native.stopping.value" @click="native.stopCurrentTask">停止当前任务</el-button>
       <el-button v-if="native.recoveryAvailable.value" data-testid="ac-mesh-recover" type="warning" :disabled="native.busy.value" @click="native.recoverCurrent">确认恢复/排空</el-button>
     </div>
   </div>
   <NativeMeshBatchPanel operation="ac-mesh-link" kind="ac" :devices="native.controllers.value" :runtime-mode="native.runtimeMode.value" :disabled="native.busy.value || nativeStartBlocked" @finished="native.refreshAfterBatch" />
+  <NativeMeshLatestObservation v-if="native.runtimeMode.value" operation="AC_MESH_LINK" :target="native.target.value"
+      :refresh-key="native.currentTask.value?[native.currentTask.value.taskId,native.currentTask.value.state,native.currentTask.value.rawReceiptSha256].join('/'):''" />
   <el-alert v-if="native.catalogError.value" :title="native.catalogError.value" type="error" :closable="false" />
   <el-alert v-if="!native.target.value && !native.loading.value" :title="native.runtimeMode.value ? '请选择 AC 与独立管理地址' : '当前局点没有独立批准的 AC Mesh-Link 目标'" type="info" :closable="false" />
   <el-alert v-if="native.error.value" :title="native.error.value" type="error" :closable="false" />
@@ -108,14 +111,31 @@ onBeforeUnmount(() => { generation++; request?.abort(); apRequest?.abort() })
   <el-alert v-if="native.feedback.value" :title="native.feedback.value" type="info" :closable="false" />
   <div v-if="native.evidence.value" class="data-bar" data-testid="native-ac-mesh-evidence">Task {{ native.evidence.value.task_id || '—' }} · Session {{ native.evidence.value.session_id || '—' }} · Facts {{ native.evidence.value.fact_count ?? '—' }} · Raw receipt SHA-256 {{ native.evidence.value.raw_receipt_sha256 || '—' }}</div>
   <div class="data-bar">
-    <span>Current / Facts · {{ native.observations.value?.length ?? '—' }} 条 · Raw / Tasks / History 由后端正式证据链确认</span>
+    <span>{{native.runtimeMode.value?'本次启动后的运行观测（重启前数据见最近一次核证）':'Current / Facts'}} · {{ native.observations.value?.length ?? '—' }} 条 · Raw / Tasks / History 由后端正式证据链确认</span>
     <span v-if="native.currentTask.value" data-testid="ac-mesh-current-task-evidence">Task {{ native.currentTask.value.taskId }} · Session {{ native.currentTask.value.sessionId }} · {{ native.currentTask.value.state }} · Facts {{ native.currentTask.value.factCount ?? '—' }} · Raw receipt SHA-256 {{ native.currentTask.value.rawReceiptSha256 ?? '—' }}</span>
   </div>
   <el-empty v-if="!native.observations.value?.length" description="暂无已确认 AC 观测" />
   <NcDataTable v-else table-id="ground-ac-v2-observations" route-key="ground-ac" :data="native.observations.value.map(row => ({ ...row, received_time: wmeshReceivedUtc(row.received_ns) }))"
     :columns="[{key:'local_ap_name',label:'区间 AP',minWidth:160},{key:'peer_name',label:'MR / 对端',minWidth:150},{key:'peer_mac',label:'对端 MAC',minWidth:150},{key:'local_mac',label:'本端 MAC',minWidth:150},{key:'reported_state',label:'报告链路状态',minWidth:120},{key:'rssi',label:'RSSI',width:80},{key:'rx_packets',label:'Rx',width:80},{key:'tx_packets',label:'Tx',width:80},{key:'device_clock',label:'设备原始时间',minWidth:120},{key:'received_time',label:'接收时间',minWidth:200}]" compact />
-  <section v-if="native.historyItems.value.length" class="history-panel">
-    <div class="history-title">采集 History / Raw</div>
+  <section v-if="native.runtimeMode.value && native.target.value" class="history-panel">
+    <div class="history-title">AC Mesh-Link 历史命令观察</div>
+    <div class="controller-actions">
+      <label>时间范围 <select v-model="native.historyPreset.value" aria-label="AC 历史时间范围">
+        <option value="1h">最近 1 小时</option><option value="6h">最近 6 小时</option><option value="24h">最近 24 小时</option><option value="custom">自定义时间范围</option>
+      </select></label>
+      <template v-if="native.historyPreset.value==='custom'">
+        <label>开始 <input type="datetime-local" v-model="native.historyStart.value" aria-label="AC 历史开始" /></label>
+        <label>结束（不含） <input type="datetime-local" v-model="native.historyEnd.value" aria-label="AC 历史结束" /></label>
+      </template>
+      <el-button :disabled="native.historyLoading.value" data-testid="ac-history-query" @click="native.loadHistory">查询历史</el-button>
+      <el-button data-testid="ac-mesh-history-prev" :disabled="native.historyLoading.value || native.historyPage.value===0" @click="native.previousHistoryPage">上一页</el-button>
+      <span>第 {{native.historyPage.value+1}} 页 · 每页最多8次命令观察</span>
+      <el-button data-testid="ac-mesh-history-next" :disabled="native.historyLoading.value || !native.historyNext.value" @click="native.nextHistoryPage">下一页</el-button>
+    </div>
+    <p v-if="native.historyRangeLabel.value">接收时间 {{native.historyRangeLabel.value}}；仅已核证结构化观察，未解析原文与失败任务不计入观察页。</p>
+    <el-alert v-if="native.historyError.value" :title="native.historyError.value" type="error" :closable="false"/>
+    <el-empty v-if="native.historyRangeLabel.value && !native.historyLoading.value && !native.historyError.value && !native.historyFacts.value.length" description="本页暂无 AC 已核证命令观察" />
+    <div v-if="native.historyItems.value.length" class="history-title">当前时间范围 Tasks / Raw 索引（最多100条，独立于观察页）</div>
     <article v-for="item in native.historyItems.value" :key="item.task_id" class="history-item">
       <div>Task {{ item.task_id }} · {{ item.outcome }} · Facts {{ item.fact_count ?? '—' }} · {{ item.observed_at_ns }}</div>
       <div class="history-meta">Raw 收据 {{ item.raw_receipt_sha256 ?? '未登记' }}</div>

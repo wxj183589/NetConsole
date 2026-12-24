@@ -15,11 +15,11 @@ from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import AcMes
 from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import ApprovedMrMeshRawSlot, mr_command_contract
 from netconsole.backend.v2_product_ac_mesh_approval import PendingAcMeshCredential, ProductAcMeshOwner
 from netconsole.backend.v2_product_ac_mesh_dispatch import AcMeshDispatchBinding
-from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator
+from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator, BoundedSwitchPreparations
 from netconsole.backend.v2_product_mr_mesh_approval import PendingMrMeshCredential, ProductMrMeshOwner
 from netconsole.backend.v2_product_mr_mesh_dispatch import MrMeshDispatchBinding
 from netconsole.core.v2_collection_resources import ResourceBudget
-from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id
+from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id, encode_id
 from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, _qualify as qualify_ac
 from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task, finish_collection_task
 from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget, _qualify as qualify_mr
@@ -265,10 +265,101 @@ class ProductRuntimeFiniteCoordinator:
             raise PermissionError("runtime Mesh-Link task is not current-launch owned")
         return matches[0].read_collection_evidence(task_id)
 
-class ProductRuntimeMeshCoordinator(RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
+class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
     """Concrete AC/MR intake; all other finite collectors use separate native policies."""
 
     operations = frozenset({"AC_MESH_LINK", "MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY"})
+
+    def __init__(self,*args,**kwargs):
+        super().__init__(*args,**kwargs)
+        self._cycle_reservations={}
+        self.cycle=None
+
+    def reserve_cycle(self,token,device_id):
+        self.reserve_cycles(((token,device_id),))
+
+    def reserve_cycles(self,entries):
+        entries=tuple(entries)
+        devices={require_id(device) for _,device in entries}
+        if not 1<=len(entries)<=2 or len(devices)!=len(entries) or len({token for token,_ in entries})!=len(entries):
+            raise ValueError("distinct bounded Mesh-Link cycle devices required")
+        with self._lock:
+            if self.operation not in {"AC_MESH_LINK","MR_MESH_LINK"} or self._stopping or self._cycle_reservations:
+                raise PermissionError("runtime Mesh-Link cycle already owned or unsupported")
+            for device in devices:self._check_preparation(device)
+            live={self._prepared[k].device_id for k in self._unresolved_preparations}
+            if live&devices or len(live|devices)>2:
+                raise RuntimeError("runtime Mesh-Link cycle group budget occupied")
+            self._cycle_reservations=dict(entries)
+
+    def release_cycle(self,token):
+        with self._lock:
+            if token not in self._cycle_reservations:
+                raise PermissionError("runtime Mesh-Link cycle ownership differs")
+            del self._cycle_reservations[token]
+
+    def prepare(self, device_id, address_id, request_id):
+        with self._lock:
+            if self.operation == "MR_MESH_SWITCH_HISTORY":
+                return RuntimeFiniteSshDrainCoordinator.prepare(self,device_id,address_id,request_id)
+            reserved=set(self._cycle_reservations.values())
+            if device_id in reserved:
+                raise PermissionError("runtime Mesh-Link cycle owns this device")
+            if reserved:
+                live={self._prepared[key].device_id for key in self._unresolved_preparations if self._is_live(self._prepared[key])}
+                if len(reserved|live|{device_id})>2:
+                    raise RuntimeError("runtime Mesh-Link unrelated preparation budget occupied")
+            return super().prepare(device_id,address_id,request_id)
+
+    def prepare_cycle(self,token,device_id,address_id,request_id):
+        with self._lock:
+            if self._cycle_reservations.get(token)!=device_id:
+                raise PermissionError("runtime Mesh-Link cycle device ownership differs")
+            scope=super().prepare(device_id,address_id,request_id)
+            return scope,self._get(request_id,device_id,address_id).owner
+
+    def request_shutdown(self):
+        with self._lock:
+            self._stopping=True
+        if self.cycle is not None:
+            self.cycle.stop()
+        super().request_shutdown()
+
+    @property
+    def shutdown_drained(self):
+        return (self.cycle is None or self.cycle.shutdown_drained) and super().shutdown_drained
+
+    @property
+    def unattended_state(self):
+        state=super().unattended_state
+        if self.cycle is not None and self.cycle.active and state not in {"BUSY","DRAIN_UNCONFIRMED"}:
+            return "OWNED"
+        return state
+
+    def _check_preparation(self, device_id):
+        if self.operation == "MR_MESH_SWITCH_HISTORY":
+            return ProductRuntimeFiniteCoordinator._check_preparation(self,device_id)
+        return super()._check_preparation(device_id)
+
+    def _retain_prepared(self):
+        if self.operation == "MR_MESH_SWITCH_HISTORY":
+            return ProductRuntimeFiniteCoordinator._retain_prepared(self)
+        return super()._retain_prepared()
+
+    def control_tasks(self,scheduler):
+        """Exact per-target controls for the two native MR/AC batch preparations."""
+        from sqlite3 import DatabaseError
+        rows=[]
+        for item in self._current_switch_items():
+            try:
+                slot=item.owner._runtime_binding.slot
+                row=self._control_status(item,scheduler)
+                row.update(target={"device_id":encode_id(item.device_id),"address_id":encode_id(item.address_id),
+                                   "address":slot.address,"role":slot.target.role})
+                rows.append(row)
+            except (OSError,RuntimeError,ValueError,DatabaseError):
+                continue
+        return rows
 
     def _make_owner(self, device_id: int, address_id: int):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw

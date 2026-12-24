@@ -937,6 +937,17 @@ input.on('line',line=>{
         ||q.get('fit_ap_id')!==pending.scope.fit_ap_id||q.get('address_id')!==pending.scope.address_id){res.writeHead(403).end();return}
       return data({site_id:'8',launch_id:initial.launch_id,fit_ap_id:pending.scope.fit_ap_id,address_id:pending.scope.address_id,status:'drained'})
     }
+    if((lldp||switchPorts)&&url.pathname==='/api/v2/integer/catalog/'+pending.operation+'/collect/stop'){
+      const header=lldp?'x-netconsole-switch-request':'x-netconsole-switch-port-request'
+      if(req.method!=='POST'||req.headers[header]!==pending.id||q.get('device_id')!==pending.scope.device_id||q.get('address_id')!==pending.scope.address_id){res.writeHead(403).end();return}
+      pending.stops=(pending.stops||0)+1
+      const draining=pending.collected&&pending.uncertain&&pending.stops===1
+      res.statusCode=draining?202:200
+      return data({...base,device_id:pending.tampered?'99':pending.scope.device_id,address_id:pending.scope.address_id,operation,
+        state:draining?'RUNNING':pending.collected&&pending.uncertain?'RAW_ONLY':'CANCELLED',
+        outcome:draining?null:pending.collected&&pending.uncertain?'RAW_ONLY':'CANCELLED',fact_count:null,
+        raw_receipt_sha256:pending.collected&&pending.uncertain&&!draining?'d'.repeat(64):null,drain:draining?'DRAIN_PENDING':'DRAINED'})
+    }
     if(url.pathname==='/api/v2/integer/catalog/switch-port-inventory/collect/recover'){
       if(!pending.uncertain||pending.operation!=='switch-port-inventory'||req.method!=='POST'||req.headers['x-netconsole-switch-port-request']!==pending.id
         ||q.get('device_id')!==pending.scope.device_id||q.get('address_id')!==pending.scope.address_id){res.writeHead(403).end();return}
@@ -966,7 +977,7 @@ input.on('line',line=>{
     if(url.pathname==='/api/v2/integer/collection-history/'+base.task_id+'/raw'){res.setHeader('x-netconsole-raw-receipt-sha256','${digest}');res.setHeader('x-netconsole-raw-payload-sha256',createHash('sha256').update('synthetic Raw').digest('hex'));return res.end('synthetic Raw')}
     res.writeHead(404).end()
    })
-   server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,export_directory:process.cwd(),selected_static_export:true,selected_static_upgrade:true,machine_runtime_heartbeat_return:true,machine_runtime_quick_ping_return:true,machine_runtime_syslog_return:true,machine_runtime_mr_mesh_return:true,machine_runtime_ac_mesh_return:true,machine_runtime_lldp_return:true,machine_runtime_optical_return:true,machine_runtime_base_return:true,local_ssh_configuration:true,runtime_terminal_enabled:true,runtime_collection_operations:['ac-mesh-link','mr-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory','fit-ap','config-snapshot']}))
+   server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,export_directory:process.cwd(),selected_static_export:true,selected_static_upgrade:true,machine_runtime_heartbeat_return:true,machine_runtime_quick_ping_return:true,machine_runtime_syslog_return:true,machine_runtime_mr_mesh_return:true,machine_runtime_ac_mesh_return:true,machine_runtime_lldp_return:true,machine_runtime_optical_return:true,machine_runtime_base_return:true,local_ssh_configuration:true,runtime_terminal_enabled:true,runtime_mesh_cycle:true,runtime_collection_operations:['ac-mesh-link','mr-mesh-link','mr-mesh-switch-history','ac-fit-ap-resources','switch-lldp','switch-port-inventory','fit-ap','config-snapshot']}))
  }else if(msg.command==='export-selected-static'){
    emit({event:'static-selected-export',request_id:msg.request_id,status:'unconfirmed'})
  }else if(msg.command==='export-selected-static-upgrade'){
@@ -997,6 +1008,14 @@ input.on('line',line=>{
      &&Object.keys(msg.targets[0]).sort().join(',')==='ac_id,address,address_id,role'
      &&Object.keys(msg).sort().join(',')==='command,launch_id,request_id,site_id,targets'
    emit({event:'ac-resource-batch-start',request_id:msg.request_id,status:valid?'accepted':'failed'})
+ }else if(msg.command==='start-mesh-cycle'){
+   const targetList=msg.targets??[msg.target]
+   const valid=['command,launch_id,operation,period_seconds,request_id,site_id,target','command,launch_id,operation,period_seconds,request_id,site_id,targets'].includes(Object.keys(msg).sort().join(','))
+     && ['mr-mesh-link','ac-mesh-link'].includes(msg.operation) && msg.period_seconds===30
+     && msg.site_id==='8'&&msg.launch_id===initial.launch_id&&targetList[0].role==='BACKUP'&&targetList[0].address_id==='7'
+     && targetList.every(target=>Object.keys(target).sort().join(',')==='address,address_id,device_id,role')
+     && (targetList.length===1||targetList.length===2&&targetList[1].device_id==='10'&&targetList[1].address_id==='8'&&targetList[1].role==='PRIMARY')
+   emit({event:'mesh-cycle-start',request_id:msg.request_id,status:valid?'accepted':'failed'})
  }else if(msg.command==='start-config-batch'){
    const valid=msg.site_id==='8'&&msg.launch_id===initial.launch_id&&msg.targets.length===2
     &&msg.targets[0].device_id==='9'&&msg.targets[1].device_id==='9'&&msg.targets[0].address_id==='6'&&msg.targets[1].address_id==='7'
@@ -1021,6 +1040,9 @@ input.on('line',line=>{
    pending.tampered=msg.username==='fixture-cancelled-tamper'
    emit({event:pending.operation+'-credential',request_id:msg.request_id,status:pending.credential?'accepted':'failed'})
  }else if(msg.command==='cancel-runtime-collection'){
+   if(msg.request_id===pending?.id&&pending.forceUncertain&&['mr-mesh-link','ac-mesh-link'].includes(pending.operation)&&!pending.collected){
+     pending.uncertain=true;emit({event:'runtime-collection-cancel',request_id:msg.request_id,status:'unconfirmed'});return
+   }
    emit({event:'runtime-collection-cancel',request_id:msg.request_id,status:msg.request_id===pending?.id?'cancelled':'failed'});pending=null
  }else if(msg.command==='prepare-runtime-sftp-upload'){
    const valid=msg.site_id==='8'&&msg.launch_id===initial.launch_id&&msg.handle==='2'&&msg.directory==='/home'&&msg.name==='new.bin'&&msg.length===3&&msg.digest==='a'.repeat(64)
@@ -1092,6 +1114,12 @@ input.on('line',line=>{
     assert.equal(batch.status,'accepted');assert.match(batch.batchId,/^[0-9a-f]{32}$/)
     const configBatch=await owned.startConfigBatch([{device_id:'9',address_id:'6',role:'PRIMARY',address:'192.0.2.1'},{device_id:'9',address_id:'7',role:'BACKUP',address:'192.0.2.2'}])
     assert.equal(configBatch.status,'accepted');assert.match(configBatch.batchId,/^[0-9a-f]{32}$/)
+    const meshCycle=await owned.startMeshCycle({operation:'mr-mesh-link',periodSeconds:30,target:{device_id:'9',address_id:'7',role:'BACKUP',address:'192.0.2.2'}})
+    assert.equal(meshCycle.status,'accepted');assert.match(meshCycle.cycleId,/^[0-9a-f]{32}$/)
+    assert.equal(await owned.startMeshCycle({operation:'mr-mesh-link',periodSeconds:10,target:{device_id:'9',address_id:'7',role:'BACKUP',address:'192.0.2.2'}}),'failed')
+    const meshCycleGroup=await owned.startMeshCycle({operation:'mr-mesh-link',periodSeconds:30,targets:[{device_id:'9',address_id:'7',role:'BACKUP',address:'192.0.2.2'},{device_id:'10',address_id:'8',role:'PRIMARY',address:'192.0.2.3'}]})
+    assert.equal(meshCycleGroup.status,'accepted');assert.match(meshCycleGroup.cycleId,/^[a-f0-9]{32}$/)
+
     const acResourceBatch=await owned.startAcResourceBatch([{ac_id:'3',address_id:'6',role:'PRIMARY',address:'192.0.2.1'}])
     assert.equal(acResourceBatch.status,'accepted');assert.match(acResourceBatch.batchId,/^[0-9a-f]{32}$/)
 
@@ -1109,6 +1137,17 @@ input.on('line',line=>{
     assert.equal((await failedPorts.collect()).status,'failed')
     assert.equal(await failedPorts.recover(),true)
     assert.equal((await failedPorts.collect()).status,'failed')
+    assert.equal((await failedPorts.stop()).drain,'DRAIN_PENDING')
+    const portStop=await failedPorts.stop()
+    assert.equal(portStop.drain,'DRAINED');assert.equal(portStop.state,'RAW_ONLY');assert.equal(portStop.raw_receipt_sha256,digest)
+    const stoppedBeforeCollect=await owned.prepareRuntimeCollection('switch-lldp','9','6')
+    assert.equal(await stoppedBeforeCollect.provide({username:'fixture',password:'secret',port:22}),'accepted')
+    const cancelledBeforeCollect=await stoppedBeforeCollect.stop()
+    assert.equal(cancelledBeforeCollect.state,'CANCELLED');assert.equal(cancelledBeforeCollect.drain,'DRAINED')
+    assert.deepEqual(await stoppedBeforeCollect.collect(),{status:'failed'})
+    const wrongStop=await owned.prepareRuntimeCollection('switch-lldp','9','6')
+    assert.equal(await wrongStop.provide({username:'fixture-cancelled-tamper',password:'secret',port:22}),'accepted')
+    assert.equal(await wrongStop.stop(),undefined)
     const failedAc=await owned.prepareRuntimeCollection('ac-fit-ap-resources','9','6')
     assert.equal(await failedAc.recover(),false)
     assert.equal(await failedAc.provide({username:'fixture-uncertain',password:'secret',port:22}),'accepted')
@@ -1122,6 +1161,17 @@ input.on('line',line=>{
       assert.equal((await failedMesh.collect()).status,'failed')
       assert.equal(await failedMesh.recover(),true)
       assert.equal((await failedMesh.collect()).status,'failed')
+    }
+    for(const op of ['mr-mesh-link','ac-mesh-link']){
+      const beforeDispatch=await owned.prepareRuntimeCollection(op,'9','6')
+      assert.equal(await beforeDispatch.recover(),false)
+      assert.equal(await beforeDispatch.provide({username:'fixture-uncertain',password:'secret',port:22}),'accepted')
+      assert.equal(await beforeDispatch.cancel(),'unconfirmed')
+      assert.equal(await beforeDispatch.recover(),false)
+      // Main's retained actual prepared private request may now explicitly
+      // recheck its own stop after an uncertain credential/cancel result.
+      assert.equal(await beforeDispatch.recover(true),true)
+      assert.deepEqual(await beforeDispatch.collect(),{status:'failed'})
     }
     const cancelled=await owned.prepareRuntimeCollection('ac-mesh-link','9','6')
     assert.equal(await cancelled.cancel(),'cancelled')
@@ -1468,4 +1518,43 @@ input.on('line',line=>{
     })
     assert.equal(owners.length,2)
   }finally{for(const owner of owners)await owner.close().catch(()=>undefined);await unlink(executable);await rmdir(root)}
+})
+
+test('exact current Static upgrade preview returns unchanged without a write token', {
+  skip: process.platform === 'win32' || /\s/u.test(process.execPath),
+}, async () => {
+  const root=await mkdtemp(join(tmpdir(),'netconsole-current-upgrade-'))
+  const executable=join(root,'fake.mjs')
+  await writeFile(executable,`#!${process.execPath}
+import {createServer} from 'node:http'
+import {createInterface} from 'node:readline'
+const input=createInterface({input:process.stdin})
+const emit=value=>process.stdout.write(JSON.stringify(value)+'\\n')
+let initial,server
+input.on('line',line=>{
+ const msg=JSON.parse(line)
+ if(!initial){
+   initial=msg
+   server=createServer((req,res)=>{
+     if(req.headers['x-netconsole-session']!==initial.session_token){res.writeHead(401).end();return}
+     res.setHeader('Cache-Control','no-store')
+     res.end(JSON.stringify({model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',site_id:'8',launch_id:initial.launch_id}))
+   })
+   server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,selected_static_export:true,selected_static_upgrade:true}))
+ } else if(msg.command==='shutdown'){input.close();server.close(()=>emit({event:'closed'}));server.closeAllConnections()}
+ else if(msg.command==='preview-selected-static-upgrade'){
+   emit({event:'static-upgrade-preview',request_id:msg.request_id,status:msg.path.endsWith('current.json')?'unchanged':'failed'})
+ } else if(msg.command==='apply-selected-static-upgrade'){
+   emit({event:'static-upgrade-apply',request_id:msg.request_id,status:'failed'})
+ }
+})
+`,{mode:0o700})
+  let owned
+  try {
+    owned=await launchApprovedCatalog({operatorDirectory:join(root,'NetConsole-V2-Operator'),pythonExecutable:executable,backendSourceRoot:root},{surface:'product',timeoutMs:3000})
+    assert.equal(await owned.previewSelectedStaticUpgrade('D:\\current.json'),'unchanged')
+    assert.equal(await owned.previewSelectedStaticUpgrade('D:\\wrong.json'),'failed')
+    assert.equal(await owned.applySelectedStaticUpgrade('a'.repeat(32)),'failed')
+    await owned.close();owned=undefined
+  } finally {if(owned)await owned.close().catch(()=>undefined);await unlink(executable);await rmdir(root)}
 })

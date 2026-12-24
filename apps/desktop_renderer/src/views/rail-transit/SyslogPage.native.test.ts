@@ -82,6 +82,29 @@ beforeEach(() => {
 afterEach(() => { runtime.config = {}; runtime.listener = undefined; clearSiteContext(); vi.resetAllMocks() })
 
 describe('mature Syslog native page', () => {
+  it.each([false,true])('opens complete Syslog workspace independently of latest closed segment present=%s and unmounts it on switch',async(hasLatest)=>{
+    nativeApi.status.mockResolvedValue({...readyStatus,runtime_owner:true,runtime_admission:true})
+    nativeApi.historyScope.mockResolvedValue(hasLatest?historyScope:{})
+    const wrapper=shallowMount(SyslogPage,{global:{stubs:{ElButton:{template:'<button><slot /></button>'},GroundNativeHistoryPlayback:{props:{syslogOnly:Boolean},template:'<div data-testid="full-history-child">{{syslogOnly}}</div>'}}}})
+    try{
+      await flushPromises()
+      const toggle=wrapper.get('[data-testid="mature-syslog-full-history-toggle"]')
+      expect(toggle.text()).toContain('完整历史查询')
+      expect(wrapper.find('[data-testid="full-history-child"]').exists()).toBe(false)
+      if(hasLatest){
+        await wrapper.get('[data-testid="mature-syslog-history-query"]').trigger('click');await flushPromises()
+        expect(wrapper.get('[data-testid="mature-syslog-history"]').text()).toContain('native tcp fact')
+      }
+      await toggle.trigger('click');await flushPromises()
+      expect(wrapper.get('[data-testid="full-history-child"]').text()).toBe('true')
+      expect(nativeApi.history).toHaveBeenCalledTimes(hasLatest?1:0)
+      if(hasLatest) expect(wrapper.get('[data-testid="mature-syslog-history"]').text()).toContain('native tcp fact')
+      expect(wrapper.text()).toContain('最近封段不是完整历史')
+      setActiveSiteContext({site_id:'99',display_name:'Other site',revision:'r2'})
+      await flushPromises()
+      expect(wrapper.find('[data-testid="full-history-child"]').exists()).toBe(false)
+    }finally{wrapper.unmount()}
+  })
   it('edits one saved listener port only after actual runtime drain and does not hide a restart', async () => {
     const listener = {...savedListener, revision:'a'.repeat(64)}
     const enrolled = {...readyStatus, saved_listener:listener, runtime_owner:true, runtime_admission:true}
@@ -267,13 +290,65 @@ describe('mature Syslog native page', () => {
     } finally { wrapper.unmount() }
   })
 
+  it('distinguishes a runtime UDP receive fault and keeps same-run retry available despite a failed rebind',async()=>{
+    const partial={...readyStatus,runtime_owner:true,runtime_admission:false,state:'PARTIAL',
+      tcp_address:{host:'0.0.0.0',port:5514},receive_errors:{UDP:5},bind_errors:{},loss:{udp_receive_errors:1}}
+    const blocked={...partial,bind_errors:{UDP:10048},recovered:false}
+    const restored={...partial,state:'RUNNING',udp_address:{host:'0.0.0.0',port:5514},receive_errors:{},bind_errors:{},recovered:true}
+    nativeApi.status.mockResolvedValue(partial)
+    nativeApi.retry.mockResolvedValueOnce(blocked).mockResolvedValueOnce(restored)
+    const wrapper=shallowMount(SyslogPage)
+    try{
+      await flushPromises()
+      const vm=wrapper.vm as unknown as {performNative:(operation:'retry')=>Promise<void>;nativeCanRetry:boolean}
+      expect(wrapper.text()).toContain('部分协议监听：TCP')
+      expect(wrapper.text()).toContain('接收故障，错误码 5')
+      expect(wrapper.text()).toContain('UDP 接收故障（未知丢失数量）=1')
+      expect(vm.nativeCanRetry).toBe(true)
+      await vm.performNative('retry')
+      expect(wrapper.text()).toContain('绑定失败，错误码 10048')
+      expect(vm.nativeCanRetry).toBe(true) // same UDP key in both maps
+      await vm.performNative('retry')
+      expect(wrapper.text()).toContain('TCP / UDP 均监听')
+      expect(wrapper.text()).not.toContain('接收故障，错误码 5')
+      expect(wrapper.text()).toContain('UDP 接收故障（未知丢失数量）=1')
+      expect(nativeApi.stop).not.toHaveBeenCalled()
+      expect(nativeApi.reopen).not.toHaveBeenCalled()
+    }finally{wrapper.unmount()}
+  })
+
+  it('shows TCP listener receive failure separately from client/framing rejection and keeps healthy UDP visible',async()=>{
+    const partial={...readyStatus,runtime_owner:true,runtime_admission:false,state:'PARTIAL',
+      udp_address:{host:'0.0.0.0',port:5514},receive_errors:{TCP:5},bind_errors:{},
+      loss:{tcp_listener_errors:1,tcp_framing_rejections:0,tcp_receive_errors:0}}
+    nativeApi.status.mockResolvedValue(partial)
+    nativeApi.retry.mockResolvedValue({...partial,state:'RUNNING',tcp_address:{host:'0.0.0.0',port:5514},
+      receive_errors:{},recovered:true})
+    const wrapper=shallowMount(SyslogPage)
+    try{
+      await flushPromises()
+      const vm=wrapper.vm as unknown as {performNative:(operation:'retry')=>Promise<void>;nativeCanRetry:boolean}
+      expect(wrapper.text()).toContain('部分协议监听：UDP')
+      expect(wrapper.text()).toContain('接收故障，错误码 5')
+      expect(wrapper.text()).toContain('TCP 监听接收故障（未知丢失数量）=1')
+      expect(wrapper.text()).toContain('TCP 已观测分帧拒绝=0')
+      expect(vm.nativeCanRetry).toBe(true)
+      await vm.performNative('retry')
+      expect(wrapper.text()).toContain('TCP / UDP 均监听')
+      expect(wrapper.text()).not.toContain('接收故障，错误码 5')
+      expect(wrapper.text()).toContain('TCP 监听接收故障（未知丢失数量）=1')
+      expect(nativeApi.stop).not.toHaveBeenCalled()
+      expect(nativeApi.reopen).not.toHaveBeenCalled()
+    }finally{wrapper.unmount()}
+  })
+
   it('displays only the current verified Raw storage counts and keeps them separate from reported loss', async () => {
     const enrolled = {...readyStatus, runtime_owner:true, runtime_admission:true, storage:{}}
     const storage = {sealed_segments:2, sealed_records:3, message_payload_bytes:123, raw_file_bytes:456,
       receipt_file_bytes:789, close_marker_bytes:0, closed:false}
     nativeApi.status.mockResolvedValue(enrolled)
     nativeApi.reopen.mockResolvedValue({...enrolled, storage, state:'RUNNING', runtime_admission:false,
-      loss:{tcp_connections_rejected_at_capacity:1,tcp_framing_rejections:3,tcp_truncated_octet_frames:1,tcp_receive_errors:0}})
+      loss:{tcp_connections_rejected_at_capacity:1,tcp_framing_rejections:3,tcp_truncated_octet_frames:1,tcp_receive_errors:0,udp_truncated_datagrams:2,udp_invalid_source_datagrams:1}})
     nativeApi.stop.mockResolvedValue({...enrolled, state:'STOPPED', confirmed_facts:3, storage:{...storage, close_marker_bytes:321, closed:true}})
     const wrapper = shallowMount(SyslogPage)
     try {
@@ -289,6 +364,8 @@ describe('mature Syslog native page', () => {
       expect(wrapper.text()).toContain('TCP 容量拒绝连接 1 个（非日志丢失计数）')
       expect(wrapper.text()).toContain('TCP 已观测分帧拒绝=3')
       expect(wrapper.text()).toContain('其中明确截断的计数字节帧=1')
+      expect(wrapper.text()).toContain('UDP 已检测截断数据报（未作为完整 Raw 保存）=2')
+      expect(wrapper.text()).toContain('UDP 来源无效拒绝数据报=1')
       expect(wrapper.text()).toContain('未观测链路/系统丢失未知')
       await vm.performNative('stop')
       await nextTick()
@@ -300,6 +377,82 @@ describe('mature Syslog native page', () => {
       await flushPromises()
       expect(wrapper.find('[data-testid="mature-syslog-sealed-storage"]').exists()).toBe(false)
     } finally { wrapper.unmount() }
+  })
+
+  it('polls actual protocol traffic without blocking stop and ignores stale in-flight statistics',async()=>{
+    vi.useFakeTimers({toFake:['setInterval','clearInterval']})
+    const received=(n:number,confirmed:number)=>({received_records:n,received_payload_bytes:n*10,
+      raw_confirmed_records:confirmed,raw_confirmed_payload_bytes:confirmed*10,rejected_before_admission:0})
+    const running={...readyStatus,runtime_owner:true,runtime_admission:false,state:'RUNNING',
+      tcp_address:{host:'127.0.0.1',port:5514},udp_address:{host:'127.0.0.1',port:5514}}
+    const emptyPreview={coverage:'LATEST_CONFIRMED_RAW_PREVIEW',total_count:0,has_more:false,items:[]}
+    const initial={...running,live_raw_preview:emptyPreview,traffic:{TCP:{...received(1,0),active_connections:1,accepted_connections:1},UDP:received(2,1)}}
+    const update={...running,live_raw_preview:{...emptyPreview,total_count:2,items:[
+      {sequence:'1',received_ns:'1766400000000000000',transport:'TCP',source_ip:'127.0.0.1',source_port:5515,
+       raw_byte_length:10,text_preview:'TCP-message',truncated:false},
+      {sequence:'2',received_ns:'1766400000000000001',transport:'UDP',source_ip:'127.0.0.2',source_port:5516,
+       raw_byte_length:300,text_preview:'<script>unsafe-looking-text</script>',truncated:true},
+    ]},traffic:{TCP:{...received(3,2),active_connections:2,accepted_connections:3},UDP:received(4,2)}}
+    const stopped={...readyStatus,runtime_owner:true,runtime_admission:true,state:'STOPPED',
+      traffic:{TCP:{...received(3,3),active_connections:0,accepted_connections:3},UDP:received(4,4)}}
+    let completePoll!:(value:unknown)=>void
+    nativeApi.status.mockResolvedValueOnce(initial).mockResolvedValueOnce(update)
+      .mockImplementationOnce(()=>new Promise(resolve=>{completePoll=resolve}))
+    nativeApi.stop.mockResolvedValue(stopped)
+    const wrapper=shallowMount(SyslogPage)
+    try{
+      await flushPromises()
+      const stats=()=>wrapper.get('[data-testid="mature-syslog-traffic"]').text()
+      expect(stats()).toContain('活动接收连接 1 / 累计接纳 1')
+      expect(stats()).toContain('0 条 / 0 B')
+      const live=()=>wrapper.get('[data-testid="mature-syslog-live-raw"]')
+      expect(live().text()).toContain('尚无已确认 Raw 消息')
+      await vi.advanceTimersByTimeAsync(2000);await flushPromises()
+      expect(stats()).toContain('活动接收连接 2 / 累计接纳 3')
+      expect(live().text()).toContain('本次共 2 条')
+      expect(live().text()).toContain('TCP-message')
+      expect(live().text()).toContain('未确认 Facts')
+      expect(live().text()).toContain('<script>unsafe-looking-text</script>')
+      expect(live().text()).toContain('（截断）')
+      expect(live().find('script').exists()).toBe(false)
+      expect(stats()).toContain('3 条 / 30 B')
+      await vi.advanceTimersByTimeAsync(2000);await flushPromises()
+      const signal=nativeApi.status.mock.calls[2]![2] as AbortSignal
+      const vm=wrapper.vm as unknown as {performNative:(operation:'stop')=>Promise<void>}
+      await vm.performNative('stop');await flushPromises()
+      expect(signal.aborted).toBe(true)
+      expect(nativeApi.stop).toHaveBeenCalledTimes(1)
+      expect(stats()).toContain('活动接收连接 0 / 累计接纳 3')
+      completePoll(update);await flushPromises()
+      expect(stats()).toContain('活动接收连接 0 / 累计接纳 3')
+      expect(wrapper.find('[data-testid="mature-syslog-live-raw"]').exists()).toBe(false)
+      await vi.advanceTimersByTimeAsync(4000);await flushPromises()
+      expect(nativeApi.status).toHaveBeenCalledTimes(3)
+      setActiveSiteContext({site_id:'99',display_name:'Other site',revision:'r2'})
+      await flushPromises()
+      expect(wrapper.find('[data-testid="mature-syslog-traffic"]').exists()).toBe(false)
+    }finally{wrapper.unmount();vi.useRealTimers()}
+  })
+
+  it('refreshes the latest sealed scope once when another product entry stops the listener',async()=>{
+    vi.useFakeTimers({toFake:['setInterval','clearInterval']})
+    const running={...readyStatus,runtime_owner:true,runtime_admission:false,state:'RUNNING',
+      tcp_address:{host:'127.0.0.1',port:5514},udp_address:{host:'127.0.0.1',port:5514}}
+    const stopped={...readyStatus,runtime_owner:true,runtime_admission:true,state:'STOPPED'}
+    nativeApi.status.mockResolvedValueOnce(running).mockResolvedValueOnce(stopped)
+    nativeApi.historyScope.mockResolvedValueOnce(historyScope).mockResolvedValueOnce({...historyScope,segment_id:'11'})
+    const wrapper=shallowMount(SyslogPage)
+    try{
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(2000);await flushPromises()
+      expect(nativeApi.status).toHaveBeenCalledTimes(2)
+      expect(nativeApi.historyScope).toHaveBeenCalledTimes(2)
+      expect(wrapper.text()).toContain('已停止')
+      const vm=wrapper.vm as unknown as {nativeHistoryScope:{segmentId:string}}
+      expect(vm.nativeHistoryScope.segmentId).toBe('11')
+      await vi.advanceTimersByTimeAsync(4000);await flushPromises()
+      expect(nativeApi.status).toHaveBeenCalledTimes(2)
+    }finally{wrapper.unmount();vi.useRealTimers()}
   })
 
   it('states the bounded older recovery continuation without claiming all prior runs recovered',async()=>{
@@ -351,6 +504,33 @@ describe('mature Syslog native page', () => {
       await flushPromises()
       expect(wrapper.find('[data-testid="mature-syslog-finalization-recovery"]').exists()).toBe(false)
     } finally { wrapper.unmount() }
+  })
+
+  it.each([
+    [2,true,'旧任务封段 2 个','仍有候选未能核查'],
+    [0,false,'本轮没有确认新增的旧任务终态','其他未核证记录及接收损失仍未知'],
+    [-1,false,'本轮新增终态数量未核实','其他未核证记录及接收损失仍未知'],
+  ] as const)('shows actual old unsealed task recovery independently of finalized Facts (%s)',async(count,more,expected,remaining)=>{
+    const enrolled={...readyStatus,runtime_owner:true,runtime_admission:true,
+      finalization_recovery:{state:'NONE',promoted_segments:0,abandoned_recovery_state:'NONE',abandoned_confirmed_segments:0,abandoned_more_segments:false}}
+    nativeApi.status.mockResolvedValue(enrolled)
+    nativeApi.reopen.mockResolvedValue({...enrolled,state:'RUNNING',runtime_admission:false,
+      finalization_recovery:{...enrolled.finalization_recovery,abandoned_recovery_state:'UNCONFIRMED',abandoned_confirmed_segments:count,abandoned_more_segments:more}})
+    const wrapper=shallowMount(SyslogPage)
+    try {
+      await flushPromises()
+      expect(wrapper.find('[data-testid="mature-syslog-abandoned-recovery"]').exists()).toBe(false)
+      const vm=wrapper.vm as unknown as {performNative:(op:'start'|'stop')=>Promise<void>}
+      await vm.performNative('start')
+      const panel=wrapper.get('[data-testid="mature-syslog-abandoned-recovery"]').text()
+      expect(panel).toContain('异常退出的旧 Syslog 运行（未封存）')
+      expect(panel).toContain(expected);expect(panel).toContain(remaining)
+      expect(panel).toContain('不代表 Facts 已提交、采集完整或旧运行已归档')
+      expect(panel).toContain('历史任务中选择 Syslog、排空未确认')
+      expect(wrapper.find('[data-testid="mature-syslog-finalization-recovery"]').exists()).toBe(false)
+      setActiveSiteContext({site_id:'99',display_name:'Other site',revision:'r2'});await flushPromises()
+      expect(wrapper.find('[data-testid="mature-syslog-abandoned-recovery"]').exists()).toBe(false)
+    }finally{wrapper.unmount()}
   })
 
   it('does not call native APIs when Host scope and active site disagree', async () => {

@@ -161,15 +161,17 @@ def read_mr_mesh_observations(site, expected, *, operation="MR_MESH_LINK"):
 
 
 def read_native_mesh_history_page(site, *, operation, device_id, address_id, role, source_id, generation_id,
-                                start, before, after=None, limit=8):
+                                start, before, after=None, limit=8, outcome="OBSERVED"):
     """Bounded terminal native command index, ordered by actual Raw receipt."""
     from netconsole.repositories.v2_persistent_collection_tasks import CollectionHistoryItem, _verify_collection_schema
     if operation not in {"MR_MESH_LINK","AC_MESH_LINK","MR_MESH_SWITCH_HISTORY"} or not site.active() or not 1 <= limit <= 8 or not 0 < start < before:
         raise ValueError("invalid native Mesh-Link history range")
-    scope = (site.site_id, operation, device_id, address_id, role, source_id, generation_id, start, before)
+    if outcome != "OBSERVED" and (operation, outcome) != ("MR_MESH_SWITCH_HISTORY", "RAW_ONLY"):
+        raise ValueError("invalid native Mesh-Link history outcome")
+    scope = (site.site_id, operation, device_id, address_id, role, source_id, generation_id, start, before, outcome)
     where = ("site_id=? AND operation=? AND device_id=? AND address_id=? AND role=? "
              "AND source_id=? AND generation_id=? AND observed_at_ns>=? AND observed_at_ns<? "
-             "AND outcome='OBSERVED'")
+             "AND outcome=?")
     with site.transaction_guard(), closing(site._open("history")) as db:
         _verify_collection_schema(db, "history")
         remaining=1000
@@ -192,3 +194,34 @@ def read_native_mesh_history_page(site, *, operation, device_id, address_id, rol
     if not site.active():
         raise PermissionError("Mesh-Link history lease ended")
     return tuple(CollectionHistoryItem(*row) for row in rows[:limit]), len(rows)>limit
+
+
+def read_latest_native_mesh_history(site, *, operation, device_id, address_id, role, source_id, generation_id):
+    """One most recent native command, including the latest verified Raw-only result.
+
+    Scan the existing target/time index backwards and fail closed on budget
+    exhaustion; never return an older observation as the latest on a partial scan.
+    """
+    from netconsole.repositories.v2_persistent_collection_tasks import CollectionHistoryItem, _verify_collection_schema
+    if operation not in {"MR_MESH_LINK", "AC_MESH_LINK"} or role not in {"PRIMARY", "BACKUP"} or not site.active():
+        raise ValueError("invalid native Mesh-Link latest target")
+    with site.transaction_guard(), closing(site._open("history")) as db:
+        _verify_collection_schema(db, "history")
+        remaining=1000
+        def budget():
+            nonlocal remaining
+            remaining-=1
+            return remaining<=0
+        db.set_progress_handler(budget,1000)
+        row=db.execute(
+            "SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,"
+            "observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator "
+            "FROM collection_history_index INDEXED BY collection_history_target_time "
+            "WHERE operation=? AND device_id=? AND address_id=? AND site_id=? AND role=? "
+            "AND source_id=? AND generation_id=? AND outcome IN ('OBSERVED','RAW_ONLY') "
+            "ORDER BY observed_at_ns DESC,task_id DESC LIMIT 1",
+            (operation,device_id,address_id,site.site_id,role,source_id,generation_id),
+        ).fetchone()
+    if not site.active():
+        raise PermissionError("Mesh-Link history lease ended")
+    return CollectionHistoryItem(*row) if row is not None else None

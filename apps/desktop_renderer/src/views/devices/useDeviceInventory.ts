@@ -4,7 +4,7 @@ import { listIntegerCatalogOrganizations, type IntegerCatalogOrganization, type 
 import { identity, organizationTree } from './deviceInventoryIdentity'
 export { organizationTree } from './deviceInventoryIdentity'
 
-export interface InventoryScope { expectedSiteId: string; expectedLaunchId: string }
+export interface InventoryScope { expectedSiteId: string; expectedLaunchId: string; focusedDeviceId?: string }
 export function useDeviceInventory(scope: InventoryScope) {
   const rows = ref<InventoryDevice[]>([])
   const organizations = ref<IntegerCatalogOrganization[]>([])
@@ -161,7 +161,7 @@ export function useDeviceInventory(scope: InventoryScope) {
   function stop() { rowRequest?.abort(); orgRequest?.abort(); closeDetail() }
   watch(() => [scope.expectedSiteId, scope.expectedLaunchId], () => {
     stop(); group.value = ''; search.value = ''; searchInput.value = ''; kind.value = ''; loaded.value = false
-    void loadOrganizations(); void load(true)
+    void loadOrganizations(); if(scope.focusedDeviceId) void showDetail({device_id:scope.focusedDeviceId}); else void load(true)
   }, { immediate: true })
   watch([kind, size], () => void load(true))
   onBeforeUnmount(stop)

@@ -23,8 +23,8 @@ import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../p
 import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
-import { getFitApResourceCurrent } from '../../api/v2FitApResources'
-import type { FitApResourceCurrent } from '../../api/v2FitApResources'
+import { getFitApResourceCurrent, getFitApUnauthenticatedCurrent } from '../../api/v2FitApResources'
+import type { FitApResourceCurrent, FitApUnauthenticatedPage } from '../../api/v2FitApResources'
 import { getAcResourceBatch, stopAcResourceBatch } from '../../api/v2AcResourceBatch'
 import type { AcResourceBatchStatus } from '../../api/v2AcResourceBatch'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
@@ -199,14 +199,73 @@ const nativeAcResourceAddress = computed(() => nativeControllerDetail.value?.add
 const nativeAcResourceCursors = ref<(string | undefined)[]>([undefined])
 const nativeAcResourceHistoryRevision = ref(0)
 const nativeAcResourceCurrent = ref<FitApResourceCurrent>()
+const nativeUnauthenticated=ref<FitApUnauthenticatedPage>()
+const nativeUnauthenticatedBusy=ref(false)
+const nativeUnauthenticatedError=ref('')
+let nativeUnauthenticatedRequest:AbortController|undefined
+const unauthenticatedReason:Record<string,string>={
+  not_captured:'本次资源采集未包含未认证命令，请正常重新采集。',
+  unsupported_or_rejected:'设备未支持或拒绝本次未认证命令。',
+  unparseable:'本次未认证命令返回无法核实的格式或数量。',
+  count_mismatch:'报告数量与可解析记录不一致，不能认定为空。',
+  evidence_unavailable:'本次未认证原始证据无法确认。',
+  peer_evidence:'这是回传来源的证据，尚不能按本机原始命令读取。',
+}
+function resetNativeUnauthenticated():void {
+  nativeUnauthenticatedRequest?.abort()
+  nativeUnauthenticatedRequest=undefined
+  nativeUnauthenticated.value=undefined
+  nativeUnauthenticatedBusy.value=false
+  nativeUnauthenticatedError.value=''
+}
+async function readNativeUnauthenticated(offset=0):Promise<void> {
+  const scope=nativeScope.value,detail=nativeControllerDetail.value,address=nativeAcResourceAddress.value,current=nativeAcResourceCurrent.value
+  if (!scope||!detail||!address||!current||current.status!=='observed'||!current.source_id||!current.generation_id
+    ||!current.observed_at_ns||!current.evidence||!['PRIMARY','BACKUP'].includes(address.role)) return
+  resetNativeUnauthenticated()
+  const request=nativeUnauthenticatedRequest=new AbortController()
+  const key=nativeKey.value
+  nativeUnauthenticatedBusy.value=true
+  const stillCurrent=()=>request===nativeUnauthenticatedRequest&&!request.signal.aborted&&key===nativeKey.value
+    &&nativeAcResourceCurrent.value===current&&nativeAcResourceAddressId.value===String(address.address_id)
+  try {
+    const result=await getFitApUnauthenticatedCurrent({...scope,acId:detail.device.device_id,addressId:address.address_id},
+      {role:address.role as 'PRIMARY'|'BACKUP',address:address.address,sourceId:current.source_id,
+        generationId:current.generation_id,observedAtNs:current.observed_at_ns,evidence:current.evidence},offset,request.signal)
+    if (stillCurrent()) nativeUnauthenticated.value=result
+  } catch {
+    if (stillCurrent()) nativeUnauthenticatedError.value='本次未认证 AP 观测未能核实；请重新读取 AC 资源快照，不代表没有未认证 AP。'
+  } finally {
+    if (request===nativeUnauthenticatedRequest) {
+      nativeUnauthenticatedBusy.value=false
+      nativeUnauthenticatedRequest=undefined
+    }
+  }
+}
+
+function nativeReportedField(value:unknown):string {
+  return (typeof value==='string'&&value.length||typeof value==='number'&&Number.isFinite(value)||typeof value==='boolean')
+    ? String(value) : '—'
+}
+function nativeReportedRadio(item:Record<string,unknown>,rid:number):string {
+  const fields=[['status','状态'],['channel','信道'],['bandwidth','带宽'],['usage','利用率'],['tx_power','发送功率'],['clients','客户端']]
+    .map(([key,label])=>({label,value:nativeReportedField(item[`rid${rid}_${key}`])}))
+  return fields.every(field=>field.value==='—')?'—':fields.map(field=>`${field.label} ${field.value}`).join(' · ')
+}
 const nativeAcResourceRows = computed(() => (nativeAcResourceCurrent.value?.status === 'observed'
   ? nativeAcResourceCurrent.value.items
   : []).map((item, index) => ({
   row: index + 1,
-  name: String(item.ap_name ?? item.name ?? '未命名 AP'),
-  mac: String(item.ap_mac ?? item.mac ?? '—'),
-  address: String(item.ap_ip ?? item.ap_address ?? item.ip ?? '—'),
-  state: String(item.online ?? item.state ?? item.status ?? '未知'),
+  name:nativeReportedField(item.ap_name),
+  mac:nativeReportedField(item.ap_mac),
+  address:nativeReportedField(item.ap_ip),
+  model:nativeReportedField(item.model),
+  serial:nativeReportedField(item.serial_number),
+  group:nativeReportedField(item.group_name),
+  state:nativeReportedField(item.state_raw),
+  stateDisplay:nativeReportedField(item.state_display),
+  onlineTime:nativeReportedField(item.online_time),
+  radio1:nativeReportedRadio(item,1),radio2:nativeReportedRadio(item,2),radio3:nativeReportedRadio(item,3),
 })))
 const nativeAcResourceBusy = ref(false)
 const nativeAcResourceError = ref('')
@@ -705,6 +764,7 @@ function resetNativeApDetail(): void {
   nativeDetailError.value = ''
 }
 function resetNativeAp(): void {
+  resetNativeUnauthenticated()
   nativeAcResourceRequest?.abort()
   nativeAcResourceRequest = undefined
   nativeAcResourceCurrent.value = undefined
@@ -990,6 +1050,7 @@ async function readNativeAcResource(detail: InventoryDetail, cursors: (string | 
   const controller = nativeController.value
   const address = detail.addresses.items.find(item => String(item.address_id) === nativeAcResourceAddressId.value)
   if (!scope || !controller || !address || nativeId(detail.device.device_id) !== nativeId(controller.device_id)) return
+  resetNativeUnauthenticated()
   nativeAcResourceRequest?.abort()
   const request = nativeAcResourceRequest = new AbortController()
   const key = nativeKey.value
@@ -1121,6 +1182,7 @@ async function loadNativeAp(row: InventoryDevice, cursors: (IntegerWireId | unde
   const scope = nativeScope.value
   if (!scope || !nativeControllers.value?.items.some(ac => ac.device_id === row.device_id)) return
   nativeApRequest?.abort()
+  resetNativeUnauthenticated()
   nativeAcResourceRequest?.abort()
   nativeAcResourceRequest = undefined
   nativeAcResourceCurrent.value = undefined
@@ -1908,7 +1970,16 @@ function formatBytes(value: number): string {
           <span v-else>当前 AC/FIT-AP 资源快照：本页 {{ nativeAcResourceCurrent.items.length }} / {{ nativeAcResourceCurrent.total_count }} 条 · 第 {{ nativeAcResourceCursors.length }} 页 · </span>
           {{ nativeObservationTime(nativeAcResourceCurrent.observed_at_ns || '') }}
           <span v-if="nativeAcResourceAddress"> · {{ nativeAcResourceAddress.role === 'PRIMARY' ? '主管理' : '备用' }} {{ nativeAcResourceAddress.address }}</span>
+          <p v-if="nativeAcResourceCurrent.reported_states" data-testid="native-ac-reported-states">
+            本次资源快照的 AC 报告状态（全部已保存记录，非本页）：运行 {{ nativeAcResourceCurrent.reported_states.running }} ·
+            明确离线 {{ nativeAcResourceCurrent.reported_states.offline }} ·
+            其他已知非运行状态 {{ nativeAcResourceCurrent.reported_states.other_known }} ·
+            状态未知 {{ nativeAcResourceCurrent.reported_states.unknown }}。
+            未认证 AP 请单独读取本次原始报告；非实时在线率，非 Static 登记总数。
+          </p>
           <el-button :disabled="nativeReportBusy||nativeAcResourceBusy||!nativeAcResourceAddress" @click="exportNativeAcObservation">导出本次完整采集快照 Excel</el-button>
+          <el-button :disabled="nativeAcResourceBusy||nativeAcResourceCollectionBusy||nativeUnauthenticatedBusy||!nativeAcResourceAddress"
+            @click="readNativeUnauthenticated()">查看本次未认证 AP</el-button>
           <el-button v-if="nativeAcResourceCursors.length > 1" :disabled="nativeAcResourceCollectionBusy"
             @click="nativeControllerDetail && readNativeAcResource(nativeControllerDetail, nativeAcResourceCursors.slice(0,-1))">上一页资源</el-button>
           <el-button v-if="nativeAcResourceCurrent.next_cursor !== null" :disabled="nativeAcResourceCollectionBusy"
@@ -1916,15 +1987,42 @@ function formatBytes(value: number): string {
         </template>
         <span v-else>尚无完整 AC/FIT-AP 资源快照。</span>
       </div>
+      <section v-if="nativeUnauthenticatedBusy||nativeUnauthenticatedError||nativeUnauthenticated" class="content-card" data-testid="native-ac-unauthenticated">
+        <h3>本次 AC 原始报告 · 未认证 AP</h3>
+        <p>仅显示 AC 原始观测中可核实的未认证 AP；不会登记为设备，也不混入常规 FIT-AP 资源。</p>
+        <p v-if="nativeUnauthenticatedBusy">正在核对原始报告…</p>
+        <el-alert v-if="nativeUnauthenticatedError" :title="nativeUnauthenticatedError" type="warning" :closable="false" />
+        <template v-if="nativeUnauthenticated">
+          <p>{{ nativeObservationTime(nativeUnauthenticated.observed_at_ns) }} · {{ nativeUnauthenticated.role==='PRIMARY'?'主管理':'备用' }} {{ nativeUnauthenticated.address }}</p>
+          <p v-if="nativeUnauthenticated.status==='unknown'">数量未知：{{ unauthenticatedReason[nativeUnauthenticated.reason||''] }}</p>
+          <template v-else>
+            <p>原始报告未认证 AP：{{ nativeUnauthenticated.total_count }} 条 · 本页 {{ nativeUnauthenticated.items.length }} 条（非实时状态）。</p>
+            <table v-if="nativeUnauthenticated.items.length" class="nc-native-resource-table">
+              <thead><tr><th>AP 名称</th><th>APID</th><th>MAC</th><th>状态</th><th>型号</th><th>序列号</th><th>设备类型</th><th>工作模式</th></tr></thead>
+              <tbody><tr v-for="(item,index) in nativeUnauthenticated.items" :key="index">
+                <td>{{ item.ap_name }}</td><td>{{ item.apid }}</td><td>{{ item.ap_mac||'—' }}</td><td>{{ item.state_raw }}</td>
+                <td>{{ item.model }}</td><td>{{ item.serial_number }}</td><td>{{ item.dev_type }}</td><td>{{ item.work_mode }}</td>
+              </tr></tbody>
+            </table>
+            <el-button @click="readNativeUnauthenticated()">返回未认证首页</el-button>
+            <el-button :disabled="nativeUnauthenticated.next_offset===null" @click="nativeUnauthenticated.next_offset!==null&&readNativeUnauthenticated(nativeUnauthenticated.next_offset)">下一页未认证 AP</el-button>
+          </template>
+        </template>
+      </section>
       <div v-if="nativeAcResourceRows.length" class="content-card" data-testid="native-ac-resource-snapshot">
-        <table class="nc-native-resource-table">
-          <thead><tr><th>FIT-AP</th><th>MAC</th><th>管理地址</th><th>采集状态</th></tr></thead>
-          <tbody>
-            <tr v-for="item in nativeAcResourceRows" :key="item.row">
-              <td>{{ item.name }}</td><td>{{ item.mac }}</td><td>{{ item.address }}</td><td>{{ item.state }}</td>
-            </tr>
-          </tbody>
-        </table>
+        <p>以下均为所选 AC 地址本次原始观测已解析的字段，不是 Static 登记资料；缺失保持空缺。</p>
+        <div class="native-ac-observation-scroll">
+          <table class="nc-native-resource-table">
+            <thead><tr><th>FIT-AP</th><th>MAC</th><th>报告 IP</th><th>型号</th><th>序列号</th><th>报告分组</th><th>报告状态</th><th>报告在线时长</th><th>Radio 1</th><th>Radio 2</th><th>Radio 3</th></tr></thead>
+            <tbody>
+              <tr v-for="item in nativeAcResourceRows" :key="item.row">
+                <td>{{ item.name }}</td><td>{{ item.mac }}</td><td>{{ item.address }}</td><td>{{ item.model }}</td><td>{{ item.serial }}</td><td>{{ item.group }}</td>
+                <td>{{ item.state }}<template v-if="item.stateDisplay!=='—'&&item.stateDisplay!==item.state"> · {{ item.stateDisplay }}</template></td><td>{{ item.onlineTime }}</td>
+                <td>{{ item.radio1 }}</td><td>{{ item.radio2 }}</td><td>{{ item.radio3 }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
       <div v-if="nativeFitApSummary" class="summary-grid summary-grid--compact">
         <article><span>筛选关联记录总数</span><strong>{{ nativeFitApSummary.total }}</strong></article>
@@ -1945,7 +2043,7 @@ function formatBytes(value: number): string {
           </el-select>
           <el-button :disabled="!nativeController || nativeApBusy" @click="queryNativeAps">应用筛选</el-button>
           <small v-if="nativeOrgIncomplete">部分组织可能尚未加载。</small>
-          <span>FIT-AP 资源 · 仅登记关联，不代表在线率。分组、Radio、在线统计仍不可用；已批准目标可执行一次现场采集。</span>
+          <span>FIT-AP 资源 · 此列表仅登记关联，不代表在线率；采集后的分组、Radio 和状态在上方独立观测快照中显示，不猜测合并。</span>
         </div>
         <NcDataTable v-loading="nativeApBusy" table-id="ac-fit-ap-resources" route-key="/ac-management"
           :data="nativeApRows" :columns="nativeApColumns" :row-key="nativeRowKey" height="calc(100vh - 365px)"
@@ -2502,4 +2600,9 @@ function formatBytes(value: number): string {
   .toolbar-actions { justify-content: flex-start; }
   .toolbar-separator { display: none; }
 }
+
+.native-ac-observation-scroll { max-width: 100%; max-height: 55vh; overflow: auto; }
+.native-ac-observation-scroll .nc-native-resource-table { min-width: max-content; }
+.native-ac-observation-scroll th { position: sticky; top: 0; background: var(--nc-table-header-bg); }
+.native-ac-observation-scroll td { max-width: 440px; overflow-wrap: anywhere; }
 </style>

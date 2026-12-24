@@ -5,6 +5,7 @@ import { ElMessage } from 'element-plus'
 import { Refresh, View } from '@element-plus/icons-vue'
 
 import PersistentTaskHistory from './PersistentTaskHistory.vue'
+import { taskHistoryOperations } from '../../api/v2PersistentTaskHistory'
 import NcStatusTag from '../../components/NcStatusTag.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import NcMultiValueFilter from '../../components/table/NcMultiValueFilter.vue'
@@ -17,7 +18,8 @@ import type { TaskItem, TaskSummary } from '../../types/task'
 import { taskStatusLabel } from '../../utils/taskStatus'
 import { formatTaskDateTime } from '../../utils/dateTime'
 import { cancelDeviceTaskSchedule, deviceMaintenanceTask, listDeviceTaskSchedules, deviceTaskLabels, type DeviceTaskKind, type DeviceTaskSchedule } from '../../api/deviceOperations'
-import { getIntegerUnattendedTasks, stopIntegerUnattended, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, stopIntegerSyslogRun, type IntegerUnattendedTasks, type UnattendedOwner } from '../../api/v2IntegerUnattended'
+import { getIntegerUnattendedTasks, getIntegerUnattendedStatus, stopIntegerUnattended, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, stopIntegerSyslogRun, type IntegerUnattendedTasks, type IntegerUnattendedStatus, type UnattendedOwner } from '../../api/v2IntegerUnattended'
+import { stopOpticalBatch } from '../../api/v2OpticalBatch'
 import { getIntegerRuntimeReady, type IntegerRuntimeReady } from '../../api/v2IntegerCatalog'
 import { downloadBackendResource } from '../../platform/runtime'
 import { isFeatureEnabled } from '../../features'
@@ -32,7 +34,8 @@ const DeviceTaskResultDialog = defineAsyncComponent(() => import('./DeviceTaskRe
 const route = useRoute()
 const props = defineProps<{ initialKind?: DeviceTaskKind }>()
 const v2Product = isV2ProductMode()
-const v2Scope = getRuntimeConfig().integerPersistentReadOnly
+const v2InitialScope = getRuntimeConfig().integerPersistentReadOnly
+const v2Scope = v2InitialScope ? {...v2InitialScope} : undefined
 const { confirm } = useConfirm()
 const selectedStatuses = ref<string[]>([])
 const selectedModules = ref<string[]>([])
@@ -106,6 +109,18 @@ const mib = (bytes: number | null | undefined) => bytes == null ? '未确认' : 
 
 const v2Loading = ref(false)
 const v2Stopping = ref(false)
+const v2Confirming=ref(false)
+const v2StopRequested=ref(false)
+const v2StopReceipt=ref<IntegerUnattendedStatus>()
+const v2ObservedStatus=ref<IntegerUnattendedStatus>()
+// Verified target-specific terminal receipts are independent of delayed task evidence.
+const v2IndividualReceipts=ref(new Set<string>())
+const heartbeatStopKey=(runId:unknown)=>'heartbeat:'+String(runId)
+const syslogStopKey=(runId:unknown,sessionId:unknown)=>'syslog:'+String(runId)+':'+String(sessionId)
+const finiteStopKey=(row:{taskId:string;sessionId?:string;operation?:string})=>'finite:'+row.operation+':'+row.taskId+':'+row.sessionId
+const hasIndividualReceipt=(key:string)=>v2IndividualReceipts.value.has(key)
+const v2StatusReading=ref(false)
+let v2StatusVersion=0
 const v2Error = ref('')
 let v2PollingTimer: ReturnType<typeof setInterval> | undefined
 let v2RequestVersion = 0
@@ -134,6 +149,19 @@ type V2TaskRow = {
   sessionId?: string
   operation?: string
   cancelable?: boolean
+  unmountedPreparation?: boolean
+  opticalRecoveryBatchId?: string
+}
+function hasExactTaskReceipt(row:{session_id:unknown;raw_receipt_sha256?:string|null}) {
+  return /^[1-9][0-9]{0,18}$/.test(String(row.session_id))&&typeof row.raw_receipt_sha256==='string'&&/^[a-f0-9]{64}$/.test(row.raw_receipt_sha256)
+}
+function canReadCurrentRaw(task:{operation:string;state:string;outcome?:string|null;session_id:unknown;raw_receipt_sha256?:string|null;fact_count?:number|null}) {
+  const terminal=(task.state==='COMPLETED'&&task.outcome==='OBSERVED')||(task.state==='RAW_ONLY'&&task.outcome==='RAW_ONLY')
+  const exact=hasExactTaskReceipt(task)
+  if(task.operation==='SYSLOG')return terminal&&exact
+  return terminal||exact&&(
+    task.operation==='FIT_AP_OPTICAL'&&task.state==='FAILED'&&task.outcome==='FAILED'||
+    task.state==='CANCELLED'&&task.outcome==='CANCELLED'&&task.fact_count===null)
 }
 const v2TaskRows = computed<V2TaskRow[]>(() => {
   const snapshot = v2Snapshot.value
@@ -148,22 +176,35 @@ const v2TaskRows = computed<V2TaskRow[]>(() => {
     replayRaw: false,
   })
   for(const task of snapshot.quick_ping_batch_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:"Quick Ping",state:task.state,result:task.native_outcome,factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:false,cancelable:task.individual_cancel_available})
-  for(const task of snapshot.optical_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:'FIT-AP 光衰',state:task.state,result:task.outcome||'NOT_COMPLETED',factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:task.outcome==='OBSERVED'||task.outcome==='RAW_ONLY',cancelable:task.individual_cancel_available})
-  for(const task of snapshot.switch_port_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:'交换机端口 · '+task.target.address+(task.target.role==='BACKUP'?'（备用）':'（主用）'),state:task.state,result:task.outcome||'NOT_COMPLETED',factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:task.outcome==='OBSERVED'||task.outcome==='RAW_ONLY',cancelable:task.individual_cancel_available})
+  for(const task of snapshot.optical_tasks||[]) {
+    const preparation=task.preparation
+    rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,
+      label:'FIT-AP 光衰'+(preparation?` · ${preparation.address}（${preparation.role==='BACKUP'?'备用':'主用'}）`:''),
+      state:task.state,result:preparation?(preparation.terminal_unconfirmed?'准备失败，原任务结束待确认':'准备失败，未执行采集'):task.outcome||'NOT_COMPLETED',
+      factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,
+      replayRaw:!preparation&&canReadCurrentRaw(task),
+      cancelable:!preparation&&task.individual_cancel_available,
+      unmountedPreparation:!!preparation,opticalRecoveryBatchId:preparation?.recovery_available?preparation.batch_id:undefined})
+  }
+  for(const task of snapshot.switch_port_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:'交换机端口 · '+task.target.address+(task.target.role==='BACKUP'?'（备用）':'（主用）'),state:task.state,result:task.outcome||'NOT_COMPLETED',factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:canReadCurrentRaw(task),cancelable:task.individual_cancel_available})
+  for(const task of snapshot.mesh_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:(task.operation==='MR_MESH_LINK'?'MR Mesh-Link':'AC Mesh-Link')+' · '+task.target.address+(task.target.role==='BACKUP'?'（备用）':'（主用）'),state:task.state,result:task.outcome||'NOT_COMPLETED',factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:canReadCurrentRaw(task),cancelable:task.individual_cancel_available})
   for (const run of snapshot.other_runs) {
     for (const task of run.tasks) {
+      if((task.operation==='MR_MESH_LINK'||task.operation==='AC_MESH_LINK')&&snapshot.mesh_tasks!==undefined)continue
       if(task.operation==='FIT_AP_OPTICAL'&&snapshot.optical_tasks?.some(row=>String(row.task_id)===String(task.task_id)))continue
       if(task.operation==='SWITCH_PORT_INVENTORY'&&snapshot.switch_port_tasks?.some(row=>String(row.task_id)===String(task.task_id)))continue
       rows.push({
       taskId: String(task.task_id),sessionId:String(task.session_id),operation:task.operation,cancelable:task.individual_cancel_available===true, label: task.operation === 'FIT_AP_OPTICAL' ? 'FIT-AP 光衰' : task.operation === 'AC_MESH_LINK' ? 'AC Mesh-Link' : task.operation === 'MR_MESH_LINK' ? 'MR Mesh-Link' : task.operation==='MR_MESH_SWITCH_HISTORY'?'MR 主链路切换记录': task.operation === 'HEARTBEAT' ? 'Heartbeat' : task.operation==='SWITCH_LLDP'?'交换机 LLDP':task.operation==='SWITCH_PORT_INVENTORY'?'交换机端口':task.operation==='AC_FIT_AP_RESOURCES'?'AC/FIT-AP 资源':task.operation==='CONFIG_SNAPSHOT'?'配置采集':'Syslog',
       state: task.state, result: task.outcome || 'NOT_COMPLETED', factCount: task.fact_count, rawReceiptSha256: task.raw_receipt_sha256,
-      replayRaw: !['MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'AC_MESH_LINK', 'FIT_AP_OPTICAL'].includes(task.operation) || task.outcome === 'OBSERVED' || task.outcome === 'RAW_ONLY',
+      replayRaw:canReadCurrentRaw(task),
     })
     }
   }
   return rows
 })
-const v2RawDownloading = ref('')
+const v2RawDownloading = ref(''),v2RawNotice=ref('')
+let v2RawEpoch=0
+function invalidateRawNotice(){v2RawEpoch++;v2RawNotice.value='';v2RawDownloading.value=''}
 const v2TaskStatus = computed(() => {
   const task = v2Task.value
   if (!task) return 'UNKNOWN'
@@ -181,15 +222,20 @@ const v2TaskEvidenceLabel = computed(() => {
   if (v2Task.value.fact_evidence === 'UNCONFIRMED') return '结果未确认'
   return '尚未完成'
 })
-const v2CanStop = computed(() => Boolean(v2Snapshot.value && v2Snapshot.value.state !== 'EMPTY' && v2Snapshot.value.state !== 'DRAINED' && !v2Stopping.value))
+const v2NativeStatus=computed(()=>v2ScopeMatches()?v2StopReceipt.value??v2Snapshot.value??v2ObservedStatus.value:undefined)
+const v2StateLabel=computed(()=>v2StopRequested.value&&!v2StopReceipt.value?'停止未确认'
+  :v2NativeStatus.value?v2StateLabels[v2NativeStatus.value.state]:'未读取')
+const v2CanStop = computed(() => v2ScopeMatches()&&!v2Stopping.value&&!v2Confirming.value
+  && (['OPEN','DRAIN_PENDING'].includes(v2NativeStatus.value?.state||'')||v2StopRequested.value&&!v2NativeStatus.value))
 const v2OwnerRows = computed(() => {
-  if (!v2Snapshot.value) return []
+  const status=v2NativeStatus.value
+  if (!status) return []
   return (Object.keys(v2OwnerLabels) as UnattendedOwner[]).map(owner => ({
     owner,
     label: v2OwnerLabels[owner],
-    state: v2Snapshot.value!.owners[owner].state,
-    text: v2OwnerStateLabels[v2Snapshot.value!.owners[owner].state] || '未知',
-    drain: v2Snapshot.value!.owners[owner].drain,
+    state: status.owners[owner].state,
+    text: v2OwnerStateLabels[status.owners[owner].state] || '未知',
+    drain: status.owners[owner].drain,
   }))
 })
 
@@ -244,10 +290,12 @@ watch(requestedTaskId, (id) => {
 onActivated(activatePage)
 onDeactivated(() => {
   pageActive = false
+  invalidateRawNotice()
   detailVisible.value = false
   stopPolling()
 })
 onBeforeUnmount(() => {
+  pageActive=false;invalidateRawNotice()
   document.removeEventListener('visibilitychange', handleVisibility)
   stopPolling()
 })
@@ -277,6 +325,7 @@ function stopPolling(): void {
   clearInterval(v2PollingTimer)
   v2PollingTimer = undefined
   v2RequestVersion += 1
+  v2StatusVersion+=1;v2StatusReading.value=false
   v2Loading.value = false
   v2Budget.value = undefined
   v2Resources.value = undefined
@@ -285,13 +334,19 @@ function stopPolling(): void {
   taskQuery.cancel()
 }
 
+function v2ScopeMatches():boolean {
+  const current=getRuntimeConfig().integerPersistentReadOnly
+  const site=activeSiteContext.value
+  return !!v2Scope&&!!current&&current.siteId===v2Scope.siteId&&current.launchId===v2Scope.launchId
+    &&siteContextState.value==='ready'&&String(site?.siteId||'')===String(v2Scope.siteId)&&site?.revision===v2Scope.launchId
+}
 function v2ScopeReady(): boolean {
   if (!v2Scope) {
     v2Snapshot.value = undefined; v2Budget.value = undefined; v2Resources.value = undefined
     v2Error.value = '当前版本未提供可用的任务范围，任务中心暂不可用。'
     return false
   }
-  if (siteContextState.value !== 'ready' || String(activeSiteContext.value?.siteId || '') !== String(v2Scope.siteId)) {
+  if (!v2ScopeMatches()) {
     v2Snapshot.value = undefined; v2Budget.value = undefined; v2Resources.value = undefined
     v2Error.value = '当前局点与桌面授权范围不一致，任务中心暂不可用。'
     return false
@@ -321,22 +376,63 @@ function applyV2ResourceStatus(ready: IntegerRuntimeReady): void {
     && ['NORMAL','DEFER_ANALYSIS','STOP_CAPTURE','HOLD_NEW_CAPTURE'].includes(resource.action)) v2Resources.value = resource
 }
 
+function applyV2StopReceipt(status:IntegerUnattendedStatus):boolean {
+  if(!v2ScopeMatches()||String(status.site_id)!==String(v2Scope!.siteId)||status.launch_id!==v2Scope!.launchId
+    ||!status.terminal_for_launch||!['DRAIN_PENDING','DRAINED','DRAIN_FAILED'].includes(status.state))return false
+  const previous=v2StopReceipt.value
+  if(previous&&['DRAINED','DRAIN_FAILED'].includes(previous.state)&&status.state!==previous.state)return false
+  v2StopReceipt.value=status
+  return true
+}
+async function refreshV2StopStatus():Promise<void>{
+  if((!v2StopRequested.value&&v2Snapshot.value)||v2Stopping.value||v2StatusReading.value||!v2ScopeMatches()
+    ||['DRAINED','DRAIN_FAILED'].includes(v2StopReceipt.value?.state||''))return
+  const scope={...v2Scope!},version=++v2StatusVersion
+  v2StatusReading.value=true
+  try{
+    const status=await getIntegerUnattendedStatus(scope)
+    if(version!==v2StatusVersion||!v2ScopeMatches()||String(status.site_id)!==String(scope.siteId)||status.launch_id!==scope.launchId)return
+    if(status.terminal_for_launch){
+      if(applyV2StopReceipt(status)&&v2Snapshot.value&&!v2Snapshot.value.terminal_for_launch)v2Snapshot.value=undefined
+    }else if(!v2StopRequested.value&&!v2StopReceipt.value&&!v2Snapshot.value){
+      v2ObservedStatus.value=status
+    }
+  }catch{/* The explicit stop can still be retried in this exact launch. */}
+  finally{if(version===v2StatusVersion)v2StatusReading.value=false}
+}
 async function refreshV2Tasks(): Promise<void> {
-  if (!v2Product || v2Loading.value || !v2ScopeReady()) return
+  if (!v2Product||v2Stopping.value||!v2ScopeReady())return
+  void refreshV2StopStatus()
+  if(v2Loading.value)return
   const version = ++v2RequestVersion
+  const scope={...v2Scope!}
   v2Loading.value = true
-  v2Error.value = ''
+  if(!v2StopRequested.value||v2StopReceipt.value)v2Error.value = ''
   try {
-    // Use the existing task center refresh cadence; scheduler reservations
-    // are an independent live snapshot, never materialize them as task rows.
+    // Use existing cadence; scheduler reservations never materialize tasks.
     const [tasks, ready] = await Promise.allSettled([
-      getIntegerUnattendedTasks(v2Scope!), getIntegerRuntimeReady(),
+      getIntegerUnattendedTasks(scope), getIntegerRuntimeReady(),
     ])
     if (version !== v2RequestVersion || !v2ScopeReady()) return
     if (ready.status === 'fulfilled') applyV2ResourceStatus(ready.value)
     else { v2Budget.value = undefined; v2Resources.value = undefined }
     if (tasks.status === 'rejected') throw tasks.reason
+    if(v2StopReceipt.value&&!applyV2StopReceipt(tasks.value)){
+      // An older OPEN or nonmatching terminal response is not current task
+      // evidence after an independently witnessed stop receipt.
+      return
+    }
+    if(tasks.value.terminal_for_launch&&!applyV2StopReceipt(tasks.value))return
+    v2ObservedStatus.value=tasks.value
     v2Snapshot.value = tasks.value
+    // Bound the receipt set to identities still visible in this accepted current snapshot.
+    const visible=new Set([
+      ...tasks.value.other_runs.filter(run=>run.owner==='heartbeat').map(run=>heartbeatStopKey(run.run_id)),
+      ...(tasks.value.heartbeat_batch_windows||[]).map(run=>heartbeatStopKey(run.run_id)),
+      ...tasks.value.other_runs.filter(run=>run.owner==='syslog').map(run=>syslogStopKey(run.run_id,run.session_id)),
+      ...v2TaskRows.value.map(finiteStopKey),
+    ])
+    v2IndividualReceipts.value=new Set([...v2IndividualReceipts.value].filter(key=>visible.has(key)))
   } catch (cause) {
     if (version === v2RequestVersion) {
       v2Snapshot.value = undefined
@@ -349,42 +445,61 @@ async function refreshV2Tasks(): Promise<void> {
 
 async function stopV2Tasks(): Promise<void> {
   if (!v2Product || !v2CanStop.value || !v2ScopeReady()) return
-  if (!await confirm({
-    type: 'WARNING',
-    title: '停止当前采集',
-    message: '将停止当前已登记的采集，并等待正在运行的资源排空。是否继续？',
-    confirmText: '停止并排空',
-  })) return
+  const scope={...v2Scope!}
+  v2Confirming.value=true
+  let confirmed=false
+  try{
+    confirmed=await confirm({
+      type: 'WARNING',
+      title: '停止当前采集',
+      message: '将停止当前已登记的采集，并等待正在运行的资源排空。是否继续？',
+      confirmText: '停止并排空',
+    })
+  }finally{v2Confirming.value=false}
+  // A site/launch change while the dialog was open cannot redirect this
+  // side-effect to either the new backend or a stale prior native owner.
+  if(!confirmed||!v2ScopeMatches()||!v2CanStop.value)return
   v2Stopping.value = true
+  v2StopRequested.value=true
   v2Error.value = ''
+  v2RequestVersion+=1;v2Loading.value=false
+  v2StatusVersion+=1;v2StatusReading.value=false
   try {
-    const result = await stopIntegerUnattended(v2Scope!)
+    const result = await stopIntegerUnattended(scope)
+    if(!v2ScopeMatches())return
+    if(!applyV2StopReceipt(result))throw new Error('停止状态未确认。')
+    v2Snapshot.value=undefined
     if (result.state === 'DRAIN_PENDING') ElMessage.info('停止请求已提交，正在排空。')
     else if (result.state === 'DRAIN_FAILED') ElMessage.warning('停止请求未确认完成。')
-    else ElMessage.success('采集已停止。')
-    await refreshV2Tasks()
+    else if(result.state==='DRAINED') ElMessage.success('采集已停止。')
   } catch (cause) {
-    v2Error.value = apiErrorDetail(cause).message || (cause instanceof Error ? cause.message : '停止采集失败。')
+    if(v2ScopeMatches())v2Error.value = apiErrorDetail(cause).message || (cause instanceof Error ? cause.message : '停止采集失败。')
   } finally {
     v2Stopping.value = false
+    if(v2ScopeMatches())void refreshV2Tasks()
   }
 }
 
+const v2CanIndividualStop=computed(()=>v2ScopeMatches()&&!v2Stopping.value&&!v2StopRequested.value&&v2NativeStatus.value?.state==='OPEN')
 const v2HeartbeatWindow = computed(()=>v2Snapshot.value?.other_runs.find(run=>run.owner==='heartbeat'&&run.individual_stop_available&&run.run_id!==null))
 const v2HeartbeatStopping=ref(false)
 async function stopV2HeartbeatWindow(selected?:{run_id:string|number|null}):Promise<void>{
   const run=selected??v2HeartbeatWindow.value
   if(!run||run.run_id===null||!v2ScopeReady()||v2HeartbeatStopping.value)return
   const scope={...v2Scope!}
-  if(!await confirm({type:'WARNING',title:'仅停止当前 Heartbeat 地址窗口',message:'当前地址窗口尚未采集的样本将停止；其他采集继续运行。',confirmText:'停止窗口'}))return
-  if(!v2ScopeReady()||scope.launchId!==v2Scope!.launchId||scope.siteId!==v2Scope!.siteId)return
   v2HeartbeatStopping.value=true
   try{
+    if(!await confirm({type:'WARNING',title:'仅停止当前 Heartbeat 地址窗口',message:'当前地址窗口尚未采集的样本将停止；其他采集继续运行。',confirmText:'停止窗口'}))return
+    if(!v2ScopeReady()||scope.launchId!==v2Scope!.launchId||scope.siteId!==v2Scope!.siteId)return
+    const stillCurrent=selected
+      ?v2Snapshot.value?.heartbeat_batch_windows?.some(item=>String(item.run_id)===String(run.run_id)&&item.individual_stop_available)
+      :String(v2HeartbeatWindow.value?.run_id)===String(run.run_id)
+    if(!stillCurrent||!v2CanIndividualStop.value||hasIndividualReceipt(heartbeatStopKey(run.run_id)))return
     const result=await stopIntegerHeartbeatWindow(scope,String(run.run_id))
     if(!v2ScopeReady()||scope.launchId!==v2Scope!.launchId||scope.siteId!==v2Scope!.siteId)return
     if(result.drain==='DRAIN_PENDING')ElMessage.info('Heartbeat 当前地址窗口正在排空。')
-    else ElMessage.success('已确认该 Heartbeat 窗口退出。')
-    await refreshV2Tasks()
+    else {v2IndividualReceipts.value.add(heartbeatStopKey(run.run_id));ElMessage.success('已确认该 Heartbeat 窗口退出。')}
+    void refreshV2Tasks()
   }catch(cause){if(v2ScopeReady()&&scope.launchId===v2Scope!.launchId&&scope.siteId===v2Scope!.siteId)v2Error.value=apiErrorDetail(cause).message||'Heartbeat 窗口退出未确认。'}
   finally{v2HeartbeatStopping.value=false}
 }
@@ -394,16 +509,17 @@ async function stopV2SyslogRun():Promise<void>{
   const run=v2SyslogRun.value
   if(!run||run.run_id===null||run.session_id===null||!v2ScopeReady()||v2SyslogStopping.value)return
   const scope={...v2Scope!}
-  if(!await confirm({type:'WARNING',title:'仅停止 Syslog 统一任务',message:'同时停止 TCP/UDP 接收，排空已收到的原始日志并归档；其他采集继续运行。',confirmText:'停止并归档 Syslog'}))return
-  if(!v2ScopeReady()||scope.siteId!==v2Scope!.siteId||scope.launchId!==v2Scope!.launchId)return
   v2SyslogStopping.value=true
   try{
+    if(!await confirm({type:'WARNING',title:'仅停止 Syslog 统一任务',message:'同时停止 TCP/UDP 接收，排空已收到的原始日志并归档；其他采集继续运行。',confirmText:'停止并归档 Syslog'}))return
+    if(!v2ScopeReady()||scope.siteId!==v2Scope!.siteId||scope.launchId!==v2Scope!.launchId)return
+    if(!v2CanIndividualStop.value||String(v2SyslogRun.value?.run_id)!==String(run.run_id)||String(v2SyslogRun.value?.session_id)!==String(run.session_id)||hasIndividualReceipt(syslogStopKey(run.run_id,run.session_id)))return
     const result=await stopIntegerSyslogRun(scope,String(run.run_id),String(run.session_id))
     if(!v2ScopeReady()||scope.siteId!==v2Scope!.siteId||scope.launchId!==v2Scope!.launchId)return
     if(result.drain==='DRAIN_PENDING')ElMessage.info('Syslog 已请求停止，正在排空，归档尚未确认。')
-    else if(result.archive_confirmed)ElMessage.success('Syslog 已停止并确认归档。')
+    else if(result.archive_confirmed){v2IndividualReceipts.value.add(syslogStopKey(run.run_id,run.session_id));ElMessage.success('Syslog 已停止并确认归档。')}
     else ElMessage.warning('Syslog 归档未确认。')
-    await refreshV2Tasks()
+    void refreshV2Tasks()
   }catch(cause){if(v2ScopeReady()&&scope.siteId===v2Scope!.siteId&&scope.launchId===v2Scope!.launchId)v2Error.value=apiErrorDetail(cause).message||'Syslog 停止归档未确认。'}
   finally{v2SyslogStopping.value=false}
 }
@@ -411,34 +527,65 @@ const v2IndividualStopping=ref('')
 async function stopV2FiniteTask(row:V2TaskRow):Promise<void>{
   if(!v2ScopeReady()||!row.cancelable||!row.sessionId||!row.operation||v2IndividualStopping.value)return
   const scope={...v2Scope!}
-  if(!await confirm({type:'WARNING',title:'仅停止选定任务',message:`停止 ${row.label}，等待该任务原始数据排空；其他任务继续运行。`,confirmText:'停止此任务'}))return
-  if(!v2ScopeReady()||scope.siteId!==v2Scope!.siteId||scope.launchId!==v2Scope!.launchId)return
   v2IndividualStopping.value=row.taskId
   try{
+    if(!await confirm({type:'WARNING',title:'仅停止选定任务',message:`停止 ${row.label}，等待该任务原始数据排空；其他任务继续运行。`,confirmText:'停止此任务'}))return
+    if(!v2ScopeReady()||scope.siteId!==v2Scope!.siteId||scope.launchId!==v2Scope!.launchId)return
+    if(!v2CanIndividualStop.value||!v2TaskRows.value.some(current=>current.cancelable&&current.taskId===row.taskId&&current.sessionId===row.sessionId&&current.operation===row.operation)||hasIndividualReceipt(finiteStopKey(row)))return
     const result=await cancelIntegerFiniteTask(scope,{taskId:row.taskId,sessionId:row.sessionId,operation:row.operation})
     if(!v2ScopeReady()||scope.siteId!==v2Scope!.siteId||scope.launchId!==v2Scope!.launchId)return
     if(result.drain==='DRAIN_PENDING')ElMessage.info('仅此任务已请求停止，正在排空，可再次确认。')
-    else ElMessage.success('已确认此任务退出，其他任务未停止。')
-    await refreshV2Tasks()
+    else {v2IndividualReceipts.value.add(finiteStopKey(row));ElMessage.success('已确认此任务退出，其他任务未停止。')}
+    void refreshV2Tasks()
   }catch(cause){if(v2ScopeReady()&&scope.siteId===v2Scope!.siteId&&scope.launchId===v2Scope!.launchId)v2Error.value=apiErrorDetail(cause).message||'单任务退出未确认。'}
   finally{v2IndividualStopping.value=''}
 }
 
+const v2OpticalRecovering=ref('')
+async function recoverV2OpticalPreparation(row:V2TaskRow):Promise<void>{
+  const batchId=row.opticalRecoveryBatchId
+  if(!v2ScopeReady()||!row.unmountedPreparation||!batchId||!row.sessionId||v2OpticalRecovering.value)return
+  const scope={...v2Scope!}
+  if(!await confirm({type:'WARNING',title:'确认原光衰批次准备失败的任务',message:'仅核对原批次中未完成的任务结束证据，不重新采集，不取消其他正在执行的任务。',confirmText:'确认原批次结束'}))return
+  if(!v2ScopeReady()||scope.siteId!==v2Scope!.siteId||scope.launchId!==v2Scope!.launchId||
+    !v2TaskRows.value.some(current=>current.taskId===row.taskId&&current.sessionId===row.sessionId&&current.opticalRecoveryBatchId===batchId))return
+  v2OpticalRecovering.value=batchId
+  try{
+    const status=await stopOpticalBatch(scope,batchId)
+    if(!v2ScopeReady()||scope.siteId!==v2Scope!.siteId||scope.launchId!==v2Scope!.launchId)return
+    const actual=status.items.find(item=>String(item.task_id)===row.taskId&&String(item.session_id)===row.sessionId)
+    if(actual?.state==='failed'&&actual.reason==='native_preparation_failed'&&actual.raw_receipt_sha256===null&&actual.fact_count===null)
+      ElMessage.success('已确认原任务准备失败并结束，没有重新采集。')
+    else ElMessage.warning('原任务结束状态仍未确认。')
+    await refreshV2Tasks()
+  }catch(cause){if(v2ScopeReady()&&scope.siteId===v2Scope!.siteId&&scope.launchId===v2Scope!.launchId)v2Error.value=apiErrorDetail(cause).message||'原光衰任务结束状态未确认。'}
+  finally{v2OpticalRecovering.value=''}
+}
+
 async function replayV2Raw(row: V2TaskRow): Promise<void> {
-  if (!row.replayRaw || v2RawDownloading.value || !v2ScopeReady()) return
-  v2RawDownloading.value = row.taskId
+  if (!row.replayRaw || v2RawDownloading.value || !v2ScopeReady() || !row.operation ||
+      !Object.hasOwn(taskHistoryOperations,row.operation) || !/^[1-9][0-9]{0,18}$/.test(row.taskId)) return
+  const epoch=++v2RawEpoch
+  const current=()=>epoch===v2RawEpoch&&pageActive&&v2ScopeMatches()
+  const exact=hasExactTaskReceipt({session_id:row.sessionId,raw_receipt_sha256:row.rawReceiptSha256})
+  if(row.operation==='SYSLOG'&&!exact)return
+  v2RawDownloading.value=row.taskId;v2RawNotice.value=''
   try {
     const result = await downloadBackendResource({
-      apiPath: `/api/v2/integer/collection-history/${encodeURIComponent(row.taskId)}/raw`,
-      query: { site_id: v2Scope!.siteId, requested_launch_id: v2Scope!.launchId },
-      suggestedName: `NetConsole-V2-${row.label}-${row.taskId}.raw`,
+      apiPath: exact?`/api/v2/integer/tasks/history/${row.taskId}/raw`:`/api/v2/integer/collection-history/${row.taskId}/raw`,
+      query: { site_id: v2Scope!.siteId, requested_launch_id: v2Scope!.launchId,...(exact?{session_id:row.sessionId!,receipt_sha256:row.rawReceiptSha256!}:{}) },
+      // Display labels can contain "/" or IPv6 ":"; use the fixed native
+      // operation enum, not user/target text, in the Windows Save suggestion.
+      suggestedName: `NetConsole-V2-${row.operation}-${row.taskId}.raw`,
     })
-    if (result.status === 'failed') throw new Error(result.error || 'Raw 历史证据回放失败。')
-    if (result.status !== 'cancelled') ElMessage.success('Raw 历史证据已回放并下载。')
-  } catch (cause) {
-    ElMessage.error(apiErrorDetail(cause).message || (cause instanceof Error ? cause.message : 'Raw 历史证据回放失败。'))
+    if(!current())return
+    if(result.status==='saved')v2RawNotice.value='已校验并保存历史 Raw。'
+    else if(result.status==='cancelled')v2RawNotice.value='已取消保存历史 Raw。'
+    else v2RawNotice.value='历史 Raw 保存未确认，请核对证据。'
+  } catch {
+    if(current())v2RawNotice.value='历史 Raw 保存未确认，请核对证据。'
   } finally {
-    v2RawDownloading.value = ''
+    if(epoch===v2RawEpoch)v2RawDownloading.value=''
   }
 }
 
@@ -463,9 +610,13 @@ async function refreshTasks(): Promise<void> {
   await taskQuery.load(query.toString())
 }
 
-watch([() => activeSiteContext.value?.siteId, siteContextState], ([site, state], [previousSite, previousState]) => {
+watch([() => activeSiteContext.value?.siteId, siteContextState, () => activeSiteContext.value?.revision], ([site, state], [previousSite, previousState]) => {
   if (v2Product) {
+    invalidateRawNotice();v2RequestVersion+=1;v2Loading.value=false
+    v2StatusVersion+=1;v2StatusReading.value=false
     v2Snapshot.value = undefined
+    v2ObservedStatus.value=undefined
+    if(!v2ScopeMatches()){v2StopReceipt.value=undefined;v2StopRequested.value=false;v2IndividualReceipts.value.clear()}
     v2Error.value = ''
     if (v2PollingTimer !== undefined) void refreshV2Tasks()
     return
@@ -612,8 +763,8 @@ function residentProgressLabel(task: TaskItem): string {
 
     <template v-if="v2Product">
       <div class="job-metrics" data-testid="v2-job-metrics">
-        <article><span>总体状态</span><strong>{{ v2Snapshot ? v2StateLabels[v2Snapshot.state] : '未读取' }}</strong></article>
-        <article class="active"><span>可用采集</span><strong>{{ v2Snapshot?.availability === 'ALL_CONFIGURED' ? '全部可用' : v2Snapshot?.availability === 'PARTIAL' ? '部分可用' : v2Snapshot?.availability === 'EMPTY' ? '暂无配置' : '未读取' }}</strong></article>
+        <article><span>总体状态</span><strong>{{ v2StateLabel }}</strong></article>
+        <article class="active"><span>可用采集</span><strong>{{ v2NativeStatus?.availability === 'ALL_CONFIGURED' ? '全部可用' : v2NativeStatus?.availability === 'PARTIAL' ? '部分可用' : v2NativeStatus?.availability === 'EMPTY' ? '暂无配置' : '未读取' }}</strong></article>
         <article><span>任务证据</span><strong>{{ v2Task ? '已读取' : '暂无可展示任务' }}</strong></article>
       </div>
 
@@ -628,7 +779,7 @@ function residentProgressLabel(task: TaskItem): string {
             <div><h2>当前任务</h2></div>
             <div class="job-toolbar-actions">
               <el-button :icon="Refresh" :loading="v2Loading" data-testid="v2-task-refresh" @click="refreshV2Tasks">刷新</el-button>
-              <el-button type="danger" :loading="v2Stopping" :disabled="!v2CanStop" data-testid="v2-task-stop" @click="stopV2Tasks">停止并排空</el-button>
+              <el-button type="danger" :loading="v2Stopping" :disabled="!v2CanStop" data-testid="v2-task-stop" @click="stopV2Tasks">{{v2NativeStatus?.state==='DRAIN_PENDING'?'继续确认排空':v2StopRequested&&!v2StopReceipt?'重试停止确认':'停止并排空'}}</el-button>
             </div>
           </div>
           <el-alert v-if="v2Error" :title="v2Error" type="warning" :closable="false" show-icon />
@@ -638,17 +789,21 @@ function residentProgressLabel(task: TaskItem): string {
             <span v-if="v2Resources">数据盘可用 {{ mib(v2Resources.free_bytes) }} · 主机 CPU {{ v2Resources.host_cpu_percent == null ? '未确认' : v2Resources.host_cpu_percent.toFixed(1) + '%' }} · 后端常驻内存 {{ mib(v2Resources.backend_rss_bytes) }}</span>
             <small>调度槽位和等待项不是已持久化任务；资源不足时仅阻止新增，已接收数据仍需排空。</small>
           </div>
-          <el-skeleton v-if="v2Loading && !v2Snapshot" class="job-error" :rows="4" aria-label="正在加载任务" />
+          <el-skeleton v-if="v2Loading && !v2Snapshot && !v2NativeStatus" class="job-error" :rows="4" aria-label="正在加载任务" />
           <template v-else>
             <p v-if="v2HeartbeatWindow">Heartbeat {{ v2HeartbeatWindow.target?.address }} · {{ v2HeartbeatWindow.target?.role==='BACKUP'?'备用地址':'主管理地址' }}
-              <el-button link type="danger" :loading="v2HeartbeatStopping" :disabled="v2HeartbeatStopping" data-testid="v2-heartbeat-window-stop" @click="stopV2HeartbeatWindow()">停止此 Heartbeat 窗口</el-button>
+              <el-button link type="danger" :loading="v2HeartbeatStopping" :disabled="v2HeartbeatStopping || !v2CanIndividualStop || hasIndividualReceipt(heartbeatStopKey(v2HeartbeatWindow.run_id))" data-testid="v2-heartbeat-window-stop" @click="stopV2HeartbeatWindow()">{{ hasIndividualReceipt(heartbeatStopKey(v2HeartbeatWindow.run_id)) ? '退出已确认' : '停止此 Heartbeat 窗口' }}</el-button>
             </p>
             <p v-for="window in (v2Snapshot?.heartbeat_batch_windows||[]).filter(item=>item.individual_stop_available)" :key="String(window.run_id)">Heartbeat {{ window.address }} · {{ window.role==='BACKUP'?'备用地址':'主管理地址' }}
-              <el-button link type="danger" :loading="v2HeartbeatStopping" :disabled="v2HeartbeatStopping" data-testid="v2-heartbeat-batch-window-stop" @click="stopV2HeartbeatWindow(window)">停止此 Heartbeat 窗口</el-button>
+              <el-button link type="danger" :loading="v2HeartbeatStopping" :disabled="v2HeartbeatStopping || !v2CanIndividualStop || hasIndividualReceipt(heartbeatStopKey(window.run_id))" data-testid="v2-heartbeat-batch-window-stop" @click="stopV2HeartbeatWindow(window)">{{ hasIndividualReceipt(heartbeatStopKey(window.run_id)) ? '退出已确认' : '停止此 Heartbeat 窗口' }}</el-button>
             </p>
             <p v-if="v2SyslogRun">Syslog TCP/UDP 统一采集
-              <el-button link type="danger" :loading="v2SyslogStopping" :disabled="v2SyslogStopping" data-testid="v2-syslog-run-stop" @click="stopV2SyslogRun">停止并归档 Syslog</el-button>
+              <el-button link type="danger" :loading="v2SyslogStopping" :disabled="v2SyslogStopping || !v2CanIndividualStop || hasIndividualReceipt(syslogStopKey(v2SyslogRun.run_id,v2SyslogRun.session_id))" data-testid="v2-syslog-run-stop" @click="stopV2SyslogRun">{{ hasIndividualReceipt(syslogStopKey(v2SyslogRun.run_id,v2SyslogRun.session_id)) ? '归档已确认' : '停止并归档 Syslog' }}</el-button>
             </p>
+            <p v-if="v2Snapshot?.other_runs.find(run=>run.owner==='syslog')?.tasks_has_more" data-testid="v2-syslog-task-preview">
+              Syslog 当前运行仅展示最近 128 条任务，共 {{ v2Snapshot.other_runs.find(run=>run.owner==='syslog')?.tasks_total_count }} 条；完整记录请使用历史查询。
+            </p>
+            <p v-if="v2RawNotice" data-testid="v2-current-raw-notice" role="status">{{v2RawNotice}}</p>
             <table v-if="v2TaskRows.length" class="v2-task-table">
               <thead><tr><th>任务</th><th>Task</th><th>Session</th><th>状态</th><th>Facts</th><th>Raw receipt SHA-256</th><th>结果</th><th>历史证据</th></tr></thead>
               <tbody><tr v-for="row in v2TaskRows" :key="row.taskId">
@@ -656,23 +811,26 @@ function residentProgressLabel(task: TaskItem): string {
                 <td>Task {{ row.taskId }}</td>
                 <td>Session {{ row.sessionId ?? '—' }}</td>
                 <td><NcStatusTag :status="row.state" :label="row.state" /></td>
-                <td>Facts {{ row.factCount ?? '—' }}</td>
+                <td>{{row.operation==='SYSLOG'&&row.result==='DRAIN_UNCONFIRMED'?'已记录 Raw 条目（未封存 / Facts 未确认）':row.operation==='SYSLOG'&&row.result==='RAW_ONLY'?'Raw 封段记录（Facts 未确认）':'Facts'}} {{ row.factCount ?? '—' }}</td>
                 <td>Raw receipt SHA-256 {{ row.rawReceiptSha256 ?? '—' }}</td>
-                <td>{{ row.result }} <el-button v-if="row.cancelable" link type="danger" :disabled="!!v2IndividualStopping" :loading="v2IndividualStopping===row.taskId" data-testid="v2-finite-task-stop" @click="stopV2FiniteTask(row)">停止此任务</el-button></td>
-                <td><el-button v-if="row.replayRaw" link type="primary" :loading="v2RawDownloading === row.taskId" @click="replayV2Raw(row)">回放 Raw</el-button><span v-else>专用 Facts</span></td>
+                <td>{{ row.result }} <el-button v-if="row.cancelable" link type="danger" :disabled="!!v2IndividualStopping || !v2CanIndividualStop || hasIndividualReceipt(finiteStopKey(row))" :loading="v2IndividualStopping===row.taskId" data-testid="v2-finite-task-stop" @click="stopV2FiniteTask(row)">{{ hasIndividualReceipt(finiteStopKey(row)) ? '退出已确认' : '停止此任务' }}</el-button>
+                  <el-button v-if="row.opticalRecoveryBatchId" link type="primary" :disabled="!!v2OpticalRecovering" :loading="v2OpticalRecovering===row.opticalRecoveryBatchId" data-testid="v2-optical-preparation-recover" @click="recoverV2OpticalPreparation(row)">确认原批次结束</el-button></td>
+                <td><el-button v-if="row.replayRaw" link type="primary" :loading="v2RawDownloading === row.taskId" @click="replayV2Raw(row)">{{row.operation==='SYSLOG'?'校验并保存完整原始封段':'回放 Raw'}}</el-button><span v-else-if="row.unmountedPreparation">未采集（无 Raw / Facts）</span><span v-else>{{row.label==='Quick Ping'?'专用 Facts':'未登记可核证 Raw'}}</span></td>
               </tr></tbody>
             </table>
-            <p v-else class="empty-state">当前范围没有可展示的持久任务证据。</p>
+            <p v-else-if="v2Loading && !v2Snapshot" class="empty-state">持久任务证据读取中</p>
+            <p v-else-if="v2Snapshot" class="empty-state">当前范围没有可展示的持久任务证据。</p>
+            <p v-else class="empty-state">持久任务证据尚未确认。</p>
 
             <h3 class="v2-task-section-title">后台采集状态</h3>
             <table class="v2-task-table">
               <thead><tr><th>采集</th><th>状态</th><th>停止状态</th></tr></thead>
               <tbody><tr v-for="row in v2OwnerRows" :key="row.owner">
-                <td>{{ row.label }}</td><td>{{ row.text }}</td><td>{{ row.drain === 'NOT_CONFIGURED' ? '—' : row.drain === 'DRAINED' ? '已排空' : '待确认' }}</td>
+                <td>{{ row.label }}</td><td>{{ row.text }}</td><td>{{ row.drain === 'NOT_CONFIGURED' ? '—' : row.drain === 'DRAINED' ? '已排空' : row.drain === 'FINALIZATION_FAILED' ? '归档未确认' : '待确认' }}</td>
               </tr></tbody>
             </table>
           </template>
-          <PersistentTaskHistory v-if="v2Scope && siteContextState==='ready' && String(activeSiteContext?.siteId)===String(v2Scope.siteId)"
+          <PersistentTaskHistory v-if="v2Scope && v2ScopeMatches()"
             :key="String(v2Scope.siteId)+':'+v2Scope.launchId" :site-id="String(v2Scope.siteId)" :launch-id="v2Scope.launchId" />
         </div>
       </div>

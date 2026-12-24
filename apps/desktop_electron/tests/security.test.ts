@@ -288,6 +288,18 @@ it('accepts only bounded exact selected WMESH event range downloads',()=>{
   expect(()=>validateBackendDownloadRequest({...request,suggestedName:'events.csv'})).toThrow()
 })
 
+it('allows exact selected Syslog message export through 31 days without any widening or hidden filter',()=>{
+  const query={site_id:'19',requested_launch_id:'a'.repeat(32),device_id:'17',address_id:'14',role:'BACKUP',
+    from_at:'2026-12-01T00:00:00.000Z',before_at:'2027-01-01T00:00:00.000Z',event_type:'SYSLOG_ALL',format:'json'}
+  const request={apiPath:'/api/v2/integer/history-index/wmesh-event-export',query,suggestedName:'netconsole-v2-syslog-messages.json'}
+  expect(validateBackendDownloadRequest(request)).toMatchObject({query})
+  for(const invalid of [{...query,before_at:'2027-01-01T00:00:00.001Z'},{...query,device_id:''},{...query,address_id:'0'},
+    {...query,role:'ALL'},{...query,keyword:'x'},{...query,mac:'0200-0000-0001'},{...query,mac_field:'PEER'},
+    {...query,targets:'[["17","14"]]'}, {...query,event_type:'WMESH_ALL'}])
+    expect(()=>validateBackendDownloadRequest({...request,query:invalid})).toThrow()
+  expect(()=>validateBackendDownloadRequest({...request,suggestedName:'messages.csv'})).toThrow()
+})
+
 it('accepts exact local or peer Mesh-Link observation downloads, never mixed scope',()=>{
   const query={site_id:'19',requested_launch_id:'a'.repeat(32),device_id:'17',address_id:'14',role:'BACKUP',from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-22T00:00:00.000Z',operation:'MR_MESH_LINK',origin:'MACHINE_RETURN',format:'json'}
   const request={apiPath:'/api/v2/integer/history-index/mesh-observation-export',query,suggestedName:'mesh.json'}
@@ -295,4 +307,15 @@ it('accepts exact local or peer Mesh-Link observation downloads, never mixed sco
   expect(validateBackendDownloadRequest({...request,query:{...query,operation:'AC_MESH_LINK',origin:'NATIVE_CAPTURE'}})).toMatchObject({apiPath:request.apiPath})
   for(const invalid of [{...query,device_id:''},{...query,role:'ALL'},{...query,origin:'ALL'},{...query,operation:'SYSLOG'},{...query,scope:'site'}])
     expect(()=>validateBackendDownloadRequest({...request,query:invalid})).toThrow()
+})
+
+it('permits only exact unassociated Syslog source and saved state in the local JSON save route',()=>{
+  const query={site_id:'19',requested_launch_id:'a'.repeat(32),source_ip:'192.0.2.5',mapping_state:'AMBIGUOUS',
+    from_at:'2026-12-01T00:00:00.000Z',before_at:'2027-01-01T00:00:00.000Z',format:'json'}
+  const request={apiPath:'/api/v2/integer/history-index/syslog-unassociated-export',query,suggestedName:'netconsole-v2-syslog-unassociated.json'}
+  expect(validateBackendDownloadRequest(request)).toMatchObject({query})
+  for(const invalid of [{...query,mapping_state:'MAPPED'},{...query,source_ip:'*'},{...query,device_id:'17'},{...query,role:'PRIMARY'},
+    {...query,keyword:'x'},{...query,before_at:'2027-01-01T00:00:00.001Z'}])
+    expect(()=>validateBackendDownloadRequest({...request,query:invalid})).toThrow()
+  expect(()=>validateBackendDownloadRequest({...request,suggestedName:'unassociated.csv'})).toThrow()
 })

@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import {
-  getIntegerUnattendedStatus, stopIntegerUnattended, getIntegerUnattendedTasks, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, stopIntegerSyslogRun, type IntegerUnattendedStatus,
+  getIntegerUnattendedStatus, startIntegerUnattended, stopIntegerUnattended, getIntegerUnattendedTasks, getIntegerSavedUnattendedPlan, saveIntegerUnattendedPlan, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, stopIntegerSyslogRun, type IntegerUnattendedStatus,
 } from './v2IntegerUnattended'
 
 const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
@@ -245,4 +245,118 @@ it('retains exact optical task cancellation state and rejects premature drain',a
   vi.stubGlobal('fetch',vi.fn().mockResolvedValueOnce(json(pending,202)).mockResolvedValueOnce(json({...pending,drain:'DRAINED'})))
   expect(await cancelIntegerFiniteTask(scope,task)).toEqual(pending)
   await expect(cancelIntegerFiniteTask(scope,task)).rejects.toThrow('未确认')
+})
+
+it('exposes exact unmounted optical Task rows without inventing a running owner, cancel, or Raw',async()=>{
+  const batchId='d'.repeat(32)
+  const preparation={batch_id:batchId,address:'192.0.2.81',role:'BACKUP',terminal_unconfirmed:true,recovery_available:true}
+  const task={task_id:31,session_id:32,operation:'FIT_AP_OPTICAL',state:'ADMITTED',outcome:null,fact_count:null,raw_receipt_sha256:null,individual_cancel_available:false,preparation}
+  const snapshot={...ready,coverage:'CURRENT_HOST_BOUND_ONLY',quick_ping_task:{status:'NOT_BOUND',task:null},other_runs:[],
+    owners:{...ready.owners,fit_ap_optical:{configured:true,state:'READY',drain:'UNCONFIRMED'}},optical_tasks:[task]}
+  const fetchMock=vi.fn().mockResolvedValueOnce(json(snapshot))
+  vi.stubGlobal('fetch',fetchMock)
+  expect((await getIntegerUnattendedTasks(scope)).optical_tasks).toEqual([task])
+  const failed={...task,state:'FAILED',outcome:'FAILED',preparation:{...preparation,terminal_unconfirmed:false,recovery_available:false}}
+  fetchMock.mockResolvedValueOnce(json({...snapshot,optical_tasks:[failed]}))
+  expect((await getIntegerUnattendedTasks(scope)).optical_tasks).toEqual([failed])
+  for(const invalid of [
+    {...task,individual_cancel_available:true},
+    {...task,raw_receipt_sha256:'a'.repeat(64)},
+    {...task,state:'RUNNING'},
+    {...task,preparation:{...preparation,batch_id:'wrong'}},
+    {...failed,preparation:{...failed.preparation,recovery_available:true}},
+  ]){
+    fetchMock.mockResolvedValueOnce(json({...snapshot,optical_tasks:[invalid]}))
+    await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('FIT-AP 光衰持久任务范围未确认')
+  }
+})
+
+it('validates the independent MESH current tasks and rejects wrong target/owner evidence',async()=>{
+  const target={device_id:11,address_id:21,address:'192.0.2.21',role:'PRIMARY'}
+  const task={task_id:51,session_id:61,operation:'MR_MESH_LINK',state:'RUNNING',outcome:null,fact_count:null,individual_cancel_available:true,target}
+  const second={...task,task_id:52,session_id:62,target:{device_id:12,address_id:22,address:'192.0.2.22',role:'BACKUP'}}
+  const snap={...ready,coverage:'CURRENT_HOST_BOUND_ONLY',quick_ping_task:{status:'NOT_BOUND',task:null},
+    owners:{...ready.owners,mr_mesh_link:{configured:true,state:'BUSY',drain:'NOT_PROBED'}},other_runs:[],mesh_tasks:[task,second]}
+  vi.stubGlobal('fetch',vi.fn(async()=>json(snap)))
+  expect((await getIntegerUnattendedTasks(scope)).mesh_tasks).toEqual([task,second])
+  for(const invalid of [{...task,target:{...target,address_id:0}},{...task,operation:'AC_MESH_LINK'},{...task,task_id:52}]){
+    vi.stubGlobal('fetch',vi.fn(async()=>json({...snap,mesh_tasks:[invalid,second]})))
+    await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('MESH')
+  }
+})
+
+it('accepts FAILED optical Raw only with exact digest and no verified Facts or cancellation',async()=>{
+  const task={task_id:31,session_id:32,operation:'FIT_AP_OPTICAL',state:'FAILED',outcome:'FAILED',fact_count:null,raw_receipt_sha256:'a'.repeat(64),individual_cancel_available:false}
+  const snapshot={...ready,coverage:'CURRENT_HOST_BOUND_ONLY',quick_ping_task:{status:'NOT_BOUND',task:null},other_runs:[],optical_tasks:[task]}
+  const fetchMock=vi.fn().mockResolvedValueOnce(json(snapshot))
+  vi.stubGlobal('fetch',fetchMock)
+  expect((await getIntegerUnattendedTasks(scope)).optical_tasks).toEqual([task])
+  for(const invalid of [{...task,raw_receipt_sha256:'wrong'},{...task,fact_count:1},{...task,individual_cancel_available:true},{...task,outcome:'OBSERVED'}]){
+    fetchMock.mockResolvedValueOnce(json({...snapshot,optical_tasks:[invalid]}))
+    await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('FIT-AP 光衰持久任务范围未确认')
+  }
+})
+
+
+it.each([[[]],[['syslog']],[['quick_ping','quick_ping']],[['heartbeat']]])(
+  'rejects invalid active aggregate reservation evidence %j',async reserved=>{
+    const value={...ready,owners:{...ready.owners,quick_ping:{configured:true,state:'READY',drain:'NOT_PROBED'}},
+      cycle:{active:true,state:'WAITING',period_seconds:7,rounds_started:1,rounds_completed:1,last_results:[{owner:'quick_ping',status:'COMPLETED'}],fault:null},
+      aggregate_reserved_owners:reserved}
+    vi.stubGlobal('fetch',vi.fn(async()=>json(value)))
+    await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('预约所有者')
+  },
+)
+
+it('validates the bounded Syslog task preview without mistaking it for complete History', async () => {
+  const tasks=Array.from({length:128},(_,i)=>({task_id:i+10,session_id:i+200,operation:'SYSLOG',state:'RUNNING',outcome:null,fact_count:null}))
+  const run={owner:'syslog',identity_origin:'HOST_BOUND_RUN',run_id:1,session_id:2,tasks_binding:'READ',tasks,tasks_total_count:160,tasks_has_more:true}
+  const snapshot={...ready,coverage:'CURRENT_HOST_BOUND_ONLY',quick_ping_task:{status:'NOT_BOUND',task:null},other_runs:[run]}
+  vi.stubGlobal('fetch',vi.fn(async()=>json(snapshot)))
+  expect((await getIntegerUnattendedTasks(scope)).other_runs[0]?.tasks_total_count).toBe(160)
+  for(const invalid of [{...run,tasks_has_more:false},{...run,tasks_total_count:127},{...run,tasks:tasks.slice(1)},{...run,tasks_total_count:undefined}]) {
+    vi.stubGlobal('fetch',vi.fn(async()=>json({...snapshot,other_runs:[invalid]})))
+    await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('Host')
+  }
+})
+
+
+it('loads an old site as empty without issuing any write or capture',async()=>{
+  const empty={model:'netconsole-v2-integer',schema_version:1,site_id:scope.siteId,launch_id:scope.launchId,schema_ready:false,revision:null,plan:null}
+  const fetchMock=vi.fn(async()=>json(empty))
+  vi.stubGlobal('fetch',fetchMock)
+  expect(await getIntegerSavedUnattendedPlan(scope)).toEqual(empty)
+  const calls=fetchMock.mock.calls as unknown as Array<[RequestInfo|URL,RequestInit]>
+  expect(calls).toHaveLength(1)
+  expect(String(calls[0]![0])).toContain('/unattended/plan?')
+  expect(calls[0]![1]?.method).toBeUndefined()
+})
+
+it('saves only exact plan and CAS witness, and refuses mismatched fresh return evidence',async()=>{
+  const chosen={quick_ping_targets:[{device_id:'4',address_id:'5'}],heartbeat_targets:[],syslog:true,period_seconds:12}
+  const response={model:'netconsole-v2-integer',schema_version:1,site_id:scope.siteId,launch_id:scope.launchId,schema_ready:true,revision:'b'.repeat(64),
+    plan:{...chosen,quick_ping_targets:[{device_id:4,address_id:5,state:'READY',device_name:'已核实设备',role:'BACKUP',address:'192.0.2.10',reason:null}]}}
+  const fetchMock=vi.fn(async()=>json(response))
+  vi.stubGlobal('fetch',fetchMock)
+  expect(await saveIntegerUnattendedPlan(scope,chosen,null,'c'.repeat(64))).toEqual(response)
+  const calls=fetchMock.mock.calls as unknown as Array<[RequestInfo|URL,RequestInit]>
+  expect(calls[0]![1].method).toBe('PUT')
+  expect(JSON.parse(String(calls[0]![1].body))).toEqual({plan:chosen,expected_revision:null,syslog_revision:'c'.repeat(64)})
+  expect(String(calls[0]![0])).toContain('/unattended/plan?')
+  fetchMock.mockResolvedValueOnce(json({...response,plan:{...response.plan,quick_ping_targets:[{...response.plan.quick_ping_targets[0],device_id:6}]}}))
+  await expect(saveIntegerUnattendedPlan(scope,chosen,'b'.repeat(64),'c'.repeat(64))).rejects.toThrow('回读未确认')
+  await expect(saveIntegerUnattendedPlan(scope,{...chosen,quick_ping_targets:[{device_id:'4\n',address_id:'5'}]},null,'c'.repeat(64))).rejects.toThrow('有效')
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+})
+
+
+it.each(['RETAINED','RETAINED_PARTIAL'])('accepts explicit existing Syslog owner result %s but never from a finite owner',async reused=>{
+  const selection={quick_ping_targets:[{device_id:'4',address_id:'5'}],heartbeat_targets:[],syslog:true,syslog_revision:'c'.repeat(64)}
+  const response={...ready,owners:{...ready.owners,quick_ping:{configured:true,state:'READY',drain:'NOT_PROBED'}},
+    start_results:[{owner:'quick_ping',status:'QUEUED'},{owner:'syslog',status:reused}]}
+  const fetchMock=vi.fn(async()=>json(response,202))
+  vi.stubGlobal('fetch',fetchMock)
+  expect(await startIntegerUnattended(scope,selection)).toEqual(response)
+  fetchMock.mockResolvedValueOnce(json({...response,start_results:[{owner:'quick_ping',status:reused},{owner:'syslog',status:'ACCEPTED'}]},202))
+  await expect(startIntegerUnattended(scope,selection)).rejects.toThrow('启动结果未确认')
 })

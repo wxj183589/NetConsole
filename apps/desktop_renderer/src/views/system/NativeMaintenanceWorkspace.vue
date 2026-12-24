@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
@@ -7,7 +7,8 @@ import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getPlatformAdapter,getRuntimeConfig,getPlatformRuntimeStatus,onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { readRuntimeRequests,type RuntimeRequestEvent } from './v2RuntimeDiagnostics'
 const route=useRoute(),router=useRouter()
-const tab=computed(()=>route.query.tab==='about'?'about':'logs')
+const CommandReferenceView=defineAsyncComponent(()=>import('../command-reference/CommandReferenceView.vue'))
+const tab=computed(()=>route.query.tab==='about'?'about':route.query.tab==='command-reference'?'command-reference':'logs')
 const rows=ref<RuntimeRequestEvent[]>([]),total=ref<number|null>(null),loading=ref(false),error=ref('')
 const keyword=ref(''),level=ref('all')
 const copying=ref(false),copyNotice=ref('')
@@ -81,7 +82,7 @@ async function copyVisibleDiagnostics(){
   }
 }
 function selectTab(name:unknown){
-  if(name==='logs'||name==='about')void router.replace({name:'logs',query:{tab:name}})
+  if(name==='logs'||name==='about'||name==='command-reference')void router.replace({name:'logs',query:{tab:name}})
 }
 watch(tab,value=>{invalidate();if(value==='logs')void refresh()})
 watch([activeSiteContext,siteContextState],()=>invalidate())
@@ -110,6 +111,9 @@ onBeforeUnmount(()=>{disposed=true;invalidate();remove?.()})
         <div class="log-table-host">
           <NcDataTable v-loading="loading" :data="visibleRows" :columns="columns" table-id="system-v2-runtime-diagnostics" route-key="/logs" height="100%" empty-text="当前没有可显示的 API 诊断记录"/>
         </div>
+      </el-tab-pane>
+      <el-tab-pane label="命令说明" name="command-reference" lazy>
+        <CommandReferenceView v-if="tab==='command-reference'" embedded bundled-only/>
       </el-tab-pane>
       <el-tab-pane label="关于" name="about">
         <div class="about"><h2>NetConsole V2</h2><p v-if="appInfo">当前实际应用版本：{{appInfo.version}}</p><p v-else>当前版本信息未取得</p>

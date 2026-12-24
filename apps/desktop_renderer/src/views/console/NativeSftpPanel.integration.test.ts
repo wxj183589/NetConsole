@@ -2,10 +2,10 @@
 import { mount, flushPromises } from '@vue/test-utils'
 import { defineComponent } from 'vue'
 import { expect,it,vi } from 'vitest'
-const m=vi.hoisted(()=>({api:vi.fn(),download:vi.fn(),upload:vi.fn(),mkdir:vi.fn(),rename:vi.fn(),deleteFile:vi.fn(),prompt:vi.fn(),launch:'a'.repeat(32)}))
+const m=vi.hoisted(()=>({api:vi.fn(),download:vi.fn(),reveal:vi.fn(),upload:vi.fn(),mkdir:vi.fn(),rename:vi.fn(),deleteFile:vi.fn(),prompt:vi.fn(),launch:'a'.repeat(32)}))
 vi.mock('../../platform/runtime',()=>({
   getRuntimeConfig:()=>({v2RuntimeTerminal:true,integerPersistentReadOnly:{siteId:'7',launchId:m.launch}}),
-  getPlatformAdapter:()=>({downloadV2NativeSftp:m.download,uploadV2NativeSftp:m.upload,mkdirV2NativeSftp:m.mkdir,renameV2NativeSftp:m.rename,deleteV2NativeSftp:m.deleteFile}),
+  getPlatformAdapter:()=>({downloadV2NativeSftp:m.download,revealV2NativeSftp:m.reveal,uploadV2NativeSftp:m.upload,mkdirV2NativeSftp:m.mkdir,renameV2NativeSftp:m.rename,deleteV2NativeSftp:m.deleteFile}),
 }))
 vi.mock('element-plus',async original=>({...await original<typeof import('element-plus')>(),ElMessageBox:{prompt:m.prompt}}))
 vi.mock('../../api/client',()=>({apiRequest:m.api}))
@@ -90,5 +90,139 @@ it('uses original mature file table and exact native SSH scope for browse then s
     expect(m.mkdir).toHaveBeenCalledTimes(1)
 
 
+  }finally{wrapper.unmount()}
+})
+
+it('selects several exact current files, saves sequentially and retries only unsaved files after cancellation',async()=>{
+  vi.clearAllMocks()
+  const scope={siteId:'7',launchId:m.launch}
+  const session={session_handle:9,device_id:12,address_id:13,deviceName:'Synthetic',role:'BACKUP' as const,address:'192.0.2.1',protocol:'SSH' as const,state:'OPEN' as const}
+  const file=(name:string,size=4)=>({name,remote_path:'/home/'+name,is_dir:false,file_type:'file',size,modified_time:null,permissions:'-rw-------',category:'file'})
+  const files=[file('one.cfg'),file('two.cfg'),file('three.cfg'),file('oversize.bin',16*1024*1024+1)]
+  const dir={name:'sub',remote_path:'/home/sub',is_dir:true,file_type:'directory',size:null,modified_time:null,permissions:'drwx------',category:'directory'}
+  m.api.mockResolvedValue({site_id:'7',launch_id:m.launch,root_path:'/home',path:'/home',items:[...files,dir]})
+  const wrapper=mount(NativeSftpPanel,{props:{scope,session},
+    global:{stubs:{'el-button':Button,'el-input':true,'el-table':true,'el-table-column':true}}})
+  const btn=(name:string)=>wrapper.findAll('button').find(item=>item.text()===name)!
+  try{
+    await flushPromises()
+    const table=wrapper.getComponent(SftpFileTable)
+    // Directory events and a forged path are not downloadable selections.
+    table.vm.$emit('select',dir,true)
+    table.vm.$emit('select',file('not-listed.cfg'),true)
+    expect(table.props('selected')).toEqual([])
+    for(const item of files.slice(0,3))table.vm.$emit('select',item,true)
+    await flushPromises()
+    expect(table.props('selected')).toEqual(['/home/one.cfg','/home/two.cfg','/home/three.cfg'])
+    expect(btn('删除选中文件').attributes('disabled')).toBeDefined()
+    expect(btn('改名选中文件').attributes('disabled')).toBeDefined()
+    table.vm.$emit('select',files[3]!,true)
+    await flushPromises()
+    expect(btn('下载选中文件').attributes('disabled')).toBeDefined()
+    table.vm.$emit('select',files[3]!,false)
+    await flushPromises()
+    m.download.mockResolvedValueOnce({status:'saved'}).mockResolvedValueOnce({status:'cancelled'})
+    await btn('下载选中文件').trigger('click');await flushPromises()
+    expect(m.download.mock.calls.map(([target])=>target)).toEqual([
+      {handle:'9',remotePath:'/home/one.cfg'},{handle:'9',remotePath:'/home/two.cfg'},
+    ])
+    expect(wrapper.text()).toContain('one.cfg · 已校验保存')
+    expect(wrapper.text()).toContain('two.cfg · 已取消')
+    expect(wrapper.text()).toContain('three.cfg · 未开始')
+    expect(table.props('selected')).toEqual(['/home/two.cfg','/home/three.cfg'])
+    m.download.mockResolvedValueOnce({status:'saved'}).mockResolvedValueOnce({status:'saved'})
+    await btn('下载选中文件').trigger('click');await flushPromises()
+    expect(m.download.mock.calls.map(([target])=>target.remotePath)).toEqual(['/home/one.cfg','/home/two.cfg','/home/two.cfg','/home/three.cfg'])
+    expect(wrapper.text()).toContain('所选 2 个文件已逐个校验并保存成功')
+    expect(table.props('selected')).toEqual([])
+  }finally{wrapper.unmount()}
+})
+
+it('stops a bounded selection on scope drift and does not present a stale save result',async()=>{
+  vi.clearAllMocks()
+  const scope={siteId:'7',launchId:m.launch}
+  const session={session_handle:9,device_id:12,address_id:13,deviceName:'Synthetic',role:'PRIMARY' as const,address:'192.0.2.1',protocol:'SSH' as const,state:'OPEN' as const}
+  const files=Array.from({length:17},(_,i)=>({name:`file-${i}.bin`,remote_path:`/home/file-${i}.bin`,is_dir:false,file_type:'file',size:4,modified_time:null,permissions:'-rw-------',category:'file'}))
+  m.api.mockResolvedValue({site_id:'7',launch_id:m.launch,root_path:'/home',path:'/home',items:files})
+  const wrapper=mount(NativeSftpPanel,{props:{scope,session},global:{stubs:{'el-button':Button,'el-input':true,'el-table':true,'el-table-column':true}}})
+  try{
+    await flushPromises()
+    const table=wrapper.getComponent(SftpFileTable)
+    for(const item of files)table.vm.$emit('select',item,true)
+    await flushPromises()
+    expect(table.props('selected')).toHaveLength(16)
+    expect(wrapper.text()).toContain('每批最多选择16个文件')
+    let finish!:(value:{status:string})=>void
+    m.download.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+    await wrapper.findAll('button').find(item=>item.text()==='下载选中文件')!.trigger('click')
+    await flushPromises()
+    expect(m.download).toHaveBeenCalledOnce()
+    expect(table.props('selectionDisabled')).toBe(true)
+    expect(wrapper.get('[aria-label="关闭文件面板"]').attributes('disabled')).toBeDefined()
+    await wrapper.setProps({session:{...session,session_handle:10}})
+    finish({status:'saved'});await flushPromises()
+    expect(m.download).toHaveBeenCalledOnce()
+    expect(wrapper.text()).not.toContain('已校验保存')
+    expect(table.props('selected')).toEqual([])
+  }finally{wrapper.unmount()}
+})
+
+it('reads back the actual uploaded directory under the current scope, preserving truthful outcomes on readback failure or scope change',async()=>{
+  vi.clearAllMocks()
+  const scope={siteId:'7',launchId:m.launch}
+  const session={session_handle:9,device_id:12,address_id:13,deviceName:'Synthetic',role:'PRIMARY' as const,address:'192.0.2.1',protocol:'SSH' as const,state:'OPEN' as const}
+  const file={name:'uploaded.cfg',remote_path:'/home/uploaded.cfg',is_dir:false,file_type:'file',size:4,modified_time:null,permissions:'-rw-------'}
+  const binding={site_id:'7',launch_id:m.launch,root_path:'/home',path:'/home'}
+  m.api.mockResolvedValueOnce({...binding,items:[]}).mockResolvedValueOnce({...binding,items:[file]})
+  m.upload.mockResolvedValueOnce({status:'uploaded'})
+  const wrapper=mount(NativeSftpPanel,{props:{scope,session},global:{stubs:{'el-button':Button,'el-input':true,'el-table':true,'el-table-column':true}}})
+  const upload=()=>wrapper.findAll('button').find(item=>item.text()==='上传新文件')!.trigger('click')
+  try{
+    await flushPromises()
+    await upload();await flushPromises()
+    expect(m.api).toHaveBeenCalledTimes(2)
+    expect(wrapper.getComponent(SftpFileTable).props('entries')).toEqual([{...file,category:'file'}])
+    expect(wrapper.text()).toContain('远程新文件已上传并校验')
+    m.upload.mockResolvedValueOnce({status:'uploaded'})
+    m.api.mockRejectedValueOnce(new Error('readback unavailable'))
+    await upload();await flushPromises()
+    expect(wrapper.text()).toContain('远程新文件已上传并校验')
+    expect(wrapper.text()).toContain('目录读取失败')
+    expect(wrapper.getComponent(SftpFileTable).props('entries')).toEqual([])
+    m.upload.mockResolvedValueOnce({status:'cancelled'})
+    await upload();await flushPromises()
+    expect(wrapper.text()).toContain('已取消上传')
+    expect(m.api).toHaveBeenCalledTimes(3)
+    let complete!:(value:{status:string})=>void
+    m.upload.mockImplementationOnce(()=>new Promise(resolve=>{complete=resolve}))
+    await upload();await flushPromises()
+    await wrapper.setProps({session:{...session,session_handle:10}})
+    complete({status:'uploaded'});await flushPromises()
+    expect(m.api).toHaveBeenCalledTimes(3)
+    expect(wrapper.text()).not.toContain('远程新文件已上传并校验')
+  }finally{wrapper.unmount()}
+})
+
+it('locates only a verified current-session saved-file receipt and reports failure without sending a local path',async()=>{
+  vi.clearAllMocks()
+  const scope={siteId:'7',launchId:m.launch}
+  const session={session_handle:9,device_id:12,address_id:13,deviceName:'Synthetic',role:'PRIMARY' as const,address:'192.0.2.1',protocol:'SSH' as const,state:'OPEN' as const}
+  const file={name:'saved.cfg',remote_path:'/home/saved.cfg',is_dir:false,file_type:'file',size:4,modified_time:null,permissions:'-rw-------'}
+  m.api.mockResolvedValue({site_id:'7',launch_id:m.launch,root_path:'/home',path:'/home',items:[file]})
+  m.download.mockResolvedValueOnce({status:'saved',receipt:'b'.repeat(32)})
+  m.reveal.mockResolvedValueOnce({revealed:false})
+  const wrapper=mount(NativeSftpPanel,{props:{scope,session},global:{stubs:{'el-button':Button,'el-input':true,'el-table':true,'el-table-column':true}}})
+  const btn=(label:string)=>wrapper.findAll('button').find(item=>item.text()===label)!
+  try{
+    await flushPromises()
+    wrapper.getComponent(SftpFileTable).vm.$emit('select',file,true);await flushPromises()
+    expect(btn('所在目录')).toBeUndefined()
+    await btn('下载选中文件').trigger('click');await flushPromises()
+    expect(m.reveal).not.toHaveBeenCalled()
+    await btn('所在目录').trigger('click');await flushPromises()
+    expect(m.reveal).toHaveBeenCalledExactlyOnceWith({handle:'9',receipt:'b'.repeat(32)})
+    expect(wrapper.text()).toContain('本次保存文件已移动或不可定位')
+    await wrapper.setProps({session:{...session,session_handle:10}});await flushPromises()
+    expect(btn('所在目录')).toBeUndefined()
   }finally{wrapper.unmount()}
 })

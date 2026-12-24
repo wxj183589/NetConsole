@@ -10,6 +10,8 @@ export interface SyslogReplaySelection {
   addressId: string
   from: string
   before: string
+  transport?: 'TCP'|'UDP'
+  keyword?: string
 }
 export interface CopySyslogCursor {
   received_ns: string
@@ -48,6 +50,7 @@ export interface CopySyslogPage {
   received_before_ns: string
   evidence: 'MANIFEST_BOUND_COMMITTED_FACTS' | 'ENROLLED_TASKS_RAW_FACTS_RECONCILED'
   coverage: 'MAPPED_COMMITTED_FACTS_ONLY'
+  filter?: { transport: ''|'TCP'|'UDP'; keyword: string }
   items: MappedSyslogFact[]
   has_more: boolean
   next_cursor: CopySyslogCursor | null
@@ -118,8 +121,14 @@ async function getVerifiedSyslogHistory(selection: SyslogReplaySelection, eviden
   if (selection.kind !== 'SYSLOG' || ![selection.siteId, selection.deviceId, selection.addressId].every(validIntegerId)
     || !/^[0-9a-f]{32}$/.test(selection.launchId) || from >= before || before - from > 31n * 86_400_000_000_000n
     || !Number.isInteger(limit) || limit < 1 || limit > 64) throw new Error('副本 Syslog 查询范围无效')
+  const transport=selection.transport ?? '', keyword=selection.keyword ?? ''
+  const filtered=Boolean(transport||keyword)
+  if (!['','TCP','UDP'].includes(transport)||typeof keyword!=='string'||keyword.length>128||/[\x00-\x1f\x7f]/.test(keyword)
+    || filtered&&evidence!=='ENROLLED_TASKS_RAW_FACTS_RECONCILED')throw new Error('Syslog 筛选范围无效')
   const params = new URLSearchParams({ site_id: selection.siteId, requested_launch_id: selection.launchId,
     device_id: selection.deviceId, address_id: selection.addressId, received_from_ns: String(from), received_before_ns: String(before), limit: String(limit) })
+  if(transport)params.set('transport',transport)
+  if(keyword)params.set('keyword',keyword)
   let previous = after ? cursorKey(after, from, before) : undefined
   if (after) {
     params.set('after_received_ns', after.received_ns); params.set('after_session_id', String(after.session_id))
@@ -131,9 +140,11 @@ async function getVerifiedSyslogHistory(selection: SyslogReplaySelection, eviden
   if (!page || page.model !== 'netconsole-v2-integer' || page.schema_version !== 1 || integerQuickPingIdText(page.site_id) !== selection.siteId || page.launch_id !== selection.launchId
     || integerQuickPingIdText(page.device_id) !== selection.deviceId || integerQuickPingIdText(page.address_id) !== selection.addressId
     || page.received_from_ns !== String(from) || page.received_before_ns !== String(before) || page.evidence !== evidence || page.coverage !== 'MAPPED_COMMITTED_FACTS_ONLY'
-    || !Array.isArray(page.items) || page.items.length > limit || typeof page.has_more !== 'boolean') throw new Error('副本 Syslog 历史范围或证据不匹配')
+    || !Array.isArray(page.items) || page.items.length > limit || typeof page.has_more !== 'boolean'
+    || (filtered ? page.filter?.transport!==transport||page.filter?.keyword!==keyword : page.filter!==undefined)) throw new Error('副本 Syslog 历史范围或证据不匹配')
   for (const row of page.items) {
     assertMappedSyslogFact(row, selection)
+    if (transport&&row.transport!==transport || keyword&&(!row.message||!row.message.includes(keyword))) throw new Error('Syslog 筛选结果不匹配')
     const current = cursorKey(row, from, before)
     if (previous && compare(previous, current) >= 0) throw new Error('副本 Syslog 历史顺序无效')
     previous = current

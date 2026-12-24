@@ -78,6 +78,10 @@ class ProductRuntimeSyslog:
     def bind_errors(self):
         return self._owner.bind_errors if self._owner is not None else {}
 
+    @property
+    def receive_errors(self):
+        return self._owner.receive_errors if self._owner is not None else {}
+
     def retry_missing_listener(self):
         with self._lock:
             if self._owner is None or self._held is None or self._stopping.is_set():
@@ -102,6 +106,10 @@ class ProductRuntimeSyslog:
     @property
     def finalization_recovery(self):
         return dict(self._finalization_recovery)
+
+    @property
+    def traffic_snapshot(self):
+        return self._owner.traffic_snapshot if self._owner is not None else {}
 
     @property
     def storage_snapshot(self):
@@ -133,6 +141,17 @@ class ProductRuntimeSyslog:
 
     def collection_tasks(self):
         return self._owner.collection_tasks() if self._owner is not None else ()
+
+    def live_raw_preview(self):
+        owner = self._owner
+        return owner.live_raw_preview() if owner is not None else {
+            "items": (), "total_count": 0, "has_more": False,
+            "coverage": "LATEST_CONFIRMED_RAW_PREVIEW",
+        }
+
+    def collection_tasks_preview(self):
+        owner = self._owner
+        return owner.collection_tasks_preview() if owner is not None else ((), 0)
 
     def save_config(self, config, expected_revision):
         # Do not stop another live or unresolved owner just because settings
@@ -212,6 +231,7 @@ class ProductRuntimeSyslog:
                     match = proof_pattern.fullmatch(entry.name)
                     if match:
                         high = max(high, require_id(int(match[1])))
+            latest_unclosed=None
             raw_folder = site.directory / "raw" / "syslog"
             try:
                 _pin_raw_object(root, raw_folder, held, directory=True)
@@ -223,7 +243,13 @@ class ProductRuntimeSyslog:
                     for entry in entries:
                         match = raw_pattern.fullmatch(entry.name)
                         if match:
-                            high = max(high, *(require_id(int(value)) for value in match.groups()))
+                            ids=tuple(require_id(int(value)) for value in match.groups())
+                            high = max(high,*ids)
+                            # Candidate only; later recheck allocation, old
+                            # launch, bound Task, receipt, marker absence under
+                            # the exclusive native lease before any update.
+                            if ids[0]==ids[1]==ids[2] and (latest_unclosed is None or ids[0]>latest_unclosed) and not os.path.lexists(os.path.join(entry.path,"run.closed")):
+                                latest_unclosed=ids[0]
             run_id = require_id(high + 1)
             with site.transaction_guard():
                 require_unused_native_syslog_scope(site, run_id, run_id, run_id)
@@ -261,7 +287,7 @@ class ProductRuntimeSyslog:
                          before_start=preflight, before_listen=before_listen)
         return raw, IntegerSyslogDesktopRuntime(TrustedIntegerSyslogDesktopApproval(
             runtime.enrollment.site_id, run_id, config, revision, native,
-        ))
+        )),latest_unclosed
 
     def reopen(self):
         with self._lock:
@@ -270,7 +296,7 @@ class ProductRuntimeSyslog:
             from netconsole.backend.v2_persistent_collection_admission import catalog_disk_resource_status
             if catalog_disk_resource_status(self._runtime.enrollment.root)["action"] in {"STOP_CAPTURE", "HOLD_NEW_CAPTURE"}:
                 raise RuntimeError("new Syslog capture paused by disk safety budget")
-            from netconsole.backend.v2_product_runtime_syslog_history import recover_latest_closed_syslog_finalization
+            from netconsole.backend.v2_product_runtime_syslog_history import recover_latest_closed_syslog_finalization, recover_latest_unclosed_syslog_tasks
             try:
                 self._finalization_recovery = recover_latest_closed_syslog_finalization(
                     self._runtime)
@@ -278,7 +304,12 @@ class ProductRuntimeSyslog:
                 # New independently allocated capture can continue even if
                 # prior historical finalization is blocked or lacks evidence.
                 self._finalization_recovery = {"state":"UNCONFIRMED", "promoted_segments":0}
-            raw, owner = self._prepare()
+            raw, owner, latest_unclosed = self._prepare()
+            try:
+                abandoned=recover_latest_unclosed_syslog_tasks(self._runtime,latest_unclosed)
+            except (OSError,RuntimeError,TypeError,ValueError,sqlite3.DatabaseError):
+                abandoned={"abandoned_recovery_state":"UNCONFIRMED","abandoned_confirmed_segments":0,"abandoned_more_segments":True}
+            self._finalization_recovery.update(abandoned)
             resources = ExitStack()
             try:
                 resources.enter_context(self._runtime.hold_identity(verify_exit=False))

@@ -125,11 +125,14 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: /^\/api\/v2\/integer\/catalog\/device-archive\/export$/, query: new Set(['site_id', 'requested_launch_id', 'search', 'org_id', 'unassigned', 'kind']), required: new Set(['site_id', 'requested_launch_id']) },
   { pattern: /^\/api\/v2\/integer\/history-index\/mesh-observation-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format']) },
   { pattern: /^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/, query: new Set(['site_id','requested_launch_id']), required: new Set(['site_id','requested_launch_id']) },
+  { pattern: /^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/, query:new Set(['site_id','requested_launch_id','session_id','receipt_sha256']),required:new Set(['site_id','requested_launch_id','session_id','receipt_sha256']) },
+  { pattern: /^\/api\/v2\/integer\/history-index\/(?:mr|ac)-mesh\/[1-9][0-9]{0,18}\/result\/raw$/, query:new Set(['site_id','requested_launch_id','device_id','address_id','role','session_id','receipt_sha256']),required:new Set(['site_id','requested_launch_id','device_id','address_id','role','session_id','receipt_sha256']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/ac-fit-ap-resources\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','address_id','role','address','source_id','generation_id','observed_at_ns','evidence']), required: new Set(['site_id','requested_launch_id','ac_id','address_id','role','address','source_id','generation_id','observed_at_ns','evidence']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/trackside-ap\/export$/,query:new Set(['site_id','requested_launch_id','mode','selected_ids','ap_name','station','station_id','organization_id','include_descendants','optical_state','association_state']),required:new Set(['site_id','requested_launch_id','mode']) },
   { pattern: /^\/api\/v2\/integer\/local-diagnostic\/wireless-export$/, query: new Set(['site_id','requested_launch_id','scan_ref','rows','format']), required: new Set(['site_id','requested_launch_id','scan_ref','rows','format']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/rail-base-data\/export$/, query: new Set(['site_id','requested_launch_id','category']), required: new Set(['site_id','requested_launch_id','category']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/fit-ap-inventory\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','mode','search','org_id','unassigned','selected_ids']), required: new Set(['site_id','requested_launch_id','ac_id','mode']) },
+  { pattern: /^\/api\/v2\/integer\/history-index\/syslog-unassociated-export$/, query: new Set(['site_id','requested_launch_id','source_ip','mapping_state','from_at','before_at','format']), required: new Set(['site_id','requested_launch_id','source_ip','mapping_state','from_at','before_at','format']) },
   { pattern: /^\/api\/v2\/integer\/history-index\/wmesh-event-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','mac','mac_field','keyword','format']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','format']) },
   { pattern: /^\/api\/v2\/integer\/unattended\/history\/export$/, query: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format', 'device_id', 'address_id', 'targets']), required: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format']) },
   { pattern: new RegExp(`^/api/rail-transit/ground-unattended/artifacts/${GROUND_ARCHIVE_ID}/download$`), query: new Set<string>(), required: new Set<string>() },
@@ -794,14 +797,14 @@ export function validateBackendDownloadRequest(value: unknown): BackendDownloadR
   }
   validateArtifactEndpoint(apiPath, query ?? {})
   const artifactSuffix = validateArtifactFileName(saveOptions.suggestedName)
-  if (/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath) && artifactSuffix!=='.raw') throw new TypeError('V2 Raw requires .raw file')
+  if ((/^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)||/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)||/^\/api\/v2\/integer\/history-index\/(?:mr|ac)-mesh\/[1-9][0-9]{0,18}\/result\/raw$/.test(apiPath)) && artifactSuffix!=='.raw') throw new TypeError('V2 Raw requires .raw file')
   if(apiPath==='/api/v2/integer/catalog/trackside-ap/export'&&artifactSuffix!=='.xlsx')throw new TypeError('轨旁 AP 工作簿必须为 XLSX')
   if ((apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export'||apiPath === '/api/v2/integer/catalog/ac-fit-ap-resources/export') && artifactSuffix !== '.xlsx') throw new TypeError('V2 FIT-AP resource workbook requires XLSX')
   if(apiPath==='/api/v2/integer/local-diagnostic/wireless-export'&&artifactSuffix!=='.'+query?.format)throw new TypeError('无线观测导出文件格式不匹配')
   if (['/api/v2/integer/catalog/device-archive/export','/api/v2/integer/catalog/rail-base-data/export'].includes(apiPath) && artifactSuffix !== '.csv') {
     throw new TypeError('V2 device archive export must use a CSV Artifact')
   }
-  if ((apiPath === '/api/v2/integer/unattended/history/export' || apiPath === '/api/v2/integer/history-index/wmesh-event-export' || apiPath === '/api/v2/integer/history-index/mesh-observation-export') && artifactSuffix !== '.json') {
+  if ((apiPath === '/api/v2/integer/unattended/history/export' || apiPath === '/api/v2/integer/history-index/wmesh-event-export' || apiPath === '/api/v2/integer/history-index/mesh-observation-export' || apiPath === '/api/v2/integer/history-index/syslog-unassociated-export') && artifactSuffix !== '.json') {
     throw new TypeError('V2 unattended export must use a JSON Artifact')
   }
   return {
@@ -1120,10 +1123,17 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
   ) {
     throw new TypeError('apiPath must be an approved Artifact download endpoint')
   }
+  const persistedRaw=/^\/api\/v2\/integer\/tasks\/history\/([1-9][0-9]{0,18})\/raw$/.exec(apiPath)
+  if(persistedRaw&&([query.site_id,query.session_id,persistedRaw[1]].some(value=>! /^[1-9][0-9]{0,18}$/.test(value)||BigInt(value)>9223372036854775807n)||! /^[a-f0-9]{32}$/.test(query.requested_launch_id)||! /^[a-f0-9]{64}$/.test(query.receipt_sha256)))throw new TypeError('invalid persisted Raw scope')
   const rawTask=/^\/api\/v2\/integer\/collection-history\/([1-9][0-9]{0,18})\/raw$/.exec(apiPath)
   if(rawTask&&(!/^[1-9][0-9]{0,18}$/.test(query.site_id)||BigInt(query.site_id)>9223372036854775807n
       ||BigInt(rawTask[1])>9223372036854775807n||!/^[a-f0-9]{32}$/.test(query.requested_launch_id)))
     throw new TypeError('invalid native Raw scope')
+  const exactMesh=/^\/api\/v2\/integer\/history-index\/(?:mr|ac)-mesh\/([1-9][0-9]{0,18})\/result\/raw$/.exec(apiPath)
+  if(exactMesh&&([query.site_id,query.device_id,query.address_id,query.session_id,exactMesh[1]].some(value=>
+      !/^[1-9][0-9]{0,18}$/.test(value)||BigInt(value)>9223372036854775807n)||
+      !/^[a-f0-9]{32}$/.test(query.requested_launch_id)||!['PRIMARY','BACKUP'].includes(query.role)||!/^[a-f0-9]{64}$/.test(query.receipt_sha256)))
+    throw new TypeError('invalid exact native MESH Raw scope')
   if(apiPath==='/api/v2/integer/catalog/trackside-ap/export'){
     const validId=(value:string|undefined)=>Boolean(value&&/^[1-9][0-9]{0,18}$/.test(value)&&BigInt(value)<=9223372036854775807n)
     const values=query.selected_ids?.split(',')??[],filters=['ap_name','station','station_id','organization_id','include_descendants'].filter(k=>k in query)
@@ -1187,13 +1197,23 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
     if (!['PRIMARY','BACKUP'].includes(query.role) || !['MR_MESH_LINK','AC_MESH_LINK'].includes(query.operation)
         || !['NATIVE_CAPTURE','MACHINE_RETURN'].includes(query.origin)) throw new TypeError('invalid exact Mesh-Link export scope')
   }
+  if (apiPath === '/api/v2/integer/history-index/syslog-unassociated-export') {
+    // Site/time gate without any invented mapped identity. The backend
+    // independently verifies canonical IP and exact saved mapping state.
+    validateNativeUnattendedExportScope({...query,operation:'SYSLOG'})
+    if(!/^[0-9a-f:.]{1,45}$/.test(query.source_ip)||!['UNMAPPED','AMBIGUOUS'].includes(query.mapping_state)) {
+      throw new TypeError('invalid exact unassociated Syslog export scope')
+    }
+  }
   if (apiPath === '/api/v2/integer/history-index/wmesh-event-export') {
-    // Reuse the exact integer target and UTC half-open range gate; this is
-    // a narrower 24h selected address, never the site-wide Syslog export.
+    // Reuse the exact integer target and UTC half-open range gate. WMESH
+    // stays 24h; explicit SYSLOG_ALL permits 31d for this selected address.
     validateNativeUnattendedExportScope({...query,operation:'QUICK_PING'})
     const validMac= /^(?:[a-f0-9]{12}|(?:[a-f0-9]{2}:){5}[a-f0-9]{2}|(?:[a-f0-9]{2}-){5}[a-f0-9]{2}|(?:[a-f0-9]{4}-){2}[a-f0-9]{4}|(?:[a-f0-9]{4}\.){2}[a-f0-9]{4})$/i
-    if (!['PRIMARY','BACKUP'].includes(query.role) || Date.parse(query.before_at)-Date.parse(query.from_at)>86_400_000
-       || !['WMESH_ALL','MESH_LINKUP','MESH_LINKDOWN','MESH_ACTIVELINK_SWITCH','IFNET_PHY_UPDOWN','MR_LOG'].includes(query.event_type)
+    const allSyslog=query.event_type==='SYSLOG_ALL'
+    if (!['PRIMARY','BACKUP'].includes(query.role) || (!allSyslog && Date.parse(query.before_at)-Date.parse(query.from_at)>86_400_000)
+       || !['WMESH_ALL','MESH_LINKUP','MESH_LINKDOWN','MESH_ACTIVELINK_SWITCH','IFNET_PHY_UPDOWN','MR_LOG','SYSLOG_ALL'].includes(query.event_type)
+       || (allSyslog && ('mac' in query || 'mac_field' in query || 'keyword' in query))
        || ('mac_field' in query && !['PEER','RADIO'].includes(query.mac_field))
        || ('mac' in query && (!validMac.test(query.mac) || ['IFNET_PHY_UPDOWN','MR_LOG'].includes(query.event_type)))
        || ('keyword' in query && query.keyword.length>256)) {

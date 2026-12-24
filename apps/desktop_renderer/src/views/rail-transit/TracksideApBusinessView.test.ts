@@ -67,6 +67,7 @@ const platformMocks = vi.hoisted(() => ({
   v2RuntimeCollectionOperations: [] as Array<'fit-ap'>,
   v2LocalSshConfiguration:false,
   requestV2NativeCollection: vi.fn(),
+  v2SwitchBatch: false, startV2SwitchBatch: vi.fn(),
   v2OpticalBatch: false, startV2OpticalBatch: vi.fn(), startOpticalBatch: vi.fn(), getOpticalBatch: vi.fn(), stopOpticalBatch: vi.fn(),
 }))
 const confirmMocks = vi.hoisted(() => ({
@@ -110,6 +111,7 @@ vi.mock('../../platform/runtime', () => ({
     v2RuntimeCollectionOperations: platformMocks.v2RuntimeCollectionOperations,
     v2LocalSshConfiguration:platformMocks.v2LocalSshConfiguration,
     v2OpticalBatch: platformMocks.v2OpticalBatch,
+    v2SwitchBatch: platformMocks.v2SwitchBatch,
   }),
   onPlatformRuntimeStatusChanged: () => () => undefined,
   getPlatformAdapter: () => ({
@@ -119,6 +121,7 @@ vi.mock('../../platform/runtime', () => ({
     writeClipboardText: platformMocks.writeClipboardText,
     requestV2NativeCollection: platformMocks.requestV2NativeCollection,
     startV2OpticalBatch: platformMocks.startV2OpticalBatch,
+    startV2SwitchBatch: platformMocks.startV2SwitchBatch,
   }),
 }))
 vi.mock('../../components/feedback/useConfirm', () => ({
@@ -629,6 +632,8 @@ describe('TracksideApBusinessView mounted behavior', () => {
     platformMocks.v2RuntimeCollectionOperations = []
     platformMocks.v2LocalSshConfiguration=false
     platformMocks.v2OpticalBatch = false
+    platformMocks.v2SwitchBatch = false
+    platformMocks.startV2SwitchBatch.mockReset()
     platformMocks.startV2OpticalBatch.mockReset()
     platformMocks.startOpticalBatch.mockReset()
     platformMocks.getOpticalBatch.mockReset()
@@ -1008,6 +1013,66 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
+  it('collects only deduplicated exact linked switches from selected trackside APs via the mature native batch panel',async()=>{
+    const scope={siteId:'9007199254740993',launchId:'a'.repeat(32)}
+    const base:NativeRow={fit_ap_id:31,ac_id:3,planning_state:'not_recorded',association_state:'reported_ip_match',
+      ap_optical_state:'not_observed',lldp_observed_at_ns:'1000000000',ap_optical_observed_at_ns:null,site:'TEST station',
+      device_name:'Switch A',switch_device_id:11,switch_address_id:25,switch_vendor:null,interface_name:'GE1/0/1',link_status:null,
+      ap_mac:null,ap_name:'AP A',switch_rx_power:null,switch_optical_status:null,ap_rx_power:null,ap_optical_status:null,updated_at:null}
+    const rows=[base,{...base,fit_ap_id:32,ap_name:'AP A duplicate'},
+      {...base,fit_ap_id:33,ap_name:'AP B',device_name:'Switch B',switch_device_id:12,switch_address_id:22},
+      {...base,fit_ap_id:34,ap_name:'AP unknown',association_state:'ambiguous',switch_device_id:null,switch_address_id:null},
+      {...base,fit_ap_id:35,ap_name:'AP conflict A',device_name:'Switch C',switch_device_id:13,switch_address_id:23},
+      {...base,fit_ap_id:36,ap_name:'AP conflict B',device_name:'Switch C',switch_device_id:13,switch_address_id:24}]
+    nativeApi.getTracksideApBusinessPage.mockResolvedValue({site_id:scope.siteId,launch_id:scope.launchId,items:rows,next_cursor:null,facts_status:'observed',verified_zero_switch_observations:false})
+    nativeApi.listIntegerCatalogOrganizations.mockResolvedValue({site_id:scope.siteId,launch_id:scope.launchId,items:[],has_more:false,next_cursor:null})
+    nativeApi.getIntegerCatalogDevice.mockImplementation(async(_site:string,id:string)=>({
+      site_id:scope.siteId,launch_id:scope.launchId,device:{device_id:id,kind:'switch',retired:false},
+      addresses:{items:id==='11'?[{address_id:21,role:'PRIMARY',address:'192.0.2.21'},{address_id:25,role:'BACKUP',address:'192.0.2.25'}]:
+        [{address_id:22,role:'PRIMARY',address:'192.0.2.22'}],has_more:false,next_cursor:null},
+    }))
+    platformMocks.hostType='electron'
+    platformMocks.runtimeBinding=scope
+    platformMocks.v2SwitchBatch=true
+    platformMocks.startV2SwitchBatch.mockResolvedValue({status:'completed',items:[
+      {device_id:'11',address_id:'25',role:'BACKUP',address:'192.0.2.25',status:'observed',task_id:'101',session_id:'201',fact_count:2,raw_receipt_sha256:'b'.repeat(64)},
+      {device_id:'12',address_id:'22',role:'PRIMARY',address:'192.0.2.22',status:'observed',task_id:'102',session_id:'202',fact_count:0,raw_receipt_sha256:'c'.repeat(64)},
+    ]})
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({site_id:scope.siteId,revision:scope.launchId})
+    const wrapper=mount(TracksideApBusinessView,{global:{directives:{loading:()=>undefined},stubs:{...ElementStubs,NcDataTable:NcDataTableStub,NcMultiValueFilter:NcMultiValueFilterStub,V2CollectionHistoryPanel:true}}})
+    await flushPromises()
+    await button(wrapper,'选择本页 AP').trigger('click')
+    await button(wrapper,'核对所选 AP 上联交换机').trigger('click')
+    const basket=wrapper.get('[aria-label="所选 AP 上联交换机采集"]')
+    expect(basket.text()).toContain('6 个 AP，2 台已核实上联交换机')
+    expect(basket.text()).toContain('AP unknown：未确认')
+    expect(basket.text()).toContain('AP conflict A、AP conflict B：同一交换机存在不同观测地址')
+    const choices=basket.get('select[aria-label="选择交换机"]')
+    expect(choices.findAll('option').map(item=>item.attributes('value'))).toEqual(['11','12'])
+    await choices.setValue(['11','12'])
+    await flushPromises()
+    expect(basket.get('select[aria-label="Switch A 管理地址"]').findAll('option').map(item=>item.attributes('value'))).toEqual(['','25'])
+    const start=()=>basket.findAll('button').find(item=>item.text()==='开始交换机批量采集')!
+    expect(start().attributes('disabled')).toBeDefined()
+    await basket.get('select[aria-label="Switch A 管理地址"]').setValue('25')
+    await basket.get('select[aria-label="Switch B 管理地址"]').setValue('22')
+    await basket.get('select[aria-label="交换机批量采集类型"]').setValue('switch-lldp')
+    expect(platformMocks.startV2SwitchBatch).not.toHaveBeenCalled()
+    await start().trigger('click')
+    await flushPromises()
+    expect(platformMocks.startV2SwitchBatch).toHaveBeenCalledExactlyOnceWith({request_id:expect.stringMatching(/^[a-f0-9]{32}$/),operation:'switch-lldp',targets:[
+      {device_id:'11',address_id:'25',role:'BACKUP',address:'192.0.2.25'},
+      {device_id:'12',address_id:'22',role:'PRIMARY',address:'192.0.2.22'}]})
+    expect(basket.text()).toContain('已完成 2 台交换机采集')
+    expect(nativeApi.getTracksideApBusinessPage).toHaveBeenCalledTimes(2)
+    expect(api.startTracksideApUpdate).not.toHaveBeenCalled()
+    markSiteContextSwitching()
+    await flushPromises()
+    expect(wrapper.find('[aria-label="所选 AP 上联交换机采集"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it.each(['full', 'stop'] as const)('reads selected registered optical addresses and copies only actual facts (%s)', async scenario => {
     const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const base: NativeRow = {
@@ -1096,7 +1161,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
-  it.each(['raw-only', 'operator-stop', 'site-change','drain-unconfirmed','start-unconfirmed','start-old-batch','reopen-active','target-drift'] as const)('uses ordinary runtime selected AP collection, exact readback and safe queue stop (%s)', async scenario => {
+  it.each(['raw-only', 'operator-stop', 'site-change','drain-unconfirmed','start-unconfirmed','start-old-batch','reopen-active','target-drift','prepare-unconfirmed'] as const)('uses ordinary runtime selected AP collection, exact readback and safe queue stop (%s)', async scenario => {
     const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const base: NativeRow = {
       fit_ap_id: '9007199254740995', ac_id: 3, planning_state: 'not_recorded', association_state: 'unavailable',
@@ -1205,6 +1270,27 @@ describe('TracksideApBusinessView mounted behavior', () => {
     } else if (scenario === 'site-change') {
       markSiteContextSwitching()
       await flushPromises()
+    }
+    if (scenario==='prepare-unconfirmed') {
+      const unresolved={site_id:scope.siteId,launch_id:scope.launchId,batch_id:batchId,status:'drain_unconfirmed',
+        items:targets.map((target,index)=>({...target,name:rows[index].ap_name,state:index===0?'drain_unconfirmed':'not_submitted',
+          task_id:index===0?'11':null,session_id:index===0?'21':null,raw_receipt_sha256:null,fact_count:null,
+          reason:index===0?'admission_terminal_unconfirmed':null}))}
+      finish(unresolved)
+      await flushPromises()
+      const basket=wrapper.get('[aria-label="AP 原生批量任务"]')
+      expect(basket.text()).toContain('原生采集准备失败，原任务结束状态未确认')
+      expect(buttons(wrapper,'查看该地址采集历史')).toHaveLength(0)
+      platformMocks.stopOpticalBatch.mockResolvedValueOnce({...unresolved,status:'partial',items:unresolved.items.map((item,index)=>
+        index===0?{...item,state:'failed',reason:'native_preparation_failed'}:item)})
+      await buttons(wrapper,'重新确认原任务排空')[0].trigger('click')
+      await flushPromises()
+      expect(basket.text()).toContain('原生采集准备失败，原任务已结束，未执行采集')
+      expect(basket.text()).toContain('Task 11 · Session 21')
+      expect(buttons(wrapper,'查看该地址采集历史')).toHaveLength(0)
+      expect(platformMocks.startOpticalBatch).toHaveBeenCalledTimes(1)
+      wrapper.unmount()
+      return
     }
     if (scenario==='target-drift') {
       finish({site_id:scope.siteId,launch_id:scope.launchId,batch_id:batchId,status:'partial',

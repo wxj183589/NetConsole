@@ -24,7 +24,8 @@ from test_v2_product_runtime_optical import ordinary  # noqa: F401
 _OUTPUTS={
     "display wlan ap all":"AP name APID State Model Serial ID Group name Online time\nAP-01 1 R/M WA6624X SN-01 default 1:00:00\n",
     "display wlan ap all address":"AP name IP address MAC address\nAP-01 192.0.2.41 0011-2233-4455\n",
-    "display wlan ap all radio":"AP name RID State Channel BW Usage TxPower Clients\nAP-01 1 Up 149 40 27 17 0\n",
+    "display wlan ap all radio":"AP name RID State Channel BW Usage TxPower Clients\nAP-01 1 Up 149 40 27 17 0\nAP-01 2 Down 36 20 0 12 0\nAP-01 3 Up 52 80 11 18 4\n",
+    "display wlan ap unauthenticated":"Total number of connected auto APs: 2\nAP information\nAP name APID State Model Serial ID Dev-type Work-mode\n0011-2233-4466 7 J WA6624X SN-07 Common Normal\n0011-2233-4477 8 I WA6624X SN-08 Common Normal\n",
 }
 
 
@@ -45,12 +46,12 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
         pytest.fail("ordinary AC resource must not open independently staged per-operation grant")
         yield
     monkeypatch.setattr(fixed,"_hold_native_grant",external)
-    calls=[]; reject=False
+    calls=[]; reject=False; override=None
     class Host:
         host="192.0.2.45"
         def send_command_timing(self,command,**kw):
             calls.append(command)
-            return "% Unrecognized command" if reject else _OUTPUTS[command]
+            return "% Unrecognized command" if reject else (override or _OUTPUTS)[command]
     host=Host()
     @contextmanager
     def session(slot,*,credential_provider,**kw):
@@ -119,6 +120,58 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             response=client.get(f"/api/v2/integer/collection-history/{task_id}/raw",params=query,headers=headers)
             assert response.status_code==200 and json.loads(response.content)==_OUTPUTS
             current=client.get(path,params=params,headers=headers).json()
+            assert current["reported_states"]=={"running":1,"offline":0,"other_known":0,"unknown":0}
+            unauth_params=params|{"role":"BACKUP","address":"192.0.2.45",
+                **{key:str(current[key]) for key in ("source_id","generation_id","observed_at_ns","evidence")}}
+            unauth_path=path+"/unauthenticated"
+            assert client.get(unauth_path,params=unauth_params).status_code==401
+            report=client.get(unauth_path,params={**unauth_params,"limit":1},headers=headers)
+            assert report.status_code==200,report.text
+            body=report.json()
+            assert body["status"]=="observed" and body["total_count"]==2 and body["next_offset"]==1
+            second_unauth=client.get(unauth_path,params={**unauth_params,"limit":1,"offset":1},headers=headers).json()
+            assert second_unauth["items"][0]["ap_name"]=="0011-2233-4477" and second_unauth["total_count"]==2 and second_unauth["next_offset"] is None
+            assert body["items"][0]["ap_name"]=="0011-2233-4466"
+            assert current["total_count"]==1 and current["items"][0]["ap_name"]=="AP-01"
+            assert client.get(unauth_path,params={**unauth_params,"role":"PRIMARY"},headers=headers).status_code==409
+            assert client.get(unauth_path,params={**unauth_params,"evidence":"0"*64},headers=headers).status_code==409
+            assert client.get(unauth_path,params={**unauth_params,"offset":2},headers=headers).status_code==409
+            # New coordinator has no mounted prior owner or transient proof.
+            cold=ProductRuntimeAcResourceCoordinator(f.runtime,"AC_FIT_AP_RESOURCES",budget=budget,
+                sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+            cold_report=cold.read_unauthenticated(ac_id=ac,address_id=backup,role="BACKUP",address="192.0.2.45",
+                source_id=int(current["source_id"]),generation_id=int(current["generation_id"]),
+                observed_at_ns=int(current["observed_at_ns"]),evidence=current["evidence"])
+            assert cold_report["items"]==body["items"]+second_unauth["items"]
+            with closing(site._open("tasks",writable=True)) as db,db:
+                db.execute("UPDATE collection_admissions SET raw_receipt_sha256=? WHERE task_id=?",("0"*64,int(task_id)))
+            try:
+                assert client.get(path,params=params,headers=headers).status_code==503
+                assert client.get(unauth_path,params=unauth_params,headers=headers).status_code in (409,503)
+            finally:
+                with closing(site._open("tasks",writable=True)) as db,db:
+                    db.execute("UPDATE collection_admissions SET raw_receipt_sha256=? WHERE task_id=?",(proof.item.raw_receipt_sha256,int(task_id)))
+            raw_path=site.directory/"raw"/proof.item.raw_locator
+            raw_path.write_bytes(b"modified synthetic Raw")
+            try:
+                assert client.get(path,params=params,headers=headers).status_code==503
+                assert client.get(unauth_path,params=unauth_params,headers=headers).status_code in (409,503)
+            finally:
+                raw_path.write_bytes(proof.payload)
+            # Canonical, parseable but incorrect Current is not a completed
+            # observation even if its Raw digest/count remain unchanged.
+            with closing(site._open("dynamic",writable=True)) as db,db:
+                original_current=db.execute("SELECT resources_json FROM fit_ap_resource_current WHERE ac_id=? AND address_id=?",(ac,backup)).fetchone()[0]
+                wrong=json.loads(original_current);wrong[0]["ap_name"]="NOT-THE-OBSERVED-AP"
+                db.execute("UPDATE fit_ap_resource_current SET resources_json=? WHERE ac_id=? AND address_id=?",
+                    (json.dumps(wrong,ensure_ascii=True,sort_keys=True,separators=(",",":")),ac,backup))
+            try:
+                assert client.get(path,params=params,headers=headers).status_code==503
+            finally:
+                with closing(site._open("dynamic",writable=True)) as db,db:
+                    db.execute("UPDATE fit_ap_resource_current SET resources_json=? WHERE ac_id=? AND address_id=?",
+                        (original_current,ac,backup))
+            assert client.get(unauth_path,params={**unauth_params,"limit":1},headers=headers).json()==body
             from openpyxl import load_workbook
             from io import BytesIO
             export_query=params|{"role":"BACKUP","address":"192.0.2.45",
@@ -126,16 +179,27 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             exported=client.get(path+"/export",params=export_query,headers=headers)
             assert exported.status_code==200,exported.text[:100]
             workbook=load_workbook(BytesIO(exported.content),read_only=True)
-            data=list(workbook["AC采集资源快照"].values)[1]
+            headings,data=list(workbook["AC采集资源快照"].values)
             assert data[0]=="AP-01" and data[2]=="192.0.2.41"
+            report_row=dict(zip(headings,data,strict=True))
+            assert report_row["报告 AP 型号"]=="WA6624X"
+            assert report_row["报告序列号"]=="SN-01"
+            assert report_row["报告 AP 分组"]=="default"
+            assert report_row["报告 AP 状态"]=="R/M"
+            for rid,fields in ((1,("Up","149","40","27","17","0")),(2,("Down","36","20","0","12","0")),(3,("Up","52","80","11","18","4"))):
+                assert tuple(report_row[f"Radio {rid} {label}"] for label in ("状态","信道","带宽","利用率","发送功率","客户端数"))==fields
             note=dict(workbook["导出说明"].values)
             assert note["采集管理地址"]=="192.0.2.45" and note["地址角色"]=="BACKUP"
             assert note["本次 Current 观测证据"]==current["evidence"]
+            from datetime import datetime,timezone
+            seconds,nanos=divmod(int(current["observed_at_ns"]),1_000_000_000)
+            assert note["采集时间（UTC）"]==f"{datetime.fromtimestamp(seconds,timezone.utc).strftime('%Y-%m-%dT%H:%M:%S')}.{nanos:09d}Z"
+            assert note["采集时间（Unix ns）"]==current["observed_at_ns"]
             workbook.close()
             assert client.get(path+"/export",params=export_query|{"evidence":"0"*64},headers=headers).status_code==409
             assert client.get(path+"/export",params=export_query|{"role":"PRIMARY"},headers=headers).status_code==409
             assert client.get(path,params=params,headers=headers).json()["items"][0]["ap_name"]=="AP-01"
-            assert calls==[*capture.FIT_AP_RESOURCE_COMMANDS,"closed"]
+            assert calls==[*capture.AC_RESOURCE_CAPTURE_COMMANDS,"closed"]
             reject=True
             second=prepare("c"*32)
             assert second["status"]=="prepared"
@@ -148,6 +212,60 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             assert client.get(path,params=params,headers=headers).json()["items"][0]["ap_name"]=="AP-01"
             with closing(site._open("history")) as db:
                 assert db.execute("SELECT count(*) FROM fit_ap_resource_facts").fetchone()==(1,)
+            reject=False
+            bad_outputs=[
+                {**_OUTPUTS,"display wlan ap all":"AP inventory format not recognized by collector"},
+                {command:"unexpected firmware output" for command in _OUTPUTS},
+                {**_OUTPUTS,"display wlan ap all":"Total number of APs: 0\n"},
+                {**_OUTPUTS,"display wlan ap all":"Total number of APs: 2\n"+_OUTPUTS["display wlan ap all"]},
+            ]
+            for dispatch,override in zip(("e"*32,"f"*32,"9"*32,"7"*32),bad_outputs,strict=True):
+                candidate=prepare(dispatch)
+                assert candidate["status"]=="prepared"
+                assert private({"command":"provide-ac-fit-ap-resources-credential","request_id":dispatch,
+                    "scope":candidate["scope"],"port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+                result_bad=client.post(path+"/collect",params=params,headers={**headers,"x-netconsole-ac-resource-request":dispatch})
+                assert result_bad.status_code==200 and result_bad.json()["status"]=="raw_only",result_bad.text
+                bad_task=int(result_bad.json()["task_id"])
+                witness=owner.read_collection_evidence(bad_task)
+                assert witness.task.state=="RAW_ONLY" and witness.item.fact_count is None
+                assert json.loads(witness.payload)==override
+                assert client.get(path,params=params,headers=headers).json()==current
+                with closing(site._open("history")) as db:
+                    assert db.execute("SELECT count(*) FROM fit_ap_resource_facts").fetchone()==(1,)
+            override={**_OUTPUTS,"display wlan ap unauthenticated":"% Unrecognized command"}
+            candidate=prepare("6"*32)
+            assert candidate["status"]=="prepared"
+            assert private({"command":"provide-ac-fit-ap-resources-credential","request_id":"6"*32,
+                "scope":candidate["scope"],"port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+            unsupported=client.post(path+"/collect",params=params,headers={**headers,"x-netconsole-ac-resource-request":"6"*32})
+            assert unsupported.status_code==200 and unsupported.json()["status"]=="observed" and unsupported.json()["count"]==1
+            latest=client.get(path,params=params,headers=headers).json()
+            latest_params=params|{"role":"BACKUP","address":"192.0.2.45",
+                **{key:str(latest[key]) for key in ("source_id","generation_id","observed_at_ns","evidence")}}
+            unavailable=client.get(unauth_path,params=latest_params,headers=headers).json()
+            assert unavailable["status"]=="unknown" and unavailable["reason"]=="unsupported_or_rejected" and unavailable["total_count"] is None
+            assert client.get(unauth_path,params=unauth_params,headers=headers).status_code==409
+            override={
+                "display wlan ap all":"Total number of APs: 0\nAP name APID State Model Serial ID Group name Online time\n",
+                "display wlan ap all address":"AP name IP address MAC address\n",
+                "display wlan ap all radio":"AP name RID State Channel BW Usage TxPower Clients\n",
+                "display wlan ap unauthenticated":"Total number of connected auto APs: 0\n",
+            }
+            candidate=prepare("8"*32)
+            assert candidate["status"]=="prepared"
+            assert private({"command":"provide-ac-fit-ap-resources-credential","request_id":"8"*32,
+                "scope":candidate["scope"],"port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+            empty=client.post(path+"/collect",params=params,headers={**headers,"x-netconsole-ac-resource-request":"8"*32})
+            assert empty.status_code==200 and empty.json()["status"]=="observed" and empty.json()["count"]==0,empty.text
+            witness=owner.read_collection_evidence(int(empty.json()["task_id"]))
+            assert witness.task.state=="COMPLETED" and json.loads(witness.payload)==override
+            empty_current=client.get(path,params=params,headers=headers).json()
+            assert empty_current["items"]==[] and empty_current["reported_states"]=={"running":0,"offline":0,"other_known":0,"unknown":0}
+            empty_params=params|{"role":"BACKUP","address":"192.0.2.45",
+                **{key:str(empty_current[key]) for key in ("source_id","generation_id","observed_at_ns","evidence")}}
+            empty_report=client.get(unauth_path,params=empty_params,headers=headers).json()
+            assert empty_report["status"]=="observed" and empty_report["total_count"]==0 and empty_report["items"]==[]
             # Previously published V2 records saved the parser's actual
             # processing timestamp. Do not rewrite it and do not treat it as
             # another device observation. Verify all Raw-derived fields.
@@ -282,7 +400,7 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
         result=finished()
         assert result["status"]=="completed",json.dumps(result,ensure_ascii=False)
         assert [row["state"] for row in result["items"]]==["observed","observed"]
-        assert sorted(calls)==sorted((target["address"],command) for target in targets for command in (*capture.FIT_AP_RESOURCE_COMMANDS,"closed"))
+        assert sorted(calls)==sorted((target["address"],command) for target in targets for command in (*capture.AC_RESOURCE_CAPTURE_COMMANDS,"closed"))
         for target,row in zip(targets,result["items"],strict=True):
             assert all(row[key]==target[key] for key in ("ac_id","address_id","role","address"))
             assert row["fact_count"]==1 and row["raw_receipt_sha256"]
@@ -353,3 +471,92 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
         assert ready["collection_finite_budget"]["reserved_raw_bytes"]==0
         assert f.runtime.collector_guard_drained
     assert owner.shutdown_drained
+
+
+def test_native_ac_cold_current_refuses_unconfirmed_projection(ordinary,enrolled_fit_ap,monkeypatch):
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task,read_collection_raw_evidence
+    f=ordinary;site,old,*_=enrolled_fit_ap;ac=old.request.ac_id
+    address=site.register_management_address(ac,"BACKUP","192.0.2.45")
+    for module in (raw,fixed):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",admission_module.pin_persistent_windows_root)
+        monkeypatch.setattr(module,"_reserve_persistent_v2_collector",admission_module._reserve_persistent_v2_collector)
+    monkeypatch.setattr(raw,"runtime_mode",lambda:RuntimeMode.DESKTOP)
+    monkeypatch.setattr(capture,"runtime_mode",lambda:RuntimeMode.DESKTOP)
+    original=raw._publish_approved_empty_pair
+    monkeypatch.setattr(raw,"_publish_approved_empty_pair",lambda *a,**kw:original(*a,**kw,write_and_flush=lambda p,b:p.write_bytes(b)))
+    class Host:
+        host="192.0.2.45"
+        def send_command_timing(self,command,**kw):return _OUTPUTS[command]
+    @contextmanager
+    def session(slot,*,credential_provider,**kw):
+        assert credential_provider(slot).slot==slot
+        yield Host()
+    monkeypatch.setattr(fixed,"open_native_ac_resource_ssh_session",session)
+    @contextmanager
+    def live_scope(enrollment,**kwargs):
+        view=_ReadOnlySite(site.directory,site.site_id,Event(),domains=("static",))
+        try:yield view
+        finally:view.closed.set()
+    monkeypatch.setattr(product,"open_pinned_live_static_catalog_scope",live_scope)
+    budget=ResourceBudget()
+    def new_owner(runtime):
+        return ProductRuntimeAcResourceCoordinator(runtime,"AC_FIT_AP_RESOURCES",budget=budget,
+            sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+    def prepare(owner,token):
+        scope=owner.prepare(ac,address,token)
+        owner.provide(token,scope,22,"fixture","synthetic")
+    owner=new_owner(f.runtime)
+    def open_app(runtime,coord):
+        return product.open_v2_persistent_catalog(runtime.enrollment,session_token="b"*32,launch_id=runtime.launch_id,
+            live_static_enrollment=runtime.live_static_enrollment,runtime_admission=runtime,
+            runtime_finite_owners={"AC_FIT_AP_RESOURCES":coord})
+    path="/api/v2/integer/catalog/ac-fit-ap-resources"
+    params={"site_id":str(site.site_id),"requested_launch_id":f.launch,"ac_id":str(ac),"address_id":str(address)}
+    headers={DESKTOP_SESSION_HEADER:"b"*32}
+    prepare(owner,"b"*32)
+    with open_app(f.runtime,owner) as app,TestClient(app) as client:
+        first=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-ac-resource-request":"b"*32})
+        assert first.status_code==200 and first.json()["status"]=="observed"
+        first_task=int(first.json()["task_id"])
+        assert client.get(path,params=params,headers=headers).json()["items"][0]["ap_name"]=="AP-01"
+        with f.runtime.hold_site() as (native_site,_,__):
+            prior=read_collection_raw_evidence(native_site,first_task)
+        publish=fixed.publish_approved_ac_resources
+        def commit_then_fail(projection,*,task_id):
+            assert publish(projection,task_id=task_id)==1
+            raise OSError("injected post-projection shutdown")
+        monkeypatch.setattr(fixed,"publish_approved_ac_resources",commit_then_fail)
+        prepare(owner,"c"*32)
+        failed=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-ac-resource-request":"c"*32})
+        assert failed.status_code==200 and failed.json()["status"]=="raw_only",failed.text
+        failed_task=int(failed.json()["task_id"])
+        with f.runtime.hold_site() as (native_site,_,__):
+            assert read_collection_task(native_site,failed_task).state=="RAW_ONLY"
+            retained=read_collection_raw_evidence(native_site,failed_task)
+            assert retained[0].outcome=="RAW_ONLY" and retained[1]
+        with closing(site._open("history")) as db:
+            assert db.execute("SELECT count(*) FROM fit_ap_resource_facts WHERE task_id=?",(failed_task,)).fetchone()==(1,)
+    reopened=admission_module.ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,"d"*32)
+    cold=new_owner(reopened)
+    before={p:p.read_bytes() for p in site.directory.rglob("*") if p.is_file()}
+    with open_app(reopened,cold) as app,TestClient(app) as client:
+        response=client.get(path,params=params|{"requested_launch_id":reopened.launch_id},headers=headers)
+        assert response.status_code==503,response.text
+        with reopened.hold_site() as (native_site,_,__):
+            assert read_collection_raw_evidence(native_site,first_task)==prior
+            assert read_collection_raw_evidence(native_site,failed_task)==retained
+    assert all(p.read_bytes()==value for p,value in before.items())
+    # No auto-repair. A later explicitly invoked completed native collection
+    # may establish a new Current; both earlier Raw records remain unchanged.
+    monkeypatch.setattr(fixed,"publish_approved_ac_resources",publish)
+    final=admission_module.ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,"e"*32)
+    recovered=new_owner(final)
+    prepare(recovered,"d"*32)
+    query=params|{"requested_launch_id":final.launch_id}
+    with open_app(final,recovered) as app,TestClient(app) as client:
+        third=client.post(path+"/collect",params=query,headers=headers|{"x-netconsole-ac-resource-request":"d"*32})
+        assert third.status_code==200 and third.json()["status"]=="observed",third.text
+        assert client.get(path,params=query,headers=headers).json()["items"][0]["ap_name"]=="AP-01"
+        with final.hold_site() as (native_site,_,__):
+            assert read_collection_raw_evidence(native_site,first_task)==prior
+            assert read_collection_raw_evidence(native_site,failed_task)==retained

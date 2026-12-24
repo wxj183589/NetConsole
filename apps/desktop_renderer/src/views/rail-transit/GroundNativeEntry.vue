@@ -10,7 +10,7 @@ import GroundNativeResources from './GroundNativeResources.vue'
 import { provideGroundContext } from './useGroundUnattended'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
-import { getIntegerUnattendedStatus, getIntegerUnattendedTasks, stopIntegerUnattended } from '../../api/v2IntegerUnattended'
+import { getIntegerUnattendedStatus, getIntegerUnattendedTasks, stopIntegerUnattended, stopIntegerUnattendedFinitePlan, stopIntegerSyslogRun } from '../../api/v2IntegerUnattended'
 import type { IntegerUnattendedStatus, IntegerUnattendedTasks, UnattendedOwner } from '../../api/v2IntegerUnattended'
 
 const props = defineProps<{ initialTab?: string }>()
@@ -34,8 +34,10 @@ const tabRevision = ref(0)
 const unattendedStatus = ref<IntegerUnattendedStatus>()
 const unattendedTasks = ref<IntegerUnattendedTasks>()
 const unattendedError = ref('')
+const unattendedTaskError = ref('')
 const unattendedBusy = ref<'refresh' | 'stop' | ''>('')
 let unattendedRequest: AbortController | undefined
+let unattendedTaskRequest: AbortController | undefined
 let unattendedTimer: ReturnType<typeof setInterval> | undefined
 let removeUnattendedRuntimeListener: (() => void) | undefined
 const unattendedRuntimeAvailable = ref(true)
@@ -53,12 +55,17 @@ function currentUnattendedRequest(scope: NonNullable<ReturnType<typeof unattende
   return request === unattendedRequest && !request.signal.aborted
     && current?.siteId === scope.siteId && current.launchId === scope.launchId
 }
+function cancelUnattendedTaskRead():void {
+  unattendedTaskRequest?.abort()
+  unattendedTaskRequest=undefined
+}
 function resetUnattended(message = ''): void {
   unattendedRequest?.abort()
   unattendedRequest = undefined
+  cancelUnattendedTaskRead()
   unattendedBusy.value = ''
   unattendedStatus.value = undefined; unattendedTasks.value = undefined
-  unattendedError.value = message
+  unattendedError.value = message;unattendedTaskError.value=''
 }
 function applyUnattendedStatus(status: IntegerUnattendedStatus): void {
   // Once native shutdown begins the launch cannot reopen admission. Never
@@ -70,40 +77,49 @@ function applyUnattendedStatus(status: IntegerUnattendedStatus): void {
   }
   unattendedStatus.value = status
 }
-async function readUnattended(
+async function readUnattendedStatus(
   scope: NonNullable<ReturnType<typeof unattendedScope>>, request: AbortController,
 ): Promise<void> {
-  // Task evidence is ancillary; a failed read must not erase a validated
-  // drain receipt or turn an actually stopped launch into an unknown one.
-  const [status, tasks] = await Promise.allSettled([
-    getIntegerUnattendedStatus(scope, request.signal), getIntegerUnattendedTasks(scope, request.signal),
-  ])
-  if (!currentUnattendedRequest(scope, request)) return
-  if (status.status === 'fulfilled') {
-    try {
-      applyUnattendedStatus(status.value)
-      if (status.value.terminal_for_launch && unattendedError.value === 'V2 无人值守停止未确认，请核对状态。') unattendedError.value = ''
-    }
-    catch (cause) { unattendedError.value = cause instanceof Error ? cause.message : '无人值守状态不一致' }
-  } else {
-    if (!unattendedStatus.value?.terminal_for_launch) unattendedStatus.value = undefined
-    unattendedError.value ||= 'V2 无人值守状态暂不可读取，请刷新确认。'
-  }
-  if (tasks.status === 'fulfilled') unattendedTasks.value = tasks.value
-  else {
-    unattendedTasks.value = undefined
-    unattendedError.value ||= '统一任务证据暂不可读取，请刷新确认。'
+  try {
+    const status=await getIntegerUnattendedStatus(scope,request.signal)
+    if(!currentUnattendedRequest(scope,request))return
+    applyUnattendedStatus(status)
+    if(status.terminal_for_launch||unattendedError.value!=='V2 无人值守停止未确认，请核对状态。')unattendedError.value=''
+  }catch(cause){
+    if(!currentUnattendedRequest(scope,request))return
+    // Keep a verified terminal receipt even if a follow-up cannot read it.
+    if(!unattendedStatus.value?.terminal_for_launch)unattendedStatus.value=undefined
+    unattendedError.value ||= cause instanceof Error&&cause.message==='Host 无人值守终止状态不一致，未确认当前状态'
+      ? cause.message : 'V2 无人值守状态暂不可读取，请刷新确认。'
   }
 }
-async function refreshUnattended(): Promise<void> {
-  // Serialize status polling with terminal drain. A slow stop is not an
-  // invitation to start another POST, nor may a timer reset its Busy state.
+async function refreshUnattendedTasks(scope:NonNullable<ReturnType<typeof unattendedScope>>):Promise<void>{
+  if(unattendedTaskRequest)return
+  const request=unattendedTaskRequest=new AbortController()
+  unattendedTaskError.value=''
+  const current=()=>{
+    const selected=unattendedScope()
+    return request===unattendedTaskRequest&&!request.signal.aborted
+      && selected?.siteId===scope.siteId&&selected.launchId===scope.launchId
+  }
+  try{
+    const tasks=await getIntegerUnattendedTasks(scope,request.signal)
+    if(current())unattendedTasks.value=tasks
+  }catch{
+    if(current()){unattendedTasks.value=undefined;unattendedTaskError.value='统一任务证据暂不可读取，请刷新确认。'}
+  }finally{if(request===unattendedTaskRequest)unattendedTaskRequest=undefined}
+}
+async function refreshUnattended(preserveError=false): Promise<void> {
+  // Only a native stop POST excludes another stop. Ancillary task reads have
+  // their own cancellable lifetime and must not delay status application.
   if (unattendedBusy.value) return
   const scope = unattendedScope()
   if (!scope) { resetUnattended(); return }
   const request = unattendedRequest = new AbortController()
-  unattendedBusy.value = 'refresh'; unattendedError.value = ''
-  try { await readUnattended(scope, request) }
+  unattendedBusy.value = 'refresh'
+  if(!preserveError)unattendedError.value = ''
+  void refreshUnattendedTasks(scope)
+  try { await readUnattendedStatus(scope, request) }
   finally {
     if (request === unattendedRequest) { unattendedRequest = undefined; unattendedBusy.value = '' }
   }
@@ -111,9 +127,14 @@ async function refreshUnattended(): Promise<void> {
 async function stopUnattended(): Promise<void> {
   const scope = unattendedScope()
   if (!scope || !unattendedCanStop.value) return
+  // A real user stop must take precedence over both read-only requests. The
+  // old callbacks cannot overwrite this stop receipt, even if abort arrives
+  // after a response was sent by the Backend.
+  unattendedRequest?.abort()
+  cancelUnattendedTaskRead()
   const request = unattendedRequest = new AbortController()
   unattendedStopRequestedFor.value = `${scope.siteId}/${scope.launchId}`
-  unattendedBusy.value = 'stop'; unattendedError.value = ''; unattendedTasks.value = undefined
+  unattendedBusy.value = 'stop'; unattendedError.value = ''; unattendedTaskError.value=''; unattendedTasks.value = undefined
   try {
     const status = await stopIntegerUnattended(scope, request.signal)
     if (!currentUnattendedRequest(scope, request)) return
@@ -125,8 +146,47 @@ async function stopUnattended(): Promise<void> {
     // state, including durable-finalization failure reported as HTTP 503.
     unattendedError.value = 'V2 无人值守停止未确认，请核对状态。'
   } finally {
-    if (currentUnattendedRequest(scope, request)) await readUnattended(scope, request)
-    if (request === unattendedRequest) { unattendedRequest = undefined; unattendedBusy.value = '' }
+    if (request === unattendedRequest) {
+      unattendedRequest = undefined; unattendedBusy.value = ''
+      // Do not hold the next explicit drain attempt behind a follow-up read.
+      // The terminal receipt (if any) remains the authoritative UI state.
+      void refreshUnattended(true)
+    }
+  }
+}
+async function stopFinitePlan():Promise<void> {
+  const scope=unattendedScope(),cycle=unattendedStatus.value?.cycle
+  if(!scope||!cycle?.local_stop_available||!cycle.generation||unattendedBusy.value==='stop')return
+  unattendedRequest?.abort()
+  cancelUnattendedTaskRead()
+  const request=unattendedRequest=new AbortController()
+  unattendedBusy.value='stop';unattendedError.value=''
+  try{
+    const status=await stopIntegerUnattendedFinitePlan(scope,cycle.generation,request.signal)
+    if(currentUnattendedRequest(scope,request)) applyUnattendedStatus(status)
+  }catch{
+    if(currentUnattendedRequest(scope,request))unattendedError.value='本监测计划停止未确认，请刷新或继续确认排空。'
+  }finally{
+    if(request===unattendedRequest){unattendedRequest=undefined;unattendedBusy.value='';void refreshUnattended(true)}
+  }
+}
+async function stopGroundSyslog():Promise<void> {
+  const scope=unattendedScope(),current=unattendedStatus.value?.ground_syslog_run
+  if(!scope||!current||current.state==='ARCHIVED'||unattendedBusy.value==='stop')return
+  unattendedRequest?.abort()
+  cancelUnattendedTaskRead()
+  const request=unattendedRequest=new AbortController()
+  unattendedBusy.value='stop';unattendedError.value=''
+  try{
+    const result=await stopIntegerSyslogRun(scope,String(current.run_id),String(current.session_id),request.signal)
+    if(!currentUnattendedRequest(scope,request))return
+    if(result.archive_confirmed && unattendedStatus.value?.ground_syslog_run===current)
+      unattendedStatus.value={...unattendedStatus.value,ground_syslog_run:{...current,state:'ARCHIVED'}}
+    else if(!result.archive_confirmed)unattendedError.value='该 Syslog 仍在排空或归档尚未确认，请继续核对。'
+  }catch{
+    if(currentUnattendedRequest(scope,request))unattendedError.value='本计划 Syslog 停止归档尚未确认，请刷新状态。'
+  }finally{
+    if(request===unattendedRequest){unattendedRequest=undefined;unattendedBusy.value='';void refreshUnattended(true)}
   }
 }
 async function openHistoryReplay(): Promise<void> {
@@ -135,17 +195,37 @@ async function openHistoryReplay(): Promise<void> {
     query: { from: 'unattended', tab: 'playback' },
   })
 }
-const unattendedCanStop = computed(() => unattendedBusy.value === ''
-  && ['OPEN', 'DRAIN_PENDING'].includes(unattendedStatus.value?.state || ''))
+const stopRequestedForCurrentScope = computed(()=>{
+  const scope=unattendedScope()
+  return !!scope&&unattendedStopRequestedFor.value===`${scope.siteId}/${scope.launchId}`
+})
+const unattendedCanStop = computed(() => unattendedBusy.value !== 'stop' && !!unattendedScope()
+  && (['OPEN', 'DRAIN_PENDING'].includes(unattendedStatus.value?.state || '')
+      || !unattendedStatus.value&&stopRequestedForCurrentScope.value))
 const aggregateScope = computed(() => unattendedScope())
 const unattendedStartBlocked = computed(() => {
   const status = unattendedStatus.value
-  return aggregatePending.value || !!status?.aggregate_request_pending || !!status?.cycle?.active || unattendedBusy.value === 'stop' || status?.state !== 'OPEN'
+  return aggregatePending.value || !!status?.aggregate_request_pending || (!!status?.cycle?.active || !!status?.cycle?.local_stop_pending) || unattendedBusy.value === 'stop' || status?.state !== 'OPEN'
     || unattendedStopRequestedFor.value === `${status.site_id}/${status.launch_id}`
 })
+function independentStartBlocked(owner:'quick_ping'|'heartbeat'|'syslog'):boolean {
+  if(!unattendedStartBlocked.value)return false
+  const status=unattendedStatus.value
+  if(!status||status.state!=='OPEN'||aggregatePending.value||status.aggregate_request_pending||unattendedBusy.value==='stop'
+    ||stopRequestedForCurrentScope.value||(!status.cycle?.active&&!status.cycle?.local_stop_pending))return true
+  // Only the current Host reservation releases the independent page;
+  // unknown/older status contracts remain conservatively blocked.
+  if(owner==='syslog'){
+    const ownership=status.cycle?.syslog_ownership
+    return ownership!=='NONE'&&ownership!=='RETAINED_INDEPENDENT'
+  }
+  const reserved=status.aggregate_reserved_owners
+  return !reserved||reserved.includes(owner)
+}
 const unattendedStateLabel = computed(() => {
   const status = unattendedStatus.value
   if (status?.state === 'OPEN') {
+    if(status.cycle?.local_stop_pending)return '本监测计划排空中 · 其他业务不受影响'
     if(status.aggregate_request_pending)return '统一采集启动处理中'
     const states = Object.values(status.owners).filter(owner => owner.configured).map(owner => owner.state)
     const live = states.includes('RUNNING') || status.owners.syslog.state === 'PARTIAL'
@@ -182,6 +262,7 @@ const cycleFaultLabel = computed(() => ({
   RESOURCE_HOLD:'磁盘资源不足',SOURCE_UNAVAILABLE:'当前采集来源不可用',LEASE_ENDED:'局点运行租约结束',
   ROUND_UNCONFIRMED:'轮次未确认',HEARTBEAT_WINDOW_FAILED:'Heartbeat 窗口失败',
   QUICK_PING_ROUND_INCOMPLETE:'快速 Ping 批次未完整结束',WORKER_START_FAILED:'续轮未启动',
+  SYSLOG_ARCHIVE_UNCONFIRMED:'Syslog 接收资源已释放，但原始数据归档尚未确认，请勿重新启动本计划',
 } as Record<string,string>)[unattendedStatus.value?.cycle?.fault || ''] || '请核对采集状态')
 const unattendedOwnerCount = computed(() => unattendedStatus.value ? Object.values(unattendedStatus.value.owners).filter(owner => owner.configured).length : 0)
 const unattendedTaskStateLabel = (value: string): string => ({
@@ -213,6 +294,7 @@ const unattendedHistoryTasks = computed(() => (unattendedTasks.value?.other_runs
   state: unattendedTaskStateLabel(task.state),
   outcome: unattendedTaskOutcomeLabel(task.outcome),
   factCount: task.fact_count,
+  rawOnly:run.owner==='syslog'&&(task.outcome==='RAW_ONLY'||task.outcome==='DRAIN_UNCONFIRMED'),
 }))))
 watch([siteContextState, () => activeSiteContext.value?.siteId, () => activeSiteContext.value?.revision], () => {
   resetUnattended()
@@ -220,19 +302,32 @@ watch([siteContextState, () => activeSiteContext.value?.siteId, () => activeSite
 })
 watch(active, (visible) => {
   if (visible) void refreshUnattended()
-  else if (unattendedBusy.value === 'refresh') {
-    unattendedRequest?.abort(); unattendedRequest = undefined; unattendedBusy.value = ''
+  else {
+    cancelUnattendedTaskRead()
+    if(unattendedBusy.value === 'refresh'){
+      unattendedRequest?.abort(); unattendedRequest = undefined; unattendedBusy.value = ''
+    }
   }
 })
 onMounted(() => {
   removeUnattendedRuntimeListener = onPlatformRuntimeStatusChanged((status) => {
+    const wasAvailable=unattendedRuntimeAvailable.value
     unattendedRuntimeAvailable.value = !status || status.state === 'ready'
+    const scope=unattendedScope(), known=unattendedStatus.value
+    // A repeat "ready" notification for the exact same native owner is not
+    // a scope change and cannot revoke a live stop or erase terminal proof.
+    if(wasAvailable&&unattendedRuntimeAvailable.value&&scope&&(
+      known&&String(known.site_id)===scope.siteId&&known.launch_id===scope.launchId
+      ||stopRequestedForCurrentScope.value)){
+      if(active.value)void refreshUnattended(true)
+      return
+    }
     resetUnattended(unattendedRuntimeAvailable.value ? '' : '当前无人值守运行时暂不可用。')
     if (unattendedRuntimeAvailable.value && active.value) void refreshUnattended()
   })
   if (active.value) void refreshUnattended()
   unattendedTimer = setInterval(() => {
-    if (active.value && ['OPEN', 'DRAIN_PENDING'].includes(unattendedStatus.value?.state || '')) void refreshUnattended()
+    if(active.value&&(['OPEN','DRAIN_PENDING'].includes(unattendedStatus.value?.state||'')||!unattendedStatus.value&&stopRequestedForCurrentScope.value)) void refreshUnattended(true)
   }, 5000)
 })
 onBeforeUnmount(() => {
@@ -259,21 +354,37 @@ async function changeTab(tab: string | number) {
       <span v-if="unattendedStatus">已配置 {{ unattendedOwnerCount }} 项采集业务 · 状态已读取</span>
       <span v-if="unattendedTasks">当前任务状态已读取</span>
       <span v-if="unattendedTasks?.quick_ping_task.task">快速 Ping · {{ unattendedTaskStateLabel(unattendedTasks.quick_ping_task.task.persisted_state) }}</span>
-      <button type="button" :disabled="unattendedBusy !== ''" @click="refreshUnattended">刷新统一状态</button>
-      <button type="button" :disabled="!unattendedCanStop" data-testid="v2-unattended-stop" @click="stopUnattended">{{ unattendedStatus?.state === 'DRAIN_PENDING' ? '继续确认排空' : '停止并等待所有者排空' }}</button>
+      <button type="button" :disabled="unattendedBusy !== ''" @click="refreshUnattended()">刷新统一状态</button>
+      <button type="button" :disabled="!unattendedCanStop" data-testid="v2-unattended-stop" @click="stopUnattended">{{ unattendedStatus?.state === 'DRAIN_PENDING' ? '继续确认排空' : !unattendedStatus&&stopRequestedForCurrentScope ? '重试停止确认' : '停止本局点全部采集并排空' }}</button>
       <span v-if="unattendedStatus?.state === 'DRAIN_PENDING'">已提交停止，仍有所有者排空未确认；请继续确认。</span>
       <span v-if="unattendedStatus?.state === 'DRAIN_FAILED'">排空或持久化终态未确认成功；不可重新启动此运行。</span>
+      <span v-if="unattendedStatus?.state === 'DRAINED'" data-testid="v2-reopen-current-site-hint">全部采集已排空。如需再次采集，请在“局点 → 重新打开当前局点（已停止采集）”执行；原数据会保留。</span>
+
       <button type="button" data-testid="v2-unattended-open-replay" @click="openHistoryReplay">打开 History / Raw 回放</button>
     </div>
     <GroundNativeResources v-if="aggregateScope" :scope="aggregateScope"/>
     <GroundNativeStartPlan v-if="unattendedStatus?.aggregate_start_available || aggregatePending || unattendedStatus?.aggregate_request_pending || unattendedStatus?.cycle?.active"
-      :scope="aggregateScope" :available="!!unattendedStatus?.aggregate_start_available && unattendedBusy !== 'stop'"
-      @pending="aggregatePending=$event" @changed="refreshUnattended"/>
+      :scope="aggregateScope" :available="!!unattendedStatus?.aggregate_start_available && !unattendedStartBlocked"
+      @pending="aggregatePending=$event" @changed="refreshUnattended()"/>
     <div v-if="unattendedStatus?.cycle && unattendedStatus.cycle.state !== 'IDLE'" class="v2-unattended-owners" data-testid="v2-unattended-cycle" role="status">
       <strong>持续监测 · {{ cycleStateLabel }}</strong>
+      <button v-if="unattendedStatus.cycle.local_stop_available" type="button" :disabled="unattendedBusy==='stop'"
+        data-testid="v2-unattended-cycle-stop" @click="stopFinitePlan">{{ unattendedStatus.cycle.local_stop_pending?'继续确认本计划排空':'停止本监测计划' }}</button>
+      <span v-if="unattendedStatus.cycle.local_stop_pending">本计划仍在排空，其他已运行的独立业务不受影响。</span>
+      <span v-if="unattendedStatus.cycle.local_stop_available && unattendedStatus.cycle.syslog_ownership==='OWNED'" data-testid="v2-cycle-syslog-ownership">本计划启动的 Syslog 随计划停止并归档。</span>
+      <span v-if="unattendedStatus.cycle.local_stop_available && unattendedStatus.cycle.syslog_ownership==='RETAINED_INDEPENDENT'" data-testid="v2-cycle-syslog-ownership">独立 Syslog 已在接收，停止本计划不关闭它。</span>
+
+
       <span>已尝试 {{ unattendedStatus.cycle.rounds_started }} 轮 · 已结束 {{ unattendedStatus.cycle.rounds_completed }} 轮 · 轮间等待 {{ unattendedStatus.cycle.period_seconds }} 秒</span>
       <span v-for="item in unattendedStatus.cycle.last_results" :key="item.owner">{{unattendedOwnerLabel(item.owner)}} · {{cycleResultLabel(item.status)}}</span>
       <span v-if="unattendedStatus.cycle.fault">停止新轮次：{{ cycleFaultLabel }}</span>
+    </div>
+    <div v-if="unattendedStatus?.ground_syslog_run" class="v2-unattended-owners" data-testid="v2-ground-syslog-run" role="status">
+      <strong>本计划 Syslog</strong>
+      <span v-if="unattendedStatus.ground_syslog_run.state==='ARCHIVED'">已停止并确认归档</span>
+      <span v-else-if="unattendedStatus.ground_syslog_run.state==='UNCONFIRMED'">原始数据归档尚未确认</span>
+      <button v-if="unattendedStatus.ground_syslog_run.state!=='ARCHIVED'" type="button" :disabled="unattendedBusy==='stop'"
+        data-testid="v2-ground-syslog-stop" @click="stopGroundSyslog">{{unattendedStatus.ground_syslog_run.state==='UNCONFIRMED'?'继续确认本计划 Syslog 归档':'停止本计划 Syslog 并归档'}}</button>
     </div>
     <div v-if="unattendedStatus?.heartbeat_batch?.items.length" class="v2-unattended-history" data-testid="v2-heartbeat-batch">
       <strong>Heartbeat 当前轮各管理地址</strong>
@@ -291,21 +402,25 @@ async function changeTab(tab: string | number) {
     <p v-if="unattendedStatus?.state === 'OPEN' && !unattendedStatus.aggregate_start_available && !unattendedStatus.aggregate_request_pending && !unattendedStatus?.cycle?.active" class="v2-unattended-boundary">
       当前请在各业务页分别启动，尚不支持全部业务一次启动。采集资源占用、等待及失败按实际状态显示。
     </p>
+    <p v-if="unattendedTasks?.other_runs.find(run=>run.owner==='syslog')?.tasks_has_more" data-testid="v2-unattended-syslog-task-preview">
+      Syslog 当前运行仅展示最近 128 条任务，共 {{ unattendedTasks.other_runs.find(run=>run.owner==='syslog')?.tasks_total_count }} 条；完整记录请使用历史查询。
+    </p>
     <div v-if="unattendedHistoryTasks.length" class="v2-unattended-history" data-testid="v2-unattended-history-feedback" aria-label="已持久化无人值守任务">
       <span v-for="task in unattendedHistoryTasks" :key="`${task.owner}-${task.taskId}-${task.sessionId}`">
-        {{ task.owner }} · {{ task.state }} · {{ task.outcome }} · 事实 {{ task.factCount ?? '—' }}
+        {{ task.owner }} · {{ task.state }} · {{ task.outcome }} · {{ task.rawOnly?'已确认 Raw（Facts 未确认）':'事实' }} {{ task.factCount ?? '—' }}
       </span>
     </div>
     <GroundNativeLiveSummary v-if="unattendedStatus?.live_targets?.length"
       :scope="aggregateScope" :targets="unattendedStatus.live_targets" :active="active"/>
     <p v-if="unattendedError" role="alert">{{ unattendedError }}</p>
+    <p v-if="unattendedTaskError" role="alert">{{ unattendedTaskError }}</p>
   </section>
   <el-tabs v-if="supportedTab" :key="tabRevision" :model-value="activeTab" class="ground-tabs" @tab-change="changeTab">
     <el-tab-pane name="quick-ping" :label="t('ground.quick_ping', '快速 Ping')">
-      <QuickPing v-if="props.initialTab === 'quick-ping'" native-only :native-start-blocked="unattendedStartBlocked" :active="active" :trains="trains" />
+      <QuickPing v-if="props.initialTab === 'quick-ping'" native-only :native-start-blocked="independentStartBlocked('quick_ping')" :active="active" :trains="trains" />
     </el-tab-pane>
     <el-tab-pane name="heartbeat" :label="t('ground.heartbeat', '心跳检测')">
-      <Heartbeat v-if="props.initialTab === 'heartbeat'" native-only :native-start-blocked="unattendedStartBlocked"
+      <Heartbeat v-if="props.initialTab === 'heartbeat'" native-only :native-start-blocked="independentStartBlocked('heartbeat')"
         :trains="trains" :ping-targets="pingTargets" :train-columns="trainColumns" :ping-columns="pingColumns"
         :train-table-max-height="trainTableMaxHeight" :ping-table-max-height="pingTableMaxHeight"
         :train-filter="trainFilter" :ping-filter="pingFilter" :location-stats="locationStats"
@@ -313,7 +428,7 @@ async function changeTab(tab: string | number) {
         :endpoint-radio-tooltip="endpointRadioTooltip" :control-source-label="groundControlSourceLabel" />
     </el-tab-pane>
     <el-tab-pane name="syslog" :label="t('ground.syslog', 'Syslog 日志')">
-      <Syslog v-if="props.initialTab === 'syslog'" native-only :native-start-blocked="unattendedStartBlocked" :active="active" />
+      <Syslog v-if="props.initialTab === 'syslog'" native-only :native-start-blocked="independentStartBlocked('syslog')" :active="active" />
     </el-tab-pane>
     <el-tab-pane name="ac-mesh-link" :label="t('ground.ac_mesh_link', 'AC-Mesh-Link')">
       <AcMesh v-if="props.initialTab === 'ac-mesh-link'" native-only :native-start-blocked="unattendedStartBlocked" />

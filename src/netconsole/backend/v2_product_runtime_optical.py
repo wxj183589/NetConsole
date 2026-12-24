@@ -1,25 +1,38 @@
 """Ordinary authenticated FIT-AP optical selection on the enrolled V2 site."""
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
+from hashlib import sha256
+import json
+import re
 from dataclasses import dataclass
 from sqlite3 import DatabaseError
 
-from netconsole.application.rail_transit.v2_persistent_fit_ap import FitApOpticalCapture, TrustedFitApTargetApproval
-from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import ApprovedFitApOpticalSlot
+from netconsole.application.rail_transit.v2_persistent_fit_ap import FitApOpticalCapture, TrustedFitApTargetApproval, _fit_ap_optical_rows, _MAX_OPTICAL_BYTES
+from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import ApprovedFitApOpticalSlot, _fit_ap_optical_receipt, _power, _RECEIPT_LIMIT
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.backend.v2_product_fit_ap_credentials import PendingFitApCredential
 from netconsole.backend.v2_product_fit_ap_optical_approval import ProductFitApOpticalOwner
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
 from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
-from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id
+from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task,
+    CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task, read_collection_tasks, read_failed_optical_raw_binding, read_collection_history, _read_completed_raw_binding,
 )
 from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest, _read_current_fit_ap_address
-from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current
+from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current, _qualify
 
 
 class OpticalBatchScopeChanged(PermissionError):
     """The operator-selected AP/controller/address no longer matches Static."""
+
+
+class OpticalBatchPreparationFailed(RuntimeError):
+    """An exact Task was admitted, but no native owner could be constructed."""
+
+    def __init__(self,admission:CollectionAdmission,error_code:str):
+        super().__init__("optical native preparation failed after admission")
+        self.admission=admission
+        self.error_code=error_code
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +147,35 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
         state = super().unattended_state
         return "STOPPED" if state == "NOT_STARTED" and self._cancelled_unstarted else state
 
+    def failed_raw_receipt(self,site,task):
+        """A stopped FAILED owner may advertise only its exact sealed receipt.
+
+        Drain confirmation already independently verified the original pinned
+        Raw pair. Polling checks only its mirrored Tasks/History index; the
+        ordinary replay route revalidates and reads the actual Raw bytes.
+        """
+        if (task.state,task.outcome,task.fact_count)!=("FAILED","FAILED",None):
+            return None
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            proof=self._readback
+            admission=self._runtime_binding.admission
+            if (proof is None or proof is not self._drain_readback or proof.admission!=admission
+                or proof.outcome!="FAILED" or proof.count is not None or self._close_unconfirmed
+                or not self._stop.is_set() or (task.task_id,task.session_id,task.operation)!=(admission.task_id,admission.session_id,admission.operation)):
+                return None
+            item=read_failed_optical_raw_binding(site,admission=admission,locator=proof.raw_locator,
+                receipt_sha256=proof.receipt_sha256,raw_file_id=proof.raw_file_id,receipt_file_id=proof.receipt_file_id)
+            if item.observed_at_ns!=task.completed_at_ns:
+                return None
+            return item.raw_receipt_sha256
+        except (OSError,RuntimeError,ValueError,DatabaseError):
+            # Receipt readback uncertainty must not hide the real FAILED task.
+            return None
+        finally:
+            self._lock.release()
+
     def task_snapshot(self):
         item = self._runtime_binding.admission
         snapshot = {"session_id": encode_id(item.session_id), "status": "UNAVAILABLE", "tasks": []}
@@ -156,6 +198,87 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
             self._lock.release()
 
 
+def _verify_native_optical_page(site,root,rows,*,fit_ap_id,address_id,target,local):
+    """Verify each distinct original receipt once per bounded native page.
+
+    Dynamic stores capture time; terminal History records task completion
+    time. Seek on the existing target/time index from capture time, then
+    require an exact unique receipt digest rather than equating timestamps.
+    Never scan beyond the bounded candidate page or invent a terminal result.
+    """
+    from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
+    local_rows=[row for row in rows if row[2]==local.source_id]
+    if not local_rows:
+        return
+    if any(row[3]!=local.generation_id for row in local_rows):
+        raise ValueError("optical Current local generation differs")
+    interfaces=[row[0] for row in local_rows]
+    with closing(site._open("dynamic")) as db:
+        _qualify(db,site.site_id)
+        physical=db.execute("SELECT interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,evidence "
+            "FROM fit_ap_optical_current WHERE fit_ap_id=? AND address_id=? AND interface IN ("
+            + ",".join("?" for _ in interfaces)+")",(fit_ap_id,address_id,*interfaces)).fetchall()
+    by_interface={row[0]:row for row in physical}
+    groups={}
+    for row in local_rows:
+        matched=by_interface.get(row[0])
+        if matched is None or matched[:-1]!=row or type(matched[-1]) is not str or re.fullmatch(r"[0-9a-f]{64}",matched[-1]) is None:
+            raise ValueError("optical Current changed during verification")
+        key=(row[1],row[2],row[3],row[4],matched[-1])
+        groups.setdefault(key,[]).append(row)
+    ap=resolve_runtime_target(site,fit_ap_id,address_id,source_id=local.source_id,generation_id=local.generation_id)
+    if (ap.kind,ap.role,ap.address)!=("fit_ap",target.role,target.address):
+        raise ValueError("optical Current target changed")
+    for (ac_id,source,generation,stamp,digest),selected in groups.items():
+        candidates=read_collection_history(site,operation="FIT_AP_OPTICAL",device_id=fit_ap_id,address_id=address_id,
+            after_observed_at_ns=stamp,limit=32)
+        matches=[item for item in candidates if item.raw_receipt_sha256==digest]
+        if len(matches)!=1:
+            raise ValueError("optical Current terminal receipt unavailable or ambiguous")
+        item=matches[0]
+        if (item.source_id,item.generation_id,item.role,item.outcome)!=(source,generation,target.role,"OBSERVED") or type(item.fact_count) is not int or not 1<=item.fact_count<=128:
+            raise ValueError("optical Current terminal History unconfirmed")
+        match=re.fullmatch(r"fit_ap_optical/session-([1-9][0-9]{0,18})/([1-9][0-9]{0,18})\.raw",item.raw_locator or "")
+        if match is None or int(match[1])!=item.session_id:
+            raise ValueError("optical Current native Raw locator differs")
+        sequence=require_id(int(match[2]))
+        exact=_read_completed_raw_binding(site,operation=item.operation,locator=item.raw_locator,source_id=source,generation_id=generation,
+            device_id=fit_ap_id,address_id=address_id,role=target.role,fact_count=item.fact_count,receipt_sha256=digest)
+        if exact!=item:
+            raise ValueError("optical Current Tasks/History binding changed")
+        with closing(site._open("static")) as db:
+            bindings=db.execute("SELECT local_device_id FROM source_device_bindings WHERE device_id=? AND source_id=? AND generation_id=? LIMIT 2",
+                (ac_id,source,generation)).fetchall()
+        if len(bindings)!=1:
+            raise ValueError("optical Current controller source identity is ambiguous")
+        request=IntegerFitApRequest(site.site_id,SourceDeviceKey(source,generation,bindings[0][0]),
+            SourceDeviceKey(source,generation,ap.local_device_id),ac_id,fit_ap_id,address_id,target.role)
+        if _read_current_fit_ap_address(site,request)!=target.address:
+            raise ValueError("optical Current registered parent/address changed")
+        capture=FitApOpticalCapture(request,item.session_id,sequence)
+        # Hold only this actual Raw pair; page handles do not accumulate.
+        with ExitStack() as held:
+            folder=site.directory/"raw"/"fit_ap_optical"/f"session-{item.session_id}"
+            _pin_raw_object(root,folder.parent,held,directory=True)
+            _pin_raw_object(root,folder,held,directory=True)
+            raw,raw_id=_pin_raw_object(root,folder/f"{sequence}.raw",held)
+            receipt,receipt_id=_pin_raw_object(root,folder/f"{sequence}.receipt",held)
+            if (raw_id,receipt_id)!=(item.raw_file_id,item.receipt_file_id):
+                raise ValueError("optical Current native Raw identities differ")
+            payload=root.api.read_snapshot(raw,root.api.snapshot_length(raw,_MAX_OPTICAL_BYTES))
+            body=root.api.read_snapshot(receipt,root.api.snapshot_length(receipt,_RECEIPT_LIMIT))
+            if sha256(body).hexdigest()!=digest or body!=_fit_ap_optical_receipt(capture,target.address,payload,stamp):
+                raise ValueError("optical Current native receipt/Raw scope differs")
+            parsed=_fit_ap_optical_rows(payload)
+            expected={row["optical_interface_normalized"]:(
+                row["optical_interface_normalized"],ac_id,source,generation,stamp,_power(row["rx_power"]),_power(row["tx_power"]))
+                for row in parsed}
+            if len(expected)!=len(parsed) or len(parsed)!=item.fact_count or any(expected.get(row[0])!=row for row in selected):
+                raise ValueError("optical Current differs from verified original interface Facts")
+    if not site.active():
+        raise ValueError("optical Current lease ended")
+
+
 class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
     operations = frozenset({"FIT_AP_OPTICAL"})
 
@@ -168,26 +291,44 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
         self.batch = ProductOpticalBatch(self,scheduler,lease_active)
 
     def _control_row(self,item,scheduler,site):
+        task=read_collection_task(site,item.owner._runtime_binding.admission.task_id)
+        return self._control_row_from_status(item,scheduler,site,task)
+
+    def _control_row_from_status(self,item,scheduler,site,task):
         owner=item.owner;a=owner._runtime_binding.admission
-        task=read_collection_task(site,a.task_id)
-        if task is None or (task.session_id,task.operation)!=(a.session_id,"FIT_AP_OPTICAL"):
+        if task is None or (task.task_id,task.session_id,task.operation)!=(a.task_id,a.session_id,"FIT_AP_OPTICAL"):
             raise PermissionError("exact optical persisted task unavailable")
         key=catalog_collection_job_id(self.operation,a.site_id,item.device_id)
         active=scheduler.owns_job(key,owner) or self.batch is not None and self.batch.owns_active_dispatch(item.request_id)
         return {"task_id":encode_id(task.task_id),"session_id":encode_id(task.session_id),"operation":task.operation,"state":task.state,
-                "outcome":task.outcome,"fact_count":task.fact_count,"individual_cancel_available":active or task.state in {"ADMITTED","DISPATCH_CLAIMED","RUNNING","DRAIN_UNCONFIRMED"}}
+                "outcome":task.outcome,"fact_count":task.fact_count,"individual_cancel_available":active or task.state in {"ADMITTED","DISPATCH_CLAIMED","RUNNING","DRAIN_UNCONFIRMED"},
+                **({"raw_receipt_sha256":owner.failed_raw_receipt(site,task)} if task.state=="FAILED" else {})}
 
     def control_tasks(self,scheduler):
+        from netconsole.backend.v2_product_runtime_mesh import _MAX_RETAINED
         with self._lock:items=tuple(self._prepared.values())
-        if not items:return []
         rows=[]
+        preparations=[]
+        candidates=self.batch.preparation_control_candidates(_MAX_RETAINED) if self.batch is not None else None
+        ids=[item.owner._runtime_binding.admission.task_id for item in items]
+        if candidates is not None:
+            ids.extend(admission.task_id for admission,_,_ in candidates[2])
         try:
             with self._admission.hold_site() as (site,_,__):
+                statuses=read_collection_tasks(site,ids)
                 for item in items:
-                    try:rows.append(self._control_row(item,scheduler,site))
+                    try:rows.append(self._control_row_from_status(item,scheduler,site,statuses.get(item.owner._runtime_binding.admission.task_id)))
                     except (OSError,RuntimeError,ValueError,DatabaseError):continue
+                if candidates is not None:
+                    active_count=sum(row["individual_cancel_available"] for row in rows)
+                    preparations=self.batch.preparation_control_tasks(candidates,statuses,max(0,_MAX_RETAINED-active_count))
         except (OSError,RuntimeError,ValueError,DatabaseError):pass
-        return rows
+        # Preserve every active owned Task ahead of historical terminal rows.
+        # Unmounted preparation records consume only current-view capacity;
+        # the separate persistent Tasks history retains the full set.
+        active=[row for row in rows if row["individual_cancel_available"]]
+        terminal=[row for row in reversed(rows) if not row["individual_cancel_available"]]
+        return (active+preparations+terminal)[:_MAX_RETAINED]
 
     def cancel_exact_task(self,scheduler,task_id,session_id):
         with self._lock:
@@ -339,7 +480,7 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
             for owner,device in uncertain:
                 if not self.batch.owns_parked_owner(owner):
                     self.recover_parked_owner(owner,self.batch.scheduler,device)
-        return (self.batch is None or not self.batch.busy) and super().shutdown_drained
+        return (self.batch is None or (not self.batch.busy and self.batch.snapshot(summary=True)["status"]!="drain_unconfirmed")) and super().shutdown_drained
 
     @staticmethod
     def _controller_identity(site, ap):
@@ -431,14 +572,39 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 )
                 binding = RuntimeOpticalBinding(slot, runtime.launch_id, admitted)
             except BaseException as exc:
+                if expected_scope is not None and isinstance(exc,(OSError,RuntimeError,ValueError,DatabaseError)):
+                    error=OpticalBatchPreparationFailed(admitted,type(exc).__name__)
+                    try:
+                        finish_collection_task(site,admitted,outcome="FAILED",error_code=error.error_code)
+                    except (OSError,RuntimeError,ValueError,DatabaseError) as terminal_error:
+                        raise error from terminal_error
+                    raise error from exc
                 finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
                 raise
         try:
             return RuntimeFitApOpticalOwner(runtime, binding, budget=self._budget, sample=self._sample)
         except BaseException as exc:
+            if expected_scope is not None and isinstance(exc,(OSError,RuntimeError,ValueError,DatabaseError)):
+                error=OpticalBatchPreparationFailed(admitted,type(exc).__name__)
+                try:
+                    with runtime.hold_site() as (site,_,__):
+                        finish_collection_task(site,admitted,outcome="FAILED",error_code=error.error_code)
+                except (OSError,RuntimeError,ValueError,DatabaseError) as terminal_error:
+                    raise error from terminal_error
+                raise error from exc
             with runtime.hold_site() as (site, _, __):
                 finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
             raise
+
+    def read_local_optical_history(self, *, fit_ap_id,address_id,from_ns,before_ns,cursor_ns=None,cursor_task=None,limit=8):
+        from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import read_native_fit_ap_optical_history
+        from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
+        with self._admission.hold_site() as (site,root,_):
+            target=preview_runtime_target(site,fit_ap_id,address_id)
+            if target.kind!="fit_ap":
+                raise PermissionError("native optical History target is not FIT-AP")
+            return read_native_fit_ap_optical_history(site,root,fit_ap_id=fit_ap_id,address_id=address_id,
+                role=target.role,from_ns=from_ns,before_ns=before_ns,cursor_ns=cursor_ns,cursor_task=cursor_task,limit=limit)
 
     def read_current(self, *, fit_ap_id, address_id, after, limit):
         from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
@@ -450,8 +616,26 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
         # Exact current registered device/address under the same enrolled
         # runtime root/index/guard. Reading existing observations never
         # allocates a new machine-local binding or authorizes a command.
-        with self._admission.hold_site() as (site, _, __):
-            target = preview_runtime_target(site, fit_ap_id, address_id)
-            if target.kind != "fit_ap":
+        from netconsole.backend.v2_product_local_source import hold_profile
+        from netconsole.repositories.v2_persistent_collector_source import read_local_source_identity
+        runtime=self._admission
+        with runtime.hold_site() as (site,root,held),site.transaction_guard():
+            target=preview_runtime_target(site,fit_ap_id,address_id)
+            if target.kind!="fit_ap":
                 raise PermissionError("runtime optical read is not FIT-AP")
-            return read_fit_ap_optical_current(site, fit_ap_id=fit_ap_id, address_id=address_id, after=after, limit=limit)
+            rows,cursor=read_fit_ap_optical_current(site,fit_ap_id=fit_ap_id,address_id=address_id,after=after,limit=limit)
+            if not rows:
+                return rows,cursor
+            with hold_profile(runtime) as (_,__,local,file_id):
+                if local is None:
+                    if runtime._local_profile_id is not None:
+                        raise ValueError("optical Current local source profile disappeared")
+                elif (local.state!="COMMITTED" or file_id!=runtime._local_profile_id
+                      or not read_local_source_identity(site,local.source_id,local.generation_id,local.name)):
+                    raise ValueError("optical Current local source profile differs")
+                else:
+                    try:
+                        _verify_native_optical_page(site,root,rows,fit_ap_id=fit_ap_id,address_id=address_id,target=target,local=local)
+                    except PermissionError as exc:
+                        raise ValueError("optical Current terminal evidence unconfirmed") from exc
+            return rows,cursor

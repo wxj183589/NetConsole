@@ -18,13 +18,14 @@ from netconsole.backend import v2_persistent_catalog as product
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
-from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL
+from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL, _zte_outputs
 
 
-@pytest.mark.parametrize("use_saved", [False, True])
-def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(ordinary, monkeypatch, use_saved):
+@pytest.mark.parametrize("use_saved,vendor", [(False,"H3C"),(True,"H3C"),(True,"ZTE")])
+def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(ordinary, monkeypatch, use_saved, vendor):
     f = ordinary
     site = f.site
     device = site.register_device("Ordinary switch", kind="switch")
@@ -43,7 +44,10 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
         pytest.fail("ordinary switch port may not open external grant")
         yield
     monkeypatch.setattr(fixed,"_hold_native_grant",external)
-    outputs=dict(zip(ports._COMMANDS,(_INTERFACE,_LLDP,_OPTICAL),strict=True))
+    outputs=_zte_outputs() if vendor == "ZTE" else dict(zip(ports._COMMANDS,(_INTERFACE,_LLDP,_OPTICAL),strict=True))
+    expected_rows=ports.parse_switch_port_outputs(outputs,vendor=vendor)
+    expected_rx="-11.9" if vendor == "ZTE" else "-2.10"
+    optical_port="xgei-0/1/1/2" if vendor == "ZTE" else "GigabitEthernet1/0/1"
     calls = []
     class Host:
         host = "192.0.2.82"
@@ -53,6 +57,7 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
     host = Host()
     @contextmanager
     def session(slot, *, credential_provider, **kw):
+        assert kw["vendor"] == vendor
         assert credential_provider(slot).slot == slot
         assert slot.approved_address == host.host
         yield host
@@ -70,6 +75,9 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
         return private({"command":"prepare-runtime-collection","operation":"switch-port-inventory","request_id":token,
             "site_id":str(site.site_id),"launch_id":f.launch,"device_id":str(device),"address_id":str(target)})
     assert prepare("a"*32,f.other_address)["status"]=="failed"
+    assert prepare("f"*32)["status"]=="failed"  # unconfirmed vendor never issues H3C fallback
+    assert not calls
+    write_device_metadata(site,device,vendor=vendor,model=None,serial=None,expected_updated_at_ns=None)
     assert prepare("b"*32)["status"]=="prepared"
     scope=json.loads(output.getvalue().splitlines()[-1])["scope"]
     assert scope["role"]=="BACKUP" and scope["address"]==host.host
@@ -131,7 +139,7 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
             assert not calls
             result=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-switch-port-request":"b"*32})
             assert result.status_code==200,result.text
-            assert result.json()["status"]=="observed" and result.json()["count"]==2
+            assert result.json()["status"]=="observed" and result.json()["count"]==len(expected_rows)
             proof=owner.read_collection_evidence(int(result.json()["task_id"]))
             assert [item["output"] for item in json.loads(proof.payload)["commands"]]==list(outputs.values()) and proof.task.state=="COMPLETED"
             task_id=str(result.json()["task_id"])
@@ -147,24 +155,26 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
             response=client.get(f"/api/v2/integer/collection-history/{task_id}/raw",params=query,headers=headers)
             assert response.status_code==200 and response.content==proof.payload
             current=client.get(path,params=params,headers=headers).json()
-            assert current["items"][0]["rx_power"]=="-2.10"
+            assert next(row for row in current["items"] if row["interface_name"]==optical_port)["rx_power"]==expected_rx
             assert int(current["observed_at_ns"])==proof.item.observed_at_ns
             assert client.get(path,params=params|{"address_id":str(primary)},headers=headers).json()["status"]=="absent"
             assert owner.task_snapshot()["tasks"][0]["operation"]=="SWITCH_PORT_INVENTORY"
-            outputs[ports._COMMANDS[1]]="% Unrecognized command"
+            previous_output=list(outputs.values())[0]
+            outputs[list(outputs)[1]]="% Unrecognized command"
             next_scope=prepare("c"*32)["scope"]
             assert private({"command":"provide-switch-port-inventory-credential","request_id":"c"*32,
                 "scope":next_scope,"port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
             failed=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-switch-port-request":"c"*32})
             assert failed.status_code==200 and failed.json()["status"]=="raw_only"
             evidence=owner.read_collection_evidence(int(failed.json()["task_id"]))
-            assert [item["output"] for item in json.loads(evidence.payload)["commands"]]==[_INTERFACE,"% Unrecognized command"] and evidence.task.state=="RAW_ONLY"
-            assert client.get(path,params=params,headers=headers).json()["items"][0]["rx_power"]=="-2.10"
+            assert [item["output"] for item in json.loads(evidence.payload)["commands"]]==[previous_output,"% Unrecognized command"] and evidence.task.state=="RAW_ONLY"
+            assert next(row for row in client.get(path,params=params,headers=headers).json()["items"] if row["interface_name"]==optical_port)["rx_power"]==expected_rx
             # The retained Raw/index alone cannot certify corrupted business Facts.
             with closing(site._open("history",writable=True)) as db,db:
                 db.execute("UPDATE switch_port_facts SET ports_json='[]' WHERE task_id=?",(task_id,))
             with pytest.raises(ValueError,match="immutable Facts differ"):
                 owner.read_collection_evidence(int(task_id))
+            assert client.get(path,params=params,headers=headers).status_code==503
             assert prepare("d"*32,primary)["scope"]["role"]=="PRIMARY"
             assert private({"command":"cancel-runtime-collection","operation":"switch-port-inventory","request_id":"d"*32,
                 "site_id":str(site.site_id),"launch_id":f.launch})["status"]=="cancelled"
@@ -172,6 +182,13 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
             stop=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
             assert stop.status_code==200 and stop.json()["owners"]["switch_port_inventory"]["drain"]=="DRAINED"
     assert owner.shutdown_drained
+    from netconsole.repositories.v2_persistent_collection_tasks import read_exact_persisted_task_raw
+    cold=_ReadOnlySite(site.directory,site.site_id,Event())
+    try:
+        item,preserved=read_exact_persisted_task_raw(cold,evidence.item.task_id,evidence.item.session_id,evidence.item.raw_receipt_sha256)
+        assert item.outcome=="RAW_ONLY" and preserved==evidence.payload
+    finally:
+        cold.closed.set()
 
 
 @pytest.mark.parametrize("domain,table",[("dynamic","switch_port_current"),("history","switch_port_facts")])
@@ -191,6 +208,8 @@ def test_two_selected_switches_share_finite_scheduler_and_exact_task_ownership(o
 
     f=ordinary;site=f.site
     device_a,device_b=(site.register_device(name,kind="switch") for name in ("Switch A","Switch B"))
+    for device in (device_a, device_b):
+        write_device_metadata(site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
     a=site.register_management_address(device_a,"PRIMARY","192.0.2.81")
     alternate=site.register_management_address(device_a,"BACKUP","192.0.2.82")
     b=site.register_management_address(device_b,"PRIMARY","192.0.2.83")
@@ -260,9 +279,15 @@ def test_two_selected_switches_share_finite_scheduler_and_exact_task_ownership(o
             if stop_first:
                 first_owner=owner.exact_dispatch_owner(device_a,a,"a"*32)
                 target=next(row for row in active if row["task_id"]==first_owner.last_task_id)
-                cancel=f'/api/v2/integer/unattended/tasks/{target["task_id"]}/cancel'
-                cancelled=client.post(cancel,params=scope|{"session_id":str(target["session_id"]),"operation":"SWITCH_PORT_INVENTORY"},headers=headers)
+                stop_query=query|{"device_id":str(device_a),"address_id":str(a)}
+                stop_headers=headers|{"x-netconsole-switch-port-request":"a"*32}
+                assert client.post(path+"/collect/stop",params=stop_query,headers=headers).status_code==403
+                assert client.post(path+"/collect/stop",params=stop_query|{"address_id":str(alternate)},headers=stop_headers).status_code==403
+                assert client.post(path+"/collect/stop",params=stop_query,headers=headers|{"x-netconsole-switch-port-request":"b"*32}).status_code==403
+                cancelled=client.post(path+"/collect/stop",params=stop_query,headers=stop_headers)
                 assert cancelled.status_code==202 and cancelled.json()["drain"]=="DRAIN_PENDING",cancelled.text
+                assert str(cancelled.json()["task_id"])==str(target["task_id"])
+                assert str(cancelled.json()["session_id"])==str(target["session_id"])
                 assert not owner.exact_dispatch_owner(device_b,b,"b"*32)._stop.is_set()
         finally:release.set()
         results=[future.result(timeout=8) for future in futures]
@@ -278,6 +303,19 @@ def test_two_selected_switches_share_finite_scheduler_and_exact_task_ownership(o
             assert proof.item.address_id==a and proof.item.device_id==device_a and proof.payload
             cold=client.get(f"/api/v2/integer/collection-history/{first_owner.last_task_id}/raw",params=query,headers=headers)
             assert cold.status_code==200 and cold.content==proof.payload
+            drained=client.post(path+"/collect/stop",params=stop_query,headers=stop_headers)
+            assert drained.status_code==200 and drained.json()["drain"]=="DRAINED"
+            assert drained.json()["state"]==stopped["state"]
+            assert str(drained.json()["task_id"])==str(first_owner.last_task_id)
+            assert drained.json()["raw_receipt_sha256"]==proof.item.raw_receipt_sha256
+            raw_path=site.directory/"raw"/proof.item.raw_locator
+            raw_path.write_bytes(b"modified synthetic switch Raw")
+            try:
+                unavailable=client.post(path+"/collect/stop",params=stop_query,headers=stop_headers)
+                assert unavailable.status_code==200 and unavailable.json()["state"]==stopped["state"]
+                assert unavailable.json()["raw_receipt_sha256"] is None
+            finally:
+                raw_path.write_bytes(proof.payload)
         else:
             assert results[0].status_code==200 and results[0].json()["status"]=="observed",results[0].text
             evidence=owner.read_collection_evidence(int(results[0].json()["task_id"]))
@@ -289,3 +327,132 @@ def test_two_selected_switches_share_finite_scheduler_and_exact_task_ownership(o
         assert f.runtime.collector_guard_drained
         assert prepare("d"*32,device_a,alternate)["status"]=="prepared"
         assert owner.cancel("d"*32)
+
+
+def test_native_switch_port_cold_current_refuses_raw_only_projection_after_index_boundary(ordinary,monkeypatch):
+    """A confirmed Raw pair and projected Facts are not terminal task proof."""
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task,read_collection_history_task,read_collection_raw_evidence
+    f=ordinary;site=f.site
+    device=site.register_device("Switch at interruption",kind="switch")
+    address=site.register_management_address(device,"PRIMARY","192.0.2.81")
+    write_device_metadata(site,device,vendor="H3C",model=None,serial=None,expected_updated_at_ns=None)
+    for module in (raw,fixed):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",admission.pin_persistent_windows_root)
+        monkeypatch.setattr(module,"_reserve_persistent_v2_collector",admission._reserve_persistent_v2_collector)
+    monkeypatch.setattr(raw,"runtime_mode",lambda:RuntimeMode.DESKTOP)
+    monkeypatch.setattr(ports,"runtime_mode",lambda:RuntimeMode.DESKTOP)
+    original=raw._publish_approved_empty_pair
+    monkeypatch.setattr(raw,"_publish_approved_empty_pair",lambda *a,**kw:original(*a,**kw,write_and_flush=lambda p,b:p.write_bytes(b)))
+    outputs=dict(zip(ports._COMMANDS,(_INTERFACE,_LLDP,_OPTICAL),strict=True))
+    class Host:
+        host="192.0.2.81"
+        def send_command_timing(self,command,**kw):return outputs[command]
+    @contextmanager
+    def session(slot,*,credential_provider,**kw):
+        assert credential_provider(slot).slot==slot
+        yield Host()
+    monkeypatch.setattr(fixed,"open_native_switch_ssh_session",session)
+    @contextmanager
+    def live_scope(enrollment,**kwargs):
+        view=_ReadOnlySite(site.directory,site.site_id,Event(),domains=("static",))
+        try:yield view
+        finally:view.closed.set()
+    monkeypatch.setattr(product,"open_pinned_live_static_catalog_scope",live_scope)
+    budget=ResourceBudget()
+    def new_owner(runtime):
+        return ProductRuntimeSwitchPortCoordinator(runtime,"SWITCH_PORT_INVENTORY",budget=budget,
+            sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+    owner=new_owner(f.runtime)
+    out=StringIO()
+    def private(message):
+        assert runtime_finite_private_command(message,coordinators={"SWITCH_PORT_INVENTORY":owner},
+            site_id=site.site_id,launch_id=f.launch,running=lambda:True,output=out)
+        return json.loads(out.getvalue().splitlines()[-1])
+    def prepare(token):
+        scope=owner.prepare(device,address,token)
+        assert private({"command":"provide-switch-port-inventory-credential","request_id":token,"scope":scope,
+            "port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+    path="/api/v2/integer/catalog/switch-port-inventory"
+    params={"site_id":str(site.site_id),"requested_launch_id":f.launch,"device_id":str(device),"address_id":str(address)}
+    headers={DESKTOP_SESSION_HEADER:"b"*32}
+    def open_app(runtime,coord):
+        return product.open_v2_persistent_catalog(runtime.enrollment,session_token="b"*32,launch_id=runtime.launch_id,
+            live_static_enrollment=runtime.live_static_enrollment,runtime_admission=runtime,
+            runtime_finite_owners={"SWITCH_PORT_INVENTORY":coord})
+    prepare("b"*32)
+    with open_app(f.runtime,owner) as app,TestClient(app) as client:
+        first=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-switch-port-request":"b"*32})
+        assert first.status_code==200 and first.json()["status"]=="observed"
+        first_task=int(first.json()["task_id"])
+        with f.runtime.hold_site() as (native_site,_,__):
+            first_proof=read_collection_raw_evidence(native_site,first_task)
+        assert client.get(path,params=params,headers=headers).json()["status"]=="observed"
+        # Simulate interruption after the actual durable Dynamic+Facts commit,
+        # before the owner can acknowledge the projection. Native handling
+        # seals the original Raw as RAW_ONLY, not a completed observation.
+        publish=fixed.publish_approved_switch_ports
+        def commit_then_fail(projection,*,task_id):
+            assert publish(projection,task_id=task_id)==2
+            raise OSError("injected post-projection shutdown")
+        monkeypatch.setattr(fixed,"publish_approved_switch_ports",commit_then_fail)
+        prepare("c"*32)
+        second=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-switch-port-request":"c"*32})
+        assert second.status_code==200 and second.json()["status"]=="raw_only"
+        failed_task=int(second.json()["task_id"])
+        with f.runtime.hold_site() as (native_site,_,__):
+            assert read_collection_task(native_site,failed_task).state=="RAW_ONLY"
+            assert read_collection_history_task(native_site,failed_task).outcome=="RAW_ONLY"
+        with closing(site._open("history")) as db:
+            assert db.execute("SELECT count(*) FROM switch_port_facts WHERE task_id=?",(failed_task,)).fetchone()==(1,)
+    # Fresh native runtime owns no hot finite result. Exact stored Raw and
+    # Facts survive, but cannot masquerade as a completed dynamic snapshot.
+    restart=admission.ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,"d"*32)
+    cold=new_owner(restart)
+    before={p:p.read_bytes() for p in site.directory.rglob("*") if p.is_file()}
+    with open_app(restart,cold) as app,TestClient(app) as client:
+        result=client.get(path,params=params|{"requested_launch_id":restart.launch_id},headers=headers)
+        assert result.status_code==503,result.text
+        selected=first_proof[0]
+        history_query={"site_id":str(site.site_id),"requested_launch_id":restart.launch_id,
+                       "session_id":str(selected.session_id),"receipt_sha256":selected.raw_receipt_sha256}
+        selected_path=f"/api/v2/integer/tasks/history/{first_task}/switch-port-facts"
+        history_response=client.get(selected_path,params=history_query,headers=headers)
+        assert history_response.status_code==200,history_response.text
+        report=history_response.json()
+        assert report["evidence"]=="NATIVE_RAW_REPARSED_COMMITTED_FACTS" and len(report["items"])==2
+        from netconsole.repositories.v2_persistent_switch_ports import read_switch_port_facts
+        with restart.hold_site() as (native_site,_,__):
+            assert report["items"]==read_switch_port_facts(native_site,task_id=first_task)["items"]
+            failed_index=read_collection_history_task(native_site,failed_task)
+        assert client.get(selected_path,params=history_query).status_code==401
+        assert client.get(selected_path,params=history_query|{"session_id":str(failed_index.session_id)},headers=headers).status_code==409
+        assert client.get(selected_path,params=history_query|{"requested_launch_id":f.launch},headers=headers).status_code==409
+        assert client.get(f"/api/v2/integer/tasks/history/{failed_task}/switch-port-facts",params=history_query|{"session_id":str(failed_index.session_id),"receipt_sha256":failed_index.raw_receipt_sha256},headers=headers).status_code==409
+        assert all(path.read_bytes()==value for path,value in before.items())
+        with closing(site._open("history",writable=True)) as db,db:
+            original_ports=db.execute("SELECT ports_json FROM switch_port_facts WHERE task_id=?",(first_task,)).fetchone()[0]
+            db.execute("UPDATE switch_port_facts SET ports_json='[]' WHERE task_id=?",(first_task,))
+        try:
+            assert client.get(selected_path,params=history_query,headers=headers).status_code==409
+        finally:
+            with closing(site._open("history",writable=True)) as db,db:
+                db.execute("UPDATE switch_port_facts SET ports_json=? WHERE task_id=?",(original_ports,first_task))
+        with restart.hold_site() as (native_site,_,__):
+            assert read_collection_raw_evidence(native_site,first_task)==first_proof
+            retained=read_collection_raw_evidence(native_site,failed_task)
+            assert retained[0].outcome=="RAW_ONLY" and retained[1]
+    # No automatic repair or deletion. A later explicitly invoked successful
+    # native capture may publish a new confirmed Current in the ordinary way.
+    monkeypatch.setattr(fixed,"publish_approved_switch_ports",publish)
+    final=admission.ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,"e"*32)
+    recovered=new_owner(final)
+    selected=recovered.prepare(device,address,"d"*32)
+    recovered.provide("d"*32,selected,22,"fixture","synthetic")
+    query=params|{"requested_launch_id":final.launch_id}
+    with open_app(final,recovered) as app,TestClient(app) as client:
+        third=client.post(path+"/collect",params=query,headers=headers|{"x-netconsole-switch-port-request":"d"*32})
+        assert third.status_code==200 and third.json()["status"]=="observed",third.text
+        assert client.get(path,params=query,headers=headers).json()["status"]=="observed"
+        with final.hold_site() as (native_site,_,__):
+            assert read_collection_raw_evidence(native_site,first_task)==first_proof
+            assert read_collection_raw_evidence(native_site,failed_task)==retained

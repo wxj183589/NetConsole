@@ -195,7 +195,7 @@ describe('QuickPingPage', () => {
       await vm.startNativeBatch()
       expect(nativeApi.batchStart).toHaveBeenCalledExactlyOnceWith(nativeScope.siteId,nativeScope.launchId,[
         {deviceId:'11',addressId:'22'},{deviceId:'11',addressId:'33'},
-      ],expect.any(AbortSignal))
+      ],expect.any(AbortSignal),expect.stringMatching(/^[0-9a-f]{32}$/))
       expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('127.0.0.2')
       expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('Task 101')
       expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('Session 202')
@@ -233,6 +233,29 @@ describe('QuickPingPage', () => {
     }finally{wrapper.unmount()}
   })
 
+  it('allows a completed row to show verified Facts while other batch targets are still running',async()=>{
+    enableNative()
+    nativeApi.ready.mockResolvedValue({...nativeTarget,status:'ready',quick_ping_runtime_admission:true,quick_ping_batch_supported:true,quick_ping_batch_admission:true})
+    const base={model:'netconsole-v2-integer',schema_version:1,site_id:nativeScope.siteId,launch_id:nativeScope.launchId,drain_unconfirmed:false}
+    const first={device_id:11,address_id:22,role:'PRIMARY',address:'127.0.0.1',state:'COMPLETED',
+      admission:'DURABLY_ADMITTED',task_id:101,session_id:202,persisted_state:'COMPLETED',facts:3,raw_records:4,raw_receipt_sha256:'a'.repeat(64),reason:null}
+    const second={...first,device_id:12,address_id:33,role:'BACKUP',address:'127.0.0.2',state:'RUNNING',persisted_state:'DISPATCH_CLAIMED',task_id:102,session_id:203,facts:null,raw_records:null,raw_receipt_sha256:null}
+    nativeApi.batchStatus.mockResolvedValue({...base,status:'running',batch_sequence:1,items:[first,second]})
+    nativeApi.batchHistory.mockResolvedValue({...nativeVerifiedHistory(),task_id:101,session_id:202,target:{device_id:11,address_id:22,role:'PRIMARY',approved_address:'127.0.0.1'}})
+    const wrapper=shallowMount(QuickPingPage,{props:{trains:[],active:true},global:{stubs:{ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot /></button>'}}}})
+    try{
+      await flushPromises()
+      const actions=wrapper.get('[data-testid="native-batch-results"]').findAll('[data-testid="native-batch-history"]')
+      expect(actions[0]!.attributes('disabled')).toBeUndefined()
+      expect(actions[1]!.attributes('disabled')).toBeDefined()
+      await actions[0]!.trigger('click');await flushPromises()
+      expect(nativeApi.batchHistory).toHaveBeenCalledExactlyOnceWith(nativeScope.siteId,nativeScope.launchId,'101','202',expect.any(AbortSignal))
+      expect(wrapper.get('[data-testid="native-batch-history-result"]').text()).toContain('第 3 次')
+      expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('检测中')
+      expect(nativeApi.batchStop).not.toHaveBeenCalled()
+    }finally{wrapper.unmount()}
+  })
+
   it('explains actual resource rejection without exposing technical task identities',async()=>{
     enableNative()
     nativeApi.ready.mockResolvedValue({...nativeTarget,status:'ready',quick_ping_runtime_admission:true,quick_ping_batch_supported:true,quick_ping_batch_admission:true})
@@ -248,6 +271,41 @@ describe('QuickPingPage', () => {
       expect(wrapper.get('[data-testid="native-batch-results"]').text()).not.toContain('RESOURCE_STOP')
       expect(nativeApi.start).not.toHaveBeenCalled()
     } finally {wrapper.unmount()}
+  })
+
+  it('requests early stop for the exact pending start without fabricating a terminal batch',async()=>{
+    enableNative()
+    nativeApi.ready.mockResolvedValue({...nativeTarget,status:'ready',quick_ping_runtime_admission:true,quick_ping_batch_supported:true,quick_ping_batch_admission:true})
+    const base={model:'netconsole-v2-integer',schema_version:1,site_id:nativeScope.siteId,launch_id:nativeScope.launchId,drain_unconfirmed:false}
+    const ready={...base,status:'ready',batch_sequence:0,items:[]}
+    nativeApi.batchStatus.mockResolvedValue(ready)
+    let finish!:(status:unknown)=>void
+    nativeApi.batchStart.mockImplementation(()=>new Promise(resolve=>{finish=resolve}))
+    nativeApi.batchStop.mockResolvedValue(ready)
+    const wrapper=shallowMount(QuickPingPage,{props:{trains:[],active:true}})
+    try {
+      await flushPromises()
+      const vm=wrapper.vm as unknown as {nativeAddressId:string;loadNativeDevice:(id:string)=>Promise<void>;
+        addNativeBatchTarget:()=>void;startNativeBatch:()=>Promise<void>;stopNativeBatch:()=>Promise<void>;
+        batchCanStop:boolean;batchCanStart:boolean;nativeError:string}
+      await vm.loadNativeDevice('11')
+      vm.nativeAddressId='22';await flushPromises();vm.addNativeBatchTarget()
+      expect(vm.batchCanStart).toBe(true)
+      const starting=vm.startNativeBatch()
+      await flushPromises()
+      expect(vm.batchCanStop).toBe(true)
+      const token=nativeApi.batchStart.mock.calls[0]![4]
+      expect(token).toMatch(/^[0-9a-f]{32}$/)
+      await vm.stopNativeBatch()
+      expect(nativeApi.batchStop).toHaveBeenCalledWith(nativeScope.siteId,nativeScope.launchId,undefined,{requestToken:token})
+      expect(vm.nativeError).toContain('等待实际排空')
+      expect(vm.batchCanStart).toBe(false)
+      finish({...base,status:'cancelled',batch_sequence:1,items:[{device_id:11,address_id:22,state:'NOT_STARTED',admission:'NOT_SUBMITTED',
+        task_id:null,session_id:null,persisted_state:null,facts:null,raw_records:null,reason:'STOPPED_BEFORE_ADMISSION'}]})
+      await starting;await flushPromises()
+      expect(vm.batchCanStop).toBe(false)
+      expect(vm.nativeError).toBe('')
+    }finally{wrapper.unmount()}
   })
 
   it('restores an active batch and stops that actual owned batch without single/legacy stop',async()=>{
@@ -268,7 +326,7 @@ describe('QuickPingPage', () => {
       const vm=wrapper.vm as unknown as {batchCanStop:boolean;stopNativeBatch:()=>Promise<void>}
       expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('等待共享采集资源（尚未接纳）')
       expect(vm.batchCanStop).toBe(true);await vm.stopNativeBatch()
-      expect(nativeApi.batchStop).toHaveBeenCalledWith(nativeScope.siteId,nativeScope.launchId)
+      expect(nativeApi.batchStop).toHaveBeenCalledWith(nativeScope.siteId,nativeScope.launchId,undefined,{batchSequence:1})
       expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('已取消')
       expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('未启动')
       expect(nativeApi.stop).not.toHaveBeenCalled();expect(api.stop).not.toHaveBeenCalled()

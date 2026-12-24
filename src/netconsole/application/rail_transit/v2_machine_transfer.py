@@ -289,9 +289,9 @@ def _verified_return_lldp(fact, payload: bytes, *, site_id: int, source_id: int,
     mapped independently at the receiver, never assumed equal to a host ID.
     """
     from netconsole.application.rail_transit.v2_integer_trackside_switch import (
-        IntegerTracksideSwitchRequest, _verified_lldp_list_reply,
+        IntegerTracksideSwitchRequest,
     )
-    from netconsole.application.rail_transit.v2_persistent_switch_lldp import _switch_lldp_receipt
+    from netconsole.application.rail_transit.v2_persistent_switch_lldp import _switch_lldp_receipt, _verified_switch_lldp_raw
 
     receipt = fact["source_receipt"].encode("ascii")
     metadata = json.loads(receipt)
@@ -306,11 +306,11 @@ def _verified_return_lldp(fact, payload: bytes, *, site_id: int, source_id: int,
         or request.device_id != fact["device_local_id"] or request.role != fact["role"]
         or sha256(payload).hexdigest() != fact["raw_sha256"]
         or receipt != _switch_lldp_receipt(
-            request, fact["address"], fact["remote_session_id"], payload, fact["observed_at_ns"],
+            request, fact["address"], fact["remote_session_id"], payload, fact["observed_at_ns"], vendor=metadata.get("vendor", "H3C"),
         )
     ):
         raise ValueError("returned LLDP source receipt does not bind exact Raw and integer scope")
-    rows = list(_verified_lldp_list_reply(payload.decode("utf-8")))
+    rows = list(_verified_switch_lldp_raw(payload, metadata.get("vendor", "H3C")))
     if len(rows) > 1000 or len(_canonical(rows)) > 1024 * 1024:
         raise ValueError("returned LLDP reported neighbors exceed bound")
     if rows != fact["items"]:
@@ -329,9 +329,8 @@ def _optical_return_rows(payload):
     return rows
 
 
-def _verified_return_optical(fact, payload, *, site_id, source_id, generation_id):
+def _decode_return_optical_receipt(fact):
     from netconsole.application.rail_transit.v2_persistent_fit_ap import FitApOpticalCapture
-    from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import _fit_ap_optical_receipt
     from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest
 
     receipt = fact["source_receipt"].encode("ascii")
@@ -345,6 +344,13 @@ def _verified_return_optical(fact, payload, *, site_id, source_id, generation_id
         capture = FitApOpticalCapture(target=request, **capture_meta)
     except (KeyError, TypeError, ValueError):
         raise ValueError("returned optical source receipt has invalid scope") from None
+    return receipt, request, capture
+
+
+def _verified_return_optical(fact, payload, *, site_id, source_id, generation_id):
+    from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import _fit_ap_optical_receipt
+
+    receipt, request, capture = _decode_return_optical_receipt(fact)
     if (
         request.site_id != site_id or (request.target.source_id, request.target.generation_id) != (source_id, generation_id)
         or request.fit_ap_id != fact["device_local_id"] or request.role != fact["role"]
@@ -585,18 +591,18 @@ def _verify_native_base_return_projection(fact,payload,*,site_id,source_id,gener
     envelope=json.loads(payload,object_pairs_hook=unique)
     operation=fact["operation"]
     if operation=="AC_FIT_AP_RESOURCES":
-        from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import FIT_AP_RESOURCE_COMMANDS,_raw_payload,_resource_rows
+        from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import complete_ac_resource_envelope,_raw_payload,_resource_rows
         from netconsole.repositories.v2_persistent_fit_ap_resources import _resources_json as canonical
-        if type(envelope) is not dict or set(envelope)!=set(FIT_AP_RESOURCE_COMMANDS) or any(type(value) is not str for value in envelope.values()) or _raw_payload(envelope)!=payload:
+        if not complete_ac_resource_envelope(envelope) or _raw_payload(envelope)!=payload:
             raise ValueError("native AC resource Raw command envelope differs")
         projected=_resource_rows(envelope,fact["device_local_id"],fact["observed_at_ns"])
     else:
-        from netconsole.application.rail_transit.v2_persistent_switch_ports import IntegerSwitchPortCapture,_COMMANDS,_raw_envelope,_reject_cli_error,parse_switch_port_outputs
+        from netconsole.application.rail_transit.v2_persistent_switch_ports import IntegerSwitchPortCapture,_capture_commands,_raw_envelope,_reject_cli_error,parse_switch_port_outputs
         from netconsole.repositories.v2_persistent_switch_ports import _ports_json as canonical
         try:
             scope=IntegerSwitchPortCapture(**envelope["scope"])
             commands=envelope["commands"]
-            if type(commands) is not list or [entry["command"] for entry in commands]!=list(_COMMANDS):
+            if type(commands) is not list or [entry["command"] for entry in commands]!=list(_capture_commands(scope)):
                 raise ValueError("native switch command sequence differs")
             outputs={entry["command"]:entry["output"] for entry in commands}
             if any(type(value) is not str for value in outputs.values()): raise ValueError("native switch Raw output invalid")
@@ -606,8 +612,8 @@ def _verify_native_base_return_projection(fact,payload,*,site_id,source_id,gener
                 !=(site_id,source_id,generation_id,fact["device_local_id"],fact["address"])
                 or _raw_envelope(scope,fact["observed_at_ns"],outputs)!=payload):
             raise ValueError("native switch Raw capture scope differs")
-        for command,value in outputs.items(): _reject_cli_error(command,value)
-        projected=parse_switch_port_outputs(outputs)
+        for command,value in outputs.items(): _reject_cli_error(command,value,scope.vendor)
+        projected=parse_switch_port_outputs(outputs,vendor=scope.vendor)
     expected=fact["items"]
     if operation=="AC_FIT_AP_RESOURCES":
         # The reused legacy parser injects processing-wall-clock updated_at,
@@ -797,7 +803,7 @@ def capture_machine_return_facts(
                 })
                 _verified_return_heartbeat(returned,payload,site_id=site.site_id,source_id=source_id,generation_id=generation_id)
             elif item.operation == "SWITCH_LLDP":
-                from netconsole.application.rail_transit.v2_integer_trackside_switch import _verified_lldp_list_reply
+                from netconsole.application.rail_transit.v2_persistent_switch_lldp import _verified_switch_lldp_raw
                 # Native LLDP History indexes terminal completion, not the
                 # capture clock. Retain both clocks and reconstruct from Raw,
                 # never from the replaceable Dynamic Current snapshot.
@@ -808,7 +814,7 @@ def capture_machine_return_facts(
                     **base, "observed_at_ns": metadata.get("observed_at_ns"),
                     "terminal_at_ns": item.observed_at_ns, "source_receipt": receipt.decode("ascii"),
                     "source_receipt_sha256": item.raw_receipt_sha256,
-                    "items": list(_verified_lldp_list_reply(payload.decode("utf-8"))),
+                    "items": list(_verified_switch_lldp_raw(payload, metadata.get("vendor", "H3C"))),
                 })
                 request, rows = _verified_return_lldp(
                     returned, payload, site_id=site.site_id, source_id=source_id, generation_id=generation_id,
@@ -863,6 +869,15 @@ def capture_machine_return_facts(
                 }
                 if item.operation == "AC_FIT_AP_RESOURCES":
                     capture["role"] = item.role
+                elif item.operation == "SWITCH_PORT_INVENTORY":
+                    # The new vendor-qualified envelope is rederived below; never
+                    # infer a current vendor from the destination Static profile.
+                    try:
+                        scope = json.loads(payload).get("scope", {})
+                    except (ValueError, AttributeError):
+                        scope = {}
+                    if isinstance(scope, dict) and scope.get("vendor") == "ZTE":
+                        capture["vendor"] = "ZTE"
                 if json.loads(receipt) != {
                     "kind": kind, "schema": 1, "capture": capture, "session_id": item.session_id,
                     "observed_at_ns": item.observed_at_ns, "size": len(payload), "raw_sha256": fact[7],
@@ -1769,7 +1784,8 @@ def _recover_unconfirmed_collection_admission(site, fact, *, source_id, generati
     return [fact["remote_task_id"], task, session]
 
 
-def _validate_import_bindings(site, source_id, generation_id, resources, saved, *, restore_missing=False):
+def _validate_import_bindings(site, source_id, generation_id, resources, saved, *, restore_missing=False,
+                              superseded_remotes=frozenset()):
     if type(saved) is not list or any(type(row) is not list or len(row) != 2 for row in saved):
         raise ValueError("machine transfer completed Static bindings are invalid")
     bindings = {_positive(remote, "remote device"): _positive(local, "host device") for remote, local in saved}
@@ -1788,8 +1804,34 @@ def _validate_import_bindings(site, source_id, generation_id, resources, saved, 
             raise ValueError("machine transfer completed Static retirement state differs")
         if by_remote[remote]["op"] == "upsert" and device[2]:
             raise ValueError("machine transfer completed Static resource is retired")
+    # A later committed delta from the same enrolled source can add a role
+    # without changing the original identity. The old package is historical
+    # evidence, not an authoritative specification of the successor Static.
+    # Verify the original edges first; never restore old Static over a
+    # superseding resource or accept drift in an originally claimed role.
+    if superseded_remotes:
+        with closing(site._open("static")) as db:
+            for remote in superseded_remotes:
+                local, item = bindings[remote], by_remote[remote]
+                if item["op"] == "retire":
+                    continue
+                if db.execute("SELECT kind FROM devices WHERE device_id=?", (local,)).fetchone() != (item["kind"],):
+                    raise ValueError("machine transfer completed Static device kind differs")
+                rows = db.execute("SELECT role,address FROM management_addresses WHERE device_id=?", (local,)).fetchall()
+                expected = {role: address for role, address in (("PRIMARY", item["primary_address"]), ("BACKUP", item["backup_address"])) if address is not None}
+                actual = dict(rows)
+                if len(actual) != len(rows) or any(actual.get(role) != address for role,address in expected.items()):
+                    raise ValueError("machine transfer completed Static address binding differs")
+                if any(db.execute("SELECT 1 FROM ports WHERE device_id=? AND name=?", (local, port)).fetchone() is None for port in item["ports"]):
+                    raise ValueError("machine transfer completed Static port binding differs")
+                controller = item["controller_local_id"]
+                if controller is not None:
+                    controller_id = site.resolve_source_device(SourceDeviceKey(source_id, generation_id, controller))
+                    if controller_id is None or db.execute("SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (local,)).fetchone() != (controller_id,):
+                        raise ValueError("machine transfer completed Static FIT-AP controller differs")
     if restore_missing:
-        _ensure_imported_static_increment(site, source_id, generation_id, resources, bindings)
+        _ensure_imported_static_increment(site, source_id, generation_id,
+            [item for item in resources if item["local_id"] not in superseded_remotes], bindings)
     with closing(site._open("static")) as db:
         for remote, local in bindings.items():
             item = by_remote[remote]
@@ -1806,9 +1848,26 @@ def _validate_import_bindings(site, source_id, generation_id, resources, saved, 
                 "SELECT role,address FROM management_addresses WHERE device_id=? ORDER BY address_id",
                 (local,),
             ).fetchall()
-            if len(actual_rows) != len(set(actual_rows)) or dict(actual_rows) != expected or len(actual_rows) != len(expected):
+            actual = dict(actual_rows)
+            if (
+                len(actual_rows) != len(actual)
+                or any(actual.get(role) != address for role,address in expected.items())
+                or remote not in superseded_remotes and actual != expected
+            ):
                 raise ValueError("machine transfer completed Static address binding differs")
     return bindings
+
+
+def _existing_return_ports(site, device_id, requested):
+    """One read of only this device's requested, package-bounded port names."""
+    if not requested:
+        return set()
+    placeholders = ",".join("?" for _ in requested)
+    with closing(site._open("static")) as db:
+        return {row[0] for row in db.execute(
+            f"SELECT name FROM ports WHERE device_id=? AND name IN ({placeholders})",
+            (device_id, *requested),
+        )}
 
 
 def _ensure_imported_static_increment(site, source_id, generation_id, resources, bindings):
@@ -1831,12 +1890,9 @@ def _ensure_imported_static_increment(site, source_id, generation_id, resources,
             address_additions.append((
                 mapped, current, item["primary_address"], item["backup_address"], additions[item["local_id"]],
             ))
+        existing_ports = _existing_return_ports(site, mapped, item["ports"])
         for port in item["ports"]:
-            with closing(site._open("static")) as db:
-                exists = db.execute(
-                    "SELECT 1 FROM ports WHERE device_id=? AND name=?", (mapped, port),
-                ).fetchone()
-            if exists is None:
+            if port not in existing_ports:
                 ports.append((mapped, port))
         controller = item["controller_local_id"]
         if controller is not None:
@@ -2035,18 +2091,92 @@ def _plan_resource_address_additions(site,source_id,generation_id,resources):
             for role,address in proposed.items():
                 if mapped is not None and role in existing:
                     continue  # Exact already-bound role is unchanged.
-                # Distinct slots/roles and devices cannot claim the same new
-                # management address during the same import. Historical
-                # already-bound addresses are never silently repurposed.
+                # Native Static allows PRIMARY and BACKUP of the same
+                # device to share a literal IP; their role-scoped integer IDs
+                # remain distinct. A different device still cannot acquire
+                # an already claimed IP through peer resource publication.
                 previous=claims.get(address)
-                key=(mapped if mapped is not None else ("new",remote),role)
+                key=mapped if mapped is not None else ("new",remote)
                 if previous is not None and previous!=key:
                     raise ValueError("incoming resource address claims conflict")
                 claims[address]=key
-                rows=db.execute("SELECT device_id,role FROM management_addresses WHERE address=? LIMIT 2",(address,)).fetchall()
-                if rows:
+                if mapped is None:
+                    conflict=db.execute("SELECT 1 FROM management_addresses WHERE address=? LIMIT 1",(address,)).fetchone()
+                else:
+                    conflict=db.execute("SELECT 1 FROM management_addresses WHERE address=? AND device_id<>? LIMIT 1",
+                                        (address,mapped)).fetchone()
+                if conflict:
                     raise ValueError("incoming resource address conflicts with an existing host address role")
     return additions
+
+
+def _preflight_return_fact_targets(site, source_id, generation_id, resources, facts):
+    """Prove all ordinary Fact target claims before starting a new revision.
+
+    The resource preflight already checks every proposed role and binding.
+    Use that projected Static scope without allocating identities or resolving
+    an unrelated host integer as a source-local ID.
+    """
+    incoming = {item["local_id"]: item for item in resources}
+    with closing(site._open("static")) as db:
+        for fact in facts:
+            if fact["operation"] == "SYSLOG":
+                continue  # Site-wide Syslog has its own per-message mapping.
+            remote = fact["device_local_id"]
+            item = incoming.get(remote)
+            if item is not None and item["op"] == "upsert":
+                expected = item["primary_address" if fact["role"] == "PRIMARY" else "backup_address"]
+                if expected != fact["address"]:
+                    raise ValueError("returned fact address has no exact host Static match")
+                continue
+            mapped = db.execute(
+                "SELECT device_id FROM source_device_bindings "
+                "WHERE source_id=? AND generation_id=? AND local_device_id=?",
+                (source_id, generation_id, remote),
+            ).fetchone()
+            if mapped is None:
+                raise ValueError("returned fact references an unknown source device")
+            address = db.execute(
+                "SELECT address_id FROM management_addresses WHERE device_id=? AND role=? AND address=?",
+                (require_id(mapped[0]), fact["role"], fact["address"]),
+            ).fetchone()
+            if address is None:
+                raise ValueError("returned fact address has no exact host Static match")
+
+
+
+def _preflight_return_optical_entities(site, source_id, generation_id, resources, facts):
+    """An optical observation is not a single-device Fact.
+
+    Verify the two independently identified resources in its exact source
+    receipt before a new import can reserve a revision. A valid historical
+    observation need not match the host's *current* AP->AC association.
+    """
+    optical = [fact for fact in facts if fact["operation"] == "FIT_AP_OPTICAL"]
+    if not optical:
+        return
+    incoming = {item["local_id"]: item for item in resources}
+    with closing(site._open("static")) as db:
+        def kind(remote):
+            item = incoming.get(remote)
+            if item is not None and item["op"] == "upsert":
+                return item["kind"]  # Already checked against existing bindings.
+            row = db.execute(
+                "SELECT d.kind FROM source_device_bindings b JOIN devices d USING(device_id) "
+                "WHERE b.source_id=? AND b.generation_id=? AND b.local_device_id=?",
+                (source_id, generation_id, remote),
+            ).fetchone()
+            return None if row is None else row[0]
+        for fact in optical:
+            # _read_package already independently authenticated the full
+            # canonical source receipt against these exact Raw/Facts bytes.
+            # Reuse its receipt decoder for the additional Static claims.
+            _, request, _ = _decode_return_optical_receipt(fact)
+            controller_kind = kind(request.ac_id)
+            if controller_kind is None:
+                raise ValueError("returned optical references an unknown source controller")
+            if controller_kind != "ac" or kind(request.fit_ap_id) != "fit_ap":
+                raise ValueError("returned optical host AP/controller identities differ")
 
 
 def _resource_bindings(site, source_id: int, generation_id: int, resources: list[dict[str, object]]) -> dict[int, int]:
@@ -2089,11 +2219,11 @@ def _resource_bindings(site, source_id: int, generation_id: int, resources: list
             continue
         remote = item["local_id"]
         mapped = result[remote]
+        existing_ports = _existing_return_ports(site, mapped, item["ports"])
         for port in item["ports"]:
-            with closing(site._open("static")) as db:
-                exists = db.execute("SELECT 1 FROM ports WHERE device_id=? AND name=?", (mapped, port)).fetchone()
-            if exists is None:
+            if port not in existing_ports:
                 site.register_port(mapped, port)
+                existing_ports.add(port)
         controller = item["controller_local_id"]
         if controller is not None:
             controller_id = site.resolve_source_device(SourceDeviceKey(source_id, generation_id, controller))
@@ -2358,8 +2488,8 @@ def verify_imported_resource_history(site,root,held,item):
                 or original_fields.get("address")!=address[2]):
             raise PermissionError("imported resource original receipt/address differs")
         if operation=="SWITCH_LLDP":
-            from netconsole.application.rail_transit.v2_integer_trackside_switch import _verified_lldp_list_reply
-            items=list(_verified_lldp_list_reply(payload.decode("utf-8")))
+            from netconsole.application.rail_transit.v2_persistent_switch_lldp import _verified_switch_lldp_raw
+            items=list(_verified_switch_lldp_raw(payload, original_fields.get("vendor", "H3C")))
             sender_device=original_fields["request"]["device_id"]
             sender_session=original_fields["session_id"]
             verify=_verified_return_lldp
@@ -3482,7 +3612,8 @@ def _resume_unfinished_exact_return(site,host,publication,package_id,fact,payloa
     _check_completed_return(site,host,package_id,fact,payload,record,source_id=source_id,generation_id=generation_id)
 
 
-def _reconcile_completed_package(site,package_id,manifest,resources,facts,raw,entry,*,source_id,generation_id,checkpoint_tasks=None):
+def _reconcile_completed_package(site,package_id,manifest,resources,facts,raw,entry,*,source_id,generation_id,checkpoint_tasks=None,
+                                 superseded_remotes=frozenset()):
     if (type(entry) is not dict or entry.keys()!={"package_id","source_id","generation_id","revision","device_bindings","task_bindings"}
             or (entry["package_id"],entry["source_id"],entry["generation_id"],entry["revision"])!=(package_id,source_id,generation_id,manifest["revision"])):
         raise ValueError("completed machine transfer ledger scope differs")
@@ -3509,7 +3640,8 @@ def _reconcile_completed_package(site,package_id,manifest,resources,facts,raw,en
         raise ValueError("completed machine transfer sessions overlap")
     if checkpoint_tasks is not None and records != checkpoint_tasks:
         raise ValueError("completed machine transfer final checkpoint session proof differs")
-    bindings=_validate_import_bindings(site,source_id,generation_id,resources,entry["device_bindings"],restore_missing=True)
+    bindings=_validate_import_bindings(site,source_id,generation_id,resources,entry["device_bindings"],restore_missing=True,
+        superseded_remotes=superseded_remotes)
     for fact,record in zip(facts,records):
         _check_completed_return(site,host,package_id,fact,raw[fact["raw_member"]],record,source_id=source_id,generation_id=generation_id)
     return MachineImportReport(package_id,False,manifest["revision"],tuple(sorted(bindings.items())),tuple(tuple(pair) for pair in task_bindings))
@@ -3567,8 +3699,12 @@ def import_machine_return(
         if len(same)!=1:
             raise ValueError("completed machine transfer ledger contains duplicate package identity")
         final_checkpoint = _read_final_import_checkpoint(ledger_path, same[0], manifest, package_id)
+        old_bindings = {tuple(pair) for pair in same[0]["device_bindings"]}
+        superseded = frozenset(remote for entry in ledger
+            if (entry["source_id"],entry["generation_id"])==(source_id,generation_id) and entry["revision"]>manifest["revision"]
+            for remote,local in entry["device_bindings"] if (remote,local) in old_bindings)
         report = _reconcile_completed_package(site,package_id,manifest,resources,facts,raw,same[0],source_id=source_id,generation_id=generation_id,
-            checkpoint_tasks=None if final_checkpoint is None else final_checkpoint[2])
+            checkpoint_tasks=None if final_checkpoint is None else final_checkpoint[2], superseded_remotes=superseded)
         if final_checkpoint is not None:
             marker, observed, _ = final_checkpoint
             if marker.is_symlink() or marker.read_bytes() != observed:
@@ -3591,6 +3727,8 @@ def import_machine_return(
     _preflight_machine_metadata(site, source_id, generation_id, resources)
     if not (ledger_path.parent/"import-pending.json").exists():
         _plan_resource_address_additions(site,source_id,generation_id,resources)
+        _preflight_return_fact_targets(site,source_id,generation_id,resources,facts)
+        _preflight_return_optical_entities(site,source_id,generation_id,resources,facts)
     with _hold_import_checkpoint(ledger_path, manifest, package_id, empty_static=not resources) as checkpoint:
         if checkpoint.record["bindings"] is None:
             def publish_resources(candidate):

@@ -15,11 +15,21 @@ from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, decide_pressure
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.parsers.h3c.ac.wlan_ap_parser import parse_wlan_ap_list
+from netconsole.parsers.h3c.ac.wlan_ap_unauthenticated_parser import (
+    classify_wlan_ap_unauthenticated_snapshot, parse_wlan_ap_unauthenticated_rows,
+)
 from netconsole.services.h3c_ac_collect_service import (
     FIT_AP_RESOURCE_COMMANDS, parse_ac_resource_outputs,
 )
 
 _MAX_RAW_BYTES = 4 * 1024 * 1024
+UNAUTHENTICATED_AP_COMMAND = "display wlan ap unauthenticated"
+AC_RESOURCE_CAPTURE_COMMANDS = (*FIT_AP_RESOURCE_COMMANDS, UNAUTHENTICATED_AP_COMMAND)
+_REPORTED_TOTAL = re.compile(
+    r"(?im)^[ \t]*total[ \t]+(?:number[ \t]+of[ \t]+)?(?:configured[ \t]+)?aps"
+    r"(?:[ \t]+configured)?[ \t]*:[ \t]*(\d+)[ \t]*\r?$"
+)
 _COMMAND_REJECTION = re.compile(
     r"(?im)^[ \t]*(?:%[ \t]*(?:unrecognized command|incomplete command|ambiguous command|"
     r"wrong parameter|too many parameters|permission denied|invalid input)\b|error:[ \t]+)"
@@ -66,7 +76,7 @@ class AcResourceCaptureProjection:
 def _raw_payload(outputs: dict[str, str]) -> bytes:
     try:
         encoded = json.dumps(
-            {command: outputs[command] for command in FIT_AP_RESOURCE_COMMANDS if command in outputs},
+            {command: outputs[command] for command in AC_RESOURCE_CAPTURE_COMMANDS if command in outputs},
             ensure_ascii=False, sort_keys=True, separators=(",", ":"),
         ).encode("utf-8")
     except (KeyError, TypeError, ValueError):
@@ -76,15 +86,59 @@ def _raw_payload(outputs: dict[str, str]) -> bytes:
     return encoded
 
 
+def complete_ac_resource_envelope(outputs: object) -> bool:
+    """Native V2 history permits only the original required command set and
+    its explicitly selected optional unauthenticated command."""
+    return (type(outputs) is dict
+        and set(outputs) in (set(FIT_AP_RESOURCE_COMMANDS), set(AC_RESOURCE_CAPTURE_COMMANDS))
+        and all(type(value) is str for value in outputs.values()))
+
+
+def derive_unauthenticated_ap_report(payload: bytes) -> dict:
+    """Read-only projection of the same exact native Raw. No Static admission."""
+    outputs = json.loads(payload)
+    if not complete_ac_resource_envelope(outputs) or _raw_payload(outputs) != payload:
+        raise ValueError("AC unauthenticated Raw command envelope differs")
+    raw = outputs.get(UNAUTHENTICATED_AP_COMMAND)
+    unknown = {"status": "unknown", "items": []}
+    if raw is None:
+        return {**unknown, "reason": "not_captured"}
+    if _COMMAND_REJECTION.search(raw):
+        return {**unknown, "reason": "unsupported_or_rejected"}
+    # Require one exact reported count; prompt-only, empty, a recognized
+    # unrelated summary and a truncated table cannot prove zero.
+    totals = {int(value) for value in re.findall(
+        r"(?im)^[ \t]*total[ \t]+number[ \t]+of[ \t]+connected[ \t]+auto[ \t]+aps[ \t]*:[ \t]*(\d+)[ \t]*\r?$", raw,
+    )}
+    if len(totals) != 1:
+        return {**unknown, "reason": "unparseable"}
+    rows = parse_wlan_ap_unauthenticated_rows(raw)
+    if (len(rows) != next(iter(totals))
+        or classify_wlan_ap_unauthenticated_snapshot(raw, rows) not in {"SUCCESS_EMPTY", "SUCCESS_WITH_ROWS"}):
+        return {**unknown, "reason": "count_mismatch"}
+    fields = ("ap_name", "apid", "state_raw", "model", "serial_number", "dev_type", "work_mode", "ap_mac")
+    return {"status": "observed", "reason": None,
+        "items": [{field: row[field] for field in fields} for row in rows]}
+
+
 def _resource_rows(outputs: dict[str, str], ac_id: int, observed_at_ns: int) -> tuple[dict[str, object], ...]:
     if any(type(outputs.get(command)) is not str or not outputs[command] for command in FIT_AP_RESOURCE_COMMANDS):
         raise ValueError("AC resource capture did not return every required command")
     if any(_COMMAND_REJECTION.search(outputs[command]) for command in FIT_AP_RESOURCE_COMMANDS):
         raise ValueError("AC resource capture contains a command rejection")
+    inventory = outputs["display wlan ap all"]
+    reported_totals = {int(value) for value in _REPORTED_TOTAL.findall(inventory)}
+    has_primary_rows = bool(parse_wlan_ap_list(inventory))
+    if len(reported_totals) > 1 or (not has_primary_rows and reported_totals != {0}):
+        raise ValueError("AC primary FIT-AP inventory is not confirmed")
     _summary, rows = parse_ac_resource_outputs(
         outputs, str(ac_id), f"v2-{observed_at_ns}", "",
         collected_at=str(observed_at_ns),
     )
+    if reported_totals == {0} and (has_primary_rows or rows):
+        raise ValueError("AC reported empty inventory contradicts captured AP rows")
+    if reported_totals and len(rows) < next(iter(reported_totals)):
+        raise ValueError("AC FIT-AP resources are fewer than the reported inventory total")
     # Legacy parser metadata uses its wall clock for updated_at. A V2
     # immutable Fact must reparse identically after restart or delayed
     # concurrent capture. Use the exact retained observation clock instead.
@@ -130,13 +184,14 @@ def capture_native_ac_fit_ap_resources(
     payload = b""
     observed_at_ns = 0
     try:
-        for command in FIT_AP_RESOURCE_COMMANDS:
+        for command in AC_RESOURCE_CAPTURE_COMMANDS:
             if stop.is_set():
                 raise InterruptedError("AC resource capture cancelled")
             output = session.send_command_timing(
                 command, read_timeout=30, last_read=2, strip_prompt=False, strip_command=False,
             )
-            if type(output) is not str or not 1 <= len(output.encode("utf-8")) <= _MAX_RAW_BYTES:
+            if (type(output) is not str or len(output.encode("utf-8")) > _MAX_RAW_BYTES
+                or (command != UNAUTHENTICATED_AP_COMMAND and not output)):
                 raise ValueError("AC resource response is not bounded decoded text")
             # Check the cumulative original envelope before accepting the next
             # response; retain any already accepted complete command bytes.

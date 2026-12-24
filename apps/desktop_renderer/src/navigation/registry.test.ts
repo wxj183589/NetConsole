@@ -137,8 +137,8 @@ describe('Web navigation registry', () => {
     Object.defineProperty(window, 'netconsoleDesktop', { configurable: true, value: {} })
     expect(flattenNavigation(visibleV2ProductNavigation()).map(item => item.navigation_id)).toEqual([
       'device-records', 'devices', 'device-archives', 'device-console', 'ac', 'ac.controllers', 'rail', 'rail.infrastructure',
-      'rail.trackside-ap-business', 'rail.base-data', 'rail.ap-design', 'rail.ground-unattended', 'rail.ground-unattended-replay', 'rail.history-v2',
-      'device-tasks', 'files.config-collection', 'tasks', 'network-services', 'tools.connectivity', 'tools.traffic', 'tools.wireless-scan', 'maintenance', 'logs', 'runtime-self-check', 'site-storage', 'settings',
+      'rail.trackside-ap-business', 'rail.base-data', 'rail.ap-design', 'rail.ground-unattended', 'rail.ground-unattended-replay', 'rail.online-mr', 'rail.online-mr-analysis', 'rail.history-v2',
+      'device-tasks', 'files.config-collection', 'tasks', 'files', 'files.manager', 'network-services', 'tools.connectivity', 'tools.traffic', 'tools.wireless-scan', 'maintenance', 'logs', 'runtime-self-check', 'site-storage', 'settings',
     ])
     if (previous === undefined) Reflect.deleteProperty(window, 'netconsoleDesktop')
     else Object.defineProperty(window, 'netconsoleDesktop', { configurable: true, value: previous })

@@ -188,3 +188,46 @@ def test_uncertain_native_process_keeps_exact_owner_until_recovery(monkeypatch):
     finally:
         if process.poll() is None:
             process.kill();process.wait()
+
+
+def test_repeat_ping_actual_owned_child_scope_and_bounded_stop(admitted,monkeypatch):
+    owner=admitted.owner
+    headers={"x-netconsole-session":"a"*32}
+    base="/api/v2/integer/local-diagnostic/host/"
+    scope={"site_id":"8","requested_launch_id":owner.launch_id}
+    token="7"*32
+    payload={"request_token":token,"target":"127.0.0.1","count":4}
+    captured=[]
+    spawned=Event()
+    pending=[False]
+    raw_popen=subprocess.Popen
+    def fixture(kind,target,*,count):
+        assert (kind,target,count)==("repeat_ping","127.0.0.1",4)
+        return [sys.executable,"-c","import time; print('fixture exact response',flush=True)"+("; time.sleep(20)" if pending[0] else "")]
+    def spawn(*args,**kwargs):
+        child=raw_popen(*args,**kwargs);captured.append(child);spawned.set();return child
+    monkeypatch.setattr(diagnostic,"host_diagnostic_command",fixture)
+    monkeypatch.setattr(diagnostic.subprocess,"Popen",spawn)
+    before={p:p.read_bytes() for p in admitted.site.directory.glob("*.sqlite3")}
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
+        runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app,TestClient(app) as client:
+        for changed in ({"count":True},{"count":1},{"count":11},{"count":"4"},{"count":4.5},{"target":"127.0.0.0/24"},{"target":"224.0.0.1"},{"extra":0}):
+            assert client.post(base+"repeat_ping",params=scope,headers=headers,json=payload|changed).status_code==422
+        assert client.post(base+"repeat_ping",params=scope,json=payload).status_code==401
+        assert client.post(base+"repeat_ping",params=scope|{"site_id":"9"},headers=headers,json=payload).status_code==409
+        assert not captured
+        result=client.post(base+"repeat_ping",params=scope,headers=headers,json=payload).json()
+        assert result["count"]==4 and result["target"]==payload["target"] and result["result"]["output"]=="fixture exact response"
+        pending[0]=True;spawned.clear()
+        results=[]
+        thread=Thread(target=lambda:results.append(client.post(base+"repeat_ping",params=scope,headers=headers,json=payload)))
+        thread.start();assert spawned.wait(3)
+        assert client.post(base+"repeat_ping",params=scope,headers=headers,json=payload).status_code==409
+        assert client.post(base+"single_ping/stop",params=scope,headers=headers,json={"request_token":token}).json()["status"]=="not_owned"
+        assert client.post(base+"repeat_ping/stop",params=scope,headers=headers,json={"request_token":"8"*32}).json()["status"]=="not_owned"
+        assert captured[-1].poll() is None
+        assert client.post(base+"repeat_ping/stop",params=scope,headers=headers,json={"request_token":token}).json()["status"]=="requested"
+        thread.join(4);assert not thread.is_alive()
+        assert results[0].json()["result"]["status"]=="cancelled"
+    assert all(p.poll() is not None and p.stdout.closed for p in captured)
+    assert all(p.read_bytes()==raw for p,raw in before.items())
