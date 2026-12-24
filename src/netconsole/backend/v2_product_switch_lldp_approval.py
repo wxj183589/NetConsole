@@ -388,7 +388,10 @@ class ProductSwitchLldpOwner:
             proof = self._readback
             if (
                 proof is None or proof.admission.task_id != task_id
-                or self._stop.is_set() or self._close_unconfirmed
+                # LLDP keeps CANCELLED when the received Raw was sealed
+                # before stop. Only that exact drained proof (or RAW_ONLY)
+                # may be read; stopped OBSERVED owners remain closed.
+                or (self._stop.is_set() and proof.outcome not in {"RAW_ONLY", "CANCELLED"}) or self._close_unconfirmed
             ):
                 raise PermissionError("finite collection readback requires exact current owner result")
             with self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant:

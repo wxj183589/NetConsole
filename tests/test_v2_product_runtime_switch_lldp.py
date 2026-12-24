@@ -1,4 +1,5 @@
 """Ordinary selected switch+address, actual SQLite/Raw, private Host request."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from io import StringIO
 import json
@@ -42,10 +43,14 @@ def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary
     monkeypatch.setattr(fixed,"_hold_native_grant",external)
     payload = _HEADER+_ROW+_END
     calls = []
+    blocked,entered,release=Event(),Event(),Event()
     class Host:
         host = "192.0.2.82"
         def send_command_timing(self, command, **kw):
             calls.append(command)
+            if blocked.is_set():
+                entered.set()
+                assert release.wait(8)
             return payload.decode()
     host = Host()
     @contextmanager
@@ -128,6 +133,30 @@ def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary
             assert failed.status_code==200 and failed.json()["status"]=="raw_only"
             evidence=owner.read_collection_evidence(int(failed.json()["task_id"]))
             assert evidence.payload==payload and evidence.task.state=="RAW_ONLY"
+            assert client.get(path,params=params,headers=headers).json()["items"][0]["neighbor_sysname"]=="NEIGHBOR"
+            payload=_HEADER+_ROW+_END
+            blocked.set()
+            next_scope=prepare("e"*32)["scope"]
+            assert private({"command":"provide-switch-lldp-credential","request_id":"e"*32,
+                "scope":next_scope,"port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                running=workers.submit(client.post,path+"/collect",params=params,headers=headers|{"x-netconsole-switch-request":"e"*32})
+                try:
+                    assert entered.wait(5)
+                    snapshot=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()
+                    task=snapshot["other_runs"][0]["tasks"][0]
+                    assert task["state"]=="RUNNING" and task["raw_receipt_sha256"] is None
+                    response=client.post(f"/api/v2/integer/unattended/tasks/{task['task_id']}/cancel",
+                        params=scope|{"session_id":str(task["session_id"]),"operation":"SWITCH_LLDP"},headers=headers)
+                    assert response.status_code==202 and response.json()["drain"]=="DRAIN_PENDING",response.text
+                finally:release.set()
+                stopped=running.result(timeout=8)
+            assert stopped.status_code==200 and stopped.json()["status"]=="raw_only",stopped.text
+            proof=owner.read_collection_evidence(int(task["task_id"]))
+            assert proof.item.address_id==backup and proof.item.role=="BACKUP" and proof.task.state=="CANCELLED" and proof.item.outcome=="CANCELLED"
+            assert proof.item.fact_count is None and proof.payload==payload
+            cold=client.get(f"/api/v2/integer/collection-history/{task['task_id']}/raw",params=query,headers=headers)
+            assert cold.status_code==200 and cold.content==payload
             assert client.get(path,params=params,headers=headers).json()["items"][0]["neighbor_sysname"]=="NEIGHBOR"
             assert prepare("d"*32,primary)["scope"]["role"]=="PRIMARY"
             assert private({"command":"cancel-runtime-collection","operation":"switch-lldp","request_id":"d"*32,
