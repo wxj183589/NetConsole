@@ -1161,7 +1161,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
     enrollment=old_slot.reservation.enrollment
     receipt=ApprovedCatalogReceipt(enrollment.root,enrollment.approved_root_volume_id,enrollment.approved_root_file_id,
         site.site_id,_SCHEMA_VERSION,enrollment.approved_snapshot_sha256,enrollment.approved_ready_marker_sha256)
-    selection=ApprovedCatalogSelection(TrustedCatalogReceiptLocation(Path("/isolated-runtime-control"),"a"*16,"9"*32),site.site_id)
+    selection=ApprovedCatalogSelection(TrustedCatalogReceiptLocation(Path.cwd()/"NetConsole-V2-Operator"/"mr-runtime-control-profile","a"*16,"9"*32),site.site_id)
     @contextmanager
     def reserve(approved,*,approved_static_file_id,approved_tasks_file_id,native_static_write=False):
         assert approved.enrollment==enrollment and approved_static_file_id==old_slot.static_file_id
