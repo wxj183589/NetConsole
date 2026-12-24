@@ -1624,12 +1624,35 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
     assert receiver.resolve_target(11,21).source_id!=registered
     assert action(receiver,"import-heartbeat-transfer","syslog.zip")=="failed"
     if stage=="after_facts":
-        monkeypatch.setattr(transfer,"finish_collection_task",interrupt_after_complete)
+        # Stop the receiving product on its second segment (the mapped WMESH
+        # event) after real Facts persist, but before terminal result and
+        # package-ledger proof. The first unmapped segment completes normally.
+        receiver_terminals=0
+        def interrupt_mapped_terminal(*args,**kwargs):
+            nonlocal receiver_terminals
+            receiver_terminals+=1
+            if receiver_terminals==2:
+                raise OSError("mapped transfer terminal interrupted")
+            return finished(*args,**kwargs)
+        monkeypatch.setattr(transfer,"finish_collection_task",interrupt_mapped_terminal)
         assert action(receiver,"import-syslog-transfer","syslog.zip")=="failed"
+        assert receiver_terminals==2
         marker=recipient.directory/"raw"/"machine-transfer"/"import-pending.json"
         original_checkpoint=json.loads(marker.read_bytes())
+        assert not (marker.parent/"import-ledger.json").exists()
         monkeypatch.setattr(transfer,"finish_collection_task",finished)
         receiver=runtime.ProductRuntimeAdmission(receiver._selection,receiver._receipt,"c"*32)
+        mapped_received=next(row["received_ns"] for fact in facts for row in fact["items"] if row["mapping_state"]=="MAPPED")
+        interrupted_scope={"site_id":str(receiver.enrollment.site_id),"requested_launch_id":receiver.launch_id,
+            "device_id":"11","address_id":"22","role":"BACKUP","source_id":str(registered),"generation_id":str(gen),
+            "received_from_ns":str(mapped_received),"received_before_ns":str(mapped_received+1)}
+        with catalog.open_v2_persistent_catalog(receiver.enrollment,session_token=token,launch_id=receiver.launch_id,
+                runtime_admission=receiver,live_static_enrollment=receiver.live_static_enrollment) as app,TestClient(app) as client:
+            pending=client.get("/api/v2/integer/history-index/ap-connection-events",params=interrupted_scope,headers=headers)
+            assert pending.status_code in (403,503),pending.text
+            assert "items" not in pending.json()
+        assert json.loads(marker.read_bytes())==original_checkpoint
+        assert not (marker.parent/"import-ledger.json").exists()
     assert action(receiver,"import-syslog-transfer","syslog.zip")=="imported"
     assert action(receiver,"import-syslog-transfer","syslog.zip")=="imported"
     if stage=="after_facts":
