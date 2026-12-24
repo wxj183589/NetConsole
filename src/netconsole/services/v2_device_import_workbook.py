@@ -1,4 +1,4 @@
-"""Convert a bounded, single-sheet device workbook to the native import table."""
+"""Select a visible device worksheet and convert it to the native import table."""
 
 import csv
 from io import BytesIO, StringIO
@@ -50,18 +50,21 @@ def _check_archive(content: bytes) -> None:
         raise ValueError("工作簿 ZIP 结构无效") from exc
 
 
-def device_workbook_to_table(filename: str, content: bytes) -> str:
+def read_device_workbook(filename: str, content: bytes, sheet_name: str | None = None) -> tuple[list[str], str | None]:
     if not filename.lower().endswith(".xlsx") or any(sep in filename for sep in ("/", "\\")):
         raise ValueError("请选择 .xlsx 工作簿")
     try:
         _check_archive(content)
         workbook = load_workbook(BytesIO(content), read_only=True, data_only=False, keep_links=False)
         try:
-            if len(workbook.sheetnames) != 1 or len(workbook.worksheets) != 1:
-                raise ValueError("工作簿必须只包含一张设备工作表")
-            sheet = workbook.worksheets[0]
-            if sheet.sheet_state != "visible":
-                raise ValueError("设备工作表必须可见")
+            visible = {sheet.title: sheet for sheet in workbook.worksheets if sheet.sheet_state == "visible"}
+            if not visible:
+                raise ValueError("工作簿没有可见的设备工作表")
+            if sheet_name is None and len(visible) > 1:
+                return list(visible), None
+            if sheet_name is not None and sheet_name not in visible:
+                raise ValueError("所选设备工作表不存在或不可见")
+            sheet = visible[sheet_name] if sheet_name is not None else next(iter(visible.values()))
             # Do not let inaccurate worksheet dimensions hide non-empty cells.
             sheet.reset_dimensions()
             output = StringIO(newline="")
@@ -86,7 +89,7 @@ def device_workbook_to_table(filename: str, content: bytes) -> str:
             text = output.getvalue()
             if not text or len(text.encode("utf-8")) > 65536:
                 raise ValueError("工作表为空或超过 64 KiB")
-            return text
+            return list(visible), text
         finally:
             workbook.close()
     except (BadZipFile, InvalidFileException, ParseError, UnicodeError, KeyError, IndexError, TypeError, OSError) as exc:

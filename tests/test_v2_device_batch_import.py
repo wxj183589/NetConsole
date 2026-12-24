@@ -9,10 +9,15 @@ pytest_plugins = ("test_v2_runtime_metadata_write",)
 from netconsole.backend import v2_persistent_catalog as catalog
 
 
-def workbook_bytes_for_device_import():
+def workbook_bytes_for_device_import(*, multiple=False):
     workbook = Workbook()
     workbook.active.append(("名称", "类型", "主地址", "备用地址"))
     workbook.active.append(("Excel Switch", "switch", "192.0.2.44", None))
+    if multiple:
+        second = workbook.create_sheet("设备二组 + B")
+        second.append(("名称", "类型", "主地址", "备用地址"))
+        second.append(("Second Switch", "switch", "192.0.2.45", None))
+        workbook.create_sheet("Hidden").sheet_state = "hidden"
     stream = BytesIO()
     workbook.save(stream)
     workbook.close()
@@ -40,6 +45,47 @@ def test_native_workbook_upload_is_preview_input_only_and_checks_runtime_scope(a
         assert c.post(path,params=scope|{"filename":"devices.csv"},content=content,headers={**headers,"content-type":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}).status_code==400
         assert c.post(path,params=scope|{"filename":"devices.xlsx"},content=content,headers={**headers,"content-type":"application/json"}).status_code==415
     assert all(p.read_bytes()==raw for p,raw in before.items() if p.name!="static.sqlite3")
+
+
+def test_native_import_selects_one_visible_sheet_and_commits_only_its_rows(admitted):
+    owner = admitted.owner
+    session = "a" * 32
+    headers = {"x-netconsole-session": session}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    upload_headers = headers | {"content-type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}
+    content = workbook_bytes_for_device_import(multiple=True)
+    before = {p: p.read_bytes() for p in admitted.site.directory.glob("*.sqlite3")}
+    prefix = "/api/v2/integer/catalog/devices/batch-create"
+    path = prefix + "/workbook"
+    params = scope | {"filename": "devices.xlsx"}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token=session, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        listed = client.post(path, params=params, content=content, headers=upload_headers)
+        assert listed.status_code == 200, listed.text
+        assert listed.json()["sheets"] == ["Sheet", "设备二组 + B"]
+        assert listed.json()["text"] is None and listed.json()["sheet_name"] is None
+        hidden = client.post(path, params=params | {"sheet_name": "Hidden"}, content=content, headers=upload_headers)
+        assert hidden.status_code == 400
+        duplicate = [*params.items(), ("sheet_name", "Sheet"), ("sheet_name", "设备二组 + B")]
+        assert client.post(path, params=duplicate, content=content, headers=upload_headers).status_code == 409
+        loaded = client.post(path, params=params | {"sheet_name": "设备二组 + B"}, content=content, headers=upload_headers)
+        assert loaded.status_code == 200, loaded.text
+        assert loaded.json()["sheet_name"] == "设备二组 + B"
+        payload = {"text": loaded.json()["text"], "destination": None}
+        preview = client.post(prefix + "/preview", params=scope, headers=headers, json=payload).json()
+        assert [row["name"] for row in preview["rows"]] == ["Second Switch"]
+        assert all(p.read_bytes() == raw for p, raw in before.items())
+        created = client.post(prefix, params=scope, headers=headers,
+                              json=payload | {"preview_digest": preview["preview_digest"]})
+        assert created.status_code == 200, created.text
+    restarted = admitted.admission()
+    with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert db.execute("SELECT name FROM devices ORDER BY device_id").fetchall() == [("before",), ("Second Switch",)]
+    assert all(p.read_bytes() == raw for p, raw in before.items() if p.name != "static.sqlite3")
+
+
 def test_native_import_preview_atomic_create_and_duplicate_rejection(admitted):
     owner=admitted.owner;headers={"x-netconsole-session":"a"*32};scope={"site_id":"8","requested_launch_id":owner.launch_id}
     path="/api/v2/integer/catalog/devices/batch-create";head="名称\t类型\t主地址\t备用地址\n"

@@ -7,16 +7,19 @@ import { getIntegerRuntimeReady,type IntegerCatalogOrganization } from '../../ap
 import { getRuntimeConfig } from '../../platform/runtime'
 import { identity,inventoryDeviceBatchCreateReady } from './deviceInventoryIdentity'
 import { useConfirm } from '../../components/feedback/useConfirm'
+import { t } from '../../i18n/runtime'
 const props=defineProps<{modelValue:boolean;expectedSiteId:string;expectedLaunchId:string;destinations:{row:IntegerCatalogOrganization;label:string;valid:boolean}[]}>()
 const emit=defineEmits<{'update:modelValue':[boolean];created:[number]}>()
 const {confirm}=useConfirm()
-const text=ref('名称\t类型\t主地址\t备用地址\n'),destination=ref(''),sourceFile=ref('')
+const emptyTable='名称\t类型\t主地址\t备用地址\n'
+const text=ref(emptyTable),destination=ref(''),sourceFile=ref('')
+const workbookFile=shallowRef<File>(),sheets=ref<string[]>([]),selectedSheet=ref('')
 const fileInput=ref<HTMLInputElement>()
 const result=shallowRef<DeviceImportPreview>(),busy=ref(false),error=ref(''),notice=ref('')
 const snapshot=shallowRef<{site:string;launch:string;text:string;destination:DeviceBatchDestination|null;label:string;digest:string;inputKey:string}>()
 let generation=0
 function active(site:string,launch:string,stamp:number){const r=getRuntimeConfig().integerPersistentReadOnly;return props.modelValue&&generation===stamp&&props.expectedSiteId===site&&props.expectedLaunchId===launch&&r?.siteId===site&&r.launchId===launch}
-function reset(){generation++;busy.value=false;result.value=undefined;snapshot.value=undefined;text.value='名称\t类型\t主地址\t备用地址\n';sourceFile.value='';if(fileInput.value)fileInput.value.value='';destination.value='';error.value='';notice.value=''}
+function reset(){generation++;busy.value=false;result.value=undefined;snapshot.value=undefined;text.value=emptyTable;sourceFile.value='';workbookFile.value=undefined;sheets.value=[];selectedSheet.value='';if(fileInput.value)fileInput.value.value='';destination.value='';error.value='';notice.value=''}
 watch(()=>[props.modelValue,props.expectedSiteId,props.expectedLaunchId],reset)
 onBeforeUnmount(()=>generation++)
 function chosen(){
@@ -26,27 +29,44 @@ function chosen(){
 }
 const inputKey=computed(()=>{
   const target=chosen()
-  return target?JSON.stringify([text.value,target.row,sourceFile.value]):null
+  return target&&(!workbookFile.value||selectedSheet.value)?JSON.stringify([text.value,target.row,sourceFile.value,selectedSheet.value]):null
 })
 let inputRevision=0
 watch(inputKey,()=>{inputRevision++;result.value=undefined;snapshot.value=undefined;error.value='';notice.value=''},{flush:'sync'})
 const canConfirm=computed(()=>Boolean(snapshot.value&&snapshot.value.inputKey===inputKey.value&&result.value?.rows.length&&!result.value.errors.length&&!busy.value))
 async function loadWorkbook(event:Event){
   const input=event.currentTarget as HTMLInputElement,file=input.files?.item(0)
-  if(!file)return
-  sourceFile.value=''
-  const site=props.expectedSiteId,launch=props.expectedLaunchId,stamp=generation
-  input.value='';error.value='';notice.value='';result.value=undefined;snapshot.value=undefined
+  if(!file||busy.value)return
+  clearWorkbook()
+  input.value=''
   if(file.size>1024*1024){error.value='工作簿超过 1 MiB，请精简后再试。';return}
   if(!file.name.toLowerCase().endsWith('.xlsx')){error.value='请选择 .xlsx 工作簿。';return}
-  if(!active(site,launch,stamp))return
-  busy.value=true
+  workbookFile.value=file
+  await readWorkbook()
+}
+function clearWorkbook(){
+  workbookFile.value=undefined;sheets.value=[];selectedSheet.value='';sourceFile.value='';text.value=emptyTable
+  result.value=undefined;snapshot.value=undefined;error.value='';notice.value=''
+}
+async function readWorkbook(sheetName?:string){
+  const file=workbookFile.value,site=props.expectedSiteId,launch=props.expectedLaunchId,stamp=generation
+  if(!file||busy.value||!active(site,launch,stamp))return
+  busy.value=true;selectedSheet.value='';sourceFile.value='';text.value=emptyTable
+  result.value=undefined;snapshot.value=undefined;error.value='';notice.value=''
   try{
-    const loaded=await readDeviceImportWorkbook(site,launch,file)
+    const loaded=await readDeviceImportWorkbook(site,launch,file,sheetName)
     if(!active(site,launch,stamp))return
-    if(identity(loaded.site_id)!==site||loaded.launch_id!==launch||typeof loaded.text!=='string'||new TextEncoder().encode(loaded.text).length>65536)throw Error('工作簿导入范围未核实')
-    text.value=loaded.text;sourceFile.value=file.name;notice.value=`已读取 ${file.name}，请确认目标组织并预览校验。`
-  }catch(cause){if(active(site,launch,stamp)){sourceFile.value='';error.value=String(cause)}}
+    if(identity(loaded.site_id)!==site||loaded.launch_id!==launch||!Array.isArray(loaded.sheets)||!loaded.sheets.length||loaded.sheets.some(s=>typeof s!=='string'||!s)||new Set(loaded.sheets).size!==loaded.sheets.length)throw Error('工作簿导入范围未核实')
+    if(loaded.text===null&&loaded.sheet_name===null&&sheetName===undefined&&loaded.sheets.length>1){
+      sheets.value=loaded.sheets
+      return
+    }
+    if(typeof loaded.text!=='string'||new TextEncoder().encode(loaded.text).length>65536||loaded.sheet_name===null||
+       !loaded.sheets.includes(loaded.sheet_name)||loaded.sheet_name!==(sheetName??loaded.sheets[0])||
+       (sheetName===undefined&&loaded.sheets.length!==1))throw Error('工作簿导入范围未核实')
+    sheets.value=loaded.sheets;selectedSheet.value=loaded.sheet_name;text.value=loaded.text;sourceFile.value=file.name
+    notice.value=t('devices.batch.sheet_loaded','已读取 {file}，工作表：{sheet}。请确认目标组织并预览校验。').replace(/\{(file|sheet)\}/g,(_,key)=>key==='file'?file.name:loaded.sheet_name!)
+  }catch(cause){if(active(site,launch,stamp))error.value=String(cause)}
   finally{if(active(site,launch,stamp))busy.value=false}
 }
 async function preview(){
@@ -93,11 +113,13 @@ async function submit(){
 </script>
 <template>
   <el-dialog :model-value="modelValue" title="设备基础资料表格导入" width="min(960px,95vw)" :close-on-click-modal="false" :close-on-press-escape="false" :show-close="!busy" @update:model-value="(v:boolean)=>!busy&&emit('update:modelValue',v)">
-    <p>选择仅含一张表的 .xlsx，或粘贴四列 TSV 并保留表头：名称、类型、主地址、备用地址。支持交换机、AC、FIT-AP、MR、其他；主地址必填，备用可空。每批最多100条，只新增。</p>
+    <p>{{t('devices.batch.sheet_help','选择 .xlsx 的一张可见工作表，或粘贴四列 TSV 并保留表头：名称、类型、主地址、备用地址。支持交换机、AC、FIT-AP、MR、其他；主地址必填，备用可空。每批最多 100 条，只新增。')}}</p>
     <label>Excel 文件 <input ref="fileInput" data-testid="batch-import-file" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" :disabled="busy" @change="loadWorkbook"/></label>
-    <span v-if="sourceFile">已读取 {{sourceFile}}</span>
+    <label v-if="sheets.length>1">{{t('devices.batch.sheet','工作表')}} <el-select :model-value="selectedSheet" data-testid="batch-import-sheet" :disabled="busy" :placeholder="t('devices.batch.choose_sheet','请选择工作表')" @update:model-value="readWorkbook"><el-option v-for="sheet in sheets" :key="sheet" :label="sheet" :value="sheet"/></el-select></label>
+    <el-button v-if="workbookFile" :disabled="busy" data-testid="batch-import-clear-workbook" @click="clearWorkbook">{{t('devices.batch.clear_workbook','清除工作簿')}}</el-button>
+    <span v-if="selectedSheet">{{sourceFile}} / {{selectedSheet}}</span>
     <label>导入组织 <el-select v-model="destination" data-testid="batch-import-destination" :disabled="busy"><el-option label="未分组" value="__ungrouped__"/><el-option v-for="o in destinations" :key="identity(o.row.org_id)" :label="o.label" :disabled="!o.valid" :value="identity(o.row.org_id)"/></el-select></label>
-    <el-input v-model="text" data-testid="batch-import-text" type="textarea" :maxlength="65536" :rows="8" :disabled="busy"/>
+    <el-input v-model="text" data-testid="batch-import-text" type="textarea" :maxlength="65536" :rows="8" :disabled="busy||Boolean(workbookFile&&!selectedSheet)"/>
     <el-alert v-if="error" :title="error" type="error" :closable="false"/><el-alert v-if="notice" :title="notice" type="success" :closable="false"/>
     <template v-if="result"><p>可新增 {{result.rows.length}} 条；错误 {{result.errors.length}} 条。</p>
       <ul><li v-for="(e,i) in result.errors" :key="i">第 {{e.line}} 行：{{e.message}}</li></ul>
