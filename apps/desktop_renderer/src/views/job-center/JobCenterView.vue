@@ -185,7 +185,7 @@ const v2TaskRows = computed<V2TaskRow[]>(() => {
       rows.push({
       taskId: String(task.task_id),sessionId:String(task.session_id),operation:task.operation,cancelable:task.individual_cancel_available===true, label: task.operation === 'FIT_AP_OPTICAL' ? 'FIT-AP 光衰' : task.operation === 'AC_MESH_LINK' ? 'AC Mesh-Link' : task.operation === 'MR_MESH_LINK' ? 'MR Mesh-Link' : task.operation==='MR_MESH_SWITCH_HISTORY'?'MR 主链路切换记录': task.operation === 'HEARTBEAT' ? 'Heartbeat' : task.operation==='SWITCH_LLDP'?'交换机 LLDP':task.operation==='SWITCH_PORT_INVENTORY'?'交换机端口':task.operation==='AC_FIT_AP_RESOURCES'?'AC/FIT-AP 资源':task.operation==='CONFIG_SNAPSHOT'?'配置采集':'Syslog',
       state: task.state, result: task.outcome || 'NOT_COMPLETED', factCount: task.fact_count, rawReceiptSha256: task.raw_receipt_sha256,
-      replayRaw: !['MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'AC_MESH_LINK', 'FIT_AP_OPTICAL'].includes(task.operation) || task.outcome === 'OBSERVED' || task.outcome === 'RAW_ONLY',
+      replayRaw: task.operation==='SYSLOG' ? ['OBSERVED','RAW_ONLY'].includes(task.outcome||'')&&typeof task.raw_receipt_sha256==='string'&&/^[a-f0-9]{64}$/.test(task.raw_receipt_sha256) : !['MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'AC_MESH_LINK', 'FIT_AP_OPTICAL'].includes(task.operation) || task.outcome === 'OBSERVED' || task.outcome === 'RAW_ONLY',
     })
     }
   }
@@ -551,13 +551,18 @@ async function replayV2Raw(row: V2TaskRow): Promise<void> {
   if (!row.replayRaw || v2RawDownloading.value || !v2ScopeReady()) return
   v2RawDownloading.value = row.taskId
   try {
+    const syslog=row.operation==='SYSLOG'
+    if(syslog&&(!row.sessionId||!row.rawReceiptSha256))return
     const result = await downloadBackendResource({
-      apiPath: `/api/v2/integer/collection-history/${encodeURIComponent(row.taskId)}/raw`,
-      query: { site_id: v2Scope!.siteId, requested_launch_id: v2Scope!.launchId },
+      apiPath: syslog?`/api/v2/integer/tasks/history/${encodeURIComponent(row.taskId)}/raw`:`/api/v2/integer/collection-history/${encodeURIComponent(row.taskId)}/raw`,
+      query: { site_id: v2Scope!.siteId, requested_launch_id: v2Scope!.launchId,...(syslog?{session_id:row.sessionId!,receipt_sha256:row.rawReceiptSha256!}:{}) },
       suggestedName: `NetConsole-V2-${row.label}-${row.taskId}.raw`,
     })
     if (result.status === 'failed') throw new Error(result.error || 'Raw 历史证据回放失败。')
-    if (result.status !== 'cancelled') ElMessage.success('Raw 历史证据已回放并下载。')
+    if (result.status !== 'cancelled') {
+      if(syslog&&result.status!=='saved')throw new Error('Syslog 原始封段保存未确认。')
+      ElMessage.success('Raw 历史证据已回放并下载。')
+    }
   } catch (cause) {
     ElMessage.error(apiErrorDetail(cause).message || (cause instanceof Error ? cause.message : 'Raw 历史证据回放失败。'))
   } finally {
@@ -786,11 +791,11 @@ function residentProgressLabel(task: TaskItem): string {
                 <td>Task {{ row.taskId }}</td>
                 <td>Session {{ row.sessionId ?? '—' }}</td>
                 <td><NcStatusTag :status="row.state" :label="row.state" /></td>
-                <td>Facts {{ row.factCount ?? '—' }}</td>
+                <td>{{row.operation==='SYSLOG'&&row.result==='RAW_ONLY'?'Raw 封段记录（Facts 未确认）':'Facts'}} {{ row.factCount ?? '—' }}</td>
                 <td>Raw receipt SHA-256 {{ row.rawReceiptSha256 ?? '—' }}</td>
                 <td>{{ row.result }} <el-button v-if="row.cancelable" link type="danger" :disabled="!!v2IndividualStopping || !v2CanIndividualStop || hasIndividualReceipt(finiteStopKey(row))" :loading="v2IndividualStopping===row.taskId" data-testid="v2-finite-task-stop" @click="stopV2FiniteTask(row)">{{ hasIndividualReceipt(finiteStopKey(row)) ? '退出已确认' : '停止此任务' }}</el-button>
                   <el-button v-if="row.opticalRecoveryBatchId" link type="primary" :disabled="!!v2OpticalRecovering" :loading="v2OpticalRecovering===row.opticalRecoveryBatchId" data-testid="v2-optical-preparation-recover" @click="recoverV2OpticalPreparation(row)">确认原批次结束</el-button></td>
-                <td><el-button v-if="row.replayRaw" link type="primary" :loading="v2RawDownloading === row.taskId" @click="replayV2Raw(row)">回放 Raw</el-button><span v-else-if="row.unmountedPreparation">未采集（无 Raw / Facts）</span><span v-else>专用 Facts</span></td>
+                <td><el-button v-if="row.replayRaw" link type="primary" :loading="v2RawDownloading === row.taskId" @click="replayV2Raw(row)">{{row.operation==='SYSLOG'?'校验并保存完整原始封段':'回放 Raw'}}</el-button><span v-else-if="row.unmountedPreparation">未采集（无 Raw / Facts）</span><span v-else>专用 Facts</span></td>
               </tr></tbody>
             </table>
             <p v-else-if="v2Loading && !v2Snapshot" class="empty-state">持久任务证据读取中</p>

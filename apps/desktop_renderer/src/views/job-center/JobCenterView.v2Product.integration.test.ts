@@ -698,4 +698,25 @@ it('saves after-restart task Raw with exact historical session and receipt rathe
   }finally{wrapper.unmount()}
 })
 
+it('uses the independently sealed Syslog task exact historical endpoint and never calls a generic Raw fallback',async()=>{
+  const live=snapshot()
+  live.other_runs.push({owner:'syslog',identity_origin:'HOST_BOUND_SESSION',run_id:'40',session_id:'41',tasks_binding:'READ',tasks:[
+    {task_id:'42',session_id:'41',operation:'SYSLOG',state:'RAW_ONLY',outcome:'RAW_ONLY',fact_count:2,raw_receipt_sha256:'e'.repeat(64)},
+    {task_id:'43',session_id:'41',operation:'SYSLOG',state:'RUNNING',outcome:null,fact_count:null,raw_receipt_sha256:null},
+  ]})
+  mocks.getIntegerUnattendedTasks.mockResolvedValue(live)
+  mocks.downloadBackendResource.mockResolvedValue({status:'saved'})
+  const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+  try{
+    await flushPromises()
+    const raw=wrapper.findAll('tr').find(row=>row.text().includes('Task 42'))!
+    const pending=wrapper.findAll('tr').find(row=>row.text().includes('Task 43'))!
+    expect(raw.text()).toContain('Raw 封段记录（Facts 未确认） 2')
+    expect(pending.text()).not.toContain('校验并保存完整原始封段')
+    await raw.findAll('button').find(btn=>btn.text()==='校验并保存完整原始封段')!.trigger('click');await flushPromises()
+    expect(mocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith({apiPath:'/api/v2/integer/tasks/history/42/raw',
+      query:{site_id:scope.siteId,requested_launch_id:scope.launchId,session_id:'41',receipt_sha256:'e'.repeat(64)},suggestedName:'NetConsole-V2-Syslog-42.raw'})
+  }finally{wrapper.unmount()}
+})
+
 })

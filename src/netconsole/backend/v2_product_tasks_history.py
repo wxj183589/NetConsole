@@ -6,7 +6,7 @@ import re
 from fastapi import FastAPI, HTTPException, Request, Response
 
 from netconsole.core.v2_integer_identity import encode_id, require_id
-from netconsole.repositories.v2_persistent_collection_tasks import read_persisted_task_page, read_exact_persisted_task_raw, read_collection_task
+from netconsole.repositories.v2_persistent_collection_tasks import read_persisted_task_page, read_exact_persisted_task_raw, read_collection_task, read_collection_history_task
 
 _NO_STORE = {"Cache-Control": "no-store"}
 
@@ -68,14 +68,27 @@ def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime):
             raise HTTPException(400,"invalid exact task Raw identity",headers=_NO_STORE) from None
         try:
             with runtime.hold_site() as (owned, _, __):
-                evidence,payload=read_exact_persisted_task_raw(owned,task,session,receipt_sha256)
+                selected=read_collection_history_task(owned,task)
+                if selected is None:
+                    raise LookupError("persisted task not indexed")
+                if (selected.site_id,selected.task_id,selected.session_id,selected.raw_receipt_sha256)!=(site.site_id,task,session,receipt_sha256):
+                    raise ValueError("exact persisted task identity differs")
                 status=read_collection_task(owned,task)
-                expected_state={"OBSERVED":"COMPLETED","RAW_ONLY":"RAW_ONLY","FAILED":"FAILED"}.get(evidence.outcome)
-                if (expected_state is None or status is None or
-                    (evidence.site_id,evidence.task_id,evidence.session_id,evidence.raw_receipt_sha256)!=(site.site_id,task,session,receipt_sha256)
-                    or (status.task_id,status.session_id,status.operation,status.state,status.outcome,status.fact_count,status.completed_at_ns)
-                    !=(task,session,evidence.operation,expected_state,evidence.outcome,evidence.fact_count,evidence.observed_at_ns)):
-                    raise ValueError("exact committed Tasks/History Raw binding differs")
+                if selected.operation!="SYSLOG":
+                    evidence,payload=read_exact_persisted_task_raw(owned,task,session,receipt_sha256)
+            if selected.operation=="SYSLOG":
+                # Syslog helper owns its independent allocation, close and
+                # segment proof leases. No generic read fallback.
+                from netconsole.backend.v2_product_runtime_syslog_history import read_enrolled_syslog_task_raw
+                result=read_enrolled_syslog_task_raw(runtime,task)
+                if result is None:
+                    raise LookupError("persisted Syslog task evidence not found")
+                evidence,payload=result
+            expected_state={"OBSERVED":"COMPLETED","RAW_ONLY":"RAW_ONLY","FAILED":"FAILED"}.get(evidence.outcome)
+            if (evidence!=selected or expected_state is None or status is None or
+                (status.task_id,status.session_id,status.operation,status.state,status.outcome,status.fact_count,status.completed_at_ns)
+                !=(task,session,evidence.operation,expected_state,evidence.outcome,evidence.fact_count,evidence.observed_at_ns)):
+                raise ValueError("exact committed Tasks/History Raw binding differs")
         except LookupError:
             raise HTTPException(404,"persisted task Raw evidence not found",headers=_NO_STORE) from None
         except (OSError,ValueError,TypeError,RuntimeError,DatabaseError):
