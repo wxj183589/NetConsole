@@ -100,6 +100,21 @@ def test_reader_does_not_treat_online_mr_as_ac_mesh_without_raw_archive(tmp_path
         reader.list_links()
 
 
+def test_reader_rechecks_nested_raw_file_after_initially_missing(tmp_path) -> None:
+    paths = _build_archive(tmp_path)
+    raw_file = paths.ac_mesh_link_snapshot_dir("hzl10", "session-1") / "raw" / "mesh_link_raw.log"
+    raw_file.unlink()
+
+    reader = AcMeshLinkArchiveReader(paths, site_id="hzl10")
+    assert reader.source().available is False
+
+    raw_file.write_text("display wlan mesh-link ap\n", encoding="utf-8")
+
+    source = reader.source()
+    assert source.available is True
+    assert source.raw_snapshot_count == 1
+
+
 def test_reader_caches_totals_and_uses_cursor_without_offset(tmp_path) -> None:
     reader = AcMeshLinkArchiveReader(_build_archive(tmp_path), site_id="hzl10")
 

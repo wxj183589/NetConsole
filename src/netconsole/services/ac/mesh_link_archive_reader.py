@@ -148,8 +148,11 @@ class AcMeshLinkArchiveReader:
 
     def _raw_snapshot_count(self) -> int:
         revision = self._raw_root_revision()
-        if self._raw_count_cache is not None and self._raw_count_cache[0] == revision:
-            return self._raw_count_cache[1]
+        # The raw log lives below the snapshot directory. Updating that file
+        # does not change the snapshot root directory metadata on Windows, so
+        # a cached count keyed only by the root revision can hide newly
+        # materialized evidence. Rescan the bounded snapshot directory each
+        # time and use the cache only as diagnostic state.
         if revision == (0, 0):
             return 0
         count = sum(
@@ -171,19 +174,7 @@ class AcMeshLinkArchiveReader:
         return (stat_result.st_mtime_ns, stat_result.st_size)
 
     def _has_raw_snapshot(self) -> bool:
-        revision = self._raw_root_revision()
-        if self._raw_available_cache is not None and self._raw_available_cache[0] == revision:
-            return self._raw_available_cache[1]
-        if revision == (0, 0):
-            self._raw_available_cache = (revision, False)
-            return False
-        available = any(
-            path.is_dir() and not path.is_symlink()
-            and (path / "raw" / "mesh_link_raw.log").is_file()
-            for path in self.raw_root.iterdir()
-        )
-        self._raw_available_cache = (revision, available)
-        return available
+        return self._raw_snapshot_count() > 0
 
     def _ensure_archive_available(self) -> None:
         if not self.database_path.is_file() or self.database_path.is_symlink():
