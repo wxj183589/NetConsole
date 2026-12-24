@@ -1406,6 +1406,21 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         # the first command at that same device address is old/tampered.
         cold_launch="6"*32
         cold_admission=runtime.ProductRuntimeAdmission(selection,receipt,cold_launch)
+        # The mature Raw archive uses this same native collection index,
+        # not only the parsed-observation query. Verify an exclusive end
+        # boundary and exact equal-time continuation against the cold root.
+        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history
+        with cold_admission.hold_site() as (cold_site,_,__):
+            window=dict(operation="MR_MESH_LINK",device_id=int(params["device_id"]),address_id=int(params["address_id"]),
+                        after_observed_at_ns=previous.observed_at_ns,before_observed_at_ns=previous.observed_at_ns+1,limit=1)
+            older,=read_collection_history(cold_site,**window)
+            assert older.task_id==int(one_result.json()["task_id"]) and older.outcome=="OBSERVED"
+            newer,=read_collection_history(cold_site,**window,after_task_id=older.task_id)
+            assert newer.task_id==int(newest_result.json()["task_id"]) and newer.outcome=="RAW_ONLY"
+            assert newer.observed_at_ns==older.observed_at_ns and newer.raw_receipt_sha256!=older.raw_receipt_sha256
+            assert read_collection_raw_evidence(cold_site,older.task_id)[1]==_RESPONSE
+            assert read_collection_raw_evidence(cold_site,newer.task_id)[1]==unsupported
+            assert read_collection_history(cold_site,**window,after_task_id=newer.task_id)==()
         cold_app=FastAPI();cold_app.middleware("http")(desktop)
         install_runtime_mr_history(cold_app,cold_admission,lease_active=lambda:True)
         with TestClient(cold_app) as cold:
