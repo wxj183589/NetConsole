@@ -879,3 +879,10 @@ def test_windows_native_copy_no_replace_after_absence_check(protected_windows_co
     assert not (case.target / "ready").exists()
     [stage] = [candidate for candidate in case.target.parent.iterdir() if candidate != case.target]
     assert (stage / "history.sqlite3").is_file() and not (stage / "ready").exists()
+
+
+def tamper_synthetic_copied_mesh_observation(directory, table):
+    """Fault injection for a disposable copy fixture, never a product owner."""
+    assert table in {"mr_mesh_link_observations", "ac_mesh_link_observations"}
+    with closing(sqlite3.connect(directory / "history.sqlite3")) as db, db:
+        db.execute(f"UPDATE {table} SET peer_name='mismatch'")

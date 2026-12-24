@@ -2,7 +2,6 @@
 from contextlib import closing, contextmanager, ExitStack
 from hashlib import sha256
 import shutil
-import sqlite3
 from threading import Event
 from types import SimpleNamespace
 
@@ -103,8 +102,8 @@ def test_manifest_pinned_copy_mesh_history_exact_command_and_original_bytes(tmp_
 
     # Independently supplied canonical manifest only proves file contents;
     # it is not an authorization to invent a matching observation.
-    with closing(sqlite3.connect(copied/"history.sqlite3")) as db,db:
-        db.execute(f"UPDATE {table} SET peer_name='mismatch'")
+    from test_v2_integer_site_copy_read import tamper_synthetic_copied_mesh_observation
+    tamper_synthetic_copied_mesh_observation(copied,table)
     changed={**manifest,"entries":_directory_rows(copied)}
     changed_raw=_wire(changed)
     with pytest.raises(ValueError,match="digest"):
