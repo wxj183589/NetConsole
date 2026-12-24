@@ -3950,3 +3950,55 @@ def test_machine_export_command_reports_published_package_unconfirmed_and_recove
     assert first.read_bytes()==evidence and not pending.exists() and not (folder/"second.zip").exists()
     assert command("second.zip")=="unchanged"
     assert first.read_bytes()==evidence and not (folder/"second.zip").exists()
+
+
+@pytest.mark.parametrize("conflict", ["missing_organization", "duplicate_source_alias"])
+def test_machine_static_preflight_rejects_invalid_incoming_scope_before_any_publication(isolated, conflict):
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 516)
+    source = site.register_source("peer")
+    generation = site.enroll_source_generation(source)
+    mapped = site.save_device("host switch", kind="switch", primary_address="192.0.2.1")
+    site.bind_source_device(SourceDeviceKey(source, generation, 10), mapped)
+    site.bind_source_device(SourceDeviceKey(source, generation, 11), mapped)
+    valid_new = _resource(20, "new switch", "switch", "192.0.2.20", ports=["Gi1/0/1"])
+    if conflict == "missing_organization":
+        invalid = [valid_new, {**_resource(30, "another", "switch", "192.0.2.30"), "org_id": 999}]
+        corrected = [valid_new, {**invalid[1], "org_id": None}]
+    else:
+        original = _resource(10, "remote switch", "switch", "192.0.2.1", ports=["Gi1/0/2"])
+        invalid = [valid_new, original, {**original, "local_id": 11, "ports": ["Gi1/0/3"]}]
+        corrected = [valid_new, original]
+
+    def snapshot():
+        dumps = []
+        for domain in ("static", "dynamic", "tasks", "history"):
+            with closing(site._open(domain)) as db:
+                dumps.append(tuple(db.iterdump()))
+        return dumps
+
+    before = snapshot()
+    bad = isolated / "bad.zip"
+    export_machine_return(bad, site_id=516, source_id=source, generation_id=generation,
+                          base_revision=0, revision=1, resources=invalid, facts=[], raw={})
+    match = "organization does not exist" if conflict == "missing_organization" else "Static resource scope"
+    with pytest.raises(ValueError, match=match):
+        import_machine_return(site, bad, source_id=source, generation_id=generation)
+    assert snapshot() == before
+    ledger = transfer._ledger_path(site)
+    assert not ledger.exists()
+    assert not ledger.with_name("import-pending.json").exists()
+
+    good = isolated / "good.zip"
+    export_machine_return(good, site_id=516, source_id=source, generation_id=generation,
+                          base_revision=0, revision=1, resources=corrected, facts=[], raw={})
+    result = import_machine_return(site, good, source_id=source, generation_id=generation)
+    assert result.imported
+    with closing(site._open("static")) as db:
+        new = dict(result.device_bindings)[20]
+        assert db.execute("SELECT name FROM ports WHERE device_id=?", (new,)).fetchall() == [("Gi1/0/1",)]
+        assert not db.execute("SELECT 1 FROM ports WHERE name='Gi1/0/3'").fetchall()
+    assert not import_machine_return(site, good, source_id=source, generation_id=generation).imported

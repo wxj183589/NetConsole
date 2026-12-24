@@ -1975,7 +1975,7 @@ def _plan_resource_address_additions(site,source_id,generation_id,resources):
     Preflight all incoming claims before beginning resource publication so an
     independent conflicting address cannot leave partly changed Static.
     """
-    claims={}; additions={}
+    claims={}; additions={}; selected_mappings={}
     with closing(site._open("static")) as db,db:
         db.execute("BEGIN")
         _validate_incoming_fit_ap_associations(db, source_id, generation_id, resources)
@@ -1984,6 +1984,10 @@ def _plan_resource_address_additions(site,source_id,generation_id,resources):
             binding=db.execute("SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=?",
                 (source_id,generation_id,remote)).fetchone()
             mapped=None if binding is None else require_id(binding[0])
+            if mapped is not None:
+                previous = selected_mappings.setdefault(mapped, remote)
+                if previous != remote:
+                    raise ValueError("machine transfer Static resource scope maps distinct incoming resources to one host device")
             if item["op"] == "retire":
                 if mapped is None:
                     raise ValueError("cannot retire an unknown source resource")
@@ -1994,6 +1998,10 @@ def _plan_resource_address_additions(site,source_id,generation_id,resources):
                     raise ValueError("current FIT-AP association must be reconciled before retiring AC")
                 continue
             proposed={role:address for role,address in (("PRIMARY",item["primary_address"]),("BACKUP",item["backup_address"])) if address is not None}
+            if mapped is None and item["org_id"] is not None and db.execute(
+                "SELECT 1 FROM organizations WHERE org_id=?", (item["org_id"],),
+            ).fetchone() is None:
+                raise ValueError("machine transfer new device organization does not exist in this site")
             if mapped is not None:
                 current=db.execute("SELECT kind,retired FROM devices WHERE device_id=?",(mapped,)).fetchone()
                 rows=db.execute("SELECT role,address FROM management_addresses WHERE device_id=?",(mapped,)).fetchall()
