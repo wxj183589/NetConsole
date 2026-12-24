@@ -3,7 +3,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from sqlite3 import DatabaseError
 
-from netconsole.application.rail_transit.v2_persistent_ac_resources import ApprovedAcResourceSlot, _read_current_address
+from netconsole.application.rail_transit.v2_persistent_ac_resources import ApprovedAcResourceSlot, _read_current_address, read_current_ac_unauthenticated
 from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import IntegerAcResourceCapture
 from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourceOwner
 from netconsole.backend.v2_product_fit_ap_credentials import PendingAcResourceCredential
@@ -308,3 +308,7 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             if preview_runtime_target(site,ac_id,address_id).kind!="ac":
                 raise PermissionError("runtime AC resource read target kind changed")
             return read_fit_ap_resource_current(site,ac_id=ac_id,address_id=address_id)
+
+    def read_unauthenticated(self, **selection):
+        with self._admission.hold_site() as (site,root,held):
+            return read_current_ac_unauthenticated(site,root,held,**selection)

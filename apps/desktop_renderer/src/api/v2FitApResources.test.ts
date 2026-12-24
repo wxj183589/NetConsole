@@ -1,5 +1,8 @@
-import { describe, expect, it } from 'vitest'
-import { assertFitApResourceCurrent, fitApResourceCurrentPath } from './v2FitApResources'
+import { describe, expect, it, vi } from 'vitest'
+import { assertFitApResourceCurrent, fitApResourceCurrentPath, getFitApUnauthenticatedCurrent } from './v2FitApResources'
+
+const request=vi.hoisted(()=>vi.fn())
+vi.mock('./client',()=>({apiRequest:request}))
 
 const scope = { siteId: '41', launchId: 'a'.repeat(32), acId: '43', addressId: '44' }
 
@@ -43,4 +46,28 @@ it('enforces honest totals, exact cursor continuity and refuses silent truncatio
   expect(() => assertFitApResourceCurrent(scope, { ...second, next_cursor: `${'d'.repeat(64)}:2` }, first.next_cursor)).toThrow()
   expect(() => assertFitApResourceCurrent(scope, { ...second, next_cursor: null }, first.next_cursor)).toThrow()
   expect(() => assertFitApResourceCurrent(scope, { ...second, next_cursor: null }, second.next_cursor)).not.toThrow()
+})
+
+it('accepts only the exact selected unauthenticated observation, and distinguishes unknown from zero',async()=>{
+  const selected={role:'BACKUP' as const,address:'192.0.2.44',sourceId:'45',generationId:'46',observedAtNs:'47',evidence:'b'.repeat(64)}
+  const binding={site_id:41,launch_id:scope.launchId,ac_id:43,address_id:44,role:'BACKUP',address:selected.address,
+    source_id:45,generation_id:46,observed_at_ns:'47',evidence:selected.evidence}
+  const row={ap_name:'0011-2233-4455',apid:'7',state_raw:'J',model:'WA6624X',serial_number:'SN',dev_type:'Common',work_mode:'Normal',ap_mac:'001122334455'}
+  const observed={...binding,status:'observed',reason:null,items:[row],total_count:2,next_offset:1}
+  request.mockReset().mockResolvedValueOnce(observed)
+  expect(await getFitApUnauthenticatedCurrent(scope,selected)).toEqual(observed)
+  expect(request.mock.calls[0][0]).toContain('role=BACKUP&address=192.0.2.44&source_id=45&generation_id=46&observed_at_ns=47')
+  expect(request.mock.calls[0][0]).toContain('offset=0')
+  request.mockResolvedValueOnce({...observed,next_offset:null})
+  expect(await getFitApUnauthenticatedCurrent(scope,selected,1)).toMatchObject({items:[row],next_offset:null})
+  const unknown={...binding,status:'unknown',reason:'unsupported_or_rejected',items:[],total_count:null,next_offset:null}
+  request.mockResolvedValueOnce(unknown)
+  expect(await getFitApUnauthenticatedCurrent(scope,selected)).toEqual(unknown)
+  const zero={...binding,status:'observed',reason:null,items:[],total_count:0,next_offset:null}
+  request.mockResolvedValueOnce(zero)
+  expect(await getFitApUnauthenticatedCurrent(scope,selected)).toEqual(zero)
+  for(const invalid of [{...unknown,total_count:0},{...observed,evidence:'0'.repeat(64)},{...observed,role:'PRIMARY'},{...observed,next_offset:2}]){
+    request.mockResolvedValueOnce(invalid)
+    await expect(getFitApUnauthenticatedCurrent(scope,selected)).rejects.toThrow('观测范围无效')
+  }
 })
