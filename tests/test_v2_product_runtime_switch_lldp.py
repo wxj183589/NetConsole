@@ -293,6 +293,15 @@ def test_two_selected_lldp_switches_share_finite_scheduler_and_exact_task_owners
             assert drained.status_code==200 and drained.json()["drain"]=="DRAINED"
             assert drained.json()["state"]==stopped["state"]
             assert str(drained.json()["task_id"])==str(first_owner.last_task_id)
+            assert drained.json()["raw_receipt_sha256"]==proof.item.raw_receipt_sha256
+            raw_path=site.directory/"raw"/proof.item.raw_locator
+            raw_path.write_bytes(b"modified synthetic switch Raw")
+            try:
+                unavailable=client.post(path+"/collect/stop",params=stop_query,headers=stop_headers)
+                assert unavailable.status_code==200 and unavailable.json()["state"]==stopped["state"]
+                assert unavailable.json()["raw_receipt_sha256"] is None
+            finally:
+                raw_path.write_bytes(proof.payload)
         else:
             assert results[0].status_code==200 and results[0].json()["status"]=="observed",results[0].text
             evidence=owner.read_collection_evidence(int(results[0].json()["task_id"]))

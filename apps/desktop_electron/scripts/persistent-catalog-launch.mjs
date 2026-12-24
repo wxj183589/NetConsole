@@ -1027,6 +1027,31 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           return drained
         }catch{return false}
       }} : {}),
+      ...(['switch-lldp','switch-port-inventory'].includes(operation) ? {stop:async()=>{
+        if(shutdown.requested()||childExited||protocolFailure)return undefined
+        cancelled=true
+        const port=operation==='switch-port-inventory'
+        const query=new URLSearchParams({site_id:siteId,requested_launch_id:launchId,device_id:deviceId,address_id:addressId})
+        try{
+          const response=await fetch(`http://127.0.0.1:${announced}/api/v2/integer/catalog/${operation}/collect/stop?`+query,{
+            method:'POST',redirect:'error',signal:AbortSignal.timeout(10000),
+            headers:{'X-NetConsole-Session':token,[port?'X-NetConsole-Switch-Port-Request':'X-NetConsole-Switch-Request']:requestId},
+          })
+          if(![200,202].includes(response.status)||response.headers.get('cache-control')!=='no-store')return undefined
+          const proof=await readBoundBody(response)
+          if(String(proof?.site_id)!==siteId||proof.launch_id!==launchId||String(proof.device_id)!==deviceId
+            ||String(proof.address_id)!==addressId||proof.operation!==(port?'SWITCH_PORT_INVENTORY':'SWITCH_LLDP')
+            ||!canonicalSite(String(proof.task_id))||!canonicalSite(String(proof.session_id))
+            ||!['ADMITTED','DISPATCH_CLAIMED','RUNNING','COMPLETED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(proof.state)
+            ||!(proof.outcome===null||['OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(proof.outcome))
+            ||!(proof.fact_count===null||Number.isSafeInteger(proof.fact_count)&&proof.fact_count>=0)
+            ||!(proof.raw_receipt_sha256===null||typeof proof.raw_receipt_sha256==='string'&&/^[a-f0-9]{64}$/.test(proof.raw_receipt_sha256))
+            ||proof.drain!==(response.status===200?'DRAINED':'DRAIN_PENDING')
+            ||proof.drain==='DRAINED'&&!['COMPLETED','RAW_ONLY','FAILED','CANCELLED'].includes(proof.state))return undefined
+          return Object.freeze({task_id:String(proof.task_id),session_id:String(proof.session_id),state:proof.state,outcome:proof.outcome,
+            fact_count:proof.fact_count,raw_receipt_sha256:proof.raw_receipt_sha256,drain:proof.drain})
+        }catch{return undefined}
+      }} : {}),
       cancel: async () => {
         if (cancelled || requested) return 'unconfirmed'
         cancelled = true

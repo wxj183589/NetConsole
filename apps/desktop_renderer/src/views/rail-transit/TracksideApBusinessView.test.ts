@@ -1061,7 +1061,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(platformMocks.startV2SwitchBatch).not.toHaveBeenCalled()
     await start().trigger('click')
     await flushPromises()
-    expect(platformMocks.startV2SwitchBatch).toHaveBeenCalledExactlyOnceWith({operation:'switch-lldp',targets:[
+    expect(platformMocks.startV2SwitchBatch).toHaveBeenCalledExactlyOnceWith({request_id:expect.stringMatching(/^[a-f0-9]{32}$/),operation:'switch-lldp',targets:[
       {device_id:'11',address_id:'25',role:'BACKUP',address:'192.0.2.25'},
       {device_id:'12',address_id:'22',role:'PRIMARY',address:'192.0.2.22'}]})
     expect(basket.text()).toContain('已完成 2 台交换机采集')

@@ -5,9 +5,10 @@ vi.mock('../platform/runtime', () => ({
   getPlatformAdapter: () => mocks.adapter,
 }))
 
-import { startSwitchBatch } from './v2SwitchBatch'
+import { startSwitchBatch, cancelSwitchBatch } from './v2SwitchBatch'
 
 const request = {
+  request_id:'a'.repeat(32),
   operation: 'switch-port-inventory' as const,
   targets: [
     { device_id: '9', address_id: '12', role: 'PRIMARY' as const, address: '192.0.2.12' },
@@ -75,4 +76,16 @@ it('preserves an operator cancellation returned by the desktop bridge', async ()
 it('does not invent a batch when the Electron bridge is absent', async () => {
   mocks.adapter = {}
   await expect(startSwitchBatch(request)).rejects.toThrow('当前桌面未提供正式交换机批量采集入口')
+})
+
+it('stops only the exact request and rejects invalid skipped evidence',async()=>{
+  const cancel=vi.fn().mockResolvedValue({status:'requested'})
+  mocks.adapter={startV2SwitchBatch:mocks.start,cancelV2SwitchBatch:cancel}
+  expect(await cancelSwitchBatch(request.request_id)).toEqual({status:'requested'})
+  expect(cancel).toHaveBeenCalledExactlyOnceWith(request.request_id)
+  await expect(cancelSwitchBatch('wrong')).rejects.toThrow('停止范围无效')
+  mocks.start.mockResolvedValueOnce({status:'cancelled',items:[{...request.targets[0],status:'not_submitted',task_id:'101'}]})
+  await expect(startSwitchBatch(request)).rejects.toThrow('无效结果')
+  mocks.start.mockResolvedValueOnce({status:'cancelled',items:[{...request.targets[0],status:'not_submitted'}]})
+  await expect(startSwitchBatch(request)).resolves.toMatchObject({items:[{status:'not_submitted'}]})
 })

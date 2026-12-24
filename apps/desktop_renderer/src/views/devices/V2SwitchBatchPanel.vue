@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import { getIntegerCatalogDevice, type IntegerCatalogDeviceDetail } from '../../api/v2IntegerCatalog'
-import { startSwitchBatch, type V2SwitchBatchItemResult, type V2SwitchBatchOperation, type V2SwitchBatchResult, type V2SwitchBatchTarget } from '../../api/v2SwitchBatch'
+import { startSwitchBatch, cancelSwitchBatch, type V2SwitchBatchItemResult, type V2SwitchBatchOperation, type V2SwitchBatchResult, type V2SwitchBatchTarget } from '../../api/v2SwitchBatch'
 import { getPlatformAdapter, getRuntimeConfig } from '../../platform/runtime'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
 
@@ -23,6 +23,8 @@ const message = ref('')
 const result = ref<V2SwitchBatchResult>()
 const historyTarget = ref<V2SwitchBatchItemResult>()
 const recoveryKey = ref('')
+const activeRequestId=ref<string>()
+const stopRequested=ref(false)
 const selectedAddresses = ref<Record<string, string>>({})
 type BatchAddress = Omit<V2SwitchBatchTarget, 'device_id'>
 const addresses = ref<Record<string, BatchAddress[]>>({})
@@ -42,6 +44,8 @@ function resetScope(): void {
   historyTarget.value = undefined
   state.value = 'idle'
   recoveryKey.value = ''
+  activeRequestId.value=undefined
+  stopRequested.value=false
   message.value = ''
 }
 watch(() => [props.siteId, props.launchId], resetScope)
@@ -122,6 +126,8 @@ async function start(): Promise<void> {
   const targets: V2SwitchBatchTarget[] = selectedRows().map(row => ({ device_id: row.device_id, ...selectedAddress(row.device_id)! }))
   const currentScope = () => generation === attempt && props.siteId === siteId && props.launchId === launchId
   state.value = 'loading'
+  stopRequested.value=false
+  activeRequestId.value=undefined
   message.value = ''
   result.value = undefined
   resultOperation.value = undefined
@@ -138,6 +144,10 @@ async function start(): Promise<void> {
       } catch { return { target, items: [], valid: false } }
     }))
     if (!currentScope()) return
+    if(stopRequested.value){
+      state.value='cancelled';message.value='已取消，未提交任何交换机采集目标。'
+      return
+    }
     const conflicts = checks.filter(check => !check.valid || !selectedIds.value.includes(check.target.device_id))
     if (conflicts.length) {
       for (const check of conflicts) {
@@ -148,26 +158,49 @@ async function start(): Promise<void> {
       message.value = '选定管理地址已变化，未提交任何采集任务。请重新选择有变化的地址。'
       return
     }
-    const current = await startSwitchBatch({ operation: op, targets })
+    const requestId=Array.from(crypto.getRandomValues(new Uint8Array(16)),value=>value.toString(16).padStart(2,'0')).join('')
+    activeRequestId.value=requestId
+    const current = await startSwitchBatch({request_id:requestId,operation:op,targets})
     if (!currentScope()) return
     resultOperation.value = op
     result.value = current
     state.value = current.status
-    historyTarget.value = current.items.find(item => item.status === 'observed' || item.status === 'raw_only')
+    historyTarget.value = current.items.find(item => canOpenHistory(item))
     emit('finished', current)
     message.value = current.status === 'completed'
       ? `已完成 ${current.items.length} 台交换机采集。`
       : current.status === 'partial'
         ? `已完成部分采集：${current.items.length} 台已返回结果，请到任务中心核对失败目标。`
       : current.status === 'cancelled'
-        ? '已取消，未提交任何交换机采集目标。'
+        ? current.items.length?'已结束本次停止请求，请核对已开始和未提交目标。':'已取消，未提交任何交换机采集目标。'
         : current.status === 'unconfirmed'
           ? '批量采集存在未确认目标，禁止自动重试，请先按目标恢复并核对任务历史。'
           : '批量采集未完成，未自动重试。'
   } catch (cause) {
     if (!currentScope()) return
-    state.value = 'failed'
-    message.value = cause instanceof Error ? cause.message : '交换机批量采集失败'
+    state.value = activeRequestId.value?'unconfirmed':'failed'
+    message.value = activeRequestId.value?'批量请求结果未确认；请到任务中心核对原任务，不要重复开始。':cause instanceof Error ? cause.message : '交换机批量采集失败'
+  } finally { if(currentScope()){activeRequestId.value=undefined;stopRequested.value=false} }
+}
+
+async function stop():Promise<void>{
+  if(state.value!=='loading'||stopRequested.value)return
+  stopRequested.value=true
+  const requestId=activeRequestId.value
+  const attempt=generation
+  message.value='已请求停止后续目标，等待已开始任务排空。'
+  if(!requestId)return
+  try{
+    const result=await cancelSwitchBatch(requestId)
+    if(attempt===generation&&activeRequestId.value===requestId&&result.status!=='requested'){
+      stopRequested.value=false
+      message.value='停止请求未确认，可重试本批次停止或等待真实结果。'
+    }
+  }catch{
+    if(attempt===generation&&activeRequestId.value===requestId){
+      stopRequested.value=false
+      message.value='停止请求未确认，可重试或核对任务中心。'
+    }
   }
 }
 
@@ -202,8 +235,11 @@ async function recover(item: V2SwitchBatchItemResult): Promise<void> {
   }
 }
 
+function canOpenHistory(item:V2SwitchBatchItemResult):boolean {
+  return item.status==='observed'||item.status==='raw_only'||item.status==='cancelled'&&typeof item.raw_receipt_sha256==='string'
+}
 function openHistory(item: V2SwitchBatchItemResult): void {
-  if (item.status === 'observed' || item.status === 'raw_only') historyTarget.value = item
+  if (canOpenHistory(item)) historyTarget.value = item
 }
 </script>
 
@@ -240,12 +276,13 @@ function openHistory(item: V2SwitchBatchItemResult): void {
     <button type="button" :disabled="!canStart" @click="start">
       {{ state === 'loading' ? '批量采集中…' : '开始交换机批量采集' }}
     </button>
+    <button v-if="state==='loading'" data-testid="native-switch-batch-stop" type="button" :disabled="stopRequested" @click="stop">停止本批次并等待排空</button>
     <p v-if="getRuntimeConfig().v2SwitchBatch !== true" role="status">当前桌面未提供交换机批量采集能力。</p>
     <p v-if="message" role="status">{{ message }}</p>
     <ul v-if="result?.items.length" aria-label="交换机批量采集结果">
       <li v-for="item in result.items" :key="`${item.device_id}:${item.address_id}`">
-        <span>{{ item.address }}：{{ item.status === 'observed' ? '已发布' : item.status === 'raw_only' ? '已保存原始数据' : item.status === 'unconfirmed' ? '未确认' : '失败' }} · 记录数 {{ item.fact_count ?? '—' }} · {{ item.raw_receipt_sha256 ? '原始数据已确认' : '原始数据未确认' }}<template v-if="item.reason === 'target_changed'"> · 目标已变化，请重新选择管理地址</template><template v-else-if="item.reason === 'saved_credential_unavailable'"> · 已保存凭据不可用，请配置后重试</template><template v-else-if="item.reason === 'cancelled'"> · 已停止，保留收到的原始数据</template><template v-else-if="item.reason === 'parse_failed' || item.reason === 'not_published'"> · 事实未发布</template></span>
-        <button v-if="item.status === 'observed' || item.status === 'raw_only'" type="button" data-testid="native-switch-batch-history" @click="openHistory(item)">读取该目标 History / Raw</button>
+        <span>{{ item.address }}：{{ item.status === 'observed' ? '已发布' : item.status === 'raw_only' ? '已保存原始数据' : item.status === 'unconfirmed' ? '未确认' : item.status === 'not_submitted' ? '未提交' : item.status === 'cancelled' ? '已取消' : '失败' }} · 记录数 {{ item.fact_count ?? '—' }} · {{ item.raw_receipt_sha256 ? '原始数据已确认' : '原始数据未确认' }}<template v-if="item.reason === 'target_changed'"> · 目标已变化，请重新选择管理地址</template><template v-else-if="item.reason === 'saved_credential_unavailable'"> · 已保存凭据不可用，请配置后重试</template><template v-else-if="item.reason === 'cancelled'"> · 原任务已结束，请按实际历史核对 Raw</template><template v-else-if="item.reason === 'parse_failed' || item.reason === 'not_published'"> · 事实未发布</template></span>
+        <button v-if="canOpenHistory(item)" type="button" data-testid="native-switch-batch-history" @click="openHistory(item)">读取该目标 History / Raw</button>
         <button v-else-if="item.status === 'unconfirmed'" type="button" data-testid="native-switch-batch-recover" :disabled="recoveryKey !== ''" @click="recover(item)">确认该目标排空</button>
       </li>
     </ul>

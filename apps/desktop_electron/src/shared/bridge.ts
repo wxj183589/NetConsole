@@ -65,11 +65,12 @@ export interface V2SwitchBatchTarget {
   readonly address: string
 }
 export interface V2SwitchBatchRequest {
+  readonly request_id:string
   readonly operation: V2SwitchBatchOperation
   readonly targets: readonly V2SwitchBatchTarget[]
 }
 export interface V2SwitchBatchItemResult extends V2SwitchBatchTarget {
-  readonly status: V2NativeCollectionResult['status']
+  readonly status: V2NativeCollectionResult['status'] | 'cancelled' | 'not_submitted'
   readonly reason?: 'target_changed' | 'saved_credential_unavailable' | 'cancelled' | 'parse_failed' | 'not_published'
   readonly task_id?: V2NativeCollectionResult['task_id']
   readonly session_id?: V2NativeCollectionResult['session_id']
@@ -600,6 +601,7 @@ export interface NetConsoleDesktopBridge {
   startV2OpticalBatch?(targets: readonly V2OpticalBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2AcResourceBatch?(targets: readonly V2AcResourceBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2SwitchBatch?(request: V2SwitchBatchRequest): Promise<V2SwitchBatchResult>
+  cancelV2SwitchBatch?(requestId:string):Promise<{status:'requested'|'idle'}>
   startV2MeshBatch?(request: V2MeshBatchRequest): Promise<V2MeshBatchResult>
   cancelV2MeshBatch?(): Promise<V2MeshBatchCancelResult>
   recoverV2NativeCollection?(request: V2NativeCollectionRequest): Promise<{status:"drained"|"unconfirmed"}>

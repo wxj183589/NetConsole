@@ -937,6 +937,17 @@ input.on('line',line=>{
         ||q.get('fit_ap_id')!==pending.scope.fit_ap_id||q.get('address_id')!==pending.scope.address_id){res.writeHead(403).end();return}
       return data({site_id:'8',launch_id:initial.launch_id,fit_ap_id:pending.scope.fit_ap_id,address_id:pending.scope.address_id,status:'drained'})
     }
+    if((lldp||switchPorts)&&url.pathname==='/api/v2/integer/catalog/'+pending.operation+'/collect/stop'){
+      const header=lldp?'x-netconsole-switch-request':'x-netconsole-switch-port-request'
+      if(req.method!=='POST'||req.headers[header]!==pending.id||q.get('device_id')!==pending.scope.device_id||q.get('address_id')!==pending.scope.address_id){res.writeHead(403).end();return}
+      pending.stops=(pending.stops||0)+1
+      const draining=pending.collected&&pending.uncertain&&pending.stops===1
+      res.statusCode=draining?202:200
+      return data({...base,device_id:pending.tampered?'99':pending.scope.device_id,address_id:pending.scope.address_id,operation,
+        state:draining?'RUNNING':pending.collected&&pending.uncertain?'RAW_ONLY':'CANCELLED',
+        outcome:draining?null:pending.collected&&pending.uncertain?'RAW_ONLY':'CANCELLED',fact_count:null,
+        raw_receipt_sha256:pending.collected&&pending.uncertain&&!draining?'d'.repeat(64):null,drain:draining?'DRAIN_PENDING':'DRAINED'})
+    }
     if(url.pathname==='/api/v2/integer/catalog/switch-port-inventory/collect/recover'){
       if(!pending.uncertain||pending.operation!=='switch-port-inventory'||req.method!=='POST'||req.headers['x-netconsole-switch-port-request']!==pending.id
         ||q.get('device_id')!==pending.scope.device_id||q.get('address_id')!==pending.scope.address_id){res.writeHead(403).end();return}
@@ -1114,6 +1125,17 @@ input.on('line',line=>{
     assert.equal((await failedPorts.collect()).status,'failed')
     assert.equal(await failedPorts.recover(),true)
     assert.equal((await failedPorts.collect()).status,'failed')
+    assert.equal((await failedPorts.stop()).drain,'DRAIN_PENDING')
+    const portStop=await failedPorts.stop()
+    assert.equal(portStop.drain,'DRAINED');assert.equal(portStop.state,'RAW_ONLY');assert.equal(portStop.raw_receipt_sha256,digest)
+    const stoppedBeforeCollect=await owned.prepareRuntimeCollection('switch-lldp','9','6')
+    assert.equal(await stoppedBeforeCollect.provide({username:'fixture',password:'secret',port:22}),'accepted')
+    const cancelledBeforeCollect=await stoppedBeforeCollect.stop()
+    assert.equal(cancelledBeforeCollect.state,'CANCELLED');assert.equal(cancelledBeforeCollect.drain,'DRAINED')
+    assert.deepEqual(await stoppedBeforeCollect.collect(),{status:'failed'})
+    const wrongStop=await owned.prepareRuntimeCollection('switch-lldp','9','6')
+    assert.equal(await wrongStop.provide({username:'fixture-cancelled-tamper',password:'secret',port:22}),'accepted')
+    assert.equal(await wrongStop.stop(),undefined)
     const failedAc=await owned.prepareRuntimeCollection('ac-fit-ap-resources','9','6')
     assert.equal(await failedAc.recover(),false)
     assert.equal(await failedAc.provide({username:'fixture-uncertain',password:'secret',port:22}),'accepted')

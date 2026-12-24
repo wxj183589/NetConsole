@@ -369,6 +369,20 @@ def install_exact_switch_stop_route(app, site, launch_id, *, operation, runtime_
             if (admission.operation,admission.site_id,admission.device_id,admission.address_id)!=(operation,site.site_id,device,address):
                 raise PermissionError("exact switch admission differs")
             result=runtime_owner.cancel_exact_task(scheduler,admission.task_id,admission.session_id)
+            if result["drain"]=="DRAINED" and (result.get("raw_receipt_sha256") is not None or result["state"]=="CANCELLED"):
+                # The batch result is a user-visible Raw claim, not merely an
+                # indexed task summary. Reuse the exact native proof readback.
+                try:
+                    evidence=owner.read_collection_evidence(admission.task_id)
+                    item=evidence.item
+                    digest=item.raw_receipt_sha256
+                    if (item.task_id,item.session_id,item.operation,item.outcome,item.fact_count)!=(
+                        admission.task_id,admission.session_id,admission.operation,result["outcome"],result["fact_count"]
+                    ) or type(digest) is not str or re.fullmatch(r"[a-f0-9]{64}",digest) is None:
+                        raise PermissionError("exact stopped switch Raw differs")
+                    result["raw_receipt_sha256"]=digest
+                except (OSError,RuntimeError,ValueError,DatabaseError):
+                    result["raw_receipt_sha256"]=None
         except PermissionError:
             raise HTTPException(403,"original native switch stop scope differs",headers=no_store) from None
         except (OSError,RuntimeError,ValueError,DatabaseError):

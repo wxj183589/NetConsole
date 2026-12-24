@@ -67,6 +67,15 @@ export interface AcResourceCredentialScope {
   readonly source_id: string
   readonly generation_id: string
 }
+export interface V2SwitchStopProof {
+  readonly task_id:string
+  readonly session_id:string
+  readonly state:string
+  readonly outcome:string|null
+  readonly fact_count:number|null
+  readonly raw_receipt_sha256:string|null
+  readonly drain:'DRAINED'|'DRAIN_PENDING'
+}
 export interface FitApCredentials { port: number; username: string; password: string }
 export interface LocalSshCredentialScope {
   readonly site_id: string
@@ -196,6 +205,7 @@ export interface OwnedPersistentCatalog {
     provideSaved(saved: LocalSshCredentialScope): Promise<'accepted' | 'failed' | 'unconfirmed'>
     collect(): Promise<V2NativeCollectionResult>
     recover?(allowPrepared?: boolean): Promise<boolean>
+    stop?(): Promise<V2SwitchStopProof|undefined>
     cancel(): Promise<'cancelled' | 'failed' | 'unconfirmed'>
   }>
   close(): Promise<void>

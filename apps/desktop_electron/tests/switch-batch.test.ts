@@ -69,7 +69,7 @@ describe('switch batch Electron admission waves', () => {
 
 import { runConfirmedSwitchTarget } from '../src/main/switch-batch'
 import { createPersistentNativeCollectionScope } from '../scripts/persistent-shell-scope.mjs'
-import type { LocalSshCredentialScope, SwitchCredentialScope } from '../scripts/persistent-catalog-launch.mjs'
+import type { LocalSshCredentialScope, SwitchCredentialScope, V2SwitchStopProof } from '../scripts/persistent-catalog-launch.mjs'
 
 const siteId='9',launchId='a'.repeat(32)
 const selected={...targets[0]!,role:'BACKUP' as const}
@@ -78,7 +78,8 @@ function fixtures(){
   const scope:SwitchCredentialScope={...selected,site_id:siteId,launch_id:launchId,source_id:'1',generation_id:'2',local_device_id:'3'}
   const prepared={scope,provide:vi.fn(async()=> 'accepted' as const),
     provideSaved:vi.fn(async()=> 'accepted' as const),cancel:vi.fn(async()=> 'cancelled' as const),
-    collect:vi.fn(async()=>({status:'observed' as const,task_id:'101',session_id:'201',fact_count:1,raw_receipt_sha256:'a'.repeat(64)}))}
+    stop:vi.fn<()=>Promise<V2SwitchStopProof|undefined>>(),
+    collect:vi.fn<()=>Promise<import('../src/shared/bridge').V2NativeCollectionResult>>(async()=>({status:'observed',task_id:'101',session_id:'201',fact_count:1,raw_receipt_sha256:'a'.repeat(64)}))}
   const owned={siteId,launchId,localSshStatus:vi.fn(async()=>saved),prepareRuntimeCollection:vi.fn(async()=>prepared)}
   return {owned,prepared,saved}
 }
@@ -134,4 +135,63 @@ it('keeps original single private preparation fence while two actual captures ov
   expect(max).toBe(2)
   expect(results.status).toBe('completed')
   expect(scope.busyForFile()).toBe(false)
+})
+
+it('stops before the second serialized target is prepared and marks later waves not submitted',async()=>{
+  const controller=new AbortController()
+  const run=vi.fn(async(_target,admitted?:()=>void)=>{
+    controller.abort()
+    admitted?.()
+    return {status:'cancelled' as const,task_id:'101',session_id:'201',drainConfirmed:true}
+  })
+  const result=await runSwitchBatchInWaves(targets,run,true,controller.signal)
+  expect(run).toHaveBeenCalledOnce()
+  expect(result).toMatchObject({status:'cancelled',items:[{status:'cancelled',task_id:'101'},{status:'not_submitted'},{status:'not_submitted'}]})
+  expect(result.items[0]).not.toHaveProperty('drainConfirmed')
+  expect(result.items[2]).not.toHaveProperty('task_id')
+})
+
+it('requests the exact active stop, preserves native Raw-only evidence and leaves no stale shell fence',async()=>{
+  const controller=new AbortController(),{owned,prepared}=fixtures()
+  const first:V2SwitchStopProof={task_id:'101',session_id:'201',state:'RUNNING',outcome:null,fact_count:null,raw_receipt_sha256:null,drain:'DRAIN_PENDING'}
+  const final:V2SwitchStopProof={...first,state:'RAW_ONLY',outcome:'RAW_ONLY',raw_receipt_sha256:'b'.repeat(64),drain:'DRAINED'}
+  let finish!:(value:any)=>void
+  prepared.collect.mockReturnValue(new Promise(resolve=>{finish=resolve}))
+  prepared.stop.mockResolvedValueOnce(first).mockResolvedValueOnce(final)
+  const shell=createPersistentNativeCollectionScope()
+  const ticket=shell.reserve(selected.device_id,{operation:'switch-lldp',addressId:selected.address_id})
+  const collected=runConfirmedSwitchTarget('switch-lldp',selected,owned,()=>true,recover=>{ticket.captureStarted(recover);controller.abort()},controller.signal)
+  ticket.attach(collected)
+  await vi.waitFor(()=>expect(prepared.stop).toHaveBeenCalledOnce())
+  finish({status:'failed'})
+  const result=await collected
+  ticket.finish(result.status,result.drainConfirmed)
+  expect(result).toMatchObject({status:'raw_only',task_id:'101',session_id:'201',raw_receipt_sha256:'b'.repeat(64),drainConfirmed:true})
+  expect(prepared.stop).toHaveBeenCalledTimes(2)
+  expect(prepared.cancel).not.toHaveBeenCalled()
+  expect(shell.busyForFile()).toBe(false)
+})
+
+it('a stopped preflight never collects and a confirmed native cancellation clears the exact shell ticket',async()=>{
+  const controller=new AbortController(),{owned,prepared}=fixtures()
+  prepared.provideSaved.mockImplementation(async()=>{controller.abort();return 'accepted'})
+  prepared.stop.mockResolvedValue({task_id:'101',session_id:'201',state:'CANCELLED',outcome:'CANCELLED',fact_count:null,raw_receipt_sha256:null,drain:'DRAINED'})
+  const shell=createPersistentNativeCollectionScope()
+  const ticket=shell.reserve(selected.device_id,{operation:'switch-lldp',addressId:selected.address_id})
+  const pending=runConfirmedSwitchTarget('switch-lldp',selected,owned,()=>true,recover=>ticket.captureStarted(recover),controller.signal)
+  ticket.attach(pending)
+  const result=await pending
+  ticket.finish(result.status,result.drainConfirmed)
+  expect(result).toEqual({status:'cancelled',task_id:'101',session_id:'201',reason:'cancelled',drainConfirmed:true})
+  expect(prepared.collect).not.toHaveBeenCalled()
+  expect(shell.busyForFile()).toBe(false)
+})
+
+it('keeps a drained LLDP CANCELLED task and its verified Raw, instead of recasting it as RAW_ONLY',async()=>{
+  const controller=new AbortController(),{owned,prepared}=fixtures()
+  prepared.collect.mockResolvedValue({status:'raw_only' as const,task_id:'101',session_id:'201',fact_count:null,raw_receipt_sha256:'c'.repeat(64)})
+  prepared.stop.mockResolvedValue({task_id:'101',session_id:'201',state:'CANCELLED',outcome:'CANCELLED',fact_count:null,
+    raw_receipt_sha256:'c'.repeat(64),drain:'DRAINED'})
+  const result=await runConfirmedSwitchTarget('switch-lldp',selected,owned,()=>true,()=>controller.abort(),controller.signal)
+  expect(result).toEqual({status:'cancelled',task_id:'101',session_id:'201',reason:'cancelled',raw_receipt_sha256:'c'.repeat(64),drainConfirmed:true})
 })
