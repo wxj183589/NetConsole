@@ -817,6 +817,14 @@ const nativeColumns: NcTableColumn<NativeTracksideRow>[] = TRACKSIDE_AP_COLUMNS.
 const nativeRowKey = (row: NativeTracksideRow) => String(row.fit_ap_id)
 const nativeDetailVisible = ref(false)
 const nativeDetailRow = ref<NativeTracksideRow>()
+const nativeLldpHistoryTarget = ref<{ deviceId: string; addressId: string; name: string }>()
+watch(nativeDetailRow, row => {
+  if (!row) nativeLldpHistoryTarget.value = undefined
+  else if (row.association_state === 'reported_ip_match' && row.switch_device_id != null && row.switch_address_id != null) {
+    nativeLldpHistoryTarget.value = { deviceId: tracksideApId(row.switch_device_id),
+      addressId: tracksideApId(row.switch_address_id), name: row.device_name || '未知名称' }
+  }
+}, { flush: 'sync' })
 const nativeDetail = ref<IntegerCatalogDeviceDetail>()
 const nativeDetailLoading = ref(false)
 const nativeDetailError = ref('')
@@ -3043,11 +3051,13 @@ onBeforeUnmount(() => {
           <el-button @click="loadNativeLldp()">返回首页</el-button>
           <el-button :disabled="nativeLldpPage.next_cursor === null" @click="nativeLldpPage.next_cursor !== null && loadNativeLldp(nativeLldpPage.next_cursor)">下一页</el-button>
         </template>
-        <V2CollectionHistoryPanel
-          v-if="nativeHistorySiteId && nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null"
-          :key="`trackside-switch-lldp-${nativeDetailRow.switch_device_id}-${nativeDetailRow.switch_address_id}-${nativeLldpHistoryRevision}`"
-          :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="SWITCH_LLDP"
-          :device-id="nativeDetailRow.switch_device_id" :address-id="nativeDetailRow.switch_address_id" />
+        <template v-if="nativeHistorySiteId && nativeLldpHistoryTarget">
+          <p v-if="nativeDetailRow.association_state !== 'reported_ip_match'">此前已核实的 LLDP 历史目标：{{ nativeLldpHistoryTarget.name }}</p>
+          <V2CollectionHistoryPanel
+            :key="`trackside-switch-lldp-${nativeLldpHistoryTarget.deviceId}-${nativeLldpHistoryTarget.addressId}-${nativeLldpHistoryRevision}`"
+            :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="SWITCH_LLDP"
+            :device-id="nativeLldpHistoryTarget.deviceId" :address-id="nativeLldpHistoryTarget.addressId" />
+        </template>
         <el-alert v-if="nativeDetailError" :title="nativeDetailError" type="warning" :closable="false" />
         <p v-if="nativeDetailLoading">正在读取 AP 资料…</p>
         <template v-else-if="nativeDetail">
