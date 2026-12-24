@@ -2589,8 +2589,8 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
     assert rows==[] and [item[0] for item in history_rows]==(["DRAIN_UNCONFIRMED"]*(2 if case=="bounded" else 1) if case in {"bound","bounded"} else [])
 
 
-@pytest.mark.parametrize("one_shot",[False,True])
-def test_ground_single_syslog_plan_stops_exact_run_without_closing_launch(monkeypatch,tmp_path,enrolled,one_shot):
+@pytest.mark.parametrize("one_shot,independent_during_cycle",[(False,False),(True,False),(False,True)])
+def test_ground_single_syslog_plan_stops_exact_run_without_closing_launch(monkeypatch,tmp_path,enrolled,one_shot,independent_during_cycle):
     from hashlib import sha256
     import sqlite3
     from netconsole.application.rail_transit import (
@@ -2627,6 +2627,24 @@ def test_ground_single_syslog_plan_stops_exact_run_without_closing_launch(monkey
         rev=client.get(path+"syslog/config",params=scope,headers=headers).json()["saved_listener"]["revision"]
         saved=client.put(path+"syslog/config",params=scope,headers=headers,json={**config.as_settings(),"expected_revision":rev})
         assert saved.status_code==200,saved.text
+        if independent_during_cycle:
+            plan={"quick_ping_targets":[chosen],"heartbeat_targets":[],"syslog":False,"syslog_revision":None,"period_seconds":3600}
+            started=client.post(path+"unattended/start",params=scope,headers=headers,json=plan)
+            assert started.status_code==202
+            _wait(lambda:client.get(path+"unattended/status",params=scope,headers=headers).json()["cycle"]["rounds_completed"]==1)
+            previous=client.get(path+"unattended/status",params=scope,headers=headers).json()
+            assert previous["cycle"]["active"] and previous["cycle"]["syslog_ownership"]=="NONE"
+            assert client.post(path+"syslog/reopen",params=scope,headers=headers).status_code==200
+            assert client.get(path+"unattended/status",params=scope,headers=headers).json()["cycle"]["active"]
+            payload=b"<34>Dec 22 12:00:00 host independent-during-finite-cycle"
+            with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:udp.sendto(payload,("127.0.0.1",config.port))
+            _wait(lambda:client.get(path+"syslog/status",params=scope,headers=headers).json()["traffic"]["UDP"]["raw_confirmed_records"]==1)
+            _wait(lambda:client.post(path+"unattended/cycle/stop",params=scope,headers=headers,json={"generation":previous["cycle"]["generation"]}).status_code==200)
+            assert client.get(path+"syslog/status",params=scope,headers=headers).json()["state"]=="RUNNING"
+            _wait(lambda:client.post(path+"unattended/stop",params=scope,headers=headers).status_code==200)
+            with sqlite3.connect(leaf/"history.sqlite3") as db:
+                assert db.execute("SELECT raw_sha256 FROM syslog_facts").fetchall()==[(sha256(payload).hexdigest(),)]
+            return
         plan={"quick_ping_targets":[chosen] if one_shot else [],"heartbeat_targets":[],"syslog":True,
               "syslog_revision":saved.json()["saved_listener"]["revision"]}
         started=client.post(path+"unattended/start",params=scope,headers=headers,json=plan)

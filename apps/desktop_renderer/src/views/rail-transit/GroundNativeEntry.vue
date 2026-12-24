@@ -208,13 +208,17 @@ const unattendedStartBlocked = computed(() => {
   return aggregatePending.value || !!status?.aggregate_request_pending || (!!status?.cycle?.active || !!status?.cycle?.local_stop_pending) || unattendedBusy.value === 'stop' || status?.state !== 'OPEN'
     || unattendedStopRequestedFor.value === `${status.site_id}/${status.launch_id}`
 })
-function independentStartBlocked(owner:'quick_ping'|'heartbeat'):boolean {
+function independentStartBlocked(owner:'quick_ping'|'heartbeat'|'syslog'):boolean {
   if(!unattendedStartBlocked.value)return false
   const status=unattendedStatus.value
   if(!status||status.state!=='OPEN'||aggregatePending.value||status.aggregate_request_pending||unattendedBusy.value==='stop'
     ||stopRequestedForCurrentScope.value||(!status.cycle?.active&&!status.cycle?.local_stop_pending))return true
   // Only the current Host reservation releases the independent page;
   // unknown/older status contracts remain conservatively blocked.
+  if(owner==='syslog'){
+    const ownership=status.cycle?.syslog_ownership
+    return ownership!=='NONE'&&ownership!=='RETAINED_INDEPENDENT'
+  }
   const reserved=status.aggregate_reserved_owners
   return !reserved||reserved.includes(owner)
 }
@@ -354,6 +358,8 @@ async function changeTab(tab: string | number) {
       <button type="button" :disabled="!unattendedCanStop" data-testid="v2-unattended-stop" @click="stopUnattended">{{ unattendedStatus?.state === 'DRAIN_PENDING' ? '继续确认排空' : !unattendedStatus&&stopRequestedForCurrentScope ? '重试停止确认' : '停止本局点全部采集并排空' }}</button>
       <span v-if="unattendedStatus?.state === 'DRAIN_PENDING'">已提交停止，仍有所有者排空未确认；请继续确认。</span>
       <span v-if="unattendedStatus?.state === 'DRAIN_FAILED'">排空或持久化终态未确认成功；不可重新启动此运行。</span>
+      <span v-if="unattendedStatus?.state === 'DRAINED'" data-testid="v2-reopen-current-site-hint">全部采集已排空。如需再次采集，请在“局点 → 重新打开当前局点（已停止采集）”执行；原数据会保留。</span>
+
       <button type="button" data-testid="v2-unattended-open-replay" @click="openHistoryReplay">打开 History / Raw 回放</button>
     </div>
     <GroundNativeResources v-if="aggregateScope" :scope="aggregateScope"/>
@@ -422,7 +428,7 @@ async function changeTab(tab: string | number) {
         :endpoint-radio-tooltip="endpointRadioTooltip" :control-source-label="groundControlSourceLabel" />
     </el-tab-pane>
     <el-tab-pane name="syslog" :label="t('ground.syslog', 'Syslog 日志')">
-      <Syslog v-if="props.initialTab === 'syslog'" native-only :native-start-blocked="unattendedStartBlocked" :active="active" />
+      <Syslog v-if="props.initialTab === 'syslog'" native-only :native-start-blocked="independentStartBlocked('syslog')" :active="active" />
     </el-tab-pane>
     <el-tab-pane name="ac-mesh-link" :label="t('ground.ac_mesh_link', 'AC-Mesh-Link')">
       <AcMesh v-if="props.initialTab === 'ac-mesh-link'" native-only :native-start-blocked="unattendedStartBlocked" />
