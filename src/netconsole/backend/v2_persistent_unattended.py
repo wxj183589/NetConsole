@@ -141,9 +141,9 @@ class UnattendedCycleOwner:
             self._last = []
             self._fault = None
             self._state = "RUNNING"
-            thread = self._thread = Thread(target=self._run, args=(execute_round,), daemon=True,
-                                           name="native-unattended-continuation")
             try:
+                thread = self._thread = Thread(target=self._run, args=(execute_round,), daemon=True,
+                                               name="native-unattended-continuation")
                 thread.start()
             except BaseException:
                 self._thread = None
