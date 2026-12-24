@@ -2,12 +2,14 @@
 import { computed,ref,shallowRef,watch,onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
 import { ApiRequestError } from '../../api/client'
-import { createDeviceBatchImport,previewDeviceBatchImport,readDeviceImportWorkbook,type DeviceBatchDestination,type DeviceImportPreview } from '../../api/v2DeviceInventory'
+import { createDeviceBatchImport,previewDeviceBatchImport,readDeviceImportWorkbook,type DeviceBatchDestination,type DeviceImportPreview,type DeviceImportRow } from '../../api/v2DeviceInventory'
 import { getIntegerRuntimeReady,type IntegerCatalogOrganization } from '../../api/v2IntegerCatalog'
 import { getRuntimeConfig } from '../../platform/runtime'
 import { identity,inventoryDeviceBatchCreateReady } from './deviceInventoryIdentity'
 import { useConfirm } from '../../components/feedback/useConfirm'
 import { t } from '../../i18n/runtime'
+import NcDataTable from '../../components/table/NcDataTable.vue'
+import type { NcTableColumn } from '../../components/table/NcTableColumn'
 const props=defineProps<{modelValue:boolean;expectedSiteId:string;expectedLaunchId:string;destinations:{row:IntegerCatalogOrganization;label:string;valid:boolean}[]}>()
 const emit=defineEmits<{'update:modelValue':[boolean];created:[number]}>()
 const {confirm}=useConfirm()
@@ -17,9 +19,17 @@ const workbookFile=shallowRef<File>(),sheets=ref<string[]>([]),selectedSheet=ref
 const fileInput=ref<HTMLInputElement>()
 const result=shallowRef<DeviceImportPreview>(),busy=ref(false),error=ref(''),notice=ref('')
 const snapshot=shallowRef<{site:string;launch:string;text:string;destination:DeviceBatchDestination|null;label:string;digest:string;inputKey:string}>()
+type ReceiptRow=DeviceImportRow&{device_id:string}
+const confirmed=shallowRef<{label:string;rows:ReceiptRow[]}>()
+const receiptColumns=computed<NcTableColumn<ReceiptRow>[]>(()=>[
+  {key:'line',label:t('devices.batch.receipt_line','来源行'),valueType:'number'},
+  {key:'device_id',label:t('devices.batch.receipt_id','设备 ID'),valueType:'text',minWidth:190},
+  {key:'name',label:t('devices.batch.receipt_name','设备名称'),valueType:'name'},
+  {key:'primary_address',label:t('devices.batch.receipt_address','主地址'),valueType:'ip'},
+])
 let generation=0
 function active(site:string,launch:string,stamp:number){const r=getRuntimeConfig().integerPersistentReadOnly;return props.modelValue&&generation===stamp&&props.expectedSiteId===site&&props.expectedLaunchId===launch&&r?.siteId===site&&r.launchId===launch}
-function reset(){generation++;busy.value=false;result.value=undefined;snapshot.value=undefined;text.value=emptyTable;sourceFile.value='';workbookFile.value=undefined;sheets.value=[];selectedSheet.value='';if(fileInput.value)fileInput.value.value='';destination.value='';error.value='';notice.value=''}
+function reset(){generation++;busy.value=false;confirmed.value=undefined;result.value=undefined;snapshot.value=undefined;text.value=emptyTable;sourceFile.value='';workbookFile.value=undefined;sheets.value=[];selectedSheet.value='';if(fileInput.value)fileInput.value.value='';destination.value='';error.value='';notice.value=''}
 watch(()=>[props.modelValue,props.expectedSiteId,props.expectedLaunchId],reset)
 onBeforeUnmount(()=>generation++)
 function chosen(){
@@ -98,9 +108,13 @@ async function submit(){
     if(snapshot.value!==saved||inputKey.value!==saved.inputKey)throw Error('表格或目标组织已变化，请重新预览。')
     if(!inventoryDeviceBatchCreateReady(ready,saved.site,saved.launch))throw Error('导入能力失效')
     dispatched=true
+    confirmed.value=undefined
     const receipt=await createDeviceBatchImport(saved.site,saved.launch,saved.text,saved.destination,saved.digest)
     if(!active(saved.site,saved.launch,stamp))return
-    if(identity(receipt.site_id)!==saved.site||receipt.launch_id!==saved.launch||receipt.rows.length!==prior.rows.length||new Set(receipt.rows.map(r=>identity(r.device_id))).size!==prior.rows.length||receipt.rows.some((r,i)=>r.line!==prior.rows[i].line||r.name!==prior.rows[i].name||r.kind!==prior.rows[i].kind||r.primary_address!==prior.rows[i].primary_address||r.backup_address!==prior.rows[i].backup_address))throw Error('新增设备回执未核实')
+    if(identity(receipt.site_id)!==saved.site||receipt.launch_id!==saved.launch||!Array.isArray(receipt.rows)||receipt.rows.length!==prior.rows.length)throw Error('新增设备回执未核实')
+    const rows=receipt.rows.map(r=>({...r,device_id:identity(r.device_id)}))
+    if(new Set(rows.map(r=>r.device_id)).size!==rows.length||rows.some((r,i)=>!r.device_id||r.line!==prior.rows[i].line||r.name!==prior.rows[i].name||r.kind!==prior.rows[i].kind||r.primary_address!==prior.rows[i].primary_address||r.backup_address!==prior.rows[i].backup_address))throw Error('新增设备回执未核实')
+    confirmed.value={label:saved.label,rows}
     notice.value=`已独立读回 ${receipt.rows.length} 台新建设备，未覆盖既有设备。`;snapshot.value=undefined;result.value=undefined;ElMessage.success(notice.value);emit('created',receipt.rows.length)
   }catch(cause){if(active(saved.site,saved.launch,stamp)){
     if(cause instanceof ApiRequestError&&cause.code==='DEVICE_IMPORT_REJECTED'&&Array.isArray(cause.details.errors)){
@@ -125,6 +139,11 @@ async function submit(){
       <ul><li v-for="(e,i) in result.errors" :key="i">第 {{e.line}} 行：{{e.message}}</li></ul>
       <el-table v-if="result.rows.length" :data="result.rows" max-height="320"><el-table-column prop="line" label="来源行"/><el-table-column prop="name" label="名称"/><el-table-column prop="kind" label="类型"/><el-table-column prop="primary_address" label="主地址"/><el-table-column prop="backup_address" label="备用地址"/></el-table>
     </template>
+    <section v-if="confirmed" data-testid="batch-import-receipt">
+      <h3>{{t('devices.batch.receipt_title','最近一次已核实的导入回执')}}</h3>
+      <p>{{t('devices.batch.receipt_destination','目标组织：')}} {{confirmed.label}}</p>
+      <NcDataTable table-id="v2-device-import-receipt" route-key="/devices/batch-import-receipt" :data="confirmed.rows" :columns="receiptColumns" row-key="device_id" :max-height="240" />
+    </section>
     <template #footer><el-button :disabled="busy" @click="emit('update:modelValue',false)">关闭</el-button><el-button data-testid="batch-import-preview" :disabled="busy||inputKey===null" @click="preview">预览校验</el-button><el-button data-testid="batch-import-confirm" :disabled="!canConfirm" type="primary" @click="submit">确认新建</el-button></template>
   </el-dialog>
 </template>
