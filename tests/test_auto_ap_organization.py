@@ -132,6 +132,23 @@ def test_physical_relation_is_hidden_when_ap_identity_is_retired(tmp_path: Path)
     ) == []
 
 
+def test_current_physical_relation_is_hidden_when_switch_is_missing(tmp_path: Path) -> None:
+    database, _entity, switch, _other = _fixture(tmp_path)
+    service = AutomaticApOrganizationService(database)
+    service.sync("hzl10", device_uuid=switch, complete_snapshot=True)
+
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE rail_infra_relation_state SET target_uid='missing-switch' "
+            "WHERE relation_type='ap_physical'"
+        )
+        conn.commit()
+
+    assert RailInfrastructureRepository(database).ap_physical_relations(
+        statuses={"current"}
+    ) == []
+
+
 def test_depot_lldp_is_included_in_physical_relation_scope(tmp_path: Path) -> None:
     database, _entity, _switch, other = _fixture(tmp_path)
     now = "2026-12-10T00:00:00Z"
