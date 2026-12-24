@@ -17,6 +17,7 @@ class PairDriver:
         self.open_handles = set()
         self.events = []
         self.raw_readback_fault = False
+        self.receipt_readback_fault = False
         self.receipt_flush_fault = False
 
     def open_checked(self, path, held, **kwargs):
@@ -43,6 +44,8 @@ class PairDriver:
         name = handle[0]
         self.events.append(("read", name))
         if name == "1.raw" and self.raw_readback_fault:
+            return b"changed"
+        if name == "1.receipt" and self.receipt_readback_fault:
             return b"changed"
         return self.contents[name][:size]
 
@@ -80,6 +83,18 @@ def test_pair_reopens_verified_raw_before_receipt_and_verifies_final_readback():
     assert [(operation, name) for operation, name in pair.events if operation != "open"] == [
         ("flush", "1.raw"), ("read", "1.raw"), ("flush", "1.receipt"), ("read", "1.receipt"),
     ]
+    assert not pair.open_handles
+
+
+def test_pair_receipt_readback_mismatch_fails_after_raw_and_receipt_are_preserved():
+    pair = PairDriver()
+    pair.receipt_readback_fault = True
+
+    with pytest.raises(ValueError, match="flushed receipt readback mismatch"):
+        pair.publish()
+
+    assert pair.contents == {"1.raw": b"raw", "1.receipt": b"proof"}
+    assert pair.events[-1] == ("read", "1.receipt")
     assert not pair.open_handles
 
 
