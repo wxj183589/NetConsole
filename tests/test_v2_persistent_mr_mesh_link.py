@@ -1260,6 +1260,56 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert TestClient(app).get(raw_url,params=raw_params|{"device_id":"999"}).status_code==403
             assert TestClient(app).get(history_url,params=history_params|{"role":"PRIMARY"}).status_code==403
             assert TestClient(app).post(f"/api/v2/integer/catalog/{route}/collect",params=params,headers={header:dispatch_id}).status_code in (403,503)
+            # Two independent verified commands with identical receipt time
+            # and identical reported device rows remain distinct by task/ordinal.
+            monkeypatch.setattr(dispatch,"time_ns",lambda:observed)
+            second_dispatch="e"*32
+            second_scope=owner.prepare(old_slot.target.device_id,old_slot.target.address_id,second_dispatch)
+            owner.provide(second_dispatch,second_scope,22,"fixture","secret")
+            second=TestClient(app).post(f"/api/v2/integer/catalog/{route}/collect",params=params,headers={header:second_dispatch})
+            assert second.status_code==200 and second.json()["task_id"]!=result.json()["task_id"]
+            first_page=TestClient(app).get(history_url,params=history_params|{"limit":1}).json()
+            assert first_page["has_more"] and len(first_page["items"])==1
+            cursor=first_page["next_cursor"]
+            second_page=TestClient(app).get(history_url,params=history_params|{"limit":1,
+                "after_ns":cursor["received_ns"],"after_task_id":str(cursor["task_id"])}).json()
+            assert not second_page["has_more"] and len(second_page["items"])==1
+            assert [r["task_id"] for r in first_page["items"]]==[result.json()["task_id"]]
+            assert [r["task_id"] for r in second_page["items"]]==[second.json()["task_id"]]
+            assert first_page["items"][0]["observations"]==second_page["items"][0]["observations"]
+            # Normal unsupported command response must remain discoverable in
+            # the same selected device's separate, non-Facts history after restart.
+            payload=f"<MR>{command}\n% Unrecognized command\n<MR>\n".encode()
+            third_dispatch="f"*32
+            third_scope=owner.prepare(old_slot.target.device_id,old_slot.target.address_id,third_dispatch)
+            owner.provide(third_dispatch,third_scope,22,"fixture","secret")
+            third=TestClient(app).post(f"/api/v2/integer/catalog/{route}/collect",params=params,headers={header:third_dispatch})
+            assert third.status_code==200 and third.json()["status"]=="raw_only",third.text
+            owner.request_shutdown();assert owner.shutdown_drained
+            cold_launch="1"*32
+            cold_runtime=runtime.ProductRuntimeAdmission(selection,receipt,cold_launch)
+            cold_app=FastAPI()
+            cold_app.middleware("http")(desktop)
+            install_runtime_mr_history(cold_app,cold_runtime,lease_active=lambda:True)
+            cold_scope=history_params|{"requested_launch_id":cold_launch}
+            with TestClient(cold_app) as cold:
+                facts=cold.get(history_url,params=cold_scope)
+                assert facts.status_code==200 and len(facts.json()["items"])==2,facts.text
+                raw_page=cold.get(history_url,params=cold_scope|{"outcome":"RAW_ONLY"})
+                assert raw_page.status_code==200,raw_page.text
+                assert raw_page.json()["evidence"]=="NATIVE_LOCAL_SOURCE_TASKS_RAW_ONLY_RECONCILED"
+                original,=raw_page.json()["items"]
+                assert original["task_id"]==third.json()["task_id"]
+                assert original["observation_semantics"]=="RAW_ONLY_UNPARSED" and original["observations"]==[]
+                assert original["raw_sha256"]==sha256(payload).hexdigest()
+                cold_raw=f"{history_url}/{original['task_id']}/raw"
+                cold_raw_scope=params|{"requested_launch_id":cold_launch,"role":"BACKUP"}
+                restored=cold.get(cold_raw,params=cold_raw_scope)
+                assert restored.status_code==200 and restored.content==payload,restored.text
+                assert cold.get(cold_raw,params=cold_raw_scope|{"role":"PRIMARY"}).status_code==403
+                (site.directory/"raw"/original["raw_locator"]).write_bytes(b"tampered")
+                assert cold.get(cold_raw,params=cold_raw_scope).status_code==503
+                assert cold.get(history_url,params=cold_scope|{"outcome":"RAW_ONLY"}).status_code==503
             return
         assert [row["reported_link_state"] for row in item["observations"]]==["Active(ax)","Standby(a)"]
         assert history.json()["has_more"] is False
