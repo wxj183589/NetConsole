@@ -398,3 +398,111 @@ def test_zte_first_read_timeout_is_not_swallowed():
             raise ReadTimeout("synthetic first command timed out")
     with pytest.raises(ReadTimeout):
         raw._capture_zte_lldp(Unavailable(), ResourceBudget(), lambda: ResourceSample(disk_free_bytes=1<<40), Event())
+
+
+def test_native_lldp_cold_current_refuses_unconfirmed_projection(ordinary,monkeypatch):
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task,read_collection_raw_evidence
+    f=ordinary;site=f.site
+    device=site.register_device("Switch at interruption",kind="switch")
+    address=site.register_management_address(device,"PRIMARY","192.0.2.81")
+    write_device_metadata(site,device,vendor="H3C",model=None,serial=None,expected_updated_at_ns=None)
+    for module in (raw,fixed):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",admission.pin_persistent_windows_root)
+        monkeypatch.setattr(module,"_reserve_persistent_v2_collector",admission._reserve_persistent_v2_collector)
+    monkeypatch.setattr(raw,"runtime_mode",lambda:RuntimeMode.DESKTOP)
+    original=raw._publish_approved_empty_pair
+    monkeypatch.setattr(raw,"_publish_approved_empty_pair",lambda *a,**kw:original(*a,**kw,write_and_flush=lambda p,b:p.write_bytes(b)))
+    class Host:
+        host="192.0.2.81"
+        def send_command_timing(self,command,**kw):return (_HEADER+_ROW+_END).decode()
+    @contextmanager
+    def session(slot,*,credential_provider,**kw):
+        assert credential_provider(slot).slot==slot and kw["vendor"]=="H3C"
+        yield Host()
+    monkeypatch.setattr(fixed,"open_native_switch_ssh_session",session)
+    @contextmanager
+    def live_scope(enrollment,**kwargs):
+        view=_ReadOnlySite(site.directory,site.site_id,Event(),domains=("static",))
+        try:yield view
+        finally:view.closed.set()
+    monkeypatch.setattr(product,"open_pinned_live_static_catalog_scope",live_scope)
+    budget=ResourceBudget()
+    def new_owner(runtime):
+        return ProductRuntimeSwitchLldpCoordinator(runtime,"SWITCH_LLDP",budget=budget,
+            sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+    def prepare(owner,token):
+        selected=owner.prepare(device,address,token)
+        owner.provide(token,selected,22,"fixture","synthetic")
+    owner=new_owner(f.runtime)
+    def open_app(runtime,coord):
+        return product.open_v2_persistent_catalog(runtime.enrollment,session_token="b"*32,launch_id=runtime.launch_id,
+            live_static_enrollment=runtime.live_static_enrollment,runtime_admission=runtime,
+            runtime_finite_owners={"SWITCH_LLDP":coord})
+    path="/api/v2/integer/catalog/switch-lldp"
+    params={"site_id":str(site.site_id),"requested_launch_id":f.launch,"device_id":str(device),"address_id":str(address)}
+    headers={DESKTOP_SESSION_HEADER:"b"*32}
+    prepare(owner,"b"*32)
+    with open_app(f.runtime,owner) as app,TestClient(app) as client:
+        first=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-switch-request":"b"*32})
+        assert first.status_code==200 and first.json()["status"]=="observed",first.text
+        first_task=int(first.json()["task_id"])
+        current=client.get(path,params=params,headers=headers)
+        assert current.json()["status"]=="observed"
+        with f.runtime.hold_site() as (native_site,_,__):
+            prior=read_collection_raw_evidence(native_site,first_task)
+        # Keep the original valid Raw receipt/count; tamper only reported
+        # Dynamic neighbor content and ensure the normal reader rejects it.
+        with closing(site._open("dynamic",writable=True)) as db,db:
+            original_json=db.execute("SELECT neighbors_json FROM switch_lldp_current WHERE device_id=? AND address_id=?",(device,address)).fetchone()[0]
+            altered=json.loads(original_json);altered[0]["neighbor_sysname"]="UNOBSERVED"
+            db.execute("UPDATE switch_lldp_current SET neighbors_json=? WHERE device_id=? AND address_id=?",
+                (json.dumps(altered,sort_keys=True,separators=(",",":")),device,address))
+        try:
+            assert client.get(path,params=params,headers=headers).status_code==503
+        finally:
+            with closing(site._open("dynamic",writable=True)) as db,db:
+                db.execute("UPDATE switch_lldp_current SET neighbors_json=? WHERE device_id=? AND address_id=?",(original_json,device,address))
+        raw_path=site.directory/"raw"/prior[0].raw_locator
+        raw_path.write_bytes(b"modified synthetic LLDP")
+        try:
+            assert client.get(path,params=params,headers=headers).status_code==503
+        finally:
+            raw_path.write_bytes(prior[1])
+        assert client.get(path,params=params,headers=headers).json()==current.json()
+        publish=fixed.publish_native_switch_lldp
+        def commit_then_fail(projection):
+            assert publish(projection)==1
+            raise OSError("injected post-projection interruption")
+        monkeypatch.setattr(fixed,"publish_native_switch_lldp",commit_then_fail)
+        prepare(owner,"c"*32)
+        failed=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-switch-request":"c"*32})
+        assert failed.status_code==200 and failed.json()["status"]=="raw_only",failed.text
+        failed_task=int(failed.json()["task_id"])
+        with f.runtime.hold_site() as (native_site,_,__):
+            assert read_collection_task(native_site,failed_task).state=="RAW_ONLY"
+            retained=read_collection_raw_evidence(native_site,failed_task)
+            assert retained[0].outcome=="RAW_ONLY" and retained[1]
+        with closing(site._open("dynamic")) as db:
+            assert db.execute("SELECT evidence FROM switch_lldp_current WHERE device_id=? AND address_id=?",(device,address)).fetchone()==(retained[0].raw_receipt_sha256,)
+    reopened=admission.ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,"d"*32)
+    cold=new_owner(reopened)
+    before={p:p.read_bytes() for p in site.directory.rglob("*") if p.is_file()}
+    with open_app(reopened,cold) as app,TestClient(app) as client:
+        response=client.get(path,params=params|{"requested_launch_id":reopened.launch_id},headers=headers)
+        assert response.status_code==503,response.text
+        with reopened.hold_site() as (native_site,_,__):
+            assert read_collection_raw_evidence(native_site,first_task)==prior
+            assert read_collection_raw_evidence(native_site,failed_task)==retained
+    assert all(p.read_bytes()==value for p,value in before.items())
+    monkeypatch.setattr(fixed,"publish_native_switch_lldp",publish)
+    final=admission.ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,"e"*32)
+    recovered=new_owner(final)
+    prepare(recovered,"d"*32)
+    query=params|{"requested_launch_id":final.launch_id}
+    with open_app(final,recovered) as app,TestClient(app) as client:
+        third=client.post(path+"/collect",params=query,headers=headers|{"x-netconsole-switch-request":"d"*32})
+        assert third.status_code==200 and third.json()["status"]=="observed",third.text
+        assert client.get(path,params=query,headers=headers).json()["items"][0]["neighbor_sysname"]=="NEIGHBOR"
+        with final.hold_site() as (native_site,_,__):
+            assert read_collection_raw_evidence(native_site,first_task)==prior
+            assert read_collection_raw_evidence(native_site,failed_task)==retained
