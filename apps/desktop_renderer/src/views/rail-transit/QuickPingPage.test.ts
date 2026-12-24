@@ -233,6 +233,29 @@ describe('QuickPingPage', () => {
     }finally{wrapper.unmount()}
   })
 
+  it('allows a completed row to show verified Facts while other batch targets are still running',async()=>{
+    enableNative()
+    nativeApi.ready.mockResolvedValue({...nativeTarget,status:'ready',quick_ping_runtime_admission:true,quick_ping_batch_supported:true,quick_ping_batch_admission:true})
+    const base={model:'netconsole-v2-integer',schema_version:1,site_id:nativeScope.siteId,launch_id:nativeScope.launchId,drain_unconfirmed:false}
+    const first={device_id:11,address_id:22,role:'PRIMARY',address:'127.0.0.1',state:'COMPLETED',
+      admission:'DURABLY_ADMITTED',task_id:101,session_id:202,persisted_state:'COMPLETED',facts:3,raw_records:4,raw_receipt_sha256:'a'.repeat(64),reason:null}
+    const second={...first,device_id:12,address_id:33,role:'BACKUP',address:'127.0.0.2',state:'RUNNING',persisted_state:'DISPATCH_CLAIMED',task_id:102,session_id:203,facts:null,raw_records:null,raw_receipt_sha256:null}
+    nativeApi.batchStatus.mockResolvedValue({...base,status:'running',batch_sequence:1,items:[first,second]})
+    nativeApi.batchHistory.mockResolvedValue({...nativeVerifiedHistory(),task_id:101,session_id:202,target:{device_id:11,address_id:22,role:'PRIMARY',approved_address:'127.0.0.1'}})
+    const wrapper=shallowMount(QuickPingPage,{props:{trains:[],active:true},global:{stubs:{ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot /></button>'}}}})
+    try{
+      await flushPromises()
+      const actions=wrapper.get('[data-testid="native-batch-results"]').findAll('[data-testid="native-batch-history"]')
+      expect(actions[0]!.attributes('disabled')).toBeUndefined()
+      expect(actions[1]!.attributes('disabled')).toBeDefined()
+      await actions[0]!.trigger('click');await flushPromises()
+      expect(nativeApi.batchHistory).toHaveBeenCalledExactlyOnceWith(nativeScope.siteId,nativeScope.launchId,'101','202',expect.any(AbortSignal))
+      expect(wrapper.get('[data-testid="native-batch-history-result"]').text()).toContain('第 3 次')
+      expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('检测中')
+      expect(nativeApi.batchStop).not.toHaveBeenCalled()
+    }finally{wrapper.unmount()}
+  })
+
   it('explains actual resource rejection without exposing technical task identities',async()=>{
     enableNative()
     nativeApi.ready.mockResolvedValue({...nativeTarget,status:'ready',quick_ping_runtime_admission:true,quick_ping_batch_supported:true,quick_ping_batch_admission:true})

@@ -694,18 +694,28 @@ async function stopNativeBatch():Promise<void> {
     if(generation===nativeGeneration&&exactNativeScope(scope)) nativeError.value='批量停止尚未确认，请继续核对实际状态。'
   }
 }
+function batchHistoryReadable(item:IntegerQuickPingBatchItem):boolean {
+  return item.state==='COMPLETED'&&item.persisted_state==='COMPLETED'&&item.facts===3
+    &&!!integerQuickPingIdText(item.task_id)&&!!integerQuickPingIdText(item.session_id)
+    &&(batchResult.value?.items||[]).some(row=>row.state==='COMPLETED'&&row.persisted_state==='COMPLETED'&&row.facts===3
+      &&batchKey(row.device_id,row.address_id)===batchKey(item.device_id,item.address_id)
+      &&String(row.task_id)===String(item.task_id)&&String(row.session_id)===String(item.session_id))
+}
+watch(()=>batchResult.value?.batch_sequence,(sequence,previous)=>{
+  if(sequence!==previous)resetBatchHistory()
+},{flush:'sync'})
 function batchHistoryKey(item:IntegerQuickPingBatchItem):string {
   return JSON.stringify([batchResult.value?.batch_sequence,item.device_id,item.address_id,item.task_id,item.session_id])
 }
 async function readNativeBatchHistory(item:IntegerQuickPingBatchItem):Promise<void> {
   const scope=nativeScope.value,generation=nativeGeneration
-  if(!scope||!exactNativeScope(scope)||batchBusy.value||item.state!=='COMPLETED'||!item.task_id||!item.session_id) return
+  if(!scope||!exactNativeScope(scope)||batchHistoryLoading.value||!batchHistoryReadable(item)) return
   batchHistoryController?.abort()
   const request=batchHistoryController=new AbortController()
   const sequence=batchResult.value?.batch_sequence
   const key=batchHistoryKey(item)
   const current=()=>generation===nativeGeneration&&batchHistoryController===request&&!request.signal.aborted
-    &&exactNativeScope(scope)&&sequence===batchResult.value?.batch_sequence
+    &&exactNativeScope(scope)&&sequence===batchResult.value?.batch_sequence&&batchHistoryReadable(item)
   batchHistoryLoading.value=true;batchHistory.value=undefined;batchHistoryFailure.value=''
   try {
     const history=await getIntegerQuickPingBatchHistory(scope.siteId,scope.launchId,String(item.task_id),String(item.session_id),request.signal)
@@ -1258,7 +1268,7 @@ onBeforeUnmount(() => {
           <td>Task {{ item.task_id ?? '—' }} · Session {{ item.session_id ?? '—' }} · Raw {{ item.raw_receipt_sha256 ?? '—' }}</td>
           <td>
             <span v-if="batchHistoryFailure === batchHistoryKey(item)" role="alert" data-testid="native-batch-history-error">{{ t('ground.quick.batch_history_failed', '此地址的检测结果暂未确认。') }}</span>
-            <el-button text :disabled="batchBusy || item.state!=='COMPLETED' || batchHistoryLoading" data-testid="native-batch-history" @click="readNativeBatchHistory(item)">{{ batchHistoryFailure === batchHistoryKey(item) ? t('common.retry', '重试') : '查看结果' }}</el-button>
+            <el-button text :disabled="!batchHistoryReadable(item) || batchHistoryLoading" data-testid="native-batch-history" @click="readNativeBatchHistory(item)">{{ batchHistoryFailure === batchHistoryKey(item) ? t('common.retry', '重试') : '查看结果' }}</el-button>
           </td>
         </tr></tbody>
       </table>
