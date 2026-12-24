@@ -1904,3 +1904,114 @@ def test_native_syslog_accept_fault_isolated_until_retired_tcp_handlers_drain(mo
         result=client.get("/api/v2/integer/history-index/syslog-facts",params=query,headers=headers)
         assert result.status_code==200,result.text
         assert sorted((row["message"],row["transport"]) for row in result.json()["items"])==sorted(expected)
+
+
+def test_selected_syslog_message_export_spans_days_without_widening_mixed_segment(monkeypatch,tmp_path,enrolled):
+    """Actual native mixed-address segment, controlled receive clocks, exact original bytes."""
+    import sqlite3
+    import base64
+    from collections import deque
+    from hashlib import sha256
+    from test_v2_product_runtime_heartbeat import seed_runtime_heartbeat_catalog as seed
+    from netconsole.backend import v2_product_runtime_syslog_history as replay, v2_wmesh_event_export as selected_export
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.services.ground_unattended import integer_syslog_ingress as ingress_module
+    from netconsole.services.local_network_services import syslog_tcp_transport
+    from netconsole.core.v2_history_index_scope import history_epoch_millis
+    def two_loopbacks(directory):
+        seed(directory)
+        with sqlite3.connect(directory/"static.sqlite3") as db:
+            db.execute("UPDATE management_addresses SET address='127.0.0.2' WHERE address_id=21")
+    monkeypatch.setattr("test_v2_product_runtime_heartbeat.seed_runtime_heartbeat_catalog",two_loopbacks)
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (raw,history,segment):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (raw,evidence):
+        monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    for module in (evidence,replay):
+        monkeypatch.setattr(module,"_protected_profile",protected)
+    from netconsole.storage import v2_catalog_operator_receipt as controls
+    monkeypatch.setattr(controls,"_protected_profile",protected)
+    monkeypatch.setattr(segment,"_publish_approved_empty_pair",lambda *a,**kw:
+        pair._publish_approved_empty_pair(*a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
+    from_at,before_at="2026-12-21T00:00:00.000Z","2026-12-23T00:00:00.000Z"
+    start=history_epoch_millis(from_at)*1_000_000
+    before=history_epoch_millis(before_at)*1_000_000
+    ticks=deque((start-1,start,before-1,before))
+    monkeypatch.setattr(ingress_module,"time_ns",lambda:ticks.popleft())
+    monkeypatch.setattr(syslog_tcp_transport,"time_ns",lambda:start+1)
+    monkeypatch.setattr(ingress_module,"_GROUP_WAIT_SECONDS",0.15)
+    token="a"*32;headers={"x-netconsole-session":token};url="/api/v2/integer/syslog"
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    inside=b"<34>Dec 22 12:00:00 h duplicate\x00\xff"
+    primary=b"<34>Dec 22 12:00:00 h other-address"
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
+            runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
+        status=lambda:client.get(url+"/status",params=scope,headers=headers).json()
+        config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
+        assert client.put(url+"/config",params=scope,headers=headers,json={**config.as_settings(),
+            "expected_revision":status()["saved_listener"]["revision"]}).status_code==200
+        assert client.post(url+"/reopen",params=scope,headers=headers).status_code==200
+        addr=("127.0.0.1",config.port)
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp, socket.create_connection(addr,timeout=2,source_address=("127.0.0.2",0)) as tcp:
+            udp.bind(("127.0.0.1",0))
+            for payload in (b"<34>Dec 20 12:00:00 h before",inside,inside,b"<34>Dec 23 12:00:00 h exclusive-end"):
+                udp.sendto(payload,addr)
+            tcp.sendall(str(len(primary)).encode()+b" "+primary)
+            _wait(lambda:status()["storage"]["sealed_records"]==5)
+        stopped=client.post(url+"/stop",params=scope,headers=headers)
+        assert stopped.status_code==200,stopped.text
+        assert stopped.json()["storage"]["sealed_segments"]==1 and stopped.json()["confirmed_facts"]==5
+        assert not ticks
+    cold=ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
+    query={"site_id":str(cold.enrollment.site_id),"requested_launch_id":cold.launch_id,"device_id":"11","address_id":"22",
+           "role":"BACKUP","from_at":from_at,"before_at":before_at,"event_type":"SYSLOG_ALL","format":"json"}
+    path="/api/v2/integer/history-index/wmesh-event-export"
+    with catalog.open_v2_persistent_catalog(cold.enrollment,session_token=token,launch_id=cold.launch_id,
+            runtime_admission=cold,live_static_enrollment=cold.live_static_enrollment) as app,TestClient(app) as client:
+        whole=client.get("/api/v2/integer/unattended/history/export",params={k:query[k] for k in
+            ("site_id","requested_launch_id","from_at","before_at","format")}|{"operation":"SYSLOG"},headers=headers)
+        assert whole.status_code==409 and "截断" in whole.text
+        assert client.get(path,params=query).status_code==401
+        response=client.get(path,params=query,headers=headers)
+        assert response.status_code==200,response.text
+        assert int(response.headers["content-length"])==len(response.content)
+        assert "netconsole-v2-syslog-messages.json" in response.headers["content-disposition"]
+        doc=response.json()
+        assert doc["model"]=="netconsole-v2-syslog-message-history"
+        assert doc["interval"]=={"from_ns":str(start),"before_ns":str(before),"time_basis":"ORIGINAL_RECEIVED_NS","before_exclusive":True}
+        assert doc["summary"]=={"scanned_committed_rows":2,"matched_rows":2,"complete_selected_committed_range":True}
+        rows=doc["items"]
+        assert [row["received_ns"] for row in rows]==[str(start),str(before-1)]
+        assert all(str(row["address_id"])=="22" and base64.b64decode(row["original_payload_base64"])==inside
+                   and row["raw_sha256"]==sha256(inside).hexdigest() for row in rows)
+        assert len({(row["session_id"],row["raw_stream_id"],row["sequence"]) for row in rows})==2
+        assert client.get(path,params=query|{"role":"PRIMARY"},headers=headers).status_code==403
+        other=client.get(path,params=query|{"address_id":"21","role":"PRIMARY"},headers=headers)
+        assert other.status_code==200 and [base64.b64decode(row["original_payload_base64"]) for row in other.json()["items"]]==[primary]
+        assert client.get(path,params=query|{"event_type":"WMESH_ALL"},headers=headers).status_code==409
+        full_month=client.get(path,params=query|{"from_at":"2026-12-01T00:00:00.000Z","before_at":"2027-01-01T00:00:00.000Z"},headers=headers)
+        assert full_month.status_code==200 and full_month.json()["summary"]["matched_rows"]==4
+        assert client.get(path,params=query|{"from_at":"2026-12-01T00:00:00.000Z","before_at":"2027-01-01T00:00:00.001Z"},headers=headers).status_code==409
+        for invalid in ({"keyword":"duplicate"},{"mac":"0200-0000-0001"},{"mac_field":"PEER"}):
+            assert client.get(path,params=query|invalid,headers=headers).status_code in {400,409}
+        with monkeypatch.context() as patch:
+            patch.setattr(selected_export,"_PAGE",1)
+            assert client.get(path,params=query,headers=headers).content==response.content
+            patch.setattr(selected_export,"_MAX_SCAN",1)
+            limited=client.get(path,params=query,headers=headers)
+            assert limited.status_code==409 and "content-disposition" not in limited.headers
+            patch.setattr(selected_export,"_MAX_SCAN",4096)
+            patch.setattr(selected_export,"_MAX_BYTES",100)
+            oversized=client.get(path,params=query,headers=headers)
+            assert oversized.status_code==409 and "content-disposition" not in oversized.headers
+        raw_file,=(leaf/"raw"/"syslog").glob("run-*/*.raw")
+        original=raw_file.read_bytes()
+        try:
+            raw_file.write_bytes(original+b"fixture tamper")
+            damaged=client.get(path,params=query,headers=headers)
+            assert damaged.status_code in {403,409,503} and "content-disposition" not in damaged.headers
+        finally:
+            raw_file.write_bytes(original)

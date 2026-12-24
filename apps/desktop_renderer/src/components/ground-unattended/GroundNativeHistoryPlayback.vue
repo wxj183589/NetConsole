@@ -26,6 +26,7 @@ import { historyObservationKey, syslogObservationKey, observationPageMarkers, ob
 import { nearbyHistoryDisplay, nearbyHistorySelection, nearbySyslogSelection, nearbySyslogDelta, lossSideSyslogSelection, type SyslogContextSide } from './nativeHistoryNeighbors'
 import type { VerifiedPageProbe } from './nativeHistoryPageProbeEvidence'
 import { v2UnattendedHistoryDownloadRequest } from '../../api/v2UnattendedExport'
+import { syslogMessageDownloadRequest } from '../../api/v2WmeshEventExport'
 import {readHistoryLocations,readHistoryLocationDevices,readHistoryLocationAddresses,historyLocationKey,type HistoryLocation,type HistoryLocationAddress,type HistoryLocationAddressRole} from '../../api/v2HistoryLocationScope'
 
 const props = defineProps<{ syslogOnly?: boolean }>()
@@ -270,6 +271,13 @@ const exportSelection = computed(() => {
     ? { ...requested, operation: 'SYSLOG' as const, deviceId: undefined, addressId: undefined }
     : { ...requested, operation: requested.kind }
 })
+const selectedSyslogExport = computed(() => {
+  const requested=selection.value
+  const address=selectedAddress.value
+  if(!enrolledHistory.value || !requested || requested.kind!=='SYSLOG' || unassociatedMode.value
+    || !address || (address.role!=='PRIMARY' && address.role!=='BACKUP')) return undefined
+  return {...requested,role:address.role as 'PRIMARY'|'BACKUP'}
+})
 function trustedScope() {
   const runtime = getRuntimeConfig(), site = activeSiteContext.value
   const current = runtime.integerPersistentReadOnly
@@ -401,6 +409,27 @@ async function exportV2History(): Promise<void> {
   } catch {
     if (exportStillCurrent(requested, generation)) exportNotice.value = 'V2 导出失败，可重试。'
   } finally { exporting.value = false }
+}
+async function exportSelectedSyslogMessages() {
+  const requested=selectedSyslogExport.value
+  const generation=exportGeneration
+  const stillCurrent=()=>{
+    const binding=trustedScope()
+    return !!requested && visible && exportGeneration===generation && selectedSyslogExport.value===requested
+      && binding?.siteId===requested.siteId && binding.launchId===requested.launchId
+  }
+  if(!requested || exporting.value || !stillCurrent())return
+  syslogSiteExportConfirmed.value=false
+  exporting.value=true;exportNotice.value=''
+  try{
+    const result=await downloadBackendResource(syslogMessageDownloadRequest(requested,{
+      deviceId:requested.deviceId,addressId:requested.addressId,role:requested.role,startTime:requested.from,endTime:requested.before}))
+    if(stillCurrent())exportNotice.value=result.status==='saved'?'所选地址原始日志及事实对账文件已保存。':
+      result.status==='cancelled'?'已取消所选地址 Syslog 导出。':
+      result.status==='started'?'已发起所选地址 Syslog 文件保存，尚未确认完成。':
+      result.error||'所选地址 Syslog 导出未完成。'
+  }catch{if(stillCurrent())exportNotice.value='所选地址 Syslog 导出失败，可重试。'}
+  finally{exporting.value=false}
 }
 async function loadLocationChoices(){
   const expected=scope.value
@@ -796,6 +825,8 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-button v-if="!unassociatedMode" type="primary" :disabled="!selection || catalogLoading" :loading="loading" @click="query">查询回放</el-button>
       <el-button v-if="enrolledHistory && !unassociatedMode" :disabled="!singleReplayTargets.length || catalogLoading" @click="openSingleReplay">播放所选地址历史</el-button>
       <el-button v-if="!unassociatedMode && pagedSyslog" :disabled="!combinedTarget || catalogLoading" @click="openCombined">多来源时间轴</el-button>
+      <el-button v-if="selectedSyslogExport" :disabled="catalogLoading || exporting" :loading="exporting"
+        data-testid="export-selected-syslog-messages" @click="exportSelectedSyslogMessages">导出所选地址原始日志/Facts</el-button>
       <el-button v-if="exportSelection" :disabled="catalogLoading || exporting || (exportSelection.operation === 'SYSLOG' && !syslogSiteExportConfirmed)" :loading="exporting" @click="exportV2History">{{ exportSelection.operation === 'SYSLOG' ? '导出整站 Syslog Raw/Facts' : '导出 V2 Raw/Facts' }}</el-button>
       <el-button v-if="canRestoreQueriedRange" :disabled="loading" @click="restoreQueriedRange">返回上次查询区间</el-button>
     </div>
@@ -853,7 +884,8 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <input v-model="syslogSiteExportConfirmed" type="checkbox" data-testid="confirm-site-syslog-export" :disabled="exporting" />
       确认导出 {{ siteName }} 所选时间范围内整站已对账的 Syslog Raw/Facts，不限当前回放所选设备、地址或可见页。
     </label>
-    <p v-if="enrolledHistory && exportSelection" class="playback-boundary">按实际接收时间导出全部选定范围内已提交且原始证据完整的事实；不代表枚举未提交或缺失记录。Syslog 原始封段及快速 Ping 完整运行不可拆分，若边界截断，请扩大时间范围后重试。超出文件或记录上限时不会保存部分结果。</p>
+    <p v-if="selectedSyslogExport" class="playback-boundary">先停止采集再导出。所选地址导出逐条核对原始报文及已提交事实，严格按所选时间范围，不扩大至其他地址或整封段；最多 4096 条、32 MiB，超限请缩小范围，不保存部分结果。</p>
+    <p v-if="enrolledHistory && exportSelection" class="playback-boundary">按实际接收时间导出全部选定范围内已提交且原始证据完整的事实；不代表枚举未提交或缺失记录。整站 Syslog 原始封段及快速 Ping 完整运行不可拆分，若边界截断，请扩大时间范围后重试。超出文件或记录上限时不会保存部分结果。</p>
     <p v-if="locationError" role="alert">{{locationError}}</p>
     <p v-if="locationChoices" class="playback-boundary">工程位置筛选依据当前登记关系：车站仅筛选该组织树内设备；区间仅筛选明确登记的 FIT-AP。{{location ? '当前选择：'+location.label+'。' : ''}}选择后继续指定实际设备、管理地址及接收时间窗；可逐个加入明确多地址导出范围，不等同整站/区间所有设备的历史汇总。当前工程归属不是历史时刻位置，不推断车辆、邻站或历史漫游关系；未登记设备不自动纳入。</p>
     <p v-if="approvedPrefilled" class="playback-boundary">已选定当前局点独立登记的历史范围，可直接查询或搜索其他设备；实际查询仍按已批准范围核验。</p>
