@@ -244,6 +244,71 @@ def test_optical_product_shutdown_during_reply_retains_raw_not_facts(protected_o
         assert db.execute("SELECT count(*) FROM fit_ap_optical_current").fetchone() == (0,)
 
 
+def test_optical_terminal_write_failure_keeps_previous_current_and_exact_raw(protected_optical, monkeypatch):
+    from netconsole.repositories import v2_persistent_collection_tasks as tasks
+    from netconsole.repositories import v2_persistent_fit_ap_optical as repository
+
+    from hashlib import sha256
+
+    f = protected_optical
+    owner = f.owner()
+    owner._retain_unconfirmed = True
+    request = f.slot.capture.target
+    interface = optical._fit_ap_optical_rows(f.payload)[0]["optical_interface_normalized"]
+    previous = (request.fit_ap_id, request.address_id, interface, request.ac_id,
+                request.target.source_id, request.target.generation_id, 100, -9.0, -5.0, "a" * 64)
+    view = _ReadOnlySite(f.site.directory, f.site.site_id, Event())
+    assert repository._publish_verified_fit_ap_optical(view, (previous,))
+    commit = tasks._commit_collection_finish
+
+    def interrupt_after_terminal_writes(db, *args, **kwargs):
+        commit(db, *args, **kwargs)
+        if kwargs["outcome"] == "OBSERVED":
+            tables = {item[1] for item in db.execute("PRAGMA database_list")}
+            if "dynamic_db" in tables:
+                assert db.execute("SELECT observed_at_ns FROM dynamic_db.fit_ap_optical_current").fetchone() == (101,)
+            raise OSError("interrupted before optical terminal commit")
+
+    monkeypatch.setattr(tasks, "_commit_collection_finish", interrupt_after_terminal_writes)
+    monkeypatch.setattr(repository, "_commit_collection_finish", interrupt_after_terminal_writes, raising=False)
+    with TestClient(f.app(owner)) as client:
+        reply = client.post(f"{_PATH}/collect", params=f.params, headers=_HEADERS)
+    with closing(f.site._open("dynamic")) as db:
+        assert db.execute("SELECT observed_at_ns,rx_dbm,evidence FROM fit_ap_optical_current").fetchall() == [(100, -9.0, "a" * 64)]
+    assert reply.status_code == 200 and reply.json()["status"] == "raw_only", reply.text
+    view.closed.set()
+    cold = _ReadOnlySite(f.site.directory, f.site.site_id, Event())
+    task = tasks.read_collection_task(cold, owner.last_task_id)
+    history = tasks.read_collection_history_task(cold, owner.last_task_id)
+    receipt_digest = sha256(f.raw.with_suffix(".receipt").read_bytes()).hexdigest()
+    assert f.raw.read_bytes() == f.payload and len(f.calls) == 1
+    assert (task.state, history.outcome, history.raw_receipt_sha256) == ("RAW_ONLY", "RAW_ONLY", receipt_digest)
+
+
+def test_optical_terminal_commit_precedes_owner_readback(protected_optical, monkeypatch):
+    from hashlib import sha256
+
+    from netconsole.repositories import v2_persistent_collection_tasks as tasks
+
+    f = protected_optical
+    owner = f.owner()
+
+    def interrupt_readback(*args, **kwargs):
+        raise RuntimeError("interrupted after optical terminal commit")
+
+    monkeypatch.setattr(product, "ExactFiniteCollectionReadback", interrupt_readback)
+    with TestClient(f.app(owner), raise_server_exceptions=False) as client:
+        assert client.post(f"{_PATH}/collect", params=f.params, headers=_HEADERS).status_code == 503
+    cold = _ReadOnlySite(f.site.directory, f.site.site_id, Event())
+    task = tasks.read_collection_task(cold, owner.last_task_id)
+    item = tasks.read_collection_history_task(cold, owner.last_task_id)
+    digest = sha256(f.raw.with_suffix(".receipt").read_bytes()).hexdigest()
+    assert (task.state, task.fact_count, item.outcome, item.raw_receipt_sha256) == ("COMPLETED", 1, "OBSERVED", digest)
+    with closing(cold._open("dynamic")) as db:
+        assert db.execute("SELECT rx_dbm,evidence FROM fit_ap_optical_current").fetchall() == [(-7.55, digest)]
+    assert f.raw.read_bytes() == f.payload and len(f.calls) == 1
+
+
 def test_optical_static_file_pin_mismatch_prevents_capture(protected_optical):
     f = protected_optical
     f.grant_path.write_bytes(product._canonical(f.record | {"static_file_id": "5"*32}))

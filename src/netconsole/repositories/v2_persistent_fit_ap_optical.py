@@ -7,23 +7,49 @@ from threading import Event
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import _FIT_AP_OPTICAL_DDL, _SCHEMA_VERSION
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    CollectionAdmission, _commit_collection_finish, _prepare_collection_finish, _tasks_history_transaction,
+)
 
 _READ = """SELECT fit_ap_id,address_id,interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,evidence
            FROM fit_ap_optical_current
            WHERE fit_ap_id=? AND address_id=? AND interface=?"""
 
 
-def _qualify(db: sqlite3.Connection, site_id: int) -> None:
-    if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+def _qualify(db: sqlite3.Connection, site_id: int, *, schema="main") -> None:
+    if db.execute(f"SELECT site_id,domain,version FROM {schema}.site_meta LIMIT 2").fetchall() != [
         (site_id, "dynamic", _SCHEMA_VERSION),
     ]:
         raise ValueError("FIT-AP optical Dynamic identity mismatch")
     if db.execute(
-        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='fit_ap_optical_current'",
+        f"SELECT sql FROM {schema}.sqlite_schema WHERE type='table' AND name='fit_ap_optical_current'",
     ).fetchone() != (_FIT_AP_OPTICAL_DDL,) or db.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='fit_ap_optical_current'",
+        f"SELECT 1 FROM {schema}.sqlite_schema WHERE type='trigger' AND tbl_name='fit_ap_optical_current'",
     ).fetchone():
         raise ValueError("FIT-AP optical Dynamic schema is not independently provisioned")
+
+
+def _write_fit_ap_optical_current(db, site, rows, *, schema="main"):
+    _qualify(db, site.site_id, schema=schema)
+    table = f"{schema}.fit_ap_optical_current"
+    read = _READ.replace("FROM fit_ap_optical_current", f"FROM {table}")
+    for row in rows:
+        prior = db.execute(read, row[:3]).fetchone()
+        if prior == row:
+            continue
+        if prior is not None and (row[6] <= prior[6] or (row[4] == prior[4] and row[5] < prior[5])):
+            raise ValueError("FIT-AP optical evidence is stale or conflicts at the same timestamp")
+        db.execute(
+            f"""INSERT INTO {table}
+               (fit_ap_id,address_id,interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,evidence)
+               VALUES (?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(fit_ap_id,address_id,interface) DO UPDATE SET
+                 ac_id=excluded.ac_id,source_id=excluded.source_id,generation_id=excluded.generation_id,
+                 observed_at_ns=excluded.observed_at_ns,rx_dbm=excluded.rx_dbm,tx_dbm=excluded.tx_dbm,
+                 evidence=excluded.evidence""", row,
+        )
+    if any(db.execute(read, row[:3]).fetchone() != row for row in rows):
+        raise ValueError("FIT-AP optical Dynamic rows differ from captured evidence")
 
 
 def _publish_verified_fit_ap_optical(site, rows: tuple[tuple, ...], *, stop: Event | None = None) -> bool:
@@ -42,22 +68,7 @@ def _publish_verified_fit_ap_optical(site, rows: tuple[tuple, ...], *, stop: Eve
                 raise ValueError("FIT-AP optical requires rollback-format Dynamic")
             db.execute("BEGIN IMMEDIATE")
             try:
-                _qualify(db, site.site_id)
-                for row in rows:
-                    prior = db.execute(_READ, row[:3]).fetchone()
-                    if prior == row:
-                        continue
-                    if prior is not None and (row[6] <= prior[6] or (row[4] == prior[4] and row[5] < prior[5])):
-                        raise ValueError("FIT-AP optical evidence is stale or conflicts at the same timestamp")
-                    db.execute(
-                        """INSERT INTO fit_ap_optical_current
-                           (fit_ap_id,address_id,interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,evidence)
-                           VALUES (?,?,?,?,?,?,?,?,?,?)
-                           ON CONFLICT(fit_ap_id,address_id,interface) DO UPDATE SET
-                             ac_id=excluded.ac_id,source_id=excluded.source_id,generation_id=excluded.generation_id,
-                             observed_at_ns=excluded.observed_at_ns,rx_dbm=excluded.rx_dbm,
-                             tx_dbm=excluded.tx_dbm,evidence=excluded.evidence""", row,
-                    )
+                _write_fit_ap_optical_current(db, site, rows)
                 if stop is not None and stop.is_set():
                     db.execute("ROLLBACK")
                     return False
@@ -71,6 +82,33 @@ def _publish_verified_fit_ap_optical(site, rows: tuple[tuple, ...], *, stop: Eve
             if any(db.execute(_READ, row[:3]).fetchone() != row for row in rows):
                 raise ValueError("FIT-AP optical Dynamic readback did not verify")
         return True
+
+
+def commit_terminal_fit_ap_optical(
+    site, admission: CollectionAdmission, rows: tuple[tuple, ...], *, sequence: int,
+    raw_receipt_sha256: str, raw_file_id: str, receipt_file_id: str,
+    completed_at_ns: int, stop: Event | None = None,
+) -> None:
+    """Commit current optical values and their exact terminal admission as one unit."""
+    if not site.active() or not 1 <= len(rows) <= 128 or admission.operation != "FIT_AP_OPTICAL" or any(
+        row[:2] != (admission.device_id, admission.address_id) or row[4:7] != (
+            admission.source_id, admission.generation_id, rows[0][6],
+        ) or row[-1] != raw_receipt_sha256 for row in rows
+    ):
+        raise ValueError("FIT-AP optical observations differ from the exact admitted target")
+    prepared = _prepare_collection_finish(
+        site, admission, outcome="OBSERVED", fact_count=len(rows), raw_receipt_sha256=raw_receipt_sha256,
+        raw_file_id=raw_file_id, receipt_file_id=receipt_file_id,
+        raw_locator=f"fit_ap_optical/session-{admission.session_id}/{require_id(sequence)}.raw",
+        observed_at_ns=completed_at_ns,
+    )
+    with _tasks_history_transaction(site, include_dynamic=True) as db:
+        if db.execute("SELECT state FROM tasks WHERE task_id=?", (admission.task_id,)).fetchone() != ("RUNNING",):
+            raise PermissionError("FIT-AP optical terminal commit requires the exact running task")
+        _write_fit_ap_optical_current(db, site, rows, schema="dynamic_db")
+        _commit_collection_finish(db, site, admission, **prepared)
+        if stop is not None and stop.is_set():
+            raise InterruptedError("FIT-AP optical stopped before terminal commit")
 
 
 def read_fit_ap_optical_current(site, *, fit_ap_id: int, address_id: int, after: str, limit: int) -> tuple[list, str | None]:

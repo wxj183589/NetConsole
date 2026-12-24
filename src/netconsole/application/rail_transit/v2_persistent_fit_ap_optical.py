@@ -21,7 +21,10 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample, decide_pressure
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
-from netconsole.repositories.v2_persistent_fit_ap_optical import _publish_verified_fit_ap_optical
+from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission
+from netconsole.repositories.v2_persistent_fit_ap_optical import (
+    _publish_verified_fit_ap_optical, commit_terminal_fit_ap_optical,
+)
 from netconsole.repositories.v2_persistent_fit_ap_target import _read_current_fit_ap_address
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
@@ -146,12 +149,26 @@ def run_native_fit_ap_optical(
     projection = capture_native_fit_ap_optical(
         approval, collect=collect, budget=budget, sample=sample, stop=stop,
     )
+    return projection, analyze_captured_fit_ap_optical(
+        projection, budget=budget, sample=sample, stop=stop, revalidate=revalidate,
+        retain_unconfirmed=retain_unconfirmed,
+    )
+
+
+def analyze_captured_fit_ap_optical(
+    projection: ApprovedFitApOpticalProjection, *, budget: ResourceBudget,
+    sample: Callable[[], ResourceSample], stop: Event, revalidate: Callable[[], None] | None = None,
+    retain_unconfirmed: bool = False, admission: CollectionAdmission | None = None,
+) -> int:
+    """Analyze the retained witness under the current resource and approval gates."""
     try:
         if stop.is_set() or not decide_pressure(sample(), budget).may_start_analysis:
             raise NativeFitApOpticalDeferred(projection)
         if revalidate is not None:
             revalidate()
-        return projection, publish_native_fit_ap_optical(projection, stop=stop)
+        if admission is None:
+            return publish_native_fit_ap_optical(projection, stop=stop)
+        return publish_native_fit_ap_optical(projection, stop=stop, admission=admission)
     except NativeFitApOpticalDeferred:
         raise
     except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError) as cause:
@@ -174,8 +191,9 @@ def _fit_ap_optical_receipt(
 
 def publish_native_fit_ap_optical(
     approval: ApprovedFitApOpticalProjection, *, stop: Event | None = None,
+    admission: CollectionAdmission | None = None,
 ) -> int:
-    """Recheck scope, exact timestamp and Raw while pinned; write Dynamic only."""
+    """Verify Raw under held pins and commit exact optical observations."""
     if runtime_mode() is not RuntimeMode.DESKTOP or type(approval) is not ApprovedFitApOpticalProjection:
         raise PermissionError("FIT-AP optical native projection requires trusted Desktop approval")
     if stop is not None and type(stop) is not Event:
@@ -184,6 +202,16 @@ def publish_native_fit_ap_optical(
         raise NativeFitApOpticalDeferred(approval)
     capture = approval.capture
     request = capture.target
+    if admission is not None and (
+        type(admission) is not CollectionAdmission or (
+            admission.site_id, admission.operation, admission.session_id, admission.source_id,
+            admission.generation_id, admission.device_id, admission.address_id, admission.role,
+        ) != (
+            request.site_id, "FIT_AP_OPTICAL", capture.session_id, request.target.source_id,
+            request.target.generation_id, request.fit_ap_id, request.address_id, request.role,
+        )
+    ):
+        raise PermissionError("FIT-AP optical receipt differs from the exact task admission")
     enrollment = approval.target.reservation.enrollment
     with (
         _reserve_persistent_v2_collector(
@@ -226,12 +254,23 @@ def publish_native_fit_ap_optical(
             _rollback_header(next(root.api.snapshot_chunks(handle, length), b""))
             if stop is not None and stop.is_set():
                 raise NativeFitApOpticalDeferred(approval)
-            if not _publish_verified_fit_ap_optical(site, tuple((
+            values = tuple((
                 request.fit_ap_id, request.address_id, row["optical_interface_normalized"], request.ac_id,
                 request.target.source_id, request.target.generation_id, stamp, _power(row["rx_power"]),
                 _power(row["tx_power"]), approval.receipt_sha256,
-            ) for row in rows), stop=stop):
-                raise NativeFitApOpticalDeferred(approval)
+            ) for row in rows)
+            if admission is None:
+                if not _publish_verified_fit_ap_optical(site, values, stop=stop):
+                    raise NativeFitApOpticalDeferred(approval)
+            else:
+                try:
+                    commit_terminal_fit_ap_optical(
+                        site, admission, values, sequence=capture.sequence,
+                        raw_receipt_sha256=approval.receipt_sha256, raw_file_id=raw_id,
+                        receipt_file_id=index_id, completed_at_ns=time_ns(), stop=stop,
+                    )
+                except InterruptedError as cause:
+                    raise NativeFitApOpticalDeferred(approval) from cause
         return len(rows)
 
 
