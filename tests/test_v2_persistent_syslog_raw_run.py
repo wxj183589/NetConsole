@@ -1061,3 +1061,18 @@ def test_verified_native_facts_group_only_publishes_complete_verified_unit(monke
         assert history.read_closed_syslog_history(permit)==rows
     assert all(path.read_bytes()==contents for path,contents in raw_before.items())
     assert all(path.read_bytes()==contents for path,contents in receipt_before.items())
+
+
+def assert_synthetic_syslog_raw_hashes(directory, payloads):
+    """Check original SHA values in an isolated synthetic runtime fixture."""
+    from collections import Counter
+    from hashlib import sha256
+    with closing(sqlite3.connect(directory / "history.sqlite3")) as db:
+        assert Counter(row[0] for row in db.execute("SELECT raw_sha256 FROM syslog_facts")) == Counter(
+            sha256(payload).hexdigest() for payload in payloads)
+
+
+def set_synthetic_syslog_ambiguous_source(directory):
+    """Fault fixture: two addresses claim one source, without changing local source."""
+    with closing(sqlite3.connect(directory / "static.sqlite3")) as db, db:
+        db.execute("UPDATE management_addresses SET address='127.0.0.3' WHERE address_id IN (21,23)")
