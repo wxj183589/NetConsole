@@ -8075,6 +8075,33 @@ def test_neighbor_matcher_reports_ambiguous_chassis_mac(tmp_path):
     assert result.device_uuid is None
 
 
+def test_neighbor_matcher_finds_mac_prefilter_candidates_from_all_sources(tmp_path):
+    paths = PathResolver(tmp_path)
+    database = make_database(paths.site_db_path("demo").parent)
+    device_repository = DeviceRepository(database)
+    facts = DeviceFactRepository(database)
+    interface_device = device_repository.create(Device(name="SW-IFACE", ip_address="10.0.0.2"))
+    facts_device = device_repository.create(Device(name="SW-FACT", ip_address="10.0.0.3"))
+    facts.replace_device_interfaces(
+        interface_device.device_uuid,
+        [{"interface_name": "GE1/0/1", "mac_address": "903f-8645-6e00"}],
+    )
+    facts.upsert_device_fact({
+        "device_uuid": facts_device.device_uuid,
+        "mac_address": "903f:8645:6e00",
+        "collected_at": "2026-01-01T00:00:00",
+        "updated_at": "2026-01-01T00:00:00",
+    })
+
+    ambiguous = match_neighbor_device("demo", neighbor_mac="903f-8645-6e00", paths=paths)
+    assert ambiguous.match_status == "ambiguous"
+    assert ambiguous.candidate_count == 2
+    assert ambiguous.device_uuid is None
+
+    unique = match_neighbor_device("demo", neighbor_mac="0011-2233-4455", paths=paths)
+    assert unique.device_uuid is None or unique.match_status != "ambiguous"
+
+
 def test_fit_ap_neighbor_evidence_prefers_direct_mac_and_marks_port_conflict():
     direct = NeighborMatchResult(
         device_uuid="switch-direct",

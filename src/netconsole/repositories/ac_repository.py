@@ -2203,8 +2203,11 @@ class AcRepository:
             clauses = ["site_id = ?"]
             params: list[object] = [self.site_id]
             if ap_uuid:
-                clauses.append("(ap_identity = ? OR ap_uuid = ?)")
-                params.extend([str(ap_uuid), str(ap_uuid)])
+                # Split the identity/uuid OR across both lookup indexes so
+                # SQLite seeks instead of scanning the site (N16/N04);
+                # the +site_id disables the prefix merge. Same result set.
+                clauses = ["((site_id = ? AND ap_identity = ?) OR (ap_uuid = ? AND +site_id = ?))"]
+                params = [self.site_id, str(ap_uuid), str(ap_uuid), self.site_id]
             elif ap_name:
                 clauses.append("ap_name = ?")
                 params.append(str(ap_name))
@@ -2227,8 +2230,9 @@ class AcRepository:
             clauses = ["site_id = ?"]
             params: list[object] = [self.site_id]
             if ap_uuid:
-                clauses.append("(ap_identity = ? OR ap_uuid = ?)")
-                params.extend([str(ap_uuid), str(ap_uuid)])
+                # Same indexed OR split as list_fit_ap_optical_history (N16/N04).
+                clauses = ["((site_id = ? AND ap_identity = ?) OR (ap_uuid = ? AND +site_id = ?))"]
+                params = [self.site_id, str(ap_uuid), str(ap_uuid), self.site_id]
             def load() -> list[dict[str, object | None]]:
                 rows = conn.execute(
                     "SELECT * FROM optical_current WHERE " + " AND ".join(clauses)

@@ -387,6 +387,9 @@ def match_neighbor_device(
     if mac:
         compact_mac = mac.replace(":", "")
         with _neighbor_connection(site_name, paths, _connect) as conn:
+            # The IN prefilter restricts candidates via the normalized-MAC
+            # expression indexes; the outer OR re-checks the same condition,
+            # so results (including ambiguous counts) are unchanged (N16/N04).
             rows = conn.execute(
                 f"""
                 SELECT DISTINCT d.device_uuid, d.name, d.station,
@@ -395,12 +398,22 @@ def match_neighbor_device(
                 LEFT JOIN device_interfaces i ON i.device_uuid = d.device_uuid
                 LEFT JOIN device_facts f ON f.device_uuid = d.device_uuid
                 WHERE COALESCE(d.work_scope_status, 'included') = 'included'
+                  AND d.device_uuid IN (
+                        SELECT device_uuid FROM devices
+                        WHERE lower(replace(replace(replace(replace(COALESCE(mac_address, ''), ':', ''), '-', ''), '.', ''), ' ', '')) = ?
+                        UNION
+                        SELECT device_uuid FROM device_interfaces
+                        WHERE lower(replace(replace(replace(replace(COALESCE(mac_address, ''), ':', ''), '-', ''), '.', ''), ' ', '')) = ?
+                        UNION
+                        SELECT device_uuid FROM device_facts
+                        WHERE lower(replace(replace(replace(replace(COALESCE(mac_address, ''), ':', ''), '-', ''), '.', ''), ' ', '')) = ?
+                  )
                   AND (lower(replace(replace(replace(replace(COALESCE(d.mac_address, ''), ':', ''), '-', ''), '.', ''), ' ', '')) = ?
                    OR lower(replace(replace(replace(replace(COALESCE(i.mac_address, ''), ':', ''), '-', ''), '.', ''), ' ', '')) = ?
                    OR lower(replace(replace(replace(replace(COALESCE(f.mac_address, ''), ':', ''), '-', ''), '.', ''), ' ', '')) = ?)
                 ORDER BY d.name, i.interface_name
                 """,
-                (compact_mac, compact_mac, compact_mac),
+                (compact_mac, compact_mac, compact_mac, compact_mac, compact_mac, compact_mac),
             ).fetchall()
         candidates = {str(row["device_uuid"]): row for row in rows}
         if len(candidates) == 1:

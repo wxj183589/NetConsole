@@ -10,7 +10,7 @@
 | N15 | P0 | 已复现 · 本分支已修复 | 交换机与 AC 并行分支竞态，整台 AC 的 AP 光衰被跳过 | 新 |
 | N01 | P0 | 已复现 · 本分支已修复 | 停止超过约 3 s（关闭应用约 2 s）即强杀 Worker，当前 AC 的全部结果丢失 | F02/F09 |
 | N02 | P1 | 已复现 · 本分支已修复 | 失败 AP 过多时终态帧超过 1 MiB，任务被判为协议损坏 | 新 |
-| N16/N04 | P1 | 已复现 | 缺索引 + 逐 AP 全表扫描，读放大随规模平方增长 | F08 |
+| N16/N04 | P1 | 已复现 · 本分支已修复 | 缺索引 + 逐 AP 全表扫描，读放大随规模平方增长 | F08 |
 | N18 | P1 | 已复现 | 轨旁快照计算前端从不使用的 O(N²) `identity_shadow` | 新 |
 | N08 | P2 | 已复现 | Raw 归档每次保存都在全局锁内解析全部历史清单 | F01/F03 |
 | N05 | P2 | 已复现 | 每 AP 约 3 个事件，每个事件一次读 + 一次写事务 | F05 |
@@ -155,7 +155,7 @@ AOCI 索引中 `ap_identity_repository.py` 条目仍写“漂移即整体失败�
 
 ---
 
-## N16/N04 · P1 · 已复现：缺索引 + 逐 AP 全表扫描（旧 F08）
+## N16/N04 · P1 · 已复现 · 本分支已修复：缺索引 + 逐 AP 全表扫描（旧 F08）
 
 每个 AP 成功后做邻居匹配与光衰写入，多条查询是全表扫描。500 AP 时 Worker 累计读取 1.92 GB，其中 SQLite 1.85 GB：
 
@@ -177,6 +177,15 @@ AOCI 索引中 `ap_identity_repository.py` 条目仍写“漂移即整体失败�
 
 2000 AP：100.0 s → 63.2 s，读取 49 GB → 2.3 GB。5000 AP：369 s → 170 s，读取 331 GB → 8.5 GB。1000 与 2000 AP 下 6 张业务表逐行比较（忽略 ID/时间戳列）差异为 0。
 等价性只在合成数据上验证过；合入前仍需覆盖缺 `ap_uuid`、重复 MAC、多局点等边界。剩余最大热点是结构探测，建议按连接缓存。
+
+**正式修复（本分支）**：
+
+- 9 个索引进入正式 schema（`CURRENT_SCHEMA_VERSION` 提升至 `2026.12.22.fit_ap_query_indexes_v1`）：`optical_current(ap_uuid, site_id, side)`、`optical_history(ap_uuid, changed_at DESC, id DESC)`、`device_lldp_neighbors(device_uuid, local_interface)`、LLDP 归一化 MAC 表达式部分索引（`WHERE neighbor_present = 1`）、`device_optical_modules(device_uuid, interface_name)`、`ap_identity_entities(ac_ap_uuid)`、以及 `devices`/`device_interfaces`/`device_facts` 的归一化 MAC 表达式索引（与查询表达式逐字一致）。新库由建表脚本创建；旧库经现有维护路径（备份 + 单事务）以 `CREATE INDEX IF NOT EXISTS` 增量补齐，全部幂等。
+- OR 改写落到三处：`optical_retention._current_side_rows`、`ac_repository.list_optical_current`、`list_fit_ap_optical_history`，均改为 `(site_id=? AND ap_identity=?) OR (ap_uuid=? AND +site_id=?)`；`EXPLAIN QUERY PLAN` 实证双分支 SEARCH（`idx_optical_current_ap` / `idx_optical_current_ap_uuid`）。
+- `neighbor_matcher.match_neighbor_device` 增加三来源 `UNION` 预过滤，外层原条件复核不变，ambiguous 计数语义不变。
+- 结构探测缓存：`device_engineering_read_source` 与光衰历史遗留探测改用 `sqlite_utils.cached_schema_probe`，按 `(数据库文件, PRAGMA schema_version)` 键控——任一 DDL 后自动失效，跨连接复用。
+
+**验证证据**：新增 5 个测试（新库建索引、旧库升级补索引、`_current_side_rows` 跨局点/缺 identity 边界、MAC 三来源预过滤含 ambiguous、探测缓存命中与 DDL 失效）红→绿；消费者集合（database/optical/ac/trackside/neighbor/device/ap_identity/architecture 共 82 文件）修复树 1487 通过 / 51 失败，与基线 `ac380bd` 的 1482 通过 / 51 失败名单逐条一致（+5 为新增测试）；变更文件 Ruff 仅 +1 条与既有 `run_sqlite_with_retry` 同风格的 UP047。
 
 ---
 

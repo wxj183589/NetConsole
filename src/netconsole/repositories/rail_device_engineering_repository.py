@@ -6,9 +6,20 @@ import sqlite3
 from datetime import datetime, timezone
 from uuid import uuid4
 
+from netconsole.core.sqlite_utils import cached_schema_probe
+
 
 def device_engineering_read_source(conn: sqlite3.Connection) -> str:
-    """Read authority values with a fallback for legacy databases and rows."""
+    """Read authority values with a fallback for legacy databases and rows.
+
+    The projection depends only on the schema shape, so it is cached per
+    (database file, schema_version); the cache invalidates itself on any DDL.
+    """
+
+    return cached_schema_probe(conn, "device_engineering_read_source", lambda: _device_engineering_read_source(conn))
+
+
+def _device_engineering_read_source(conn: sqlite3.Connection) -> str:
     device_columns = [column[1] for column in conn.execute("PRAGMA table_info(devices)")]
     authority = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rail_device_engineering'"

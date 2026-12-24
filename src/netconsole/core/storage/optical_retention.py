@@ -9,6 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 from netconsole.core.ap_identity.normalizers import normalize_mac_key
+from netconsole.core.sqlite_utils import cached_schema_probe
 from netconsole.core.optical_rx_threshold import evaluate_optical_rx
 from netconsole.core.sources.ap_business_optical import evaluate_ap_business_rx
 from netconsole.utils.interface_normalize import normalize_interface_name
@@ -263,6 +264,11 @@ def _insert_history(
 
 
 def _legacy_optical_history_retired(conn) -> bool:
+    # Schema-shape probe on the per-AP hot path: cache per (file, schema_version).
+    return cached_schema_probe(conn, "legacy_optical_history_retired", lambda: _probe_legacy_optical_history_retired(conn))
+
+
+def _probe_legacy_optical_history_retired(conn) -> bool:
     rows = conn.execute(
         "SELECT name FROM sqlite_master "
         "WHERE type='table' AND name IN ('ac_fit_ap_optical_history', 'ap_optical_history')"
@@ -365,11 +371,15 @@ def _current_side_rows(
     ap_uuid: str = "",
 ) -> dict[str, dict[str, Any]]:
     if ap_uuid:
+        # Split the OR across both lookup indexes: the unary + on the second
+        # site_id disables the (site_id, ap_identity) prefix merge so SQLite
+        # uses idx_optical_current_ap_uuid for the uuid branch instead of
+        # scanning every site row (N16/N04). Result set is unchanged.
         rows = conn.execute(
             "SELECT * FROM optical_current "
-            "WHERE site_id=? AND (ap_identity=? OR ap_uuid=?) "
+            "WHERE (site_id=? AND ap_identity=?) OR (ap_uuid=? AND +site_id=?) "
             "ORDER BY updated_at ASC, id ASC",
-            (site_id, ap_identity, ap_uuid),
+            (site_id, ap_identity, ap_uuid, site_id),
         ).fetchall()
     else:
         rows = conn.execute(

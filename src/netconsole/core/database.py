@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import hashlib
 import json
@@ -36,7 +36,7 @@ from netconsole.models.device_address import InvalidDeviceAddressError, normaliz
 from netconsole.utils.interface_normalize import normalize_interface_name
 
 
-CURRENT_SCHEMA_VERSION = "2026.12.15.trackside_ap_optical_lifecycle_v1"
+CURRENT_SCHEMA_VERSION = "2026.12.22.fit_ap_query_indexes_v1"
 
 DEVICE_CLASSIFICATION_COLUMNS = (
     "project_phase",
@@ -525,6 +525,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_devices_normalized_primary_address
     ON devices(normalized_primary_address)
     WHERE normalized_primary_address IS NOT NULL
       AND normalized_primary_address <> '';
+CREATE INDEX IF NOT EXISTS idx_devices_mac_norm
+    ON devices(lower(replace(replace(replace(replace(COALESCE(mac_address, ''),
+    ':', ''), '-', ''), '.', ''), ' ', '')));
 """
 
 COLLECT_RUNS_SCHEMA = """
@@ -558,6 +561,9 @@ CREATE TABLE IF NOT EXISTS device_facts (
     raw_log_path TEXT,
     updated_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_device_facts_mac_norm
+    ON device_facts(lower(replace(replace(replace(replace(COALESCE(mac_address, ''),
+    ':', ''), '-', ''), '.', ''), ' ', '')));
 """
 
 DEVICE_INTERFACES_SCHEMA = """
@@ -604,6 +610,9 @@ CREATE TABLE IF NOT EXISTS device_interfaces (
     source_revision TEXT NOT NULL DEFAULT '',
     UNIQUE(device_uuid, interface_name)
 );
+CREATE INDEX IF NOT EXISTS idx_device_interfaces_mac_norm
+    ON device_interfaces(lower(replace(replace(replace(replace(COALESCE(mac_address, ''),
+    ':', ''), '-', ''), '.', ''), ' ', '')));
 """
 
 DEVICE_OPTICAL_MODULES_SCHEMA = """
@@ -652,6 +661,8 @@ CREATE TABLE IF NOT EXISTS device_optical_modules (
     previous_state_json TEXT NOT NULL DEFAULT '{}',
     previous_collected_at TEXT NOT NULL DEFAULT ''
 );
+CREATE INDEX IF NOT EXISTS idx_device_optical_modules_device_interface
+    ON device_optical_modules(device_uuid, interface_name);
 """
 
 DEVICE_LLDP_NEIGHBORS_SCHEMA = """
@@ -694,6 +705,12 @@ CREATE TABLE IF NOT EXISTS device_lldp_neighbors (
     first_missing_at TEXT NOT NULL DEFAULT '',
     recovered_at TEXT NOT NULL DEFAULT ''
 );
+CREATE INDEX IF NOT EXISTS idx_device_lldp_neighbors_device
+    ON device_lldp_neighbors(device_uuid, local_interface);
+CREATE INDEX IF NOT EXISTS idx_device_lldp_neighbors_neighbor_mac_norm
+    ON device_lldp_neighbors(lower(replace(replace(replace(neighbor_mac, ':', ''),
+    '-', ''), '.', '')))
+    WHERE neighbor_present = 1;
 """
 
 DEVICE_FACTS_HISTORY_SCHEMA = """
@@ -1837,6 +1854,8 @@ CREATE INDEX IF NOT EXISTS idx_optical_current_ap
     ON optical_current(site_id, ap_identity, side);
 CREATE INDEX IF NOT EXISTS idx_optical_current_status
     ON optical_current(site_id, status, side);
+CREATE INDEX IF NOT EXISTS idx_optical_current_ap_uuid
+    ON optical_current(ap_uuid, site_id, side);
 
 CREATE TABLE IF NOT EXISTS optical_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1870,6 +1889,8 @@ CREATE TABLE IF NOT EXISTS optical_history (
 );
 CREATE INDEX IF NOT EXISTS idx_optical_history_resource_time
     ON optical_history(site_id, ap_identity, side, changed_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_optical_history_ap_uuid
+    ON optical_history(ap_uuid, changed_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS ap_optical_treatment (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2214,6 +2235,8 @@ CREATE INDEX IF NOT EXISTS idx_ap_identity_entities_site_mac
     ON ap_identity_entities(site_id, effective_ap_mac_key);
 CREATE INDEX IF NOT EXISTS idx_ap_identity_entities_site_station
     ON ap_identity_entities(site_id, effective_station);
+CREATE INDEX IF NOT EXISTS idx_ap_identity_entities_ac_ap_uuid
+    ON ap_identity_entities(ac_ap_uuid);
 
 CREATE TABLE IF NOT EXISTS ap_identity_mac_aliases (
     alias_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -3273,6 +3296,66 @@ class Database:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_device_optical_bounded_history_key_time "
                 "ON device_optical_modules_history(site_id, device_uuid, interface_name, changed_at DESC, id DESC)"
+            )
+
+        # FIT-AP per-AP lookup indexes (N16/N04): key the hot paths that used
+        # to full-scan optical_current / device_lldp_neighbors /
+        # device_optical_modules / device MAC tables on every AP.
+        if self._table_exists(conn, "optical_current") and self._column_exists(
+            conn, "optical_current", "ap_uuid"
+        ):
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_optical_current_ap_uuid "
+                "ON optical_current(ap_uuid, site_id, side)"
+            )
+        if self._table_exists(conn, "optical_history") and self._column_exists(
+            conn, "optical_history", "ap_uuid"
+        ):
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_optical_history_ap_uuid "
+                "ON optical_history(ap_uuid, changed_at DESC, id DESC)"
+            )
+        if self._table_exists(conn, "device_lldp_neighbors"):
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_device_lldp_neighbors_device "
+                "ON device_lldp_neighbors(device_uuid, local_interface)"
+            )
+            if self._column_exists(conn, "device_lldp_neighbors", "neighbor_present"):
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_device_lldp_neighbors_neighbor_mac_norm "
+                    "ON device_lldp_neighbors(lower(replace(replace(replace(neighbor_mac, ':', ''), '-', ''), '.', ''))) "
+                    "WHERE neighbor_present = 1"
+                )
+        if self._table_exists(conn, "device_optical_modules"):
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_device_optical_modules_device_interface "
+                "ON device_optical_modules(device_uuid, interface_name)"
+            )
+        if self._table_exists(conn, "ap_identity_entities") and self._column_exists(
+            conn, "ap_identity_entities", "ac_ap_uuid"
+        ):
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ap_identity_entities_ac_ap_uuid "
+                "ON ap_identity_entities(ac_ap_uuid)"
+            )
+        if self._table_exists(conn, "devices") and self._column_exists(conn, "devices", "mac_address"):
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_devices_mac_norm "
+                "ON devices(lower(replace(replace(replace(replace(COALESCE(mac_address, ''), ':', ''), '-', ''), '.', ''), ' ', '')))"
+            )
+        if self._table_exists(conn, "device_interfaces") and self._column_exists(
+            conn, "device_interfaces", "mac_address"
+        ):
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_device_interfaces_mac_norm "
+                "ON device_interfaces(lower(replace(replace(replace(replace(COALESCE(mac_address, ''), ':', ''), '-', ''), '.', ''), ' ', '')))"
+            )
+        if self._table_exists(conn, "device_facts") and self._column_exists(
+            conn, "device_facts", "mac_address"
+        ):
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_device_facts_mac_norm "
+                "ON device_facts(lower(replace(replace(replace(replace(COALESCE(mac_address, ''), ':', ''), '-', ''), '.', ''), ' ', '')))"
             )
 
         if self._table_exists(conn, "ac_fit_ap_metadata"):

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 import time
 from pathlib import Path
-from typing import Callable, TypeVar
+from typing import Any, Callable, TypeVar
 
 from netconsole.core.fit_ap_serial_identity import (
     fit_ap_serial_identity_key,
@@ -107,3 +108,43 @@ def run_sqlite_with_retry(fn: Callable[[], T], *, attempts: int = 5, delay: floa
 
 def is_sqlite_locked_error(exc: BaseException) -> bool:
     return isinstance(exc, sqlite3.OperationalError) and "database is locked" in str(exc).lower()
+
+
+_SCHEMA_PROBE_CACHE: dict[tuple[str, int, str], Any] = {}
+_SCHEMA_PROBE_CACHE_LOCK = threading.Lock()
+_SCHEMA_PROBE_CACHE_LIMIT = 64
+
+
+def schema_cache_key(conn: sqlite3.Connection) -> tuple[str, int]:
+    """Cache key for schema-shape probes: database file + schema_version.
+
+    ``PRAGMA schema_version`` increments on every DDL change, so a cached
+    probe result can never outlive the schema it observed, in any connection.
+    """
+
+    version = conn.execute("PRAGMA schema_version").fetchone()[0]
+    database_file = ""
+    for row in conn.execute("PRAGMA database_list").fetchall():
+        if str(row[1]) == "main":
+            database_file = str(row[2] or "")
+            break
+    try:
+        resolved = str(Path(database_file).resolve()) if database_file else ""
+    except OSError:
+        resolved = database_file
+    return (resolved, int(version))
+
+
+def cached_schema_probe(conn: sqlite3.Connection, probe_name: str, probe: Callable[[], T]) -> T:
+    """Run ``probe`` once per (database file, schema_version, probe); reuse after."""
+
+    key = (*schema_cache_key(conn), probe_name)
+    with _SCHEMA_PROBE_CACHE_LOCK:
+        if key in _SCHEMA_PROBE_CACHE:
+            return _SCHEMA_PROBE_CACHE[key]
+    value = probe()
+    with _SCHEMA_PROBE_CACHE_LOCK:
+        if len(_SCHEMA_PROBE_CACHE) >= _SCHEMA_PROBE_CACHE_LIMIT:
+            _SCHEMA_PROBE_CACHE.clear()
+        _SCHEMA_PROBE_CACHE[key] = value
+    return value

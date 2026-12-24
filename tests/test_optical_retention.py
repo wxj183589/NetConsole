@@ -9,6 +9,7 @@ from pathlib import Path
 from netconsole.core.database import Database
 from netconsole.repositories.ac_repository import AcRepository
 from netconsole.core.storage.optical_retention import (
+    _current_side_rows,
     build_optical_projection,
     update_ap_optical_treatment,
     upsert_optical_current_and_history,
@@ -49,6 +50,32 @@ def _seed_trackside_identity(repository: AcRepository, ap_uuid: str) -> None:
             """,
             (f"entity:{ap_uuid}", site_id, ap_uuid, f"ap:{extension_id}"),
         )
+
+
+def test_current_side_rows_matches_identity_or_uuid_within_site_only(tmp_path) -> None:
+    database = Database(tmp_path / "devices.db")
+    database.initialize()
+    rows = [
+        ("demo", "identity-1", "uuid-1", "AP"),
+        ("demo", "identity-2", "uuid-2", "SWITCH"),
+        ("other-site", "identity-1", "uuid-9", "AP"),
+        ("other-site", "identity-9", "uuid-2", "SWITCH"),
+    ]
+    with database.connect() as conn:
+        conn.executemany(
+            "INSERT INTO optical_current (site_id, ap_identity, ap_uuid, side) VALUES (?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+        matched = _current_side_rows(conn, "demo", "identity-1", ap_uuid="uuid-2")
+        uuid_only = _current_side_rows(conn, "demo", "missing-identity", ap_uuid="uuid-1")
+        identity_only = _current_side_rows(conn, "demo", "identity-2")
+
+    assert set(matched) == {"AP", "SWITCH"}
+    assert matched["AP"]["ap_uuid"] == "uuid-1"
+    assert matched["SWITCH"]["ap_uuid"] == "uuid-2"
+    assert set(uuid_only) == {"AP"}
+    assert set(identity_only) == {"SWITCH"}
 
 
 def test_optical_current_keeps_only_previous_and_current_state(tmp_path) -> None:

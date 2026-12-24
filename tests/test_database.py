@@ -386,6 +386,79 @@ def test_database_initialize_auto_updates_additive_schema(tmp_path):
     assert "idx_fit_ap_radio_history_ap_time" in radio_history_indexes
 
 
+FIT_AP_QUERY_INDEXES = {
+    "idx_optical_current_ap_uuid",
+    "idx_optical_history_ap_uuid",
+    "idx_device_lldp_neighbors_device",
+    "idx_device_lldp_neighbors_neighbor_mac_norm",
+    "idx_device_optical_modules_device_interface",
+    "idx_ap_identity_entities_ac_ap_uuid",
+    "idx_devices_mac_norm",
+    "idx_device_interfaces_mac_norm",
+    "idx_device_facts_mac_norm",
+}
+
+
+def _fit_ap_query_index_names(db: Database) -> set[str]:
+    with db.connect() as conn:
+        return {
+            str(row["name"])
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
+        }
+
+
+def test_database_initialize_creates_fit_ap_query_indexes_on_fresh_db(tmp_path):
+    db = Database(tmp_path / "devices.db")
+    db.initialize()
+
+    assert FIT_AP_QUERY_INDEXES <= _fit_ap_query_index_names(db)
+
+
+def test_database_initialize_adds_fit_ap_query_indexes_when_upgrading(tmp_path):
+    db = Database(tmp_path / "devices.db")
+    db.initialize()
+    with db.connect() as conn:
+        for index_name in sorted(FIT_AP_QUERY_INDEXES):
+            conn.execute(f"DROP INDEX IF EXISTS {index_name}")
+        conn.execute(
+            "UPDATE schema_metadata SET value = ? WHERE key = 'schema_version'",
+            ("2026.12.15.trackside_ap_optical_lifecycle_v1",),
+        )
+        conn.commit()
+
+    db.initialize()
+
+    with db.connect() as conn:
+        version = conn.execute(
+            "SELECT value FROM schema_metadata WHERE key = 'schema_version'"
+        ).fetchone()["value"]
+    assert version == CURRENT_SCHEMA_VERSION
+    assert FIT_AP_QUERY_INDEXES <= _fit_ap_query_index_names(db)
+
+
+def test_device_engineering_read_source_caches_probes_until_schema_changes(tmp_path):
+    from netconsole.repositories.rail_device_engineering_repository import (
+        device_engineering_read_source,
+    )
+
+    db = Database(tmp_path / "devices.db")
+    db.initialize()
+    probes: list[str] = []
+    with db.connect() as conn:
+        conn.set_trace_callback(probes.append)
+        first = device_engineering_read_source(conn)
+        second = device_engineering_read_source(conn)
+        conn.set_trace_callback(None)
+        assert first == second
+        assert sum("table_info(devices)" in statement for statement in probes) == 1
+
+        conn.execute("ALTER TABLE devices ADD COLUMN probe_cache_marker TEXT")
+        conn.commit()
+        third = device_engineering_read_source(conn)
+
+    assert "probe_cache_marker" in third
+
+
 def test_database_migration_backfills_treatment_serial_only_when_identity_is_unique(tmp_path):
     db = Database(tmp_path / "devices.db")
     db.initialize()
