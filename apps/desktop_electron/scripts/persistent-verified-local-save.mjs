@@ -3,7 +3,7 @@ import { lstat, open, link, unlink, realpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 
 /** Authenticated bounded response to an exclusively created user-selected local file. */
-export async function saveVerifiedNativeFile({destination,isCurrent,maxBytes,openResponse}) {
+export async function saveVerifiedNativeFile({destination,isCurrent,maxBytes,openResponse,onPublished}) {
   if (!isCurrent() || typeof destination!=='string' || !isAbsolute(destination) || !basename(destination)
       || (process.platform==='win32' && !/^[a-z]:[\\/]/iu.test(destination))) return 'failed'
   let temporary, file, response, temporaryIdentity, ownsTemporary=false
@@ -54,6 +54,8 @@ export async function saveVerifiedNativeFile({destination,isCurrent,maxBytes,ope
     await link(temporary,destination)
     const published=await lstat(destination)
     if(!published.isFile()||published.dev!==identity.dev||published.ino!==identity.ino||published.size!==length)throw new Error("native publication identity changed")
+    // Optional transient receipt is only issued after verified exclusive publication.
+    if(onPublished&&isCurrent())try{onPublished({destination,dev:published.dev,ino:published.ino,size:published.size,mtimeMs:published.mtimeMs,parentDev:parentId.dev,parentIno:parentId.ino})}catch{/* Save remains confirmed. */}
     return 'saved'
   }catch(error){
     return error.code==='EEXIST'?'exists':'failed'

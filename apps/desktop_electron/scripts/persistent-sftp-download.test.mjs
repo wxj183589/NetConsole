@@ -1,11 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, writeFile, readFile, readdir, rm } from 'node:fs/promises'
+import { mkdtemp, writeFile, readFile, readdir, rm, rename, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
-import { saveNativeSftpDownload } from './persistent-sftp-download.mjs'
+import { saveNativeSftpDownload, createNativeSftpSavedReceipts } from './persistent-sftp-download.mjs'
 
 test('native selected SFTP save authenticates exact local route and atomically refuses overwrite or corrupt payload', async()=>{
   const root=await mkdtemp(join(tmpdir(),'nc-v2-sftp-save-'))
@@ -32,7 +32,28 @@ test('native selected SFTP save authenticates exact local route and atomically r
     assert.equal(await saveNativeSftpDownload(options),'exists')
     assert.equal(calls,0);assert.equal(await readFile(target,'utf8'),'original')
     const fresh=join(root,'new.bin')
-    assert.equal(await saveNativeSftpDownload({...options,choose:async()=>({canceled:false,filePath:fresh})}),'saved')
+    const receipts=createNativeSftpSavedReceipts()
+    let receipt
+    assert.equal(await saveNativeSftpDownload({...options,choose:async()=>({canceled:false,filePath:fresh}),onPublished:proof=>{receipt=receipts.remember('7',proof)}}),'saved')
+    const revealed=[]
+    const show=path=>revealed.push(path)
+    assert.equal(await receipts.reveal('7',receipt,()=>true,show),true)
+    assert.deepEqual(revealed,[fresh])
+    assert.equal(await receipts.reveal('8',receipt,()=>true,show),false)
+    assert.equal(await receipts.reveal('7',fresh,()=>true,show),false)
+    assert.equal(await receipts.reveal('7',receipt,()=>false,show),false)
+    assert.equal(await createNativeSftpSavedReceipts().reveal('7',receipt,()=>true,show),false)
+    await rename(fresh,fresh+'.old')
+    if(process.platform!=='win32'){
+      await symlink(fresh+'.old',fresh)
+      assert.equal(await receipts.reveal('7',receipt,()=>true,show),false)
+      await rm(fresh)
+    }
+    await writeFile(fresh,payload)
+    assert.equal(await receipts.reveal('7',receipt,()=>true,show),false)
+    assert.deepEqual(revealed,[fresh])
+    await rm(fresh)
+    await rename(fresh+'.old',fresh)
     assert.deepEqual(await readFile(fresh),payload)
     corrupt=true
     const failed=join(root,'failed.bin')

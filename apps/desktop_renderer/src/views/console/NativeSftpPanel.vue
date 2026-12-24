@@ -4,11 +4,11 @@ import { Back, Download, Refresh, Close, Upload, FolderAdd } from '@element-plus
 import { ElMessageBox } from 'element-plus'
 import SftpFileTable from './SftpFileTable.vue'
 import type { TerminalSftpEntry } from '../../api/terminal'
-import {listNativeSftp,downloadNativeSftp,uploadNativeSftp,mkdirNativeSftp,renameNativeSftp,deleteNativeSftp,type NativeTerminalScope,type NativeTerminalViewSession} from '../../api/v2NativeTerminal'
+import {listNativeSftp,downloadNativeSftp,revealNativeSftp,uploadNativeSftp,mkdirNativeSftp,renameNativeSftp,deleteNativeSftp,type NativeTerminalScope,type NativeTerminalViewSession} from '../../api/v2NativeTerminal'
 const props=defineProps<{scope:NativeTerminalScope;session:NativeTerminalViewSession;closing?:boolean}>()
 const emit=defineEmits<{close:[];busy:[value:boolean]}>()
 const root=ref(''),path=ref(''),pathInput=ref('')
-const downloadReport=ref<Array<{name:string;remotePath:string;status:'pending'|'saved'|'cancelled'|'exists'|'failed'|'unconfirmed'}>>([])
+const downloadReport=ref<Array<{name:string;remotePath:string;receipt?:string;status:'pending'|'saved'|'cancelled'|'exists'|'failed'|'unconfirmed'}>>([])
 const MAX_DOWNLOAD_FILES=16
 const entries=ref<TerminalSftpEntry[]>([]),selected=ref<string[]>([])
 const search=ref(''),fileType=ref('all'),showHidden=ref(false),loading=ref(false),saving=ref(false),uploading=ref(false),creating=ref(false),renaming=ref(false),deleting=ref(false),error=ref(''),notice=ref('')
@@ -75,10 +75,11 @@ async function download(){
       if(!current())return
       const file=files[index]!
       let result:'saved'|'cancelled'|'exists'|'failed'|'unconfirmed'
-      try{result=await downloadNativeSftp(scope,handle,file.remotePath)}
+      let receipt:string|undefined
+      try{const saved=await downloadNativeSftp(scope,handle,file.remotePath);result=saved.status;receipt=saved.receipt}
       catch{result='unconfirmed'}
       if(!current())return
-      downloadReport.value[index]={...file,status:result}
+      downloadReport.value[index]={...file,status:result,receipt}
       if(result==='saved'){
         selected.value=selected.value.filter(remote=>remote!==file.remotePath)
         continue
@@ -96,6 +97,15 @@ async function download(){
   }finally{
     saving.value=false
   }
+}
+async function reveal(receipt:string|undefined){
+  if(!receipt||busy.value||props.closing||!downloadReport.value.some(item=>item.status==='saved'&&item.receipt===receipt))return
+  const current=scopeKey.value,revision=scopeRevision,scope={...props.scope},handle=props.session.session_handle
+  saving.value=true
+  try {
+    if(!await revealNativeSftp(scope,handle,receipt)&&!disposed&&scopeKey.value===current&&scopeRevision===revision)error.value='本次保存文件已移动或不可定位，请在原保存位置核对。'
+  }catch{if(!disposed&&scopeKey.value===current&&scopeRevision===revision)error.value='无法定位本次保存文件。'}
+  finally{saving.value=false}
 }
 const downloadStatusLabels={pending:'未开始',saved:'已校验保存',cancelled:'已取消',exists:'目标已存在',failed:'失败',unconfirmed:'保存未确认'}
 async function upload(){
@@ -189,7 +199,7 @@ onBeforeUnmount(()=>{disposed=true;request?.abort()})
     <small>{{filtered.length}} 项 · 已选 {{selected.length}} 个文件</small><p v-if="error" role="alert">{{error}}</p><p v-if="notice" role="status">{{notice}}</p>
     <div v-if="downloadReport.length" aria-label="逐文件保存结果" class="download-results">
       <p>已确认保存 {{downloadReport.filter(item=>item.status==='saved').length}} / {{downloadReport.length}}；尚未开始 {{downloadReport.filter(item=>item.status==='pending').length}}。</p>
-      <ul><li v-for="item in downloadReport" :key="item.remotePath">{{item.name}} · {{downloadStatusLabels[item.status]}}</li></ul>
+      <ul><li v-for="item in downloadReport" :key="item.remotePath">{{item.name}} · {{downloadStatusLabels[item.status]}} <el-button v-if="item.status==='saved'&&item.receipt" :disabled="busy||closing" @click="reveal(item.receipt)">所在目录</el-button></li></ul>
     </div>
   </section>
 </template>

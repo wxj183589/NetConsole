@@ -116,7 +116,18 @@ export async function downloadNativeSftp(scope:NativeTerminalScope,handle:number
   const result=await action({handle:String(handle),remotePath})
   ensureScope(scope)
   if(!['saved','cancelled','exists','failed'].includes(result.status))throw new Error('文件保存状态未确认')
-  return result.status
+  const receipt=result.status==='saved'&&typeof result.receipt==='string'&&/^[a-f0-9]{32}$/.test(result.receipt)?result.receipt:undefined
+  return {status:result.status,receipt}
+}
+
+export async function revealNativeSftp(scope:NativeTerminalScope,handle:number|string,receipt:string){
+  ensureScope(scope)
+  if(!validId(handle)||!/^[a-f0-9]{32}$/.test(receipt))throw new Error('保存回执无效')
+  const action=getPlatformAdapter().revealV2NativeSftp
+  if(!action)throw new Error('原生文件定位不可用')
+  const result=await action({handle:String(handle),receipt})
+  ensureScope(scope)
+  return result.revealed===true
 }
 
 export async function uploadNativeSftp(scope:NativeTerminalScope,handle:number|string,remoteDirectory:string) {
