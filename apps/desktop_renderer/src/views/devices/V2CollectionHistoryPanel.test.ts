@@ -46,6 +46,22 @@ it('queries the formal History index and replays the linked Raw evidence', async
   wrapper.unmount()
 })
 
+it('fails closed when formal resource History returns a mismatched scope or cursor', async () => {
+  mocks.getV2CollectionHistory.mockResolvedValue({
+    site_id: props.siteId, launch_id: props.launchId, operation: props.operation,
+    device_id: '999', address_id: props.addressId, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX',
+    items: [{ task_id:'12', session_id:'13', site_id:props.siteId, operation:props.operation, source_id:null, generation_id:null,
+      device_id:props.deviceId, address_id:props.addressId, role:null, observed_at_ns:'100', outcome:'OBSERVED', fact_count:1,
+      raw_receipt_sha256:'a'.repeat(64), raw_file_id:null, receipt_file_id:null, raw_locator:'x' }],
+    next_cursor: null,
+  })
+  const wrapper=mount(Panel,{props:{...props,autoLoad:true}})
+  await flushPromises()
+  expect(wrapper.get('[role="alert"]').text()).toContain('范围或证据不一致')
+  expect(wrapper.find('tbody').exists()).toBe(false)
+  wrapper.unmount()
+})
+
 it('automatically reads formal Tasks / History when the batch page requests a refresh', async () => {
   mocks.getV2CollectionHistory.mockResolvedValueOnce({
     site_id: props.siteId, launch_id: props.launchId, operation: props.operation,
