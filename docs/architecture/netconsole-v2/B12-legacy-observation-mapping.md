@@ -117,3 +117,30 @@ Bundle 库、运行时数据库代码或现场路径：
 同一坐标异内容不覆盖。完成指纹和已存值在公开读回前重新检查。仅有合成证据：
 经历中断恢复、原输入 ABA 改回检查及独立原版 8.6 的 54 列 SQLite 对照。
 不能以此替代两条线路实际数据验收、History V2 业务接线或产品发布。
+
+## V1 Quick Ping 和 Heartbeat 的整数站点隔离采用
+
+原件来自 V1 的两条结构化样本写入链路。Quick Ping 由
+`QuickPingService` 写入 schema 2 NDJSON，每行包含 `sample` 和地址主备角色。
+Heartbeat 由 `FleetPingSupervisor` 写入 schema 2 NDJSON，每行包含
+`sample_id`、探测字段和 `_heartbeat_projection`。SQLite 中的状态、事件、
+运行统计和 projection 不能替代原始采样。Heartbeat 的 `mr_role` 表示车载位置，
+不用于推断探测地址角色。
+
+`netconsole.repositories.v2_imported_ping_history` 提供受控采用和查询入口。调用方从
+已选定的历史档案登记独立取得发行方、旧局点、运行、相对段名、解码 SHA-256、
+字节长度和记录数，并显式绑定整数 V2 测试站点。Quick Ping 压缩 sidecar 可提供
+解码和压缩摘要，Heartbeat Raw 索引可提供解码摘要、字节长度和行数。压缩预检
+`decode_v1_ping_history_gzip` 不读取任意路径，校验完整解码证据及单独提供的压缩
+摘要，受 8 MiB、10,000 行和单行 128 KiB 限额。旧段名只作来源标识。
+
+`adopt_v1_ping_history` 先验证完整段，再在同一整数站点的 Raw 中保存精确解码原行，
+在既有 History 库中以事务登记段、位置、记录摘要和历史字段。异常只留下相同的
+Raw 原件时可整段重试。同一段重放不增加事实。不同段对同一采样的重叠会明确
+拒绝整个新段。Heartbeat 使用原记录的样本身份，Quick Ping 使用运行、目标、
+声明时间和探测序号检查重叠。匹配不到已知时区时保留原时间文本，UTC 为空。
+
+`query_v1_ping_history` 在核对已批准段、原文和数据库读回一致后，按原始行序分页，
+每页最多 100 行。导入为独立历史事实，没有任务、设备身份绑定、采集收据、探测、
+可用性推断或实时状态写入。现阶段只允许显式 TEST 整数站点，未接入正式桌面历史
+页、正式站点写入或用户文件导入入口。没有新建业务运行库，也不需要 V1 运行时。
