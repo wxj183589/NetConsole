@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   cancelIntegerFiniteTask: vi.fn(),
   stopIntegerHeartbeatWindow: vi.fn(),
   stopIntegerSyslogRun: vi.fn(),
+  stopOpticalBatch: vi.fn(),
   downloadBackendResource: vi.fn(),
   apiRequest: vi.fn(),
   confirm: vi.fn(),
@@ -30,6 +31,7 @@ vi.mock('../../api/v2IntegerUnattended', () => ({
   stopIntegerHeartbeatWindow: mocks.stopIntegerHeartbeatWindow,
   stopIntegerSyslogRun: mocks.stopIntegerSyslogRun,
 }))
+vi.mock('../../api/v2OpticalBatch',()=>({stopOpticalBatch:mocks.stopOpticalBatch}))
 vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(), getIntegerRuntimeReady: mocks.getIntegerRuntimeReady }))
 vi.mock('../../api/client', () => ({
   apiRequest: mocks.apiRequest,
@@ -296,6 +298,37 @@ describe('JobCenterView V2 product integration', () => {
     await flushPromises()
     expect(mocks.cancelIntegerFiniteTask).toHaveBeenCalledExactlyOnceWith(scope,{taskId:'40',sessionId:'41',operation:'FIT_AP_OPTICAL'})
     expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('shows exact optical preparation tasks read-only and only recovers the original unresolved group',async()=>{
+    const live=snapshot(),batchId='d'.repeat(32)
+    const preparation={batch_id:batchId,address:'192.0.2.81',role:'BACKUP',terminal_unconfirmed:true,recovery_available:true}
+    const admission={task_id:'51',session_id:'52',operation:'FIT_AP_OPTICAL',state:'ADMITTED',outcome:null,fact_count:null,raw_receipt_sha256:null,individual_cancel_available:false,preparation}
+    const prior={...admission,task_id:'53',session_id:'54',state:'FAILED',outcome:'FAILED',preparation:{...preparation,address:'192.0.2.82',terminal_unconfirmed:false,recovery_available:false}}
+    const terminal={...admission,state:'FAILED',outcome:'FAILED',preparation:{...preparation,terminal_unconfirmed:false,recovery_available:false}}
+    mocks.getIntegerUnattendedTasks.mockResolvedValueOnce({...live,optical_tasks:[admission,prior]})
+      .mockResolvedValue({...live,optical_tasks:[terminal,prior]})
+    mocks.stopOpticalBatch.mockResolvedValue({batch_id:batchId,status:'partial',items:[{task_id:'51',session_id:'52',state:'failed',reason:'native_preparation_failed',raw_receipt_sha256:null,fact_count:null}]})
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    const pending=wrapper.findAll('tbody tr').find(row=>row.text().includes('Task 51'))!
+    expect(pending.text()).toContain('192.0.2.81（备用）')
+    expect(pending.text()).toContain('准备失败，原任务结束待确认')
+    expect(pending.text()).toContain('未采集（无 Raw / Facts）')
+    expect(pending.find('[data-testid="v2-finite-task-stop"]').exists()).toBe(false)
+    expect(pending.text()).not.toContain('回放 Raw')
+    const previous=wrapper.findAll('tbody tr').find(row=>row.text().includes('Task 53'))!
+    expect(previous.find('[data-testid="v2-optical-preparation-recover"]').exists()).toBe(false)
+    expect(previous.text()).toContain('准备失败，未执行采集')
+    expect(wrapper.findAll('[data-testid="v2-optical-preparation-recover"]')).toHaveLength(1)
+    await pending.get('[data-testid="v2-optical-preparation-recover"]').trigger('click')
+    await flushPromises()
+    expect(mocks.stopOpticalBatch).toHaveBeenCalledExactlyOnceWith(scope,batchId)
+    expect(mocks.cancelIntegerFiniteTask).not.toHaveBeenCalled()
+    expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+    expect(wrapper.findAll('[data-testid="v2-optical-preparation-recover"]')).toHaveLength(0)
+    expect(wrapper.findAll('tbody tr').find(row=>row.text().includes('Task 51'))!.text()).toContain('准备失败，未执行采集')
     wrapper.unmount()
   })
 

@@ -14,7 +14,7 @@ from netconsole.backend.v2_persistent_collection_admission import _RAW_LIMIT, _Q
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
 from netconsole.backend.v2_product_runtime_optical import OpticalBatchScopeChanged, OpticalBatchPreparationFailed
 from netconsole.core.v2_collection_scheduler import ScheduleAdmission, CollectionPrelaunchResourceBlocked
-from netconsole.core.v2_integer_identity import require_id
+from netconsole.core.v2_integer_identity import require_id, encode_id
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 from netconsole.repositories.v2_persistent_collection_tasks import finish_collection_task, read_collection_task, read_collection_history_task
 
@@ -70,6 +70,7 @@ class ProductOpticalBatch:
         self._dispatch = {}
         self._parked = {}
         self._unmounted = {} # exact admitted Tasks with no native owner and unresolved terminal evidence
+        self._preparation_admissions = {} # current group's pre-owner failures, including verified terminal records
         self._individual_cancelled=set()
 
     @property
@@ -92,7 +93,7 @@ class ProductOpticalBatch:
                 raise PermissionError("optical group active, stopped or duplicate")
             self._seen.add(group)
             self._group, self._status, self._active = group, "preflight", True
-            self._stop.clear();self._individual_cancelled.clear()
+            self._stop.clear();self._individual_cancelled.clear();self._preparation_admissions.clear()
             self._rows = [asdict(t) | {"state": "waiting", "reason": None, "task_id": None, "session_id": None,
                                       "fact_count": None, "raw_receipt_sha256": None, "name": None} for t in targets]
         try:
@@ -166,6 +167,41 @@ class ProductOpticalBatch:
             if self._status=="drain_unconfirmed" and not self._parked and not self._unmounted and all(row["state"]!="drain_unconfirmed" for row in self._rows):
                 self._status="partial"
             return self._status!="drain_unconfirmed"
+
+    def preparation_control_tasks(self,site,limit):
+        """Bounded read-only native preparation TaskCenter rows.
+
+        These admissions never acquired a native owner. They cannot expose
+        individual stop/Raw. A pending one may only recover the exact batch.
+        Terminal history outside the current group remains in paged Tasks.
+        """
+        with self._lock:
+            group=self._group
+            recover_available=not self._active and self._status=="drain_unconfirmed"
+            # Pending terminal evidence comes first; include newest verified
+            # failures with whatever current-view budget remains.
+            pending=tuple(self._unmounted)
+            latest=tuple(reversed(self._preparation_admissions))
+            indices=(list(pending)+[index for index in latest if index not in self._unmounted])[:limit]
+            entries=[(self._preparation_admissions[index][0],self._rows[index].copy(),index in self._unmounted) for index in indices]
+        rows=[]
+        for admission,row,unconfirmed in entries:
+            try:
+                task=read_collection_task(site,admission.task_id)
+                if task is None or (task.task_id,task.session_id,task.operation)!=(admission.task_id,admission.session_id,admission.operation):
+                    continue
+                if task.state not in {"ADMITTED","FAILED"} or task.outcome not in {None,"FAILED"} or task.fact_count is not None:
+                    continue
+                if not unconfirmed and (task.state,task.outcome)!=("FAILED","FAILED"):
+                    continue
+                rows.append({"task_id":encode_id(task.task_id),"session_id":encode_id(task.session_id),"operation":task.operation,
+                    "state":task.state,"outcome":task.outcome,"fact_count":None,"raw_receipt_sha256":None,
+                    "individual_cancel_available":False,
+                    "preparation":{"batch_id":group,"address":row["address"],"role":admission.role,
+                        "terminal_unconfirmed":unconfirmed,"recovery_available":unconfirmed and recover_available}})
+            except (OSError,RuntimeError,ValueError,DatabaseError):
+                continue
+        return rows
 
     def _confirm_unmounted_failure(self,admission,error_code):
         """No owner was mounted and no native dispatch could have started.
@@ -426,10 +462,11 @@ class ProductOpticalBatch:
             admission=error.admission
             preparation=(admission,error.error_code)
             verified=self._confirm_unmounted_failure(*preparation)
-            if not verified:
-                with self._lock:
-                    # Retain only the immutable admission/error code, not a
-                    # traceback that could retain native handles or frames.
+            with self._lock:
+                # Retain only the immutable admission/error code, not a
+                # traceback that could retain native handles or frames.
+                self._preparation_admissions[index]=preparation
+                if not verified:
                     self._unmounted[index]=preparation
             self._change(index,state="failed" if verified else "drain_unconfirmed",
                 reason="native_preparation_failed" if verified else "admission_terminal_unconfirmed",

@@ -18,6 +18,7 @@ import { taskStatusLabel } from '../../utils/taskStatus'
 import { formatTaskDateTime } from '../../utils/dateTime'
 import { cancelDeviceTaskSchedule, deviceMaintenanceTask, listDeviceTaskSchedules, deviceTaskLabels, type DeviceTaskKind, type DeviceTaskSchedule } from '../../api/deviceOperations'
 import { getIntegerUnattendedTasks, stopIntegerUnattended, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, stopIntegerSyslogRun, type IntegerUnattendedTasks, type UnattendedOwner } from '../../api/v2IntegerUnattended'
+import { stopOpticalBatch } from '../../api/v2OpticalBatch'
 import { getIntegerRuntimeReady, type IntegerRuntimeReady } from '../../api/v2IntegerCatalog'
 import { downloadBackendResource } from '../../platform/runtime'
 import { isFeatureEnabled } from '../../features'
@@ -134,6 +135,8 @@ type V2TaskRow = {
   sessionId?: string
   operation?: string
   cancelable?: boolean
+  unmountedPreparation?: boolean
+  opticalRecoveryBatchId?: string
 }
 const v2TaskRows = computed<V2TaskRow[]>(() => {
   const snapshot = v2Snapshot.value
@@ -148,7 +151,16 @@ const v2TaskRows = computed<V2TaskRow[]>(() => {
     replayRaw: false,
   })
   for(const task of snapshot.quick_ping_batch_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:"Quick Ping",state:task.state,result:task.native_outcome,factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:false,cancelable:task.individual_cancel_available})
-  for(const task of snapshot.optical_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:'FIT-AP 光衰',state:task.state,result:task.outcome||'NOT_COMPLETED',factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:task.outcome==='OBSERVED'||task.outcome==='RAW_ONLY',cancelable:task.individual_cancel_available})
+  for(const task of snapshot.optical_tasks||[]) {
+    const preparation=task.preparation
+    rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,
+      label:'FIT-AP 光衰'+(preparation?` · ${preparation.address}（${preparation.role==='BACKUP'?'备用':'主用'}）`:''),
+      state:task.state,result:preparation?(preparation.terminal_unconfirmed?'准备失败，原任务结束待确认':'准备失败，未执行采集'):task.outcome||'NOT_COMPLETED',
+      factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,
+      replayRaw:!preparation&&(task.outcome==='OBSERVED'||task.outcome==='RAW_ONLY'),
+      cancelable:!preparation&&task.individual_cancel_available,
+      unmountedPreparation:!!preparation,opticalRecoveryBatchId:preparation?.recovery_available?preparation.batch_id:undefined})
+  }
   for(const task of snapshot.switch_port_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:'交换机端口 · '+task.target.address+(task.target.role==='BACKUP'?'（备用）':'（主用）'),state:task.state,result:task.outcome||'NOT_COMPLETED',factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:task.outcome==='OBSERVED'||task.outcome==='RAW_ONLY',cancelable:task.individual_cancel_available})
   for (const run of snapshot.other_runs) {
     for (const task of run.tasks) {
@@ -424,6 +436,27 @@ async function stopV2FiniteTask(row:V2TaskRow):Promise<void>{
   finally{v2IndividualStopping.value=''}
 }
 
+const v2OpticalRecovering=ref('')
+async function recoverV2OpticalPreparation(row:V2TaskRow):Promise<void>{
+  const batchId=row.opticalRecoveryBatchId
+  if(!v2ScopeReady()||!row.unmountedPreparation||!batchId||!row.sessionId||v2OpticalRecovering.value)return
+  const scope={...v2Scope!}
+  if(!await confirm({type:'WARNING',title:'确认原光衰批次准备失败的任务',message:'仅核对原批次中未完成的任务结束证据，不重新采集，不取消其他正在执行的任务。',confirmText:'确认原批次结束'}))return
+  if(!v2ScopeReady()||scope.siteId!==v2Scope!.siteId||scope.launchId!==v2Scope!.launchId||
+    !v2TaskRows.value.some(current=>current.taskId===row.taskId&&current.sessionId===row.sessionId&&current.opticalRecoveryBatchId===batchId))return
+  v2OpticalRecovering.value=batchId
+  try{
+    const status=await stopOpticalBatch(scope,batchId)
+    if(!v2ScopeReady()||scope.siteId!==v2Scope!.siteId||scope.launchId!==v2Scope!.launchId)return
+    const actual=status.items.find(item=>String(item.task_id)===row.taskId&&String(item.session_id)===row.sessionId)
+    if(actual?.state==='failed'&&actual.reason==='native_preparation_failed'&&actual.raw_receipt_sha256===null&&actual.fact_count===null)
+      ElMessage.success('已确认原任务准备失败并结束，没有重新采集。')
+    else ElMessage.warning('原任务结束状态仍未确认。')
+    await refreshV2Tasks()
+  }catch(cause){if(v2ScopeReady()&&scope.siteId===v2Scope!.siteId&&scope.launchId===v2Scope!.launchId)v2Error.value=apiErrorDetail(cause).message||'原光衰任务结束状态未确认。'}
+  finally{v2OpticalRecovering.value=''}
+}
+
 async function replayV2Raw(row: V2TaskRow): Promise<void> {
   if (!row.replayRaw || v2RawDownloading.value || !v2ScopeReady()) return
   v2RawDownloading.value = row.taskId
@@ -658,8 +691,9 @@ function residentProgressLabel(task: TaskItem): string {
                 <td><NcStatusTag :status="row.state" :label="row.state" /></td>
                 <td>Facts {{ row.factCount ?? '—' }}</td>
                 <td>Raw receipt SHA-256 {{ row.rawReceiptSha256 ?? '—' }}</td>
-                <td>{{ row.result }} <el-button v-if="row.cancelable" link type="danger" :disabled="!!v2IndividualStopping" :loading="v2IndividualStopping===row.taskId" data-testid="v2-finite-task-stop" @click="stopV2FiniteTask(row)">停止此任务</el-button></td>
-                <td><el-button v-if="row.replayRaw" link type="primary" :loading="v2RawDownloading === row.taskId" @click="replayV2Raw(row)">回放 Raw</el-button><span v-else>专用 Facts</span></td>
+                <td>{{ row.result }} <el-button v-if="row.cancelable" link type="danger" :disabled="!!v2IndividualStopping" :loading="v2IndividualStopping===row.taskId" data-testid="v2-finite-task-stop" @click="stopV2FiniteTask(row)">停止此任务</el-button>
+                  <el-button v-if="row.opticalRecoveryBatchId" link type="primary" :disabled="!!v2OpticalRecovering" :loading="v2OpticalRecovering===row.opticalRecoveryBatchId" data-testid="v2-optical-preparation-recover" @click="recoverV2OpticalPreparation(row)">确认原批次结束</el-button></td>
+                <td><el-button v-if="row.replayRaw" link type="primary" :loading="v2RawDownloading === row.taskId" @click="replayV2Raw(row)">回放 Raw</el-button><span v-else-if="row.unmountedPreparation">未采集（无 Raw / Facts）</span><span v-else>专用 Facts</span></td>
               </tr></tbody>
             </table>
             <p v-else class="empty-state">当前范围没有可展示的持久任务证据。</p>
