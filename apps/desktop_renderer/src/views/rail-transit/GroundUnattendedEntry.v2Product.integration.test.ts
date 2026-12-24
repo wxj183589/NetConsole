@@ -22,6 +22,8 @@ const runtime = vi.hoisted(() => ({
   finiteStopCalls:[] as number[],
   groundSyslog:undefined as {run_id:number;session_id:number;state:string}|undefined,
   groundSyslogStops:0,
+  syslogStopRelease: undefined as boolean | null | undefined,
+  syslogStopFailed: false,
   failTasks: false,
   taskGate:undefined as Promise<void>|undefined,failStatus:false,loseStopResponse:false,
   failCatalog:false,failListener:false,catalogGate:undefined as Promise<void>|undefined,batchMode:false,
@@ -227,12 +229,27 @@ function installTransport() {
         run_id: 7, sequence: 1, site_id: 41, source_id: 2, generation_id: 3, device_id: 4, address_id: 5,
         role: 'PRIMARY', received_at: '2026-12-22T05:00:00Z', probe_sequence: 0, outcome: 'REPLY', rtt_ms: 4, timeout_ms: 100,
       }] })
-      case 'syslog/status': return response({ ...binding, state: 'READY', saved_listener: listener, address: null, tcp_address: null, udp_address: null, loss: {} })
+      case 'syslog/status': return response({ ...binding, state: runtime.syslogStopFailed ? 'UNAVAILABLE' : 'READY',
+        saved_listener: listener, address: null, tcp_address: null, udp_address: null,
+        loss: runtime.syslogStopFailed ? { failure_code: 'PUBLICATION_FAILED' } : {},
+        ...(runtime.syslogStopFailed && typeof runtime.syslogStopRelease === 'boolean' ? {
+          resources_released: runtime.syslogStopRelease, restart_available: runtime.syslogStopRelease,
+          previous_stop_failure: { failure_code: 'PUBLICATION_FAILED' },
+        } : {}),
+      })
       case 'syslog/config': return runtime.failListener?response({detail:'listener unavailable'},503):response({ ...binding, saved_listener: listener })
       case 'syslog/history/scope': return response({})
       case 'syslog/reopen': return response({ ...binding, state: 'RUNNING', saved_listener: listener, address: null,
-        tcp_address: { host: '0.0.0.0', port: 5514 }, udp_address: { host: '0.0.0.0', port: 5514 }, loss: {} })
-      case 'syslog/stop': return response({ ...binding, state: 'STOPPED', saved_listener: listener, address: null, tcp_address: null, udp_address: null, loss: {} })
+        tcp_address: { host: '0.0.0.0', port: 5514 }, udp_address: { host: '0.0.0.0', port: 5514 }, loss: {},
+        ...(runtime.syslogStopFailed ? { previous_stop_failure: { failure_code: 'PUBLICATION_FAILED' } } : {}),
+      })
+      case 'syslog/stop': {
+        if (runtime.syslogStopRelease !== undefined) {
+          runtime.syslogStopFailed = true
+          return response({ detail: 'integer Syslog drain not confirmed' }, 503)
+        }
+        return response({ ...binding, state: 'STOPPED', saved_listener: listener, address: null, tcp_address: null, udp_address: null, loss: {} })
+      }
       case 'ready': return response({ ...binding, status: 'ready', profile: 'persistent-readonly',
         ...(runtime.resourceAction?{collection_disk_resources:{free_bytes:runtime.resourceAction==='STOP_CAPTURE'?0:512*1024**2,
           finite_raw_headroom_bytes:16*1024**2,minimum_remaining_bytes:128*1024**2,host_cpu_percent:12.5,backend_rss_bytes:64*1024**2,
@@ -289,6 +306,7 @@ beforeEach(() => {
   runtime.taskRuns = []
   runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false;runtime.taskGate=undefined;runtime.failStatus=false;runtime.loseStopResponse=false; runtime.failCatalog=false;runtime.failListener=false;runtime.catalogGate=undefined;runtime.batchMode=false
   runtime.finiteStopCalls=[];runtime.groundSyslog=undefined;runtime.groundSyslogStops=0;runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.ownerStates={};runtime.resourceAction=undefined;runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined;runtime.reservedOwners=undefined;runtime.heartbeatReady=false;runtime.heartbeatStartBody=undefined;runtime.planCapability=false;runtime.savedPlan=undefined;runtime.savedPutBody=undefined;runtime.syslogStartResult="PARTIAL"
+  runtime.syslogStopRelease = undefined; runtime.syslogStopFailed = false
   runtime.listeners.clear()
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: siteId, display_name: 'Synthetic site', revision: launchId })
@@ -841,6 +859,34 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
     await new Promise(resolve => setTimeout(resolve, 1100))
     expect(runtime.requests.length).toBe(after)
     expect(runtime.listeners.size).toBe(0)
+  })
+
+  it.each([true, false, null])('uses verified release %s after a Syslog stop HTTP 503', async (released) => {
+    const wrapper = await openPage('syslog', true)
+    runtime.syslogStopRelease = released
+    try {
+      await waitPage(wrapper, '.native-syslog-page')
+      const start = wrapper.get<HTMLButtonElement>('[data-testid="mature-syslog-start"]')
+      const stop = wrapper.get<HTMLButtonElement>('[data-testid="mature-syslog-stop"]')
+      await vi.waitFor(() => expect(start.element.disabled).toBe(false))
+      await start.trigger('click')
+      await vi.waitFor(() => expect(wrapper.text()).toContain('TCP / UDP 均监听'))
+      const statusCalls = countPath('/syslog/status')
+      await stop.trigger('click')
+      await vi.waitFor(() => expect(countPath('/syslog/status')).toBeGreaterThan(statusCalls))
+      await vi.waitFor(() => expect(start.element.disabled).toBe(!released))
+      expect(stop.element.disabled).toBe(released === true)
+      if (released) {
+        expect(wrapper.text()).toContain('监听已停止，持久化收尾未确认')
+        await start.trigger('click')
+        await vi.waitFor(() => expect(wrapper.text()).toContain('TCP / UDP 均监听'))
+        expect(wrapper.text()).toContain('上次停止的持久化收尾未确认')
+        expect(countPath('/syslog/reopen')).toBe(2)
+      } else {
+        expect(wrapper.text()).toContain('停止尚未确认完成')
+        expect(countPath('/syslog/reopen')).toBe(1)
+      }
+    } finally { wrapper.unmount() }
   })
 
   it('mounts the actual Syslog and Quick Ping pages, switches safely, and never falls back after scope loss', async () => {

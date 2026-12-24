@@ -1416,6 +1416,7 @@ def open_v2_persistent_catalog(
                 "tcp_address": _syslog_address(getattr(application, "tcp_address", None)),
                 "udp_address": _syslog_address(getattr(application, "udp_address", None)),
                 "loss": dict(loss),
+                **(application.desktop_stop_status() if type(application) is IntegerSyslogDesktopRuntime else {}),
                 **({"runtime_owner": True, "runtime_admission": application.runtime_admission,
                     "storage": application.storage_snapshot,
                     "traffic": application.traffic_snapshot,
@@ -2745,6 +2746,7 @@ def open_v2_persistent_catalog(
                         "cancelled": "STOPPED", "failed": "FAILED",
                     }.get(batch_status["status"], "ATTEMPTED")
             ground_listener=None
+            syslog_drain = None
             if syslog_lock.acquire(blocking=False):
                 try:
                     if syslog_application is None:
@@ -2760,6 +2762,9 @@ def open_v2_persistent_catalog(
                             ground_listener={"run_id":encode_id(current.run_id),"session_id":encode_id(current.session_id),
                                 "state":"ARCHIVED" if ground_syslog_archive_confirmed==ground_syslog_scope else
                                     "UNCONFIRMED" if (syslog_application.shutdown_resources_released or ground_syslog_stop_requested==ground_syslog_scope) else "STOP_AVAILABLE"}
+                        if (type(syslog_application) is IntegerSyslogDesktopRuntime
+                                and syslog_application.desktop_stop_status().get("resources_released") is True):
+                            syslog_drain = ("FINALIZATION_FAILED" if syslog_application.loss_snapshot.get("failure_code") else "DRAINED")
                 finally:
                     syslog_lock.release()
             else:
@@ -2794,6 +2799,8 @@ def open_v2_persistent_catalog(
             stopping = quick_ping_stopping.is_set()
             result = shutdown_result
             observations = dict(drain_observations)
+            if not stopping and syslog_drain is not None:
+                observations["syslog"] = syslog_drain
             configured_count = sum(configured.values())
             state = (
                 "EMPTY" if configured_count == 0 else

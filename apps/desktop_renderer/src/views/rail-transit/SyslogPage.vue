@@ -64,7 +64,7 @@ const nativeStatusLabel = computed(() => !nativeStatusCurrent.value
 const nativeCanStart = computed(() => !props.nativeStartBlocked && !nativeBusy.value && nativeStatusCurrent.value
   && !nativeMayNeedStop.value && !nativeDraft.value && (nativeStatus.value?.runtime_owner === true
     ? nativeStatus.value.runtime_admission === true && ['READY','STOPPED'].includes(nativeStatus.value.state)
-    : nativeStatus.value?.state === 'READY'))
+    : nativeStatus.value?.state === 'READY' || nativeStatus.value?.restart_available === true))
 const nativeLiveRestartEditable = computed(() => !props.nativeStartBlocked && nativeStatusCurrent.value
   && !nativeBusy.value && nativeStatus.value?.runtime_owner === true && nativeMayNeedStop.value
   && ['RUNNING','PARTIAL'].includes(nativeStatus.value.state))
@@ -215,13 +215,17 @@ function requireNativeBinding<T extends { site_id: IntegerWireId; launch_id: str
   return payload
 }
 
+function nativeResourcesReleased(status: IntegerSyslogStatus): boolean {
+  return status.resources_released === true && ['UNAVAILABLE', 'STOPPED', 'READY'].includes(status.state)
+    && status.address === null && status.tcp_address === null && status.udp_address === null
+}
+
 function applyNativeStatus(result: IntegerSyslogStatus, scope: NativeSyslogScope): void {
   const status = requireNativeBinding(result, scope)
   nativeStatus.value = status; nativeStatusCurrent.value = true; nativePollError.value = ''
-  // UNAVAILABLE can mean Raw finalization failed; it is not positive proof
-  // of release. An explicit READY/STOPPED without any listener addresses is.
-  nativeMayNeedStop.value = !['READY', 'STOPPED'].includes(status.state)
-    || status.address !== null || status.tcp_address !== null || status.udp_address !== null
+  // UNAVAILABLE requires explicit release evidence from the current owner.
+  nativeMayNeedStop.value = !nativeResourcesReleased(status) && (!['READY', 'STOPPED'].includes(status.state)
+    || status.address !== null || status.tcp_address !== null || status.udp_address !== null)
 }
 
 function nativeErrorText(cause: unknown, operation: 'status' | 'start' | 'stop' | 'retry' | 'history'): string {
@@ -496,6 +500,20 @@ async function performNative(operation: 'status' | 'start' | 'stop' | 'retry'): 
       nativeStatusCurrent.value = false
       if (operation === 'start' && (code === 401 || code === 403)) nativeMayNeedStop.value = false
       nativeError.value = nativeErrorText(cause, operation)
+      if (operation === 'stop' && code === 503) {
+        try {
+          const status = await getIntegerSyslogStatus(scope.siteId, scope.launchId, request.signal)
+          if (request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
+          applyNativeStatus(status, scope)
+          if (nativeResourcesReleased(status)) {
+            nativeError.value = '监听已停止，持久化收尾未确认。'
+          } else {
+            nativeMayNeedStop.value = true
+          }
+        } catch {
+          // Keep the stop result unconfirmed without current Host evidence.
+        }
+      }
     }
   } finally {
     if (nativeRequest === request) { nativeRequest = undefined; nativeBusy.value = '' }
@@ -669,6 +687,9 @@ function changeCategoryPageSize(page: { page: number }): void {
       </table>
       <p class="muted">TCP 完整消息与 UDP 数据报统计应用层载荷，不含分帧及网络头。Raw 回执未确认不等于丢失；活动连接包括正在排空的接收处理。</p>
     </div>
+    <p v-if="nativeStatusCurrent && nativeStatus?.previous_stop_failure && !nativeStatus.loss.failure_code" class="muted">
+      上次停止的持久化收尾未确认（{{ nativeLossLabel(nativeStatus.previous_stop_failure) }}）
+    </p>
     <p v-if="nativeRecoveryMessage" data-testid="mature-syslog-finalization-recovery">{{ nativeRecoveryMessage }}</p>
     <div v-if="nativeAbandonedRecoveryMessage" data-testid="mature-syslog-abandoned-recovery" role="status">
       <p><strong>异常退出的旧 Syslog 运行（未封存）</strong> · {{ nativeAbandonedRecoveryMessage }}</p>

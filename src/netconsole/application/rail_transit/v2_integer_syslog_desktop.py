@@ -392,6 +392,7 @@ class IntegerSyslogDesktopRuntime:
         self._approval = approval
         self._lock = RLock()
         self._shutdown_resources_released = False
+        self._previous_stop_failure: dict[str, int | str] | None = None
         self._native = (
             _NativeRunHandoff(approval.durable) if type(approval.durable) is NativeSyslogDesktopHandoff else None
         )
@@ -485,7 +486,11 @@ class IntegerSyslogDesktopRuntime:
             if self._native is None:
                 self._shutdown_resources_released = True
                 # A stopped listener cannot confirm persistence or publication.
-                return not self._ingress.loss_snapshot().get("failure_code")
+                loss = self._ingress.loss_snapshot()
+                if loss.get("failure_code"):
+                    self._previous_stop_failure = loss
+                    return False
+                return True
             clean = not self._native.stop_failed and not self._ingress.loss_snapshot().get("failure_code")
             active = self._native.writer is not None
             try:
@@ -505,6 +510,24 @@ class IntegerSyslogDesktopRuntime:
         """Positive resource-release evidence, distinct from a clean Raw seal."""
         return self._shutdown_resources_released
 
+    def desktop_stop_status(self) -> dict[str, object]:
+        """Current release and same-owner recovery for the typed Raw/Facts adapter."""
+        with self._lock:
+            if self._native is not None:
+                return {}
+            failure = self._ingress.loss_snapshot().get("failure_code")
+            return {
+                "resources_released": self._shutdown_resources_released,
+                "restart_available": self._shutdown_resources_released and self._can_resume(failure),
+                **({"previous_stop_failure": dict(self._previous_stop_failure)} if self._previous_stop_failure else {}),
+            }
+
+    def _can_resume(self, failure: int | str | None) -> bool:
+        return not failure or (
+            failure in {"DURABILITY_UNCONFIRMED", "PUBLICATION_FAILED"}
+            and callable(getattr(self._approval.durable, "next_sequence", None))
+        )
+
     def request_shutdown(self) -> None:
         self._ingress.request_shutdown()
 
@@ -514,8 +537,11 @@ class IntegerSyslogDesktopRuntime:
                 # The current product route calls reopen for its initial start.
                 # Never reuse a native run or its exclusively allocated files.
                 return self.start()
-            if not self._ingress.stop():
+            self.stop()
+            if not self._shutdown_resources_released:
                 raise RuntimeError("integer Syslog Desktop drain is unconfirmed")
+            if not self._can_resume(self._ingress.loss_snapshot().get("failure_code")):
+                raise RuntimeError("integer Syslog Desktop durable resume is unconfirmed")
             return self.start()
 
     def readback_summary(self) -> tuple[tuple[dict[str, object], ...], int]:

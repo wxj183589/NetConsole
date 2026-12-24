@@ -68,6 +68,9 @@ export interface IntegerSyslogStatus {
   loss: Record<string, number | string>
   bind_errors?: Partial<Record<'TCP' | 'UDP', number | null>>
   receive_errors?: Partial<Record<'TCP' | 'UDP', number | null>>
+  resources_released?: boolean
+  restart_available?: boolean
+  previous_stop_failure?: Record<string, number | string>
   storage?: IntegerSyslogRunStorage | Record<string, never>
   traffic?: IntegerSyslogTraffic | Record<string, never>
   live_raw_preview?: IntegerSyslogLiveRawPreview
