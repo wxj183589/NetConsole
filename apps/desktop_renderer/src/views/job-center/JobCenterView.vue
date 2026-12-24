@@ -147,7 +147,16 @@ const v2TaskRows = computed<V2TaskRow[]>(() => {
     factCount: quickPing.verified_facts, rawReceiptSha256: quickPing.raw_receipt_sha256,
     replayRaw: false,
   })
-  for(const task of snapshot.quick_ping_batch_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:"Quick Ping",state:task.state,result:task.native_outcome,factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:false,cancelable:task.individual_cancel_available})
+  for (const task of snapshot.quick_ping_batch_tasks || []) {
+    const unconfirmed = task.native_outcome === 'FAILED_UNCONFIRMED'
+      || (task.native_outcome === 'CANCELLED' && task.state !== 'PREPARATION_ABANDONED')
+    rows.push({
+      taskId: String(task.task_id), sessionId: String(task.session_id), operation: task.operation, label: 'Quick Ping',
+      state: task.state, result: unconfirmed ? '结果未确认' : task.native_outcome,
+      factCount: task.fact_count, rawReceiptSha256: task.raw_receipt_sha256,
+      replayRaw: false, cancelable: task.individual_cancel_available,
+    })
+  }
   for(const task of snapshot.optical_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:'FIT-AP 光衰',state:task.state,result:task.outcome||'NOT_COMPLETED',factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:task.outcome==='OBSERVED'||task.outcome==='RAW_ONLY',cancelable:task.individual_cancel_available})
   for(const task of snapshot.switch_port_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:'交换机端口 · '+task.target.address+(task.target.role==='BACKUP'?'（备用）':'（主用）'),state:task.state,result:task.outcome||'NOT_COMPLETED',factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:task.outcome==='OBSERVED'||task.outcome==='RAW_ONLY',cancelable:task.individual_cancel_available})
   for (const run of snapshot.other_runs) {
@@ -418,6 +427,7 @@ async function stopV2FiniteTask(row:V2TaskRow):Promise<void>{
     const result=await cancelIntegerFiniteTask(scope,{taskId:row.taskId,sessionId:row.sessionId,operation:row.operation})
     if(!v2ScopeReady()||scope.siteId!==v2Scope!.siteId||scope.launchId!==v2Scope!.launchId)return
     if(result.drain==='DRAIN_PENDING')ElMessage.info('仅此任务已请求停止，正在排空，可再次确认。')
+    else if(row.operation==='QUICK_PING'&&result.state==='DISPATCH_CLAIMED')ElMessage.warning('已确认此任务退出，取消结果未确认。其他任务未停止。')
     else ElMessage.success('已确认此任务退出，其他任务未停止。')
     await refreshV2Tasks()
   }catch(cause){if(v2ScopeReady()&&scope.siteId===v2Scope!.siteId&&scope.launchId===v2Scope!.launchId)v2Error.value=apiErrorDetail(cause).message||'单任务退出未确认。'}

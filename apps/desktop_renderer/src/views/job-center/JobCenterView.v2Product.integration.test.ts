@@ -2,6 +2,7 @@
 
 import { defineComponent } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
+import { ElMessage } from 'element-plus'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const scope = { siteId: '41', launchId: 'a'.repeat(32) }
@@ -232,20 +233,31 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
-  it('renders only persisted Quick Ping batch tasks with separate exact target stop',async()=>{
-    mocks.getIntegerUnattendedTasks.mockResolvedValue({...snapshot(),quick_ping_batch_tasks:[
-      {task_id:'22',session_id:'23',operation:'QUICK_PING',state:'DISPATCH_CLAIMED',native_outcome:'RUNNING',individual_cancel_available:true},
-      {task_id:'24',session_id:'25',operation:'QUICK_PING',state:'COMPLETED',native_outcome:'COMPLETED',individual_cancel_available:false},
-    ]})
+  it.each(['FAILED_UNCONFIRMED','CANCELLED'])('reports an unconfirmed Quick Ping task outcome after exact stop (%s)',async(native_outcome)=>{
+    const active={task_id:'22',session_id:'23',operation:'QUICK_PING',state:'DISPATCH_CLAIMED',native_outcome:'RUNNING',individual_cancel_available:true}
+    const completed={task_id:'24',session_id:'25',operation:'QUICK_PING',state:'COMPLETED',native_outcome:'COMPLETED',individual_cancel_available:false}
+    mocks.getIntegerUnattendedTasks.mockResolvedValueOnce({...snapshot(),quick_ping_batch_tasks:[active,completed]})
+      .mockResolvedValue({...snapshot(),quick_ping_batch_tasks:[{...active,native_outcome,individual_cancel_available:false},completed]})
     mocks.cancelIntegerFiniteTask.mockResolvedValue({drain:'DRAINED',state:'DISPATCH_CLAIMED'})
+    const warning=vi.spyOn(ElMessage,'warning')
+    const success=vi.spyOn(ElMessage,'success')
     const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
-    await flushPromises()
-    expect(wrapper.findAll('[data-testid="v2-finite-task-stop"]')).toHaveLength(1)
-    await wrapper.get('[data-testid="v2-finite-task-stop"]').trigger('click')
-    await flushPromises()
-    expect(mocks.cancelIntegerFiniteTask).toHaveBeenCalledExactlyOnceWith(scope,{taskId:'22',sessionId:'23',operation:'QUICK_PING'})
-    expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
-    wrapper.unmount()
+    try {
+      await flushPromises()
+      expect(wrapper.findAll('[data-testid="v2-finite-task-stop"]')).toHaveLength(1)
+      await wrapper.get('[data-testid="v2-finite-task-stop"]').trigger('click')
+      await flushPromises()
+      expect(mocks.cancelIntegerFiniteTask).toHaveBeenCalledExactlyOnceWith(scope,{taskId:'22',sessionId:'23',operation:'QUICK_PING'})
+      expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+      expect(warning).toHaveBeenCalledExactlyOnceWith('已确认此任务退出，取消结果未确认。其他任务未停止。')
+      expect(success).not.toHaveBeenCalled()
+      expect(wrapper.text()).toContain('结果未确认')
+      expect(wrapper.text()).not.toContain(native_outcome)
+    } finally {
+      wrapper.unmount()
+      warning.mockRestore()
+      success.mockRestore()
+    }
   })
 
   it('stops one actual Heartbeat address window, not its sample task or aggregate',async()=>{
