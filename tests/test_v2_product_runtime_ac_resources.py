@@ -261,7 +261,7 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
         assert ac_resource_batch_private_command({"command":"start-ac-resource-batch","request_id":token,
             "site_id":str(site.site_id),"launch_id":f.launch,"targets":items},coordinator=owner,
             site_id=site.site_id,launch_id=f.launch,running=lambda:True,output=output)
-        assert json.loads(output.getvalue())["status"]=="accepted"
+        assert json.loads(output.getvalue())=={"event":"ac-resource-batch-start","request_id":token,"status":"accepted"}
     with product.open_v2_persistent_catalog(f.runtime.enrollment,session_token="b"*32,launch_id=f.launch,
         live_static_enrollment=f.runtime.live_static_enrollment,runtime_admission=f.runtime,
         runtime_finite_owners={"AC_FIT_AP_RESOURCES":owner}) as app, TestClient(app) as client:

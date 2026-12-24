@@ -947,6 +947,12 @@ input.on('line',line=>{
      && msg.targets.every(t=>Object.keys(t).sort().join(',')==='ac_id,address,address_id,device_id,role')
      && !('password' in msg)&&Object.keys(msg).sort().join(',')==='command,launch_id,request_id,site_id,targets'
    emit({event:msg.command,request_id:msg.request_id,status:valid?'accepted':'failed'})
+ }else if(msg.command==='start-ac-resource-batch'){
+   const valid=msg.site_id==='8'&&msg.launch_id===initial.launch_id&&msg.targets.length===1
+     &&msg.targets[0].ac_id==='3'&&msg.targets[0].address_id==='6'&&msg.targets[0].role==='PRIMARY'
+     &&Object.keys(msg.targets[0]).sort().join(',')==='ac_id,address,address_id,role'
+     &&Object.keys(msg).sort().join(',')==='command,launch_id,request_id,site_id,targets'
+   emit({event:'ac-resource-batch-start',request_id:msg.request_id,status:valid?'accepted':'failed'})
  }else if(msg.command==='start-config-batch'){
    const valid=msg.site_id==='8'&&msg.launch_id===initial.launch_id&&msg.targets.length===2
     &&msg.targets[0].device_id==='9'&&msg.targets[1].device_id==='9'&&msg.targets[0].address_id==='6'&&msg.targets[1].address_id==='7'

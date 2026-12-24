@@ -41,7 +41,7 @@ def test_ac_resource_batch_private_command_clears_input_and_returns_only_status(
     assert ac_resource_batch_private_command(message, coordinator=coordinator, site_id=7,
         launch_id="b" * 32, running=lambda: True, output=output)
     assert message == {}
-    assert json.loads(output.getvalue()) == {"event": "start-ac-resource-batch", "request_id": "a" * 32, "status": "accepted"}
+    assert json.loads(output.getvalue()) == {"event": "ac-resource-batch-start", "request_id": "a" * 32, "status": "accepted"}
     assert coordinator.calls[0][0] == "a" * 32
 
 

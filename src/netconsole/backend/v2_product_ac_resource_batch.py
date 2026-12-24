@@ -385,7 +385,7 @@ def ac_resource_batch_private_command(message, *, coordinator, site_id, launch_i
     if type(message) is not dict or message.get("command") != "start-ac-resource-batch":
         return False
     request = message.get("request_id")
-    result = {"event": "start-ac-resource-batch", "request_id": request, "status": "failed"}
+    result = {"event": "ac-resource-batch-start", "request_id": request, "status": "failed"}
     try:
         if (coordinator is None or not running() or set(message) != {"command", "request_id", "site_id", "launch_id", "targets"}
                 or (message["site_id"], message["launch_id"]) != (str(site_id), launch_id)):
