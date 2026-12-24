@@ -181,6 +181,37 @@ describe('persisted heartbeat UI', () => {
     } finally { wrapper.unmount() }
   })
 
+  it('includes a Heartbeat history boundary record only in the window that starts there', async () => {
+    const scope = { siteId: '41', launchId: 'a'.repeat(32) }
+    const binding = { site_id: scope.siteId, launch_id: scope.launchId, prior_launch_id: 'b'.repeat(32), run_id: '8' }
+    const start = new Date('2026-12-22T12:00:00.000Z')
+    const boundary = new Date('2026-12-22T13:00:00.000Z')
+    const end = new Date('2026-12-22T14:00:00.000Z')
+    runtime.config = { integerPersistentReadOnly: scope }
+    setActiveSiteContext({ site_id: scope.siteId, display_name: 'Synthetic site', revision: 'r1' })
+    nativeApi.status.mockResolvedValue({ ...binding, state: 'READY', drained: true, drain_unconfirmed: false })
+    nativeApi.historyScope.mockResolvedValue(binding)
+    const items = [start, new Date(boundary.getTime() - 1), boundary].map((receivedAt, index) => {
+      const sequence = String(index + 1)
+      return { sequence, projection: 'FACT', fact: { ...binding, sequence, source_id: '2', generation_id: '3',
+        device_id: '4', address_id: '5', role: 'PRIMARY', received_at: receivedAt.toISOString(),
+        probe_sequence: index, outcome: 'REPLY', rtt_ms: 4, timeout_ms: 100 } }
+    })
+    nativeApi.history.mockResolvedValue({ items, has_more: false, next_cursor: null })
+    const wrapper = shallowMount(HeartbeatPage, { props: props as never, global })
+    const vm = wrapper.vm as unknown as {
+      nativeHistoryRange: Date[]; loadNativeHistory: () => Promise<void>; nativeVisibleHistory: typeof items
+    }
+    try {
+      await flushPromises()
+      vm.nativeHistoryRange = [start, boundary]
+      await vm.loadNativeHistory()
+      expect(vm.nativeVisibleHistory.map(row => row.sequence)).toEqual(['1', '2'])
+      vm.nativeHistoryRange = [boundary, end]
+      expect(vm.nativeVisibleHistory.map(row => row.sequence)).toEqual(['3'])
+    } finally { wrapper.unmount() }
+  })
+
   it('does not report no Heartbeat history for a date filter while a matching later page is unread', async () => {
     const scope = { siteId: '41', launchId: 'a'.repeat(32) }
     const binding = { site_id: scope.siteId, launch_id: scope.launchId, prior_launch_id: 'b'.repeat(32), run_id: '8' }

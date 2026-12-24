@@ -130,7 +130,7 @@ const nativeVisibleHistory = computed(() => {
   return nativeHistory.value.filter((item) => {
     if (!item.fact) return false
     const timestamp = Date.parse(item.fact.received_at)
-    return Number.isFinite(timestamp) && timestamp >= lower && timestamp <= upper
+    return Number.isFinite(timestamp) && timestamp >= lower && timestamp < upper
   })
 })
 function nativeErrorText(cause: unknown, operation: 'status' | 'start' | 'stop' | 'readback'): string {
