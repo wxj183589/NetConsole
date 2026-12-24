@@ -11,9 +11,11 @@ from netconsole.adapters.trackside_switch import (
     ZteZxr10TracksideSwitchAdapter,
     resolve_trackside_switch_adapter,
     trackside_switch_command_profile,
+    _project_zte_lldp_snapshot,
 )
 from netconsole.models.trackside_switch import CommandCapabilityState
 from netconsole.models.device import Device
+from netconsole.parsers.zte.zxr10 import ZteParseResult
 
 
 FIXTURES = Path(__file__).parent / "fixtures" / "zte"
@@ -75,6 +77,17 @@ def test_adapter_registry_keeps_vendor_selection_out_of_application_service() ->
         resolve_trackside_switch_adapter(
             Device(name="HW", device_vendor="Huawei", device_type="SW")
         )
+
+
+def test_zte_lldp_zero_requires_both_views_to_be_valid() -> None:
+    assert _project_zte_lldp_snapshot(
+        ZteParseResult([], (), "NO_NEIGHBOR"),
+        ZteParseResult([], ("parse failed",), "PARSE_FAILED"),
+    ) is None
+    assert _project_zte_lldp_snapshot(
+        ZteParseResult([], (), "NO_NEIGHBOR"),
+        ZteParseResult([], (), "NO_NEIGHBOR"),
+    ) == []
 
 
 def test_zte_adapter_uses_confirmed_commands_and_writes_raw_artifacts(

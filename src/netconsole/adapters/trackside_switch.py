@@ -66,6 +66,31 @@ _SAMPLE_OUTPUT_FILES = {
     "lldp_interface": "lldp-interface.txt",
 }
 
+
+def _project_zte_lldp_snapshot(
+    brief_parse: ZteParseResult[list[dict[str, object | None]]] | None,
+    entry_parse: ZteParseResult[list[dict[str, object | None]]] | None,
+) -> list[dict[str, object | None]] | None:
+    """Accept LLDP zero only when both independent views agree."""
+    if brief_parse is not None and brief_parse.status == "OK":
+        if entry_parse is not None and entry_parse.status == "OK":
+            return merge_lldp_neighbors(brief_parse.value, entry_parse.value)
+        if brief_parse.value:
+            return merge_lldp_neighbors(brief_parse.value, [])
+        if entry_parse is not None and entry_parse.status == "NO_NEIGHBOR":
+            return []
+        return None
+    if entry_parse is not None and entry_parse.status == "OK":
+        return entry_parse.value
+    if (
+        brief_parse is not None
+        and entry_parse is not None
+        and brief_parse.status == "NO_NEIGHBOR"
+        and entry_parse.status == "NO_NEIGHBOR"
+    ):
+        return []
+    return None
+
 ZTE_TRACKSIDE_COMMAND_PROFILE = TracksideCommandProfile(
     profile_id=ZTE_PROFILE_ID,
     vendor="ZTE",
@@ -899,23 +924,7 @@ class ZteZxr10TracksideSwitchAdapter(TracksideSwitchAdapter):
             except Exception:
                 result.warnings.append(f"{selector} 只读采集失败")
 
-        lldp_snapshot: list[dict[str, object | None]] | None = None
-        if brief_parse is not None and brief_parse.status == "OK":
-            lldp_snapshot = merge_lldp_neighbors(
-                brief_parse.value,
-                (
-                    entry_parse.value
-                    if entry_parse is not None and entry_parse.status == "OK"
-                    else []
-                ),
-            )
-        elif entry_parse is not None and entry_parse.status == "OK":
-            lldp_snapshot = entry_parse.value
-        elif any(
-            parsed is not None and parsed.status == "NO_NEIGHBOR"
-            for parsed in (brief_parse, entry_parse)
-        ):
-            lldp_snapshot = []
+        lldp_snapshot = _project_zte_lldp_snapshot(brief_parse, entry_parse)
         result.lldp_neighbors = lldp_snapshot or []
         _annotate_raw_output_refs(result.lldp_neighbors, "lldp-entry.txt")
         result.lldp_status = (
