@@ -628,8 +628,8 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
         assert {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} == primary_before
 
 
-@pytest.mark.parametrize("disk_hold,multi_hb,cancel_multi,resume_after_hold,partial_resume", [(True,False,False,False,False),(False,False,False,False,False),(False,True,False,False,False),(False,True,True,False,False),(True,False,False,True,False),(True,False,False,True,True)])
-def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(monkeypatch, tmp_path, enrolled, request, disk_hold,multi_hb,cancel_multi,resume_after_hold,partial_resume):
+@pytest.mark.parametrize("disk_hold,multi_hb,cancel_multi,resume_after_hold,partial_resume,local_stop_mode", [(True,False,False,False,False,None),(False,False,False,False,False,None),(False,True,False,False,False,None),(False,True,True,False,False,None),(True,False,False,True,False,None),(True,False,False,True,True,None),(False,True,False,False,False,"owned"),(False,True,False,False,False,"independent"),(True,True,False,True,False,"resumed")])
+def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(monkeypatch, tmp_path, enrolled, request, disk_hold,multi_hb,cancel_multi,resume_after_hold,partial_resume,local_stop_mode):
     """Two real native persisted rounds, one continuous Syslog socket owner."""
     import json
     from time import monotonic, sleep
@@ -733,11 +733,15 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
                    **({"heartbeat_targets":hb_targets} if multi_hb else {"heartbeat_target":chosen}),
                    "syslog":True,"syslog_revision":saved.json()["saved_listener"]["revision"],"period_seconds":2}
         endpoint=url+"unattended/start"
+        if local_stop_mode=="independent":
+            assert client.post(url+"syslog/reopen",params=scope,headers=headers).status_code==200
+            independent_marker,=control.glob("syslog-runtime-*-allocated.proof")
+            independent_bytes=independent_marker.read_bytes()
         assert client.post(endpoint,params=scope,headers=headers,json=selection|{"period_seconds":0}).status_code==400
         started=client.post(endpoint,params=scope,headers=headers,json=selection)
         assert started.status_code==202,started.text
         assert {row["owner"]:row["status"] for row in started.json()["start_results"]}=={
-            "heartbeat":"QUEUED","quick_ping":"QUEUED","syslog":"PARTIAL" if partial_resume else "ACCEPTED"}
+            "heartbeat":"QUEUED","quick_ping":"QUEUED","syslog":"RETAINED" if local_stop_mode=="independent" else "PARTIAL" if partial_resume else "ACCEPTED"}
         assert client.post(endpoint,params=scope,headers=headers,json=selection).status_code==409
         if cancel_multi:
             assert entered_both.wait(8)
@@ -785,6 +789,56 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
                 udp.sendto(f"<34>Dec 22 12:00:00 host round-{idx}".encode(),("127.0.0.1",config.port))
             with pytest.raises((PermissionError,OSError)):
                 with collector._reserve_persistent_v2_collector(external):pytest.fail("Syslog rolling owner released guard between finite rounds")
+        if local_stop_mode in {"owned","independent"}:
+            # Actual two UDP originals, persisted during separate finite rounds.
+            _wait(lambda:client.get(url+"syslog/status",params=scope,headers=headers).json()["traffic"]["UDP"]["raw_confirmed_records"]==2)
+            native_status=client.get(url+"unattended/status",params=scope,headers=headers).json()
+            generation=native_status["cycle"]["generation"]
+            assert native_status["cycle"]["local_stop_available"]
+            assert native_status["cycle"]["syslog_ownership"]==("OWNED" if local_stop_mode=="owned" else "RETAINED_INDEPENDENT")
+            if local_stop_mode=="owned":
+                assert client.post(url+"syslog/stop",params=scope,headers=headers).status_code==409
+                assert client.post(url+"syslog/reopen",params=scope,headers=headers).status_code==409
+                assert client.post(url+"syslog/config/restart",params=scope,headers=headers,
+                    json={**config.as_settings(),"expected_revision":selection["syslog_revision"],"confirm_restart":True}).status_code==409
+            if local_stop_mode=="owned":
+                from netconsole.backend.v2_product_runtime_syslog import ProductRuntimeSyslog
+                with monkeypatch.context() as blocked:
+                    blocked.setattr(ProductRuntimeSyslog,"stop",lambda self:False)
+                    pending=client.post(url+"unattended/cycle/stop",params=scope,headers=headers,json={"generation":generation})
+                    assert pending.status_code==202 and pending.json()["cycle"]["local_stop_pending"]
+                    assert pending.json()["aggregate_reserved_owners"]
+                    assert client.get(url+"syslog/status",params=scope,headers=headers).json()["state"]=="RUNNING"
+                    assert not list(control.glob("syslog-runtime-*-closed.proof"))
+            def local_drain():
+                result=client.post(url+"unattended/cycle/stop",params=scope,headers=headers,json={"generation":generation})
+                assert result.status_code in (200,202),result.text
+                return result.status_code==200
+            _wait(local_drain)
+            terminal=client.get(url+"unattended/status",params=scope,headers=headers).json()
+            assert terminal["state"]=="OPEN" and terminal["cycle"]["state"]=="STOPPED"
+            assert not terminal["aggregate_reserved_owners"] and not terminal["cycle"]["local_stop_pending"]
+            status=client.get(url+"syslog/status",params=scope,headers=headers).json()
+            if local_stop_mode=="owned":
+                assert status["state"]=="STOPPED"
+                assert len(list(control.glob("syslog-runtime-*-closed.proof")))==1
+            else:
+                assert status["state"]=="RUNNING"
+                assert list(control.glob("syslog-runtime-*-allocated.proof"))==[independent_marker]
+                assert independent_marker.read_bytes()==independent_bytes
+                assert not list(control.glob("syslog-runtime-*-closed.proof"))
+                with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+                    udp.sendto(b"<34>Dec 22 12:00:00 host independent-after-stop",("127.0.0.1",config.port))
+                _wait(lambda:client.get(url+"syslog/status",params=scope,headers=headers).json()["traffic"]["UDP"]["raw_confirmed_records"]==3)
+            _wait(lambda:client.post(url+"unattended/stop",params=scope,headers=headers).status_code==200)
+            from hashlib import sha256
+            import sqlite3
+            expected=[b"<34>Dec 22 12:00:00 host round-1",b"<34>Dec 22 12:00:00 host round-2"]
+            if local_stop_mode=="independent":expected.append(b"<34>Dec 22 12:00:00 host independent-after-stop")
+            with sqlite3.connect(leaf/"history.sqlite3") as db:
+                assert db.execute("SELECT count(DISTINCT run_id) FROM syslog_facts").fetchone()==(1,)
+                assert sorted(row[0] for row in db.execute("SELECT raw_sha256 FROM syslog_facts"))==sorted(sha256(item).hexdigest() for item in expected)
+            return
         if disk_hold:
             pressure=True
             _wait(lambda: client.get(url+"unattended/status",params=scope,headers=headers).json()["cycle"]["state"]=="FAILED")
@@ -813,11 +867,18 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
                 assert after_status["tcp_address"]==before_status["tcp_address"] and after_status["udp_address"]==before_status["udp_address"]
                 batch=client.get(url+"quick-ping/batch/status",params=scope,headers=headers).json()
                 assert batch["status"]=="completed" and all((row["task_id"],row["session_id"]) not in completed for row in batch["items"])
-                assert len(ping_runs)==6 and len(heartbeat_runs)==3
+                assert len(ping_runs)==6 and len(heartbeat_runs)==(9 if multi_hb else 3)
                 resumed_message=b"<34>Dec 22 12:00:00 host resume-round"
                 with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
                     udp.sendto(resumed_message,("127.0.0.1",config.port))
                 _wait(lambda:client.get(url+"syslog/status",params=scope,headers=headers).json()["traffic"]["UDP"]["raw_confirmed_records"]==3)
+                if local_stop_mode=="resumed":
+                    assert observed["cycle"]["local_stop_available"] and observed["cycle"]["syslog_ownership"]=="OWNED"
+                    generation=observed["cycle"]["generation"]
+                    _wait(lambda:client.post(url+"unattended/cycle/stop",params=scope,headers=headers,json={"generation":generation}).status_code==200)
+                    terminal=client.get(url+"unattended/status",params=scope,headers=headers).json()
+                    assert terminal["state"]=="OPEN" and terminal["cycle"]["state"]=="STOPPED"
+                    assert client.get(url+"syslog/status",params=scope,headers=headers).json()["state"]=="STOPPED"
                 _wait(lambda:client.post(url+"unattended/stop",params=scope,headers=headers).status_code==200)
                 terminal=client.get(url+"unattended/status",params=scope,headers=headers).json()
                 assert terminal["state"]=="DRAINED" and not terminal["cycle"]["active"]

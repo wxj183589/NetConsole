@@ -556,6 +556,9 @@ def open_v2_persistent_catalog(
         quick_ping_task_id = None
         quick_ping_session_id = None
         syslog_stopping = Event()
+        ground_syslog_scope = None
+        cycle_syslog_scope = None
+        cycle_syslog_external = False
 
         runtime_heartbeat_batch = (
             ProductHeartbeatBatch(runtime_admission, collection_scheduler,
@@ -1351,6 +1354,20 @@ def open_v2_persistent_catalog(
                     raise HTTPException(503, "invalid trusted Syslog host application", headers=_NO_STORE)
                 yield syslog_application
 
+        def require_ordinary_syslog_control(application):
+            # Called under syslog_lock. A normal workspace cannot replace
+            # the exact run reserved by an active Ground plan. Exact run
+            # cancellation from TaskCenter remains available.
+            if (cycle_syslog_scope is not None and (aggregate_start_lock.locked() or unattended_cycles.reserved)
+                    and cycle_syslog_scope == (application,application.current_scope)):
+                raise HTTPException(409,"Syslog belongs to current Ground monitoring plan",headers=_NO_STORE)
+
+        @contextmanager
+        def syslog_settings_application_for(response,site_id,requested_launch_id):
+            with syslog_application_for(response,site_id,requested_launch_id) as application:
+                require_ordinary_syslog_control(application)
+                yield application
+
         def syslog_status(application) -> dict[str, object]:
             state = getattr(application, "state", None)
             state = getattr(state, "value", state)
@@ -1419,7 +1436,7 @@ def open_v2_persistent_catalog(
             return {**binding, "saved_listener": saved_listener}
 
         if runtime_admission is not None:
-            install_runtime_syslog_settings_route(app, application_for=syslog_application_for, binding=binding, status_for=syslog_status)
+            install_runtime_syslog_settings_route(app, application_for=syslog_settings_application_for, binding=binding, status_for=syslog_status)
 
         @app.get("/api/v2/integer/syslog/status")
         def syslog_status_read(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
@@ -1462,6 +1479,7 @@ def open_v2_persistent_catalog(
         def syslog_stop(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
             require_runtime_syslog_request(request)
             with syslog_application_for(response, site_id, launch_id) as application:
+                require_ordinary_syslog_control(application)
                 try:
                     if application.stop() is not True:
                         raise RuntimeError("Syslog drain is not confirmed")
@@ -1477,6 +1495,7 @@ def open_v2_persistent_catalog(
         def syslog_reopen(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
             require_runtime_syslog_request(request)
             with syslog_application_for(response, site_id, launch_id) as application:
+                require_ordinary_syslog_control(application)
                 try:
                     address = application.reopen()
                     _syslog_address(address)
@@ -2723,6 +2742,8 @@ def open_v2_persistent_catalog(
             with quick_ping_scope_lock:
                 aggregate_pending = result is None and aggregate_start_lock.locked()
                 cycle_status = unattended_cycles.snapshot()
+                cycle_status["syslog_ownership"] = ("OWNED" if cycle_syslog_scope is not None else
+                    "RETAINED_INDEPENDENT" if cycle_syslog_external else "NONE")
                 reserved_owners = []
                 if aggregate_pending or cycle_status["active"] or cycle_status["local_stop_pending"]:
                     if aggregate_quick_ping_selected:
@@ -3106,7 +3127,7 @@ def open_v2_persistent_catalog(
 
         def start_unattended_plan(response, site_id, requested_launch, targets, heartbeat, heartbeat_targets, syslog_revision, period):
             """Use existing admitted owners; never launch a duplicate scheduler or hidden test route."""
-            nonlocal aggregate_quick_ping_selected, aggregate_heartbeat_selected
+            nonlocal aggregate_quick_ping_selected, aggregate_heartbeat_selected, cycle_syslog_scope,cycle_syslog_external
             with quick_ping_scope_lock:
                 if (runtime_admission is None or quick_ping_stopping.is_set()
                         or unattended_cycles.reserved or runtime_plan_write.locked() or ((heartbeat is not None or heartbeat_targets) and (runtime_heartbeat_request.locked() or runtime_heartbeat_stop_request.locked()))
@@ -3214,6 +3235,10 @@ def open_v2_persistent_catalog(
                     except (HTTPException, OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                         results.append({"owner": name, "status": "UNCONFIRMED"})
 
+                with syslog_lock:
+                    cycle_syslog_scope=None
+                    cycle_syslog_external=False
+
                 if retained_scope is not None:
                     with syslog_lock:
                         retained=(verified_retained_syslog(syslog_application)
@@ -3221,15 +3246,33 @@ def open_v2_persistent_catalog(
                                   and not syslog_stopping.is_set() and not quick_ping_stopping.is_set() else None)
                         if retained is None:
                             raise HTTPException(409,"existing Syslog owner changed before resuming selected finite capture",headers=_NO_STORE)
+                        if period is not None and heartbeat is None:
+                            if ground_syslog_scope == (retained_instance,retained_scope):
+                                cycle_syslog_scope=ground_syslog_scope
+                            else:cycle_syslog_external=True
                         results.append({"owner":"syslog","status":retained})
 
                 def start_saved_syslog():
+                    nonlocal ground_syslog_scope,cycle_syslog_scope
                     with syslog_application_for(response, site_id, requested_launch) as application:
                         application.refresh_idle_config()
                         if application.saved_revision != syslog_revision:
                             raise ValueError("saved Syslog configuration changed before start")
-                        _syslog_address(application.reopen())
-                        return syslog_status(application)
+                        if not application.shutdown_resources_released:
+                            raise ValueError("another Syslog run was admitted before Ground")
+                        previous=application.current_scope
+                        try:
+                            _syslog_address(application.reopen())
+                            return syslog_status(application)
+                        finally:
+                            # Only this explicit Ground start may acquire
+                            # ownership. Even a partially failed native start
+                            # can leave an exact Raw owner to drain.
+                            current=application.current_scope
+                            if current is not None and current!=previous:
+                                ground_syslog_scope=(application,current)
+                                if period is not None and heartbeat is None:
+                                    cycle_syslog_scope=ground_syslog_scope
 
                 if period is not None:
                     # Start the saved listener only once. Its actual Raw
@@ -3239,7 +3282,7 @@ def open_v2_persistent_catalog(
                     wire_targets = {"targets": [{"device_id":str(target.device_id),"address_id":str(target.address_id)}
                                                 for target in targets]}
 
-                    plan_stop = Event() if syslog_revision is None and heartbeat is None else None
+                    plan_stop = Event() if heartbeat is None else None
                     def round_stopping():
                         return quick_ping_stopping.is_set() or plan_stop is not None and plan_stop.is_set()
 
@@ -3547,6 +3590,7 @@ def open_v2_persistent_catalog(
 
         finite_plan_stop_lock=Lock()
         def stop_finite_unattended_plan(generation):
+            nonlocal cycle_syslog_scope,ground_syslog_scope,cycle_syslog_external
             if not finite_plan_stop_lock.acquire(blocking=False):
                 raise HTTPException(409,"finite plan stop already being checked",headers=_NO_STORE)
             try:
@@ -3562,13 +3606,34 @@ def open_v2_persistent_catalog(
                 # drain and the continuation thread's exit are confirmed.
                 if ping_selected:runtime_quick_ping_batch.request_stop()
                 if hb_selected:runtime_heartbeat_batch.request_stop()
+                # Stop only a run this plan actually acquired (or retained
+                # from a prior Ground plan), never an independent listener.
+                if not syslog_lock.acquire(blocking=False):return False
+                try:
+                    if cycle_syslog_scope is not None:
+                        application,expected_scope=cycle_syslog_scope
+                        if syslog_application is not application or application.current_scope!=expected_scope:
+                            raise RuntimeError("Ground Syslog owner changed without drain proof")
+                        try:sealed=application.stop() is True
+                        except (OSError,RuntimeError,TypeError,ValueError,sqlite3.DatabaseError):sealed=False
+                        if not sealed or not application.shutdown_resources_released:
+                            if application.shutdown_resources_released:
+                                unattended_cycles.mark_local_drain_fault("SYSLOG_ARCHIVE_UNCONFIRMED")
+                            return False
+                finally:
+                    syslog_lock.release()
                 if unattended_cycles.active:return False
                 ping_drained = not ping_selected or (not runtime_quick_ping_request.locked()
                     and drain_confirmed(runtime_quick_ping_batch.shutdown_drained))
                 hb_drained = not hb_selected or drain_confirmed(runtime_heartbeat_batch.shutdown_drained)
                 if not ping_drained or not hb_drained:return False
                 with quick_ping_scope_lock:
-                    return unattended_cycles.confirm_local_stop()
+                    if not unattended_cycles.confirm_local_stop():return False
+                    if cycle_syslog_scope is not None and cycle_syslog_scope==ground_syslog_scope:
+                        ground_syslog_scope=None
+                    cycle_syslog_scope=None
+                    cycle_syslog_external=False
+                    return True
             except (OSError,RuntimeError,ValueError,sqlite3.DatabaseError):
                 raise HTTPException(503,"finite plan drain remains unconfirmed",headers=_NO_STORE) from None
             finally:

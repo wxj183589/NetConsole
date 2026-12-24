@@ -163,10 +163,15 @@ class UnattendedCycleOwner:
             self._local_pending=True
             self._local_stop.set()
 
+    def mark_local_drain_fault(self,fault):
+        with self._lock:
+            if self._local_pending:self._fault=fault
+
     def confirm_local_stop(self):
         with self._lock:
             if self._local_pending and not (self._thread is not None and self._thread.is_alive()):
                 self._local_pending=False
+                if self._fault=="SYSLOG_ARCHIVE_UNCONFIRMED":self._fault=None
                 self._state="STOPPED"
                 return True
             return False

@@ -239,6 +239,7 @@ const cycleFaultLabel = computed(() => ({
   RESOURCE_HOLD:'磁盘资源不足',SOURCE_UNAVAILABLE:'当前采集来源不可用',LEASE_ENDED:'局点运行租约结束',
   ROUND_UNCONFIRMED:'轮次未确认',HEARTBEAT_WINDOW_FAILED:'Heartbeat 窗口失败',
   QUICK_PING_ROUND_INCOMPLETE:'快速 Ping 批次未完整结束',WORKER_START_FAILED:'续轮未启动',
+  SYSLOG_ARCHIVE_UNCONFIRMED:'Syslog 接收资源已释放，但原始数据归档尚未确认，请勿重新启动本计划',
 } as Record<string,string>)[unattendedStatus.value?.cycle?.fault || ''] || '请核对采集状态')
 const unattendedOwnerCount = computed(() => unattendedStatus.value ? Object.values(unattendedStatus.value.owners).filter(owner => owner.configured).length : 0)
 const unattendedTaskStateLabel = (value: string): string => ({
@@ -344,6 +345,9 @@ async function changeTab(tab: string | number) {
       <button v-if="unattendedStatus.cycle.local_stop_available" type="button" :disabled="unattendedBusy==='stop'"
         data-testid="v2-unattended-cycle-stop" @click="stopFinitePlan">{{ unattendedStatus.cycle.local_stop_pending?'继续确认本计划排空':'停止本监测计划' }}</button>
       <span v-if="unattendedStatus.cycle.local_stop_pending">本计划仍在排空，其他已运行的独立业务不受影响。</span>
+      <span v-if="unattendedStatus.cycle.local_stop_available && unattendedStatus.cycle.syslog_ownership==='OWNED'" data-testid="v2-cycle-syslog-ownership">本计划启动的 Syslog 随计划停止并归档。</span>
+      <span v-if="unattendedStatus.cycle.local_stop_available && unattendedStatus.cycle.syslog_ownership==='RETAINED_INDEPENDENT'" data-testid="v2-cycle-syslog-ownership">独立 Syslog 已在接收，停止本计划不关闭它。</span>
+
 
       <span>已尝试 {{ unattendedStatus.cycle.rounds_started }} 轮 · 已结束 {{ unattendedStatus.cycle.rounds_completed }} 轮 · 轮间等待 {{ unattendedStatus.cycle.period_seconds }} 秒</span>
       <span v-for="item in unattendedStatus.cycle.last_results" :key="item.owner">{{unattendedOwnerLabel(item.owner)}} · {{cycleResultLabel(item.status)}}</span>
