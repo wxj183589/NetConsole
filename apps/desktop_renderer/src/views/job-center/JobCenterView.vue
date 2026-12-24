@@ -168,8 +168,10 @@ const v2TaskRows = computed<V2TaskRow[]>(() => {
       unmountedPreparation:!!preparation,opticalRecoveryBatchId:preparation?.recovery_available?preparation.batch_id:undefined})
   }
   for(const task of snapshot.switch_port_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:'交换机端口 · '+task.target.address+(task.target.role==='BACKUP'?'（备用）':'（主用）'),state:task.state,result:task.outcome||'NOT_COMPLETED',factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:task.outcome==='OBSERVED'||task.outcome==='RAW_ONLY',cancelable:task.individual_cancel_available})
+  for(const task of snapshot.mesh_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:(task.operation==='MR_MESH_LINK'?'MR Mesh-Link':'AC Mesh-Link')+' · '+task.target.address+(task.target.role==='BACKUP'?'（备用）':'（主用）'),state:task.state,result:task.outcome||'NOT_COMPLETED',factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:task.outcome==='OBSERVED'||task.outcome==='RAW_ONLY',cancelable:task.individual_cancel_available})
   for (const run of snapshot.other_runs) {
     for (const task of run.tasks) {
+      if((task.operation==='MR_MESH_LINK'||task.operation==='AC_MESH_LINK')&&snapshot.mesh_tasks!==undefined)continue
       if(task.operation==='FIT_AP_OPTICAL'&&snapshot.optical_tasks?.some(row=>String(row.task_id)===String(task.task_id)))continue
       if(task.operation==='SWITCH_PORT_INVENTORY'&&snapshot.switch_port_tasks?.some(row=>String(row.task_id)===String(task.task_id)))continue
       rows.push({

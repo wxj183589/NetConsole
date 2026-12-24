@@ -15,11 +15,11 @@ from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import AcMes
 from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import ApprovedMrMeshRawSlot, mr_command_contract
 from netconsole.backend.v2_product_ac_mesh_approval import PendingAcMeshCredential, ProductAcMeshOwner
 from netconsole.backend.v2_product_ac_mesh_dispatch import AcMeshDispatchBinding
-from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator
+from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator, BoundedSwitchPreparations
 from netconsole.backend.v2_product_mr_mesh_approval import PendingMrMeshCredential, ProductMrMeshOwner
 from netconsole.backend.v2_product_mr_mesh_dispatch import MrMeshDispatchBinding
 from netconsole.core.v2_collection_resources import ResourceBudget
-from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id
+from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id, encode_id
 from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, _qualify as qualify_ac
 from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task, finish_collection_task
 from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget, _qualify as qualify_mr
@@ -265,10 +265,40 @@ class ProductRuntimeFiniteCoordinator:
             raise PermissionError("runtime Mesh-Link task is not current-launch owned")
         return matches[0].read_collection_evidence(task_id)
 
-class ProductRuntimeMeshCoordinator(RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
+class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
     """Concrete AC/MR intake; all other finite collectors use separate native policies."""
 
     operations = frozenset({"AC_MESH_LINK", "MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY"})
+
+    def prepare(self, device_id, address_id, request_id):
+        if self.operation == "MR_MESH_SWITCH_HISTORY":
+            return RuntimeFiniteSshDrainCoordinator.prepare(self,device_id,address_id,request_id)
+        return super().prepare(device_id,address_id,request_id)
+
+    def _check_preparation(self, device_id):
+        if self.operation == "MR_MESH_SWITCH_HISTORY":
+            return ProductRuntimeFiniteCoordinator._check_preparation(self,device_id)
+        return super()._check_preparation(device_id)
+
+    def _retain_prepared(self):
+        if self.operation == "MR_MESH_SWITCH_HISTORY":
+            return ProductRuntimeFiniteCoordinator._retain_prepared(self)
+        return super()._retain_prepared()
+
+    def control_tasks(self,scheduler):
+        """Exact per-target controls for the two native MR/AC batch preparations."""
+        from sqlite3 import DatabaseError
+        rows=[]
+        for item in self._current_switch_items():
+            try:
+                slot=item.owner._runtime_binding.slot
+                row=self._control_status(item,scheduler)
+                row.update(target={"device_id":encode_id(item.device_id),"address_id":encode_id(item.address_id),
+                                   "address":slot.address,"role":slot.target.role})
+                rows.append(row)
+            except (OSError,RuntimeError,ValueError,DatabaseError):
+                continue
+        return rows
 
     def _make_owner(self, device_id: int, address_id: int):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw

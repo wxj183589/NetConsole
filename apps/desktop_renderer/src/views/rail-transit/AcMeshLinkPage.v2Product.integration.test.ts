@@ -159,9 +159,17 @@ it('reads AC MESH Current/Facts/Raw/Tasks/History, stops the task, and recovers 
     model: 'netconsole-v2-integer', schema_version: 1, site_id: 41, launch_id: binding.launchId,
     state: 'OPEN', availability: 'PARTIAL', terminal_for_launch: false, aggregate_start_available: false,
     owners: owners(), coverage: 'CURRENT_HOST_BOUND_ONLY', quick_ping_task: { status: 'NOT_BOUND', task: null },
-    other_runs: [{ owner: 'ac_mesh_link', identity_origin: 'HOST_BOUND_SESSION', run_id: null, session_id: 52,
-      tasks_binding: 'READ', tasks: [{ task_id: 51, session_id: 52, operation: 'AC_MESH_LINK', state: taskState,
-        outcome: taskState === 'RUNNING' ? null : 'CANCELLED', fact_count: null, raw_receipt_sha256: 'b'.repeat(64), individual_cancel_available: cancelAvailable }] }],
+    // Latest generic owner summary belongs to the other active device.
+    // Stop/Raw controls must use only the actual selected device/address.
+    mesh_tasks: [
+      {task_id:61,session_id:62,operation:'AC_MESH_LINK',state:'RUNNING',outcome:null,fact_count:null,individual_cancel_available:true,
+        target:{device_id:99,address_id:98,address:'192.0.2.98',role:'BACKUP'}},
+      {task_id:51,session_id:52,operation:'AC_MESH_LINK',state:taskState,
+        outcome:taskState==='RUNNING'?null:'CANCELLED',fact_count:null,raw_receipt_sha256:'b'.repeat(64),individual_cancel_available:cancelAvailable,
+        target:{device_id:21,address_id:23,address:'192.0.2.23',role:'PRIMARY'}},
+    ],
+    other_runs:[{owner:'ac_mesh_link',identity_origin:'HOST_BOUND_SESSION',run_id:null,session_id:62,tasks_binding:'READ',
+      tasks:[{task_id:61,session_id:62,operation:'AC_MESH_LINK',state:'RUNNING',outcome:null,fact_count:null,individual_cancel_available:true}]}],
   })
   api.mockImplementation(async path => {
     if (path.startsWith('/api/v2/integer/catalog/devices?')) {

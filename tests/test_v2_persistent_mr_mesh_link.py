@@ -1153,7 +1153,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
     def reserve(approved,*,approved_static_file_id,approved_tasks_file_id,native_static_write=False):
         assert approved.enrollment==enrollment and approved_static_file_id==old_slot.static_file_id
         assert approved_tasks_file_id==old_slot.tasks_file_id
-        view=_ReadOnlySite(site.directory,site.site_id,Event())
+        view=_ReadOnlySite(site.directory,site.site_id,Event(),_transaction_gate=approved.runtime_guard.transaction_gate if approved.runtime_guard else None)
         try: yield view
         finally: view.closed.set()
     guard=site.directory/runtime._GUARD
@@ -1354,5 +1354,50 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         raw_path=site.directory/"raw"/f"mr_mesh_link/session-{item['session_id']}/1.raw"
         raw_path.write_bytes(b"changed")
         assert TestClient(app).get("/api/v2/integer/history-index/mr-mesh",params=history_params).status_code==503
+
+        # Two simultaneously active, independently selected MR devices use the
+        # same native Scheduler; cancelling one exact Task never stops the other.
+        from threading import Barrier
+        from concurrent.futures import ThreadPoolExecutor
+        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+        alternate=site.register_device("second-mr",kind="mr")
+        alternate_address=site.register_management_address(alternate,"PRIMARY","192.0.2.45")
+        entered=Barrier(3);release=Barrier(3)
+        class BlockingHost:
+            def __init__(self,address):self.host=address
+            def send_command_timing(self,actual,**kwargs):
+                entered.wait(timeout=8);release.wait(timeout=8)
+                return _RESPONSE.decode()
+        @contextmanager
+        def open_parallel(slot,*,credential_provider,budget,sample,stop):
+            assert credential_provider(slot).slot==slot
+            yield BlockingHost(slot.address)
+        monkeypatch.setattr(approvals,"open_native_mr_mesh_ssh_session",open_parallel)
+        first_dispatch="7"*32;second_dispatch="8"*32
+        one=owner.prepare(old_slot.target.device_id,old_slot.target.address_id,first_dispatch)
+        two=owner.prepare(alternate,alternate_address,second_dispatch)
+        owner.provide(first_dispatch,one,22,"fixture","secret")
+        owner.provide(second_dispatch,two,22,"fixture","secret")
+        second_params=params|{"device_id":str(alternate),"address_id":str(alternate_address)}
+        with ThreadPoolExecutor(2) as pool:
+            one_call=pool.submit(TestClient(app).post,f"/api/v2/integer/catalog/{route}/collect",params=params,headers={header:first_dispatch})
+            two_call=pool.submit(TestClient(app).post,f"/api/v2/integer/catalog/{route}/collect",params=second_params,headers={header:second_dispatch})
+            entered.wait(timeout=8)
+            try:
+                active=owner.control_tasks(scheduler)
+                assert len(active)==2 and all(t["state"]=="RUNNING" for t in active)
+                selected=next(t for t in active if str(t["target"]["device_id"])==str(alternate))
+                pending=owner.cancel_exact_task(scheduler,int(selected["task_id"]),int(selected["session_id"]))
+                assert pending["drain"]=="DRAIN_PENDING"
+            finally:
+                release.wait(timeout=8)
+            one_result=one_call.result(timeout=10);two_result=two_call.result(timeout=10)
+        assert one_result.status_code==200 and one_result.json()["status"]=="observed",one_result.text
+        assert two_result.status_code==200 and two_result.json()["status"]=="raw_only",two_result.text
+        with admission.hold_site() as (held_site,_,__):
+            for owned_result,expect in ((one_result,"OBSERVED"),(two_result,"RAW_ONLY")):
+                indexed,payload,_receipt=read_collection_raw_evidence(held_site,int(owned_result.json()["task_id"]))
+                assert indexed.outcome==expect and payload==_RESPONSE
+        assert owner.cancel_exact_task(scheduler,int(selected["task_id"]),int(selected["session_id"]))["drain"]=="DRAINED"
     finally:
         owner.request_shutdown();assert owner.shutdown_drained;scheduler.shutdown();view.closed.set()

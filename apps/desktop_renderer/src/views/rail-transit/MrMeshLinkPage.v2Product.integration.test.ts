@@ -45,9 +45,17 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
       mr_mesh_link: { configured: true, state: taskState === 'RUNNING' ? 'RUNNING' : 'COMPLETED', drain: 'NOT_PROBED' },
     },
     coverage: 'CURRENT_HOST_BOUND_ONLY', quick_ping_task: { status: 'NOT_BOUND', task: null },
-    other_runs: [{ owner: 'mr_mesh_link', identity_origin: 'HOST_BOUND_SESSION', run_id: null, session_id: 52,
-      tasks_binding: 'READ', tasks: [{ task_id: 51, session_id: 52, operation: 'MR_MESH_LINK', state: taskState,
-      outcome: taskState === 'RUNNING' ? null : 'CANCELLED', fact_count: null, raw_receipt_sha256: 'b'.repeat(64), individual_cancel_available: cancelAvailable }] }],
+    // Latest generic owner summary belongs to the other active device.
+    // Stop/Raw controls must use only the actual selected device/address.
+    mesh_tasks: [
+      {task_id:61,session_id:62,operation:'MR_MESH_LINK',state:'RUNNING',outcome:null,fact_count:null,individual_cancel_available:true,
+        target:{device_id:99,address_id:98,address:'192.0.2.98',role:'BACKUP'}},
+      {task_id:51,session_id:52,operation:'MR_MESH_LINK',state:taskState,
+        outcome:taskState==='RUNNING'?null:'CANCELLED',fact_count:null,raw_receipt_sha256:'b'.repeat(64),individual_cancel_available:cancelAvailable,
+        target:{device_id:31,address_id:41,address:'192.0.2.41',role:'PRIMARY'}},
+    ],
+    other_runs:[{owner:'mr_mesh_link',identity_origin:'HOST_BOUND_SESSION',run_id:null,session_id:62,tasks_binding:'READ',
+      tasks:[{task_id:61,session_id:62,operation:'MR_MESH_LINK',state:'RUNNING',outcome:null,fact_count:null,individual_cancel_available:true}]}],
   })
   api.mockImplementation(async path => {
     if (path.startsWith('/api/v2/integer/catalog/devices?')) {
