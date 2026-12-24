@@ -1,6 +1,8 @@
 import { historyItemCursor, type HistoryIndexItem, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
 import { syslogHistoryNs, type SyslogReplaySelection } from '../../api/v2CopySyslogHistory'
 
+export type SyslogContextSide = 'before' | 'after'
+
 /** Narrow, never widen, the already selected and independently approved interval. */
 export function nearbyHistorySelection(selection: HistorySelection, anchor: HistoryIndexItem): HistorySelection {
   const time = Date.parse(anchor.received_utc), start = Date.parse(selection.from), end = Date.parse(selection.before)
@@ -22,7 +24,17 @@ export function nearbySyslogSelection(selection: HistorySelection, anchor: Histo
   return {siteId:near.siteId,launchId:near.launchId,kind:'SYSLOG',deviceId:near.deviceId,addressId:near.addressId,from:near.from,
     before:new Date(Math.min(Date.parse(selection.before), Date.parse(anchor.received_utc)+5000)).toISOString()}
 }
-export function nearbySyslogDelta(anchor: HistoryIndexItem, receivedNs: string): string {
+export function lossSideSyslogSelection(selection: HistorySelection, receivedUtc: string, side: SyslogContextSide): SyslogReplaySelection | undefined {
+  const time = Date.parse(receivedUtc), start = Date.parse(selection.from), end = Date.parse(selection.before)
+  if (!Number.isFinite(time) || !Number.isFinite(start) || !Number.isFinite(end) || time < start || time >= end) return
+  const from = side === 'before' ? Math.max(start, time - 5000) : time
+  const before = side === 'before' ? time : Math.min(end, time + 5000)
+  if (from >= before) return
+  return {siteId:selection.siteId,launchId:selection.launchId,kind:'SYSLOG',deviceId:selection.deviceId,addressId:selection.addressId,
+    from:new Date(from).toISOString(),before:new Date(before).toISOString()}
+}
+
+export function nearbySyslogDelta(anchor: Pick<HistoryIndexItem, 'received_utc'>, receivedNs: string): string {
   const received = syslogHistoryNs(receivedNs), anchorMs = Date.parse(anchor.received_utc)
   if (received === null || !Number.isFinite(anchorMs)) return '未知'
   const delta = received - BigInt(anchorMs) * 1_000_000n

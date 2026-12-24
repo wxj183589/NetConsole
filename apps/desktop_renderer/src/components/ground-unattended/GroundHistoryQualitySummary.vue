@@ -2,10 +2,12 @@
 import { computed } from 'vue'
 import { t } from '../../i18n/runtime'
 import { formatBusinessDateTime } from '../../utils/dateTime'
-import type { VerifiedProbeChartRow } from './nativeHistoryPageProbeEvidence'
+import type { VerifiedPageProbe, VerifiedProbeChartRow } from './nativeHistoryPageProbeEvidence'
+import type { SyslogContextSide } from './nativeHistoryNeighbors'
 import { summarizeHistoryQuality, type QualityTarget } from './nativeHistoryQuality'
 
-const props = defineProps<{ targets: QualityTarget[]; rows: VerifiedProbeChartRow[] }>()
+const props = defineProps<{ targets: QualityTarget[]; rows: VerifiedProbeChartRow[]; contextDisabled: boolean }>()
+const emit = defineEmits<{ context: [probe: VerifiedPageProbe, side: SyslogContextSide] }>()
 const quality = computed(() => summarizeHistoryQuality(props.targets, props.rows.map(row => row.proof)))
 const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slice(20, 23)
 </script>
@@ -34,6 +36,10 @@ const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slic
             <template v-if="entry.runs.length">
               <div v-for="run in entry.runs" :key="`${run.first.source}:${run.first.generation}:${run.first.collection}:${run.first.sequence}`" class="quality-streak">
                 {{ run.count }} · {{ time(run.first.receivedAt) }} → {{ time(run.last.receivedAt) }}
+                <div>
+                  <el-button link :disabled="contextDisabled" @click="emit('context', run.first, 'before')">{{ t('ground.quality.logs_before', '段前 Syslog') }}</el-button>
+                  <el-button link :disabled="contextDisabled" @click="emit('context', run.last, 'after')">{{ t('ground.quality.logs_after', '段尾及之后 Syslog') }}</el-button>
+                </div>
               </div>
             </template>
             <template v-else>{{ entry.total ? '0' : '—' }}</template>

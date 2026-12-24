@@ -23,7 +23,8 @@ import { completeQuickPingProbeChart, singleHeartbeatProbeChart, type HeartbeatP
 import { MAX_HISTORY_REVIEW_ROWS, reviewHistoryRange, type HistoryReviewResult } from './nativeHistoryRangeReview'
 import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
 import { historyObservationKey, syslogObservationKey, observationPageMarkers, observationMarkerDomain, observedPageWindow, aroundObservedTime, sameReplayTarget, type ReplayTimeWindow } from './nativeHistoryPageNavigation'
-import { nearbyHistoryDisplay, nearbyHistorySelection, nearbySyslogSelection, nearbySyslogDelta } from './nativeHistoryNeighbors'
+import { nearbyHistoryDisplay, nearbyHistorySelection, nearbySyslogSelection, nearbySyslogDelta, lossSideSyslogSelection, type SyslogContextSide } from './nativeHistoryNeighbors'
+import type { VerifiedPageProbe } from './nativeHistoryPageProbeEvidence'
 import { v2UnattendedHistoryDownloadRequest } from '../../api/v2UnattendedExport'
 import {readHistoryLocations,readHistoryLocationDevices,readHistoryLocationAddresses,historyLocationKey,type HistoryLocation,type HistoryLocationAddress,type HistoryLocationAddressRole} from '../../api/v2HistoryLocationScope'
 
@@ -173,7 +174,8 @@ const neighborRetry = ref<{ index: number; after?: HistoryCursor }>()
 const neighborCursors = ref<(HistoryCursor | undefined)[]>([undefined])
 const neighborPageNumber = ref(0)
 let neighborRequest: AbortController | undefined
-const nearbyLogAnchor = ref<HistoryIndexItem>()
+const nearbyLogAnchor = ref<Pick<HistoryIndexItem, 'received_at' | 'received_utc'>>()
+const nearbyLogSide = ref<SyslogContextSide>()
 const nearbyLogScope = ref<SyslogReplaySelection>()
 const nearbyLogPage = ref<CopySyslogPage | LiveSyslogReplayPage>()
 const nearbyLogLoading = ref(false)
@@ -284,7 +286,7 @@ function clearFacts() {
 function clearNearbyLogs() {
   nearbyLogRequest?.abort(); nearbyLogRequest = undefined
   nearbyLogAnchor.value = undefined; nearbyLogScope.value = undefined; nearbyLogPage.value = undefined; nearbyLogLoading.value = false; nearbyLogError.value = ''
-  nearbyLogCursors.value = [undefined]; nearbyLogPageNumber.value = 0; nearbyLogRetry.value = undefined
+  nearbyLogCursors.value = [undefined]; nearbyLogPageNumber.value = 0; nearbyLogRetry.value = undefined; nearbyLogSide.value = undefined
 }
 function clearNeighbors() {
   neighborRequest?.abort(); neighborRequest = undefined
@@ -540,6 +542,13 @@ function showNearbyLogs(row: HistoryIndexItem, exactSelection?: HistorySelection
     nearbyLogAnchor.value = row
     void readNearbyLogPage(0)
   } catch { nearbyLogError.value = '所选索引已不在当前历史范围内。' }
+}
+function showLossContext(probe: VerifiedPageProbe, side: SyslogContextSide) {
+  clearNearbyLogs()
+  nearbyLogSide.value = side
+  nearbyLogAnchor.value = { received_at: probe.receivedAt, received_utc: probe.receivedAt }
+  nearbyLogScope.value = lossSideSyslogSelection(probe.target, probe.receivedAt, side)
+  if (nearbyLogScope.value) void readNearbyLogPage(0)
 }
 async function readNeighborPage(index: number, after?: HistoryCursor) {
   const requested = neighborScope.value
@@ -830,8 +839,8 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-button v-if="multiTargets.length" :disabled="!multiExportSelection || catalogLoading || exporting" :loading="exporting" @click="exportMultiHistory(true)">联合导出快速 Ping + Heartbeat</el-button>
       <p v-if="multiTargets.length">先停止采集再导出。全部范围统一核验证据；不会将已显示页或部分成功记录冒充完整导出。无事实记录不代表丢包；工程归属不代表历史位置。</p>
     </section>
-    <GroundNativeMultiAddressHistory v-if="singleReplayOpen && singleReplayTargets.length" :targets="singleReplayTargets" @detail="readHistoryFact" @nearby="showNearbyLogs" @clear-detail="clearFacts();clearNearbyLogs()" />
-    <GroundNativeMultiAddressHistory v-if="multiQueryOpen && multiQueryTargets.length" :targets="multiQueryTargets" @detail="readHistoryFact" @nearby="showNearbyLogs" @clear-detail="clearFacts();clearNearbyLogs()" />
+    <GroundNativeMultiAddressHistory v-if="singleReplayOpen && singleReplayTargets.length" :targets="singleReplayTargets" @detail="readHistoryFact" @nearby="showNearbyLogs" @loss-context="showLossContext" @clear-detail="clearFacts();clearNearbyLogs()" />
+    <GroundNativeMultiAddressHistory v-if="multiQueryOpen && multiQueryTargets.length" :targets="multiQueryTargets" @detail="readHistoryFact" @nearby="showNearbyLogs" @loss-context="showLossContext" @clear-detail="clearFacts();clearNearbyLogs()" />
     <GroundNativeCombinedHistory v-if="combined && combinedTarget && pagedSyslog" :target="combinedTarget" :copied="stoppedCopy" :mr-eligible="selectedDevice?.kind === 'mr'" :ac-eligible="selectedDevice?.kind === 'ac'" @detail="readHistoryFact" @clear-detail="clearFacts" />
     <GroundCopyUnassociatedSyslog v-if="unassociatedMode && pagedSyslog && scope" :scope="scope" :range="range" :enrolled="enrolledHistory" />
     <label v-if="exportSelection?.operation === 'SYSLOG'" class="playback-boundary">
@@ -868,7 +877,12 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     </section>
     <section v-if="nearbyLogAnchor || nearbyLogError" class="track" aria-label="同地址附近 Syslog">
       <h3>同地址附近 Syslog</h3>
-      <p v-if="nearbyLogAnchor" class="playback-boundary">所选采样接收时间：{{ format(nearbyLogAnchor.received_at) }}（UTC+8）。仅按保存的同设备、同地址及前后 5 秒的实际接收时间筛选（结束不含），裁剪至原查询范围；Syslog 不包含历史地址角色，不推断无线事件、因果或持续丢包。</p>
+      <template v-if="nearbyLogSide">
+        <p class="playback-boundary"><strong>{{ nearbyLogSide === 'before' ? t('ground.quality.logs_before', '段前 Syslog') : t('ground.quality.logs_after', '段尾及之后 Syslog') }}</strong></p>
+        <p v-if="nearbyLogScope" class="playback-boundary"><time :datetime="nearbyLogScope.from">{{ nearbyLogScope.from }}</time> → <time :datetime="nearbyLogScope.before">{{ nearbyLogScope.before }}</time> · {{ t('ground.quality.logs_scope', '仅查询同一保存设备和地址在此接收时间窗内的日志（不含结束）。Syslog 无历史地址角色，时间相近不代表因果。') }}</p>
+        <p v-else role="status">{{ t('ground.quality.logs_empty_scope', '所选时间范围内，该侧没有可查询的时间。') }}</p>
+      </template>
+      <p v-else-if="nearbyLogAnchor" class="playback-boundary">所选采样接收时间：{{ format(nearbyLogAnchor.received_at) }}（UTC+8）。仅按保存的同设备、同地址及前后 5 秒的实际接收时间筛选（结束不含），裁剪至原查询范围；Syslog 不包含历史地址角色，不推断无线事件、因果或持续丢包。</p>
       <el-button @click="clearNearbyLogs">关闭附近日志</el-button>
       <p v-if="nearbyLogLoading" class="playback-boundary" role="status">正在读取独立批准的 Syslog 日志</p>
       <el-alert v-if="nearbyLogError" :title="nearbyLogError" type="warning" :closable="false" />
