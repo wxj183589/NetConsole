@@ -385,8 +385,14 @@ describe('mature Syslog native page', () => {
       raw_confirmed_records:confirmed,raw_confirmed_payload_bytes:confirmed*10,rejected_before_admission:0})
     const running={...readyStatus,runtime_owner:true,runtime_admission:false,state:'RUNNING',
       tcp_address:{host:'127.0.0.1',port:5514},udp_address:{host:'127.0.0.1',port:5514}}
-    const initial={...running,traffic:{TCP:{...received(1,0),active_connections:1,accepted_connections:1},UDP:received(2,1)}}
-    const update={...running,traffic:{TCP:{...received(3,2),active_connections:2,accepted_connections:3},UDP:received(4,2)}}
+    const emptyPreview={coverage:'LATEST_CONFIRMED_RAW_PREVIEW',total_count:0,has_more:false,items:[]}
+    const initial={...running,live_raw_preview:emptyPreview,traffic:{TCP:{...received(1,0),active_connections:1,accepted_connections:1},UDP:received(2,1)}}
+    const update={...running,live_raw_preview:{...emptyPreview,total_count:2,items:[
+      {sequence:'1',received_ns:'1766400000000000000',transport:'TCP',source_ip:'127.0.0.1',source_port:5515,
+       raw_byte_length:10,text_preview:'TCP-message',truncated:false},
+      {sequence:'2',received_ns:'1766400000000000001',transport:'UDP',source_ip:'127.0.0.2',source_port:5516,
+       raw_byte_length:300,text_preview:'<script>unsafe-looking-text</script>',truncated:true},
+    ]},traffic:{TCP:{...received(3,2),active_connections:2,accepted_connections:3},UDP:received(4,2)}}
     const stopped={...readyStatus,runtime_owner:true,runtime_admission:true,state:'STOPPED',
       traffic:{TCP:{...received(3,3),active_connections:0,accepted_connections:3},UDP:received(4,4)}}
     let completePoll!:(value:unknown)=>void
@@ -399,8 +405,16 @@ describe('mature Syslog native page', () => {
       const stats=()=>wrapper.get('[data-testid="mature-syslog-traffic"]').text()
       expect(stats()).toContain('活动接收连接 1 / 累计接纳 1')
       expect(stats()).toContain('0 条 / 0 B')
+      const live=()=>wrapper.get('[data-testid="mature-syslog-live-raw"]')
+      expect(live().text()).toContain('尚无已确认 Raw 消息')
       await vi.advanceTimersByTimeAsync(2000);await flushPromises()
       expect(stats()).toContain('活动接收连接 2 / 累计接纳 3')
+      expect(live().text()).toContain('本次共 2 条')
+      expect(live().text()).toContain('TCP-message')
+      expect(live().text()).toContain('未确认 Facts')
+      expect(live().text()).toContain('<script>unsafe-looking-text</script>')
+      expect(live().text()).toContain('（截断）')
+      expect(live().find('script').exists()).toBe(false)
       expect(stats()).toContain('3 条 / 30 B')
       await vi.advanceTimersByTimeAsync(2000);await flushPromises()
       const signal=nativeApi.status.mock.calls[2]![2] as AbortSignal
@@ -411,6 +425,7 @@ describe('mature Syslog native page', () => {
       expect(stats()).toContain('活动接收连接 0 / 累计接纳 3')
       completePoll(update);await flushPromises()
       expect(stats()).toContain('活动接收连接 0 / 累计接纳 3')
+      expect(wrapper.find('[data-testid="mature-syslog-live-raw"]').exists()).toBe(false)
       await vi.advanceTimersByTimeAsync(4000);await flushPromises()
       expect(nativeApi.status).toHaveBeenCalledTimes(3)
       setActiveSiteContext({site_id:'99',display_name:'Other site',revision:'r2'})

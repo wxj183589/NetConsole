@@ -142,6 +142,13 @@ class ProductRuntimeSyslog:
     def collection_tasks(self):
         return self._owner.collection_tasks() if self._owner is not None else ()
 
+    def live_raw_preview(self):
+        owner = self._owner
+        return owner.live_raw_preview() if owner is not None else {
+            "items": (), "total_count": 0, "has_more": False,
+            "coverage": "LATEST_CONFIRMED_RAW_PREVIEW",
+        }
+
     def collection_tasks_preview(self):
         owner = self._owner
         return owner.collection_tasks_preview() if owner is not None else ((), 0)

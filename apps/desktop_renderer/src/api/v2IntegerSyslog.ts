@@ -39,6 +39,22 @@ export interface IntegerSyslogTraffic {
   UDP: IntegerSyslogProtocolTraffic
 }
 
+export interface IntegerSyslogLiveRawPreview {
+  coverage: 'LATEST_CONFIRMED_RAW_PREVIEW'
+  total_count: number
+  has_more: boolean
+  items: Array<{
+    sequence: string
+    received_ns: string
+    transport: 'TCP' | 'UDP'
+    source_ip: string
+    source_port: number
+    raw_byte_length: number
+    text_preview: string
+    truncated: boolean
+  }>
+}
+
 export interface IntegerSyslogStatus {
   model: 'netconsole-v2-integer'
   schema_version: 1
@@ -54,6 +70,7 @@ export interface IntegerSyslogStatus {
   receive_errors?: Partial<Record<'TCP' | 'UDP', number | null>>
   storage?: IntegerSyslogRunStorage | Record<string, never>
   traffic?: IntegerSyslogTraffic | Record<string, never>
+  live_raw_preview?: IntegerSyslogLiveRawPreview
   confirmed_facts?: number
   finalization_recovery?: {
     state: 'NOT_CHECKED' | 'NONE' | 'RECOVERED' | 'PARTIAL' | 'UNCONFIRMED'

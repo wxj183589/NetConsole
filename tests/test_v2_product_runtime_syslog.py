@@ -1104,6 +1104,13 @@ def test_runtime_syslog_bounded_preview_retains_every_fact_for_cold_paging(monke
                     assert all(row["state"]=="RUNNING" for row in preview["tasks"])
                     if i==128:first_ids=[row["task_id"] for row in preview["tasks"]]
                     if i==129:assert [row["task_id"] for row in preview["tasks"][:-1]]==first_ids[1:]
+        _wait(lambda:status()["live_raw_preview"]["total_count"]==amount)
+        live=status()["live_raw_preview"]
+        assert live["coverage"]=="LATEST_CONFIRMED_RAW_PREVIEW" and live["has_more"]
+        assert len(live["items"])==32
+        assert [int(row["sequence"]) for row in live["items"]]==list(range(amount-31,amount+1))
+        assert [row["text_preview"] for row in live["items"]]==[payload.decode() for payload in payloads[-32:]]
+        assert status()["confirmed_facts"]==0
         writer=owners[0].writer
         print("SYSLOG_RETAINED_ACTIVE",retained_size(writer._collection_tasks,writer._collection_entries))
         del writer
@@ -1590,10 +1597,18 @@ def test_native_syslog_live_protocol_traffic_remains_readable_while_raw_flush_bl
             if not release.wait(10): raise RuntimeError("fixture flush not released")
         return original(*a,**kw)
     monkeypatch.setattr(raw,"_seal_prepared_segment",slow)
+    proof_entered,proof_release=Event(),Event()
+    retain=evidence.ProtectedSyslogSegmentEvidence.retain
+    def slow_proof(self,batch):
+        if not proof_entered.is_set():
+            proof_entered.set()
+            if not proof_release.wait(10):raise RuntimeError("fixture proof not released")
+        return retain(self,batch)
+    monkeypatch.setattr(evidence.ProtectedSyslogSegmentEvidence,"retain",slow_proof)
     token="a"*32;headers={"x-netconsole-session":token};url="/api/v2/integer/syslog"
     scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
     tcp_first=b"<34>Dec 22 12:00:00 host TCP-first"
-    tcp_second=b"<34>Dec 22 12:00:00 host TCP-reconnect"
+    tcp_second=b"<34>Dec 22 12:00:00 host TCP-reconnect <script>\x00\xff"+b"x"*300
     udp_first=b"<34>Dec 22 12:00:00 host UDP-first"
     with catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
             runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
@@ -1630,6 +1645,7 @@ def test_native_syslog_live_protocol_traffic_remains_readable_while_raw_flush_bl
                 assert pending["traffic"]["UDP"]=={"received_records":1,"received_payload_bytes":len(udp_first),
                     "raw_confirmed_records":0,"raw_confirmed_payload_bytes":0,"rejected_before_admission":0}
                 assert pending["storage"]["sealed_records"]==0
+                assert pending["live_raw_preview"]=={"items":[],"total_count":0,"has_more":False,"coverage":"LATEST_CONFIRMED_RAW_PREVIEW"}
                 def read_tasks():
                     response=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers)
                     assert response.status_code==200,response.text
@@ -1639,12 +1655,31 @@ def test_native_syslog_live_protocol_traffic_remains_readable_while_raw_flush_bl
                 assert len(tasks["tasks"])==1 and tasks["tasks"][0]["state"]=="RUNNING"
             finally:
                 release.set()
+            assert proof_entered.wait(2)
+            try:
+                while_proof=worker.submit(status).result(timeout=2)
+                assert while_proof["storage"]["sealed_records"]>=1
+                assert while_proof["live_raw_preview"]["items"]==[]  # Raw sealed alone is insufficient
+            finally:proof_release.set()
             _wait(lambda:all(status()["traffic"][p]["raw_confirmed_records"]==1 for p in ("TCP","UDP")))
+            live=status()["live_raw_preview"]
+            assert live["total_count"]==2 and not live["has_more"]
+            assert {(row["transport"],row["text_preview"]) for row in live["items"]}=={("TCP",tcp_first.decode()),("UDP",udp_first.decode())}
+            assert all(row["source_ip"]=="127.0.0.1" and int(row["received_ns"])>0 for row in live["items"])
+            assert status()["confirmed_facts"]==0
+            assert client.get(url+"/status",params=scope).status_code==401
+            assert client.get(url+"/status",params={**scope,"launch_id":"b"*32},headers=headers).status_code==409
+            assert client.get(url+"/status",params={**scope,"device_id":"11"},headers=headers).status_code==400
         _wait(lambda:status()["traffic"]["TCP"]["active_connections"]==0)
         with socket.create_connection(addr,timeout=2) as tcp:
             tcp.sendall(str(len(tcp_second)).encode()+b" "+tcp_second)
             _wait(lambda:status()["traffic"]["TCP"]["raw_confirmed_records"]==2)
+            live=status()["live_raw_preview"]
             assert status()["traffic"]["TCP"]["accepted_connections"]==2
+            assert live["total_count"]==3
+            last=live["items"][-1]
+            assert last["transport"]=="TCP" and last["raw_byte_length"]==len(tcp_second) and last["truncated"]
+            assert "<script>\\x00�" in last["text_preview"] and "\x00" not in last["text_preview"]
             stopped=client.post(url+"/stop",params=scope,headers=headers)
             assert stopped.status_code==200,stopped.text
             terminal=stopped.json()
@@ -1653,13 +1688,22 @@ def test_native_syslog_live_protocol_traffic_remains_readable_while_raw_flush_bl
             assert terminal["traffic"]["UDP"]["raw_confirmed_payload_bytes"]==len(udp_first)
             assert terminal["storage"]["sealed_records"]==terminal["confirmed_facts"]==3
             assert terminal["storage"]["message_payload_bytes"]==len(tcp_first)+len(tcp_second)+len(udp_first)
+        assert "live_raw_preview" not in status()
         addr=bind_new()
+        assert status()["live_raw_preview"]["total_count"]==0
         with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
             udp.sendto(udp_first,addr)
             _wait(lambda:status()["traffic"]["UDP"]["raw_confirmed_records"]==1)
         stopped=client.post(url+"/stop",params=scope,headers=headers)
         assert stopped.status_code==200 and stopped.json()["confirmed_facts"]==1
         assert stopped.json()["traffic"]["TCP"]["accepted_connections"]==0
+    from collections import Counter
+    from hashlib import sha256
+    from contextlib import closing
+    import sqlite3
+    with closing(sqlite3.connect(leaf/"history.sqlite3")) as db:
+        assert Counter(row[0] for row in db.execute("SELECT raw_sha256 FROM syslog_facts"))==Counter(
+            sha256(payload).hexdigest() for payload in (tcp_first,tcp_second,udp_first,udp_first))
 
 
 @pytest.mark.parametrize("boundary",["native-msg-trunc","winsock-size-error","invalid-source"])
