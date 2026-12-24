@@ -227,24 +227,27 @@ class ProductAcResourceOwner:
     def _expected_index_ids(self):
         return None
 
-    def _record_raw(self, grant, admission, index_ids, outcome, witness, count=None, error_code=None):
+    def _record_raw(self, grant, admission, index_ids, outcome, witness, error_code=None):
         locator = f"ac_fit_ap_resources/session-{grant.slot.session_id}/1.raw"
         with _reserve_persistent_v2_collector(grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id) as site:
             finish_collection_task(
-                site, admission, outcome=outcome, fact_count=count,
+                site, admission, outcome=outcome,
                 raw_receipt_sha256=witness.receipt_sha256, raw_file_id=grant.slot.raw_file_id,
                 receipt_file_id=grant.slot.receipt_file_id, raw_locator=locator,
                 observed_at_ns=witness.observed_at_ns, error_code=error_code,
             )
-        if outcome in {"OBSERVED", "RAW_ONLY", "DRAIN_UNCONFIRMED"}:
-            self._readback = ExactFiniteCollectionReadback(
-                admission, index_ids, "FAILED" if outcome == "DRAIN_UNCONFIRMED" else outcome, count, witness.receipt_sha256,
-                grant.slot.raw_directory_id, grant.slot.raw_file_id, grant.slot.receipt_file_id, locator,
-            )
+        return self._collection_result(grant, admission, index_ids, outcome, witness.receipt_sha256, None)
+
+    def _collection_result(self, grant, admission, index_ids, outcome, receipt_sha256, count):
+        self._readback = ExactFiniteCollectionReadback(
+            admission, index_ids, "FAILED" if outcome == "DRAIN_UNCONFIRMED" else outcome, count, receipt_sha256,
+            grant.slot.raw_directory_id, grant.slot.raw_file_id, grant.slot.receipt_file_id,
+            f"ac_fit_ap_resources/session-{grant.slot.session_id}/1.raw",
+        )
         return {
             "status": "observed" if outcome == "OBSERVED" else "raw_only",
             "task_id": encode_id(admission.task_id), "session_id": encode_id(grant.slot.session_id),
-            "count": count, "raw_receipt_sha256": witness.receipt_sha256,
+            "count": count, "raw_receipt_sha256": receipt_sha256,
         }
 
     def run(self, *, dispatch_id: str | None = None) -> dict:
@@ -263,7 +266,6 @@ class ProductAcResourceOwner:
             ):
                 if grant != self._grant:
                     raise PermissionError("AC resource independent approval changed")
-                capture = grant.slot.capture
                 with _reserve_persistent_v2_collector(
                     grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
                 ) as task_site:
@@ -284,7 +286,6 @@ class ProductAcResourceOwner:
                     transition_collection_task(task_site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
                 projection = None
                 retained = None
-                count = None
                 try:
                     self._claim(grant, evidence)
                     if self._session is not None:
@@ -306,7 +307,7 @@ class ProductAcResourceOwner:
                     self._revalidate_analysis()
                     if self._stop.is_set():
                         raise InterruptedError("AC resource stopped before analysis publication")
-                    count = publish_approved_ac_resources(projection, task_id=admission.task_id)
+                    count = publish_approved_ac_resources(projection, admission=admission, stop=self._stop)
                 except HostFitApSshCloseUnconfirmed as exc:
                     self._exit_probe = exc.take_exit_probe()
                     self._close_unconfirmed = True
@@ -340,8 +341,7 @@ class ProductAcResourceOwner:
                         )
                     self._close_unconfirmed = False
                     raise
-                witness = AcResourceRawWitness(projection.observed_at_ns,projection.receipt_sha256)
-                result = self._record_raw(grant,admission,index_ids,"OBSERVED",witness,count=count)
+                result = self._collection_result(grant, admission, index_ids, "OBSERVED", projection.receipt_sha256, count)
                 self._close_unconfirmed = False
                 return result
 

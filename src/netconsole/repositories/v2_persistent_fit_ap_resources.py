@@ -6,12 +6,14 @@ from contextlib import closing, nullcontext
 import json
 import re
 import sqlite3
+from threading import Event
 
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import (
     _FIT_AP_RESOURCE_CURRENT_DDL, _FIT_AP_RESOURCE_FACTS_DDL, _SCHEMA_VERSION,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _ReadOnlySite
+from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _MAX_RESOURCES_BYTES = 4 * 1024 * 1024
@@ -38,7 +40,7 @@ def _evidence(value: str) -> str:
 def _qualify(
     db: sqlite3.Connection, site_id: int, domain: str, table: str, ddl: str, *, schema: str = "main",
 ) -> None:
-    if schema not in {"main", "dynamic_db"}:
+    if schema not in {"main", "history_db", "dynamic_db"}:
         raise ValueError("FIT-AP resource schema is not supported")
     if db.execute(f"SELECT site_id,domain,version FROM {schema}.site_meta LIMIT 2").fetchall() != [
         (site_id, domain, _SCHEMA_VERSION),
@@ -80,6 +82,79 @@ def _target(site, ac_id: int, address_id: int, source_id: int, generation_id: in
             raise PermissionError("AC resource source generation is not current")
 
 
+def _write_snapshot(db, history_schema, history_row, current_row):
+    history_table = "fit_ap_resource_facts" if history_schema == "main" else f"{history_schema}.fit_ap_resource_facts"
+    read_fact = (
+        "SELECT task_id,session_id,site_id,ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,"
+        f"resources_json FROM {history_table} WHERE task_id=?"
+    )
+    read_current = (
+        "SELECT ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json "
+        "FROM dynamic_db.fit_ap_resource_current WHERE ac_id=? AND address_id=?"
+    )
+    prior_fact = db.execute(read_fact, history_row[:1]).fetchone()
+    if prior_fact is not None and prior_fact != history_row:
+        if prior_fact[7] >= history_row[7]:
+            raise ValueError("FIT-AP resource Current is stale or conflicts at the same timestamp")
+        raise ValueError("FIT-AP resource History evidence differs from the existing task")
+    prior_current = db.execute(read_current, current_row[:2]).fetchone()
+    if prior_current is not None and prior_current != current_row and (
+        prior_current[4] >= current_row[4]
+        or (current_row[2] == prior_current[2] and current_row[3] < prior_current[3])
+    ):
+        raise ValueError("FIT-AP resource Current is stale or conflicts at the same timestamp")
+    if prior_current != current_row:
+        db.execute(
+            """INSERT INTO dynamic_db.fit_ap_resource_current
+               (observation_id,ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json)
+               VALUES (NULL,?,?,?,?,?,?,?)
+               ON CONFLICT(ac_id,address_id) DO UPDATE SET source_id=excluded.source_id,
+                 generation_id=excluded.generation_id,observed_at_ns=excluded.observed_at_ns,
+                 evidence=excluded.evidence,resources_json=excluded.resources_json""", current_row,
+        )
+    if prior_fact is None:
+        db.execute(
+            f"""INSERT INTO {history_table}
+               (observation_id,task_id,session_id,site_id,ac_id,address_id,source_id,generation_id,
+                observed_at_ns,evidence,resources_json) VALUES (NULL,?,?,?,?,?,?,?,?,?,?)""", history_row,
+        )
+    if db.execute(read_fact, history_row[:1]).fetchone() != history_row or (
+        db.execute(read_current, current_row[:2]).fetchone() != current_row
+    ):
+        raise ValueError("FIT-AP resource staged rows differ from the exact Raw projection")
+
+
+def commit_terminal_fit_ap_resource_snapshot(
+    site, admission: collection_tasks.CollectionAdmission, *, observed_at_ns: int, evidence: str,
+    resources: list[dict], raw_receipt_sha256: str, raw_file_id: str, receipt_file_id: str,
+    stop: Event | None = None,
+) -> int:
+    """Commit the local native Current, immutable Fact and exact collection terminal state."""
+    if not site.active() or admission.operation != "AC_FIT_AP_RESOURCES":
+        raise ValueError("FIT-AP resource publication requires the exact active AC resource admission")
+    current_row = (
+        require_id(admission.device_id), require_id(admission.address_id), require_id(admission.source_id),
+        require_id(admission.generation_id), require_id(observed_at_ns), _evidence(evidence), _resources_json(resources),
+    )
+    prepared = collection_tasks._prepare_collection_finish(
+        site, admission, outcome="OBSERVED", fact_count=len(resources), raw_receipt_sha256=raw_receipt_sha256,
+        raw_file_id=raw_file_id, receipt_file_id=receipt_file_id,
+        raw_locator=f"ac_fit_ap_resources/session-{admission.session_id}/1.raw", observed_at_ns=observed_at_ns,
+    )
+    with _ac_transaction_guard(site):
+        _target(site, *current_row[:4])
+        with collection_tasks._tasks_history_transaction(site, include_dynamic=True) as db:
+            if db.execute("SELECT state FROM tasks WHERE task_id=?", (admission.task_id,)).fetchone() != ("RUNNING",):
+                raise PermissionError("FIT-AP resource terminal commit requires the exact running task")
+            _qualify(db, site.site_id, "history", "fit_ap_resource_facts", _FIT_AP_RESOURCE_FACTS_DDL, schema="history_db")
+            _qualify(db, site.site_id, "dynamic", "fit_ap_resource_current", _FIT_AP_RESOURCE_CURRENT_DDL, schema="dynamic_db")
+            _write_snapshot(db, "history_db", (admission.task_id, admission.session_id, site.site_id, *current_row), current_row)
+            collection_tasks._commit_collection_finish(db, site, admission, **prepared)
+            if stop is not None and stop.is_set():
+                raise InterruptedError("FIT-AP resource collection stopped before terminal commit")
+    return len(resources)
+
+
 def publish_fit_ap_resource_snapshot(
     site, *, task_id: int, session_id: int, ac_id: int, address_id: int,
     source_id: int, generation_id: int, observed_at_ns: int, evidence: str,
@@ -87,8 +162,7 @@ def publish_fit_ap_resource_snapshot(
 ) -> int:
     """Publish one complete snapshot to Dynamic and its immutable History fact.
 
-    The caller must already hold the approved V2 collector lease and must finish
-    the shared Tasks/History index only after both projections read back.
+    Standalone projection used by the existing machine-transfer paths.
     """
     if not site.active():
         raise ValueError("FIT-AP resource Dynamic lease ended")
@@ -105,8 +179,8 @@ def publish_fit_ap_resource_snapshot(
         dynamic_path = site.directory / "dynamic.sqlite3"
         _no_live_journals(history_path)
         _no_live_journals(dynamic_path)
-        history_row = (task_id, session_id, site_id, ac_id, address_id, source_id, generation_id,
-                       observed_at_ns, evidence, payload)
+        current_row = (ac_id, address_id, source_id, generation_id, observed_at_ns, evidence, payload)
+        history_row = (task_id, session_id, site_id, *current_row)
         with closing(sqlite3.connect(history_path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA synchronous=FULL")
@@ -122,43 +196,7 @@ def publish_fit_ap_resource_snapshot(
                 if db.execute("PRAGMA dynamic_db.journal_mode").fetchone() != ("delete",):
                     raise ValueError("FIT-AP resource Dynamic requires DELETE rollback journal mode")
                 db.execute("BEGIN IMMEDIATE")
-                prior_fact = db.execute(
-                    "SELECT task_id,session_id,site_id,ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json "
-                    "FROM fit_ap_resource_facts WHERE task_id=?", (task_id,),
-                ).fetchone()
-                if prior_fact is not None and prior_fact != history_row:
-                    if prior_fact[7] >= observed_at_ns:
-                        raise ValueError("FIT-AP resource Current is stale or conflicts at the same timestamp")
-                    raise ValueError("FIT-AP resource History evidence differs from the existing task")
-                prior_current = db.execute(
-                    "SELECT ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json "
-                    "FROM dynamic_db.fit_ap_resource_current WHERE ac_id=? AND address_id=?", (ac_id, address_id),
-                ).fetchone()
-                current_row = (ac_id, address_id, source_id, generation_id, observed_at_ns, evidence, payload)
-                if (
-                    prior_current is not None and prior_current != current_row
-                    and (prior_current[4] >= observed_at_ns or (
-                        source_id == prior_current[2] and generation_id < prior_current[3]
-                    ))
-                ):
-                    raise ValueError("FIT-AP resource Current is stale or conflicts at the same timestamp")
-                if prior_current != current_row:
-                    db.execute(
-                        """INSERT INTO dynamic_db.fit_ap_resource_current
-                           (observation_id,ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json)
-                           VALUES (NULL,?,?,?,?,?,?,?)
-                           ON CONFLICT(ac_id,address_id) DO UPDATE SET source_id=excluded.source_id,
-                             generation_id=excluded.generation_id,observed_at_ns=excluded.observed_at_ns,
-                             evidence=excluded.evidence,resources_json=excluded.resources_json""",
-                        current_row,
-                    )
-                if prior_fact is None:
-                    db.execute(
-                        """INSERT INTO fit_ap_resource_facts
-                           (observation_id,task_id,session_id,site_id,ac_id,address_id,source_id,generation_id,
-                            observed_at_ns,evidence,resources_json)
-                           VALUES (NULL,?,?,?,?,?,?,?,?,?,?)""", history_row,
-                    )
+                _write_snapshot(db, "main", history_row, current_row)
                 db.execute("COMMIT")
             except BaseException:
                 if db.in_transaction:
