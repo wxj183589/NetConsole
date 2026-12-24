@@ -176,6 +176,22 @@ def test_only_selected_development_or_isolated_fixture_paths_can_reach_sqlite(tm
     assert accessed[0] == index
 
 
+def test_legacy_archive_column_is_not_per_file_gzip_evidence(tmp_path):
+    index = _index(tmp_path)
+    plain = _segment(index, "plain", [_raw()], state="RECOVERED")
+    purged = _segment(index, "purged", [_raw()], state="RAW_PURGED")
+    archive = _segment(index, "archive", [_raw()], state="CLOSED", archive_status="ARCHIVED")
+    for file_id in (plain, purged, archive):
+        _event(index, file_id, 1)
+    with closing(sqlite3.connect(index)) as db, db:
+        db.execute("ALTER TABLE ground_unattended_raw_files RENAME COLUMN gzip_path TO compressed_path")
+    result = prepare_legacy_wmesh_conversion(index, site_id="fixture")
+    assert [item.payload for item in result.candidates] == [_UP]
+    assert [(item.legacy_event_id, item.reason) for item in result.excluded] == [
+        (2, "UNSUPPORTED_ARCHIVE_CONTAINER"), (3, "UNSUPPORTED_ARCHIVE_CONTAINER"),
+    ]
+
+
 @pytest.mark.parametrize(("budget", "limit", "message"), [
     ("_MAX_BATCH_PAYLOAD", len(_UP), "retained payload budget"),
     ("_MAX_BATCH_RAW", len(_raw()), "total Raw scan budget"),
