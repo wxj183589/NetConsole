@@ -1045,3 +1045,91 @@ def test_optical_batch_reports_exact_admitted_failure_when_raw_slot_cannot_be_pr
         assert f.runtime.collector_guard_drained
     f.coordinator.request_shutdown()
     assert f.coordinator.shutdown_drained
+
+
+def test_optical_control_snapshot_64_actual_tasks_one_sqlite_read_same_order(ordinary,monkeypatch):
+    """Actual owner/SQLite workload; compare old individual SELECTs with one snapshot."""
+    from statistics import median
+    from time import perf_counter_ns
+    from netconsole.backend.v2_product_runtime_mesh import _Prepared
+    f=ordinary
+    # Build the maximum retained set with actual durable Task/session identities.
+    # No credential or SSH is supplied; 63 are terminal, one remains ADMITTED.
+    for index in range(64):
+        dispatch=f"{index+1:032x}"
+        owner=f.coordinator._make_owner(f.ap,f.backup)
+        f.coordinator._prepared[dispatch]=_Prepared(dispatch,owner,f.ap,f.backup)
+        if index<63:owner.request_shutdown()
+    assert not f.calls
+    opens=[0]
+    original_open=_ReadOnlySite._open
+    def counted_open(self,domain,*args,**kwargs):
+        if domain=="tasks":opens[0]+=1
+        return original_open(self,domain,*args,**kwargs)
+    monkeypatch.setattr(_ReadOnlySite,"_open",counted_open)
+    with open_catalog_collection_scheduler(runtime_shared=True) as scheduler:
+        def previous():
+            from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
+            with f.runtime.hold_site() as (site,_,__):
+                rows=[f.coordinator._control_row(item,scheduler,site) for item in f.coordinator._prepared.values()]
+                active=[row for row in rows if row["individual_cancel_available"]]
+                terminal=[row for row in reversed(rows) if not row["individual_cancel_available"]]
+                prep=[]
+                if f.coordinator.batch is not None:
+                    candidates=f.coordinator.batch.preparation_control_candidates(64-len(active))
+                    statuses={admission.task_id:read_collection_task(site,admission.task_id) for admission,_,_ in candidates[2]}
+                    prep=f.coordinator.batch.preparation_control_tasks(candidates,statuses,64-len(active))
+            return (active+prep+terminal)[:64]
+        def current():
+            return f.coordinator.control_tasks(scheduler)
+        # Warm both paths; timing is observational, connection count is a
+        # deterministic assertion independent of machine load.
+        expected=previous()
+        assert current()==expected and len(expected)==64
+        assert expected[0]["state"]=="ADMITTED" and expected[0]["individual_cancel_available"]
+        assert all(row["state"]=="CANCELLED" for row in expected[1:])
+        samples={"previous":[],"current":[]}
+        for round in range(7):
+            paths=[("previous",previous,65),("current",current,2)]
+            if round%2:paths.reverse()
+            for name,read,connections in paths:
+                opens[0]=0
+                started=perf_counter_ns()
+                actual=read()
+                samples[name].append((perf_counter_ns()-started)/1e6)
+                assert actual==expected
+                assert opens[0]==connections,(name,opens[0])
+        def measures(values):return (round_float(median(values)),round_float(sorted(values)[-1]))
+        def round_float(value):return f"{value:.3f}"
+        print("OPTICAL_CONTROL_64 exact rows=64 task_status_reads=64->1 total_task_sqlite_connections=65->2 "
+              f"old_P50/P95_ms={measures(samples['previous'])} new_P50/P95_ms={measures(samples['current'])}")
+        # Real unmounted Task: prepared slot failure with its terminal write
+        # still unresolved. It must share the one snapshot and stay behind the
+        # active mounted owner, ahead of past terminal records, at 64 rows.
+        from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task
+        mounted=next(iter(f.coordinator._prepared.values())).owner._runtime_binding
+        original=mounted.admission
+        with f.runtime.hold_site() as (site,_,__):
+            unmounted=admit_collection_task(site,operation=original.operation,session_id=None,source_id=original.source_id,
+                generation_id=original.generation_id,device_id=original.device_id,address_id=original.address_id,role=original.role)
+        f.coordinator.attach_batch(scheduler,lambda:True)
+        batch=f.coordinator.batch
+        preparation=(unmounted,"OSError")
+        batch._group="b"*32;batch._status="drain_unconfirmed"
+        batch._rows=[{"device_id":str(original.device_id),"address_id":str(original.address_id),
+            "ac_id":str(mounted.slot.capture.target.ac_id),"role":original.role,"address":mounted.slot.target.approved_address,
+            "task_id":str(unmounted.task_id),"session_id":str(unmounted.session_id),"state":"drain_unconfirmed",
+            "reason":"admission_terminal_unconfirmed","name":None,"fact_count":None,"raw_receipt_sha256":None}]
+        batch._preparation_admissions[0]=preparation;batch._unmounted[0]=preparation
+        opens[0]=0
+        mixed_reference=previous()
+        assert opens[0]==66
+        opens[0]=0
+        mixed_actual=current()
+        assert opens[0]==2 and mixed_actual==mixed_reference and len(mixed_actual)==64
+        assert mixed_actual[0]["state"]=="ADMITTED" and mixed_actual[0]["individual_cancel_available"]
+        assert str(mixed_actual[1]["task_id"])==str(unmounted.task_id) and mixed_actual[1]["preparation"]["recovery_available"]
+        assert not mixed_actual[1]["individual_cancel_available"]
+        print("OPTICAL_CONTROL_MIXED_64 same rows and order total_task_sqlite_connections=66->2")
+    f.coordinator.request_shutdown()
+    assert f.coordinator.shutdown_drained

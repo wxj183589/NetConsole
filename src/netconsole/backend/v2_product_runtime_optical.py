@@ -12,7 +12,7 @@ from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoord
 from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
 from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task,
+    CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task, read_collection_tasks,
 )
 from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest, _read_current_fit_ap_address
 from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current
@@ -177,9 +177,12 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
         self.batch = ProductOpticalBatch(self,scheduler,lease_active)
 
     def _control_row(self,item,scheduler,site):
+        task=read_collection_task(site,item.owner._runtime_binding.admission.task_id)
+        return self._control_row_from_status(item,scheduler,task)
+
+    def _control_row_from_status(self,item,scheduler,task):
         owner=item.owner;a=owner._runtime_binding.admission
-        task=read_collection_task(site,a.task_id)
-        if task is None or (task.session_id,task.operation)!=(a.session_id,"FIT_AP_OPTICAL"):
+        if task is None or (task.task_id,task.session_id,task.operation)!=(a.task_id,a.session_id,"FIT_AP_OPTICAL"):
             raise PermissionError("exact optical persisted task unavailable")
         key=catalog_collection_job_id(self.operation,a.site_id,item.device_id)
         active=scheduler.owns_job(key,owner) or self.batch is not None and self.batch.owns_active_dispatch(item.request_id)
@@ -191,14 +194,19 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
         with self._lock:items=tuple(self._prepared.values())
         rows=[]
         preparations=[]
+        candidates=self.batch.preparation_control_candidates(_MAX_RETAINED) if self.batch is not None else None
+        ids=[item.owner._runtime_binding.admission.task_id for item in items]
+        if candidates is not None:
+            ids.extend(admission.task_id for admission,_,_ in candidates[2])
         try:
             with self._admission.hold_site() as (site,_,__):
+                statuses=read_collection_tasks(site,ids)
                 for item in items:
-                    try:rows.append(self._control_row(item,scheduler,site))
+                    try:rows.append(self._control_row_from_status(item,scheduler,statuses.get(item.owner._runtime_binding.admission.task_id)))
                     except (OSError,RuntimeError,ValueError,DatabaseError):continue
-                if self.batch is not None:
+                if candidates is not None:
                     active_count=sum(row["individual_cancel_available"] for row in rows)
-                    preparations=self.batch.preparation_control_tasks(site,max(0,_MAX_RETAINED-active_count))
+                    preparations=self.batch.preparation_control_tasks(candidates,statuses,max(0,_MAX_RETAINED-active_count))
         except (OSError,RuntimeError,ValueError,DatabaseError):pass
         # Preserve every active owned Task ahead of historical terminal rows.
         # Unmounted preparation records consume only current-view capacity;

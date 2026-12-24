@@ -168,13 +168,8 @@ class ProductOpticalBatch:
                 self._status="partial"
             return self._status!="drain_unconfirmed"
 
-    def preparation_control_tasks(self,site,limit):
-        """Bounded read-only native preparation TaskCenter rows.
-
-        These admissions never acquired a native owner. They cannot expose
-        individual stop/Raw. A pending one may only recover the exact batch.
-        Terminal history outside the current group remains in paged Tasks.
-        """
+    def preparation_control_candidates(self,limit):
+        """Freeze the bounded current-group preparation identities."""
         with self._lock:
             group=self._group
             recover_available=not self._active and self._status=="drain_unconfirmed"
@@ -184,10 +179,16 @@ class ProductOpticalBatch:
             latest=tuple(reversed(self._preparation_admissions))
             indices=(list(pending)+[index for index in latest if index not in self._unmounted])[:limit]
             entries=[(self._preparation_admissions[index][0],self._rows[index].copy(),index in self._unmounted) for index in indices]
+        return group,recover_available,entries
+
+    @staticmethod
+    def preparation_control_tasks(candidates,statuses,limit):
+        """Read-only rendering from the same persisted snapshot as mounted owners."""
+        group,recover_available,entries=candidates
         rows=[]
-        for admission,row,unconfirmed in entries:
+        for admission,row,unconfirmed in entries[:limit]:
             try:
-                task=read_collection_task(site,admission.task_id)
+                task=statuses.get(admission.task_id)
                 if task is None or (task.task_id,task.session_id,task.operation)!=(admission.task_id,admission.session_id,admission.operation):
                     continue
                 if task.state not in {"ADMITTED","FAILED"} or task.outcome not in {None,"FAILED"} or task.fact_count is not None:
