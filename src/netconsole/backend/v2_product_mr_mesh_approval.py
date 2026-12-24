@@ -136,6 +136,8 @@ class MeshOwnerLockBusy(RuntimeError):
 class _ProductMeshOwner:
     """Shared finite Mesh-Link lifecycle; concrete owners supply independent grants and transports."""
 
+    _closed_dispatch_finalizes_task = False
+
     def __init__(self, selection, receipt, launch_id, *, session=None,
                  credential_provider=None,
                  budget: ResourceBudget, sample: Callable[[], ResourceSample]):
@@ -415,14 +417,15 @@ class _ProductMeshOwner:
                     raise
                 # Verify actual committed observations rather than a successful send-only acknowledgement.
                 count = self._verify_before_finish(dispatch, outcome)
-                with self._reserve() as site:
-                    finish_collection_task(
-                        site, admission, outcome="OBSERVED", fact_count=count,
-                        raw_receipt_sha256=outcome.projection.receipt_sha256, raw_file_id=slot.raw_file_id,
-                        receipt_file_id=slot.receipt_file_id,
-                        raw_locator=f"{self._raw_domain}/session-{slot.session_id}/{slot.sequence}.raw",
-                        observed_at_ns=outcome.projection.received_ns,
-                    )
+                if not self._closed_dispatch_finalizes_task:
+                    with self._reserve() as site:
+                        finish_collection_task(
+                            site, admission, outcome="OBSERVED", fact_count=count,
+                            raw_receipt_sha256=outcome.projection.receipt_sha256, raw_file_id=slot.raw_file_id,
+                            receipt_file_id=slot.receipt_file_id,
+                            raw_locator=f"{self._raw_domain}/session-{slot.session_id}/{slot.sequence}.raw",
+                            observed_at_ns=outcome.projection.received_ns,
+                        )
                 self._verify_after_finish(dispatch, outcome)
                 self._remember_terminal_readback(
                     admission, outcome="OBSERVED", count=count,

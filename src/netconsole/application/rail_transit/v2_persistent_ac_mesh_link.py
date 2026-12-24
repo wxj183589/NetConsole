@@ -20,7 +20,8 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample, decide_pressure
 from netconsole.core.v2_integer_identity import SQLITE_MAX_ID, require_id
 from netconsole.repositories.v2_persistent_ac_mesh_link import (
-    IntegerAcMeshTarget, current_ac_mesh_address, exact_ac_mesh_task_state, publish_ac_mesh_observations, read_ac_mesh_observations,
+    IntegerAcMeshTarget, commit_closed_ac_mesh_observations, current_ac_mesh_address, exact_ac_mesh_task_state,
+    publish_ac_mesh_observations, read_ac_mesh_observations,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_collection_tasks import bind_existing_collection_task, finish_collection_task
@@ -235,7 +236,7 @@ def _verified_history(projection, *, write):
         yield site, _rows(projection, payload, stamp), state
 
 
-def publish_ac_mesh(projection: AcMeshProjection, *, stop: Event) -> int:
+def publish_ac_mesh(projection: AcMeshProjection, *, stop: Event, finalize_closed_task: bool = False) -> int:
     if type(stop) is not Event:
         raise ValueError("AC Mesh-Link requires typed stop signal")
     with _verified_history(projection, write=True) as (site, rows, state):
@@ -247,6 +248,11 @@ def publish_ac_mesh(projection: AcMeshProjection, *, stop: Event) -> int:
             source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
             device_id=slot.target.ac_id, address_id=slot.target.address_id, role=slot.target.role,
         )
+        if finalize_closed_task:
+            return commit_closed_ac_mesh_observations(
+                site, admission, rows, raw_receipt_sha256=projection.receipt_sha256,
+                raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id,
+            )
         # A completed task is immutable: verify previously committed facts on retry.
         if state == "COMPLETED":
             count = len(read_ac_mesh_observations(site, rows))

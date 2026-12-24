@@ -6,7 +6,10 @@ import sqlite3
 
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id
 from netconsole.repositories.v2_integer_foundation import _AC_MESH_LINK_DDL, _SCHEMA_VERSION
-from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    CollectionAdmission, _commit_collection_finish, _prepare_collection_finish, _tasks_history_transaction,
+    read_collection_task,
+)
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
 
 # Exact schema must be pre-provisioned; neither reading nor publishing creates it.
@@ -90,18 +93,42 @@ def current_ac_mesh_scope(site: _ReadOnlySite, request: IntegerAcMeshTarget, tas
     return address, status.state
 
 
-def _qualify(db, site_id):
-    if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [(site_id, "history", _SCHEMA_VERSION)]:
+def _qualify(db, site_id, *, schema="main"):
+    if db.execute(f"SELECT site_id,domain,version FROM {schema}.site_meta LIMIT 2").fetchall() != [(site_id, "history", _SCHEMA_VERSION)]:
         raise ValueError("AC Mesh-Link History identity mismatch")
-    if db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='ac_mesh_link_observations'").fetchone() != (_AC_MESH_LINK_DDL,) or db.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='ac_mesh_link_observations'",
+    if db.execute(f"SELECT sql FROM {schema}.sqlite_schema WHERE type='table' AND name='ac_mesh_link_observations'").fetchone() != (_AC_MESH_LINK_DDL,) or db.execute(
+        f"SELECT 1 FROM {schema}.sqlite_schema WHERE type='trigger' AND tbl_name='ac_mesh_link_observations'",
     ).fetchone() is not None:
         raise ValueError("AC Mesh-Link History was not independently provisioned")
 
 
-def publish_ac_mesh_observations(site, rows):
+def _validate_observations(site, rows):
     if not site.active() or not 1 <= len(rows) <= 256 or any(row[:2] != rows[0][:2] for row in rows):
         raise ValueError("AC Mesh-Link publication requires a bounded verified response")
+
+
+def _write_observations(db, site, rows, *, schema="main", allow_insert=True):
+    _qualify(db, site.site_id, schema=schema)
+    table = f"{schema}.ac_mesh_link_observations"
+    select = f"SELECT {_COLUMNS} FROM {table} WHERE session_id=? AND sequence=? ORDER BY ordinal"
+    existing = tuple(db.execute(select, rows[0][:2]))
+    expected_by_key = {row[:3]: row for row in rows}
+    existing_by_key = {row[:3]: row for row in existing}
+    if len(expected_by_key) != len(rows) or len(existing_by_key) != len(existing):
+        raise ValueError("AC Mesh-Link response contains duplicate observation identity")
+    if any(expected_by_key.get(key) != row for key, row in existing_by_key.items()):
+        raise ValueError("AC Mesh-Link response identity conflicts with earlier observations")
+    missing = [row for key, row in expected_by_key.items() if key not in existing_by_key]
+    if missing:
+        if not allow_insert:
+            raise ValueError("AC Mesh-Link completed task lacks committed observations")
+        db.executemany(f"INSERT INTO {table} ({_COLUMNS}) VALUES ({','.join('?' for _ in range(18))})", missing)
+    if tuple(db.execute(select, rows[0][:2])) != rows:
+        raise ValueError("AC Mesh-Link committed observations differ from verified Raw")
+
+
+def publish_ac_mesh_observations(site, rows):
+    _validate_observations(site, rows)
     with site.transaction_guard():
         path = site.directory / "history.sqlite3"
         _no_live_journals(path)
@@ -112,17 +139,7 @@ def publish_ac_mesh_observations(site, rows):
                 raise ValueError("AC Mesh-Link requires rollback-format History")
             db.execute("BEGIN IMMEDIATE")
             try:
-                _qualify(db, site.site_id)
-                existing = tuple(db.execute(_READ, rows[0][:2]).fetchall())
-                expected_by_key = {row[:3]: row for row in rows}
-                existing_by_key = {row[:3]: row for row in existing}
-                if len(expected_by_key) != len(rows) or len(existing_by_key) != len(existing):
-                    raise ValueError("AC Mesh-Link response contains duplicate observation identity")
-                if any(expected_by_key.get(key) != row for key, row in existing_by_key.items()):
-                    raise ValueError("AC Mesh-Link response identity conflicts with earlier observations")
-                missing = [row for key, row in expected_by_key.items() if key not in existing_by_key]
-                if missing:
-                    db.executemany(f"INSERT INTO ac_mesh_link_observations ({_COLUMNS}) VALUES ({','.join('?' for _ in range(18))})", missing)
+                _write_observations(db, site, rows)
                 if not site.active():
                     raise PermissionError("AC Mesh-Link collector scope ended")
                 db.execute("COMMIT")
@@ -131,6 +148,33 @@ def publish_ac_mesh_observations(site, rows):
                     db.execute("ROLLBACK")
                 raise
         read_ac_mesh_observations(site, rows)
+    return len(rows)
+
+
+def commit_closed_ac_mesh_observations(
+    site: _ReadOnlySite, admission: CollectionAdmission, rows: tuple, *,
+    raw_receipt_sha256: str, raw_file_id: str, receipt_file_id: str,
+) -> int:
+    """Publish the verified closed capture and its exact terminal Task together."""
+    _validate_observations(site, rows)
+    if admission.operation != "AC_MESH_LINK" or any(
+        row[0] != admission.session_id or row[3:8] != (
+            admission.device_id, admission.address_id, admission.source_id, admission.generation_id, rows[0][7],
+        ) or row[17] != raw_receipt_sha256 for row in rows
+    ):
+        raise PermissionError("AC Mesh-Link observations differ from the exact admission")
+    prepared = _prepare_collection_finish(
+        site, admission, outcome="OBSERVED", fact_count=len(rows), raw_receipt_sha256=raw_receipt_sha256,
+        raw_file_id=raw_file_id, receipt_file_id=receipt_file_id,
+        raw_locator=f"ac_mesh_link/session-{admission.session_id}/{require_id(rows[0][1])}.raw",
+        observed_at_ns=rows[0][7],
+    )
+    with _tasks_history_transaction(site) as db:
+        state = db.execute("SELECT state FROM tasks WHERE task_id=?", (admission.task_id,)).fetchone()
+        if state not in {("RUNNING",), ("COMPLETED",)}:
+            raise PermissionError("AC Mesh-Link terminal publication requires an exact running task")
+        _write_observations(db, site, rows, schema="history_db", allow_insert=state == ("RUNNING",))
+        _commit_collection_finish(db, site, admission, **prepared)
     return len(rows)
 
 

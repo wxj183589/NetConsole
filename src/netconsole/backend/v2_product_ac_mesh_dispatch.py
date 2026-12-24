@@ -128,11 +128,11 @@ class HostAcMeshDispatch:
                 raise PermissionError("Mesh-Link retained projection differs from capture")
             # Consume this exact projection once, only after native closure.
             self._captured = None
-            return self._publish_captured(projection)
+            return self._publish_captured(projection, finalize_closed_task=True)
         finally:
             self._lock.release()
 
-    def _publish_captured(self, projection):
+    def _publish_captured(self, projection, *, finalize_closed_task=False):
         try:
             if self._stop.is_set() or not decide_pressure(self._sample(), self._budget).may_start_analysis:
                 raise AcMeshAnalysisDeferred(projection)
@@ -142,7 +142,7 @@ class HostAcMeshDispatch:
         except (OSError, RuntimeError, TypeError, ValueError, DatabaseError) as cause:
             raise AcMeshAnalysisDeferred(projection) from cause
         try:
-            count = publish_ac_mesh(projection, stop=self._stop)
+            count = publish_ac_mesh(projection, stop=self._stop, finalize_closed_task=finalize_closed_task)
         except AcMeshAnalysisDeferred:
             raise
         except (OSError, RuntimeError, TypeError, ValueError, DatabaseError) as cause:

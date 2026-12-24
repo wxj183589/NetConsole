@@ -123,6 +123,7 @@ class PendingAcMeshCredential(_PendingCollectorCredential):
 class ProductAcMeshOwner(_ProductMeshOwner):
     """Exact AC Mesh-Link authority is deliberately distinct from other AC grants."""
     _operation = "AC_MESH_LINK"
+    _closed_dispatch_finalizes_task = True
     _raw_domain = "ac_mesh_link"
     _pending_type = PendingAcMeshCredential
     _retained_errors = (AcMeshAnalysisDeferred, AcMeshDispatchUnconfirmed)
