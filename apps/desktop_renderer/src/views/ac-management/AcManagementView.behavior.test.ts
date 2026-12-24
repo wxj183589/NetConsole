@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
   getInventoryDetail: vi.fn(),
   getNativeOptical: vi.fn(),
   getNativeAcResourceCurrent: vi.fn(),
+  getNativeUnauthenticated:vi.fn(),
   getNativeSwitchAssociation: vi.fn(),
   getNativeLldpPage: vi.fn(),
   getCollectionHistory: vi.fn(),
@@ -61,7 +62,7 @@ vi.mock('../../platform/v2NativeCollection', async importOriginal => ({
 }))
 vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({ ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(), listIntegerCatalogOrganizations: mocks.listNativeOrgs }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: mocks.getNativeOptical }))
-vi.mock('../../api/v2FitApResources', () => ({ getFitApResourceCurrent: mocks.getNativeAcResourceCurrent }))
+vi.mock('../../api/v2FitApResources', () => ({ getFitApResourceCurrent: mocks.getNativeAcResourceCurrent, getFitApUnauthenticatedCurrent:mocks.getNativeUnauthenticated }))
 vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: mocks.getNativeSwitchAssociation }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: mocks.getNativeLldpPage }))
 vi.mock('../../api/v2CollectionHistory', () => ({
@@ -746,7 +747,28 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(wrapper.get('[data-testid="native-ac-resource-snapshot"]').text()).toContain('00:11:22:33:44:55')
     expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).toContain('备用 192.0.2.9')
     expect(wrapper.get('[data-testid="native-ac-reported-states"]').text()).toContain('运行 1')
-    expect(wrapper.get('[data-testid="native-ac-reported-states"]').text()).toContain('未认证数量未采集')
+    expect(wrapper.get('[data-testid="native-ac-reported-states"]').text()).toContain('未认证 AP 请单独读取')
+    const unauthSelection={role:'BACKUP',address:'192.0.2.9',sourceId:'1',generationId:'1',observedAtNs:'101',evidence:'a'.repeat(64)}
+    const unauthPage={...wired,ac_id:ac.device_id,address_id:'99',role:'BACKUP',address:'192.0.2.9',source_id:'1',generation_id:'1',
+      observed_at_ns:'101',evidence:'a'.repeat(64),status:'observed',reason:null,total_count:2,next_offset:1,
+      items:[{ap_name:'0011-2233-4466',apid:'7',ap_mac:'001122334466',state_raw:'J',model:'WA6624X',serial_number:'SN-07',dev_type:'Common',work_mode:'Normal'}]}
+    mocks.getNativeUnauthenticated.mockReset().mockResolvedValueOnce(unauthPage)
+    expect(mocks.getNativeUnauthenticated).not.toHaveBeenCalled()
+    await findButton('查看本次未认证 AP').trigger('click');await flushPromises()
+    expect(mocks.getNativeUnauthenticated).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({...scope,acId:ac.device_id,addressId:99}),
+      unauthSelection,0,expect.any(AbortSignal))
+    expect(wrapper.get('[data-testid="native-ac-unauthenticated"]').text()).toContain('0011-2233-4466')
+    expect(wrapper.get('[data-testid="native-ac-unauthenticated"]').text()).toContain('原始报告未认证 AP：2 条')
+    expect(wrapper.get('[data-testid="native-ac-resource-snapshot"]').text()).not.toContain('0011-2233-4466')
+    mocks.getNativeUnauthenticated.mockResolvedValueOnce({...unauthPage,next_offset:null,items:[{...unauthPage.items[0],ap_name:'Second report AP'}]})
+    await findButton('下一页未认证 AP').trigger('click');await flushPromises()
+    expect(mocks.getNativeUnauthenticated).toHaveBeenLastCalledWith(expect.objectContaining({...scope,acId:ac.device_id,addressId:99}),
+      unauthSelection,1,expect.any(AbortSignal))
+    expect(wrapper.get('[data-testid="native-ac-unauthenticated"]').text()).toContain('Second report AP')
+    mocks.getNativeUnauthenticated.mockResolvedValueOnce({...unauthPage,status:'unknown',reason:'unsupported_or_rejected',items:[],total_count:null,next_offset:null})
+    await findButton('返回未认证首页').trigger('click');await flushPromises()
+    expect(wrapper.get('[data-testid="native-ac-unauthenticated"]').text()).toContain('数量未知')
+    expect(wrapper.get('[data-testid="native-ac-unauthenticated"]').text()).not.toContain('未认证 AP：0')
     await findButton('导出本次完整采集快照 Excel').trigger('click');await flushPromises()
     expect(mocks.download).toHaveBeenCalledWith(expect.objectContaining({apiPath:'/api/v2/integer/catalog/ac-fit-ap-resources/export',
       query:{site_id:scope.siteId,requested_launch_id:scope.launchId,ac_id:String(ac.device_id),address_id:'99',
@@ -761,6 +783,7 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(findButton('采集 AC/FIT-AP 资源')).toBeUndefined()
     await acAddressSelect.setValue('1')
     await flushPromises()
+    expect(wrapper.find('[data-testid="native-ac-unauthenticated"]').exists()).toBe(false)
     expect(findButton('确认上次 AC 采集退出')).toBeUndefined()
     expect(findButton('采集 AC/FIT-AP 资源')).toBeUndefined()
     await acAddressSelect.setValue('99')

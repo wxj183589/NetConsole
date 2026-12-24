@@ -121,6 +121,40 @@ def install_persistent_fit_ap_resources_route(
         return Response(payload,media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",headers={**_NO_STORE,
             "Content-Disposition":'attachment; filename="netconsole-v2-ac-observation.xlsx"',"Content-Length":str(len(payload))})
 
+    @app.get("/api/v2/integer/catalog/ac-fit-ap-resources/unauthenticated")
+    def current_unauthenticated(request:Request,response:Response,site_id:str,requested_launch_id:str,
+            ac_id:str,address_id:str,role:str,address:str,source_id:str,generation_id:str,observed_at_ns:str,evidence:str,
+            offset:int=Query(0,ge=0,le=1_000_000),limit:int=Query(100,ge=1,le=1000)) -> dict:
+        response.headers.update(_NO_STORE)
+        if getattr(request.state,"desktop_session_authenticated",False) is not True:
+            raise HTTPException(401,"desktop session required",headers=_NO_STORE)
+        if (site_id,requested_launch_id)!=(str(site.site_id),launch_id):
+            raise HTTPException(409,"AC unauthenticated scope changed",headers=_NO_STORE)
+        keys=[key for key,_ in request.query_params.multi_items()]
+        required={"site_id","requested_launch_id","ac_id","address_id","role","address","source_id","generation_id","observed_at_ns","evidence"}
+        if not required<=set(keys) or set(keys)-required-{"offset","limit"} or len(keys)!=len(set(keys)):
+            raise HTTPException(400,"exact AC unauthenticated scope required",headers=_NO_STORE)
+        if role not in {"PRIMARY","BACKUP"} or re.fullmatch("[a-f0-9]{64}",evidence) is None or len(address)>45:
+            raise HTTPException(400,"invalid AC unauthenticated scope",headers=_NO_STORE)
+        if runtime_owner is None or not site.active():
+            raise HTTPException(503,"native AC unauthenticated read scope unavailable",headers=_NO_STORE)
+        ac,endpoint,source,generation,stamp=map(_id,(ac_id,address_id,source_id,generation_id,observed_at_ns))
+        try:
+            report=runtime_owner.read_unauthenticated(ac_id=ac,address_id=endpoint,role=role,address=address,
+                source_id=source,generation_id=generation,observed_at_ns=stamp,evidence=evidence)
+        except PermissionError:
+            raise HTTPException(409,"AC unauthenticated selected evidence changed",headers=_NO_STORE) from None
+        except (OSError,sqlite3.DatabaseError,ValueError,TypeError,RuntimeError):
+            raise HTTPException(503,"AC unauthenticated evidence unavailable",headers=_NO_STORE) from None
+        total=len(report["items"]) if report["status"]=="observed" else None
+        if offset and (total is None or offset>=total):
+            raise HTTPException(409,"AC unauthenticated page scope changed",headers=_NO_STORE)
+        end=0 if total is None else min(offset+limit,total)
+        return {"site_id":encode_id(site.site_id),"launch_id":launch_id,"ac_id":encode_id(ac),"address_id":encode_id(endpoint),
+            "role":role,"address":address,"source_id":encode_id(source),"generation_id":encode_id(generation),
+            "observed_at_ns":str(stamp),"evidence":evidence,"status":report["status"],"reason":report["reason"],
+            "items":report["items"][offset:end],"total_count":total,"next_offset":end if total is not None and end<total else None}
+
     @app.get("/api/v2/integer/catalog/ac-fit-ap-resources")
     def ac_fit_ap_resources(
         request: Request, response: Response, site_id: str, requested_launch_id: str,
