@@ -120,7 +120,7 @@ const nativeCanStart = computed(() => !props.nativeStartBlocked && !nativeBusy.v
     ? nativeSelectionAllowed.value && ['READY','COMPLETED','STOPPED','FAILED'].includes(nativeStatus.value.state)
       && !!nativeDeviceDetail.value && !nativeDeviceDetail.value.device.retired && !!nativeSelectedAddress.value
     : nativeStatus.value.state === 'READY'))
-const nativeCanStop = computed(() => !nativeBusy.value && nativeMayNeedStop.value)
+const nativeCanStop = computed(() => nativeBusy.value !== 'stop' && nativeMayNeedStop.value)
 const nativeCanReadback = computed(() => !nativeBusy.value && nativeStatusCurrent.value && Boolean(nativeStatus.value)
   && nativeStatus.value!.state !== 'RUNNING' && nativeStatus.value!.run_id !== null)
 const nativeVisibleHistory = computed(() => {
@@ -272,7 +272,7 @@ function scheduleNativeStatus(): void {
 }
 async function performNative(operation: 'status' | 'start' | 'stop' | 'readback'): Promise<void> {
   const scope = nativeScope.value
-  if (!scope || !isCurrentNativeScope(scope) || nativeBusy.value) return
+  if (!scope || !isCurrentNativeScope(scope) || (nativeBusy.value && operation !== 'stop')) return
   if (operation === 'start' && !nativeCanStart.value) return
   if (operation === 'stop' && !nativeCanStop.value) return
   if (operation === 'readback' && !nativeCanReadback.value) return
