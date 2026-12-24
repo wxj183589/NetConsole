@@ -868,6 +868,7 @@ test('actual private child runtime finite prepare, credentials, numeric Tasks/Ra
   const digest='d'.repeat(64)
   await writeFile(executable, `#!${process.execPath}
 import {createServer} from 'node:http'
+import {createHash} from 'node:crypto'
 import {createInterface} from 'node:readline'
 const input=createInterface({input:process.stdin})
 const emit=value=>process.stdout.write(JSON.stringify(value)+'\\n')
@@ -882,6 +883,7 @@ input.on('line',line=>{
     res.setHeader('Cache-Control','no-store')
     const data=value=>res.end(JSON.stringify(value))
     if(url.pathname==='/api/v2/integer/ready')return data({model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',site_id:'8',launch_id:initial.launch_id})
+    if(!pending&&url.pathname.endsWith('/collect'))throw new Error('cancelled or unprepared caller reached HTTP collection')
     if(!pending||q.get('site_id')!=='8'||q.get('requested_launch_id')!==initial.launch_id){res.writeHead(403).end();return}
     const acResources=pending.operation==='ac-fit-ap-resources'
     const lldp=pending.operation==='switch-lldp'
@@ -890,6 +892,8 @@ input.on('line',line=>{
     const operation=config?'CONFIG_SNAPSHOT':acResources?'AC_FIT_AP_RESOURCES':lldp?'SWITCH_LLDP':switchPorts?'SWITCH_PORT_INVENTORY':pending.operation==='ac-mesh-link'?'AC_MESH_LINK':'MR_MESH_LINK'
     const base={site_id:8,launch_id:initial.launch_id,task_id:40+count,session_id:60+count}
     if(url.pathname==='/api/v2/integer/catalog/fit-ap-optical/collect'){
+      if(pending.collected)throw new Error('one-shot optical caller repeated HTTP collection')
+      pending.collected=true
       const valid=pending.operation==='fit-ap'&&pending.credential&&req.headers['x-netconsole-optical-request']===pending.id
         &&q.get('fit_ap_id')===pending.scope.fit_ap_id&&q.get('address_id')===pending.scope.address_id
       pending.uncertain=valid;res.writeHead(valid?503:403).end();return
@@ -916,14 +920,16 @@ input.on('line',line=>{
       return data({site_id:'8',launch_id:initial.launch_id,device_id:pending.scope.device_id,address_id:pending.scope.address_id,status:'drained'})
     }
     if(url.pathname==='/api/v2/integer/catalog/'+pending.operation+'/collect'){
+      if(pending.collected)throw new Error('one-shot native caller repeated HTTP collection')
+      pending.collected=true
       const header=config?'x-netconsole-config-snapshot-request':acResources?'x-netconsole-ac-resource-request':lldp?'x-netconsole-switch-request':switchPorts?'x-netconsole-switch-port-request':pending.operation==='ac-mesh-link'?'x-netconsole-ac-mesh-request':'x-netconsole-mr-mesh-request'
       if(req.method!=='POST'||!pending.credential||req.headers[header]!==pending.id||q.get(acResources?'ac_id':'device_id')!==(acResources?pending.scope.ac_id:pending.scope.device_id)||q.get('address_id')!==pending.scope.address_id){res.writeHead(403).end();return}
       if((switchPorts&&pending.credential&&!pending.saved)||((acResources||['mr-mesh-link','ac-mesh-link'].includes(pending.operation))&&pending.forceUncertain)){pending.uncertain=true;res.writeHead(503).end();return}
-      return data({...base,...(acResources?{ac_id:Number(pending.scope.ac_id)}:{device_id:Number(pending.scope.device_id)}),address_id:Number(pending.scope.address_id),status:'observed',count:config?2:1,raw_receipt_sha256:'${digest}'})
+      return data({...base,...(acResources?{ac_id:Number(pending.scope.ac_id)}:{device_id:Number(pending.scope.device_id)}),address_id:Number(pending.scope.address_id),status:pending.cancelled?'raw_only':'observed',count:pending.cancelled?null:config?2:1,raw_receipt_sha256:'${digest}',...(pending.cancelled?{reason:'cancelled'}:{})})
     }
-    if(url.pathname==='/api/v2/integer/collection-tasks/'+base.task_id)return data({...base,operation,state:'COMPLETED',outcome:'OBSERVED',fact_count:config?2:1})
-    if(url.pathname==='/api/v2/integer/collection-history'&&q.get('operation')===operation)return data({evidence:'COMMITTED_RAW_AND_CURRENT_INDEX',items:[{...base,outcome:'OBSERVED',fact_count:config?2:1,raw_receipt_sha256:'${digest}'}]})
-    if(url.pathname==='/api/v2/integer/collection-history/'+base.task_id+'/raw'){res.setHeader('x-netconsole-raw-receipt-sha256','${digest}');return res.end('synthetic Raw')}
+    if(url.pathname==='/api/v2/integer/collection-tasks/'+base.task_id)return data({...base,operation,state:pending.cancelled?'CANCELLED':'COMPLETED',outcome:pending.cancelled?'CANCELLED':'OBSERVED',fact_count:pending.cancelled?null:config?2:1,completed_at_ns:'123'})
+    if(url.pathname==='/api/v2/integer/collection-history'&&q.get('operation')===operation)return data({evidence:'COMMITTED_RAW_AND_CURRENT_INDEX',items:[{...base,outcome:pending.cancelled?'CANCELLED':'OBSERVED',fact_count:pending.cancelled?null:config?2:1,raw_receipt_sha256:'${digest}',...(pending.cancelled?{operation,device_id:pending.scope.device_id,address_id:pending.scope.address_id,source_id:pending.scope.source_id,generation_id:pending.scope.generation_id,role:pending.tampered?'PRIMARY':pending.scope.role,observed_at_ns:'123'}:{})}]})
+    if(url.pathname==='/api/v2/integer/collection-history/'+base.task_id+'/raw'){res.setHeader('x-netconsole-raw-receipt-sha256','${digest}');res.setHeader('x-netconsole-raw-payload-sha256',createHash('sha256').update('synthetic Raw').digest('hex'));return res.end('synthetic Raw')}
     res.writeHead(404).end()
    })
    server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,export_directory:process.cwd(),selected_static_export:true,selected_static_upgrade:true,machine_runtime_heartbeat_return:true,machine_runtime_quick_ping_return:true,machine_runtime_syslog_return:true,machine_runtime_mr_mesh_return:true,machine_runtime_ac_mesh_return:true,machine_runtime_lldp_return:true,machine_runtime_optical_return:true,machine_runtime_base_return:true,local_ssh_configuration:true,runtime_terminal_enabled:true,runtime_collection_operations:['ac-mesh-link','mr-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory','fit-ap','config-snapshot']}))
@@ -971,8 +977,10 @@ input.on('line',line=>{
    pending.saved=pending.credential
    emit({event:msg.command,request_id:msg.request_id,status:pending.credential?'accepted':'failed'})
  }else if(msg.command==='provide-'+pending?.operation+'-credential'){
-   pending.credential=msg.request_id===pending.id&&JSON.stringify(msg.scope)===JSON.stringify(pending.scope)&&['fixture','fixture-uncertain'].includes(msg.username)&&msg.password==='secret'&&msg.port===22
+   pending.credential=msg.request_id===pending.id&&JSON.stringify(msg.scope)===JSON.stringify(pending.scope)&&['fixture','fixture-uncertain','fixture-cancelled','fixture-cancelled-tamper'].includes(msg.username)&&msg.password==='secret'&&msg.port===22
    pending.forceUncertain=msg.username==='fixture-uncertain'
+   pending.cancelled=pending.operation==='switch-lldp'&&msg.username.startsWith('fixture-cancelled')
+   pending.tampered=msg.username==='fixture-cancelled-tamper'
    emit({event:pending.operation+'-credential',request_id:msg.request_id,status:pending.credential?'accepted':'failed'})
  }else if(msg.command==='cancel-runtime-collection'){
    emit({event:'runtime-collection-cancel',request_id:msg.request_id,status:msg.request_id===pending?.id?'cancelled':'failed'});pending=null
@@ -1079,6 +1087,7 @@ input.on('line',line=>{
     }
     const cancelled=await owned.prepareRuntimeCollection('ac-mesh-link','9','6')
     assert.equal(await cancelled.cancel(),'cancelled')
+    assert.deepEqual(await cancelled.collect(),{status:'failed'})
     for(const operation of ['mr-mesh-link','ac-mesh-link','ac-fit-ap-resources','switch-lldp','switch-port-inventory','config-snapshot']){
       const prepared=await owned.prepareRuntimeCollection(operation,'9','6')
       assert.equal(prepared.scope.role,'BACKUP')
@@ -1090,6 +1099,13 @@ input.on('line',line=>{
       assert.equal((await prepared.collect()).status,'observed')
       assert.equal((await prepared.collect()).status,'failed')
     }
+    const lldpStopped=await owned.prepareRuntimeCollection('switch-lldp','9','6')
+    assert.equal(await lldpStopped.provide({username:'fixture-cancelled',password:'secret',port:22}),'accepted')
+    const sealed=await lldpStopped.collect()
+    assert.equal(sealed.status,'raw_only');assert.equal(sealed.reason,'cancelled');assert.equal(sealed.raw_receipt_sha256,digest)
+    const lldpTampered=await owned.prepareRuntimeCollection('switch-lldp','9','6')
+    assert.equal(await lldpTampered.provide({username:'fixture-cancelled-tamper',password:'secret',port:22}),'accepted')
+    assert.equal((await lldpTampered.collect()).status,'unconfirmed')
     assert.equal(owned.runtimeTerminalEnabled,true)
     assert.equal(await owned.prepareRuntimeTerminal('999','6','SSH'),'failed')
     const cancelledTerminal=await owned.prepareRuntimeTerminal('9','6','SSH')

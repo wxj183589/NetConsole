@@ -157,6 +157,16 @@ def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary
             assert proof.item.fact_count is None and proof.payload==payload
             cold=client.get(f"/api/v2/integer/collection-history/{task['task_id']}/raw",params=query,headers=headers)
             assert cold.status_code==200 and cold.content==payload
+            from hashlib import sha256
+            assert cold.headers["x-netconsole-raw-payload-sha256"]==sha256(payload).hexdigest()
+            assert cold.headers["x-netconsole-raw-receipt-sha256"]==proof.item.raw_receipt_sha256
+            persisted=client.get(f"/api/v2/integer/collection-tasks/{task['task_id']}",params=query,headers=headers)
+            assert persisted.status_code==200 and persisted.json()["state"]=="CANCELLED"
+            index=client.get("/api/v2/integer/collection-history",params=query|{"operation":"SWITCH_LLDP","device_id":str(device),"address_id":str(backup)},headers=headers)
+            assert index.status_code==200,index.text
+            item=next(row for row in index.json()["items"] if str(row["task_id"])==str(task["task_id"]))
+            assert item["outcome"]=="CANCELLED" and item["role"]=="BACKUP" and item["raw_receipt_sha256"]==proof.item.raw_receipt_sha256
+            assert str(item["session_id"])==str(task["session_id"]) and item["fact_count"] is None
             assert client.get(path,params=params,headers=headers).json()["items"][0]["neighbor_sysname"]=="NEIGHBOR"
             assert prepare("d"*32,primary)["scope"]["role"]=="PRIMARY"
             assert private({"command":"cancel-runtime-collection","operation":"switch-lldp","request_id":"d"*32,

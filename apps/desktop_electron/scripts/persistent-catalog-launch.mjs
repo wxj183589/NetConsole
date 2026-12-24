@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { dirname, isAbsolute } from 'node:path'
 import { isIP } from 'node:net'
 import { setTimeout as pause } from 'node:timers/promises'
@@ -174,11 +174,20 @@ async function confirmCollectionPersistence(baseUrl, token, scope, result, opera
   const operationName = operation === 'switch-lldp' ? 'SWITCH_LLDP'
     : operation === 'switch-port-inventory' ? 'SWITCH_PORT_INVENTORY'
       : operation === 'ac-fit-ap-resources' ? 'AC_FIT_AP_RESOURCES' : operation === 'mr-mesh-link' ? 'MR_MESH_LINK' : operation === 'ac-mesh-link' ? 'AC_MESH_LINK' : operation === 'config-snapshot' ? 'CONFIG_SNAPSHOT' : 'FIT_AP_OPTICAL'
-  const expectedState = result.status === 'observed' ? 'COMPLETED' : 'RAW_ONLY'
+  // LLDP can stop after durable reception but before Facts publication.
+  // Its historical terminal state is CANCELLED, not RAW_ONLY. Accept only a
+  // caller-declared cancelled raw result with exact session and sealed proof.
+  const cancelledLldp = operation === 'switch-lldp' && result.status === 'raw_only' && result.reason === 'cancelled'
+  const expectedState = result.status === 'observed' ? 'COMPLETED' : cancelledLldp ? 'CANCELLED' : 'RAW_ONLY'
+  const expectedOutcome = cancelledLldp ? 'CANCELLED' : result.status.toUpperCase()
+  if (cancelledLldp && (!canonicalSite(String(result.session_id)) || !/^[a-f0-9]{64}$/.test(result.raw_receipt_sha256))) {
+    throw new Error('Stopped LLDP omitted exact sealed Raw evidence')
+  }
   if (String(task.site_id) !== scope.site_id || task.launch_id !== scope.launch_id
       || String(task.task_id) !== taskId || task.operation !== operationName
       || (['mr-mesh-link', 'ac-mesh-link', 'config-snapshot'].includes(operation) && String(task.session_id) !== String(result.session_id))
-      || task.state !== expectedState || task.outcome !== result.status.toUpperCase()
+      || (cancelledLldp && String(task.session_id) !== String(result.session_id))
+      || task.state !== expectedState || task.outcome !== expectedOutcome
       || (result.status === 'observed'
         ? (!Number.isSafeInteger(task.fact_count) || task.fact_count !== result.count)
         : task.fact_count !== null)) {
@@ -204,7 +213,14 @@ async function confirmCollectionPersistence(baseUrl, token, scope, result, opera
         String(item.session_id) !== String(result.session_id)
         || !/^[a-f0-9]{64}$/.test(result.raw_receipt_sha256)
         || item.raw_receipt_sha256 !== result.raw_receipt_sha256))
-      || item.outcome !== result.status.toUpperCase()
+      || (cancelledLldp && (
+        String(item.session_id) !== String(result.session_id) || String(item.site_id) !== scope.site_id
+        || item.operation !== operationName || String(item.device_id) !== scope.device_id
+        || String(item.address_id) !== scope.address_id || String(item.source_id) !== scope.source_id
+        || String(item.generation_id) !== scope.generation_id || item.role !== scope.role
+        || item.raw_receipt_sha256 !== result.raw_receipt_sha256
+        || String(item.observed_at_ns) !== String(task.completed_at_ns)))
+      || item.outcome !== expectedOutcome
       || (result.status === 'observed'
         ? (!Number.isSafeInteger(item.fact_count) || item.fact_count !== result.count)
         : item.fact_count !== null)) {
@@ -215,7 +231,12 @@ async function confirmCollectionPersistence(baseUrl, token, scope, result, opera
   })
   if (!rawResponse.ok || rawResponse.headers.get('cache-control') !== 'no-store'
       || (['mr-mesh-link', 'ac-mesh-link', 'config-snapshot'].includes(operation) && rawResponse.headers.get('x-netconsole-raw-receipt-sha256') !== result.raw_receipt_sha256)
-      || (await rawResponse.arrayBuffer()).byteLength < 1) {
+      || (cancelledLldp && rawResponse.headers.get('x-netconsole-raw-receipt-sha256') !== result.raw_receipt_sha256)) {
+    throw new Error('Collection Raw replay was not authenticated')
+  }
+  const raw = await rawResponse.arrayBuffer()
+  if (raw.byteLength < 1 || (cancelledLldp
+    && rawResponse.headers.get('x-netconsole-raw-payload-sha256') !== createHash('sha256').update(Buffer.from(raw)).digest('hex'))) {
     throw new Error('Collection Raw replay was not authenticated')
   }
 }
@@ -964,7 +985,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         return status
       },
       collect: async () => {
-        if (!accepted || requested || cancelled || shutdown.requested() || childExited || protocolFailure || actionPending || actionUncertain) return 'failed'
+        if (!accepted || requested || cancelled || shutdown.requested() || childExited || protocolFailure || actionPending || actionUncertain) return { status: 'failed' }
         requested = true
         try { return await collectApprovedFitApOptical(`http://127.0.0.1:${announced}`, token, scope, requestId, fetch, operation) }
         catch { return { status: 'unconfirmed' } }
