@@ -56,6 +56,57 @@ describe('backend download manager', () => {
     expect((await manager.download(validatePersistentArtifactRequest(workbook,scope))).status).toBe('saved')
     expect(await readFile(selected)).toEqual(bytes)
   })
+  it('saves full exact MESH Raw beyond preview length with selected receipt and exclusive publication',async()=>{
+    const scope={siteId:'8',launchId:'a'.repeat(32)}
+    const request={apiPath:'/api/v2/integer/history-index/mr-mesh/71/result/raw',query:{site_id:'8',requested_launch_id:scope.launchId,
+      device_id:'11',address_id:'21',role:'BACKUP',session_id:'72',receipt_sha256:'b'.repeat(64)},suggestedName:'full-mr.raw'}
+    for(const change of [{site_id:'9'},{requested_launch_id:'c'.repeat(32)},{address_id:'0'},{session_id:'9223372036854775808'},
+      {role:'UNKNOWN'},{receipt_sha256:'wrong'},{unexpected:'yes'}])
+      expect(()=>validatePersistentArtifactRequest({...request,query:{...request.query,...change}},scope)).toThrow()
+    expect(()=>validatePersistentArtifactRequest({...request,apiPath:request.apiPath.replace('/71/','/9223372036854775808/')},scope)).toThrow()
+    expect(()=>validatePersistentArtifactRequest({...request,suggestedName:'preview.txt'},scope)).toThrow()
+    expect(()=>validatePersistentArtifactRequest({...request,destinationPath:'C:/unsafe.raw'},scope)).toThrow()
+    const bytes=Buffer.alloc(97*1024+17)
+    for(let i=0;i<bytes.length;i++)bytes[i]=i%256
+    const hash=createHash('sha256').update(bytes).digest('hex')
+    const directory=await tempDirectory()
+    let target=resolve(directory,'full-mr.raw')
+    let mode:'valid'|'receipt'|'hash'|'mime'|'cache'|'raced'='valid'
+    let received=''
+    const server=await loopbackServer(async(req,res)=>{
+      received=req.url??''
+      expect(req.headers[DESKTOP_SESSION_HEADER.toLowerCase()]).toBe('f'.repeat(48))
+      if(mode==='raced')await writeFile(target,'existing user file')
+      res.writeHead(200,{'Cache-Control':mode==='cache'?'public':'no-store','Content-Length':bytes.length,
+        'Content-Type':mode==='mime'?'text/plain':'application/octet-stream',
+        'x-netconsole-raw-receipt-sha256':mode==='receipt'?'d'.repeat(64):request.query.receipt_sha256,
+        'x-netconsole-raw-payload-sha256':mode==='hash'?'0'.repeat(64):hash})
+      res.end(bytes)
+    })
+    const manager=new BackendDownloadManager({backend:{getRuntimeInfo:()=>({baseUrl:server.origin,apiToken:'f'.repeat(48)})},
+      dialog:{showSaveDialog:async()=>({canceled:false,filePath:target})},window:{},pathRegistry:new GrantedPathRegistry()})
+    const download=()=>manager.download(validatePersistentArtifactRequest(request,scope))
+    expect((await download()).status).toBe('saved')
+    const url=new URL(received,server.origin)
+    expect(url.pathname).toBe(request.apiPath)
+    expect(Object.fromEntries(url.searchParams)).toEqual(request.query)
+    expect(await readFile(target)).toEqual(bytes)
+    expect((await download()).status).toBe('failed')
+    expect(await readFile(target)).toEqual(bytes)
+    for(const bad of ['receipt','hash','mime','cache'] as const){
+      mode=bad;target=resolve(directory,bad+'.raw')
+      expect((await download()).status).toBe('failed')
+    }
+    mode='raced';target=resolve(directory,'raced.raw')
+    expect((await download()).status).toBe('failed')
+    expect(await readFile(target,'utf8')).toBe('existing user file')
+    expect((await readdir(directory)).sort()).toEqual(['full-mr.raw','raced.raw'])
+    mode='valid';target=resolve(directory,'full-ac.raw')
+    const ac={...request,apiPath:request.apiPath.replace('/mr-mesh/','/ac-mesh/'),suggestedName:'full-ac.raw'}
+    expect((await manager.download(validatePersistentArtifactRequest(ac,scope))).status).toBe('saved')
+    expect(await readFile(target)).toEqual(bytes)
+    await manager.shutdown()
+  })
   it('uses system Downloads, remembers selected directories, and ignores cancellation or missing directories', async () => {
     const root = await tempDirectory()
     let remembered: unknown = null

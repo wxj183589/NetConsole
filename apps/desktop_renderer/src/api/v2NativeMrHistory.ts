@@ -57,6 +57,12 @@ export async function getNativeMeshExactResult(target:ExactMeshResultTarget,sign
       c.observations.some((row,i)=>!validMeshObservation(row,i,target.operation))))throw Error('本次批次原始回显或事实证据不一致')
   return result
 }
+export function meshExactRawDownloadRequest(target:ExactMeshResultTarget):BackendDownloadRequest{
+  const url=new URL(exactMeshPath(target,true),'http://localhost')
+  return {apiPath:url.pathname,query:Object.fromEntries(url.searchParams),
+    suggestedName:'NetConsole-V2-'+(target.operation==='AC_MESH_LINK'?'AC':'MR')+'-Mesh-'+target.deviceId+'-'+target.taskId+'.raw',
+    filters:[{name:'原始命令响应',extensions:['raw']}]}
+}
 export async function getNativeMeshExactRaw(target:ExactMeshResultTarget,expectedDigest:string,signal:AbortSignal):Promise<Uint8Array>{
   const runtime=getRuntimeConfig()
   const res=await fetch(resolveApiUrl(exactMeshPath(target,true)),{signal,redirect:'error',
