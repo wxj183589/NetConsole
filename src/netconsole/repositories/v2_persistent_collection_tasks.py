@@ -1235,3 +1235,68 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
     if not site.active():
         raise ValueError("persistent Tasks lease ended during query")
     return matched, rows[limit-1][0] if len(rows) > limit else None, unknown_time_count
+
+
+def read_native_syslog_abandoned_prefix(site,run_id):
+    """Read a contiguous already-terminal unsealed segment prefix as a paging hint.
+
+    This is not authority to close or promote a run. Only matching existing
+    DRAIN_UNCONFIRMED Tasks and History rows in the exact locator scope can
+    avoid redoing their work; holes or divergent rows restart conservatively.
+    """
+    _require_collection_read_domains(site,"tasks","history")
+    run_id=require_id(run_id)
+    prefix=f"syslog/run-{run_id}-session-{run_id}-stream-{run_id}/"
+    upper=prefix[:-1]+"0"
+    with site.transaction_guard(),closing(site._open("tasks")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        path=site.directory/"history.sqlite3"
+        _no_live_journals(path)
+        db.execute("ATTACH DATABASE ? AS history_db",(path.as_uri()+"?mode=ro",))
+        if db.execute("SELECT site_id,domain,version FROM history_db.site_meta LIMIT 2").fetchall()!=[(site.site_id,"history",_SCHEMA_VERSION)]:
+            raise ValueError("Syslog abandoned-prefix History scope changed")
+        _verify_collection_schema(db,"tasks")
+        _verify_collection_schema(db,"history",schema="history_db")
+        index=db.execute("SELECT type,tbl_name,sql FROM history_db.sqlite_schema WHERE name='collection_history_raw_locator'").fetchone()
+        if index is not None and (index[:2]!=("index","collection_history_index") or
+            " ".join((index[2] or "").split())!=" ".join(_COLLECTION_HISTORY_RAW_LOCATOR_DDL.split())):
+            raise ValueError("Syslog abandoned-prefix locator index differs")
+        source="history_db.collection_history_index AS h"+(" INDEXED BY collection_history_raw_locator" if index is not None else "")
+        work=0
+        def bounded():
+            nonlocal work
+            work+=1
+            return int(work>2000 or not site.active())
+        db.set_progress_handler(bounded,1000)
+        try:
+            counts=db.execute(f"""WITH scoped AS (
+                SELECT h.*,CAST(substr(raw_locator,?,length(raw_locator)-?-4) AS INTEGER) AS segment
+                FROM {source} WHERE h.raw_locator>=? AND h.raw_locator<?
+                  AND h.operation='SYSLOG' AND h.outcome='DRAIN_UNCONFIRMED'
+              ), verified AS (
+                SELECT h.segment FROM scoped h JOIN collection_admissions ca ON ca.task_id=h.task_id
+                JOIN tasks t ON t.task_id=ca.task_id JOIN sessions s ON s.session_id=ca.session_id
+                WHERE h.segment>0 AND h.raw_locator=?||CAST(h.segment AS TEXT)||'.raw'
+                  AND h.site_id=? AND h.source_id IS NULL AND h.generation_id IS NULL
+                  AND h.device_id IS NULL AND h.address_id IS NULL AND h.role IS NULL
+                  AND s.task_id=h.task_id AND s.source_id IS NULL AND s.generation_id IS NULL
+                  AND ca.session_id=h.session_id AND ca.operation=h.operation AND ca.outcome=h.outcome
+                  AND ca.source_id IS NULL AND ca.generation_id IS NULL AND ca.device_id IS NULL
+                  AND ca.address_id IS NULL AND ca.role IS NULL
+                  AND ca.completed_at_ns=h.observed_at_ns AND ca.fact_count=h.fact_count
+                  AND ca.raw_locator=h.raw_locator AND ca.raw_receipt_sha256=h.raw_receipt_sha256
+                  AND ca.raw_file_id=h.raw_file_id AND ca.receipt_file_id=h.receipt_file_id
+                  AND length(h.raw_receipt_sha256)=64 AND length(h.raw_file_id)=32
+                  AND length(h.receipt_file_id)=32 AND h.fact_count BETWEEN 1 AND 64
+                  AND t.state='DRAIN_UNCONFIRMED'
+              )
+              SELECT (SELECT count(*) FROM scoped),count(*),count(DISTINCT segment),min(segment),max(segment)
+              FROM verified""",(len(prefix)+1,len(prefix),prefix,upper,prefix,site.site_id)).fetchone()
+        finally:
+            db.set_progress_handler(None,0)
+        if not site.active():
+            raise PermissionError("Syslog abandoned-prefix lease ended")
+        if counts is None:
+            raise ValueError("Syslog abandoned-prefix query unavailable")
+        total,matched,distinct,first,last=counts
+        return last if total and total==matched==distinct==last and first==1 else 0

@@ -18,6 +18,7 @@ from netconsole.application.rail_transit.v2_persistent_syslog_segment import (
     PersistentSyslogSeal, TrustedPersistentSyslogSegment, _canonical, _identity,
 )
 from netconsole.core.v2_integer_identity import SQLITE_MAX_ID, decode_id, encode_id, require_id
+from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission
 from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogReceipt,
     TrustedCatalogReceiptLocation,
@@ -64,7 +65,7 @@ class ProtectedSyslogSegmentEvidence:
         self._prefix = (f"syslog-runtime-site-{raw.scope.site_id}-run-{raw.scope.run_id}-{launch_id}"
                         if runtime_namespace else f"syslog-{launch_id}")
 
-    def _file(self, batch):
+    def _file(self, batch, *, admission=None):
         raw = self._raw
         slot, seal = batch.slot, batch.seal
         if (
@@ -73,9 +74,18 @@ class ProtectedSyslogSegmentEvidence:
             != (raw.reservation, raw.scope, raw.settings_revision, raw.raw_layer_id)
         ):
             raise PermissionError("Syslog segment evidence differs from approved run")
+        if admission is not None:
+            if (not self._runtime_namespace or type(admission) is not CollectionAdmission
+                or (admission.site_id,admission.operation,admission.source_id,admission.generation_id,
+                    admission.device_id,admission.address_id,admission.role)
+                != (raw.scope.site_id,"SYSLOG",None,None,None,None,None)):
+                raise PermissionError("Syslog segment Task admission scope differs")
+            require_id(admission.task_id);require_id(admission.session_id)
         data = _canonical({
             "kind": "netconsole-v2-product-syslog-segment-proof",
-            "schema": 1,
+            "schema": 2 if admission is not None else 1,
+            **({"task_id":encode_id(admission.task_id),"task_session_id":encode_id(admission.session_id)}
+               if admission is not None else {}),
             "launch": self._launch,
             "scope": [str(i) for i in _identity(raw.scope)],
             "revision": raw.settings_revision,
@@ -94,7 +104,13 @@ class ProtectedSyslogSegmentEvidence:
         return self._location.directory / name, data
 
     def retain(self, batch: PersistedSyslogBatch) -> None:
-        path, data = self._file(batch)
+        # Ordinary native runtime already persisted this exact admission
+        # before Raw allocation. Bind it in the same independent proof
+        # before acknowledging the segment, not in a second DB transaction.
+        admission=batch.admission if self._runtime_namespace else None
+        if self._runtime_namespace and admission is None:
+            raise PermissionError("ordinary Syslog proof requires its actual committed Task admission")
+        path, data = self._file(batch,admission=admission)
         self._write(path, data, {batch.slot.raw_file_id, batch.slot.receipt_file_id, batch.slot.run_directory_id})
 
     def _write(self, path, data, forbidden: set[str]) -> None:
@@ -122,7 +138,7 @@ class ProtectedSyslogSegmentEvidence:
             if (profile.volume_id, profile.file_id) != (location.volume_id, location.file_id):
                 raise PermissionError("Syslog evidence profile identity changed")
 
-    def read(self, segment_id: int) -> RetainedSyslogSegment:
+    def _read(self, segment_id: int):
         """Recover one exact Host proof; neither list nor trust the Raw directory."""
         location, raw = self._location, self._raw
         name = f"{self._prefix}-{require_id(segment_id)}.proof"
@@ -145,13 +161,35 @@ class ProtectedSyslogSegmentEvidence:
             ),
             PersistentSyslogSeal(value["count"], value["raw_sha256"], value["receipt_sha256"]),
         )
+        admission=None
+        if type(value.get("schema")) is int and value["schema"]==2:
+            if not {"task_id","task_session_id"}<=value.keys():
+                raise ValueError("Syslog segment proof lacks exact Task binding")
+            admission=CollectionAdmission(raw.scope.site_id,decode_id(value["task_id"]),
+                decode_id(value["task_session_id"]),"SYSLOG",None,None,None,None,None)
         if (
-            witness.slot.segment_id != segment_id or self._file(witness)[1] != data
+            witness.slot.segment_id != segment_id or self._file(witness,admission=admission)[1] != data
             or file_id in {location.file_id, witness.slot.run_directory_id,
                            witness.slot.raw_file_id, witness.slot.receipt_file_id}
         ):
             raise ValueError("Syslog segment proof differs from requested scope")
-        return witness
+        return witness,admission
+
+    def read(self,segment_id:int)->RetainedSyslogSegment:
+        # Existing exact proof readers do not depend on a Task binding.
+        # Older V2 schema 1 proof remains readable, never used to infer one.
+        return self._read(segment_id)[0]
+
+    def read_with_admission(self,segment_id:int):
+        """Closed-history reader may accept a pre-binding schema 1 proof."""
+        return self._read(segment_id)
+
+    def read_bound_segment(self,segment_id:int):
+        """Independently retained Task association, never inferred from segment number."""
+        witness,admission=self._read(segment_id)
+        if admission is None:
+            raise PermissionError("Syslog segment proof lacks confirmed Task identity")
+        return witness,admission
 
     def _closed_file(self, witness: ClosedSyslogRawRun, static_file_id: str, history_file_id: str):
         raw = self._raw

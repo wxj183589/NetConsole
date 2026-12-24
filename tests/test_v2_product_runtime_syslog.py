@@ -988,7 +988,7 @@ def test_runtime_syslog_failed_group_restart_keeps_uncertain_raw_and_reserves_ne
     assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 1
 
 
-@pytest.mark.parametrize("case",["complete","partial","damage"])
+@pytest.mark.parametrize("case",["complete","partial","damage","binding"])
 def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeypatch,tmp_path,enrolled,case):
     from netconsole.backend import v2_product_runtime_syslog_history as replay
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
@@ -1046,6 +1046,10 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
     if case=="damage":
         receipt=old_run/"1.receipt"
         receipt.write_bytes(receipt.read_bytes()+b"tamper")
+    if case=="binding":
+        proof,=control.glob("syslog-runtime-*-1.proof")
+        image=json.loads(proof.read_bytes());image["task_session_id"]+=999
+        proof.write_bytes(segment._canonical(image))
     original={path.name:path.read_bytes() for path in old_run.iterdir()}
     from hashlib import sha256
     from test_v2_persistent_syslog_raw_run import synthetic_syslog_task_rows
@@ -1064,7 +1068,7 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
         with monkeypatch.context() as patch:
             patch.setattr(history,"_base_rows",lambda *_:pytest.fail("RAW_ONLY read attempted Facts reconstruction"))
             for task_id,locator in tasks:
-                if case=="damage":
+                if case in {"damage","binding"}:
                     with pytest.raises((ValueError,PermissionError,OSError)):
                         replay.read_enrolled_syslog_task_raw(restarted,task_id)
                 else:
@@ -1073,7 +1077,7 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
                     assert payload==(leaf/"raw"/locator).read_bytes()
                     assert item.raw_receipt_sha256==sha256((leaf/"raw"/locator).with_suffix(".receipt").read_bytes()).hexdigest()
             assert runtime_syslog_finalization_rows(leaf)==(old_rows,before)
-        if case!="damage":
+        if case not in {"damage","binding"}:
             close_proof,=control.glob("syslog-runtime-*-closed.proof")
             hidden=close_proof.with_suffix(".hidden")
             close_proof.rename(hidden)
@@ -1093,13 +1097,13 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
             patch.setattr(facts_repo,"_map_approved_static",lambda *_:pytest.fail("recovery remapped original Facts"))
             started=client.post(endpoint+"/reopen",params=scope,headers=headers)
             assert started.status_code==200,started.text
-        expected_recovery={"complete":"RECOVERED","partial":"PARTIAL","damage":"UNCONFIRMED"}[case]
+        expected_recovery={"complete":"RECOVERED","partial":"PARTIAL","damage":"UNCONFIRMED","binding":"UNCONFIRMED"}[case]
         assert started.json()["finalization_recovery"]["state"]==expected_recovery
-        assert started.json()["finalization_recovery"]["promoted_segments"]==(0 if case=="damage" else 1)
+        assert started.json()["finalization_recovery"]["promoted_segments"]==(0 if case in {"damage","binding"} else 1)
         recovered_rows,after=runtime_syslog_finalization_rows(leaf)
         assert recovered_rows==old_rows
-        assert after==([("OBSERVED",before[0][1]),*before[1:]] if case!="damage" else before)
-        if case!="damage":
+        assert after==([("OBSERVED",before[0][1]),*before[1:]] if case not in {"damage","binding"} else before)
+        if case not in {"damage","binding"}:
             item,payload=replay.read_enrolled_syslog_task_raw(restarted,tasks[0][0])
             assert item.outcome=="OBSERVED" and payload==(leaf/"raw"/tasks[0][1]).read_bytes()
         assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code==200
@@ -2400,3 +2404,116 @@ def test_selected_unassociated_export_keeps_source_and_saved_state_independent(m
             damaged=client.get(endpoint,params=base|{"mapping_state":"AMBIGUOUS"},headers=headers)
             assert damaged.status_code in {403,409,503} and "content-disposition" not in damaged.headers
         finally:path.write_bytes(initial)
+
+
+@pytest.mark.parametrize("case",["bound","old_proof","wrong_task","bounded"])
+def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without_inventing_archive(monkeypatch,tmp_path,enrolled,case):
+    """Real socket and durable Raw/Host proof; injected process-loss seam skips all normal close/abort."""
+    import sqlite3
+    from contextlib import closing
+    from netconsole.backend import v2_product_runtime_syslog_history as replay
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
+    from hashlib import sha256
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (raw,history,segment):monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (raw,evidence):monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    for module in (evidence,replay):monkeypatch.setattr(module,"_protected_profile",protected)
+    monkeypatch.setattr(segment,"_publish_approved_empty_pair",lambda *a,**kw:pair._publish_approved_empty_pair(
+        *a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
+    def process_loss(self,*,clean):
+        if self.writer is None:return
+        # Simulate OS handle loss without the normal Python close/abort
+        # callbacks. Not an OS subprocess-kill claim; actual socket/Raw/SQLite
+        # writes already completed, all volatile writer state is discarded.
+        self.writer=None;self.resources.close();self.stop_failed=True
+        raise OSError("fixture process loss before Raw close")
+    headers={"x-netconsole-session":"a"*32};url="/api/v2/integer/syslog"
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
+    with monkeypatch.context() as loss:
+        loss.setattr(desktop._NativeRunHandoff,"finish",process_loss)
+        with pytest.raises(RuntimeError,match="Syslog owner drain remains unconfirmed"), catalog.open_v2_persistent_catalog(
+                owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,runtime_admission=owned,
+                live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+            assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
+            status=lambda:client.get(url+"/status",params=scope,headers=headers).json()
+            assert client.put(url+"/config",params=scope,headers=headers,json={**config.as_settings(),
+                "expected_revision":status()["saved_listener"]["revision"]}).status_code==200
+            assert client.post(url+"/reopen",params=scope,headers=headers).status_code==200
+            with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+                for step in range(2 if case=="bounded" else 1):
+                    udp.sendto(f"<34>Dec 22 12:00:00 host process-loss-{step}".encode(),("127.0.0.1",config.port))
+                    _wait(lambda:status()["traffic"]["UDP"]["raw_confirmed_records"]==step+1)
+            assert status()["confirmed_facts"]==0
+            assert client.post(url+"/stop",params=scope,headers=headers).status_code==503
+            assert owned.collector_guard_drained
+    old_run,=(leaf/"raw"/"syslog").glob("run-*")
+    original={path.name:path.read_bytes() for path in old_run.iterdir()}
+    assert set(original)==({"1.raw","1.receipt","2.raw","2.receipt"} if case=="bounded" else {"1.raw","1.receipt"})
+    proof,=control.glob("syslog-runtime-*-1.proof")
+    image=json.loads(proof.read_bytes());assert image["schema"]==2
+    with closing(sqlite3.connect(leaf/"tasks.sqlite3")) as db:
+        task,session,state=db.execute("SELECT ca.task_id,ca.session_id,t.state FROM collection_admissions ca JOIN tasks t USING(task_id) WHERE ca.operation='SYSLOG'").fetchone()
+    assert state=="RUNNING" and int(image["task_id"])==task and int(image["task_session_id"])==session
+    assert runtime_syslog_finalization_rows(leaf)==([],[])
+    if case=="old_proof":
+        image["schema"]=1;del image["task_id"];del image["task_session_id"]
+        proof.write_bytes(segment._canonical(image))
+    elif case=="wrong_task":
+        image["task_session_id"]=session+999
+        proof.write_bytes(segment._canonical(image))
+    before_proof=proof.read_bytes()
+    if case=="bounded":monkeypatch.setattr(replay,"_ABANDONED_SEGMENT_BUDGET",1)
+    restarted=ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
+    scope={"site_id":str(restarted.enrollment.site_id),"launch_id":restarted.launch_id}
+    with catalog.open_v2_persistent_catalog(restarted.enrollment,session_token="a"*32,launch_id=restarted.launch_id,
+            runtime_admission=restarted,live_static_enrollment=restarted.live_static_enrollment) as app,TestClient(app) as client:
+        started=client.post(url+"/reopen",params=scope,headers=headers)
+        assert started.status_code==200,started.text
+        recovery=started.json()["finalization_recovery"]
+        assert recovery["abandoned_recovery_state"]=="UNCONFIRMED"
+        assert recovery["abandoned_confirmed_segments"]==(1 if case in {"bound","bounded"} else 0)
+        if case=="bounded":assert recovery["abandoned_more_segments"]
+        with closing(sqlite3.connect(leaf/"tasks.sqlite3")) as db:
+            state=db.execute("SELECT state FROM tasks WHERE task_id=?",(task,)).fetchone()[0]
+        assert state==("DRAIN_UNCONFIRMED" if case in {"bound","bounded"} else "RUNNING")
+        if case in {"bound","bounded"}:
+            with restarted.hold_site() as (site,_,__):
+                item=replay.read_collection_history_task(site,task)
+                assert item.outcome=="DRAIN_UNCONFIRMED" and item.fact_count==1
+                assert item.raw_receipt_sha256==sha256(original["1.receipt"]).hexdigest()
+            with pytest.raises(PermissionError,match="not independently sealed"):
+                replay.read_enrolled_syslog_task_raw(restarted,task)
+        assert client.post(url+"/stop",params=scope,headers=headers).status_code==200
+    if case=="bounded":
+        from netconsole.repositories.v2_persistent_collection_tasks import read_native_syslog_abandoned_prefix
+        third=ProductRuntimeAdmission(owned._selection,owned._receipt,"c"*32)
+        scope={"site_id":str(third.enrollment.site_id),"launch_id":third.launch_id}
+        with catalog.open_v2_persistent_catalog(third.enrollment,session_token="a"*32,launch_id=third.launch_id,
+                runtime_admission=third,live_static_enrollment=third.live_static_enrollment) as app,TestClient(app) as client:
+            run_id=int(old_run.name.split("-")[1])
+            with third.hold_site() as (site,_,__):
+                assert read_native_syslog_abandoned_prefix(site,run_id)==1
+            # Corrupt only the isolated fixture's cross-domain terminal
+            # timestamp. Cursor may not skip divergent Tasks/History rows.
+            with closing(sqlite3.connect(leaf/"history.sqlite3")) as db,db:
+                stamp,=db.execute("SELECT observed_at_ns FROM collection_history_index WHERE task_id=?",(task,)).fetchone()
+                db.execute("UPDATE collection_history_index SET observed_at_ns=? WHERE task_id=?",(stamp+1,task))
+            try:
+                with third.hold_site() as (site,_,__):
+                    assert read_native_syslog_abandoned_prefix(site,run_id)==0
+            finally:
+                with closing(sqlite3.connect(leaf/"history.sqlite3")) as db,db:
+                    db.execute("UPDATE collection_history_index SET observed_at_ns=? WHERE task_id=?",(stamp,task))
+            next_run=client.post(url+"/reopen",params=scope,headers=headers)
+            assert next_run.status_code==200,next_run.text
+            assert next_run.json()["finalization_recovery"]["abandoned_confirmed_segments"]==1
+            with third.hold_site() as (site,_,__):
+                assert read_native_syslog_abandoned_prefix(site,int(old_run.name.split("-")[1]))==2
+            assert client.post(url+"/stop",params=scope,headers=headers).status_code==200
+    assert {path.name:path.read_bytes() for path in old_run.iterdir()}==original
+    assert proof.read_bytes()==before_proof
+    rows,history_rows=runtime_syslog_finalization_rows(leaf)
+    assert rows==[] and [item[0] for item in history_rows]==(["DRAIN_UNCONFIRMED"]*(2 if case=="bounded" else 1) if case in {"bound","bounded"} else [])
