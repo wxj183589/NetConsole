@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { flushPromises, shallowMount } from '@vue/test-utils'
+import { flushPromises, shallowMount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 import { apiRequest } from '../../api/client'
 import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
@@ -40,7 +40,7 @@ it('reads actual reported device-clock text, requests the distinct native operat
   })
   const wrapper=shallowMount(MrReportedSwitchHistory,{props:{target},global:{stubs:{'el-button':{template:'<button @click="$emit(\'click\')"><slot/></button>'},'el-alert':{props:['title'],template:'<p>{{title}}</p>'},'el-select':true,'el-option':true,'el-empty':true}}})
   await flushPromises()
-  expect(wrapper.findComponent(NcDataTable).props('data')[0]).toMatchObject({reported_switched_at:'12-31 23:59:59',event_at_ns:null,ap_device_id:null})
+  expect((wrapper.findComponent(NcDataTable) as unknown as VueWrapper).props('data')[0]).toMatchObject({reported_switched_at:'12-31 23:59:59',event_at_ns:null,ap_device_id:null})
   await wrapper.get('[data-testid="mr-switch-history-collect"]').trigger('click');await flushPromises()
   expect(runtime.collect).toHaveBeenCalledWith({operation:'mr-mesh-switch-history',deviceId:'31',addressId:'44'})
   wrong=true

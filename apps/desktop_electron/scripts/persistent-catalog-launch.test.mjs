@@ -1282,6 +1282,61 @@ input.on('line',line=>{
   }
 })
 
+test('MR switch-history capability requires exact private backup and actual closed child', {
+  skip: process.platform==='win32'||/\s/u.test(process.execPath),
+}, async()=>{
+  const root=await mkdtemp(join(tmpdir(),'netconsole-mr-switch-upgrade-'))
+  const executable=join(root,'fake.mjs')
+  await writeFile(executable,`#!${process.execPath}
+import {createServer} from 'node:http'
+import {createInterface} from 'node:readline'
+const input=createInterface({input:process.stdin})
+const emit=value=>process.stdout.write(JSON.stringify(value)+'\\n')
+let initial,server,prepare
+input.on('line',line=>{
+ const msg=JSON.parse(line)
+ if(!initial){
+  initial=msg
+  server=createServer((req,res)=>{
+   if(req.headers['x-netconsole-session']!==initial.session_token){res.writeHead(403).end();return}
+   res.setHeader('Cache-Control','no-store')
+   res.end(JSON.stringify({model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',site_id:'8',launch_id:initial.launch_id}))
+  })
+  server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,mr_switch_history_schema_upgrade:true}))
+ }else if(msg.command==='prepare-config-schema-upgrade'){
+   if(msg.site_id==='8'&&msg.launch_id===initial.launch_id&&msg.backup_parent===process.cwd()&&msg.capability==='MR_SWITCH_HISTORY_SCHEMA_V1'){
+      prepare=msg.request_id
+      emit({event:'config-schema-prepare',request_id:msg.request_id,status:'prepared',target:msg.backup_parent+'/new-backup'})
+   }else emit({event:'config-schema-prepare',request_id:msg.request_id,status:'failed'})
+ }else if(msg.command==='stop-and-upgrade-config-schema'){
+   const ok=msg.site_id==='8'&&msg.launch_id===initial.launch_id&&msg.prepare_id===prepare
+   input.close()
+   server.close(()=>{emit({event:'config-schema-upgrade',request_id:msg.request_id,status:ok?'upgraded':'failed'});emit({event:'closed'})})
+   server.closeAllConnections()
+ }else if(msg.command==='shutdown'){input.close();server.close(()=>emit({event:'closed'}));server.closeAllConnections()}
+})
+`,{mode:0o700})
+  let owned
+  try{
+    owned=await launchApprovedCatalog({operatorDirectory:join(root,'NetConsole-V2-Operator'),pythonExecutable:executable,backendSourceRoot:root},{surface:'product',timeoutMs:5000})
+    assert.equal(owned.configSchemaUpgradeConfirmed,false)
+    assert.equal(await owned.prepareMrSwitchHistorySchemaUpgrade('relative'),'failed')
+    assert.equal(await owned.prepareMrSwitchHistorySchemaUpgrade(join(root,'wrong')),'failed')
+    const prepared=await owned.prepareMrSwitchHistorySchemaUpgrade(root)
+    assert.equal(prepared.target,join(root,'new-backup'))
+    assert.equal(owned.configSchemaUpgradeConfirmed,false)
+    assert.equal((await owned.getBackendStatus()).state,'ready')
+    assert.equal(await prepared.run(),'upgraded')
+    assert.equal(owned.configSchemaUpgradeConfirmed,true)
+    assert.equal((await owned.getBackendStatus()).state,'stopped')
+    assert.equal(await prepared.run(),'failed')
+    await owned.close();owned=undefined
+  }finally{
+    if(owned)await owned.close().catch(()=>undefined)
+    await unlink(executable);await rmdir(root)
+  }
+})
+
 test('ordinary selected stopped-copy prepares user parent and confirms only actual closed child', {
   skip: process.platform==='win32'||/\s/u.test(process.execPath),
 }, async()=>{
