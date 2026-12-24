@@ -752,6 +752,10 @@ const nativeGroupBusy = ref(false)
 const nativeGroupError = ref('')
 const nativeGroupPage = ref(1)
 const nativeExactGroup = computed(() => nativeApplied.value.organizationId !== undefined || nativeApplied.value.stationId !== undefined)
+const nativeGroupPanel = ref<HTMLElement>()
+const nativeWholeGroupCanPreview = computed(() => Boolean(nativeScope.value && nativeOpticalBatchAvailable.value
+  && nativeExactGroup.value && pageActive.value && !nativeLoading.value && !nativeGroupBusy.value
+  && !nativeBatchBusy.value && !nativeCollectionBusy.value && !nativeOpticalReviewBusy.value))
 const nativeGroupPageRows = computed(() => nativeGroupPreview.value?.items.slice((nativeGroupPage.value - 1) * 40, nativeGroupPage.value * 40) || [])
 const nativeGroupStateNames = { ready: '基础资料齐备', missing_ac: 'AC 关系未登记', missing_address: '未登记所选管理地址', ambiguous_address: '所选地址不唯一' }
 let nativeGroupRequest: AbortController | undefined
@@ -777,6 +781,14 @@ async function previewNativeGroup() {
   } catch {
     if (!request.signal.aborted && nativeGroupRequest === request && key === nativeScopeKey.value) nativeGroupError.value = '整站范围暂不可核实；超过 5000 台时请缩小已登记组织范围。'
   } finally { if (nativeGroupRequest === request) { nativeGroupRequest = undefined; nativeGroupBusy.value = false } }
+}
+// The mature toolbar is an entry into the existing exact organization
+// preflight. It never starts collection before the separate confirmation.
+async function openNativeWholeGroupPreview() {
+  if (!nativeWholeGroupCanPreview.value) return
+  nativeGroupPanel.value?.scrollIntoView?.({ block: 'nearest' })
+  nativeGroupPanel.value?.focus({ preventScroll: true })
+  await previewNativeGroup()
 }
 const nativeCursors = ref<(number | string | undefined)[]>([undefined])
 const nativeSummary = ref<TracksideApInventorySummary>()
@@ -2777,7 +2789,9 @@ onBeforeUnmount(() => {
       <h1>轨旁 AP 业务</h1>
       <div class="actions">
         <el-button :loading="nativeLoading" :disabled="!nativeScope" @click="refreshNativeAfterMenu">刷新</el-button>
-        <el-button type="primary" disabled title="轨旁 AP 光衰批量更新尚未接管">更新全部光衰</el-button>
+        <el-button type="primary" :loading="nativeGroupBusy" :disabled="!nativeWholeGroupCanPreview"
+          :title="!nativeOpticalBatchAvailable ? '当前运行时未开放原生批采' : !nativeExactGroup ? '请先选择并查询已登记组织或车站' : '核对已应用组织及管理地址角色，确认后才开始采集'"
+          @click="openNativeWholeGroupPreview">更新全部光衰</el-button>
         <el-button v-if="nativeApprovedOpticalTargets.length === 1" type="primary"
           :disabled="nativeLoading || nativeCollectionBusy" @click="openApprovedOpticalTarget">定位本页已批准光衰目标</el-button>
       </div>
@@ -2853,7 +2867,7 @@ onBeforeUnmount(() => {
           </template>
         </NcDataTable>
       </div>
-      <section v-if="nativeExactGroup" class="content-card" aria-label="整站 AP 采集范围">
+      <section v-if="nativeExactGroup" ref="nativeGroupPanel" tabindex="-1" class="content-card" aria-label="整站 AP 采集范围">
         <div class="actions">
           <strong>整站范围核对</strong>
           <el-select v-model="nativeGroupRole" aria-label="整站管理地址角色" :disabled="nativeGroupBusy">
