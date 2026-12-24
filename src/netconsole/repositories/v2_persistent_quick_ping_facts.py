@@ -194,16 +194,10 @@ def read_task_page_quick_ping_facts(site, targets):
     return results
 
 
-def read_completed_quick_ping_facts(
-    site, *, task_id: int, session_id: int, prior_launch_id: str,
-) -> tuple[QuickPingAdmission, tuple[PublishedQuickPingFact, ...]]:
-    """Read exact terminal Tasks and committed Facts under a held read lease.
-
-    The caller must establish independent Raw or stopped-copy authority.
-    """
+def _read_quick_ping_target(site, *, task_id, session_id, launch_id, expected_state):
     if not site.active():
         raise PermissionError("stopped-copy lease ended")
-    if type(prior_launch_id) is not str or re.fullmatch("[a-f0-9]{32}", prior_launch_id) is None:
+    if type(launch_id) is not str or re.fullmatch("[a-f0-9]{32}", launch_id) is None:
         raise ValueError("invalid copied Quick Ping launch identity")
     with site.transaction_guard(), closing(site._open("tasks")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
@@ -214,10 +208,20 @@ def read_completed_quick_ping_facts(
                JOIN tasks AS t USING(task_id) WHERE t.task_id=? AND s.session_id=? LIMIT 2""",
             (task_id, session_id),
         ).fetchall()
-    if len(rows) != 1 or rows[0][0] != "COMPLETED":
-        raise PermissionError("exact completed copied Quick Ping task is required")
+    if len(rows) != 1 or rows[0][0] != expected_state:
+        raise PermissionError(f"exact {expected_state.lower()} Quick Ping task is required")
     target = QuickPingAdmission(site.site_id, *rows[0][1:])
     admitted = AdmittedQuickPing(site.site_id, target.admission_id, task_id, session_id)
+    return target, admitted
+
+
+def read_completed_quick_ping_facts(
+    site, *, task_id: int, session_id: int, prior_launch_id: str,
+) -> tuple[QuickPingAdmission, tuple[PublishedQuickPingFact, ...]]:
+    """Read terminal Tasks and committed Facts under a held read lease."""
+    target, admitted = _read_quick_ping_target(
+        site, task_id=task_id, session_id=session_id, launch_id=prior_launch_id, expected_state="COMPLETED",
+    )
     probes = _read_published_facts(site, admitted, target, prior_launch_id)
     if not site.active():
         raise PermissionError("stopped-copy lease ended")
@@ -231,7 +235,15 @@ def read_stopped_copy_quick_ping_facts(site, **selection):
 
 
 def read_quick_ping_completion_evidence(site, *, task_id, session_id, launch_id):
-    target, probes = read_completed_quick_ping_facts(site, task_id=task_id, session_id=session_id, prior_launch_id=launch_id)
+    return _read_quick_ping_completion_evidence(
+        site, task_id=task_id, session_id=session_id, launch_id=launch_id, expected_state="COMPLETED",
+    )
+
+
+def _read_quick_ping_completion_evidence(site, *, task_id, session_id, launch_id, expected_state):
+    target, admitted = _read_quick_ping_target(
+        site, task_id=task_id, session_id=session_id, launch_id=launch_id, expected_state=expected_state,
+    )
     with site.transaction_guard(), closing(site._open("history")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN")
@@ -241,6 +253,7 @@ def read_quick_ping_completion_evidence(site, *, task_id, session_id, launch_id)
             "SELECT * FROM quick_ping_completion_evidence WHERE session_id=?", (session_id,),
         ).fetchone()
         rows = tuple(db.execute(_SELECT, (session_id,)).fetchall())
+    probes = _validate_published_facts(rows, admitted, target, launch_id)
     if evidence is None or evidence[:4] != (session_id, task_id, launch_id, _facts_content_sha256(rows)):
         raise PermissionError("original Quick Ping completion evidence differs from committed Facts")
     if (type(evidence[5]) is not bytes or not 1 <= len(evidence[5]) <= 16384
@@ -250,12 +263,46 @@ def read_quick_ping_completion_evidence(site, *, task_id, session_id, launch_id)
 
 
 def _mark_quick_ping_complete(site, claim: ClaimedQuickPingDispatch) -> None:
+    _mark_exact_quick_ping_complete(site, claim.admitted, claim.approved_target)
+
+
+def _mark_exact_quick_ping_complete(site, admitted: AdmittedQuickPing, request: QuickPingAdmission) -> None:
     # Last commit only. Recheck the complete durable scope in the same write
     # transaction; the earlier Raw check cannot authorize a changed task.
-    admitted, request = claim.admitted, claim.approved_target
     _require_task_site(site, request, admitted)
     with _admission_transaction(site) as db:
         if _exact_task_state(db, request, admitted) != "DISPATCH_CLAIMED" or db.execute(
             "UPDATE tasks SET state='COMPLETED' WHERE task_id=? AND state='DISPATCH_CLAIMED'", (admitted.task_id,),
         ).rowcount != 1:
             raise ValueError("Quick Ping terminal state or scope changed")
+
+
+def _quick_ping_recovery_candidates(site, *, source_id, generation_id, current_launch_id, before_session_id, limit):
+    """Page local claims and advance by the Tasks cursor even when History is empty."""
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='quick_ping_admissions'").fetchone() is None:
+            return [], None
+        _verify_formal_quick_ping_schema(db, "tasks")
+        cursor = "" if before_session_id is None else " AND s.session_id<?"
+        scope = (source_id, generation_id) if before_session_id is None else (source_id, generation_id, before_session_id)
+        claimed = db.execute(
+            """SELECT s.session_id,t.task_id FROM sessions AS s
+               JOIN quick_ping_admissions AS a USING(session_id) JOIN tasks AS t USING(task_id)
+               WHERE t.state='DISPATCH_CLAIMED' AND s.source_id=? AND s.generation_id=?"""
+            + cursor + " ORDER BY s.session_id DESC LIMIT ?", (*scope, limit + 1),
+        ).fetchall()
+    if not claimed:
+        return [], None
+    task_by_session = dict(claimed[:limit])
+    next_cursor = claimed[limit - 1][0] if len(claimed) > limit else None
+    with site.transaction_guard(), closing(site._open("history")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        if not _has_completion_evidence(db):
+            return [], None
+        placeholders = ",".join("?" for _ in task_by_session)
+        evidence = db.execute(
+            "SELECT session_id,launch_id FROM quick_ping_completion_evidence WHERE session_id IN ("
+            + placeholders + ") AND launch_id<>? ORDER BY session_id DESC", (*task_by_session, current_launch_id),
+        ).fetchall()
+    return [(task_by_session[session], session, launch) for session, launch in evidence], next_cursor
