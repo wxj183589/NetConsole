@@ -831,13 +831,10 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
                     udp.sendto(b"<34>Dec 22 12:00:00 host independent-after-stop",("127.0.0.1",config.port))
                 _wait(lambda:client.get(url+"syslog/status",params=scope,headers=headers).json()["traffic"]["UDP"]["raw_confirmed_records"]==3)
             _wait(lambda:client.post(url+"unattended/stop",params=scope,headers=headers).status_code==200)
-            from hashlib import sha256
-            import sqlite3
+            from test_v2_persistent_syslog_raw_run import assert_synthetic_syslog_raw_hashes
             expected=[b"<34>Dec 22 12:00:00 host round-1",b"<34>Dec 22 12:00:00 host round-2"]
             if local_stop_mode=="independent":expected.append(b"<34>Dec 22 12:00:00 host independent-after-stop")
-            with sqlite3.connect(leaf/"history.sqlite3") as db:
-                assert db.execute("SELECT count(DISTINCT run_id) FROM syslog_facts").fetchone()==(1,)
-                assert sorted(row[0] for row in db.execute("SELECT raw_sha256 FROM syslog_facts"))==sorted(sha256(item).hexdigest() for item in expected)
+            assert_synthetic_syslog_raw_hashes(leaf, expected, expected_runs=1)
             return
         if disk_hold:
             pressure=True
@@ -2531,8 +2528,8 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
     assert set(original)==({"1.raw","1.receipt","2.raw","2.receipt"} if case=="bounded" else {"1.raw","1.receipt"})
     proof,=control.glob("syslog-runtime-*-1.proof")
     image=json.loads(proof.read_bytes());assert image["schema"]==2
-    with closing(sqlite3.connect(leaf/"tasks.sqlite3")) as db:
-        task,session,state=db.execute("SELECT ca.task_id,ca.session_id,t.state FROM collection_admissions ca JOIN tasks t USING(task_id) WHERE ca.operation='SYSLOG'").fetchone()
+    from test_v2_persistent_syslog_raw_run import synthetic_syslog_admission_state, synthetic_syslog_task_state, set_synthetic_syslog_history_stamp
+    task, session, state = synthetic_syslog_admission_state(leaf)
     assert state=="RUNNING" and int(image["task_id"])==task and int(image["task_session_id"])==session
     assert runtime_syslog_finalization_rows(leaf)==([],[])
     if case=="old_proof":
@@ -2553,8 +2550,7 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
         assert recovery["abandoned_recovery_state"]=="UNCONFIRMED"
         assert recovery["abandoned_confirmed_segments"]==(1 if case in {"bound","bounded"} else 0)
         if case=="bounded":assert recovery["abandoned_more_segments"]
-        with closing(sqlite3.connect(leaf/"tasks.sqlite3")) as db:
-            state=db.execute("SELECT state FROM tasks WHERE task_id=?",(task,)).fetchone()[0]
+        state=synthetic_syslog_task_state(leaf, task)
         assert state==("DRAIN_UNCONFIRMED" if case in {"bound","bounded"} else "RUNNING")
         if case in {"bound","bounded"}:
             with restarted.hold_site() as (site,_,__):
@@ -2575,15 +2571,12 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
                 assert read_native_syslog_abandoned_prefix(site,run_id)==1
             # Corrupt only the isolated fixture's cross-domain terminal
             # timestamp. Cursor may not skip divergent Tasks/History rows.
-            with closing(sqlite3.connect(leaf/"history.sqlite3")) as db,db:
-                stamp,=db.execute("SELECT observed_at_ns FROM collection_history_index WHERE task_id=?",(task,)).fetchone()
-                db.execute("UPDATE collection_history_index SET observed_at_ns=? WHERE task_id=?",(stamp+1,task))
+            stamp = set_synthetic_syslog_history_stamp(leaf, task)
             try:
                 with third.hold_site() as (site,_,__):
                     assert read_native_syslog_abandoned_prefix(site,run_id)==0
             finally:
-                with closing(sqlite3.connect(leaf/"history.sqlite3")) as db,db:
-                    db.execute("UPDATE collection_history_index SET observed_at_ns=? WHERE task_id=?",(stamp,task))
+                set_synthetic_syslog_history_stamp(leaf, task, stamp=stamp)
             next_run=client.post(url+"/reopen",params=scope,headers=headers)
             assert next_run.status_code==200,next_run.text
             assert next_run.json()["finalization_recovery"]["abandoned_confirmed_segments"]==1
@@ -2662,5 +2655,5 @@ def test_ground_single_syslog_plan_stops_exact_run_without_closing_launch(monkey
         assert client.post(stop_path,params={**scope,"session_id":str(ground["session_id"])},headers=headers).status_code==403
         assert client.get(path+"syslog/status",params=scope,headers=headers).json()["state"]=="RUNNING"
         _wait(lambda:client.post(path+"unattended/stop",params=scope,headers=headers).status_code==200)
-        with sqlite3.connect(leaf/"history.sqlite3") as db:
-            assert db.execute("SELECT raw_sha256 FROM syslog_facts").fetchall()==[(sha256(payload).hexdigest(),)]
+        from test_v2_persistent_syslog_raw_run import assert_synthetic_syslog_raw_hashes
+        assert_synthetic_syslog_raw_hashes(leaf, (payload,))
