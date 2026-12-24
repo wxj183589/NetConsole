@@ -11,18 +11,21 @@ from typing import Literal
 from netconsole.utils.text_encoding import decode_bytes_with_fallback
 
 
-def host_diagnostic_command(kind: Literal["traceroute", "dns"], target: str) -> list[str]:
+def host_diagnostic_command(kind: Literal["traceroute", "dns", "single_ping"], target: str) -> list[str]:
     """Shared validated fixed native utility command; does not start a process."""
     target = target.strip()
-    if kind == "traceroute":
+    if kind in ("traceroute", "single_ping"):
         try:
             address = ipaddress.ip_address(target)
-            if "%" in target:
+            if "%" in target or (kind == "single_ping" and (address.is_unspecified or address.is_multicast or str(address) == "255.255.255.255")):
                 raise ValueError
             target = str(address)
         except ValueError as exc:
             raise ValueError("请输入单个 IPv4 或 IPv6 地址") from exc
-        program, arguments = "tracert.exe", ["-d", "-h", "12", "-w", "500", target]
+        if kind == "traceroute":
+            program, arguments = "tracert.exe", ["-d", "-h", "12", "-w", "500", target]
+        else:
+            program, arguments = "ping.exe", [f"-{address.version}", "-n", "1", "-w", "1000", target]
     elif kind == "dns":
         target = target.rstrip(".").encode("idna").decode("ascii")
         if len(target) > 253 or not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label) for label in target.split(".")):
@@ -37,7 +40,7 @@ def host_diagnostic_command(kind: Literal["traceroute", "dns"], target: str) -> 
     return [str(executable), *arguments]
 
 
-def run_host_diagnostic(kind: Literal["traceroute", "dns"], target: str) -> str:
+def run_host_diagnostic(kind: Literal["traceroute", "dns", "single_ping"], target: str) -> str:
     command=host_diagnostic_command(kind,target)
     try:
         result = subprocess.run(

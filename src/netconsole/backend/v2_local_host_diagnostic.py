@@ -1,4 +1,4 @@
-"""Explicit single-target DNS / trace diagnostics using fixed native utilities."""
+"""Explicit single-target Ping / DNS / trace diagnostics using fixed native utilities."""
 from __future__ import annotations
 
 import ipaddress
@@ -185,7 +185,7 @@ def install_local_host_diagnostic(app:FastAPI,site,launch_id:str):
     owner=LocalHostDiagnostic()
     def scope(request,response,site_id,requested_launch_id,kind,payload,keys):
         response.headers["Cache-Control"]="no-store"
-        if kind not in ("dns","traceroute"):
+        if kind not in ("dns","traceroute","single_ping"):
             raise HTTPException(404,"未接管的网络诊断")
         if not site.active() or site_id!=str(site.site_id) or requested_launch_id!=launch_id or sorted(key for key,_ in request.query_params.multi_items())!=["requested_launch_id","site_id"]:
             raise HTTPException(409,"本机诊断会话范围已变化")
@@ -200,7 +200,7 @@ def install_local_host_diagnostic(app:FastAPI,site,launch_id:str):
         if type(target) is not str or not target or target.strip()!=target or len(target)>253 or any(ord(c)<32 or ord(c)==127 for c in target):
             raise HTTPException(422,"请输入单个明确诊断目标")
         try:
-            if kind=="traceroute":
+            if kind in ("traceroute","single_ping"):
                 address=ipaddress.ip_address(target)
                 if "%" in target or address.is_unspecified or address.is_multicast or str(address)=="255.255.255.255":
                     raise ValueError("请输入单个有效 IP 地址")

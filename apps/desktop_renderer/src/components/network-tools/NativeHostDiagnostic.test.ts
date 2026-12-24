@@ -31,3 +31,23 @@ it('executes explicit DNS and preserves exact process-stop scope until drain is 
   expect(wrapper.find('[data-testid="native-host-stop"]').exists()).toBe(false)
   wrapper.unmount()
 })
+
+it('runs one explicit ping at a single IP and shows actual output without treating exit as reachability', async()=>{
+  mocks.request.mockReset()
+  mocks.request.mockImplementation((path:string,opts:{body:string})=>{
+    const payload=JSON.parse(opts.body)
+    return Promise.resolve({site_id:'8',launch_id:mocks.scope.launchId,request_token:payload.request_token,
+      kind:'single_ping',target:payload.target,result:{status:'completed',returncode:0,output:'Destination host unreachable',output_truncated:false}})
+  })
+  const wrapper=mount(NativeHostDiagnostic,{global:{stubs:{ElCard:{template:'<section><slot name="header"/><slot/></section>'},ElInput:{template:'<input/>'},ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},ElAlert:{template:'<p/>'}}}})
+  await wrapper.get('select').setValue('single_ping')
+  expect(mocks.request).not.toHaveBeenCalled()
+  await wrapper.get('[data-testid="native-host-start"]').trigger('click')
+  await flushPromises()
+  expect(mocks.request.mock.calls[0][0]).toContain('/host/single_ping?')
+  expect(JSON.parse(mocks.request.mock.calls[0][1].body).target).toBe('127.0.0.1')
+  expect(wrapper.text()).toContain('Destination host unreachable')
+  expect(wrapper.text()).toContain('系统命令已退出')
+  expect(wrapper.text()).toContain('请依据实际输出判断')
+  wrapper.unmount()
+})

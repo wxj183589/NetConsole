@@ -20,7 +20,7 @@ def test_host_diagnostic_native_http_owned_process_output_stop_timeout(admitted,
     spawned=Event()
     mode=["normal"]
     def fixture(kind,target):
-        assert (kind,target) in {("dns","localhost"),("traceroute","127.0.0.1")}
+        assert (kind,target) in {("dns","localhost"),("traceroute","127.0.0.1"),("single_ping","127.0.0.1")}
         if mode[0]=="pending":
             return [sys.executable,"-c","import time; print('pending',flush=True); time.sleep(20)"]
         if mode[0]=="fail":
@@ -46,6 +46,12 @@ def test_host_diagnostic_native_http_owned_process_output_stop_timeout(admitted,
         assert client.post(base+"traceroute",params=scope,headers=headers,json=trace|{"target":"224.0.0.1"}).status_code==422
         assert client.post(base+"dns",params=scope,headers=headers,json=dns).json()["result"]["output"]=="isolated local fixture output"
         assert client.post(base+"traceroute",params=scope,headers=headers,json=trace).json()["result"]["status"]=="completed"
+        for invalid in ("224.0.0.1","255.255.255.255","0.0.0.0","::","fe80::1%1","127.0.0.1 -n 1000","localhost"):
+            count=len(processes)
+            assert client.post(base+"single_ping",params=scope,headers=headers,json=trace|{"target":invalid}).status_code==422
+            assert len(processes)==count
+        ping=client.post(base+"single_ping",params=scope,headers=headers,json=trace).json()
+        assert ping["kind"]=="single_ping" and ping["target"]=="127.0.0.1" and ping["result"]["output"]=="isolated local fixture output"
         mode[0]="fail"
         failed=client.post(base+"dns",params=scope,headers=headers,json=dns).json()["result"]
         assert failed["status"]=="failed" and failed["returncode"]==2
@@ -54,13 +60,13 @@ def test_host_diagnostic_native_http_owned_process_output_stop_timeout(admitted,
         assert bounded["output_truncated"] and len(bounded["output"])==diagnostic._MAX_OUTPUT
         mode[0]="pending";spawned.clear()
         output=[]
-        thread=Thread(target=lambda:output.append(client.post(base+"dns",params=scope,headers=headers,json=dns)))
+        thread=Thread(target=lambda:output.append(client.post(base+"single_ping",params=scope,headers=headers,json=trace)))
         thread.start();assert spawned.wait(3)
         assert client.post(base+"traceroute",params=scope,headers=headers,json=trace).status_code==409
         assert client.post(base+"traceroute/stop",params=scope,headers=headers,json={"request_token":token}).json()["status"]=="not_owned"
-        assert client.post(base+"dns/stop",params=scope,headers=headers,json={"request_token":"2"*32}).json()["status"]=="not_owned"
+        assert client.post(base+"single_ping/stop",params=scope,headers=headers,json={"request_token":"2"*32}).json()["status"]=="not_owned"
         assert processes[-1].poll() is None
-        assert client.post(base+"dns/stop",params=scope,headers=headers,json={"request_token":token}).json()["status"]=="requested"
+        assert client.post(base+"single_ping/stop",params=scope,headers=headers,json={"request_token":token}).json()["status"]=="requested"
         thread.join(4);assert not thread.is_alive()
         assert output[0].json()["result"]["status"]=="cancelled"
         assert processes[-1].poll() is not None and processes[-1].stdout.closed
