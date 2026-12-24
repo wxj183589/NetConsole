@@ -5,6 +5,7 @@ import { ElMessage } from 'element-plus'
 import { Refresh, View } from '@element-plus/icons-vue'
 
 import PersistentTaskHistory from './PersistentTaskHistory.vue'
+import { taskHistoryOperations } from '../../api/v2PersistentTaskHistory'
 import NcStatusTag from '../../components/NcStatusTag.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import NcMultiValueFilter from '../../components/table/NcMultiValueFilter.vue'
@@ -151,6 +152,17 @@ type V2TaskRow = {
   unmountedPreparation?: boolean
   opticalRecoveryBatchId?: string
 }
+function hasExactTaskReceipt(row:{session_id:unknown;raw_receipt_sha256?:string|null}) {
+  return /^[1-9][0-9]{0,18}$/.test(String(row.session_id))&&typeof row.raw_receipt_sha256==='string'&&/^[a-f0-9]{64}$/.test(row.raw_receipt_sha256)
+}
+function canReadCurrentRaw(task:{operation:string;state:string;outcome?:string|null;session_id:unknown;raw_receipt_sha256?:string|null;fact_count?:number|null}) {
+  const terminal=(task.state==='COMPLETED'&&task.outcome==='OBSERVED')||(task.state==='RAW_ONLY'&&task.outcome==='RAW_ONLY')
+  const exact=hasExactTaskReceipt(task)
+  if(task.operation==='SYSLOG')return terminal&&exact
+  return terminal||exact&&(
+    task.operation==='FIT_AP_OPTICAL'&&task.state==='FAILED'&&task.outcome==='FAILED'||
+    task.state==='CANCELLED'&&task.outcome==='CANCELLED'&&task.fact_count===null)
+}
 const v2TaskRows = computed<V2TaskRow[]>(() => {
   const snapshot = v2Snapshot.value
   if (!snapshot) return []
@@ -170,13 +182,12 @@ const v2TaskRows = computed<V2TaskRow[]>(() => {
       label:'FIT-AP 光衰'+(preparation?` · ${preparation.address}（${preparation.role==='BACKUP'?'备用':'主用'}）`:''),
       state:task.state,result:preparation?(preparation.terminal_unconfirmed?'准备失败，原任务结束待确认':'准备失败，未执行采集'):task.outcome||'NOT_COMPLETED',
       factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,
-      replayRaw:!preparation&&(task.outcome==='OBSERVED'||task.outcome==='RAW_ONLY'||
-        task.state==='FAILED'&&task.outcome==='FAILED'&&typeof task.raw_receipt_sha256==='string'&&/^[a-f0-9]{64}$/.test(task.raw_receipt_sha256)),
+      replayRaw:!preparation&&canReadCurrentRaw(task),
       cancelable:!preparation&&task.individual_cancel_available,
       unmountedPreparation:!!preparation,opticalRecoveryBatchId:preparation?.recovery_available?preparation.batch_id:undefined})
   }
-  for(const task of snapshot.switch_port_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:'交换机端口 · '+task.target.address+(task.target.role==='BACKUP'?'（备用）':'（主用）'),state:task.state,result:task.outcome||'NOT_COMPLETED',factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:task.outcome==='OBSERVED'||task.outcome==='RAW_ONLY',cancelable:task.individual_cancel_available})
-  for(const task of snapshot.mesh_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:(task.operation==='MR_MESH_LINK'?'MR Mesh-Link':'AC Mesh-Link')+' · '+task.target.address+(task.target.role==='BACKUP'?'（备用）':'（主用）'),state:task.state,result:task.outcome||'NOT_COMPLETED',factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:task.outcome==='OBSERVED'||task.outcome==='RAW_ONLY',cancelable:task.individual_cancel_available})
+  for(const task of snapshot.switch_port_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:'交换机端口 · '+task.target.address+(task.target.role==='BACKUP'?'（备用）':'（主用）'),state:task.state,result:task.outcome||'NOT_COMPLETED',factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:canReadCurrentRaw(task),cancelable:task.individual_cancel_available})
+  for(const task of snapshot.mesh_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:(task.operation==='MR_MESH_LINK'?'MR Mesh-Link':'AC Mesh-Link')+' · '+task.target.address+(task.target.role==='BACKUP'?'（备用）':'（主用）'),state:task.state,result:task.outcome||'NOT_COMPLETED',factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:canReadCurrentRaw(task),cancelable:task.individual_cancel_available})
   for (const run of snapshot.other_runs) {
     for (const task of run.tasks) {
       if((task.operation==='MR_MESH_LINK'||task.operation==='AC_MESH_LINK')&&snapshot.mesh_tasks!==undefined)continue
@@ -185,13 +196,15 @@ const v2TaskRows = computed<V2TaskRow[]>(() => {
       rows.push({
       taskId: String(task.task_id),sessionId:String(task.session_id),operation:task.operation,cancelable:task.individual_cancel_available===true, label: task.operation === 'FIT_AP_OPTICAL' ? 'FIT-AP 光衰' : task.operation === 'AC_MESH_LINK' ? 'AC Mesh-Link' : task.operation === 'MR_MESH_LINK' ? 'MR Mesh-Link' : task.operation==='MR_MESH_SWITCH_HISTORY'?'MR 主链路切换记录': task.operation === 'HEARTBEAT' ? 'Heartbeat' : task.operation==='SWITCH_LLDP'?'交换机 LLDP':task.operation==='SWITCH_PORT_INVENTORY'?'交换机端口':task.operation==='AC_FIT_AP_RESOURCES'?'AC/FIT-AP 资源':task.operation==='CONFIG_SNAPSHOT'?'配置采集':'Syslog',
       state: task.state, result: task.outcome || 'NOT_COMPLETED', factCount: task.fact_count, rawReceiptSha256: task.raw_receipt_sha256,
-      replayRaw: task.operation==='SYSLOG' ? ['OBSERVED','RAW_ONLY'].includes(task.outcome||'')&&typeof task.raw_receipt_sha256==='string'&&/^[a-f0-9]{64}$/.test(task.raw_receipt_sha256) : !['MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'AC_MESH_LINK', 'FIT_AP_OPTICAL'].includes(task.operation) || task.outcome === 'OBSERVED' || task.outcome === 'RAW_ONLY',
+      replayRaw:canReadCurrentRaw(task),
     })
     }
   }
   return rows
 })
-const v2RawDownloading = ref('')
+const v2RawDownloading = ref(''),v2RawNotice=ref('')
+let v2RawEpoch=0
+function invalidateRawNotice(){v2RawEpoch++;v2RawNotice.value='';v2RawDownloading.value=''}
 const v2TaskStatus = computed(() => {
   const task = v2Task.value
   if (!task) return 'UNKNOWN'
@@ -277,10 +290,12 @@ watch(requestedTaskId, (id) => {
 onActivated(activatePage)
 onDeactivated(() => {
   pageActive = false
+  invalidateRawNotice()
   detailVisible.value = false
   stopPolling()
 })
 onBeforeUnmount(() => {
+  pageActive=false;invalidateRawNotice()
   document.removeEventListener('visibilitychange', handleVisibility)
   stopPolling()
 })
@@ -548,25 +563,29 @@ async function recoverV2OpticalPreparation(row:V2TaskRow):Promise<void>{
 }
 
 async function replayV2Raw(row: V2TaskRow): Promise<void> {
-  if (!row.replayRaw || v2RawDownloading.value || !v2ScopeReady()) return
-  v2RawDownloading.value = row.taskId
+  if (!row.replayRaw || v2RawDownloading.value || !v2ScopeReady() || !row.operation ||
+      !Object.hasOwn(taskHistoryOperations,row.operation) || !/^[1-9][0-9]{0,18}$/.test(row.taskId)) return
+  const epoch=++v2RawEpoch
+  const current=()=>epoch===v2RawEpoch&&pageActive&&v2ScopeMatches()
+  const exact=hasExactTaskReceipt({session_id:row.sessionId,raw_receipt_sha256:row.rawReceiptSha256})
+  if(row.operation==='SYSLOG'&&!exact)return
+  v2RawDownloading.value=row.taskId;v2RawNotice.value=''
   try {
-    const syslog=row.operation==='SYSLOG'
-    if(syslog&&(!row.sessionId||!row.rawReceiptSha256))return
     const result = await downloadBackendResource({
-      apiPath: syslog?`/api/v2/integer/tasks/history/${encodeURIComponent(row.taskId)}/raw`:`/api/v2/integer/collection-history/${encodeURIComponent(row.taskId)}/raw`,
-      query: { site_id: v2Scope!.siteId, requested_launch_id: v2Scope!.launchId,...(syslog?{session_id:row.sessionId!,receipt_sha256:row.rawReceiptSha256!}:{}) },
-      suggestedName: `NetConsole-V2-${row.label}-${row.taskId}.raw`,
+      apiPath: exact?`/api/v2/integer/tasks/history/${row.taskId}/raw`:`/api/v2/integer/collection-history/${row.taskId}/raw`,
+      query: { site_id: v2Scope!.siteId, requested_launch_id: v2Scope!.launchId,...(exact?{session_id:row.sessionId!,receipt_sha256:row.rawReceiptSha256!}:{}) },
+      // Display labels can contain "/" or IPv6 ":"; use the fixed native
+      // operation enum, not user/target text, in the Windows Save suggestion.
+      suggestedName: `NetConsole-V2-${row.operation}-${row.taskId}.raw`,
     })
-    if (result.status === 'failed') throw new Error(result.error || 'Raw 历史证据回放失败。')
-    if (result.status !== 'cancelled') {
-      if(syslog&&result.status!=='saved')throw new Error('Syslog 原始封段保存未确认。')
-      ElMessage.success('Raw 历史证据已回放并下载。')
-    }
-  } catch (cause) {
-    ElMessage.error(apiErrorDetail(cause).message || (cause instanceof Error ? cause.message : 'Raw 历史证据回放失败。'))
+    if(!current())return
+    if(result.status==='saved')v2RawNotice.value='已校验并保存历史 Raw。'
+    else if(result.status==='cancelled')v2RawNotice.value='已取消保存历史 Raw。'
+    else v2RawNotice.value='历史 Raw 保存未确认，请核对证据。'
+  } catch {
+    if(current())v2RawNotice.value='历史 Raw 保存未确认，请核对证据。'
   } finally {
-    v2RawDownloading.value = ''
+    if(epoch===v2RawEpoch)v2RawDownloading.value=''
   }
 }
 
@@ -593,7 +612,7 @@ async function refreshTasks(): Promise<void> {
 
 watch([() => activeSiteContext.value?.siteId, siteContextState, () => activeSiteContext.value?.revision], ([site, state], [previousSite, previousState]) => {
   if (v2Product) {
-    v2RequestVersion+=1;v2Loading.value=false
+    invalidateRawNotice();v2RequestVersion+=1;v2Loading.value=false
     v2StatusVersion+=1;v2StatusReading.value=false
     v2Snapshot.value = undefined
     v2ObservedStatus.value=undefined
@@ -784,6 +803,7 @@ function residentProgressLabel(task: TaskItem): string {
             <p v-if="v2Snapshot?.other_runs.find(run=>run.owner==='syslog')?.tasks_has_more" data-testid="v2-syslog-task-preview">
               Syslog 当前运行仅展示最近 128 条任务，共 {{ v2Snapshot.other_runs.find(run=>run.owner==='syslog')?.tasks_total_count }} 条；完整记录请使用历史查询。
             </p>
+            <p v-if="v2RawNotice" data-testid="v2-current-raw-notice" role="status">{{v2RawNotice}}</p>
             <table v-if="v2TaskRows.length" class="v2-task-table">
               <thead><tr><th>任务</th><th>Task</th><th>Session</th><th>状态</th><th>Facts</th><th>Raw receipt SHA-256</th><th>结果</th><th>历史证据</th></tr></thead>
               <tbody><tr v-for="row in v2TaskRows" :key="row.taskId">
@@ -795,7 +815,7 @@ function residentProgressLabel(task: TaskItem): string {
                 <td>Raw receipt SHA-256 {{ row.rawReceiptSha256 ?? '—' }}</td>
                 <td>{{ row.result }} <el-button v-if="row.cancelable" link type="danger" :disabled="!!v2IndividualStopping || !v2CanIndividualStop || hasIndividualReceipt(finiteStopKey(row))" :loading="v2IndividualStopping===row.taskId" data-testid="v2-finite-task-stop" @click="stopV2FiniteTask(row)">{{ hasIndividualReceipt(finiteStopKey(row)) ? '退出已确认' : '停止此任务' }}</el-button>
                   <el-button v-if="row.opticalRecoveryBatchId" link type="primary" :disabled="!!v2OpticalRecovering" :loading="v2OpticalRecovering===row.opticalRecoveryBatchId" data-testid="v2-optical-preparation-recover" @click="recoverV2OpticalPreparation(row)">确认原批次结束</el-button></td>
-                <td><el-button v-if="row.replayRaw" link type="primary" :loading="v2RawDownloading === row.taskId" @click="replayV2Raw(row)">{{row.operation==='SYSLOG'?'校验并保存完整原始封段':'回放 Raw'}}</el-button><span v-else-if="row.unmountedPreparation">未采集（无 Raw / Facts）</span><span v-else>专用 Facts</span></td>
+                <td><el-button v-if="row.replayRaw" link type="primary" :loading="v2RawDownloading === row.taskId" @click="replayV2Raw(row)">{{row.operation==='SYSLOG'?'校验并保存完整原始封段':'回放 Raw'}}</el-button><span v-else-if="row.unmountedPreparation">未采集（无 Raw / Facts）</span><span v-else>{{row.label==='Quick Ping'?'专用 Facts':'未登记可核证 Raw'}}</span></td>
               </tr></tbody>
             </table>
             <p v-else-if="v2Loading && !v2Snapshot" class="empty-state">持久任务证据读取中</p>

@@ -160,12 +160,12 @@ describe('JobCenterView V2 product integration', () => {
     await acRow.get('button').trigger('click')
     await flushPromises()
     expect(mocks.downloadBackendResource).toHaveBeenNthCalledWith(1, {
-      apiPath: '/api/v2/integer/collection-history/14/raw', query: { site_id: scope.siteId, requested_launch_id: scope.launchId },
-      suggestedName: 'NetConsole-V2-MR Mesh-Link-14.raw',
+      apiPath: '/api/v2/integer/tasks/history/14/raw', query: { site_id: scope.siteId, requested_launch_id: scope.launchId, session_id:'15',receipt_sha256:'f'.repeat(64) },
+      suggestedName: 'NetConsole-V2-MR_MESH_LINK-14.raw',
     })
     expect(mocks.downloadBackendResource).toHaveBeenNthCalledWith(2, {
-      apiPath: '/api/v2/integer/collection-history/24/raw', query: { site_id: scope.siteId, requested_launch_id: scope.launchId },
-      suggestedName: 'NetConsole-V2-AC Mesh-Link-24.raw',
+      apiPath: '/api/v2/integer/tasks/history/24/raw', query: { site_id: scope.siteId, requested_launch_id: scope.launchId, session_id:'25',receipt_sha256:'e'.repeat(64) },
+      suggestedName: 'NetConsole-V2-AC_MESH_LINK-24.raw',
     })
 
     await wrapper.get('[data-testid="v2-task-refresh"]').trigger('click')
@@ -175,6 +175,33 @@ describe('JobCenterView V2 product integration', () => {
     expect(refreshedAcRow.text()).toContain('Session 25')
     expect(wrapper.findAll('tr').find(row => row.text().includes('MR Mesh-Link'))!.text()).toContain('Raw receipt SHA-256')
     wrapper.unmount()
+  })
+
+  it('uses safe native Save name for AC resources, suppresses unavailable Raw and distinguishes started from saved',async()=>{
+    const live=snapshot()
+    const ac=live.other_runs.find(run=>run.owner==='ac_fit_ap_resources')!.tasks[0]!
+    Object.assign(ac,{raw_receipt_sha256:'a'.repeat(64)})
+    const lldp=live.other_runs.find(run=>run.owner==='switch_lldp')!.tasks[0]!
+    Object.assign(lldp,{state:'RUNNING',outcome:null,fact_count:null,raw_receipt_sha256:null})
+    mocks.getIntegerUnattendedTasks.mockResolvedValue(live)
+    mocks.downloadBackendResource.mockResolvedValueOnce({status:'started'}).mockResolvedValueOnce({status:'cancelled'}).mockResolvedValueOnce({status:'saved'})
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    try{
+      await flushPromises()
+      const running=wrapper.findAll('tr').find(row=>row.text().includes('Task 18'))!
+      expect(running.text()).not.toContain('回放 Raw')
+      expect(running.text()).toContain('未登记可核证 Raw')
+      const row=wrapper.findAll('tr').find(row=>row.text().includes('Task 16'))!
+      const button=row.findAll('button').find(item=>item.text()==='回放 Raw')!
+      await button.trigger('click');await flushPromises()
+      const request=mocks.downloadBackendResource.mock.calls.at(-1)![0]
+      expect(request).toEqual({apiPath:'/api/v2/integer/tasks/history/16/raw',query:{site_id:scope.siteId,requested_launch_id:scope.launchId,session_id:'17',receipt_sha256:'a'.repeat(64)},suggestedName:'NetConsole-V2-AC_FIT_AP_RESOURCES-16.raw'})
+      expect(wrapper.get('[data-testid="v2-current-raw-notice"]').text()).toContain('保存未确认')
+      await button.trigger('click');await flushPromises()
+      expect(wrapper.get('[data-testid="v2-current-raw-notice"]').text()).toContain('已取消')
+      await button.trigger('click');await flushPromises()
+      expect(wrapper.get('[data-testid="v2-current-raw-notice"]').text()).toContain('已校验并保存')
+    }finally{wrapper.unmount()}
   })
 
   it('retains task evidence when the independent resource scope is unconfirmed', async () => {
@@ -213,9 +240,9 @@ describe('JobCenterView V2 product integration', () => {
     await flushPromises()
 
     expect(mocks.downloadBackendResource).toHaveBeenCalledWith({
-      apiPath: '/api/v2/integer/collection-history/12/raw',
-      query: { site_id: scope.siteId, requested_launch_id: scope.launchId },
-      suggestedName: 'NetConsole-V2-Heartbeat-12.raw',
+      apiPath: '/api/v2/integer/tasks/history/12/raw',
+      query: { site_id: scope.siteId, requested_launch_id: scope.launchId,session_id:'13',receipt_sha256:'d'.repeat(64) },
+      suggestedName: 'NetConsole-V2-HEARTBEAT-12.raw',
     })
     wrapper.unmount()
   })
@@ -375,7 +402,7 @@ describe('JobCenterView V2 product integration', () => {
     expect(first.find('[data-testid="v2-finite-task-stop"]').exists()).toBe(false)
     await first.findAll('button').find(button=>button.text()==='回放 Raw')!.trigger('click')
     await flushPromises()
-    expect(mocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith({apiPath:'/api/v2/integer/collection-history/51/raw',query:{site_id:scope.siteId,requested_launch_id:scope.launchId},suggestedName:'NetConsole-V2-FIT-AP 光衰-51.raw'})
+    expect(mocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith({apiPath:'/api/v2/integer/tasks/history/51/raw',query:{site_id:scope.siteId,requested_launch_id:scope.launchId,session_id:'52',receipt_sha256:'a'.repeat(64)},suggestedName:'NetConsole-V2-FIT_AP_OPTICAL-51.raw'})
     expect(mocks.cancelIntegerFiniteTask).not.toHaveBeenCalled()
     wrapper.unmount()
   })
@@ -795,7 +822,7 @@ it('uses the independently sealed Syslog task exact historical endpoint and neve
     expect(abandoned.text()).not.toContain('校验并保存完整原始封段')
     await raw.findAll('button').find(btn=>btn.text()==='校验并保存完整原始封段')!.trigger('click');await flushPromises()
     expect(mocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith({apiPath:'/api/v2/integer/tasks/history/42/raw',
-      query:{site_id:scope.siteId,requested_launch_id:scope.launchId,session_id:'41',receipt_sha256:'e'.repeat(64)},suggestedName:'NetConsole-V2-Syslog-42.raw'})
+      query:{site_id:scope.siteId,requested_launch_id:scope.launchId,session_id:'41',receipt_sha256:'e'.repeat(64)},suggestedName:'NetConsole-V2-SYSLOG-42.raw'})
   }finally{wrapper.unmount()}
 })
 
