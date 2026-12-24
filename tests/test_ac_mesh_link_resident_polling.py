@@ -6,6 +6,8 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
 from netconsole.models.task_state import TaskState
@@ -18,7 +20,10 @@ from netconsole.services.ac.mesh_link_resident_polling_service import (
     MESH_LINK_RESIDENT_TASK_TYPE,
     resident_poller_directory,
 )
-from netconsole.services.job_center.job_context import JobContext
+from netconsole.services.job_center.job_context import (
+    BackgroundTaskCancelled,
+    JobContext,
+)
 from netconsole.services.job_center.job_events import progress_event
 from netconsole.services.job_center.query_service import JobCenterQueryService
 from netconsole.services.job_center.task_application_service import (
@@ -480,6 +485,37 @@ def test_stop_request_interrupts_reconnect_backoff_within_one_second(
     assert not thread.is_alive()
     assert time.monotonic() - started < 1
     assert result["connection_state"] == "STOPPED"
+
+
+def test_job_center_cancellation_publishes_terminal_resident_status(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    _control(paths)
+    connection = _Connection()
+    cancel_checks = 0
+
+    def should_cancel() -> bool:
+        nonlocal cancel_checks
+        cancel_checks += 1
+        return cancel_checks >= 2
+
+    service = AcMeshLinkResidentPollingWorkerService(
+        paths, connection_factory=lambda _config: connection
+    )
+    context = replace(_context(paths), should_cancel=should_cancel)
+
+    with pytest.raises(BackgroundTaskCancelled):
+        service.execute(context)
+
+    status = _read_status(
+        resident_poller_directory(paths, "site-a", "run-1", "ac-1")
+        / "status.json"
+    )
+    assert status["connection_state"] == "STOPPED"
+    assert status["last_error_code"] == "AC_MESH_LINK_CANCELLED"
+    assert status["next_poll_at"] == ""
+    assert connection.closed_count == 1
 
 
 def test_application_service_creates_one_task_per_run_controller_and_immediate_refresh_reuses_it(
