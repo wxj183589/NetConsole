@@ -1,0 +1,306 @@
+"""Prepare offline V1 WMESH evidence for a separately approved V2 ingest.
+
+A candidate carries the original datagram, receive metadata and its V1
+provenance. It does not carry a V2 task, receipt or inferred AP identity.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import gzip
+import ipaddress
+import json
+import os
+import re
+import sqlite3
+import stat
+import zlib
+from collections import Counter, defaultdict
+from contextlib import ExitStack
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path, PurePosixPath
+
+from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogTransport
+from netconsole.services.local_network_services.syslog_facts_parser import _payload_fields
+from netconsole.services.local_network_services.v2_syslog_radio_event import (
+    SyslogRadioEvent,
+    classify_verified_syslog_radio_event,
+)
+from netconsole.storage.quiescent_sqlite import read_quiescent_sqlite
+
+_EVENT_TYPES = frozenset({"MESH_LINKUP", "MESH_LINKDOWN", "MESH_ACTIVELINK_SWITCH"})
+_TIME = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)", re.ASCII)
+_DIGEST = re.compile(r"[a-f0-9]{64}")
+_WINDOWS_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])", re.IGNORECASE)
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_MAX_EVENTS = 10_000
+_MAX_FILE = 40 * 1024 * 1024  # Existing V1 recovered segment ceiling.
+_MAX_LINE = 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyWmeshCandidate:
+    legacy_site_id: str
+    legacy_event_id: int
+    legacy_run_id: str
+    legacy_device_uuid: str
+    raw_file_id: str
+    raw_relative_path: str
+    raw_line_number: int
+    raw_file_sha256: str
+    raw_line_sha256: str
+    payload: bytes
+    payload_sha256: str
+    received_ns: int
+    original_receive_time: str
+    source_ip: str
+    source_port: int
+    transport: IntegerSyslogTransport
+    radio_event: SyslogRadioEvent
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyWmeshExcluded:
+    legacy_event_id: int
+    reported_event_type: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyWmeshConversion:
+    candidates: tuple[LegacyWmeshCandidate, ...]
+    excluded: tuple[LegacyWmeshExcluded, ...]
+
+
+class _EvidenceUnavailable(ValueError):
+    """A supported scan can continue with other rows or files."""
+
+
+def _receive_ns(value: object) -> int:
+    match = _TIME.fullmatch(value) if isinstance(value, str) else None
+    if match is None or match[3] == "-00:00":
+        raise ValueError("an explicit receive-time offset is required")
+    offset = match[3]
+    if offset != "Z" and (int(offset[1:3]) > 23 or int(offset[4:]) > 59):
+        raise ValueError("invalid receive-time offset")
+    delta = datetime.fromisoformat(match[1] + offset) - _EPOCH
+    ns = (delta.days * 86400 + delta.seconds) * 10**9 + int((match[2] or "").ljust(9, "0"))
+    if not 0 <= ns <= (1 << 63) - 1:
+        raise ValueError("receive time outside V2 integer range")
+    return ns
+
+
+def _archive_path(root: Path, row: sqlite3.Row) -> tuple[Path, bool]:
+    if row["raw_status"] not in {"CLOSED", "RECOVERED", "RAW_PURGED"}:
+        raise _EvidenceUnavailable("RAW_NOT_SEALED")
+    if row["archive_status"] != "PENDING":
+        raise _EvidenceUnavailable("UNSUPPORTED_ARCHIVE_CONTAINER")
+    name = row["relative_path"]
+    relative = PurePosixPath(name) if isinstance(name, str) else None
+    if (relative is None or relative.is_absolute() or len(relative.parts) < 2 or relative.parts[0] != "active"
+            or relative.as_posix() != name or relative.suffix != ".ndjson" or "\\" in name or ":" in name
+            or any(part == ".." or part.endswith((".", " ")) or _WINDOWS_DEVICE.fullmatch(part.split(".", 1)[0].rstrip())
+                   or any(ord(c) < 32 or c in '<>"|?*' for c in part) for part in relative.parts)
+            or row["raw_file_id"] != "raw_" + sha256(name.encode("utf-8")).hexdigest()[:32]):
+        raise _EvidenceUnavailable("UNSAFE_RAW_LOCATOR")
+    compressed = row["raw_status"] == "RAW_PURGED"
+    if compressed and row["gzip_path"] != name + ".gz":
+        raise _EvidenceUnavailable("UNSUPPORTED_ARCHIVE_CONTAINER")
+    return root / (name + ".gz" if compressed else name), compressed
+
+
+def _read_regular_file(path: Path) -> bytes:
+    if os.name == "nt":
+        from netconsole.storage.v2_windows_capture_probe import _Win32
+
+        api = _Win32()
+        with ExitStack() as held:
+            for parent in reversed(path.parents):
+                api.open_checked(parent, held, directory=True)
+            handle, _identity = api.open_checked(path, held, directory=False, snapshot_reader=True)
+            return api.read_snapshot(handle, api.snapshot_length(handle, _MAX_FILE))
+
+    for parent in reversed(path.parents):
+        if not stat.S_ISDIR(parent.lstat().st_mode):
+            raise ValueError("unsafe Raw ancestor")
+    named = path.lstat()
+    if not stat.S_ISREG(named.st_mode) or named.st_nlink != 1 or named.st_size > _MAX_FILE:
+        raise ValueError("unsafe or excessive Raw file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        if os.fstat(stream.fileno()) != named:
+            raise ValueError("Raw identity changed before reading")
+        data = stream.read(named.st_size + 1)
+        after = os.fstat(stream.fileno())
+        if ((after.st_dev, after.st_ino, after.st_nlink, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                != (named.st_dev, named.st_ino, named.st_nlink, named.st_size, named.st_mtime_ns, named.st_ctime_ns)
+                or not os.path.samestat(after, path.lstat()) or len(data) != named.st_size):
+            raise ValueError("Raw identity changed while reading")
+    return data
+
+
+def _verified_lines(root: Path, row: sqlite3.Row, numbers: set[int]) -> dict[int, bytes]:
+    path, compressed = _archive_path(root, row)
+    target_size, target_count, target_hash = row["size_bytes"], row["record_count"], row["sha256"]
+    if (type(target_size) is not int or not 0 < target_size <= _MAX_FILE
+            or type(target_count) is not int or not 0 < target_count <= target_size
+            or not isinstance(target_hash, str) or _DIGEST.fullmatch(target_hash) is None):
+        raise _EvidenceUnavailable("RAW_SEAL_UNAVAILABLE")
+    try:
+        original = _read_regular_file(path)
+    except FileNotFoundError as exc:
+        raise _EvidenceUnavailable("RAW_FILE_MISSING") from exc
+    except (OSError, ValueError) as exc:
+        raise _EvidenceUnavailable("RAW_FILE_UNREADABLE_OR_UNSAFE") from exc
+
+    found = {}
+    size = number = 0
+    digest = sha256()
+    try:
+        source = BytesIO(original)
+        with (gzip.GzipFile(fileobj=source) if compressed else source) as stream:
+            while line := stream.readline(min(_MAX_LINE, target_size - size) + 1):
+                size += len(line)
+                number += 1
+                if size > target_size or len(line) > _MAX_LINE or number > target_count:
+                    raise ValueError("Raw exceeds registered size or record count")
+                digest.update(line)
+                if number in numbers:
+                    found[number] = line
+    except (OSError, EOFError, ValueError, zlib.error) as exc:
+        raise _EvidenceUnavailable("RAW_SEAL_MISMATCH") from exc
+    if (size, number, digest.hexdigest()) != (target_size, target_count, target_hash):
+        raise _EvidenceUnavailable("RAW_SEAL_MISMATCH")
+    return found
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("ambiguous original record")
+    return result
+
+
+def _candidate(row: sqlite3.Row, line: bytes) -> LegacyWmeshCandidate:
+    try:
+        raw = json.loads(line.decode("utf-8"), object_pairs_hook=_unique_object)
+        if not isinstance(raw, dict):
+            raise ValueError("invalid record")
+    except (UnicodeError, ValueError, RecursionError) as exc:
+        raise _EvidenceUnavailable("RAW_RECORD_INVALID") from exc
+    if (not row["device_uuid"] or not row["run_id"] or not row["source_ip"]
+            or any(raw.get(key) != row[key] for key in ("site_id", "device_uuid", "source_ip"))
+            or (raw.get("run_id") is not None and raw["run_id"] != row["run_id"])
+            or any(raw.get(key) != row[key] for key in ("device_id", "mr_role", "train_id") if row[key] not in (None, ""))):
+        raise _EvidenceUnavailable("RAW_EVENT_SCOPE_MISMATCH")
+    try:
+        timestamp = _receive_ns(row["receive_time"])
+        if timestamp != _receive_ns(raw.get("receive_time")):
+            raise ValueError("receive timestamps differ")
+    except (ValueError, OverflowError) as exc:
+        raise _EvidenceUnavailable("RECEIVE_TIME_UNVERIFIED") from exc
+    try:
+        ipaddress.ip_address(row["source_ip"])
+        port = raw["source_port"]
+        if type(port) is not int or not 1 <= port <= 65_535:
+            raise ValueError("invalid source port")
+        transport = IntegerSyslogTransport(raw["transport"])
+    except (KeyError, ValueError, TypeError) as exc:
+        raise _EvidenceUnavailable("TRANSPORT_METADATA_UNVERIFIED") from exc
+    encoded = raw.get("raw_bytes_base64")
+    if not isinstance(encoded, str) or not encoded:
+        raise _EvidenceUnavailable("ORIGINAL_PAYLOAD_UNAVAILABLE")
+    try:
+        payload = base64.b64decode(encoded, validate=True)
+        if base64.b64encode(payload).decode("ascii") != encoded:
+            raise ValueError("noncanonical original payload")
+        _payload_fields(payload)  # Same strict parser gate as V2 Syslog Facts.
+    except (UnicodeError, binascii.Error, ValueError) as exc:
+        raise _EvidenceUnavailable("PAYLOAD_NOT_SUPPORTED_BY_V2") from exc
+    event = classify_verified_syslog_radio_event(payload, parsed=True)
+    if event.family != "WMESH" or event.event_type != row["event_type"]:
+        raise _EvidenceUnavailable("PAYLOAD_EVENT_TYPE_MISMATCH")
+    return LegacyWmeshCandidate(
+        legacy_site_id=row["site_id"], legacy_event_id=row["id"], legacy_run_id=row["run_id"],
+        legacy_device_uuid=row["device_uuid"], raw_file_id=row["raw_file_id"], raw_relative_path=row["relative_path"],
+        raw_line_number=row["raw_line_number"], raw_file_sha256=row["sha256"], raw_line_sha256=sha256(line).hexdigest(),
+        payload=payload, payload_sha256=sha256(payload).hexdigest(), received_ns=timestamp,
+        original_receive_time=raw["receive_time"], source_ip=row["source_ip"], source_port=port,
+        transport=transport, radio_event=event,
+    )
+
+
+def _read_candidates(conn: sqlite3.Connection, root: Path, site_id: str) -> LegacyWmeshConversion:
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        """
+        SELECT e.id, e.site_id, e.run_id, e.device_uuid, e.device_id, e.train_id, e.mr_role,
+               e.event_type, e.receive_time, e.source_ip, e.raw_file_id, e.raw_line_number,
+               r.file_id AS registered_id, r.site_id AS raw_site, r.run_id AS raw_run,
+               r.device_uuid AS raw_device, r.data_type, r.status AS raw_status, r.archive_status,
+               r.relative_path, r.gzip_path, r.record_count, r.size_bytes, r.sha256
+          FROM ground_unattended_wmesh_events AS e
+          LEFT JOIN ground_unattended_raw_files AS r ON r.file_id = e.raw_file_id
+         ORDER BY e.id LIMIT ?
+        """, (_MAX_EVENTS + 1,),
+    ).fetchall()
+    if len(rows) > _MAX_EVENTS:
+        raise ValueError("legacy WMESH source exceeds the bounded conversion size")
+    excluded = []
+    candidates = []
+    groups = defaultdict(list)
+    locators = Counter((r["raw_file_id"], r["raw_line_number"]) for r in rows)
+
+    def exclude(row: sqlite3.Row, reason: str) -> None:
+        excluded.append(LegacyWmeshExcluded(row["id"], row["event_type"], reason))
+
+    for row in rows:
+        locator = row["raw_file_id"], row["raw_line_number"]
+        if row["site_id"] != site_id:
+            exclude(row, "SOURCE_SITE_MISMATCH")
+        elif row["event_type"] not in _EVENT_TYPES:
+            exclude(row, "NOT_A_WMESH_CONNECTION_REPORT")
+        elif not row["registered_id"] or type(locator[1]) is not int or locator[1] <= 0:
+            exclude(row, "RAW_REFERENCE_UNAVAILABLE")
+        elif locators[locator] != 1:
+            exclude(row, "DUPLICATE_RAW_REFERENCE")
+        elif (row["data_type"] != "syslog" or row["raw_site"] != site_id or row["raw_run"] != row["run_id"]
+              or row["raw_device"] not in (None, "", row["device_uuid"])):
+            exclude(row, "RAW_EVENT_SCOPE_MISMATCH")
+        else:
+            groups[locator[0]].append(row)
+    for group in groups.values():
+        try:
+            lines = _verified_lines(root, group[0], {row["raw_line_number"] for row in group})
+        except _EvidenceUnavailable as exc:
+            for row in group:
+                exclude(row, str(exc))
+            continue
+        for row in group:
+            if (line := lines.get(row["raw_line_number"])) is None:
+                exclude(row, "RAW_LINE_NOT_FOUND")
+                continue
+            try:
+                candidates.append(_candidate(row, line))
+            except _EvidenceUnavailable as exc:
+                exclude(row, str(exc))
+    return LegacyWmeshConversion(
+        tuple(sorted(candidates, key=lambda item: (item.received_ns, item.legacy_event_id))),
+        tuple(sorted(excluded, key=lambda item: item.legacy_event_id)),
+    )
+
+
+def prepare_legacy_wmesh_conversion(index: Path, *, site_id: str) -> LegacyWmeshConversion:
+    """Read one explicit stopped V1 index and its sealed registered Syslog files.
+
+    Candidates must be mapped to an approved V2 site/device/address and committed
+    through a migration-aware receipt path before any formal V2 event readback.
+    Partial or malformed report details remain original Raw evidence only.
+    """
+    if index.name != "index.sqlite" or not isinstance(site_id, str) or not site_id.strip():
+        raise ValueError("one explicit V1 Ground index and site ID required")
+    return read_quiescent_sqlite(index, lambda conn: _read_candidates(conn, index.parent, site_id))
